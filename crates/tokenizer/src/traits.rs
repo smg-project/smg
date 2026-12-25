@@ -58,8 +58,35 @@ pub enum ToolCallArgumentsPolicy {
     StrictJson,
     /// Parse JSON object strings, normalize missing/null/blank arguments to `{}`, and wrap other
     /// non-object values as `{"arguments": value}` for official GLM-5.3 / GLM Flash templates
-    /// (`Renderer::Glm53(_)`); refreshed on `set_chat_template`.
+    /// (native `Renderer::Glm53(_)` or named template slots); refreshed on `set_chat_template`.
     GlmObjectFallback,
+}
+
+/// Historical tool-call argument policies keyed by whether a request declares `tools`, matching
+/// the template slot chosen at render time (`default`/`processor` vs named `tool_use`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ToolCallArgumentsPolicies {
+    pub without_tools: ToolCallArgumentsPolicy,
+    pub with_tools: ToolCallArgumentsPolicy,
+}
+
+impl ToolCallArgumentsPolicies {
+    /// Apply the same argument policy to requests with and without `tools`.
+    pub const fn uniform(policy: ToolCallArgumentsPolicy) -> Self {
+        Self {
+            without_tools: policy,
+            with_tools: policy,
+        }
+    }
+
+    /// Select the policy for a request based on whether it declares `tools`.
+    pub const fn for_tools(self, has_tools: bool) -> ToolCallArgumentsPolicy {
+        if has_tools {
+            self.with_tools
+        } else {
+            self.without_tools
+        }
+    }
 }
 
 /// One message of a chat request as [`Tokenizer::rendered_tool_result_order`] reads it, one per
@@ -99,8 +126,8 @@ pub struct RendererCapabilities {
     /// must forward them as written instead of pre-parsing them.
     pub raw_tool_call_arguments: bool,
     /// How the gateway prepares historical tool-call arguments when `raw_tool_call_arguments` is
-    /// false.
-    pub tool_call_arguments_policy: ToolCallArgumentsPolicy,
+    /// false, keyed by whether the request declares `tools`.
+    pub tool_call_arguments_policies: ToolCallArgumentsPolicies,
     /// A `system` message after the first renders as bare text with no role marker, so on the
     /// Messages path the gateway renders one past the leading run of system messages as a user turn
     /// at its position.

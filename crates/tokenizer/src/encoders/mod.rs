@@ -11,7 +11,10 @@ use crate::{
     chat_template::{
         ChatTemplateContentFormat, ChatTemplateState, ThinkingKeyName, ThinkingToggle,
     },
-    traits::{MediaHandling, RendererCapabilities, ToolCallArgumentsPolicy, ToolTurn},
+    traits::{
+        MediaHandling, RendererCapabilities, ToolCallArgumentsPolicies, ToolCallArgumentsPolicy,
+        ToolTurn,
+    },
 };
 
 mod deepseek_common;
@@ -206,7 +209,9 @@ impl RendererProfile {
         thinking_mode_words: false,
         native_assistant_continuation: false,
         raw_tool_call_arguments: false,
-        tool_call_arguments_policy: ToolCallArgumentsPolicy::StrictJson,
+        tool_call_arguments_policies: ToolCallArgumentsPolicies::uniform(
+            ToolCallArgumentsPolicy::StrictJson,
+        ),
         leading_system_only: false,
         json_requires_separate_reasoning: false,
         json_requires_empty_assistant_prefix: false,
@@ -303,7 +308,7 @@ impl TemplateAnswers<'_> {
     pub(crate) fn renderer_capabilities(
         &self,
         media_handling: MediaHandling,
-        tool_call_arguments_policy: ToolCallArgumentsPolicy,
+        tool_call_arguments_policies: ToolCallArgumentsPolicies,
     ) -> RendererCapabilities {
         if let Some(renderer) = self.template.python_chat_renderer() {
             return RendererCapabilities {
@@ -316,7 +321,7 @@ impl TemplateAnswers<'_> {
             || RendererCapabilities {
                 media_handling,
                 raw_tool_call_arguments: self.template.raw_tool_call_arguments(),
-                tool_call_arguments_policy,
+                tool_call_arguments_policies,
                 enable_thinking_alias: self.template.takes_enable_thinking_alias(),
                 thinking_mode_words: self.template.takes_thinking_mode_words(),
                 ..RendererProfile::TEMPLATE_CAPABILITIES

@@ -2511,7 +2511,12 @@ fn prepare_chat_template(
     // The Transformers contract gives renderers parsed objects for history
     // arguments. Some native renderers and Jinja templates read the raw string.
     if !capabilities.raw_tool_call_arguments {
-        process_tool_call_arguments(&mut messages, capabilities.tool_call_arguments_policy);
+        process_tool_call_arguments(
+            &mut messages,
+            capabilities
+                .tool_call_arguments_policies
+                .for_tools(request.tools.is_some()),
+        );
     }
 
     // Supply the empty description where the selected template requires one.

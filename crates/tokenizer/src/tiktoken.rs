@@ -2356,7 +2356,7 @@ impl TokenizerTrait for TiktokenTokenizer {
     fn renderer_capabilities(&self) -> RendererCapabilities {
         self.template_answers().renderer_capabilities(
             RendererProfile::TEMPLATE_CAPABILITIES.media_handling,
-            RendererProfile::TEMPLATE_CAPABILITIES.tool_call_arguments_policy,
+            RendererProfile::TEMPLATE_CAPABILITIES.tool_call_arguments_policies,
         )
     }
 

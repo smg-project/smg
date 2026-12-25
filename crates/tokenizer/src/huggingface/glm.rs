@@ -13,7 +13,7 @@ use crate::{
         render_instant, ChatTemplateContentFormat, ChatTemplateParams, ChatTemplateState,
     },
     encoders::glm53,
-    traits::{MediaHandling, SpecialTokens},
+    traits::{MediaHandling, SpecialTokens, ToolCallArgumentsPolicies, ToolCallArgumentsPolicy},
 };
 
 /// Presence identifies the GLM text or vision checkpoint family. Media reminders
@@ -47,6 +47,29 @@ impl Checkpoint {
                 Some(template)
             }
             _ => None,
+        }
+    }
+
+    /// Resolve historical tool-call argument fallback independently for
+    /// requests without and with `tools` by exact match against the official
+    /// GLM template for each slot (`default`/`processor` vs named `tool_use`).
+    pub(super) fn tool_call_arguments_policies(
+        &self,
+        template: &ChatTemplateState,
+    ) -> ToolCallArgumentsPolicies {
+        let policy_for = |has_tools| {
+            let is_official = template
+                .with_template_source_for_tools(has_tools, |src| self.renderer(Some(src)).is_some())
+                .unwrap_or(false);
+            if is_official {
+                ToolCallArgumentsPolicy::GlmObjectFallback
+            } else {
+                ToolCallArgumentsPolicy::StrictJson
+            }
+        };
+        ToolCallArgumentsPolicies {
+            without_tools: policy_for(false),
+            with_tools: policy_for(true),
         }
     }
 
@@ -182,6 +205,22 @@ mod tests {
         HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap()
     }
 
+    fn tokenizer_with_tokenizer_config(
+        config: serde_json::Value,
+        tokenizer_config: serde_json::Value,
+    ) -> HuggingFaceTokenizer {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tokenizer.json");
+        std::fs::write(&path, r#"{"version":"1.0","model":{"type":"WordLevel","vocab":{"[UNK]":0},"unk_token":"[UNK]"}}"#).unwrap();
+        std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            tokenizer_config.to_string(),
+        )
+        .unwrap();
+        HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap()
+    }
+
     /// Metadata, template replacement, and cache wrappers preserve the resolved policy.
     #[test]
     fn media_policy_requires_checkpoint_and_active_template() {
@@ -310,9 +349,12 @@ mod tests {
             ),
             (serde_json::json!({}), TEMPLATE, StrictJson),
         ] {
+            let expected = ToolCallArgumentsPolicies::uniform(expected);
             let mut tokenizer = tokenizer_with_template(config.clone(), source);
             assert_eq!(
-                tokenizer.renderer_capabilities().tool_call_arguments_policy,
+                tokenizer
+                    .renderer_capabilities()
+                    .tool_call_arguments_policies,
                 expected,
                 "initial policy should follow native GLM renderer for {config}"
             );
@@ -321,7 +363,9 @@ mod tests {
                 "invalid template syntax must be rejected"
             );
             assert_eq!(
-                tokenizer.renderer_capabilities().tool_call_arguments_policy,
+                tokenizer
+                    .renderer_capabilities()
+                    .tool_call_arguments_policies,
                 expected,
                 "failed template replacement must preserve tool argument policy for {config}"
             );
@@ -333,30 +377,137 @@ mod tests {
             ] {
                 tokenizer.set_chat_template(replacement.into()).unwrap();
                 assert_eq!(
-                    tokenizer.renderer_capabilities().tool_call_arguments_policy,
-                    StrictJson,
+                    tokenizer
+                        .renderer_capabilities()
+                        .tool_call_arguments_policies,
+                    ToolCallArgumentsPolicies::uniform(StrictJson),
                     "custom replacement template must use StrictJson for {config}"
                 );
             }
             tokenizer.set_chat_template(source.into()).unwrap();
             assert_eq!(
-                tokenizer.renderer_capabilities().tool_call_arguments_policy,
+                tokenizer
+                    .renderer_capabilities()
+                    .tool_call_arguments_policies,
                 expected,
                 "restoring official template must restore tool argument policy for {config}"
             );
             let cached =
                 CachedTokenizer::new(std::sync::Arc::new(tokenizer), CacheConfig::default());
             assert_eq!(
-                cached.renderer_capabilities().tool_call_arguments_policy,
+                cached.renderer_capabilities().tool_call_arguments_policies,
                 expected,
                 "CachedTokenizer must forward tool argument policy for {config}"
             );
             let nested = CachedTokenizer::new(std::sync::Arc::new(cached), CacheConfig::default());
             assert_eq!(
-                nested.renderer_capabilities().tool_call_arguments_policy,
+                nested.renderer_capabilities().tool_call_arguments_policies,
                 expected,
                 "nested CachedTokenizer must forward tool argument policy for {config}"
             );
+        }
+    }
+
+    /// A `tokenizer_config.json`-only GLM checkpoint that configures the
+    /// official template solely under `tool_use` enables fallback only when a
+    /// request declares `tools`, both with a plain `default` template and with
+    /// no `default` template.
+    #[test]
+    fn tool_call_arguments_policies_match_named_tool_use_template_independently() {
+        use crate::traits::ToolCallArgumentsPolicy::{GlmObjectFallback, StrictJson};
+
+        const PLAIN_DEFAULT: &str = "{% for m in messages %}{{ m.content }}{% endfor %}";
+
+        for (config, official, mismatched) in [
+            (
+                serde_json::json!({"model_type": "glm_moe_dsa", "architectures": ["GlmMoeDsaForCausalLM"]}),
+                TEMPLATE,
+                FLASH,
+            ),
+            (
+                serde_json::json!({"model_type": "glm5_next", "architectures": ["Glm5NextForConditionalGeneration"], "text_config": {"model_type": "glm5_next_text"}}),
+                FLASH,
+                TEMPLATE,
+            ),
+        ] {
+            for templates in [
+                serde_json::json!([
+                    {"name": "default", "template": PLAIN_DEFAULT},
+                    {"name": "tool_use", "template": official},
+                ]),
+                serde_json::json!([
+                    {"name": "tool_use", "template": official},
+                ]),
+            ] {
+                let mut tokenizer = tokenizer_with_tokenizer_config(
+                    config.clone(),
+                    serde_json::json!({"chat_template": templates}),
+                );
+                let expected = ToolCallArgumentsPolicies {
+                    without_tools: StrictJson,
+                    with_tools: GlmObjectFallback,
+                };
+                assert_eq!(
+                    tokenizer.renderer_capabilities().tool_call_arguments_policies,
+                    expected,
+                    "official tool_use template should enable fallback only with tools for {config}"
+                );
+                assert!(tokenizer.set_chat_template("{{".into()).is_err());
+                assert_eq!(
+                    tokenizer
+                        .renderer_capabilities()
+                        .tool_call_arguments_policies,
+                    expected,
+                    "failed override must preserve per-slot policies for {config}"
+                );
+                let cached = CachedTokenizer::new(
+                    std::sync::Arc::new(tokenizer_with_tokenizer_config(
+                        config.clone(),
+                        serde_json::json!({"chat_template": templates}),
+                    )),
+                    CacheConfig::default(),
+                );
+                assert_eq!(
+                    cached.renderer_capabilities().tool_call_arguments_policies,
+                    expected,
+                    "CachedTokenizer must forward split policies for {config}"
+                );
+                // Replacing the chat template collapses both slots uniformly.
+                tokenizer.set_chat_template(PLAIN_DEFAULT.into()).unwrap();
+                assert_eq!(
+                    tokenizer
+                        .renderer_capabilities()
+                        .tool_call_arguments_policies,
+                    ToolCallArgumentsPolicies::uniform(StrictJson),
+                );
+                tokenizer.set_chat_template(official.into()).unwrap();
+                assert_eq!(
+                    tokenizer
+                        .renderer_capabilities()
+                        .tool_call_arguments_policies,
+                    ToolCallArgumentsPolicies::uniform(GlmObjectFallback),
+                );
+            }
+
+            // A mismatched or modified `tool_use` template stays StrictJson in both slots.
+            for non_matching in [mismatched.to_string(), format!("{official}{{# custom #}}")] {
+                let tokenizer = tokenizer_with_tokenizer_config(
+                    config.clone(),
+                    serde_json::json!({
+                        "chat_template": [
+                            {"name": "default", "template": PLAIN_DEFAULT},
+                            {"name": "tool_use", "template": non_matching},
+                        ]
+                    }),
+                );
+                assert_eq!(
+                    tokenizer
+                        .renderer_capabilities()
+                        .tool_call_arguments_policies,
+                    ToolCallArgumentsPolicies::uniform(StrictJson),
+                    "non-matching tool_use template must keep StrictJson for {config}"
+                );
+            }
         }
     }
 

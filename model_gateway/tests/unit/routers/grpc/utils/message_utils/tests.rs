@@ -1,4 +1,4 @@
-use llm_tokenizer::traits::RendererCapabilities;
+use llm_tokenizer::traits::{RendererCapabilities, ToolCallArgumentsPolicies};
 use messages::{InputMessage, Role, TextBlock};
 
 use super::*;
@@ -1919,8 +1919,8 @@ fn messages_api_stays_on_strict_json_for_glm_checkpoints() {
 
     let tok = llm_tokenizer::HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap();
     assert_eq!(
-        tok.renderer_capabilities().tool_call_arguments_policy,
-        ToolCallArgumentsPolicy::GlmObjectFallback
+        tok.renderer_capabilities().tool_call_arguments_policies,
+        ToolCallArgumentsPolicies::uniform(ToolCallArgumentsPolicy::GlmObjectFallback)
     );
 
     for input in [json!("not-json"), json!([1, 2])] {

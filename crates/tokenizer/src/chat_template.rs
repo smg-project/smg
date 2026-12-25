@@ -6873,6 +6873,20 @@ impl ChatTemplateState {
         selected.as_deref().unwrap_or(self)
     }
 
+    /// Runs `f` on the unlowered source of the template a request renders
+    /// through (`template_for_tools`), or returns `None` when that slot has no
+    /// compiled template.
+    pub(crate) fn with_template_source_for_tools<T>(
+        &self,
+        has_tools: bool,
+        f: impl FnOnce(&str) -> T,
+    ) -> Option<T> {
+        let selected = self.template_for_tools(has_tools);
+        let env = selected.env.as_ref()?;
+        let tmpl = env.get_template("chat").ok()?;
+        Some(f(selected.source_of(&tmpl)))
+    }
+
     /// The content format of the template a request renders through
     /// (`template_for_tools`): what the request's message content is
     /// shaped into before the render, as the engine's server detects it on
