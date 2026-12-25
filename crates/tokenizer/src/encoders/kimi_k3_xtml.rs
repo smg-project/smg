@@ -7236,30 +7236,33 @@ mod tests {
                 );
             }
         }
-        assert_eq!(size_of::<PromptSegment>(), 32);
-        assert_eq!(MAX_INITIAL_SEGMENTS * size_of::<PromptSegment>(), 32_768);
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(size_of::<PromptSegment>(), 32);
+            assert_eq!(MAX_INITIAL_SEGMENTS * size_of::<PromptSegment>(), 32_768);
+        }
     }
 
     #[test]
     fn render_xtml_capacity_never_exceeds_unhinted_growth_past_estimate() {
-        fn main_model_cap(len: usize) -> usize {
+        fn unhinted_model_cap(len: usize) -> usize {
             if len == 0 {
                 0
             } else {
                 len.max(4).next_power_of_two()
             }
         }
-        fn main_requested_slots(len: usize) -> usize {
-            let c = main_model_cap(len);
+        fn unhinted_requested_slots(len: usize) -> usize {
+            let c = unhinted_model_cap(len);
             if c == 0 {
                 0
             } else {
                 2 * c - 4
             }
         }
-        fn head_requested_slots(reserved: usize, len: usize) -> usize {
+        fn hinted_requested_slots(reserved: usize, len: usize) -> usize {
             if reserved == 0 {
-                return main_requested_slots(len);
+                return unhinted_requested_slots(len);
             }
             let mut cap = reserved;
             let mut total = reserved;
@@ -7311,7 +7314,7 @@ mod tests {
             let start_cap = INITIAL_SEGMENT_CAP.with(Cell::get);
             let len = rendered.segments.len();
             let cap = rendered.segments.capacity();
-            let main_cap = main_model_cap(len);
+            let unhinted_cap = unhinted_model_cap(len);
             if realistic && len > 0 {
                 assert!(
                     raw <= 2 * len,
@@ -7319,15 +7322,15 @@ mod tests {
                     2 * len
                 );
             }
-            if start_cap <= main_cap {
+            if start_cap <= unhinted_cap {
                 fit_or_under += 1;
                 assert_eq!(
-                    cap, main_cap,
-                    "{label}: len={len} start={start_cap} grew to cap={cap} > main_cap={main_cap}"
+                    cap, unhinted_cap,
+                    "{label}: len={len} start={start_cap} grew to cap={cap} > unhinted_cap={unhinted_cap}"
                 );
                 assert!(
-                    head_requested_slots(start_cap, len) <= main_requested_slots(len),
-                    "{label}: requested slots exceeded main for len={len} start={start_cap}"
+                    hinted_requested_slots(start_cap, len) <= unhinted_requested_slots(len),
+                    "{label}: requested slots exceeded unhinted growth for len={len} start={start_cap}"
                 );
             } else {
                 overshoot += 1;
@@ -7339,10 +7342,10 @@ mod tests {
                     cap <= 1024,
                     "{label}: overshoot cap={cap} exceeded 1024-slot cap"
                 );
-                if realistic && main_cap > 0 {
+                if realistic && unhinted_cap > 0 {
                     assert!(
-                        cap <= 2 * main_cap,
-                        "{label}: realistic overshoot exceeded 2x main (len={len} cap={cap} main_cap={main_cap})"
+                        cap <= 2 * unhinted_cap,
+                        "{label}: realistic overshoot exceeded 2x unhinted cap (len={len} cap={cap} unhinted_cap={unhinted_cap})"
                     );
                 }
             }
@@ -7853,7 +7856,7 @@ mod tests {
     }
 
     #[test]
-    fn render_xtml_preserves_main_fallible_step_order_and_errors() {
+    fn render_xtml_raises_effort_error_after_tool_declare_and_before_message_errors() {
         const EFFORT_ERR: &str =
             "Unsupported thinking_effort=\"bogus\"; supported values are [\"high\", \"low\", \"max\"].";
         const TOOL_MSG_ERR: &str = "Kimi K3 tool messages need a resolvable tool name: carry `tool`/`name`, or match a preceding assistant tool_call by order.";
@@ -7876,6 +7879,7 @@ mod tests {
             "function": {"name": "f", "description": "d", "parameters": {"type": "object"}}
         })]);
         assert_eq!(prep.native_builds(), 0);
+        assert!(!prep.has_native_tools_text(NativeToolsFormat::KimiK3Declare));
         let p_prep_bad_eff = ChatTemplateParams {
             add_generation_prompt: true,
             tools: Some(prep.tools()),
@@ -7890,6 +7894,10 @@ mod tests {
             prep.native_builds(),
             1,
             "push_request_tool_declare must execute before effort_res?"
+        );
+        assert!(
+            prep.has_native_tools_text(NativeToolsFormat::KimiK3Declare),
+            "push_request_tool_declare must retain cached tool text before effort_res?"
         );
 
         // Single-fault cases.
