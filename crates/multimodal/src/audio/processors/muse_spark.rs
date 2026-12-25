@@ -204,11 +204,16 @@ impl MuseSparkAudioProcessor {
             if clip.sample_rate == self.params.sample_rate {
                 samples.extend_from_slice(&clip.samples);
             } else {
-                samples.extend(bandlimited_resample_exact(
+                let resampled_clip = bandlimited_resample_exact(
                     &clip.samples,
                     clip.sample_rate,
                     self.params.sample_rate,
-                )?);
+                )?;
+                if samples.is_empty() {
+                    samples = resampled_clip;
+                } else {
+                    samples.extend_from_slice(&resampled_clip);
+                }
             }
             let resampled = samples.len() - start;
             if resampled == 0 {
@@ -408,6 +413,89 @@ mod tests {
                 .preprocess_decoded(&[empty, nan_clip])
                 .unwrap_err(),
             "audio clip at batch index 0 contains no samples",
+        );
+    }
+
+    #[test]
+    fn first_resampled_clip_move_preserves_exact_samples_batches_and_error_order() {
+        let processor = MuseSparkAudioProcessor::default();
+        let clip_16k = decoded(16_000, 16_000);
+        let clip_48k = decoded(7_680, 48_000);
+        let clip_native = decoded(1_920, 24_000);
+
+        let expected_16k = bandlimited_resample_exact(&clip_16k.samples, 16_000, 24_000).unwrap();
+        let expected_48k = bandlimited_resample_exact(&clip_48k.samples, 48_000, 24_000).unwrap();
+        assert_eq!(expected_16k.len(), 24_000);
+        assert_eq!(expected_48k.len(), 3_840);
+        assert_ne!(
+            expected_16k[..16]
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            clip_16k.samples[..16]
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            "resampler must transform 16 kHz input"
+        );
+
+        let bits = |slice: &[f32]| -> Vec<u32> { slice.iter().map(|v| v.to_bits()).collect() };
+
+        // Single resampled clip: moved buffer matches exact resample + zero padding bit-for-bit.
+        let single = processor
+            .preprocess_decoded(std::slice::from_ref(&clip_16k))
+            .unwrap();
+        assert_eq!(single.feature_token_counts, vec![13]);
+        assert_eq!(rows(&single), vec![24_960]);
+        let single_flat = single.encoder_input.flat_f32();
+        assert_eq!(bits(&single_flat[..24_000]), bits(&expected_16k));
+        assert!(single_flat[24_000..].iter().all(|&s| s.to_bits() == 0));
+
+        // First clip resampled (moved), second clip native (extended).
+        let resampled_then_native = processor
+            .preprocess_decoded(&[clip_16k.clone(), clip_native.clone()])
+            .unwrap();
+        assert_eq!(resampled_then_native.feature_token_counts, vec![13, 1]);
+        assert_eq!(rows(&resampled_then_native), vec![24_960, 1_920]);
+        let rtn_flat = resampled_then_native.encoder_input.flat_f32();
+        assert_eq!(bits(&rtn_flat[..24_000]), bits(&expected_16k));
+        assert!(rtn_flat[24_000..24_960].iter().all(|&s| s.to_bits() == 0));
+        assert_eq!(bits(&rtn_flat[24_960..]), bits(&clip_native.samples));
+
+        // First clip native (no move), second clip resampled (must extend, never overwrite).
+        let native_then_resampled = processor
+            .preprocess_decoded(&[clip_native.clone(), clip_48k.clone()])
+            .unwrap();
+        assert_eq!(native_then_resampled.feature_token_counts, vec![1, 2]);
+        assert_eq!(rows(&native_then_resampled), vec![1_920, 3_840]);
+        let ntr_flat = native_then_resampled.encoder_input.flat_f32();
+        assert_eq!(bits(&ntr_flat[..1_920]), bits(&clip_native.samples));
+        assert_eq!(bits(&ntr_flat[1_920..]), bits(&expected_48k));
+
+        // Two resampled clips: clip 0 moves, clip 1 extends without losing clip 0.
+        let both_resampled = processor
+            .preprocess_decoded(&[clip_16k.clone(), clip_48k])
+            .unwrap();
+        assert_eq!(both_resampled.feature_token_counts, vec![13, 2]);
+        assert_eq!(rows(&both_resampled), vec![24_960, 3_840]);
+        let br_flat = both_resampled.encoder_input.flat_f32();
+        assert_eq!(bits(&br_flat[..24_000]), bits(&expected_16k));
+        assert!(br_flat[24_000..24_960].iter().all(|&s| s.to_bits() == 0));
+        assert_eq!(bits(&br_flat[24_960..]), bits(&expected_48k));
+
+        // Faulty batch after a valid resampled clip 0 preserves exact error variant and message.
+        let mut nan_clip = decoded(100, 24_000);
+        nan_clip.samples[11] = f32::NAN;
+        let err = processor
+            .preprocess_decoded(&[clip_16k, nan_clip])
+            .unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                TransformError::ShapeError(msg)
+                    if msg == "audio clip at batch index 1 contains a non-finite sample"
+            ),
+            "unexpected error after resampled clip 0: {err:?}"
         );
     }
 

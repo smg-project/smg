@@ -111,3 +111,115 @@ fn muse_spark_multi_strip_stride2_avoids_per_strip_allocations() {
     );
     std::fs::write(&completed, b"ok").expect("record child completion");
 }
+
+#[test]
+fn muse_spark_first_resampled_clip_moves_without_copy_allocation() {
+    use std::process::Command;
+
+    use llm_multimodal::audio::{DecodedAudio, MuseSparkAudioProcessor};
+
+    const CHILD: &str = "SMG_MUSE_SPARK_MOVE_PIN_CHILD";
+    const PINNED_CAP_BYTES: usize = 4 * 1024 * 1024;
+    let Some(completed) = std::env::var_os(CHILD) else {
+        let dir = tempfile::tempdir().expect("completion directory");
+        let completed = dir.path().join("completed");
+        let output = Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "muse_spark_first_resampled_clip_moves_without_copy_allocation",
+                "--nocapture",
+            ])
+            .env(CHILD, &completed)
+            .env("SMG_AUDIO_MAX_DECODED_BYTES", PINNED_CAP_BYTES.to_string())
+            .output()
+            .expect("run muse_spark move pin child");
+        assert!(
+            output.status.success(),
+            "muse_spark move pin child failed ({}):\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            completed.exists(),
+            "muse_spark move pin child did not finish"
+        );
+        return;
+    };
+
+    let processor = MuseSparkAudioProcessor::default();
+    // Warm the 16 -> 24 kHz exact polyphase kernel cache before recording allocations.
+    let warm = DecodedAudio {
+        samples: vec![0.1_f32; 64],
+        sample_rate: 16_000,
+    };
+    let _ = processor
+        .preprocess_decoded(std::slice::from_ref(&warm))
+        .expect("warm 16 kHz");
+
+    // 10 s at 16 kHz -> 240,000 samples (exact 125 tokens, 960,000 B output buffer).
+    let clip_10s = DecodedAudio {
+        samples: (0..160_000)
+            .map(|i| (i as f32 * 0.011).sin() * 0.45)
+            .collect(),
+        sample_rate: 16_000,
+    };
+    let recording = record();
+    let (out_10s, count_10s) =
+        counted(|| processor.preprocess_decoded(std::slice::from_ref(&clip_10s)));
+    drop(recording);
+    let (sizes_10s, _) = recorded();
+    let out_10s = out_10s.expect("10 s resampled clip");
+    let flat_10s = out_10s.encoder_input.flat_f32();
+    assert_eq!(flat_10s.len(), 240_000);
+    assert_eq!(out_10s.feature_token_counts, vec![125]);
+    assert_ne!(
+        flat_10s[..8]
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        clip_10s.samples[..8]
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        "16 kHz clip must run the resampler"
+    );
+    let output_buf_bytes = 240_000 * size_of::<f32>();
+    let output_buf_allocs = sizes_10s
+        .iter()
+        .filter(|&&sz| sz == output_buf_bytes)
+        .count();
+    assert_eq!(
+        output_buf_allocs, 1,
+        "moving resampled clip 0 must allocate the {output_buf_bytes}-byte output buffer once, got {output_buf_allocs} (sizes={sizes_10s:?}, count={count_10s:?})"
+    );
+    assert!(
+        count_10s.bytes < 2 * output_buf_bytes + 512 * 1024,
+        "moving clip 0 must not allocate a second {output_buf_bytes}-byte buffer: count={count_10s:?}"
+    );
+
+    // Native 24 kHz clip (no resampling): only the single output copy buffer is >= LARGE.
+    let native_10s = DecodedAudio {
+        samples: (0..240_000)
+            .map(|i| (i as f32 * 0.007).cos() * 0.3)
+            .collect(),
+        sample_rate: 24_000,
+    };
+    let recording_nat = record();
+    let (out_nat, count_nat) =
+        counted(|| processor.preprocess_decoded(std::slice::from_ref(&native_10s)));
+    drop(recording_nat);
+    let (sizes_nat, seen_nat) = recorded();
+    let out_nat = out_nat.expect("10 s native clip");
+    assert_eq!(
+        out_nat.encoder_input.flat_f32(),
+        native_10s.samples.as_slice()
+    );
+    assert_eq!(
+        (seen_nat, sizes_nat.as_slice()),
+        (1, &[output_buf_bytes][..]),
+        "native-rate clip must allocate only the {output_buf_bytes}-byte output copy, got seen={seen_nat} sizes={sizes_nat:?} count={count_nat:?}"
+    );
+
+    std::fs::write(&completed, b"ok").expect("record child completion");
+}
