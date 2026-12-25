@@ -9179,28 +9179,26 @@ fn eval_vert_6_init(r: [f32; 6], w: [f32; 6]) -> f32 {
 
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-fn eval_vert_tail_5(acc: f32, r: [f32; 5], w: [f32; 5]) -> f32 {
+fn eval_vert_tail<const TAIL: usize>(acc: f32, r: [f32; TAIL], w: [f32; TAIL]) -> f32 {
+    const { assert!(TAIL == 5 || TAIL == 6) };
     let v = acc + w[0] * r[0];
     let v = v + w[1] * r[1];
     let v = v + w[2] * r[2];
-    w[4].mul_add(r[4], w[3].mul_add(r[3], v))
+    let v = w[3].mul_add(r[3], v);
+    let v = w[4].mul_add(r[4], v);
+    if TAIL == 6 {
+        w[5].mul_add(r[5], v)
+    } else {
+        v
+    }
 }
 
+/// Column-blocked 11- and 12-tap vertical accumulation for `torch_aa` (`TAIL = 5` for 11, `6` for
+/// 12): folds taps `0..6` then `6..6+TAIL` per 32-float block so the working set stays
+/// L1D-resident while preserving `torch_aa_plain_until` order (8 plain, 2/3 fused taps).
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-fn eval_vert_tail_6(acc: f32, r: [f32; 6], w: [f32; 6]) -> f32 {
-    let v = acc + w[0] * r[0];
-    let v = v + w[1] * r[1];
-    let v = v + w[2] * r[2];
-    w[5].mul_add(r[5], w[4].mul_add(r[4], w[3].mul_add(r[3], v)))
-}
-
-/// Column-blocked 11- and 12-tap vertical accumulation for `torch_aa` (`IS_12 = false` for 11,
-/// `true` for 12): folds taps `0..6` then `6..11/12` per 32-float block in registers so the working
-/// set stays L1D-resident while preserving `torch_aa_plain_until` order (8 plain, 2/3 fused taps).
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-fn torch_aa_vert_wide_body<const IS_12: bool>(
+fn torch_aa_vert_wide_body<const TAIL: usize>(
     dst: &mut [f32],
     rows: &[f32],
     row: usize,
@@ -9208,69 +9206,39 @@ fn torch_aa_vert_wide_body<const IS_12: bool>(
     kept: usize,
     weights: &[f32],
 ) {
+    const { assert!(TAIL == 5 || TAIL == 6) };
     let (dst_tiles, dst_rem) = dst.as_chunks_mut::<TORCH_AA_VERT_TILE>();
     let n_tiles = dst_tiles.len();
     let w0: [f32; 6] = std::array::from_fn(|k| weights[k]);
+    let w1: [f32; TAIL] = std::array::from_fn(|k| weights[6 + k]);
     let t0: [&[[f32; TORCH_AA_VERT_TILE]]; 6] = std::array::from_fn(|k| {
         &rows[((first + k) % kept) * row..][..row]
             .as_chunks::<TORCH_AA_VERT_TILE>()
             .0[..n_tiles]
     });
-    if IS_12 {
-        let w1: [f32; 6] = std::array::from_fn(|k| weights[6 + k]);
-        let t1: [&[[f32; TORCH_AA_VERT_TILE]]; 6] = std::array::from_fn(|k| {
-            &rows[((first + 6 + k) % kept) * row..][..row]
-                .as_chunks::<TORCH_AA_VERT_TILE>()
-                .0[..n_tiles]
-        });
-        for ti in 0..n_tiles {
-            let mut acc: [f32; TORCH_AA_VERT_TILE] = std::array::from_fn(|j| {
-                eval_vert_6_init(std::array::from_fn(|k| t0[k][ti][j]), w0)
-            });
-            for j in 0..TORCH_AA_VERT_TILE {
-                acc[j] = eval_vert_tail_6(acc[j], std::array::from_fn(|k| t1[k][ti][j]), w1);
-            }
-            dst_tiles[ti] = acc;
+    let t1: [&[[f32; TORCH_AA_VERT_TILE]]; TAIL] = std::array::from_fn(|k| {
+        &rows[((first + 6 + k) % kept) * row..][..row]
+            .as_chunks::<TORCH_AA_VERT_TILE>()
+            .0[..n_tiles]
+    });
+    for ti in 0..n_tiles {
+        let mut acc: [f32; TORCH_AA_VERT_TILE] =
+            std::array::from_fn(|j| eval_vert_6_init(std::array::from_fn(|k| t0[k][ti][j]), w0));
+        for j in 0..TORCH_AA_VERT_TILE {
+            acc[j] = eval_vert_tail(acc[j], std::array::from_fn(|k| t1[k][ti][j]), w1);
         }
-        if !dst_rem.is_empty() {
-            let off = n_tiles * TORCH_AA_VERT_TILE;
-            let rem = dst_rem.len();
-            let r0: [&[f32]; 6] =
-                std::array::from_fn(|k| &rows[((first + k) % kept) * row + off..][..rem]);
-            let r1: [&[f32]; 6] =
-                std::array::from_fn(|k| &rows[((first + 6 + k) % kept) * row + off..][..rem]);
-            for i in 0..rem {
-                let a = eval_vert_6_init(std::array::from_fn(|k| r0[k][i]), w0);
-                dst_rem[i] = eval_vert_tail_6(a, std::array::from_fn(|k| r1[k][i]), w1);
-            }
-        }
-    } else {
-        let w1: [f32; 5] = std::array::from_fn(|k| weights[6 + k]);
-        let t1: [&[[f32; TORCH_AA_VERT_TILE]]; 5] = std::array::from_fn(|k| {
-            &rows[((first + 6 + k) % kept) * row..][..row]
-                .as_chunks::<TORCH_AA_VERT_TILE>()
-                .0[..n_tiles]
-        });
-        for ti in 0..n_tiles {
-            let mut acc: [f32; TORCH_AA_VERT_TILE] = std::array::from_fn(|j| {
-                eval_vert_6_init(std::array::from_fn(|k| t0[k][ti][j]), w0)
-            });
-            for j in 0..TORCH_AA_VERT_TILE {
-                acc[j] = eval_vert_tail_5(acc[j], std::array::from_fn(|k| t1[k][ti][j]), w1);
-            }
-            dst_tiles[ti] = acc;
-        }
-        if !dst_rem.is_empty() {
-            let off = n_tiles * TORCH_AA_VERT_TILE;
-            let rem = dst_rem.len();
-            let r0: [&[f32]; 6] =
-                std::array::from_fn(|k| &rows[((first + k) % kept) * row + off..][..rem]);
-            let r1: [&[f32]; 5] =
-                std::array::from_fn(|k| &rows[((first + 6 + k) % kept) * row + off..][..rem]);
-            for i in 0..rem {
-                let a = eval_vert_6_init(std::array::from_fn(|k| r0[k][i]), w0);
-                dst_rem[i] = eval_vert_tail_5(a, std::array::from_fn(|k| r1[k][i]), w1);
-            }
+        dst_tiles[ti] = acc;
+    }
+    if !dst_rem.is_empty() {
+        let off = n_tiles * TORCH_AA_VERT_TILE;
+        let rem = dst_rem.len();
+        let r0: [&[f32]; 6] =
+            std::array::from_fn(|k| &rows[((first + k) % kept) * row + off..][..rem]);
+        let r1: [&[f32]; TAIL] =
+            std::array::from_fn(|k| &rows[((first + 6 + k) % kept) * row + off..][..rem]);
+        for i in 0..rem {
+            let a = eval_vert_6_init(std::array::from_fn(|k| r0[k][i]), w0);
+            dst_rem[i] = eval_vert_tail(a, std::array::from_fn(|k| r1[k][i]), w1);
         }
     }
 }
@@ -9280,7 +9248,7 @@ fn torch_aa_vert_wide_body<const IS_12: bool>(
 #[cfg(target_arch = "x86_64")]
 #[multiversion::multiversion(targets("x86_64+fma"))]
 #[inline(never)]
-fn torch_aa_vert_wide<const IS_12: bool>(
+fn torch_aa_vert_wide<const TAIL: usize>(
     dst: &mut [f32],
     rows: &[f32],
     row: usize,
@@ -9288,9 +9256,13 @@ fn torch_aa_vert_wide<const IS_12: bool>(
     kept: usize,
     weights: &[f32],
 ) -> bool {
+    #[cfg(test)]
+    if torch_aa_test::fma_hidden() {
+        return false;
+    }
     multiversion::target::match_target! {
         "x86_64+fma" => {
-            torch_aa_vert_wide_body::<IS_12>(dst, rows, row, first, kept, weights);
+            torch_aa_vert_wide_body::<TAIL>(dst, rows, row, first, kept, weights);
             true
         }
         _ => {
@@ -9302,7 +9274,7 @@ fn torch_aa_vert_wide<const IS_12: bool>(
 
 #[cfg(not(target_arch = "x86_64"))]
 #[inline(always)]
-fn torch_aa_vert_wide<const IS_12: bool>(
+fn torch_aa_vert_wide<const TAIL: usize>(
     _dst: &mut [f32],
     _rows: &[f32],
     _row: usize,
@@ -9497,17 +9469,8 @@ fn torch_aa_passes_impl<F: FnMut(&[f32]), const WIDTH_KEPT: bool, const USE_VERT
                 let dst = &mut out[base..][..row];
                 match count {
                     4 => torch_aa_vert_4(dst, rows, row, first, kept, &y.weights[written]),
-                    11 => torch_aa_vert_wide::<false>(
-                        dst,
-                        rows,
-                        row,
-                        first,
-                        kept,
-                        &y.weights[written],
-                    ),
-                    12 => {
-                        torch_aa_vert_wide::<true>(dst, rows, row, first, kept, &y.weights[written])
-                    }
+                    11 => torch_aa_vert_wide::<5>(dst, rows, row, first, kept, &y.weights[written]),
+                    12 => torch_aa_vert_wide::<6>(dst, rows, row, first, kept, &y.weights[written]),
                     _ => false,
                 }
             } else {
@@ -17689,7 +17652,7 @@ mod tests {
         ];
         for count in [11usize, 12] {
             let mut split_diff_found = false;
-            for &kept in &[12usize, 16] {
+            for &kept in &[count, 16] {
                 for &row in &[3usize, 31, 32, 33, 63, 64, 67, 99, 129] {
                     let rows: Vec<f32> = (0..kept * row)
                         .map(|i| {
@@ -17701,11 +17664,9 @@ mod tests {
                             torch_aa_vert_scalar_ref(&rows, row, first, kept, &weights12, count);
                         let mut got = vec![f32::from_bits(0x7fc0_dead); row];
                         let ran = if count == 12 {
-                            torch_aa_vert_wide::<true>(
-                                &mut got, &rows, row, first, kept, &weights12,
-                            )
+                            torch_aa_vert_wide::<6>(&mut got, &rows, row, first, kept, &weights12)
                         } else {
-                            torch_aa_vert_wide::<false>(
+                            torch_aa_vert_wide::<5>(
                                 &mut got,
                                 &rows,
                                 row,
@@ -17815,6 +17776,19 @@ mod tests {
 
         let _ = torch_aa_test::take_vert_taps();
         let got_nofma = torch_aa_test::without_fma(|| {
+            let mut probe = vec![0.0_f32; 32];
+            let rows = vec![0.0_f32; 12 * 32];
+            assert!(!torch_aa_vert_wide::<5>(
+                &mut probe,
+                &rows,
+                32,
+                0,
+                11,
+                &weights12[..11]
+            ));
+            assert!(!torch_aa_vert_wide::<6>(
+                &mut probe, &rows, 32, 0, 12, &weights12
+            ));
             resize_bicubic_torch_aa_f32(&img1080, iw as u32, ih as u32, ow as u32, oh as u32)
                 .unwrap()
         });
