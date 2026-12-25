@@ -178,6 +178,8 @@ fn join_messages(messages: &[DecisionInputMessage], mark_images: bool) -> String
     buffer
 }
 
+/// Hashes at most 1,024 sampled bytes of the URL string, not the image content.
+/// Equal-length URLs that differ only in unsampled bytes can share a marker.
 // Out of line so pure-text requests stay on the `extract_text_for_routing` path.
 #[cold]
 fn push_image_marker(buffer: &mut String, image_url: &str) {
