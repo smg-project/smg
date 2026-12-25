@@ -1,4 +1,8 @@
 use super::*;
+#[cfg(target_os = "linux")]
+use crate::counters::STATUS_SETTLE;
+#[cfg(unix)]
+use crate::http::tests::{serve_with, FakeServer};
 use crate::{
     bed::{Fleet, DEFAULT_GW_ARGS},
     paths::path_named,
@@ -254,6 +258,333 @@ fn a_cell_whose_requests_the_drain_cut_off_warns_like_one_with_failed_requests()
     );
 }
 
+#[cfg(unix)]
+fn script_counts(
+    hits: u64,
+    misses: u64,
+    unreadable: u64,
+    queued_left: Option<u64>,
+) -> ScriptCounts {
+    ScriptCounts {
+        hits,
+        misses,
+        unreadable,
+        queued_left,
+    }
+}
+
+#[cfg(unix)]
+struct ScriptCase {
+    label: &'static str,
+    before: Option<(u64, u64)>,
+    mid: Option<(u64, u64)>,
+    after: Option<(u64, u64)>,
+    q_end: Option<u64>,
+    want: ScriptCounts,
+    warn: Option<&'static str>,
+}
+
+#[cfg(unix)]
+fn script_delta_cases() -> [ScriptCase; 5] {
+    [
+        ScriptCase {
+            label: "startup miss not charged",
+            before: Some((5, 1)),
+            mid: Some((55, 1)),
+            after: Some((105, 1)),
+            q_end: Some(50),
+            want: script_counts(100, 0, 0, Some(50)),
+            warn: None,
+        },
+        ScriptCase {
+            label: "miss during load charged",
+            before: Some((5, 1)),
+            mid: Some((54, 2)),
+            after: Some((103, 3)),
+            q_end: Some(0),
+            want: script_counts(98, 2, 0, Some(0)),
+            warn: Some("2 script misses (answers served by the engine simulator)"),
+        },
+        ScriptCase {
+            label: "unreadable before load",
+            before: None,
+            mid: Some((50, 0)),
+            after: Some((100, 0)),
+            q_end: Some(50),
+            want: script_counts(100, 0, 1, Some(50)),
+            warn: Some("1 script counters unreadable (misses unknown)"),
+        },
+        ScriptCase {
+            label: "unreadable after load",
+            before: Some((5, 1)),
+            mid: Some((55, 1)),
+            after: None,
+            q_end: None,
+            want: script_counts(0, 0, 2, None),
+            warn: Some("2 script counters unreadable (misses unknown)"),
+        },
+        ScriptCase {
+            label: "counter reset",
+            before: Some((10, 2)),
+            mid: Some((10, 2)),
+            after: Some((5, 1)),
+            q_end: Some(50),
+            want: script_counts(0, 0, 1, Some(50)),
+            warn: Some("1 script counters unreadable (misses unknown)"),
+        },
+    ]
+}
+
+#[cfg(unix)]
+fn serve_script_admin(
+    stage: impl Fn() -> u8 + Send + 'static,
+    before: Option<(u64, u64)>,
+    mid: Option<(u64, u64)>,
+    after: Option<(u64, u64)>,
+    q_end: Option<u64>,
+) -> FakeServer {
+    let worker = |s: Option<(u64, u64)>| match s {
+        Some((h, m)) => (200, format!(r#"{{"hits": {h}, "misses": {m}}}"#)),
+        None => (500, "err".to_string()),
+    };
+    let queue = |q: Option<u64>| match q {
+        Some(n) => (200, format!(r#"{{"queued": {n}}}"#)),
+        None => (500, "err".to_string()),
+    };
+    serve_with(
+        move |key| match (key, stage()) {
+            ("DELETE /admin/script/all" | "POST /admin/script/all", _) => (200, "{}".to_string()),
+            ("GET /metrics", _) => (200, String::new()),
+            ("GET /admin/script/grpc:40", 0) => worker(before),
+            ("GET /admin/script/grpc:40", 1) => worker(mid),
+            ("GET /admin/script/grpc:40", _) => worker(after),
+            ("GET /admin/script/all", 0) => queue(Some(259)),
+            ("GET /admin/script/all", 1) => queue(Some(120)),
+            ("GET /admin/script/all", _) => queue(q_end),
+            _ => (404, "unknown".to_string()),
+        },
+        false,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn assert_baseline_and_end_reads(
+    label: &str,
+    seen: &[String],
+    before_end: usize,
+    after_start: usize,
+) {
+    for read in ["GET /admin/script/grpc:40", "GET /admin/script/all"] {
+        assert!(
+            seen[..before_end].iter().any(|r| r == read),
+            "{label}: baseline {read} missing before load: {seen:?}"
+        );
+        assert!(
+            seen[after_start..].iter().any(|r| r == read),
+            "{label}: end {read} missing after load: {seen:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+fn fake_bed_and_settings(dir: &Path, server_url: &str) -> (Bed, Settings) {
+    use std::{io, os::unix::fs::PermissionsExt};
+
+    use crate::bed::{BedScript, Ports};
+
+    struct WritesRecord(PathBuf, Value);
+    impl BedScript for WritesRecord {
+        fn run(&self, action: &str, _env: &[(String, String)], _log: &Path) -> io::Result<i32> {
+            if action == "up" {
+                fs::create_dir_all(&self.0)?;
+                fs::write(self.0.join("bed.json"), self.1.to_string())?;
+            }
+            Ok(0)
+        }
+    }
+
+    let fake_client = dir.join("fake_stress_load.sh");
+    fs::write(
+        &fake_client,
+        "#!/bin/sh\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--out\" ]; then out=\"$2\"; shift 2; else shift; fi\ndone\ncat > \"$out\" <<'EOF'\n{\"sent\":100,\"ok\":100,\"failed\":0,\"skipped\":0,\"unfinished\":0,\"achieved_rps\":10.0,\"ttft_ms\":{\"p50\":1.0,\"p99\":5.0},\"e2e_ms\":{\"p50\":2.0,\"p99\":10.0}}\nEOF\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_client, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut cfg = BedConfig::new(Path::new("/bed.sh"), Path::new("/m"), &fake_client, "/t");
+    cfg.workers = 1;
+    cfg.ports = Some(Ports {
+        mock_base: 40,
+        ..Ports::default()
+    });
+    let run_dir = dir.join("bed");
+    let record = json!({
+        "gateway_pid": std::process::id(),
+        "gateway_url": "http://127.0.0.1:1",
+        "metrics_url": format!("{server_url}/metrics"),
+        "admin_url": server_url,
+    });
+    let mut bed = Bed::with_script(
+        &cfg,
+        Path::new("/g"),
+        &run_dir,
+        false,
+        Box::new(WritesRecord(run_dir.join("bed"), record)),
+    );
+    bed.up().unwrap();
+
+    let mut settings = Settings::new(dir, cfg, BTreeMap::new(), Vec::new());
+    settings.counters = false;
+    settings.requests = 100;
+    settings.idle_seconds = 1;
+    (bed, settings)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn measure_judges_the_change_of_script_counters_over_the_load() {
+    let spec = path_named("chat").unwrap();
+    for case in script_delta_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let cdir = dir.path().join("cell");
+        fs::create_dir_all(&cdir).unwrap();
+        let summary = cdir.join("summary.json");
+        let server = serve_script_admin(
+            move || if summary.exists() { 2 } else { 0 },
+            case.before,
+            case.mid,
+            case.after,
+            case.q_end,
+        );
+        let (bed, settings) = fake_bed_and_settings(dir.path(), &server.url);
+        let measured = measure_with(&settings, &bed, Some(spec), &cdir, |_| {}).unwrap();
+        assert_eq!(measured.script.as_ref(), Some(&case.want), "{}", case.label);
+
+        let mut rec = CellRecord::default();
+        fill_record(&mut rec, true, &measured, "");
+        let warns: Vec<&str> = rec
+            .warnings
+            .iter()
+            .filter(|w| w.contains("script"))
+            .map(String::as_str)
+            .collect();
+        let want: Vec<&str> = case.warn.into_iter().collect();
+        assert_eq!(warns, want, "{}", case.label);
+
+        let seen = server.seen.lock().unwrap();
+        let first = seen.iter().position(|r| r == "GET /metrics").unwrap();
+        let last = seen.iter().rposition(|r| r == "GET /metrics").unwrap();
+        assert!(first < last, "{}: {seen:?}", case.label);
+        assert_baseline_and_end_reads(
+            case.label,
+            &seen[first + 1..],
+            last - first - 1,
+            last - first,
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn idle_cell_reads_no_script_counters() {
+    let dir = tempfile::tempdir().unwrap();
+    let cdir = dir.path().join("idle");
+    fs::create_dir_all(&cdir).unwrap();
+    let server = serve_with(
+        |key| match key {
+            "GET /metrics" => (200, String::new()),
+            _ => (404, "unknown".to_string()),
+        },
+        false,
+    );
+    let (bed, settings) = fake_bed_and_settings(dir.path(), &server.url);
+    let measured = measure_with(&settings, &bed, None, &cdir, |_| {}).unwrap();
+    assert_eq!(measured.script, None);
+
+    let mut rec = CellRecord::default();
+    fill_record(&mut rec, false, &measured, "");
+    assert_eq!(rec.script, json!({}));
+    assert!(!rec.warnings.iter().any(|w| w.contains("script")));
+    assert!(!server
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|r| r.contains("/admin/script/")));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn measure_and_soak_keep_their_waits_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = serve_script_admin(|| 0, Some((1, 0)), Some((1, 0)), Some((1, 0)), Some(0));
+    let (bed, mut settings) = fake_bed_and_settings(dir.path(), &server.url);
+    settings.idle_seconds = 7;
+
+    let loaded_dir = dir.path().join("loaded");
+    fs::create_dir_all(&loaded_dir).unwrap();
+    let mut loaded_waits = Vec::new();
+    measure_with(
+        &settings,
+        &bed,
+        Some(path_named("chat").unwrap()),
+        &loaded_dir,
+        |d| loaded_waits.push(d),
+    )
+    .unwrap();
+    assert_eq!(
+        loaded_waits,
+        [
+            Duration::from_secs(2),
+            Duration::from_millis(500),
+            Duration::from_secs(1),
+            STATUS_SETTLE,
+        ]
+    );
+
+    let idle_dir = dir.path().join("idle");
+    fs::create_dir_all(&idle_dir).unwrap();
+    let mut idle_waits = Vec::new();
+    measure_with(&settings, &bed, None, &idle_dir, |d| idle_waits.push(d)).unwrap();
+    assert_eq!(
+        idle_waits,
+        [
+            Duration::from_secs(2),
+            Duration::from_millis(500),
+            Duration::from_secs(7),
+            Duration::from_secs(1),
+            STATUS_SETTLE,
+        ]
+    );
+
+    let soak_dir = dir.path().join("soak");
+    fs::create_dir_all(&soak_dir).unwrap();
+    let mut soak_waits = Vec::new();
+    soak_windows_with(
+        &settings,
+        &bed,
+        path_named("stream").unwrap(),
+        &soak_dir,
+        1,
+        2.0,
+        |d| soak_waits.push(d),
+    )
+    .unwrap();
+    assert_eq!(
+        soak_waits,
+        [
+            Duration::from_secs(2),
+            STATUS_SETTLE,
+            Duration::from_secs(2),
+            STATUS_SETTLE,
+            Duration::from_secs(2),
+            STATUS_SETTLE,
+            Duration::from_secs(10),
+            STATUS_SETTLE,
+        ]
+    );
+}
+
 #[test]
 fn mem_soak_record_warns_on_failed_requests_and_script_misses() {
     let snap = |rss: u64| Snapshot {
@@ -318,6 +649,144 @@ fn mem_soak_record_warns_on_failed_requests_and_script_misses() {
     assert_eq!(value["rows"][0]["after"], "start");
     assert_eq!(value["rows"][0]["status"]["VmRSS"], 1024);
     assert_eq!(value["unfinished"], 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn soak_windows_judges_the_change_of_script_counters_over_the_soak() {
+    let spec = path_named("stream").unwrap();
+    for case in script_delta_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let cdir = dir.path().join("soak");
+        fs::create_dir_all(&cdir).unwrap();
+        let w1 = cdir.join("window-1").join("summary.json");
+        let burst = cdir.join("burst").join("summary.json");
+        let server = serve_script_admin(
+            move || {
+                if burst.exists() {
+                    2
+                } else if w1.exists() {
+                    1
+                } else {
+                    0
+                }
+            },
+            case.before,
+            case.mid,
+            case.after,
+            case.q_end,
+        );
+        let (bed, settings) = fake_bed_and_settings(dir.path(), &server.url);
+        let measured = soak_windows_with(&settings, &bed, spec, &cdir, 1, 2.0, |_| {}).unwrap();
+        assert_eq!(measured.script, case.want, "{}", case.label);
+
+        let rec = soak_record("pr", spec, "r1", &cdir, measured, 1, settings.requests).unwrap();
+        let want: Vec<&str> = case.warn.into_iter().collect();
+        assert_eq!(rec.warnings, want, "{}", case.label);
+
+        let seen = server.seen.lock().unwrap();
+        let first = seen.iter().position(|r| r == "GET /metrics").unwrap();
+        let enqueue = seen
+            .iter()
+            .position(|r| r == "DELETE /admin/script/all")
+            .unwrap();
+        let last = seen.iter().rposition(|r| r == "GET /metrics").unwrap();
+        assert!(
+            first < enqueue && enqueue < last,
+            "{}: {seen:?}",
+            case.label
+        );
+        assert_baseline_and_end_reads(
+            case.label,
+            &seen[first + 1..],
+            enqueue - first - 1,
+            last - first,
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn smoke_paths_judges_the_change_of_script_counters_per_path() {
+    let spec = path_named("chat").unwrap().clone();
+    for case in script_delta_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let summary = dir.path().join("smoke").join("chat").join("summary.json");
+        let server = serve_script_admin(
+            move || if summary.exists() { 2 } else { 0 },
+            case.before,
+            case.mid,
+            case.after,
+            case.q_end,
+        );
+        let (bed, settings) = fake_bed_and_settings(dir.path(), &server.url);
+        let want_ok = case.warn.is_none();
+        let outcomes = smoke_paths_run(&settings, &bed, std::slice::from_ref(&spec)).unwrap();
+        assert_eq!(outcomes.len(), 1, "{}", case.label);
+        assert_eq!(outcomes[0].0, want_ok, "{}", case.label);
+        assert_eq!(outcomes[0].1, case.want, "{}", case.label);
+
+        fs::remove_file(dir.path().join("smoke").join("chat").join("summary.json")).unwrap();
+        let rc = smoke_paths(&settings, &bed, std::slice::from_ref(&spec)).unwrap();
+        assert_eq!(rc, i32::from(!want_ok), "{}", case.label);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn smoke_paths_does_not_charge_one_paths_miss_to_the_next() {
+    let dir = tempfile::tempdir().unwrap();
+    let chat_summary = dir.path().join("smoke").join("chat").join("summary.json");
+    let stream_summary = dir.path().join("smoke").join("stream").join("summary.json");
+    let server = serve_script_admin(
+        move || {
+            if stream_summary.exists() {
+                2
+            } else if chat_summary.exists() {
+                1
+            } else {
+                0
+            }
+        },
+        Some((2, 1)),
+        Some((5, 2)),
+        Some((9, 2)),
+        Some(8),
+    );
+    let (bed, settings) = fake_bed_and_settings(dir.path(), &server.url);
+    let paths = [
+        path_named("chat").unwrap().clone(),
+        path_named("stream").unwrap().clone(),
+    ];
+    let outcomes = smoke_paths_run(&settings, &bed, &paths).unwrap();
+    assert_eq!(outcomes.len(), 2);
+    assert!(!outcomes[0].0);
+    assert_eq!(outcomes[0].1, script_counts(3, 1, 0, Some(120)));
+    assert!(outcomes[1].0);
+    assert_eq!(outcomes[1].1, script_counts(4, 0, 0, Some(8)));
+
+    let seen = server.seen.lock().unwrap();
+    let posts: Vec<usize> = seen
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| (r == "POST /admin/script/all").then_some(i))
+        .collect();
+    assert_eq!(posts.len(), 2, "{seen:?}");
+    for window in [&seen[posts[0] + 1..posts[1]], &seen[posts[1] + 1..]] {
+        assert_eq!(
+            window
+                .iter()
+                .filter(|r| *r == "GET /admin/script/grpc:40")
+                .count(),
+            2,
+            "each path reads before and after its load: {seen:?}"
+        );
+    }
+    drop(seen);
+
+    fs::remove_file(dir.path().join("smoke").join("chat").join("summary.json")).unwrap();
+    fs::remove_file(dir.path().join("smoke").join("stream").join("summary.json")).unwrap();
+    assert_eq!(smoke_paths(&settings, &bed, &paths).unwrap(), 1);
 }
 
 #[test]

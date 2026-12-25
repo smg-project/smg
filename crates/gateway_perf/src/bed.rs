@@ -527,6 +527,21 @@ pub fn script_counts_at(admin_url: &str, workers: u16, mock_base: u16, wire: &st
     counts
 }
 
+pub fn script_delta(before: &ScriptCounts, after: &ScriptCounts) -> ScriptCounts {
+    let reset = before.unreadable == 0
+        && after.unreadable == 0
+        && (after.hits < before.hits || after.misses < before.misses);
+    ScriptCounts {
+        hits: after.hits.saturating_sub(before.hits),
+        misses: after.misses.saturating_sub(before.misses),
+        unreadable: before
+            .unreadable
+            .saturating_add(after.unreadable)
+            .saturating_add(u64::from(reset)),
+        queued_left: after.queued_left,
+    }
+}
+
 #[cfg(test)]
 #[path = "../tests/unit/bed/tests.rs"]
 mod tests;
