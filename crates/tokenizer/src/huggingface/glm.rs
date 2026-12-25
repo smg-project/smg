@@ -4,7 +4,7 @@
 //! text-only GLM-5.2 and GLM-5.3 releases carry) opts out of media processing
 //! while its active template renders every media part as the official
 //! `<reminder>` text; serving aliases, vision labels and the vision
-//! checkpoints (`glm5_next`, `glm4v_moe`) do not.
+//! checkpoints (`glm5_next`, `glm_loop`, `glm4v_moe`) do not.
 
 use std::path::Path;
 
@@ -20,8 +20,12 @@ use crate::{
 /// additionally require the active template to render them: the family's own
 /// templates do, a replacement template may not.
 pub(super) enum Checkpoint {
+    /// Text-only GLM MoE DSA checkpoint (`glm_moe_dsa`, `GlmMoeDsaForCausalLM`).
     Text,
+    /// GLM-5.3-Flash vision checkpoint (`glm5_next`, `Glm5NextForConditionalGeneration`).
     Flash,
+    /// GLM-5.4 vision checkpoint (`glm_loop`, `GlmLoopForConditionalGeneration`).
+    Loop,
 }
 
 impl Checkpoint {
@@ -34,6 +38,7 @@ impl Checkpoint {
         match config.get("model_type")?.as_str()? {
             "glm_moe_dsa" if has("GlmMoeDsaForCausalLM") => Some(Self::Text),
             "glm5_next" if has("Glm5NextForConditionalGeneration") => Some(Self::Flash),
+            "glm_loop" if has("GlmLoopForConditionalGeneration") => Some(Self::Loop),
             _ => None,
         }
     }
@@ -43,10 +48,10 @@ impl Checkpoint {
     pub(super) fn renderer(&self, source: Option<&str>) -> Option<glm53::Template> {
         let template = glm53::Template::detect(source?)?;
         match (self, template) {
-            (Self::Text, glm53::Template::Text) | (Self::Flash, glm53::Template::Flash) => {
-                Some(template)
-            }
-            _ => None,
+            (Self::Text, glm53::Template::Text)
+            | (Self::Flash | Self::Loop, glm53::Template::Flash) => Some(template),
+            (Self::Text, glm53::Template::Flash)
+            | (Self::Flash | Self::Loop, glm53::Template::Text) => None,
         }
     }
 
@@ -197,9 +202,13 @@ mod tests {
                 serde_json::json!({"model_type": "glm_moe_dsa", "architectures": ["GlmMoeDsaForCausalLM"]}),
                 TemplateText,
             ),
-            // The vision checkpoints as the hub publishes them: GLM-5.3-Flash and GLM-4.5V.
+            // The vision checkpoints as the hub publishes them: GLM-5.3-Flash, GLM-5.4 and GLM-4.5V.
             (
                 serde_json::json!({"model_type": "glm5_next", "architectures": ["Glm5NextForConditionalGeneration"], "text_config": {"model_type": "glm5_next_text"}}),
+                Preprocess,
+            ),
+            (
+                serde_json::json!({"model_type": "glm_loop", "architectures": ["GlmLoopForConditionalGeneration"], "text_config": {"model_type": "glm_loop_text"}}),
                 Preprocess,
             ),
             (
@@ -428,6 +437,21 @@ mod tests {
                 serde_json::json!({"model_type": "glm5_next", "architectures": ["Glm5NextForConditionalGeneration"]}),
                 FLASH,
                 Some(glm53::Template::Flash),
+            ),
+            (
+                serde_json::json!({"model_type": "glm_loop", "architectures": ["GlmLoopForConditionalGeneration"]}),
+                FLASH,
+                Some(glm53::Template::Flash),
+            ),
+            (
+                serde_json::json!({"model_type": "glm_loop", "architectures": ["GlmLoopForConditionalGeneration"]}),
+                TEMPLATE,
+                None,
+            ),
+            (
+                serde_json::json!({"model_type": "glm_loop", "architectures": ["OtherModel"]}),
+                FLASH,
+                None,
             ),
             (
                 serde_json::json!({"model_type": "glm5_next", "architectures": ["Glm5NextForConditionalGeneration"]}),
