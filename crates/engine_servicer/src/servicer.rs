@@ -25,6 +25,7 @@ use crate::{
     kv_events::{KvEventRelay, LoadFromState, LoadSource, RankLoads},
     load_tracker::LoadTracker,
     metrics::{MetricsListener, ServicerMetrics, ServicerState, Snapshot},
+    realtime::{RealtimeAccounting, RealtimeAccountingSnapshot},
     requests::RequestRegistry,
     ServerThread, ServicerConfig, ServicerError, Shutdown, STOP_MARGIN,
 };
@@ -111,6 +112,7 @@ pub(crate) struct Shared {
     pub(crate) started: Instant,
     pub(crate) started_at: SystemTime,
     pub(crate) loads: LoadTracker,
+    realtime: OnceLock<RealtimeAccounting>,
 }
 
 impl Shared {
@@ -133,7 +135,16 @@ impl Shared {
             started: Instant::now(),
             started_at: SystemTime::now(),
             loads,
+            realtime: OnceLock::new(),
         }
+    }
+
+    pub(crate) fn set_realtime(&self, accounting: RealtimeAccounting) {
+        let _ = self.realtime.set(accounting);
+    }
+
+    pub(crate) fn realtime_load(&self) -> Option<RealtimeAccountingSnapshot> {
+        self.realtime.get().map(RealtimeAccounting::snapshot)
     }
 
     pub(crate) fn engine(&self) -> Result<&ZmqEngineClient, Status> {
@@ -394,6 +405,7 @@ impl Shared {
         Snapshot {
             active: self.registry.active(),
             state: Some(self.lifecycle_state()),
+            realtime: self.realtime_load(),
         }
     }
 

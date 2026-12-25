@@ -30,6 +30,7 @@ use crate::{
     kv_events::{self, record_with_queue, RankLoads, Sample},
     metrics::{Identity, ServicerMetrics},
     proto_json,
+    realtime::{RealtimeAccountingSnapshot, RealtimeDriver, RealtimeMount},
     servicer::{self, Shared, WireState},
     ServicerConfig, ServicerError,
 };
@@ -241,6 +242,10 @@ impl RankLoads for State {
     fn rank_count(&self) -> usize {
         self.shared.rank_count(self.model.data_parallel_size)
     }
+
+    fn realtime_load(&self) -> Option<RealtimeAccountingSnapshot> {
+        self.shared.realtime_load()
+    }
 }
 
 pub(super) struct State {
@@ -296,11 +301,26 @@ impl SglangServicerServer {
                 "managed workers cannot install legacy media dispatch or processing".into(),
             ));
         }
-        Self::start_inner(config, None, false, Some(managed))
+        Self::start_inner(config, None, false, Some(managed), None)
     }
 
     /// Validate, bind, and serve on a dedicated runtime thread.
     pub fn start(config: SglangServicerConfig) -> Result<Self, ServicerError> {
+        Self::start_unmanaged(config, None)
+    }
+
+    /// [`Self::start`] with a native [`RealtimeMount`] attached to `RealtimeService`.
+    pub fn start_with_realtime(
+        config: SglangServicerConfig,
+        realtime: RealtimeMount,
+    ) -> Result<Self, ServicerError> {
+        Self::start_unmanaged(config, Some(realtime))
+    }
+
+    fn start_unmanaged(
+        config: SglangServicerConfig,
+        realtime: Option<RealtimeMount>,
+    ) -> Result<Self, ServicerError> {
         let supported = config
             .media_processor
             .as_ref()
@@ -310,15 +330,16 @@ impl SglangServicerServer {
             std::env::var("SMG_SGLANG_PD_MEDIA_REUSE").ok().as_deref(),
             supported,
         )?;
-        Self::start_with_media_options(config, mm_hash_config(supported)?, enabled)
+        Self::start_inner(config, mm_hash_config(supported)?, enabled, None, realtime)
     }
 
+    #[cfg(test)]
     fn start_with_media_options(
         config: SglangServicerConfig,
         mm_hasher: Option<engine_zmq_adapter::SglangCpuMmHasher>,
         media_identity_enabled: bool,
     ) -> Result<Self, ServicerError> {
-        Self::start_inner(config, mm_hasher, media_identity_enabled, None)
+        Self::start_inner(config, mm_hasher, media_identity_enabled, None, None)
     }
 
     fn start_inner(
@@ -326,6 +347,7 @@ impl SglangServicerServer {
         mm_hasher: Option<engine_zmq_adapter::SglangCpuMmHasher>,
         media_identity_enabled: bool,
         managed_config: Option<ManagedConfig>,
+        realtime: Option<RealtimeMount>,
     ) -> Result<Self, ServicerError> {
         let invalid = |message: &str| ServicerError::InvalidConfig(message.to_string());
         config.servicer.validate()?;
@@ -367,6 +389,7 @@ impl SglangServicerServer {
                 // Native SGLang stage timing is emitted by its processor.
                 processes_media: false,
                 reports_cache_hits: false,
+                serves_realtime: realtime.is_some(),
             },
             config.servicer.metrics_bind_address.is_some(),
         )?;
@@ -403,14 +426,19 @@ impl SglangServicerServer {
             media_identity_enabled,
             health_probe_timeout: health_probe::timeout_from_env(HEALTH_CHECK_TIMEOUT_ENV),
         });
-        let routes = Routes::new(
-            SglangSchedulerServer::new(service::SglangService {
-                state: Arc::clone(&state),
-            })
-            .max_decoding_message_size(usize::MAX)
-            .max_encoding_message_size(usize::MAX),
-        )
-        .add_service(crate::realtime::unsupported_server("sglang", "SGLang"));
+        let realtime_driver = RealtimeDriver::for_state(&state, realtime)?;
+        let routes = crate::realtime::add_to_routes(
+            Routes::new(
+                SglangSchedulerServer::new(service::SglangService {
+                    state: Arc::clone(&state),
+                })
+                .max_decoding_message_size(usize::MAX)
+                .max_encoding_message_size(usize::MAX),
+            ),
+            "sglang",
+            "SGLang",
+            realtime_driver,
+        );
         let mut metadata = None;
         if let Some(config) = managed_config {
             let native_state = Arc::downgrade(&state);
@@ -511,6 +539,11 @@ impl SglangServicerServer {
     /// Admitted requests still preprocessing, streaming, or unwinding an abort.
     pub fn active_requests(&self) -> usize {
         self.state.shared.registry.active()
+    }
+
+    /// Lock-free realtime session accounting when started via [`Self::start_with_realtime`].
+    pub fn realtime_accounting(&self) -> Option<RealtimeAccountingSnapshot> {
+        self.state.shared.realtime_load()
     }
 
     /// Signal shutdown and wait up to `timeout` for the server thread; in-flight streams are

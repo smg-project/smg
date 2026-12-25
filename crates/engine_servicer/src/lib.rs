@@ -22,7 +22,7 @@ pub mod managed {
 }
 mod metrics;
 mod proto_json;
-mod realtime;
+pub mod realtime;
 mod requests;
 mod rpc;
 mod server;

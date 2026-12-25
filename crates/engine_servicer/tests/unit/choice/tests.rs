@@ -39,6 +39,7 @@ fn state_with_metrics() -> (Arc<FakeState>, Arc<ServicerMetrics>) {
             matches_string_stops: true,
             processes_media: false,
             reports_cache_hits: false,
+            serves_realtime: false,
         },
         true,
     )
