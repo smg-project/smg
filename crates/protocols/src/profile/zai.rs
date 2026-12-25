@@ -26,8 +26,8 @@ const GLM53_FLASH_MARKERS: [&str; 5] = [
     "glm5-3-flash",
 ];
 
-/// The GLM-5.4 series (`glm-5.4` and its `glm_loop` checkpoint name), which keeps forced thinking,
-/// Flash sampling rules and tool-reference syntax, and restricts effort to `low`, `high` and `max`.
+/// The GLM-5.4 series (`glm-5.4` and its `glm_loop` checkpoint name), which shares GLM-5.3's
+/// forced thinking and three-tier effort mapping alongside Flash sampling and tool references.
 const GLM54_MARKERS: [&str; 6] = [
     "glm-5.4", "glm5.4", "glm_5.4", "glm-5-4", "glm5-4", "glm_loop",
 ];
@@ -36,8 +36,6 @@ const DO_SAMPLE: &str = "do_sample";
 
 const REASONING_EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
-const GLM54_EFFORTS: [&str; 3] = ["low", "high", "max"];
-
 const TOOL_TYPE: &str = "function";
 
 const TOOL_STREAM: &str = "tool_stream";
@@ -45,27 +43,6 @@ const TOOL_STREAM: &str = "tool_stream";
 const CLEAR_THINKING: &str = "clear_thinking";
 
 const FILE_URL: &str = "file_url";
-
-/// Thinking and reasoning-effort validation policy for a Z.AI model generation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ThinkingPolicy {
-    Standard,
-    Glm53,
-    Glm54,
-}
-
-impl ThinkingPolicy {
-    /// Select the thinking policy from resolved generation flags, giving GLM-5.4 precedence.
-    pub(super) fn select(glm54: bool, glm53: bool) -> Self {
-        if glm54 {
-            Self::Glm54
-        } else if glm53 {
-            Self::Glm53
-        } else {
-            Self::Standard
-        }
-    }
-}
 
 /// The marker's last digit must not be continued by another (`glm-5.3` is not `glm-5.30`);
 /// word-ending markers (`flash`, `glm_loop`) also reject alphabetic continuations.
@@ -112,7 +89,7 @@ fn is_glm53_flash(model: &str) -> bool {
     is_series(model, &GLM53_FLASH_MARKERS)
 }
 
-pub(super) fn is_glm53_flash_name(model: &str) -> bool {
+fn is_glm53_flash_name(model: &str) -> bool {
     model_matches(model, &GLM53_FLASH_MARKERS)
 }
 
@@ -121,16 +98,21 @@ fn is_glm54(model: &str) -> bool {
     is_series(model, &GLM54_MARKERS)
 }
 
-/// Whether `model` carries a GLM-5.4 or `glm_loop` marker segment.
-pub(super) fn is_glm54_name(model: &str) -> bool {
+fn is_glm54_name(model: &str) -> bool {
     model_matches(model, &GLM54_MARKERS)
+}
+
+pub(super) fn is_flash_name(model: &str) -> bool {
+    is_glm53_flash_name(model) || is_glm54_name(model)
+}
+
+pub(super) fn is_forced_thinking_name(model: &str) -> bool {
+    is_glm53_name(model) || is_glm54_name(model)
 }
 
 /// Whether `model` uses the Flash sampling and chat tool-reference contract (GLM-5.3-Flash or GLM-5.4).
 pub(super) fn uses_flash_contract(model: &str) -> bool {
-    let [glm53_flash, glm54] =
-        super::served_under_each(model, [is_glm53_flash_name, is_glm54_name]);
-    glm53_flash || glm54
+    super::served_under(model, is_flash_name)
 }
 
 /// z.ai reads minimal as low, medium as high and xhigh as max; `none` gives `None` because the
@@ -153,17 +135,24 @@ pub(super) fn apply_sampling_defaults(req: &mut ChatCompletionRequest) {
     req.top_p.get_or_insert(DEFAULT_TOP_P);
 }
 
+pub(super) fn project_clear_thinking(req: &mut ChatCompletionRequest) {
+    if let Some(clear) = req.thinking.as_ref().and_then(|t| t.clear_thinking) {
+        req.chat_template_kwargs
+            .get_or_insert_default()
+            .entry(CLEAR_THINKING.to_string())
+            .or_insert(Value::Bool(clear));
+    }
+}
+
 pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
-    let [glm54, glm53_flash, glm53, defaults] = super::served_under_each(
+    let [flash, forced_thinking, defaults] = super::served_under_each(
         &req.model,
         [
-            is_glm54_name,
-            is_glm53_flash_name,
-            is_glm53_name,
+            is_flash_name,
+            is_forced_thinking_name,
             uses_sampling_defaults,
         ],
     );
-    let flash = glm54 || glm53_flash;
     let sampling = (req.temperature, req.top_p, req.top_k);
     if (req.temperature.is_none() || req.top_p.is_none()) && (flash || defaults) {
         apply_sampling_defaults(req);
@@ -177,19 +166,13 @@ pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
                 .get_or_insert(sampling);
         }
     }
-    if !glm54
-        && (glm53_flash || glm53)
+    if forced_thinking
         && (req.reasoning_effort.is_some()
             || req.thinking.as_ref().is_some_and(|t| t.effort.is_some()))
     {
         super::map_chat_efforts(req, glm53_level);
     }
-    if let Some(clear) = req.thinking.as_ref().and_then(|t| t.clear_thinking) {
-        req.chat_template_kwargs
-            .get_or_insert_default()
-            .entry(CLEAR_THINKING.to_string())
-            .or_insert(Value::Bool(clear));
-    }
+    project_clear_thinking(req);
     if !req.other.is_empty() {
         req.other.remove(TOOL_STREAM);
     }
@@ -216,14 +199,12 @@ pub(super) fn map_glm53_efforts(req: &mut ChatCompletionRequest) {
 }
 
 pub(super) fn validate_chat(req: &ChatCompletionRequest) -> Result<(), validator::ValidationError> {
-    let [glm54, glm53_flash, glm53] = super::served_under_each(
-        &req.model,
-        [is_glm54_name, is_glm53_flash_name, is_glm53_name],
-    );
-    if glm54 || glm53_flash {
+    let [flash, forced_thinking] =
+        super::served_under_each(&req.model, [is_flash_name, is_forced_thinking_name]);
+    if flash {
         validate_flash_sampling(req)?;
     }
-    validate_thinking(req, ThinkingPolicy::select(glm54, glm53_flash || glm53))?;
+    validate_thinking(req, forced_thinking)?;
     validate_tools_and_content(req)
 }
 
@@ -236,33 +217,22 @@ pub(super) fn validate_tools_and_content(
 
 pub(super) fn validate_thinking(
     req: &ChatCompletionRequest,
-    policy: ThinkingPolicy,
+    forced_thinking: bool,
 ) -> Result<(), validator::ValidationError> {
-    let forced_thinking = policy != ThinkingPolicy::Standard;
     validate_thinking_type(req, forced_thinking)?;
-    match policy {
-        ThinkingPolicy::Standard => validate_efforts(
+    if !forced_thinking {
+        return validate_efforts(
             req,
             |effort| REASONING_EFFORTS.contains(&effort),
             "none, minimal, low, medium, high, xhigh or max",
-        ),
-        ThinkingPolicy::Glm53 => {
-            validate_thinking_enabled(req)?;
-            validate_efforts(
-                req,
-                |effort| glm53_level(effort).is_some(),
-                "low, high or max, or minimal, medium or xhigh",
-            )
-        }
-        ThinkingPolicy::Glm54 => {
-            validate_thinking_enabled(req)?;
-            validate_efforts(
-                req,
-                |effort| GLM54_EFFORTS.contains(&effort),
-                "low, high or max",
-            )
-        }
+        );
     }
+    validate_thinking_enabled(req)?;
+    validate_efforts(
+        req,
+        |effort| glm53_level(effort).is_some(),
+        "low, high or max, or minimal, medium or xhigh",
+    )
 }
 
 pub(super) fn validate_flash_sampling(
@@ -941,7 +911,7 @@ mod tests {
     }
 
     #[test]
-    fn glm54_allows_only_low_high_and_max_effort_without_rewriting_aliases() {
+    fn glm54_maps_effort_aliases_and_refuses_none() {
         for model in ["zai-org/GLM-5.4", "org/GLM_LOOP"] {
             for effort in ["low", "high", "max"] {
                 let mut req = request(json!({
@@ -956,39 +926,37 @@ mod tests {
                 );
                 assert_eq!(validate(&req), Ok(()), "{model} {effort}");
             }
-            for rejected in ["none", "minimal", "medium", "xhigh", "ultra", "turbo"] {
-                let cases = [
-                    (
-                        "reasoning_effort",
-                        json!({"model": model, "reasoning_effort": rejected}),
-                    ),
-                    (
-                        "thinking.effort",
-                        json!({"model": model, "thinking": {"type": "enabled", "effort": rejected}}),
-                    ),
-                ];
-                for (field, body) in cases {
+            for (alias, level) in [("minimal", "low"), ("medium", "high"), ("xhigh", "max")] {
+                let mut req = request(json!({
+                    "model": model,
+                    "reasoning_effort": alias,
+                    "thinking": {"type": "enabled", "effort": alias}
+                }));
+                ProviderProfile::Zai.normalize_chat(&mut req);
+                assert_eq!(
+                    req.reasoning_effort.as_deref(),
+                    Some(level),
+                    "{model} {alias}"
+                );
+                assert_eq!(
+                    req.thinking.as_ref().and_then(|t| t.effort.as_deref()),
+                    Some(level),
+                    "{model} thinking.effort {alias}"
+                );
+                assert_eq!(validate(&req), Ok(()), "{model} {alias}");
+            }
+            for rejected in ["none", "ultra", "turbo"] {
+                for body in [
+                    json!({"model": model, "reasoning_effort": rejected}),
+                    json!({"model": model, "thinking": {"type": "enabled", "effort": rejected}}),
+                ] {
                     let mut req = request(body);
                     ProviderProfile::Zai.normalize_chat(&mut req);
-                    let kept = if field == "reasoning_effort" {
-                        req.reasoning_effort.as_deref()
-                    } else {
-                        req.thinking.as_ref().and_then(|t| t.effort.as_deref())
-                    };
-                    assert_eq!(
-                        kept,
-                        Some(rejected),
-                        "{model} must not rewrite {field}={rejected}"
-                    );
                     let err = ProviderProfile::Zai
                         .validate_chat(&req)
                         .expect_err("effort rejected");
-                    assert_eq!(err.code, "reasoning_effort_not_allowed", "{model} {field}");
-                    let want =
-                        format!("invalid {field}: only low, high or max is allowed for this model");
                     assert_eq!(
-                        err.message.as_deref(),
-                        Some(want.as_str()),
+                        err.code, "reasoning_effort_not_allowed",
                         "{model} {rejected}"
                     );
                 }
@@ -1030,9 +998,12 @@ mod tests {
             );
             let mut req = request(json!({"model": model, "reasoning_effort": "medium"}));
             profile.normalize_chat(&mut req);
-            assert_eq!(req.reasoning_effort.as_deref(), Some("medium"), "{model}");
+            assert_eq!(req.reasoning_effort.as_deref(), Some("high"), "{model}");
+            assert_eq!(validate(&req), Ok(()), "{model}");
             assert_eq!(
-                validate(&req),
+                validate(&request(
+                    json!({"model": model, "reasoning_effort": "none"})
+                )),
                 Err("reasoning_effort_not_allowed".into()),
                 "{model}"
             );

@@ -559,6 +559,46 @@ async fn a_shadowed_flash_alias_chain_does_not_allow_tool_reference_on_glm52() {
 }
 
 #[tokio::test]
+async fn a_glm54_card_alias_allows_tool_reference_after_model_rewrite() {
+    const CARD_GLM54: &str = "card-glm54/glm-5.4";
+    const PROD: &str = "card-glm54/prod";
+
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    serve(&ctx, &seen, ModelCard::new(PROD).with_alias(CARD_GLM54)).await;
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let chat = tool_reference_chat(CARD_GLM54).await;
+    let response = router
+        .route_chat(None, &tenant, Arc::new(chat), CARD_GLM54)
+        .await;
+    assert_eq!(
+        (response.status(), prompt_sent(&seen).is_some()),
+        (StatusCode::OK, true)
+    );
+}
+
+#[tokio::test]
+async fn a_shadowed_glm54_static_alias_does_not_allow_tool_reference_on_glm52() {
+    const CARD_GLM52: &str = "shadowed-glm54/glm-5.2";
+    const PROD: &str = "shadowed-glm54/prod";
+    ProviderProfile::register_model_aliases([(PROD, "shadowed-glm54/glm-5.4")]);
+
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    serve(&ctx, &seen, ModelCard::new(PROD).with_alias(CARD_GLM52)).await;
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let chat = tool_reference_chat(CARD_GLM52).await;
+    let response = router
+        .route_chat(None, &tenant, Arc::new(chat), CARD_GLM52)
+        .await;
+    assert_refused_before_dispatch(response, &seen, "unsupported_content_part").await;
+}
+
+#[tokio::test]
 async fn an_active_glm53_alias_over_a_shadowed_minimax_alias_maps_minimal_effort_to_low() {
     const FAST: &str = "active-glm53-chain/fast";
     const PROD: &str = "active-glm53-chain/prod";

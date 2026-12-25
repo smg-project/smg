@@ -996,7 +996,7 @@ fn validate_chat_parts(
                         if template_request.is_some_and(|(request, provider)| {
                             type_name == "tool_reference"
                                 && matches!(message, ChatMessage::Tool { .. })
-                                && provider.supports_chat_tool_references(&request.model)
+                                && provider.supports_chat_tool_references_for(request)
                         }) {
                             validate_tool_references(parts, &mut declared)?;
                             break;

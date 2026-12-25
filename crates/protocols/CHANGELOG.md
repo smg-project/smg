@@ -61,6 +61,13 @@ All notable changes to `openai-protocol` are recorded here, newest first.
 
 ### Added
 
+- Z.AI profile support for GLM-5.4 (`glm-5.4` / `glm_loop`), matching GLM-5.3-Flash sampling
+  defaults, `temperature` in `[0, 1]`, `do_sample` boolean validation, `tool_reference` content
+  parts, forced thinking (refusing `thinking.type: disabled`), and three-tier effort mapping
+  (`minimal`/`medium`/`xhigh` -> `low`/`high`/`max`, refusing `none`) across Chat and Responses.
+  Adds `ProviderProfile::supports_chat_tool_references_for`, which honors the resolved Flash /
+  GLM-5.4 decision recorded by `prepare_resolved_chat` across worker-card aliases before falling
+  back to `supports_chat_tool_references`.
 - `ProviderProfile::for_resolved_model`, `ProviderProfile::responses_reasoning_effort`,
   `ProviderProfile::prepare_resolved_chat`, and (under `axum`)
   `validated::validation_error_response`. The first selects the profile a route applies given a

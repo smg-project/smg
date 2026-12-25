@@ -58,7 +58,7 @@ fn a_glm53_request_with_the_default_medium_effort_is_served() {
 }
 
 #[test]
-fn glm54_and_glm_loop_enforce_strict_effort_forced_thinking_and_flash_sampling() {
+fn glm54_and_glm_loop_map_efforts_force_thinking_and_apply_flash_sampling() {
     const ALIAS: &str = "opaque-glm54-integration-alias";
     let zai = ProviderProfile::Zai;
     let normalized = |model: &str, extra: Value| {
@@ -93,39 +93,49 @@ fn glm54_and_glm_loop_enforce_strict_effort_forced_thinking_and_flash_sampling()
             .validate()
             .is_ok());
 
-        let req = normalized(model, json!({"reasoning_effort": "medium"}));
-        assert_eq!(req.reasoning_effort.as_deref(), Some("medium"), "{model}");
+        for (alias, mapped) in [("minimal", "low"), ("medium", "high"), ("xhigh", "max")] {
+            let req = normalized(model, json!({"reasoning_effort": alias}));
+            assert_eq!(req.reasoning_effort.as_deref(), Some(mapped), "{model}");
+            assert!(req.validate().is_ok(), "{model} {alias}");
+            assert_eq!(
+                zai.responses_reasoning_effort(model, None, alias),
+                mapped,
+                "{model} responses {alias}"
+            );
+        }
+
+        let req = normalized(model, json!({"reasoning_effort": "none"}));
+        assert_eq!(req.reasoning_effort.as_deref(), Some("none"), "{model}");
         let err = req
             .validate()
             .err()
             .map(|e| e.to_string())
             .unwrap_or_default();
-        assert!(
-            err.contains("only low, high or max is allowed"),
-            "{model}: {err}"
-        );
+        assert!(err.contains("invalid reasoning_effort"), "{model}: {err}");
     }
 
     for non_match in ["glm-5.40", "glm_looping"] {
         assert!(!zai.supports_chat_tool_references(non_match), "{non_match}");
         let req = normalized(
             non_match,
-            json!({"thinking": {"type": "disabled"}, "reasoning_effort": "medium"}),
+            json!({"thinking": {"type": "disabled"}, "reasoning_effort": "none"}),
         );
         assert!(req.validate().is_ok(), "{non_match}");
     }
 
     let profile = ProviderProfile::for_resolved_model(ALIAS, Some("zai-org/GLM-5.4"));
     assert_eq!(profile, zai);
-    let mut req = normalized(ALIAS, json!({}));
+    let mut req = normalized(ALIAS, json!({"reasoning_effort": "medium"}));
     assert!(profile
         .prepare_resolved_chat(&mut req, ALIAS, Some("zai-org/GLM-5.4"))
         .is_ok());
     assert_eq!((req.temperature, req.top_p), (Some(1.0), Some(0.95)));
+    assert_eq!(req.reasoning_effort.as_deref(), Some("high"));
+    assert!(profile.supports_chat_tool_references_for(&req));
 
-    let mut bad = normalized(ALIAS, json!({"reasoning_effort": "medium"}));
+    let mut bad = normalized(ALIAS, json!({"reasoning_effort": "none"}));
     let err = profile
         .prepare_resolved_chat(&mut bad, ALIAS, Some("zai-org/GLM-5.4"))
-        .expect_err("medium effort must fail on live GLM-5.4 target");
+        .expect_err("none effort must fail on live GLM-5.4 target");
     assert_eq!(err.code, "reasoning_effort_not_allowed");
 }
