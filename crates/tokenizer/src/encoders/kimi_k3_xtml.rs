@@ -436,10 +436,11 @@ const MAX_INITIAL_SEGMENTS: usize = 1024;
 /// least 4, capped at `MAX_INITIAL_SEGMENTS`): 16 per internal system message
 /// (tool-declare, thinking-effort), 10 for the generation opener, 1 for a
 /// prefill, 12 for a first turn, then the mean of a user (12) and an assistant
-/// turn (24 thinking, 18 chat), or 25 per turn when tools are declared.
+/// turn (24 thinking, 18 chat), plus 60 per paired tool turn.
 fn initial_segment_capacity(
     messages: &[Value],
     has_tools: bool,
+    tool_turns: usize,
     thinking: bool,
     add_generation_prompt: bool,
     has_prefix: bool,
@@ -450,12 +451,10 @@ fn initial_segment_capacity(
         + usize::from(has_prefix);
     let msg_segs = match messages.len() {
         n if n > 0 && messages[0].is_object() => {
-            if has_tools {
-                n.saturating_mul(25)
-            } else {
-                let per_extra = if thinking { 18 } else { 15 };
-                12usize.saturating_add((n - 1).saturating_mul(per_extra))
-            }
+            let per_extra = if thinking { 18 } else { 15 };
+            12usize
+                .saturating_add((n - 1).saturating_mul(per_extra))
+                .saturating_add(tool_turns.saturating_mul(60))
         }
         _ => 0,
     };
@@ -499,9 +498,13 @@ fn render_xtml_cow(
     };
     // Re-sort tool results by `tool_call_id` only when a run actually changes
     // order or resolved tool name; tool-call arguments normalize on the fly.
-    let mut messages = match find_dirty_tool_run(&messages) {
-        Some(at) => Cow::Owned(normalize_from(&messages, at)),
-        None => messages,
+    let (prefix_tool_turns, dirty_run) = scan_tool_runs(&messages);
+    let (mut messages, tool_turns) = match dirty_run {
+        Some(at) => {
+            let (normalized, tail_tool_turns) = normalize_from(&messages, at);
+            (Cow::Owned(normalized), prefix_tool_turns + tail_tool_turns)
+        }
+        None => (messages, prefix_tool_turns),
     };
 
     let thinking = resolve_thinking(params.template_kwargs, params.thinking);
@@ -509,6 +512,7 @@ fn render_xtml_cow(
     let mut out: Vec<PromptSegment> = Vec::with_capacity(initial_segment_capacity(
         &messages,
         tools.is_some(),
+        tool_turns,
         thinking,
         params.add_generation_prompt,
         has_prefix,
@@ -1800,13 +1804,14 @@ fn assistant_tool_calls(msg: &Value) -> Option<&[Value]> {
 /// Finds the first `tool` run where normalization would reorder messages or
 /// change a resolved tool name, returning its start offset and the turn's
 /// already-built [`ToolCallIndex`] so the normalizer reuses it without rebuild.
-fn find_dirty_tool_run<'a>(messages: &'a [Value]) -> Option<(usize, ToolCallIndex<'a>)> {
+fn scan_tool_runs<'a>(messages: &'a [Value]) -> (usize, Option<(usize, ToolCallIndex<'a>)>) {
     if !messages.iter().any(|m| role_of(m) == Some("tool")) {
-        return None;
+        return (0, None);
     }
     let mut current_tool_calls: Option<&'a [Value]> = None;
     let mut current_index: Option<ToolCallIndex<'a>> = None;
     let mut tool_index = 0usize;
+    let mut paired_tool_turns = 0usize;
     let mut i = 0usize;
     while i < messages.len() {
         let role = role_of(&messages[i]);
@@ -1825,8 +1830,9 @@ fn find_dirty_tool_run<'a>(messages: &'a [Value]) -> Option<(usize, ToolCallInde
         while i < messages.len() && role_of(&messages[i]) == Some("tool") {
             i += 1;
         }
+        let run_len = i - start;
         let base = tool_index;
-        tool_index += i - start;
+        tool_index += run_len;
         let Some(calls) = current_tool_calls else {
             continue;
         };
@@ -1851,10 +1857,11 @@ fn find_dirty_tool_run<'a>(messages: &'a [Value]) -> Option<(usize, ToolCallInde
             Some(changed)
         }) == Some(true)
         {
-            return current_index.map(|idx| (start, idx));
+            return (paired_tool_turns, current_index.map(|idx| (start, idx)));
         }
+        paired_tool_turns += run_len;
     }
-    None
+    (paired_tool_turns, None)
 }
 
 /// Re-sort each run of consecutive `tool` messages into the most recent
@@ -1863,12 +1870,16 @@ fn find_dirty_tool_run<'a>(messages: &'a [Value]) -> Option<(usize, ToolCallInde
 /// A fully-matched run is sorted by the matched 1-based position (stable on
 /// original offset) and each matched message's `tool`/`name` is rewritten to the
 /// authoritative call name. A run that cannot be fully matched is left
-/// untouched. `at` must come from [`find_dirty_tool_run`] on the same `messages`
+/// untouched. `at` must come from [`scan_tool_runs`] on the same `messages`
 /// (earlier runs render the same unnormalized; `at.1` is the latest assistant turn).
-fn normalize_from<'a>(messages: &'a [Value], at: (usize, ToolCallIndex<'a>)) -> Vec<Value> {
+fn normalize_from<'a>(
+    messages: &'a [Value],
+    at: (usize, ToolCallIndex<'a>),
+) -> (Vec<Value>, usize) {
     let mut output: Vec<Value> = Vec::with_capacity(messages.len());
     let (mut i, mut current_index) = at;
     output.extend_from_slice(&messages[..i]);
+    let mut paired_tool_turns = 0usize;
     let n = messages.len();
 
     while i < n {
@@ -1908,6 +1919,9 @@ fn normalize_from<'a>(messages: &'a [Value], at: (usize, ToolCallIndex<'a>)) -> 
             offset += 1;
             i += 1;
         }
+        if !matches!(current_index, ToolCallIndex::Scan(&[])) {
+            paired_tool_turns += offset;
+        }
 
         if unresolved {
             for item in &run {
@@ -1931,7 +1945,7 @@ fn normalize_from<'a>(messages: &'a [Value], at: (usize, ToolCallIndex<'a>)) -> 
         }
     }
 
-    output
+    (output, paired_tool_turns)
 }
 
 fn role_of(message: &Value) -> Option<&str> {
@@ -2262,12 +2276,24 @@ mod tests {
 
     use super::*;
 
+    fn find_dirty_tool_run<'a>(messages: &'a [Value]) -> Option<(usize, ToolCallIndex<'a>)> {
+        scan_tool_runs(messages).1
+    }
+
+    fn count_paired_tool_turns(messages: &[Value]) -> usize {
+        let (prefix, dirty) = scan_tool_runs(messages);
+        match dirty {
+            Some(at) => prefix + normalize_from(messages, at).1,
+            None => prefix,
+        }
+    }
+
     fn needs_tool_result_normalization(messages: &[Value]) -> bool {
         find_dirty_tool_run(messages).is_some()
     }
 
     fn normalize_xtml_tool_result_messages(messages: &[Value]) -> Vec<Value> {
-        normalize_from(messages, (0, ToolCallIndex::Scan(&[])))
+        normalize_from(messages, (0, ToolCallIndex::Scan(&[]))).0
     }
 
     fn params(thinking: Option<bool>, tools: Option<&[Value]>) -> ChatTemplateParams<'_> {
@@ -6843,6 +6869,7 @@ mod tests {
             let reserved = initial_segment_capacity(
                 msgs,
                 p.tools.is_some_and(|t| !t.is_empty()),
+                count_paired_tool_turns(msgs),
                 thinking,
                 p.add_generation_prompt,
                 prefix.is_some_and(|s| !s.is_empty()),
@@ -6951,6 +6978,7 @@ mod tests {
                 let reserved = initial_segment_capacity(
                     msgs,
                     p.tools.is_some_and(|t| !t.is_empty()),
+                    count_paired_tool_turns(msgs),
                     thinking,
                     p.add_generation_prompt,
                     prefix.is_some_and(|s| !s.is_empty()),
