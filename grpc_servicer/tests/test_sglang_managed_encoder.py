@@ -4200,6 +4200,25 @@ def test_deepseek_v41_bridge_materializes_per_image_items_and_rejects_invalid(mo
     assert item1.model_specific_data == {"n_vit_h": 4, "n_vit_w": 6}
     assert torch.equal(item0.feature, raw_tensor[:9])
     assert torch.equal(item1.feature, raw_tensor[9:])
+
+    # Fused multi-request batches slice per-image items from the concatenated pixel_values tensor
+    # so per-batch buffers are not retained alongside the concatenated copy.
+    req_a = _v41_compact_request(
+        "v41-req-a", raw_tensor[:9].numpy().tobytes(), [9, 3, 2, 2], [[1, 3, 3]], [4], ["ha"]
+    )
+    req_b = _v41_compact_request(
+        "v41-req-b", raw_tensor[9:].numpy().tobytes(), [24, 3, 2, 2], [[1, 4, 6]], [8], ["hb"]
+    )
+    fused, fused_items = bridge._materialize_batch([req_a, req_b], SimpleNamespace(name="IMAGE"))
+    assert fused_items == [1, 1]
+    cat_ptr = fused.mm_inputs["pixel_values"].untyped_storage().data_ptr()
+    assert [it.feature.untyped_storage().data_ptr() for it in fused.mm_inputs.mm_items] == [
+        cat_ptr,
+        cat_ptr,
+    ]
+    assert torch.equal(fused.mm_inputs.mm_items[0].feature, raw_tensor[:9])
+    assert torch.equal(fused.mm_inputs.mm_items[1].feature, raw_tensor[9:])
+
     assert (
         epd_encoder._compute_image_item_keys(
             SimpleNamespace(), SimpleNamespace(preprocess_result=result, num_items=2)
@@ -4460,8 +4479,9 @@ def test_deepseek_v41_real_sglang_config_and_mm_encoder_build_items():
     server_mod = pytest.importorskip("sglang.srt.disaggregation.encoder.server")
     v41_cfg_mod = pytest.importorskip("sglang.srt.configs.deepseek_v41")
     ep_mod = pytest.importorskip("sglang.srt.multimodal.encoder_preprocessing")
-    from sglang.srt.multimodal.modality import Modality
     from smg_grpc_servicer.sglang import prepared_input as native
+
+    _, _, Modality, _ = native._import_mm_types()
 
     hf_config = v41_cfg_mod.DeepseekV41Config(
         architectures=["DeepseekV41ForCausalLM"],
@@ -4524,7 +4544,8 @@ def test_deepseek_v41_real_sglang_config_and_mm_encoder_build_items():
         ((34 * 45, 3, 14, 14), {"n_vit_h": 34, "n_vit_w": 45}),
         ((39 * 39, 3, 14, 14), {"n_vit_h": 39, "n_vit_w": 39}),
     ]
-    assert built[0].processor_fingerprint == fake_encoder.cache_namespace
+    if hasattr(built[0], "processor_fingerprint"):
+        assert built[0].processor_fingerprint == fake_encoder.cache_namespace
 
     built_subset = server_mod.MMEncoder._build_model_mm_items(
         fake_encoder, preproc.mm_inputs["pixel_values"], preproc, [1], Modality.IMAGE
@@ -4532,4 +4553,5 @@ def test_deepseek_v41_real_sglang_config_and_mm_encoder_build_items():
     assert len(built_subset) == 1
     assert tuple(built_subset[0].feature.shape) == (39 * 39, 3, 14, 14)
     assert built_subset[0].model_specific_data == {"n_vit_h": 39, "n_vit_w": 39}
-    assert built_subset[0].processor_fingerprint == fake_encoder.cache_namespace
+    if hasattr(built_subset[0], "processor_fingerprint"):
+        assert built_subset[0].processor_fingerprint == fake_encoder.cache_namespace

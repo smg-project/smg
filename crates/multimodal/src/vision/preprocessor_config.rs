@@ -102,7 +102,8 @@ where
         where
             E: de::Error,
         {
-            let v = value as u32;
+            let v = u32::try_from(value)
+                .map_err(|_| E::custom("patch_size must be an integer from 0 to u32::MAX"))?;
             Ok(Some(PatchSize {
                 height: Some(v),
                 width: Some(v),
@@ -113,7 +114,8 @@ where
         where
             E: de::Error,
         {
-            let v = value as u32;
+            let v = u32::try_from(value)
+                .map_err(|_| E::custom("patch_size must be an integer from 0 to u32::MAX"))?;
             Ok(Some(PatchSize {
                 height: Some(v),
                 width: Some(v),

@@ -579,6 +579,9 @@ impl VisionPreProcessor for DeepseekV41Processor {
             return None;
         }
         let plan = self.checked_plan(width, height).ok()?;
+        if plan.n_vit_h == 0 || plan.n_vit_w == 0 {
+            return None;
+        }
         let p = self.patch_size;
         output_len(&[plan.n_vit_h, plan.n_vit_w, 3, p, p]).ok()
     }
@@ -1173,5 +1176,12 @@ mod tests {
             ..DeepseekV41Processor::new()
         };
         assert_eq!(oversized_patch.image_input_elements(1, 1), None);
+        let degenerate_grid = DeepseekV41Processor {
+            downsample_ratio: 1,
+            max_n_token: 5,
+            min_pixels: 0,
+            ..DeepseekV41Processor::new()
+        };
+        assert_eq!(degenerate_grid.image_input_elements(199, 100), None);
     }
 }

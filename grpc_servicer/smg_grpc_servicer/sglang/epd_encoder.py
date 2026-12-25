@@ -258,10 +258,9 @@ def _import_encoder_preprocess_output():
     raise ValueError("managed deepseek_v41 encoder requires SGLang EncoderPreprocessOutput")
 
 
-def _build_deepseek_v41_mm_items(pixel, grid_rows, token_counts, modality, v41_vision=None):
-    """Slice a batched DeepSeek-V4.1 4D patch tensor into per-image ``MultimodalDataItem``s."""
+def _validate_deepseek_v41_batch(pixel, grid_rows, token_counts, v41_vision=None):
+    """Validate one DeepSeek-V4.1 4D patch batch against its grid rows and token counts."""
     from .config_view import v41_image_tokens, v41_patch_row_values
-    from .prepared_input import _import_mm_item_types
 
     if (
         pixel.ndim != 4
@@ -283,10 +282,9 @@ def _build_deepseek_v41_mm_items(pixel, grid_rows, token_counts, modality, v41_v
     else:
         downsample_ratio = None
 
-    MultimodalDataItem, _ = _import_mm_item_types()
-    items = []
     offset = 0
     total_rows = int(pixel.shape[0])
+    validated = []
     for row, token_count in zip(grid_rows, token_counts):
         if len(row) != 3 or any(type(v) is not int for v in row):
             raise ValueError(f"invalid DeepSeek-V4.1 grid row: {row!r}")
@@ -303,19 +301,29 @@ def _build_deepseek_v41_mm_items(pixel, grid_rows, token_counts, modality, v41_v
         patches = n_vit_h * n_vit_w
         if offset + patches > total_rows:
             raise ValueError("DeepSeek-V4.1 patch tensor truncated relative to grid_thw")
-        items.append(
-            MultimodalDataItem(
-                modality=modality,
-                feature=pixel[offset : offset + patches],
-                model_specific_data={"n_vit_h": n_vit_h, "n_vit_w": n_vit_w},
-            )
-        )
+        validated.append((n_vit_h, n_vit_w, offset, offset + patches))
         offset += patches
     if offset != total_rows:
         raise ValueError(
             f"DeepSeek-V4.1 patch rows ({total_rows}) disagree with grid_thw total ({offset})"
         )
-    return items
+    return validated
+
+
+def _build_deepseek_v41_mm_items(pixel, grid_rows, token_counts, modality, v41_vision=None):
+    """Slice a batched DeepSeek-V4.1 4D patch tensor into per-image ``MultimodalDataItem``s."""
+    from .prepared_input import _import_mm_item_types
+
+    validated = _validate_deepseek_v41_batch(pixel, grid_rows, token_counts, v41_vision)
+    MultimodalDataItem, _ = _import_mm_item_types()
+    return [
+        MultimodalDataItem(
+            modality=modality,
+            feature=pixel[start:end],
+            model_specific_data={"n_vit_h": n_vit_h, "n_vit_w": n_vit_w},
+        )
+        for n_vit_h, n_vit_w, start, end in validated
+    ]
 
 
 def _normalize_feature_output(output, expected_token_counts=None):
@@ -576,6 +584,8 @@ class RustPreprocessorBridge:
         pixels, grids, counts, items_per_req, second_per_grids, all_keys = [], [], [], [], [], []
         video_timestamps_all = []
         v41_items = []
+        v41_grid_rows = []
+        v41_token_counts = []
         pinned_embs = []
         pixel_item_indices = []
         has_cache_hit = False
@@ -692,11 +702,11 @@ class RustPreprocessorBridge:
                     )
                     counts.extend(batch_counts)
                     if is_deepseek_v41:
-                        v41_items.extend(
-                            _build_deepseek_v41_mm_items(
-                                pixel, grid_rows, batch_counts, modality, self.v41_vision
-                            )
+                        _validate_deepseek_v41_batch(
+                            pixel, grid_rows, batch_counts, self.v41_vision
                         )
+                        v41_grid_rows.extend(grid_rows)
+                        v41_token_counts.extend(batch_counts)
                     item_hashes = batch.get("item_hashes") or []
                     if req_keys_valid and len(item_hashes) == len(grid_rows):
                         for row_idx, (rust_hash, row) in enumerate(zip(item_hashes, grid_rows)):
@@ -798,11 +808,10 @@ class RustPreprocessorBridge:
                 batch_counts = self._batch_token_counts(batch, grid, modality, is_video)
                 counts.extend(batch_counts)
                 if is_deepseek_v41:
-                    v41_items.extend(
-                        _build_deepseek_v41_mm_items(
-                            pixel, grid.tolist(), batch_counts, modality, self.v41_vision
-                        )
-                    )
+                    grid_list = grid.tolist()
+                    _validate_deepseek_v41_batch(pixel, grid_list, batch_counts, self.v41_vision)
+                    v41_grid_rows.extend(grid_list)
+                    v41_token_counts.extend(batch_counts)
                 if req_keys_valid:
                     batch_keys = _hash_batch_items(
                         self.stable_identity_ns,
@@ -834,8 +843,14 @@ class RustPreprocessorBridge:
                 all_keys_valid = False
 
         grid = grids[0] if len(grids) == 1 else torch.cat(grids, dim=0)
-        if pixels:
+        has_pixels = bool(pixels)
+        if has_pixels:
             pixel_tensor = pixels[0] if len(pixels) == 1 else torch.cat(pixels, dim=0)
+            pixels.clear()
+            if is_deepseek_v41 and v41_grid_rows:
+                v41_items = _build_deepseek_v41_mm_items(
+                    pixel_tensor, v41_grid_rows, v41_token_counts, modality, self.v41_vision
+                )
         else:
             pixel_tensor = torch.empty((0,), dtype=torch.bfloat16)
         mm_inputs = {feature_key: pixel_tensor, grid_key: grid}
@@ -856,7 +871,7 @@ class RustPreprocessorBridge:
             if not all_keys_valid or len(all_keys) != len(counts):
                 raise ValueError("cannot fuse cache-hit requests with items lacking valid keys")
             result._smg_pinned_embeddings = pinned_embs
-            if pixels:
+            if has_pixels:
                 result._smg_pixel_item_indices = pixel_item_indices
                 if v41_items:
                     result._smg_pixel_mm_items = v41_items
