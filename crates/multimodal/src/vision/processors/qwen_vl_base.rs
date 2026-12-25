@@ -357,6 +357,17 @@ fn dispatch_patch_blocks<T: Send + Sync>(
     write_blocks: impl Fn(usize, &mut [T]) + Sync,
 ) {
     let nthreads = par_threads(size_of_val(region), n_blocks);
+    dispatch_patch_blocks_with_threads(region, n_blocks, block_out, nthreads, write_blocks);
+}
+
+#[inline(always)]
+fn dispatch_patch_blocks_with_threads<T: Send + Sync>(
+    region: &mut [T],
+    n_blocks: usize,
+    block_out: usize,
+    nthreads: usize,
+    write_blocks: impl Fn(usize, &mut [T]) + Sync,
+) {
     if nthreads <= 1 {
         write_blocks(0, region);
         return;
@@ -385,6 +396,19 @@ fn dispatch_fused_patch_grid(
     block_bytes: usize,
     write_band: impl Fn(usize, &mut [u8]) -> bool + Sync,
 ) -> bool {
+    let nthreads = par_threads(output.len(), n_blocks);
+    dispatch_fused_patch_grid_with_threads(output, n_blocks, block_bytes, nthreads, write_band)
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[inline(always)]
+fn dispatch_fused_patch_grid_with_threads(
+    output: &mut [u8],
+    n_blocks: usize,
+    block_bytes: usize,
+    nthreads: usize,
+    write_band: impl Fn(usize, &mut [u8]) -> bool + Sync,
+) -> bool {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use crate::pixel_convert::avx2;
@@ -393,11 +417,17 @@ fn dispatch_fused_patch_grid(
         return false;
     }
     let all_wrote = AtomicBool::new(true);
-    dispatch_patch_blocks(output, n_blocks, block_bytes, |block_start, band| {
-        if !write_band(block_start, band) {
-            all_wrote.store(false, Ordering::Relaxed);
-        }
-    });
+    dispatch_patch_blocks_with_threads(
+        output,
+        n_blocks,
+        block_bytes,
+        nthreads,
+        |block_start, band| {
+            if !write_band(block_start, band) {
+                all_wrote.store(false, Ordering::Relaxed);
+            }
+        },
+    );
     all_wrote.load(Ordering::Relaxed)
 }
 
@@ -4702,20 +4732,74 @@ mod layout_tests {
                 assert!(partial[block_bytes..].iter().all(|&b| b == 0xA5));
 
                 let bands_seen = AtomicUsize::new(0);
-                let mut pool_buf = vec![0xA5u8; 128 * 16_384];
-                let wrote_multi =
-                    dispatch_fused_patch_grid(&mut pool_buf, 128, 16_384, |block_start, band| {
+                let declined = AtomicUsize::new(0);
+                let mut two_band_buf = vec![0xA5u8; 4 * 64];
+                let wrote_multi = dispatch_fused_patch_grid_with_threads(
+                    &mut two_band_buf,
+                    4,
+                    64,
+                    2,
+                    |block_start, band| {
                         bands_seen.fetch_add(1, Ordering::Relaxed);
                         if block_start == 0 {
-                            band[..16_384].fill(0x5A);
+                            band.fill(0x5A);
                             true
                         } else {
+                            declined.fetch_add(1, Ordering::Relaxed);
                             false
                         }
-                    });
-                if bands_seen.load(Ordering::Relaxed) > 1 {
-                    assert!(!wrote_multi, "multi-band partial decline must return false");
-                }
+                    },
+                );
+                assert_eq!(
+                    bands_seen.load(Ordering::Relaxed),
+                    2,
+                    "two-band dispatch must invoke both band callbacks"
+                );
+                assert_eq!(
+                    declined.load(Ordering::Relaxed),
+                    1,
+                    "declining band callback must run"
+                );
+                assert!(
+                    !wrote_multi,
+                    "two-band dispatch must return false when any band declines"
+                );
+                assert!(
+                    two_band_buf[..128].iter().all(|&b| b == 0x5A),
+                    "writing band must hold its written bytes"
+                );
+                assert!(
+                    two_band_buf[128..].iter().all(|&b| b == 0xA5),
+                    "declining band must leave its bytes untouched"
+                );
+
+                let single_bands_seen = AtomicUsize::new(0);
+                let mut one_band_buf = vec![0xA5u8; 4 * 64];
+                let wrote_single = dispatch_fused_patch_grid_with_threads(
+                    &mut one_band_buf,
+                    4,
+                    64,
+                    1,
+                    |block_start, band| {
+                        single_bands_seen.fetch_add(1, Ordering::Relaxed);
+                        assert_eq!(block_start, 0, "single-band dispatch starts at block 0");
+                        band.fill(0x3C);
+                        true
+                    },
+                );
+                assert_eq!(
+                    single_bands_seen.load(Ordering::Relaxed),
+                    1,
+                    "single-band dispatch must invoke one callback"
+                );
+                assert!(
+                    wrote_single,
+                    "single-band dispatch must return true when its band writes"
+                );
+                assert!(
+                    one_band_buf.iter().all(|&b| b == 0x3C),
+                    "single-band dispatch must write every byte"
+                );
             }
 
             patch_grid_probe::without_avx2(|| {
