@@ -6830,11 +6830,12 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn request_overhead_delays_the_stream_without_stretching_it() {
+        const OVERHEAD: Duration = Duration::from_millis(300);
         let quick = Engine::spawn(EngineParams::default());
         let slow = Engine::spawn(EngineParams {
-            request_overhead_ms: 300.0,
+            request_overhead_ms: OVERHEAD.as_secs_f64() * 1000.0,
             ..Default::default()
         });
         async fn first_and_second(engine: &Engine) -> (Duration, Duration) {
@@ -6856,11 +6857,11 @@ mod tests {
         let (ttft_quick, itl_quick) = first_and_second(&quick).await;
         let (ttft_slow, itl_slow) = first_and_second(&slow).await;
         assert!(
-            ttft_slow >= ttft_quick + Duration::from_millis(250),
-            "the overhead adds to TTFT: {ttft_quick:?} vs {ttft_slow:?}"
+            ttft_slow.abs_diff(ttft_quick + OVERHEAD) <= Duration::from_millis(1),
+            "the overhead adds {OVERHEAD:?} to TTFT: {ttft_quick:?} vs {ttft_slow:?}"
         );
         assert!(
-            itl_slow < itl_quick + Duration::from_millis(50),
+            itl_slow.abs_diff(itl_quick) <= Duration::from_millis(1),
             "and not to the inter-token gap: {itl_quick:?} vs {itl_slow:?}"
         );
     }

@@ -2474,6 +2474,30 @@ mod tests {
         servicer.shutdown().await;
     }
 
+    fn assert_servicer_prefill_rate(
+        label: &str,
+        rate: f64,
+        engine_rate: f64,
+        tokens: f64,
+        modeled_tps: f64,
+        wall_secs: f64,
+        overhead_secs: f64,
+    ) {
+        assert!(
+            (engine_rate - modeled_tps).abs() < 1e-6,
+            "{label}: engine modeled prefill rate {engine_rate} != {modeled_tps}"
+        );
+        assert!(
+            rate.is_finite() && rate > 0.0 && rate <= modeled_tps * 1.05,
+            "{label}: servicer rate {rate} above modeled {modeled_tps}"
+        );
+        let implied_secs = tokens / rate;
+        assert!(
+            implied_secs <= wall_secs - overhead_secs + 1e-3,
+            "{label}: implied prefill {implied_secs:.4}s exceeded wall {wall_secs:.4}s minus overhead {overhead_secs:.4}s (rate={rate})"
+        );
+    }
+
     #[tokio::test]
     async fn a_servicer_publishes_modeled_prefill_throughput_with_and_without_request_overhead() {
         let prompt: Vec<u32> = (1..=800).collect();
@@ -2490,25 +2514,39 @@ mod tests {
                 ..Default::default()
             };
             let mut servicer = ServicerRank::start(cfg, index).await;
+            let engine = find_rank_engine(&format!("zmq:{index}")).await;
+            let t1 = Instant::now();
             servicer
                 .generate(&format!("ov-{index}-1"), &prompt, 2)
                 .await;
+            let wall1 = t1.elapsed().as_secs_f64();
             assert_eq!(
                 servicer.prefill_throughput().await,
                 None,
                 "overhead={overhead_ms}: one sample must not publish prefill_throughput"
             );
+            let t2 = Instant::now();
             servicer
                 .generate(&format!("ov-{index}-2"), &prompt, 2)
                 .await;
+            let wall2 = t2.elapsed().as_secs_f64();
             let rate = servicer
                 .prefill_throughput()
                 .await
                 .unwrap_or_else(|| panic!("overhead={overhead_ms}: expected prefill_throughput"));
+            let engine_rate = engine
+                .load()
+                .prefill_throughput
+                .unwrap_or_else(|| panic!("overhead={overhead_ms}: expected engine rate"));
             servicer.shutdown().await;
-            assert!(
-                (4_000.0..=12_000.0).contains(&rate),
-                "overhead={overhead_ms}: rate {rate} outside [4000, 12000] around modeled 8000"
+            assert_servicer_prefill_rate(
+                &format!("overhead={overhead_ms}"),
+                rate,
+                engine_rate,
+                (prompt.len() * 2) as f64,
+                8_000.0,
+                wall1 + wall2,
+                2.0 * overhead_ms / 1_000.0,
             );
         }
     }
@@ -2530,17 +2568,31 @@ mod tests {
     {
         let prompt: Vec<u32> = (1..=800).collect();
         let mut on = ServicerRank::start(prefill_engine_cfg(false, 8_000.0), 4_330).await;
+        let engine = find_rank_engine("zmq:4330").await;
+        let t1 = Instant::now();
         on.generate("pe-srv-1", &prompt, 1).await;
+        let wall1 = t1.elapsed().as_secs_f64();
         assert_eq!(on.prefill_throughput().await, None);
+        let t2 = Instant::now();
         on.generate("pe-srv-2", &prompt, 1).await;
+        let wall2 = t2.elapsed().as_secs_f64();
         let rate = on
             .prefill_throughput()
             .await
             .expect("prefill_throughput after two prefill-engine requests");
+        let engine_rate = engine
+            .load()
+            .prefill_throughput
+            .expect("engine prefill_throughput after two prefill-engine requests");
         on.shutdown().await;
-        assert!(
-            (4_000.0..=12_000.0).contains(&rate),
-            "rate {rate} outside [4000, 12000] around modeled 8000"
+        assert_servicer_prefill_rate(
+            "prefill_engine",
+            rate,
+            engine_rate,
+            (prompt.len() * 2) as f64,
+            8_000.0,
+            wall1 + wall2,
+            0.0,
         );
 
         let mut off_cfg = prefill_engine_cfg(false, 8_000.0);
