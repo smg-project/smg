@@ -2495,7 +2495,10 @@ pub(crate) mod avx2 {
                             }
                             #[cfg(target_feature = "avx2")]
                             {
-                                let _ = (scale, BROADCAST);
+                                const {
+                                    assert!(BROADCAST, "static AVX2 has only the broadcast form");
+                                };
+                                let _ = scale;
                                 f32_bcast_rgb48_plain(rgb48, a, b)
                             }
                         };
@@ -2566,9 +2569,10 @@ pub(crate) mod avx2 {
         }
     }
 
-    /// Writes full `PATCH`x`PATCH` RGB patches (`TEMPORAL` 1/2, `TWIN`) to `float32` wire bytes
-    /// via separate multiply then add (`vmulps` + `vaddps`, no FMA), reusing
-    /// `write_f32_patch_grid_avx2`.
+    /// Writes full `PATCH`x`PATCH` RGB patches (`TEMPORAL` 1/2, `TWIN`) to `float32` wire bytes by
+    /// separate multiply then add (no FMA), so `slope`/`intercept` must come from
+    /// `F32PatchFormula::mul_add_params`. Returns `false` leaving `band` untouched without AVX2;
+    /// panics unless `band.len()` is a multiple of the patch block.
     #[cfg(not(target_feature = "avx2"))]
     #[must_use]
     #[multiversion(targets("x86_64+avx2"))]
@@ -2614,8 +2618,9 @@ pub(crate) mod avx2 {
         }
     }
 
-    /// Static-AVX2 (`+avx2` / `x86-64-v3`) entry sharing `write_f32_patch_grid_avx2` with
-    /// uncontracted `f32_broadcast_scalar` (`vmulps` + `vaddps`, no FMA).
+    /// Static-AVX2 (`+avx2` / `x86-64-v3`) entry writing full `PATCH`x`PATCH` RGB patches to
+    /// `float32` wire bytes by separate multiply then add (`slope`/`intercept` from
+    /// `F32PatchFormula::mul_add_params`); panics unless `band.len()` is a block multiple.
     #[cfg(target_feature = "avx2")]
     #[must_use]
     #[inline(never)]
