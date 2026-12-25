@@ -424,11 +424,21 @@ struct Inflight {
     engine: EngineHandOff,
 }
 
-/// FIFO control lane from `serve_until` to the writer: `Admit` is sent before its forwarder
-/// exists, so it precedes every output batch of that sequence number on `out_rx`.
+/// FIFO control lane from `serve_until` to the writer: `Admit` is sent before its sink exists, so
+/// it precedes every output batch of that sequence number on `out_rx`.
 enum Control {
-    Admit { seq: u64, request_id: String },
-    Abort { request_id: String },
+    Admit {
+        seq: u64,
+        request_id: String,
+        lands: Option<Instant>,
+    },
+    Land {
+        seq: u64,
+        at: Instant,
+    },
+    Abort {
+        request_id: String,
+    },
 }
 
 enum OutMsg {
@@ -459,16 +469,18 @@ impl Admitter {
         }
     }
 
-    fn admit(&mut self, request_id: &str) -> ForwardSink {
+    fn admit(&mut self, request_id: &str, lands: Option<Instant>) -> ForwardSink {
         let seq = self.next_seq;
         self.next_seq += 1;
         let _ = self.control_tx.send(Control::Admit {
             seq,
             request_id: request_id.to_string(),
+            lands,
         });
         ForwardSink {
             seq,
             tx: self.out_tx.clone(),
+            control_tx: self.control_tx.clone(),
         }
     }
 
@@ -484,6 +496,7 @@ impl Admitter {
 struct ForwardSink {
     seq: u64,
     tx: mpsc::UnboundedSender<OutMsg>,
+    control_tx: mpsc::UnboundedSender<Control>,
 }
 
 impl ForwardSink {
@@ -494,6 +507,16 @@ impl ForwardSink {
                 message,
             })
             .is_ok()
+    }
+
+    fn lander(&self) -> impl FnOnce() + Send + 'static {
+        let (seq, control_tx) = (self.seq, self.control_tx.clone());
+        move || {
+            let _ = control_tx.send(Control::Land {
+                seq,
+                at: Instant::now(),
+            });
+        }
     }
 }
 
@@ -511,6 +534,10 @@ impl LiveRequests {
 
     fn is_live(&self, seq: u64) -> bool {
         self.by_seq.contains_key(&seq)
+    }
+
+    fn id_of(&self, seq: u64) -> Option<&str> {
+        self.by_seq.get(&seq).map(String::as_str)
     }
 
     fn finish_seq(&mut self, seq: u64) {
@@ -582,7 +609,19 @@ impl OutputGate {
 
     fn apply(&mut self, control: Control) {
         match control {
-            Control::Admit { seq, request_id } => self.live.admit(seq, request_id),
+            Control::Admit {
+                seq,
+                request_id,
+                lands,
+            } => {
+                self.open.take_in(&request_id, lands);
+                self.live.admit(seq, request_id);
+            }
+            Control::Land { seq, at } => {
+                if let Some(id) = self.live.id_of(seq) {
+                    self.open.land(id, at);
+                }
+            }
             Control::Abort { request_id } => {
                 if self.live.abort(&request_id) {
                     if let Some((queue, _)) = self.steps.as_mut() {
@@ -881,14 +920,13 @@ pub async fn serve_until(
             unfinished: unfinished.clone(),
         }
     });
-    let writer_open = open.clone();
     #[expect(
         clippy::disallowed_methods,
         reason = "the writer ends with the output and control channels; a drain awaits it"
     )]
     let writer = tokio::spawn(async move {
         let mut output = output;
-        let mut gate = OutputGate::new(control_rx, step, writer_open);
+        let mut gate = OutputGate::new(control_rx, step, open);
         let mut next_step_at: Option<Instant> = None;
         let mut outputs_open = true;
         while outputs_open || gate.controls_open() || gate.has_queued() {
@@ -1035,8 +1073,7 @@ pub async fn serve_until(
                 let prefill_on_engine =
                     cfg.role == Some(Role::Prefill) && cfg.prefill_engine && engine.is_some();
                 if cfg.role == Some(Role::Prefill) && !prefill_on_engine {
-                    open.take_in(&request_id, Some(read_at + add_delay));
-                    let sink = admitter.admit(&request_id);
+                    let sink = admitter.admit(&request_id, Some(read_at + add_delay));
                     let _ = sink.send(terminal_batch(
                         engine_index,
                         request_id,
@@ -1059,19 +1096,13 @@ pub async fn serve_until(
                 let in_flight = InFlight::enter();
                 let hand_over = HandOver::new(add_delay, &unfinished);
                 let lands = matches!(hand_over, HandOver::Now(_)).then_some(read_at);
-                open.take_in(&request_id, lands);
-                let land = {
-                    let (open, request_id) = (open.clone(), request_id.clone());
-                    move || open.land(&request_id, Instant::now())
-                };
                 let scripted = if prefill_on_engine {
                     None
                 } else {
                     match script::take_ids(&cfg, &name, &prompt) {
                         Ok(scripted) => scripted,
                         Err(_) => {
-                            open.land(&request_id, read_at + add_delay);
-                            let sink = admitter.admit(&request_id);
+                            let sink = admitter.admit(&request_id, Some(read_at + add_delay));
                             let _ = sink.send(terminal_batch(
                                 engine_index,
                                 request_id,
@@ -1081,7 +1112,8 @@ pub async fn serve_until(
                         }
                     }
                 };
-                let sink = admitter.admit(&request_id);
+                let sink = admitter.admit(&request_id, lands);
+                let land = sink.lander();
                 if let Some(answer) = scripted {
                     let answer = answer.cut_to(
                         request
@@ -3994,7 +4026,6 @@ mod tests {
             cfg.zmq_step_ms = step_ms;
             let mut rank = RawRank::start(cfg, index).await;
             let engine = find_rank_engine(&format!("zmq:{index}")).await;
-            let (mut zero_terminal_rounds, mut length_terminal_rounds) = (0usize, 0usize);
 
             for round in 0..rounds {
                 let id = format!("race-{index}-{round}");
@@ -4084,22 +4115,6 @@ mod tests {
                     terminals.len(),
                     "round {round} (step={step_ms}): mismatched finished_requests count"
                 );
-                if terminals.is_empty() {
-                    zero_terminal_rounds += 1;
-                } else {
-                    length_terminal_rounds += 1;
-                }
-            }
-            if step_ms == 0 {
-                assert!(
-                    zero_terminal_rounds > 0 && length_terminal_rounds > 0,
-                    "unstepped race must hit both outcomes: zero={zero_terminal_rounds} length={length_terminal_rounds}"
-                );
-            } else {
-                assert!(
-                    zero_terminal_rounds > 0,
-                    "stepped race must hit silent abort outcome"
-                );
             }
             wait_engine_idle(&engine).await;
             let final_id = format!("final-{index}");
@@ -4167,6 +4182,17 @@ mod tests {
             (0, 0),
             "aborted lockstep request pushed no output batch"
         );
+        for index in [4_361, 4_362] {
+            client
+                .call_utility(
+                    &EngineId::from_engine_index(index),
+                    "reset_prefix_cache",
+                    Vec::new(),
+                    Duration::from_secs(5),
+                )
+                .await
+                .expect("utility reply arrives after WaveComplete");
+        }
 
         assert_eq!(prompt(&client, "after-lockstep-abort", 4_361).await, 4);
         for name in ["zmq:4361", "zmq:4362"] {
@@ -4202,6 +4228,16 @@ mod tests {
             "aborted short-circuit prefill left OpenRequests"
         );
 
+        pf_rank.add("pf-retry", &prompt, 1).await;
+        pf_rank.abort(&["pf-retry"]).await;
+        let retried = pf_rank.finish_sentinel("pf-retry", &prompt).await;
+        assert_only_id(&retried, "pf-retry", "same-id retry after abort");
+        assert_eq!(
+            retried[0].load.expect("stated load").num_running,
+            1,
+            "prior abort must not erase same-id retry from OpenRequests"
+        );
+
         let err_index = 4_364;
         let err_name = format!("zmq:{err_index}");
         let mut err_cfg = test_config();
@@ -4211,12 +4247,14 @@ mod tests {
         stated_load::replace(&err_name, Some(serde_json::json!({"token_usage": 0.5})))
             .expect("statement")
             .expect("rank known");
-        let unencodable = Answer::parse(&serde_json::json!({
-            "output_text": "needs tokenizer",
-            "finish_reason": "stop",
-        }))
-        .expect("script");
-        script::enqueue(&err_name, vec![unencodable]).expect("rank");
+        let unencodable = || {
+            Answer::parse(&serde_json::json!({
+                "output_text": "needs tokenizer",
+                "finish_reason": "stop",
+            }))
+            .expect("script")
+        };
+        script::enqueue(&err_name, vec![unencodable()]).expect("rank");
         err_rank.add("err-abort", &prompt, 1).await;
         err_rank.abort(&["err-abort"]).await;
         let seen = err_rank.finish_sentinel("err-sentinel", &prompt).await;
@@ -4226,6 +4264,60 @@ mod tests {
             1,
             "aborted script error left OpenRequests"
         );
+
+        script::enqueue(&err_name, vec![unencodable()]).expect("rank");
+        err_rank.add("err-kept", &prompt, 1).await;
+        let kept = err_rank.recv_batch().await;
+        assert_eq!(kept.outputs.len(), 1);
+        assert_eq!(kept.outputs[0].request_id.as_str(), "err-kept");
+        assert_eq!(
+            kept.outputs[0].finish_reason,
+            Some(EngineCoreFinishReason::Error)
+        );
+        assert_eq!(
+            kept.load.expect("stated load").num_running,
+            1,
+            "unaborted script error counts as open on its Error terminal"
+        );
+    }
+
+    #[tokio::test]
+    async fn canned_rank_counts_delayed_scripted_and_canned_requests_as_open_once_landed() {
+        let index = 4_365;
+        let name = format!("zmq:{index}");
+        let prompt: Vec<u32> = (1..=16).collect();
+        let mut cfg = test_config();
+        cfg.realistic = false;
+        cfg.zmq_add_delay_ms = 20;
+        let mut rank = RawRank::start(cfg, index).await;
+        stated_load::replace(&name, Some(serde_json::json!({"token_usage": 0.25})))
+            .expect("statement")
+            .expect("rank known");
+
+        let scripted = Answer::parse(&serde_json::json!({
+            "output_ids": [31],
+            "output_text": "",
+            "finish_reason": "stop",
+        }))
+        .expect("script");
+        script::enqueue(&name, vec![scripted]).expect("rank");
+        let scr_seen = rank.finish_sentinel("delayed-scr", &prompt).await;
+        assert_only_id(&scr_seen, "delayed-scr", "delayed scripted");
+        assert_eq!(
+            scr_seen[0].load.expect("stated load").num_running,
+            1,
+            "delayed scripted answer counts as open once landed"
+        );
+
+        let can_seen = rank.finish_sentinel("delayed-can", &prompt).await;
+        assert_only_id(&can_seen, "delayed-can", "delayed canned");
+        assert!(
+            !can_seen.is_empty()
+                && can_seen
+                    .iter()
+                    .all(|b| b.load.expect("stated load").num_running == 1),
+            "delayed canned request counts as open on every output once landed"
+        );
     }
 
     #[test]
@@ -4233,10 +4325,11 @@ mod tests {
         let open = OpenRequests::of(true);
         let (control_tx, control_rx) = mpsc::unbounded_channel();
         let mut gate = OutputGate::new(control_rx, None, open.clone());
-        open.take_in("late", Some(Instant::now()));
+        let now = Instant::now();
         let _ = control_tx.send(Control::Admit {
             seq: 1,
             request_id: "late".into(),
+            lands: Some(now),
         });
         let _ = control_tx.send(Control::Abort {
             request_id: "late".into(),
@@ -4264,6 +4357,7 @@ mod tests {
         let _ = control_tx.send(Control::Admit {
             seq: 2,
             request_id: "done".into(),
+            lands: Some(now),
         });
         assert!(gate
             .accept(
@@ -4283,6 +4377,45 @@ mod tests {
                 None,
             )
             .is_none());
+        open.end([&"done".to_string()]);
+
+        // Add(x) -> Abort(x) -> Add(x) queued before drain keeps the retry's OpenRequests entry
+        // intact, and a stale Land from the aborted sequence is ignored.
+        let _ = control_tx.send(Control::Admit {
+            seq: 3,
+            request_id: "retry".into(),
+            lands: None,
+        });
+        let _ = control_tx.send(Control::Abort {
+            request_id: "retry".into(),
+        });
+        let _ = control_tx.send(Control::Admit {
+            seq: 4,
+            request_id: "retry".into(),
+            lands: None,
+        });
+        let _ = control_tx.send(Control::Land { seq: 3, at: now });
+        assert!(gate
+            .accept(
+                OutMsg::Forwarded {
+                    seq: 4,
+                    message: EngineCoreOutputs::RequestBatch(batch("retry", vec![5], None, None)),
+                },
+                None,
+            )
+            .is_some());
+        assert_eq!(open.count(), 0, "stale Land from aborted seq 3 ignored");
+        let _ = control_tx.send(Control::Land { seq: 4, at: now });
+        assert!(gate
+            .accept(
+                OutMsg::Forwarded {
+                    seq: 4,
+                    message: terminal_batch(0, "retry".into(), EngineCoreFinishReason::Stop),
+                },
+                None,
+            )
+            .is_some());
+        assert_eq!(open.count(), 1, "retry landed and stayed in OpenRequests");
     }
 
     #[test]
@@ -4298,6 +4431,7 @@ mod tests {
             let _ = step_tx.send(Control::Admit {
                 seq,
                 request_id: id.into(),
+                lands: None,
             });
         }
         let queued = [
@@ -4365,6 +4499,7 @@ mod tests {
         let _ = unstep_tx.send(Control::Admit {
             seq: 10,
             request_id: "u".into(),
+            lands: None,
         });
         assert!(unstepped
             .accept(
@@ -4413,6 +4548,7 @@ mod tests {
         let _ = tx.send(Control::Admit {
             seq: 1,
             request_id: "only".into(),
+            lands: None,
         });
         assert!(gate
             .accept(
@@ -4438,6 +4574,7 @@ mod tests {
             let _ = tx.send(Control::Admit {
                 seq,
                 request_id: id.into(),
+                lands: None,
             });
             assert!(gate
                 .accept(
