@@ -4611,6 +4611,145 @@ mod tests {
     }
 
     #[test]
+    fn cased_ascii_lean_scan_matches_general_on_all_pairs_apostrophe_triples_and_rules() {
+        let general_cuts = |parsed: &Pattern, text: &str| -> Vec<(usize, usize)> {
+            let mut out = Vec::new();
+            let stopped = parsed.for_each_match::<false, _>(text, true, |s, e| out.push((s, e)));
+            assert_eq!(stopped, text.len(), "general path stopped early");
+            out
+        };
+        let lean_cuts = |parsed: &Pattern, text: &str| -> Vec<(usize, usize)> {
+            let mut out = Vec::new();
+            parsed.for_each_cased_ascii_match(text, |s, e| out.push((s, e)));
+            out
+        };
+
+        let cl100k = Pattern::parse(CL100K).expect("CL100K parses");
+        assert!(!cl100k.has_cased_lean_scan());
+        assert!(cl100k.has_lean_scan());
+
+        for (label, raw) in [
+            ("cased (minimax-m3, gpt-oss-20b, llama-4-scout)", CASED),
+            ("tekken (mistral-tekken)", TEKKEN),
+            ("kimi (kimi-k3)", KIMI),
+            ("cased_one_digit", CASED_ONE_DIGIT),
+        ] {
+            let parsed = Pattern::parse(raw).expect("cased pattern parses");
+            assert!(parsed.has_cased_lean_scan(), "{label}");
+            assert!(!parsed.has_lean_scan(), "{label}");
+
+            assert_eq!(
+                lean_cuts(&parsed, ""),
+                general_cuts(&parsed, ""),
+                "{label} empty"
+            );
+
+            let mut buf = [0u8; 4];
+            for b in 0u8..128 {
+                buf[0] = b;
+                let s = std::str::from_utf8(&buf[..1]).unwrap();
+                assert_eq!(
+                    lean_cuts(&parsed, s),
+                    general_cuts(&parsed, s),
+                    "{label} single 0x{b:02x}"
+                );
+            }
+            for a in 0u8..128 {
+                buf[0] = a;
+                for b in 0u8..128 {
+                    buf[1] = b;
+                    let s = std::str::from_utf8(&buf[..2]).unwrap();
+                    assert_eq!(
+                        lean_cuts(&parsed, s),
+                        general_cuts(&parsed, s),
+                        "{label} pair (0x{a:02x}, 0x{b:02x})"
+                    );
+                }
+            }
+            for a in 0u8..128 {
+                buf[0] = a;
+                buf[1] = b'\'';
+                for c in 0u8..128 {
+                    buf[2] = c;
+                    let s = std::str::from_utf8(&buf[..3]).unwrap();
+                    assert_eq!(
+                        lean_cuts(&parsed, s),
+                        general_cuts(&parsed, s),
+                        "{label} apostrophe triple (0x{a:02x}, ', 0x{c:02x})"
+                    );
+                }
+            }
+            buf[0] = b'\'';
+            for a in 0u8..128 {
+                buf[1] = a;
+                for c in *b" aElLe0\n'" {
+                    buf[2] = c;
+                    let s = std::str::from_utf8(&buf[..3]).unwrap();
+                    assert_eq!(
+                        lean_cuts(&parsed, s),
+                        general_cuts(&parsed, s),
+                        "{label} leading-apostrophe triple (', 0x{a:02x}, 0x{c:02x})"
+                    );
+                }
+            }
+
+            let leaders: [u8; 9] = *b"aZ0 \n\r!/\x00";
+            for b in 0u8..128 {
+                for &lead in &leaders {
+                    buf[0] = lead;
+                    buf[1] = b;
+                    buf[2] = b'a';
+                    let s = std::str::from_utf8(&buf[..3]).unwrap();
+                    assert_eq!(
+                        lean_cuts(&parsed, s),
+                        general_cuts(&parsed, s),
+                        "{label} after class 0x{lead:02x} byte 0x{b:02x}"
+                    );
+                    buf[0] = b;
+                    buf[1] = lead;
+                    buf[2] = b;
+                    let s2 = std::str::from_utf8(&buf[..3]).unwrap();
+                    assert_eq!(
+                        lean_cuts(&parsed, s2),
+                        general_cuts(&parsed, s2),
+                        "{label} first/last byte 0x{b:02x} mid 0x{lead:02x}"
+                    );
+                }
+            }
+
+            let targeted = [
+                "don't DON'T Don't it's IT'S we're WE'RE we'Re they've THEY'VE they'Ve",
+                "I'm I'M you'll YOU'LL you'Ll he'd HE'D x're X'RE x'll X'LL x've X'VE",
+                "a's A'S a't A'T a'm A'M a'd A'D a'x A'X 's 're '' '",
+                "0 12 123 1234 1234567 a123 123a A123B",
+                "a/b a//b !/ !/\n ?\r\n  \r\n\t\n  \t  a   ",
+                "   a",
+                "    \n",
+                "     ",
+                "\t\t\t\t\t\t\t\t\tx",
+                "abcdefghijk ABCDEFGHIJK AbCdEfGhIjK",
+            ];
+            for sample in targeted {
+                assert_eq!(
+                    lean_cuts(&parsed, sample),
+                    general_cuts(&parsed, sample),
+                    "{label} sample={sample:?}"
+                );
+            }
+            for spaces in 1..=12 {
+                for tail in ["", "a", "A", "1", "!", "\n", "\r\n", "\t"] {
+                    let s = format!("{}{tail}", " ".repeat(spaces));
+                    assert_eq!(
+                        lean_cuts(&parsed, &s),
+                        general_cuts(&parsed, &s),
+                        "{label} spaces={spaces} tail={tail:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_lean_scan_leaves_short_pieces_to_the_block_pass() {
         let parsed = Pattern::parse(CL100K).expect("parses");
         let text = "let x = a[1]; // one, two\n".repeat(64);

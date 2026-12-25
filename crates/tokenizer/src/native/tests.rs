@@ -9466,6 +9466,206 @@ fn which_walks_ask_by_the_folded_forms() {
 }
 
 #[test]
+fn cased_ascii_lean_road_gates_and_handoff_at_512_bytes() {
+    let mut state = 0x5C0F_E000_0000_0042u64;
+    let cased_shape = Shape {
+        name: "cased-single",
+        normalizer: Normalizer::None,
+        pre_tokenizers: vec![
+            split(CASED, SplitDelimiterBehavior::Isolated, false),
+            byte_level(false),
+        ],
+        ignore_merges: false,
+        special: &["<|endoftext|>"],
+        added: &[],
+        stripped: &[],
+    };
+    let uncased_shape = shapes()
+        .into_iter()
+        .find(|s| s.name == "cl100k-ignore-merges")
+        .expect("cl100k shape");
+
+    let cased_tok = tokenizer_of(&cased_shape, &mut state);
+    let cased_nat = seeded(&cased_tok);
+    let uncased_tok = tokenizer_of(&uncased_shape, &mut state);
+    let uncased_nat = seeded(&uncased_tok);
+
+    let run = |label: &str, tok: &tokenizers::Tokenizer, nat: &NativeEncoder, text: &str| {
+        let want = tok
+            .encode(text, false)
+            .expect("reference encode")
+            .get_ids()
+            .to_vec();
+        Walks::reset();
+        CASED_ASCII_UNITS.with(|n| n.set(0));
+        CASED_GENERAL_UNITS.with(|n| n.set(0));
+        let got = nat
+            .encode_with(Some(tok.get_model()), text, false, false)
+            .expect("native encode");
+        assert_eq!(got, want, "ids diverged on {label} (len={})", text.len());
+        (
+            CASED_ASCII_UNITS.with(Cell::get),
+            CASED_GENERAL_UNITS.with(Cell::get),
+            Walks::counted(),
+        )
+    };
+
+    let (ascii_units, general_units, walks) = run("empty", &cased_tok, &cased_nat, "");
+    assert_eq!(ascii_units, 0, "empty input must emit no units");
+    assert_eq!(general_units, 0, "empty input must emit no general units");
+    assert_eq!(walks.units[Walks::CASED_BLOCKS], 0);
+
+    let base_ascii = "Hello, world! It's 123 and we're testing. ".repeat(16);
+    let len_511 = &base_ascii[..block::MIN_BYTES - 1];
+    let len_512 = &base_ascii[..block::MIN_BYTES];
+    let len_513 = &base_ascii[..block::MIN_BYTES + 1];
+
+    let (u511, g511, w511) = run("ascii_511", &cased_tok, &cased_nat, len_511);
+    assert_eq!(u511, 1, "511-byte ASCII cased unit must take lean path");
+    assert_eq!(g511, 0, "511-byte ASCII cased unit must not enter general");
+    assert_eq!(
+        w511.units[Walks::CASED_BLOCKS] + w511.units[Walks::CASED_ASKED_AHEAD],
+        0
+    );
+
+    for (len, s) in [(512, len_512), (513, len_513)] {
+        let (u, g, w) = run(&format!("ascii_{len}"), &cased_tok, &cased_nat, s);
+        assert_eq!(u, 0, "{len}-byte ASCII cased unit must hand off to blocks");
+        assert_eq!(g, 0, "{len}-byte ASCII cased unit must not enter general");
+        assert_eq!(
+            w.units[Walks::CASED_BLOCKS] + w.units[Walks::CASED_ASKED_AHEAD],
+            1,
+            "{len}-byte ASCII cased unit must run cased blocks"
+        );
+    }
+
+    for non_ascii in ["\u{0080}", "é", "中"] {
+        for sample in [
+            format!("{non_ascii}hello world 123"),
+            format!("hello {non_ascii} world 123"),
+            format!("hello world 123{non_ascii}"),
+        ] {
+            let (u, g, w) = run(&sample, &cased_tok, &cased_nat, &sample);
+            assert_eq!(
+                u, 0,
+                "non-ASCII sample {sample:?} must never take cased ASCII lean path"
+            );
+            assert_eq!(
+                g, 1,
+                "non-ASCII sample {sample:?} must enter general cased matcher"
+            );
+            assert_eq!(
+                w.units[Walks::SINGLE_STAGE],
+                1,
+                "non-ASCII sample {sample:?} must run single-stage general path"
+            );
+        }
+    }
+
+    let adjacent = "Hello world!<|endoftext|>H\u{00e9}llo world!<|endoftext|>we're ok";
+    let (u_adj, g_adj, w_adj) = run("adjacent_mixed", &cased_tok, &cased_nat, adjacent);
+    assert_eq!(
+        u_adj, 2,
+        "only the two pure-ASCII units around added tokens may take cased ASCII lean path"
+    );
+    assert_eq!(
+        g_adj, 1,
+        "the non-ASCII unit between added tokens must enter general cased matcher"
+    );
+    assert_eq!(w_adj.units[Walks::SINGLE_STAGE], 3);
+
+    let (u_unc, g_unc, w_unc) = run("uncased_511", &uncased_tok, &uncased_nat, len_511);
+    assert_eq!(
+        u_unc, 0,
+        "uncased family must never take cased ASCII lean path"
+    );
+    assert_eq!(g_unc, 0, "uncased family must never enter cased matcher");
+    assert_eq!(w_unc.units[Walks::SINGLE_STAGE], 1);
+
+    let kimi_shape = Shape {
+        name: "kimi-run-single",
+        normalizer: Normalizer::None,
+        pre_tokenizers: vec![
+            split(KIMI_K2_PATTERN, SplitDelimiterBehavior::Isolated, false),
+            byte_level(false),
+        ],
+        ignore_merges: false,
+        special: &["<|endoftext|>"],
+        added: &[],
+        stripped: &[],
+    };
+    let kimi_tok = tokenizer_of(&kimi_shape, &mut state);
+    let kimi_nat = seeded(&kimi_tok);
+    let (uk_a, gk_a, _) = run("kimi_ascii", &kimi_tok, &kimi_nat, "Hello, it's 123");
+    assert_eq!(
+        uk_a, 1,
+        "pure-ASCII Kimi unit must take cased ASCII lean path"
+    );
+    assert_eq!(
+        gk_a, 0,
+        "pure-ASCII Kimi unit must not enter general matcher"
+    );
+    for (label, sample) in [
+        (
+            "kimi_han",
+            "人工智能技术在自然语言处理与大规模语言模型推理领域取得了显著进展。",
+        ),
+        (
+            "kimi_mixed",
+            "Hello 人工智能 inference 12345 — don't stop, it's fast.",
+        ),
+    ] {
+        let (u, g, w) = run(label, &kimi_tok, &kimi_nat, sample);
+        assert_eq!(u, 0, "Kimi {label} must never take cased ASCII lean path");
+        assert_eq!(
+            g, 1,
+            "Kimi {label} with Role::Run must enter the unchanged general cased matcher"
+        );
+        assert_eq!(w.units[Walks::SINGLE_STAGE], 1, "Kimi {label} single-stage");
+    }
+    let kimi_adj = "人工智能<|endoftext|>Hello world!<|endoftext|>模型推理";
+    let (uk_adj, gk_adj, wk_adj) = run("kimi_adjacent", &kimi_tok, &kimi_nat, kimi_adj);
+    assert_eq!(
+        uk_adj, 1,
+        "only pure-ASCII unit in Kimi adjacent takes lean path"
+    );
+    assert_eq!(
+        gk_adj, 2,
+        "both Han units in Kimi adjacent enter general matcher"
+    );
+    assert_eq!(wk_adj.units[Walks::SINGLE_STAGE], 3);
+
+    let non_tiling_pat = CASED
+        .replace(r"[^\r\n\p{L}\p{N}]?", r"[^\r\n\p{L}\p{N}_]?")
+        .replace(r"[^\s\p{L}\p{N}]+", r"[^\s\p{L}\p{N}_]+");
+    let non_tiling_shape = Shape {
+        name: "cased-non-tiling",
+        normalizer: Normalizer::None,
+        pre_tokenizers: vec![
+            split(&non_tiling_pat, SplitDelimiterBehavior::Isolated, false),
+            byte_level(false),
+        ],
+        ignore_merges: false,
+        special: &["<|endoftext|>"],
+        added: &[],
+        stripped: &[],
+    };
+    let nt_tok = tokenizer_of(&non_tiling_shape, &mut state);
+    let nt_nat = seeded(&nt_tok);
+    for sample in ["_hello_world_", "___lead", "tail___", "___"] {
+        let (u, g, _) = run(sample, &nt_tok, &nt_nat, sample);
+        assert_eq!(
+            u, 1,
+            "non-tiling ASCII cased sample {sample:?} must take cased ASCII lean path"
+        );
+        assert_eq!(
+            g, 0,
+            "non-tiling ASCII sample must not enter general matcher"
+        );
+    }
+}
+
+#[test]
 fn chain_walk_splits_window_long_and_edge_keys() {
     let mut state = 0x5C0F_E000_0000_1257u64;
     let chain_shape = shapes()
