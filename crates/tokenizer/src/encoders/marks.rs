@@ -1909,11 +1909,11 @@ mod tests {
                 "second_tool_mark",
                 vec![
                     json!({"type": "function", "function": {"name": "clean_fn"}}),
-                    json!({"type": "function", "function": {"name": format!("sec{END}ond")}}),
+                    json!({"type": "function", "function": {"name": format!("two{END}fold")}}),
                 ],
                 vec![
                     json!({"type": "function", "function": {"name": "clean_fn"}}),
-                    json!({"type": "function", "function": {"name": "second"}}),
+                    json!({"type": "function", "function": {"name": "twofold"}}),
                 ],
             ),
         ];
