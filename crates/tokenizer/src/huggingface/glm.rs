@@ -42,23 +42,26 @@ impl Checkpoint {
         }
     }
 
+    /// Match a single unmarked template source against this checkpoint's family.
+    pub(super) fn renderer_for_source(&self, source: &str) -> Option<glm53::Template> {
+        let template = glm53::Template::detect(source)?;
+        match (self, template) {
+            (Self::Text, glm53::Template::Text) | (Self::Flash, glm53::Template::Flash) => {
+                Some(template)
+            }
+            (Self::Text, glm53::Template::Flash) | (Self::Flash, glm53::Template::Text) => None,
+        }
+    }
+
     /// Both identity and every active template (with and without tools) must
     /// match: earlier GLM releases share the text architecture, overrides may
     /// have different behavior, and a distinct secondary template stays on Jinja.
     pub(super) fn renderer(&self, template: &ChatTemplateState) -> Option<glm53::Template> {
-        let no_tools =
-            template.with_template_source_for_tools(false, glm53::Template::detect)??;
-        let with_tools =
-            template.with_template_source_for_tools(true, glm53::Template::detect)??;
-        if no_tools != with_tools {
-            return None;
-        }
-        match (self, no_tools) {
-            (Self::Text, glm53::Template::Text) | (Self::Flash, glm53::Template::Flash) => {
-                Some(no_tools)
-            }
-            (Self::Text, glm53::Template::Flash) | (Self::Flash, glm53::Template::Text) => None,
-        }
+        let no_tools = template
+            .with_template_source_for_tools(false, |src| self.renderer_for_source(src))??;
+        let with_tools = template
+            .with_template_source_for_tools(true, |src| self.renderer_for_source(src))??;
+        (no_tools == with_tools).then_some(no_tools)
     }
 
     /// Opt out of preprocessing only when the active template preserves
@@ -177,19 +180,28 @@ mod tests {
     use crate::{traits::Tokenizer, CacheConfig, CachedTokenizer, HuggingFaceTokenizer};
 
     const TEMPLATE: &str = include_str!("../../tests/fixtures/glm53/chat_template.jinja");
+    const FLASH: &str = include_str!("../../tests/fixtures/glm53/chat_template_flash.jinja");
 
     /// Load a minimal tokenizer with checkpoint metadata and the reference template.
     fn tokenizer(config: serde_json::Value) -> HuggingFaceTokenizer {
         tokenizer_with_template(config, TEMPLATE)
     }
 
-    fn tokenizer_with_template(config: serde_json::Value, source: &str) -> HuggingFaceTokenizer {
+    fn tokenizer_with_file(
+        config: serde_json::Value,
+        file: &str,
+        contents: &str,
+    ) -> HuggingFaceTokenizer {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("tokenizer.json");
         std::fs::write(&path, r#"{"version":"1.0","model":{"type":"WordLevel","vocab":{"[UNK]":0},"unk_token":"[UNK]"}}"#).unwrap();
         std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
-        std::fs::write(dir.path().join("chat_template.jinja"), source).unwrap();
+        std::fs::write(dir.path().join(file), contents).unwrap();
         HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap()
+    }
+
+    fn tokenizer_with_template(config: serde_json::Value, source: &str) -> HuggingFaceTokenizer {
+        tokenizer_with_file(config, "chat_template.jinja", source)
     }
 
     /// Metadata, template replacement, and cache wrappers preserve the resolved policy.
@@ -432,7 +444,6 @@ mod tests {
     #[test]
     fn native_renderer_requires_checkpoint_and_known_template_and_refreshes_on_override() {
         use super::super::Renderer;
-        const FLASH: &str = include_str!("../../tests/fixtures/glm53/chat_template_flash.jinja");
         for (config, source, expected) in [
             (
                 serde_json::json!({"model_type": "glm_moe_dsa", "architectures": ["GlmMoeDsaForCausalLM"]}),
@@ -530,37 +541,22 @@ mod tests {
     fn native_renderer_stays_on_jinja_when_secondary_template_is_distinct() {
         use super::super::Renderer;
         use crate::chat_template::ConfigChatTemplates;
-        const FLASH: &str = include_str!("../../tests/fixtures/glm53/chat_template_flash.jinja");
 
         let load_pair = |tool_use: &str| {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("tokenizer.json");
-            std::fs::write(
-                &path,
-                r#"{"version":"1.0","model":{"type":"WordLevel","vocab":{"[UNK]":0},"unk_token":"[UNK]"}}"#,
-            )
-            .unwrap();
-            std::fs::write(
-                dir.path().join("config.json"),
+            let templates = serde_json::json!({
+                "chat_template": [
+                    {"name": "default", "template": FLASH},
+                    {"name": "tool_use", "template": tool_use},
+                ]
+            });
+            tokenizer_with_file(
                 serde_json::json!({
                     "model_type": "glm_loop",
                     "architectures": ["GlmLoopForConditionalGeneration"]
-                })
-                .to_string(),
+                }),
+                "tokenizer_config.json",
+                &templates.to_string(),
             )
-            .unwrap();
-            std::fs::write(
-                dir.path().join("tokenizer_config.json"),
-                serde_json::json!({
-                    "chat_template": [
-                        {"name": "default", "template": FLASH},
-                        {"name": "tool_use", "template": tool_use},
-                    ]
-                })
-                .to_string(),
-            )
-            .unwrap();
-            HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap()
         };
 
         let distinct = load_pair("{{ raise_exception('tools disabled') }}");
@@ -589,6 +585,12 @@ mod tests {
         assert!(
             err.to_string().contains("tools disabled"),
             "expected tool_use template error, got: {err}"
+        );
+
+        let disagreeing = load_pair(TEMPLATE);
+        assert!(
+            matches!(disagreeing.renderer, Renderer::Jinja),
+            "Flash default paired with Text tool_use template should keep Renderer::Jinja"
         );
 
         let matching = load_pair(FLASH);

@@ -4656,15 +4656,18 @@ impl TokenizerTrait for HuggingFaceTokenizer {
     /// Refresh media handling and the tools block only after a replacement
     /// template compiles successfully.
     fn set_chat_template(&mut self, template: String) -> Result<()> {
+        let glm_renderer = self.glm.as_ref().map(|checkpoint| {
+            checkpoint
+                .renderer_for_source(&template)
+                .map_or(Renderer::Jinja, Renderer::Glm53)
+        });
         let controls = self
             .structural_controls
             .then(|| self.core.added())
             .flatten();
         self.chat_template.replace_marked(template, controls)?;
-        if let Some(checkpoint) = &self.glm {
-            self.renderer = checkpoint
-                .renderer(&self.chat_template)
-                .map_or(Renderer::Jinja, Renderer::Glm53);
+        if let Some(renderer) = glm_renderer {
+            self.renderer = renderer;
             self.profile = self.renderer.profile();
         }
         // Without the vocabulary file the new template is judged as the
