@@ -3073,7 +3073,7 @@ pub(crate) mod avx2 {
     }
 
     #[target_feature(enable = "avx2")]
-    fn write_bf16_patches_avx2_affine<const PLACED: bool>(
+    pub(super) fn write_bf16_patches_avx2_affine<const PLACED: bool>(
         dst: &mut [u8],
         rgb: &[u8],
         layout: &PatchGrid,
@@ -3113,7 +3113,7 @@ pub(crate) mod avx2 {
     }
 
     #[inline(never)]
-    fn write_bf16_patches_affine_scalar_at<const PLACED: bool>(
+    pub(super) fn write_bf16_patches_affine_scalar_at<const PLACED: bool>(
         dst: &mut [u8],
         rgb: &[u8],
         layout: &PatchGrid,
@@ -3734,7 +3734,7 @@ pub(crate) mod avx2 {
         reason = "placed patch grid adds origin beside scale, offset, and reciprocal"
     )]
     #[inline(never)]
-    fn write_bf16_patches_scalar_at<const PLACED: bool>(
+    pub(super) fn write_bf16_patches_scalar_at<const PLACED: bool>(
         dst: &mut [u8],
         rgb: &[u8],
         layout: &PatchGrid,
@@ -8529,11 +8529,32 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[multiversion::multiversion(targets("x86_64+avx2"))]
+    fn call_placed_nofma(
+        dst: &mut [u8],
+        rgb: &[u8],
+        layout: &PatchGrid,
+        origin: (usize, usize),
+        pad: [[u8; 2]; 3],
+        affine: ([f32; 3], [f32; 3]),
+    ) {
+        multiversion::target::match_target! {
+            "x86_64+avx2" => avx2::write_bf16_patches_avx2_affine::<true>(
+                dst, rgb, layout, origin, pad, affine,
+            ),
+            _ => avx2::write_bf16_patches_affine_scalar_at::<true>(
+                dst, rgb, layout, origin, pad, affine,
+            ),
+        }
+    }
+
     #[test]
     fn patch_grid_placed_matches_padded_canvas_and_zero_origin_across_configurations() {
         let norms = [
             (
                 "clip",
+                true,
                 PixelNorm {
                     scale: 1.0 / 255.0,
                     offset: [
@@ -8551,6 +8572,7 @@ pub(crate) mod tests {
             ),
             (
                 "half",
+                true,
                 PixelNorm {
                     scale: 1.0 / 255.0,
                     offset: [0.5, 0.5, 0.5],
@@ -8560,10 +8582,21 @@ pub(crate) mod tests {
             ),
             (
                 "distinct",
+                true,
                 PixelNorm {
                     scale: 1.0 / 255.0,
                     offset: [0.1, 0.5, 0.9],
                     divisor: [0.2, 0.4, 0.8],
+                    channel_block: 196,
+                },
+            ),
+            (
+                "three_op",
+                false,
+                PixelNorm {
+                    scale: 1.0,
+                    offset: [127.9, 60.0, 20.0],
+                    divisor: [109.0, 100.0, 100.0],
                     channel_block: 196,
                 },
             ),
@@ -8580,74 +8613,134 @@ pub(crate) mod tests {
             ("all_border", (2, 2), 16, (0, 0), (0, 0)),
         ];
 
-        for (norm_name, norm) in norms {
+        let scalar_placed_ref = |rgb: &[u8],
+                                 (w, h): (usize, usize),
+                                 (ox, oy): (usize, usize),
+                                 (gw, gh): (usize, usize),
+                                 patch: usize,
+                                 tables: &[[[u8; 2]; 256]; 3]|
+         -> Vec<u8> {
+            let mut out = Vec::with_capacity(gw * gh * 3 * patch * patch * 2);
+            for gy in 0..gh {
+                for gx in 0..gw {
+                    for (ch, ch_table) in tables.iter().enumerate() {
+                        for py in 0..patch {
+                            let cy = gy * patch + py;
+                            for px in 0..patch {
+                                let cx = gx * patch + px;
+                                let byte = if cx >= ox && cx < ox + w && cy >= oy && cy < oy + h {
+                                    rgb[((cy - oy) * w + (cx - ox)) * 3 + ch]
+                                } else {
+                                    0
+                                };
+                                out.extend_from_slice(&ch_table[usize::from(byte)]);
+                            }
+                        }
+                    }
+                }
+            }
+            out
+        };
+
+        for (norm_name, expect_affine, norm) in norms {
             let table = norm.table_f32();
+            let bf16_tables = table.map(|ch| ch.map(|v| f32_to_bf16_bits(v).to_le_bytes()));
             let Some(formula) = PatchFormula::of_table(&table, &norm) else {
                 continue;
             };
+            #[cfg(target_arch = "x86_64")]
+            {
+                assert_eq!(
+                    formula.formula.uses_affine(),
+                    expect_affine,
+                    "{norm_name}: unexpected Affine/ThreeOp selection"
+                );
+                if matches!(norm_name, "distinct" | "three_op") {
+                    assert_ne!(formula.pad[0], formula.pad[1], "{norm_name}: r!=g pad");
+                    assert_ne!(formula.pad[1], formula.pad[2], "{norm_name}: g!=b pad");
+                    assert_ne!(formula.pad[0], formula.pad[2], "{norm_name}: r!=b pad");
+                }
+            }
+            let _ = expect_affine;
+
             for (label, grid, patch, (w, h), (ox, oy)) in placements {
                 let (cw, ch) = (grid.0 * patch, grid.1 * patch);
-                let mut rgb = vec![0u8; w * h * 3];
-                for y in 0..h {
-                    for x in 0..w {
-                        let base = (y * w + x) * 3;
-                        rgb[base] = ((x * 29 + y * 13 + 7) % 251 + 3) as u8;
-                        rgb[base + 1] = ((x * 11 + y * 37 + 41) % 251 + 3) as u8;
-                        rgb[base + 2] = ((x * 43 + y * 17 + 89) % 251 + 3) as u8;
+                let rgb = crate::test_support::gradient_rgb(w, h, w * 7 + h + 3);
+                let want = scalar_placed_ref(&rgb, (w, h), (ox, oy), grid, patch, &bf16_tables);
+                let layout = PatchGrid {
+                    image: (w, h),
+                    grid,
+                    patch,
+                };
+                let mut got = vec![0xA5u8; want.len()];
+                formula.write_placed(&mut got, &rgb, &layout, (ox, oy));
+                crate::test_support::assert_same_bytes(
+                    &got,
+                    &want,
+                    &format!("{norm_name}/{label} write_placed"),
+                );
+
+                #[cfg(target_arch = "x86_64")]
+                {
+                    let recip = norm.divisor.map(|d| 1.0 / d);
+                    if formula.formula.uses_affine() {
+                        let slope = recip.map(|r| norm.scale * r);
+                        let intercept = std::array::from_fn(|c| -norm.offset[c] * recip[c]);
+                        let mut nofma = vec![0xA5u8; want.len()];
+                        call_placed_nofma(
+                            &mut nofma,
+                            &rgb,
+                            &layout,
+                            (ox, oy),
+                            formula.pad,
+                            (slope, intercept),
+                        );
+                        crate::test_support::assert_same_bytes(
+                            &nofma,
+                            &want,
+                            &format!("{norm_name}/{label} placed_nofma"),
+                        );
+                        let mut scalar = vec![0xA5u8; want.len()];
+                        avx2::write_bf16_patches_affine_scalar_at::<true>(
+                            &mut scalar,
+                            &rgb,
+                            &layout,
+                            (ox, oy),
+                            formula.pad,
+                            (slope, intercept),
+                        );
+                        crate::test_support::assert_same_bytes(
+                            &scalar,
+                            &want,
+                            &format!("{norm_name}/{label} placed_affine_scalar"),
+                        );
+                    } else {
+                        let mut scalar = vec![0xA5u8; want.len()];
+                        avx2::write_bf16_patches_scalar_at::<true>(
+                            &mut scalar,
+                            &rgb,
+                            &layout,
+                            (ox, oy),
+                            formula.pad,
+                            norm.scale,
+                            norm.offset,
+                            recip,
+                        );
+                        crate::test_support::assert_same_bytes(
+                            &scalar,
+                            &want,
+                            &format!("{norm_name}/{label} placed_threeop_scalar"),
+                        );
                     }
                 }
-                let mut canvas = vec![0u8; cw * ch * 3];
-                for y in 0..h {
-                    let src_off = y * w * 3;
-                    let dst_off = ((oy + y) * cw + ox) * 3;
-                    canvas[dst_off..dst_off + w * 3]
-                        .copy_from_slice(&rgb[src_off..src_off + w * 3]);
-                }
-                let out_bytes = grid.0 * grid.1 * 3 * patch * patch * 2;
-                let mut want = vec![0x5Au8; out_bytes];
-                formula.write(
-                    &mut want,
-                    &canvas,
-                    &PatchGrid {
-                        image: (cw, ch),
-                        grid,
-                        patch,
-                    },
-                );
-                let mut got = vec![0xA5u8; out_bytes];
-                formula.write_placed(
-                    &mut got,
-                    &rgb,
-                    &PatchGrid {
-                        image: (w, h),
-                        grid,
-                        patch,
-                    },
-                    (ox, oy),
-                );
-                let diff = got.iter().zip(&want).position(|(a, b)| a != b);
-                assert!(
-                    diff.is_none(),
-                    "{norm_name}/{label}: first diff at {:?} (got={:?}, want={:?})",
-                    diff,
-                    diff.map(|i| got[i]),
-                    diff.map(|i| want[i]),
-                );
+
                 if (ox, oy) == (0, 0) && (w, h) == (cw, ch) {
-                    let mut direct = vec![0x3Cu8; out_bytes];
-                    formula.write(
-                        &mut direct,
-                        &rgb,
-                        &PatchGrid {
-                            image: (w, h),
-                            grid,
-                            patch,
-                        },
-                    );
-                    let d0 = direct.iter().zip(&want).position(|(a, b)| a != b);
-                    assert!(
-                        d0.is_none(),
-                        "{norm_name}/{label}: zero-origin write diff at {d0:?}"
+                    let mut direct = vec![0x3Cu8; want.len()];
+                    formula.write(&mut direct, &rgb, &layout);
+                    crate::test_support::assert_same_bytes(
+                        &direct,
+                        &want,
+                        &format!("{norm_name}/{label} zero_origin write"),
                     );
                 }
             }

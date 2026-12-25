@@ -1269,6 +1269,65 @@ impl LlavaNextProcessor {
         )
     }
 
+    #[inline]
+    fn write_direct_placed_bf16(
+        &self,
+        images: &[&DynamicImage],
+        batch: NextDirectBatch,
+        formula: &PatchFormula,
+    ) -> Result<PreprocessedEncoderInputs, TransformError> {
+        let (side, patch, filter) = (batch.side, batch.side as usize, self.base.transforms.filter);
+        self.write_direct_wire_with(
+            images,
+            batch,
+            EncoderDtype::BFloat16,
+            |overview_dst, tiles_dst, image, plan, overview| {
+                let ov_layout = PatchGrid {
+                    image: (patch, patch),
+                    grid: (1, 1),
+                    patch,
+                };
+                formula.write(overview_dst, overview.as_slice(), &ov_layout);
+                let _ = checked_rgb_len(plan.target, "LLaVA-NeXT canvas")?;
+                #[cfg(test)]
+                record_wire_road(|c| c.next_placed_grid += 1);
+                let tile_grid = |sz| PatchGrid {
+                    image: sz,
+                    grid: plan.grid,
+                    patch,
+                };
+                if let Some((px, py)) = overview_canvas_paste(image.dimensions(), plan.target, side)
+                {
+                    #[cfg(test)]
+                    record_wire_road(|c| c.next_overview_reuse += 1);
+                    let layout = tile_grid((patch, patch));
+                    formula.write_placed(
+                        tiles_dst,
+                        overview.as_slice(),
+                        &layout,
+                        (px as usize, py as usize),
+                    );
+                    drop(overview);
+                } else {
+                    let ((new_w, new_h), paste) = padded_placement(image.dimensions(), plan.target);
+                    drop(overview);
+                    if new_w == 0 || new_h == 0 {
+                        let empty = tile_grid((0, 0));
+                        formula.write_placed(tiles_dst, &[], &empty, (0, 0));
+                    } else {
+                        let label = canvas_resize_label((new_w, new_h), paste, plan.target, filter);
+                        let pic = resize_to_rgb_pooled(image, (new_w, new_h), filter, label)?;
+                        let layout = tile_grid((new_w as usize, new_h as usize));
+                        let origin = (paste.0 as usize, paste.1 as usize);
+                        formula.write_placed(tiles_dst, pic.as_slice(), &layout, origin);
+                        drop(pic);
+                    }
+                }
+                Ok(())
+            },
+        )
+    }
+
     fn write_direct_wire_with(
         &self,
         images: &[&DynamicImage],
@@ -1468,73 +1527,7 @@ impl LlavaNextProcessor {
         }
         match self.plan_direct_batch(images) {
             Ok(Some(batch)) => {
-                let patch = side as usize;
-                let filter = self.base.transforms.filter;
-                return Some(self.write_direct_wire_with(
-                    images,
-                    batch,
-                    EncoderDtype::BFloat16,
-                    |overview_dst, tiles_dst, image, plan, overview| {
-                        let ov_layout = PatchGrid {
-                            image: (patch, patch),
-                            grid: (1, 1),
-                            patch,
-                        };
-                        formula.write(overview_dst, overview.as_slice(), &ov_layout);
-                        let _ = checked_rgb_len(plan.target, "LLaVA-NeXT canvas")?;
-                        #[cfg(test)]
-                        record_wire_road(|c| c.next_placed_grid += 1);
-                        if let Some(paste) =
-                            overview_canvas_paste(image.dimensions(), plan.target, side)
-                        {
-                            #[cfg(test)]
-                            record_wire_road(|c| c.next_overview_reuse += 1);
-                            let layout = PatchGrid {
-                                image: (patch, patch),
-                                grid: plan.grid,
-                                patch,
-                            };
-                            formula.write_placed(
-                                tiles_dst,
-                                overview.as_slice(),
-                                &layout,
-                                (paste.0 as usize, paste.1 as usize),
-                            );
-                            drop(overview);
-                        } else {
-                            let ((new_w, new_h), paste) =
-                                padded_placement(image.dimensions(), plan.target);
-                            let layout = PatchGrid {
-                                image: (new_w as usize, new_h as usize),
-                                grid: plan.grid,
-                                patch,
-                            };
-                            drop(overview);
-                            if new_w == 0 || new_h == 0 {
-                                let empty = PatchGrid {
-                                    image: (0, 0),
-                                    ..layout
-                                };
-                                formula.write_placed(tiles_dst, &[], &empty, (0, 0));
-                            } else {
-                                let pic = resize_to_rgb_pooled(
-                                    image,
-                                    (new_w, new_h),
-                                    filter,
-                                    "LLaVA-NeXT canvas",
-                                )?;
-                                formula.write_placed(
-                                    tiles_dst,
-                                    pic.as_slice(),
-                                    &layout,
-                                    (paste.0 as usize, paste.1 as usize),
-                                );
-                                drop(pic);
-                            }
-                        }
-                        Ok(())
-                    },
-                ));
+                return Some(self.write_direct_placed_bf16(images, batch, formula));
             }
             Err(error) => return Some(Err(error)),
             Ok(None) => {}
@@ -1844,6 +1837,8 @@ fn checked_rgb_len(size: (u32, u32), what: &str) -> Result<usize, TransformError
 }
 
 fn take_pooled(len: usize, what: &str) -> Result<Vec<u8>, TransformError> {
+    #[cfg(test)]
+    tests::maybe_fail_take(what)?;
     buffer_pool::try_take(len)
         .map_err(|error| TransformError::ReserveRefused(format!("cannot reserve {what}: {error}")))
 }
@@ -1908,6 +1903,22 @@ fn pad_rgb_into_canvas(
     Ok(RgbBuf::Recycled(canvas))
 }
 
+#[inline]
+fn canvas_resize_label(
+    scaled: (u32, u32),
+    paste: (u32, u32),
+    target: (u32, u32),
+    filter: FilterType,
+) -> &'static str {
+    let reuse_canvas = (paste == (0, 0) && scaled == target)
+        || (paste.0 == 0 && scaled.0 == target.0 && filter == FilterType::CatmullRom);
+    if reuse_canvas {
+        "LLaVA-NeXT canvas"
+    } else {
+        "LLaVA-NeXT resize"
+    }
+}
+
 /// Resizes `image` to fit inside `target` and writes every byte of the black-padded RGB canvas
 /// into a fallibly reserved pooled buffer without zero-filling picture bytes.
 fn resize_and_pad_canvas(
@@ -1925,17 +1936,18 @@ fn resize_and_pad_canvas(
         canvas.fill(0);
         return Ok(RgbBuf::Recycled(canvas));
     }
-    if paste_x == 0 && new_w == target.0 && filter == FilterType::CatmullRom {
+    let label = canvas_resize_label((new_w, new_h), (paste_x, paste_y), target, filter);
+    if label == "LLaVA-NeXT canvas" {
         let row_bytes = target.0 as usize * 3;
         let (top_bytes, pic_bytes) = (paste_y as usize * row_bytes, new_h as usize * row_bytes);
-        let mut canvas = take_pooled(canvas_bytes, "LLaVA-NeXT canvas")?;
+        let mut canvas = take_pooled(canvas_bytes, label)?;
         let dst = &mut canvas[top_bytes..top_bytes + pic_bytes];
         resize_bicubic_torch_aa_into(image, new_w, new_h, dst);
         canvas[..top_bytes].fill(0);
         canvas[top_bytes + pic_bytes..].fill(0);
         return Ok(RgbBuf::Recycled(canvas));
     }
-    let resized = resize_to_rgb_pooled(image, (new_w, new_h), filter, "LLaVA-NeXT resize")?;
+    let resized = resize_to_rgb_pooled(image, (new_w, new_h), filter, label)?;
     pad_rgb_into_canvas(
         resized.as_slice(),
         (new_w, new_h),
@@ -7170,27 +7182,13 @@ mod tests {
     #[test]
     fn llava_next_placed_patch_grid_matches_canvas_road_across_placements_norms_and_dirty_pool() {
         static PLACED_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
-        let assert_bytes = |got: &[u8], want: &[u8], label: &str| {
-            assert_eq!(got.len(), want.len(), "{label}: len mismatch");
-            let diff = got.iter().zip(want).position(|(a, b)| a != b);
-            assert!(
-                diff.is_none(),
-                "{label}: first differing byte at {:?} (got={:?}, want={:?})",
-                diff,
-                diff.map(|i| got[i]),
-                diff.map(|i| want[i]),
-            );
-        };
-        let expect_placed = {
-            #[cfg(target_arch = "x86_64")]
-            {
-                std::arch::is_x86_feature_detected!("avx2")
-            }
-            #[cfg(not(target_arch = "x86_64"))]
-            {
-                false
-            }
-        };
+        let assert_bytes = crate::test_support::assert_same_bytes;
+        let expect_placed = LlavaNextProcessor::new().takes_patch_formula(EncoderDtype::BFloat16);
+        assert_eq!(
+            expect_placed,
+            host_f32_formula_runs(),
+            "default LLaVA-NeXT bf16 patch formula must follow host AVX2 support"
+        );
 
         let norm_configs: &[(&str, [f64; 3], [f64; 3])] = &[
             (
@@ -7264,10 +7262,40 @@ mod tests {
                         usize::from(expect_placed),
                         "{norm_label}/{label} placed road count"
                     );
+                    assert_eq!(
+                        counts.next_overview_reuse,
+                        usize::from(expect_placed && label == "pin_336x672_reuse"),
+                        "{norm_label}/{label} overview reuse count"
+                    );
                 }
             }
 
             let proc = LlavaNextProcessor::new();
+            let mut no_resize_proc = LlavaNextProcessor::new();
+            no_resize_proc.base.transforms.do_resize = false;
+            let small = DynamicImage::ImageRgb8(gradient(256, 256, 13));
+            let _ = take_wire_road_counts();
+            let nr_got = on_caller(|| {
+                no_resize_proc
+                    .preprocess_wire(&[&small], EncoderDtype::BFloat16)
+                    .unwrap()
+                    .unwrap()
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::BFloat16)
+                    .unwrap()
+            });
+            assert_eq!(
+                take_wire_road_counts().next_placed_grid,
+                0,
+                "do_resize=false must refuse direct placed road"
+            );
+            let nr_want = no_resize_proc
+                .preprocess(&[&small])
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(EncoderDtype::BFloat16)
+                .unwrap();
+            assert_bytes(&nr_got, &nr_want, "do_resize=false fallback parity");
             let color_imgs: Vec<(&str, DynamicImage)> = vec![
                 (
                     "rgba",
@@ -7340,46 +7368,135 @@ mod tests {
                 );
             }
 
-            if expect_placed {
-                let bad_img = DynamicImage::ImageRgb8(gradient(64, 64, 3));
-                let bad_batch = NextDirectBatch {
-                    side: 336,
-                    max_patches: 5,
-                    plans: vec![NextCanvasPlan {
-                        target: (13_378, 13_378),
-                        grid: (2, 2),
-                    }],
-                    feature_token_counts: vec![1],
-                };
-                let formula = proc.base.transforms.patch_formula.as_ref().unwrap();
-                let got_err = proc
-                    .write_direct_wire_with(
-                        &[&bad_img],
-                        bad_batch,
-                        EncoderDtype::BFloat16,
-                        |overview_dst, _, _, plan, overview| {
-                            formula.write(
-                                overview_dst,
-                                overview.as_slice(),
-                                &PatchGrid {
-                                    image: (336, 336),
-                                    grid: (1, 1),
-                                    patch: 336,
-                                },
-                            );
-                            let _ = checked_rgb_len(plan.target, "LLaVA-NeXT canvas")?;
-                            Ok(())
-                        },
-                    )
-                    .expect_err("oversized canvas must fail");
-                let want_err =
-                    resize_and_pad_canvas(&bad_img, (13_378, 13_378), FilterType::CatmullRom)
-                        .err()
-                        .unwrap();
-                assert_eq!(got_err.to_string(), want_err.to_string());
-            }
-
             let _ = PLACED_POOL.trim_if_quiet() + PLACED_POOL.trim_if_quiet();
         });
+    }
+
+    thread_local! {
+        static FAIL_TAKE_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn maybe_fail_take(what: &str) -> Result<(), TransformError> {
+        if let Some(rem) = FAIL_TAKE_AFTER.with(std::cell::Cell::get) {
+            if rem == 0 {
+                FAIL_TAKE_AFTER.with(|c| c.set(None));
+                if let Err(err) = Vec::<u8>::new().try_reserve(usize::MAX) {
+                    return Err(TransformError::ReserveRefused(format!(
+                        "cannot reserve {what}: {err}"
+                    )));
+                }
+            }
+            FAIL_TAKE_AFTER.with(|c| c.set(Some(rem - 1)));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn llava_next_placed_patch_grid_preserves_reservation_labels_and_oversized_errors() {
+        struct ResetFailTake;
+        impl Drop for ResetFailTake {
+            fn drop(&mut self) {
+                FAIL_TAKE_AFTER.with(|c| c.set(None));
+            }
+        }
+        let with_fail_take_after =
+            |n: usize, run: &dyn Fn() -> Result<PreprocessedEncoderInputs, TransformError>| {
+                FAIL_TAKE_AFTER.with(|c| c.set(Some(n)));
+                let _reset = ResetFailTake;
+                run()
+            };
+
+        let proc = LlavaNextProcessor::new();
+        let expect_placed = proc.takes_patch_formula(EncoderDtype::BFloat16);
+        assert_eq!(expect_placed, host_f32_formula_runs());
+        if !expect_placed {
+            return;
+        }
+
+        let mut bad_proc = LlavaNextProcessor::new();
+        bad_proc.image_grid_pinpoints = vec![(336, 537_600)];
+        let bad_img = DynamicImage::ImageRgb8(gradient(64, 128, 3));
+        let want_537600 = "Shape error: LLaVA-NeXT canvas (336x537600) needs 541900800 bytes, above the 536870912 bytes decoder limit";
+        let err_pinpoint = bad_proc
+            .preprocess_wire(&[&bad_img], EncoderDtype::BFloat16)
+            .unwrap()
+            .expect_err("oversized pinpoint must fail");
+        assert!(matches!(err_pinpoint, TransformError::ShapeError(_)));
+        assert_eq!(err_pinpoint.to_string(), want_537600);
+
+        let err_doubly_faulty = with_fail_take_after(0, &|| {
+            bad_proc
+                .preprocess_wire(&[&bad_img], EncoderDtype::BFloat16)
+                .unwrap()
+        })
+        .expect_err("oversized pinpoint must fail with ShapeError before any reservation");
+        assert!(matches!(err_doubly_faulty, TransformError::ShapeError(_)));
+        assert_eq!(err_doubly_faulty.to_string(), want_537600);
+
+        {
+            let formula = proc.base.transforms.patch_formula.as_ref().unwrap();
+            let bad_batch = NextDirectBatch {
+                side: 336,
+                max_patches: 5,
+                plans: vec![NextCanvasPlan {
+                    target: (13_378, 13_378),
+                    grid: (2, 2),
+                }],
+                feature_token_counts: vec![1],
+            };
+            let direct_err = proc
+                .write_direct_placed_bf16(&[&bad_img], bad_batch, formula)
+                .expect_err("write_direct_placed_bf16 must check plan.target");
+            assert!(matches!(direct_err, TransformError::ShapeError(_)));
+            assert_eq!(
+                direct_err.to_string(),
+                "Shape error: LLaVA-NeXT canvas (13378x13378) needs 536912652 bytes, above the 536870912 bytes decoder limit"
+            );
+
+            let bilinear_proc = LlavaNextProcessor::from_configs(
+                &serde_json::json!({}),
+                &PreProcessorConfig::from_json(
+                    r#"{"crop_size":{"height":336,"width":336},"size":{"shortest_edge":336},"image_grid_pinpoints":[[336,672],[672,336],[672,672]],"resample":2}"#,
+                )
+                .unwrap(),
+            );
+            let cases: &[(&str, &LlavaNextProcessor, (u32, u32), &str)] = &[
+                (
+                    "letterbox_bicubic",
+                    &proc,
+                    (1024, 768),
+                    "cannot reserve LLaVA-NeXT canvas:",
+                ),
+                (
+                    "pillarbox_bicubic",
+                    &proc,
+                    (480, 640),
+                    "cannot reserve LLaVA-NeXT resize:",
+                ),
+                (
+                    "letterbox_bilinear",
+                    &bilinear_proc,
+                    (1024, 768),
+                    "cannot reserve LLaVA-NeXT resize:",
+                ),
+                (
+                    "exact_fit_bilinear",
+                    &bilinear_proc,
+                    (500, 500),
+                    "cannot reserve LLaVA-NeXT canvas:",
+                ),
+            ];
+            for &(label, p, (w, h), want_prefix) in cases {
+                let img = DynamicImage::ImageRgb8(gradient(w, h, (w + h) as usize));
+                let err = with_fail_take_after(2, &|| {
+                    p.preprocess_wire(&[&img], EncoderDtype::BFloat16).unwrap()
+                })
+                .expect_err("forced third reservation failure must return ReserveRefused");
+                assert!(
+                    matches!(&err, TransformError::ReserveRefused(msg) if msg.starts_with(want_prefix)),
+                    "{label}: expected ReserveRefused starting with {want_prefix:?}, got {err:?}"
+                );
+            }
+        }
     }
 }
