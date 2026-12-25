@@ -311,7 +311,7 @@ fn script_delta_cases() -> [ScriptCase; 5] {
             mid: Some((50, 0)),
             after: Some((100, 0)),
             q_end: Some(50),
-            want: script_counts(100, 0, 1, Some(50)),
+            want: script_counts(0, 0, 1, Some(50)),
             warn: Some("1 script counters unreadable (misses unknown)"),
         },
         ScriptCase {
@@ -430,7 +430,39 @@ fn write_executable_script_avoids_etxtbsy_under_concurrent_spawns() {
 }
 
 #[cfg(unix)]
+pub(crate) fn serve_two_worker_reset_and_miss(
+    stage: impl Fn() -> u8 + Send + 'static,
+) -> FakeServer {
+    serve_with(
+        move |key| match (key, stage()) {
+            ("DELETE /admin/script/all" | "POST /admin/script/all", _) => (200, "{}".to_string()),
+            ("GET /metrics", _) => (200, String::new()),
+            ("GET /admin/script/grpc:40", 0) => (200, r#"{"hits": 11, "misses": 7}"#.to_string()),
+            ("GET /admin/script/grpc:41", 0) => (200, r#"{"hits": 19, "misses": 2}"#.to_string()),
+            ("GET /admin/script/grpc:40", 1) => (200, r#"{"hits": 29, "misses": 7}"#.to_string()),
+            ("GET /admin/script/grpc:41", 1) => (200, r#"{"hits": 41, "misses": 4}"#.to_string()),
+            ("GET /admin/script/grpc:40", _) => (200, r#"{"hits": 43, "misses": 3}"#.to_string()),
+            ("GET /admin/script/grpc:41", _) => (200, r#"{"hits": 67, "misses": 6}"#.to_string()),
+            ("GET /admin/script/all", 0) => (200, r#"{"queued": 257}"#.to_string()),
+            ("GET /admin/script/all", 1) => (200, r#"{"queued": 131}"#.to_string()),
+            ("GET /admin/script/all", _) => (200, r#"{"queued": 53}"#.to_string()),
+            _ => (404, "unknown".to_string()),
+        },
+        false,
+    )
+}
+
+#[cfg(unix)]
 fn fake_bed_and_settings(dir: &Path, server_url: &str) -> (Bed, Settings) {
+    fake_bed_and_settings_with_workers(dir, server_url, 1)
+}
+
+#[cfg(unix)]
+pub(crate) fn fake_bed_and_settings_with_workers(
+    dir: &Path,
+    server_url: &str,
+    workers: u16,
+) -> (Bed, Settings) {
     use std::io;
 
     use crate::bed::{BedScript, Ports};
@@ -453,7 +485,7 @@ fn fake_bed_and_settings(dir: &Path, server_url: &str) -> (Bed, Settings) {
     );
 
     let mut cfg = BedConfig::new(Path::new("/bed.sh"), Path::new("/m"), &fake_client, "/t");
-    cfg.workers = 1;
+    cfg.workers = workers;
     cfg.ports = Some(Ports {
         mock_base: 40,
         ..Ports::default()
@@ -643,6 +675,36 @@ fn measure_warns_when_script_counts_lose_their_fields_during_load() {
         .map(String::as_str)
         .collect();
     assert_eq!(warns, ["1 script counters unreadable (misses unknown)"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn measure_flags_a_reset_worker_and_another_workers_miss_even_when_sums_do_not_drop() {
+    let spec = path_named("chat").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cdir = dir.path().join("cell");
+    fs::create_dir_all(&cdir).unwrap();
+    let summary = cdir.join("summary.json");
+    let server = serve_two_worker_reset_and_miss(move || if summary.exists() { 2 } else { 0 });
+    let (bed, settings) = fake_bed_and_settings_with_workers(dir.path(), &server.url, 2);
+    let measured = measure_with(&settings, &bed, Some(spec), &cdir, |_| {}).unwrap();
+    assert_eq!(measured.script, Some(script_counts(48, 4, 1, Some(53))));
+
+    let mut rec = CellRecord::default();
+    fill_record(&mut rec, true, &measured, "");
+    let warns: Vec<&str> = rec
+        .warnings
+        .iter()
+        .filter(|w| w.contains("script"))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        warns,
+        [
+            "4 script misses (answers served by the engine simulator)",
+            "1 script counters unreadable (misses unknown)",
+        ]
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -866,6 +928,38 @@ fn soak_windows_judges_the_change_of_script_counters_over_the_soak() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn soak_windows_flags_a_reset_worker_and_another_workers_miss_even_when_sums_do_not_drop() {
+    let spec = path_named("stream").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cdir = dir.path().join("soak");
+    fs::create_dir_all(&cdir).unwrap();
+    let w1 = cdir.join("window-1").join("summary.json");
+    let burst = cdir.join("burst").join("summary.json");
+    let server = serve_two_worker_reset_and_miss(move || {
+        if burst.exists() {
+            2
+        } else if w1.exists() {
+            1
+        } else {
+            0
+        }
+    });
+    let (bed, settings) = fake_bed_and_settings_with_workers(dir.path(), &server.url, 2);
+    let measured = soak_windows_with(&settings, &bed, spec, &cdir, 2, 2.0, |_| {}).unwrap();
+    assert_eq!(measured.script, script_counts(48, 4, 1, Some(53)));
+
+    let rec = soak_record("pr", spec, "r1", &cdir, measured, 2, settings.requests).unwrap();
+    assert_eq!(
+        rec.warnings,
+        [
+            "4 script misses (answers served by the engine simulator)",
+            "1 script counters unreadable (misses unknown)",
+        ]
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn smoke_paths_judges_the_change_of_script_counters_per_path() {
@@ -974,6 +1068,26 @@ fn smoke_paths_fails_when_script_counts_lose_their_fields_during_load() {
     assert_eq!(outcomes.len(), 1);
     assert!(!outcomes[0].0);
     assert_eq!(outcomes[0].1, script_counts(0, 0, 1, Some(12)));
+
+    fs::remove_file(dir.path().join("smoke").join("chat").join("summary.json")).unwrap();
+    assert_eq!(
+        smoke_paths(&settings, &bed, std::slice::from_ref(&spec)).unwrap(),
+        1
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn smoke_paths_fails_when_one_worker_resets_while_another_misses() {
+    let dir = tempfile::tempdir().unwrap();
+    let summary = dir.path().join("smoke").join("chat").join("summary.json");
+    let server = serve_two_worker_reset_and_miss(move || if summary.exists() { 2 } else { 0 });
+    let (bed, settings) = fake_bed_and_settings_with_workers(dir.path(), &server.url, 2);
+    let spec = path_named("chat").unwrap().clone();
+    let outcomes = smoke_paths_run(&settings, &bed, std::slice::from_ref(&spec)).unwrap();
+    assert_eq!(outcomes.len(), 1);
+    assert!(!outcomes[0].0);
+    assert_eq!(outcomes[0].1, script_counts(48, 4, 1, Some(53)));
 
     fs::remove_file(dir.path().join("smoke").join("chat").join("summary.json")).unwrap();
     assert_eq!(
