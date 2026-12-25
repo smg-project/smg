@@ -7499,4 +7499,91 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn llava_next_placed_bf16_composes_with_fma_only_f32_mul_add_refusal_norm() {
+        use crate::{
+            pixel_convert::{patch_grid_probe, F32PatchFormula},
+            test_support::assert_same_bytes,
+        };
+
+        let std_val = 1.0_f64 / 255.0;
+        let fma_levels: [[[u8; 4]; 256]; 3] = [std::array::from_fn(|b| {
+            let rescaled = (b as f64 / 255.0) as f32;
+            let centred = (f64::from(rescaled) - 0.5) as f32;
+            ((f64::from(centred) * 255.0) as f32).to_le_bytes()
+        }); 3];
+        if let Some(f32_formula) = F32PatchFormula::reproducing([0.5; 3], [std_val; 3], &fma_levels)
+        {
+            #[cfg(target_arch = "x86_64")]
+            assert!(
+                f32_formula.mul_add_params().is_none(),
+                "mean=0.5 std=1/255 must be in the FMA-only mul_add_params refusal state"
+            );
+            #[cfg(not(target_arch = "x86_64"))]
+            let _ = f32_formula;
+        }
+
+        let proc = LlavaNextProcessor::from_configs(
+            &serde_json::json!({}),
+            &PreProcessorConfig::from_json(&format!(
+                r#"{{"crop_size":{{"height":336,"width":336}},"size":{{"shortest_edge":336}},"image_grid_pinpoints":[[336,672],[672,672]],"image_mean":[0.5,0.5,0.5],"image_std":[{std_val},{std_val},{std_val}],"resample":3}}"#
+            ))
+            .unwrap(),
+        );
+        let expect_bf16_placed = proc.takes_patch_formula(EncoderDtype::BFloat16);
+        assert!(
+            !proc.takes_patch_formula(EncoderDtype::Float32),
+            "float32 must never enter placed bf16 patch formula road"
+        );
+
+        for &(label, w, h, expect_reuse) in &[
+            ("overview_reuse_256", 256u32, 256u32, true),
+            ("letterbox_640x480", 640, 480, false),
+        ] {
+            let img = DynamicImage::ImageRgb8(gradient(w, h, (w + h) as usize));
+            for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
+                let _ = take_wire_road_counts();
+                let bc_before = patch_grid_probe::f32_broadcast_count();
+                let got = on_caller(|| {
+                    proc.preprocess_wire(&[&img], dtype)
+                        .expect("float wire must return Some")
+                        .expect("wire ok")
+                        .encoder_input
+                        .into_bytes_as(dtype)
+                        .expect("wire bytes")
+                });
+                let counts = take_wire_road_counts();
+                let bc_hits = patch_grid_probe::f32_broadcast_count() - bc_before;
+                let want = proc
+                    .preprocess(&[&img])
+                    .expect("preprocess ok")
+                    .encoder_input
+                    .into_bytes_as(dtype)
+                    .expect("tensor bytes");
+                assert_same_bytes(&got, &want, &format!("composition {label} {dtype}"));
+                assert_eq!(
+                    bc_hits, 0,
+                    "{label} {dtype}: LLaVA-NeXT must never call MoonViT f32 broadcast grid"
+                );
+                if dtype == EncoderDtype::BFloat16 {
+                    assert_eq!(
+                        counts.next_placed_grid,
+                        usize::from(expect_bf16_placed),
+                        "{label} bf16 placed road count"
+                    );
+                    assert_eq!(
+                        counts.next_overview_reuse,
+                        usize::from(expect_bf16_placed && expect_reuse),
+                        "{label} bf16 overview reuse count"
+                    );
+                } else {
+                    assert_eq!(
+                        counts.next_placed_grid, 0,
+                        "{label} f32 must stay off placed bf16 road"
+                    );
+                }
+            }
+        }
+    }
 }
