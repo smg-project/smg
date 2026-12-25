@@ -126,8 +126,6 @@ pub(crate) const PROFILE: RendererProfile = RendererProfile {
     },
     thinking_mode: None,
 };
-pub const REASONING_EFFORT_TEMPLATE: &str =
-    "Reasoning Effort: {budget} (range 1-100, the higher the value, the more thorough the reasoning)\n\n";
 const DEFAULT_REASONING_EFFORT: ReasoningEffort = ReasoningEffort::High;
 
 /// Which budgets the effort names stand for: the checkpoint's own encoder
@@ -252,20 +250,52 @@ pub fn parse_reasoning_effort(value: &Value) -> Result<Option<ReasoningEffort>, 
     }
 }
 
-/// Mirrors `render_reasoning_effort`: the prefix exists in thinking mode, at
-/// index 0, only; the budget is `table`'s for the effort, `high`'s when none
-/// was given.
-fn render_reasoning_effort(
-    index: usize,
-    thinking_mode: ThinkingMode,
-    effort: Option<ReasoningEffort>,
-    table: EffortTable,
-) -> String {
-    if index != 0 || thinking_mode != ThinkingMode::Thinking {
-        return String::new();
+macro_rules! effort_prefix {
+    () => {
+        "Reasoning Effort: "
+    };
+}
+macro_rules! effort_suffix {
+    () => {
+        " (range 1-100, the higher the value, the more thorough the reasoning)\n\n"
+    };
+}
+macro_rules! effort_line {
+    ($budget:expr) => {
+        concat!(effort_prefix!(), $budget, effort_suffix!())
+    };
+}
+
+pub const REASONING_EFFORT_TEMPLATE: &str =
+    // The 8-byte "{budget}" placeholder outlasts any 3-digit u8, bounding `base_span_capacity`.
+    effort_line!("{budget}");
+const REASONING_EFFORT_PREFIX: &str = effort_prefix!();
+const REASONING_EFFORT_SUFFIX: &str = effort_suffix!();
+const REASONING_EFFORT_25: &str = effort_line!("25");
+const REASONING_EFFORT_50: &str = effort_line!("50");
+const REASONING_EFFORT_75: &str = effort_line!("75");
+const REASONING_EFFORT_100: &str = effort_line!("100");
+const DECIMAL_DIGITS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+
+/// Writes `REASONING_EFFORT_TEMPLATE` with `{budget}` filled in without heap allocation.
+fn push_reasoning_effort<S: PromptSink>(prompt: &mut S, budget: u8) {
+    match budget {
+        25 => prompt.push_str(REASONING_EFFORT_25),
+        50 => prompt.push_str(REASONING_EFFORT_50),
+        75 => prompt.push_str(REASONING_EFFORT_75),
+        100 => prompt.push_str(REASONING_EFFORT_100),
+        _ => {
+            prompt.push_str(REASONING_EFFORT_PREFIX);
+            if budget >= 100 {
+                prompt.push_str(DECIMAL_DIGITS[(budget / 100) as usize]);
+            }
+            if budget >= 10 {
+                prompt.push_str(DECIMAL_DIGITS[((budget / 10) % 10) as usize]);
+            }
+            prompt.push_str(DECIMAL_DIGITS[(budget % 10) as usize]);
+            prompt.push_str(REASONING_EFFORT_SUFFIX);
+        }
     }
-    let budget = table.budget(effort.unwrap_or(DEFAULT_REASONING_EFFORT));
-    REASONING_EFFORT_TEMPLATE.replace("{budget}", &budget.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -437,35 +467,82 @@ fn content_blocks_need_rewrite(role: &str, blocks: &[Value]) -> Result<bool, DsE
 fn process_image_messages(mut messages: Vec<Value>) -> Result<(Vec<Value>, bool), DsEncodingError> {
     let mut needs_marked = false;
     for msg in &mut messages {
-        let content = field(msg, "content");
-        validate_no_image_sp_tokens(content, field(msg, "reasoning_content"))?;
-        let content_is_text = matches!(content, Some(Value::String(_)));
-        let flattened = match msg.get_mut("content") {
-            Some(Value::Array(parts)) => {
-                Some(flatten_content_parts_owned(parts, &mut needs_marked)?)
-            }
-            _ => None,
+        let Some(obj) = msg.as_object_mut() else {
+            continue;
         };
-        let blocks = match field(msg, "content_blocks") {
-            Some(Value::Array(blocks)) => {
-                needs_marked = true;
-                Some(process_content_blocks(
-                    text(msg, "role"),
-                    blocks,
-                    &mut needs_marked,
-                )?)
-            }
-            _ => None,
-        };
-        if let Some(obj) = msg.as_object_mut() {
-            if let Some(text) = flattened {
-                obj.insert("content".to_string(), text);
-            }
-            if let Some(blocks) = blocks {
-                if !content_is_text && !blocks.is_empty() {
-                    obj.insert("content".to_string(), Value::String(blocks_text(&blocks)));
+        let (content_is_text, has_content_array, has_content_blocks) = {
+            // Separate from `image_messages_need_rewrite` to skip `"role"` on every turn;
+            // `image_rewrite_and_process_scans_match_keys_and_cutoff` pins key/cutoff parity.
+            let (content, reasoning, blocks) = if obj.len() <= SMALL_OBJECT_MAX {
+                #[cfg(test)]
+                super::deepseek_common::SMALL_SCAN_HITS.with(|c| c.set(c.get() + 1));
+                let (mut content, mut reasoning, mut blocks) = (None, None, None);
+                for (k, v) in obj.iter() {
+                    match k.as_str() {
+                        "content" => content = Some(v),
+                        "reasoning_content" => reasoning = Some(v),
+                        "content_blocks" => blocks = Some(v),
+                        _ => {}
+                    }
                 }
-                obj.insert("content_blocks".to_string(), Value::Array(blocks));
+                (content, reasoning, blocks)
+            } else {
+                (
+                    obj.get("content"),
+                    obj.get("reasoning_content"),
+                    obj.get("content_blocks"),
+                )
+            };
+            validate_no_image_sp_tokens(content, reasoning)?;
+            (
+                matches!(content, Some(Value::String(_))),
+                matches!(content, Some(Value::Array(_))),
+                matches!(blocks, Some(Value::Array(_))),
+            )
+        };
+        if has_content_array {
+            if let Some(slot) = crate::small_map::get_mut(obj, "content", SMALL_OBJECT_MAX) {
+                if let Value::Array(parts) = slot {
+                    let text = flatten_content_parts_owned(parts, &mut needs_marked)?;
+                    *slot = text;
+                } else {
+                    debug_assert!(false, "verified content array changed type");
+                }
+            } else {
+                debug_assert!(false, "verified content key missing");
+            }
+        }
+        if has_content_blocks {
+            let role = crate::small_map::get(obj, "role", SMALL_OBJECT_MAX)
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let processed = match crate::small_map::get(obj, "content_blocks", SMALL_OBJECT_MAX) {
+                Some(Value::Array(blocks)) => {
+                    needs_marked = true;
+                    Some(process_content_blocks(role, blocks, &mut needs_marked)?)
+                }
+                _ => {
+                    debug_assert!(false, "verified content_blocks array missing");
+                    None
+                }
+            };
+            if let Some(blocks) = processed {
+                if !content_is_text && !blocks.is_empty() {
+                    let replacement = Value::String(blocks_text(&blocks));
+                    if let Some(slot) = crate::small_map::get_mut(obj, "content", SMALL_OBJECT_MAX)
+                    {
+                        *slot = replacement;
+                    } else {
+                        obj.insert("content".to_string(), replacement);
+                    }
+                }
+                if let Some(slot) =
+                    crate::small_map::get_mut(obj, "content_blocks", SMALL_OBJECT_MAX)
+                {
+                    *slot = Value::Array(blocks);
+                } else {
+                    debug_assert!(false, "verified content_blocks key missing at write-back");
+                }
             }
         }
     }
@@ -480,19 +557,23 @@ fn flatten_content_parts_owned(
     if parts.is_empty() {
         return Ok(Value::String(String::new()));
     }
-    if parts.len() == 1
-        && matches!(
-            text(&parts[0], "type"),
-            "text" | "input_text" | "output_text"
-        )
-    {
-        if contains_image_placeholder(text(&parts[0], "text")) {
-            return Err(DsEncodingError::PlaceholderInText);
+    if parts.len() == 1 {
+        if let Some(obj) = parts[0].as_object_mut() {
+            let is_text_part = crate::small_map::get(obj, "type", SMALL_OBJECT_MAX)
+                .and_then(Value::as_str)
+                .is_some_and(|ty| matches!(ty, "text" | "input_text" | "output_text"));
+            if is_text_part {
+                if let Some(slot) = crate::small_map::get_mut(obj, "text", SMALL_OBJECT_MAX) {
+                    if let Value::String(s) = slot {
+                        if contains_image_placeholder(s) {
+                            return Err(DsEncodingError::PlaceholderInText);
+                        }
+                        return Ok(slot.take());
+                    }
+                }
+                return Ok(Value::String(String::new()));
+            }
         }
-        return Ok(match parts[0].get_mut("text") {
-            Some(v @ Value::String(_)) => v.take(),
-            _ => Value::String(String::new()),
-        });
     }
     Ok(Value::String(flatten_content_parts(parts, wrote_image)?))
 }
@@ -740,12 +821,16 @@ fn push_prefix<S: PromptSink>(
     reasoning_effort: Option<ReasoningEffort>,
     effort_table: EffortTable,
 ) {
-    let reasoning_effort_prompt =
-        render_reasoning_effort(turn.index, thinking_mode, reasoning_effort, effort_table);
-    if turn.index == 0 && (!reasoning_effort_prompt.is_empty() || turn.role == "system") {
+    if turn.index != 0 {
+        return;
+    }
+    if thinking_mode == ThinkingMode::Thinking {
+        prompt.push_control(SYSTEM);
+        let budget = effort_table.budget(reasoning_effort.unwrap_or(DEFAULT_REASONING_EFFORT));
+        push_reasoning_effort(prompt, budget);
+    } else if turn.role == "system" {
         prompt.push_control(SYSTEM);
     }
-    prompt.push_str(&reasoning_effort_prompt);
 }
 
 /// A system turn: a mid-conversation one carries its own system token; the
@@ -4141,5 +4226,394 @@ pub(crate) mod tests {
             slow_count >= 90,
             "expected >= 90 slow cases, got {slow_count}"
         );
+    }
+
+    #[test]
+    fn push_reasoning_effort_matches_template_replace_for_all_named_and_u8_budgets() {
+        let reference =
+            |budget: u8| REASONING_EFFORT_TEMPLATE.replace("{budget}", &budget.to_string());
+
+        for budget in 0u8..=u8::MAX {
+            let want = reference(budget);
+            let mut marked = String::new();
+            push_reasoning_effort(&mut marked, budget);
+            assert_eq!(marked, want, "marked sink mismatch for budget={budget}");
+
+            let mut spans = SpanPrompt::with_capacity(want.len(), 0);
+            push_reasoning_effort(&mut spans, budget);
+            assert_eq!(spans.text(), want, "span sink mismatch for budget={budget}");
+            assert!(
+                spans.controls().is_empty(),
+                "effort text must emit no control spans for budget={budget}"
+            );
+        }
+
+        let single_turn = [json!({"role": "user", "content": "hi"})];
+        let two_turns = [
+            json!({"role": "user", "content": "first"}),
+            json!({"role": "assistant", "content": "second"}),
+        ];
+        for table in [EffortTable::Original, EffortTable::Rescaled] {
+            for effort in [
+                None,
+                Some(ReasoningEffort::Low),
+                Some(ReasoningEffort::Medium),
+                Some(ReasoningEffort::High),
+                Some(ReasoningEffort::XHigh),
+                Some(ReasoningEffort::Max),
+                Some(ReasoningEffort::Budget(0)),
+                Some(ReasoningEffort::Budget(1)),
+                Some(ReasoningEffort::Budget(9)),
+                Some(ReasoningEffort::Budget(10)),
+                Some(ReasoningEffort::Budget(42)),
+                Some(ReasoningEffort::Budget(99)),
+                Some(ReasoningEffort::Budget(100)),
+                Some(ReasoningEffort::Budget(101)),
+                Some(ReasoningEffort::Budget(255)),
+            ] {
+                let budget = table.budget(effort.unwrap_or(DEFAULT_REASONING_EFFORT));
+                let want_effort = reference(budget);
+                let ep = EncodeParams {
+                    reasoning_effort: effort,
+                    effort_table: table,
+                    ..EncodeParams::default()
+                };
+                let V41Render::Direct { spans, .. } = render_v41(
+                    Cow::Borrowed(&single_turn),
+                    None,
+                    None,
+                    ThinkingMode::Thinking,
+                    ep,
+                    false,
+                    0,
+                )
+                .unwrap() else {
+                    panic!("expected Direct");
+                };
+                let expected_prefix =
+                    format!("<｜begin▁of▁sentence｜><｜System｜>{want_effort}<｜User｜>hi");
+                assert!(
+                    spans.text().starts_with(&expected_prefix),
+                    "table={table:?} effort={effort:?}: got {:?}",
+                    spans.text()
+                );
+
+                let V41Render::Direct { spans: two, .. } = render_v41(
+                    Cow::Borrowed(&two_turns),
+                    None,
+                    None,
+                    ThinkingMode::Thinking,
+                    ep,
+                    false,
+                    0,
+                )
+                .unwrap() else {
+                    panic!("expected Direct");
+                };
+                assert_eq!(
+                    two.text().matches("Reasoning Effort:").count(),
+                    1,
+                    "table={table:?} effort={effort:?}: effort prefix must appear only at index 0"
+                );
+
+                let V41Render::Direct { spans: chat, .. } = render_v41(
+                    Cow::Borrowed(&single_turn),
+                    None,
+                    None,
+                    ThinkingMode::Chat,
+                    ep,
+                    false,
+                    0,
+                )
+                .unwrap() else {
+                    panic!("expected Direct");
+                };
+                assert!(
+                    !chat.text().contains("Reasoning Effort:"),
+                    "chat mode must not emit effort prefix for table={table:?} effort={effort:?}"
+                );
+            }
+        }
+    }
+
+    fn process_image_messages_reference(
+        mut messages: Vec<Value>,
+    ) -> Result<(Vec<Value>, bool), DsEncodingError> {
+        let mut needs_marked = false;
+        for msg in &mut messages {
+            let content = msg.get("content");
+            validate_no_image_sp_tokens(content, msg.get("reasoning_content"))?;
+            let content_is_text = matches!(content, Some(Value::String(_)));
+            let flattened = match msg.get("content") {
+                Some(Value::Array(parts)) => Some(Value::String(flatten_content_parts(
+                    parts,
+                    &mut needs_marked,
+                )?)),
+                _ => None,
+            };
+            let blocks = match msg.get("content_blocks") {
+                Some(Value::Array(blocks)) => {
+                    needs_marked = true;
+                    Some(process_content_blocks(
+                        msg.get("role").and_then(Value::as_str).unwrap_or(""),
+                        blocks,
+                        &mut needs_marked,
+                    )?)
+                }
+                _ => None,
+            };
+            if let Some(obj) = msg.as_object_mut() {
+                if let Some(text) = flattened {
+                    obj.insert("content".to_string(), text);
+                }
+                if let Some(blocks) = blocks {
+                    if !content_is_text && !blocks.is_empty() {
+                        obj.insert("content".to_string(), Value::String(blocks_text(&blocks)));
+                    }
+                    obj.insert("content_blocks".to_string(), Value::Array(blocks));
+                }
+            }
+        }
+        Ok((messages, needs_marked))
+    }
+
+    #[test]
+    fn process_image_messages_inplace_flatten_precedence_key_order_and_small_object_cutoff() {
+        let keys_of =
+            |v: &Value| -> Vec<String> { v.as_object().unwrap().keys().cloned().collect() };
+
+        let content_cases: [(&str, Option<Value>, bool, bool); 6] = [
+            ("absent", None, false, false),
+            ("string", Some(json!("keep-me")), true, false),
+            ("empty_string", Some(json!("")), true, false),
+            ("null", Some(Value::Null), false, false),
+            ("empty_array", Some(json!([])), false, true),
+            (
+                "non_empty_array",
+                Some(json!([{"type": "text", "text": "from-parts"}])),
+                false,
+                true,
+            ),
+        ];
+        let block_cases: [(&str, Option<Value>, bool, bool); 4] = [
+            ("absent", None, false, false),
+            ("non_array", Some(json!(7)), false, false),
+            ("empty_array", Some(json!([])), true, false),
+            (
+                "non_empty_array",
+                Some(json!([
+                    {"type": "text", "text": "from-blocks"},
+                    {"type": "image", "url": "https://example.invalid/i.png"}
+                ])),
+                true,
+                true,
+            ),
+        ];
+
+        for &(c_name, ref c_val, c_is_str, c_is_arr) in &content_cases {
+            for &(b_name, ref b_val, b_is_arr, b_non_empty) in &block_cases {
+                for outer_len in [SMALL_OBJECT_MAX, SMALL_OBJECT_MAX + 1] {
+                    let mut obj = serde_json::Map::with_capacity(outer_len);
+                    if let Some(cv) = c_val {
+                        obj.insert("content".to_string(), cv.clone());
+                    }
+                    obj.insert("role".to_string(), json!("user"));
+                    if let Some(bv) = b_val {
+                        obj.insert("content_blocks".to_string(), bv.clone());
+                    }
+                    let mut pad_idx = 0usize;
+                    while obj.len() < outer_len {
+                        obj.insert(format!("mp{pad_idx}"), json!(pad_idx));
+                        pad_idx += 1;
+                    }
+                    let input = Value::Object(obj);
+                    let (want_out, want_marked) =
+                        process_image_messages_reference(vec![input.clone()]).unwrap();
+                    let want_keys = keys_of(&want_out[0]);
+
+                    super::super::deepseek_common::SMALL_SCAN_HITS.with(|c| c.set(0));
+                    let ((got_out, got_marked), _lin, got_hash) =
+                        crate::small_map::count_lookups(|| {
+                            process_image_messages(vec![input]).unwrap()
+                        });
+                    let got_scan =
+                        super::super::deepseek_common::SMALL_SCAN_HITS.with(std::cell::Cell::get);
+
+                    assert_eq!(
+                        got_out, want_out,
+                        "object mismatch cell=({c_name}, {b_name}) outer_len={outer_len}"
+                    );
+                    assert_eq!(
+                        keys_of(&got_out[0]),
+                        want_keys,
+                        "key order mismatch cell=({c_name}, {b_name}) outer_len={outer_len}"
+                    );
+                    assert_eq!(
+                        got_marked, want_marked,
+                        "needs_marked mismatch cell=({c_name}, {b_name}) outer_len={outer_len}"
+                    );
+                    if b_non_empty {
+                        assert_eq!(
+                            got_out[0]["content_blocks"][1],
+                            json!({"type": "text", "text": IMAGE}),
+                            "rewritten image block missing cell=({c_name}, {b_name}) outer_len={outer_len}"
+                        );
+                    }
+
+                    let want_scan = usize::from(outer_len <= SMALL_OBJECT_MAX);
+                    let overwrites_content_from_blocks = b_is_arr && !c_is_str && b_non_empty;
+                    let grew_past_cap = outer_len == SMALL_OBJECT_MAX
+                        && c_val.is_none()
+                        && overwrites_content_from_blocks;
+                    let want_hash = if outer_len <= SMALL_OBJECT_MAX {
+                        usize::from(grew_past_cap)
+                    } else {
+                        usize::from(c_is_arr)
+                            + if b_is_arr { 3 } else { 0 }
+                            + usize::from(overwrites_content_from_blocks)
+                    };
+                    assert_eq!(
+                        (got_scan, got_hash),
+                        (want_scan, want_hash),
+                        "lookup gate mismatch cell=({c_name}, {b_name}) outer_len={outer_len}"
+                    );
+                }
+            }
+        }
+
+        let err = process_image_messages(vec![json!({
+            "role": "user",
+            "content": [{"type": "text", "text": IMAGE_PLACEHOLDER}],
+            "content_blocks": [{"type": "image"}]
+        })])
+        .unwrap_err();
+        assert!(
+            matches!(err, DsEncodingError::PlaceholderInText),
+            "content parts error must precede content_blocks error: {err}"
+        );
+
+        let make_padded = |outer_len: usize, part_len: usize| -> Value {
+            let mut part = serde_json::Map::with_capacity(part_len);
+            part.insert("type".to_string(), json!("text"));
+            part.insert("text".to_string(), json!("ok"));
+            for i in 0..(part_len - 2) {
+                part.insert(format!("pp{i}"), json!(i));
+            }
+            let mut msg = serde_json::Map::with_capacity(outer_len);
+            msg.insert(
+                "content".to_string(),
+                Value::Array(vec![Value::Object(part)]),
+            );
+            msg.insert("role".to_string(), json!("user"));
+            for i in 0..(outer_len - 2) {
+                msg.insert(format!("mp{i}"), json!(i));
+            }
+            Value::Object(msg)
+        };
+        for (outer_len, part_len, want_scan, want_lin, want_hash) in [
+            (SMALL_OBJECT_MAX, SMALL_OBJECT_MAX, 1usize, 3usize, 0usize),
+            (SMALL_OBJECT_MAX + 1, SMALL_OBJECT_MAX, 0, 2, 1),
+            (SMALL_OBJECT_MAX, SMALL_OBJECT_MAX + 1, 1, 1, 2),
+            (SMALL_OBJECT_MAX + 1, SMALL_OBJECT_MAX + 1, 0, 0, 3),
+        ] {
+            let msg = make_padded(outer_len, part_len);
+            let want_keys = keys_of(&msg);
+            super::super::deepseek_common::SMALL_SCAN_HITS.with(|c| c.set(0));
+            let ((out, marked), lin, hash) =
+                crate::small_map::count_lookups(|| process_image_messages(vec![msg]).unwrap());
+            let scan = super::super::deepseek_common::SMALL_SCAN_HITS.with(std::cell::Cell::get);
+            assert!(!marked, "text part must not set needs_marked");
+            assert_eq!(out[0]["content"], json!("ok"));
+            assert_eq!(keys_of(&out[0]), want_keys);
+            assert_eq!(
+                (scan, lin, hash),
+                (want_scan, want_lin, want_hash),
+                "part cutoff mismatch outer_len={outer_len} part_len={part_len}"
+            );
+        }
+    }
+
+    #[test]
+    fn image_rewrite_and_process_scans_match_keys_and_cutoff() {
+        let pad_msg = |entries: &[(&str, Value)], total_len: usize| -> Value {
+            let mut m = serde_json::Map::with_capacity(total_len);
+            for (k, v) in entries {
+                m.insert((*k).to_string(), v.clone());
+            }
+            let mut i = 0usize;
+            while m.len() < total_len {
+                m.insert(format!("p{i}"), json!(i));
+                i += 1;
+            }
+            Value::Object(m)
+        };
+
+        for len in [SMALL_OBJECT_MAX, SMALL_OBJECT_MAX + 1] {
+            let want_scan = usize::from(len <= SMALL_OBJECT_MAX);
+            let plain = pad_msg(&[("role", json!("user")), ("content", json!("ok"))], len);
+
+            super::super::deepseek_common::SMALL_SCAN_HITS.with(|c| c.set(0));
+            assert!(
+                !image_messages_need_rewrite(std::slice::from_ref(&plain))
+                    .unwrap()
+                    .0
+            );
+            assert_eq!(
+                super::super::deepseek_common::SMALL_SCAN_HITS.with(std::cell::Cell::get),
+                want_scan,
+                "image_messages_need_rewrite cutoff mismatch len={len}"
+            );
+
+            super::super::deepseek_common::SMALL_SCAN_HITS.with(|c| c.set(0));
+            assert!(!process_image_messages(vec![plain]).unwrap().1);
+            assert_eq!(
+                super::super::deepseek_common::SMALL_SCAN_HITS.with(std::cell::Cell::get),
+                want_scan,
+                "process_image_messages cutoff mismatch len={len}"
+            );
+
+            for (label, key) in [
+                ("content_placeholder", "content"),
+                ("reasoning_placeholder", "reasoning_content"),
+            ] {
+                let bad = pad_msg(
+                    &[("role", json!("user")), (key, json!(IMAGE_PLACEHOLDER))],
+                    len,
+                );
+                assert!(
+                    matches!(
+                        image_messages_need_rewrite(std::slice::from_ref(&bad)),
+                        Err(DsEncodingError::PlaceholderInText)
+                    ),
+                    "image_messages_need_rewrite missed {label} len={len}"
+                );
+                assert!(
+                    matches!(
+                        process_image_messages(vec![bad]),
+                        Err(DsEncodingError::PlaceholderInText)
+                    ),
+                    "process_image_messages missed {label} len={len}"
+                );
+            }
+
+            let with_blocks = pad_msg(
+                &[
+                    ("role", json!("user")),
+                    ("content", json!("keep")),
+                    ("content_blocks", json!([])),
+                ],
+                len,
+            );
+            assert!(
+                image_messages_need_rewrite(std::slice::from_ref(&with_blocks))
+                    .unwrap()
+                    .1,
+                "image_messages_need_rewrite missed content_blocks len={len}"
+            );
+            assert!(
+                process_image_messages(vec![with_blocks]).unwrap().1,
+                "process_image_messages missed content_blocks len={len}"
+            );
+        }
     }
 }
