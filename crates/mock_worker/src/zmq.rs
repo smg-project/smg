@@ -424,8 +424,8 @@ struct Inflight {
     engine: EngineHandOff,
 }
 
-/// FIFO control lane from `serve_until` to the writer: `Admit` is sent before its sink exists, so
-/// it precedes every output batch of that sequence number on `out_rx`.
+/// FIFO control lane to the writer: `serve_until` sends `Admit` before its sink exists (and
+/// `Abort` before `Engine::abort`), and forwarders send `Land` before their first output on `out_rx`.
 enum Control {
     Admit {
         seq: u64,
@@ -507,6 +507,10 @@ impl ForwardSink {
                 message,
             })
             .is_ok()
+    }
+
+    fn land_at(&self, at: Instant) {
+        let _ = self.control_tx.send(Control::Land { seq: self.seq, at });
     }
 
     fn lander(&self) -> impl FnOnce() + Send + 'static {
@@ -1096,13 +1100,15 @@ pub async fn serve_until(
                 let in_flight = InFlight::enter();
                 let hand_over = HandOver::new(add_delay, &unfinished);
                 let lands = matches!(hand_over, HandOver::Now(_)).then_some(read_at);
+                let sink = admitter.admit(&request_id, lands);
+                let land = sink.lander();
                 let scripted = if prefill_on_engine {
                     None
                 } else {
                     match script::take_ids(&cfg, &name, &prompt) {
                         Ok(scripted) => scripted,
                         Err(_) => {
-                            let sink = admitter.admit(&request_id, Some(read_at + add_delay));
+                            sink.land_at(read_at + add_delay);
                             let _ = sink.send(terminal_batch(
                                 engine_index,
                                 request_id,
@@ -1112,8 +1118,6 @@ pub async fn serve_until(
                         }
                     }
                 };
-                let sink = admitter.admit(&request_id, lands);
-                let land = sink.lander();
                 if let Some(answer) = scripted {
                     let answer = answer.cut_to(
                         request
@@ -4237,11 +4241,18 @@ mod tests {
             1,
             "prior abort must not erase same-id retry from OpenRequests"
         );
+        let after_retry = pf_rank.finish_sentinel("pf-after-retry", &prompt).await;
+        assert_only_id(
+            &after_retry,
+            "pf-after-retry",
+            "no second pf-retry terminal",
+        );
 
         let err_index = 4_364;
         let err_name = format!("zmq:{err_index}");
         let mut err_cfg = test_config();
         err_cfg.realistic = false;
+        err_cfg.zmq_add_delay_ms = 20;
         err_cfg.zmq_step_ms = 120;
         let mut err_rank = RawRank::start(err_cfg, err_index).await;
         stated_load::replace(&err_name, Some(serde_json::json!({"token_usage": 0.5})))
@@ -4317,6 +4328,35 @@ mod tests {
                     .iter()
                     .all(|b| b.load.expect("stated load").num_running == 1),
             "delayed canned request counts as open on every output once landed"
+        );
+
+        let err_index = 4_366;
+        let err_name = format!("zmq:{err_index}");
+        let mut err_cfg = test_config();
+        err_cfg.realistic = false;
+        err_cfg.zmq_add_delay_ms = 60_000;
+        let mut err_rank = RawRank::start(err_cfg, err_index).await;
+        stated_load::replace(&err_name, Some(serde_json::json!({"token_usage": 0.25})))
+            .expect("statement")
+            .expect("rank known");
+        let unencodable = Answer::parse(&serde_json::json!({
+            "output_text": "needs tokenizer",
+            "finish_reason": "stop",
+        }))
+        .expect("script");
+        script::enqueue(&err_name, vec![unencodable]).expect("rank");
+        err_rank.add("delayed-err", &prompt, 1).await;
+        let err_batch = err_rank.recv_batch().await;
+        assert_eq!(err_batch.outputs.len(), 1);
+        assert_eq!(err_batch.outputs[0].request_id.as_str(), "delayed-err");
+        assert_eq!(
+            err_batch.outputs[0].finish_reason,
+            Some(EngineCoreFinishReason::Error)
+        );
+        assert_eq!(
+            err_batch.load.expect("stated load").num_running,
+            0,
+            "unstepped script error going out ahead of add_delay has not landed yet"
         );
     }
 
@@ -4395,6 +4435,17 @@ mod tests {
             lands: None,
         });
         let _ = control_tx.send(Control::Land { seq: 3, at: now });
+        assert!(
+            gate.accept(
+                OutMsg::Forwarded {
+                    seq: 3,
+                    message: terminal_batch(0, "retry".into(), EngineCoreFinishReason::Stop),
+                },
+                None,
+            )
+            .is_none(),
+            "stale terminal from aborted seq 3 is dropped while retry seq 4 is live"
+        );
         assert!(gate
             .accept(
                 OutMsg::Forwarded {
@@ -4416,6 +4467,10 @@ mod tests {
             )
             .is_some());
         assert_eq!(open.count(), 1, "retry landed and stayed in OpenRequests");
+        assert!(
+            gate.live.by_seq.is_empty() && gate.live.by_id.is_empty(),
+            "retry seq 4 retired on its terminal"
+        );
     }
 
     #[test]
