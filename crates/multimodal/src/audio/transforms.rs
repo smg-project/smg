@@ -6342,6 +6342,8 @@ mod tests {
                 }
             };
 
+            const TAP_MAX: i64 = (1_i64 << 62) - 1;
+            const TAP_MIN: i64 = -(1_i64 << 62) + (1_i64 << 31);
             for orig_freq in [1_usize, 2] {
                 run_case(
                     orig_freq,
@@ -6467,8 +6469,6 @@ mod tests {
                 }
 
                 // Extreme 4,095/4,096-tap inputs hitting +/-(2^63 - 2^32) in 4- and 8-output lanes.
-                const TAP_MAX: i64 = (1_i64 << 62) - 1;
-                const TAP_MIN: i64 = -(1_i64 << 62) + (1_i64 << 31);
                 for blocks in [4_usize, 8] {
                     for (raw_len, want_lanes) in [
                         (
@@ -6562,7 +6562,6 @@ mod tests {
                 );
             }
 
-            const TAP_MAX: i64 = (1_i64 << 62) - 1;
             let over_len = MAX_RESAMPLE_KERNEL_LEN + 1;
             let over_kernel = pack_exact_kernel_limbs(
                 PolyphaseKernel {
