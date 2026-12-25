@@ -6247,25 +6247,13 @@ pub(crate) mod tests {
             out
         };
 
-        let make_rgb = |w: usize, h: usize, seed: u32| -> Vec<u8> {
-            let mut s = seed.wrapping_mul(0x9e37_79b9) ^ 0xa5a5_5a5a;
-            (0..w * h * 3)
-                .map(|_| {
-                    s ^= s << 13;
-                    s ^= s >> 17;
-                    s ^= s << 5;
-                    (s >> 24) as u8
-                })
-                .collect()
-        };
-
         for (merge, pc, pr, start, count) in [
             (1usize, 1usize, 1usize, 0usize, 1usize),
             (2, 1, 1, 0, 1),
             (2, 3, 2, 1, 5),
         ] {
             let (w14, h14) = (pc * merge * 14, pr * merge * 14);
-            let raw14 = make_rgb(w14, h14, (w14 * 31 + h14) as u32);
+            let raw14 = lcg_bytes(w14 * h14 * 3, (w14 * 31 + h14) as u32);
             let want_14_2 = scalar_ref(&raw14, w14, 14, merge, 2, pc, start, count);
             for use_twin in [true, false] {
                 let mut got = vec![0xA5u8; want_14_2.len()];
@@ -6320,7 +6308,7 @@ pub(crate) mod tests {
             );
 
             let (w16, h16) = (pc * merge * 16, pr * merge * 16);
-            let raw16 = make_rgb(w16, h16, (w16 * 17 + h16) as u32);
+            let raw16 = lcg_bytes(w16 * h16 * 3, (w16 * 17 + h16) as u32);
             let want_16_2 = scalar_ref(&raw16, w16, 16, merge, 2, pc, start, count);
             for use_twin in [true, false] {
                 let mut got = vec![0xA5u8; want_16_2.len()];
@@ -6363,7 +6351,7 @@ pub(crate) mod tests {
             );
         }
 
-        let raw14 = make_rgb(14, 14, 71);
+        let raw14 = lcg_bytes(14 * 14 * 3, 71);
         let mut untouched = vec![0xA5u8; 14 * 14 * 3 * 2 * 4];
         let before = patch_grid_probe::f32_count();
         let ran = patch_grid_probe::without_avx2(|| {

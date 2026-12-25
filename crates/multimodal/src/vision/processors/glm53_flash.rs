@@ -3884,32 +3884,27 @@ mod tests {
         let writer = WireWriter::new(&proc.pixels.norm, EncoderDtype::Float32).unwrap();
         static F32_STATS: WireBandStats = WireBandStats::new();
 
-        for (w, h, tasks) in [
-            (28u32, 28u32, 1usize),
-            (112, 112, 1),
-            (112, 112, 4),
-            (336, 252, 8),
-            (756, 924, 1),
-            (757, 896, 1),
-            (784, 896, 1),
-            (29, 29, 1),
-            (225, 197, 1),
-            (225, 197, 4),
-            (330, 250, 8),
-            (1569, 896, 4),
-            (1568, 897, 4),
-            (1990, 10, 8),
-            (10, 1990, 8),
+        for (w, h, tasks, expect_blocks, expect_calls, expect_twin) in [
+            (28u32, 28u32, 1usize, 1usize, 1usize, true),
+            (112, 112, 1, 16, 1, true),
+            (112, 112, 4, 16, 4, true),
+            (336, 252, 8, 108, 8, true),
+            (756, 924, 1, 891, 1, true),
+            (757, 896, 1, 864, 32, false),
+            (784, 896, 1, 896, 1, false),
+            (29, 29, 1, 1, 1, true),
+            (225, 197, 1, 56, 7, true),
+            (225, 197, 4, 56, 7, true),
+            (330, 250, 8, 88, 13, true),
+            (1569, 896, 4, 1792, 32, false),
+            (1568, 897, 4, 1792, 35, false),
+            (1990, 10, 8, 0, 0, true),
+            (10, 1990, 8, 0, 0, true),
         ] {
             let image = crate::test_support::lcg_rgb_image(w, h, w.wrapping_mul(29) ^ h);
             let (params, geometry) = proc.image_geometry(w, h).unwrap();
             assert_eq!(geometry.content, (h as usize, w as usize), "{w}x{h}");
             let (grid_h, grid_w) = params.patch_grid(geometry);
-            let (block_rows, block_cols) = (grid_h / params.merge, grid_w / params.merge);
-            let merged_patch = params.merge * params.patch;
-            let full_br = (geometry.content.0 / merged_patch).min(block_rows);
-            let full_bc = (geometry.content.1 / merged_patch).min(block_cols);
-            let has_full = full_br > 0 && full_bc > 0;
             let len = grid_h * grid_w * params.features() * writer.element_size();
             let rgb = image.as_rgb8().unwrap().as_raw();
 
@@ -3966,49 +3961,12 @@ mod tests {
                     &format!("GLM f32 twin mismatch {w}x{h} tasks={tasks} ch={idx}"),
                 );
             }
-            let expect_fused_blocks = if can_dispatch && has_full {
-                full_br * full_bc
-            } else {
-                0
-            };
+            let expect_fused_blocks = expect_blocks * usize::from(can_dispatch);
+            let expect_calls = expect_calls * usize::from(can_dispatch);
             assert_eq!(
                 snap.fused_blocks, expect_fused_blocks,
                 "GLM f32 fused blocks {w}x{h} tasks={tasks}"
             );
-            let expect_calls = if !can_dispatch || !has_full {
-                0
-            } else if tasks <= 1 {
-                if full_br == block_rows && full_bc == block_cols {
-                    1
-                } else {
-                    full_br
-                }
-            } else {
-                let blocks = block_rows * block_cols;
-                let band_blocks = block_band_size(blocks, tasks);
-                if full_br == block_rows && full_bc == block_cols {
-                    blocks.div_ceil(band_blocks)
-                } else {
-                    let mut calls = 0usize;
-                    let mut start = 0usize;
-                    while start < blocks {
-                        let mut rem = (blocks - start).min(band_blocks);
-                        let mut br = start / block_cols;
-                        let mut c0 = start % block_cols;
-                        while rem > 0 && br < full_br {
-                            let seg = (block_cols - c0).min(rem);
-                            if c0 < (c0 + seg).min(full_bc) {
-                                calls += 1;
-                            }
-                            rem -= seg;
-                            br += 1;
-                            c0 = 0;
-                        }
-                        start += band_blocks;
-                    }
-                    calls
-                }
-            };
             assert_eq!(
                 snap.fused_calls, expect_calls,
                 "GLM f32 fused calls {w}x{h} tasks={tasks}"
@@ -4018,7 +3976,6 @@ mod tests {
                     probe_calls, expect_calls,
                     "GLM f32 probe calls {w}x{h} tasks=1"
                 );
-                let expect_twin = len <= F32_TWIN_MAX_WIRE_BYTES;
                 assert_eq!(
                     twin_calls,
                     if expect_twin { expect_calls } else { 0 },
@@ -4046,11 +4003,11 @@ mod tests {
             }
         }
 
-        for (label, merge, w, h) in [
-            ("merge1_14x14", 1usize, 14u32, 14u32),
-            ("merge1_45x31", 1, 45, 31),
-            ("merge3_42x42", 3, 42, 42),
-            ("merge3_45x43", 3, 45, 43),
+        for (label, merge, w, h, expect_calls) in [
+            ("merge1_14x14", 1usize, 14u32, 14u32, 1usize),
+            ("merge1_45x31", 1, 45, 31, 2),
+            ("merge3_42x42", 3, 42, 42, 1),
+            ("merge3_45x43", 3, 45, 43, 1),
         ] {
             let mcfg = PreProcessorConfig::from_json(&format!(
                 r#"{{"do_resize":true,"patch_size":14,"merge_size":{merge},"temporal_patch_size":2,"patch_expand_factor":1,"min_pixels":1,"max_pixels":4194304}}"#
@@ -4076,7 +4033,11 @@ mod tests {
                 (patch_grid_probe::f32_count() - before, out)
             });
             assert_same_bytes(&got, &want, &format!("GLM f32 {label} parity"));
-            assert_eq!(calls > 0, can_dispatch, "GLM f32 {label} dispatch");
+            assert_eq!(
+                calls,
+                expect_calls * usize::from(can_dispatch),
+                "GLM f32 {label} dispatch"
+            );
         }
 
         let small = crate::test_support::lcg_rgb_image(112, 112, 43);
