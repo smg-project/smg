@@ -1,0 +1,814 @@
+{
+  "schema_version": 1,
+  "issue": "https://github.com/smg-project/smg/issues/14044",
+  "description": "Reproducible speech replay manifest for SMG Realtime HTTP baseline evaluation (vLLM 0.35.0, SGLang 0.5.23, OpenAI SDK contract).",
+  "frame_ms": 20.0,
+  "speed": 1.0,
+  "normalization": {
+    "strip_asr_tags": "regex (?i)language\\s+[^<]*<asr_text>; replaced with space between non-whitespace non-CJK chars",
+    "unicode": "NFKC + casefold",
+    "apostrophes": "removed strictly between word characters",
+    "punctuation_symbols": "Unicode categories P* and S* replaced with space",
+    "wer_whitespace": "collapsed to single space",
+    "cer_whitespace": "removed (used for zh, ja)"
+  },
+  "resampling_verification": [
+    {
+      "name": "mary_8s_24k",
+      "src_rate": 16000,
+      "dst_rate": 24000,
+      "method": "scipy.signal.resample_poly(up=3, down=2, float64/32768)",
+      "src_samples": 128000,
+      "dst_samples": 192000,
+      "rt_samples": 128000,
+      "src_wav_sha256": "1a16b29ebfc8fb0f1e13588e6ff1d5217b51c4f05ee075f7b644a0ab739abb49",
+      "src_pcm_sha256": "de69128cb65571aade97c4160411fef5075baaebc508df3f180ae2ae1cf97f44",
+      "dst_wav_sha256": "1af12810c2587154be94f65724e32c3403b469c392a3f938992a7377fbb04070",
+      "dst_pcm_sha256": "222922ffbe0b8bc99e16a359e8e74a330cb0fdde47dd44a1a9529beebed07ef6",
+      "sig_rms_int16": 3317.161,
+      "err_rms_int16": 6.0909,
+      "roundtrip_snr_db": 54.72,
+      "roundtrip_interior_snr_db": 55.0,
+      "max_abs_diff_int16": 316,
+      "max_abs_diff_norm": 0.009644,
+      "duration_delta_ms": 0.0
+    },
+    {
+      "name": "libri_row0_24k",
+      "src_rate": 16000,
+      "dst_rate": 24000,
+      "method": "scipy.signal.resample_poly(up=3, down=2, float64/32768)",
+      "src_samples": 56080,
+      "dst_samples": 84120,
+      "rt_samples": 56080,
+      "src_wav_sha256": "103c3f15eb3715ebc6243d142244128a3ac39b6bfae315baa6b8dc4a8be14aa8",
+      "src_pcm_sha256": "9afaada0c1b445dae8a3baae5bbaffdcedbd2c09eb66b86720b8045c854feefc",
+      "dst_wav_sha256": "3ab09f5e6484f0d3b62f858132ff610e46d352111bf37f2c3c9916e36684392a",
+      "dst_pcm_sha256": "a96a398c8a629879b289c9303abdbef271b307ff2ad96e478cbf8e543af0ac5c",
+      "sig_rms_int16": 962.1256,
+      "err_rms_int16": 6.6377,
+      "roundtrip_snr_db": 43.22,
+      "roundtrip_interior_snr_db": 43.22,
+      "max_abs_diff_int16": 96,
+      "max_abs_diff_norm": 0.00293,
+      "duration_delta_ms": 0.0
+    },
+    {
+      "name": "libri_row2_24k",
+      "src_rate": 16000,
+      "dst_rate": 24000,
+      "method": "scipy.signal.resample_poly(up=3, down=2, float64/32768)",
+      "src_samples": 80400,
+      "dst_samples": 120600,
+      "rt_samples": 80400,
+      "src_wav_sha256": "ca418189ed1db4ce1bf5e6940d51a9ce870d4d52f3ef9019ccdbb2189d1a0a9c",
+      "src_pcm_sha256": "c1dc485dadd09765e336fc5d29a99f97a81aa2de6678ae86bc191b873cf05828",
+      "dst_wav_sha256": "a9ea2565919b3e419d9b94ec230a309dfb69eb708c1c0d88187a2b8a1001c489",
+      "dst_pcm_sha256": "0b39bdcd07f4f65f584b239441e04271a78de928e98a3678431dc17e610c7af1",
+      "sig_rms_int16": 1254.4498,
+      "err_rms_int16": 4.5895,
+      "roundtrip_snr_db": 48.73,
+      "roundtrip_interior_snr_db": 48.73,
+      "max_abs_diff_int16": 74,
+      "max_abs_diff_norm": 0.002258,
+      "duration_delta_ms": 0.0
+    }
+  ],
+  "clips": [
+    {
+      "id": "mary_8s",
+      "category": "fixture",
+      "language": "en",
+      "metric": null,
+      "reference_text": null,
+      "license": "Public domain / Apache-2.0 (existing repo fixture)",
+      "notes": "Existing repo fixture (vintage 1927 Thomas Edison phonograph intro: 'The first words I spoke in the original phonograph...'). Kept unlabeled for parity/latency checks per test_realtime_local.py.",
+      "source": {
+        "kind": "repo_fixture",
+        "path": "e2e_test/realtime/fixtures/mary_had_lamb_16k.wav"
+      },
+      "filename": "mary_8s_16k.wav",
+      "sample_rate": 16000,
+      "channels": 1,
+      "encoding": "pcm_s16le",
+      "samples": 128000,
+      "duration_s": 8.0,
+      "wav_sha256": "1a16b29ebfc8fb0f1e13588e6ff1d5217b51c4f05ee075f7b644a0ab739abb49",
+      "pcm_sha256": "de69128cb65571aade97c4160411fef5075baaebc508df3f180ae2ae1cf97f44"
+    },
+    {
+      "id": "mary_8s_24k",
+      "category": "resampling",
+      "language": "en",
+      "metric": null,
+      "reference_text": null,
+      "license": "Public domain / Apache-2.0 (derived from mary_8s)",
+      "notes": "Deterministic 16 kHz -> 24 kHz resample of mary_8s via scipy.signal.resample_poly(up=3, down=2, float64/32768).",
+      "source": {
+        "kind": "resample_poly",
+        "parent_id": "mary_8s",
+        "up": 3,
+        "down": 2
+      },
+      "filename": "mary_8s_24k.wav",
+      "sample_rate": 24000,
+      "channels": 1,
+      "encoding": "pcm_s16le",
+      "samples": 192000,
+      "duration_s": 8.0,
+      "wav_sha256": "1af12810c2587154be94f65724e32c3403b469c392a3f938992a7377fbb04070",
+      "pcm_sha256": "222922ffbe0b8bc99e16a359e8e74a330cb0fdde47dd44a1a9529beebed07ef6"
+    },
+    {
+      "id": "short_tail_0p8s",
+      "category": "edge_tail",
+      "language": "en",
+      "metric": null,
+      "reference_text": null,
+      "license": "Public domain / Apache-2.0 (derived from mary_8s)",
+      "notes": "Final 0.8 s (12,800 samples) of mary_8s; sub-chunk clip below both vLLM (5 s) and SGLang (2 s) chunk thresholds.",
+      "source": {
+        "kind": "slice",
+        "parent_id": "mary_8s",
+        "start_sample": 115200,
+        "end_sample": 128000
+      },
+      "filename": "short_tail_0p8s_16k.wav",
+      "sample_rate": 16000,
+      "channels": 1,
+      "encoding": "pcm_s16le",
+      "samples": 12800,
+      "duration_s": 0.8,
+      "wav_sha256": "f913ca04c8f710c541b1e639f01863907b16219d94503e40a44510356290fb44",
+      "pcm_sha256": "93eb4c4e567362855d60e10c04a33b9e0f743f2580ecce5e6a3c4754b8e12a6c"
+    },
+    {
+      "id": "mary_pause_10s",
+      "category": "edge_pause",
+      "language": "en",
+      "metric": null,
+      "reference_text": null,
+      "license": "Public domain / Apache-2.0 (derived from mary_8s)",
+      "notes": "mary_8s split at 3.3 s (low-energy dip, sample 52,800) with 2.0 s (32,000 samples) of digital silence inserted.",
+      "source": {
+        "kind": "insert_silence",
+        "parent_id": "mary_8s",
+        "at_sample": 52800,
+        "silence_samples": 32000
+      },
+      "filename": "mary_pause_10s_16k.wav",
+      "sample_rate": 16000,
+      "channels": 1,
+      "encoding": "pcm_s16le",
+      "samples": 160000,
+      "duration_s": 10.0,
+      "wav_sha256": "2165bdf1d2ed4482fed0997fecdc64d238cb90a7b0453b050bf4e19667d608e5",
+      "pcm_sha256": "27615bf196b7ddada545d3c60da285c339691d421dc1f31024fd99cbf5dc588b"
+    },
+    {
+      "id": "silence_3s",
+      "category": "edge_silence",
+      "language": null,
+      "metric": "wer",
+      "reference_text": "",
+      "license": "CC0-1.0 (synthetic zeros)",
+      "notes": "3.0 s of pure digital silence (48,000 zero PCM16 samples) to detect silence hallucinations or empty-transcript errors.",
+      "source": {
+        "kind": "silence",
+        "num_samples": 48000
+      },
+      "filename": "silence_3s_16k.wav",
+      "sample_rate": 16000,
+      "channels": 1,
+      "encoding": "pcm_s16le",
+      "samples": 48000,
+      "duration_s": 3.0,
+      "wav_sha256": "d303811b8c84619667cd0501342f84ec6cbe69f7aa3856dcf52fabda374c92b8",
+      "pcm_sha256": "55873fecc61a79e87ca550c7072e38ccdd7ecb600ace286fe4717952a97c42b0"
+    },
+    {
+      "id": "libri_row0",
+      "category": "core_turn",
+      "language": "en",
+      "metric": "wer",
+      "reference_text": "CONCORD RETURNED TO ITS PLACE AMIDST THE TENTS",
+      "license": "CC-BY-4.0",
+      "notes": "LibriSpeech test.clean utterance 6930-75918-0000 (row 0, non-20ms-aligned: 175*320 + 80 samples). Turn 1 of two_turn.",
+      "source": {
+        "kind": "hf_parquet",
+        "dataset": "openslr/librispeech_asr",
+        "revision": "71cacbfb7e2354c4226d01e70d77d5fca3d04ba1",
+        "file": "all/test.clean/0000.parquet",
+        "row": 0,
+        "utterance_id": "6930-75918-0000",
+        "encoding": "flac_int16",
+        "source_audio_sha256": "9ce35224156f071ab58eb7feb8a5ceae600f6f9f353da2a6cbf797b6b1ac8a23"
+      },
+      "filename": "libri_row0_16k.wav",
+      "sample_rate": 16000,
+      "channels": 1,
+      "encoding": "pcm_s16le",
+      "samples": 56080,
+      "duration_s": 3.505,
+      "wav_sha256": "103c3f15eb3715ebc6243d142244128a3ac39b6bfae315baa6b8dc4a8be14aa8",
+      "pcm_sha256": "9afaada0c1b445dae8a3baae5bbaffdcedbd2c09eb66b86720b8045c854feefc"
+    },
+    {
+      "id": "libri_row0_24k",
+      "category": "resampling",
+      "language": "en",
+      "metric": "wer",
+      "reference_text": "CONCORD RETURNED TO ITS PLACE AMIDST THE TENTS",
+      "license": "CC-BY-4.0 (derived from libri_row0)",
+      "notes": "Deterministic 16 kHz -> 24 kHz resample of libri_row0 for labeled 16k vs 24k parity and SDK testing.",
+      "source": {
+        "kind": "resample_poly",
+        "parent_id": "libri_row0",
+        "up": 3,
+        "down": 2
+      },
+      "filename": "libri_row0_24k.wav",
+      "sample_rate": 24000,
+      "channels": 1,
+      "encoding": "pcm_s16le",
+      "samples": 84120,
+      "duration_s": 3.505,
+      "wav_sha256": "3ab09f5e6484f0d3b62f858132ff610e46d352111bf37f2c3c9916e36684392a",
+      "pcm_sha256": "a96a398c8a629879b289c9303abdbef271b307ff2ad96e478cbf8e543af0ac5c"
+    },
+    {
+      "id": "libri_row1_long",
+      "category": "core_long",
+      "language": "en",
+      "metric": "wer",
+      "reference_text": "THE ENGLISH FORWARDED TO THE FRENCH BASKETS OF FLOWERS OF WHICH THEY HAD MADE A PLENTIFUL PROVISION TO GREET THE ARRIVAL OF THE YOUNG PRINCESS THE FRENCH IN RETURN INVITED THE ENGLISH TO A SUPPER WHICH WAS TO BE GIVEN THE NEXT DAY",
+      "license": "CC-BY-4.0",
+      "notes": "LibriSpeech test.clean utterance 6930-75918-0001 (row 1, 14.225 s > 12 s speech-rich clip, 0.225 s non-20ms-aligned tail past SGLang's 14 s chunk boundary).",
+      "source": {
+        "kind": "hf_parquet",
+        "dataset": "openslr/librispeech_asr",
+        "revision": "71cacbfb7e2354c4226d01e70d77d5fca3d04ba1",
+        "file": "all/test.clean/0000.parquet",
+        "row": 1,
+        "utterance_id": "6930-75918-0001",
+        "encoding": "flac_int16",
+        "source_audio_sha256": "3dfad7eb0793eddd5040d04f1f2f3046ceeee39e0ec461794856a350e1bd728e"
+      },
+      "filename": "libri_row1_16k.wav",
+      "sample_rate": 16000,
+      "channels": 1,
+      "encoding": "pcm_s16le",
+      "samples": 227600,
+      "duration_s": 14.225,
+      "wav_sha256": "7a0c28ad2cca523cd7e7d72e360a3f314eeb905688358dbf6f150c0a87b87f76",
+      "pcm_sha256": "17c61fa5b0acb16c000ef5a9cc2458eeac30a79df621df259f8bc5519452a81a"
+    },
+    {
+      "id": "libri_row2",
+      "category": "core_turn",
+      "language": "en",
+      "metric": "wer",
+      "reference_text": "CONGRATULATIONS WERE POURED IN UPON THE PRINCESS EVERYWHERE DURING HER JOURNEY",
+      "license": "CC-BY-4.0",
+      "notes": "LibriSpeech test.clean utterance 6930-75918-0002 (row 2, 5.025 s, tiny 25 ms non-aligned tail past vLLM's 5 s segment boundary). Turn 2 of two_turn.",
+      "source": {
+        "kind": "hf_parquet",
+        "dataset": "openslr/librispeech_asr",
+        "revision": "71cacbfb7e2354c4226d01e70d77d5fca3d04ba1",
+        "file": "all/test.clean/0000.parquet",
+        "row": 2,
+        "utterance_id": "6930-75918-0002",
+        "encoding": "flac_int16",
+        "source_audio_sha256": "74ecfd628f49dca71995972c075fcc9904df804d49a4eb5b11fb712b3584f789"
+      },
+      "filename": "libri_row2_16k.wav",
+      "sample_rate": 16000,
+      "channels": 1,
+      "encoding": "pcm_s16le",
+      "samples": 80400,
+      "duration_s": 5.025,
+      "wav_sha256": "ca418189ed1db4ce1bf5e6940d51a9ce870d4d52f3ef9019ccdbb2189d1a0a9c",
+      "pcm_sha256": "c1dc485dadd09765e336fc5d29a99f97a81aa2de6678ae86bc191b873cf05828"
+    },
+    {
+      "id": "libri_row2_24k",
+      "category": "resampling",
+      "language": "en",
+      "metric": "wer",
+      "reference_text": "CONGRATULATIONS WERE POURED IN UPON THE PRINCESS EVERYWHERE DURING HER JOURNEY",
+      "license": "CC-BY-4.0 (derived from libri_row2)",
+      "notes": "Deterministic 16 kHz -> 24 kHz resample of libri_row2 for SDK two-turn 24 kHz testing.",
+      "source": {
+        "kind": "resample_poly",
+        "parent_id": "libri_row2",
+        "up": 3,
+        "down": 2
+      },
+      "filename": "libri_row2_24k.wav",
+      "sample_rate": 24000,
+      "channels": 1,
+      "encoding": "pcm_s16le",
+      "samples": 120600,
+      "duration_s": 5.025,
+      "wav_sha256": "a9ea2565919b3e419d9b94ec230a309dfb69eb708c1c0d88187a2b8a1001c489",
+      "pcm_sha256": "0b39bdcd07f4f65f584b239441e04271a78de928e98a3678431dc17e610c7af1"
+    },
+    {
+      "id": "fleurs_en_1728",
+      "category": "multilingual_en",
+      "language": "en",
+      "metric": "wer",
+      "reference_text": "The cabbage juice changes color depending on how acidic or basic (alkaline) the chemical is.",
+      "license": "CC-BY-4.0",
+      "notes": "Google FLEURS en_us test row 3 (sentence id 1728), float32 WAV quantized to PCM16 via round(x*32767).",
+      "source": {
+        "kind": "hf_parquet",
+        "dataset": "google/fleurs",
+        "revision": "70bb2e84b976b7e960aa89f1c648e09c59f894dd",
+        "file": "parquet-data/en_us/test-00000-of-00001.parquet",
+        "row": 3,
+        "utterance_id": "1728",
+        "encoding": "wav_f32_to_int16"
+      },
+      "filename": "fleurs_en_us_id1728_16k.wav",
+      "sample_rate": 16000,
+      "channels": 1,
+      "encoding": "pcm_s16le",
+      "samples": 92160,
+      "duration_s": 5.76,
+      "wav_sha256": "defa7713ad42e8c7047e2880adbf165874e2e2d1359b187d6c2fb972e23a0c49",
+      "pcm_sha256": "13c409b7841ce4661227ee56753242830f34460fbdc4c63f2c69b4c98aa50c5b"
+    },
+    {
+      "id": "fleurs_en_1972",
+      "category": "multilingual_en",
+      "language": "en",
+      "metric": "wer",
+      "reference_text": "Many people don't think about them as dinosaurs because they have feathers and can fly.",
+      "license": "CC-BY-4.0",
+      "notes": "Google FLEURS en_us test row 4 (sentence id 1972), float32 WAV quantized to PCM16 via round(x*32767).",
+      "source": {
+        "kind": "hf_parquet",
+        "dataset": "google/fleurs",
+        "revision": "70bb2e84b976b7e960aa89f1c648e09c59f894dd",
+        "file": "parquet-data/en_us/test-00000-of-00001.parquet",
+        "row": 4,
+        "utterance_id": "1972",
+        "encoding": "wav_f32_to_int16"
+      },
+      "filename": "fleurs_en_us_id1972_16k.wav",
+      "sample_rate": 16000,
+      "channels": 1,
+      "encoding": "pcm_s16le",
+      "samples": 69120,
+      "duration_s": 4.32,
+      "wav_sha256": "c78892756d631b4ccaf75ea9ecaf758510ca21b95e46e46bbad6a2a78682c0af",
+      "pcm_sha256": "2eaebfd1c27bee710826bef32d4a019060d58df4e1ccfd69e248614bdb5111aa"
+    },
+    {
+      "id": "fleurs_en_1914",
+      "category": "multilingual_en",
+      "language": "en",
+      "metric": "wer",
+      "reference_text": "Twentieth century research has shown that there are two pools of genetic variation: hidden and expressed.",
+      "license": "CC-BY-4.0",
+      "notes": "Google FLEURS en_us test row 7 (sentence id 1914), float32 WAV quantized to PCM16 via round(x*32767).",
+      "source": {
+        "kind": "hf_parquet",
+        "dataset": "google/fleurs",
+        "revision": "70bb2e84b976b7e960aa89f1c648e09c59f894dd",
+        "file": "parquet-data/en_us/test-00000-of-00001.parquet",
+        "row": 7,
+        "utterance_id": "1914",
+        "encoding": "wav_f32_to_int16"
+      },
+      "filename": "fleurs_en_us_id1914_16k.wav",
+      "sample_rate": 16000,
+      "channels": 1,
+      "encoding": "pcm_s16le",
+      "samples": 111360,
+      "duration_s": 6.96,
+      "wav_sha256": "fa917f96fdb43be5739f24ce1a0db2ab1b99baebfa0ff1f5aa15627e46b4cd19",
+      "pcm_sha256": "05ccabc284806ab9752dbaf0705139a448994d9e39d9a2fa6d3936cca89d2e0e"
+    },
+    {
+      "id": "fleurs_zh_1965",
+      "category": "multilingual_zh",
+      "language": "zh",
+      "metric": "cer",
+      "reference_text": "这里几乎都是沙滩，游泳很安全，大部分地方都有新西兰圣诞树的树荫。",
+      "license": "CC-BY-4.0",
+      "notes": "Google FLEURS cmn_hans_cn test row 9 (sentence id 1965), float32 WAV quantized to PCM16 via round(x*32767).",
+      "source": {
+        "kind": "hf_parquet",
+        "dataset": "google/fleurs",
+        "revision": "70bb2e84b976b7e960aa89f1c648e09c59f894dd",
+        "file": "parquet-data/cmn_hans_cn/test-00000-of-00001.parquet",
+        "row": 9,
+        "utterance_id": "1965",
+        "encoding": "wav_f32_to_int16"
+      },
+      "filename": "fleurs_cmn_hans_cn_id1965_16k.wav",
+      "sample_rate": 16000,
+      "channels": 1,
+      "encoding": "pcm_s16le",
+      "samples": 109440,
+      "duration_s": 6.84,
+      "wav_sha256": "9ecf583ca2b956d4f4d5f4e8aea78f7146fb8f0debd32b1adac98206632628e5",
+      "pcm_sha256": "297cb16606d034fa0f85f928b1928a31f626558fdbb7560fb7e735aec5ed0100"
+    },
+    {
+      "id": "fleurs_zh_1953",
+      "category": "multilingual_zh",
+      "language": "zh",
+      "metric": "cer",
+      "reference_text": "他随后被转送到剑桥的阿登布鲁克医院。",
+      "license": "CC-BY-4.0",
+      "notes": "Google FLEURS cmn_hans_cn test row 11 (sentence id 1953), float32 WAV quantized to PCM16 via round(x*32767).",
+      "source": {
+        "kind": "hf_parquet",
+        "dataset": "google/fleurs",
+        "revision": "70bb2e84b976b7e960aa89f1c648e09c59f894dd",
+        "file": "parquet-data/cmn_hans_cn/test-00000-of-00001.parquet",
+        "row": 11,
+        "utterance_id": "1953",
+        "encoding": "wav_f32_to_int16"
+      },
+      "filename": "fleurs_cmn_hans_cn_id1953_16k.wav",
+      "sample_rate": 16000,
+      "channels": 1,
+      "encoding": "pcm_s16le",
+      "samples": 80640,
+      "duration_s": 5.04,
+      "wav_sha256": "deea0150a5dd13fa4d3f41eb530e25fb272e382c062de98f4baed9d404dedc4f",
+      "pcm_sha256": "5df6d082d540d122544971d35fedaaaee3efcf178d8700933c1dae42a2396cf1"
+    },
+    {
+      "id": "fleurs_zh_1830",
+      "category": "multilingual_zh",
+      "language": "zh",
+      "metric": "cer",
+      "reference_text": "执政党西南非洲人民组织 (SWAPO) 也在议会选举中保持了多数席位。",
+      "license": "CC-BY-4.0",
+      "notes": "Google FLEURS cmn_hans_cn test row 12 (sentence id 1830), float32 WAV quantized to PCM16 via round(x*32767).",
+      "source": {
+        "kind": "hf_parquet",
+        "dataset": "google/fleurs",
+        "revision": "70bb2e84b976b7e960aa89f1c648e09c59f894dd",
+        "file": "parquet-data/cmn_hans_cn/test-00000-of-00001.parquet",
+        "row": 12,
+        "utterance_id": "1830",
+        "encoding": "wav_f32_to_int16"
+      },
+      "filename": "fleurs_cmn_hans_cn_id1830_16k.wav",
+      "sample_rate": 16000,
+      "channels": 1,
+      "encoding": "pcm_s16le",
+      "samples": 101760,
+      "duration_s": 6.36,
+      "wav_sha256": "2bbfb31a41561c012d75916d26ecf286d63d4a0794fedca1c4695c5d844f105f",
+      "pcm_sha256": "f919241956f822fcafbd3e8e6e74eea7046e36112a64c87927a979e46c0bf367"
+    },
+    {
+      "id": "fleurs_es_1747",
+      "category": "multilingual_es",
+      "language": "es",
+      "metric": "wer",
+      "reference_text": "Los luchadores compañeros de Luna también le rindieron homenaje.",
+      "license": "CC-BY-4.0",
+      "notes": "Google FLEURS es_419 test row 28 (sentence id 1747), float32 WAV quantized to PCM16 via round(x*32767).",
+      "source": {
+        "kind": "hf_parquet",
+        "dataset": "google/fleurs",
+        "revision": "70bb2e84b976b7e960aa89f1c648e09c59f894dd",
+        "file": "parquet-data/es_419/test-00000-of-00001.parquet",
+        "row": 28,
+        "utterance_id": "1747",
+        "encoding": "wav_f32_to_int16"
+      },
+      "filename": "fleurs_es_419_id1747_16k.wav",
+      "sample_rate": 16000,
+      "channels": 1,
+      "encoding": "pcm_s16le",
+      "samples": 99840,
+      "duration_s": 6.24,
+      "wav_sha256": "ae952f2f62799b49cf29ac3ef433630b71ff5cd96e4294aa7c1f39efd47b93a9",
+      "pcm_sha256": "9eb0d1d8df446b9e69256a0ed442dbe4bab7be71ea29ccba16a563bcabd0cf33"
+    },
+    {
+      "id": "fleurs_es_1879",
+      "category": "multilingual_es",
+      "language": "es",
+      "metric": "wer",
+      "reference_text": "Solo queda preguntarse qué será del teclado cuando surja algo más nuevo.",
+      "license": "CC-BY-4.0",
+      "notes": "Google FLEURS es_419 test row 34 (sentence id 1879), float32 WAV quantized to PCM16 via round(x*32767).",
+      "source": {
+        "kind": "hf_parquet",
+        "dataset": "google/fleurs",
+        "revision": "70bb2e84b976b7e960aa89f1c648e09c59f894dd",
+        "file": "parquet-data/es_419/test-00000-of-00001.parquet",
+        "row": 34,
+        "utterance_id": "1879",
+        "encoding": "wav_f32_to_int16"
+      },
+      "filename": "fleurs_es_419_id1879_16k.wav",
+      "sample_rate": 16000,
+      "channels": 1,
+      "encoding": "pcm_s16le",
+      "samples": 91200,
+      "duration_s": 5.7,
+      "wav_sha256": "796babaa52f3bcbcde8dd8cfa210a79a40a24057648629253848887cbb08b544",
+      "pcm_sha256": "6153ff494cde8e635fc8af7d86bae99535206b7065b285e0eddbe4b63d8b5064"
+    },
+    {
+      "id": "fleurs_es_1839",
+      "category": "multilingual_es",
+      "language": "es",
+      "metric": "wer",
+      "reference_text": "Imagínese la pista de esquí como una ruta de senderismo.",
+      "license": "CC-BY-4.0",
+      "notes": "Google FLEURS es_419 test row 44 (sentence id 1839), float32 WAV quantized to PCM16 via round(x*32767).",
+      "source": {
+        "kind": "hf_parquet",
+        "dataset": "google/fleurs",
+        "revision": "70bb2e84b976b7e960aa89f1c648e09c59f894dd",
+        "file": "parquet-data/es_419/test-00000-of-00001.parquet",
+        "row": 44,
+        "utterance_id": "1839",
+        "encoding": "wav_f32_to_int16"
+      },
+      "filename": "fleurs_es_419_id1839_16k.wav",
+      "sample_rate": 16000,
+      "channels": 1,
+      "encoding": "pcm_s16le",
+      "samples": 96000,
+      "duration_s": 6.0,
+      "wav_sha256": "879e0b614b3e51b313ec56ec53db96187ef418f7df30f1bf0ebcc1d30cf9385b",
+      "pcm_sha256": "4e3af9899ff41356401b6357044da890b05499dbfe6a01c8a40514fbc46c8c87"
+    },
+    {
+      "id": "fleurs_ja_1978",
+      "category": "multilingual_ja",
+      "language": "ja",
+      "metric": "cer",
+      "reference_text": "スブリングボックにとっては、5連敗が止まりました。",
+      "license": "CC-BY-4.0",
+      "notes": "Google FLEURS ja_jp test row 50 (sentence id 1978), float32 WAV quantized to PCM16 via round(x*32767).",
+      "source": {
+        "kind": "hf_parquet",
+        "dataset": "google/fleurs",
+        "revision": "70bb2e84b976b7e960aa89f1c648e09c59f894dd",
+        "file": "parquet-data/ja_jp/test-00000-of-00001.parquet",
+        "row": 50,
+        "utterance_id": "1978",
+        "encoding": "wav_f32_to_int16"
+      },
+      "filename": "fleurs_ja_jp_id1978_16k.wav",
+      "sample_rate": 16000,
+      "channels": 1,
+      "encoding": "pcm_s16le",
+      "samples": 102720,
+      "duration_s": 6.42,
+      "wav_sha256": "b9ae94712f9c7a76d7e66e2e810802f1bcf8aa13cb2fdb27778b633d9e57c06b",
+      "pcm_sha256": "72496cfb5c39a5fdda24a7f3acc85f5e6250d5350b52989a824fb8fb798ea3d2"
+    },
+    {
+      "id": "fleurs_ja_1731",
+      "category": "multilingual_ja",
+      "language": "ja",
+      "metric": "cer",
+      "reference_text": "群島や湖では、必ずしもヨットは必要ありません。",
+      "license": "CC-BY-4.0",
+      "notes": "Google FLEURS ja_jp test row 118 (sentence id 1731), float32 WAV quantized to PCM16 via round(x*32767).",
+      "source": {
+        "kind": "hf_parquet",
+        "dataset": "google/fleurs",
+        "revision": "70bb2e84b976b7e960aa89f1c648e09c59f894dd",
+        "file": "parquet-data/ja_jp/test-00000-of-00001.parquet",
+        "row": 118,
+        "utterance_id": "1731",
+        "encoding": "wav_f32_to_int16"
+      },
+      "filename": "fleurs_ja_jp_id1731_16k.wav",
+      "sample_rate": 16000,
+      "channels": 1,
+      "encoding": "pcm_s16le",
+      "samples": 101760,
+      "duration_s": 6.36,
+      "wav_sha256": "6eb293f64da55ba5f0ac2f707d71c3d9dff159f4c87e57d55e4a5401227f8883",
+      "pcm_sha256": "bf40bb864e02807043bf83345b5df4c5d1e900ba2bad7efdfa6a312eee66009f"
+    },
+    {
+      "id": "fleurs_ja_1839",
+      "category": "multilingual_ja",
+      "language": "ja",
+      "metric": "cer",
+      "reference_text": "スキールートはハイキングルートのようなものと考えてください。",
+      "license": "CC-BY-4.0",
+      "notes": "Google FLEURS ja_jp test row 407 (sentence id 1839), float32 WAV quantized to PCM16 via round(x*32767).",
+      "source": {
+        "kind": "hf_parquet",
+        "dataset": "google/fleurs",
+        "revision": "70bb2e84b976b7e960aa89f1c648e09c59f894dd",
+        "file": "parquet-data/ja_jp/test-00000-of-00001.parquet",
+        "row": 407,
+        "utterance_id": "1839",
+        "encoding": "wav_f32_to_int16"
+      },
+      "filename": "fleurs_ja_jp_id1839_16k.wav",
+      "sample_rate": 16000,
+      "channels": 1,
+      "encoding": "pcm_s16le",
+      "samples": 104640,
+      "duration_s": 6.54,
+      "wav_sha256": "ce8a297261c876ade3fcd3329fb26af23248308ae7dc2a66d7c6e820a119f5bc",
+      "pcm_sha256": "43080178648cd88575364efb581e4307f8ad3aaa6d3be43566a2cc12c5931237"
+    }
+  ],
+  "suites": {
+    "full": [
+      {
+        "id": "mary_8s",
+        "clips": [
+          "mary_8s"
+        ],
+        "reps": 3
+      },
+      {
+        "id": "libri_row1_long",
+        "clips": [
+          "libri_row1_long"
+        ],
+        "reps": 3
+      },
+      {
+        "id": "short_tail_0p8s",
+        "clips": [
+          "short_tail_0p8s"
+        ],
+        "reps": 3
+      },
+      {
+        "id": "two_turn",
+        "clips": [
+          "libri_row0",
+          "libri_row2"
+        ],
+        "reps": 3
+      },
+      {
+        "id": "mary_pause_10s",
+        "clips": [
+          "mary_pause_10s"
+        ],
+        "reps": 1
+      },
+      {
+        "id": "silence_3s",
+        "clips": [
+          "silence_3s"
+        ],
+        "reps": 1
+      },
+      {
+        "id": "mary_8s_24k",
+        "clips": [
+          "mary_8s_24k"
+        ],
+        "reps": 1
+      },
+      {
+        "id": "libri_row0_24k",
+        "clips": [
+          "libri_row0_24k"
+        ],
+        "reps": 1
+      },
+      {
+        "id": "fleurs_en_1728",
+        "clips": [
+          "fleurs_en_1728"
+        ],
+        "reps": 1
+      },
+      {
+        "id": "fleurs_en_1972",
+        "clips": [
+          "fleurs_en_1972"
+        ],
+        "reps": 1
+      },
+      {
+        "id": "fleurs_en_1914",
+        "clips": [
+          "fleurs_en_1914"
+        ],
+        "reps": 1
+      },
+      {
+        "id": "fleurs_zh_1965",
+        "clips": [
+          "fleurs_zh_1965"
+        ],
+        "reps": 1
+      },
+      {
+        "id": "fleurs_zh_1953",
+        "clips": [
+          "fleurs_zh_1953"
+        ],
+        "reps": 1
+      },
+      {
+        "id": "fleurs_zh_1830",
+        "clips": [
+          "fleurs_zh_1830"
+        ],
+        "reps": 1
+      },
+      {
+        "id": "fleurs_es_1747",
+        "clips": [
+          "fleurs_es_1747"
+        ],
+        "reps": 1
+      },
+      {
+        "id": "fleurs_es_1879",
+        "clips": [
+          "fleurs_es_1879"
+        ],
+        "reps": 1
+      },
+      {
+        "id": "fleurs_es_1839",
+        "clips": [
+          "fleurs_es_1839"
+        ],
+        "reps": 1
+      },
+      {
+        "id": "fleurs_ja_1978",
+        "clips": [
+          "fleurs_ja_1978"
+        ],
+        "reps": 1
+      },
+      {
+        "id": "fleurs_ja_1731",
+        "clips": [
+          "fleurs_ja_1731"
+        ],
+        "reps": 1
+      },
+      {
+        "id": "fleurs_ja_1839",
+        "clips": [
+          "fleurs_ja_1839"
+        ],
+        "reps": 1
+      }
+    ],
+    "sdk": [
+      {
+        "id": "libri_row0_24k",
+        "clips": [
+          "libri_row0_24k"
+        ],
+        "reps": 1
+      },
+      {
+        "id": "mary_8s_24k",
+        "clips": [
+          "mary_8s_24k"
+        ],
+        "reps": 1
+      },
+      {
+        "id": "two_turn_24k",
+        "clips": [
+          "libri_row0_24k",
+          "libri_row2_24k"
+        ],
+        "reps": 1
+      },
+      {
+        "id": "libri_row0_16k",
+        "clips": [
+          "libri_row0"
+        ],
+        "reps": 1
+      }
+    ],
+    "sdk_probe": [
+      {
+        "id": "libri_row0_24k",
+        "clips": [
+          "libri_row0_24k"
+        ],
+        "reps": 1
+      }
+    ]
+  }
+}
