@@ -3,7 +3,9 @@
 
 use std::sync::Arc;
 
-use ::symphony::formats::{json::required_calls_schema, table_for, table_for_card, Table};
+use ::symphony::formats::{
+    json::required_calls_schema_with_parallel, table_for, table_for_card, Table,
+};
 use axum::response::Response;
 use llm_tokenizer::traits::Tokenizer;
 use openai_protocol::{
@@ -99,7 +101,7 @@ pub(crate) fn prepare(
     // call's JSON schema goes out in its place; a request that schema cannot spell keeps the tag.
     let from_the_table = from_the_table.map(|found| {
         found.held_by(|| {
-            let schema = forced_call_schema(tools, choice.as_deref()?)
+            let schema = forced_call_schema(tools, choice.as_deref()?, asks.parallel())
                 .inspect_err(|e| {
                     debug!(
                         function = stage,
@@ -123,13 +125,14 @@ pub(crate) fn prepare(
     });
     let constraint = match (from_the_table, choice.as_deref()) {
         (Ok(symphony::Prepared::None), Some(tool_choice)) if !tools.is_empty() => {
-            let constraint = forced_call_schema(tools, tool_choice).map_err(|e| {
-                error!(function = stage, error = %e, "Invalid tool configuration");
-                error::bad_request(
-                    "invalid_tool_configuration",
-                    format!("Invalid tool configuration: {e}"),
-                )
-            })?;
+            let constraint =
+                forced_call_schema(tools, tool_choice, asks.parallel()).map_err(|e| {
+                    error!(function = stage, error = %e, "Invalid tool configuration");
+                    error::bad_request(
+                        "invalid_tool_configuration",
+                        format!("Invalid tool configuration: {e}"),
+                    )
+                })?;
             Ok(symphony::Prepared::from(constraint))
         }
         (prepared, _) => prepared,
@@ -168,6 +171,7 @@ pub(crate) fn prepare(
 pub(crate) fn forced_call_schema(
     tools: &[Tool],
     choice: &ToolChoice,
+    parallel: bool,
 ) -> Result<Option<ToolConstraint>, String> {
     let Some(first) = tools.first() else {
         return Ok(None);
@@ -177,7 +181,7 @@ pub(crate) fn forced_call_schema(
     }
     let schema = match choice {
         ToolChoice::Function { .. } => first.function.parameters_schema().to_string(),
-        _ => required_calls_schema(tools)?.to_string(),
+        _ => required_calls_schema_with_parallel(tools, parallel)?.to_string(),
     };
     Ok(Some(ToolConstraint::JsonSchema(schema)))
 }
@@ -908,6 +912,68 @@ mod tests {
     const SERVED: &str = "acme/thinker-1";
     /// The prompt's tail with the thought open, as the table whose name the card carries reads it.
     const THINKING: &str = "<|message_model|><|content_thinking|>";
+
+    #[test]
+    fn required_call_schema_respects_parallel_calls_on_both_fallback_paths() {
+        let tokenizer = hiding(&[
+            "<think>",
+            "</think>",
+            "<|content_thinking|>",
+            "<|end_message|>",
+        ]);
+        // The gateway falls back when a tag allows free text before the
+        // first call or when the table supplies no call tag at all.
+        for (parser, components, prompt) in [
+            (
+                "glm",
+                pool_of(ModelCard::new(SERVED).with_tool_parser("glm"), &[]),
+                "<|assistant|><think>",
+            ),
+            ("inkling", pool("inkling", Some("first_token")), THINKING),
+        ] {
+            for parallel in [Some(false), Some(true), None] {
+                let mut chat = forced(true);
+                let request = Arc::make_mut(&mut chat);
+                request.tool_choice = Some(serde_json::from_value(json!("required")).unwrap());
+                request.parallel_tool_calls = parallel;
+                let ctx = RequestContext::for_chat(
+                    Arc::clone(&chat),
+                    None,
+                    SERVED.into(),
+                    Arc::clone(&components),
+                );
+                let prepared = prepare(
+                    &ctx,
+                    Asks::Chat(&chat),
+                    chat.tools.as_deref().unwrap(),
+                    None,
+                    prompt,
+                    true,
+                    &tokenizer,
+                    "test",
+                )
+                .map_err(|response| response.status())
+                .unwrap();
+                let Ok(symphony::Prepared::Constraint {
+                    constraint: ToolConstraint::JsonSchema(schema),
+                    ..
+                }) = prepared.constraint
+                else {
+                    panic!(
+                        "expected a required-call schema for {parser}: {:?}",
+                        prepared.constraint
+                    );
+                };
+                let schema: serde_json::Value = serde_json::from_str(&schema).unwrap();
+                assert_eq!(schema["minItems"], 1);
+                assert_eq!(
+                    schema.get("maxItems"),
+                    (parallel == Some(false)).then(|| json!(1)).as_ref(),
+                    "{parser}, {parallel:?}"
+                );
+            }
+        }
+    }
 
     /// A forced call from a thought the prompt left open: workers that name where they start a
     /// grammar get the table's tag; where they name no start the table's tag would open with
