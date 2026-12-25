@@ -220,6 +220,11 @@ impl Directory {
         }
     }
 
+    fn live(&self, record: &Record, now: Instant) -> bool {
+        now.saturating_duration_since(record.seen) < TTL
+            && record.wire.sent_ms > self.cutoff(record.wire, record.local)
+    }
+
     fn store(&self, wire: Wire, peer_received_ms: Option<u64>, now: Instant) -> bool {
         let local = peer_received_ms.is_none();
         let cutoff = self.cutoff(wire, local);
@@ -340,8 +345,7 @@ impl Directory {
                     && tip.band == band
                     && tip.len <= probe.tip.len
                     && qualifies(tip.len as usize)
-                    && now.saturating_duration_since(r.seen) < TTL
-                    && r.wire.sent_ms > self.cutoff(r.wire, r.local)
+                    && self.live(r, now)
                 {
                     records.push(*r);
                 }
@@ -388,35 +392,40 @@ impl Directory {
         if records.is_empty() {
             return None;
         }
+        let mut candidates: Vec<(&str, &Record)> = Vec::new();
+        for url in eligible {
+            let worker = id(blake3::hash(url.as_bytes()));
+            if candidates.iter().any(|(_, r)| r.wire.worker == worker) {
+                continue;
+            }
+            for r in records.iter().rev().filter(|r| r.wire.worker == worker) {
+                candidates.push((url, r));
+            }
+        }
+        // A removal during matching can leave a shorter prefix as the best live hit.
+        let _reading = self.publication.try_read()?;
+        let now = Instant::now();
         let mut hit = Hit {
             units: 0,
             holders: vec![],
             local: 0,
         };
-        for url in eligible {
-            let worker = id(blake3::hash(url.as_bytes()));
-            if let Some(r) = records.iter().rev().find(|r| r.wire.worker == worker) {
-                let units = r.wire.tip.len as usize - marker;
-                if units > hit.units {
-                    hit.holders.clear();
-                    hit.units = units;
-                    hit.local = 0;
-                }
-                if units == hit.units && hit.holders.len() < 2 * WAYS {
-                    hit.local |= u16::from(r.local) << hit.holders.len();
-                    hit.holders.push(TenantId::from(url));
-                }
+        for (url, r) in candidates {
+            if !self.live(r, now) {
+                continue;
+            }
+            let units = r.wire.tip.len as usize - marker;
+            if units > hit.units {
+                hit.holders.clear();
+                hit.units = units;
+                hit.local = 0;
+            }
+            if units == hit.units && hit.holders.len() < 2 * WAYS {
+                hit.local |= u16::from(r.local) << hit.holders.len();
+                hit.holders.push(TenantId::from(url));
             }
         }
-        if hit.units == 0 {
-            return None;
-        }
-        // Recheck after matching so removal never waits for hashing or the caller's iterator.
-        let _reading = self.publication.try_read()?;
-        records
-            .iter()
-            .all(|r| r.wire.sent_ms > self.cutoff(r.wire, r.local))
-            .then_some(hit)
+        (hit.units > 0).then_some(hit)
     }
 }
 

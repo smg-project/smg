@@ -193,6 +193,39 @@ fn placement_multiple_holders_and_deepest_eligible_verified_tip() {
 }
 
 #[test]
+fn placement_removal_during_lookup_keeps_the_deepest_live_eligible_holders() {
+    let d = Directory::new();
+    let tokens = [7; 512];
+    let p = probe(&tokens);
+    d.record(&probe(&tokens[..384]), "c", None);
+    d.record(&p, "a", None);
+    d.record(&p, "ineligible", None);
+    let wire = bincode::serialize(&pack(&p, "b")).unwrap();
+    assert!(d.receive(&wire).is_some());
+
+    let lookup = |removed| {
+        let eligible = ["c", "a", "b", "b", "d"].into_iter().inspect(|&url| {
+            if url == "d" {
+                d.forget(None, removed);
+            }
+        });
+        d.lookup(&p, &tokens, 0, 0.6, eligible).unwrap()
+    };
+    let both = lookup("ineligible");
+    assert_eq!(both.holders, [TenantId::from("a"), TenantId::from("b")]);
+
+    let peer = lookup("a");
+    assert_eq!(peer.units, 512);
+    assert_eq!(peer.holders, [TenantId::from("b")]);
+    assert_eq!(peer.origin(Some("b")), Some("peer"));
+
+    let shorter = lookup("b");
+    assert_eq!(shorter.units, 384);
+    assert_eq!(shorter.holders, [TenantId::from("c")]);
+    assert_eq!(shorter.origin(Some("c")), Some("local"));
+}
+
+#[test]
 fn placement_expiry_duplicate_and_removal_do_not_resurrect() {
     let d = Directory::new();
     let tokens = vec![1; 2048];
