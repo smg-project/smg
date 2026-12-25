@@ -504,13 +504,15 @@ pub fn script_counts_at(admin_url: &str, workers: u16, mock_base: u16, wire: &st
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
     };
-    let count = |v: &Value, key: &str| v.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let count = |v: &Value, key: &str| v.get(key).and_then(Value::as_u64);
     let mut counts = ScriptCounts::default();
     for i in 0..workers {
-        match read(format!("{admin_url}/admin/script/{wire}:{}", mock_base + i)) {
-            Some(state) => {
-                counts.hits += count(&state, "hits");
-                counts.misses += count(&state, "misses");
+        match read(format!("{admin_url}/admin/script/{wire}:{}", mock_base + i))
+            .and_then(|state| Some((count(&state, "hits")?, count(&state, "misses")?)))
+        {
+            Some((hits, misses)) => {
+                counts.hits += hits;
+                counts.misses += misses;
             }
             None => counts.unreadable += 1,
         }

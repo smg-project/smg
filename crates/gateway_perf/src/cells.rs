@@ -1,13 +1,13 @@
 use std::{
     collections::BTreeMap,
-    fs,
+    fs, io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -157,6 +157,7 @@ pub struct ClientRun<'a> {
 }
 
 pub fn run_client(settings: &Settings, bed: &Bed, run: &ClientRun<'_>) -> Result<Value> {
+    let summary_path = run.out.join("summary.json");
     let mut cmd = if settings.bed.gen_cores.is_empty() {
         Command::new(&settings.bed.load_bin)
     } else {
@@ -187,7 +188,15 @@ pub fn run_client(settings: &Settings, bed: &Bed, run: &ClientRun<'_>) -> Result
         .args(run.spec.client)
         .args(run.extra)
         .arg("--out")
-        .arg(run.out.join("summary.json"));
+        .arg(&summary_path);
+    match fs::remove_file(&summary_path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("removing earlier summary {}", summary_path.display()));
+        }
+    }
     let stdout = fs::File::create(run.out.join("client.out"))?;
     let stderr = fs::File::create(run.out.join("client.err"))?;
     let status = cmd
@@ -196,7 +205,6 @@ pub fn run_client(settings: &Settings, bed: &Bed, run: &ClientRun<'_>) -> Result
         .stderr(stderr)
         .status()?;
     let rc = i64::from(status.code().unwrap_or(-1));
-    let summary_path = run.out.join("summary.json");
     if !summary_path.exists() {
         bail!(
             "the client wrote no summary (rc {rc}); see {}",
