@@ -6965,52 +6965,35 @@ mod tests {
                 256,
             ),
         ] {
-            let thinking = resolve_thinking(p.template_kwargs, p.thinking);
-            let tool_turns = count_paired_tool_turns(msgs);
-            let reserved = initial_segment_capacity(raw_segment_estimate(
-                msgs,
-                p.tools.is_some_and(|t| !t.is_empty()),
-                thinking,
-                thinking,
-                tool_turns,
-                p.add_generation_prompt,
-                prefix.is_some_and(|s| !s.is_empty()),
-            ));
+            INITIAL_SEGMENT_CAP.with(|c| c.set(usize::MAX));
             let rendered =
                 render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(msgs), p, prefix)
                     .unwrap_or_else(|e| panic!("shape {label}: {e}"));
+            let start_cap = INITIAL_SEGMENT_CAP.with(Cell::get);
             assert_eq!(
                 rendered.segments.len(),
                 want_len,
                 "shape {label}: served segment count drifted"
             );
             assert_eq!(
+                start_cap, want_cap,
+                "shape {label}: start capacity drifted ({start_cap} != {want_cap})"
+            );
+            assert_eq!(
                 rendered.segments.capacity(),
-                reserved,
-                "shape {label}: Vec<PromptSegment> reallocated (reserved={reserved} cap={} len={})",
+                start_cap,
+                "shape {label}: Vec<PromptSegment> reallocated (start={start_cap} cap={} len={})",
                 rendered.segments.capacity(),
                 rendered.segments.len()
             );
-            assert_eq!(
-                reserved, want_cap,
-                "shape {label}: reservation drifted ({reserved} != {want_cap})"
-            );
         }
 
-        let d_reserved = initial_segment_capacity(raw_segment_estimate(
-            &conv_d,
-            true,
-            true,
-            true,
-            count_paired_tool_turns(&conv_d),
-            true,
-            false,
-        ));
+        INITIAL_SEGMENT_CAP.with(|c| c.set(usize::MAX));
         let d_rendered =
             render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(&conv_d), &p_tools, None)
                 .expect("shape d");
         assert_eq!(d_rendered.segments.len(), 534);
-        assert_eq!(d_reserved, 512);
+        assert_eq!(INITIAL_SEGMENT_CAP.with(Cell::get), 512);
         assert_eq!(d_rendered.segments.capacity(), 1024);
 
         let empty_tools: [Value; 0] = [];
@@ -7028,20 +7011,209 @@ mod tests {
                     tools: Some(&empty_tools),
                     ..Default::default()
                 };
+                INITIAL_SEGMENT_CAP.with(|c| c.set(usize::MAX));
                 let r_none =
                     render_kimi_k3_xtml_prompt_cow(model, Cow::Borrowed(&conv_a), &p_none, None)
                         .expect("tools None");
+                let cap_none = INITIAL_SEGMENT_CAP.with(Cell::get);
+                INITIAL_SEGMENT_CAP.with(|c| c.set(usize::MAX));
                 let r_empty =
                     render_kimi_k3_xtml_prompt_cow(model, Cow::Borrowed(&conv_a), &p_empty, None)
                         .expect("tools Some(&[])");
+                let cap_empty = INITIAL_SEGMENT_CAP.with(Cell::get);
                 assert_eq!(r_empty.segments, r_none.segments);
                 assert_eq!(
-                    r_empty.segments.capacity(),
-                    r_none.segments.capacity(),
-                    "empty tools slice must reserve the same capacity as None (think={think})"
+                    cap_empty, cap_none,
+                    "empty tools slice must reserve the same start capacity as None (think={think})"
                 );
+                assert_eq!(r_empty.segments.capacity(), cap_empty);
             }
         }
+
+        // Effort resolver parity between estimate and emitter across bare & served roads.
+        let one_user = [msg("user", "hi".to_string())];
+        let mut kw_null = HashMap::new();
+        kw_null.insert("thinking_effort".to_string(), Value::Null);
+        let p_null_nogen = ChatTemplateParams {
+            add_generation_prompt: false,
+            template_kwargs: Some(&kw_null),
+            ..Default::default()
+        };
+        let r_null = render_xtml(KimiXtml::K3, &one_user, &p_null_nogen, None).expect("null te");
+        assert_eq!(r_null.segments.len(), 12);
+        assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 12);
+        assert_eq!(INITIAL_SEGMENT_CAP.with(Cell::get), 16);
+        assert_eq!(r_null.segments.capacity(), 16);
+
+        let mut kw_re_high = HashMap::new();
+        kw_re_high.insert("reasoning_effort".to_string(), json!("high"));
+        let p_re_gen = ChatTemplateParams {
+            add_generation_prompt: true,
+            template_kwargs: Some(&kw_re_high),
+            ..Default::default()
+        };
+        let r_re = render_xtml(KimiXtml::K3, &one_user, &p_re_gen, None).expect("re high");
+        assert_eq!(r_re.segments.len(), 38);
+        assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 38);
+        assert_eq!(INITIAL_SEGMENT_CAP.with(Cell::get), 64);
+        assert_eq!(r_re.segments.capacity(), 64);
+
+        for (label, model, kw, default_eff, want_eff) in [
+            ("absent_bare", KimiXtml::K3, vec![], None, None),
+            (
+                "absent_served",
+                KimiXtml::K3,
+                vec![],
+                Some("max"),
+                Some("max"),
+            ),
+            (
+                "te_low_k3",
+                KimiXtml::K3,
+                vec![("thinking_effort", json!("low"))],
+                None,
+                Some("low"),
+            ),
+            (
+                "te_high_k3",
+                KimiXtml::K3,
+                vec![("thinking_effort", json!("high"))],
+                None,
+                Some("high"),
+            ),
+            (
+                "te_max_k3",
+                KimiXtml::K3,
+                vec![("thinking_effort", json!("max"))],
+                None,
+                Some("max"),
+            ),
+            (
+                "te_medium_k31",
+                KimiXtml::K31,
+                vec![("thinking_effort", json!("medium"))],
+                None,
+                Some("medium"),
+            ),
+            (
+                "te_null_falls_to_re",
+                KimiXtml::K3,
+                vec![
+                    ("thinking_effort", Value::Null),
+                    ("reasoning_effort", json!("low")),
+                ],
+                None,
+                Some("low"),
+            ),
+            (
+                "te_null_falls_to_def",
+                KimiXtml::K3,
+                vec![("thinking_effort", Value::Null)],
+                Some("max"),
+                Some("max"),
+            ),
+            (
+                "re_medium_k3_ignored",
+                KimiXtml::K3,
+                vec![("reasoning_effort", json!("medium"))],
+                None,
+                None,
+            ),
+            (
+                "re_medium_k3_def",
+                KimiXtml::K3,
+                vec![("reasoning_effort", json!("medium"))],
+                Some("max"),
+                Some("max"),
+            ),
+            (
+                "re_medium_k31",
+                KimiXtml::K31,
+                vec![("reasoning_effort", json!("medium"))],
+                None,
+                Some("medium"),
+            ),
+            (
+                "re_minimal_ignored",
+                KimiXtml::K3,
+                vec![("reasoning_effort", json!("minimal"))],
+                None,
+                None,
+            ),
+            (
+                "re_non_string_ignored",
+                KimiXtml::K3,
+                vec![("reasoning_effort", json!(42))],
+                None,
+                None,
+            ),
+        ] {
+            let map: HashMap<String, Value> =
+                kw.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+            let kw_opt = (!map.is_empty()).then_some(&map);
+            assert_eq!(
+                resolve_effort(model.efforts(), kw_opt, default_eff).expect(label),
+                want_eff,
+                "effort case {label}"
+            );
+            let p_case = ChatTemplateParams {
+                add_generation_prompt: false,
+                template_kwargs: kw_opt,
+                ..Default::default()
+            };
+            let rendered = render_xtml(model, &one_user, &p_case, default_eff).expect(label);
+            let want_len = if want_eff.is_some() { 28 } else { 12 };
+            let want_start = if want_eff.is_some() { 32 } else { 16 };
+            assert_eq!(rendered.segments.len(), want_len, "effort len {label}");
+            assert_eq!(
+                RAW_SEGMENT_ESTIMATE.with(Cell::get),
+                want_len,
+                "effort raw {label}"
+            );
+            assert_eq!(
+                INITIAL_SEGMENT_CAP.with(Cell::get),
+                want_start,
+                "effort start {label}"
+            );
+            assert_eq!(
+                rendered.segments.capacity(),
+                want_start,
+                "effort cap {label}"
+            );
+        }
+        for bad_val in [json!("bogus"), json!("medium"), json!(123), json!(true)] {
+            let mut map = HashMap::new();
+            map.insert("thinking_effort".to_string(), bad_val);
+            assert!(resolve_effort(KimiXtml::K3.efforts(), Some(&map), None).is_err());
+        }
+
+        // Dirty mismatched-result run forces `normalize_from` and pins its paired-turn cap.
+        let mut dirty_10 = vec![json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "u0", "function": {"name": "f", "arguments": {}}}]
+        })];
+        for _ in 0..10 {
+            dirty_10.push(json!({
+                "role": "tool",
+                "tool_call_id": "u0",
+                "name": "stale",
+                "content": ""
+            }));
+        }
+        assert!(find_dirty_tool_run(&dirty_10).is_some());
+        assert_eq!(count_paired_tool_turns(&dirty_10), 1);
+        INITIAL_SEGMENT_CAP.with(|c| c.set(usize::MAX));
+        let r_dirty_10 = render_kimi_k3_xtml_prompt_cow(
+            KimiXtml::K3,
+            Cow::Borrowed(&dirty_10),
+            &p_chat_nogen,
+            None,
+        )
+        .expect("dirty 10");
+        assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 180);
+        assert_eq!(INITIAL_SEGMENT_CAP.with(Cell::get), 256);
+        assert_eq!(r_dirty_10.segments.capacity(), 256);
 
         let p_quiet = ChatTemplateParams {
             thinking: Some(false),
@@ -7121,28 +7293,23 @@ mod tests {
         let mut fit_or_under = 0usize;
         let mut overshoot = 0usize;
         let mut realistic_checked = 0usize;
-        let mut check_case = |label: &str,
-                              msgs: &[Value],
-                              p: &ChatTemplateParams<'_>,
-                              prefix: Option<&str>,
-                              realistic: bool| {
-            let thinking = resolve_thinking(p.template_kwargs, p.thinking);
-            let tool_turns = count_paired_tool_turns(msgs);
-            let has_tools = p.tools.is_some_and(|t| !t.is_empty());
-            let has_prefix = prefix.is_some_and(|s| !s.is_empty());
-            let raw = raw_segment_estimate(
-                msgs,
-                has_tools,
-                thinking,
-                thinking,
-                tool_turns,
-                p.add_generation_prompt,
-                has_prefix,
-            );
-            let reserved = initial_segment_capacity(raw);
-            let rendered =
-                render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(msgs), p, prefix)
-                    .unwrap_or_else(|e| panic!("{label}: {e}"));
+        let mut check_render = |label: &str,
+                                model: KimiXtml,
+                                msgs: &[Value],
+                                p: &ChatTemplateParams<'_>,
+                                default_eff: Option<&str>,
+                                prefix: Option<&str>,
+                                realistic: bool| {
+            RAW_SEGMENT_ESTIMATE.with(|c| c.set(usize::MAX));
+            INITIAL_SEGMENT_CAP.with(|c| c.set(usize::MAX));
+            let rendered = if default_eff.is_some() {
+                render_kimi_k3_xtml_prompt_cow(model, Cow::Borrowed(msgs), p, prefix)
+                    .unwrap_or_else(|e| panic!("{label}: {e}"))
+            } else {
+                render_xtml(model, msgs, p, None).unwrap_or_else(|e| panic!("{label}: {e}"))
+            };
+            let raw = RAW_SEGMENT_ESTIMATE.with(Cell::get);
+            let start_cap = INITIAL_SEGMENT_CAP.with(Cell::get);
             let len = rendered.segments.len();
             let cap = rendered.segments.capacity();
             let main_cap = main_model_cap(len);
@@ -7153,21 +7320,21 @@ mod tests {
                     2 * len
                 );
             }
-            if reserved <= main_cap {
+            if start_cap <= main_cap {
                 fit_or_under += 1;
                 assert_eq!(
                     cap, main_cap,
-                    "{label}: len={len} reserved={reserved} grew to cap={cap} > main_cap={main_cap}"
+                    "{label}: len={len} start={start_cap} grew to cap={cap} > main_cap={main_cap}"
                 );
                 assert!(
-                    head_requested_slots(reserved, len) <= main_requested_slots(len),
-                    "{label}: requested slots exceeded main for len={len} reserved={reserved}"
+                    head_requested_slots(start_cap, len) <= main_requested_slots(len),
+                    "{label}: requested slots exceeded main for len={len} start={start_cap}"
                 );
             } else {
                 overshoot += 1;
                 assert_eq!(
-                    cap, reserved,
-                    "{label}: overshoot unexpectedly grew (len={len} reserved={reserved} cap={cap})"
+                    cap, start_cap,
+                    "{label}: overshoot unexpectedly grew (len={len} start={start_cap} cap={cap})"
                 );
                 assert!(
                     cap <= 1024,
@@ -7183,6 +7350,21 @@ mod tests {
             if realistic {
                 realistic_checked += 1;
             }
+        };
+        let mut check_case = |label: &str,
+                              msgs: &[Value],
+                              p: &ChatTemplateParams<'_>,
+                              prefix: Option<&str>,
+                              realistic: bool| {
+            check_render(
+                label,
+                KimiXtml::K3,
+                msgs,
+                p,
+                Some(DEFAULT_THINKING_EFFORT),
+                prefix,
+                realistic,
+            );
         };
 
         let mut conv_c_rc = vec![json!({"role": "system", "content": "s"})];
@@ -7457,7 +7639,7 @@ mod tests {
                 ..Default::default()
             };
             let direct = render_xtml(KimiXtml::K3, &minimal, &p_dir, None).expect("direct minimal");
-            let raw_dir = raw_segment_estimate(&minimal, false, false, true, 0, false, false);
+            let raw_dir = RAW_SEGMENT_ESTIMATE.with(Cell::get);
             assert!(
                 raw_dir <= 2 * direct.segments.len(),
                 "direct minimal raw {raw_dir} > 2 * {}",
@@ -7465,7 +7647,14 @@ mod tests {
             );
         }
 
+        let empty_tools: [Value; 0] = [];
         for seed in 0..2_400usize {
+            let model = if (next() & 1) == 0 {
+                KimiXtml::K3
+            } else {
+                KimiXtml::K31
+            };
+            let served = (next() % 3) != 0;
             let turns = (next() % 81) as usize;
             let thinking = match next() % 3 {
                 0 => Some(false),
@@ -7473,14 +7662,92 @@ mod tests {
                 _ => None,
             };
             let add_gen = (next() & 1) == 1;
-            let with_tools = (next() % 4) == 0;
+            let tools_opt = match next() % 4 {
+                0 => Some(declared_tools.as_slice()),
+                1 => Some(empty_tools.as_slice()),
+                _ => None,
+            };
             let with_reasoning = (next() & 1) == 1;
             let with_tool_hist = (next() % 3) == 0;
-            let prefix = match next() % 3 {
-                0 => None,
-                1 => Some(""),
-                _ => Some("pfx"),
+            let prefix = if served {
+                match next() % 3 {
+                    0 => None,
+                    1 => Some(""),
+                    _ => Some("pfx"),
+                }
+            } else {
+                None
             };
+            let mut kw: HashMap<String, Value> = HashMap::new();
+            match next() % 5 {
+                1 => {
+                    kw.insert("thinking".to_string(), json!((next() & 1) == 1));
+                }
+                2 => {
+                    kw.insert("enable_thinking".to_string(), json!((next() & 1) == 1));
+                }
+                _ => {}
+            }
+            match next() % 6 {
+                1 => {
+                    kw.insert("thinking_effort".to_string(), Value::Null);
+                }
+                2 => {
+                    let eff = match (model, next() % 4) {
+                        (_, 0) => "low",
+                        (KimiXtml::K31, 1) => "medium",
+                        (_, 2) => "high",
+                        _ => "max",
+                    };
+                    kw.insert("thinking_effort".to_string(), json!(eff));
+                }
+                _ => {}
+            }
+            match next() % 7 {
+                1 => {
+                    kw.insert("reasoning_effort".to_string(), json!("none"));
+                }
+                2 => {
+                    kw.insert("reasoning_effort".to_string(), json!("minimal"));
+                }
+                3 => {
+                    kw.insert("reasoning_effort".to_string(), json!("low"));
+                }
+                4 => {
+                    kw.insert("reasoning_effort".to_string(), json!("medium"));
+                }
+                5 => {
+                    kw.insert("reasoning_effort".to_string(), json!("high"));
+                }
+                6 => {
+                    kw.insert("reasoning_effort".to_string(), json!(99));
+                }
+                _ => {}
+            }
+            match next() % 5 {
+                1 => {
+                    kw.insert("tool_choice".to_string(), json!("required"));
+                }
+                2 => {
+                    kw.insert("tool_choice".to_string(), json!("none"));
+                }
+                3 => {
+                    kw.insert("tool_choice".to_string(), json!("auto"));
+                }
+                _ => {}
+            }
+            match next() % 6 {
+                1 => {
+                    kw.insert("response_format".to_string(), json!("json_object"));
+                }
+                2 => {
+                    kw.insert(
+                        "response_format".to_string(),
+                        json!({"type": "json_schema", "json_schema": {"schema": {"type": "object"}}}),
+                    );
+                }
+                _ => {}
+            }
             let mut msgs = Vec::with_capacity(turns);
             let mut has_ignored = false;
             if turns > 0 && (next() % 16) == 0 {
@@ -7528,10 +7795,19 @@ mod tests {
             let p = ChatTemplateParams {
                 add_generation_prompt: add_gen,
                 thinking,
-                tools: with_tools.then_some(declared_tools.as_slice()),
+                tools: tools_opt,
+                template_kwargs: (!kw.is_empty()).then_some(&kw),
                 ..Default::default()
             };
-            check_case(&format!("seed_{seed}"), &msgs, &p, prefix, !has_ignored);
+            check_render(
+                &format!("seed_{seed}"),
+                model,
+                &msgs,
+                &p,
+                served.then_some(DEFAULT_THINKING_EFFORT),
+                prefix,
+                !has_ignored,
+            );
         }
         assert!(fit_or_under > 1_000, "fit_or_under={fit_or_under}");
         assert!(overshoot > 20, "overshoot={overshoot}");
