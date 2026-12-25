@@ -461,31 +461,14 @@ fn raw_segment_estimate(
     fixed.saturating_add(msg_segs)
 }
 
-/// Rounds [`raw_segment_estimate`] up to a power of two (at least 4, capped at
-/// `MAX_INITIAL_SEGMENTS`) so growth past the estimate follows `Vec::new()`.
-fn initial_segment_capacity(
-    messages: &[Value],
-    has_tools: bool,
-    has_effort: bool,
-    thinking: bool,
-    tool_turns: usize,
-    add_generation_prompt: bool,
-    has_prefix: bool,
-) -> usize {
-    let raw = raw_segment_estimate(
-        messages,
-        has_tools,
-        has_effort,
-        thinking,
-        tool_turns,
-        add_generation_prompt,
-        has_prefix,
-    )
-    .min(MAX_INITIAL_SEGMENTS);
-    if raw == 0 {
+/// Rounds a [`raw_segment_estimate`] up to a power of two (at least 4, capped
+/// at `MAX_INITIAL_SEGMENTS`) so growth past the estimate follows `Vec::new()`.
+fn initial_segment_capacity(raw: usize) -> usize {
+    let clamped = raw.min(MAX_INITIAL_SEGMENTS);
+    if clamped == 0 {
         0
     } else {
-        raw.max(4).next_power_of_two()
+        clamped.max(4).next_power_of_two()
     }
 }
 
@@ -535,36 +518,37 @@ fn render_xtml_cow(
 
     let thinking = resolve_thinking(params.template_kwargs, params.thinking);
     let has_tools = params.tools.is_some_and(|t| !t.is_empty());
-    let has_effort = thinking
-        && (default_effort.is_some()
-            || params
-                .template_kwargs
-                .is_some_and(|kw| kw.contains_key("thinking_effort")));
+    // Effort directive (`thinking-effort` internal system message). Only
+    // validated and emitted while thinking is on, mirroring the Python reference.
+    let effort = if thinking {
+        resolve_effort(model.efforts(), params.template_kwargs, default_effort)?
+    } else {
+        None
+    };
 
-    let mut out: Vec<PromptSegment> = Vec::with_capacity(initial_segment_capacity(
+    let raw_est = raw_segment_estimate(
         &messages,
         has_tools,
-        has_effort,
+        effort.is_some(),
         thinking,
         tool_turns,
         params.add_generation_prompt,
         has_prefix,
-    ));
+    );
+    let start_cap = initial_segment_capacity(raw_est);
+    #[cfg(test)]
+    {
+        tests::RAW_SEGMENT_ESTIMATE.with(|c| c.set(raw_est));
+        tests::INITIAL_SEGMENT_CAP.with(|c| c.set(start_cap));
+    }
+    let mut out: Vec<PromptSegment> = Vec::with_capacity(start_cap);
 
     if has_tools {
         push_request_tool_declare(&mut out, params)?;
     }
 
-    // Effort directive (`thinking-effort` internal system message). Only emitted
-    // while thinking is on, mirroring the Python reference (both the validation
-    // and the emit are gated on `thinking`).
-    if thinking {
-        push_effort_directive(
-            &mut out,
-            model.efforts(),
-            params.template_kwargs,
-            default_effort,
-        )?;
+    if let Some(effort) = effort {
+        push_thinking_effort(&mut out, effort);
     }
 
     match &mut messages {
@@ -638,36 +622,32 @@ fn render_xtml_cow(
 ///      for the served entry point. See [`DEFAULT_THINKING_EFFORT`].
 ///
 /// `preserve_thinking` is not read by the reference renderer and is ignored.
-fn push_effort_directive(
-    out: &mut Vec<PromptSegment>,
+fn resolve_effort<'a>(
     efforts: &[&str],
-    template_kwargs: Option<&HashMap<String, Value>>,
-    default_effort: Option<&str>,
-) -> Result<()> {
+    template_kwargs: Option<&'a HashMap<String, Value>>,
+    default_effort: Option<&'a str>,
+) -> Result<Option<&'a str>> {
     if let Some(effort_val) = template_kwargs
         .and_then(|k| k.get("thinking_effort"))
         .filter(|v| !v.is_null())
     {
-        match effort_val.as_str().filter(|e| efforts.contains(e)) {
-            Some(effort) => push_thinking_effort(out, effort),
+        return match effort_val.as_str().filter(|e| efforts.contains(e)) {
+            Some(effort) => Ok(Some(effort)),
             None => {
                 // The reference's message: `sorted(_VALID_THINKING_EFFORTS)`.
                 let mut supported = efforts.to_vec();
                 supported.sort_unstable();
-                return Err(anyhow!(
+                Err(anyhow!(
                     "Unsupported thinking_effort={effort_val}; supported values are {supported:?}."
-                ));
+                ))
             }
-        }
-    } else if let Some(effort) = template_kwargs
+        };
+    }
+    Ok(template_kwargs
         .and_then(|k| k.get("reasoning_effort"))
         .and_then(Value::as_str)
         .filter(|e| efforts.contains(e))
-        .or(default_effort)
-    {
-        push_thinking_effort(out, effort);
-    }
-    Ok(())
+        .or(default_effort))
 }
 
 /// Borrowed or movable message JSON value; moving `Value::String` avoids copying body text.
@@ -1834,11 +1814,19 @@ fn assistant_tool_calls(msg: &Value) -> Option<&[Value]> {
         .map(Vec::as_slice)
 }
 
-type DirtyToolRun<'a> = (usize, ToolCallIndex<'a>, usize, usize);
+/// Location and turn state of the first `tool` run needing normalization.
+struct DirtyToolRun<'a> {
+    start: usize,
+    index: ToolCallIndex<'a>,
+    calls_len: usize,
+    preceding_results: usize,
+}
 
 /// Finds the first `tool` run where normalization would reorder messages or
 /// change a resolved tool name, returning its start offset and the turn's
 /// already-built [`ToolCallIndex`] so the normalizer reuses it without rebuild.
+/// The count is the paired `tool` turns before that run (all runs when none is
+/// dirty); [`normalize_from`] counts the rest, and the caller adds the two.
 fn scan_tool_runs<'a>(messages: &'a [Value]) -> (usize, Option<DirtyToolRun<'a>>) {
     if !messages.iter().any(|m| role_of(m) == Some("tool")) {
         return (0, None);
@@ -1894,7 +1882,12 @@ fn scan_tool_runs<'a>(messages: &'a [Value]) -> (usize, Option<DirtyToolRun<'a>>
         {
             return (
                 paired_tool_turns,
-                current_index.map(|idx| (start, idx, calls.len(), base)),
+                current_index.map(|index| DirtyToolRun {
+                    start,
+                    index,
+                    calls_len: calls.len(),
+                    preceding_results: base,
+                }),
             );
         }
         paired_tool_turns =
@@ -1910,10 +1903,15 @@ fn scan_tool_runs<'a>(messages: &'a [Value]) -> (usize, Option<DirtyToolRun<'a>>
 /// original offset) and each matched message's `tool`/`name` is rewritten to the
 /// authoritative call name. A run that cannot be fully matched is left
 /// untouched. `at` must come from [`scan_tool_runs`] on the same `messages`
-/// (earlier runs render the same unnormalized; `at.1` is the latest assistant turn).
+/// (earlier runs render the same unnormalized; `at.index` is the latest turn).
 fn normalize_from<'a>(messages: &'a [Value], at: DirtyToolRun<'a>) -> (Vec<Value>, usize) {
     let mut output: Vec<Value> = Vec::with_capacity(messages.len());
-    let (mut i, mut current_index, mut current_calls_len, mut tool_index) = at;
+    let DirtyToolRun {
+        start: mut i,
+        index: mut current_index,
+        calls_len: mut current_calls_len,
+        preceding_results: mut tool_index,
+    } = at;
     output.extend_from_slice(&messages[..i]);
     let mut paired_tool_turns = 0usize;
     let n = messages.len();
@@ -2015,6 +2013,8 @@ mod tests {
         pub(super) static BORROWED_EMIT_CALLS: Cell<usize> = const { Cell::new(0) };
         pub(super) static OWNED_EMIT_CALLS: Cell<usize> = const { Cell::new(0) };
         pub(super) static OWNED_HELPER_CALLS: Cell<usize> = const { Cell::new(0) };
+        pub(super) static RAW_SEGMENT_ESTIMATE: Cell<usize> = const { Cell::new(0) };
+        pub(super) static INITIAL_SEGMENT_CAP: Cell<usize> = const { Cell::new(0) };
     }
 
     #[test]
@@ -2316,9 +2316,7 @@ mod tests {
     use super::*;
 
     fn find_dirty_tool_run<'a>(messages: &'a [Value]) -> Option<(usize, ToolCallIndex<'a>)> {
-        scan_tool_runs(messages)
-            .1
-            .map(|(start, idx, _, _)| (start, idx))
+        scan_tool_runs(messages).1.map(|d| (d.start, d.index))
     }
 
     fn count_paired_tool_turns(messages: &[Value]) -> usize {
@@ -2334,7 +2332,16 @@ mod tests {
     }
 
     fn normalize_xtml_tool_result_messages(messages: &[Value]) -> Vec<Value> {
-        normalize_from(messages, (0, ToolCallIndex::Scan(&[]), 0, 0)).0
+        normalize_from(
+            messages,
+            DirtyToolRun {
+                start: 0,
+                index: ToolCallIndex::Scan(&[]),
+                calls_len: 0,
+                preceding_results: 0,
+            },
+        )
+        .0
     }
 
     fn params(thinking: Option<bool>, tools: Option<&[Value]>) -> ChatTemplateParams<'_> {
@@ -6960,7 +6967,7 @@ mod tests {
         ] {
             let thinking = resolve_thinking(p.template_kwargs, p.thinking);
             let tool_turns = count_paired_tool_turns(msgs);
-            let reserved = initial_segment_capacity(
+            let reserved = initial_segment_capacity(raw_segment_estimate(
                 msgs,
                 p.tools.is_some_and(|t| !t.is_empty()),
                 thinking,
@@ -6968,7 +6975,7 @@ mod tests {
                 tool_turns,
                 p.add_generation_prompt,
                 prefix.is_some_and(|s| !s.is_empty()),
-            );
+            ));
             let rendered =
                 render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(msgs), p, prefix)
                     .unwrap_or_else(|e| panic!("shape {label}: {e}"));
@@ -6990,7 +6997,7 @@ mod tests {
             );
         }
 
-        let d_reserved = initial_segment_capacity(
+        let d_reserved = initial_segment_capacity(raw_segment_estimate(
             &conv_d,
             true,
             true,
@@ -6998,7 +7005,7 @@ mod tests {
             count_paired_tool_turns(&conv_d),
             true,
             false,
-        );
+        ));
         let d_rendered =
             render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(&conv_d), &p_tools, None)
                 .expect("shape d");
@@ -7132,15 +7139,7 @@ mod tests {
                 p.add_generation_prompt,
                 has_prefix,
             );
-            let reserved = initial_segment_capacity(
-                msgs,
-                has_tools,
-                thinking,
-                thinking,
-                tool_turns,
-                p.add_generation_prompt,
-                has_prefix,
-            );
+            let reserved = initial_segment_capacity(raw);
             let rendered =
                 render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(msgs), p, prefix)
                     .unwrap_or_else(|e| panic!("{label}: {e}"));
