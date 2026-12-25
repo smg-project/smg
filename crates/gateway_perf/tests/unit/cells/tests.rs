@@ -499,7 +499,6 @@ fn run_client_removes_stale_summary_before_starting_the_client() {
         }
     }
 
-    // (iii) Empty folder and writing client: returns the written summary with client_rc.
     let empty_dir = dir.path().join("empty");
     fs::create_dir_all(&empty_dir).unwrap();
     let summary = run_client(&settings, &bed, &client_run(spec, &empty_dir)).unwrap();
@@ -507,7 +506,6 @@ fn run_client_removes_stale_summary_before_starting_the_client() {
     assert_eq!(summary["ok"], 100);
     assert_eq!(summary["client_rc"], 0);
 
-    // (i) Stale summary present and client exits non-zero without writing: fails, not stale.
     let stale_dir = dir.path().join("stale");
     fs::create_dir_all(&stale_dir).unwrap();
     let stale_summary = stale_dir.join("summary.json");
@@ -528,7 +526,6 @@ fn run_client_removes_stale_summary_before_starting_the_client() {
     );
     assert!(!stale_summary.exists(), "stale summary should be removed");
 
-    // (ii) Stale summary present and client writes a fresh one: returns the fresh summary.
     let fresh_dir = dir.path().join("fresh");
     fs::create_dir_all(&fresh_dir).unwrap();
     fs::write(
@@ -547,7 +544,6 @@ fn run_client_removes_stale_summary_before_starting_the_client() {
     assert_eq!(summary["tag"], "fresh");
     assert_eq!(summary["client_rc"], 0);
 
-    // Non-NotFound failure removing an earlier summary fails with the path before starting client.
     let blocked_dir = dir.path().join("blocked");
     let blocked_summary = blocked_dir.join("summary.json");
     fs::create_dir_all(&blocked_summary).unwrap();
