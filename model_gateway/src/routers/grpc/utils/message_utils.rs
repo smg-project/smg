@@ -156,7 +156,11 @@ fn process_messages_prompt(
 ) -> Result<(ProcessedMessages, PromptEncoding, Option<Arc<ForcedCalls>>), PromptError> {
     let has_tools = chat_tools.is_some();
     let content_format = tokenizer.chat_template_content_format_for_request(has_tools);
-    let capabilities = tokenizer.renderer_capabilities_for_request(has_tools);
+    let capabilities = tokenizer.renderer_capabilities();
+    let needs_object = capabilities
+        .tool_call_arguments_policies
+        .normalization(has_tools, capabilities.raw_tool_call_arguments)
+        .is_some();
 
     let mut transformed_messages = process_message_content_format_keyed(
         request.messages,
@@ -164,7 +168,7 @@ fn process_messages_prompt(
         placeholder_tokens,
         media_order,
         call_turns,
-        !capabilities.raw_tool_call_arguments,
+        needs_object,
     )?;
 
     if let Some(system) = request.system {
@@ -188,7 +192,7 @@ fn process_messages_prompt(
         system_messages_after_the_first_as_user_turns(&mut transformed_messages);
     }
 
-    if !capabilities.raw_tool_call_arguments {
+    if needs_object {
         // `/v1/messages` intentionally stays on `StrictJson` so non-object `tool_use.input`
         // values keep the documented fallback to `{}` with a warning.
         chat_utils::process_tool_call_arguments(

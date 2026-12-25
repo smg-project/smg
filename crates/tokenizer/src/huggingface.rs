@@ -1825,12 +1825,9 @@ impl HuggingFaceTokenizer {
             .and_then(|checkpoint| checkpoint.renderer(&chat_template))
             .map(Renderer::Glm53)
             .unwrap_or(renderer);
-        let media_handling = glm.as_ref().map_or_else(Default::default, |checkpoint| {
-            checkpoint.media_handling(&chat_template, &special_tokens)
-        });
-        let tool_call_arguments_policies =
+        let (media_handling, tool_call_arguments_policies) =
             glm.as_ref().map_or_else(Default::default, |checkpoint| {
-                checkpoint.tool_call_arguments_policies(&chat_template)
+                checkpoint.policies(&chat_template, &special_tokens)
             });
         let deepseek_v31 = tokenizer_path
             .parent()
@@ -4640,15 +4637,8 @@ impl TokenizerTrait for HuggingFaceTokenizer {
     /// The profile's, or the Jinja template's with the media handling and
     /// tool-call argument policies resolved for this checkpoint.
     fn renderer_capabilities(&self) -> RendererCapabilities {
-        self.renderer_capabilities_for_request(true)
-    }
-
-    fn renderer_capabilities_for_request(&self, has_tools: bool) -> RendererCapabilities {
-        self.template_answers().renderer_capabilities(
-            self.media_handling,
-            self.tool_call_arguments_policies,
-            has_tools,
-        )
+        self.template_answers()
+            .renderer_capabilities(self.media_handling, self.tool_call_arguments_policies)
     }
 
     fn messages_thinking_overrides_effort(&self) -> bool {
@@ -4677,8 +4667,7 @@ impl TokenizerTrait for HuggingFaceTokenizer {
                 checkpoint
                     .renderer(&next)
                     .map_or(Renderer::Jinja, Renderer::Glm53),
-                checkpoint.media_handling(&next, &self.special_tokens),
-                checkpoint.tool_call_arguments_policies(&next),
+                checkpoint.policies(&next, &self.special_tokens),
             )
         });
         if let Some(controls) = self
@@ -4689,7 +4678,7 @@ impl TokenizerTrait for HuggingFaceTokenizer {
             next.mark_controls(controls)?;
         }
         self.chat_template = next;
-        if let Some((renderer, media_handling, tool_call_arguments_policies)) = glm_state {
+        if let Some((renderer, (media_handling, tool_call_arguments_policies))) = glm_state {
             self.renderer = renderer;
             self.profile = self.renderer.profile();
             self.media_handling = media_handling;

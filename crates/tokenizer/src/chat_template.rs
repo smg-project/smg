@@ -6481,7 +6481,8 @@ pub struct ChatTemplateState {
     /// messages, the way such a request was dispatched before the MiniMax
     /// profile kept the role, instead of letting the template drop them.
     root_role_supported: bool,
-    /// Whether this template writes a history call's arguments as raw text.
+    /// Whether the template writes a history tool call's `arguments` as the
+    /// text the request sent (see [`Self::raw_tool_call_arguments`]).
     raw_tool_call_arguments: bool,
     /// The `tool_use` template of a configuration that names its templates
     /// (see [`ConfigChatTemplates`]), rendered in place of the default one
@@ -6641,10 +6642,14 @@ impl ChatTemplateState {
     /// one on how a request's thinking is prepared and its answer read (the
     /// toggle, its key, whether `enable_thinking` is that key's alias and a
     /// `thinking_mode` word decides ahead of it, the prefill's think block)
-    /// and with the tokenizer's with-tools template on the argument format.
-    /// A mismatch or compilation failure leaves the tokenizer's templates
-    /// in place and logs the reason. Each request reads the content format
-    /// and raw argument flag of the selected template.
+    /// and on how a history tool call's arguments are
+    /// written: those answers are read from the default template before the
+    /// request's template is chosen, so a processor template that disagrees
+    /// would render a prompt the parser is not set up for. Such a template,
+    /// like one that does not compile, is not used, every request renders
+    /// through the tokenizer's templates as before, and the load says why.
+    /// The content format may differ: it follows the selected template
+    /// ([`Self::content_format_for_tools`]).
     ///
     /// A configuration that names only a `tool_use` template takes the
     /// processor's as its default, as a named pair, when the two agree on the
@@ -6757,7 +6762,8 @@ impl ChatTemplateState {
             && other.thinking_mode_words == self.thinking_mode_words
             && other.think_in_prefill == self.think_in_prefill
             && other.prefill_opens_think_block == self.prefill_opens_think_block
-            // Keep the processor compatibility check against the with-tools template.
+            // The answer the gateway reads: a named pair's comes from its
+            // `tool_use` template (see [`Self::raw_tool_call_arguments`]).
             && other.raw_tool_call_arguments == self.raw_tool_call_arguments()
     }
 
@@ -7724,7 +7730,7 @@ impl ChatTemplateState {
         self.prefill_opens_think_block
     }
 
-    /// Whether the template used with tools writes a history tool call's `arguments` as the
+    /// Whether the template writes a history tool call's `arguments` as the
     /// text the request sent: the Jinja renderer's answer to
     /// `RendererCapabilities::raw_tool_call_arguments`. The API carries the
     /// arguments as a JSON string and the gateway parses them into the object
@@ -7734,12 +7740,13 @@ impl ChatTemplateState {
     /// written. Resolved when the template is bound (see
     /// `Self::writes_tool_call_arguments_as_text`).
     pub fn raw_tool_call_arguments(&self) -> bool {
-        self.raw_tool_call_arguments_for_tools(true)
-    }
-
-    /// Historical calls can reach either template, even when the request omits `tools`.
-    pub(crate) fn raw_tool_call_arguments_for_tools(&self, has_tools: bool) -> bool {
-        self.template_for_tools(has_tools).raw_tool_call_arguments
+        // Preserve the named pair's shared answer for custom templates. A
+        // known object-only slot takes precedence during request preparation.
+        self.tool_use
+            .as_ref()
+            .map_or(self.raw_tool_call_arguments, |tool_use| {
+                tool_use.raw_tool_call_arguments
+            })
     }
 
     /// Decide [`Self::raw_tool_call_arguments`] by the template's behaviour,

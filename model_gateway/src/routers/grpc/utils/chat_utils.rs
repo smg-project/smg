@@ -2527,16 +2527,12 @@ fn prepare_chat_template(
         call_turns,
         message_index_map,
     )?;
-    let capabilities = tokenizer.renderer_capabilities_for_request(has_tools);
-    // The Transformers contract gives renderers parsed objects for history
-    // arguments. Some native renderers and Jinja templates read the raw string.
-    if !capabilities.raw_tool_call_arguments {
-        process_tool_call_arguments(
-            &mut messages,
-            capabilities
-                .tool_call_arguments_policies
-                .for_tools(has_tools),
-        );
+    let capabilities = tokenizer.renderer_capabilities();
+    if let Some(policy) = capabilities
+        .tool_call_arguments_policies
+        .normalization(has_tools, capabilities.raw_tool_call_arguments)
+    {
+        process_tool_call_arguments(&mut messages, policy);
     }
 
     // Supply the empty description where the selected template requires one.

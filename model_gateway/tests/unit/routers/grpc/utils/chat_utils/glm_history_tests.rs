@@ -400,41 +400,68 @@ fn historical_arguments_follow_the_selected_glm_template_slot() {
     }
 }
 
-/// Raw text belongs only to the concatenating template. A historical call
-/// can also reach the default template when the request omits `tools`.
-#[test]
-fn raw_arguments_follow_the_selected_template_in_both_directions() {
-    const RAW: &str = "{% for m in messages %}{% for c in m.tool_calls or [] %}\
-                       {{ 'args=' + c.function.arguments }}{% endfor %}{% endfor %}";
-    let official = glm53_fixture("chat_template.jinja");
-    for (default, tool_use) in [(official.as_str(), RAW), (RAW, official.as_str())] {
-        let templates = json!({"chat_template": [
+const RAW: &str = "{% for m in messages %}{% for c in m.tool_calls or [] %}\
+                   {{ 'args=' + c.function.arguments }}{% endfor %}{% endfor %}";
+
+/// Bind a pair without a standalone template that could mask the named slots.
+fn named_pair(default: &str, tool_use: &str) -> Arc<dyn Tokenizer> {
+    let templates = json!({
+        "bos_token": "<s>",
+        "chat_template": [
             {"name": "default", "template": default},
             {"name": "tool_use", "template": tool_use},
-        ]});
-        let tokenizer = maybe_cached(
-            load_checkpoint(
-                json!({"model_type": "glm_moe_dsa", "architectures": ["GlmMoeDsaForCausalLM"]}),
-                "tokenizer_config.json",
-                &templates.to_string(),
-            ),
-            true,
-        );
-        for (tools, selected) in [(None, default), (Some(Arc::from([])), tool_use)] {
-            let mut request = tool_arguments_request("arbitrary-alias", Some(json!("not-json")));
-            request.tools = tools;
-            let rendered = render_history(&request, tokenizer.as_ref());
-            if selected == RAW {
-                assert_eq!(rendered, "args=not-json");
-            } else {
-                assert!(
-                    rendered
-                        .contains("<arg_key>arguments</arg_key><arg_value>not-json</arg_value>"),
-                    "expected wrapped arguments in the official template, got {rendered}"
-                );
-            }
-        }
-    }
+        ]
+    });
+    maybe_cached(
+        load_checkpoint(
+            json!({"model_type": "glm_moe_dsa", "architectures": ["GlmMoeDsaForCausalLM"]}),
+            "tokenizer_config.json",
+            &templates.to_string(),
+        ),
+        true,
+    )
+}
+
+/// A raw `tool_use` template cannot opt an official default out of object handling.
+#[test]
+fn official_default_wraps_history_beside_a_raw_tool_use_template() {
+    let tokenizer = named_pair(&glm53_fixture("chat_template.jinja"), RAW);
+    let mut request = tool_arguments_request("arbitrary-alias", Some(json!("not-json")));
+    let rendered = render_history(&request, tokenizer.as_ref());
+    assert!(
+        rendered.contains("<arg_key>arguments</arg_key><arg_value>not-json</arg_value>"),
+        "expected wrapped arguments in the official template, got {rendered}"
+    );
+    request.tools = Some(Arc::from([]));
+    assert_eq!(
+        render_history(&request, tokenizer.as_ref()),
+        "args=not-json"
+    );
+}
+
+/// A non-generating render of the default alone would select raw arguments.
+#[test]
+fn generation_keeps_parsed_arguments_for_a_custom_default() {
+    let default =
+        format!("{{% if add_generation_prompt %}}{TOJSON_TEMPLATE}{{% else %}}{RAW}{{% endif %}}");
+    let tokenizer = named_pair(&default, &glm53_fixture("chat_template.jinja"));
+    let request = tool_arguments_request("arbitrary-alias", Some(json!("{}")));
+    assert_eq!(
+        render_history(&request, tokenizer.as_ref()),
+        "tool=weather_lookup;args={};"
+    );
+}
+
+/// The default needs the checkpoint's BOS token before it can concatenate text.
+#[test]
+fn a_custom_default_requiring_bos_keeps_raw_arguments() {
+    let needs_bos = "{% if bos_token is not defined %}{{ raise_exception('no bos_token') }}{% endif %}{{ bos_token }}";
+    let tokenizer = named_pair(&format!("{needs_bos}{RAW}"), RAW);
+    let request = tool_arguments_request("arbitrary-alias", Some(json!("not-json")));
+    assert_eq!(
+        render_history(&request, tokenizer.as_ref()),
+        "<s>args=not-json"
+    );
 }
 
 #[test]

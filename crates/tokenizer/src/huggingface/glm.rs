@@ -66,7 +66,7 @@ impl Checkpoint {
     /// Resolve historical tool-call argument fallback independently for
     /// requests without and with `tools` by exact match against the official
     /// GLM template for each slot (`default`/`processor` vs named `tool_use`).
-    pub(super) fn tool_call_arguments_policies(
+    fn tool_call_arguments_policies(
         &self,
         template: &ChatTemplateState,
     ) -> ToolCallArgumentsPolicies {
@@ -88,21 +88,34 @@ impl Checkpoint {
         }
     }
 
+    /// Resolve both policies together so media probes see the same argument
+    /// shape as the gateway, including when only one template is official.
+    pub(super) fn policies(
+        &self,
+        template: &ChatTemplateState,
+        special_tokens: &SpecialTokens,
+    ) -> (MediaHandling, ToolCallArgumentsPolicies) {
+        let arguments = self.tool_call_arguments_policies(template);
+        let media = self.media_handling(template, special_tokens, arguments);
+        (media, arguments)
+    }
+
     /// Opt out of preprocessing only when the active template preserves
     /// reminders: the one a request without tools renders through and the
     /// one a request that declares tools does (a named `tool_use` template),
     /// since the gateway decides media handling once for both. The probes
     /// render with the tokenizer's `special_tokens`, as a request does.
-    pub(super) fn media_handling(
+    fn media_handling(
         &self,
         template: &ChatTemplateState,
         special_tokens: &SpecialTokens,
+        arguments: ToolCallArgumentsPolicies,
     ) -> MediaHandling {
         if matches!(self, Self::Text)
             && [false, true].into_iter().all(|has_tools| {
                 template.content_format_for_tools(has_tools) == ChatTemplateContentFormat::OpenAI
             })
-            && renders_media_reminders(template, special_tokens)
+            && renders_media_reminders(template, special_tokens, arguments)
         {
             MediaHandling::TemplateText
         } else {
@@ -124,7 +137,11 @@ impl Checkpoint {
 /// through, and only a nonempty one reaches a template's branch for them.
 /// A tool result is probed both answering an assistant's call by its id and
 /// answering none in the history, which the family's templates also render.
-fn renders_media_reminders(template: &ChatTemplateState, special_tokens: &SpecialTokens) -> bool {
+fn renders_media_reminders(
+    template: &ChatTemplateState,
+    special_tokens: &SpecialTokens,
+    policies: ToolCallArgumentsPolicies,
+) -> bool {
     let one_tool = [serde_json::json!({"type": "function", "function": {
         "name": "probe", "description": "A probe.",
         "parameters": {"type": "object", "properties": {"probe": {"type": "string"}}}
@@ -136,7 +153,10 @@ fn renders_media_reminders(template: &ChatTemplateState, special_tokens: &Specia
         // A tool message answers the assistant's call, whose arguments reach the
         // template as the gateway hands them over (as text, or parsed).
         let arguments = serde_json::json!({"probe": "probe"});
-        let arguments = if template.raw_tool_call_arguments_for_tools(tools.is_some()) {
+        let arguments = if policies
+            .normalization(tools.is_some(), template.raw_tool_call_arguments())
+            .is_none()
+        {
             serde_json::Value::String(arguments.to_string())
         } else {
             arguments
@@ -578,6 +598,10 @@ mod tests {
         assert_eq!(tokenizer.renderer_capabilities().media_handling, Preprocess);
     }
 
+    fn text_media_handling(template: &ChatTemplateState, tokens: &SpecialTokens) -> MediaHandling {
+        Checkpoint::Text.policies(template, tokens).0
+    }
+
     /// The gateway decides media handling once for a checkpoint, and a
     /// request that declares tools renders through the `tool_use` template of
     /// a named pair (or of a processor template taken as the default): media
@@ -599,11 +623,11 @@ mod tests {
         let string_format = "{% for m in messages %}{{ m['content'] }}{% endfor %}";
         let special_tokens = SpecialTokens::default();
         assert_eq!(
-            Checkpoint::Text.media_handling(&pair(string_format), &special_tokens),
+            text_media_handling(&pair(string_format), &special_tokens),
             Preprocess
         );
         assert_eq!(
-            Checkpoint::Text.media_handling(&pair(TEMPLATE), &special_tokens),
+            text_media_handling(&pair(TEMPLATE), &special_tokens),
             TemplateText
         );
     }
@@ -638,23 +662,23 @@ mod tests {
         };
 
         assert_eq!(
-            Checkpoint::Text.media_handling(&template("", "true"), &none),
+            text_media_handling(&template("", "true"), &none),
             TemplateText
         );
         // Reminders only without tools: a request with tools loses its media.
         assert_eq!(
-            Checkpoint::Text.media_handling(&template("", "not tools"), &none),
+            text_media_handling(&template("", "not tools"), &none),
             Preprocess
         );
         // A template that needs the BOS token renders once the tokenizer has one.
         let needs_bos = "{% if bos_token is not defined %}{{ raise_exception('no bos_token') }}\
                          {% endif %}{{ bos_token }}";
         assert_eq!(
-            Checkpoint::Text.media_handling(&template(needs_bos, "true"), &bos),
+            text_media_handling(&template(needs_bos, "true"), &bos),
             TemplateText
         );
         assert_eq!(
-            Checkpoint::Text.media_handling(&template(needs_bos, "true"), &none),
+            text_media_handling(&template(needs_bos, "true"), &none),
             Preprocess
         );
         // A tools branch that checks each tool message answers a call.
@@ -663,13 +687,13 @@ mod tests {
                             {{ raise_exception('a tool message without tool_call_id') }}\
                             {% endif %}{% endfor %}{% endif %}";
         assert_eq!(
-            Checkpoint::Text.media_handling(&template(checks_calls, "true"), &none),
+            text_media_handling(&template(checks_calls, "true"), &none),
             TemplateText
         );
         // A tools branch that writes the time.
         let writes_time = "{% if tools %}{{ strftime_now('%s.%f') }}{% endif %}";
         assert_eq!(
-            Checkpoint::Text.media_handling(&template(writes_time, "true"), &none),
+            text_media_handling(&template(writes_time, "true"), &none),
             TemplateText
         );
         // A call without content reaches the template as no parts.
@@ -678,7 +702,7 @@ mod tests {
                                     {{ raise_exception('content beside tool calls') }}\
                                     {% endif %}{% endfor %}";
         assert_eq!(
-            Checkpoint::Text.media_handling(&template(content_beside_calls, "true"), &none),
+            text_media_handling(&template(content_beside_calls, "true"), &none),
             TemplateText
         );
         // A template that writes a history call's arguments as text is handed
@@ -687,10 +711,7 @@ mod tests {
                             {{ 'args=' + c.function.arguments }}{% endfor %}{% endfor %}";
         let concatenating = template(concatenates, "true");
         assert!(concatenating.raw_tool_call_arguments());
-        assert_eq!(
-            Checkpoint::Text.media_handling(&concatenating, &none),
-            TemplateText
-        );
+        assert_eq!(text_media_handling(&concatenating, &none), TemplateText);
         let mixed = ChatTemplateState::from_config(crate::chat_template::ConfigChatTemplates {
             default: Some(TEMPLATE.to_owned()),
             tool_use: Some(format!(
@@ -699,7 +720,7 @@ mod tests {
             )),
         })
         .unwrap();
-        assert_eq!(Checkpoint::Text.media_handling(&mixed, &none), TemplateText);
+        assert_eq!(text_media_handling(&mixed, &none), TemplateText);
         // A tool result that answers no call in the history keeps its media too.
         let answered_only = ChatTemplateState::new(Some(
             REMINDERS
@@ -712,10 +733,7 @@ mod tests {
                 .replace("CONDITION", "m['role'] != 'tool' or ns.called"),
         ))
         .unwrap();
-        assert_eq!(
-            Checkpoint::Text.media_handling(&answered_only, &none),
-            Preprocess
-        );
+        assert_eq!(text_media_handling(&answered_only, &none), Preprocess);
     }
 
     #[test]

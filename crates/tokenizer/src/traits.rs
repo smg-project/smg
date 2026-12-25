@@ -79,12 +79,22 @@ impl ToolCallArgumentsPolicies {
         }
     }
 
-    /// Select the policy for a request based on whether it declares `tools`.
-    pub const fn for_tools(self, has_tools: bool) -> ToolCallArgumentsPolicy {
-        if has_tools {
+    /// Return `None` to forward arguments verbatim. Official GLM templates
+    /// always need an object, even beside a `tool_use` template that takes
+    /// raw text. Other slots keep the renderer's existing raw argument rule.
+    pub fn normalization(
+        self,
+        has_tools: bool,
+        raw_tool_call_arguments: bool,
+    ) -> Option<ToolCallArgumentsPolicy> {
+        let policy = if has_tools {
             self.with_tools
         } else {
             self.without_tools
+        };
+        match policy {
+            ToolCallArgumentsPolicy::GlmObjectFallback => Some(policy),
+            ToolCallArgumentsPolicy::StrictJson => (!raw_tool_call_arguments).then_some(policy),
         }
     }
 }
@@ -122,11 +132,11 @@ pub struct RendererCapabilities {
     /// The renderer continues a trailing assistant message itself; the gateway must keep the
     /// message instead of popping it into a text prefix.
     pub native_assistant_continuation: bool,
-    /// The renderer parses tool-call `arguments` strings itself or writes them as sent; the gateway
-    /// must forward them as written instead of pre-parsing them.
+    /// Whether the renderer ordinarily takes arguments as written. A named
+    /// pair reports the `tool_use` template's answer here.
     pub raw_tool_call_arguments: bool,
-    /// How the gateway prepares historical tool-call arguments when `raw_tool_call_arguments` is
-    /// false, keyed by whether the request declares `tools`.
+    /// [`ToolCallArgumentsPolicies::normalization`] combines the renderer's raw
+    /// argument flag with the selected template's object requirement.
     pub tool_call_arguments_policies: ToolCallArgumentsPolicies,
     /// A `system` message after the first renders as bare text with no role marker, so on the
     /// Messages path the gateway renders one past the leading run of system messages as a user turn
@@ -993,18 +1003,9 @@ pub trait Tokenizer: Encoder + Decoder {
         self.think_in_prefill()
     }
 
-    /// General renderer capabilities. For a named pair, the raw argument flag
-    /// describes the with-tools template. Use [`Self::renderer_capabilities_for_request`]
-    /// when preparing a specific request.
+    /// Renderer behaviours the gateway mirrors when it prepares a request.
     fn renderer_capabilities(&self) -> RendererCapabilities {
         RendererCapabilities::default()
-    }
-
-    /// Capabilities of the template selected for this request. An empty tools list
-    /// selects the same template as a populated one.
-    fn renderer_capabilities_for_request(&self, has_tools: bool) -> RendererCapabilities {
-        let _ = has_tools;
-        self.renderer_capabilities()
     }
 
     /// Whether the Messages API must pass its explicit thinking toggle in the renderer's boolean

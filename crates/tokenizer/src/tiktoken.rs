@@ -2354,14 +2354,9 @@ impl TokenizerTrait for TiktokenTokenizer {
     /// The profile's, or the Jinja template's; this tokenizer resolves no
     /// media handling of its own.
     fn renderer_capabilities(&self) -> RendererCapabilities {
-        self.renderer_capabilities_for_request(true)
-    }
-
-    fn renderer_capabilities_for_request(&self, has_tools: bool) -> RendererCapabilities {
         self.template_answers().renderer_capabilities(
             RendererProfile::TEMPLATE_CAPABILITIES.media_handling,
             RendererProfile::TEMPLATE_CAPABILITIES.tool_call_arguments_policies,
-            has_tools,
         )
     }
 
@@ -2783,26 +2778,6 @@ mod tests {
                 .unwrap(),
             "f"
         );
-    }
-
-    /// Only the default template in this pair concatenates the raw string.
-    #[test]
-    fn history_arguments_follow_the_selected_template() {
-        let dir = write_minimal_tiktoken_dir(
-            r#"{"chat_template": [
-                {"name": "default", "template": "{% for m in messages %}{% for c in m.tool_calls or [] %}{{ 'args=' + c.function.arguments }}{% endfor %}{% endfor %}"},
-                {"name": "tool_use", "template": "{{ messages | tojson }}"}]}"#,
-            None,
-        );
-        let tokenizer = TiktokenTokenizer::from_dir(dir.path()).unwrap();
-        let raw = |tools| {
-            tokenizer
-                .renderer_capabilities_for_request(tools)
-                .raw_tool_call_arguments
-        };
-        assert!(raw(false));
-        assert!(!raw(true));
-        assert!(!tokenizer.renderer_capabilities().raw_tool_call_arguments);
     }
 
     /// The content format a request's messages are shaped into follows the

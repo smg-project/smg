@@ -4551,8 +4551,6 @@ fn a_named_pair_answers_tool_call_arguments_from_the_tool_use_template() {
     })
     .unwrap();
     assert!(pair.raw_tool_call_arguments());
-    assert!(!pair.raw_tool_call_arguments_for_tools(false));
-    assert!(pair.raw_tool_call_arguments_for_tools(true));
     let plain = ChatTemplateState::from_config(ConfigChatTemplates {
         default: Some("{{ messages | length }}".to_string()),
         tool_use: Some("{{ tools | tojson }}".to_string()),

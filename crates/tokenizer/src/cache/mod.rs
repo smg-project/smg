@@ -590,10 +590,6 @@ impl Tokenizer for CachedTokenizer {
         self.inner.renderer_capabilities()
     }
 
-    fn renderer_capabilities_for_request(&self, has_tools: bool) -> RendererCapabilities {
-        self.inner.renderer_capabilities_for_request(has_tools)
-    }
-
     fn messages_thinking_overrides_effort(&self) -> bool {
         self.inner.messages_thinking_overrides_effort()
     }

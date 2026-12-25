@@ -164,7 +164,6 @@ async fn python_signature_enables_native_assistant_continuation() {
     let capabilities = answers.renderer_capabilities(
         MediaHandling::Preprocess,
         ToolCallArgumentsPolicies::default(),
-        false,
     );
     assert!(capabilities.native_assistant_continuation);
 }
