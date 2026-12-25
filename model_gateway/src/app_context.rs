@@ -54,6 +54,7 @@ use crate::{
             placement::NO_PLAN_BOUND_CODE,
             prefill_admission::PrefillAdmission,
             realtime::RealtimeRegistry,
+            realtime_placement::GatewayRealtimePlacer,
             snapshot::{ModelWorkerSnapshot, WorkerMonitor, WorkerRegistry},
         },
         gateway::Gateway,
@@ -207,6 +208,8 @@ pub struct AppContext {
     pub kv_event_monitor: Option<Arc<KvEventMonitor>>,
     pub rl: Option<Arc<smg_rl::RlState>>,
     pub realtime_registry: Arc<RealtimeRegistry>,
+    /// Shared transport-neutral Realtime placement and per-worker slot tracker.
+    pub realtime_placer: Arc<GatewayRealtimePlacer>,
     /// Bind address for WebRTC UDP sockets (`None` = `0.0.0.0`, auto-detect).
     pub webrtc_bind_addr: Option<std::net::IpAddr>,
     /// STUN server for ICE candidate gathering. Defaults to `stun.l.google.com:19302`; `"none"` to disable.
@@ -758,13 +761,13 @@ impl AppContextBuilder {
             media_connector: OnceLock::new(),
             tokenizer_load_failures: Arc::new(TokenizerLoadFailures::new()),
             worker_loaded_tokenizers: Arc::new(DashSet::new()),
-            worker_registry,
+            worker_registry: Arc::clone(&worker_registry),
             worker_follower: self.worker_follower,
             stated_name: self.stated_name,
             _spec_file_watch: self.spec_file_watch,
             engine_connector: self.engine_connector,
             prefill_admission,
-            policy_registry,
+            policy_registry: Arc::clone(&policy_registry),
             gateway: self.gateway,
             response_storage: self
                 .response_storage
@@ -796,6 +799,7 @@ impl AppContextBuilder {
             kv_event_monitor: self.kv_event_monitor,
             rl,
             realtime_registry: Arc::new(RealtimeRegistry::new()),
+            realtime_placer: Arc::new(GatewayRealtimePlacer::new(worker_registry, policy_registry)),
             webrtc_bind_addr: self.webrtc_bind_addr,
             webrtc_stun_server: self.webrtc_stun_server,
         })
@@ -2875,7 +2879,10 @@ pub(crate) mod testing {
         observability::inflight_tracker::InFlightRequestTracker,
         policies::PolicyRegistry,
         routers::{
-            common::{openai_bridge, realtime::RealtimeRegistry, snapshot::WorkerRegistry},
+            common::{
+                openai_bridge, realtime::RealtimeRegistry,
+                realtime_placement::GatewayRealtimePlacer, snapshot::WorkerRegistry,
+            },
             grpc::multimodal::MultimodalConfigRegistry,
         },
         server::http_client,
@@ -2890,6 +2897,17 @@ pub(crate) mod testing {
         let multimodal_config_registry = Arc::new(
             MultimodalConfigRegistry::with_tokenizer_registry(Arc::clone(&tokenizer_registry)),
         );
+        let policy_registry = Arc::new(
+            PolicyRegistry::with_override(
+                router_config.policy.clone(),
+                router_config.routing_key_override.clone(),
+            )
+            .with_pd_pairing_mode(router_config.pd_pairing_mode),
+        );
+        let realtime_placer = Arc::new(GatewayRealtimePlacer::new(
+            Arc::clone(&worker_registry),
+            Arc::clone(&policy_registry),
+        ));
 
         Arc::new(AppContext {
             gateway_auth: AuthConfig::new(None),
@@ -2903,13 +2921,7 @@ pub(crate) mod testing {
             _spec_file_watch: None,
             engine_connector: BackendConnector::shared(),
             prefill_admission: None,
-            policy_registry: Arc::new(
-                PolicyRegistry::with_override(
-                    router_config.policy.clone(),
-                    router_config.routing_key_override.clone(),
-                )
-                .with_pd_pairing_mode(router_config.pd_pairing_mode),
-            ),
+            policy_registry,
             gateway: None,
             response_storage: Arc::new(smg_data_connector::MemoryResponseStorage::new()),
             conversation_storage: Arc::new(smg_data_connector::MemoryConversationStorage::new()),
@@ -2944,6 +2956,7 @@ pub(crate) mod testing {
             kv_event_monitor: None,
             rl: None,
             realtime_registry: Arc::new(RealtimeRegistry::new()),
+            realtime_placer,
             webrtc_bind_addr: None,
             webrtc_stun_server: None,
         })

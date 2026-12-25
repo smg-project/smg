@@ -351,6 +351,21 @@ fn stripping_the_decode_preserves_its_window_and_cache_partition() {
     );
     worker.support.media_detail = true;
     assert!(request.met_by(true, worker));
+
+    let native = Demands {
+        native_realtime: true,
+        ..Demands::default()
+    };
+    assert!(!native.is_none());
+    assert_eq!(native.unmet_by(true, worker), Some(UnmetDemand::Realtime));
+    worker.realtime = true;
+    assert_eq!(
+        native.unmet_by(true, worker),
+        Some(UnmetDemand::Realtime),
+        "legacy HTTP realtime does not satisfy native_realtime"
+    );
+    worker.support.native_realtime = true;
+    assert!(native.met_by(true, worker));
 }
 
 #[test]
@@ -496,6 +511,7 @@ fn a_lists_entry_keeps_what_every_worker_of_the_list_states() {
             stripped_decode: true,
             media_hints: true,
             media_detail: true,
+            native_realtime: true,
         },
     };
     let alike = LeastStated::of([(true, worker), (true, worker), (true, worker)]);
@@ -546,6 +562,10 @@ fn a_lists_entry_keeps_what_every_worker_of_the_list_states() {
     }));
     assert!(!met(Demands {
         realtime: true,
+        ..none
+    }));
+    assert!(!met(Demands {
+        native_realtime: true,
         ..none
     }));
 

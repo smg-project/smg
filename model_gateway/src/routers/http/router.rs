@@ -44,9 +44,11 @@ use smg_external_router::worker::ExternalWorker;
 use smg_grand_central::engine::RefusalBlock;
 #[cfg(feature = "gateway-api")]
 use smg_worker::connection::http_client::WorkerHttpClientCache;
+#[cfg(test)]
+use smg_worker::identity::basic::{ConnectionMode, WorkerType};
 use smg_worker::{
     identity::{
-        basic::{BasicWorker, ConnectionMode, RuntimeType, Worker, WorkerLoadGuard, WorkerType},
+        basic::{BasicWorker, RuntimeType, Worker, WorkerLoadGuard},
         endpoint::Endpoint,
     },
     metrics::writers::Metrics as WorkerMetrics,
@@ -56,6 +58,8 @@ use tokio_stream::wrappers::ReceiverStream;
 use tower::{Layer, Service};
 use tracing::{error, warn};
 
+#[cfg(test)]
+use crate::routers::external::GatewayWorker;
 use crate::{
     app_context::AppContext,
     config::types::RetryConfig,
@@ -98,6 +102,7 @@ use crate::{
                 rest::forward_realtime_rest, webrtc, webrtc::handle_realtime_webrtc,
                 ws::handle_realtime_ws, RealtimeLabels, RealtimeRegistry,
             },
+            realtime_placement::GatewayRealtimePlacer,
             request_lease::{ReleasePoint, RequestLease, RoutingDerivatives},
             responses_compat::lower_responses_request_for_local_backend,
             retry::{
@@ -108,10 +113,8 @@ use crate::{
                 BodyFacts, ModelWorkerSnapshot, RoutingPool, WorkerRegistry, WorkerRegistryExt,
             },
             stream::GuardedStream,
-            worker_selection::{SelectWorkerRequest, WorkerSelector},
         },
         error::{self, extract_error_code_from_response},
-        external::GatewayWorker,
         gateway::Gateway,
         grpc::{
             utils::{
@@ -212,6 +215,7 @@ pub struct Router {
     /// resend; `0` disables both.
     max_buffered_request_bytes: u64,
     realtime_registry: Arc<RealtimeRegistry>,
+    realtime_placer: Arc<GatewayRealtimePlacer>,
     webrtc_bind_addr: Option<std::net::IpAddr>,
     webrtc_stun_server: Option<String>,
     rate_limit_manager: Option<Arc<RateLimitManager>>,
@@ -284,6 +288,7 @@ impl Router {
             },
             max_buffered_request_bytes: ctx.router_config.max_buffered_request_bytes,
             realtime_registry: ctx.realtime_registry.clone(),
+            realtime_placer: ctx.realtime_placer.clone(),
             webrtc_bind_addr: ctx.webrtc_bind_addr,
             webrtc_stun_server: ctx.webrtc_stun_server.clone(),
             rate_limit_manager: ctx.rate_limit_manager.clone(),
@@ -454,75 +459,11 @@ impl Router {
         &self,
         model_id: &str,
         headers: Option<&HeaderMap>,
-        caller: impl Fn() -> Option<&'m TenantRequestMeta>,
+        caller: impl Fn() -> Option<&'m TenantRequestMeta> + Send + Sync,
     ) -> Result<Arc<dyn ExternalWorker>, Response> {
-        let mut hold = placement::RequestHold::default();
-        loop {
-            let placing = self.place_realtime_session(model_id, headers, &caller, &hold);
-            let placed = placing.await;
-            let Some(turn) = placement::turn(hold, &self.policy_registry) else {
-                if let Some(placed) = placed {
-                    return placed;
-                }
-                break;
-            };
-            drop(placed);
-            hold = turn.await?;
-        }
-        WorkerSelector::new(&self.worker_registry)
-            .select_worker(&SelectWorkerRequest {
-                model_id,
-                worker_type: Some(WorkerType::Regular),
-                connection_mode: Some(ConnectionMode::Http),
-                require_realtime_capable: true,
-                ..Default::default()
-            })
+        self.realtime_placer
+            .select_http_worker(model_id, headers, caller)
             .await
-            .map(GatewayWorker::handle)
-    }
-
-    async fn place_realtime_session<'m>(
-        &self,
-        model_id: &str,
-        headers: Option<&HeaderMap>,
-        caller: impl Fn() -> Option<&'m TenantRequestMeta>,
-        hold: &placement::RequestHold,
-    ) -> Option<Result<Arc<dyn ExternalWorker>, Response>> {
-        let own = placement::OwnPlacer(self.policy_registry.engine());
-        own.0?;
-        let (workers, policies) = (&self.worker_registry, &self.policy_registry);
-        let canonical = workers.resolve_model_alias(model_id);
-        let model_id = canonical.as_deref().unwrap_or(model_id);
-        let realtime = |worker: &dyn Worker| worker.is_realtime_capable();
-        let inputs = PlacementInputs {
-            headers,
-            candidate_filter: Some(&realtime),
-            hold: Some(hold),
-            ..PlacementInputs::default()
-        };
-        let pool = RoutingPool::HttpRegular;
-        let callers = policies.callers();
-        let stated = || callers.states_by(placement::Stated::nothing(), &caller);
-        let selected = match own.decider(policies) {
-            placement::Decider::Here(own) => {
-                own.select_single_uncounted(workers, policies, model_id, pool, inputs, stated, None)
-            }
-            placement::Decider::Controller(asking) => {
-                let ask = asking.ask_realtime(workers, model_id, pool, &inputs, stated());
-                let answer = Some(ask.await);
-                asking.placer().select_single_uncounted(
-                    workers, policies, model_id, pool, inputs, stated, answer,
-                )
-            }
-        }?;
-        // A set-up an admission holds is judged by nobody here: its route
-        // reads the hold, and sends no word of this answer.
-        if hold.waits() {
-            return Some(Err(placement::decision_failed(model_id)));
-        }
-        let site = "Router::select_realtime_worker";
-        let placed = self.selected_or_refusal(site, model_id, model_id, None, selected);
-        Some(placed.map(|placed| GatewayWorker::placed(&placed, headers)))
     }
 
     async fn route_realtime_rest<T: RealtimeRestRequest + Sync>(
@@ -4687,6 +4628,10 @@ mod tests {
         worker_registry.register_or_replace(Arc::new(worker1));
         worker_registry.register_or_replace(Arc::new(worker2));
 
+        let realtime_placer = Arc::new(GatewayRealtimePlacer::new(
+            Arc::clone(&worker_registry),
+            Arc::clone(&policy_registry),
+        ));
         Router {
             worker_registry,
             policy_registry,
@@ -4695,6 +4640,7 @@ mod tests {
             stream_stall_timeout: Some(Duration::from_secs(60)),
             max_buffered_request_bytes: 0,
             realtime_registry: Arc::new(RealtimeRegistry::new()),
+            realtime_placer,
             webrtc_bind_addr: None,
             webrtc_stun_server: None,
             rate_limit_manager: None,
@@ -5392,14 +5338,20 @@ mod tests {
             }
             worker_registry.register_or_replace(Arc::new(builder.build()));
         }
+        let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        let realtime_placer = Arc::new(GatewayRealtimePlacer::new(
+            Arc::clone(&worker_registry),
+            Arc::clone(&policy_registry),
+        ));
         Router {
             worker_registry,
-            policy_registry: Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+            policy_registry,
             retry_config: retry,
             max_payload_size: 536_870_912,
             stream_stall_timeout: Some(Duration::from_secs(60)),
             max_buffered_request_bytes: 0,
             realtime_registry: Arc::new(RealtimeRegistry::new()),
+            realtime_placer,
             webrtc_bind_addr: None,
             webrtc_stun_server: None,
             rate_limit_manager: None,
@@ -6216,6 +6168,10 @@ mod tests {
         for worker in workers {
             worker_registry.register_or_replace(Arc::new(worker));
         }
+        let realtime_placer = Arc::new(GatewayRealtimePlacer::new(
+            Arc::clone(&worker_registry),
+            Arc::clone(&policy_registry),
+        ));
         Router {
             worker_registry,
             policy_registry,
@@ -6225,6 +6181,7 @@ mod tests {
             // 0 never buffers for retries.
             max_buffered_request_bytes: 0,
             realtime_registry: Arc::new(RealtimeRegistry::new()),
+            realtime_placer,
             webrtc_bind_addr: None,
             webrtc_stun_server: None,
             rate_limit_manager: None,

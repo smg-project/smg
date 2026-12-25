@@ -1037,6 +1037,10 @@ message Demands {
   // encoder that takes prepared input).
   bool media_hints = 12;
   bool media_detail = 13;
+  // Native gRPC realtime set-up requires a gRPC worker advertising valid
+  // `realtime_native_capabilities` for the current protocol version and rank.
+  // Older controllers skip this field; the caller checks every returned target.
+  bool native_realtime = 14;
 }
 
 // The encode items of a request and what it asks for them.

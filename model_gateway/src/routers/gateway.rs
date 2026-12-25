@@ -39,7 +39,10 @@ use openai_protocol::{
 use smg_data_connector::MemoryConfig;
 use smg_external_router::spec_for_provider;
 use smg_grand_central::engine::{LentList, Phase};
-use smg_worker::identity::basic::ConnectionMode;
+use smg_worker::{
+    identity::basic::{ConnectionMode, RuntimeType},
+    realtime::{RealtimeOperation, RealtimeTransportKind},
+};
 use tracing::{debug, info, warn};
 
 use crate::{
@@ -54,6 +57,9 @@ use crate::{
             lora,
             pair_index::PdWire,
             placement,
+            realtime_placement::{
+                is_http_realtime_eligible, resolve_native_realtime_eligibility, RealtimeRouteFilter,
+            },
             snapshot::{ModelWorkerSnapshot, RoutingPool, WorkerRegistry, WorkerRegistryExt},
         },
         error as route_error,
@@ -442,6 +448,88 @@ impl Gateway {
             .load()
             .get(&RouterId::new(spec.router_id))
             .cloned()
+    }
+
+    /// Selects the router family serving `model` after filtering candidates by `filter`.
+    ///
+    /// Outside IGW mode this returns the single configured default router. Under IGW it never
+    /// routes Realtime setups to ZMQ workers, plain workers, or disaggregated families.
+    pub fn select_realtime_router(
+        &self,
+        model: Option<&str>,
+        filter: &RealtimeRouteFilter,
+    ) -> Option<Arc<dyn RouterTrait>> {
+        if !self.enable_igw {
+            return self.select_router_for_request(model);
+        }
+        let requested = model.filter(|m| !m.is_empty());
+        let canonical = requested.and_then(|m| self.worker_registry.resolve_model_alias(m));
+        let model_id = canonical
+            .as_deref()
+            .or(requested)
+            .unwrap_or(UNKNOWN_MODEL_ID);
+        let snapshot = self.worker_registry.get_routing_snapshot(model_id);
+        let routers = self.routers.load();
+        match filter.transport {
+            RealtimeTransportKind::NativeGrpc => {
+                let has_native = snapshot
+                    .pool(RoutingPool::GrpcPipelineRegular)
+                    .iter()
+                    .any(|w| {
+                        resolve_native_realtime_eligibility(w.as_ref(), model_id, filter).is_some()
+                    });
+                has_native
+                    .then(|| routers.get(&router_ids::GRPC_REGULAR).cloned())
+                    .flatten()
+            }
+            RealtimeTransportKind::HttpRelay => {
+                if requested.is_some() {
+                    if let Some(router) = snapshot
+                        .pool(RoutingPool::External)
+                        .iter()
+                        .find_map(|ext| self.external_router_for(ext.provider_for_model(model_id)))
+                    {
+                        return Some(router);
+                    }
+                }
+                let has_http = snapshot.pool(RoutingPool::HttpRegular).iter().any(|w| {
+                    w.metadata().spec.runtime_type != RuntimeType::External
+                        && is_http_realtime_eligible(w.as_ref())
+                });
+                if has_http {
+                    return routers.get(&router_ids::HTTP_REGULAR).cloned();
+                }
+                if requested.is_none() {
+                    let fleet = self.worker_registry.global_generation();
+                    let any_http = fleet.pool(RoutingPool::HttpRegular).iter().any(|w| {
+                        w.metadata().spec.runtime_type != RuntimeType::External
+                            && is_http_realtime_eligible(w.as_ref())
+                    });
+                    if any_http {
+                        if let Some(router) = routers.get(&router_ids::HTTP_REGULAR).cloned() {
+                            return Some(router);
+                        }
+                    }
+                    return fleet
+                        .pool(RoutingPool::External)
+                        .iter()
+                        .find_map(|ext| self.external_router_for(ext.default_provider()));
+                }
+                None
+            }
+        }
+    }
+
+    /// Selects a WebSocket Realtime router in IGW mode, keeping HTTP relay ahead of native gRPC
+    /// until the native WebSocket handler lands.
+    fn select_realtime_ws_router(&self, model: &str) -> Option<Arc<dyn RouterTrait>> {
+        self.select_realtime_router(Some(model), &RealtimeRouteFilter::http_relay())
+            .or_else(|| {
+                self.select_realtime_router(
+                    Some(model),
+                    &RealtimeRouteFilter::native_grpc(RealtimeOperation::Transcription),
+                )
+            })
     }
 
     /// A named model's first external worker requires its provider's router; a missing provider
@@ -1532,7 +1620,8 @@ impl RouterTrait for Gateway {
             )
         };
         let model = body.model.as_deref();
-        self.dispatch(model, miss, |router| async move {
+        let router = self.select_realtime_router(model, &RealtimeRouteFilter::http_relay());
+        Self::dispatch_to(router, miss, |router| async move {
             router.route_realtime_session(headers, caller, body).await
         })
         .await
@@ -1556,7 +1645,8 @@ impl RouterTrait for Gateway {
             )
         };
         let model = body.session.model.as_deref();
-        self.dispatch(model, miss, |router| async move {
+        let router = self.select_realtime_router(model, &RealtimeRouteFilter::http_relay());
+        Self::dispatch_to(router, miss, |router| async move {
             router
                 .route_realtime_client_secret(headers, caller, body)
                 .await
@@ -1582,7 +1672,8 @@ impl RouterTrait for Gateway {
             )
         };
         let model = body.model.as_deref();
-        self.dispatch(model, miss, |router| async move {
+        let router = self.select_realtime_router(model, &RealtimeRouteFilter::http_relay());
+        Self::dispatch_to(router, miss, |router| async move {
             router
                 .route_realtime_transcription_session(headers, caller, body)
                 .await
@@ -1602,7 +1693,8 @@ impl RouterTrait for Gateway {
                 "No router available for realtime WebSocket request",
             )
         };
-        self.dispatch(Some(model), miss, |router| async move {
+        let router = self.select_realtime_ws_router(model);
+        Self::dispatch_to(router, miss, |router| async move {
             router.route_realtime_ws(req, model).await
         })
         .await
@@ -1620,7 +1712,8 @@ impl RouterTrait for Gateway {
                 "No router available for realtime WebRTC request",
             )
         };
-        self.dispatch(Some(model), miss, |router| async move {
+        let router = self.select_realtime_router(Some(model), &RealtimeRouteFilter::http_relay());
+        Self::dispatch_to(router, miss, |router| async move {
             router.route_realtime_webrtc(req, model).await
         })
         .await
@@ -1652,6 +1745,10 @@ mod inference_pool;
 #[cfg(test)]
 #[path = "../../tests/unit/routers/gateway/lora_routing.rs"]
 mod lora_routing;
+
+#[cfg(test)]
+#[path = "../../tests/unit/routers/gateway/realtime_routing.rs"]
+mod realtime_routing;
 
 #[cfg(test)]
 #[path = "../../tests/unit/routers/gateway/tests.rs"]

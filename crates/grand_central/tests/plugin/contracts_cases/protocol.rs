@@ -772,6 +772,7 @@ fn the_demands_fields_are_pinned() {
         ("references_unless_stripped", 11, Type::Enum),
         ("media_hints", 12, Type::Bool),
         ("media_detail", 13, Type::Bool),
+        ("native_realtime", 14, Type::Bool),
     ];
     let parts: Vec<(String, i32, Type)> = parts
         .iter()

@@ -144,6 +144,7 @@ pub(crate) fn stated_demands(stated: &proto::Demands) -> Result<Demands, Refusal
         references_unless_stripped,
         media_hints,
         media_detail,
+        native_realtime,
     } = *stated;
     let read = |value: i32, path| match proto::demands::References::try_from(value) {
         Ok(proto::demands::References::None) => Ok(References::None),
@@ -174,5 +175,6 @@ pub(crate) fn stated_demands(stated: &proto::Demands) -> Result<Demands, Refusal
         references_unless_stripped,
         media_hints,
         media_detail,
+        native_realtime,
     })
 }

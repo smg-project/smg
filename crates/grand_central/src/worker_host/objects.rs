@@ -1878,6 +1878,8 @@ impl<G: Generation> Objects<G> {
                     && labels::worker_takes_stripped_refs_side(worker),
                 media_hints: labels::worker_applies_hints(worker),
                 media_detail: labels::worker_takes_item_detail(worker),
+                native_realtime: worker.is_native_realtime_capable()
+                    && *worker.connection_mode() == smg_worker::worker::ConnectionMode::Grpc,
             },
         }
     }
