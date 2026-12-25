@@ -61,27 +61,41 @@ pub enum ToolCallArgumentsPolicy {
     GlmObjectFallback,
 }
 
-/// Historical tool-call argument policies for requests without and with declared tools.
+/// Historical tool-call argument policies keyed by tool shape (`None`, empty, non-empty) and
+/// `add_generation_prompt` (`false`, `true`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ToolCallArgumentsPolicies {
-    pub without_tools: ToolCallArgumentsPolicy,
-    pub with_tools: ToolCallArgumentsPolicy,
+    policies: [[ToolCallArgumentsPolicy; 2]; 3],
 }
 
 impl ToolCallArgumentsPolicies {
     pub const fn uniform(policy: ToolCallArgumentsPolicy) -> Self {
         Self {
-            without_tools: policy,
-            with_tools: policy,
+            policies: [[policy; 2]; 3],
         }
     }
 
-    pub const fn for_tools(self, has_tools: bool) -> ToolCallArgumentsPolicy {
-        if has_tools {
-            self.with_tools
-        } else {
-            self.without_tools
+    pub const fn new(
+        without_tools: [ToolCallArgumentsPolicy; 2],
+        empty_tools: [ToolCallArgumentsPolicy; 2],
+        with_tools: [ToolCallArgumentsPolicy; 2],
+    ) -> Self {
+        Self {
+            policies: [without_tools, empty_tools, with_tools],
         }
+    }
+
+    pub const fn resolve(
+        self,
+        tools_len: Option<usize>,
+        add_generation_prompt: bool,
+    ) -> ToolCallArgumentsPolicy {
+        let tools_slot = match tools_len {
+            None => 0,
+            Some(0) => 1,
+            Some(_) => 2,
+        };
+        self.policies[tools_slot][add_generation_prompt as usize]
     }
 }
 
@@ -122,7 +136,7 @@ pub struct RendererCapabilities {
     /// must forward them as written instead of pre-parsing them.
     pub raw_tool_call_arguments: bool,
     /// How the gateway prepares historical tool-call arguments when `raw_tool_call_arguments` is
-    /// false, scoped to whether the request declares tools.
+    /// false, scoped to tool declarations and `add_generation_prompt`.
     pub tool_call_arguments_policies: ToolCallArgumentsPolicies,
     /// A `system` message after the first renders as bare text with no role marker, so on the
     /// Messages path the gateway renders one past the leading run of system messages as a user turn

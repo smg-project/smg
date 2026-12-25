@@ -259,10 +259,11 @@ fn named_default_and_tool_use_templates_select_policy_per_request_tools() {
         tokenizer
             .renderer_capabilities()
             .tool_call_arguments_policies,
-        llm_tokenizer::traits::ToolCallArgumentsPolicies {
-            without_tools: ToolCallArgumentsPolicy::StrictJson,
-            with_tools: ToolCallArgumentsPolicy::GlmObjectFallback,
-        }
+        llm_tokenizer::traits::ToolCallArgumentsPolicies::new(
+            [ToolCallArgumentsPolicy::StrictJson; 2],
+            [ToolCallArgumentsPolicy::GlmObjectFallback; 2],
+            [ToolCallArgumentsPolicy::GlmObjectFallback; 2],
+        )
     );
 
     let without_tools = tool_arguments_request("arbitrary-alias", Some(json!("not-json")));
@@ -314,15 +315,18 @@ fn named_default_and_tool_use_templates_select_policy_per_request_tools() {
 }
 
 #[test]
-fn generation_prompt_gated_object_template_preserves_non_object_arguments() {
+fn generation_prompt_gated_object_template_selects_policy_per_generation_mode() {
     let template = concat!(
-        "{% if add_generation_prompt %}",
-        "{% for message in messages %}{% for call in message.tool_calls | default([]) %}",
+        "{% for message in messages %}",
+        "{% for call in message.tool_calls | default([]) %}",
         "tool={{ call.function.name }};",
+        "{% if add_generation_prompt %}",
         "{% for key, value in call.function.arguments.items() %}",
         "{{ key }}={{ value | tojson }};{% endfor %}",
-        "{% endfor %}{% endfor %}",
-        "{% endif %}",
+        "{% else %}args={{ call.function.arguments | tojson }};{% endif %}",
+        "{% endfor %}",
+        "{% if message.role == 'assistant' and message.content %}{{ message.content }}{% endif %}",
+        "{% endfor %}",
     );
     let tokenizer = build_tokenizer(
         json!({"model_type": "glm_moe_dsa", "architectures": ["GlmMoeDsaForCausalLM"]}),
@@ -333,18 +337,203 @@ fn generation_prompt_gated_object_template_preserves_non_object_arguments() {
         tokenizer
             .renderer_capabilities()
             .tool_call_arguments_policies,
-        llm_tokenizer::traits::ToolCallArgumentsPolicies::uniform(
-            ToolCallArgumentsPolicy::GlmObjectFallback
+        llm_tokenizer::traits::ToolCallArgumentsPolicies::new(
+            [
+                ToolCallArgumentsPolicy::StrictJson,
+                ToolCallArgumentsPolicy::GlmObjectFallback,
+            ],
+            [
+                ToolCallArgumentsPolicy::StrictJson,
+                ToolCallArgumentsPolicy::GlmObjectFallback,
+            ],
+            [
+                ToolCallArgumentsPolicy::StrictJson,
+                ToolCallArgumentsPolicy::GlmObjectFallback,
+            ],
         )
     );
 
-    let request = tool_arguments_request("arbitrary-alias", Some(json!("not-json")));
-    let rendered = process_chat_messages_with_placeholders(
-        &request,
+    let default_gen = tool_arguments_request("arbitrary-alias", Some(json!("not-json")));
+    let rendered_default = process_chat_messages_with_placeholders(
+        &default_gen,
         tokenizer.as_ref(),
         None,
         MediaPartOrder::MediaFirst,
-        ProviderProfile::for_model(&request.model),
+        ProviderProfile::for_model(&default_gen.model),
+    )
+    .unwrap()
+    .0
+    .text;
+    assert_eq!(
+        rendered_default,
+        "tool=weather_lookup;arguments=\"not-json\";"
+    );
+
+    let no_gen: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "arbitrary-alias",
+        "add_generation_prompt": false,
+        "messages": [
+            {"role": "assistant", "tool_calls": [{"id": "call_weather", "type": "function",
+                "function": {"name": "weather_lookup", "arguments": "not-json"}}]},
+            {"role": "tool", "tool_call_id": "call_weather", "content": "晴朗"}
+        ]
+    }))
+    .unwrap();
+    let rendered_no_gen = process_chat_messages_with_placeholders(
+        &no_gen,
+        tokenizer.as_ref(),
+        None,
+        MediaPartOrder::MediaFirst,
+        ProviderProfile::for_model(&no_gen.model),
+    )
+    .unwrap()
+    .0
+    .text;
+    assert_eq!(rendered_no_gen, "tool=weather_lookup;args={};");
+
+    let continued: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "arbitrary-alias",
+        "continue_final_message": true,
+        "messages": [
+            {"role": "assistant", "tool_calls": [{"id": "call_weather", "type": "function",
+                "function": {"name": "weather_lookup", "arguments": "not-json"}}]},
+            {"role": "tool", "tool_call_id": "call_weather", "content": "晴朗"},
+            {"role": "assistant", "content": "partial"}
+        ]
+    }))
+    .unwrap();
+    let rendered_continued = process_chat_messages_with_placeholders(
+        &continued,
+        tokenizer.as_ref(),
+        None,
+        MediaPartOrder::MediaFirst,
+        ProviderProfile::for_model(&continued.model),
+    )
+    .unwrap()
+    .0
+    .text;
+    assert_eq!(rendered_continued, "tool=weather_lookup;args={};partial");
+}
+
+#[test]
+fn tools_truthiness_and_system_required_tool_use_select_matching_policy() {
+    let tools_gated = concat!(
+        "{% for message in messages %}{% for call in message.tool_calls | default([]) %}",
+        "tool={{ call.function.name }};",
+        "{% if tools %}",
+        "{% for key, value in call.function.arguments.items() %}",
+        "{{ key }}={{ value | tojson }};{% endfor %}",
+        "{% else %}args={{ call.function.arguments | tojson }};{% endif %}",
+        "{% endfor %}{% endfor %}",
+    );
+    let gated_tokenizer = build_tokenizer(
+        json!({"model_type": "glm_moe_dsa", "architectures": ["GlmMoeDsaForCausalLM"]}),
+        tools_gated,
+        false,
+    );
+    let one_tool = json!([{
+        "type": "function",
+        "function": {
+            "name": "weather_lookup",
+            "description": "Look up weather.",
+            "parameters": {"type": "object", "properties": {}}
+        }
+    }]);
+    for (tools, expected) in [
+        (None, "tool=weather_lookup;args={};"),
+        (Some(json!([])), "tool=weather_lookup;args={};"),
+        (
+            Some(one_tool.clone()),
+            "tool=weather_lookup;arguments=\"not-json\";",
+        ),
+    ] {
+        let mut payload = json!({
+            "model": "arbitrary-alias",
+            "messages": [
+                {"role": "assistant", "tool_calls": [{"id": "call_weather", "type": "function",
+                    "function": {"name": "weather_lookup", "arguments": "not-json"}}]},
+                {"role": "tool", "tool_call_id": "call_weather", "content": "晴朗"}
+            ]
+        });
+        if let Some(tools) = tools {
+            payload["tools"] = tools;
+        }
+        let request: ChatCompletionRequest = serde_json::from_value(payload).unwrap();
+        let rendered = process_chat_messages_with_placeholders(
+            &request,
+            gated_tokenizer.as_ref(),
+            None,
+            MediaPartOrder::MediaFirst,
+            ProviderProfile::for_model(&request.model),
+        )
+        .unwrap()
+        .0
+        .text;
+        assert_eq!(rendered, expected);
+    }
+
+    const TOJSON_TEMPLATE: &str =
+        "{% for m in messages %}{% for tc in m.tool_calls | default([]) %}\
+        tool={{ tc.function.name }};args={{ tc.function.arguments | tojson }};\
+        {% endfor %}{% endfor %}";
+    const SYSTEM_ITEMS_TEMPLATE: &str =
+        "{% if messages[0].role != 'system' %}{{ raise_exception('system required') }}{% endif %}\
+        {% for m in messages %}{% for tc in m.tool_calls | default([]) %}\
+        tool={{ tc.function.name }};\
+        {% for k, v in tc.function.arguments.items() %}{{ k }}={{ v | tojson }};{% endfor %}\
+        {% endfor %}{% endfor %}";
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tokenizer.json");
+    std::fs::write(&path, r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":null,"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"[UNK]":0},"unk_token":"[UNK]"}}"#).unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        json!({"model_type": "glm_moe_dsa", "architectures": ["GlmMoeDsaForCausalLM"]}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer_config.json"),
+        json!({
+            "chat_template": [
+                {"name": "default", "template": TOJSON_TEMPLATE},
+                {"name": "tool_use", "template": SYSTEM_ITEMS_TEMPLATE}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let system_tokenizer =
+        llm_tokenizer::HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap();
+    assert_eq!(
+        system_tokenizer
+            .renderer_capabilities()
+            .tool_call_arguments_policies,
+        llm_tokenizer::traits::ToolCallArgumentsPolicies::new(
+            [ToolCallArgumentsPolicy::StrictJson; 2],
+            [ToolCallArgumentsPolicy::GlmObjectFallback; 2],
+            [ToolCallArgumentsPolicy::GlmObjectFallback; 2],
+        )
+    );
+
+    let system_with_tools: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "arbitrary-alias",
+        "tools": one_tool,
+        "messages": [
+            {"role": "system", "content": "You are helpful."},
+            {"role": "user", "content": "Check weather."},
+            {"role": "assistant", "tool_calls": [{"id": "call_weather", "type": "function",
+                "function": {"name": "weather_lookup", "arguments": "not-json"}}]},
+            {"role": "tool", "tool_call_id": "call_weather", "content": "晴朗"}
+        ]
+    }))
+    .unwrap();
+    let rendered = process_chat_messages_with_placeholders(
+        &system_with_tools,
+        &system_tokenizer,
+        None,
+        MediaPartOrder::MediaFirst,
+        ProviderProfile::for_model(&system_with_tools.model),
     )
     .unwrap()
     .0
