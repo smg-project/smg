@@ -272,7 +272,8 @@ absent there and the exact allocation counts carry the judgement; the artifact's
 
 ## The capacity rule of `perf-live`
 
-A step holds when TTFT p99, end-to-end p99 and the error rate are within the SLO flags, the
+A step holds when TTFT p99, end-to-end p99 and the error rate (failed, skipped and cut-off
+requests over the requests due, `sent + skipped`) are within the SLO flags, the
 achieved rate is within 95 % of the offered one, and the client's `summary.json` states `sent`,
 `ok`, `failed`, `skipped` and `unfinished` as unsigned integers (any missing or
 non-unsigned-integer counter keeps the step from holding). The capacity is the HIGHEST offered step
