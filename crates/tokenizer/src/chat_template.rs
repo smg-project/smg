@@ -1493,7 +1493,7 @@ struct TojsonBudget {
     /// Capped bytes reserved by list/nested/native texts and every entry's owned
     /// option keys (never exceeds `limit`); top-level tool texts sit outside it.
     used: AtomicUsize,
-    /// Serializes one-time lower-bound sizing, exact sizing, and native slot fills.
+    /// Serializes one-time lower-bound sizing, exact sizing, marks checks, and native slot fills.
     sizing: Mutex<()>,
     /// Lazily cached verdict (`0` unset, `1` clean, `2` marked) of `tools`.
     marks: AtomicU8,
