@@ -596,6 +596,96 @@ fn test_is_realtime_capable_false_on_non_true_value() {
 }
 
 #[test]
+fn test_native_grpc_realtime_is_distinct_from_http_relay() {
+    use crate::{
+        realtime::{
+            NativeRealtimeCapabilities, RealtimeAudioEncoding, RealtimeAudioFormat,
+            RealtimeOperation, RealtimeSessionLimits, RealtimeTransportKind, RealtimeTurnDetection,
+            REALTIME_NATIVE_CAPABILITIES_LABEL, REALTIME_PROTOCOL_VERSION,
+        },
+        test_support::BasicWorkerBuilder,
+    };
+
+    let pcm16k = RealtimeAudioFormat {
+        encoding: RealtimeAudioEncoding::PcmS16le,
+        sample_rate_hz: 16_000,
+        channels: 1,
+    };
+    let caps = NativeRealtimeCapabilities {
+        protocol_version: REALTIME_PROTOCOL_VERSION,
+        min_protocol_version: 1,
+        max_protocol_version: 1,
+        engine: "vllm".to_string(),
+        model_id: "Qwen/Qwen3-ASR-1.7B".to_string(),
+        model_revision: String::new(),
+        operations: vec![RealtimeOperation::Transcription],
+        supported_input_formats: vec![pcm16k],
+        native_input_format: pcm16k,
+        supported_turn_detection: vec![RealtimeTurnDetection::Manual],
+        max_sessions: 2,
+        data_parallel_size: 1,
+        available_dp_ranks: vec![0],
+        limits: RealtimeSessionLimits::default(),
+        ready: true,
+        emits_provisional_partials: false,
+        supports_language_hint: false,
+        supports_prompt_hint: false,
+        emits_pre_commit_partials: true,
+        segment_duration_ms: Some(5_000),
+    };
+    let encoded = caps.encode_label().unwrap();
+
+    // HTTP worker with legacy `realtime=true` is a relay, never native gRPC.
+    let http_relay = BasicWorkerBuilder::new("http://w:9000")
+        .labels(HashMap::from([(
+            "realtime".to_string(),
+            "true".to_string(),
+        )]))
+        .build();
+    assert!(http_relay.is_realtime_capable());
+    assert!(!http_relay.is_native_realtime_capable());
+    assert_eq!(
+        http_relay.realtime_transport_kind(),
+        Some(RealtimeTransportKind::HttpRelay)
+    );
+
+    // HTTP worker stamped with native label is still ignored for native gRPC.
+    let http_spoof = BasicWorkerBuilder::new("http://w:9001")
+        .labels(HashMap::from([(
+            REALTIME_NATIVE_CAPABILITIES_LABEL.to_string(),
+            encoded.clone(),
+        )]))
+        .build();
+    assert!(!http_spoof.is_native_realtime_capable());
+    assert_eq!(http_spoof.realtime_transport_kind(), None);
+
+    // gRPC worker with legacy `realtime=true` alone is neither relay nor native.
+    let grpc_legacy = BasicWorkerBuilder::new("grpc://w:50051")
+        .connection_mode(ConnectionMode::Grpc)
+        .labels(HashMap::from([(
+            "realtime".to_string(),
+            "true".to_string(),
+        )]))
+        .build();
+    assert!(!grpc_legacy.is_native_realtime_capable());
+    assert_eq!(grpc_legacy.realtime_transport_kind(), None);
+
+    // gRPC worker with validated native capabilities is NativeGrpc.
+    let grpc_native = BasicWorkerBuilder::new("grpc://w:50052")
+        .connection_mode(ConnectionMode::Grpc)
+        .labels(HashMap::from([(
+            REALTIME_NATIVE_CAPABILITIES_LABEL.to_string(),
+            encoded,
+        )]))
+        .build();
+    assert!(grpc_native.is_native_realtime_capable());
+    assert_eq!(
+        grpc_native.realtime_transport_kind(),
+        Some(RealtimeTransportKind::NativeGrpc)
+    );
+}
+
+#[test]
 fn test_worker_with_health_config() {
     use crate::worker::HealthCheckConfig;
     let custom_config = HealthCheckConfig {

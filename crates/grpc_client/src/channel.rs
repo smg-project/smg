@@ -110,12 +110,27 @@ pub struct Channel {
     policy: Option<Arc<dyn GrpcSendPolicy>>,
 }
 
+#[derive(Debug)]
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+#[derive(Debug)]
+enum WriteDriver {
+    Inline(BodyWrite),
+    Detached { _guard: AbortOnDrop },
+}
+
 /// The response's body: h2's receive stream as an HTTP body, each data frame's bytes released back
 /// to the stream's window as it is read, the trailers last.
 #[derive(Debug)]
 pub struct RecvBody {
     stream: RecvStream,
-    write: Option<BodyWrite>,
+    write: Option<WriteDriver>,
     end: Arc<End>,
     confirm: Option<Weak<Shared>>,
     framing: GrpcFraming,
@@ -189,13 +204,15 @@ impl Service<Request<tonic::body::Body>> for Channel {
             parts.headers.insert(AUTHORIZATION, authorization.clone());
         }
         let path = parts.uri.path();
+        let detach_write = path == crate::realtime::SESSION_PATH;
         let confirm = (self.shared.transport_hook.is_some()
             && !path.ends_with("/SubscribeKvEvents")
             && !path.ends_with("/HealthCheck")
             && !path.starts_with("/grpc.health.v1.Health/")
             && !path.ends_with("/GetLoads")
-            && !path.ends_with("/Generate"))
-        .then(|| Arc::downgrade(&self.shared));
+            && !path.ends_with("/Generate")
+            && !detach_write)
+            .then(|| Arc::downgrade(&self.shared));
         let request = Request::from_parts(parts, ());
         let ended = body.is_end_stream();
         let shared = Arc::clone(&self.shared);
@@ -216,7 +233,16 @@ impl Service<Request<tonic::body::Body>> for Channel {
                 .requests
                 .send_request(request, ended)
                 .map_err(|e| connection.end.failure(e))?;
-            exchange(response, stream, body, connection.end, confirm, ended).await
+            exchange(
+                response,
+                stream,
+                body,
+                connection.end,
+                confirm,
+                ended,
+                detach_write,
+            )
+            .await
         })
     }
 }
@@ -940,6 +966,7 @@ async fn exchange(
     end: Arc<End>,
     confirm: Option<Weak<Shared>>,
     ended: bool,
+    detach_write: bool,
 ) -> Result<Response<RecvBody>, BoxError> {
     let mut response = pin!(response);
     let mut write = (!ended).then(|| BodyWrite::new(stream, body));
@@ -976,6 +1003,22 @@ async fn exchange(
     if redact_grpc_status(&mut parts.headers) || stream.is_end_stream() {
         write = None;
     }
+    let write = write.map(|pending| {
+        if detach_write {
+            // Bidirectional realtime sessions must keep flushing appends, cancels, and closes even
+            // while a slow reader pauses polling `RecvBody` (which withholds h2 receive credit).
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "aborted by AbortOnDrop when RecvBody drops; decouples bidi writes from receive polling"
+            )]
+            let handle = tokio::spawn(pending);
+            WriteDriver::Detached {
+                _guard: AbortOnDrop(handle.abort_handle()),
+            }
+        } else {
+            WriteDriver::Inline(pending)
+        }
+    });
     let body = RecvBody {
         stream,
         write,
@@ -1120,7 +1163,7 @@ impl http_body::Body for RecvBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = &mut *self;
-        if let Some(write) = &mut this.write {
+        if let Some(WriteDriver::Inline(write)) = &mut this.write {
             let written = Pin::new(write).poll(cx);
             match written {
                 Poll::Ready(Ok(()) | Err(Unwritten::Stream)) => this.write = None,

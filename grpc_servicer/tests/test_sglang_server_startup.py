@@ -134,6 +134,11 @@ def server_mod(monkeypatch):
             "smg_grpc_proto",
             sglang_scheduler_pb2=SimpleNamespace(),
             sglang_scheduler_pb2_grpc=SimpleNamespace(),
+            realtime_pb2=SimpleNamespace(GetCapabilitiesResponse=lambda **kw: SimpleNamespace(**kw)),
+            realtime_pb2_grpc=SimpleNamespace(
+                RealtimeServiceServicer=object,
+                add_RealtimeServiceServicer_to_server=lambda _servicer, _server: None,
+            ),
         ),
         "smg_grpc_servicer.sglang.health_servicer": _module(
             "smg_grpc_servicer.sglang.health_servicer",

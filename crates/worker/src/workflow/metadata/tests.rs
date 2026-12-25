@@ -808,3 +808,175 @@ async fn keyed_grpcs_label_refresh_honors_connector_tls_for_grpc_mode_only() {
     }
     assert_eq!(tls_refused.connects(), 0);
 }
+
+#[tokio::test]
+async fn fetch_grpc_metadata_records_realtime_capabilities_and_handles_absence_or_error() {
+    use async_trait::async_trait;
+
+    use crate::{
+        connection::engine::{
+            AdminAnswer, EngineConnection, HealthAnswer, LoadRecordStream, ZmqLink,
+        },
+        realtime::{
+            NativeRealtimeCapabilities, RealtimeAudioEncoding, RealtimeAudioFormat,
+            RealtimeOperation, RealtimeSessionLimits, RealtimeTurnDetection,
+            REALTIME_NATIVE_CAPABILITIES_LABEL, REALTIME_PROTOCOL_VERSION,
+        },
+        worker::{ProfileOptions, WorkerLoadResponse},
+    };
+
+    struct RealtimeConn {
+        inner: ScriptedAnswers,
+        realtime: Result<Option<NativeRealtimeCapabilities>, tonic::Code>,
+    }
+
+    #[async_trait]
+    impl EngineConnection for RealtimeConn {
+        fn carries_admin_calls(&self) -> bool {
+            false
+        }
+        fn is_alive(&self) -> bool {
+            true
+        }
+        async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status> {
+            self.inner.health_answer().await
+        }
+        async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
+            self.inner.get_loads().await
+        }
+        async fn flush_cache(&self, t: f32) -> Result<AdminAnswer, tonic::Status> {
+            self.inner.flush_cache(t).await
+        }
+        async fn start_profile(&self, o: &ProfileOptions) -> Result<AdminAnswer, tonic::Status> {
+            self.inner.start_profile(o).await
+        }
+        async fn stop_profile(&self) -> Result<AdminAnswer, tonic::Status> {
+            self.inner.stop_profile().await
+        }
+        async fn model_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+            self.inner.model_labels().await
+        }
+        async fn server_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+            self.inner.server_labels().await
+        }
+        async fn realtime_capabilities(
+            &self,
+        ) -> Result<Option<NativeRealtimeCapabilities>, tonic::Status> {
+            self.realtime
+                .clone()
+                .map_err(|code| tonic::Status::new(code, "scripted"))
+        }
+        async fn subscribe_kv_events(
+            &self,
+            s: u64,
+        ) -> Result<tonic::Streaming<crate::common_proto::KvEventBatch>, tonic::Status> {
+            self.inner.subscribe_kv_events(s).await
+        }
+        async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
+            self.inner.subscribe_load_records().await
+        }
+    }
+
+    let pcm16k = RealtimeAudioFormat {
+        encoding: RealtimeAudioEncoding::PcmS16le,
+        sample_rate_hz: 16_000,
+        channels: 1,
+    };
+    let caps = NativeRealtimeCapabilities {
+        protocol_version: REALTIME_PROTOCOL_VERSION,
+        min_protocol_version: 1,
+        max_protocol_version: 1,
+        engine: "vllm".to_string(),
+        model_id: "Qwen/Qwen3-ASR-1.7B".to_string(),
+        model_revision: "rev1".to_string(),
+        operations: vec![RealtimeOperation::Transcription],
+        supported_input_formats: vec![pcm16k],
+        native_input_format: pcm16k,
+        supported_turn_detection: vec![RealtimeTurnDetection::Manual],
+        max_sessions: 4,
+        data_parallel_size: 1,
+        available_dp_ranks: vec![0],
+        limits: RealtimeSessionLimits::default(),
+        ready: true,
+        emits_provisional_partials: false,
+        supports_language_hint: false,
+        supports_prompt_hint: false,
+        emits_pre_commit_partials: true,
+        segment_duration_ms: Some(5_000),
+    };
+    struct SingleConn(Arc<dyn EngineConnection>);
+
+    impl std::fmt::Debug for SingleConn {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("SingleConn")
+        }
+    }
+
+    #[async_trait]
+    impl EngineConnector for SingleConn {
+        async fn connect_grpc(
+            &self,
+            _base_url: &str,
+            _runtime: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, String> {
+            Ok(Arc::clone(&self.0))
+        }
+        async fn connect_zmq(&self, _link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            Err("unused".to_string())
+        }
+        async fn dial_grpc(&self, _base_url: &str, _timeout: Duration) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let make = |rt| {
+        SingleConn(Arc::new(RealtimeConn {
+            inner: ScriptedAnswers::describing(Ok(&[("model_path", "org/asr")]), Ok(&[])),
+            realtime: rt,
+        }))
+    };
+
+    let (labels, _) = fetch_grpc_metadata(
+        &make(Ok(Some(caps.clone()))),
+        GRPC_URL,
+        GRPC_RUNTIME.as_str(),
+        true,
+    )
+    .await
+    .expect("supported");
+    assert_eq!(NativeRealtimeCapabilities::from_labels(&labels), Some(caps));
+
+    let (labels, _) = fetch_grpc_metadata(&make(Ok(None)), GRPC_URL, GRPC_RUNTIME.as_str(), true)
+        .await
+        .expect("unsupported");
+    assert!(!labels.contains_key(REALTIME_NATIVE_CAPABILITIES_LABEL));
+
+    let (labels, _) = fetch_grpc_metadata(
+        &make(Err(tonic::Code::Unimplemented)),
+        GRPC_URL,
+        GRPC_RUNTIME.as_str(),
+        true,
+    )
+    .await
+    .expect("old worker unimplemented");
+    assert!(!labels.contains_key(REALTIME_NATIVE_CAPABILITIES_LABEL));
+
+    let (labels, _) = fetch_grpc_metadata(
+        &make(Err(tonic::Code::Unavailable)),
+        GRPC_URL,
+        GRPC_RUNTIME.as_str(),
+        false,
+    )
+    .await
+    .expect("non-strict tolerates unavailable");
+    assert!(!labels.contains_key(REALTIME_NATIVE_CAPABILITIES_LABEL));
+
+    assert!(fetch_grpc_metadata(
+        &make(Err(tonic::Code::Unavailable)),
+        GRPC_URL,
+        GRPC_RUNTIME.as_str(),
+        true,
+    )
+    .await
+    .is_err());
+}

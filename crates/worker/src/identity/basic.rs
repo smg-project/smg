@@ -428,6 +428,34 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
             .is_some_and(|v| v == "true")
     }
 
+    /// Validated native gRPC Realtime capabilities discovered at registration; `None` for HTTP,
+    /// direct-ZMQ, older gRPC workers, and workers that only carry the legacy `"realtime"` label.
+    fn native_realtime_capabilities(&self) -> Option<crate::realtime::NativeRealtimeCapabilities> {
+        if self.connection_mode() != &ConnectionMode::Grpc {
+            return None;
+        }
+        crate::realtime::NativeRealtimeCapabilities::from_labels(&self.metadata().spec.labels)
+    }
+
+    /// Whether this worker can accept native gRPC Realtime audio sessions right now.
+    fn is_native_realtime_capable(&self) -> bool {
+        self.native_realtime_capabilities()
+            .is_some_and(|caps| caps.ready && caps.max_sessions > 0)
+    }
+
+    /// Whether this worker serves Realtime as an HTTP relay or natively over gRPC.
+    fn realtime_transport_kind(&self) -> Option<crate::realtime::RealtimeTransportKind> {
+        match self.connection_mode() {
+            ConnectionMode::Grpc if self.native_realtime_capabilities().is_some() => {
+                Some(crate::realtime::RealtimeTransportKind::NativeGrpc)
+            }
+            ConnectionMode::Http if self.is_realtime_capable() => {
+                Some(crate::realtime::RealtimeTransportKind::HttpRelay)
+            }
+            ConnectionMode::Http | ConnectionMode::Grpc | ConnectionMode::Zmq => None,
+        }
+    }
+
     /// Get the current circuit breaker state for observability/debugging.
     fn circuit_breaker_state(&self) -> CircuitState;
 

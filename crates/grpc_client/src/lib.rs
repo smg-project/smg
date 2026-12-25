@@ -14,6 +14,7 @@ pub mod media_fault;
 pub mod media_hints;
 pub mod media_identity;
 pub mod mlx_engine;
+pub mod realtime;
 pub mod request_deadline;
 mod request_fields;
 pub mod sglang_managed;
@@ -41,6 +42,10 @@ pub use h2;
 pub use media_fault::{media_code, stamp_media_code, WorkerMediaFault, MEDIA_CODE_METADATA_KEY};
 pub use media_hints::MediaItemHints;
 pub use mlx_engine::{proto as mlx_proto, MlxEngineClient};
+pub use realtime::{
+    proto as realtime_proto, OpenOutcome as RealtimeOpenOutcome, RealtimeClient, RealtimeSession,
+    RealtimeSessionReceiver, RealtimeSessionSender,
+};
 pub use request_deadline::{is_request_timeout, RequestDeadline};
 pub use request_fields::{FormatSetAside, OutputConstraint};
 pub use sglang_scheduler::{

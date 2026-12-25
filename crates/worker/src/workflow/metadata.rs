@@ -433,6 +433,25 @@ pub(super) async fn fetch_grpc_metadata_guarded(
         Err(e) => warn!("Failed to fetch gRPC server info: {}", e),
     }
 
+    let realtime = grpc_probe(dial, connection.realtime_capabilities()).await?;
+    match realtime {
+        Ok(Some(caps)) => match caps.encode_label() {
+            Ok(encoded) => {
+                labels.insert(
+                    crate::realtime::REALTIME_NATIVE_CAPABILITIES_LABEL.to_string(),
+                    encoded,
+                );
+            }
+            Err(error) => warn!(%error, "Ignoring invalid native realtime capabilities"),
+        },
+        Ok(None) => {}
+        Err(e) if e.code() == tonic::Code::Unimplemented => {}
+        Err(e) if strict => {
+            return Err(format!("Failed to fetch gRPC realtime capabilities: {e}"));
+        }
+        Err(e) => warn!("Failed to fetch gRPC realtime capabilities: {}", e),
+    }
+
     normalize_grpc_keys(&mut labels);
     Ok((labels, runtime_type.to_string()))
 }

@@ -12,6 +12,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=proto/vllm_engine.proto");
     println!("cargo:rerun-if-changed=proto/trtllm_service.proto");
     println!("cargo:rerun-if-changed=proto/mlx_engine.proto");
+    println!("cargo:rerun-if-changed=proto/realtime.proto");
 
     // Both passes map the shared package to `crate::common_proto`; without it, a pass would write a
     // copy of the shared messages.
@@ -31,12 +32,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ".smg.sglang.managed.v1.Capabilities",
             "#[derive(serde::Serialize, serde::Deserialize)] #[serde(default)]",
         )
+        .bytes(".smg.grpc.realtime.v1.AudioAppend.pcm")
         .protoc_arg("--experimental_allow_proto3_optional")
         .compile_protos(
             &[
                 "proto/tokenspeed_encoder.proto",
                 "proto/sglang_encoder.proto",
                 "proto/sglang_epd.proto",
+                "proto/realtime.proto",
             ],
             &["proto", wire.as_str()],
         )?;

@@ -8,7 +8,12 @@
 
 use std::time::Duration;
 
+pub mod capture;
 use bytes::Bytes;
+pub use capture::{
+    CapturedAudioSpan, CapturedControl, CapturedEngineEvent, CapturedSubmission,
+    CapturingMockEngine, ScriptedVllmReplay, SubmissionCapture,
+};
 use tokio::time::{sleep, timeout};
 use zeromq::{
     prelude::{Socket, SocketRecv, SocketSend},
