@@ -6806,13 +6806,35 @@ mod tests {
                 buffer_pool::recycle(b);
             }
         };
+        let plain_pad_rgb =
+            |src: &[u8], (nw, nh): (u32, u32), (px, py): (u32, u32), (tw, th): (u32, u32)| {
+                let mut out = vec![0_u8; tw as usize * th as usize * 3];
+                let (nw, nh, px, py, tw) = (
+                    nw as usize,
+                    nh as usize,
+                    px as usize,
+                    py as usize,
+                    tw as usize,
+                );
+                for y in 0..nh {
+                    let s0 = y * nw * 3;
+                    let d0 = ((py + y) * tw + px) * 3;
+                    out[d0..d0 + nw * 3].copy_from_slice(&src[s0..s0 + nw * 3]);
+                }
+                out
+            };
         let ref_wire_from_main_road =
             |proc: &LlavaNextProcessor, image: &DynamicImage, dtype: EncoderDtype| -> Vec<u8> {
                 let side = proc.base.target_side();
                 let filter = proc.base.transforms.filter;
                 let best = proc.select_best_resolution(image.dimensions());
                 let overview = resize_as_reference(image, side, side, filter).into_owned();
-                let padded = resize_and_pad_image(image, best, filter);
+                let (scaled, paste) = padded_placement(image.dimensions(), best);
+                let resized_rgb = resize_as_reference(image, scaled.0, scaled.1, filter).to_rgb8();
+                let padded_bytes = plain_pad_rgb(resized_rgb.as_raw(), scaled, paste, best);
+                let padded = DynamicImage::ImageRgb8(
+                    RgbImage::from_raw(best.0, best.1, padded_bytes).unwrap(),
+                );
                 let mut samples = vec![overview];
                 samples.extend(divide_to_samples(&padded, side));
                 if dtype == EncoderDtype::Uint8 {
@@ -6838,35 +6860,39 @@ mod tests {
             };
 
         buffer_pool::with_pool(&OVERVIEW_REUSE_POOL, || {
-            let odd_targets: &[(u32, (u32, u32))] = &[
-                (211, (422, 211)),
-                (211, (211, 422)),
-                (15, (30, 15)),
-                (15, (15, 30)),
-                (15, (45, 15)),
-                (15, (15, 45)),
-                (15, (15, 15)),
+            let odd_targets = [
+                (211_u32, (422_u32, 211_u32), (105_u32, 0_u32)),
+                (211, (211, 422), (0, 105)),
+                (15, (30, 15), (7, 0)),
+                (15, (15, 30), (0, 7)),
+                (15, (45, 15), (15, 0)),
+                (15, (15, 45), (0, 15)),
+                (15, (15, 15), (0, 0)),
             ];
             for (color_name, img) in make_all_colors(17, 17, 7) {
                 for filter in [FilterType::CatmullRom, FilterType::Triangle] {
-                    for &(side, target) in odd_targets {
+                    for (side, target, paste) in odd_targets {
                         if side == 211 && color_name != "Rgb8" && filter != FilterType::CatmullRom {
                             continue;
                         }
-                        let ((nw, nh), paste) = padded_placement(img.dimensions(), target);
-                        assert_eq!((nw, nh), (side, side), "{color_name} {target:?}");
+                        assert_eq!(
+                            padded_placement(img.dimensions(), target),
+                            ((side, side), paste),
+                            "{color_name} {target:?}"
+                        );
                         poison_pool(&[512 << 10, 1 << 20]);
                         assert!(OVERVIEW_REUSE_POOL.held() >= (512 << 10) + (1 << 20));
                         let overview =
                             resize_to_rgb_pooled(&img, (side, side), filter, "LLaVA-NeXT overview")
                                 .unwrap();
-                        let got = pad_rgb_into_canvas(overview.as_slice(), (nw, nh), paste, target)
-                            .unwrap();
-                        let want = resize_and_pad_canvas(&img, target, filter).unwrap();
-                        assert_eq!(
+                        let got =
+                            pad_rgb_into_canvas(overview.as_slice(), (side, side), paste, target)
+                                .unwrap();
+                        let want = plain_pad_rgb(overview.as_slice(), (side, side), paste, target);
+                        crate::test_support::assert_same_bytes(
                             got.as_slice(),
-                            want.as_slice(),
-                            "direct pad mismatch {color_name} {filter:?} {target:?}"
+                            &want,
+                            &format!("direct pad mismatch {color_name} {filter:?} {target:?}"),
                         );
                     }
                 }
@@ -6920,7 +6946,11 @@ mod tests {
                     });
                     let counts = take_wire_road_counts();
                     let want = ref_wire_from_main_road(&proc, &img, dtype);
-                    assert_eq!(got, want, "odd wire {dtype} {w}x{h} pin={pin:?}");
+                    crate::test_support::assert_same_bytes(
+                        &got,
+                        &want,
+                        &format!("odd wire {dtype} {w}x{h} pin={pin:?}"),
+                    );
                     let want_hits = usize::from(expect_reuse);
                     if counts.next_direct_canvas > 0 {
                         assert_eq!(
@@ -6975,7 +7005,11 @@ mod tests {
                     });
                     let counts = take_wire_road_counts();
                     let want = ref_wire_from_main_road(&default_proc, &img, dtype);
-                    assert_eq!(got, want, "default wire {dtype} {w}x{h}");
+                    crate::test_support::assert_same_bytes(
+                        &got,
+                        &want,
+                        &format!("default wire {dtype} {w}x{h}"),
+                    );
                     let want_hits = usize::from(expect_reuse);
                     if counts.next_direct_canvas > 0 {
                         assert_eq!(
