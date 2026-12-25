@@ -2640,7 +2640,10 @@ mod tests {
     #[test]
     fn moonvit_f32_fused_patch_grid_matches_planes_road_and_pins_dispatch() {
         #[cfg(target_arch = "x86_64")]
-        let avx2 = std::arch::is_x86_feature_detected!("avx2");
+        let avx2 = {
+            use crate::pixel_convert::avx2;
+            avx2::detected()
+        };
         #[cfg(not(target_arch = "x86_64"))]
         let avx2 = false;
 
@@ -2652,12 +2655,12 @@ mod tests {
         let f32_levels = normalized_levels(&params.mean, &params.std);
 
         for rem in 0..14usize {
-            for &(base_w, h, extra_col, extra_row, aligned_calls, padded_calls) in &[
+            for &(aligned_w, h, extra_col, extra_row, aligned_calls, padded_calls) in &[
                 (14usize, 14usize, 0usize, 0usize, 1usize, 1usize),
                 (28, 28, 0, 0, 1, 2),
                 (28, 31, 1, 1, 2, 2),
             ] {
-                let w = base_w + rem;
+                let w = aligned_w + rem;
                 let gw = w.div_ceil(14) + extra_col;
                 let gh = h.div_ceil(14) + extra_row;
                 let layout = PatchGrid {
@@ -2795,7 +2798,9 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn moonvit_f32_fused_refuses_mismatched_buffer_len() {
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        use crate::pixel_convert::avx2;
+
+        if !avx2::detected() {
             return;
         }
         let params = params_with_patch(14);
@@ -2880,5 +2885,125 @@ mod tests {
                 assert!(cells.iter().all(|&b| b == 0xA5));
             }
         });
+    }
+
+    #[test]
+    fn moonvit_f32_fma_only_norm_refuses_fused_writer_and_keeps_planes_parity() {
+        use crate::vision::{execution, rgb_runs::split_counts};
+
+        let mut params = params_with_patch(14);
+        params.mean = [0.5_f64; 3];
+        params.std = [1.0 / 255.0; 3];
+
+        let ref_levels: [[[u8; 4]; 256]; 3] = [std::array::from_fn(|b| {
+            let rescaled = (b as f64 / 255.0) as f32;
+            let centred = (f64::from(rescaled) - 0.5) as f32;
+            ((f64::from(centred) * 255.0) as f32).to_le_bytes()
+        }); 3];
+        assert_eq!(
+            ref_levels[0][128],
+            0x3f00_007f_u32.to_le_bytes(),
+            "mean=0.5 std=1/255 byte 128 must carry FMA bit pattern"
+        );
+        let accepted_formula = F32PatchFormula::reproducing(params.mean, params.std, &ref_levels);
+
+        let road_cache = MoonVitF32Road::default();
+        let (road, _) = road_cache.get_or_init(&params).unwrap();
+
+        let (w, h) = (28usize, 28usize);
+        let cfg = params.compute_resize_config(w, h);
+        assert_eq!((cfg.new_width, cfg.new_height), (w, h));
+        let mut raw = Vec::with_capacity(w * h * 3);
+        for idx in 0..(w * h) {
+            if idx == 0 {
+                raw.extend_from_slice(&[128, 128, 128]);
+            } else {
+                raw.push((idx % 256) as u8);
+                raw.push(((idx + 85) % 256) as u8);
+                raw.push(((idx + 170) % 256) as u8);
+            }
+        }
+        let img =
+            DynamicImage::ImageRgb8(RgbImage::from_raw(w as u32, h as u32, raw.clone()).unwrap());
+
+        let mut scalar_ref = Vec::with_capacity(2 * 2 * 3 * 14 * 14 * 4);
+        for gy in 0..2 {
+            for gx in 0..2 {
+                for (ch, ch_levels) in ref_levels.iter().enumerate() {
+                    for dy in 0..14 {
+                        for dx in 0..14 {
+                            let v = raw[((gy * 14 + dy) * w + (gx * 14 + dx)) * 3 + ch];
+                            scalar_ref.extend_from_slice(&ch_levels[usize::from(v)]);
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(&scalar_ref[..4], &0x3f00_007f_u32.to_le_bytes());
+
+        let want = preprocess(params, &[&img], None)
+            .expect("fma-only preprocess ok")
+            .encoder_input
+            .into_bytes_as(EncoderDtype::Float32)
+            .expect("fma-only tensor bytes");
+
+        let fused_before = patch_grid_probe::f32_broadcast_count();
+        let splits_before = split_counts();
+        let got = execution::on_caller(|| {
+            super::preprocess_wire(
+                params,
+                &[&img],
+                None,
+                EncoderDtype::Float32,
+                &road_cache,
+                MoonVitF16Road(None),
+            )
+        })
+        .expect("fma-only wire")
+        .expect("fma-only wire ok")
+        .encoder_input
+        .into_bytes_as(EncoderDtype::Float32)
+        .expect("fma-only wire bytes");
+        let fused_hits = patch_grid_probe::f32_broadcast_count() - fused_before;
+        let short_splits = split_counts().short - splits_before.short;
+
+        assert_eq!(
+            fused_hits, 0,
+            "fused mul+add writer must refuse FMA-only normalization"
+        );
+        assert_eq!(
+            &got[..4],
+            &0x3f00_007f_u32.to_le_bytes(),
+            "byte 128 must preserve FMA rounding rather than separate mul+add 0x3f000000"
+        );
+        assert_same_bytes(&got, &want, "fma-only norm wire vs preprocess");
+        assert_same_bytes(&got, &scalar_ref, "fma-only norm wire vs scalar reference");
+
+        if let Some(formula) = accepted_formula {
+            assert!(
+                matches!(road, PatchRoadF32::Planes(_)),
+                "accepted FMA-only 14x14 formula must select Planes road"
+            );
+            #[cfg(target_arch = "x86_64")]
+            assert!(
+                formula.mul_add_params().is_none(),
+                "accepted FMA-only formula must refuse mul_add_params"
+            );
+            #[cfg(not(target_arch = "x86_64"))]
+            let _ = formula;
+            assert_eq!(
+                short_splits, 4,
+                "2x2 full 14x14 patches must run through the Planes road"
+            );
+        } else {
+            assert!(
+                matches!(road, PatchRoadF32::Tables),
+                "without an accepted FMA formula, road must decline to Tables"
+            );
+            assert_eq!(
+                short_splits, 0,
+                "Tables road must not run Planes short splits"
+            );
+        }
     }
 }

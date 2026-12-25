@@ -8068,6 +8068,11 @@ pub(crate) mod tests {
             };
             let formula = F32PatchFormula::reproducing(fma_mean, fma_std, accepted)
                 .expect("active AVX2 kernel must reproduce its own rounding table");
+            assert_eq!(
+                formula.mul_add_params().is_some(),
+                !has_fma,
+                "mul+add gate follows the separate-rounding table"
+            );
             assert!(
                 F32PatchFormula::reproducing(fma_mean, fma_std, rejected).is_none(),
                 "mismatched FMA vs separate rounding table must be rejected"
