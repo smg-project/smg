@@ -10,7 +10,10 @@ use clap::Args;
 use futures::{future::join_all, FutureExt, StreamExt};
 use serde_json::{json, Value};
 
-use crate::engine::TimingModel;
+use crate::{
+    engine::TimingModel,
+    sse::{LineSplitter, SplitError, MAX_SSE_EVENT_BYTES},
+};
 
 const WORDS: [&str; 8] = [
     "time", "year", "people", "way", "day", "thing", "life", "world",
@@ -440,8 +443,6 @@ pub fn resolve_uncached_tokens(usage: Option<(u32, u32)>, requested: usize) -> (
     }
 }
 
-const MAX_SSE_EVENT_BYTES: usize = 1024 * 1024;
-
 fn fresh_seed() -> u64 {
     static RUN_SEQ: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()
@@ -482,10 +483,8 @@ fn http_client(timeout: Duration) -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder().timeout(timeout).build()?)
 }
 
-#[derive(Default)]
 struct SseStream {
-    line_buf: Vec<u8>,
-    skip_lf: bool,
+    lines: LineSplitter,
     event_data: String,
     first_token: Option<Instant>,
     bursts: Vec<(Instant, u64)>,
@@ -494,6 +493,29 @@ struct SseStream {
     completion_tokens: Option<u64>,
     usage: Option<(u32, u32)>,
     saw_done: bool,
+}
+
+impl Default for SseStream {
+    fn default() -> Self {
+        Self {
+            lines: LineSplitter::new(Some(MAX_SSE_EVENT_BYTES)),
+            event_data: String::new(),
+            first_token: None,
+            bursts: Vec::new(),
+            finish_signal: None,
+            saw_stop: false,
+            completion_tokens: None,
+            usage: None,
+            saw_done: false,
+        }
+    }
+}
+
+fn split_error(err: SplitError<anyhow::Error>) -> anyhow::Error {
+    match err {
+        SplitError::LineTooLong { limit } => anyhow!("SSE line exceeded {limit} bytes"),
+        SplitError::Callback(err) => err,
+    }
 }
 
 impl SseStream {
@@ -509,25 +531,13 @@ impl SseStream {
 
     fn feed_bytes_at(&mut self, bytes: &[u8], at: Instant) -> Result<u64> {
         let mut visible = 0u64;
-        for &b in bytes {
-            if self.skip_lf {
-                self.skip_lf = false;
-                if b == b'\n' {
-                    continue;
-                }
-            }
-            if b == b'\r' || b == b'\n' {
-                self.skip_lf = b == b'\r';
-                let raw = std::mem::take(&mut self.line_buf);
-                visible += self.feed_line(&String::from_utf8_lossy(&raw), at)?;
-            } else {
-                ensure!(
-                    self.line_buf.len() < MAX_SSE_EVENT_BYTES,
-                    "SSE line exceeded {MAX_SSE_EVENT_BYTES} bytes"
-                );
-                self.line_buf.push(b);
-            }
-        }
+        let mut lines = std::mem::take(&mut self.lines);
+        let res = lines.try_feed(bytes, |raw| {
+            visible += self.feed_line(&String::from_utf8_lossy(raw), at)?;
+            Ok(())
+        });
+        self.lines = lines;
+        res.map_err(split_error)?;
         Ok(visible)
     }
 
@@ -608,10 +618,13 @@ impl SseStream {
     fn close(&mut self) -> Result<()> {
         let at = Instant::now();
         let mut visible = 0u64;
-        if !self.line_buf.is_empty() {
-            let raw = std::mem::take(&mut self.line_buf);
-            visible += self.feed_line(&String::from_utf8_lossy(&raw), at)?;
-        }
+        let mut lines = std::mem::take(&mut self.lines);
+        let res = lines.finish(|raw| {
+            visible += self.feed_line(&String::from_utf8_lossy(raw), at)?;
+            Ok(())
+        });
+        self.lines = lines;
+        res.map_err(split_error)?;
         visible += self.flush(at)?;
         if visible > 0 {
             self.bursts.push((at, visible));
@@ -1526,6 +1539,99 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("malformed SSE JSON"), "{err:#}");
         assert!(feed(&[token, "\n"]).is_err());
+    }
+
+    #[test]
+    fn sse_stream_enforces_line_and_event_byte_limits() {
+        let head = "data: {\"choices\":[{\"delta\":{\"content\":\"";
+        let tail = "\"}}]}";
+        let exact_line = format!(
+            "{head}{}{tail}\n\ndata: [DONE]\n\n",
+            "a".repeat(MAX_SSE_EVENT_BYTES - head.len() - tail.len())
+        );
+        let started = Instant::now();
+        let mut sse = SseStream::default();
+        sse.feed_bytes(exact_line.as_bytes())
+            .expect("line of exactly MAX_SSE_EVENT_BYTES passes");
+        sse.finish(started).expect("exact-limit line finishes");
+
+        let mut sse = SseStream::default();
+        let fill = vec![b'x'; MAX_SSE_EVENT_BYTES];
+        sse.feed_bytes(&fill)
+            .expect("MAX_SSE_EVENT_BYTES pending bytes do not overflow");
+        let err = sse.feed_bytes(b"x").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("SSE line exceeded {MAX_SSE_EVENT_BYTES} bytes")
+        );
+
+        let half = MAX_SSE_EVENT_BYTES / 2;
+        let p1_head = "{\"choices\":[{\"delta\":{\"content\":\"";
+        let p1_tail = "\"}}],";
+        let p1 = format!(
+            "{p1_head}{}{p1_tail}",
+            "a".repeat(half - p1_head.len() - p1_tail.len())
+        );
+        let p2_head = "\"usage\":{\"prompt_tokens\":";
+        let p2_tail = "10}}";
+        let exact_pad = MAX_SSE_EVENT_BYTES - half - 1 - p2_head.len() - p2_tail.len();
+        let p2_exact = format!("{p2_head}{}{p2_tail}", " ".repeat(exact_pad));
+        let started = Instant::now();
+        let mut sse = SseStream::default();
+        sse.feed_bytes(format!("data: {p1}\ndata: {p2_exact}\n\ndata: [DONE]\n\n").as_bytes())
+            .expect("joined event of exactly MAX_SSE_EVENT_BYTES passes");
+        let (usage, _) = sse.finish(started).expect("exact-limit event finishes");
+        assert_eq!(usage, Some((10, 0)));
+
+        let p2_over = format!("{p2_head}{}{p2_tail}", " ".repeat(exact_pad + 1));
+        let mut sse = SseStream::default();
+        let err = sse
+            .feed_bytes(format!("data: {p1}\ndata: {p2_over}\n\n").as_bytes())
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("SSE event exceeded {MAX_SSE_EVENT_BYTES} bytes")
+        );
+    }
+
+    #[test]
+    fn sse_stream_close_flushes_unterminated_trailing_line() {
+        let content = "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}";
+
+        let started = Instant::now();
+        let mut sse = SseStream::default();
+        sse.feed_bytes(format!("{content}\n\ndata: [DONE]").as_bytes())
+            .expect("feed with unterminated [DONE]");
+        sse.finish(started)
+            .expect("close flushes unterminated [DONE] line");
+
+        let started = Instant::now();
+        let mut sse = SseStream::default();
+        sse.feed_bytes(
+            format!(
+                "{content}\n\ndata: [DONE]\n\ndata: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":42,\"cached_tokens\":7}}}}"
+            )
+            .as_bytes(),
+        )
+        .expect("feed with unterminated usage");
+        let (usage, _) = sse
+            .finish(started)
+            .expect("close flushes unterminated usage line");
+        assert_eq!(usage, Some((42, 7)));
+
+        let started = Instant::now();
+        let mut sse = SseStream::default();
+        sse.feed_bytes(
+            format!(
+                "{content}\n\ndata: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":19,\"cached_tokens\":3}}}}\n\ndata: [DONE]\n\n: trailing-comment"
+            )
+            .as_bytes(),
+        )
+        .expect("feed with unterminated comment");
+        let (usage, _) = sse
+            .finish(started)
+            .expect("unterminated non-data line changes nothing");
+        assert_eq!(usage, Some((19, 3)));
     }
 
     #[test]

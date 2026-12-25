@@ -10,6 +10,7 @@ use std::{
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 
+use super::state::OverlapRank;
 use crate::{
     identity::{
         basic::Worker,
@@ -334,21 +335,61 @@ const fn row_pos(slot: NonZeroU32) -> (usize, usize) {
 }
 
 type ScoredRowPage = [Option<ScoredRowCell>; SCORED_ROW_PAGE];
+type OverlapRowPage = [Option<Arc<[OverlapRank]>>; SCORED_ROW_PAGE];
+type SparseColumn<T> = Arc<Vec<Option<Arc<[Option<T>; SCORED_ROW_PAGE]>>>>;
+
+fn set_cell<T: Clone>(column: &mut SparseColumn<T>, page_idx: usize, offset: usize, value: T) {
+    let pages = Arc::make_mut(column);
+    if page_idx >= pages.len() {
+        pages.resize(page_idx + 1, None);
+    }
+    let page = pages[page_idx].get_or_insert_with(|| Arc::new([const { None }; SCORED_ROW_PAGE]));
+    Arc::make_mut(page)[offset] = Some(value);
+}
+
+fn clear_cell<T: Clone>(column: &mut SparseColumn<T>, page_idx: usize, offset: usize) {
+    let present = column
+        .get(page_idx)
+        .and_then(|page| page.as_deref())
+        .is_some_and(|page| page[offset].is_some());
+    if !present {
+        return;
+    }
+    let pages = Arc::make_mut(column);
+    if let Some(page) = pages[page_idx].as_mut() {
+        let cells = Arc::make_mut(page);
+        cells[offset] = None;
+        if cells.iter().all(Option::is_none) {
+            pages[page_idx] = None;
+            while pages.last().is_some_and(Option::is_none) {
+                pages.pop();
+            }
+        }
+    }
+}
 
 /// Sparse copy-on-write column of precomputed scored rows indexed by [`LoadKey::slot`].
 #[derive(Clone, Default)]
 pub(super) struct ScoredRows {
-    pages: Arc<Vec<Option<Arc<ScoredRowPage>>>>,
+    pages: SparseColumn<ScoredRowCell>,
+    overlaps: SparseColumn<Arc<[OverlapRank]>>,
 }
 
 impl ScoredRows {
     pub(super) fn is_empty(&self) -> bool {
-        self.pages.is_empty()
+        self.pages.is_empty() && self.overlaps.is_empty()
     }
 
     #[inline(always)]
     pub(super) fn table(&self) -> ScoredRowTable<'_> {
         ScoredRowTable { pages: &self.pages }
+    }
+
+    #[inline(always)]
+    pub(super) fn overlap_table(&self) -> OverlapTable<'_> {
+        OverlapTable {
+            pages: &self.overlaps,
+        }
     }
 
     #[inline]
@@ -358,17 +399,21 @@ impl ScoredRows {
         page[offset].as_ref().map(|cell| &cell.row)
     }
 
-    pub(super) fn set(&mut self, slot: Option<NonZeroU32>, cell: ScoredRowCell) {
+    pub(super) fn set(
+        &mut self,
+        slot: Option<NonZeroU32>,
+        cell: ScoredRowCell,
+        overlap: Option<Arc<[OverlapRank]>>,
+    ) {
         let Some(slot) = slot else {
             return;
         };
         let (page_idx, offset) = row_pos(slot);
-        let pages = Arc::make_mut(&mut self.pages);
-        if page_idx >= pages.len() {
-            pages.resize(page_idx + 1, None);
+        set_cell(&mut self.pages, page_idx, offset, cell);
+        match overlap {
+            Some(ranks) => set_cell(&mut self.overlaps, page_idx, offset, ranks),
+            None => clear_cell(&mut self.overlaps, page_idx, offset),
         }
-        let page = pages[page_idx].get_or_insert_with(|| Arc::new([None; SCORED_ROW_PAGE]));
-        Arc::make_mut(page)[offset] = Some(cell);
     }
 
     pub(super) fn clear(&mut self, slot: Option<NonZeroU32>) {
@@ -376,25 +421,28 @@ impl ScoredRows {
             return;
         };
         let (page_idx, offset) = row_pos(slot);
-        let present = self
-            .pages
-            .get(page_idx)
-            .and_then(|page| page.as_deref())
-            .is_some_and(|page| page[offset].is_some());
-        if !present {
-            return;
-        }
-        let pages = Arc::make_mut(&mut self.pages);
-        if let Some(page) = pages[page_idx].as_mut() {
-            let cells = Arc::make_mut(page);
-            cells[offset] = None;
-            if cells.iter().all(Option::is_none) {
-                pages[page_idx] = None;
-                while pages.last().is_some_and(Option::is_none) {
-                    pages.pop();
-                }
-            }
-        }
+        clear_cell(&mut self.overlaps, page_idx, offset);
+        clear_cell(&mut self.pages, page_idx, offset);
+    }
+}
+
+/// Borrowed view of [`super::state::LoadSnapshot`]'s placeholder overlap column.
+#[derive(Clone, Copy, Debug)]
+pub struct OverlapTable<'a> {
+    pages: &'a [Option<Arc<OverlapRowPage>>],
+}
+
+impl<'a> OverlapTable<'a> {
+    /// Placeholder overlap ranks for `slot`, if that scored worker holds a mixed placeholder report.
+    /// Does not check worker incarnation: pass a slot only from a row verified against the worker
+    /// in the same snapshot ([`ScoredRowTable::get`], [`ScoredRowTable::get_arc`], or
+    /// [`super::state::LoadSnapshot::scored_row_with_slot_for`]), since a same-URL replacement
+    /// shares the URL's slot until it publishes.
+    #[inline(always)]
+    pub fn get(self, slot: NonZeroU32) -> Option<&'a [OverlapRank]> {
+        let (page_idx, offset) = row_pos(slot);
+        let page = self.pages.get(page_idx)?.as_deref()?;
+        page[offset].as_deref()
     }
 }
 
@@ -505,7 +553,25 @@ mod tests {
     #[test]
     fn scored_rows_cow_preserves_older_snapshot_and_cleans_empty_pages() {
         let k1 = LoadKey::for_url("http://scored-cow-1:8000");
-        let now_packed = load_clock_packed(Instant::now()).unwrap_or(0);
+        let now = Instant::now();
+        let now_packed = load_clock_packed(now).unwrap_or(0);
+        let slot = k1.slot().expect("slot");
+        let ov1: Arc<[OverlapRank]> = Arc::from([OverlapRank {
+            dp_rank: 0,
+            observe_at: now,
+            sampled_at: now,
+            waiting_tokens: 4_000,
+            waiting_reqs: 0,
+            is_placeholder: true,
+        }]);
+        let ov2: Arc<[OverlapRank]> = Arc::from([OverlapRank {
+            dp_rank: 0,
+            observe_at: now,
+            sampled_at: now,
+            waiting_tokens: 8_000,
+            waiting_reqs: 0,
+            is_placeholder: true,
+        }]);
         let mut s1 = ScoredRows::default();
         s1.set(
             k1.slot(),
@@ -521,6 +587,7 @@ mod tests {
                     decode_slot: None,
                 },
             },
+            Some(Arc::clone(&ov1)),
         );
         let mut s2 = s1.clone();
         s2.set(
@@ -537,6 +604,7 @@ mod tests {
                     decode_slot: None,
                 },
             },
+            Some(Arc::clone(&ov2)),
         );
         assert_eq!(
             s1.get_by_slot(k1.slot()).map(|r| r.summary.running),
@@ -546,12 +614,111 @@ mod tests {
             s2.get_by_slot(k1.slot()).map(|r| r.summary.running),
             Some(9)
         );
+        assert_eq!(
+            s1.overlap_table().get(slot).map(|r| r[0].waiting_tokens),
+            Some(4_000)
+        );
+        assert_eq!(
+            s2.overlap_table().get(slot).map(|r| r[0].waiting_tokens),
+            Some(8_000)
+        );
         s2.clear(k1.slot());
         assert!(s2.get_by_slot(k1.slot()).is_none());
+        assert!(s2.overlap_table().get(slot).is_none());
         assert!(s2.is_empty());
         assert_eq!(
             s1.get_by_slot(k1.slot()).map(|r| r.summary.running),
             Some(3)
         );
+        assert_eq!(
+            s1.overlap_table().get(slot).map(|r| r[0].waiting_tokens),
+            Some(4_000)
+        );
+    }
+
+    #[test]
+    fn scored_rows_multi_slot_pages_preserve_siblings_and_higher_pages() {
+        let now = Instant::now();
+        let now_packed = load_clock_packed(now).unwrap_or(0);
+        let cell = |running: u32| ScoredRowCell {
+            source_addr: running as usize,
+            row: ScoredRow {
+                publication: NonZeroU64::MIN,
+                oldest_packed: now_packed,
+                summary: ScoredSummary {
+                    running,
+                    ..ScoredSummary::default()
+                },
+                decode_slot: None,
+            },
+        };
+        let overlap = |tokens: u32| -> Arc<[OverlapRank]> {
+            Arc::from([OverlapRank {
+                dp_rank: 0,
+                observe_at: now,
+                sampled_at: now,
+                waiting_tokens: tokens,
+                waiting_reqs: 0,
+                is_placeholder: true,
+            }])
+        };
+
+        let s1 = NonZeroU32::new(1).expect("slot 1");
+        let s2 = NonZeroU32::new(2).expect("slot 2");
+        let s40 = NonZeroU32::new(40).expect("slot 40");
+
+        let mut rows = ScoredRows::default();
+        rows.set(Some(s40), cell(40), Some(overlap(4_000)));
+        rows.set(Some(s1), cell(1), Some(overlap(1_000)));
+        rows.set(Some(s2), cell(2), Some(overlap(2_000)));
+
+        assert_eq!(
+            rows.get_by_slot(Some(s40)).map(|r| r.summary.running),
+            Some(40)
+        );
+        assert_eq!(
+            rows.overlap_table().get(s40).map(|r| r[0].waiting_tokens),
+            Some(4_000)
+        );
+        assert_eq!(
+            rows.overlap_table().get(s1).map(|r| r[0].waiting_tokens),
+            Some(1_000)
+        );
+        assert_eq!(
+            rows.overlap_table().get(s2).map(|r| r[0].waiting_tokens),
+            Some(2_000)
+        );
+
+        rows.clear(Some(s1));
+        assert!(rows.get_by_slot(Some(s1)).is_none());
+        assert!(rows.overlap_table().get(s1).is_none());
+        assert_eq!(
+            rows.get_by_slot(Some(s2)).map(|r| r.summary.running),
+            Some(2)
+        );
+        assert_eq!(
+            rows.overlap_table().get(s2).map(|r| r[0].waiting_tokens),
+            Some(2_000)
+        );
+        assert_eq!(
+            rows.get_by_slot(Some(s40)).map(|r| r.summary.running),
+            Some(40)
+        );
+        assert_eq!(
+            rows.overlap_table().get(s40).map(|r| r[0].waiting_tokens),
+            Some(4_000)
+        );
+
+        rows.clear(Some(s40));
+        assert!(rows.overlap_table().get(s40).is_none());
+        assert_eq!(rows.pages.len(), 1);
+        assert_eq!(rows.overlaps.len(), 1);
+        assert_eq!(
+            rows.overlap_table().get(s2).map(|r| r[0].waiting_tokens),
+            Some(2_000)
+        );
+
+        rows.clear(Some(s2));
+        assert!(rows.is_empty());
     }
 }

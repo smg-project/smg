@@ -3917,6 +3917,67 @@ def test_compact_video_timestamps_sglang_prefill_prompt_and_mrope_parity():
         )
 
 
+def test_compact_glm_video_timestamps_backward_compat_with_base_get_mm_data():
+    """Engine-gated check: BaseMultimodalProcessor.get_mm_data ignores extra video_timestamps."""
+    torch = pytest.importorskip("torch")
+    schedule_batch = pytest.importorskip("sglang.srt.managers.schedule_batch")
+    base_processor = pytest.importorskip("sglang.srt.multimodal.processors.base_processor")
+    glm4v = pytest.importorskip("sglang.srt.multimodal.processors.glm4v")
+
+    raw_pixels = torch.ones((8, 12), dtype=torch.bfloat16)
+    raw_bytes = bytes(raw_pixels.view(torch.uint8).numpy().tobytes())
+    bridge = epd_encoder.RustPreprocessorBridge(
+        original=SimpleNamespace(
+            get_num_patches=lambda row, _mod: int(row[0]) * int(row[1]) * int(row[2]),
+            get_num_tokens=lambda row, _mod: (int(row[0]) * int(row[1]) * int(row[2])) // 4,
+        ),
+        max_artifact_bytes=1024 * 1024,
+    )
+    req = {
+        "req_id": "glm-vts-compat",
+        "mm_items": [{}],
+        epd_encoder.ARTIFACT_V2_KEY: {
+            "kind": "compact",
+            "shm_name": None,
+            "shm_nbytes": 0,
+            "inline_pixels": raw_bytes,
+            "batches": [
+                {
+                    "pixel_dtype": "bfloat16",
+                    "pixel_shape": [8, 12],
+                    "pixel_offset": 0,
+                    "pixel_nbytes": len(raw_bytes),
+                    "grid_thw": [[2, 2, 2]],
+                    "placeholder_lengths": [1, 1],
+                    "video_timestamps": [[0.0, 1.0]],
+                    "item_hashes": ["b" * 64],
+                }
+            ],
+        },
+    }
+    res, items_per_req = bridge._materialize_batch([req], schedule_batch.Modality.VIDEO)
+    assert items_per_req == [1]
+    assert res.mm_inputs["video_timestamps"] == [[0.0, 1.0]]
+    assert "second_per_grid_ts" not in res.mm_inputs
+
+    proc = object.__new__(glm4v.Glm4vImageProcessor)
+    proc.IM_TOKEN_ID = 154854
+    proc.VIDEO_TOKEN_ID = 154855
+    proc.IM_START_TOKEN_ID = 154830
+    proc.IM_END_TOKEN_ID = 154831
+    proc.hf_config = SimpleNamespace(vision_config=SimpleNamespace(spatial_merge_size=2))
+
+    out = base_processor.BaseMultimodalProcessor.get_mm_data(
+        proc,
+        prompt=[1, 154832, 154855, 154833, 2],
+        embeddings={schedule_batch.Modality.VIDEO: torch.zeros((2, 8), dtype=torch.bfloat16)},
+        video_grid_thw=res.mm_inputs["video_grid_thw"],
+        video_timestamps=res.mm_inputs["video_timestamps"],
+    )
+    assert len(out.mm_items) == 1
+    assert out.mm_items[0].modality == schedule_batch.Modality.VIDEO
+
+
 def test_compact_video_timestamps_validation_rejects_malformed_and_conflicting(monkeypatch):
     """Malformed, conflicting, non-video, or mixed video_timestamps batches fail loudly."""
     pytest.importorskip("torch")

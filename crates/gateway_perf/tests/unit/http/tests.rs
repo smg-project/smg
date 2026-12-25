@@ -10,34 +10,58 @@ use super::*;
 pub(crate) struct FakeServer {
     pub url: String,
     pub seen: Arc<Mutex<Vec<String>>>,
+    pub bodies: Arc<Mutex<Vec<String>>>,
 }
 
 pub(crate) fn serve(answers: BTreeMap<String, (u16, String)>, chunked: bool) -> FakeServer {
+    serve_with(
+        move |key| {
+            answers
+                .get(key)
+                .cloned()
+                .unwrap_or_else(|| (404, "unknown".to_string()))
+        },
+        chunked,
+    )
+}
+
+pub(crate) fn serve_with(
+    mut answer: impl FnMut(&str) -> (u16, String) + Send + 'static,
+    chunked: bool,
+) -> FakeServer {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let seen_in = Arc::clone(&seen);
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let bodies_in = Arc::clone(&bodies);
     thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
             let mut raw = Vec::new();
             let mut buf = [0u8; 4096];
+            let mut span = None;
             while let Ok(n) = stream.read(&mut buf) {
                 if n == 0 {
                     break;
                 }
                 raw.extend_from_slice(&buf[..n]);
-                if let Some(split) = find(&raw, b"\r\n\r\n") {
-                    let head = String::from_utf8_lossy(&raw[..split]).to_string();
-                    let length: usize = head
-                        .lines()
-                        .find_map(|l| {
-                            l.to_ascii_lowercase()
-                                .strip_prefix("content-length:")
-                                .map(|v| v.trim().parse().unwrap_or(0))
-                        })
-                        .unwrap_or(0);
-                    if raw.len() >= split + 4 + length {
+                if span.is_none() {
+                    if let Some(split) = find(&raw, b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&raw[..split]).to_string();
+                        let length: usize = head
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse().unwrap_or(0))
+                            })
+                            .unwrap_or(0);
+                        span = Some((split + 4, length));
+                    }
+                }
+                if let Some((start, length)) = span {
+                    if raw.len() >= start + length {
                         break;
                     }
                 }
@@ -50,11 +74,15 @@ pub(crate) fn serve(answers: BTreeMap<String, (u16, String)>, chunked: bool) -> 
                 parts.next().unwrap_or_default(),
                 parts.next().unwrap_or_default()
             );
+            let req_body = span
+                .map(|(start, length)| {
+                    String::from_utf8_lossy(&raw[start..(start + length).min(raw.len())])
+                        .into_owned()
+                })
+                .unwrap_or_default();
             seen_in.lock().unwrap().push(key.clone());
-            let (status, body) = answers
-                .get(&key)
-                .cloned()
-                .unwrap_or_else(|| (404, "unknown".to_string()));
+            bodies_in.lock().unwrap().push(req_body);
+            let (status, body) = answer(&key);
             let reply = if chunked {
                 format!(
                     "HTTP/1.1 {status} X\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
@@ -74,6 +102,7 @@ pub(crate) fn serve(answers: BTreeMap<String, (u16, String)>, chunked: bool) -> 
     FakeServer {
         url: format!("http://127.0.0.1:{port}"),
         seen,
+        bodies,
     }
 }
 
