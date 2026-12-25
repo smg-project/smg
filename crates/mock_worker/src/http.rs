@@ -457,6 +457,7 @@ struct RequestGuard {
     _drain: InFlight,
     state: Arc<AppState>,
     abort_id: Option<String>,
+    engine_abort: Option<String>,
     admitted: bool,
 }
 
@@ -466,6 +467,10 @@ impl RequestGuard {
             self.state.concurrency.admit();
             self.admitted = true;
         }
+    }
+
+    fn track_engine(&mut self, request_id: String) {
+        self.engine_abort = Some(request_id);
     }
 
     async fn admit_canned(&mut self) {
@@ -490,6 +495,11 @@ impl RequestGuard {
 
     fn finish(mut self) {
         self.abort_id = None;
+        self.engine_abort = None;
+    }
+
+    fn finish_cut(mut self) {
+        self.abort_id = None;
     }
 
     fn watch(self, response: Response) -> Response {
@@ -503,22 +513,40 @@ impl RequestGuard {
                 let mut request = Some(self);
                 Body::from_stream(stream::poll_fn(move |cx| {
                     let next = frames.poll_next_unpin(cx);
-                    if matches!(next, Poll::Ready(None | Some(Err(_)))) {
-                        if let Some(done) = request.take() {
-                            done.finish();
+                    match &next {
+                        Poll::Ready(None) => {
+                            if let Some(done) = request.take() {
+                                done.finish();
+                            }
                         }
+                        Poll::Ready(Some(Err(_))) => {
+                            if let Some(done) = request.take() {
+                                done.finish_cut();
+                            }
+                        }
+                        Poll::Ready(Some(Ok(_))) | Poll::Pending => {}
                     }
                     next
                 }))
             });
         }
-        self.finish();
+        // Non-streamed realistic handlers return 2xx only after reading `GenEvent::Done`.
+        if response.status().is_success() {
+            self.finish();
+        } else {
+            self.finish_cut();
+        }
         response
     }
 }
 
 impl Drop for RequestGuard {
     fn drop(&mut self) {
+        if let Some(id) = self.engine_abort.take() {
+            if let Some(engine) = &self.state.engine {
+                engine.abort(id);
+            }
+        }
         if self.admitted {
             self.state.concurrency.finish();
         }
@@ -545,6 +573,7 @@ async fn receive(
         _drain: drain,
         state: Arc::clone(&state),
         abort_id: Some(rid.or(x_request_id).unwrap_or_default().to_string()),
+        engine_abort: None,
         admitted: false,
     };
     let response = match incoming(&state, parsed) {
@@ -631,6 +660,7 @@ async fn submit_realistic(
         choice: 0,
         events: tx,
     });
+    request.track_engine(request_id.clone());
     Ok(Submitted {
         request_id,
         rx,
@@ -4238,6 +4268,7 @@ mod tests {
                     _drain: InFlight::enter(),
                     state: Arc::clone(&state),
                     abort_id: None,
+                    engine_abort: None,
                     admitted: false,
                 };
                 completion_response(route, state, input, &mut guard, Instant::now()).await
@@ -4277,6 +4308,7 @@ mod tests {
             _drain: InFlight::enter(),
             state: Arc::clone(&state),
             abort_id: None,
+            engine_abort: None,
             admitted: false,
         };
         let msg = super::handle_messages(Arc::clone(&state), msg_in, &mut guard).await;

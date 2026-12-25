@@ -56,7 +56,17 @@ Two modes:
   and from `sampling_params.n` on `/generate` (0 counts as 1; canned and
   realistic answers always return one choice)
 - `POST /v1/messages` — the same answers in the Messages shape: one JSON
-  message, or the `message_start` … `message_stop` event stream (no `[DONE]`)
+  message, or the `message_start` … `message_stop` event stream (no `[DONE]`).
+  On a realistic worker, ending a generation response early on any of the four
+  routes — a client dropping a streamed body or disconnecting before a
+  non-streamed answer, or an injected `after_tokens` failure cutting the answer
+  — aborts the request on the engine at once under its engine id (including
+  while the engine is paused), freeing its slot and KV references immediately
+  and updating `/v1/loads` before the next pass. A request that finishes
+  normally sends no abort. Known limits: engines that let an aborted running
+  request run one more decode pass (such as SGLang's
+  `Scheduler.abort_request`) or delay route-level aborts are not modeled, and
+  a bare gRPC stream drop without an `Abort` RPC is unchanged.
 - `GET /v1/loads?include=core` → `WorkerLoadResponse` (load-aware policies)
 - `GET /model_info` · `/get_model_info` → the model path (the model id) and
   `is_generation: true`, which the gateway keeps as labels of the worker
@@ -704,7 +714,9 @@ engines do not expose:
   256 `request_ids`, oldest first. Each id a gRPC `Abort` names counts
   once, whether or not the worker still serves it. An HTTP request counts
   when its client closes the connection before the answer's end, under the
-  body's `rid`, else its `x-request-id` header, else an empty string.
+  body's `rid`, else its `x-request-id` header, else an empty string (on a
+  realistic worker this also aborts the request on the engine at once, as an
+  injected `after_tokens` worker cut does without incrementing `aborts`).
   `calls` counts the calls for the worker's data as they arrive, answered
   or refused (on gRPC, the API-key check's refusals too), one key a method
   and zero until called. On gRPC they are `get_loads`, `get_tokenizer`,
