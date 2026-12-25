@@ -1716,11 +1716,6 @@ struct ModelArgs {
     #[arg(long, alias = "model", help_heading = "Tokenizer")]
     model_path: Option<String>,
 
-    /// Model ID of a ZMQ worker that names no model, in place of
-    /// --model-path, which stays the source of the model's files
-    #[arg(long, help_heading = "Tokenizer")]
-    served_model_name: Option<String>,
-
     /// Explicit tokenizer path (overrides model_path); a local path follows
     /// the same rule as --model-path
     #[arg(long, help_heading = "Tokenizer")]

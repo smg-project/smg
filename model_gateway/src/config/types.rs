@@ -603,10 +603,6 @@ pub struct RouterConfig {
     /// source when `tokenizer_path` is set; not checked with
     /// `disable_tokenizer_autoload`.
     pub model_path: Option<String>,
-    /// The model ID of a ZMQ worker whose spec and labels name no model, in
-    /// place of `model_path`, which stays the source of the model's files.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub served_model_name: Option<String>,
     /// Overrides model_path tokenizer if provided; the same rule applies.
     pub tokenizer_path: Option<String>,
     /// Path of the chat template file: must exist, be readable and not be
@@ -2233,7 +2229,6 @@ impl Default for RouterConfig {
             decode_engine_count: None,
             encode_engine_count: None,
             model_path: None,
-            served_model_name: None,
             tokenizer_path: None,
             chat_template: None,
             trust_remote_code: false,

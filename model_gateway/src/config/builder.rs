@@ -941,11 +941,6 @@ impl RouterConfigBuilder {
         self
     }
 
-    pub fn maybe_served_model_name(mut self, name: Option<impl Into<String>>) -> Self {
-        self.config.served_model_name = name.map(|n| n.into());
-        self
-    }
-
     pub fn maybe_tokenizer_path(mut self, path: Option<impl Into<String>>) -> Self {
         self.config.tokenizer_path = path.map(|p| p.into());
         self

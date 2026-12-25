@@ -37,7 +37,7 @@ pub struct PositionFacts {
 }
 
 /// The model families whose M-RoPE position table the adapter computes: Qwen3-Omni by architecture,
-/// Qwen3.5 by architecture and model type.
+/// Qwen3.5 by architecture and model type, GLM-5.4 by model type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RuleFamily {
     Qwen35,

@@ -76,10 +76,7 @@ impl RouterConfig {
             startup_timeout_secs: self.worker_startup_timeout_secs,
             startup_delay_secs: self.worker_startup_delay_secs,
             startup_check_interval_secs: self.worker_startup_check_interval_secs,
-            model_path: self
-                .served_model_name
-                .clone()
-                .or_else(|| self.model_path.clone()),
+            model_path: self.model_path.clone(),
             model_aliases: self.model_aliases.clone(),
             retry: self.effective_retry_config(),
             retries_enabled: !self.disable_retries,

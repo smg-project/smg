@@ -1289,7 +1289,6 @@ impl CliArgs {
             .maybe_rate_limit_tokens_per_second(self.serving.rate_limit_tokens_per_second)
             .max_background_responses(self.serving.max_background_responses)
             .maybe_model_path(self.model.model_path.as_ref())
-            .maybe_served_model_name(self.model.served_model_name.as_ref())
             .maybe_tokenizer_path(self.model.tokenizer_path.as_ref())
             .maybe_chat_template(self.model.chat_template.as_ref())
             .trust_remote_code(self.model.trust_remote_code)
