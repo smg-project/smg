@@ -137,7 +137,7 @@ async fn two_utterances_on_one_stream_preserve_ordering_and_ids() {
                 },
                 ScriptedPartial {
                     kind: PartialKind::ProvisionalDelta,
-                    text: "wrold".to_string(),
+                    text: "world".to_string(),
                     engine_request_id: "eng-u1".to_string(),
                     submission_ordinal: 1,
                     audio_end_ms: 40,
@@ -175,6 +175,7 @@ async fn two_utterances_on_one_stream_preserve_ordering_and_ids() {
         .expect("supported");
     assert_eq!(probed.engine, "vllm");
     assert_eq!(probed.max_sessions, 2);
+    assert!(!probed.emits_pre_commit_partials);
     assert_eq!(
         probed.native_input_format,
         RealtimeAudioFormat {
@@ -807,6 +808,29 @@ async fn mock_zmq_capture_records_vllm_submission_and_replays_scripted_outputs()
 
     let client = EngineCoreClient::new(transport);
     let mut data = BTreeMap::new();
+    // Insert auxiliary tensors sorting lexicographically before `input_features`.
+    data.insert(
+        "audio_feature_lengths".to_string(),
+        MmFieldElem {
+            data: Some(MmKwargValue::Tensor(WireNdArray::from_raw_bytes(
+                "int64",
+                vec![1],
+                Bytes::from(100i64.to_le_bytes().to_vec()),
+            ))),
+            field: MmField::Batched(MmBatchedField { keep_on_cpu: true }),
+        },
+    );
+    data.insert(
+        "feature_attention_mask".to_string(),
+        MmFieldElem {
+            data: Some(MmKwargValue::Tensor(WireNdArray::from_raw_bytes(
+                "int64",
+                vec![1, 100],
+                Bytes::from(vec![0u8; 100 * 8]),
+            ))),
+            field: MmField::Batched(MmBatchedField { keep_on_cpu: false }),
+        },
+    );
     data.insert(
         "input_features".to_string(),
         MmFieldElem {
@@ -902,13 +926,16 @@ async fn mock_zmq_capture_records_vllm_submission_and_replays_scripted_outputs()
         sub.audio_spans[0].feature_shape.as_deref(),
         Some(&[1, 128, 100][..])
     );
+    assert_eq!(sub.audio_spans[0].feature_dtype.as_deref(), Some("float32"));
     assert!(!capture.to_jsonl().unwrap().is_empty());
 
     let CapturedEngineEvent::Submit(final_sub) = &events[1] else {
         panic!("expected final submit");
     };
     assert_eq!(final_sub.submission_ordinal, 2);
+    assert_eq!(final_sub.logical_request_id, "logical-utt-1");
     assert_eq!(final_sub.wire_request_id, "utt-1");
+    assert_eq!(final_sub.input_ids, vec![0]);
     assert_eq!(final_sub.is_final, Some(true));
     assert!(!final_sub.resumable);
 
@@ -950,4 +977,666 @@ async fn mock_zmq_capture_records_vllm_submission_and_replays_scripted_outputs()
     assert_eq!(sg_sub.audio_spans.len(), 1);
     assert_eq!(sg_sub.audio_spans[0].offset, 4);
     assert_eq!(sg_sub.audio_spans[0].length, 3);
+}
+
+#[tokio::test]
+async fn mock_zmq_capture_decodes_vllm_0_35_token_array_layout() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let hs = format!("ipc://{}", dir.path().join("hs.sock").display());
+    let input = format!("ipc://{}", dir.path().join("in.sock").display());
+    let output = format!("ipc://{}", dir.path().join("out.sock").display());
+
+    let hs_clone = hs.clone();
+    let engine_task = tokio::spawn(async move {
+        let mut ready = default_ready_response();
+        ready.vllm_version = "0.35.0".to_string();
+        connect_to_frontend(&hs_clone, EngineId::from_engine_index(0), ready)
+            .await
+            .expect("mock engine connect")
+    });
+
+    let transport = connect_handshake(&hs, 1, &input, &output, BOUND)
+        .await
+        .expect("handshake");
+    let (mock_in, mock_out) = engine_task.await.expect("join").split();
+    let capture = Arc::new(SubmissionCapture::new());
+    let mut capturing = CapturingMockEngine::new(0, mock_in, mock_out, Arc::clone(&capture));
+    capturing
+        .replay
+        .push_submission_outputs(vec![EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+            engine_index: 0,
+            outputs: vec![EngineCoreOutput {
+                request_id: "v35-1".into(),
+                new_token_ids: vec![9],
+                finish_reason: Some(EngineCoreFinishReason::Stop),
+                ..EngineCoreOutput::default()
+            }],
+            ..RequestBatchOutputs::default()
+        })]);
+
+    let (done_tx, done_rx) = oneshot::channel::<()>();
+    let step = tokio::spawn(async move {
+        capturing.step_vllm().await.expect("step vllm 0.35");
+        let _ = done_rx.await;
+    });
+
+    let client = EngineCoreClient::new(transport);
+    let req = EngineCoreRequest {
+        request_id: "v35-1".to_string(),
+        external_req_id: Some("logical-v35".to_string()),
+        prompt_token_ids: Some(vec![101, 202, 151_676]),
+        resumable: true,
+        ..EngineCoreRequest::default()
+    };
+    let mut stream = client.submit(req).await.expect("submit");
+    let out = timeout(BOUND, stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(out.new_token_ids, vec![9]);
+    let _ = done_tx.send(());
+    step.await.unwrap();
+
+    let events = capture.snapshot();
+    assert_eq!(events.len(), 1);
+    let CapturedEngineEvent::Submit(sub) = &events[0] else {
+        panic!("expected submit");
+    };
+    assert_eq!(sub.input_ids, vec![101, 202, 151_676]);
+    assert_eq!(sub.logical_request_id, "logical-v35");
+}
+
+#[test]
+fn submission_capture_keeps_ordinals_ordered_under_concurrency_and_across_clear() {
+    let capture = Arc::new(SubmissionCapture::new());
+    let mut handles = Vec::new();
+    for rank in 0..8u32 {
+        let capture = Arc::clone(&capture);
+        handles.push(std::thread::spawn(move || {
+            for idx in 0..50u32 {
+                capture.record_abort("vllm", rank, vec![format!("r-{rank}-{idx}")]);
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    let snapshot = capture.snapshot();
+    assert_eq!(snapshot.len(), 400);
+    for (idx, event) in snapshot.iter().enumerate() {
+        let CapturedEngineEvent::Abort(ctrl) = event else {
+            panic!("expected abort");
+        };
+        assert_eq!(ctrl.submission_ordinal, (idx as u64) + 1);
+    }
+    capture.clear();
+    assert!(capture.snapshot().is_empty());
+    let next = capture.record_abort("vllm", 0, vec!["after-clear".to_string()]);
+    assert_eq!(next.submission_ordinal, 401);
+}
+
+#[tokio::test]
+async fn server_shutdown_closes_open_realtime_session_and_unblocks_server() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let cfg = Config {
+        grpc_wire: SchedulerWire::Vllm,
+        model_id: MODEL.to_string(),
+        ..Config::default()
+    };
+    let mock =
+        MockRealtimeService::supported(MockRealtimeService::default_capabilities("vllm", MODEL, 1));
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let server = tokio::spawn(serve_with_realtime_until(
+        Arc::new(cfg),
+        listener,
+        Some(mock),
+        async move {
+            let _ = stop_rx.await;
+        },
+    ));
+
+    let client = connect_rt(addr).await;
+    let RealtimeOpenOutcome::Opened { mut session, .. } = client
+        .open_session(open_req("shutdown", false), 8)
+        .await
+        .unwrap()
+    else {
+        panic!("expected open");
+    };
+
+    stop_tx.send(()).unwrap();
+    let frame = timeout(BOUND, session.receiver.next_frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(frame.payload, Some(server_frame::Payload::Closed(c)) if c.reason == CloseReason::ServerShutdown as i32)
+    );
+    assert!(timeout(BOUND, session.receiver.next_frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .is_none());
+    drop(session);
+    drop(client);
+    timeout(BOUND, server)
+        .await
+        .expect("server must finish shutting down")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn cancelling_half_closed_gated_session_releases_slot_immediately() {
+    let gate = Arc::new(Notify::new());
+    let mock =
+        MockRealtimeService::supported(MockRealtimeService::default_capabilities("vllm", MODEL, 1))
+            .with_script_for_generation(
+                1,
+                UtteranceScript {
+                    release_gate: Some(Arc::clone(&gate)),
+                    ..Default::default()
+                },
+            );
+    let (addr, _stop) = spawn_mock_worker(SchedulerWire::Vllm, Some(mock.clone())).await;
+    let client = connect_rt(addr).await;
+
+    let RealtimeOpenOutcome::Opened { mut session, .. } = client
+        .open_session(open_req("hc-cancel", false), 8)
+        .await
+        .unwrap()
+    else {
+        panic!("expected open");
+    };
+    session
+        .sender
+        .append(1, Bytes::from(vec![0u8; 640]), 0)
+        .await
+        .unwrap();
+    session.sender.commit(1, "item-1", 320).await.unwrap();
+    let _ = session.receiver.next_frame().await.unwrap().unwrap();
+    session.sender.half_close();
+    sleep(Duration::from_millis(30)).await;
+    // Cancel without releasing `gate`; slot must still drop back to 0.
+    drop(session.receiver);
+    timeout(BOUND, async {
+        while mock.active_sessions() != 0 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("slot released without firing gate");
+}
+
+#[tokio::test]
+async fn max_frame_bytes_enforced_for_open_append_and_gated_frames() {
+    let gate = Arc::new(Notify::new());
+    let mut caps = MockRealtimeService::default_capabilities("vllm", MODEL, 2);
+    caps.limits.max_frame_bytes = 640;
+    caps.limits.max_audio_chunk_bytes = 640;
+    let mock = MockRealtimeService::supported(caps).with_script_for_generation(
+        1,
+        UtteranceScript {
+            release_gate: Some(Arc::clone(&gate)),
+            ..Default::default()
+        },
+    );
+    let (addr, _stop) = spawn_mock_worker(SchedulerWire::Vllm, Some(mock)).await;
+    let client = connect_rt(addr).await;
+
+    // Oversized Open prompt exceeds max_frame_bytes.
+    let mut big_open = open_req("big-prompt", false);
+    big_open.prompt = Some("x".repeat(700));
+    let RealtimeOpenOutcome::Rejected(err) = client.open_session(big_open, 8).await.unwrap() else {
+        panic!("expected rejection");
+    };
+    assert_eq!(err.code, ErrorCode::FrameTooLarge as i32);
+
+    // 640-byte PCM append has encoded ClientFrame > 640 bytes.
+    let RealtimeOpenOutcome::Opened { mut session, .. } = client
+        .open_session(open_req("exact-pcm", false), 8)
+        .await
+        .unwrap()
+    else {
+        panic!("expected open");
+    };
+    session
+        .sender
+        .append(1, Bytes::from(vec![0u8; 640]), 0)
+        .await
+        .unwrap();
+    let f = session.receiver.next_frame().await.unwrap().unwrap();
+    assert!(
+        matches!(f.payload, Some(server_frame::Payload::Error(e)) if e.code == ErrorCode::FrameTooLarge as i32 && e.fatal)
+    );
+
+    // Oversized control frame while a commit waits on its gate.
+    let RealtimeOpenOutcome::Opened { mut session, .. } = client
+        .open_session(open_req("gated-big", false), 8)
+        .await
+        .unwrap()
+    else {
+        panic!("expected open");
+    };
+    session
+        .sender
+        .append(1, Bytes::from(vec![0u8; 320]), 0)
+        .await
+        .unwrap();
+    session.sender.commit(1, "item-1", 160).await.unwrap();
+    let _ = session.receiver.next_frame().await.unwrap().unwrap();
+    session.sender.cancel(1, "y".repeat(700)).await.unwrap();
+    let f = session.receiver.next_frame().await.unwrap().unwrap();
+    assert!(
+        matches!(f.payload, Some(server_frame::Payload::Error(e)) if e.code == ErrorCode::FrameTooLarge as i32 && e.fatal)
+    );
+}
+
+#[tokio::test]
+async fn cancel_validates_generation_and_next_gen_append_works_while_gated() {
+    let gate = Arc::new(Notify::new());
+    let mock =
+        MockRealtimeService::supported(MockRealtimeService::default_capabilities("vllm", MODEL, 2))
+            .with_script_for_generation(
+                1,
+                UtteranceScript {
+                    release_gate: Some(Arc::clone(&gate)),
+                    final_text: "first".to_string(),
+                    ..Default::default()
+                },
+            )
+            .with_script_for_generation(
+                2,
+                UtteranceScript {
+                    final_text: "second".to_string(),
+                    ..Default::default()
+                },
+            );
+    let (addr, _stop) = spawn_mock_worker(SchedulerWire::Vllm, Some(mock)).await;
+    let client = connect_rt(addr).await;
+
+    let RealtimeOpenOutcome::Opened { mut session, .. } = client
+        .open_session(open_req("cancel-gen", false), 8)
+        .await
+        .unwrap()
+    else {
+        panic!("expected open");
+    };
+    let chunk = Bytes::from(vec![0u8; 640]);
+    session.sender.append(1, chunk.clone(), 0).await.unwrap();
+    session.sender.commit(1, "i1", 320).await.unwrap();
+    let _ = session.receiver.next_frame().await.unwrap().unwrap(); // Committed(1)
+
+    // Stale Cancel(0) must not drop the pending gen-1 commit.
+    session.sender.cancel(0, "stale").await.unwrap();
+    let f = session.receiver.next_frame().await.unwrap().unwrap();
+    assert!(
+        matches!(f.payload, Some(server_frame::Payload::Error(e)) if e.code == ErrorCode::StaleGeneration as i32 && !e.fatal)
+    );
+
+    // Append gen 2 while gen 1 is still gated.
+    session.sender.append(2, chunk.clone(), 0).await.unwrap();
+    // Future Cancel(5) must not jump active_gen or discard gen 2's buffer.
+    session.sender.cancel(5, "future").await.unwrap();
+    let f = session.receiver.next_frame().await.unwrap().unwrap();
+    assert!(
+        matches!(f.payload, Some(server_frame::Payload::Error(e)) if e.code == ErrorCode::StaleGeneration as i32 && !e.fatal)
+    );
+
+    gate.notify_one();
+    let f = session.receiver.next_frame().await.unwrap().unwrap();
+    assert!(matches!(f.payload, Some(server_frame::Payload::Final(fin)) if fin.text == "first"));
+
+    // Delayed Cancel(1) after gen 1 finished must not clear gen 2's buffered audio.
+    session.sender.cancel(1, "late").await.unwrap();
+    let f = session.receiver.next_frame().await.unwrap().unwrap();
+    assert!(
+        matches!(f.payload, Some(server_frame::Payload::Error(e)) if e.code == ErrorCode::StaleGeneration as i32 && !e.fatal)
+    );
+    session.sender.commit(2, "i2", 320).await.unwrap();
+    let _ = session.receiver.next_frame().await.unwrap().unwrap(); // Committed(2)
+    let f = session.receiver.next_frame().await.unwrap().unwrap();
+    assert!(matches!(f.payload, Some(server_frame::Payload::Final(fin)) if fin.text == "second"));
+
+    // Late Append for old gen while another commit is gated is StaleGeneration (not ProtocolViolation).
+    let RealtimeOpenOutcome::Opened {
+        session: mut gated, ..
+    } = client
+        .open_session(open_req("gated-late", false), 8)
+        .await
+        .unwrap()
+    else {
+        panic!("expected open");
+    };
+    gated.sender.append(1, chunk.clone(), 0).await.unwrap();
+    gated.sender.commit(1, "g1", 320).await.unwrap();
+    let _ = gated.receiver.next_frame().await.unwrap().unwrap();
+    gated.sender.append(1, chunk, 0).await.unwrap();
+    let f = gated.receiver.next_frame().await.unwrap().unwrap();
+    assert!(
+        matches!(f.payload, Some(server_frame::Payload::Error(e)) if e.code == ErrorCode::StaleGeneration as i32 && e.fatal)
+    );
+}
+
+#[tokio::test]
+async fn generation_overflow_returns_protocol_violation_instead_of_panicking() {
+    let mock =
+        MockRealtimeService::supported(MockRealtimeService::default_capabilities("vllm", MODEL, 3));
+    let (addr, _stop) = spawn_mock_worker(SchedulerWire::Vllm, Some(mock)).await;
+    let client = connect_rt(addr).await;
+
+    // Clear(u64::MAX).
+    let RealtimeOpenOutcome::Opened { mut session, .. } = client
+        .open_session(open_req("ovf-clear", false), 8)
+        .await
+        .unwrap()
+    else {
+        panic!("expected open");
+    };
+    session.sender.clear(u64::MAX).await.unwrap();
+    let f = session.receiver.next_frame().await.unwrap().unwrap();
+    assert!(
+        matches!(f.payload, Some(server_frame::Payload::Error(e)) if e.code == ErrorCode::ProtocolViolation as i32 && e.fatal)
+    );
+
+    // Clear(u64::MAX - 1) then Cancel(u64::MAX).
+    let RealtimeOpenOutcome::Opened { mut session, .. } = client
+        .open_session(open_req("ovf-cancel", false), 8)
+        .await
+        .unwrap()
+    else {
+        panic!("expected open");
+    };
+    session.sender.clear(u64::MAX - 1).await.unwrap();
+    let f = session.receiver.next_frame().await.unwrap().unwrap();
+    assert!(
+        matches!(f.payload, Some(server_frame::Payload::Cleared(c)) if c.next_generation == u64::MAX)
+    );
+    session.sender.cancel(u64::MAX, "ovf").await.unwrap();
+    let f = session.receiver.next_frame().await.unwrap().unwrap();
+    assert!(
+        matches!(f.payload, Some(server_frame::Payload::Error(e)) if e.code == ErrorCode::ProtocolViolation as i32 && e.fatal)
+    );
+
+    // Clear(u64::MAX - 1) then Append + Commit(u64::MAX).
+    let RealtimeOpenOutcome::Opened { mut session, .. } = client
+        .open_session(open_req("ovf-commit", false), 8)
+        .await
+        .unwrap()
+    else {
+        panic!("expected open");
+    };
+    session.sender.clear(u64::MAX - 1).await.unwrap();
+    let _ = session.receiver.next_frame().await.unwrap().unwrap();
+    session
+        .sender
+        .append(u64::MAX, Bytes::from(vec![0u8; 640]), 0)
+        .await
+        .unwrap();
+    session.sender.commit(u64::MAX, "ovf", 320).await.unwrap();
+    let f = session.receiver.next_frame().await.unwrap().unwrap();
+    assert!(
+        matches!(f.payload, Some(server_frame::Payload::Error(e)) if e.code == ErrorCode::ProtocolViolation as i32 && e.fatal)
+    );
+}
+
+#[tokio::test]
+async fn setup_and_idle_timeouts_fire_and_release_slot_except_during_active_commit() {
+    let gate = Arc::new(Notify::new());
+    let mut caps = MockRealtimeService::default_capabilities("vllm", MODEL, 1);
+    caps.limits.setup_timeout_ms = 60;
+    caps.limits.idle_timeout_ms = 60;
+    let mock = MockRealtimeService::supported(caps).with_script_for_generation(
+        1,
+        UtteranceScript {
+            release_gate: Some(Arc::clone(&gate)),
+            final_text: "survived".to_string(),
+            ..Default::default()
+        },
+    );
+    let (addr, _stop) = spawn_mock_worker(SchedulerWire::Vllm, Some(mock.clone())).await;
+    let client = connect_rt(addr).await;
+
+    // Raw stream without Open hits SetupTimeout.
+    let (_tx, mut rx) = client.open_raw_session(4).await.unwrap();
+    let f = timeout(BOUND, rx.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(f.payload, Some(server_frame::Payload::Closed(c)) if c.reason == CloseReason::SetupTimeout as i32)
+    );
+
+    // Opened stream with active gated commit does NOT idle-timeout past 60 ms.
+    let RealtimeOpenOutcome::Opened { mut session, .. } = client
+        .open_session(open_req("idle", false), 8)
+        .await
+        .unwrap()
+    else {
+        panic!("expected open");
+    };
+    session
+        .sender
+        .append(1, Bytes::from(vec![0u8; 640]), 0)
+        .await
+        .unwrap();
+    session.sender.commit(1, "i1", 320).await.unwrap();
+    let _ = session.receiver.next_frame().await.unwrap().unwrap();
+    sleep(Duration::from_millis(120)).await;
+    gate.notify_one();
+    let f = timeout(BOUND, session.receiver.next_frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(f.payload, Some(server_frame::Payload::Final(fin)) if fin.text == "survived"));
+
+    // Once idle with no active commit, IdleTimeout fires and releases the slot.
+    let f = timeout(BOUND, session.receiver.next_frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(f.payload, Some(server_frame::Payload::Closed(c)) if c.reason == CloseReason::IdleTimeout as i32)
+    );
+    timeout(BOUND, async {
+        while mock.active_sessions() != 0 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("slot released after idle timeout");
+}
+
+#[tokio::test]
+async fn inbound_decode_error_is_forwarded_and_not_ready_is_retryable() {
+    let mock =
+        MockRealtimeService::supported(MockRealtimeService::default_capabilities("vllm", MODEL, 2))
+            .with_ready(false);
+    let (addr, _stop) = spawn_mock_worker(SchedulerWire::Vllm, Some(mock.clone())).await;
+    let client = connect_rt(addr).await;
+
+    let raw_caps = client.get_capabilities().await.unwrap();
+    assert!(raw_caps.supported);
+    assert!(!raw_caps.ready);
+    // probe_capabilities omits volatile ready and still returns static capabilities.
+    assert!(client.probe_capabilities().await.unwrap().is_some());
+
+    let RealtimeOpenOutcome::Rejected(err) = client
+        .open_session(open_req("unready", false), 4)
+        .await
+        .unwrap()
+    else {
+        panic!("expected retryable NotReady");
+    };
+    assert_eq!(err.code, ErrorCode::NotReady as i32);
+    assert!(err.retryable);
+
+    mock.set_ready(true);
+    // Send a 5 MiB frame (exceeds tonic's default 4 MiB server decode limit).
+    let (tx, mut rx) = client.open_raw_session(4).await.unwrap();
+    let mut huge = open_req("huge", false);
+    huge.prompt = Some("z".repeat(5 * 1024 * 1024));
+    let _ = tx
+        .send(ClientFrame {
+            seq: 1,
+            payload: Some(client_frame::Payload::Open(huge)),
+        })
+        .await;
+    let err = timeout(BOUND, rx.message())
+        .await
+        .unwrap()
+        .expect_err("inbound decode failure must not become clean EOF");
+    assert_eq!(err.code(), Code::OutOfRange, "{err:?}");
+}
+
+#[tokio::test]
+async fn client_rejects_default_open_ack_and_sticks_failed_after_seq_violation() {
+    use smg_grpc_client::realtime_proto::{
+        realtime_service_server::{RealtimeService, RealtimeServiceServer},
+        GetCapabilitiesRequest, GetCapabilitiesResponse, OpenAck, ServerFrame, SessionLimits,
+        TranscriptPartial,
+    };
+    use tokio::sync::mpsc;
+    use tokio_stream::wrappers::ReceiverStream;
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        DefaultAck,
+        DuplicateSeq,
+        GapSeq,
+    }
+
+    struct FaultyService(Mode);
+
+    #[tonic::async_trait]
+    impl RealtimeService for FaultyService {
+        type SessionStream = ReceiverStream<Result<ServerFrame, tonic::Status>>;
+
+        async fn get_capabilities(
+            &self,
+            _req: tonic::Request<GetCapabilitiesRequest>,
+        ) -> Result<tonic::Response<GetCapabilitiesResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn session(
+            &self,
+            _req: tonic::Request<tonic::Streaming<ClientFrame>>,
+        ) -> Result<tonic::Response<Self::SessionStream>, tonic::Status> {
+            let (tx, rx) = mpsc::channel(8);
+            let valid_ack = OpenAck {
+                session_id: "s1".to_string(),
+                protocol_version: PROTOCOL_VERSION,
+                model_id: MODEL.to_string(),
+                model_revision: String::new(),
+                engine: "vllm".to_string(),
+                dp_rank: 0,
+                accepted_input_format: Some(pcm16k_proto()),
+                initial_generation: 1,
+                limits: Some(SessionLimits {
+                    max_frame_bytes: 64 * 1024,
+                    max_audio_chunk_bytes: 16 * 1024,
+                    max_buffered_bytes: 1024 * 1024,
+                    max_buffered_audio_ms: 10_000,
+                    max_utterance_duration_ms: 0,
+                    setup_timeout_ms: 5_000,
+                    idle_timeout_ms: 30_000,
+                    max_context_tokens: 0,
+                }),
+                active_sessions: 1,
+                max_sessions: 1,
+            };
+            let frames = match self.0 {
+                Mode::DefaultAck => vec![ServerFrame {
+                    seq: 1,
+                    payload: Some(server_frame::Payload::OpenAck(OpenAck::default())),
+                }],
+                Mode::DuplicateSeq => vec![
+                    ServerFrame {
+                        seq: 1,
+                        payload: Some(server_frame::Payload::OpenAck(valid_ack)),
+                    },
+                    ServerFrame {
+                        seq: 2,
+                        payload: Some(server_frame::Payload::Partial(TranscriptPartial::default())),
+                    },
+                    ServerFrame {
+                        seq: 2,
+                        payload: Some(server_frame::Payload::Partial(TranscriptPartial::default())),
+                    },
+                    ServerFrame {
+                        seq: 3,
+                        payload: Some(server_frame::Payload::Partial(TranscriptPartial::default())),
+                    },
+                ],
+                Mode::GapSeq => vec![
+                    ServerFrame {
+                        seq: 1,
+                        payload: Some(server_frame::Payload::OpenAck(valid_ack)),
+                    },
+                    ServerFrame {
+                        seq: 3,
+                        payload: Some(server_frame::Payload::Partial(TranscriptPartial::default())),
+                    },
+                    ServerFrame {
+                        seq: 4,
+                        payload: Some(server_frame::Payload::Partial(TranscriptPartial::default())),
+                    },
+                ],
+            };
+            for frame in frames {
+                let _ = tx.send(Ok(frame)).await;
+            }
+            Ok(tonic::Response::new(ReceiverStream::new(rx)))
+        }
+    }
+
+    async fn start(mode: Mode) -> RealtimeClient {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(RealtimeServiceServer::new(FaultyService(mode)))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+        connect_rt(addr).await
+    }
+
+    let err = start(Mode::DefaultAck)
+        .await
+        .open_session(open_req("s1", false), 4)
+        .await
+        .expect_err("default OpenAck must be rejected");
+    assert_eq!(err.code(), Code::Internal, "{err:?}");
+
+    for (mode, expected_msg) in [
+        (Mode::DuplicateSeq, "expected 3, got 2"),
+        (Mode::GapSeq, "expected 2, got 3"),
+    ] {
+        let RealtimeOpenOutcome::Opened { mut session, .. } = start(mode)
+            .await
+            .open_session(open_req("s1", false), 4)
+            .await
+            .unwrap()
+        else {
+            panic!("expected open");
+        };
+        if matches!(mode, Mode::DuplicateSeq) {
+            assert!(session.receiver.next_frame().await.unwrap().is_some());
+        }
+        let first_err = session.receiver.next_frame().await.unwrap_err();
+        assert_eq!(first_err.code(), Code::DataLoss);
+        assert!(first_err.message().contains(expected_msg), "{first_err:?}");
+        // Subsequent reads stay failed with the exact first violation rather than advancing.
+        let second_err = session.receiver.next_frame().await.unwrap_err();
+        assert_eq!(second_err.code(), Code::DataLoss);
+        assert_eq!(second_err.message(), first_err.message());
+    }
 }

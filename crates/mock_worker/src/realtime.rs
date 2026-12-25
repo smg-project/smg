@@ -4,11 +4,13 @@
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         Arc, Mutex, MutexGuard, PoisonError,
     },
+    time::Duration,
 };
 
+use prost::Message as _;
 use smg_grpc_client::{
     realtime::{
         capabilities_from_worker, samples_to_ms, unsupported_capabilities, validate_item_id,
@@ -26,7 +28,7 @@ use smg_grpc_client::{
         UtteranceCleared, UtteranceCommitted,
     },
 };
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, watch, Notify};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 
@@ -86,6 +88,7 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub enum RealtimeMockMode {
     Supported {
         capabilities: NativeRealtimeCapabilities,
+        ready: Arc<AtomicBool>,
         /// Optional queued scripts popped per committed utterance; falls back to `default_script`.
         scripts: Arc<Mutex<HashMap<u64, UtteranceScript>>>,
         queued_scripts: Arc<Mutex<VecDeque<UtteranceScript>>>,
@@ -106,6 +109,7 @@ pub struct MockRealtimeService {
     mode: RealtimeMockMode,
     active_sessions: Arc<AtomicU32>,
     recorded_frames: Arc<Mutex<Vec<ClientFrame>>>,
+    stopped: Option<watch::Receiver<bool>>,
 }
 
 impl MockRealtimeService {
@@ -136,11 +140,10 @@ impl MockRealtimeService {
             data_parallel_size: 1,
             available_dp_ranks: vec![0],
             limits: RealtimeSessionLimits::default(),
-            ready: true,
             emits_provisional_partials: true,
             supports_language_hint: true,
             supports_prompt_hint: true,
-            emits_pre_commit_partials: true,
+            emits_pre_commit_partials: false,
             segment_duration_ms: None,
         }
     }
@@ -150,6 +153,7 @@ impl MockRealtimeService {
         Self {
             mode: RealtimeMockMode::Supported {
                 capabilities,
+                ready: Arc::new(AtomicBool::new(true)),
                 scripts: Arc::new(Mutex::new(HashMap::new())),
                 queued_scripts: Arc::new(Mutex::new(VecDeque::new())),
                 default_script: UtteranceScript::default(),
@@ -158,6 +162,7 @@ impl MockRealtimeService {
             },
             active_sessions: Arc::new(AtomicU32::new(0)),
             recorded_frames: Arc::new(Mutex::new(Vec::new())),
+            stopped: None,
         }
     }
 
@@ -170,7 +175,26 @@ impl MockRealtimeService {
             },
             active_sessions: Arc::new(AtomicU32::new(0)),
             recorded_frames: Arc::new(Mutex::new(Vec::new())),
+            stopped: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_ready(self, ready: bool) -> Self {
+        self.set_ready(ready);
+        self
+    }
+
+    pub fn set_ready(&self, ready: bool) {
+        if let RealtimeMockMode::Supported { ready: flag, .. } = &self.mode {
+            flag.store(ready, Ordering::SeqCst);
+        }
+    }
+
+    #[must_use]
+    pub fn with_shutdown(mut self, stopped: watch::Receiver<bool>) -> Self {
+        self.stopped = Some(stopped);
+        self
     }
 
     #[must_use]
@@ -301,6 +325,41 @@ impl Outbound {
             }))
             .await;
     }
+
+    async fn send_shutdown(&mut self, last_completed: Option<u64>) {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(100),
+            self.send(server_frame::Payload::Closed(SessionClosed {
+                reason: CloseReason::ServerShutdown as i32,
+                message: "server shutting down".to_string(),
+                last_completed_generation: last_completed,
+            })),
+        )
+        .await;
+    }
+}
+
+async fn wait_stopped(stopped: &mut Option<watch::Receiver<bool>>) {
+    match stopped {
+        Some(rx) => {
+            let _ = rx.wait_for(|stop| *stop).await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
+async fn wait_gate(gate: Option<&Arc<Notify>>) {
+    match gate {
+        Some(gate) => gate.notified().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn wait_timeout(timeout_ms: Option<u32>) {
+    match timeout_ms {
+        Some(ms) => tokio::time::sleep(Duration::from_millis(u64::from(ms))).await,
+        None => std::future::pending().await,
+    }
 }
 
 struct PendingCommit {
@@ -347,12 +406,14 @@ async fn run_session(
     mut inbound: Streaming<ClientFrame>,
     mut out: Outbound,
     caps: NativeRealtimeCapabilities,
+    ready: Arc<AtomicBool>,
     scripts: Arc<Mutex<HashMap<u64, UtteranceScript>>>,
     queued_scripts: Arc<Mutex<VecDeque<UtteranceScript>>>,
     default_script: UtteranceScript,
     active_sessions: Arc<AtomicU32>,
     recorded_frames: Arc<Mutex<Vec<ClientFrame>>>,
     frame_notify: Arc<Notify>,
+    mut stopped: Option<watch::Receiver<bool>>,
 ) {
     let mut expected_seq = 1u64;
     let mut opened = false;
@@ -363,179 +424,123 @@ async fn run_session(
     let mut buffered_samples = 0u64;
     let mut buffered_bytes = 0u64;
     let mut last_completed: Option<u64> = None;
-    let mut pending: Option<PendingCommit> = None;
+    let mut pending: VecDeque<PendingCommit> = VecDeque::new();
     let mut client_eof = false;
 
     loop {
-        if let Some(commit) = pending.take() {
-            if let Some(gate) = commit.script.release_gate.clone() {
-                if client_eof {
-                    gate.notified().await;
-                    if !emit_commit(&mut out, commit, include_provisional, &mut last_completed)
-                        .await
-                    {
-                        return;
-                    }
-                    let _ = out
-                        .send(server_frame::Payload::Closed(SessionClosed {
-                            reason: CloseReason::ClientHalfClose as i32,
-                            message: "client half-closed after commit".to_string(),
-                            last_completed_generation: last_completed,
-                        }))
-                        .await;
-                    return;
-                }
-                tokio::select! {
-                    biased;
-                    () = gate.notified() => {
-                        if !emit_commit(&mut out, commit, include_provisional, &mut last_completed).await {
+        while pending
+            .front()
+            .is_some_and(|commit| commit.script.release_gate.is_none())
+        {
+            let Some(commit) = pending.pop_front() else {
+                break;
+            };
+            if !emit_commit(&mut out, commit, include_provisional, &mut last_completed).await {
+                return;
+            }
+        }
+
+        if client_eof {
+            if let Some(commit) = pending.pop_front() {
+                if let Some(gate) = commit.script.release_gate.clone() {
+                    tokio::select! {
+                        biased;
+                        () = wait_stopped(&mut stopped) => {
+                            out.send_shutdown(last_completed).await;
                             return;
                         }
-                        continue;
-                    }
-                    frame = inbound.message() => {
-                        match frame {
-                            Ok(Some(frame)) => {
-                                lock_unpoisoned(&recorded_frames).push(frame.clone());
-                                frame_notify.notify_waiters();
-                                if frame.seq != expected_seq {
-                                    out.send_fatal(
-                                        ErrorCode::ProtocolViolation,
-                                        format!("expected seq {expected_seq}, got {}", frame.seq),
-                                        false,
-                                        CloseReason::ProtocolError,
-                                        None,
-                                        last_completed,
-                                    ).await;
-                                    return;
-                                }
-                                expected_seq += 1;
-                                match frame.payload {
-                                    Some(client_frame::Payload::Clear(clear)) => {
-                                        if clear.utterance_generation < commit.generation {
-                                            let _ = out.send(server_frame::Payload::Error(SessionError {
-                                                code: ErrorCode::StaleGeneration as i32,
-                                                message: "stale clear generation".to_string(),
-                                                fatal: false,
-                                                retryable: false,
-                                                retry_after_ms: None,
-                                                utterance_generation: Some(clear.utterance_generation),
-                                                engine_request_id: String::new(),
-                                            })).await;
-                                            pending = Some(commit);
-                                            continue;
-                                        }
-                                        if commit.script.inject_stale_on_clear {
-                                            let _ = out.send(server_frame::Payload::Partial(TranscriptPartial {
-                                                utterance_generation: commit.generation,
-                                                partial_seq: 99,
-                                                kind: PartialKind::StableDelta as i32,
-                                                text: "stale".to_string(),
-                                                engine_request_id: commit.script.engine_request_id.clone(),
-                                                submission_ordinal: commit.script.submission_ordinal,
-                                                audio_end_ms: commit.duration_ms,
-                                                token_count: 1,
-                                            })).await;
-                                        }
-                                        let next = clear.utterance_generation + 1;
-                                        active_gen = active_gen.max(next);
-                                        let discarded = buffered_samples + commit.samples;
-                                        buffered_samples = 0;
-                                        buffered_bytes = 0;
-                                        if !out.send(server_frame::Payload::Cleared(UtteranceCleared {
-                                            utterance_generation: clear.utterance_generation,
-                                            next_generation: next,
-                                            discarded_samples: discarded,
-                                        })).await {
-                                            return;
-                                        }
-                                        continue;
-                                    }
-                                    Some(client_frame::Payload::Cancel(cancel)) => {
-                                        active_gen = active_gen.max(cancel.utterance_generation + 1);
-                                        buffered_samples = 0;
-                                        buffered_bytes = 0;
-                                        let _ = out.send(server_frame::Payload::Error(SessionError {
-                                            code: ErrorCode::Cancelled as i32,
-                                            message: cancel.reason,
-                                            fatal: false,
-                                            retryable: false,
-                                            retry_after_ms: None,
-                                            utterance_generation: Some(cancel.utterance_generation),
-                                            engine_request_id: String::new(),
-                                        })).await;
-                                        continue;
-                                    }
-                                    Some(client_frame::Payload::Close(close)) => {
-                                        let reason = CloseReason::try_from(close.reason)
-                                            .ok()
-                                            .filter(|&r| r != CloseReason::Unspecified)
-                                            .unwrap_or(CloseReason::ClientRequested);
-                                        let _ = out.send(server_frame::Payload::Closed(SessionClosed {
-                                            reason: reason as i32,
-                                            message: close.message,
-                                            last_completed_generation: last_completed,
-                                        })).await;
-                                        return;
-                                    }
-                                    _ => {
-                                        out.send_fatal(
-                                            ErrorCode::ProtocolViolation,
-                                            "unexpected frame while committed utterance is in flight",
-                                            false,
-                                            CloseReason::ProtocolError,
-                                            None,
-                                            last_completed,
-                                        ).await;
-                                        return;
-                                    }
-                                }
-                            }
-                            Ok(None) => {
-                                // Half-close: finish in-flight committed utterance first.
-                                client_eof = true;
-                                pending = Some(commit);
-                                continue;
-                            }
-                            Err(_) => return,
-                        }
+                        () = out.tx.closed() => return,
+                        () = gate.notified() => {}
                     }
                 }
-            } else {
                 if !emit_commit(&mut out, commit, include_provisional, &mut last_completed).await {
-                    return;
-                }
-                if client_eof {
-                    let _ = out
-                        .send(server_frame::Payload::Closed(SessionClosed {
-                            reason: CloseReason::ClientHalfClose as i32,
-                            message: "client half-closed".to_string(),
-                            last_completed_generation: last_completed,
-                        }))
-                        .await;
                     return;
                 }
                 continue;
             }
+            // Half-close discards uncommitted audio and closes cleanly once commits finish.
+            let _ = out
+                .send(server_frame::Payload::Closed(SessionClosed {
+                    reason: CloseReason::ClientHalfClose as i32,
+                    message: "client half-closed".to_string(),
+                    last_completed_generation: last_completed,
+                }))
+                .await;
+            return;
         }
 
-        let frame = match inbound.message().await {
-            Ok(Some(frame)) => frame,
-            Ok(None) => {
-                // Half-close discards uncommitted audio and closes cleanly.
+        let front_gate = pending
+            .front()
+            .and_then(|commit| commit.script.release_gate.clone());
+        let deadline_ms = if !opened {
+            (caps.limits.setup_timeout_ms > 0).then_some(caps.limits.setup_timeout_ms)
+        } else if pending.is_empty() {
+            (caps.limits.idle_timeout_ms > 0).then_some(caps.limits.idle_timeout_ms)
+        } else {
+            None
+        };
+
+        let frame = tokio::select! {
+            biased;
+            () = wait_stopped(&mut stopped) => {
+                out.send_shutdown(last_completed).await;
+                return;
+            }
+            () = out.tx.closed() => return,
+            () = wait_gate(front_gate.as_ref()), if front_gate.is_some() => {
+                if let Some(commit) = pending.pop_front() {
+                    if !emit_commit(&mut out, commit, include_provisional, &mut last_completed).await {
+                        return;
+                    }
+                }
+                continue;
+            }
+            () = wait_timeout(deadline_ms), if deadline_ms.is_some() => {
+                let (reason, message) = if opened {
+                    (CloseReason::IdleTimeout, "session idle timeout expired")
+                } else {
+                    (CloseReason::SetupTimeout, "session setup timeout expired")
+                };
                 let _ = out
                     .send(server_frame::Payload::Closed(SessionClosed {
-                        reason: CloseReason::ClientHalfClose as i32,
-                        message: "client half-closed".to_string(),
+                        reason: reason as i32,
+                        message: message.to_string(),
                         last_completed_generation: last_completed,
                     }))
                     .await;
                 return;
             }
-            Err(_) => return,
+            frame = inbound.message() => match frame {
+                Ok(Some(frame)) => frame,
+                Ok(None) => {
+                    client_eof = true;
+                    continue;
+                }
+                Err(status) => {
+                    let _ = out.tx.send(Err(status)).await;
+                    return;
+                }
+            },
         };
         lock_unpoisoned(&recorded_frames).push(frame.clone());
         frame_notify.notify_waiters();
+
+        let encoded_len = frame.encoded_len();
+        if encoded_len > caps.limits.max_frame_bytes as usize {
+            out.send_fatal(
+                ErrorCode::FrameTooLarge,
+                format!(
+                    "encoded ClientFrame size {encoded_len} exceeds max_frame_bytes {}",
+                    caps.limits.max_frame_bytes
+                ),
+                false,
+                CloseReason::ProtocolError,
+                None,
+                last_completed,
+            )
+            .await;
+            return;
+        }
 
         if frame.seq != expected_seq {
             out.send_fatal(
@@ -549,7 +554,19 @@ async fn run_session(
             .await;
             return;
         }
-        expected_seq += 1;
+        let Some(next_seq) = expected_seq.checked_add(1) else {
+            out.send_fatal(
+                ErrorCode::ProtocolViolation,
+                "client sequence counter overflow",
+                false,
+                CloseReason::ProtocolError,
+                None,
+                last_completed,
+            )
+            .await;
+            return;
+        };
+        expected_seq = next_seq;
 
         let Some(payload) = frame.payload else {
             out.send_fatal(
@@ -666,13 +683,8 @@ async fn run_session(
                         .await;
                         return;
                     }
-                    let valid_ranks = if caps.available_dp_ranks.is_empty() {
-                        vec![0]
-                    } else {
-                        caps.available_dp_ranks.clone()
-                    };
                     let dp_rank = match open.dp_rank {
-                        Some(rank) if valid_ranks.contains(&rank) => rank,
+                        Some(rank) if caps.supports_dp_rank(rank) => rank,
                         Some(rank) => {
                             out.send_fatal(
                                 ErrorCode::RankUnavailable,
@@ -685,9 +697,9 @@ async fn run_session(
                             .await;
                             return;
                         }
-                        None => valid_ranks[0],
+                        None => caps.available_dp_ranks.first().copied().unwrap_or(0),
                     };
-                    if !caps.ready {
+                    if !ready.load(Ordering::SeqCst) {
                         out.send_fatal(
                             ErrorCode::NotReady,
                             "worker realtime service is not ready",
@@ -926,9 +938,21 @@ async fn run_session(
                     .await;
                     return;
                 }
+                let Some(next_gen) = active_gen.checked_add(1) else {
+                    out.send_fatal(
+                        ErrorCode::ProtocolViolation,
+                        "utterance_generation overflow on commit",
+                        false,
+                        CloseReason::ProtocolError,
+                        Some(commit.utterance_generation),
+                        last_completed,
+                    )
+                    .await;
+                    return;
+                };
                 let duration_ms = samples_to_ms(buffered_samples, fmt.sample_rate_hz);
                 let generation = active_gen;
-                active_gen += 1;
+                active_gen = next_gen;
                 let samples = buffered_samples;
                 buffered_samples = 0;
                 buffered_bytes = 0;
@@ -948,7 +972,7 @@ async fn run_session(
                     .cloned()
                     .or_else(|| lock_unpoisoned(&queued_scripts).pop_front())
                     .unwrap_or_else(|| default_script.clone());
-                pending = Some(PendingCommit {
+                pending.push_back(PendingCommit {
                     generation,
                     item_id: commit.item_id,
                     samples,
@@ -957,7 +981,8 @@ async fn run_session(
                 });
             }
             client_frame::Payload::Clear(clear) => {
-                if clear.utterance_generation < active_gen {
+                let oldest_gen = pending.front().map_or(active_gen, |c| c.generation);
+                if clear.utterance_generation < oldest_gen {
                     if !out
                         .send(server_frame::Payload::Error(SessionError {
                             code: ErrorCode::StaleGeneration as i32,
@@ -974,11 +999,48 @@ async fn run_session(
                     }
                     continue;
                 }
-                let next = clear.utterance_generation + 1;
-                active_gen = active_gen.max(next);
-                let discarded = buffered_samples;
-                buffered_samples = 0;
-                buffered_bytes = 0;
+                let Some(next) = clear.utterance_generation.checked_add(1) else {
+                    out.send_fatal(
+                        ErrorCode::ProtocolViolation,
+                        "utterance_generation overflow on clear",
+                        false,
+                        CloseReason::ProtocolError,
+                        Some(clear.utterance_generation),
+                        last_completed,
+                    )
+                    .await;
+                    return;
+                };
+                let mut discarded = 0u64;
+                while pending
+                    .front()
+                    .is_some_and(|c| c.generation <= clear.utterance_generation)
+                {
+                    let Some(commit) = pending.pop_front() else {
+                        break;
+                    };
+                    if commit.script.inject_stale_on_clear {
+                        let _ = out
+                            .send(server_frame::Payload::Partial(TranscriptPartial {
+                                utterance_generation: commit.generation,
+                                partial_seq: 99,
+                                kind: PartialKind::StableDelta as i32,
+                                text: "stale".to_string(),
+                                engine_request_id: commit.script.engine_request_id.clone(),
+                                submission_ordinal: commit.script.submission_ordinal,
+                                audio_end_ms: commit.duration_ms,
+                                token_count: 1,
+                            }))
+                            .await;
+                    }
+                    discarded = discarded.saturating_add(commit.samples);
+                }
+                if clear.utterance_generation >= active_gen {
+                    discarded = discarded.saturating_add(buffered_samples);
+                    buffered_samples = 0;
+                    buffered_bytes = 0;
+                    active_gen = next;
+                }
                 if !out
                     .send(server_frame::Payload::Cleared(UtteranceCleared {
                         utterance_generation: clear.utterance_generation,
@@ -991,9 +1053,57 @@ async fn run_session(
                 }
             }
             client_frame::Payload::Cancel(cancel) => {
-                active_gen = active_gen.max(cancel.utterance_generation + 1);
-                buffered_samples = 0;
-                buffered_bytes = 0;
+                let target = cancel.utterance_generation;
+                if let Some(pos) = pending.iter().position(|c| c.generation == target) {
+                    let Some(next) = target.checked_add(1) else {
+                        out.send_fatal(
+                            ErrorCode::ProtocolViolation,
+                            "utterance_generation overflow on cancel",
+                            false,
+                            CloseReason::ProtocolError,
+                            Some(target),
+                            last_completed,
+                        )
+                        .await;
+                        return;
+                    };
+                    pending.remove(pos);
+                    active_gen = active_gen.max(next);
+                } else if target == active_gen {
+                    let Some(next) = target.checked_add(1) else {
+                        out.send_fatal(
+                            ErrorCode::ProtocolViolation,
+                            "utterance_generation overflow on cancel",
+                            false,
+                            CloseReason::ProtocolError,
+                            Some(target),
+                            last_completed,
+                        )
+                        .await;
+                        return;
+                    };
+                    active_gen = next;
+                    buffered_samples = 0;
+                    buffered_bytes = 0;
+                } else {
+                    if !out
+                        .send(server_frame::Payload::Error(SessionError {
+                            code: ErrorCode::StaleGeneration as i32,
+                            message: format!(
+                                "cancel generation {target} does not match an active or pending utterance"
+                            ),
+                            fatal: false,
+                            retryable: false,
+                            retry_after_ms: None,
+                            utterance_generation: Some(target),
+                            engine_request_id: String::new(),
+                        }))
+                        .await
+                    {
+                        return;
+                    }
+                    continue;
+                }
                 if !out
                     .send(server_frame::Payload::Error(SessionError {
                         code: ErrorCode::Cancelled as i32,
@@ -1001,7 +1111,7 @@ async fn run_session(
                         fatal: false,
                         retryable: false,
                         retry_after_ms: None,
-                        utterance_generation: Some(cancel.utterance_generation),
+                        utterance_generation: Some(target),
                         engine_request_id: String::new(),
                     }))
                     .await
@@ -1116,8 +1226,14 @@ impl RealtimeService for MockRealtimeService {
         _request: Request<GetCapabilitiesRequest>,
     ) -> Result<Response<GetCapabilitiesResponse>, Status> {
         let resp = match &self.mode {
-            RealtimeMockMode::Supported { capabilities, .. } => {
-                capabilities_from_worker(capabilities)
+            RealtimeMockMode::Supported {
+                capabilities,
+                ready,
+                ..
+            } => {
+                let mut resp = capabilities_from_worker(capabilities);
+                resp.ready = ready.load(Ordering::SeqCst);
+                resp
             }
             RealtimeMockMode::Unsupported { engine, reason } => {
                 unsupported_capabilities(engine.clone(), reason.clone())
@@ -1136,6 +1252,7 @@ impl RealtimeService for MockRealtimeService {
             }
             RealtimeMockMode::Supported {
                 capabilities,
+                ready,
                 scripts,
                 queued_scripts,
                 default_script,
@@ -1152,12 +1269,14 @@ impl RealtimeService for MockRealtimeService {
                     request.into_inner(),
                     out,
                     capabilities.clone(),
+                    Arc::clone(ready),
                     Arc::clone(scripts),
                     Arc::clone(queued_scripts),
                     default_script.clone(),
                     Arc::clone(&self.active_sessions),
                     Arc::clone(&self.recorded_frames),
                     Arc::clone(frame_notify),
+                    self.stopped.clone(),
                 ));
                 Ok(Response::new(ReceiverStream::new(rx)))
             }

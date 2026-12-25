@@ -626,7 +626,6 @@ fn test_native_grpc_realtime_is_distinct_from_http_relay() {
         data_parallel_size: 1,
         available_dp_ranks: vec![0],
         limits: RealtimeSessionLimits::default(),
-        ready: true,
         emits_provisional_partials: false,
         supports_language_hint: false,
         supports_prompt_hint: false,
@@ -679,10 +678,93 @@ fn test_native_grpc_realtime_is_distinct_from_http_relay() {
         )]))
         .build();
     assert!(grpc_native.is_native_realtime_capable());
+    let first_ptr = grpc_native
+        .native_realtime_capabilities()
+        .expect("cached capabilities");
+    let second_ptr = grpc_native
+        .native_realtime_capabilities()
+        .expect("cached capabilities");
+    assert!(std::ptr::eq(first_ptr, second_ptr));
     assert_eq!(
         grpc_native.realtime_transport_kind(),
         Some(RealtimeTransportKind::NativeGrpc)
     );
+
+    // Invalid label on gRPC worker yields None.
+    let grpc_bad = BasicWorkerBuilder::new("grpc://w:50053")
+        .connection_mode(ConnectionMode::Grpc)
+        .labels(HashMap::from([(
+            REALTIME_NATIVE_CAPABILITIES_LABEL.to_string(),
+            "{not-json".to_string(),
+        )]))
+        .build();
+    assert!(grpc_bad.native_realtime_capabilities().is_none());
+    assert!(!grpc_bad.is_native_realtime_capable());
+
+    // v2-only worker is not eligible for a v1 gateway.
+    let mut v2 = caps.clone();
+    v2.protocol_version = 2;
+    v2.min_protocol_version = 2;
+    v2.max_protocol_version = 2;
+    let grpc_v2 = BasicWorkerBuilder::new("grpc://w:50054")
+        .connection_mode(ConnectionMode::Grpc)
+        .labels(HashMap::from([(
+            REALTIME_NATIVE_CAPABILITIES_LABEL.to_string(),
+            v2.encode_label().unwrap(),
+        )]))
+        .build();
+    assert!(grpc_v2.native_realtime_capabilities().is_some());
+    assert!(!grpc_v2.is_native_realtime_capable());
+
+    // Pinned DP rank must appear in available_dp_ranks (empty implies [0]).
+    let mut rank0_only = caps.clone();
+    rank0_only.data_parallel_size = 2;
+    rank0_only.available_dp_ranks = vec![0];
+    let mut empty_ranks = caps;
+    empty_ranks.data_parallel_size = 2;
+    empty_ranks.available_dp_ranks.clear();
+    let mut both_ranks = empty_ranks.clone();
+    both_ranks.available_dp_ranks = vec![0, 1];
+
+    let rank1_excluded = BasicWorkerBuilder::new("grpc://w:50055")
+        .connection_mode(ConnectionMode::Grpc)
+        .dp_config(1, 2)
+        .labels(HashMap::from([(
+            REALTIME_NATIVE_CAPABILITIES_LABEL.to_string(),
+            rank0_only.encode_label().unwrap(),
+        )]))
+        .build();
+    assert!(!rank1_excluded.is_native_realtime_capable());
+
+    let rank1_empty = BasicWorkerBuilder::new("grpc://w:50056")
+        .connection_mode(ConnectionMode::Grpc)
+        .dp_config(1, 2)
+        .labels(HashMap::from([(
+            REALTIME_NATIVE_CAPABILITIES_LABEL.to_string(),
+            empty_ranks.encode_label().unwrap(),
+        )]))
+        .build();
+    assert!(!rank1_empty.is_native_realtime_capable());
+
+    let rank0_empty = BasicWorkerBuilder::new("grpc://w:50057")
+        .connection_mode(ConnectionMode::Grpc)
+        .dp_config(0, 2)
+        .labels(HashMap::from([(
+            REALTIME_NATIVE_CAPABILITIES_LABEL.to_string(),
+            empty_ranks.encode_label().unwrap(),
+        )]))
+        .build();
+    assert!(rank0_empty.is_native_realtime_capable());
+
+    let rank1_included = BasicWorkerBuilder::new("grpc://w:50058")
+        .connection_mode(ConnectionMode::Grpc)
+        .dp_config(1, 2)
+        .labels(HashMap::from([(
+            REALTIME_NATIVE_CAPABILITIES_LABEL.to_string(),
+            both_ranks.encode_label().unwrap(),
+        )]))
+        .build();
+    assert!(rank1_included.is_native_realtime_capable());
 }
 
 #[test]

@@ -118,7 +118,11 @@ impl RealtimeSessionLimits {
     }
 }
 
-/// Validated native realtime capabilities discovered once from a gRPC worker.
+/// Validated static native realtime capabilities discovered once from a gRPC worker.
+///
+/// Volatile `GetCapabilitiesResponse.ready` is intentionally omitted so warmup or drain
+/// transitions cannot cause strict-read label mismatches; live readiness is enforced via worker
+/// availability and retryable pre-open refusals (`WARMING_UP`, `NOT_READY`, `DRAINING`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeRealtimeCapabilities {
     pub protocol_version: u32,
@@ -137,7 +141,6 @@ pub struct NativeRealtimeCapabilities {
     #[serde(default)]
     pub available_dp_ranks: Vec<u32>,
     pub limits: RealtimeSessionLimits,
-    pub ready: bool,
     #[serde(default)]
     pub emits_provisional_partials: bool,
     #[serde(default)]
@@ -202,8 +205,19 @@ impl NativeRealtimeCapabilities {
         Ok(())
     }
 
+    #[must_use]
     pub fn supports_version(&self, version: u32) -> bool {
         version >= self.min_protocol_version && version <= self.max_protocol_version
+    }
+
+    /// Whether `rank` is advertised in `available_dp_ranks` (an empty list implies `[0]`).
+    #[must_use]
+    pub fn supports_dp_rank(&self, rank: u32) -> bool {
+        if self.available_dp_ranks.is_empty() {
+            rank == 0
+        } else {
+            self.available_dp_ranks.contains(&rank)
+        }
     }
 
     pub fn encode_label(&self) -> Result<String, String> {
@@ -250,7 +264,6 @@ mod tests {
             data_parallel_size: 1,
             available_dp_ranks: vec![0],
             limits: RealtimeSessionLimits::default(),
-            ready: true,
             emits_provisional_partials: false,
             supports_language_hint: false,
             supports_prompt_hint: false,
@@ -279,5 +292,18 @@ mod tests {
         let mut caps = sample();
         caps.available_dp_ranks = vec![1];
         assert!(caps.validate().is_err());
+    }
+
+    #[test]
+    fn supports_dp_rank_treats_empty_as_rank_zero() {
+        let mut caps = sample();
+        caps.available_dp_ranks.clear();
+        assert!(caps.supports_dp_rank(0));
+        assert!(!caps.supports_dp_rank(1));
+
+        caps.data_parallel_size = 2;
+        caps.available_dp_ranks = vec![1];
+        assert!(!caps.supports_dp_rank(0));
+        assert!(caps.supports_dp_rank(1));
     }
 }

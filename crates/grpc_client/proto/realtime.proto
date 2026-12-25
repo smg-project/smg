@@ -13,10 +13,10 @@ package smg.grpc.realtime.v1;
 //
 // Wire rules:
 // - No OpenAI JSON or base64 travels on this wire. Audio is raw binary PCM.
-// - Frames carry strictly monotonic, independent sequence numbers (`seq`)
-//   starting at 1 in each direction (client -> server and server -> client).
-//   A missing, zero, duplicate, or out-of-order `seq` is a fatal
-//   PROTOCOL_VIOLATION.
+// - Frames carry contiguous, independent sequence numbers (`seq`) starting at
+//   1 and incrementing by 1 per frame in each direction (client -> server and
+//   server -> client). A missing, zero, duplicate, or out-of-order `seq` is a
+//   fatal PROTOCOL_VIOLATION.
 //
 // Identifiers:
 // - `session_id`: gateway-chosen opaque ID unique per bidirectional stream
@@ -283,7 +283,7 @@ message GetCapabilitiesResponse {
 // =====================
 
 message ClientFrame {
-  // Strictly monotonic per-stream sequence number starting at 1.
+  // Contiguous per-stream sequence number starting at 1 (+1 per frame).
   uint64 seq = 1;
   oneof payload {
     OpenSession open = 2;
@@ -349,7 +349,7 @@ message CloseSession {
 // =====================
 
 message ServerFrame {
-  // Strictly monotonic per-stream sequence number starting at 1.
+  // Contiguous per-stream sequence number starting at 1 (+1 per frame).
   uint64 seq = 1;
   oneof payload {
     OpenAck open_ack = 2;

@@ -1,13 +1,8 @@
 //! Typed client and contract helpers for `smg.grpc.realtime.v1.RealtimeService`.
 //!
-//! Boundary between engine deltas and public client events:
-//! - [`proto::PartialKind::StableDelta`] is committed incremental text safe to emit as a public
-//!   transcription delta event.
-//! - [`proto::PartialKind::ProvisionalDelta`] and [`proto::PartialKind::ProvisionalText`] are
-//!   engine-internal mutable hypotheses requested via `OpenSession.include_provisional_partials`
-//!   for separate internal latency telemetry; never publish them as final or committed deltas.
-//! - [`proto::TranscriptFinal`] terminates an utterance generation at most once with the complete
-//!   transcript and usage.
+//! Only [`proto::PartialKind::StableDelta`] and [`proto::TranscriptFinal`] are public transcript
+//! outputs; `Provisional*` partials are internal telemetry only. See `proto/realtime.proto` for
+//! the full ordering, fencing, and half-close contract.
 
 use std::{
     pin::Pin,
@@ -157,10 +152,21 @@ pub fn unsupported_capabilities(
     }
 }
 
-fn format_to_worker(format: &proto::AudioFormat) -> Result<RealtimeAudioFormat, String> {
+fn try_format_to_worker(
+    format: &proto::AudioFormat,
+) -> Result<Option<RealtimeAudioFormat>, String> {
     let encoding = match proto::AudioEncoding::try_from(format.encoding) {
         Ok(proto::AudioEncoding::PcmS16le) => RealtimeAudioEncoding::PcmS16le,
-        _ => return Err(format!("unsupported audio encoding {}", format.encoding)),
+        Ok(proto::AudioEncoding::Unspecified) => {
+            return Err("unsupported audio encoding 0".to_string());
+        }
+        Err(_) => {
+            debug!(
+                encoding = format.encoding,
+                "Ignoring unknown audio encoding in realtime capabilities"
+            );
+            return Ok(None);
+        }
     };
     let out = RealtimeAudioFormat {
         encoding,
@@ -168,7 +174,25 @@ fn format_to_worker(format: &proto::AudioFormat) -> Result<RealtimeAudioFormat, 
         channels: format.channels,
     };
     out.validate().map_err(str::to_string)?;
-    Ok(out)
+    Ok(Some(out))
+}
+
+fn format_to_worker(format: &proto::AudioFormat) -> Result<RealtimeAudioFormat, String> {
+    try_format_to_worker(format)?
+        .ok_or_else(|| format!("unsupported audio encoding {}", format.encoding))
+}
+
+fn limits_to_worker(limits: &proto::SessionLimits) -> RealtimeSessionLimits {
+    RealtimeSessionLimits {
+        max_frame_bytes: limits.max_frame_bytes,
+        max_audio_chunk_bytes: limits.max_audio_chunk_bytes,
+        max_buffered_bytes: limits.max_buffered_bytes,
+        max_buffered_audio_ms: limits.max_buffered_audio_ms,
+        max_utterance_duration_ms: limits.max_utterance_duration_ms,
+        setup_timeout_ms: limits.setup_timeout_ms,
+        idle_timeout_ms: limits.idle_timeout_ms,
+        max_context_tokens: limits.max_context_tokens,
+    }
 }
 
 fn format_from_worker(format: RealtimeAudioFormat) -> proto::AudioFormat {
@@ -181,9 +205,11 @@ fn format_from_worker(format: RealtimeAudioFormat) -> proto::AudioFormat {
     }
 }
 
-/// Convert and validate a `GetCapabilitiesResponse` into a worker capability descriptor.
+/// Convert and validate a `GetCapabilitiesResponse` into static worker capabilities.
 ///
-/// Returns `Ok(None)` when `resp.supported` is `false`.
+/// Filters unknown future enum values in `operations`, `supported_input_formats`, and
+/// `supported_turn_detection`, rejecting only when none remain; omits volatile `ready` and
+/// returns `Ok(None)` when `resp.supported` is `false`.
 pub fn capabilities_to_worker(
     resp: &proto::GetCapabilitiesResponse,
 ) -> Result<Option<NativeRealtimeCapabilities>, String> {
@@ -198,36 +224,46 @@ pub fn capabilities_to_worker(
             resp.backend_kind
         ));
     }
-    let operations = resp
-        .operations
-        .iter()
-        .map(|&op| match proto::RealtimeOperation::try_from(op) {
-            Ok(proto::RealtimeOperation::Transcription) => Ok(RealtimeOperation::Transcription),
-            _ => Err(format!("unsupported realtime operation {op}")),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let supported_input_formats = resp
-        .supported_input_formats
-        .iter()
-        .map(format_to_worker)
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut operations = Vec::with_capacity(resp.operations.len());
+    for &op in &resp.operations {
+        match proto::RealtimeOperation::try_from(op) {
+            Ok(proto::RealtimeOperation::Transcription) => {
+                operations.push(RealtimeOperation::Transcription);
+            }
+            Ok(proto::RealtimeOperation::Unspecified) => {
+                return Err("unsupported realtime operation 0".to_string());
+            }
+            Err(_) => debug!(op, "Ignoring unknown realtime operation in capabilities"),
+        }
+    }
+    let mut supported_input_formats = Vec::with_capacity(resp.supported_input_formats.len());
+    for format in &resp.supported_input_formats {
+        if let Some(known) = try_format_to_worker(format)? {
+            supported_input_formats.push(known);
+        }
+    }
     let native_input_format = resp
         .native_input_format
         .as_ref()
         .ok_or_else(|| "missing native_input_format".to_string())
         .and_then(format_to_worker)?;
-    let supported_turn_detection = resp
-        .supported_turn_detection
-        .iter()
-        .map(|&mode| match proto::TurnDetectionMode::try_from(mode) {
-            Ok(proto::TurnDetectionMode::Manual) => Ok(RealtimeTurnDetection::Manual),
-            _ => Err(format!("unsupported turn detection mode {mode}")),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut supported_turn_detection = Vec::with_capacity(resp.supported_turn_detection.len());
+    for &mode in &resp.supported_turn_detection {
+        match proto::TurnDetectionMode::try_from(mode) {
+            Ok(proto::TurnDetectionMode::Manual) => {
+                supported_turn_detection.push(RealtimeTurnDetection::Manual);
+            }
+            Ok(proto::TurnDetectionMode::Unspecified) => {
+                return Err("unsupported turn detection mode 0".to_string());
+            }
+            Err(_) => debug!(mode, "Ignoring unknown turn detection mode in capabilities"),
+        }
+    }
     let limits = resp
         .limits
         .as_ref()
-        .ok_or_else(|| "missing session limits".to_string())?;
+        .ok_or_else(|| "missing session limits".to_string())
+        .map(limits_to_worker)?;
     let caps = NativeRealtimeCapabilities {
         protocol_version: resp.protocol_version,
         min_protocol_version: resp.min_protocol_version,
@@ -242,17 +278,7 @@ pub fn capabilities_to_worker(
         max_sessions: resp.max_sessions,
         data_parallel_size: resp.data_parallel_size,
         available_dp_ranks: resp.available_dp_ranks.clone(),
-        limits: RealtimeSessionLimits {
-            max_frame_bytes: limits.max_frame_bytes,
-            max_audio_chunk_bytes: limits.max_audio_chunk_bytes,
-            max_buffered_bytes: limits.max_buffered_bytes,
-            max_buffered_audio_ms: limits.max_buffered_audio_ms,
-            max_utterance_duration_ms: limits.max_utterance_duration_ms,
-            setup_timeout_ms: limits.setup_timeout_ms,
-            idle_timeout_ms: limits.idle_timeout_ms,
-            max_context_tokens: limits.max_context_tokens,
-        },
-        ready: resp.ready,
+        limits,
         emits_provisional_partials: resp.emits_provisional_partials,
         supports_language_hint: resp.supports_language_hint,
         supports_prompt_hint: resp.supports_prompt_hint,
@@ -264,6 +290,8 @@ pub fn capabilities_to_worker(
 }
 
 /// Convert a validated worker capability descriptor into a supported `GetCapabilitiesResponse`.
+///
+/// Sets `ready = true`; callers reporting warmup or drain overwrite `ready` on the response.
 #[must_use]
 pub fn capabilities_from_worker(
     caps: &NativeRealtimeCapabilities,
@@ -312,7 +340,7 @@ pub fn capabilities_from_worker(
             idle_timeout_ms: caps.limits.idle_timeout_ms,
             max_context_tokens: caps.limits.max_context_tokens,
         }),
-        ready: caps.ready,
+        ready: true,
         emits_provisional_partials: caps.emits_provisional_partials,
         supports_language_hint: caps.supports_language_hint,
         supports_prompt_hint: caps.supports_prompt_hint,
@@ -410,9 +438,18 @@ impl RealtimeClient {
     /// failures.
     pub async fn probe_capabilities(&self) -> Result<Option<NativeRealtimeCapabilities>, Status> {
         match self.get_capabilities().await {
-            Ok(resp) => capabilities_to_worker(&resp).map_err(|reason| {
-                Status::invalid_argument(format!("invalid realtime capabilities: {reason}"))
-            }),
+            Ok(resp) => {
+                if !resp.supported {
+                    debug!(
+                        engine = %resp.engine,
+                        reason = %resp.unsupported_reason,
+                        "Worker reported native realtime unsupported"
+                    );
+                }
+                capabilities_to_worker(&resp).map_err(|reason| {
+                    Status::internal(format!("invalid realtime capabilities: {reason}"))
+                })
+            }
             Err(status) if status.code() == Code::Unimplemented => Ok(None),
             Err(status) => Err(status),
         }
@@ -448,6 +485,7 @@ impl RealtimeClient {
         open: proto::OpenSession,
         outbound_capacity: usize,
     ) -> Result<OpenOutcome, Status> {
+        let expected_open = ExpectedOpen::from_request(&open);
         let capacity = outbound_capacity.max(1);
         let (tx, rx) = mpsc::channel(capacity);
         let open_frame = proto::ClientFrame {
@@ -466,24 +504,117 @@ impl RealtimeClient {
         let mut receiver = RealtimeSessionReceiver {
             stream,
             expected_seq: 1,
+            terminal_error: None,
         };
         let Some(frame) = receiver.next_frame().await? else {
             return Err(Status::aborted("realtime stream closed before OpenAck"));
         };
         match frame.payload {
-            Some(proto::server_frame::Payload::OpenAck(ack)) => Ok(OpenOutcome::Opened {
-                ack,
-                session: RealtimeSession {
-                    sender: RealtimeSessionSender { tx, next_seq: 2 },
-                    receiver,
-                },
-            }),
+            Some(proto::server_frame::Payload::OpenAck(ack)) => {
+                expected_open
+                    .validate_ack(&ack)
+                    .map_err(|reason| Status::internal(format!("invalid OpenAck: {reason}")))?;
+                Ok(OpenOutcome::Opened {
+                    ack,
+                    session: RealtimeSession {
+                        sender: RealtimeSessionSender { tx, next_seq: 2 },
+                        receiver,
+                    },
+                })
+            }
             Some(proto::server_frame::Payload::Error(error)) => Ok(OpenOutcome::Rejected(error)),
             Some(proto::server_frame::Payload::Closed(closed)) => Ok(OpenOutcome::Closed(closed)),
             other => Err(Status::data_loss(format!(
                 "unexpected initial realtime server frame: {other:?}"
             ))),
         }
+    }
+}
+
+struct ExpectedOpen {
+    session_id: String,
+    protocol_version: u32,
+    model_id: String,
+    dp_rank: Option<u32>,
+    input_format: Option<proto::AudioFormat>,
+}
+
+impl ExpectedOpen {
+    fn from_request(open: &proto::OpenSession) -> Self {
+        Self {
+            session_id: open.session_id.clone(),
+            protocol_version: open.protocol_version,
+            model_id: open.model_id.clone(),
+            dp_rank: open.dp_rank,
+            input_format: open.input_format,
+        }
+    }
+
+    fn validate_ack(&self, ack: &proto::OpenAck) -> Result<(), String> {
+        validate_session_id(&ack.session_id).map_err(str::to_string)?;
+        if ack.session_id != self.session_id {
+            return Err(format!(
+                "session_id mismatch: expected {:?}, got {:?}",
+                self.session_id, ack.session_id
+            ));
+        }
+        if ack.protocol_version == 0 || ack.protocol_version != self.protocol_version {
+            return Err(format!(
+                "protocol_version mismatch: expected {}, got {}",
+                self.protocol_version, ack.protocol_version
+            ));
+        }
+        if ack.model_id.trim().is_empty()
+            || (!self.model_id.is_empty() && ack.model_id != self.model_id)
+        {
+            return Err(format!(
+                "model_id mismatch: expected {:?}, got {:?}",
+                self.model_id, ack.model_id
+            ));
+        }
+        if ack.engine.trim().is_empty() {
+            return Err("engine must be non-empty".to_string());
+        }
+        if let Some(requested_rank) = self.dp_rank {
+            if ack.dp_rank != requested_rank {
+                return Err(format!(
+                    "dp_rank mismatch: expected {requested_rank}, got {}",
+                    ack.dp_rank
+                ));
+            }
+        }
+        let accepted = ack
+            .accepted_input_format
+            .as_ref()
+            .ok_or_else(|| "missing accepted_input_format".to_string())
+            .and_then(format_to_worker)?;
+        if let Some(requested_fmt) = &self.input_format {
+            if format_to_worker(requested_fmt).ok() != Some(accepted) {
+                return Err("accepted_input_format does not match requested format".to_string());
+            }
+        }
+        if ack.initial_generation != 1 {
+            return Err(format!(
+                "initial_generation must be 1, got {}",
+                ack.initial_generation
+            ));
+        }
+        let limits = ack
+            .limits
+            .as_ref()
+            .ok_or_else(|| "missing limits".to_string())
+            .map(limits_to_worker)?;
+        limits.validate().map_err(str::to_string)?;
+        if ack.max_sessions == 0
+            || ack.active_sessions == 0
+            || ack.active_sessions > ack.max_sessions
+        {
+            return Err(format!(
+                "invalid session counts: active_sessions={}, max_sessions={}",
+                ack.active_sessions, ack.max_sessions
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -516,7 +647,7 @@ impl RealtimeSession {
     }
 }
 
-/// Outbound half of a realtime session; stamps strictly monotonic `seq` values.
+/// Outbound half of a realtime session; stamps contiguous `seq` values starting at 1 (+1/frame).
 #[derive(Debug)]
 pub struct RealtimeSessionSender {
     tx: mpsc::Sender<proto::ClientFrame>,
@@ -610,28 +741,39 @@ impl RealtimeSessionSender {
     }
 }
 
-/// Inbound half of a realtime session; enforces strictly monotonic server `seq` values.
+/// Inbound half of a realtime session; enforces contiguous server `seq` values starting at 1
+/// (+1 per frame) and stays failed after the first sequence violation.
 #[derive(Debug)]
 pub struct RealtimeSessionReceiver {
     stream: Streaming<proto::ServerFrame>,
     expected_seq: u64,
+    terminal_error: Option<Status>,
 }
 
 impl RealtimeSessionReceiver {
     pub async fn next_frame(&mut self) -> Result<Option<proto::ServerFrame>, Status> {
+        if let Some(error) = &self.terminal_error {
+            return Err(error.clone());
+        }
         let Some(frame) = self.stream.message().await? else {
             return Ok(None);
         };
         if frame.seq != self.expected_seq {
-            return Err(Status::data_loss(format!(
+            let error = Status::data_loss(format!(
                 "realtime server sequence mismatch: expected {}, got {}",
                 self.expected_seq, frame.seq
-            )));
+            ));
+            self.terminal_error = Some(error.clone());
+            return Err(error);
         }
-        self.expected_seq = self
-            .expected_seq
-            .checked_add(1)
-            .ok_or_else(|| Status::out_of_range("server sequence counter overflow"))?;
+        match self.expected_seq.checked_add(1) {
+            Some(next) => self.expected_seq = next,
+            None => {
+                let error = Status::out_of_range("server sequence counter overflow");
+                self.terminal_error = Some(error.clone());
+                return Err(error);
+            }
+        }
         Ok(Some(frame))
     }
 
@@ -714,7 +856,6 @@ mod tests {
             data_parallel_size: 2,
             available_dp_ranks: vec![0, 1],
             limits: RealtimeSessionLimits::default(),
-            ready: true,
             emits_provisional_partials: true,
             supports_language_hint: false,
             supports_prompt_hint: false,
@@ -722,10 +863,121 @@ mod tests {
             segment_duration_ms: Some(2_000),
         };
         let wire = capabilities_from_worker(&caps);
-        assert_eq!(capabilities_to_worker(&wire), Ok(Some(caps)));
+        assert_eq!(capabilities_to_worker(&wire), Ok(Some(caps.clone())));
+
+        // Unknown future enum values are filtered when a known usable entry remains.
+        let mut extended = wire.clone();
+        extended.operations.push(99);
+        extended.supported_input_formats.push(proto::AudioFormat {
+            encoding: 99,
+            sample_rate_hz: 48_000,
+            channels: 1,
+        });
+        extended.supported_turn_detection.push(99);
+        assert_eq!(capabilities_to_worker(&extended), Ok(Some(caps)));
+
+        // Reject when only unknown entries remain.
+        let mut no_ops = wire.clone();
+        no_ops.operations = vec![99];
+        assert!(capabilities_to_worker(&no_ops).is_err());
+
+        let mut no_fmts = wire.clone();
+        no_fmts.supported_input_formats = vec![proto::AudioFormat {
+            encoding: 99,
+            sample_rate_hz: 16_000,
+            channels: 1,
+        }];
+        assert!(capabilities_to_worker(&no_fmts).is_err());
+
+        let mut no_td = wire.clone();
+        no_td.supported_turn_detection = vec![99];
+        assert!(capabilities_to_worker(&no_td).is_err());
+
+        // Reject explicit UNSPECIFIED (0) entries.
+        let mut unspec_op = wire.clone();
+        unspec_op.operations.push(0);
+        assert!(capabilities_to_worker(&unspec_op).is_err());
 
         let mut bad = wire;
         bad.backend_kind = proto::RealtimeBackendKind::Unspecified as i32;
         assert!(capabilities_to_worker(&bad).is_err());
+    }
+
+    #[test]
+    fn open_ack_validation_rejects_default_and_mismatched_fields() {
+        let fmt = proto::AudioFormat {
+            encoding: proto::AudioEncoding::PcmS16le as i32,
+            sample_rate_hz: 16_000,
+            channels: 1,
+        };
+        let open = proto::OpenSession {
+            session_id: "sess-1".to_string(),
+            protocol_version: PROTOCOL_VERSION,
+            model_id: "Qwen/Qwen3-ASR-1.7B".to_string(),
+            operation: proto::RealtimeOperation::Transcription as i32,
+            input_format: Some(fmt),
+            turn_detection: proto::TurnDetectionMode::Manual as i32,
+            dp_rank: Some(1),
+            language: None,
+            prompt: None,
+            include_provisional_partials: false,
+        };
+        let expected = ExpectedOpen::from_request(&open);
+        assert!(expected.validate_ack(&proto::OpenAck::default()).is_err());
+
+        let valid = proto::OpenAck {
+            session_id: "sess-1".to_string(),
+            protocol_version: PROTOCOL_VERSION,
+            model_id: "Qwen/Qwen3-ASR-1.7B".to_string(),
+            model_revision: "rev".to_string(),
+            engine: "vllm".to_string(),
+            dp_rank: 1,
+            accepted_input_format: Some(fmt),
+            initial_generation: 1,
+            limits: Some(proto::SessionLimits {
+                max_frame_bytes: 64 * 1024,
+                max_audio_chunk_bytes: 16 * 1024,
+                max_buffered_bytes: 1024 * 1024,
+                max_buffered_audio_ms: 10_000,
+                max_utterance_duration_ms: 0,
+                setup_timeout_ms: 5_000,
+                idle_timeout_ms: 30_000,
+                max_context_tokens: 0,
+            }),
+            active_sessions: 1,
+            max_sessions: 4,
+        };
+        assert!(expected.validate_ack(&valid).is_ok());
+
+        let mut bad = valid.clone();
+        bad.session_id = "other".to_string();
+        assert!(expected.validate_ack(&bad).is_err());
+
+        let mut bad = valid.clone();
+        bad.protocol_version = 2;
+        assert!(expected.validate_ack(&bad).is_err());
+
+        let mut bad = valid.clone();
+        bad.dp_rank = 0;
+        assert!(expected.validate_ack(&bad).is_err());
+
+        let mut bad = valid.clone();
+        bad.accepted_input_format = Some(proto::AudioFormat {
+            sample_rate_hz: 24_000,
+            ..fmt
+        });
+        assert!(expected.validate_ack(&bad).is_err());
+
+        let mut bad = valid.clone();
+        bad.initial_generation = 2;
+        assert!(expected.validate_ack(&bad).is_err());
+
+        let mut bad = valid.clone();
+        bad.limits = None;
+        assert!(expected.validate_ack(&bad).is_err());
+
+        let mut bad = valid;
+        bad.active_sessions = 5;
+        assert!(expected.validate_ack(&bad).is_err());
     }
 }

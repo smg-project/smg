@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import logging
+
 import grpc
+
+logger = logging.getLogger(__name__)
 
 PROTOCOL_VERSION = 1
 
@@ -39,9 +43,16 @@ def make_unsupported_servicer(engine: str, *, reason: str | None = None):
 
 def register_unsupported_realtime(server, engine: str, *, reason: str | None = None) -> None:
     """Attach the explicit unsupported realtime service to `server`."""
-    from smg_grpc_proto import realtime_pb2_grpc
+    try:
+        from smg_grpc_proto import realtime_pb2_grpc
 
-    realtime_pb2_grpc.add_RealtimeServiceServicer_to_server(
-        make_unsupported_servicer(engine, reason=reason),
-        server,
-    )
+        servicer = make_unsupported_servicer(engine, reason=reason)
+    except ImportError as exc:
+        logger.debug(
+            "Skipping unsupported realtime registration for %s: %s",
+            engine,
+            exc,
+        )
+        return
+
+    realtime_pb2_grpc.add_RealtimeServiceServicer_to_server(servicer, server)

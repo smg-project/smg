@@ -361,6 +361,7 @@ async fn serve_on(
             }
         }
     });
+    let realtime = realtime.map(|service| service.with_shutdown(stopped.clone()));
     let service = MockScheduler {
         cfg,
         name,

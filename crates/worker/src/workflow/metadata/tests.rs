@@ -828,6 +828,7 @@ async fn fetch_grpc_metadata_records_realtime_capabilities_and_handles_absence_o
     struct RealtimeConn {
         inner: ScriptedAnswers,
         realtime: Result<Option<NativeRealtimeCapabilities>, tonic::Code>,
+        stall: bool,
     }
 
     #[async_trait]
@@ -862,6 +863,9 @@ async fn fetch_grpc_metadata_records_realtime_capabilities_and_handles_absence_o
         async fn realtime_capabilities(
             &self,
         ) -> Result<Option<NativeRealtimeCapabilities>, tonic::Status> {
+            if self.stall {
+                std::future::pending::<()>().await;
+            }
             self.realtime
                 .clone()
                 .map_err(|code| tonic::Status::new(code, "scripted"))
@@ -897,7 +901,6 @@ async fn fetch_grpc_metadata_records_realtime_capabilities_and_handles_absence_o
         data_parallel_size: 1,
         available_dp_ranks: vec![0],
         limits: RealtimeSessionLimits::default(),
-        ready: true,
         emits_provisional_partials: false,
         supports_language_hint: false,
         supports_prompt_hint: false,
@@ -929,30 +932,64 @@ async fn fetch_grpc_metadata_records_realtime_capabilities_and_handles_absence_o
         }
     }
 
-    let make = |rt| {
+    let make = |rt, stall| {
         SingleConn(Arc::new(RealtimeConn {
-            inner: ScriptedAnswers::describing(Ok(&[("model_path", "org/asr")]), Ok(&[])),
+            inner: ScriptedAnswers::describing(
+                Ok(&[("model_path", "org/asr")]),
+                Ok(&[("version", "0.35.0")]),
+            ),
             realtime: rt,
+            stall,
         }))
     };
 
     let (labels, _) = fetch_grpc_metadata(
-        &make(Ok(Some(caps.clone()))),
+        &make(Ok(Some(caps.clone())), false),
         GRPC_URL,
         GRPC_RUNTIME.as_str(),
         true,
     )
     .await
     .expect("supported");
-    assert_eq!(NativeRealtimeCapabilities::from_labels(&labels), Some(caps));
+    assert_eq!(
+        NativeRealtimeCapabilities::from_labels(&labels),
+        Some(caps.clone())
+    );
 
-    let (labels, _) = fetch_grpc_metadata(&make(Ok(None)), GRPC_URL, GRPC_RUNTIME.as_str(), true)
-        .await
-        .expect("unsupported");
+    // Invalid capabilities fail in strict mode and are ignored in non-strict mode.
+    let mut invalid = caps;
+    invalid.max_sessions = 0;
+    let (labels, _) = fetch_grpc_metadata(
+        &make(Ok(Some(invalid.clone())), false),
+        GRPC_URL,
+        GRPC_RUNTIME.as_str(),
+        false,
+    )
+    .await
+    .expect("non-strict ignores invalid capabilities");
+    assert!(!labels.contains_key(REALTIME_NATIVE_CAPABILITIES_LABEL));
+    assert_eq!(label(&labels, "model_path"), Some("org/asr"));
+    assert!(fetch_grpc_metadata(
+        &make(Ok(Some(invalid)), false),
+        GRPC_URL,
+        GRPC_RUNTIME.as_str(),
+        true,
+    )
+    .await
+    .is_err());
+
+    let (labels, _) = fetch_grpc_metadata(
+        &make(Ok(None), false),
+        GRPC_URL,
+        GRPC_RUNTIME.as_str(),
+        true,
+    )
+    .await
+    .expect("unsupported");
     assert!(!labels.contains_key(REALTIME_NATIVE_CAPABILITIES_LABEL));
 
     let (labels, _) = fetch_grpc_metadata(
-        &make(Err(tonic::Code::Unimplemented)),
+        &make(Err(tonic::Code::Unimplemented), false),
         GRPC_URL,
         GRPC_RUNTIME.as_str(),
         true,
@@ -962,7 +999,7 @@ async fn fetch_grpc_metadata_records_realtime_capabilities_and_handles_absence_o
     assert!(!labels.contains_key(REALTIME_NATIVE_CAPABILITIES_LABEL));
 
     let (labels, _) = fetch_grpc_metadata(
-        &make(Err(tonic::Code::Unavailable)),
+        &make(Err(tonic::Code::Unavailable), false),
         GRPC_URL,
         GRPC_RUNTIME.as_str(),
         false,
@@ -972,11 +1009,30 @@ async fn fetch_grpc_metadata_records_realtime_capabilities_and_handles_absence_o
     assert!(!labels.contains_key(REALTIME_NATIVE_CAPABILITIES_LABEL));
 
     assert!(fetch_grpc_metadata(
-        &make(Err(tonic::Code::Unavailable)),
+        &make(Err(tonic::Code::Unavailable), false),
         GRPC_URL,
         GRPC_RUNTIME.as_str(),
         true,
     )
     .await
     .is_err());
+
+    // Stalled probe times out well inside the 10 s step budget and preserves fetched labels.
+    tokio::time::pause();
+    let (labels, _) = fetch_grpc_metadata(
+        &make(Ok(None), true),
+        GRPC_URL,
+        GRPC_RUNTIME.as_str(),
+        false,
+    )
+    .await
+    .expect("non-strict preserves labels on timeout");
+    assert_eq!(label(&labels, "model_path"), Some("org/asr"));
+    assert_eq!(label(&labels, "version"), Some("0.35.0"));
+    assert!(!labels.contains_key(REALTIME_NATIVE_CAPABILITIES_LABEL));
+
+    let err = fetch_grpc_metadata(&make(Ok(None), true), GRPC_URL, GRPC_RUNTIME.as_str(), true)
+        .await
+        .expect_err("strict fails on timeout");
+    assert!(err.contains("timed out"), "{err}");
 }

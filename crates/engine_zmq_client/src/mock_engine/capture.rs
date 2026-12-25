@@ -1,4 +1,4 @@
-//! Deterministic submission capture and scripted output replay behind [`MockEngine`], aligned
+//! Deterministic submission capture and scripted output replay behind [`super::MockEngine`], aligned
 //! with the `smg-project/bellwether#511` session-trace boundary.
 //!
 //! Records every ZMQ submission and abort in arrival order along with its DP rank, logical and
@@ -6,11 +6,8 @@
 //! and optional final marker.
 
 use std::{
-    collections::{HashSet, VecDeque},
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
+    collections::{HashMap, VecDeque},
+    sync::Arc,
 };
 
 use bytes::Bytes;
@@ -26,12 +23,12 @@ use crate::{
             request::{SglangRequestType, TokenizedGenerateReqInput},
         },
         vllm::{
-            multimodal::{MmFeatureSpec, MmKwargValue},
+            multimodal::{MmFeatureSpec, MmFieldElem, MmKwargValue},
             output::EngineCoreOutputs,
             request::{EngineCoreRequest, MmFeaturesPayload},
         },
     },
-    Result,
+    Error, Result,
 };
 
 /// One audio multimodal span captured at the engine ZMQ boundary.
@@ -84,11 +81,16 @@ pub enum CapturedEngineEvent {
     Abort(CapturedControl),
 }
 
+#[derive(Debug, Default)]
+struct CaptureState {
+    next_ordinal: u64,
+    events: Vec<CapturedEngineEvent>,
+}
+
 /// Thread-safe, ordered capture shared across one or more [`CapturingMockEngine`] ranks.
 #[derive(Debug, Default)]
 pub struct SubmissionCapture {
-    next_ordinal: AtomicU64,
-    events: Mutex<Vec<CapturedEngineEvent>>,
+    state: Mutex<CaptureState>,
 }
 
 impl SubmissionCapture {
@@ -97,30 +99,26 @@ impl SubmissionCapture {
         Self::default()
     }
 
-    fn alloc_ordinal(&self) -> u64 {
-        self.next_ordinal.fetch_add(1, Ordering::SeqCst) + 1
-    }
-
     pub fn push(&self, event: CapturedEngineEvent) {
-        self.events.lock().push(event);
+        self.state.lock().events.push(event);
     }
 
     /// Snapshot all recorded events in arrival order.
     #[must_use]
     pub fn snapshot(&self) -> Vec<CapturedEngineEvent> {
-        self.events.lock().clone()
+        self.state.lock().events.clone()
     }
 
     /// Clear all recorded events without resetting the ordinal counter.
     pub fn clear(&self) {
-        self.events.lock().clear();
+        self.state.lock().events.clear();
     }
 
     /// Serialize all captured events as newline-delimited JSON.
     pub fn to_jsonl(&self) -> serde_json::Result<String> {
-        let guard = self.events.lock();
+        let guard = self.state.lock();
         let mut out = String::new();
-        for event in guard.iter() {
+        for event in &guard.events {
             out.push_str(&serde_json::to_string(event)?);
             out.push('\n');
         }
@@ -134,14 +132,26 @@ impl SubmissionCapture {
         req: &EngineCoreRequest,
         is_final: Option<bool>,
     ) -> CapturedSubmission {
+        self.record_vllm_add_with_logical_id(dp_rank, req, is_final, None)
+    }
+
+    /// Record one vLLM `EngineCoreRequest` with an explicit fallback `logical_request_id` (used
+    /// for resumable continuations whose flush marker omits `external_req_id`).
+    pub fn record_vllm_add_with_logical_id(
+        &self,
+        dp_rank: u32,
+        req: &EngineCoreRequest,
+        is_final: Option<bool>,
+        logical_request_id: Option<&str>,
+    ) -> CapturedSubmission {
         let audio_spans = extract_vllm_audio_spans(req);
-        let logical_request_id = req
-            .external_req_id
-            .clone()
+        let logical_request_id = logical_request_id
             .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .or_else(|| req.external_req_id.clone().filter(|id| !id.is_empty()))
             .unwrap_or_else(|| req.request_id.clone());
-        let sub = CapturedSubmission {
-            submission_ordinal: self.alloc_ordinal(),
+        let mut sub = CapturedSubmission {
+            submission_ordinal: 0,
             engine: "vllm".to_string(),
             dp_rank: req.data_parallel_rank.unwrap_or(dp_rank),
             logical_request_id,
@@ -152,7 +162,10 @@ impl SubmissionCapture {
             is_final,
             stream: true,
         };
-        self.push(CapturedEngineEvent::Submit(sub.clone()));
+        let mut state = self.state.lock();
+        state.next_ordinal += 1;
+        sub.submission_ordinal = state.next_ordinal;
+        state.events.push(CapturedEngineEvent::Submit(sub.clone()));
         sub
     }
 
@@ -164,8 +177,8 @@ impl SubmissionCapture {
         logical_request_id: Option<&str>,
     ) -> CapturedSubmission {
         let audio_spans = extract_sglang_audio_spans(req);
-        let sub = CapturedSubmission {
-            submission_ordinal: self.alloc_ordinal(),
+        let mut sub = CapturedSubmission {
+            submission_ordinal: 0,
             engine: "sglang".to_string(),
             dp_rank: req.routed_dp_rank.unwrap_or(dp_rank),
             logical_request_id: logical_request_id.unwrap_or(&req.rid).to_string(),
@@ -176,7 +189,10 @@ impl SubmissionCapture {
             is_final: None,
             stream: req.stream,
         };
-        self.push(CapturedEngineEvent::Submit(sub.clone()));
+        let mut state = self.state.lock();
+        state.next_ordinal += 1;
+        sub.submission_ordinal = state.next_ordinal;
+        state.events.push(CapturedEngineEvent::Submit(sub.clone()));
         sub
     }
 
@@ -187,27 +203,47 @@ impl SubmissionCapture {
         dp_rank: u32,
         request_ids: Vec<String>,
     ) -> CapturedControl {
-        let ctrl = CapturedControl {
-            submission_ordinal: self.alloc_ordinal(),
+        let mut ctrl = CapturedControl {
+            submission_ordinal: 0,
             engine: engine.to_string(),
             dp_rank,
             request_ids,
         };
-        self.push(CapturedEngineEvent::Abort(ctrl.clone()));
+        let mut state = self.state.lock();
+        state.next_ordinal += 1;
+        ctrl.submission_ordinal = state.next_ordinal;
+        state.events.push(CapturedEngineEvent::Abort(ctrl.clone()));
         ctrl
     }
 }
 
-fn first_tensor_meta(spec: &MmFeatureSpec) -> (Option<Vec<u64>>, Option<String>) {
+const PRIMARY_AUDIO_FEATURE_KEYS: &[&str] =
+    &["input_features", "audio_features", "input_audio_features"];
+
+fn audio_tensor_meta(spec: &MmFeatureSpec) -> (Option<Vec<u64>>, Option<String>) {
     let Some(data) = &spec.data else {
         return (None, None);
     };
-    for elem in data.values() {
-        if let Some(MmKwargValue::Tensor(tensor)) = &elem.data {
-            return (
-                Some(tensor.shape.iter().map(|&d| d as u64).collect()),
-                Some(tensor.dtype.clone().into_owned()),
-            );
+    let extract = |elem: &MmFieldElem| {
+        let Some(MmKwargValue::Tensor(tensor)) = &elem.data else {
+            return None;
+        };
+        Some((
+            Some(tensor.shape.iter().map(|&d| d as u64).collect()),
+            Some(tensor.dtype.clone().into_owned()),
+        ))
+    };
+    for &key in PRIMARY_AUDIO_FEATURE_KEYS {
+        if let Some(meta) = data.get(key).and_then(extract) {
+            return meta;
+        }
+    }
+    for (key, elem) in data {
+        if key.ends_with("_mask") || key.ends_with("_lengths") {
+            continue;
+        }
+        if let Some(meta) = extract(elem) {
+            return meta;
         }
     }
     (None, None)
@@ -221,7 +257,7 @@ fn extract_vllm_audio_spans(req: &EngineCoreRequest) -> Vec<CapturedAudioSpan> {
         .iter()
         .filter(|spec| spec.modality == "audio")
         .map(|spec| {
-            let (feature_shape, feature_dtype) = first_tensor_meta(spec);
+            let (feature_shape, feature_dtype) = audio_tensor_meta(spec);
             CapturedAudioSpan {
                 offset: spec.mm_position.offset as u64,
                 length: spec.mm_position.length as u64,
@@ -303,7 +339,7 @@ pub struct CapturingMockEngine {
     pub output: MockEngineOutput,
     pub capture: Arc<SubmissionCapture>,
     pub replay: Arc<ScriptedVllmReplay>,
-    active_resumable_ids: HashSet<String>,
+    active_resumable_ids: HashMap<String, String>,
 }
 
 impl CapturingMockEngine {
@@ -320,7 +356,7 @@ impl CapturingMockEngine {
             output,
             capture,
             replay: Arc::new(ScriptedVllmReplay::new()),
-            active_resumable_ids: HashSet::new(),
+            active_resumable_ids: HashMap::new(),
         }
     }
 
@@ -332,16 +368,28 @@ impl CapturingMockEngine {
             EngineInbound::Add(req) => {
                 // vLLM 0.35.0 keeps `resumable = true` on every streaming segment and signals the
                 // terminal flush with a `resumable = false` `Add` on the same `request_id`
-                // (`prompt_token_ids = [0]`).
-                let is_final = if req.resumable {
-                    self.active_resumable_ids.insert(req.request_id.clone());
-                    Some(false)
-                } else if self.active_resumable_ids.remove(&req.request_id) {
-                    Some(true)
+                // (`prompt_token_ids = [0]`), preserving the utterance's logical request ID.
+                let explicit_logical = req.external_req_id.as_deref().filter(|id| !id.is_empty());
+                let (is_final, logical_id) = if req.resumable {
+                    let logical = explicit_logical
+                        .map(str::to_owned)
+                        .or_else(|| self.active_resumable_ids.get(&req.request_id).cloned())
+                        .unwrap_or_else(|| req.request_id.clone());
+                    self.active_resumable_ids
+                        .insert(req.request_id.clone(), logical.clone());
+                    (Some(false), Some(logical))
+                } else if let Some(stored) = self.active_resumable_ids.remove(&req.request_id) {
+                    let logical = explicit_logical.map(str::to_owned).unwrap_or(stored);
+                    (Some(true), Some(logical))
                 } else {
-                    None
+                    (None, explicit_logical.map(str::to_owned))
                 };
-                self.capture.record_vllm_add(self.dp_rank, req, is_final);
+                self.capture.record_vllm_add_with_logical_id(
+                    self.dp_rank,
+                    req,
+                    is_final,
+                    logical_id.as_deref(),
+                );
                 if let Some(outputs) = self.replay.pop() {
                     for batch in outputs {
                         self.output.send_outputs(&batch).await?;
@@ -363,21 +411,107 @@ impl CapturingMockEngine {
     /// Returns the raw frames so callers can replay raw SGLang output payloads.
     pub async fn step_sglang_raw(&mut self) -> Result<Vec<Bytes>> {
         let frames = self.input.recv_frames().await?;
-        if let Some((type_frame, payload)) = frames.first().zip(frames.get(1)) {
-            match SglangRequestType::from_frame(type_frame) {
-                Some(SglangRequestType::Add) => {
-                    if let Ok(req) = decode_msgpack::<TokenizedGenerateReqInput>(payload) {
-                        self.capture.record_sglang_add(self.dp_rank, &req, None);
-                    }
-                }
-                Some(SglangRequestType::Abort) => {
-                    if let Ok(ids) = decode_msgpack::<Vec<String>>(payload) {
-                        self.capture.record_abort("sglang", self.dp_rank, ids);
-                    }
-                }
-                _ => {}
+        let Some((type_frame, payload)) = frames.first().zip(frames.get(1)) else {
+            return Err(Error::UnexpectedHandshakeMessage {
+                message: format!("expected >=2 SGLang request frames, got {}", frames.len()),
+            });
+        };
+        match SglangRequestType::from_frame(type_frame) {
+            Some(SglangRequestType::Add) => {
+                let req = decode_msgpack::<TokenizedGenerateReqInput>(payload)?;
+                self.capture.record_sglang_add(self.dp_rank, &req, None);
+            }
+            Some(SglangRequestType::Abort) => {
+                let ids = decode_msgpack::<Vec<String>>(payload)?;
+                self.capture.record_abort("sglang", self.dp_rank, ids);
+            }
+            Some(SglangRequestType::Control) => {}
+            None => {
+                return Err(Error::UnexpectedHandshakeMessage {
+                    message: format!(
+                        "unknown SGLang request type frame {:?}",
+                        type_frame.as_ref()
+                    ),
+                });
             }
         }
         Ok(frames)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zeromq::{
+        prelude::{Socket, SocketRecv, SocketSend},
+        PushSocket, RouterSocket, ZmqMessage,
+    };
+
+    use super::*;
+    use crate::{
+        mock_engine::{IpcNamespace, MockEngineOutput},
+        transport::EngineId,
+    };
+
+    #[tokio::test]
+    async fn step_sglang_raw_propagates_decode_errors_and_skips_control() {
+        let ns = IpcNamespace::new().unwrap();
+        let input_ep = ns.input_endpoint();
+        let mut router = RouterSocket::new();
+        router.bind(&input_ep).await.unwrap();
+
+        let id = EngineId::from_engine_index(0);
+        let mut mock_in = super::super::redial_input(&input_ep, id.clone())
+            .await
+            .unwrap();
+        // Send one frame so ROUTER registers the DEALER peer identity.
+        mock_in.socket.send(ZmqMessage::from("hi")).await.unwrap();
+        let _ = router.recv().await.unwrap();
+
+        let capture = Arc::new(SubmissionCapture::new());
+        let mut capturing = CapturingMockEngine::new(
+            0,
+            mock_in,
+            MockEngineOutput {
+                socket: PushSocket::new(),
+            },
+            Arc::clone(&capture),
+        );
+
+        async fn send_raw(
+            router: &mut RouterSocket,
+            id: &EngineId,
+            type_byte: &'static [u8],
+            payload: &'static [u8],
+        ) {
+            let mut msg = ZmqMessage::from(id.to_vec());
+            msg.push_back(Bytes::from_static(type_byte));
+            msg.push_back(Bytes::from_static(payload));
+            router.send(msg).await.unwrap();
+        }
+
+        // Control frame is returned verbatim without recording.
+        send_raw(
+            &mut router,
+            &id,
+            &[SglangRequestType::Control as u8],
+            b"\xc0",
+        )
+        .await;
+        let frames = capturing.step_sglang_raw().await.unwrap();
+        assert_eq!(frames.len(), 2);
+        assert!(capture.snapshot().is_empty());
+
+        // Malformed Add payload (not a msgpack array/struct) must error.
+        send_raw(&mut router, &id, &[SglangRequestType::Add as u8], b"\x01").await;
+        assert!(capturing.step_sglang_raw().await.is_err());
+
+        // Malformed Abort payload must error.
+        send_raw(&mut router, &id, &[SglangRequestType::Abort as u8], b"\x01").await;
+        assert!(capturing.step_sglang_raw().await.is_err());
+
+        // Unknown request type byte must error.
+        send_raw(&mut router, &id, &[0x7f], b"\xc0").await;
+        assert!(capturing.step_sglang_raw().await.is_err());
+        assert!(capture.snapshot().is_empty());
     }
 }

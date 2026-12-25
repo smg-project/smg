@@ -14,6 +14,7 @@ use serde_tuple::{Deserialize_tuple, Serialize_tuple};
 
 use crate::{
     codec::{
+        dtype::{parse_dtype, Endianness, ScalarType},
         tensor::{serialize_ext, TensorFields, WireArrayData, CUSTOM_TYPE_RAW_VIEW},
         OpaqueValue,
     },
@@ -97,6 +98,7 @@ impl MmFeaturesPayload {
 #[derive(Debug, Clone, PartialEq, Deserialize_tuple, DefaultFromSerde)]
 pub struct EngineCoreRequest {
     pub request_id: String,
+    #[serde(deserialize_with = "deserialize_prompt_token_ids")]
     pub prompt_token_ids: Option<Vec<u32>>,
     /// Multimodal features, one per input item, sorted by placeholder offset.
     pub mm_features: Option<MmFeaturesPayload>,
@@ -272,6 +274,170 @@ impl Serialize for TokenArray<'_> {
     }
 }
 
+/// Accept both the legacy `Vec<u32>` list (vLLM <= 0.33) and the `(dtype, shape, raw_view)` int32
+/// array tuple (vLLM >= 0.34) for `EngineCoreRequest.prompt_token_ids`.
+fn deserialize_prompt_token_ids<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<u32>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::{self, SeqAccess, Visitor};
+
+    enum FirstElem {
+        Token(u32),
+        Dtype(String),
+    }
+
+    impl<'de> Deserialize<'de> for FirstElem {
+        fn deserialize<D2: serde::Deserializer<'de>>(
+            d: D2,
+        ) -> std::result::Result<Self, D2::Error> {
+            struct FirstVisitor;
+
+            impl Visitor<'_> for FirstVisitor {
+                type Value = FirstElem;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a token id or a dtype string")
+                }
+
+                fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
+                    u32::try_from(v)
+                        .map(FirstElem::Token)
+                        .map_err(|_| E::custom(format!("token id {v} out of range for u32")))
+                }
+
+                fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
+                    u32::try_from(v)
+                        .map(FirstElem::Token)
+                        .map_err(|_| E::custom(format!("token id {v} out of range for u32")))
+                }
+
+                fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                    Ok(FirstElem::Dtype(v.to_owned()))
+                }
+
+                fn visit_string<E: de::Error>(
+                    self,
+                    v: String,
+                ) -> std::result::Result<Self::Value, E> {
+                    Ok(FirstElem::Dtype(v))
+                }
+            }
+
+            d.deserialize_any(FirstVisitor)
+        }
+    }
+
+    struct TokensVisitor;
+
+    impl<'de> Visitor<'de> for TokensVisitor {
+        type Value = Vec<u32>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a token list or a (dtype, shape, raw_view) int32 array tuple")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let Some(first) = seq.next_element::<FirstElem>()? else {
+                return Ok(Vec::new());
+            };
+            match first {
+                FirstElem::Token(head) => {
+                    let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0) + 1);
+                    out.push(head);
+                    while let Some(token) = seq.next_element::<u32>()? {
+                        out.push(token);
+                    }
+                    Ok(out)
+                }
+                FirstElem::Dtype(dtype) => {
+                    let shape: Vec<usize> = seq
+                        .next_element()?
+                        .ok_or_else(|| de::Error::invalid_length(1, &self))?;
+                    let data: WireArrayData = seq
+                        .next_element()?
+                        .ok_or_else(|| de::Error::invalid_length(2, &self))?;
+                    if seq.next_element::<de::IgnoredAny>()?.is_some() {
+                        return Err(de::Error::custom(
+                            "prompt_token_ids array tuple must have exactly 3 elements",
+                        ));
+                    }
+                    let [len] = shape.as_slice() else {
+                        return Err(de::Error::custom(format!(
+                            "prompt_token_ids array must be 1-D, got shape {shape:?}"
+                        )));
+                    };
+                    let (scalar, endianness) =
+                        parse_dtype(&dtype, "prompt_token_ids").map_err(de::Error::custom)?;
+                    if scalar != ScalarType::I32 {
+                        return Err(de::Error::custom(format!(
+                            "prompt_token_ids array expects int32 dtype, got {dtype:?}"
+                        )));
+                    }
+                    let WireArrayData::RawView(bytes) = data else {
+                        return Err(de::Error::custom(
+                            "aux-frame prompt_token_ids arrays are not supported",
+                        ));
+                    };
+                    let expected_bytes = len.checked_mul(4).ok_or_else(|| {
+                        de::Error::custom("prompt_token_ids byte length overflow")
+                    })?;
+                    if bytes.len() != expected_bytes {
+                        return Err(de::Error::custom(format!(
+                            "prompt_token_ids array byte length {} does not match shape [{len}]",
+                            bytes.len()
+                        )));
+                    }
+                    let mut out = Vec::with_capacity(*len);
+                    for &raw in bytes.as_chunks::<4>().0 {
+                        let signed = match endianness {
+                            Endianness::Little => i32::from_le_bytes(raw),
+                            Endianness::Big => i32::from_be_bytes(raw),
+                            Endianness::Native => i32::from_ne_bytes(raw),
+                        };
+                        out.push(u32::try_from(signed).map_err(|_| {
+                            de::Error::custom(format!("negative prompt token id {signed}"))
+                        })?);
+                    }
+                    Ok(out)
+                }
+            }
+        }
+    }
+
+    struct OptVisitor;
+
+    impl<'de> Visitor<'de> for OptVisitor {
+        type Value = Option<Vec<u32>>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("optional prompt_token_ids")
+        }
+
+        fn visit_none<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2: serde::Deserializer<'de>>(
+            self,
+            d: D2,
+        ) -> std::result::Result<Self::Value, D2::Error> {
+            d.deserialize_seq(TokensVisitor).map(Some)
+        }
+    }
+
+    deserializer.deserialize_option(OptVisitor)
+}
+
 impl TensorFields for EngineCoreRequest {
     /// Raw features are the encoder's own bytes, already split the way it chose: left as they are.
     fn for_each_tensor(&self, visit: &mut dyn FnMut(&WireArrayData)) {
@@ -323,6 +489,27 @@ mod tests {
             encode_msgpack(&first).unwrap(),
             hex("940001b272657365745f7072656669785f636163686592c2c2")
         );
+    }
+
+    #[test]
+    fn prompt_token_ids_decode_both_token_list_and_token_array() {
+        for tokens in [
+            None,
+            Some(vec![]),
+            Some(vec![0]),
+            Some(vec![10, 99, 151_676]),
+        ] {
+            let req = EngineCoreRequest {
+                request_id: "r1".to_string(),
+                prompt_token_ids: tokens,
+                ..EngineCoreRequest::default()
+            };
+            for layout in [VllmLayout::TokenList, VllmLayout::TokenArray] {
+                let bytes = encode_msgpack(&req.on_wire(layout)).unwrap();
+                let decoded: EngineCoreRequest = decode_msgpack(&bytes).unwrap();
+                assert_eq!(decoded, req, "layout={layout:?}");
+            }
+        }
     }
 
     #[test]
