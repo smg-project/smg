@@ -184,7 +184,7 @@ pub(crate) fn mark(spelling: &str) -> String {
 /// no string carries one.
 pub(crate) fn without_marks(messages: &[Value]) -> Cow<'_, [Value]> {
     if slice_carries_marks(messages) {
-        Cow::Owned(messages.iter().map(stripped).collect())
+        Cow::Owned(strip_slice(messages))
     } else {
         Cow::Borrowed(messages)
     }
@@ -194,10 +194,14 @@ pub(crate) fn without_marks(messages: &[Value]) -> Cow<'_, [Value]> {
 /// carries a mark.
 pub(crate) fn into_without_marks(messages: Vec<Value>) -> Vec<Value> {
     if slice_carries_marks(&messages) {
-        messages.iter().map(stripped).collect()
+        strip_slice(&messages)
     } else {
         messages
     }
+}
+
+fn strip_slice(values: &[Value]) -> Vec<Value> {
+    values.iter().map(stripped).collect()
 }
 
 /// The request's template keyword arguments with the marks removed the
@@ -220,8 +224,20 @@ pub(crate) fn kwargs_without_marks(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static SLICE_SCAN_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn slice_carries_marks_calls() -> usize {
+    SLICE_SCAN_COUNT.with(std::cell::Cell::get)
+}
+
 /// Whether any string (key or value) in `values` carries a control mark.
 pub(crate) fn slice_carries_marks(values: &[Value]) -> bool {
+    #[cfg(test)]
+    SLICE_SCAN_COUNT.with(|c| c.set(c.get() + 1));
     values.iter().any(carries_marks)
 }
 
@@ -804,10 +820,10 @@ fn tools_without_marks<'a>(
     tools: &'a [Value],
     prepared: Option<&PreparedTools>,
 ) -> Cow<'a, [Value]> {
-    if prepared.and_then(|prep| prep.marks_clean_for(tools)) == Some(true) {
-        Cow::Borrowed(tools)
-    } else {
-        without_marks(tools)
+    match prepared.and_then(|prep| prep.marks_clean_for(tools)) {
+        Some(true) => Cow::Borrowed(tools),
+        Some(false) => Cow::Owned(strip_slice(tools)),
+        None => without_marks(tools),
     }
 }
 
@@ -1816,7 +1832,8 @@ mod tests {
             prepared_tools: Some(&clean_prep),
             ..Default::default()
         };
-        for pass in ["cold", "warm"] {
+        for (pass, want_scans) in [("cold", 2usize), ("warm", 1)] {
+            let scans0 = slice_carries_marks_calls();
             let (_, inputs) = TemplateInputs::new(
                 Cow::Borrowed(&clean_msgs),
                 &clean_params,
@@ -1826,6 +1843,11 @@ mod tests {
                 None,
             )
             .unwrap();
+            assert_eq!(
+                slice_carries_marks_calls() - scans0,
+                want_scans,
+                "clean tools scan count {pass}"
+            );
             assert!(
                 matches!(inputs.tools, Some(Cow::Borrowed(_))),
                 "clean tools borrowed {pass}"
@@ -1851,43 +1873,59 @@ mod tests {
             );
         }
 
-        // Marks at every schema position: object key, description, nested value, enum entry.
-        let marked_cases: [(&str, Vec<Value>, Value); 4] = [
+        // Marks across schema positions and multi-tool lists: direct strip without a second scan.
+        let marked_cases: [(&str, Vec<Value>, Vec<Value>); 5] = [
             (
                 "object_key",
                 vec![json!({format!("bad{START}key"): "ok", "type": "function"})],
-                json!({"badkey": "ok", "type": "function"}),
+                vec![json!({"badkey": "ok", "type": "function"})],
             ),
             (
                 "description",
                 vec![
                     json!({"type": "function", "function": {"name": "f", "description": format!("a{START}b{END}c")}}),
                 ],
-                json!({"type": "function", "function": {"name": "f", "description": "abc"}}),
+                vec![json!({"type": "function", "function": {"name": "f", "description": "abc"}})],
             ),
             (
                 "nested_value",
                 vec![
                     json!({"type": "function", "function": {"name": "f", "parameters": {"properties": {"p": {"default": format!("x{END}y")}}}}}),
                 ],
-                json!({"type": "function", "function": {"name": "f", "parameters": {"properties": {"p": {"default": "xy"}}}}}),
+                vec![
+                    json!({"type": "function", "function": {"name": "f", "parameters": {"properties": {"p": {"default": "xy"}}}}}),
+                ],
             ),
             (
                 "enum_entry",
                 vec![
                     json!({"type": "function", "function": {"name": "f", "parameters": {"properties": {"mode": {"enum": ["fast", format!("s{START}low")]}}}}}),
                 ],
-                json!({"type": "function", "function": {"name": "f", "parameters": {"properties": {"mode": {"enum": ["fast", "slow"]}}}}}),
+                vec![
+                    json!({"type": "function", "function": {"name": "f", "parameters": {"properties": {"mode": {"enum": ["fast", "slow"]}}}}}),
+                ],
+            ),
+            (
+                "second_tool_mark",
+                vec![
+                    json!({"type": "function", "function": {"name": "clean_fn"}}),
+                    json!({"type": "function", "function": {"name": format!("sec{END}ond")}}),
+                ],
+                vec![
+                    json!({"type": "function", "function": {"name": "clean_fn"}}),
+                    json!({"type": "function", "function": {"name": "second"}}),
+                ],
             ),
         ];
-        for (label, dirty_tools, want_tool) in marked_cases {
+        for (label, dirty_tools, want_tools) in marked_cases {
             let dirty_prep = PreparedTools::new(dirty_tools);
             let p = ChatTemplateParams {
                 tools: Some(dirty_prep.tools()),
                 prepared_tools: Some(&dirty_prep),
                 ..Default::default()
             };
-            for pass in ["cold", "warm"] {
+            for (pass, want_scans) in [("cold", 2usize), ("warm", 1)] {
+                let scans0 = slice_carries_marks_calls();
                 let (_, inputs) = TemplateInputs::new(
                     Cow::Borrowed(&clean_msgs),
                     &p,
@@ -1897,13 +1935,18 @@ mod tests {
                     None,
                 )
                 .unwrap();
+                assert_eq!(
+                    slice_carries_marks_calls() - scans0,
+                    want_scans,
+                    "{label}/{pass}: Some(false) must not re-scan tools"
+                );
                 assert!(
                     matches!(inputs.tools, Some(Cow::Owned(_))),
                     "{label}/{pass}: dirty tools must be owned stripped copy"
                 );
                 assert_eq!(
                     inputs.tools.as_deref(),
-                    Some(std::slice::from_ref(&want_tool)),
+                    Some(want_tools.as_slice()),
                     "{label}/{pass}"
                 );
                 let split = inputs.split(ChatTemplateParams {
@@ -1926,6 +1969,30 @@ mod tests {
                     "{label}/{pass}: verdict must be false"
                 );
             }
+            let scans0 = slice_carries_marks_calls();
+            let direct = tools_without_marks(dirty_prep.tools(), Some(&dirty_prep));
+            assert_eq!(
+                slice_carries_marks_calls() - scans0,
+                0,
+                "{label}: warm Some(false) runs zero slice scans"
+            );
+            assert!(matches!(direct, Cow::Owned(_)));
+            assert_eq!(direct.as_ref(), want_tools.as_slice(), "{label}: direct");
+        }
+
+        // Uncached None branch scans once and borrows clean tools without copying.
+        for (label, prep_opt) in [("no_prepared", None), ("distinct_alloc", Some(&clean_prep))] {
+            let scans0 = slice_carries_marks_calls();
+            let out = tools_without_marks(&clean_tools, prep_opt);
+            assert_eq!(
+                slice_carries_marks_calls() - scans0,
+                1,
+                "{label}: None branch scans once"
+            );
+            assert!(
+                matches!(out, Cow::Borrowed(_)),
+                "{label}: clean None branch borrows without copying"
+            );
         }
 
         // Cross-slice guard: equal content, equal-length marked slice, and shorter prefix sub-slice.
@@ -1953,6 +2020,7 @@ mod tests {
             prepared_tools: Some(&clean_prep),
             ..Default::default()
         };
+        let scans0 = slice_carries_marks_calls();
         let (_, cross_in) = TemplateInputs::new(
             Cow::Borrowed(&clean_msgs),
             &cross_params,
@@ -1962,6 +2030,11 @@ mod tests {
             None,
         )
         .unwrap();
+        assert_eq!(
+            slice_carries_marks_calls() - scans0,
+            2,
+            "cross-slice None branch scans messages and tools"
+        );
         assert!(matches!(cross_in.tools, Some(Cow::Owned(_))));
         assert_eq!(
             cross_in.tools.as_deref(),
