@@ -18,6 +18,7 @@ pub(crate) mod placement;
 pub mod prefill_admission;
 pub(crate) mod rate_limit_cell;
 pub use smg_external_router::realtime;
+pub mod realtime_placement;
 pub mod request_lease;
 pub(crate) mod responses_compat;
 pub(crate) use smg_external_router::sglang_fields;

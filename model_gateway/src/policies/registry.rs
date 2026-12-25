@@ -817,6 +817,13 @@ impl PolicyRegistry {
         self.controller.get()?.get()
     }
 
+    /// Whether this gateway was configured with a remote Grand Central controller, even if its
+    /// link keeper has since stopped or disconnected.
+    #[inline]
+    pub(crate) fn has_controller(&self) -> bool {
+        self.under_controller || self.controller.get().is_some()
+    }
+
     #[inline]
     pub(crate) fn dispatch_shed(&self, workers: &WorkerRegistry) -> bool {
         self.controller.get().is_none() && workers.overload_shed_enabled()

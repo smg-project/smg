@@ -30,6 +30,8 @@ pub struct Demands {
     pub references_unless_stripped: References,
     pub media_hints: bool,
     pub media_detail: bool,
+    /// Require a gRPC worker advertising native realtime support for the current protocol and rank.
+    pub native_realtime: bool,
 }
 
 impl Demands {
@@ -51,9 +53,15 @@ impl Demands {
             references_unless_stripped,
             media_hints: _,
             media_detail: _,
+            native_realtime,
         } = self;
         (runtime | input_window | output_window) == 0
-            && (vision as u8 | prefill_vision as u8 | decoding | realtime as u8) == 0
+            && (vision as u8
+                | prefill_vision as u8
+                | decoding
+                | realtime as u8
+                | native_realtime as u8)
+                == 0
             && (cache_salt as u8 | extra_key as u8) == 0
             && matches!(references, References::None)
             && matches!(references_unless_stripped, References::None)
@@ -86,6 +94,9 @@ impl Demands {
             return Some(UnmetDemand::Decoding);
         }
         if self.realtime && !facts.realtime {
+            return Some(UnmetDemand::Realtime);
+        }
+        if self.native_realtime && !facts.support.native_realtime {
             return Some(UnmetDemand::Realtime);
         }
         None
@@ -191,6 +202,8 @@ pub struct RouteSupport {
     pub stripped_decode: bool,
     pub media_hints: bool,
     pub media_detail: bool,
+    /// Whether the worker advertises native gRPC realtime support for the gateway's wire version.
+    pub native_realtime: bool,
 }
 
 #[cfg(feature = "in-process")]
@@ -202,6 +215,7 @@ impl RouteSupport {
             stripped_decode: self.stripped_decode && other.stripped_decode,
             media_hints: self.media_hints && other.media_hints,
             media_detail: self.media_detail && other.media_detail,
+            native_realtime: self.native_realtime && other.native_realtime,
         }
     }
 }
