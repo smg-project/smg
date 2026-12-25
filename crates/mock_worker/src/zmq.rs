@@ -2514,7 +2514,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_servicer_publishes_modeled_prefill_throughput_with_and_without_request_overhead() {
-        let prompt: Vec<u32> = (1..=800).collect();
+        let prompt: Vec<u32> = (1..=1_600).collect();
         for (index, overhead_ms) in [(4_315, 0.0), (4_316, 400.0)] {
             let mut cfg = test_config();
             cfg.engine = EngineParams {
@@ -2581,7 +2581,7 @@ mod tests {
     #[tokio::test]
     async fn a_servicer_publishes_prefill_throughput_for_a_prefill_rank_only_under_prefill_engine()
     {
-        let prompt: Vec<u32> = (1..=800).collect();
+        let prompt: Vec<u32> = (1..=1_600).collect();
         let mut on = ServicerRank::start(prefill_engine_cfg(false, 8_000.0), 4_330).await;
         let engine = find_rank_engine("zmq:4330").await;
         let t1 = Instant::now();
