@@ -2,6 +2,9 @@
 
 use std::{error::Error, fmt};
 
+/// Maximum byte size of one SSE line or one assembled SSE event payload (1 MiB).
+pub const MAX_SSE_EVENT_BYTES: usize = 1024 * 1024;
+
 /// Error returned when splitting an SSE byte stream into lines.
 #[derive(Debug, PartialEq, Eq)]
 pub enum SplitError<E> {
@@ -269,6 +272,33 @@ mod tests {
             Err(SplitError::LineTooLong { limit: 0 })
         );
         assert_eq!(zero.line_buf.capacity(), 0);
+    }
+
+    #[test]
+    fn enforces_max_sse_event_bytes_and_bounds_64_mib_without_eol() {
+        assert_eq!(MAX_SSE_EVENT_BYTES, 1024 * 1024);
+        let mut s = LineSplitter::new(Some(MAX_SSE_EVENT_BYTES));
+        let mut got = Vec::new();
+        let chunk = vec![b'a'; 64 * 1024];
+        let chunks_per_mib = MAX_SSE_EVENT_BYTES / chunk.len();
+        for _ in 0..chunks_per_mib {
+            try_collect(&mut s, &chunk, &mut got).expect("up to 1 MiB fits");
+        }
+        assert_eq!(s.line_buf.len(), MAX_SSE_EVENT_BYTES);
+        assert_eq!(s.line_buf.capacity(), MAX_SSE_EVENT_BYTES);
+
+        let remaining_chunks = 64 * chunks_per_mib - chunks_per_mib;
+        for _ in 0..remaining_chunks {
+            assert_eq!(
+                try_collect(&mut s, &chunk, &mut got),
+                Err(SplitError::LineTooLong {
+                    limit: MAX_SSE_EVENT_BYTES
+                })
+            );
+        }
+        assert_eq!(s.line_buf.len(), MAX_SSE_EVENT_BYTES);
+        assert_eq!(s.line_buf.capacity(), MAX_SSE_EVENT_BYTES);
+        assert!(got.is_empty());
     }
 
     #[test]
