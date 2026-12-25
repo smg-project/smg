@@ -1089,6 +1089,7 @@ impl PyVllmGrpcServer {
         engine_prefill_tokens_per_sec = None,
         metrics_bind_address = None,
         warmup_nonce = None,
+        otlp_traces_endpoint = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn new(
@@ -1151,6 +1152,7 @@ impl PyVllmGrpcServer {
         engine_prefill_tokens_per_sec: Option<i64>,
         metrics_bind_address: Option<String>,
         warmup_nonce: Option<String>,
+        otlp_traces_endpoint: Option<String>,
     ) -> PyResult<Self> {
         if media_processor.is_some() && smg_media_processor.is_some() {
             return Err(PyValueError::new_err(
@@ -1211,6 +1213,7 @@ impl PyVllmGrpcServer {
             constrained_decoding_start,
             structural_tag_vocabulary,
             log_stats,
+            otlp_traces_endpoint,
         };
         let servicer = ServicerConfig {
             bind_address,

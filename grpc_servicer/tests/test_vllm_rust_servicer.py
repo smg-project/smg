@@ -1345,14 +1345,17 @@ def _stub_engine_core_launch(
     recorded["headless_config"] = headless_config
 
     class EngineArgs:
-        disable_log_stats = False
-
         def __init__(self, args):
             self.args = args
+            self.disable_log_stats = getattr(args, "disable_log_stats", False)
 
         def create_engine_config(self, usage_context, headless=False):
             recorded["configs"].append((self.args, usage_context, headless))
-            return headless_config if headless else _config()
+            config = headless_config if headless else _config()
+            config.observability_config = SimpleNamespace(
+                otlp_traces_endpoint=getattr(self.args, "otlp_traces_endpoint", None)
+            )
+            return config
 
     class AsyncEngineArgs:
         @staticmethod
@@ -1428,20 +1431,45 @@ class _ManagerFromVllm035(_FakeManager):
         super().__init__(collect_stats=collect_stats, **kwargs)
 
 
-def test_launch_engine_cores_passes_the_stats_switch_as_collect_stats_on_vllm_035(monkeypatch):
-    """vLLM 0.35 renamed the manager's `log_stats` to `collect_stats`: the
-    launch passes `not disable_log_stats` under the new name, so the cores
-    start. The run_headless test above covers `log_stats` on older vLLM."""
+@pytest.mark.parametrize(
+    "manager, keyword", [(_FakeManager, "log_stats"), (_ManagerFromVllm035, "collect_stats")]
+)
+@pytest.mark.parametrize(
+    "disable_logs, endpoint, collect",
+    [
+        (False, None, True),
+        (True, None, False),
+        (False, "collector:4317", True),
+        (True, "collector:4317", True),
+    ],
+)
+def test_tracing_collects_engine_stats_even_when_logging_is_off(
+    monkeypatch, manager, keyword, disable_logs, endpoint, collect
+):
+    _install_fake_servicer(monkeypatch, lambda *, otlp_traces_endpoint=None: None)
     _stub_engine_core_launch(monkeypatch, _parallel())
-    _install(monkeypatch, "vllm.v1.engine.utils", CoreEngineProcManager=_ManagerFromVllm035)
+    _install(monkeypatch, "vllm.v1.engine.utils", CoreEngineProcManager=manager)
     args = argparse.Namespace(model="org/m", host=None, port=50051)
+    args.disable_log_stats = disable_logs
+    args.otlp_traces_endpoint = endpoint
+    facts = rust.VllmLauncher().facts(args)
     ns = rust.headless_namespace(args, handshake_port=24321, data_parallel_size=2)
 
     rust.launch_engine_cores(ns)
 
     (started,) = _FakeManager.instances
-    assert "log_stats" not in started.kwargs
-    assert started.kwargs["collect_stats"] is True
+    assert started.kwargs[keyword] is collect
+    assert {"collect_stats", "log_stats"}.intersection(started.kwargs) == {keyword}
+    assert facts["log_stats"] is collect
+    assert facts.get("otlp_traces_endpoint") == endpoint
+
+
+def test_older_binding_skips_request_tracing_with_a_warning(monkeypatch, caplog):
+    _install_fake_servicer(monkeypatch, lambda *, model_path: None)
+    config = _config()
+    config.observability_config = SimpleNamespace(otlp_traces_endpoint="collector:4317")
+    assert "otlp_traces_endpoint" not in rust.model_info_from_config(config)
+    assert "Upgrade smg" in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -1554,6 +1582,7 @@ def test_serve_rust_constructs_the_server_with_keywords_the_binding_takes(monkey
     signature = inspect.signature(servicer.VllmGrpcServer)
     _stub_engine_core_launch(monkeypatch, _parallel())
     _stub_engine_exceptions(monkeypatch)
+    monkeypatch.setattr(FakeServer, "__signature__", signature, raising=False)
     _install_fake_servicer(monkeypatch, FakeServer)
     monkeypatch.setattr(rust, "resolve_tokenizer_dir", lambda *a, **k: str(tmp_path))
     monkeypatch.setattr(rust_lifecycle, "free_port", lambda exclude=(): 24321)
@@ -1568,6 +1597,8 @@ def test_serve_rust_constructs_the_server_with_keywords_the_binding_takes(monkey
     args = argparse.Namespace(
         model_tag="org/m", model="org/m", grpc=True, host=None, port=50051, max_model_len=4096
     )
+    args.disable_log_stats = True
+    args.otlp_traces_endpoint = "collector:4317"
     assert asyncio.run(rust.serve_rust(args)) == 0
 
     kwargs = constructed["kwargs"]

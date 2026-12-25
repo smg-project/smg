@@ -327,6 +327,15 @@ class EngineConfigView:
         self._config = vllm_config
 
     @cached_property
+    def otlp_traces_endpoint(self) -> str | None:
+        observability = getattr(self._config, "observability_config", None)
+        return getattr(observability, "otlp_traces_endpoint", None)
+
+    def collect_stats(self, log_stats: bool | None) -> bool | None:
+        """Tracing needs scheduler events even when periodic logging is off."""
+        return self.otlp_traces_endpoint is not None or log_stats
+
+    @cached_property
     def model(self) -> ModelSection:
         """The model's facts; requires ``model_config`` with its name, context
         length and vocabulary."""
