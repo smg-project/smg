@@ -6823,7 +6823,7 @@ mod tests {
                 }
                 out
             };
-        let ref_wire_from_main_road =
+        let ref_wire_from_canvas_road =
             |proc: &LlavaNextProcessor, image: &DynamicImage, dtype: EncoderDtype| -> Vec<u8> {
                 let side = proc.base.target_side();
                 let filter = proc.base.transforms.filter;
@@ -6914,6 +6914,68 @@ mod tests {
                 proc.image_grid_pinpoints = pinpoints;
                 proc
             };
+            let mut direct_cases = [0_usize; 3];
+            let mut run_wire_case = |proc: &LlavaNextProcessor,
+                                     img: &DynamicImage,
+                                     dtype: EncoderDtype,
+                                     expect_reuse: bool,
+                                     label: &str| {
+                poison_pool(&[512 << 10, 1 << 20, 2 << 20]);
+                assert!(OVERVIEW_REUSE_POOL.held() >= (512 << 10) + (1 << 20) + (2 << 20));
+                let _ = take_wire_road_counts();
+                let got = on_caller(|| {
+                    let inputs = if dtype == EncoderDtype::Uint8 {
+                        assert!(
+                            proc.preprocess_wire(&[img], dtype).is_none(),
+                            "{label}: uint8 wire must decline"
+                        );
+                        proc.preprocess(&[img]).unwrap()
+                    } else {
+                        proc.preprocess_wire(&[img], dtype)
+                            .expect("float dtype must return Some from preprocess_wire")
+                            .unwrap()
+                    };
+                    inputs.encoder_input.into_bytes_as(dtype).unwrap()
+                });
+                let counts = take_wire_road_counts();
+                let want = ref_wire_from_canvas_road(proc, img, dtype);
+                crate::test_support::assert_same_bytes(&got, &want, label);
+                let expect_direct = match dtype {
+                    EncoderDtype::BFloat16 => proc.takes_patch_formula(dtype),
+                    EncoderDtype::Float16 => proc.base.transforms.f16_formula().is_some(),
+                    EncoderDtype::Float32 => proc.base.transforms.f32_writer().is_some(),
+                    EncoderDtype::Uint8 => false,
+                };
+                assert_eq!(
+                    counts.next_direct_canvas,
+                    usize::from(expect_direct),
+                    "road {label}"
+                );
+                let want_hits = usize::from(expect_reuse);
+                let (direct, samples) = if expect_direct {
+                    (want_hits, 0)
+                } else {
+                    (0, want_hits)
+                };
+                assert_eq!(
+                    counts.next_overview_reuse, direct,
+                    "direct reuse count {label}"
+                );
+                assert_eq!(
+                    counts.next_samples_overview_reuse, samples,
+                    "samples reuse count {label}"
+                );
+                if expect_direct {
+                    let idx = match dtype {
+                        EncoderDtype::BFloat16 => 0,
+                        EncoderDtype::Float16 => 1,
+                        EncoderDtype::Float32 => 2,
+                        EncoderDtype::Uint8 => return,
+                    };
+                    direct_cases[idx] += 1;
+                }
+            };
+
             let odd_cases = [
                 (211_u32, (422_u32, 211_u32), (100_u32, 100_u32), true),
                 (211, (211, 422), (100, 100), true),
@@ -6932,37 +6994,13 @@ mod tests {
                     EncoderDtype::Float32,
                     EncoderDtype::Uint8,
                 ] {
-                    poison_pool(&[512 << 10, 1 << 20, 2 << 20]);
-                    assert!(OVERVIEW_REUSE_POOL.held() >= (512 << 10) + (1 << 20) + (2 << 20));
-                    let _ = take_wire_road_counts();
-                    let got = on_caller(|| {
-                        match proc.preprocess_wire(&[&img], dtype) {
-                            Some(res) => res.unwrap(),
-                            None => proc.preprocess(&[&img]).unwrap(),
-                        }
-                        .encoder_input
-                        .into_bytes_as(dtype)
-                        .unwrap()
-                    });
-                    let counts = take_wire_road_counts();
-                    let want = ref_wire_from_main_road(&proc, &img, dtype);
-                    crate::test_support::assert_same_bytes(
-                        &got,
-                        &want,
+                    run_wire_case(
+                        &proc,
+                        &img,
+                        dtype,
+                        expect_reuse,
                         &format!("odd wire {dtype} {w}x{h} pin={pin:?}"),
                     );
-                    let want_hits = usize::from(expect_reuse);
-                    if counts.next_direct_canvas > 0 {
-                        assert_eq!(
-                            counts.next_overview_reuse, want_hits,
-                            "direct reuse count {dtype} {w}x{h} pin={pin:?}"
-                        );
-                    } else {
-                        assert_eq!(
-                            counts.next_samples_overview_reuse, want_hits,
-                            "samples reuse count {dtype} {w}x{h} pin={pin:?}"
-                        );
-                    }
                 }
             }
 
@@ -6991,39 +7029,30 @@ mod tests {
                     EncoderDtype::Float32,
                     EncoderDtype::Uint8,
                 ] {
-                    poison_pool(&[512 << 10, 1 << 20, 2 << 20]);
-                    assert!(OVERVIEW_REUSE_POOL.held() >= (512 << 10) + (1 << 20) + (2 << 20));
-                    let _ = take_wire_road_counts();
-                    let got = on_caller(|| {
-                        match default_proc.preprocess_wire(&[&img], dtype) {
-                            Some(res) => res.unwrap(),
-                            None => default_proc.preprocess(&[&img]).unwrap(),
-                        }
-                        .encoder_input
-                        .into_bytes_as(dtype)
-                        .unwrap()
-                    });
-                    let counts = take_wire_road_counts();
-                    let want = ref_wire_from_main_road(&default_proc, &img, dtype);
-                    crate::test_support::assert_same_bytes(
-                        &got,
-                        &want,
+                    run_wire_case(
+                        &default_proc,
+                        &img,
+                        dtype,
+                        expect_reuse,
                         &format!("default wire {dtype} {w}x{h}"),
                     );
-                    let want_hits = usize::from(expect_reuse);
-                    if counts.next_direct_canvas > 0 {
-                        assert_eq!(
-                            counts.next_overview_reuse, want_hits,
-                            "default direct reuse count {dtype} {w}x{h}"
-                        );
-                    } else {
-                        assert_eq!(
-                            counts.next_samples_overview_reuse, want_hits,
-                            "default samples reuse count {dtype} {w}x{h}"
-                        );
-                    }
                 }
             }
+
+            #[cfg(target_arch = "x86_64")]
+            {
+                if std::arch::is_x86_feature_detected!("avx2")
+                    && std::arch::is_x86_feature_detected!("fma")
+                {
+                    assert_eq!(direct_cases[0], 9, "bf16 side=336 cases must go direct");
+                    assert_eq!(direct_cases[2], 14, "f32 cases must go direct");
+                }
+                #[cfg(not(target_feature = "f16c"))]
+                if std::arch::is_x86_feature_detected!("f16c") {
+                    assert_eq!(direct_cases[1], 14, "f16 cases must go direct");
+                }
+            }
+            let _ = direct_cases;
         });
     }
 
@@ -7044,12 +7073,19 @@ mod tests {
                 .expect("oversized canvas must fail");
             let want = resize_and_pad_canvas(&img, bad_target, FilterType::CatmullRom)
                 .err()
-                .expect("main canvas road must fail identically");
-            assert_eq!(got.to_string(), want.to_string(), "{bad_target:?}");
-            assert!(
-                got.to_string().contains("LLaVA-NeXT canvas"),
-                "missing canvas context: {got}"
-            );
+                .expect("the canvas road must fail the same way");
+            match (got, want) {
+                (TransformError::ShapeError(got_msg), TransformError::ShapeError(want_msg)) => {
+                    assert_eq!(got_msg, want_msg, "{bad_target:?}");
+                    assert!(
+                        got_msg.contains("LLaVA-NeXT canvas"),
+                        "missing canvas context: {got_msg}"
+                    );
+                }
+                (got, want) => {
+                    panic!("{bad_target:?}: expected ShapeError, got {got:?} vs {want:?}")
+                }
+            }
         }
     }
 }
