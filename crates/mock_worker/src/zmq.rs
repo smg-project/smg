@@ -2474,11 +2474,20 @@ mod tests {
         servicer.shutdown().await;
     }
 
+    // Matches `engine::MAX_SCHEDULE_LAG` (50 ms): each pass may catch up by at most that much
+    // between arming the schedule on wake and stamping `Scheduled` at `pass_start`.
+    const MAX_PASS_CATCHUP_SECS: f64 = 0.050;
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test assertion comparing servicer rate, engine rate, and wall bounds"
+    )]
     fn assert_servicer_prefill_rate(
         label: &str,
         rate: f64,
         engine_rate: f64,
         tokens: f64,
+        samples: usize,
         modeled_tps: f64,
         wall_secs: f64,
         overhead_secs: f64,
@@ -2488,10 +2497,15 @@ mod tests {
             "{label}: engine modeled prefill rate {engine_rate} != {modeled_tps}"
         );
         assert!(
-            rate.is_finite() && rate > 0.0 && rate <= modeled_tps * 1.05,
-            "{label}: servicer rate {rate} above modeled {modeled_tps}"
+            rate.is_finite() && rate > 0.0,
+            "{label}: servicer rate {rate} must be finite and positive"
         );
         let implied_secs = tokens / rate;
+        let min_secs = (tokens / modeled_tps - samples as f64 * MAX_PASS_CATCHUP_SECS).max(0.0);
+        assert!(
+            implied_secs + 1e-3 >= min_secs,
+            "{label}: implied prefill {implied_secs:.4}s below modeled minus catch-up {min_secs:.4}s (rate={rate})"
+        );
         assert!(
             implied_secs <= wall_secs - overhead_secs + 1e-3,
             "{label}: implied prefill {implied_secs:.4}s exceeded wall {wall_secs:.4}s minus overhead {overhead_secs:.4}s (rate={rate})"
@@ -2544,6 +2558,7 @@ mod tests {
                 rate,
                 engine_rate,
                 (prompt.len() * 2) as f64,
+                2,
                 8_000.0,
                 wall1 + wall2,
                 2.0 * overhead_ms / 1_000.0,
@@ -2590,6 +2605,7 @@ mod tests {
             rate,
             engine_rate,
             (prompt.len() * 2) as f64,
+            2,
             8_000.0,
             wall1 + wall2,
             0.0,
