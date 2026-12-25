@@ -1,0 +1,2196 @@
+use std::{
+    collections::{BTreeMap, HashMap},
+    pin::Pin,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex, PoisonError,
+    },
+    task::{Context, Poll},
+    thread::ThreadId,
+    time::Duration,
+};
+
+use bytes::Bytes;
+use engine_zmq_client::{
+    mock_engine::{connect_to_frontend, default_ready_response},
+    EngineId, LoadSignal,
+};
+use futures::{future::BoxFuture, Stream, StreamExt};
+use prost::Message as _;
+use smg_grpc_client::{
+    common_proto as common,
+    realtime::{
+        NativeRealtimeCapabilities, OpenOutcome, RealtimeAudioEncoding, RealtimeAudioFormat,
+        RealtimeClient, RealtimeOperation, RealtimeSessionLimits, RealtimeTurnDetection,
+        PROTOCOL_VERSION,
+    },
+    realtime_proto::{
+        client_frame, server_frame, AudioAppend, AudioEncoding, AudioFormat as ProtoAudioFormat,
+        CancelUtterance, ClearUtterance, ClientFrame, CloseReason, CloseSession, CommitUtterance,
+        ErrorCode, OpenSession, PartialKind, RealtimeOperation as ProtoOperation, ServerFrame,
+        TranscriptUsage, TurnDetectionMode,
+    },
+    vllm_proto::{self as vllm, vllm_engine_client::VllmEngineClient},
+};
+use tokio::sync::{mpsc, Notify};
+use tonic::{Code, Status};
+
+use super::*;
+use crate::{
+    load_stream::{load_records, Cadence, RankedLoads},
+    metrics::{names, Identity, ServicerMetrics, ServicerState, Snapshot},
+    requests::RequestRegistry,
+    testing::{grpc_channel, handshake_address, http_get, servicer_config, thread_logs, Bounded},
+    ServicerConfig, SglangModelInfo, SglangServicerConfig, SglangServicerServer,
+    TokenSpeedModelInfo, TokenSpeedServicerConfig, TokenSpeedServicerServer, TrtllmModelInfo,
+    TrtllmServicerConfig, TrtllmServicerServer, VllmModelInfo, VllmServicerConfig,
+    VllmServicerServer,
+};
+
+const MODEL: &str = "Qwen/Qwen3-ASR-1.7B";
+const PCM_16K_20MS_BYTES: usize = 640; // 320 mono s16le samples at 16 kHz.
+const PCM_16K_20MS_SAMPLES: u64 = 320;
+
+fn pcm16k_format() -> RealtimeAudioFormat {
+    RealtimeAudioFormat {
+        encoding: RealtimeAudioEncoding::PcmS16le,
+        sample_rate_hz: 16_000,
+        channels: 1,
+    }
+}
+
+fn proto_pcm16k() -> ProtoAudioFormat {
+    ProtoAudioFormat {
+        encoding: AudioEncoding::PcmS16le as i32,
+        sample_rate_hz: 16_000,
+        channels: 1,
+    }
+}
+
+fn default_caps(max_sessions: u32) -> NativeRealtimeCapabilities {
+    let fmt = pcm16k_format();
+    NativeRealtimeCapabilities {
+        protocol_version: PROTOCOL_VERSION,
+        min_protocol_version: 1,
+        max_protocol_version: 1,
+        engine: "vllm".to_string(),
+        model_id: MODEL.to_string(),
+        model_revision: "rev-test".to_string(),
+        operations: vec![RealtimeOperation::Transcription],
+        supported_input_formats: vec![fmt],
+        native_input_format: fmt,
+        supported_turn_detection: vec![RealtimeTurnDetection::Manual],
+        max_sessions,
+        data_parallel_size: 1,
+        available_dp_ranks: vec![0],
+        limits: RealtimeSessionLimits::default(),
+        emits_provisional_partials: true,
+        supports_language_hint: true,
+        supports_prompt_hint: true,
+        emits_pre_commit_partials: true,
+        segment_duration_ms: Some(5_000),
+    }
+}
+
+fn open_msg(session_id: &str) -> OpenSession {
+    OpenSession {
+        session_id: session_id.to_string(),
+        protocol_version: PROTOCOL_VERSION,
+        model_id: MODEL.to_string(),
+        operation: ProtoOperation::Transcription as i32,
+        input_format: Some(proto_pcm16k()),
+        turn_detection: TurnDetectionMode::Manual as i32,
+        dp_rank: None,
+        language: None,
+        prompt: None,
+        include_provisional_partials: false,
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[derive(Default)]
+struct SessionRecord {
+    appended: Vec<RealtimeAudioChunk>,
+    committed: Vec<RealtimeCommitRequest>,
+    cleared: Vec<u64>,
+    cancelled: Vec<u64>,
+    closed: Option<CloseReason>,
+}
+
+struct MockHandle {
+    events: mpsc::Sender<RealtimeBackendEvent>,
+    record: Arc<Mutex<SessionRecord>>,
+    activity: Arc<Notify>,
+    auto_final: Arc<AtomicBool>,
+    offload: RealtimeOffload,
+}
+
+impl MockHandle {
+    fn snapshot(&self) -> (usize, usize, Vec<u64>, Vec<u64>, Option<CloseReason>) {
+        let rec = lock(&self.record);
+        (
+            rec.appended.len(),
+            rec.committed.len(),
+            rec.cleared.clone(),
+            rec.cancelled.clone(),
+            rec.closed,
+        )
+    }
+
+    async fn emit(&self, event: RealtimeBackendEvent) {
+        self.events.send(event).await.expect("send backend event");
+    }
+
+    fn try_emit(&self, event: RealtimeBackendEvent) -> bool {
+        self.events.try_send(event).is_ok()
+    }
+}
+
+impl RealtimeSessionHandle for MockHandle {
+    fn append_audio(
+        &self,
+        chunk: RealtimeAudioChunk,
+    ) -> BoxFuture<'_, Result<(), RealtimeBackendError>> {
+        Box::pin(async move {
+            lock(&self.record).appended.push(chunk);
+            self.activity.notify_waiters();
+            Ok(())
+        })
+    }
+
+    fn commit_utterance(
+        &self,
+        request: RealtimeCommitRequest,
+    ) -> BoxFuture<'_, Result<(), RealtimeBackendError>> {
+        Box::pin(async move {
+            let auto = self.auto_final.load(Ordering::Acquire);
+            lock(&self.record).committed.push(request.clone());
+            self.activity.notify_waiters();
+            if auto {
+                let _ = self
+                    .events
+                    .send(RealtimeBackendEvent::Final(RealtimeFinalEvent {
+                        utterance_generation: request.utterance_generation,
+                        item_id: request.item_id,
+                        text: format!("gen-{}", request.utterance_generation),
+                        engine_request_id: format!("eng-{}", request.utterance_generation),
+                        submission_ordinal: 1,
+                        usage: TranscriptUsage {
+                            input_audio_ms: request.audio_duration_ms,
+                            input_tokens: 1,
+                            output_tokens: 1,
+                            total_tokens: 2,
+                            cached_tokens: 0,
+                            reencoded_audio_ms: request.audio_duration_ms,
+                            audio_tokens: 1,
+                        },
+                        detected_language: Some("en".to_string()),
+                    }))
+                    .await;
+            }
+            Ok(())
+        })
+    }
+
+    fn clear_utterance(
+        &self,
+        utterance_generation: u64,
+    ) -> BoxFuture<'_, Result<(), RealtimeBackendError>> {
+        Box::pin(async move {
+            lock(&self.record).cleared.push(utterance_generation);
+            self.activity.notify_waiters();
+            Ok(())
+        })
+    }
+
+    fn cancel_utterance(
+        &self,
+        utterance_generation: u64,
+    ) -> BoxFuture<'_, Result<(), RealtimeBackendError>> {
+        Box::pin(async move {
+            lock(&self.record).cancelled.push(utterance_generation);
+            self.activity.notify_waiters();
+            Ok(())
+        })
+    }
+
+    fn close(&self, reason: CloseReason) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            lock(&self.record).closed = Some(reason);
+            self.activity.notify_waiters();
+        })
+    }
+}
+
+struct MockBackend {
+    caps: NativeRealtimeCapabilities,
+    ready: AtomicBool,
+    open_gate: Option<Arc<Notify>>,
+    open_entered: Arc<Notify>,
+    open_dropped: Arc<AtomicUsize>,
+    open_count: AtomicUsize,
+    handles: Mutex<HashMap<String, Arc<MockHandle>>>,
+    handle_notify: Notify,
+    auto_final: Arc<AtomicBool>,
+}
+
+impl MockBackend {
+    fn new(caps: NativeRealtimeCapabilities) -> Arc<Self> {
+        Arc::new(Self {
+            caps,
+            ready: AtomicBool::new(true),
+            open_gate: None,
+            open_entered: Arc::new(Notify::new()),
+            open_dropped: Arc::new(AtomicUsize::new(0)),
+            open_count: AtomicUsize::new(0),
+            handles: Mutex::new(HashMap::new()),
+            handle_notify: Notify::new(),
+            auto_final: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    fn with_open_gate(caps: NativeRealtimeCapabilities, gate: Arc<Notify>) -> Arc<Self> {
+        Arc::new(Self {
+            open_gate: Some(gate),
+            ..Arc::try_unwrap(Self::new(caps)).ok().expect("unique")
+        })
+    }
+
+    async fn wait_handle(&self, session_id: &str) -> Arc<MockHandle> {
+        loop {
+            let notified = self.handle_notify.notified();
+            if let Some(handle) = lock(&self.handles).get(session_id).cloned() {
+                return handle;
+            }
+            notified.await;
+        }
+    }
+}
+
+struct DropCounter(Arc<AtomicUsize>);
+impl Drop for DropCounter {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+impl RealtimeSessionBackend for MockBackend {
+    fn capabilities(&self) -> NativeRealtimeCapabilities {
+        self.caps.clone()
+    }
+
+    fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+
+    fn open_session(
+        &self,
+        request: RealtimeOpenRequest,
+        events: mpsc::Sender<RealtimeBackendEvent>,
+    ) -> BoxFuture<'_, Result<Arc<dyn RealtimeSessionHandle>, RealtimeBackendError>> {
+        Box::pin(async move {
+            let _drop_counter = DropCounter(Arc::clone(&self.open_dropped));
+            self.open_count.fetch_add(1, Ordering::AcqRel);
+            self.open_entered.notify_waiters();
+            if let Some(gate) = &self.open_gate {
+                gate.notified().await;
+            }
+            let handle = Arc::new(MockHandle {
+                events,
+                record: Arc::new(Mutex::new(SessionRecord::default())),
+                activity: Arc::new(Notify::new()),
+                auto_final: Arc::clone(&self.auto_final),
+                offload: request.offload,
+            });
+            lock(&self.handles).insert(request.session_id, Arc::clone(&handle));
+            self.handle_notify.notify_waiters();
+            Ok(handle as Arc<dyn RealtimeSessionHandle>)
+        })
+    }
+}
+
+struct MpscInbound(mpsc::Receiver<Result<ClientFrame, Status>>);
+
+impl Stream for MpscInbound {
+    type Item = Result<ClientFrame, Status>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.0.poll_recv(cx)
+    }
+}
+
+struct LocalSession {
+    tx: Option<mpsc::Sender<Result<ClientFrame, Status>>>,
+    rx: RealtimeSessionStream,
+    next_send_seq: u64,
+    expected_recv_seq: u64,
+}
+
+impl LocalSession {
+    fn start(driver: &RealtimeDriver) -> Self {
+        Self::start_at(driver, 1)
+    }
+
+    fn start_at(driver: &RealtimeDriver, initial_gen: u64) -> Self {
+        let (tx, in_rx) = mpsc::channel(64);
+        let rx = if initial_gen == 1 {
+            driver.start_session_stream(MpscInbound(in_rx), None)
+        } else {
+            driver.start_session_stream_at_gen(MpscInbound(in_rx), initial_gen)
+        };
+        Self {
+            tx: Some(tx),
+            rx,
+            next_send_seq: 1,
+            expected_recv_seq: 1,
+        }
+    }
+
+    async fn send_payload(&mut self, payload: client_frame::Payload) {
+        let seq = self.next_send_seq;
+        self.next_send_seq += 1;
+        self.send_raw(Ok(ClientFrame {
+            seq,
+            payload: Some(payload),
+        }))
+        .await;
+    }
+
+    async fn send_raw(&self, item: Result<ClientFrame, Status>) {
+        self.tx
+            .as_ref()
+            .expect("sender open")
+            .send(item)
+            .await
+            .expect("send inbound");
+    }
+
+    fn half_close(&mut self) {
+        self.tx.take();
+    }
+
+    async fn recv_frame(&mut self) -> Option<ServerFrame> {
+        let item = self.rx.next().await?;
+        let frame = item.expect("expected Ok(ServerFrame)");
+        assert_eq!(
+            frame.seq, self.expected_recv_seq,
+            "server seq must be strictly consecutive"
+        );
+        self.expected_recv_seq += 1;
+        Some(frame)
+    }
+
+    async fn recv_raw(&mut self) -> Option<Result<ServerFrame, Status>> {
+        self.rx.next().await
+    }
+
+    async fn open(&mut self, session_id: &str) -> smg_grpc_client::realtime_proto::OpenAck {
+        self.send_payload(client_frame::Payload::Open(open_msg(session_id)))
+            .await;
+        match self.recv_frame().await.expect("open frame").payload {
+            Some(server_frame::Payload::OpenAck(ack)) => ack,
+            other => panic!("expected OpenAck, got {other:?}"),
+        }
+    }
+}
+
+struct DriverHarness {
+    driver: RealtimeDriver,
+    backend: Arc<MockBackend>,
+    registry: Arc<RequestRegistry>,
+    metrics: Arc<ServicerMetrics>,
+    ready: Arc<AtomicBool>,
+}
+
+impl DriverHarness {
+    fn new(backend: Arc<MockBackend>, config: RealtimeDriverConfig) -> Self {
+        let caps = backend.capabilities();
+        let registry = Arc::new(RequestRegistry::default());
+        let metrics = ServicerMetrics::new(
+            &Identity {
+                model: caps.model_id,
+                wire: "vllm",
+                ranks: 1,
+                max_model_len: 1024,
+                matches_string_stops: false,
+                processes_media: false,
+                reports_cache_hits: false,
+                serves_realtime: true,
+            },
+            true,
+        )
+        .expect("metrics");
+        let ready = Arc::new(AtomicBool::new(true));
+        let ready_flag = Arc::clone(&ready);
+        let driver = RealtimeDriver::with_parts(
+            Arc::clone(&backend) as Arc<dyn RealtimeSessionBackend>,
+            config,
+            Arc::clone(&registry),
+            Arc::clone(&metrics),
+            LoadSignal::default(),
+            Arc::new(move || ready_flag.load(Ordering::Acquire)),
+        )
+        .expect("driver");
+        Self {
+            driver,
+            backend,
+            registry,
+            metrics,
+            ready,
+        }
+    }
+}
+
+async fn wait_until(mut predicate: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !predicate() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "condition did not become true within 5s"
+        );
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+async fn wait_zero(accounting: &RealtimeAccounting) {
+    wait_until(|| accounting.snapshot().is_zero()).await;
+}
+
+fn find_load_value(batch: &common::KvEventBatch, name: &str) -> Option<f64> {
+    batch
+        .load
+        .as_ref()?
+        .values
+        .iter()
+        .find(|v| v.name == name)
+        .map(|v| v.value)
+}
+
+#[test]
+fn config_and_capability_validation_rejects_zero_and_invalid_bounds() {
+    let backend = MockBackend::new(default_caps(2));
+    assert!(RealtimeDriver::new(
+        Arc::clone(&backend) as Arc<dyn RealtimeSessionBackend>,
+        RealtimeDriverConfig {
+            outbound_capacity: 0,
+            ..Default::default()
+        },
+    )
+    .is_err());
+    assert!(RealtimeDriver::new(
+        Arc::clone(&backend) as Arc<dyn RealtimeSessionBackend>,
+        RealtimeDriverConfig {
+            outbound_control_capacity: 1,
+            ..Default::default()
+        },
+    )
+    .is_err());
+    assert!(RealtimeDriver::new(
+        Arc::clone(&backend) as Arc<dyn RealtimeSessionBackend>,
+        RealtimeDriverConfig {
+            backend_event_capacity: 0,
+            ..Default::default()
+        },
+    )
+    .is_err());
+    assert!(RealtimeDriver::new(
+        backend,
+        RealtimeDriverConfig {
+            max_aggregate_buffered_bytes: Some(0),
+            ..Default::default()
+        },
+    )
+    .is_err());
+
+    let mut bad_caps = default_caps(1);
+    bad_caps.max_sessions = 0;
+    assert!(
+        RealtimeDriver::new(MockBackend::new(bad_caps), RealtimeDriverConfig::default()).is_err()
+    );
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let hs = handshake_address(dir.path());
+    let encode_res = TokenSpeedServicerServer::start_with_realtime(
+        TokenSpeedServicerConfig {
+            servicer: servicer_config(dir.path(), &hs),
+            model: TokenSpeedModelInfo {
+                model_path: MODEL.to_string(),
+                server_args_json: r#"{"disaggregation_mode":"encode","encode_bootstrap_host":"127.0.0.1","disaggregation_bootstrap_port":8998}"#.to_string(),
+                ..Default::default()
+            },
+        },
+        None,
+        RealtimeMount::new(MockBackend::new(default_caps(1))),
+    );
+    assert!(
+        encode_res.is_err(),
+        "encode role must reject realtime mount"
+    );
+}
+
+#[tokio::test]
+async fn unsupported_default_remains_intact_on_all_four_servicers() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = |name: &str| {
+        ServicerConfig::new(
+            "127.0.0.1:0",
+            format!("ipc://{}", dir.path().join(name).display()),
+            format!("ipc://{}", dir.path().join(format!("{name}.hs")).display()),
+        )
+    };
+    let vllm = VllmServicerServer::start(VllmServicerConfig {
+        servicer: cfg("vllm"),
+        model: VllmModelInfo {
+            model_path: MODEL.to_string(),
+            ..Default::default()
+        },
+        parallel_config: BTreeMap::new(),
+        media_processor: None,
+    })
+    .expect("vllm");
+    let sglang = SglangServicerServer::start(SglangServicerConfig {
+        servicer: cfg("sglang"),
+        model: SglangModelInfo {
+            model_path: MODEL.to_string(),
+            ..Default::default()
+        },
+        encode_dispatcher: None,
+        media_processor: None,
+    })
+    .expect("sglang");
+    let trtllm = TrtllmServicerServer::start(TrtllmServicerConfig {
+        servicer: cfg("trtllm"),
+        model: TrtllmModelInfo {
+            model_path: MODEL.to_string(),
+            ..Default::default()
+        },
+    })
+    .expect("trtllm");
+    let tokenspeed = TokenSpeedServicerServer::start(TokenSpeedServicerConfig {
+        servicer: cfg("tokenspeed"),
+        model: TokenSpeedModelInfo {
+            model_path: MODEL.to_string(),
+            ..Default::default()
+        },
+    })
+    .expect("tokenspeed");
+    assert!(vllm.realtime_accounting().is_none());
+    assert!(sglang.realtime_accounting().is_none());
+    assert!(trtllm.realtime_accounting().is_none());
+    assert!(tokenspeed.realtime_accounting().is_none());
+
+    for (engine, addr) in [
+        ("vllm", vllm.address()),
+        ("sglang", sglang.address()),
+        ("trtllm", trtllm.address()),
+        ("tokenspeed", tokenspeed.address()),
+    ] {
+        let client = RealtimeClient::connect(&format!("grpc://{addr}"))
+            .bounded()
+            .await
+            .expect("connect");
+        let caps = client.get_capabilities().bounded().await.expect("caps");
+        assert!(!caps.supported, "{engine}");
+        assert_eq!(caps.engine, engine);
+        let status = client.open_raw_session(2).bounded().await.unwrap_err();
+        assert_eq!(status.code(), Code::Unimplemented, "{engine}");
+    }
+    let _ = vllm.stop(Duration::from_secs(2));
+    let _ = sglang.stop(Duration::from_secs(2));
+    let _ = trtllm.stop(Duration::from_secs(2));
+    let _ = tokenspeed.stop(Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn open_ack_populates_all_negotiated_fields_and_defaults_dp_rank_to_zero_when_empty() {
+    let mut caps = default_caps(3);
+    caps.available_dp_ranks.clear();
+    let harness = DriverHarness::new(
+        MockBackend::new(caps.clone()),
+        RealtimeDriverConfig::default(),
+    );
+
+    let mut session = LocalSession::start(&harness.driver);
+    let ack = session.open("sess-ack-1").bounded().await;
+    assert_eq!(ack.session_id, "sess-ack-1");
+    assert_eq!(ack.protocol_version, PROTOCOL_VERSION);
+    assert_eq!(ack.model_id, MODEL);
+    assert_eq!(ack.model_revision, "rev-test");
+    assert_eq!(ack.engine, "vllm");
+    assert_eq!(ack.dp_rank, 0, "empty available_dp_ranks defaults to [0]");
+    assert_eq!(ack.accepted_input_format, Some(proto_pcm16k()));
+    assert_eq!(ack.initial_generation, 1);
+    let limits = ack.limits.expect("limits populated");
+    assert_eq!(limits.max_frame_bytes, caps.limits.max_frame_bytes);
+    assert_eq!(
+        limits.max_audio_chunk_bytes,
+        caps.limits.max_audio_chunk_bytes
+    );
+    assert_eq!(limits.max_buffered_bytes, caps.limits.max_buffered_bytes);
+    assert_eq!(
+        limits.max_buffered_audio_ms,
+        caps.limits.max_buffered_audio_ms
+    );
+    assert_eq!(ack.active_sessions, 1);
+    assert_eq!(ack.max_sessions, 3);
+    assert_eq!(
+        (harness.registry.active(), harness.registry.len()),
+        (0, 0),
+        "idle open realtime session must not inflate unary request counts"
+    );
+    drop(session);
+    wait_zero(harness.driver.accounting()).await;
+
+    let mut bad_rank = LocalSession::start(&harness.driver);
+    let mut req = open_msg("sess-bad-rank");
+    req.dp_rank = Some(1);
+    bad_rank
+        .send_payload(client_frame::Payload::Open(req))
+        .await;
+    let err = match bad_rank.recv_frame().bounded().await.unwrap().payload {
+        Some(server_frame::Payload::Error(e)) => e,
+        other => panic!("expected Error, got {other:?}"),
+    };
+    assert_eq!(err.code, ErrorCode::RankUnavailable as i32);
+    assert!(!err.retryable);
+    wait_zero(harness.driver.accounting()).await;
+}
+
+#[tokio::test]
+async fn atomic_last_slot_race_admits_exactly_one_and_returns_to_zero() {
+    let harness = DriverHarness::new(
+        MockBackend::new(default_caps(1)),
+        RealtimeDriverConfig::default(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let driver = harness.driver.clone();
+    #[expect(clippy::disallowed_methods, reason = "aborted at the end of the test")]
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(driver.into_server())
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+    );
+
+    let contenders = 24usize;
+    let barrier = Arc::new(tokio::sync::Barrier::new(contenders));
+    let mut tasks = Vec::with_capacity(contenders);
+    for idx in 0..contenders {
+        let barrier = Arc::clone(&barrier);
+        let endpoint = format!("grpc://{addr}");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "all contender tasks are awaited below"
+        )]
+        tasks.push(tokio::spawn(async move {
+            let client = RealtimeClient::connect(&endpoint).await.expect("connect");
+            barrier.wait().await;
+            client
+                .open_session(open_msg(&format!("race-{idx}")), 4)
+                .await
+                .expect("rpc ok")
+        }));
+    }
+
+    let mut winner = None;
+    let mut rejected = 0usize;
+    for task in tasks {
+        match task.bounded().await.expect("join") {
+            OpenOutcome::Opened { ack, session } => {
+                assert_eq!(ack.active_sessions, 1);
+                assert_eq!(ack.max_sessions, 1);
+                assert!(
+                    winner.is_none(),
+                    "at most one contender may win the sole slot"
+                );
+                winner = Some(session);
+            }
+            OpenOutcome::Rejected(err) => {
+                assert_eq!(err.code, ErrorCode::CapacityExhausted as i32);
+                assert!(err.fatal);
+                assert!(err.retryable);
+                assert!(err.retry_after_ms.is_some());
+                rejected += 1;
+            }
+            OpenOutcome::Closed(closed) => panic!("unexpected close: {closed:?}"),
+        }
+    }
+    assert_eq!(rejected, contenders - 1);
+    assert!(winner.is_some());
+    assert_eq!(harness.backend.open_count.load(Ordering::Acquire), 1);
+    assert_eq!(harness.driver.accounting().snapshot().open_slots, 1);
+
+    let mut session = winner.expect("winner");
+    session
+        .sender
+        .close(CloseReason::ClientRequested, "done")
+        .bounded()
+        .await
+        .expect("close");
+    let _ = session.receiver.next_frame().bounded().await;
+    drop(session);
+    wait_zero(harness.driver.accounting()).await;
+
+    let client = RealtimeClient::connect(&format!("grpc://{addr}"))
+        .bounded()
+        .await
+        .expect("connect");
+    let reopen = client
+        .open_session(open_msg("after-release"), 4)
+        .bounded()
+        .await
+        .expect("reopen");
+    assert!(matches!(reopen, OpenOutcome::Opened { .. }));
+    drop(reopen);
+    wait_zero(harness.driver.accounting()).await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn peer_drop_during_open_before_and_after_open_ack_releases_slot_and_pending() {
+    let gate = Arc::new(Notify::new());
+    let backend = MockBackend::with_open_gate(default_caps(1), Arc::clone(&gate));
+    let harness = DriverHarness::new(backend, RealtimeDriverConfig::default());
+
+    // Case A: drop before sending OpenSession.
+    let pre = LocalSession::start(&harness.driver);
+    wait_until(|| harness.driver.accounting().snapshot().pending_opens == 1).await;
+    drop(pre);
+    wait_zero(harness.driver.accounting()).await;
+
+    // Case B: drop while backend.open_session is blocked (before OpenAck).
+    let during = LocalSession::start(&harness.driver);
+    let entered = harness.backend.open_entered.notified();
+    during
+        .send_raw(Ok(ClientFrame {
+            seq: 1,
+            payload: Some(client_frame::Payload::Open(open_msg("sess-drop"))),
+        }))
+        .await;
+    entered.bounded().await;
+    let snap = harness.driver.accounting().snapshot();
+    assert_eq!((snap.pending_opens, snap.open_slots), (1, 1));
+    drop(during);
+    wait_zero(harness.driver.accounting()).await;
+    assert_eq!(harness.backend.open_dropped.load(Ordering::Acquire), 1);
+
+    // Case C: same session_id succeeds once previous attempt released, then drop after OpenAck
+    // with an in-flight committed utterance.
+    let after_backend = MockBackend::new(default_caps(1));
+    let after_harness = DriverHarness::new(after_backend, RealtimeDriverConfig::default());
+    let mut after = LocalSession::start(&after_harness.driver);
+    after.open("sess-drop").bounded().await;
+    let handle = after_harness
+        .backend
+        .wait_handle("sess-drop")
+        .bounded()
+        .await;
+    after
+        .send_payload(client_frame::Payload::Append(AudioAppend {
+            utterance_generation: 1,
+            pcm: Bytes::from(vec![0u8; PCM_16K_20MS_BYTES]),
+            sample_offset: 0,
+        }))
+        .await;
+    after
+        .send_payload(client_frame::Payload::Commit(CommitUtterance {
+            utterance_generation: 1,
+            item_id: "i1".to_string(),
+            total_samples: PCM_16K_20MS_SAMPLES,
+        }))
+        .await;
+    let _committed = after.recv_frame().bounded().await.unwrap();
+    let snap = after_harness.driver.accounting().snapshot();
+    assert_eq!(
+        (
+            snap.open_slots,
+            snap.pending_opens,
+            snap.processing_utterances,
+            snap.backlog_ms,
+            snap.buffered_bytes
+        ),
+        (1, 0, 1, 20, PCM_16K_20MS_BYTES as u64)
+    );
+    drop(after);
+    wait_zero(after_harness.driver.accounting()).await;
+    let (_, _, _, cancelled, closed) = handle.snapshot();
+    assert_eq!(cancelled, vec![1]);
+    assert_eq!(closed, Some(CloseReason::Cancelled));
+}
+
+#[tokio::test]
+async fn open_rejects_incompatible_inputs_duplicates_warmup_not_ready_and_drain() {
+    let harness = DriverHarness::new(
+        MockBackend::new(default_caps(4)),
+        RealtimeDriverConfig::default(),
+    );
+
+    let expect_reject =
+        |driver: &RealtimeDriver, req: OpenSession, code: ErrorCode, retryable: bool| {
+            let driver = driver.clone();
+            async move {
+                let mut s = LocalSession::start(&driver);
+                s.send_payload(client_frame::Payload::Open(req)).await;
+                let err = match s.recv_frame().bounded().await.unwrap().payload {
+                    Some(server_frame::Payload::Error(e)) => e,
+                    other => panic!("expected Error({code:?}), got {other:?}"),
+                };
+                assert_eq!(err.code, code as i32, "unexpected error: {err:?}");
+                assert!(err.fatal);
+                assert_eq!(err.retryable, retryable, "{code:?}");
+                assert_eq!(err.retry_after_ms.is_some(), retryable, "{code:?}");
+                let closed = s.recv_frame().bounded().await.unwrap().payload;
+                assert!(matches!(closed, Some(server_frame::Payload::Closed(_))));
+                assert!(s.recv_frame().bounded().await.is_none());
+            }
+        };
+
+    expect_reject(
+        &harness.driver,
+        open_msg(""),
+        ErrorCode::InvalidFrame,
+        false,
+    )
+    .await;
+    expect_reject(
+        &harness.driver,
+        open_msg("bad id"),
+        ErrorCode::InvalidFrame,
+        false,
+    )
+    .await;
+
+    let mut bad_ver = open_msg("v");
+    bad_ver.protocol_version = 99;
+    expect_reject(
+        &harness.driver,
+        bad_ver,
+        ErrorCode::UnsupportedVersion,
+        false,
+    )
+    .await;
+
+    let mut bad_model = open_msg("m");
+    bad_model.model_id = "other".to_string();
+    expect_reject(
+        &harness.driver,
+        bad_model,
+        ErrorCode::UnsupportedModel,
+        false,
+    )
+    .await;
+
+    let mut bad_op = open_msg("op");
+    bad_op.operation = ProtoOperation::Unspecified as i32;
+    expect_reject(
+        &harness.driver,
+        bad_op,
+        ErrorCode::UnsupportedOperation,
+        false,
+    )
+    .await;
+
+    let mut bad_td = open_msg("td");
+    bad_td.turn_detection = TurnDetectionMode::Unspecified as i32;
+    expect_reject(
+        &harness.driver,
+        bad_td,
+        ErrorCode::UnsupportedOperation,
+        false,
+    )
+    .await;
+
+    let mut missing_fmt = open_msg("mf");
+    missing_fmt.input_format = None;
+    expect_reject(
+        &harness.driver,
+        missing_fmt,
+        ErrorCode::UnsupportedAudioFormat,
+        false,
+    )
+    .await;
+
+    let mut bad_fmt = open_msg("bf");
+    bad_fmt.input_format = Some(ProtoAudioFormat {
+        encoding: AudioEncoding::PcmS16le as i32,
+        sample_rate_hz: 48_000,
+        channels: 1,
+    });
+    expect_reject(
+        &harness.driver,
+        bad_fmt,
+        ErrorCode::UnsupportedAudioFormat,
+        false,
+    )
+    .await;
+
+    let mut bad_rank = open_msg("rk");
+    bad_rank.dp_rank = Some(2);
+    expect_reject(&harness.driver, bad_rank, ErrorCode::RankUnavailable, false).await;
+
+    // Non-Open first frame.
+    let mut not_open = LocalSession::start(&harness.driver);
+    not_open
+        .send_payload(client_frame::Payload::Clear(ClearUtterance {
+            utterance_generation: 1,
+        }))
+        .await;
+    assert!(matches!(
+        not_open.recv_frame().bounded().await.unwrap().payload,
+        Some(server_frame::Payload::Error(e)) if e.code == ErrorCode::NotOpen as i32 && !e.retryable
+    ));
+    drop(not_open);
+
+    // Duplicate session_id across streams and duplicate OpenSession on the same stream.
+    let mut live = LocalSession::start(&harness.driver);
+    live.open("dup-id").bounded().await;
+    expect_reject(
+        &harness.driver,
+        open_msg("dup-id"),
+        ErrorCode::DuplicateOpen,
+        false,
+    )
+    .await;
+    live.send_payload(client_frame::Payload::Open(open_msg("dup-id-2")))
+        .await;
+    assert!(matches!(
+        live.recv_frame().bounded().await.unwrap().payload,
+        Some(server_frame::Payload::Error(e)) if e.code == ErrorCode::DuplicateOpen as i32
+    ));
+    drop(live);
+
+    // Warm-up, not-ready (servicer and backend), drain.
+    assert!(harness.driver.capabilities_response().ready);
+    harness.registry.set_warming(true);
+    assert!(!harness.driver.capabilities_response().ready);
+    expect_reject(&harness.driver, open_msg("wu"), ErrorCode::WarmingUp, true).await;
+    harness.registry.set_warming(false);
+    assert!(harness.driver.capabilities_response().ready);
+
+    harness.ready.store(false, Ordering::Release);
+    assert!(!harness.driver.capabilities_response().ready);
+    expect_reject(&harness.driver, open_msg("nr1"), ErrorCode::NotReady, true).await;
+    harness.ready.store(true, Ordering::Release);
+    assert!(harness.driver.capabilities_response().ready);
+
+    harness.backend.ready.store(false, Ordering::Release);
+    assert!(!harness.driver.capabilities_response().ready);
+    expect_reject(&harness.driver, open_msg("nr2"), ErrorCode::NotReady, true).await;
+    harness.backend.ready.store(true, Ordering::Release);
+    assert!(harness.driver.capabilities_response().ready);
+
+    harness.registry.set_accepting(false);
+    assert!(!harness.driver.capabilities_response().ready);
+    expect_reject(&harness.driver, open_msg("dr"), ErrorCode::Draining, true).await;
+    harness.registry.set_accepting(true);
+    assert!(harness.driver.capabilities_response().ready);
+
+    wait_zero(harness.driver.accounting()).await;
+}
+
+#[tokio::test]
+async fn sequence_numbers_and_frame_size_and_generation_overflow_are_enforced() {
+    let mut caps = default_caps(2);
+    caps.limits.max_frame_bytes = 256;
+    caps.limits.max_audio_chunk_bytes = 256;
+    let harness = DriverHarness::new(MockBackend::new(caps), RealtimeDriverConfig::default());
+
+    for bad_seq in [0u64, 2] {
+        let mut s = LocalSession::start(&harness.driver);
+        s.send_raw(Ok(ClientFrame {
+            seq: bad_seq,
+            payload: Some(client_frame::Payload::Open(open_msg("seq"))),
+        }))
+        .await;
+        assert!(matches!(
+            s.recv_frame().bounded().await.unwrap().payload,
+            Some(server_frame::Payload::Error(e)) if e.code == ErrorCode::ProtocolViolation as i32
+        ));
+    }
+
+    // Oversized frame encoded_len() > max_frame_bytes.
+    let mut s = LocalSession::start(&harness.driver);
+    s.open("big-frame").bounded().await;
+    let big = ClientFrame {
+        seq: 2,
+        payload: Some(client_frame::Payload::Append(AudioAppend {
+            utterance_generation: 1,
+            pcm: Bytes::from(vec![0u8; 256]), // Plus protobuf framing > 256 bytes.
+            sample_offset: 0,
+        })),
+    };
+    assert!(big.encoded_len() > 256);
+    s.send_raw(Ok(big)).await;
+    assert!(matches!(
+        s.recv_frame().bounded().await.unwrap().payload,
+        Some(server_frame::Payload::Error(e)) if e.code == ErrorCode::FrameTooLarge as i32
+    ));
+    drop(s);
+
+    // Generation overflow via checked_add(1) on Commit, Clear, and Cancel.
+    for op in ["commit", "clear", "cancel"] {
+        let mut s = LocalSession::start_at(&harness.driver, u64::MAX);
+        let ack = s.open(&format!("ovf-{op}")).bounded().await;
+        assert_eq!(ack.initial_generation, u64::MAX);
+        if op == "commit" {
+            s.send_payload(client_frame::Payload::Append(AudioAppend {
+                utterance_generation: u64::MAX,
+                pcm: Bytes::from(vec![0u8; 32]),
+                sample_offset: 0,
+            }))
+            .await;
+            s.send_payload(client_frame::Payload::Commit(CommitUtterance {
+                utterance_generation: u64::MAX,
+                item_id: "i".to_string(),
+                total_samples: 16,
+            }))
+            .await;
+        } else if op == "clear" {
+            s.send_payload(client_frame::Payload::Clear(ClearUtterance {
+                utterance_generation: u64::MAX,
+            }))
+            .await;
+        } else {
+            s.send_payload(client_frame::Payload::Cancel(CancelUtterance {
+                utterance_generation: u64::MAX,
+                reason: "stop".to_string(),
+            }))
+            .await;
+        }
+        assert!(matches!(
+            s.recv_frame().bounded().await.unwrap().payload,
+            Some(server_frame::Payload::Error(e)) if e.code == ErrorCode::ProtocolViolation as i32 && e.fatal
+        ));
+    }
+    wait_zero(harness.driver.accounting()).await;
+}
+
+#[tokio::test]
+async fn multi_utterance_session_filters_provisional_and_tracks_audio_consumed() {
+    let harness = DriverHarness::new(
+        MockBackend::new(default_caps(1)),
+        RealtimeDriverConfig::default(),
+    );
+    let mut s = LocalSession::start(&harness.driver);
+    s.open("multi").bounded().await;
+    let handle = harness.backend.wait_handle("multi").bounded().await;
+
+    // Empty commit is non-fatal and keeps generation 1.
+    s.send_payload(client_frame::Payload::Commit(CommitUtterance {
+        utterance_generation: 1,
+        item_id: "empty".to_string(),
+        total_samples: 0,
+    }))
+    .await;
+    assert!(matches!(
+        s.recv_frame().bounded().await.unwrap().payload,
+        Some(server_frame::Payload::Error(e)) if e.code == ErrorCode::EmptyCommit as i32 && !e.fatal
+    ));
+
+    // Utterance 1: two 20 ms chunks, AudioConsumed releases the first, pre-commit provisional is
+    // filtered, stable partial gets partial_seq = 1, post-commit stable gets partial_seq = 2.
+    s.send_payload(client_frame::Payload::Append(AudioAppend {
+        utterance_generation: 1,
+        pcm: Bytes::from(vec![0u8; PCM_16K_20MS_BYTES]),
+        sample_offset: 0,
+    }))
+    .await;
+    s.send_payload(client_frame::Payload::Append(AudioAppend {
+        utterance_generation: 1,
+        pcm: Bytes::from(vec![0u8; PCM_16K_20MS_BYTES]),
+        sample_offset: PCM_16K_20MS_SAMPLES,
+    }))
+    .await;
+    wait_until(|| harness.driver.accounting().snapshot().backlog_ms == 40).await;
+    handle
+        .emit(RealtimeBackendEvent::AudioConsumed {
+            utterance_generation: 1,
+            bytes: PCM_16K_20MS_BYTES as u64,
+            audio_ms: 20,
+        })
+        .await;
+    wait_until(|| harness.driver.accounting().snapshot().backlog_ms == 20).await;
+
+    handle
+        .emit(RealtimeBackendEvent::Partial(RealtimePartialEvent {
+            utterance_generation: 1,
+            kind: PartialKind::ProvisionalDelta,
+            text: "hidden".to_string(),
+            engine_request_id: "e1".to_string(),
+            submission_ordinal: 1,
+            audio_end_ms: 20,
+            token_count: 1,
+        }))
+        .await;
+    handle
+        .emit(RealtimeBackendEvent::Partial(RealtimePartialEvent {
+            utterance_generation: 1,
+            kind: PartialKind::StableDelta,
+            text: "hel".to_string(),
+            engine_request_id: "e1".to_string(),
+            submission_ordinal: 1,
+            audio_end_ms: 20,
+            token_count: 1,
+        }))
+        .await;
+    let p1 = match s.recv_frame().bounded().await.unwrap().payload {
+        Some(server_frame::Payload::Partial(p)) => p,
+        other => panic!("expected Partial, got {other:?}"),
+    };
+    assert_eq!((p1.partial_seq, p1.text.as_str()), (1, "hel"));
+
+    s.send_payload(client_frame::Payload::Commit(CommitUtterance {
+        utterance_generation: 1,
+        item_id: "item-1".to_string(),
+        total_samples: PCM_16K_20MS_SAMPLES * 2,
+    }))
+    .await;
+    assert!(matches!(
+        s.recv_frame().bounded().await.unwrap().payload,
+        Some(server_frame::Payload::Committed(c)) if c.utterance_generation == 1 && c.audio_duration_ms == 40
+    ));
+    handle
+        .emit(RealtimeBackendEvent::Partial(RealtimePartialEvent {
+            utterance_generation: 1,
+            kind: PartialKind::StableDelta,
+            text: "lo".to_string(),
+            engine_request_id: "e1".to_string(),
+            submission_ordinal: 2,
+            audio_end_ms: 40,
+            token_count: 1,
+        }))
+        .await;
+    handle
+        .emit(RealtimeBackendEvent::Final(RealtimeFinalEvent {
+            utterance_generation: 1,
+            item_id: String::new(), // Echoed by driver from CommitUtterance.
+            text: "hello".to_string(),
+            engine_request_id: "e1".to_string(),
+            submission_ordinal: 2,
+            usage: TranscriptUsage::default(),
+            detected_language: Some("en".to_string()),
+        }))
+        .await;
+    let p2 = match s.recv_frame().bounded().await.unwrap().payload {
+        Some(server_frame::Payload::Partial(p)) => p,
+        other => panic!("expected Partial, got {other:?}"),
+    };
+    assert_eq!((p2.partial_seq, p2.text.as_str()), (2, "lo"));
+    let f1 = match s.recv_frame().bounded().await.unwrap().payload {
+        Some(server_frame::Payload::Final(f)) => f,
+        other => panic!("expected Final, got {other:?}"),
+    };
+    assert_eq!(f1.item_id, "item-1");
+    assert_eq!(f1.usage.unwrap().input_audio_ms, 40);
+
+    // Utterance 2 on the same session.
+    harness.backend.auto_final.store(true, Ordering::Release);
+    s.send_payload(client_frame::Payload::Append(AudioAppend {
+        utterance_generation: 2,
+        pcm: Bytes::from(vec![0u8; PCM_16K_20MS_BYTES]),
+        sample_offset: 0,
+    }))
+    .await;
+    s.send_payload(client_frame::Payload::Commit(CommitUtterance {
+        utterance_generation: 2,
+        item_id: "item-2".to_string(),
+        total_samples: PCM_16K_20MS_SAMPLES,
+    }))
+    .await;
+    let _ = s.recv_frame().bounded().await.unwrap();
+    let f2 = match s.recv_frame().bounded().await.unwrap().payload {
+        Some(server_frame::Payload::Final(f)) => f,
+        other => panic!("expected Final, got {other:?}"),
+    };
+    assert_eq!((f2.utterance_generation, f2.text.as_str()), (2, "gen-2"));
+
+    s.send_payload(client_frame::Payload::Close(CloseSession {
+        reason: CloseReason::ClientRequested as i32,
+        message: "bye".to_string(),
+    }))
+    .await;
+    assert!(matches!(
+        s.recv_frame().bounded().await.unwrap().payload,
+        Some(server_frame::Payload::Closed(c))
+            if c.reason == CloseReason::ClientRequested as i32 && c.last_completed_generation == Some(2)
+    ));
+    wait_zero(harness.driver.accounting()).await;
+}
+
+#[tokio::test]
+async fn clear_and_cancel_fence_stale_events_and_preserve_next_gen_audio() {
+    let harness = DriverHarness::new(
+        MockBackend::new(default_caps(1)),
+        RealtimeDriverConfig::default(),
+    );
+    let mut s = LocalSession::start(&harness.driver);
+    s.open("fence").bounded().await;
+    let handle = harness.backend.wait_handle("fence").bounded().await;
+
+    // Commit gen 1 (stays in flight) and append gen 2 audio while gen 1 runs.
+    s.send_payload(client_frame::Payload::Append(AudioAppend {
+        utterance_generation: 1,
+        pcm: Bytes::from(vec![0u8; PCM_16K_20MS_BYTES]),
+        sample_offset: 0,
+    }))
+    .await;
+    s.send_payload(client_frame::Payload::Commit(CommitUtterance {
+        utterance_generation: 1,
+        item_id: "i1".to_string(),
+        total_samples: PCM_16K_20MS_SAMPLES,
+    }))
+    .await;
+    let _ = s.recv_frame().bounded().await.unwrap();
+
+    s.send_payload(client_frame::Payload::Append(AudioAppend {
+        utterance_generation: 2,
+        pcm: Bytes::from(vec![1u8; PCM_16K_20MS_BYTES]),
+        sample_offset: 0,
+    }))
+    .await;
+    wait_until(|| harness.driver.accounting().snapshot().backlog_ms == 40).await;
+
+    // Stale/future Cancel & Clear return non-fatal StaleGeneration and leave both intact.
+    for (is_clear, gen) in [(false, 0u64), (false, 99), (true, 0), (true, 99)] {
+        if is_clear {
+            s.send_payload(client_frame::Payload::Clear(ClearUtterance {
+                utterance_generation: gen,
+            }))
+            .await;
+        } else {
+            s.send_payload(client_frame::Payload::Cancel(CancelUtterance {
+                utterance_generation: gen,
+                reason: "noop".to_string(),
+            }))
+            .await;
+        }
+        assert!(matches!(
+            s.recv_frame().bounded().await.unwrap().payload,
+            Some(server_frame::Payload::Error(e))
+                if e.code == ErrorCode::StaleGeneration as i32 && !e.fatal
+        ));
+    }
+    assert_eq!(harness.driver.accounting().snapshot().backlog_ms, 40);
+
+    // Cancel gen 1: cancels backend gen 1, preserves gen 2 audio, drops late gen 1 events.
+    s.send_payload(client_frame::Payload::Cancel(CancelUtterance {
+        utterance_generation: 1,
+        reason: "barge-in".to_string(),
+    }))
+    .await;
+    assert!(matches!(
+        s.recv_frame().bounded().await.unwrap().payload,
+        Some(server_frame::Payload::Error(e))
+            if e.code == ErrorCode::Cancelled as i32 && !e.fatal && e.utterance_generation == Some(1)
+    ));
+    let snap = harness.driver.accounting().snapshot();
+    assert_eq!((snap.processing_utterances, snap.backlog_ms), (0, 20));
+    handle
+        .emit(RealtimeBackendEvent::Partial(RealtimePartialEvent {
+            utterance_generation: 1,
+            kind: PartialKind::StableDelta,
+            text: "late".to_string(),
+            engine_request_id: "e1".to_string(),
+            submission_ordinal: 1,
+            audio_end_ms: 20,
+            token_count: 1,
+        }))
+        .await;
+    handle
+        .emit(RealtimeBackendEvent::Final(RealtimeFinalEvent {
+            utterance_generation: 1,
+            item_id: "i1".to_string(),
+            text: "late-final".to_string(),
+            engine_request_id: "e1".to_string(),
+            submission_ordinal: 1,
+            usage: TranscriptUsage::default(),
+            detected_language: None,
+        }))
+        .await;
+
+    // Commit preserved gen 2, then Clear(2) while in flight and verify late gen 2 Final is dropped.
+    s.send_payload(client_frame::Payload::Commit(CommitUtterance {
+        utterance_generation: 2,
+        item_id: "i2".to_string(),
+        total_samples: PCM_16K_20MS_SAMPLES,
+    }))
+    .await;
+    assert!(matches!(
+        s.recv_frame().bounded().await.unwrap().payload,
+        Some(server_frame::Payload::Committed(c)) if c.utterance_generation == 2
+    ));
+    s.send_payload(client_frame::Payload::Clear(ClearUtterance {
+        utterance_generation: 2,
+    }))
+    .await;
+    assert!(matches!(
+        s.recv_frame().bounded().await.unwrap().payload,
+        Some(server_frame::Payload::Cleared(c))
+            if c.utterance_generation == 2
+                && c.next_generation == 3
+                && c.discarded_samples == PCM_16K_20MS_SAMPLES
+    ));
+    handle
+        .emit(RealtimeBackendEvent::Final(RealtimeFinalEvent {
+            utterance_generation: 2,
+            item_id: "i2".to_string(),
+            text: "late-gen-2".to_string(),
+            engine_request_id: "e2".to_string(),
+            submission_ordinal: 1,
+            usage: TranscriptUsage::default(),
+            detected_language: None,
+        }))
+        .await;
+
+    // Append gen 3, send stale Cancel(2) -> preserves gen 3 audio, which then completes.
+    s.send_payload(client_frame::Payload::Append(AudioAppend {
+        utterance_generation: 3,
+        pcm: Bytes::from(vec![2u8; PCM_16K_20MS_BYTES]),
+        sample_offset: 0,
+    }))
+    .await;
+    s.send_payload(client_frame::Payload::Cancel(CancelUtterance {
+        utterance_generation: 2,
+        reason: "late-cancel".to_string(),
+    }))
+    .await;
+    assert!(matches!(
+        s.recv_frame().bounded().await.unwrap().payload,
+        Some(server_frame::Payload::Error(e))
+            if e.code == ErrorCode::StaleGeneration as i32 && !e.fatal
+    ));
+    harness.backend.auto_final.store(true, Ordering::Release);
+    s.send_payload(client_frame::Payload::Commit(CommitUtterance {
+        utterance_generation: 3,
+        item_id: "i3".to_string(),
+        total_samples: PCM_16K_20MS_SAMPLES,
+    }))
+    .await;
+    assert!(matches!(
+        s.recv_frame().bounded().await.unwrap().payload,
+        Some(server_frame::Payload::Committed(c)) if c.utterance_generation == 3
+    ));
+    assert!(matches!(
+        s.recv_frame().bounded().await.unwrap().payload,
+        Some(server_frame::Payload::Final(f)) if f.utterance_generation == 3 && f.text == "gen-3"
+    ));
+
+    let (_, _, cleared, cancelled, _) = handle.snapshot();
+    assert_eq!(cleared, vec![2]);
+    assert_eq!(cancelled, vec![1]);
+    drop(s);
+    wait_zero(harness.driver.accounting()).await;
+
+    let body = harness.metrics.render(Snapshot {
+        active: 0,
+        state: Some(ServicerState::Serving),
+        realtime: Some(harness.driver.accounting().snapshot()),
+    });
+    assert!(
+        body.contains(&format!(
+            "{}{{model=\"{MODEL}\",wire=\"vllm\"}} 3",
+            names::REALTIME_STALE_EVENTS_DROPPED_TOTAL
+        )),
+        "expected 3 dropped stale events:\n{body}"
+    );
+}
+
+#[tokio::test]
+async fn stalled_consumer_does_not_block_cancel_close_or_disconnect() {
+    let config = RealtimeDriverConfig {
+        outbound_capacity: 1,
+        outbound_control_capacity: 4,
+        backend_event_capacity: 4,
+        close_flush_timeout: Duration::from_millis(30),
+        ..Default::default()
+    };
+    let harness = DriverHarness::new(MockBackend::new(default_caps(2)), config);
+
+    let mut s = LocalSession::start(&harness.driver);
+    s.open("stall-1").bounded().await;
+    let handle = harness.backend.wait_handle("stall-1").bounded().await;
+    s.send_payload(client_frame::Payload::Append(AudioAppend {
+        utterance_generation: 1,
+        pcm: Bytes::from(vec![0u8; PCM_16K_20MS_BYTES]),
+        sample_offset: 0,
+    }))
+    .await;
+    // Commit fills the sole outbound channel slot (capacity = 1) because we stop reading.
+    s.send_payload(client_frame::Payload::Commit(CommitUtterance {
+        utterance_generation: 1,
+        item_id: "i1".to_string(),
+        total_samples: PCM_16K_20MS_SAMPLES,
+    }))
+    .await;
+    wait_until(|| harness.driver.accounting().snapshot().processing_utterances == 1).await;
+
+    // Emit a partial while the consumer is stalled; driver must pause backend event reads.
+    assert!(
+        handle.try_emit(RealtimeBackendEvent::Partial(RealtimePartialEvent {
+            utterance_generation: 1,
+            kind: PartialKind::StableDelta,
+            text: "queued".to_string(),
+            engine_request_id: "e1".to_string(),
+            submission_ordinal: 1,
+            audio_end_ms: 20,
+            token_count: 1,
+        })),
+        "backend channel has room"
+    );
+
+    // Cancel must reach the backend immediately without draining the stalled receiver.
+    s.send_payload(client_frame::Payload::Cancel(CancelUtterance {
+        utterance_generation: 1,
+        reason: "abort-stalled".to_string(),
+    }))
+    .await;
+    wait_until(|| {
+        handle.snapshot().3 == vec![1]
+            && harness.driver.accounting().snapshot().processing_utterances == 0
+    })
+    .await;
+
+    // Now resume reading: seq stays strictly consecutive (2 = Committed, 3 = Cancelled), and the
+    // queued stale partial was drained and dropped.
+    assert!(matches!(
+        s.recv_frame().bounded().await.unwrap().payload,
+        Some(server_frame::Payload::Committed(_))
+    ));
+    assert!(matches!(
+        s.recv_frame().bounded().await.unwrap().payload,
+        Some(server_frame::Payload::Error(e)) if e.code == ErrorCode::Cancelled as i32
+    ));
+
+    // Fill outbound again and send Close without reading: task exits promptly within flush timeout.
+    s.send_payload(client_frame::Payload::Clear(ClearUtterance {
+        utterance_generation: 2,
+    }))
+    .await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    s.send_payload(client_frame::Payload::Close(CloseSession {
+        reason: CloseReason::ClientRequested as i32,
+        message: "bye".to_string(),
+    }))
+    .await;
+    wait_zero(harness.driver.accounting()).await;
+    drop(s);
+
+    // Fill outbound and drop receiver directly: task aborts and calls cancel + close.
+    let mut s2 = LocalSession::start(&harness.driver);
+    s2.open("stall-2").bounded().await;
+    let h2 = harness.backend.wait_handle("stall-2").bounded().await;
+    s2.send_payload(client_frame::Payload::Append(AudioAppend {
+        utterance_generation: 1,
+        pcm: Bytes::from(vec![0u8; PCM_16K_20MS_BYTES]),
+        sample_offset: 0,
+    }))
+    .await;
+    s2.send_payload(client_frame::Payload::Commit(CommitUtterance {
+        utterance_generation: 1,
+        item_id: "i2".to_string(),
+        total_samples: PCM_16K_20MS_SAMPLES,
+    }))
+    .await;
+    wait_until(|| harness.driver.accounting().snapshot().processing_utterances == 1).await;
+    drop(s2);
+    wait_zero(harness.driver.accounting()).await;
+    assert_eq!(h2.snapshot().3, vec![1]);
+    assert_eq!(h2.snapshot().4, Some(CloseReason::Cancelled));
+}
+
+#[tokio::test]
+async fn half_close_drains_committed_discards_uncommitted_and_forwards_inbound_error() {
+    let harness = DriverHarness::new(
+        MockBackend::new(default_caps(2)),
+        RealtimeDriverConfig::default(),
+    );
+
+    // Uncommitted audio only -> discarded without commit.
+    let mut s1 = LocalSession::start(&harness.driver);
+    s1.open("hc-1").bounded().await;
+    let h1 = harness.backend.wait_handle("hc-1").bounded().await;
+    s1.send_payload(client_frame::Payload::Append(AudioAppend {
+        utterance_generation: 1,
+        pcm: Bytes::from(vec![0u8; PCM_16K_20MS_BYTES]),
+        sample_offset: 0,
+    }))
+    .await;
+    s1.half_close();
+    assert!(matches!(
+        s1.recv_frame().bounded().await.unwrap().payload,
+        Some(server_frame::Payload::Closed(c))
+            if c.reason == CloseReason::ClientHalfClose as i32 && c.last_completed_generation.is_none()
+    ));
+    assert_eq!(
+        h1.snapshot().1,
+        0,
+        "uncommitted audio must not be committed"
+    );
+
+    // Committed gen 1 + uncommitted gen 2 -> cancels gen 2, drains gen 1 Final, then closes.
+    let mut s2 = LocalSession::start(&harness.driver);
+    s2.open("hc-2").bounded().await;
+    let h2 = harness.backend.wait_handle("hc-2").bounded().await;
+    s2.send_payload(client_frame::Payload::Append(AudioAppend {
+        utterance_generation: 1,
+        pcm: Bytes::from(vec![0u8; PCM_16K_20MS_BYTES]),
+        sample_offset: 0,
+    }))
+    .await;
+    s2.send_payload(client_frame::Payload::Commit(CommitUtterance {
+        utterance_generation: 1,
+        item_id: "i1".to_string(),
+        total_samples: PCM_16K_20MS_SAMPLES,
+    }))
+    .await;
+    let _ = s2.recv_frame().bounded().await.unwrap();
+    s2.send_payload(client_frame::Payload::Append(AudioAppend {
+        utterance_generation: 2,
+        pcm: Bytes::from(vec![0u8; PCM_16K_20MS_BYTES]),
+        sample_offset: 0,
+    }))
+    .await;
+    s2.half_close();
+    wait_until(|| h2.snapshot().3 == vec![2]).await;
+    h2.emit(RealtimeBackendEvent::Final(RealtimeFinalEvent {
+        utterance_generation: 1,
+        item_id: "i1".to_string(),
+        text: "drained".to_string(),
+        engine_request_id: "e1".to_string(),
+        submission_ordinal: 1,
+        usage: TranscriptUsage::default(),
+        detected_language: None,
+    }))
+    .await;
+    assert!(matches!(
+        s2.recv_frame().bounded().await.unwrap().payload,
+        Some(server_frame::Payload::Final(f)) if f.text == "drained"
+    ));
+    assert!(matches!(
+        s2.recv_frame().bounded().await.unwrap().payload,
+        Some(server_frame::Payload::Closed(c))
+            if c.reason == CloseReason::ClientHalfClose as i32 && c.last_completed_generation == Some(1)
+    ));
+
+    // Inbound gRPC Err(status) is forwarded rather than dropped silently.
+    let mut s3 = LocalSession::start(&harness.driver);
+    s3.open("err-in").bounded().await;
+    let h3 = harness.backend.wait_handle("err-in").bounded().await;
+    s3.send_raw(Err(Status::unavailable("transport reset")))
+        .await;
+    let forwarded = s3
+        .recv_raw()
+        .bounded()
+        .await
+        .expect("stream item")
+        .expect_err("inbound status forwarded");
+    assert_eq!(forwarded.code(), Code::Unavailable);
+    assert_eq!(forwarded.message(), "transport reset");
+    assert_eq!(h3.snapshot().4, Some(CloseReason::Cancelled));
+    wait_zero(harness.driver.accounting()).await;
+}
+
+#[tokio::test]
+async fn bounds_enforce_aggregate_memory_cap_and_exact_max_utterance_duration() {
+    let mut caps = default_caps(2);
+    caps.limits.max_buffered_bytes = 2_000;
+    caps.limits.max_buffered_audio_ms = 5_000;
+    caps.limits.max_utterance_duration_ms = 20; // Exactly 320 samples (640 bytes) at 16 kHz.
+    let config = RealtimeDriverConfig {
+        max_aggregate_buffered_bytes: Some(1_000),
+        ..Default::default()
+    };
+    let harness = DriverHarness::new(MockBackend::new(caps), config);
+
+    let mut s1 = LocalSession::start(&harness.driver);
+    s1.open("b1").bounded().await;
+    // Exactly 20 ms fits; 1 more sample (2 bytes) exceeds max_utterance_duration_ms even though
+    // integer division rounds 321 * 1000 / 16000 down to 20.
+    s1.send_payload(client_frame::Payload::Append(AudioAppend {
+        utterance_generation: 1,
+        pcm: Bytes::from(vec![0u8; 640]),
+        sample_offset: 0,
+    }))
+    .await;
+    wait_until(|| harness.driver.accounting().snapshot().buffered_bytes == 640).await;
+    s1.send_payload(client_frame::Payload::Append(AudioAppend {
+        utterance_generation: 1,
+        pcm: Bytes::from(vec![0u8; 2]),
+        sample_offset: 320,
+    }))
+    .await;
+    assert!(matches!(
+        s1.recv_frame().bounded().await.unwrap().payload,
+        Some(server_frame::Payload::Error(e)) if e.code == ErrorCode::UtteranceTooLong as i32
+    ));
+    drop(s1);
+    wait_zero(harness.driver.accounting()).await;
+
+    // Aggregate cap across two sessions (600 + 400 = 1000 ok; +2 fails with BufferExceeded).
+    let mut a = LocalSession::start(&harness.driver);
+    let mut b = LocalSession::start(&harness.driver);
+    a.open("agg-a").bounded().await;
+    b.open("agg-b").bounded().await;
+    a.send_payload(client_frame::Payload::Append(AudioAppend {
+        utterance_generation: 1,
+        pcm: Bytes::from(vec![0u8; 600]),
+        sample_offset: 0,
+    }))
+    .await;
+    b.send_payload(client_frame::Payload::Append(AudioAppend {
+        utterance_generation: 1,
+        pcm: Bytes::from(vec![0u8; 400]),
+        sample_offset: 0,
+    }))
+    .await;
+    wait_until(|| harness.driver.accounting().snapshot().buffered_bytes == 1_000).await;
+    b.send_payload(client_frame::Payload::Append(AudioAppend {
+        utterance_generation: 1,
+        pcm: Bytes::from(vec![0u8; 2]),
+        sample_offset: 200,
+    }))
+    .await;
+    assert!(matches!(
+        b.recv_frame().bounded().await.unwrap().payload,
+        Some(server_frame::Payload::Error(e)) if e.code == ErrorCode::BufferExceeded as i32
+    ));
+    assert!(matches!(
+        b.recv_frame().bounded().await.unwrap().payload,
+        Some(server_frame::Payload::Closed(c)) if c.reason == CloseReason::SessionLimitExceeded as i32
+    ));
+    drop(b);
+    wait_until(|| harness.driver.accounting().snapshot().buffered_bytes == 600).await;
+    drop(a);
+    wait_zero(harness.driver.accounting()).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn setup_timeout_and_idle_timeout_pause_during_inflight_utterance() {
+    let mut caps = default_caps(2);
+    caps.limits.setup_timeout_ms = 500;
+    caps.limits.idle_timeout_ms = 1_000;
+    let harness = DriverHarness::new(MockBackend::new(caps), RealtimeDriverConfig::default());
+
+    let mut slow_open = LocalSession::start(&harness.driver);
+    tokio::task::yield_now().await;
+    assert_eq!(harness.driver.accounting().snapshot().pending_opens, 1);
+    tokio::time::advance(Duration::from_millis(500)).await;
+    assert!(matches!(
+        slow_open.recv_frame().await.unwrap().payload,
+        Some(server_frame::Payload::Closed(c)) if c.reason == CloseReason::SetupTimeout as i32
+    ));
+    assert!(harness.driver.accounting().snapshot().is_zero());
+
+    let mut s = LocalSession::start(&harness.driver);
+    s.open("idle-test").await;
+    let handle = harness.backend.wait_handle("idle-test").await;
+    s.send_payload(client_frame::Payload::Append(AudioAppend {
+        utterance_generation: 1,
+        pcm: Bytes::from(vec![0u8; PCM_16K_20MS_BYTES]),
+        sample_offset: 0,
+    }))
+    .await;
+    s.send_payload(client_frame::Payload::Commit(CommitUtterance {
+        utterance_generation: 1,
+        item_id: "i1".to_string(),
+        total_samples: PCM_16K_20MS_SAMPLES,
+    }))
+    .await;
+    let _ = s.recv_frame().await.unwrap();
+
+    // Idle timeout must NOT fire while gen 1 is processing.
+    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(harness.driver.accounting().snapshot().open_slots, 1);
+
+    handle
+        .emit(RealtimeBackendEvent::Final(RealtimeFinalEvent {
+            utterance_generation: 1,
+            item_id: "i1".to_string(),
+            text: "ok".to_string(),
+            engine_request_id: "e1".to_string(),
+            submission_ordinal: 1,
+            usage: TranscriptUsage::default(),
+            detected_language: None,
+        }))
+        .await;
+    let _ = s.recv_frame().await.unwrap();
+
+    // Advancing past idle_timeout_ms closes the now-idle session.
+    tokio::time::advance(Duration::from_millis(900)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(harness.driver.accounting().snapshot().open_slots, 1);
+    tokio::time::advance(Duration::from_millis(100)).await;
+    assert!(matches!(
+        s.recv_frame().await.unwrap().payload,
+        Some(server_frame::Payload::Closed(c)) if c.reason == CloseReason::IdleTimeout as i32
+    ));
+    assert!(harness.driver.accounting().snapshot().is_zero());
+}
+
+#[tokio::test]
+async fn offload_runs_blocking_work_off_the_runtime_and_logs_redact_secrets() {
+    let harness = DriverHarness::new(
+        MockBackend::new(default_caps(1)),
+        RealtimeDriverConfig {
+            max_concurrent_preprocess: 1,
+            ..Default::default()
+        },
+    );
+    let mut s = LocalSession::start(&harness.driver);
+    let mut open = open_msg("privacy");
+    open.prompt = Some("SECRET_PROMPT_SENTINEL".to_string());
+    s.send_payload(client_frame::Payload::Open(open)).await;
+    let _ = s.recv_frame().bounded().await.unwrap();
+    let handle = harness.backend.wait_handle("privacy").bounded().await;
+
+    let rt_thread: ThreadId = std::thread::current().id();
+    let worker_thread = handle
+        .offload
+        .run(move || Ok::<_, RealtimeBackendError>(std::thread::current().id()))
+        .bounded()
+        .await
+        .expect("offload");
+    assert_ne!(
+        worker_thread, rt_thread,
+        "preprocessing must run on a Tokio blocking thread"
+    );
+
+    let free_thread =
+        run_blocking(move || Ok::<_, RealtimeBackendError>(std::thread::current().id()))
+            .bounded()
+            .await
+            .expect("run_blocking");
+    assert_ne!(free_thread, rt_thread);
+
+    let open_req = RealtimeOpenRequest {
+        session_id: "privacy".to_string(),
+        protocol_version: 1,
+        model_id: MODEL.to_string(),
+        operation: RealtimeOperation::Transcription,
+        input_format: pcm16k_format(),
+        turn_detection: RealtimeTurnDetection::Manual,
+        dp_rank: 0,
+        language: Some("en".to_string()),
+        prompt: Some("SECRET_PROMPT_SENTINEL".to_string()),
+        include_provisional_partials: false,
+        trace_headers: None,
+        limits: RealtimeSessionLimits::default(),
+        offload: handle.offload.clone(),
+    };
+    let chunk = RealtimeAudioChunk {
+        utterance_generation: 1,
+        pcm: Bytes::from_static(b"RAW_PCM_SECRET_BYTES"),
+        sample_offset: 0,
+        sample_count: 10,
+    };
+    let partial = RealtimePartialEvent {
+        utterance_generation: 1,
+        kind: PartialKind::StableDelta,
+        text: "SECRET_PARTIAL_SENTINEL".to_string(),
+        engine_request_id: "e1".to_string(),
+        submission_ordinal: 1,
+        audio_end_ms: 1,
+        token_count: 1,
+    };
+    let final_ev = RealtimeFinalEvent {
+        utterance_generation: 1,
+        item_id: "i1".to_string(),
+        text: "SECRET_FINAL_SENTINEL".to_string(),
+        engine_request_id: "e1".to_string(),
+        submission_ordinal: 1,
+        usage: TranscriptUsage::default(),
+        detected_language: Some("en".to_string()),
+    };
+    let debug_dump = format!("{open_req:?}\n{chunk:?}\n{partial:?}\n{final_ev:?}");
+    for secret in [
+        "SECRET_PROMPT_SENTINEL",
+        "RAW_PCM_SECRET_BYTES",
+        "SECRET_PARTIAL_SENTINEL",
+        "SECRET_FINAL_SENTINEL",
+    ] {
+        assert!(!debug_dump.contains(secret), "Debug leaked {secret}");
+    }
+
+    let (logs, _guard) = thread_logs(tracing::Level::TRACE);
+    s.send_payload(client_frame::Payload::Append(AudioAppend {
+        utterance_generation: 1,
+        pcm: Bytes::from_static(b"RAW_PCM_SECRET_BYTES"),
+        sample_offset: 0,
+    }))
+    .await;
+    s.send_payload(client_frame::Payload::Commit(CommitUtterance {
+        utterance_generation: 1,
+        item_id: "i1".to_string(),
+        total_samples: 10,
+    }))
+    .await;
+    let _ = s.recv_frame().bounded().await.unwrap();
+    handle.emit(RealtimeBackendEvent::Final(final_ev)).await;
+    let _ = s.recv_frame().bounded().await.unwrap();
+    drop(s);
+    wait_zero(harness.driver.accounting()).await;
+
+    for secret in ["SECRET_PROMPT_SENTINEL", "SECRET_FINAL_SENTINEL", "RAW_PCM"] {
+        assert!(
+            logs.lines_containing(secret).is_empty(),
+            "TRACE logs leaked {secret}"
+        );
+    }
+
+    let scrape = harness.metrics.render(Snapshot {
+        active: 0,
+        state: Some(ServicerState::Serving),
+        realtime: Some(harness.driver.accounting().snapshot()),
+    });
+    assert!(scrape.contains(&format!(
+        "{}_count",
+        names::REALTIME_PREPROCESS_DURATION_SECONDS
+    )));
+}
+
+#[tokio::test(start_paused = true)]
+async fn unary_only_load_stream_omits_realtime_values_and_realtime_stream_wakes_on_transitions() {
+    struct StaticRank {
+        accounting: Option<RealtimeAccounting>,
+    }
+
+    impl RankedLoads for StaticRank {
+        fn rank_ids(&self, ranks: &mut Vec<i32>) {
+            ranks.push(0);
+        }
+
+        fn rank_record(&self, _rank: i32) -> Option<common::EngineLoad> {
+            let mut record = common::EngineLoad::default();
+            if let Some(accounting) = &self.accounting {
+                append_load_values(&mut record.values, &accounting.snapshot());
+            }
+            Some(record)
+        }
+    }
+
+    let mut unary = load_records(
+        Arc::new(StaticRank { accounting: None }),
+        Some(LoadSignal::default()),
+        Cadence::default(),
+    );
+    let unary_batch = unary.next().await.unwrap().unwrap();
+    assert!(unary_batch.load.unwrap().values.is_empty());
+
+    let harness = DriverHarness::new(
+        MockBackend::new(default_caps(2)),
+        RealtimeDriverConfig::default(),
+    );
+    let mut rt_stream = load_records(
+        Arc::new(StaticRank {
+            accounting: Some(harness.driver.accounting().clone()),
+        }),
+        Some(harness.driver.accounting().load_signal().clone()),
+        Cadence::default(),
+    );
+    let initial = rt_stream.next().await.unwrap().unwrap();
+    assert_eq!(find_load_value(&initial, LOAD_VALUE_OPEN_SLOTS), Some(0.0));
+    assert_eq!(initial.load.as_ref().unwrap().running_requests, 0);
+
+    tokio::time::advance(Duration::from_millis(25)).await;
+    let mut s = LocalSession::start(&harness.driver);
+    s.open("ls-1").await;
+    let handle = harness.backend.wait_handle("ls-1").await;
+    let mut latest = rt_stream.next().await.unwrap().unwrap();
+    while find_load_value(&latest, LOAD_VALUE_OPEN_SLOTS) != Some(1.0)
+        || find_load_value(&latest, LOAD_VALUE_PENDING_OPENS) != Some(0.0)
+    {
+        latest = rt_stream.next().await.unwrap().unwrap();
+    }
+    assert_eq!(latest.load.as_ref().unwrap().running_requests, 0);
+
+    s.send_payload(client_frame::Payload::Append(AudioAppend {
+        utterance_generation: 1,
+        pcm: Bytes::from(vec![0u8; PCM_16K_20MS_BYTES]),
+        sample_offset: 0,
+    }))
+    .await;
+    s.send_payload(client_frame::Payload::Commit(CommitUtterance {
+        utterance_generation: 1,
+        item_id: "i1".to_string(),
+        total_samples: PCM_16K_20MS_SAMPLES,
+    }))
+    .await;
+    let _ = s.recv_frame().await.unwrap();
+    loop {
+        let batch = rt_stream.next().await.unwrap().unwrap();
+        if find_load_value(&batch, LOAD_VALUE_PROCESSING_UTTERANCES) == Some(1.0) {
+            assert_eq!(find_load_value(&batch, LOAD_VALUE_BACKLOG_MS), Some(20.0));
+            break;
+        }
+    }
+
+    handle
+        .emit(RealtimeBackendEvent::Final(RealtimeFinalEvent {
+            utterance_generation: 1,
+            item_id: "i1".to_string(),
+            text: "done".to_string(),
+            engine_request_id: "e1".to_string(),
+            submission_ordinal: 1,
+            usage: TranscriptUsage::default(),
+            detected_language: None,
+        }))
+        .await;
+    let _ = s.recv_frame().await.unwrap();
+    loop {
+        let batch = rt_stream.next().await.unwrap().unwrap();
+        if find_load_value(&batch, LOAD_VALUE_PROCESSING_UTTERANCES) == Some(0.0)
+            && find_load_value(&batch, LOAD_VALUE_BACKLOG_MS) == Some(0.0)
+        {
+            break;
+        }
+    }
+    drop(s);
+    loop {
+        let batch = rt_stream.next().await.unwrap().unwrap();
+        if find_load_value(&batch, LOAD_VALUE_OPEN_SLOTS) == Some(0.0) {
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn vllm_servicer_reports_load_stream_without_kv_events_drains_and_stops_cleanly() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let hs = handshake_address(dir.path());
+    let mut svc_cfg = servicer_config(dir.path(), &hs);
+    svc_cfg.metrics_bind_address = Some("127.0.0.1:0".to_string());
+    let backend = MockBackend::new(default_caps(2));
+    backend.auto_final.store(true, Ordering::Release);
+    let server = Arc::new(
+        VllmServicerServer::start_with_realtime(
+            VllmServicerConfig {
+                servicer: svc_cfg,
+                model: VllmModelInfo {
+                    model_path: MODEL.to_string(),
+                    served_model_name: MODEL.to_string(),
+                    // KV events disabled: load_stream must still deliver realtime load updates.
+                    kv_events_endpoint: String::new(),
+                    ..Default::default()
+                },
+                parallel_config: BTreeMap::new(),
+                media_processor: None,
+            },
+            None,
+            RealtimeMount::new(Arc::clone(&backend) as Arc<dyn RealtimeSessionBackend>),
+        )
+        .expect("start vllm with realtime"),
+    );
+
+    let _engine = connect_to_frontend(
+        &hs,
+        EngineId::from_engine_index(0),
+        default_ready_response(),
+    )
+    .bounded()
+    .await
+    .expect("mock engine handshake");
+    wait_until(|| server.engine_ready()).await;
+
+    let channel = grpc_channel(server.address()).await;
+    let mut vllm_client = VllmEngineClient::new(channel);
+    let mut load_stream = vllm_client
+        .subscribe_kv_events(common::SubscribeKvEventsRequest {
+            loads_only: true,
+            ..Default::default()
+        })
+        .bounded()
+        .await
+        .expect("subscribe loads_only")
+        .into_inner();
+    let first = load_stream.message().bounded().await.unwrap().unwrap();
+    assert_eq!(find_load_value(&first, LOAD_VALUE_OPEN_SLOTS), Some(0.0));
+
+    let rt_client = RealtimeClient::connect(&format!("grpc://{}", server.address()))
+        .bounded()
+        .await
+        .expect("rt connect");
+    let OpenOutcome::Opened { mut session, ack } = rt_client
+        .open_session(open_msg("svc-1"), 4)
+        .bounded()
+        .await
+        .expect("open svc-1")
+    else {
+        panic!("expected Opened");
+    };
+    assert_eq!(ack.dp_rank, 0);
+    assert_eq!(server.active_requests(), 0);
+    let info = vllm_client
+        .get_server_info(vllm::GetServerInfoRequest {})
+        .bounded()
+        .await
+        .expect("server info")
+        .into_inner();
+    assert_eq!(
+        info.active_requests, 0,
+        "GetServerInfo.active_requests must exclude idle realtime sessions"
+    );
+
+    loop {
+        let batch = load_stream.message().bounded().await.unwrap().unwrap();
+        if find_load_value(&batch, LOAD_VALUE_OPEN_SLOTS) == Some(1.0)
+            && find_load_value(&batch, LOAD_VALUE_PENDING_OPENS) == Some(0.0)
+        {
+            assert_eq!(batch.load.unwrap().running_requests, 0);
+            break;
+        }
+    }
+
+    let metrics_addr: std::net::SocketAddr = server
+        .metrics_address()
+        .expect("metrics addr")
+        .parse()
+        .expect("socket addr");
+    let (status, body) = http_get(metrics_addr, "/metrics");
+    assert_eq!(status, 200);
+    assert!(body.contains("# HELP smg_servicer_realtime_open_slots "));
+    assert!(body.contains("smg_servicer_realtime_open_slots{"));
+    assert!(
+        !body.contains("svc-1"),
+        "metrics must not include session_id"
+    );
+
+    // Drain rejects new opens with retryable DRAINING while letting svc-1 finish an utterance.
+    server.set_serving(false);
+    let drained = rt_client
+        .open_session(open_msg("svc-rejected"), 4)
+        .bounded()
+        .await
+        .expect("drain rpc");
+    assert!(matches!(
+        drained,
+        OpenOutcome::Rejected(e) if e.code == ErrorCode::Draining as i32 && e.retryable
+    ));
+
+    session
+        .sender
+        .append(1, Bytes::from(vec![0u8; PCM_16K_20MS_BYTES]), 0)
+        .bounded()
+        .await
+        .expect("append");
+    session
+        .sender
+        .commit(1, "i1", PCM_16K_20MS_SAMPLES)
+        .bounded()
+        .await
+        .expect("commit");
+    let _ = session
+        .receiver
+        .next_frame()
+        .bounded()
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        session.receiver.next_frame().bounded().await.unwrap().unwrap().payload,
+        Some(server_frame::Payload::Final(f)) if f.text == "gen-1"
+    ));
+
+    // Also open a raw pre-open stream and verify stop() terminates both open and pending streams.
+    let (_raw_tx, mut raw_rx) = rt_client
+        .open_raw_session(2)
+        .bounded()
+        .await
+        .expect("raw open");
+    wait_until(|| server.realtime_accounting().unwrap().pending_opens == 1).await;
+
+    let stop_server = Arc::clone(&server);
+    let stop_task = tokio::task::spawn_blocking(move || stop_server.stop(Duration::from_secs(5)));
+    let closed_open = session
+        .receiver
+        .next_frame()
+        .bounded()
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        closed_open.payload,
+        Some(server_frame::Payload::Closed(c)) if c.reason == CloseReason::ServerShutdown as i32
+    ));
+    let closed_pending = raw_rx.message().bounded().await.unwrap().unwrap();
+    assert!(matches!(
+        closed_pending.payload,
+        Some(server_frame::Payload::Closed(c)) if c.reason == CloseReason::ServerShutdown as i32
+    ));
+    drop((
+        session,
+        raw_rx,
+        _raw_tx,
+        load_stream,
+        vllm_client,
+        rt_client,
+    ));
+    stop_task.bounded().await.expect("join").expect("stop ok");
+    assert!(server.realtime_accounting().unwrap().is_zero());
+}
+
+#[tokio::test]
+async fn grpc_capabilities_ready_and_open_ack_rank_pin_pass_client_validation() {
+    let mut caps = default_caps(2);
+    caps.data_parallel_size = 2;
+    caps.available_dp_ranks = vec![0, 1];
+    let harness = DriverHarness::new(MockBackend::new(caps), RealtimeDriverConfig::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let driver = harness.driver.clone();
+    #[expect(clippy::disallowed_methods, reason = "aborted at the end of the test")]
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(driver.into_server())
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+    );
+
+    let client = RealtimeClient::connect(&format!("grpc://{addr}"))
+        .bounded()
+        .await
+        .expect("connect");
+    let wire_caps = client.get_capabilities().bounded().await.expect("caps");
+    assert!(wire_caps.supported && wire_caps.ready);
+
+    harness.registry.set_warming(true);
+    assert!(!client.get_capabilities().bounded().await.unwrap().ready);
+    harness.registry.set_warming(false);
+
+    harness.ready.store(false, Ordering::Release);
+    assert!(!client.get_capabilities().bounded().await.unwrap().ready);
+    harness.ready.store(true, Ordering::Release);
+
+    harness.backend.ready.store(false, Ordering::Release);
+    assert!(!client.get_capabilities().bounded().await.unwrap().ready);
+    harness.backend.ready.store(true, Ordering::Release);
+
+    harness.registry.set_accepting(false);
+    assert!(!client.get_capabilities().bounded().await.unwrap().ready);
+    harness.registry.set_accepting(true);
+    assert!(client.get_capabilities().bounded().await.unwrap().ready);
+
+    let mut req = open_msg("pinned-1");
+    req.dp_rank = Some(1);
+    let OpenOutcome::Opened { ack, session } = client
+        .open_session(req, 4)
+        .bounded()
+        .await
+        .expect("strict client OpenAck validation must pass")
+    else {
+        panic!("expected Opened");
+    };
+    assert_eq!(ack.dp_rank, 1);
+    assert_eq!(ack.initial_generation, 1);
+    assert_eq!((ack.active_sessions, ack.max_sessions), (1, 2));
+    drop(session);
+    wait_zero(harness.driver.accounting()).await;
+    server.abort();
+}

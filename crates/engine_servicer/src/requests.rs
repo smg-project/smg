@@ -6,7 +6,7 @@ use std::{
     },
 };
 
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tonic::Status;
 
 /// Why a registered request's stream is being cancelled.
@@ -44,15 +44,47 @@ pub(crate) fn is_warmup_request_id(request_id: &str, nonce: Option<&str>) -> boo
 
 type RegistryEntry = (u64, oneshot::Sender<CancelReason>);
 
-/// The generation tells an id reused after an abort apart from the stream that first registered it.
+/// Why registering a realtime session in [`RequestRegistry`] failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SessionRegisterError {
+    Draining,
+    WarmingUp,
+    Duplicate,
+    Poisoned,
+}
+
 #[derive(Default)]
+struct RegistryTables {
+    requests: HashMap<Arc<str>, RegistryEntry>,
+    /// Long-lived realtime sessions share the drain, warm-up, and shutdown boundaries with unary
+    /// requests without inflating `len()` or `active()` and without colliding with `Abort` ids.
+    sessions: HashMap<Arc<str>, RegistryEntry>,
+}
+
+/// The generation tells an id reused after an abort apart from the stream that first registered it.
 pub(crate) struct RequestRegistry {
-    entries: Mutex<HashMap<Arc<str>, RegistryEntry>>,
+    entries: Mutex<RegistryTables>,
     generation: AtomicU64,
     draining: AtomicBool,
     warming: AtomicBool,
     warmup_nonce: Option<String>,
     active: AtomicUsize,
+    shutdown_epoch: watch::Sender<u64>,
+}
+
+impl Default for RequestRegistry {
+    fn default() -> Self {
+        let (shutdown_epoch, _) = watch::channel(0);
+        Self {
+            entries: Mutex::default(),
+            generation: AtomicU64::new(0),
+            draining: AtomicBool::new(false),
+            warming: AtomicBool::new(false),
+            warmup_nonce: None,
+            active: AtomicUsize::new(0),
+            shutdown_epoch,
+        }
+    }
 }
 
 pub(crate) struct Registration {
@@ -67,12 +99,33 @@ impl Drop for Registration {
         if self.counted {
             self.registry.active.fetch_sub(1, Ordering::AcqRel);
         }
-        if let Ok(mut entries) = self.registry.entries.lock() {
-            if entries
+        if let Ok(mut tables) = self.registry.entries.lock() {
+            if tables
+                .requests
                 .get(&self.request_id)
                 .is_some_and(|(generation, _)| *generation == self.generation)
             {
-                entries.remove(&self.request_id);
+                tables.requests.remove(&self.request_id);
+            }
+        }
+    }
+}
+
+pub(crate) struct SessionRegistration {
+    registry: Arc<RequestRegistry>,
+    session_id: Arc<str>,
+    generation: u64,
+}
+
+impl Drop for SessionRegistration {
+    fn drop(&mut self) {
+        if let Ok(mut tables) = self.registry.entries.lock() {
+            if tables
+                .sessions
+                .get(&self.session_id)
+                .is_some_and(|(generation, _)| *generation == self.generation)
+            {
+                tables.sessions.remove(&self.session_id);
             }
         }
     }
@@ -101,6 +154,47 @@ impl RequestRegistry {
         self.register_as(request_id, false)
     }
 
+    /// Register a long-lived realtime session against the shared drain, warm-up, and shutdown
+    /// boundaries without incrementing unary `active()` or `len()`.
+    pub(crate) fn register_session(
+        self: &Arc<Self>,
+        session_id: &str,
+    ) -> Result<(SessionRegistration, oneshot::Receiver<CancelReason>), SessionRegisterError> {
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let generation = self.generation.fetch_add(1, Ordering::Relaxed);
+        let mut tables = self
+            .entries
+            .lock()
+            .map_err(|_| SessionRegisterError::Poisoned)?;
+        if self.draining.load(Ordering::Acquire) {
+            return Err(SessionRegisterError::Draining);
+        }
+        if self.warming.load(Ordering::Acquire) {
+            return Err(SessionRegisterError::WarmingUp);
+        }
+        if tables.sessions.contains_key(session_id) {
+            return Err(SessionRegisterError::Duplicate);
+        }
+        let session_id: Arc<str> = Arc::from(session_id);
+        tables
+            .sessions
+            .insert(Arc::clone(&session_id), (generation, cancel_tx));
+        drop(tables);
+        Ok((
+            SessionRegistration {
+                registry: Arc::clone(self),
+                session_id,
+                generation,
+            },
+            cancel_rx,
+        ))
+    }
+
+    /// Subscribe to `cancel_all` broadcasts for streams still waiting to receive `OpenSession`.
+    pub(crate) fn shutdown_receiver(&self) -> watch::Receiver<u64> {
+        self.shutdown_epoch.subscribe()
+    }
+
     fn register_as(
         self: &Arc<Self>,
         request_id: &str,
@@ -108,11 +202,11 @@ impl RequestRegistry {
     ) -> Result<(Registration, oneshot::Receiver<CancelReason>), Status> {
         let (cancel_tx, cancel_rx) = oneshot::channel();
         let generation = self.generation.fetch_add(1, Ordering::Relaxed);
-        let mut entries = self
+        let mut tables = self
             .entries
             .lock()
             .map_err(|_| Status::internal("request registry is poisoned"))?;
-        if entries.contains_key(request_id) {
+        if tables.requests.contains_key(request_id) {
             return Err(Status::already_exists(format!(
                 "request {request_id} is already in flight"
             )));
@@ -126,11 +220,13 @@ impl RequestRegistry {
             return Err(Status::unavailable("servicer is warming up"));
         }
         let request_id: Arc<str> = Arc::from(request_id);
-        entries.insert(Arc::clone(&request_id), (generation, cancel_tx));
+        tables
+            .requests
+            .insert(Arc::clone(&request_id), (generation, cancel_tx));
         if counted {
             self.active.fetch_add(1, Ordering::AcqRel);
         }
-        drop(entries);
+        drop(tables);
         Ok((
             Registration {
                 registry: Arc::clone(self),
@@ -171,13 +267,13 @@ impl RequestRegistry {
     }
 
     pub(crate) fn abort(&self, request_ids: &[String]) -> Result<usize, Status> {
-        let mut entries = self
+        let mut tables = self
             .entries
             .lock()
             .map_err(|_| Status::internal("request registry is poisoned"))?;
         let mut found = 0;
         for request_id in request_ids {
-            if let Some((_, cancel)) = entries.remove(request_id.as_str()) {
+            if let Some((_, cancel)) = tables.requests.remove(request_id.as_str()) {
                 let _ = cancel.send(CancelReason::Abort);
                 found += 1;
             }
@@ -186,17 +282,22 @@ impl RequestRegistry {
     }
 
     pub(crate) fn cancel_all(&self) -> Result<(), crate::ServicerError> {
-        let mut entries = crate::lock(&self.entries)?;
-        for (_, (_, cancel)) in entries.drain() {
+        let mut tables = crate::lock(&self.entries)?;
+        for (_, (_, cancel)) in tables.requests.drain() {
             let _ = cancel.send(CancelReason::Shutdown);
         }
+        for (_, (_, cancel)) in tables.sessions.drain() {
+            let _ = cancel.send(CancelReason::Shutdown);
+        }
+        self.shutdown_epoch
+            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
         Ok(())
     }
 
     pub(crate) fn len(&self) -> u32 {
         self.entries
             .lock()
-            .map(|entries| u32::try_from(entries.len()).unwrap_or(u32::MAX))
+            .map(|tables| u32::try_from(tables.requests.len()).unwrap_or(u32::MAX))
             .unwrap_or(0)
     }
 }

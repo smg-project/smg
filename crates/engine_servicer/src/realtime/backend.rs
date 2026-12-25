@@ -1,0 +1,383 @@
+//! Engine-neutral trait boundary between the bounded realtime session driver and per-engine
+//! adapters (vLLM, SGLang).
+//!
+//! `Debug` implementations on [`RealtimeOpenRequest`], [`RealtimeAudioChunk`],
+//! [`RealtimePartialEvent`], and [`RealtimeFinalEvent`] redact prompt text, transcript text, and
+//! raw PCM bytes so caller-side structured logging cannot expose user audio or text.
+
+use std::{collections::BTreeMap, fmt, sync::Arc};
+
+use bytes::Bytes;
+use futures::future::BoxFuture;
+use smg_grpc_client::{
+    realtime::{
+        NativeRealtimeCapabilities, RealtimeAudioFormat, RealtimeOperation, RealtimeSessionLimits,
+        RealtimeTurnDetection,
+    },
+    realtime_proto::{CloseReason, ErrorCode, PartialKind, TranscriptUsage},
+};
+use tokio::sync::{mpsc, Semaphore};
+
+use crate::metrics::ServicerMetrics;
+
+/// Handle for offloading CPU-bound PCM preprocessing (resampling, STFT/mel extraction) onto
+/// Tokio's blocking thread pool so it never stalls the gRPC runtime worker threads.
+#[derive(Clone)]
+pub struct RealtimeOffload {
+    semaphore: Option<Arc<Semaphore>>,
+    metrics: Arc<ServicerMetrics>,
+}
+
+impl fmt::Debug for RealtimeOffload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RealtimeOffload")
+            .field("bounded", &self.semaphore.is_some())
+            .finish()
+    }
+}
+
+impl RealtimeOffload {
+    pub(crate) fn new(max_concurrent: usize, metrics: Arc<ServicerMetrics>) -> Self {
+        Self {
+            semaphore: (max_concurrent > 0).then(|| Arc::new(Semaphore::new(max_concurrent))),
+            metrics,
+        }
+    }
+
+    /// Execute `work` on Tokio's blocking thread pool, honouring `max_concurrent_preprocess` when
+    /// configured and recording execution duration on the servicer's metrics recorder.
+    pub async fn run<F, T, E>(&self, work: F) -> Result<T, RealtimeBackendError>
+    where
+        F: FnOnce() -> Result<T, E> + Send + 'static,
+        T: Send + 'static,
+        E: Into<RealtimeBackendError> + Send + 'static,
+    {
+        let _permit = match &self.semaphore {
+            Some(semaphore) => Some(semaphore.acquire().await.map_err(|_| {
+                RealtimeBackendError::fatal(
+                    ErrorCode::Internal,
+                    "realtime preprocessing pool closed",
+                )
+            })?),
+            None => None,
+        };
+        let started = self.metrics.enabled().then(tokio::time::Instant::now);
+        let result = tokio::task::spawn_blocking(work).await.map_err(|error| {
+            let message = if error.is_panic() {
+                "realtime preprocessing task panicked"
+            } else {
+                "realtime preprocessing task was cancelled"
+            };
+            RealtimeBackendError::fatal(ErrorCode::Internal, message)
+        })?;
+        if let Some(started) = started {
+            self.metrics.realtime_preprocess(started.elapsed());
+        }
+        result.map_err(Into::into)
+    }
+}
+
+/// Execute CPU-bound realtime preprocessing on Tokio's blocking thread pool without an attached
+/// [`RealtimeOffload`] handle.
+pub async fn run_blocking<F, T, E>(work: F) -> Result<T, RealtimeBackendError>
+where
+    F: FnOnce() -> Result<T, E> + Send + 'static,
+    T: Send + 'static,
+    E: Into<RealtimeBackendError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| {
+            let message = if error.is_panic() {
+                "realtime preprocessing task panicked"
+            } else {
+                "realtime preprocessing task was cancelled"
+            };
+            RealtimeBackendError::fatal(ErrorCode::Internal, message)
+        })?
+        .map_err(Into::into)
+}
+
+/// Validated session opening request handed to [`RealtimeSessionBackend::open_session`] after
+/// admission checks, duplicate-ID registration, and atomic slot reservation succeed.
+#[derive(Clone)]
+pub struct RealtimeOpenRequest {
+    pub session_id: String,
+    pub protocol_version: u32,
+    pub model_id: String,
+    pub operation: RealtimeOperation,
+    pub input_format: RealtimeAudioFormat,
+    pub turn_detection: RealtimeTurnDetection,
+    pub dp_rank: u32,
+    pub language: Option<String>,
+    pub prompt: Option<String>,
+    pub include_provisional_partials: bool,
+    pub trace_headers: Option<BTreeMap<String, String>>,
+    pub limits: RealtimeSessionLimits,
+    /// Offload handle for executing CPU-heavy PCM preprocessing off the gRPC runtime.
+    pub offload: RealtimeOffload,
+}
+
+impl fmt::Debug for RealtimeOpenRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RealtimeOpenRequest")
+            .field("session_id", &self.session_id)
+            .field("protocol_version", &self.protocol_version)
+            .field("model_id", &self.model_id)
+            .field("operation", &self.operation)
+            .field("input_format", &self.input_format)
+            .field("turn_detection", &self.turn_detection)
+            .field("dp_rank", &self.dp_rank)
+            .field("has_language", &self.language.is_some())
+            .field("has_prompt", &self.prompt.is_some())
+            .field(
+                "include_provisional_partials",
+                &self.include_provisional_partials,
+            )
+            .field("limits", &self.limits)
+            .finish()
+    }
+}
+
+/// One validated inbound raw PCM chunk passed to [`RealtimeSessionHandle::append_audio`].
+///
+/// The driver has already verified `utterance_generation`, sample-frame alignment,
+/// `sample_offset`, `max_audio_chunk_bytes`, per-session buffer caps, `max_utterance_duration_ms`,
+/// and the worker-wide aggregate audio byte budget.
+#[derive(Clone)]
+pub struct RealtimeAudioChunk {
+    pub utterance_generation: u64,
+    pub pcm: Bytes,
+    pub sample_offset: u64,
+    pub sample_count: u64,
+}
+
+impl fmt::Debug for RealtimeAudioChunk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RealtimeAudioChunk")
+            .field("utterance_generation", &self.utterance_generation)
+            .field("pcm_bytes", &self.pcm.len())
+            .field("sample_offset", &self.sample_offset)
+            .field("sample_count", &self.sample_count)
+            .finish()
+    }
+}
+
+/// Validated finalization request passed to [`RealtimeSessionHandle::commit_utterance`].
+#[derive(Debug, Clone)]
+pub struct RealtimeCommitRequest {
+    pub utterance_generation: u64,
+    pub item_id: String,
+    pub total_samples: u64,
+    pub audio_duration_ms: u32,
+}
+
+/// Incremental transcript update emitted by a backend for one utterance generation.
+///
+/// The driver filters `PROVISIONAL_*` partials when the client did not opt in, drops stale
+/// generations, and assigns strictly consecutive 1-based `partial_seq` numbers per generation.
+#[derive(Clone)]
+pub struct RealtimePartialEvent {
+    pub utterance_generation: u64,
+    pub kind: PartialKind,
+    pub text: String,
+    pub engine_request_id: String,
+    pub submission_ordinal: u64,
+    pub audio_end_ms: u32,
+    pub token_count: u32,
+}
+
+impl fmt::Debug for RealtimePartialEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RealtimePartialEvent")
+            .field("utterance_generation", &self.utterance_generation)
+            .field("kind", &self.kind)
+            .field("text_bytes", &self.text.len())
+            .field("engine_request_id", &self.engine_request_id)
+            .field("submission_ordinal", &self.submission_ordinal)
+            .field("audio_end_ms", &self.audio_end_ms)
+            .field("token_count", &self.token_count)
+            .finish()
+    }
+}
+
+/// Terminal transcript emitted at most once for a committed utterance generation.
+#[derive(Clone)]
+pub struct RealtimeFinalEvent {
+    pub utterance_generation: u64,
+    /// When empty, the driver echoes `CommitUtterance.item_id`.
+    pub item_id: String,
+    pub text: String,
+    pub engine_request_id: String,
+    pub submission_ordinal: u64,
+    /// When `usage.input_audio_ms` is `0`, the driver populates it from the committed duration.
+    pub usage: TranscriptUsage,
+    pub detected_language: Option<String>,
+}
+
+impl fmt::Debug for RealtimeFinalEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RealtimeFinalEvent")
+            .field("utterance_generation", &self.utterance_generation)
+            .field("item_id", &self.item_id)
+            .field("text_bytes", &self.text.len())
+            .field("engine_request_id", &self.engine_request_id)
+            .field("submission_ordinal", &self.submission_ordinal)
+            .field("has_detected_language", &self.detected_language.is_some())
+            .finish()
+    }
+}
+
+/// Structured backend error mapped onto `SessionError`.
+///
+/// Per `realtime.proto`, the driver forces `retryable = false` after `OpenAck` is sent.
+#[derive(Debug, Clone)]
+pub struct RealtimeBackendError {
+    pub code: ErrorCode,
+    pub message: String,
+    pub fatal: bool,
+    pub retryable: bool,
+    pub retry_after_ms: Option<u32>,
+    pub utterance_generation: Option<u64>,
+    pub engine_request_id: String,
+}
+
+impl RealtimeBackendError {
+    #[must_use]
+    pub fn fatal(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            fatal: true,
+            retryable: false,
+            retry_after_ms: None,
+            utterance_generation: None,
+            engine_request_id: String::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn non_fatal(
+        code: ErrorCode,
+        message: impl Into<String>,
+        utterance_generation: Option<u64>,
+    ) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            fatal: false,
+            retryable: false,
+            retry_after_ms: None,
+            utterance_generation,
+            engine_request_id: String::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn pre_open_retryable(
+        code: ErrorCode,
+        message: impl Into<String>,
+        retry_after_ms: u32,
+    ) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            fatal: true,
+            retryable: true,
+            retry_after_ms: Some(retry_after_ms),
+            utterance_generation: None,
+            engine_request_id: String::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_engine_request_id(mut self, engine_request_id: impl Into<String>) -> Self {
+        self.engine_request_id = engine_request_id.into();
+        self
+    }
+
+    #[must_use]
+    pub fn with_utterance_generation(mut self, utterance_generation: u64) -> Self {
+        self.utterance_generation = Some(utterance_generation);
+        self
+    }
+}
+
+/// Asynchronous event emitted by a [`RealtimeSessionHandle`] back to the session driver.
+#[derive(Debug, Clone)]
+pub enum RealtimeBackendEvent {
+    Partial(RealtimePartialEvent),
+    Final(RealtimeFinalEvent),
+    /// Report that the backend dropped or submitted `bytes` and `audio_ms` of previously queued
+    /// PCM for `utterance_generation`. Clamped to the driver's active reservation for that
+    /// generation.
+    AudioConsumed {
+        utterance_generation: u64,
+        bytes: u64,
+        audio_ms: u32,
+    },
+    Error(RealtimeBackendError),
+}
+
+/// Per-session backend handle driven by one `RealtimeDriver` (at most one commit in flight).
+///
+/// Offload CPU-heavy PCM preprocessing via [`RealtimeOpenRequest::offload`] or [`run_blocking`],
+/// keep `clear_utterance`/`cancel_utterance`/`close` non-blocking on the event channel, keep the
+/// `events` sender alive while healthy (drop signals `ENGINE_FAILURE`), and never log PCM or text.
+pub trait RealtimeSessionHandle: Send + Sync + 'static {
+    /// Accept one validated raw PCM chunk for `chunk.utterance_generation`.
+    fn append_audio(
+        &self,
+        chunk: RealtimeAudioChunk,
+    ) -> BoxFuture<'_, Result<(), RealtimeBackendError>>;
+
+    /// Schedule finalization for `request.utterance_generation`.
+    ///
+    /// Returning `Ok(())` lets the driver emit `UtteranceCommitted` before polling subsequent
+    /// backend events (zero or more `Partial`s, then at most one `Final` or `Error`).
+    fn commit_utterance(
+        &self,
+        request: RealtimeCommitRequest,
+    ) -> BoxFuture<'_, Result<(), RealtimeBackendError>>;
+
+    /// Discard uncommitted audio and abort any pending or in-flight work for generations
+    /// `<= utterance_generation`. The driver also fences late backend events for those generations.
+    fn clear_utterance(
+        &self,
+        utterance_generation: u64,
+    ) -> BoxFuture<'_, Result<(), RealtimeBackendError>>;
+
+    /// Abort active or committed work for `utterance_generation` without closing the session.
+    /// The driver also fences late backend events for that generation.
+    fn cancel_utterance(
+        &self,
+        utterance_generation: u64,
+    ) -> BoxFuture<'_, Result<(), RealtimeBackendError>>;
+
+    /// Best-effort hook invoked before the handle is dropped when the session ends.
+    fn close(&self, _reason: CloseReason) -> BoxFuture<'_, ()> {
+        Box::pin(std::future::ready(()))
+    }
+}
+
+/// Engine-neutral factory for bounded native gRPC realtime sessions.
+pub trait RealtimeSessionBackend: Send + Sync + 'static {
+    /// Static capabilities and negotiated limits; validated once when building the driver.
+    fn capabilities(&self) -> NativeRealtimeCapabilities;
+
+    /// Dynamic readiness check consulted on `GetCapabilities` and pre-open admission in addition
+    /// to the servicer's drain, warm-up, and engine-liveness gates.
+    fn is_ready(&self) -> bool {
+        true
+    }
+
+    /// Open one backend session after admission, duplicate-ID registration, and slot reservation.
+    ///
+    /// If the peer disconnects, `setup_timeout_ms` expires, or the servicer stops while pending,
+    /// the driver drops the future and releases the slot and registration automatically.
+    fn open_session(
+        &self,
+        request: RealtimeOpenRequest,
+        events: mpsc::Sender<RealtimeBackendEvent>,
+    ) -> BoxFuture<'_, Result<Arc<dyn RealtimeSessionHandle>, RealtimeBackendError>>;
+}
