@@ -27,6 +27,7 @@ mod grpc_worker_restart_test;
 mod kimi_k3_tool_choice_none;
 mod media_fault_breaker_test;
 mod python_chat_renderer;
+mod realtime_ws_test;
 mod response_template_test;
 mod return_prompt_text_test;
 mod tenant_rate_limiting_grpc_test;

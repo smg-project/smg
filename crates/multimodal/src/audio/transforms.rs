@@ -348,32 +348,19 @@ pub(super) fn ensure_resampled_within_cap(
     Ok(resampled)
 }
 
-/// Resamples `samples` into `output`, clearing prior elements and reusing its capacity.
-pub(super) fn bandlimited_resample_into(
-    samples: &[f32],
+struct SingleKernelSpec {
+    kernel: Arc<PolyphaseKernel<f32>>,
+    orig_freq: usize,
+    new_freq: usize,
+    width: usize,
+}
+
+fn get_or_build_single_kernel(
     src_sample_rate: usize,
     dst_sample_rate: usize,
-    output: &mut Vec<f32>,
-) -> Result<(), TransformError> {
+) -> Result<SingleKernelSpec, TransformError> {
     const LOWPASS_FILTER_WIDTH: f32 = 6.0;
     const ROLLOFF: f32 = 0.99;
-
-    output.clear();
-    if src_sample_rate == 0 || dst_sample_rate == 0 {
-        return Err(TransformError::ShapeError(
-            "audio resampling rates must be positive".to_string(),
-        ));
-    }
-    if samples.is_empty() || src_sample_rate == dst_sample_rate {
-        if output.capacity() < samples.len() {
-            output
-                .try_reserve_exact(samples.len())
-                .map_err(|error| reserve_refused("failed to allocate resampled audio", error))?;
-        }
-        output.extend_from_slice(samples);
-        return Ok(());
-    }
-    let target_len = ensure_resampled_within_cap(samples.len(), src_sample_rate, dst_sample_rate)?;
 
     let gcd = greatest_common_divisor(src_sample_rate, dst_sample_rate);
     let orig_freq = src_sample_rate / gcd;
@@ -394,8 +381,6 @@ pub(super) fn bandlimited_resample_into(
             |phase, kernel_index| {
                 let idx = (kernel_index as f32 - width as f32) / orig_freq_f32;
                 let t = (idx - phase as f32 / new_freq_f32) * base_freq;
-                // Clamping `t` to `LOWPASS_FILTER_WIDTH` keeps dead end taps non-zero:
-                // `(PI_F32 / 2.0).cos().powi(2)` is 1.9e-15 in `f32`.
                 if t.abs() < LOWPASS_FILTER_WIDTH {
                     let window = (t * PI_F32 / LOWPASS_FILTER_WIDTH / 2.0).cos().powi(2);
                     let radians = t * PI_F32;
@@ -411,6 +396,243 @@ pub(super) fn bandlimited_resample_into(
             },
         )
     })?;
+    Ok(SingleKernelSpec {
+        kernel,
+        orig_freq,
+        new_freq,
+        width,
+    })
+}
+
+/// Stateful streaming resampler reusing the cached Hann-windowed sinc polyphase kernel.
+pub struct StreamingPolyphaseResampler {
+    kernel: Option<Arc<PolyphaseKernel<f32>>>,
+    src_sample_rate: usize,
+    dst_sample_rate: usize,
+    orig_freq: usize,
+    new_freq: usize,
+    width: usize,
+    buf: Vec<f32>,
+    total_in_samples: usize,
+    emitted_out_samples: usize,
+}
+
+impl StreamingPolyphaseResampler {
+    pub fn new(src_sample_rate: usize, dst_sample_rate: usize) -> Result<Self, TransformError> {
+        if src_sample_rate == 0 || dst_sample_rate == 0 {
+            return Err(TransformError::ShapeError(
+                "audio resampling rates must be positive".to_string(),
+            ));
+        }
+        if src_sample_rate == dst_sample_rate {
+            return Ok(Self {
+                kernel: None,
+                src_sample_rate,
+                dst_sample_rate,
+                orig_freq: 1,
+                new_freq: 1,
+                width: 0,
+                buf: Vec::new(),
+                total_in_samples: 0,
+                emitted_out_samples: 0,
+            });
+        }
+        let SingleKernelSpec {
+            kernel,
+            orig_freq,
+            new_freq,
+            width,
+        } = get_or_build_single_kernel(src_sample_rate, dst_sample_rate)?;
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(kernel.kernel_len).map_err(|error| {
+            reserve_refused("failed to allocate streaming resample buffer", error)
+        })?;
+        buf.resize(width, 0.0);
+        Ok(Self {
+            kernel: Some(kernel),
+            src_sample_rate,
+            dst_sample_rate,
+            orig_freq,
+            new_freq,
+            width,
+            buf,
+            total_in_samples: 0,
+            emitted_out_samples: 0,
+        })
+    }
+
+    pub fn push(&mut self, input: &[f32], output: &mut Vec<f32>) -> Result<(), TransformError> {
+        if input.is_empty() {
+            return Ok(());
+        }
+        let next_total = self
+            .total_in_samples
+            .checked_add(input.len())
+            .ok_or_else(|| {
+                TransformError::ShapeError("resample input sample count overflow".into())
+            })?;
+        let Some(kernel) = &self.kernel else {
+            output
+                .try_reserve(input.len())
+                .map_err(|error| reserve_refused("failed to allocate resampled audio", error))?;
+            output.extend_from_slice(input);
+            self.total_in_samples = next_total;
+            self.emitted_out_samples = next_total;
+            return Ok(());
+        };
+        self.buf
+            .try_reserve(input.len())
+            .map_err(|error| reserve_refused("failed to grow streaming resample buffer", error))?;
+        self.buf.extend_from_slice(input);
+        self.total_in_samples = next_total;
+        if self.buf.len() >= kernel.kernel_len {
+            let blocks = (self.buf.len() - kernel.kernel_len) / self.orig_freq + 1;
+            let emit = blocks.checked_mul(self.new_freq).ok_or_else(|| {
+                TransformError::ShapeError("resampled output length overflow".into())
+            })?;
+            output
+                .try_reserve(emit)
+                .map_err(|error| reserve_refused("failed to allocate resampled audio", error))?;
+            convolve_streaming_blocks(kernel, self.orig_freq, &self.buf, blocks, emit, output);
+            self.emitted_out_samples += emit;
+            self.buf.drain(..blocks * self.orig_freq);
+        }
+        Ok(())
+    }
+
+    pub fn flush(&mut self, output: &mut Vec<f32>) -> Result<(), TransformError> {
+        if self.total_in_samples == 0 || self.kernel.is_none() {
+            self.reset();
+            return Ok(());
+        }
+        let target_len = resampled_len(
+            self.total_in_samples,
+            self.src_sample_rate,
+            self.dst_sample_rate,
+        )?;
+        let remaining_out = target_len.saturating_sub(self.emitted_out_samples);
+        if remaining_out > 0 {
+            if let Some(kernel) = &self.kernel {
+                let remaining_blocks = remaining_out.div_ceil(self.new_freq);
+                let needed = (remaining_blocks - 1)
+                    .checked_mul(self.orig_freq)
+                    .and_then(|value| value.checked_add(kernel.kernel_len))
+                    .ok_or_else(|| {
+                        TransformError::ShapeError("padded resample input size overflow".into())
+                    })?;
+                if self.buf.len() < needed {
+                    self.buf
+                        .try_reserve(needed - self.buf.len())
+                        .map_err(|error| {
+                            reserve_refused("failed to pad streaming resample buffer", error)
+                        })?;
+                    self.buf.resize(needed, 0.0);
+                }
+                output.try_reserve(remaining_out).map_err(|error| {
+                    reserve_refused("failed to allocate resampled audio", error)
+                })?;
+                convolve_streaming_blocks(
+                    kernel,
+                    self.orig_freq,
+                    &self.buf,
+                    remaining_blocks,
+                    remaining_out,
+                    output,
+                );
+            }
+        }
+        self.reset();
+        Ok(())
+    }
+
+    pub fn reset(&mut self) {
+        self.buf.clear();
+        self.buf.resize(self.width, 0.0);
+        self.total_in_samples = 0;
+        self.emitted_out_samples = 0;
+    }
+
+    #[must_use]
+    pub fn total_input_samples(&self) -> usize {
+        self.total_in_samples
+    }
+
+    #[must_use]
+    pub fn has_buffered(&self) -> bool {
+        self.total_in_samples > 0
+    }
+
+    pub fn expected_output_len(&self, total_input_samples: usize) -> Result<usize, TransformError> {
+        resampled_len(
+            total_input_samples,
+            self.src_sample_rate,
+            self.dst_sample_rate,
+        )
+    }
+}
+
+fn convolve_streaming_blocks(
+    kernel: &PolyphaseKernel<f32>,
+    orig_freq: usize,
+    buf: &[f32],
+    blocks: usize,
+    max_emit: usize,
+    output: &mut Vec<f32>,
+) {
+    let mut emitted = 0;
+    'blocks: for block in 0..blocks {
+        let start = block * orig_freq;
+        let window = &buf[start..start + kernel.kernel_len];
+        for span in &kernel.phases {
+            if emitted == max_emit {
+                break 'blocks;
+            }
+            let (ts, wo, len) = (
+                span.tap_start as usize,
+                span.window_offset as usize,
+                span.unpacked_len(),
+            );
+            let mut value = 0.0_f32;
+            for (&coefficient, &sample) in
+                kernel.taps[ts..ts + len].iter().zip(&window[wo..wo + len])
+            {
+                value = sample.mul_add(coefficient, value);
+            }
+            output.push(value);
+            emitted += 1;
+        }
+    }
+}
+
+/// Resamples `samples` into `output`, clearing prior elements and reusing its capacity.
+pub(super) fn bandlimited_resample_into(
+    samples: &[f32],
+    src_sample_rate: usize,
+    dst_sample_rate: usize,
+    output: &mut Vec<f32>,
+) -> Result<(), TransformError> {
+    output.clear();
+    if src_sample_rate == 0 || dst_sample_rate == 0 {
+        return Err(TransformError::ShapeError(
+            "audio resampling rates must be positive".to_string(),
+        ));
+    }
+    if samples.is_empty() || src_sample_rate == dst_sample_rate {
+        if output.capacity() < samples.len() {
+            output
+                .try_reserve_exact(samples.len())
+                .map_err(|error| reserve_refused("failed to allocate resampled audio", error))?;
+        }
+        output.extend_from_slice(samples);
+        return Ok(());
+    }
+    let target_len = ensure_resampled_within_cap(samples.len(), src_sample_rate, dst_sample_rate)?;
+    let SingleKernelSpec {
+        kernel,
+        orig_freq,
+        width,
+        ..
+    } = get_or_build_single_kernel(src_sample_rate, dst_sample_rate)?;
 
     if output.capacity() < target_len {
         output
@@ -6839,5 +7061,46 @@ mod tests {
         let strands = [0.0_f32; 23];
         // orig_freq=3, strand=2 < 3, max_shift+width=8 <= 8; only len (23 == 24) fails.
         let _ = super::assert_strand_bounds((&strands, 8, 3), 10, (2, 1), 4);
+    }
+
+    #[test]
+    fn streaming_resampler_matches_batch_bits_across_chunk_sizes_and_resets() {
+        use super::StreamingPolyphaseResampler;
+
+        assert!(StreamingPolyphaseResampler::new(0, 16_000).is_err());
+        assert!(StreamingPolyphaseResampler::new(24_000, 0).is_err());
+
+        for (src, dst) in [
+            (24_000, 16_000),
+            (16_000, 24_000),
+            (48_000, 16_000),
+            (16_000, 16_000),
+        ] {
+            let mut resampler = StreamingPolyphaseResampler::new(src, dst).expect("valid rates");
+            for total in [0_usize, 1, 2, 3, 23, 100, 480, 1_001, 2_400] {
+                let signal: Vec<f32> = (0..total)
+                    .map(|i| ((i as f32) * 0.13).sin() * 0.7 + ((i as f32) * 0.029).cos() * 0.25)
+                    .collect();
+                let expected = bandlimited_resample(&signal, src, dst).expect("batch resample");
+                for chunk in [1_usize, 2, 3, 5, 17, 480, 2_400] {
+                    resampler.push(&[0.5, -0.5, 0.25], &mut Vec::new()).unwrap();
+                    assert!(resampler.has_buffered());
+                    resampler.reset();
+                    assert!(!resampler.has_buffered());
+                    let mut actual = Vec::new();
+                    for part in signal.chunks(chunk) {
+                        resampler.push(part, &mut actual).unwrap();
+                    }
+                    resampler.flush(&mut actual).unwrap();
+                    assert!(!resampler.has_buffered());
+                    let actual_bits: Vec<u32> = actual.iter().map(|v| v.to_bits()).collect();
+                    let expected_bits: Vec<u32> = expected.iter().map(|v| v.to_bits()).collect();
+                    assert_eq!(
+                        actual_bits, expected_bits,
+                        "mismatch for {src}->{dst} len={total} chunk={chunk}"
+                    );
+                }
+            }
+        }
     }
 }

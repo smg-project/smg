@@ -1,0 +1,556 @@
+//! Shared placement boundary and query helpers for native gRPC Realtime sessions.
+
+use std::{
+    borrow::Cow,
+    fmt,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    },
+};
+
+use async_trait::async_trait;
+use axum::{
+    http::{header::RETRY_AFTER, HeaderMap, HeaderValue, StatusCode},
+    response::Response,
+};
+use openai_protocol::{realtime_events::RealtimeError, UNKNOWN_MODEL_ID};
+use parking_lot::Mutex;
+use serde::Deserialize;
+use smg_grpc_client::RealtimeClient;
+use smg_worker::{
+    identity::basic::{ConnectionMode, Worker, WorkerLoadGuard},
+    realtime::{NativeRealtimeCapabilities, RealtimeOperation, RealtimeTurnDetection},
+};
+
+use crate::{
+    middleware::TenantRequestMeta,
+    observability::otel_trace::OtelTraceInjector,
+    routers::{
+        common::{
+            overload,
+            snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
+        },
+        error::{self, error_type_for_status},
+        grpc::backend_client::{get_backend_client, BackendClient},
+    },
+};
+
+/// Required `intent` query value for deferred-model transcription sessions.
+pub const REALTIME_INTENT_TRANSCRIPTION: &str = "transcription";
+
+/// Query parameters accepted by `GET /v1/realtime`.
+#[derive(Debug, Default, Deserialize)]
+pub struct RealtimeWsQueryParams {
+    pub model: Option<String>,
+    pub intent: Option<String>,
+}
+
+/// Allowed `Origin` header values forwarded to native Realtime WebSocket handlers.
+#[derive(Clone, Debug, Default)]
+pub struct RealtimeAllowedOrigins(pub Arc<[String]>);
+
+/// Parse and validate an optional `intent` query value (`None` or `"transcription"`).
+pub fn parse_realtime_ws_intent(raw: Option<&str>) -> Result<Option<&'static str>, String> {
+    let Some(value) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    if value == REALTIME_INTENT_TRANSCRIPTION {
+        Ok(Some(REALTIME_INTENT_TRANSCRIPTION))
+    } else {
+        Err(format!(
+            "Unsupported intent '{value}'; only '{REALTIME_INTENT_TRANSCRIPTION}' is supported"
+        ))
+    }
+}
+
+/// Extract and validate `intent` directly from a URI query string.
+pub fn intent_from_query(query: Option<&str>) -> Result<Option<&'static str>, String> {
+    let Some(query) = query else {
+        return Ok(None);
+    };
+    let mut found = None;
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        if key == "intent" {
+            if found.is_some() {
+                return Err("Duplicate 'intent' query parameter".to_string());
+            }
+            found = Some(value.into_owned());
+        }
+    }
+    parse_realtime_ws_intent(found.as_deref())
+}
+
+/// Terminal outcome reported at most once when a native Realtime session lease ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RealtimeLeaseOutcome {
+    Completed,
+    Cancelled,
+    PreOpenRefused {
+        retryable: bool,
+        retry_after_ms: Option<u32>,
+    },
+    Failed {
+        status_code: u16,
+    },
+}
+
+/// Typed placement failure convertible to either a pre-upgrade HTTP reply or a WS error event.
+#[derive(Debug, Clone)]
+pub struct NativeRealtimePlaceError {
+    pub status: StatusCode,
+    pub code: Cow<'static, str>,
+    pub message: String,
+    pub retry_after_ms: Option<u32>,
+    pub retryable: bool,
+}
+
+impl NativeRealtimePlaceError {
+    pub fn model_not_found(model: &str) -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            code: Cow::Borrowed("model_not_found"),
+            message: format!("No worker available for model '{model}'"),
+            retry_after_ms: None,
+            retryable: false,
+        }
+    }
+
+    pub fn unsupported(code: impl Into<Cow<'static, str>>, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::NOT_IMPLEMENTED,
+            code: code.into(),
+            message: message.into(),
+            retry_after_ms: None,
+            retryable: false,
+        }
+    }
+
+    pub fn bad_request(code: impl Into<Cow<'static, str>>, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            code: code.into(),
+            message: message.into(),
+            retry_after_ms: None,
+            retryable: false,
+        }
+    }
+
+    pub fn no_available_workers(message: impl Into<String>, retry_after_ms: Option<u32>) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code: Cow::Borrowed("no_available_workers"),
+            message: message.into(),
+            retry_after_ms: retry_after_ms.or(Some(1_000)),
+            retryable: true,
+        }
+    }
+
+    pub fn capacity_exhausted(message: impl Into<String>, retry_after_ms: Option<u32>) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code: Cow::Borrowed("capacity_exhausted"),
+            message: message.into(),
+            retry_after_ms: retry_after_ms.or(Some(1_000)),
+            retryable: true,
+        }
+    }
+
+    pub fn rate_limited(
+        code: impl Into<Cow<'static, str>>,
+        message: impl Into<String>,
+        retry_after_ms: Option<u32>,
+    ) -> Self {
+        Self {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            code: code.into(),
+            message: message.into(),
+            retry_after_ms: retry_after_ms.or(Some(1_000)),
+            retryable: true,
+        }
+    }
+
+    pub fn unavailable(
+        code: impl Into<Cow<'static, str>>,
+        message: impl Into<String>,
+        retry_after_ms: Option<u32>,
+        retryable: bool,
+    ) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code: code.into(),
+            message: message.into(),
+            retry_after_ms,
+            retryable,
+        }
+    }
+
+    pub fn bad_gateway(code: impl Into<Cow<'static, str>>, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_GATEWAY,
+            code: code.into(),
+            message: message.into(),
+            retry_after_ms: None,
+            retryable: false,
+        }
+    }
+
+    pub fn gateway_timeout(code: impl Into<Cow<'static, str>>, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::GATEWAY_TIMEOUT,
+            code: code.into(),
+            message: message.into(),
+            retry_after_ms: None,
+            retryable: false,
+        }
+    }
+
+    pub fn internal(code: impl Into<Cow<'static, str>>, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            code: code.into(),
+            message: message.into(),
+            retry_after_ms: None,
+            retryable: false,
+        }
+    }
+
+    #[must_use]
+    pub fn retry_after_secs(&self) -> Option<u32> {
+        self.retry_after_ms.map(|ms| ms.div_ceil(1_000).max(1))
+    }
+
+    pub fn into_http_response(self) -> Response {
+        let retry_after = self.retry_after_secs();
+        let mut response = error::create_error(self.status, self.code, self.message);
+        if let Some(secs) = retry_after {
+            response
+                .headers_mut()
+                .insert(RETRY_AFTER, HeaderValue::from(secs));
+        }
+        response
+    }
+
+    #[must_use]
+    pub fn to_realtime_error(&self, event_id: Option<String>) -> RealtimeError {
+        RealtimeError {
+            message: self.message.clone(),
+            r#type: error_type_for_status(self.status).to_string(),
+            code: Some(self.code.to_string()),
+            event_id,
+            param: None,
+        }
+    }
+
+    #[must_use]
+    pub fn ws_close_code(&self) -> u16 {
+        match self.status {
+            StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => 1013,
+            StatusCode::BAD_REQUEST
+            | StatusCode::NOT_FOUND
+            | StatusCode::FORBIDDEN
+            | StatusCode::UNAUTHORIZED
+            | StatusCode::NOT_IMPLEMENTED => 1008,
+            _ => 1011,
+        }
+    }
+}
+
+/// Request parameters for acquiring one native gRPC Realtime worker placement and lease.
+pub struct NativeRealtimePlaceRequest<'a> {
+    pub model_id: &'a str,
+    pub operation: RealtimeOperation,
+    pub protocol_version: u32,
+    pub headers: Option<&'a HeaderMap>,
+    pub caller: Option<&'a TenantRequestMeta>,
+    pub excluded_workers: &'a [String],
+    pub session_id: &'a str,
+}
+
+/// One active placement and lease for a single native gRPC Realtime session.
+///
+/// Dropping MUST release the worker load hold, slot reservation, and controller lease exactly
+/// once even if [`Self::finish`] is never called.
+pub trait NativeRealtimeLease: Send + Sync + fmt::Debug + 'static {
+    /// Exact worker URL (including `@rank` if DP-aware) matching `excluded_workers` on retry.
+    fn worker_id(&self) -> &str;
+    fn redacted_worker_url(&self) -> &str;
+    fn canonical_model_id(&self) -> &str;
+    fn capabilities(&self) -> &NativeRealtimeCapabilities;
+    fn dp_rank(&self) -> Option<u32>;
+    fn client(&self) -> &RealtimeClient;
+    fn mark_opening(&mut self) {}
+    fn mark_opened(&mut self, _accepted_dp_rank: u32) {}
+    fn begin_processing(&self) -> Option<Box<dyn Send + Sync>> {
+        None
+    }
+    fn finish(self: Box<Self>, outcome: RealtimeLeaseOutcome);
+}
+
+/// Strategy for acquiring one native gRPC Realtime placement and lease.
+#[async_trait]
+pub trait NativeRealtimePlacer: Send + Sync + fmt::Debug + 'static {
+    fn supports_deferred_transcription(&self) -> bool;
+    fn resolve_model_id(&self, model_id: &str) -> String {
+        model_id.to_string()
+    }
+    async fn place(
+        &self,
+        req: &NativeRealtimePlaceRequest<'_>,
+    ) -> Result<Box<dyn NativeRealtimeLease>, NativeRealtimePlaceError>;
+}
+
+/// Classic registry-backed placer selecting the least-loaded eligible native gRPC worker.
+pub struct RegistryNativeRealtimePlacer {
+    worker_registry: Arc<WorkerRegistry>,
+    tie_break: AtomicUsize,
+}
+
+impl fmt::Debug for RegistryNativeRealtimePlacer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RegistryNativeRealtimePlacer").finish()
+    }
+}
+
+impl RegistryNativeRealtimePlacer {
+    pub fn new(worker_registry: Arc<WorkerRegistry>) -> Self {
+        Self {
+            worker_registry,
+            tie_break: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[async_trait]
+impl NativeRealtimePlacer for RegistryNativeRealtimePlacer {
+    fn supports_deferred_transcription(&self) -> bool {
+        let fleet = self.worker_registry.global_generation();
+        fleet
+            .routing()
+            .pool(RoutingPool::GrpcPipelineRegular)
+            .iter()
+            .any(|worker| worker.is_native_realtime_capable())
+    }
+
+    fn resolve_model_id(&self, model_id: &str) -> String {
+        self.worker_registry
+            .resolve_model_alias(model_id)
+            .as_deref()
+            .unwrap_or(model_id)
+            .to_string()
+    }
+
+    async fn place(
+        &self,
+        req: &NativeRealtimePlaceRequest<'_>,
+    ) -> Result<Box<dyn NativeRealtimeLease>, NativeRealtimePlaceError> {
+        if req.model_id == UNKNOWN_MODEL_ID {
+            return Err(NativeRealtimePlaceError::model_not_found(req.model_id));
+        }
+        let canonical = self.resolve_model_id(req.model_id);
+        if canonical == UNKNOWN_MODEL_ID {
+            return Err(NativeRealtimePlaceError::model_not_found(req.model_id));
+        }
+        let snapshot = self.worker_registry.get_routing_snapshot(&canonical);
+        let pool = snapshot.pool(RoutingPool::GrpcPipelineRegular);
+        let shed_enabled = self.worker_registry.overload_shed_enabled();
+
+        let mut saw_native = false;
+        let mut saw_at_capacity = false;
+        let mut saw_overloaded = false;
+        let mut candidates: Vec<(Arc<dyn Worker>, NativeRealtimeCapabilities, usize)> = Vec::new();
+
+        for worker in pool.iter() {
+            if worker.connection_mode() != &ConnectionMode::Grpc {
+                continue;
+            }
+            if !worker.is_native_realtime_capable() {
+                continue;
+            }
+            let Some(caps) = worker.native_realtime_capabilities() else {
+                continue;
+            };
+            if !caps.supports_version(req.protocol_version)
+                || !caps.operations.contains(&req.operation)
+                || !caps
+                    .supported_turn_detection
+                    .contains(&RealtimeTurnDetection::Manual)
+            {
+                continue;
+            }
+            saw_native = true;
+            if req.excluded_workers.iter().any(|id| id == worker.url()) {
+                continue;
+            }
+            if !worker.is_healthy() {
+                continue;
+            }
+            if overload::shed_if_worker_overloaded(worker.as_ref(), &canonical, shed_enabled)
+                .is_some()
+            {
+                saw_overloaded = true;
+                continue;
+            }
+            let load = worker.load();
+            if load >= caps.max_sessions as usize {
+                saw_at_capacity = true;
+                continue;
+            }
+            candidates.push((Arc::clone(worker), caps.clone(), load));
+        }
+
+        if candidates.is_empty() {
+            if !saw_native {
+                return Err(if pool.is_empty() {
+                    NativeRealtimePlaceError::model_not_found(req.model_id)
+                } else {
+                    NativeRealtimePlaceError::unsupported(
+                        "realtime_native_not_supported",
+                        format!(
+                            "Model '{canonical}' has no regular gRPC worker supporting native Realtime v{}",
+                            req.protocol_version
+                        ),
+                    )
+                });
+            }
+            if saw_at_capacity {
+                return Err(NativeRealtimePlaceError::capacity_exhausted(
+                    "All native Realtime workers are at session capacity",
+                    Some(1_000),
+                ));
+            }
+            if saw_overloaded {
+                return Err(NativeRealtimePlaceError::unavailable(
+                    error::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE,
+                    "All native Realtime workers are overloaded",
+                    Some(1_000),
+                    true,
+                ));
+            }
+            return Err(NativeRealtimePlaceError::no_available_workers(
+                "No healthy native Realtime worker is available",
+                Some(1_000),
+            ));
+        }
+
+        let start = self.tie_break.fetch_add(1, Ordering::Relaxed) % candidates.len();
+        let chosen_idx = (0..candidates.len())
+            .map(|offset| (start + offset) % candidates.len())
+            .min_by_key(|&idx| candidates[idx].2)
+            .unwrap_or(0);
+        let (worker, capabilities, _) = candidates.swap_remove(chosen_idx);
+        let guard = WorkerLoadGuard::with_key(Arc::clone(&worker), None);
+
+        let backend = get_backend_client(worker.as_ref())
+            .await
+            .map_err(|err| {
+                NativeRealtimePlaceError::unavailable(
+                    "worker_connection_failed",
+                    format!("Failed to connect to worker: {err}"),
+                    Some(1_000),
+                    true,
+                )
+            })?
+            .ok_or_else(|| {
+                NativeRealtimePlaceError::unavailable(
+                    "worker_connection_failed",
+                    "Selected worker has no backend client",
+                    Some(1_000),
+                    true,
+                )
+            })?;
+        let client = match backend.as_ref() {
+            BackendClient::Grpc(grpc) => {
+                RealtimeClient::from_channel(grpc.channel().clone(), Arc::new(OtelTraceInjector))
+            }
+            BackendClient::Zmq(_) => {
+                return Err(NativeRealtimePlaceError::unsupported(
+                    "realtime_native_not_supported",
+                    "Selected worker uses direct ZMQ instead of native gRPC Realtime",
+                ));
+            }
+        };
+
+        Ok(Box::new(RegistryRealtimeLease {
+            worker_id: worker.url().to_string(),
+            redacted_url: worker.redacted_url().to_owned(),
+            worker,
+            guard: Mutex::new(Some(guard)),
+            released: AtomicBool::new(false),
+            canonical_model_id: canonical,
+            capabilities,
+            client,
+        }))
+    }
+}
+
+struct RegistryRealtimeLease {
+    worker: Arc<dyn Worker>,
+    worker_id: String,
+    redacted_url: String,
+    guard: Mutex<Option<WorkerLoadGuard>>,
+    released: AtomicBool,
+    canonical_model_id: String,
+    capabilities: NativeRealtimeCapabilities,
+    client: RealtimeClient,
+}
+
+impl fmt::Debug for RegistryRealtimeLease {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RegistryRealtimeLease")
+            .field("worker_url", &self.redacted_url)
+            .field("model", &self.canonical_model_id)
+            .finish()
+    }
+}
+
+impl RegistryRealtimeLease {
+    fn release_once(&self, outcome: RealtimeLeaseOutcome) {
+        if self.released.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let guard = self.guard.lock().take();
+        match outcome {
+            RealtimeLeaseOutcome::Completed => self.worker.record_outcome(200),
+            RealtimeLeaseOutcome::Failed { status_code } => self.worker.record_outcome(status_code),
+            RealtimeLeaseOutcome::Cancelled | RealtimeLeaseOutcome::PreOpenRefused { .. } => {}
+        }
+        drop(guard);
+    }
+}
+
+impl Drop for RegistryRealtimeLease {
+    fn drop(&mut self) {
+        self.release_once(RealtimeLeaseOutcome::Cancelled);
+    }
+}
+
+impl NativeRealtimeLease for RegistryRealtimeLease {
+    fn worker_id(&self) -> &str {
+        &self.worker_id
+    }
+
+    fn redacted_worker_url(&self) -> &str {
+        &self.redacted_url
+    }
+
+    fn canonical_model_id(&self) -> &str {
+        &self.canonical_model_id
+    }
+
+    fn capabilities(&self) -> &NativeRealtimeCapabilities {
+        &self.capabilities
+    }
+
+    fn dp_rank(&self) -> Option<u32> {
+        None
+    }
+
+    fn client(&self) -> &RealtimeClient {
+        &self.client
+    }
+
+    fn finish(self: Box<Self>, outcome: RealtimeLeaseOutcome) {
+        self.release_once(outcome);
+    }
+}
