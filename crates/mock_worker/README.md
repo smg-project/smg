@@ -329,7 +329,11 @@ scripted answer reports `prefill_stats` on its first output by the same rule:
 `num_prompt_tokens` from `"prompt_tokens"` or the request prompt,
 `num_cached_tokens` from `"cached_tokens"`, and `num_computed_tokens` as the
 saturating difference (or `0` when it has no output tokens and finishes with
-`abort` or `error`).
+`abort` or `error`). A realistic ZMQ rank (including a prefill rank under
+`--prefill-engine true`) keys its prefix cache by the request's `cache_salt` as
+opaque bytes and stamps it on stored KV events; no salt and an empty salt share
+the unsalted cache, and `POST /admin/truth/{worker}` queries the unsalted
+cache.
 `--zmq-step-ms <ms>` has the ranks send an engine's steps: one message per
 period carrying the next token of every running request (a request that
 produced faster than the period waits its turn, one output per step), instead
@@ -611,7 +615,12 @@ compatibility and pre-bind KV-event sockets before registering or sending READY.
 - Payload: vLLM's `EventBatch`, `[ts, events, data_parallel_rank]`; events are
   tagged maps in vLLM's field order with its `omit_defaults`: `BlockStored`
   (`type`, `block_hashes`, `parent_block_hash`, `token_ids`, `block_size`,
-  `lora_id`, `medium: "GPU"`, `lora_name`, `group_idx`,
+  `lora_id`, `medium: "GPU"`, `lora_name`, `extra_keys` when any block carries
+  extra keys (on a salted request, sequence block 0 alone carries `[salt]` as
+  its extra key and later blocks in that store carry `nil`; stores without
+  sequence block 0 omit `extra_keys`, so the relay takes a child store's salt
+  from its parent and forwards a parentless store without block 0 unsalted),
+  `group_idx`,
   `kv_cache_spec_kind` and, for a window group, `kv_cache_spec_sliding_window`;
   one store per cache group of `--kv-cache-groups`, a sparse group's store
   carrying the step's whole `token_ids` span while its `block_hashes` name
@@ -629,6 +638,7 @@ compatibility and pre-bind KV-event sockets before registering or sending READY.
 `--kv-events-wire sglang` speaks SGLang's publisher instead: signed 64-bit
 hashes (SGLang takes the first eight digest bytes signed), `BlockStored` with
 only `block_hashes`, `parent_block_hash`, `token_ids`, `block_size`, `lora_id`
+and, when salted, `cache_salt`
 (one per radix node: here one per contiguous run a request completed),
 `BlockRemoved` with one node's hashes (here one per evicted block), an
 `attn_dp_rank` that names the rank of a ZMQ rank past rank 0 or of one of
@@ -790,7 +800,7 @@ path has no engine to hook.
 
 | Endpoint | Answer |
 |----------|--------|
-| `POST /admin/truth/{worker}` with `{"token_ids": [...]}` | what the worker would serve from cache for that prompt right now: `cached_tokens`, `cached_blocks`, `restored_tokens`, `block_size` (the engine's own prefix match and, with the shared KV tier on, the run the tier holds after it, as `restored_tokens`; last-block rule included); the ids are read as sent, with no media item beside them, so of a prompt with media it reads only the blocks in front of the first item, and nothing of a prompt its hashes salt |
+| `POST /admin/truth/{worker}` with `{"token_ids": [...]}` | what the worker would serve from cache for that prompt right now: `cached_tokens`, `cached_blocks`, `restored_tokens`, `block_size` (the engine's own prefix match and, with the shared KV tier on, the run the tier holds after it, as `restored_tokens`; last-block rule included); queries the unsalted cache — the ids are read as sent, with no media item or `cache_salt` beside them, so of a prompt with media it reads only the blocks in front of the first item, and nothing of a prompt salted by hashes or `cache_salt` |
 | `GET /admin/truth` | per worker, over every admitted request: `requests`, `prompt_tokens`, `cached_tokens`, `oracle_tokens`, `restored_tokens` (the shared tier's share of `cached_tokens`), so a gateway's hit-rate claim can be checked against what the engines actually served; `injected_failures` and `cut_streams` count what the `fail` hook refused before admission and cut after output |
 | `GET /admin/zmq/{worker}` | a ZMQ rank's output counts since it connected: `batch_messages`, the messages that carried request outputs, and `outputs`, the outputs in them (one per message without a step period, several with one; a utility reply is neither); cumulative, `POST /admin/reset` does not clear them; a rank name, not `all` |
 
