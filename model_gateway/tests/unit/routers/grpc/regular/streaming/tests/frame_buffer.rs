@@ -84,17 +84,19 @@ async fn an_echoed_prompt_leaves_in_its_own_frame_and_the_block_is_laid_behind_i
 }
 
 #[tokio::test]
-async fn the_usage_chunk_of_a_stream_no_choice_opened_finds_the_frame_block() {
+async fn the_usage_writer_lays_the_first_frame_block_only_with_final_usage() {
     let (processor, dispatch, spec) = (processor(), dispatch(), spec_with_usage());
     let (tx, _rx) = sse_channel();
     let mut stream = open_stream(&processor, &dispatch, &spec, &tx, None);
 
     let final_usage = stream.final_usage();
+    assert!(final_usage.is_none(), "no choice completed");
     stream.write_usage_chunk(final_usage.as_ref());
-    assert!(
-        !stream.sse_buffer.is_empty(),
-        "the stream closes with a usage chunk"
-    );
+    assert_eq!(stream.sse_buffer.capacity(), 0);
+
+    let completed_usage = Usage::from_counts(2, 1);
+    stream.write_usage_chunk(Some(&completed_usage));
+    assert!(!stream.sse_buffer.is_empty(), "the usage frame is written");
     assert_eq!(stream.sse_buffer.capacity(), CHAT_FIRST_BLOCK);
 }
 

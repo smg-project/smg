@@ -3412,6 +3412,9 @@ impl<'a> ChatStream<'a> {
     }
 
     fn final_usage(&self) -> Option<Usage> {
+        if self.closed_choices() < self.spec.expected_choices {
+            return None;
+        }
         self.shape.reports_usage.then(|| {
             chat_usage(
                 self.counts().usage(),
@@ -3432,7 +3435,6 @@ impl<'a> ChatStream<'a> {
         final_usage: Option<&Usage>,
         usage: Option<&Usage>,
     ) -> Result<(), utils::StreamFailure> {
-        let complete_usage = self.closed_choices() >= self.spec.expected_choices;
         let finished = self
             .choices
             .iter()
@@ -3457,12 +3459,9 @@ impl<'a> ChatStream<'a> {
 
             let matched_stop_value = choice.matched_stop.clone();
 
-            let finish_usage =
-                if complete_usage && self.shape.final_usage_on.carries(position, finished) {
-                    final_usage
-                } else {
-                    usage
-                };
+            let finish_usage = final_usage
+                .filter(|_| self.shape.final_usage_on.carries(position, finished))
+                .or(usage);
             let finish_choice = ChatStreamChoice {
                 finish_reason: Some(final_finish_reason),
                 matched_stop: matched_stop_value,
