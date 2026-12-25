@@ -7788,16 +7788,13 @@ pub(crate) mod tests {
             out
         };
 
-        let vector_detected = {
+        // Mirrors `PatchFormula::of_table` (`#[cfg(target_arch = "x86_64")]` + `avx2::detected()`).
+        let patch_formula_detected = {
             #[cfg(target_arch = "x86_64")]
             {
                 avx2::detected()
             }
-            #[cfg(target_arch = "aarch64")]
-            {
-                true
-            }
-            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+            #[cfg(not(target_arch = "x86_64"))]
             {
                 false
             }
@@ -7813,7 +7810,7 @@ pub(crate) mod tests {
                     "{norm_name}: hidden AVX2 must decline PatchFormula::of_table"
                 );
             });
-            let formula = if vector_detected {
+            let formula = if patch_formula_detected {
                 PatchFormula::of_table(&table, &norm)
                     .unwrap_or_else(|| panic!("{norm_name}: detected host must build PatchFormula"))
             } else {
