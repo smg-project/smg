@@ -8602,86 +8602,93 @@ pub(crate) mod tests {
             ),
         ];
 
-        let placements = [
-            ("exact_fit", (2, 2), 20, (40, 40), (0, 0)),
-            ("top_bottom", (2, 2), 20, (40, 26), (0, 7)),
-            ("left_right", (2, 2), 20, (26, 40), (7, 0)),
-            ("one_row_band", (2, 2), 20, (40, 38), (0, 1)),
-            ("one_col_band", (2, 2), 20, (38, 40), (1, 0)),
-            ("centered_all_sides", (3, 2), 18, (31, 21), (11, 7)),
-            ("partial_last_row", (2, 2), 19, (38, 25), (0, 6)),
-            ("all_border", (2, 2), 16, (0, 0), (0, 0)),
-        ];
-
-        let scalar_placed_ref = |rgb: &[u8],
-                                 (w, h): (usize, usize),
-                                 (ox, oy): (usize, usize),
-                                 (gw, gh): (usize, usize),
-                                 patch: usize,
-                                 tables: &[[[u8; 2]; 256]; 3]|
-         -> Vec<u8> {
-            let mut out = Vec::with_capacity(gw * gh * 3 * patch * patch * 2);
-            for gy in 0..gh {
-                for gx in 0..gw {
-                    for (ch, ch_table) in tables.iter().enumerate() {
-                        for py in 0..patch {
-                            let cy = gy * patch + py;
-                            for px in 0..patch {
-                                let cx = gx * patch + px;
-                                let byte = if cx >= ox && cx < ox + w && cy >= oy && cy < oy + h {
-                                    rgb[((cy - oy) * w + (cx - ox)) * 3 + ch]
-                                } else {
-                                    0
-                                };
-                                out.extend_from_slice(&ch_table[usize::from(byte)]);
-                            }
-                        }
-                    }
-                }
-            }
-            out
-        };
-
-        // Mirrors `PatchFormula::of_table` (`#[cfg(target_arch = "x86_64")]` + `avx2::detected()`).
-        let patch_formula_detected = {
-            #[cfg(target_arch = "x86_64")]
-            {
-                avx2::detected()
-            }
-            #[cfg(not(target_arch = "x86_64"))]
-            {
-                false
-            }
-        };
-
-        for (norm_name, expect_affine, norm) in norms {
-            let table = norm.table_f32();
-            let bf16_tables = table.map(|ch| ch.map(|v| f32_to_bf16_bits(v).to_le_bytes()));
-            #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
-            patch_grid_probe::without_avx2(|| {
+        let assert_declines_and_falls_back =
+            |norm_name: &str,
+             table: &[[f32; 256]; 3],
+             norm: &PixelNorm,
+             bf16_tables: &[[[u8; 2]; 256]; 3]| {
                 assert!(
-                    PatchFormula::of_table(&table, &norm).is_none(),
-                    "{norm_name}: hidden AVX2 must decline PatchFormula::of_table"
-                );
-            });
-            let formula = if patch_formula_detected {
-                PatchFormula::of_table(&table, &norm)
-                    .unwrap_or_else(|| panic!("{norm_name}: detected host must build PatchFormula"))
-            } else {
-                assert!(
-                    PatchFormula::of_table(&table, &norm).is_none(),
+                    PatchFormula::of_table(table, norm).is_none(),
                     "{norm_name}: host without vector kernel must decline PatchFormula::of_table"
                 );
-                let writer = WireWriter::of_table(&table, EncoderDtype::BFloat16)
+                let writer = WireWriter::of_table(table, EncoderDtype::BFloat16)
                     .expect("bf16 table WireWriter must exist without SIMD");
                 let mut row = [0u8; 4];
                 writer.write_run(&mut row, &[0, 128], 0);
                 assert_eq!(&row[..2], &bf16_tables[0][0]);
                 assert_eq!(&row[2..4], &bf16_tables[0][128]);
-                continue;
             };
-            #[cfg(target_arch = "x86_64")]
-            {
+
+        #[cfg(not(target_arch = "x86_64"))]
+        for (norm_name, _, norm) in norms {
+            let table = norm.table_f32();
+            let bf16_tables = table.map(|ch| ch.map(|v| f32_to_bf16_bits(v).to_le_bytes()));
+            assert_declines_and_falls_back(norm_name, &table, &norm, &bf16_tables);
+        }
+
+        // `PatchFormula::of_table` exists only on `x86_64` with runtime `avx2::detected()`.
+        #[cfg(target_arch = "x86_64")]
+        {
+            let placements = [
+                ("exact_fit", (2, 2), 20, (40, 40), (0, 0)),
+                ("top_bottom", (2, 2), 20, (40, 26), (0, 7)),
+                ("left_right", (2, 2), 20, (26, 40), (7, 0)),
+                ("one_row_band", (2, 2), 20, (40, 38), (0, 1)),
+                ("one_col_band", (2, 2), 20, (38, 40), (1, 0)),
+                ("centered_all_sides", (3, 2), 18, (31, 21), (11, 7)),
+                ("partial_last_row", (2, 2), 19, (38, 25), (0, 6)),
+                ("all_border", (2, 2), 16, (0, 0), (0, 0)),
+            ];
+
+            let scalar_placed_ref = |rgb: &[u8],
+                                     (w, h): (usize, usize),
+                                     (ox, oy): (usize, usize),
+                                     (gw, gh): (usize, usize),
+                                     patch: usize,
+                                     tables: &[[[u8; 2]; 256]; 3]|
+             -> Vec<u8> {
+                let mut out = Vec::with_capacity(gw * gh * 3 * patch * patch * 2);
+                for gy in 0..gh {
+                    for gx in 0..gw {
+                        for (ch, ch_table) in tables.iter().enumerate() {
+                            for py in 0..patch {
+                                let cy = gy * patch + py;
+                                for px in 0..patch {
+                                    let cx = gx * patch + px;
+                                    let byte = if cx >= ox && cx < ox + w && cy >= oy && cy < oy + h
+                                    {
+                                        rgb[((cy - oy) * w + (cx - ox)) * 3 + ch]
+                                    } else {
+                                        0
+                                    };
+                                    out.extend_from_slice(&ch_table[usize::from(byte)]);
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            };
+
+            let patch_formula_detected = avx2::detected();
+            for (norm_name, expect_affine, norm) in norms {
+                let table = norm.table_f32();
+                let bf16_tables = table.map(|ch| ch.map(|v| f32_to_bf16_bits(v).to_le_bytes()));
+                #[cfg(not(target_feature = "avx2"))]
+                patch_grid_probe::without_avx2(|| {
+                    assert!(
+                        PatchFormula::of_table(&table, &norm).is_none(),
+                        "{norm_name}: hidden AVX2 must decline PatchFormula::of_table"
+                    );
+                });
+                let formula = if patch_formula_detected {
+                    PatchFormula::of_table(&table, &norm).unwrap_or_else(|| {
+                        panic!("{norm_name}: detected host must build PatchFormula")
+                    })
+                } else {
+                    assert_declines_and_falls_back(norm_name, &table, &norm, &bf16_tables);
+                    continue;
+                };
                 assert_eq!(
                     formula.formula.uses_affine(),
                     expect_affine,
@@ -8692,28 +8699,24 @@ pub(crate) mod tests {
                     assert_ne!(formula.pad[1], formula.pad[2], "{norm_name}: g!=b pad");
                     assert_ne!(formula.pad[0], formula.pad[2], "{norm_name}: r!=b pad");
                 }
-            }
-            let _ = expect_affine;
 
-            for (label, grid, patch, (w, h), (ox, oy)) in placements {
-                let (cw, ch) = (grid.0 * patch, grid.1 * patch);
-                let rgb = crate::test_support::gradient_rgb(w, h, w * 7 + h + 3);
-                let want = scalar_placed_ref(&rgb, (w, h), (ox, oy), grid, patch, &bf16_tables);
-                let layout = PatchGrid {
-                    image: (w, h),
-                    grid,
-                    patch,
-                };
-                let mut got = vec![0xA5u8; want.len()];
-                formula.write_placed(&mut got, &rgb, &layout, (ox, oy));
-                crate::test_support::assert_same_bytes(
-                    &got,
-                    &want,
-                    &format!("{norm_name}/{label} write_placed"),
-                );
+                for (label, grid, patch, (w, h), (ox, oy)) in placements {
+                    let (cw, ch) = (grid.0 * patch, grid.1 * patch);
+                    let rgb = crate::test_support::gradient_rgb(w, h, w * 7 + h + 3);
+                    let want = scalar_placed_ref(&rgb, (w, h), (ox, oy), grid, patch, &bf16_tables);
+                    let layout = PatchGrid {
+                        image: (w, h),
+                        grid,
+                        patch,
+                    };
+                    let mut got = vec![0xA5u8; want.len()];
+                    formula.write_placed(&mut got, &rgb, &layout, (ox, oy));
+                    crate::test_support::assert_same_bytes(
+                        &got,
+                        &want,
+                        &format!("{norm_name}/{label} write_placed"),
+                    );
 
-                #[cfg(target_arch = "x86_64")]
-                {
                     let recip = norm.divisor.map(|d| 1.0 / d);
                     if formula.formula.uses_affine() {
                         let slope = recip.map(|r| norm.scale * r);
@@ -8767,16 +8770,16 @@ pub(crate) mod tests {
                             &format!("{norm_name}/{label} placed_threeop_scalar"),
                         );
                     }
-                }
 
-                if (ox, oy) == (0, 0) && (w, h) == (cw, ch) {
-                    let mut direct = vec![0x3Cu8; want.len()];
-                    formula.write(&mut direct, &rgb, &layout);
-                    crate::test_support::assert_same_bytes(
-                        &direct,
-                        &want,
-                        &format!("{norm_name}/{label} zero_origin write"),
-                    );
+                    if (ox, oy) == (0, 0) && (w, h) == (cw, ch) {
+                        let mut direct = vec![0x3Cu8; want.len()];
+                        formula.write(&mut direct, &rgb, &layout);
+                        crate::test_support::assert_same_bytes(
+                            &direct,
+                            &want,
+                            &format!("{norm_name}/{label} zero_origin write"),
+                        );
+                    }
                 }
             }
         }
