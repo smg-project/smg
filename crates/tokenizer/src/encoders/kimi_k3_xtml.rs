@@ -518,18 +518,17 @@ fn render_xtml_cow(
 
     let thinking = resolve_thinking(params.template_kwargs, params.thinking);
     let has_tools = params.tools.is_some_and(|t| !t.is_empty());
-    // Effort directive (`thinking-effort` internal system message). Only
-    // validated and emitted while thinking is on, mirroring the Python reference.
-    let effort = if thinking {
-        resolve_effort(model.efforts(), params.template_kwargs, default_effort)?
+    // Resolve once for sizing and emission, keeping `?` after tool declare.
+    let effort_res = if thinking {
+        resolve_effort(model.efforts(), params.template_kwargs, default_effort)
     } else {
-        None
+        Ok(None)
     };
 
     let raw_est = raw_segment_estimate(
         &messages,
         has_tools,
-        effort.is_some(),
+        effort_res.as_ref().is_ok_and(Option::is_some),
         thinking,
         tool_turns,
         params.add_generation_prompt,
@@ -547,7 +546,7 @@ fn render_xtml_cow(
         push_request_tool_declare(&mut out, params)?;
     }
 
-    if let Some(effort) = effort {
+    if let Some(effort) = effort_res? {
         push_thinking_effort(&mut out, effort);
     }
 
@@ -7851,5 +7850,110 @@ mod tests {
         let via_full = render_xtml(KimiXtml::K3, &full, &p, None).expect("full norm render");
         assert_eq!(direct.segments, via_full.segments);
         assert_eq!(direct.pending, via_full.pending);
+    }
+
+    #[test]
+    fn render_xtml_preserves_main_fallible_step_order_and_errors() {
+        const EFFORT_ERR: &str =
+            "Unsupported thinking_effort=\"bogus\"; supported values are [\"high\", \"low\", \"max\"].";
+        const TOOL_MSG_ERR: &str = "Kimi K3 tool messages need a resolvable tool name: carry `tool`/`name`, or match a preceding assistant tool_call by order.";
+        const CALL_NAME_ERR: &str = "Kimi K3 tool call is missing a function name";
+
+        let mut kw_bad = HashMap::new();
+        kw_bad.insert("thinking_effort".to_string(), json!("bogus"));
+        let ok_msgs = [json!({"role": "user", "content": "hi"})];
+        let bad_tool_msg = [json!({"role": "tool", "content": "orphan"})];
+        let bad_call_msg = [json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "c1", "function": {"arguments": {}}}]
+        })];
+
+        // Step 1 (`push_request_tool_declare`) runs before Step 2 (`effort_res?`),
+        // filling PreparedTools' cache slot before the effort error returns.
+        let prep = PreparedTools::new(vec![json!({
+            "type": "function",
+            "function": {"name": "f", "description": "d", "parameters": {"type": "object"}}
+        })]);
+        assert_eq!(prep.native_builds(), 0);
+        let p_prep_bad_eff = ChatTemplateParams {
+            add_generation_prompt: true,
+            tools: Some(prep.tools()),
+            prepared_tools: Some(&prep),
+            template_kwargs: Some(&kw_bad),
+            ..Default::default()
+        };
+        let err = render_xtml(KimiXtml::K3, &ok_msgs, &p_prep_bad_eff, None)
+            .expect_err("bad effort with prepared tools must error");
+        assert_eq!(err.to_string(), EFFORT_ERR);
+        assert_eq!(
+            prep.native_builds(),
+            1,
+            "push_request_tool_declare must execute before effort_res?"
+        );
+
+        // Single-fault cases.
+        let p_bad_eff = ChatTemplateParams {
+            add_generation_prompt: true,
+            template_kwargs: Some(&kw_bad),
+            ..Default::default()
+        };
+        assert_eq!(
+            render_xtml(KimiXtml::K3, &ok_msgs, &p_bad_eff, None)
+                .expect_err("effort-only fault")
+                .to_string(),
+            EFFORT_ERR
+        );
+        let p_plain = ChatTemplateParams {
+            add_generation_prompt: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            render_xtml(KimiXtml::K3, &bad_tool_msg, &p_plain, None)
+                .expect_err("tool-msg-only fault")
+                .to_string(),
+            TOOL_MSG_ERR
+        );
+        assert_eq!(
+            render_xtml(KimiXtml::K3, &bad_call_msg, &p_plain, None)
+                .expect_err("call-name-only fault")
+                .to_string(),
+            CALL_NAME_ERR
+        );
+
+        // Doubly-faulty Step 2 + Step 3: effort fails first while thinking is on.
+        assert_eq!(
+            render_xtml(KimiXtml::K3, &bad_tool_msg, &p_bad_eff, None)
+                .expect_err("effort + bad tool msg")
+                .to_string(),
+            EFFORT_ERR
+        );
+        assert_eq!(
+            render_xtml(KimiXtml::K3, &bad_call_msg, &p_bad_eff, None)
+                .expect_err("effort + bad call name")
+                .to_string(),
+            EFFORT_ERR
+        );
+
+        // Faulty effort with thinking OFF: no effort error; valid msgs succeed, bad msg errors.
+        let p_chat_bad_eff = ChatTemplateParams {
+            add_generation_prompt: true,
+            thinking: Some(false),
+            template_kwargs: Some(&kw_bad),
+            ..Default::default()
+        };
+        assert!(render_xtml(KimiXtml::K3, &ok_msgs, &p_chat_bad_eff, None).is_ok());
+        assert_eq!(
+            render_xtml(KimiXtml::K3, &bad_tool_msg, &p_chat_bad_eff, None)
+                .expect_err("chat bad tool msg")
+                .to_string(),
+            TOOL_MSG_ERR
+        );
+        assert_eq!(
+            render_xtml(KimiXtml::K3, &bad_call_msg, &p_chat_bad_eff, None)
+                .expect_err("chat bad call name")
+                .to_string(),
+            CALL_NAME_ERR
+        );
     }
 }
