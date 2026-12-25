@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  WATCHED_WORKFLOWS: nightly-bfcl.yml nightly-tau2.yml nightly-docker.yml nightly-engine-docker.yml nightly-pd.yml cargo-audit-nightly.yml symphony-fuzz.yml nightly-grpc-stress.yml
+  WATCHED_WORKFLOWS: nightly-bfcl.yml nightly-tau2.yml nightly-docker.yml nightly-engine-docker.yml nightly-pd.yml cargo-audit-nightly.yml symphony-fuzz.yml grand-central-fuzz.yml nightly-grpc-stress.yml
 
 jobs:
   collect:
@@ -114,19 +114,20 @@ jobs:
                  registry/HF download failure, upstream API 5xx
                - regression: assertion/score threshold failures (bfcl/tau2
                  score drops, benchmark deltas), build breaks in our code,
-                 a symphony-fuzz runner row with crashes > 0 or a named
-                 breach class, a gRPC stress bed whose gateway did not come up,
-                 failed its probe or died mid-cell (nightly-grpc-stress)
+                 a symphony-fuzz or grand-central-fuzz runner row with
+                 crashes > 0 or a named breach class, a gRPC stress bed whose
+                 gateway did not come up, failed its probe or died mid-cell
+                 (nightly-grpc-stress)
                - config/env: version conflicts, missing secrets, disk full
             4. Rerun policy (conservative): if AND ONLY IF the failure is a
                clear infra/flake and the run's attempt == 1, rerun it once:
                `gh run rerun <run_id> --repo ${{ github.repository }} --failed`.
                Never rerun regressions or second attempts, and never a fuzz
-               campaign red: symphony-fuzz is a random search, so a green
-               second attempt proves nothing and would turn the run's
-               conclusion green, hiding the breach from the next day's
-               gather. A stress bed red whose cause is a download or
-               the runner is an infra/flake like any other.
+               campaign red: symphony-fuzz and grand-central-fuzz are random
+               searches, so a green second attempt proves nothing and would
+               turn the run's conclusion green, hiding the breach from the
+               next day's gather. A stress bed red whose cause is a
+               download or the runner is an infra/flake like any other.
             5. Report per workflow in the rolling issue:
                - If it exists, add a comment titled with today's date holding
                  the day's triage (classification, key log lines, action
