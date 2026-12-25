@@ -4656,19 +4656,27 @@ impl TokenizerTrait for HuggingFaceTokenizer {
     /// Refresh media handling and the tools block only after a replacement
     /// template compiles successfully.
     fn set_chat_template(&mut self, template: String) -> Result<()> {
-        let glm_renderer = self.glm.as_ref().map(|checkpoint| {
-            checkpoint
-                .renderer_for_source(&template)
-                .map_or(Renderer::Jinja, Renderer::Glm53)
+        let mut next = ChatTemplateState::new(Some(template))?;
+        let glm_state = self.glm.as_ref().map(|checkpoint| {
+            (
+                checkpoint
+                    .renderer(&next)
+                    .map_or(Renderer::Jinja, Renderer::Glm53),
+                checkpoint.media_handling(&next, &self.special_tokens),
+            )
         });
-        let controls = self
+        if let Some(controls) = self
             .structural_controls
             .then(|| self.core.added())
-            .flatten();
-        self.chat_template.replace_marked(template, controls)?;
-        if let Some(renderer) = glm_renderer {
+            .flatten()
+        {
+            next.mark_controls(controls)?;
+        }
+        self.chat_template = next;
+        if let Some((renderer, media_handling)) = glm_state {
             self.renderer = renderer;
             self.profile = self.renderer.profile();
+            self.media_handling = media_handling;
         }
         // Without the vocabulary file the new template is judged as the
         // checkpoint's own was at load: one that builds its control spellings
@@ -4688,12 +4696,6 @@ impl TokenizerTrait for HuggingFaceTokenizer {
                     Some(marks::marked_special_tokens(&self.special_tokens));
             }
         }
-        self.media_handling = self
-            .glm
-            .as_ref()
-            .map_or_else(Default::default, |checkpoint| {
-                checkpoint.media_handling(&self.chat_template, &self.special_tokens)
-            });
         self.tools_block = self.deepseek_v31.is_some()
             && deepseek_v31::Checkpoint::renders_tools_block(&self.chat_template);
         Ok(())

@@ -42,8 +42,7 @@ impl Checkpoint {
         }
     }
 
-    /// Match a single unmarked template source against this checkpoint's family.
-    pub(super) fn renderer_for_source(&self, source: &str) -> Option<glm53::Template> {
+    fn renderer_for_source(&self, source: &str) -> Option<glm53::Template> {
         let template = glm53::Template::detect(source)?;
         match (self, template) {
             (Self::Text, glm53::Template::Text) | (Self::Flash, glm53::Template::Flash) => {
