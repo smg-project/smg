@@ -386,9 +386,52 @@ fn assert_baseline_and_end_reads(
     }
 }
 
+/// Writes and marks a script inside a child process so the test process never holds a writable
+/// descriptor across another test thread's `fork`, which would otherwise fail `exec` with `ETXTBSY`.
+#[cfg(unix)]
+pub(crate) fn write_executable_script(path: &Path, body: &str) {
+    use std::io::Write;
+
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", r#"cat > "$1" && chmod 755 "$1""#, "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("spawn script writer");
+    child
+        .stdin
+        .take()
+        .expect("script writer stdin")
+        .write_all(body.as_bytes())
+        .expect("write script body");
+    let status = child.wait().expect("wait for script writer");
+    assert!(status.success(), "script writer exited with {status}");
+}
+
+#[cfg(unix)]
+#[test]
+fn write_executable_script_avoids_etxtbsy_under_concurrent_spawns() {
+    let dir = tempfile::tempdir().unwrap();
+    thread::scope(|s| {
+        for t in 0..8 {
+            let base = dir.path();
+            s.spawn(move || {
+                for r in 0..25 {
+                    let script = base.join(format!("t{t}_r{r}.sh"));
+                    write_executable_script(&script, "#!/bin/sh\nexit 0\n");
+                    let status = Command::new(&script)
+                        .status()
+                        .unwrap_or_else(|e| panic!("executing {}: {e}", script.display()));
+                    assert!(status.success(), "{}: {status}", script.display());
+                }
+            });
+        }
+    });
+}
+
 #[cfg(unix)]
 fn fake_bed_and_settings(dir: &Path, server_url: &str) -> (Bed, Settings) {
-    use std::{io, os::unix::fs::PermissionsExt};
+    use std::io;
 
     use crate::bed::{BedScript, Ports};
 
@@ -404,12 +447,10 @@ fn fake_bed_and_settings(dir: &Path, server_url: &str) -> (Bed, Settings) {
     }
 
     let fake_client = dir.join("fake_stress_load.sh");
-    fs::write(
+    write_executable_script(
         &fake_client,
         "#!/bin/sh\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--out\" ]; then out=\"$2\"; shift 2; else shift; fi\ndone\ncat > \"$out\" <<'EOF'\n{\"sent\":100,\"ok\":100,\"failed\":0,\"skipped\":0,\"unfinished\":0,\"achieved_rps\":10.0,\"ttft_ms\":{\"p50\":1.0,\"p99\":5.0},\"e2e_ms\":{\"p50\":2.0,\"p99\":10.0}}\nEOF\n",
-    )
-    .unwrap();
-    fs::set_permissions(&fake_client, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let mut cfg = BedConfig::new(Path::new("/bed.sh"), Path::new("/m"), &fake_client, "/t");
     cfg.workers = 1;
@@ -438,6 +479,93 @@ fn fake_bed_and_settings(dir: &Path, server_url: &str) -> (Bed, Settings) {
     settings.requests = 100;
     settings.idle_seconds = 1;
     (bed, settings)
+}
+
+#[cfg(unix)]
+#[test]
+fn run_client_removes_stale_summary_before_starting_the_client() {
+    let spec = path_named("chat").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (bed, mut settings) = fake_bed_and_settings(dir.path(), "http://127.0.0.1:1");
+    fn client_run<'a>(spec: &'a PathSpec, out: &'a Path) -> ClientRun<'a> {
+        ClientRun {
+            spec,
+            rate: 4.0,
+            seconds: 1,
+            out,
+            extra: &[],
+            warmup: 0,
+            threads: 1,
+        }
+    }
+
+    // (iii) Empty folder and writing client: returns the written summary with client_rc.
+    let empty_dir = dir.path().join("empty");
+    fs::create_dir_all(&empty_dir).unwrap();
+    let summary = run_client(&settings, &bed, &client_run(spec, &empty_dir)).unwrap();
+    assert_eq!(summary["sent"], 100);
+    assert_eq!(summary["ok"], 100);
+    assert_eq!(summary["client_rc"], 0);
+
+    // (i) Stale summary present and client exits non-zero without writing: fails, not stale.
+    let stale_dir = dir.path().join("stale");
+    fs::create_dir_all(&stale_dir).unwrap();
+    let stale_summary = stale_dir.join("summary.json");
+    fs::write(
+        &stale_summary,
+        r#"{"sent":999,"ok":999,"failed":0,"tag":"stale"}"#,
+    )
+    .unwrap();
+    let dying_client = dir.path().join("dying_client.sh");
+    write_executable_script(&dying_client, "#!/bin/sh\nexit 7\n");
+    settings.bed.load_bin = dying_client;
+    let err = run_client(&settings, &bed, &client_run(spec, &stale_dir))
+        .expect_err("must fail when the client exits without writing a summary");
+    assert!(
+        err.to_string()
+            .contains("the client wrote no summary (rc 7)"),
+        "{err:#}"
+    );
+    assert!(!stale_summary.exists(), "stale summary should be removed");
+
+    // (ii) Stale summary present and client writes a fresh one: returns the fresh summary.
+    let fresh_dir = dir.path().join("fresh");
+    fs::create_dir_all(&fresh_dir).unwrap();
+    fs::write(
+        fresh_dir.join("summary.json"),
+        r#"{"sent":999,"ok":999,"failed":0,"tag":"stale"}"#,
+    )
+    .unwrap();
+    let fresh_client = dir.path().join("fresh_client.sh");
+    write_executable_script(
+        &fresh_client,
+        "#!/bin/sh\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--out\" ]; then out=\"$2\"; shift 2; else shift; fi\ndone\nprintf '%s\\n' '{\"sent\":42,\"ok\":42,\"failed\":0,\"tag\":\"fresh\"}' > \"$out\"\n",
+    );
+    settings.bed.load_bin = fresh_client;
+    let summary = run_client(&settings, &bed, &client_run(spec, &fresh_dir)).unwrap();
+    assert_eq!(summary["sent"], 42);
+    assert_eq!(summary["tag"], "fresh");
+    assert_eq!(summary["client_rc"], 0);
+
+    // Non-NotFound failure removing an earlier summary fails with the path before starting client.
+    let blocked_dir = dir.path().join("blocked");
+    let blocked_summary = blocked_dir.join("summary.json");
+    fs::create_dir_all(&blocked_summary).unwrap();
+    let marker = blocked_dir.join("ran");
+    let marker_client = dir.path().join("marker_client.sh");
+    write_executable_script(
+        &marker_client,
+        &format!("#!/bin/sh\ntouch \"{}\"\n", marker.display()),
+    );
+    settings.bed.load_bin = marker_client;
+    let err = run_client(&settings, &bed, &client_run(spec, &blocked_dir))
+        .expect_err("directory at summary.json cannot be removed by remove_file");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains(&blocked_summary.display().to_string()),
+        "{msg}"
+    );
+    assert!(!marker.exists(), "client must not run when removal fails");
 }
 
 #[cfg(target_os = "linux")]
@@ -482,6 +610,43 @@ fn measure_judges_the_change_of_script_counters_over_the_load() {
             last - first,
         );
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn measure_warns_when_script_counts_lose_their_fields_during_load() {
+    let spec = path_named("chat").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cdir = dir.path().join("cell");
+    fs::create_dir_all(&cdir).unwrap();
+    let summary = cdir.join("summary.json");
+    let server = serve_with(
+        move |key| match (key, summary.exists()) {
+            ("DELETE /admin/script/all" | "POST /admin/script/all", _) => (200, "{}".to_string()),
+            ("GET /metrics", _) => (200, String::new()),
+            ("GET /admin/script/grpc:40", false) => {
+                (200, r#"{"hits": 0, "misses": 0}"#.to_string())
+            }
+            ("GET /admin/script/grpc:40", true) => (200, "{}".to_string()),
+            ("GET /admin/script/all", false) => (200, r#"{"queued": 259}"#.to_string()),
+            ("GET /admin/script/all", true) => (200, r#"{"queued": 50}"#.to_string()),
+            _ => (404, "unknown".to_string()),
+        },
+        false,
+    );
+    let (bed, settings) = fake_bed_and_settings(dir.path(), &server.url);
+    let measured = measure_with(&settings, &bed, Some(spec), &cdir, |_| {}).unwrap();
+    assert_eq!(measured.script, Some(script_counts(0, 0, 1, Some(50))));
+
+    let mut rec = CellRecord::default();
+    fill_record(&mut rec, true, &measured, "");
+    let warns: Vec<&str> = rec
+        .warnings
+        .iter()
+        .filter(|w| w.contains("script"))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(warns, ["1 script counters unreadable (misses unknown)"]);
 }
 
 #[cfg(target_os = "linux")]
@@ -787,6 +952,38 @@ fn smoke_paths_does_not_charge_one_paths_miss_to_the_next() {
     fs::remove_file(dir.path().join("smoke").join("chat").join("summary.json")).unwrap();
     fs::remove_file(dir.path().join("smoke").join("stream").join("summary.json")).unwrap();
     assert_eq!(smoke_paths(&settings, &bed, &paths).unwrap(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn smoke_paths_fails_when_script_counts_lose_their_fields_during_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let summary = dir.path().join("smoke").join("chat").join("summary.json");
+    let server = serve_with(
+        move |key| match (key, summary.exists()) {
+            ("DELETE /admin/script/all" | "POST /admin/script/all", _) => (200, "{}".to_string()),
+            ("GET /admin/script/grpc:40", false) => {
+                (200, r#"{"hits": 5, "misses": 0}"#.to_string())
+            }
+            ("GET /admin/script/grpc:40", true) => (200, r#"{"hits": 9}"#.to_string()),
+            ("GET /admin/script/all", false) => (200, r#"{"queued": 16}"#.to_string()),
+            ("GET /admin/script/all", true) => (200, r#"{"queued": 12}"#.to_string()),
+            _ => (404, "unknown".to_string()),
+        },
+        false,
+    );
+    let (bed, settings) = fake_bed_and_settings(dir.path(), &server.url);
+    let spec = path_named("chat").unwrap().clone();
+    let outcomes = smoke_paths_run(&settings, &bed, std::slice::from_ref(&spec)).unwrap();
+    assert_eq!(outcomes.len(), 1);
+    assert!(!outcomes[0].0);
+    assert_eq!(outcomes[0].1, script_counts(0, 0, 1, Some(12)));
+
+    fs::remove_file(dir.path().join("smoke").join("chat").join("summary.json")).unwrap();
+    assert_eq!(
+        smoke_paths(&settings, &bed, std::slice::from_ref(&spec)).unwrap(),
+        1
+    );
 }
 
 #[test]

@@ -229,8 +229,9 @@ or hub id>`.
   on disk; read `cells.json` before using its row. `cpu`, `alloc`, `mem` and `bed smoke`
   read the mock engines' script counters before and after their load and judge the difference
   (as `live` does), so a startup probe miss is not charged and in `bed smoke` one path's miss
-  is not charged to the next; counters that cannot be read at either point or go down during
-  the load count as unreadable.
+  is not charged to the next; counters that cannot be read at either point, a worker's answer
+  that does not state both `hits` and `misses` as unsigned integers, or counters that go down
+  during the load count as unreadable.
 
 Measured spreads on one shared many-core machine (1-minute load 19-36), the same binary on
 both sides, three interleaved repeats per side, 10,000 requests per cell, the gateway pinned
@@ -274,7 +275,8 @@ step never inherits the previous step's queue. `live` reads the mock engines' sc
 (hits, misses, unreadable counters, and queued answers left) before the client starts and after
 it stops, and judges the step on the difference, so the bring-up probe is not counted: a step
 with script misses (answers served by the engine simulator instead of the script), unreadable
-counters, or counters that went down during the step (counted as unreadable) does not hold.
+counters (including a worker answer without both `hits` and `misses` as unsigned integers), or
+counters that went down during the step (counted as unreadable) does not hold.
 When any step of any side has misses or unreadable counters, `live` writes `live.json` and
 `live.md` and exits 2, as `cpu`, `alloc` and `mem` do; SLO breaches on clean steps still exit 0.
 
@@ -297,7 +299,9 @@ When any step of any side has misses or unreadable counters, `live` writes `live
 
 A run directory holds `cells/<side>/<path>/<repeat>/` (the bed's logs, `summary.json` of the
 client, `perf.csv`, `cell.json`), `cells.json`, `results.json`, `numbers.md`, `gate.md`
-(`live.md` / `live.json` for a ramp). `python3 scripts/bench_gate.py compare --gates <toml>
+(`live.md` / `live.json` for a ramp). A `summary.json` left in the output folder by an earlier
+run is removed before the load client starts, so a client that ends without writing fails the
+run instead of reusing it. `python3 scripts/bench_gate.py compare --gates <toml>
 <run>/results.json` re-evaluates a run with the Python gate.
 
 Ports: a free block from 29700 (gateway, +1 metrics, +9 the mock admin API, +10.. the

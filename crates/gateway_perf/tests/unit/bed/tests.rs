@@ -316,6 +316,59 @@ fn script_counts_report_the_reads_that_failed_instead_of_zero_misses() {
 }
 
 #[test]
+fn script_counts_require_both_hits_and_misses_as_unsigned_integers() {
+    use crate::http::tests::serve_with;
+
+    let other_body = Arc::new(Mutex::new(String::new()));
+    let other_body_in = Arc::clone(&other_body);
+    let server = serve_with(
+        move |key| match key {
+            "GET /admin/script/grpc:40" => (200, r#"{"hits": 11, "misses": 3}"#.to_string()),
+            "GET /admin/script/grpc:41" => (200, other_body_in.lock().unwrap().clone()),
+            "GET /admin/script/all" => (200, r#"{"queued": 9}"#.to_string()),
+            _ => (404, "unknown".to_string()),
+        },
+        false,
+    );
+
+    let malformed = [
+        ("empty object", "{}"),
+        ("only hits", r#"{"hits": 7}"#),
+        ("only misses", r#"{"misses": 4}"#),
+        ("string hits", r#"{"hits": "3", "misses": 2}"#),
+        ("negative misses", r#"{"hits": 7, "misses": -1}"#),
+        ("fractional hits", r#"{"hits": 1.5, "misses": 2}"#),
+        ("null misses", r#"{"hits": 7, "misses": null}"#),
+        ("json array", "[1, 2]"),
+    ];
+    for (label, body) in malformed {
+        *other_body.lock().unwrap() = body.to_string();
+        assert_eq!(
+            script_counts_at(&server.url, 2, 40, "grpc"),
+            ScriptCounts {
+                hits: 11,
+                misses: 3,
+                unreadable: 1,
+                queued_left: Some(9),
+            },
+            "case {label} ({body})"
+        );
+    }
+
+    *other_body.lock().unwrap() = r#"{"hits": 17, "misses": 5}"#.to_string();
+    assert_eq!(
+        script_counts_at(&server.url, 2, 40, "grpc"),
+        ScriptCounts {
+            hits: 28,
+            misses: 8,
+            unreadable: 0,
+            queued_left: Some(9),
+        },
+        "both workers healthy"
+    );
+}
+
+#[test]
 fn enqueue_bodies_are_bounded_by_count_and_by_bytes() {
     let small = serde_json::json!({"output_text": "a"});
     assert!(enqueue_plan(&small, 0).is_empty());

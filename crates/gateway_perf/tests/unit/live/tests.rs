@@ -385,12 +385,12 @@ fn run_step_reads_script_counters_from_the_mock_admin_api() {
     use std::{
         collections::BTreeMap,
         io,
-        os::unix::fs::PermissionsExt,
         path::{Path, PathBuf},
     };
 
     use crate::{
         bed::{BedConfig, BedScript, Ports},
+        cells::tests::write_executable_script,
         http::tests::serve_with,
     };
 
@@ -428,12 +428,10 @@ fn run_step_reads_script_counters_from_the_mock_admin_api() {
     );
 
     let fake_client = dir.path().join("fake_stress_load.sh");
-    fs::write(
+    write_executable_script(
         &fake_client,
         "#!/bin/sh\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--out\" ]; then out=\"$2\"; shift 2; else shift; fi\ndone\ncat > \"$out\" <<'EOF'\n{\"sent\":100,\"ok\":100,\"failed\":0,\"skipped\":0,\"unfinished\":0,\"achieved_rps\":10.0,\"ttft_ms\":{\"p50\":1.0,\"p99\":5.0},\"e2e_ms\":{\"p50\":2.0,\"p99\":10.0}}\nEOF\n",
-    )
-    .unwrap();
-    fs::set_permissions(&fake_client, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let mut cfg = BedConfig::new(Path::new("/bed.sh"), Path::new("/m"), &fake_client, "/t");
     cfg.workers = 1;
