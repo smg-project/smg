@@ -124,15 +124,138 @@ pub fn apply_event<I: BlockIndex>(
     }
 }
 
-/// Stores of cache groups other than main attention come last: the engines publish them ahead of
-/// the main group's store of the same blocks.
+#[derive(Default)]
+struct DeferredRun<'a> {
+    events: Vec<&'a KvCacheEvent>,
+    narrowest: i32,
+}
+
+impl<'a> DeferredRun<'a> {
+    fn push(&mut self, event: &'a KvCacheEvent, stored: &KvBlocksStored) {
+        if let Some(width) = store_width(stored) {
+            let width = width as i32;
+            self.narrowest = if self.narrowest == 0 {
+                width
+            } else {
+                self.narrowest.min(width)
+            };
+        }
+        self.events.push(event);
+    }
+
+    fn flush<I: BlockIndex>(
+        &mut self,
+        worker_id: u32,
+        indexer: &I,
+        worker_blocks: &mut WorkerIndexState<I::Held>,
+    ) {
+        self.narrowest = 0;
+        for event in self.events.drain(..) {
+            apply_event(event, worker_id, indexer, worker_blocks);
+        }
+    }
+}
+
+fn is_owned_clear(event: &KvCacheEvent) -> bool {
+    match &event.data {
+        Some(kv_cache_event::Data::Cleared(cleared)) => {
+            !foreign_owner(cleared.ownership.as_deref())
+        }
+        _ => false,
+    }
+}
+
+#[inline]
+fn is_deferrable_group_store(
+    stored: &KvBlocksStored,
+    shown: &GroupsShown,
+    block_of_record: i32,
+) -> bool {
+    if !shown.is_group_store(stored) || foreign(stored) || stored_tier(stored).is_none() {
+        return false;
+    }
+    if !stored.group_idx.is_some_and(|group| group_mask(group) != 0) {
+        return false;
+    }
+    let already_sub_block =
+        store_width(stored).is_some_and(|width| (width as i32) < block_of_record);
+    !already_sub_block
+}
+
+#[inline]
+fn is_barrier(data: &kv_cache_event::Data, shown: &GroupsShown, deferred_narrowest: i32) -> bool {
+    match data {
+        kv_cache_event::Data::Removed(removed) => {
+            if removed.block_hashes.is_empty()
+                || foreign_owner(removed.ownership.as_deref())
+                || remote(removed.locality)
+                || indexed_tier(removed.tier, removed.cache_level).is_none()
+            {
+                return false;
+            }
+            let overflow_group_only = removed.group_idx.is_some_and(|group| {
+                shown.knows_group(group) && !shown.is_main_signal(group) && group_mask(group) == 0
+            });
+            !overflow_group_only
+        }
+        kv_cache_event::Data::Stored(stored) => {
+            if foreign(stored) {
+                return false;
+            }
+            let is_main_kind = stored
+                .kv_cache_spec_kind
+                .as_deref()
+                .is_some_and(|kind| MAIN_ATTENTION_KINDS.contains(&kind));
+            if is_main_kind
+                && stored
+                    .group_idx
+                    .is_some_and(|group| shown.knows_group(group))
+            {
+                return true;
+            }
+            if shown.is_group_store(stored)
+                || (stored.kv_cache_spec_kind.is_some()
+                    && !is_main_kind
+                    && stored.group_idx.is_none())
+            {
+                return false;
+            }
+            stored_tier(stored).is_some()
+                && deferred_narrowest > 0
+                && store_width(stored).is_some_and(|width| deferred_narrowest < width as i32)
+        }
+        kv_cache_event::Data::Cleared(_) => false,
+    }
+}
+
+/// Engines publish a non-main group's blocks ahead of their main store, so within each run
+/// between causal barriers (owned clears, mutating removals, group-role promotions, and wider
+/// main stores) tracked group stores wait until that run's main stores have named their blocks.
 pub fn apply_events<I: BlockIndex>(
     events: &[KvCacheEvent],
     worker_id: u32,
     indexer: &I,
     worker_blocks: &mut WorkerIndexState<I::Held>,
 ) {
-    let (restarted, hybrid) = worker_blocks.shown.show_batch(events);
+    let mut rest = events;
+    while !rest.is_empty() {
+        let end = apply_segment(rest, worker_id, indexer, worker_blocks);
+        let Some((clear, tail)) = rest[end..].split_first() else {
+            break;
+        };
+        apply_event(clear, worker_id, indexer, worker_blocks);
+        rest = tail;
+    }
+}
+
+fn apply_segment<I: BlockIndex>(
+    events: &[KvCacheEvent],
+    worker_id: u32,
+    indexer: &I,
+    worker_blocks: &mut WorkerIndexState<I::Held>,
+) -> usize {
+    let mut end = events.len();
+    let (restarted, hybrid) = worker_blocks.shown.show_until_clear(events, &mut end);
     if let Some((group, group_count)) = restarted {
         main_group_shown(worker_id, indexer, worker_blocks, group, group_count);
     }
@@ -148,20 +271,62 @@ pub fn apply_events<I: BlockIndex>(
         }
         worker_blocks.view(indexer, worker_id).created_over(indexed);
     }
-    let mut deferred = Vec::new();
-    for event in events {
-        if let Some(kv_cache_event::Data::Stored(stored)) = &event.data {
-            if worker_blocks.shown.is_group_store(stored) {
-                deferred.push(event);
+    let mut deferred = DeferredRun::default();
+    for event in &events[..end] {
+        let Some(ref data) = event.data else {
+            continue;
+        };
+        if let kv_cache_event::Data::Stored(stored) = data {
+            if is_deferrable_group_store(
+                stored,
+                &worker_blocks.shown,
+                worker_blocks.block_of_record,
+            ) {
+                if let (Some(_), Some(group)) =
+                    (stored.kv_cache_spec_kind.as_deref(), stored.group_idx)
+                {
+                    worker_blocks.shown.show_group(group);
+                }
+                deferred.push(event, stored);
                 continue;
             }
         }
-        apply_event(event, worker_id, indexer, worker_blocks);
+        if !deferred.events.is_empty() && is_barrier(data, &worker_blocks.shown, deferred.narrowest)
+        {
+            deferred.flush(worker_id, indexer, worker_blocks);
+        }
+        if let kv_cache_event::Data::Stored(stored) = data {
+            match worker_blocks.admit(
+                stored.kv_cache_spec_kind.as_deref(),
+                stored.group_idx,
+                tokenful(stored),
+                stored.locality,
+                stored.ownership.as_deref(),
+            ) {
+                Placement::Main | Placement::MainAndGroup(_) => {
+                    apply_stored_with_deferred(
+                        stored,
+                        worker_id,
+                        indexer,
+                        worker_blocks,
+                        Some(&mut deferred),
+                    );
+                }
+                Placement::Group(mask) => {
+                    apply_group_stored(stored, mask, worker_id, indexer, worker_blocks);
+                }
+                Placement::Skip => {}
+            }
+        } else {
+            apply_event(event, worker_id, indexer, worker_blocks);
+        }
     }
-    for event in deferred {
-        apply_event(event, worker_id, indexer, worker_blocks);
+    if !deferred.events.is_empty() {
+        deferred.flush(worker_id, indexer, worker_blocks);
     }
+    end
 }
+
 /// The time, stored and removed block counts, and age of one batch from [`apply_batch_measured`].
 #[derive(Debug, Clone, Copy)]
 pub struct AppliedBatchStats {
@@ -265,6 +430,28 @@ fn apply_stored<I: BlockIndex>(
     indexer: &I,
     worker_blocks: &mut WorkerIndexState<I::Held>,
 ) {
+    apply_stored_with_deferred(stored, worker_id, indexer, worker_blocks, None);
+}
+
+fn apply_stored_with_deferred<I: BlockIndex>(
+    stored: &KvBlocksStored,
+    worker_id: u32,
+    indexer: &I,
+    worker_blocks: &mut WorkerIndexState<I::Held>,
+    deferred: Option<&mut DeferredRun<'_>>,
+) {
+    if let Some(view) = &worker_blocks.groups {
+        if let Some(group) = worker_blocks.may_retire_group(stored.group_idx) {
+            if stored
+                .kv_cache_spec_kind
+                .as_deref()
+                .is_some_and(|kind| MAIN_ATTENTION_KINDS.contains(&kind))
+                && view.knows(group)
+            {
+                view.learn(group, Some(GroupKind::Main), 0);
+            }
+        }
+    }
     let Some(tier) = stored_tier(stored) else {
         worker_blocks.counters.untracked_tier += 1;
         return;
@@ -334,6 +521,9 @@ fn apply_stored<I: BlockIndex>(
         Err(ApplyError::ArenaCapReached { placed }) => {
             note_cap_refusal(worker_blocks, worker_id, blocks.len() - placed);
             if had_blocks && worker_blocks.blocks.len() == 0 {
+                if let Some(deferred) = deferred {
+                    deferred.flush(worker_id, indexer, worker_blocks);
+                }
                 worker_blocks.copies.clear();
                 if let Some(view) = &worker_blocks.groups {
                     view.restarted();
@@ -411,6 +601,7 @@ fn apply_group_stored<I: BlockIndex>(
         return;
     }
     let view = worker_blocks.view(indexer, worker_id);
+    worker_blocks.note_view_groups(mask);
     let kind = (mask.count_ones() == 1)
         .then(|| {
             group_kind(
@@ -502,8 +693,9 @@ fn main_group_shown<I: BlockIndex>(
     view.restarted();
     match group_count {
         1 if group_mask(group) != 0 => {
-            view.waiting(group_mask(group), &signal);
-            worker_blocks.counters.group_dropped = view.dropped_blocks();
+            let mask = group_mask(group);
+            worker_blocks.note_view_groups(mask);
+            view.waiting(mask, &signal);
         }
         _ => {
             if !signal.is_empty() {
@@ -518,6 +710,7 @@ fn main_group_shown<I: BlockIndex>(
             view.created_over(signal.len());
         }
     }
+    worker_blocks.counters.group_dropped = view.dropped_blocks();
 }
 
 /// Drops every block of a worker from the index and forgets its copies and its block of record.
@@ -955,6 +1148,38 @@ impl GroupsShown {
         }
         (restarted, hybrid)
     }
+
+    fn show_until_clear(
+        &mut self,
+        events: &[KvCacheEvent],
+        end: &mut usize,
+    ) -> (Option<(u32, usize)>, bool) {
+        if self.main_shown {
+            let mut hybrid = false;
+            for (idx, event) in events.iter().enumerate() {
+                if is_owned_clear(event) {
+                    *end = idx;
+                    break;
+                }
+                if let Some(kv_cache_event::Data::Stored(stored)) = &event.data {
+                    if let (Some(kind), Some(group)) =
+                        (stored.kv_cache_spec_kind.as_deref(), stored.group_idx)
+                    {
+                        if !MAIN_ATTENTION_KINDS.contains(&kind) && !foreign(stored) {
+                            self.show_group(group);
+                            hybrid = true;
+                        }
+                    }
+                }
+            }
+            return (None, hybrid);
+        }
+        *end = events
+            .iter()
+            .position(is_owned_clear)
+            .unwrap_or(events.len());
+        self.show_batch(&events[..*end])
+    }
 }
 
 /// The engines do not deduplicate physical blocks, so copies are counted per tier and a removal
@@ -966,6 +1191,7 @@ pub struct WorkerIndexState<H: HeldBlocks> {
     copies: HashMap<SequenceHash, Copies>,
     pub groups: Option<Arc<WorkerGroups>>,
     shown: GroupsShown,
+    view_non_main: [bool; 16],
     /// 0 until a store names a width.
     block_of_record: i32,
     /// A narrower width after a clear is logged, since the model-level size that chunks requests
@@ -1065,6 +1291,24 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
 
     fn view<I: BlockIndex<Held = H>>(&mut self, indexer: &I, worker_id: u32) -> Arc<WorkerGroups> {
         Arc::clone(self.groups.get_or_insert_with(|| indexer.groups(worker_id)))
+    }
+
+    #[inline]
+    fn note_view_groups(&mut self, mut mask: u16) {
+        while mask != 0 {
+            let group = mask.trailing_zeros();
+            self.view_non_main[group as usize] = true;
+            mask = mask.wrapping_sub(1u16.wrapping_shl(group));
+        }
+    }
+
+    #[inline]
+    fn may_retire_group(&self, group: Option<u32>) -> Option<u32> {
+        group.filter(|&group| {
+            self.view_non_main
+                .get(group as usize)
+                .is_some_and(|&seen| seen)
+        })
     }
 
     fn sub_block(&mut self, worker_id: u32, blocks: &[KvBlock]) -> bool {

@@ -316,18 +316,31 @@ fn a_batchs_stores_of_other_groups_are_decoded_last() {
     f.applied(
         1,
         &batch([
-            Data::Stored(main_store(1, 0)),
             Data::Stored(window_store(&[1], 1, false)),
+            Data::Stored(main_store(1, 0)),
         ]),
     );
+    assert_eq!(f.blocks(), 1);
+    let view = view(&f, 2);
+    assert_eq!(view.retained_blocks(), 1);
+    assert_eq!(view.pending_blocks(), 0);
+
     let kindless = KvBlocksStored {
         group_idx: Some(1),
         ..stored(2)
     };
     f.applied(
-        2,
+        3,
         &batch([Data::Stored(kindless), Data::Stored(main_store(3, 1))]),
     );
+    assert_eq!(f.blocks(), 2);
+    assert_eq!(view.pending_blocks(), 1);
+
+    let after_promotion = KvBlocksStored {
+        group_idx: Some(1),
+        ..stored(4)
+    };
+    f.applied(4, &batch([Data::Stored(after_promotion)]));
     assert_eq!(f.blocks(), 3);
 }
 
