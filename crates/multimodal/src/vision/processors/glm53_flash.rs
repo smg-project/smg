@@ -867,7 +867,7 @@ fn write_fused_patch_grid_bands<F, E>(
 ) -> Result<bool, TransformError>
 where
     F: Fn(&[u8], usize, usize, &mut [u8]) -> bool + Sync,
-    E: Fn(usize, &mut [u8], &mut [u8; 3 * 14 * 14], usize) + Sync,
+    E: Fn(usize, &mut [u8], &mut [u8; 3 * 14 * 14], usize, usize) + Sync,
 {
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -907,7 +907,7 @@ where
         if let Some(stats) = stats {
             stats.record_edge(dst.len() / block_bytes);
         }
-        write_edge_raw(first_block, dst, scratch, block_cols);
+        write_edge_raw(first_block, dst, scratch, block_cols, block_bytes);
     };
 
     if full_bc == block_cols && full_br == block_rows {
@@ -1016,7 +1016,6 @@ fn try_write_image_wire_bf16_fused(
     }
     let content_w = geometry.content.1;
     let twin = writer.uses_bf16_affine_twin(PATCH, TEMPORAL, band.len());
-    let block_bytes = params.merge * params.merge * params.features() * writer.element_size();
     write_fused_patch_grid_bands(
         rgb,
         geometry,
@@ -1047,7 +1046,7 @@ fn try_write_image_wire_bf16_fused(
                 )
             }
         },
-        |first_block, dst, scratch, block_cols| {
+        |first_block, dst, scratch, block_cols, block_bytes| {
             if twin {
                 write_wire_blocks::<true, _>(
                     rgb,
@@ -1094,7 +1093,7 @@ fn try_write_image_wire_f32_fused(
         return Ok(false);
     }
     let content_w = geometry.content.1;
-    let block_bytes = params.merge * params.merge * params.features() * writer.element_size();
+    let twin = WireWriter::uses_f32_twin(PATCH, TEMPORAL, band.len());
     write_fused_patch_grid_bands(
         rgb,
         geometry,
@@ -1103,17 +1102,29 @@ fn try_write_image_wire_f32_fused(
         band,
         tasks,
         |src, cols, start, dst| {
-            write_f32_patch_grid::<PATCH, TEMPORAL>(
-                src,
-                content_w,
-                params.merge,
-                cols,
-                start,
-                dst,
-                formula,
-            )
+            if twin {
+                write_f32_patch_grid::<PATCH, TEMPORAL, true>(
+                    src,
+                    content_w,
+                    params.merge,
+                    cols,
+                    start,
+                    dst,
+                    formula,
+                )
+            } else {
+                write_f32_patch_grid::<PATCH, TEMPORAL, false>(
+                    src,
+                    content_w,
+                    params.merge,
+                    cols,
+                    start,
+                    dst,
+                    formula,
+                )
+            }
         },
-        |first_block, dst, scratch, block_cols| {
+        |first_block, dst, scratch, block_cols, block_bytes| {
             write_wire_blocks::<true, _>(
                 rgb,
                 geometry.content,
@@ -3841,6 +3852,18 @@ mod tests {
         }
     }
 
+    fn assert_wire_bytes_eq(got: &[u8], want: &[u8], label: &str) {
+        assert_eq!(got.len(), want.len(), "{label}: wire byte length mismatch");
+        let diff = got.iter().zip(want).position(|(a, b)| a != b);
+        assert!(
+            diff.is_none(),
+            "{label}: first differing byte at {:?} (got={:?}, want={:?})",
+            diff,
+            diff.map(|i| got[i]),
+            diff.map(|i| want[i]),
+        );
+    }
+
     #[test]
     fn glm53_f32_fused_band_writer_matches_reference_counts_bands_and_falls_back() {
         use crate::pixel_convert::patch_grid_probe;
@@ -3855,6 +3878,17 @@ mod tests {
                 false
             }
         };
+        assert!(WireWriter::uses_f32_twin(
+            14,
+            2,
+            WireWriter::F32_TWIN_MAX_WIRE_BYTES
+        ));
+        assert!(!WireWriter::uses_f32_twin(
+            14,
+            2,
+            WireWriter::F32_TWIN_MAX_WIRE_BYTES + 1
+        ));
+
         let cfg = PreProcessorConfig::from_json(
             r#"{"do_resize":true,"patch_size":14,"merge_size":2,"temporal_patch_size":2,"patch_expand_factor":1,"min_image_tokens":1,"max_image_tokens":16000}"#,
         )
@@ -3868,6 +3902,8 @@ mod tests {
             (112, 112, 1),
             (112, 112, 4),
             (336, 252, 8),
+            (756, 924, 1),
+            (784, 896, 1),
             (29, 29, 1),
             (225, 197, 1),
             (225, 197, 4),
@@ -3893,16 +3929,26 @@ mod tests {
             write_image_wire_in_bands_of::<true, _>(rgb, geometry, params, &writer, &mut want, 1)
                 .unwrap();
 
-            let (probe_calls, snap, got) = if tasks == 1 {
+            let (probe_calls, twin_calls, copy_calls, snap, got) = if tasks == 1 {
                 execution::on_caller(|| {
-                    let before = patch_grid_probe::f32_count();
+                    let (b_all, b_twin, b_copy) = (
+                        patch_grid_probe::f32_count(),
+                        patch_grid_probe::f32_twin_count(),
+                        patch_grid_probe::f32_copy_count(),
+                    );
                     let (snap, out) = with_wire_band_stats(&F32_STATS, || {
                         let mut out = vec![0xA5u8; len];
                         write_image_wire_in_bands(rgb, geometry, params, &writer, &mut out, tasks)
                             .unwrap();
                         out
                     });
-                    (patch_grid_probe::f32_count() - before, snap, out)
+                    (
+                        patch_grid_probe::f32_count() - b_all,
+                        patch_grid_probe::f32_twin_count() - b_twin,
+                        patch_grid_probe::f32_copy_count() - b_copy,
+                        snap,
+                        out,
+                    )
                 })
             } else {
                 let (snap, out) = with_wire_band_stats(&F32_STATS, || {
@@ -3911,17 +3957,21 @@ mod tests {
                         .unwrap();
                     out
                 });
-                (snap.fused_calls, snap, out)
+                (snap.fused_calls, 0, 0, snap, out)
             };
 
-            assert_eq!(got, want, "GLM f32 parity {w}x{h} tasks={tasks}");
+            assert_wire_bytes_eq(
+                &got,
+                &want,
+                &format!("GLM f32 parity {w}x{h} tasks={tasks}"),
+            );
             let plane_bytes = params.patch * params.patch * writer.element_size();
             let chan_bytes = params.temporal * plane_bytes;
-            for ch in got.chunks_exact(chan_bytes) {
-                assert_eq!(
+            for (idx, ch) in got.chunks_exact(chan_bytes).enumerate() {
+                assert_wire_bytes_eq(
                     &ch[..plane_bytes],
                     &ch[plane_bytes..],
-                    "GLM f32 temporal twin mismatch {w}x{h} tasks={tasks}"
+                    &format!("GLM f32 twin mismatch {w}x{h} tasks={tasks} ch={idx}"),
                 );
             }
             let expect_fused_blocks = if can_dispatch && has_full {
@@ -3944,6 +3994,23 @@ mod tests {
                 assert_eq!(
                     probe_calls, expect_calls,
                     "GLM f32 probe calls {w}x{h} tasks=1"
+                );
+                let expect_twin = WireWriter::uses_f32_twin(14, 2, len);
+                assert_eq!(
+                    twin_calls,
+                    if expect_twin { expect_calls } else { 0 },
+                    "GLM f32 twin road calls {w}x{h} wire={len}"
+                );
+                assert_eq!(
+                    copy_calls,
+                    if expect_twin { 0 } else { expect_calls },
+                    "GLM f32 copy road calls {w}x{h} wire={len}"
+                );
+            } else if w == 336 && h == 252 && tasks == 8 && can_dispatch {
+                assert_eq!(
+                    (snap.tasks, snap.max_task_blocks, snap.fused_calls),
+                    (8, 14, 8),
+                    "GLM f32 aligned 336x252 tasks=8 split"
                 );
             }
         }
@@ -3977,7 +4044,7 @@ mod tests {
                     .unwrap();
                 (patch_grid_probe::f32_count() - before, out)
             });
-            assert_eq!(got, want, "GLM f32 {label} parity");
+            assert_wire_bytes_eq(&got, &want, &format!("GLM f32 {label} parity"));
             assert_eq!(calls > 0, can_dispatch, "GLM f32 {label} dispatch");
         }
 
@@ -4004,7 +4071,7 @@ mod tests {
             (patch_grid_probe::f32_count() - before, out)
         });
         assert_eq!(tbl_calls, 0, "table-only f32 writer must fall back");
-        assert_eq!(got_tbl, want_tbl, "table-only f32 bytes mismatch");
+        assert_wire_bytes_eq(&got_tbl, &want_tbl, "table-only f32 bytes mismatch");
 
         for (label, json, side) in [
             (
@@ -4039,7 +4106,7 @@ mod tests {
                 (patch_grid_probe::f32_count() - before, out)
             });
             assert_eq!(calls, 0, "GLM f32 {label} must fall back");
-            assert_eq!(got, want, "GLM f32 {label} bytes mismatch");
+            assert_wire_bytes_eq(&got, &want, &format!("GLM f32 {label} bytes mismatch"));
         }
     }
 
@@ -4146,7 +4213,11 @@ mod tests {
                     out
                 })
             });
-            assert_eq!(got, want, "{label} fallback parity without AVX2");
+            assert_wire_bytes_eq(
+                &got,
+                &want,
+                &format!("{label} fallback parity without AVX2"),
+            );
             assert_eq!(snap.fused_calls, 0, "{label} fused calls without AVX2");
             assert_eq!(snap.fused_blocks, 0, "{label} fused blocks without AVX2");
             assert_eq!(snap.edge_blocks, 0, "{label} edge blocks without AVX2");
