@@ -2932,17 +2932,15 @@ impl HuggingFaceTokenizer {
     ) -> Result<(String, bool)> {
         // MiniJinja permits kwargs to replace the base context. Preserve that
         // uncommon API escape hatch rather than silently ignoring an override.
-        let use_jinja = params.template_kwargs.is_some_and(|kwargs| {
+        if params.template_kwargs.is_some_and(|kwargs| {
             ["messages", "tools", "add_generation_prompt"]
                 .iter()
                 .any(|key| kwargs.contains_key(*key))
-        });
+        }) {
+            return self.apply_jinja_with_controls(Cow::Borrowed(messages), params, control_spans);
+        }
         if !self.chat_template.marked() {
-            return if use_jinja {
-                self.apply_jinja_with_controls(Cow::Borrowed(messages), params, control_spans)
-            } else {
-                glm53::render(messages, params, template)
-            };
+            return glm53::render(messages, params, template);
         }
         let (messages, inputs) = marks::TemplateInputs::new(
             Cow::Borrowed(messages),
@@ -2958,23 +2956,13 @@ impl HuggingFaceTokenizer {
             self.core.added(),
         );
         let params = inputs.split(params);
-        if use_jinja {
-            self.chat_template
-                .apply_messages_with_continuation_fallback(
-                    messages,
-                    params,
-                    WideOwnedMessage::Lazy,
-                    force_fallback,
-                )
-        } else {
-            glm53::render_with_controls(
-                &messages,
-                params,
-                template,
-                self.core.added(),
-                force_fallback,
-            )
-        }
+        glm53::render_with_controls(
+            &messages,
+            params,
+            template,
+            self.core.added(),
+            force_fallback,
+        )
     }
 }
 

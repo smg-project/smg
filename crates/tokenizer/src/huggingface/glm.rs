@@ -200,6 +200,13 @@ mod tests {
         HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap()
     }
 
+    fn added_entry(content: &str, special: bool, normalized: bool) -> serde_json::Value {
+        serde_json::json!({
+            "content": content, "single_word": false, "lstrip": false,
+            "rstrip": false, "normalized": normalized, "special": special,
+        })
+    }
+
     fn glm_flash_tokenizer_json(extra_added: &[serde_json::Value]) -> serde_json::Value {
         let mut vocab = serde_json::Map::new();
         vocab.insert("[UNK]".into(), serde_json::json!(0));
@@ -208,100 +215,218 @@ mod tests {
             vocab.insert(ch.to_string(), serde_json::json!(next_id));
             next_id += 1;
         }
-        let mut added_tokens: Vec<_> = [
-            ("[gMASK]", true),
-            ("<sop>", true),
-            ("<|system|>", true),
-            ("<|user|>", true),
-            ("<|assistant|>", true),
-            ("<|observation|>", true),
-            ("<|begin_of_image|>", true),
-            ("<|image|>", true),
-            ("<|end_of_image|>", true),
-            ("<|code_middle|>", true),
-            ("<think>", false),
-            ("</think>", false),
-            ("<tools>", false),
-            ("</tools>", false),
-            ("<tool_call>", false),
-            ("</tool_call>", false),
-            ("<arg_key>", false),
-            ("</arg_key>", false),
-            ("<arg_value>", false),
-            ("</arg_value>", false),
-            ("<tool_response>", false),
-            ("</tool_response>", false),
-            ("<|begin_of_box|>", false),
-        ]
-        .into_iter()
-        .map(|(content, special)| {
-            let id = next_id;
-            next_id += 1;
-            serde_json::json!({
-                "id": id,
-                "content": content,
-                "single_word": false,
-                "lstrip": false,
-                "rstrip": false,
-                "normalized": false,
-                "special": special,
-            })
-        })
-        .collect();
-        for extra in extra_added {
-            let mut entry = extra.clone();
-            if let Some(obj) = entry.as_object_mut() {
-                obj.insert("id".into(), serde_json::json!(next_id));
-                if let Some(content) = obj.get("content").and_then(serde_json::Value::as_str) {
-                    vocab.insert(content.into(), serde_json::json!(next_id));
+        let special_tokens = "[gMASK] <sop> <|system|> <|user|> <|assistant|> <|observation|> <|begin_of_image|> <|image|> <|end_of_image|> <|code_middle|>";
+        let non_special_tokens = "<think> </think> <tools> </tools> <tool_call> </tool_call> <arg_key> </arg_key> <arg_value> </arg_value> <tool_response> </tool_response> <|begin_of_box|>";
+        let added_tokens: Vec<_> = special_tokens
+            .split_whitespace()
+            .map(|c| (false, added_entry(c, true, false)))
+            .chain(
+                non_special_tokens
+                    .split_whitespace()
+                    .map(|c| (false, added_entry(c, false, false))),
+            )
+            .chain(extra_added.iter().cloned().map(|e| (true, e)))
+            .enumerate()
+            .map(|(i, (add_to_vocab, mut entry))| {
+                let id = next_id + i as u32;
+                entry["id"] = serde_json::json!(id);
+                if add_to_vocab {
+                    if let Some(content) = entry.get("content").and_then(serde_json::Value::as_str)
+                    {
+                        vocab.insert(content.into(), serde_json::json!(id));
+                    }
                 }
-                next_id += 1;
-            }
-            added_tokens.push(entry);
-        }
+                entry
+            })
+            .collect();
         serde_json::json!({
             "version": "1.0",
             "added_tokens": added_tokens,
-            "model": {
-                "type": "BPE",
-                "unk_token": "[UNK]",
-                "vocab": vocab,
-                "merges": [],
-            },
+            "model": {"type": "BPE", "unk_token": "[UNK]", "vocab": vocab, "merges": []},
         })
     }
 
-    fn glm_flash_tokenizer(source: &str) -> HuggingFaceTokenizer {
-        glm_flash_tokenizer_with_extras(source, &[])
+    #[derive(Default)]
+    struct FlashFixture<'a> {
+        source: Option<&'a str>,
+        extra_added: &'a [serde_json::Value],
+        tokenizer_config: Option<serde_json::Value>,
+        processor_template: Option<&'a str>,
+        tekken: bool,
     }
 
-    fn glm_flash_tokenizer_with_extras(
-        source: &str,
-        extra_added: &[serde_json::Value],
-    ) -> HuggingFaceTokenizer {
+    fn flash_tokenizer_with(f: FlashFixture<'_>) -> HuggingFaceTokenizer {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("tokenizer.json");
-        std::fs::write(&path, glm_flash_tokenizer_json(extra_added).to_string()).unwrap();
+        std::fs::write(&path, glm_flash_tokenizer_json(f.extra_added).to_string()).unwrap();
         std::fs::write(
             dir.path().join("config.json"),
             r#"{"model_type":"glm5_next","architectures":["Glm5NextForConditionalGeneration"]}"#,
         )
         .unwrap();
-        std::fs::write(dir.path().join("chat_template.jinja"), source).unwrap();
+        if let Some(source) = f.source {
+            std::fs::write(dir.path().join("chat_template.jinja"), source).unwrap();
+        }
+        if let Some(cfg) = f.tokenizer_config {
+            std::fs::write(dir.path().join("tokenizer_config.json"), cfg.to_string()).unwrap();
+        }
+        if let Some(proc_tpl) = f.processor_template {
+            let body = serde_json::json!({"chat_template": proc_tpl}).to_string();
+            std::fs::write(dir.path().join("chat_template.json"), body).unwrap();
+        }
+        if f.tekken {
+            std::fs::write(dir.path().join("tekken.json"), "{}").unwrap();
+        }
         HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap()
     }
 
+    fn flash_tokenizer(extra_added: &[serde_json::Value]) -> HuggingFaceTokenizer {
+        flash_tokenizer_with(FlashFixture {
+            source: Some(FLASH),
+            extra_added,
+            ..Default::default()
+        })
+    }
+
     fn encode_output_ids(
-        tokenizer: &HuggingFaceTokenizer,
+        tok: &HuggingFaceTokenizer,
         output: crate::traits::ChatTemplateOutput,
     ) -> Vec<u32> {
         use crate::{traits::PromptEncoding, Encoder};
-
         match output.encoding {
-            PromptEncoding::FromText => tokenizer.encode(&output.text, false).unwrap(),
+            PromptEncoding::FromText => tok.encode(&output.text, false).unwrap(),
             PromptEncoding::Deferred(job) => job.run().unwrap(),
         }
         .into_token_ids()
+    }
+
+    fn find_spans(
+        message: usize,
+        content: &str,
+        needles: &[&str],
+    ) -> Vec<crate::traits::ControlSpan> {
+        let mut cursor = 0;
+        needles
+            .iter()
+            .map(|needle| {
+                let start = cursor + content[cursor..].find(needle).unwrap();
+                cursor = start + needle.len();
+                crate::traits::ControlSpan {
+                    message,
+                    range: start..cursor,
+                }
+            })
+            .collect()
+    }
+
+    fn assert_token_counts(
+        tok: &HuggingFaceTokenizer,
+        ids: &[u32],
+        expected: &[(&str, usize)],
+        ctx: &str,
+    ) {
+        for &(spelling, count) in expected {
+            let id = tok.token_to_id(spelling).unwrap();
+            assert_eq!(
+                ids.iter().filter(|&&x| x == id).count(),
+                count,
+                "expected {count} id(s) for {spelling} ({ctx})"
+            );
+        }
+    }
+
+    struct ParityResult {
+        text: String,
+        continued: bool,
+        generation_prompt: bool,
+        deferred: bool,
+        ids: Vec<u32>,
+    }
+
+    impl ParityResult {
+        fn assert_counts(&self, tok: &HuggingFaceTokenizer, expected: &[(&str, usize)], ctx: &str) {
+            assert_token_counts(tok, &self.ids, expected, ctx);
+        }
+    }
+
+    fn assert_parity_with(
+        tok: &HuggingFaceTokenizer,
+        messages: &[serde_json::Value],
+        params: ChatTemplateParams<'_>,
+        prefix: Option<&str>,
+        spans: &[crate::traits::ControlSpan],
+        ctx: &str,
+    ) -> ParityResult {
+        use crate::traits::PromptEncoding;
+        let jinja_kwargs = std::collections::HashMap::from([(
+            "add_generation_prompt".to_string(),
+            serde_json::json!(params.add_generation_prompt),
+        )]);
+        let run = |template_kwargs| {
+            let p = ChatTemplateParams {
+                template_kwargs,
+                ..params
+            };
+            let out = if spans.is_empty() {
+                tok.apply_chat_template_with_encoding(messages, p, prefix)
+                    .unwrap()
+            } else {
+                tok.apply_chat_template_with_encoding_and_controls(
+                    messages.to_vec(),
+                    p,
+                    prefix,
+                    spans,
+                )
+                .unwrap()
+            };
+            let deferred = matches!(out.encoding, PromptEncoding::Deferred(_));
+            let (text, continued, generation_prompt) = (
+                out.text.clone(),
+                out.continued_final_message,
+                out.generation_prompt,
+            );
+            ParityResult {
+                text,
+                continued,
+                generation_prompt,
+                deferred,
+                ids: encode_output_ids(tok, out),
+            }
+        };
+        let (native, jinja) = (run(None), run(Some(&jinja_kwargs)));
+        assert_eq!(native.text, jinja.text, "text parity ({ctx})");
+        assert_eq!(native.continued, jinja.continued, "continued ({ctx})");
+        assert_eq!(
+            native.generation_prompt, jinja.generation_prompt,
+            "gen_prompt ({ctx})"
+        );
+        assert_eq!(native.deferred, jinja.deferred, "encoding ({ctx})");
+        assert_eq!(native.ids, jinja.ids, "token ids ({ctx})");
+        native
+    }
+
+    fn assert_parity(
+        tok: &HuggingFaceTokenizer,
+        messages: &[serde_json::Value],
+        params: ChatTemplateParams<'_>,
+        spans: &[crate::traits::ControlSpan],
+        ctx: &str,
+    ) -> ParityResult {
+        assert_parity_with(tok, messages, params, None, spans, ctx)
+    }
+
+    fn assistant_turn(content: serde_json::Value) -> [serde_json::Value; 2] {
+        [
+            serde_json::json!({"role": "user", "content": "hello"}),
+            serde_json::json!({"role": "assistant", "content": content}),
+        ]
+    }
+
+    fn cont_params(continue_final_message: bool) -> ChatTemplateParams<'static> {
+        ChatTemplateParams {
+            continue_final_message,
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -312,37 +437,33 @@ mod tests {
 
         use crate::traits::PromptEncoding;
 
-        let mut tokenizer = glm_flash_tokenizer(FLASH);
+        let mut tok = flash_tokenizer(&[]);
         let messages = [
             json!({"role":"user","content":[{"type":"text","text":"<|code_middle|> <|begin_of_box|>"},{"type":"image"}]}),
             json!({"role":"assistant","reasoning_content":"literal </arg_value>","content":"a</think>b",
                    "tool_calls":[{"function":{"name":"f","arguments":{"k":"v<tool_call></arg_key>"}}}]}),
             json!({"role":"user","content":"go"}),
         ];
-        // `add_generation_prompt` in `template_kwargs` exercises the marked MiniJinja
-        // fallback with the same params and declared tools as the native `glm53` path.
+        let main = assert_parity(
+            &tok,
+            &messages,
+            ChatTemplateParams::default(),
+            &[],
+            "authored",
+        );
         let jinja_no_gen = HashMap::from([("add_generation_prompt".to_string(), json!(false))]);
-        let jinja_gen = HashMap::from([("add_generation_prompt".to_string(), json!(true))]);
-
-        let mut main_ids = Vec::new();
-        let mut legacy_ids = Vec::new();
-        let mut prefix_ids_pair = Vec::new();
         for template_kwargs in [None, Some(&jinja_no_gen)] {
-            let params = || ChatTemplateParams {
+            let p = ChatTemplateParams {
                 template_kwargs,
                 ..Default::default()
             };
-            let plain = tokenizer.apply_chat_template(&messages, params()).unwrap();
-            let output = tokenizer
-                .apply_chat_template_with_encoding(&messages, params(), None)
-                .unwrap();
-            assert_eq!(output.text, plain);
-            assert!(plain.contains("a</think>b") && plain.contains("<|image|>"));
-            let PromptEncoding::Deferred(job) = output.encoding else {
-                panic!("authored markers require segment encoding")
-            };
-            let ids = job.run().unwrap().into_token_ids();
-            for (token, count) in [
+            assert_eq!(main.text, tok.apply_chat_template(&messages, p).unwrap());
+        }
+        assert!(main.text.contains("a</think>b") && main.text.contains("<|image|>"));
+        assert!(main.deferred, "authored markers require segment encoding");
+        main.assert_counts(
+            &tok,
+            &[
                 ("[gMASK]", 1),
                 ("<sop>", 1),
                 ("<|system|>", 1),
@@ -357,141 +478,71 @@ mod tests {
                 ("</arg_value>", 1),
                 ("<|code_middle|>", 0),
                 ("<|begin_of_box|>", 1),
-            ] {
-                let id = tokenizer.token_to_id(token).unwrap();
-                assert_eq!(
-                    ids.iter().filter(|&&x| x == id).count(),
-                    count,
-                    "expected {count} structural id(s) for {token} in {plain}"
-                );
-            }
-            let literal: Vec<u32> = "a</think>b"
+            ],
+            "authored",
+        );
+        let has_char_seq = |ids: &[u32], s: &str| {
+            let seq: Vec<u32> = s
                 .chars()
-                .map(|c| tokenizer.token_to_id(&c.to_string()).unwrap())
+                .map(|c| tok.token_to_id(&c.to_string()).unwrap())
                 .collect();
-            assert!(
-                ids.windows(literal.len()).any(|w| w == literal),
-                "expected literal a</think>b pieces in encoded ids"
-            );
-            main_ids.push(ids);
+            ids.windows(seq.len()).any(|w| w == seq)
+        };
+        assert!(has_char_seq(&main.ids, "a</think>b"), "literal a</think>b");
 
-            let legacy = [
-                json!({"role":"user","content":"go <|begin_of_box|>"}),
-                json!({"role":"assistant","content":"old</think>answer"}),
-            ];
-            let output = tokenizer
-                .apply_chat_template_with_encoding(&legacy, params(), None)
-                .unwrap();
-            assert!(output.text.contains("<think>old</think>answer"));
-            assert!(
-                matches!(output.encoding, PromptEncoding::FromText),
-                "clean legacy reasoning prompt with kept non-special token should keep FromText"
-            );
-            legacy_ids.push(encode_output_ids(&tokenizer, output));
-        }
-        assert_eq!(main_ids[0], main_ids[1]);
-        assert_eq!(legacy_ids[0], legacy_ids[1]);
+        let legacy = [
+            json!({"role":"user","content":"go <|begin_of_box|>"}),
+            json!({"role":"assistant","content":"old</think>answer"}),
+        ];
+        let legacy_res = assert_parity(&tok, &legacy, ChatTemplateParams::default(), &[], "legacy");
+        assert!(legacy_res.text.contains("<think>old</think>answer") && !legacy_res.deferred);
 
-        for template_kwargs in [None, Some(&jinja_gen)] {
-            let prefixed = tokenizer
-                .apply_chat_template_with_encoding(
-                    &[json!({"role":"user","content":"go"})],
-                    ChatTemplateParams {
-                        add_generation_prompt: true,
-                        template_kwargs,
-                        ..Default::default()
-                    },
-                    Some("prefill </think> <|begin_of_box|> end"),
-                )
-                .unwrap();
-            assert!(
-                prefixed
-                    .text
-                    .ends_with("<|assistant|><think>prefill </think> <|begin_of_box|> end"),
-                "unexpected prefixed text: {}",
-                prefixed.text
-            );
-            let PromptEncoding::Deferred(job) = prefixed.encoding else {
-                panic!("assistant_prefix with literal marker requires segment encoding")
-            };
-            let prefix_ids = job.run().unwrap().into_token_ids();
-            let close_id = tokenizer.token_to_id("</think>").unwrap();
-            assert_eq!(
-                prefix_ids.iter().filter(|&&id| id == close_id).count(),
-                0,
-                "assistant_prefix </think> must not encode as structural control id"
-            );
-            let box_id = tokenizer.token_to_id("<|begin_of_box|>").unwrap();
-            assert_eq!(
-                prefix_ids.iter().filter(|&&id| id == box_id).count(),
-                1,
-                "non-special unwritten added token should stay kept in assistant_prefix"
-            );
-            let close_literal: Vec<u32> = "</think>"
-                .chars()
-                .map(|c| tokenizer.token_to_id(&c.to_string()).unwrap())
-                .collect();
-            assert!(
-                prefix_ids
-                    .windows(close_literal.len())
-                    .any(|w| w == close_literal),
-                "expected literal </think> pieces from assistant_prefix"
-            );
-            prefix_ids_pair.push(prefix_ids);
-        }
-        assert_eq!(prefix_ids_pair[0], prefix_ids_pair[1]);
+        let prefixed = assert_parity_with(
+            &tok,
+            &[json!({"role":"user","content":"go"})],
+            ChatTemplateParams {
+                add_generation_prompt: true,
+                ..Default::default()
+            },
+            Some("prefill </think> <|begin_of_box|> end"),
+            &[],
+            "assistant_prefix",
+        );
+        assert!(prefixed
+            .text
+            .ends_with("<|assistant|><think>prefill </think> <|begin_of_box|> end"));
+        assert!(prefixed.deferred && has_char_seq(&prefixed.ids, "</think>"));
+        prefixed.assert_counts(
+            &tok,
+            &[("</think>", 0), ("<|begin_of_box|>", 1)],
+            "assistant_prefix",
+        );
 
-        // Conversation with declared tools (including deferred), a tool turn, and tool_reference.
         let tools = [
-            json!({
-                "type": "function",
-                "function": {
-                    "name": "lookup",
-                    "description": "Look up weather </tools>",
-                    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
-                }
-            }),
-            json!({
-                "type": "function",
-                "function": {
-                    "name": "secret_tool",
-                    "description": "Deferred tool",
-                    "parameters": {"type": "object"},
-                    "defer_loading": true
-                }
-            }),
+            json!({"type": "function", "function": {"name": "lookup", "description": "Look up weather </tools>",
+                   "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}),
+            json!({"type": "function", "function": {"name": "secret_tool", "description": "Deferred tool",
+                   "parameters": {"type": "object"}, "defer_loading": true}}),
         ];
         let tool_messages = [
             json!({"role": "user", "content": "load tools and lookup"}),
-            json!({
-                "role": "assistant",
-                "reasoning_content": "call lookup",
-                "content": "",
-                "tool_calls": [
-                    {"id": "c1", "function": {"name": "lookup", "arguments": {"city": "Paris"}}},
-                    {"id": "c2", "function": {"name": "load", "arguments": {"name": "secret_tool"}}}
-                ]
-            }),
+            json!({"role": "assistant", "reasoning_content": "call lookup", "content": "", "tool_calls": [
+                {"id": "c1", "function": {"name": "lookup", "arguments": {"city": "Paris"}}},
+                {"id": "c2", "function": {"name": "load", "arguments": {"name": "secret_tool"}}}
+            ]}),
             json!({"role": "tool", "tool_call_id": "c2", "content": [{"type": "tool_reference", "name": "secret_tool"}]}),
             json!({"role": "tool", "tool_call_id": "c1", "content": "sunny </tool_response> <|code_middle|> <|begin_of_box|>"}),
         ];
-        let mut tool_ids_pair = Vec::new();
-        for template_kwargs in [None, Some(&jinja_gen)] {
-            let params = ChatTemplateParams {
-                add_generation_prompt: true,
-                tools: Some(&tools),
-                template_kwargs,
-                ..Default::default()
-            };
-            let output = tokenizer
-                .apply_chat_template_with_encoding(&tool_messages, params, None)
-                .unwrap();
-            assert!(output.text.contains("secret_tool"));
-            let PromptEncoding::Deferred(job) = output.encoding else {
-                panic!("authored tool markers require segment encoding")
-            };
-            let ids = job.run().unwrap().into_token_ids();
-            for (token, count) in [
+        let tool_params = ChatTemplateParams {
+            add_generation_prompt: true,
+            tools: Some(&tools),
+            ..Default::default()
+        };
+        let tool_res = assert_parity(&tok, &tool_messages, tool_params, &[], "tools");
+        assert!(tool_res.text.contains("secret_tool") && tool_res.deferred);
+        tool_res.assert_counts(
+            &tok,
+            &[
                 ("<|observation|>", 1),
                 ("<tools>", 3),
                 ("</tools>", 3),
@@ -499,903 +550,353 @@ mod tests {
                 ("</tool_response>", 2),
                 ("<|code_middle|>", 0),
                 ("<|begin_of_box|>", 1),
-            ] {
-                let id = tokenizer.token_to_id(token).unwrap();
-                assert_eq!(
-                    ids.iter().filter(|&&x| x == id).count(),
-                    count,
-                    "expected {count} structural id(s) for {token}"
-                );
-            }
-            tool_ids_pair.push(ids);
-        }
-        assert_eq!(tool_ids_pair[0], tool_ids_pair[1]);
+            ],
+            "tools",
+        );
 
-        // Replacing the template falls back to unmarked FromText; restoring Flash re-enables marking and kept tokens.
-        tokenizer
-            .set_chat_template("{{ messages[0].content }}".into())
+        tok.set_chat_template("{{ messages[0].content }}".into())
             .unwrap();
-        let output = tokenizer
+        let replaced = tok
             .apply_chat_template_with_encoding(
                 &[json!({"role":"user","content":"</think>"})],
                 ChatTemplateParams::default(),
                 None,
             )
             .unwrap();
-        assert!(
-            matches!(output.encoding, PromptEncoding::FromText),
-            "custom template replacement should fall back to FromText"
-        );
-        tokenizer.set_chat_template(FLASH.into()).unwrap();
-        let restored = tokenizer
+        assert!(matches!(replaced.encoding, PromptEncoding::FromText));
+        tok.set_chat_template(FLASH.into()).unwrap();
+        let restored = tok
             .apply_chat_template_with_encoding(&messages, ChatTemplateParams::default(), None)
             .unwrap();
         assert!(matches!(restored.encoding, PromptEncoding::Deferred(_)));
-        assert_eq!(encode_output_ids(&tokenizer, restored), main_ids[0]);
+        assert_eq!(encode_output_ids(&tok, restored), main.ids);
     }
 
     #[test]
-    fn glm_flash_continues_legacy_reasoning_with_structural_ids() {
-        use std::collections::HashMap;
-
+    fn glm_flash_legacy_continuations_split_lossless_and_fall_back_on_lossy() {
         use serde_json::json;
 
-        let tokenizer = glm_flash_tokenizer(FLASH);
-        let jinja_kwargs = HashMap::from([("add_generation_prompt".to_string(), json!(false))]);
-        for (content, answer) in [
-            (json!("old</think>answer"), "answer"),
-            (json!("old</think> answer"), "answer"),
-            (json!("old</think>\n\nanswer"), "answer"),
-            (json!("<think>old</think>answer"), "answer"),
-            (json!("<think>old</think>\n\nanswer"), "answer"),
-            (json!("old</think> "), ""),
-            (json!("old</think>"), ""),
-            (json!("old</think>say <tool_call>"), "say <tool_call>"),
-            (json!("old</think>\n\nsay <tool_call>"), "say <tool_call>"),
+        let tok = flash_tokenizer(&[]);
+        for (content, tail) in [
+            (json!("old</think>answer"), "old</think>answer"),
+            (json!("old</think> answer"), "old</think>answer"),
+            (json!("old</think>\n\nanswer"), "old</think>answer"),
+            (json!("<think>old</think>answer"), "old</think>answer"),
+            (json!("<think>old</think>\n\nanswer"), "old</think>answer"),
+            (json!("old</think> "), "old</think>"),
+            (json!("old</think>"), "old</think>"),
+            (
+                json!("old</think>say <tool_call>"),
+                "old</think>say <tool_call>",
+            ),
+            (
+                json!("old</think>\n\nsay <tool_call>"),
+                "old</think>say <tool_call>",
+            ),
             (
                 json!([{"type": "text", "text": "old</think>\n\nanswer"}]),
-                "answer",
+                "old</think>answer",
+            ),
+            (json!("\n<think>r</think>\n\nanswer"), "r</think>answer"),
+        ] {
+            let label = format!("lossless {content}");
+            let res = assert_parity(
+                &tok,
+                &assistant_turn(content),
+                cont_params(true),
+                &[],
+                &label,
+            );
+            assert!(res.continued && !res.generation_prompt, "{label}");
+            assert!(
+                res.text.ends_with(&format!("<|assistant|><think>{tail}")),
+                "got: {}",
+                res.text
+            );
+            res.assert_counts(
+                &tok,
+                &[("<think>", 1), ("</think>", 1), ("<tool_call>", 0)],
+                &label,
+            );
+        }
+
+        for (label, content, trailing_dev, expected) in [
+            (
+                "multi-close",
+                json!("old</think>keep</think>end"),
+                false,
+                "old</think>keep</think>end",
+            ),
+            (
+                "prefix-before-open",
+                json!("prefix<think>old</think>end"),
+                false,
+                "prefix<think>old</think>end",
+            ),
+            (
+                "trailing-dev-reordered",
+                json!("old</think>keep</think>end"),
+                true,
+                "old</think>keep</think>end",
+            ),
+            (
+                "trailing-dev-bare-parts",
+                json!(["old</think>keep</think>end"]),
+                true,
+                "old</think>keep</think>end",
+            ),
+            (
+                "mixed-parts-header-prefix",
+                json!([{"type": "text", "text": "<|assistant|>"}, "<think>r</think>a"]),
+                false,
+                "<|assistant|><think>r</think>a",
             ),
         ] {
-            let mut ids_pair = Vec::new();
-            for template_kwargs in [None, Some(&jinja_kwargs)] {
-                let messages = [
-                    json!({"role": "user", "content": "hello"}),
-                    json!({"role": "assistant", "content": content}),
-                ];
-                let params = ChatTemplateParams {
-                    add_generation_prompt: false,
-                    continue_final_message: true,
-                    template_kwargs,
-                    ..Default::default()
-                };
-                let output = tokenizer
-                    .apply_chat_template_with_encoding(&messages, params, None)
-                    .unwrap();
-                assert!(
-                    output.continued_final_message,
-                    "expected continuation for {content}"
-                );
-                assert!(
-                    !output.generation_prompt,
-                    "continued message should not set generation_prompt for {content}"
-                );
-                assert!(
-                    output
-                        .text
-                        .ends_with(&format!("<|assistant|><think>old</think>{answer}")),
-                    "unexpected continued text for {content}: {}",
-                    output.text
-                );
-                let ids = encode_output_ids(&tokenizer, output);
-                for (spelling, count) in [("<think>", 1), ("</think>", 1), ("<tool_call>", 0)] {
-                    let control = tokenizer.token_to_id(spelling).unwrap();
-                    assert_eq!(
-                        ids.iter().filter(|&&id| id == control).count(),
-                        count,
-                        "expected {count} structural id(s) for {spelling} in {content}"
-                    );
-                }
-                ids_pair.push(ids);
+            let mut msgs = assistant_turn(content).to_vec();
+            if trailing_dev {
+                msgs.push(json!({"role": "developer", "content": "note"}));
             }
-            assert_eq!(ids_pair[0], ids_pair[1], "renderer parity for {content}");
+            let res = assert_parity(&tok, &msgs, cont_params(true), &[], label);
+            assert!(!res.continued, "lossy split must fall back ({label})");
+            assert!(
+                res.text
+                    .ends_with(&format!("<|assistant|><think>{expected}")),
+                "got: {}",
+                res.text
+            );
+            res.assert_counts(&tok, &[("<think>", 1), ("</think>", 0)], label);
         }
     }
 
     #[test]
-    fn glm_flash_continues_final_message_with_trusted_control_span() {
-        use std::collections::HashMap;
-
+    fn glm_flash_trusted_control_spans_preserve_structural_ids_across_splits_and_fallbacks() {
         use serde_json::json;
 
-        use crate::traits::ControlSpan;
+        let check_span = |tok: &HuggingFaceTokenizer,
+                          content: &str,
+                          needles: &[&str],
+                          cont: bool,
+                          expect_cont: bool,
+                          tail: &str,
+                          counts: &[(&str, usize)]| {
+            let label = format!("{content:?} cont={cont}");
+            let spans = find_spans(1, content, needles);
+            let res = assert_parity(
+                tok,
+                &assistant_turn(json!(content)),
+                cont_params(cont),
+                &spans,
+                &label,
+            );
+            assert_eq!(res.continued, expect_cont, "continued ({label})");
+            assert_eq!(
+                res.generation_prompt,
+                cont && !expect_cont,
+                "gen_prompt ({label})"
+            );
+            assert!(
+                res.text.ends_with(&format!("<|assistant|><think>{tail}")),
+                "got: {}",
+                res.text
+            );
+            res.assert_counts(tok, counts, &label);
+        };
 
-        let tokenizer = glm_flash_tokenizer(FLASH);
-        let jinja_kwargs = HashMap::from([("add_generation_prompt".to_string(), json!(false))]);
-        for (content, expected_suffix) in [
+        let base = flash_tokenizer(&[]);
+        for (content, tail) in [
             (
                 "say <|image|> and <tool_call>",
-                "<|assistant|><think></think>say <|image|> and <tool_call>",
+                "</think>say <|image|> and <tool_call>",
             ),
             (
                 "old</think>say <|image|> and <tool_call>",
-                "<|assistant|><think>old</think>say <|image|> and <tool_call>",
+                "old</think>say <|image|> and <tool_call>",
             ),
             (
                 "old</think>\n\nsay <|image|> and <tool_call>",
-                "<|assistant|><think>old</think>say <|image|> and <tool_call>",
+                "old</think>say <|image|> and <tool_call>",
             ),
-            (" <|image|> ", "<|assistant|><think></think><|image|>"),
+            (" <|image|> ", "</think><|image|>"),
         ] {
-            let start = content.find("<|image|>").unwrap();
-            let span = ControlSpan {
-                message: 1,
-                range: start..start + "<|image|>".len(),
-            };
-            let mut ids_pair = Vec::new();
-            for template_kwargs in [None, Some(&jinja_kwargs)] {
-                let messages = vec![
-                    json!({"role": "user", "content": "hello"}),
-                    json!({"role": "assistant", "content": content}),
-                ];
-                let params = ChatTemplateParams {
-                    add_generation_prompt: false,
-                    continue_final_message: true,
-                    template_kwargs,
-                    ..Default::default()
-                };
-                let output = tokenizer
-                    .apply_chat_template_with_encoding_and_controls(
-                        messages,
-                        params,
-                        None,
-                        std::slice::from_ref(&span),
-                    )
-                    .unwrap();
-                assert!(
-                    output.continued_final_message,
-                    "expected continuation with trusted ControlSpan for {content:?}"
-                );
-                assert!(
-                    !output.generation_prompt,
-                    "continued message should not set generation_prompt for {content:?}"
-                );
-                assert!(
-                    output.text.ends_with(expected_suffix),
-                    "unexpected continued text for {content:?}: {}",
-                    output.text
-                );
-                let ids = encode_output_ids(&tokenizer, output);
-                for (spelling, count) in [
-                    ("<think>", 1),
-                    ("</think>", 1),
-                    ("<|image|>", 1),
-                    ("<tool_call>", 0),
-                ] {
-                    let control = tokenizer.token_to_id(spelling).unwrap();
-                    assert_eq!(
-                        ids.iter().filter(|&&id| id == control).count(),
-                        count,
-                        "expected {count} structural id(s) for {spelling} in {content:?}"
-                    );
-                }
-                ids_pair.push(ids);
-            }
-            assert_eq!(ids_pair[0], ids_pair[1], "renderer parity for {content:?}");
+            let counts = [
+                ("<think>", 1),
+                ("</think>", 1),
+                ("<|image|>", 1),
+                ("<tool_call>", 0),
+            ];
+            check_span(&base, content, &["<|image|>"], true, true, tail, &counts);
         }
-    }
 
-    #[test]
-    fn glm_flash_trusted_control_span_covering_legacy_think_delimiters() {
-        use std::collections::HashMap;
-
-        use serde_json::json;
-
-        use crate::traits::ControlSpan;
-
-        let tokenizer = glm_flash_tokenizer(FLASH);
-        let jinja_kwargs = HashMap::from([("add_generation_prompt".to_string(), json!(false))]);
-        for (content, span_tokens, expected_suffix, expected_image) in [
+        for (content, needles, tail, img) in [
             (
                 "old</think>answer",
-                vec!["</think>"],
-                "<|assistant|><think>old</think>answer",
+                &["</think>"][..],
+                "old</think>answer",
                 0,
             ),
             (
                 "<think>old</think>\n\nanswer",
-                vec!["<think>", "</think>"],
-                "<|assistant|><think>old</think>answer",
+                &["<think>", "</think>"][..],
+                "old</think>answer",
                 0,
             ),
             (
                 "old</think> say <|image|> and <tool_call>",
-                vec!["</think>", "<|image|>"],
-                "<|assistant|><think>old</think>say <|image|> and <tool_call>",
+                &["</think>", "<|image|>"][..],
+                "old</think>say <|image|> and <tool_call>",
                 1,
             ),
         ] {
-            let spans: Vec<ControlSpan> = span_tokens
-                .iter()
-                .map(|tok| {
-                    let start = content.find(tok).unwrap();
-                    ControlSpan {
-                        message: 1,
-                        range: start..start + tok.len(),
-                    }
-                })
-                .collect();
-            for continue_final_message in [false, true] {
-                let mut ids_pair = Vec::new();
-                for template_kwargs in [None, Some(&jinja_kwargs)] {
-                    let messages = vec![
-                        json!({"role": "user", "content": "hello"}),
-                        json!({"role": "assistant", "content": content}),
-                    ];
-                    let params = ChatTemplateParams {
-                        add_generation_prompt: false,
-                        continue_final_message,
-                        template_kwargs,
-                        ..Default::default()
-                    };
-                    let output = tokenizer
-                        .apply_chat_template_with_encoding_and_controls(
-                            messages, params, None, &spans,
-                        )
-                        .unwrap();
-                    assert_eq!(output.continued_final_message, continue_final_message);
-                    assert!(
-                        output.text.ends_with(expected_suffix),
-                        "unexpected text for {content:?}: {}",
-                        output.text
-                    );
-                    let ids = encode_output_ids(&tokenizer, output);
-                    for (spelling, count) in [
-                        ("<think>", 1),
-                        ("</think>", 1),
-                        ("<|image|>", expected_image),
-                        ("<tool_call>", 0),
-                    ] {
-                        let control = tokenizer.token_to_id(spelling).unwrap();
-                        assert_eq!(
-                            ids.iter().filter(|&&id| id == control).count(),
-                            count,
-                            "expected {count} structural id(s) for {spelling} in {content:?}"
-                        );
-                    }
-                    ids_pair.push(ids);
-                }
-                assert_eq!(
-                    ids_pair[0], ids_pair[1],
-                    "renderer parity for {content:?} (continue={continue_final_message})"
-                );
+            let counts = [
+                ("<think>", 1),
+                ("</think>", 1),
+                ("<|image|>", img),
+                ("<tool_call>", 0),
+            ];
+            for cont in [false, true] {
+                check_span(&base, content, needles, cont, cont, tail, &counts);
             }
         }
-    }
 
-    #[test]
-    fn glm_flash_trusted_control_span_covering_longer_token_with_think_delimiter() {
-        use std::collections::HashMap;
-
-        use serde_json::json;
-
-        use crate::traits::ControlSpan;
-
-        let tokenizer = glm_flash_tokenizer_with_extras(
-            FLASH,
-            &[
-                json!({
-                    "content": "</think>x",
-                    "single_word": false,
-                    "lstrip": false,
-                    "rstrip": false,
-                    "normalized": false,
-                    "special": false,
-                }),
-                json!({
-                    "content": "<think>b",
-                    "single_word": false,
-                    "lstrip": false,
-                    "rstrip": false,
-                    "normalized": false,
-                    "special": false,
-                }),
-                json!({
-                    "content": "a<think>b",
-                    "single_word": false,
-                    "lstrip": false,
-                    "rstrip": false,
-                    "normalized": false,
-                    "special": false,
-                }),
-            ],
+        let header = "<|assistant|><think>r</think>a";
+        let mut header_msgs = assistant_turn(json!(header)).to_vec();
+        header_msgs.push(json!({"role": "developer", "content": "note"}));
+        let header_spans = find_spans(1, header, &["</think>"]);
+        let header_res = assert_parity(
+            &base,
+            &header_msgs,
+            cont_params(true),
+            &header_spans,
+            "lossy header",
         );
-        let jinja_kwargs = HashMap::from([("add_generation_prompt".to_string(), json!(false))]);
-        for (content, control_spans, expected_suffix, expected_image, lossless) in [
+        assert!(
+            !header_res.continued
+                && header_res
+                    .text
+                    .ends_with("<|assistant|><think><|assistant|><think>r</think>a")
+        );
+        header_res.assert_counts(
+            &base,
+            &[("<|assistant|>", 1), ("<think>", 1), ("</think>", 1)],
+            "lossy header",
+        );
+
+        let longer = flash_tokenizer(&[
+            added_entry("</think>x", false, false),
+            added_entry("<think>b", false, false),
+            added_entry("a<think>b", false, false),
+        ]);
+        for (content, needles, tail, img, lossless) in [
             (
                 "old</think>xanswer",
-                &[ControlSpan {
-                    message: 1,
-                    range: 3..3 + "</think>x".len(),
-                }][..],
-                "<|assistant|><think>old</think>xanswer",
+                &["</think>x"][..],
+                "old</think>xanswer",
                 0,
                 true,
             ),
             (
                 "<think>b mid <|image|> old</think>x answer <|image|>",
-                &[
-                    ControlSpan {
-                        message: 1,
-                        range: 0.."<think>b".len(),
-                    },
-                    ControlSpan {
-                        message: 1,
-                        range: 13..13 + "<|image|>".len(),
-                    },
-                    ControlSpan {
-                        message: 1,
-                        range: 26..26 + "</think>x".len(),
-                    },
-                    ControlSpan {
-                        message: 1,
-                        range: 43..43 + "<|image|>".len(),
-                    },
-                ][..],
-                "<|assistant|><think>b mid <|image|> old</think>x answer <|image|>",
+                &["<think>b", "<|image|>", "</think>x", "<|image|>"][..],
+                "b mid <|image|> old</think>x answer <|image|>",
                 2,
                 true,
             ),
             (
                 "a<think>b mid <|image|> old</think>x answer <|image|>",
-                &[
-                    ControlSpan {
-                        message: 1,
-                        range: 0.."a<think>b".len(),
-                    },
-                    ControlSpan {
-                        message: 1,
-                        range: 14..14 + "<|image|>".len(),
-                    },
-                    ControlSpan {
-                        message: 1,
-                        range: 27..27 + "</think>x".len(),
-                    },
-                    ControlSpan {
-                        message: 1,
-                        range: 44..44 + "<|image|>".len(),
-                    },
-                ][..],
-                "<|assistant|><think>b mid <|image|> old</think>x answer <|image|>",
+                &["a<think>b", "<|image|>", "</think>x", "<|image|>"][..],
+                "b mid <|image|> old</think>x answer <|image|>",
                 2,
                 false,
             ),
         ] {
-            for continue_final_message in [false, true] {
-                let mut ids_pair = Vec::new();
-                let expect_continued = continue_final_message && lossless;
-                let expected_end = if continue_final_message && !lossless {
-                    format!("<|assistant|><think>{content}")
-                } else {
-                    expected_suffix.to_string()
-                };
-                let (expected_close, expected_longer_close) = if continue_final_message && !lossless
-                {
-                    (0, 1)
-                } else {
-                    (1, 0)
-                };
-                for template_kwargs in [None, Some(&jinja_kwargs)] {
-                    let messages = vec![
-                        json!({"role": "user", "content": "hello"}),
-                        json!({"role": "assistant", "content": content}),
-                    ];
-                    let params = ChatTemplateParams {
-                        add_generation_prompt: false,
-                        continue_final_message,
-                        template_kwargs,
-                        ..Default::default()
-                    };
-                    let output = tokenizer
-                        .apply_chat_template_with_encoding_and_controls(
-                            messages,
-                            params,
-                            None,
-                            control_spans,
-                        )
-                        .unwrap();
-                    assert_eq!(output.continued_final_message, expect_continued);
-                    assert!(
-                        output.text.ends_with(&expected_end),
-                        "unexpected text for {content:?}: {}",
-                        output.text
-                    );
-                    let ids = encode_output_ids(&tokenizer, output);
-                    for (spelling, count) in [
-                        ("<think>", 1),
-                        ("</think>", expected_close),
-                        ("</think>x", expected_longer_close),
-                        ("<|image|>", expected_image),
-                    ] {
-                        let control = tokenizer.token_to_id(spelling).unwrap();
-                        assert_eq!(
-                            ids.iter().filter(|&&id| id == control).count(),
-                            count,
-                            "expected {count} id(s) for {spelling} in {content:?}"
-                        );
-                    }
-                    ids_pair.push(ids);
-                }
-                assert_eq!(
-                    ids_pair[0], ids_pair[1],
-                    "renderer parity for {content:?} (continue={continue_final_message})"
+            for cont in [false, true] {
+                let fb = cont && !lossless;
+                let counts = [
+                    ("<think>", 1),
+                    ("</think>", usize::from(!fb)),
+                    ("</think>x", usize::from(fb)),
+                    ("<|image|>", img),
+                ];
+                check_span(
+                    &longer,
+                    content,
+                    needles,
+                    cont,
+                    cont && lossless,
+                    if fb { content } else { tail },
+                    &counts,
                 );
             }
         }
-    }
 
-    #[test]
-    fn glm_flash_jinja_only_tool_use_with_processor_template_prepares_legacy_content() {
-        use serde_json::json;
-
-        use crate::traits::ControlSpan;
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("tokenizer.json");
-        std::fs::write(&path, glm_flash_tokenizer_json(&[]).to_string()).unwrap();
-        std::fs::write(
-            dir.path().join("config.json"),
-            r#"{"model_type":"glm5_next","architectures":["Glm5NextForConditionalGeneration"]}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("tokenizer_config.json"),
-            json!({
-                "chat_template": [
-                    {"name": "tool_use", "template": FLASH},
-                ]
-            })
-            .to_string(),
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("chat_template.json"),
-            json!({"chat_template": FLASH}).to_string(),
-        )
-        .unwrap();
-
-        let tokenizer = HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap();
-        assert!(matches!(
-            tokenizer.renderer,
-            crate::huggingface::Renderer::Jinja
-        ));
-        assert!(tokenizer.chat_template.marked());
-        assert!(tokenizer.glm_flash_marked);
-
-        let tools = [json!({
-            "type": "function",
-            "function": {"name": "lookup", "parameters": {"type": "object"}}
-        })];
-        for content in ["old</think>answer", "old</think>\n\nanswer"] {
-            let close_start = content.find("</think>").unwrap();
-            let span = ControlSpan {
-                message: 1,
-                range: close_start..close_start + "</think>".len(),
-            };
-            for tools_opt in [None, Some(&tools[..])] {
-                for continue_final_message in [false, true] {
-                    let messages = vec![
-                        json!({"role": "user", "content": "hello </think>"}),
-                        json!({"role": "assistant", "content": content}),
-                    ];
-                    let params = ChatTemplateParams {
-                        tools: tools_opt,
-                        add_generation_prompt: false,
-                        continue_final_message,
-                        ..Default::default()
-                    };
-                    let output = tokenizer
-                        .apply_chat_template_with_encoding_and_controls(
-                            messages,
-                            params,
-                            None,
-                            std::slice::from_ref(&span),
-                        )
-                        .unwrap();
-                    assert_eq!(output.continued_final_message, continue_final_message);
-                    assert!(
-                        output
-                            .text
-                            .ends_with("<|assistant|><think>old</think>answer"),
-                        "unexpected text for {content:?}: {}",
-                        output.text
-                    );
-                    let ids = encode_output_ids(&tokenizer, output);
-                    for (spelling, count) in [("<think>", 1), ("</think>", 1)] {
-                        let control = tokenizer.token_to_id(spelling).unwrap();
-                        assert_eq!(
-                            ids.iter().filter(|&&id| id == control).count(),
-                            count,
-                            "expected {count} structural id(s) for {spelling} in {content:?}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn glm_flash_lossy_legacy_continuation_falls_back_and_preserves_text() {
-        use std::collections::HashMap;
-
-        use serde_json::json;
-
-        let tokenizer = glm_flash_tokenizer(FLASH);
-        let jinja_kwargs = HashMap::from([("add_generation_prompt".to_string(), json!(false))]);
-        let think_open = tokenizer.token_to_id("<think>").unwrap();
-        let think_close = tokenizer.token_to_id("</think>").unwrap();
-
-        for (label, messages, content) in [
-            (
-                "multi-close",
-                vec![
-                    json!({"role": "user", "content": "hello"}),
-                    json!({"role": "assistant", "content": "old</think>keep</think>end"}),
-                ],
-                "old</think>keep</think>end",
-            ),
-            (
-                "prefix-before-open",
-                vec![
-                    json!({"role": "user", "content": "hello"}),
-                    json!({"role": "assistant", "content": "prefix<think>old</think>end"}),
-                ],
-                "prefix<think>old</think>end",
-            ),
-            (
-                "trailing-developer-reordered",
-                vec![
-                    json!({"role": "user", "content": "hello"}),
-                    json!({"role": "assistant", "content": "old</think>keep</think>end"}),
-                    json!({"role": "developer", "content": "note"}),
-                ],
-                "old</think>keep</think>end",
-            ),
-            (
-                "trailing-developer-bare-string-parts",
-                vec![
-                    json!({"role": "user", "content": "hello"}),
-                    json!({"role": "assistant", "content": ["old</think>keep</think>end"]}),
-                    json!({"role": "developer", "content": "note"}),
-                ],
-                "old</think>keep</think>end",
-            ),
-            (
-                "mixed-text-part-and-bare-string-header-prefix",
-                vec![
-                    json!({"role": "user", "content": "hello"}),
-                    json!({
-                        "role": "assistant",
-                        "content": [
-                            {"type": "text", "text": "<|assistant|>"},
-                            "<think>r</think>a",
-                        ]
-                    }),
-                ],
-                "<|assistant|><think>r</think>a",
-            ),
-        ] {
-            let mut ids_pair = Vec::new();
-            for template_kwargs in [None, Some(&jinja_kwargs)] {
-                let output = tokenizer
-                    .apply_chat_template_with_encoding(
-                        &messages,
-                        ChatTemplateParams {
-                            add_generation_prompt: false,
-                            continue_final_message: true,
-                            template_kwargs,
-                            ..Default::default()
-                        },
-                        None,
-                    )
-                    .unwrap();
-                assert!(
-                    !output.continued_final_message,
-                    "lossy legacy split for {label} must fall back instead of continuing"
-                );
-                let expected_suffix = format!("<|assistant|><think>{content}");
-                assert!(
-                    output.text.ends_with(&expected_suffix),
-                    "expected fallback to preserve {content:?} ({label}), got: {}",
-                    output.text
-                );
-                let ids = encode_output_ids(&tokenizer, output);
-                assert_eq!(ids.iter().filter(|&&id| id == think_open).count(), 1);
-                assert_eq!(ids.iter().filter(|&&id| id == think_close).count(), 0);
-                ids_pair.push(ids);
-            }
-            assert_eq!(ids_pair[0], ids_pair[1], "renderer parity for {label}");
-        }
-
-        let leading_ws = [
-            json!({"role": "user", "content": "hello"}),
-            json!({"role": "assistant", "content": "\n<think>r</think>\n\nanswer"}),
-        ];
-        let mut ws_ids = Vec::new();
-        for template_kwargs in [None, Some(&jinja_kwargs)] {
-            let output = tokenizer
-                .apply_chat_template_with_encoding(
-                    &leading_ws,
-                    ChatTemplateParams {
-                        add_generation_prompt: false,
-                        continue_final_message: true,
-                        template_kwargs,
-                        ..Default::default()
-                    },
-                    None,
-                )
-                .unwrap();
-            assert!(output.continued_final_message);
-            assert!(
-                output.text.ends_with("<|assistant|><think>r</think>answer"),
-                "unexpected text for leading-whitespace continuation: {}",
-                output.text
-            );
-            let ids = encode_output_ids(&tokenizer, output);
-            assert_eq!(ids.iter().filter(|&&id| id == think_open).count(), 1);
-            assert_eq!(ids.iter().filter(|&&id| id == think_close).count(), 1);
-            ws_ids.push(ids);
-        }
-        assert_eq!(ws_ids[0], ws_ids[1]);
-    }
-
-    #[test]
-    fn glm_flash_lossy_marked_continuation_with_matching_header_falls_back_cleanly() {
-        use std::collections::HashMap;
-
-        use serde_json::json;
-
-        use crate::traits::ControlSpan;
-
-        let tokenizer = glm_flash_tokenizer(FLASH);
-        let jinja_kwargs = HashMap::from([("add_generation_prompt".to_string(), json!(false))]);
-        let content = "<|assistant|><think>r</think>a";
-        let span = ControlSpan {
-            message: 1,
-            range: 21..29,
-        };
-        assert_eq!(&content[span.range.clone()], "</think>");
-
-        let mut ids_pair = Vec::new();
-        for template_kwargs in [None, Some(&jinja_kwargs)] {
-            let messages = vec![
-                json!({"role": "user", "content": "hello"}),
-                json!({"role": "assistant", "content": content}),
-                json!({"role": "developer", "content": "note"}),
-            ];
-            let output = tokenizer
-                .apply_chat_template_with_encoding_and_controls(
-                    messages,
-                    ChatTemplateParams {
-                        add_generation_prompt: false,
-                        continue_final_message: true,
-                        template_kwargs,
-                        ..Default::default()
-                    },
-                    None,
-                    std::slice::from_ref(&span),
-                )
-                .unwrap();
-            assert!(!output.continued_final_message);
-            assert!(
-                output
-                    .text
-                    .ends_with("<|assistant|><think><|assistant|><think>r</think>a"),
-                "unexpected fallback text: {}",
-                output.text
-            );
-            let ids = encode_output_ids(&tokenizer, output);
-            for (spelling, count) in [("<|assistant|>", 1), ("<think>", 1), ("</think>", 1)] {
-                let control = tokenizer.token_to_id(spelling).unwrap();
-                assert_eq!(
-                    ids.iter().filter(|&&id| id == control).count(),
-                    count,
-                    "expected {count} id(s) for {spelling}"
-                );
-            }
-            ids_pair.push(ids);
-        }
-        assert_eq!(ids_pair[0], ids_pair[1]);
-
-        let split_closer_tokenizer = glm_flash_tokenizer_with_extras(
-            FLASH,
-            &[json!({
-                "content": "old</thi",
-                "single_word": false,
-                "lstrip": false,
-                "rstrip": false,
-                "normalized": false,
-                "special": false,
-            })],
-        );
-        let split_content = "old</think>keep</think>end";
-        let split_span = ControlSpan {
-            message: 1,
-            range: 0..8,
-        };
-        assert_eq!(&split_content[split_span.range.clone()], "old</thi");
-        let mut split_ids_pair = Vec::new();
-        for template_kwargs in [None, Some(&jinja_kwargs)] {
-            let messages = vec![
-                json!({"role": "user", "content": "hello"}),
-                json!({"role": "assistant", "content": split_content}),
-            ];
-            let output = split_closer_tokenizer
-                .apply_chat_template_with_encoding_and_controls(
-                    messages,
-                    ChatTemplateParams {
-                        add_generation_prompt: false,
-                        continue_final_message: true,
-                        template_kwargs,
-                        ..Default::default()
-                    },
-                    None,
-                    std::slice::from_ref(&split_span),
-                )
-                .unwrap();
-            assert!(!output.continued_final_message);
-            assert!(
-                output
-                    .text
-                    .ends_with("<|assistant|><think>old</think>keep</think>end"),
-                "unexpected fallback text: {}",
-                output.text
-            );
-            let ids = encode_output_ids(&split_closer_tokenizer, output);
-            for (spelling, count) in [("<think>", 1), ("</think>", 0), ("old</thi", 1)] {
-                let control = split_closer_tokenizer.token_to_id(spelling).unwrap();
-                assert_eq!(
-                    ids.iter().filter(|&&id| id == control).count(),
-                    count,
-                    "expected {count} id(s) for {spelling}"
-                );
-            }
-            split_ids_pair.push(ids);
-        }
-        assert_eq!(split_ids_pair[0], split_ids_pair[1]);
-    }
-
-    #[test]
-    fn glm_flash_composite_delimiter_split_remarks_surviving_trusted_control() {
-        use std::collections::HashMap;
-
-        use serde_json::json;
-
-        use crate::traits::ControlSpan;
-
-        let tokenizer = glm_flash_tokenizer_with_extras(
-            FLASH,
-            &[
-                json!({
-                    "content": "</think><|image|>",
-                    "single_word": false,
-                    "lstrip": false,
-                    "rstrip": false,
-                    "normalized": false,
-                    "special": true,
-                }),
-                json!({
-                    "content": "<|image|></think>",
-                    "single_word": false,
-                    "lstrip": false,
-                    "rstrip": false,
-                    "normalized": false,
-                    "special": true,
-                }),
-                json!({
-                    "content": "<think><|image|></think>",
-                    "single_word": false,
-                    "lstrip": false,
-                    "rstrip": false,
-                    "normalized": false,
-                    "special": true,
-                }),
-            ],
-        );
-        let jinja_kwargs = HashMap::from([("add_generation_prompt".to_string(), json!(false))]);
-
-        for (content, range, expected_suffix, composite_spelling) in [
+        let composite = flash_tokenizer(&[
+            added_entry("</think><|image|>", true, false),
+            added_entry("<|image|></think>", true, false),
+            added_entry("<think><|image|></think>", true, false),
+        ]);
+        for (content, token, tail) in [
             (
                 "old</think><|image|>",
-                3..20,
-                "<|assistant|><think>old</think><|image|>",
                 "</think><|image|>",
+                "old</think><|image|>",
             ),
             (
                 "old<|image|></think>answer",
-                3..20,
-                "<|assistant|><think>old<|image|></think>answer",
                 "<|image|></think>",
+                "old<|image|></think>answer",
             ),
             (
                 "\n<think><|image|></think>\n\nanswer",
-                1..25,
-                "<|assistant|><think><|image|></think>answer",
                 "<think><|image|></think>",
+                "<|image|></think>answer",
             ),
         ] {
-            let span = ControlSpan { message: 1, range };
-            for continue_final_message in [false, true] {
-                let mut ids_pair = Vec::new();
-                for template_kwargs in [None, Some(&jinja_kwargs)] {
-                    let messages = vec![
-                        json!({"role": "user", "content": "hello"}),
-                        json!({"role": "assistant", "content": content}),
-                    ];
-                    let output = tokenizer
-                        .apply_chat_template_with_encoding_and_controls(
-                            messages,
-                            ChatTemplateParams {
-                                add_generation_prompt: false,
-                                continue_final_message,
-                                template_kwargs,
-                                ..Default::default()
-                            },
-                            None,
-                            std::slice::from_ref(&span),
-                        )
-                        .unwrap();
-                    assert_eq!(output.continued_final_message, continue_final_message);
-                    assert!(
-                        output.text.ends_with(expected_suffix),
-                        "unexpected text for {content:?}: {}",
-                        output.text
-                    );
-                    let ids = encode_output_ids(&tokenizer, output);
-                    for (spelling, count) in [
-                        ("<think>", 1),
-                        ("</think>", 1),
-                        ("<|image|>", 1),
-                        (composite_spelling, 0),
-                    ] {
-                        let control = tokenizer.token_to_id(spelling).unwrap();
-                        assert_eq!(
-                            ids.iter().filter(|&&id| id == control).count(),
-                            count,
-                            "expected {count} id(s) for {spelling} in {content:?}"
-                        );
-                    }
-                    ids_pair.push(ids);
-                }
-                assert_eq!(
-                    ids_pair[0], ids_pair[1],
-                    "renderer parity for {content:?} (continue={continue_final_message})"
-                );
+            let counts = [
+                ("<think>", 1),
+                ("</think>", 1),
+                ("<|image|>", 1),
+                (token, 0),
+            ];
+            for cont in [false, true] {
+                check_span(&composite, content, &[token], cont, cont, tail, &counts);
             }
+        }
+
+        let partial = flash_tokenizer(&[added_entry("old</thi", false, false)]);
+        for (content, cont, expect_cont, tail, close, partial_cnt) in [
+            ("old</think>answer", false, false, "old</think>answer", 1, 0),
+            ("old</think>answer", true, true, "old</think>answer", 1, 0),
+            (
+                "old</think>keep</think>end",
+                true,
+                false,
+                "old</think>keep</think>end",
+                0,
+                1,
+            ),
+        ] {
+            let counts = [
+                ("<think>", 1),
+                ("</think>", close),
+                ("old</thi", partial_cnt),
+            ];
+            check_span(
+                &partial,
+                content,
+                &["old</thi"],
+                cont,
+                expect_cont,
+                tail,
+                &counts,
+            );
         }
     }
 
     #[test]
-    fn glm_flash_composite_added_token_does_not_leave_native_control_in_kept() {
-        use std::collections::HashMap;
-
+    fn glm_flash_kept_tokens_exclude_composite_and_configured_eos_and_honor_normalized_controls() {
         use serde_json::json;
 
-        let tokenizer = glm_flash_tokenizer_with_extras(
-            FLASH,
-            &[json!({
-                "content": "</arg_key><arg_value>",
-                "single_word": false,
-                "lstrip": false,
-                "rstrip": false,
-                "normalized": false,
-                "special": false,
-            })],
-        );
-        let arg_key_close = tokenizer.token_to_id("</arg_key>").unwrap();
-        let composite = tokenizer.token_to_id("</arg_key><arg_value>").unwrap();
-        let jinja_kwargs = HashMap::from([("add_generation_prompt".to_string(), json!(false))]);
-
+        let composite = flash_tokenizer(&[added_entry("</arg_key><arg_value>", false, false)]);
         for messages in [
             vec![json!({"role": "user", "content": "say </arg_key> literally"})],
             vec![
@@ -1403,298 +904,201 @@ mod tests {
                 json!({"role": "tool", "content": "literal </arg_key>"}),
             ],
         ] {
-            let mut ids_pair = Vec::new();
-            for template_kwargs in [None, Some(&jinja_kwargs)] {
-                let output = tokenizer
-                    .apply_chat_template_with_encoding(
-                        &messages,
-                        ChatTemplateParams {
-                            add_generation_prompt: false,
-                            template_kwargs,
-                            ..Default::default()
-                        },
-                        None,
-                    )
-                    .unwrap();
-                let ids = encode_output_ids(&tokenizer, output);
-                assert_eq!(
-                    ids.iter().filter(|&&id| id == arg_key_close).count(),
-                    0,
-                    "authored </arg_key> must encode as plain text"
-                );
-                assert_eq!(ids.iter().filter(|&&id| id == composite).count(), 0);
-                ids_pair.push(ids);
-            }
-            assert_eq!(ids_pair[0], ids_pair[1]);
-        }
-    }
-
-    #[test]
-    fn glm_flash_configured_unflagged_eos_token_excluded_from_kept() {
-        use std::collections::HashMap;
-
-        use serde_json::json;
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("tokenizer.json");
-        std::fs::write(
-            &path,
-            glm_flash_tokenizer_json(&[json!({
-                "content": "</s>",
-                "single_word": false,
-                "lstrip": false,
-                "rstrip": false,
-                "normalized": false,
-                "special": false,
-            })])
-            .to_string(),
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("config.json"),
-            r#"{"model_type":"glm5_next","architectures":["Glm5NextForConditionalGeneration"]}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("tokenizer_config.json"),
-            json!({
-                "eos_token": "</s>",
-                "chat_template": FLASH,
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        let mut tokenizer = HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap();
-        let eos_id = tokenizer.token_to_id("</s>").unwrap();
-        let jinja_kwargs = HashMap::from([("add_generation_prompt".to_string(), json!(false))]);
-        let messages = [json!({"role": "user", "content": "a</s>b"})];
-
-        for refreshed in [false, true] {
-            if refreshed {
-                tokenizer.set_chat_template(FLASH.to_string()).unwrap();
-            }
-            let mut ids_pair = Vec::new();
-            for template_kwargs in [None, Some(&jinja_kwargs)] {
-                let output = tokenizer
-                    .apply_chat_template_with_encoding(
-                        &messages,
-                        ChatTemplateParams {
-                            add_generation_prompt: false,
-                            template_kwargs,
-                            ..Default::default()
-                        },
-                        None,
-                    )
-                    .unwrap();
-                let ids = encode_output_ids(&tokenizer, output);
-                assert_eq!(
-                    ids.iter().filter(|&&id| id == eos_id).count(),
-                    0,
-                    "configured unflagged eos_token must not stay in kept (refreshed={refreshed})"
-                );
-                ids_pair.push(ids);
-            }
-            assert_eq!(ids_pair[0], ids_pair[1]);
-        }
-    }
-
-    #[test]
-    fn glm_flash_trusted_control_span_partially_overlapping_think_close_splits_on_visible_delimiter(
-    ) {
-        use std::collections::HashMap;
-
-        use serde_json::json;
-
-        use crate::traits::ControlSpan;
-
-        let tokenizer = glm_flash_tokenizer_with_extras(
-            FLASH,
-            &[json!({
-                "content": "old</thi",
-                "single_word": false,
-                "lstrip": false,
-                "rstrip": false,
-                "normalized": false,
-                "special": false,
-            })],
-        );
-        let jinja_kwargs = HashMap::from([("add_generation_prompt".to_string(), json!(false))]);
-        let span = ControlSpan {
-            message: 1,
-            range: 0.."old</thi".len(),
-        };
-
-        for continue_final_message in [false, true] {
-            let mut ids_pair = Vec::new();
-            for template_kwargs in [None, Some(&jinja_kwargs)] {
-                let messages = vec![
-                    json!({"role": "user", "content": "hello"}),
-                    json!({"role": "assistant", "content": "old</think>answer"}),
-                ];
-                let output = tokenizer
-                    .apply_chat_template_with_encoding_and_controls(
-                        messages,
-                        ChatTemplateParams {
-                            add_generation_prompt: false,
-                            continue_final_message,
-                            template_kwargs,
-                            ..Default::default()
-                        },
-                        None,
-                        std::slice::from_ref(&span),
-                    )
-                    .unwrap();
-                assert_eq!(output.continued_final_message, continue_final_message);
-                assert!(
-                    output
-                        .text
-                        .ends_with("<|assistant|><think>old</think>answer"),
-                    "expected split on visible </think>, got: {}",
-                    output.text
-                );
-                let ids = encode_output_ids(&tokenizer, output);
-                for (spelling, count) in [("<think>", 1), ("</think>", 1), ("old</thi", 0)] {
-                    let control = tokenizer.token_to_id(spelling).unwrap();
-                    assert_eq!(
-                        ids.iter().filter(|&&id| id == control).count(),
-                        count,
-                        "expected {count} id(s) for {spelling}"
-                    );
-                }
-                ids_pair.push(ids);
-            }
-            assert_eq!(
-                ids_pair[0], ids_pair[1],
-                "renderer parity (continue={continue_final_message})"
+            let res = assert_parity(
+                &composite,
+                &messages,
+                ChatTemplateParams::default(),
+                &[],
+                "composite kept",
+            );
+            res.assert_counts(
+                &composite,
+                &[("</arg_key>", 0), ("</arg_key><arg_value>", 0)],
+                "composite kept",
             );
         }
+
+        let mut eos = flash_tokenizer_with(FlashFixture {
+            extra_added: &[added_entry("</s>", false, false)],
+            tokenizer_config: Some(json!({"eos_token": "</s>", "chat_template": FLASH})),
+            ..Default::default()
+        });
+        let eos_messages = [json!({"role": "user", "content": "a</s>b"})];
+        for refreshed in [false, true] {
+            if refreshed {
+                eos.set_chat_template(FLASH.to_string()).unwrap();
+            }
+            let label = format!("eos refreshed={refreshed}");
+            let res = assert_parity(
+                &eos,
+                &eos_messages,
+                ChatTemplateParams::default(),
+                &[],
+                &label,
+            );
+            res.assert_counts(&eos, &[("</s>", 0)], &label);
+        }
+
+        let normalized = flash_tokenizer(&[added_entry("<|image|>b", true, true)]);
+        let norm_spans = find_spans(0, "<|image|>b", &["<|image|>b"]);
+        let norm_res = assert_parity(
+            &normalized,
+            &[json!({"role": "user", "content": "<|image|>b"})],
+            ChatTemplateParams::default(),
+            &norm_spans,
+            "normalized control",
+        );
+        assert!(
+            norm_res.deferred,
+            "normalized trusted control must force deferred encoding"
+        );
+        norm_res.assert_counts(
+            &normalized,
+            &[("<|image|>b", 1), ("<|image|>", 0)],
+            "normalized control",
+        );
     }
 
     #[test]
-    fn glm_flash_normalized_trusted_control_without_normalizer_forces_deferred_and_emits_id() {
+    fn glm_flash_secondary_templates_mark_only_matching_flash_and_gate_jinja_fallback() {
         use std::collections::HashMap;
 
-        use serde_json::json;
-
-        use crate::traits::{ControlSpan, PromptEncoding};
-
-        let tokenizer = glm_flash_tokenizer_with_extras(
-            FLASH,
-            &[json!({
-                "content": "<|image|>b",
-                "single_word": false,
-                "lstrip": false,
-                "rstrip": false,
-                "normalized": true,
-                "special": true,
-            })],
-        );
-        let normalized_id = tokenizer.token_to_id("<|image|>b").unwrap();
-        let raw_image_id = tokenizer.token_to_id("<|image|>").unwrap();
-        let jinja_kwargs = HashMap::from([("add_generation_prompt".to_string(), json!(false))]);
-        let mut ids_pair = Vec::new();
-        for template_kwargs in [None, Some(&jinja_kwargs)] {
-            let output = tokenizer
-                .apply_chat_template_with_encoding_and_controls(
-                    vec![json!({"role": "user", "content": "<|image|>b"})],
-                    ChatTemplateParams {
-                        template_kwargs,
-                        ..Default::default()
-                    },
-                    None,
-                    &[ControlSpan {
-                        message: 0,
-                        range: 0.."<|image|>b".len(),
-                    }],
-                )
-                .unwrap();
-            let PromptEncoding::Deferred(job) = output.encoding else {
-                panic!(
-                    "normalized trusted control without normalizer must force deferred encoding"
-                );
-            };
-            let ids = job.run().unwrap().into_token_ids();
-            assert_eq!(ids.iter().filter(|&&id| id == normalized_id).count(), 1);
-            assert_eq!(ids.iter().filter(|&&id| id == raw_image_id).count(), 0);
-            ids_pair.push(ids);
-        }
-        assert_eq!(ids_pair[0], ids_pair[1]);
-    }
-
-    #[test]
-    fn glm_flash_duplicate_tool_use_template_still_marks_and_distinct_skips() {
         use serde_json::json;
 
         use crate::traits::PromptEncoding;
 
-        let make = |tool_use: &str| {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("tokenizer.json");
-            std::fs::write(&path, glm_flash_tokenizer_json(&[]).to_string()).unwrap();
-            std::fs::write(
-                dir.path().join("config.json"),
-                r#"{"model_type":"glm5_next","architectures":["Glm5NextForConditionalGeneration"]}"#,
-            )
-            .unwrap();
-            std::fs::write(
-                dir.path().join("tokenizer_config.json"),
-                json!({
-                    "chat_template": [
-                        {"name": "default", "template": FLASH},
-                        {"name": "tool_use", "template": tool_use},
-                    ]
-                })
-                .to_string(),
-            )
-            .unwrap();
-            HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap()
-        };
+        let tools = [
+            json!({"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}),
+        ];
+        let jinja_only = flash_tokenizer_with(FlashFixture {
+            tokenizer_config: Some(
+                json!({"chat_template": [{"name": "tool_use", "template": FLASH}]}),
+            ),
+            processor_template: Some(FLASH),
+            ..Default::default()
+        });
+        assert!(matches!(
+            jinja_only.renderer,
+            crate::huggingface::Renderer::Jinja
+        ));
+        assert!(jinja_only.chat_template.marked() && jinja_only.glm_flash_marked);
 
-        let messages = [json!({"role": "user", "content": "</think> <|code_middle|>"})];
-        let tools = [json!({
-            "type": "function",
-            "function": {"name": "lookup", "parameters": {"type": "object"}}
-        })];
-
-        let duplicate = make(FLASH);
-        let jinja_no_gen =
-            std::collections::HashMap::from([("add_generation_prompt".to_string(), json!(false))]);
         for tools_opt in [None, Some(&tools[..])] {
-            let mut ids_pair = Vec::new();
-            for template_kwargs in [None, Some(&jinja_no_gen)] {
-                let output = duplicate
-                    .apply_chat_template_with_encoding(
-                        &messages,
-                        ChatTemplateParams {
-                            tools: tools_opt,
-                            template_kwargs,
-                            ..Default::default()
-                        },
-                        None,
-                    )
-                    .unwrap();
-                let PromptEncoding::Deferred(job) = output.encoding else {
-                    panic!("duplicate Flash tool_use template should keep control marking active");
-                };
-                let ids = job.run().unwrap().into_token_ids();
-                for control in ["</think>", "<|code_middle|>"] {
-                    let id = duplicate.token_to_id(control).unwrap();
-                    assert_eq!(ids.iter().filter(|&&x| x == id).count(), 0);
+            for content in ["old</think>answer", "old</think>\n\nanswer"] {
+                let spans = find_spans(1, content, &["</think>"]);
+                for cont in [false, true] {
+                    let msgs = vec![
+                        json!({"role": "user", "content": "hello </think>"}),
+                        json!({"role": "assistant", "content": content}),
+                    ];
+                    let p = ChatTemplateParams {
+                        tools: tools_opt,
+                        ..cont_params(cont)
+                    };
+                    let out = jinja_only
+                        .apply_chat_template_with_encoding_and_controls(msgs, p, None, &spans)
+                        .unwrap();
+                    assert_eq!(out.continued_final_message, cont);
+                    assert!(
+                        out.text.ends_with("<|assistant|><think>old</think>answer"),
+                        "got: {}",
+                        out.text
+                    );
+                    assert_token_counts(
+                        &jinja_only,
+                        &encode_output_ids(&jinja_only, out),
+                        &[("<think>", 1), ("</think>", 1)],
+                        "jinja-only",
+                    );
                 }
-                ids_pair.push(ids);
             }
-            assert_eq!(ids_pair[0], ids_pair[1]);
+            let p = ChatTemplateParams {
+                tools: tools_opt,
+                ..cont_params(true)
+            };
+            let lossy = jinja_only
+                .apply_chat_template_with_encoding(
+                    &assistant_turn(json!("<|assistant|><think>r</think>a")),
+                    p,
+                    None,
+                )
+                .unwrap();
+            assert!(!lossy.continued_final_message);
+            assert!(
+                lossy
+                    .text
+                    .ends_with("<|assistant|><think><|assistant|><think>r</think>a"),
+                "got: {}",
+                lossy.text
+            );
+            assert_token_counts(
+                &jinja_only,
+                &encode_output_ids(&jinja_only, lossy),
+                &[("<|assistant|>", 1), ("<think>", 1), ("</think>", 0)],
+                "jinja-only lossy",
+            );
         }
 
-        let distinct = make("{% for m in messages %}{{ m.content }}{% endfor %}");
-        let output = distinct
-            .apply_chat_template_with_encoding(&messages, ChatTemplateParams::default(), None)
+        let with_tool_use = |tool_use: &str, tekken: bool| {
+            flash_tokenizer_with(FlashFixture {
+                tokenizer_config: Some(json!({"chat_template": [
+                    {"name": "default", "template": FLASH},
+                    {"name": "tool_use", "template": tool_use},
+                ]})),
+                tekken,
+                ..Default::default()
+            })
+        };
+
+        let probe = [json!({"role": "user", "content": "</think> <|code_middle|>"})];
+        let duplicate = with_tool_use(FLASH, false);
+        for tools_opt in [None, Some(&tools[..])] {
+            let p = ChatTemplateParams {
+                tools: tools_opt,
+                ..Default::default()
+            };
+            let res = assert_parity(&duplicate, &probe, p, &[], "dup tool_use");
+            assert!(res.deferred);
+            res.assert_counts(
+                &duplicate,
+                &[("</think>", 0), ("<|code_middle|>", 0)],
+                "dup tool_use",
+            );
+        }
+
+        let distinct = with_tool_use("{% for m in messages %}{{ m.content }}{% endfor %}", false);
+        let out = distinct
+            .apply_chat_template_with_encoding(&probe, ChatTemplateParams::default(), None)
             .unwrap();
-        assert!(
-            matches!(output.encoding, PromptEncoding::FromText),
-            "distinct tool_use template must skip GLM Flash control marking"
+        assert!(matches!(out.encoding, PromptEncoding::FromText));
+
+        let tekken_custom = with_tool_use(
+            "{% for m in messages %}{{ m.role }}:{{ m.content }}{% endfor %}",
+            true,
         );
+        assert!(matches!(
+            tekken_custom.renderer,
+            crate::huggingface::Renderer::Glm53(glm53::Template::Flash)
+        ));
+        assert!(tekken_custom.chat_template.marked() && !tekken_custom.glm_flash_marked);
+        let jinja_no_gen = HashMap::from([("add_generation_prompt".to_string(), json!(false))]);
+        let custom_params = ChatTemplateParams {
+            tools: Some(&tools),
+            template_kwargs: Some(&jinja_no_gen),
+            ..cont_params(true)
+        };
+        let custom_cont = tekken_custom
+            .apply_chat_template_with_encoding(
+                &[
+                    json!({"role": "user", "content": "hi"}),
+                    json!({"role": "assistant", "content": "</think></think>"}),
+                ],
+                custom_params,
+                None,
+            )
+            .unwrap();
+        assert!(custom_cont.continued_final_message);
+        assert_eq!(custom_cont.text, "user:hiassistant:</think></think>");
     }
 
     /// Metadata, template replacement, and cache wrappers preserve the resolved policy.

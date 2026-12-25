@@ -485,7 +485,7 @@ pub(crate) fn prepare_marked_messages<'a>(
         .flatten();
     for idx in 0..out.len() {
         let require_lossless = final_idx == Some(idx);
-        let action = {
+        let update = {
             let msg = &out[idx];
             if msg.get("role").and_then(Value::as_str) != Some("assistant")
                 || msg
@@ -496,35 +496,26 @@ pub(crate) fn prepare_marked_messages<'a>(
                 None
             } else if let Some(text) = msg.get("content").and_then(legacy_text_with_think_close) {
                 if !require_lossless || is_lossless_legacy_split(&text) {
-                    Some(true)
+                    split_legacy_reasoning(&text, controls)
+                        .map(|(reasoning, answer)| (Some(reasoning), answer))
                 } else {
                     force_fallback = true;
                     msg.get("content")
                         .and_then(Value::as_array)
-                        .is_some()
-                        .then_some(false)
+                        .map(|_| (None, text.into_owned()))
                 }
             } else {
                 None
             }
         };
-        let Some(should_split) = action else {
+        let Some((reasoning, answer)) = update else {
             continue;
         };
-        let Some(obj) = out.to_mut()[idx].as_object_mut() else {
-            continue;
-        };
-        let Some(text) = obj.get("content").and_then(legacy_text_with_think_close) else {
-            continue;
-        };
-        if should_split {
-            let Some((reasoning, answer)) = split_legacy_reasoning(&text, controls) else {
-                continue;
-            };
-            obj.insert("reasoning_content".into(), Value::String(reasoning));
+        if let Some(obj) = out.to_mut()[idx].as_object_mut() {
+            if let Some(reasoning) = reasoning {
+                obj.insert("reasoning_content".into(), Value::String(reasoning));
+            }
             obj.insert("content".into(), Value::String(answer));
-        } else {
-            obj.insert("content".into(), Value::String(text.into_owned()));
         }
     }
     (out, force_fallback)
@@ -568,37 +559,29 @@ fn is_lossless_legacy_split(text: &str) -> bool {
             .is_none_or(|open| visible[..open].chars().all(chat_template::python_isspace))
 }
 
-fn split_legacy_reasoning(text: &str, controls: Option<&AddedTokens>) -> Option<(String, String)> {
-    if !marks::has_marks(text) {
-        let first_close = text.find(THINK_CLOSE)?;
-        let last_close = text.rfind(THINK_CLOSE)?;
-        let reasoning_start = text[..first_close]
-            .rfind(THINK_OPEN)
-            .map_or(0, |open| open + THINK_OPEN.len());
-        return Some((
-            text[reasoning_start..first_close].to_owned(),
-            text[last_close + THINK_CLOSE.len()..].to_owned(),
-        ));
-    }
-    let (visible, trusted_spans) = marks::flatten(text).ok()?;
+fn legacy_think_ranges(visible: &str) -> Option<(std::ops::Range<usize>, std::ops::Range<usize>)> {
     let first_close = visible.find(THINK_CLOSE)?;
     let last_close = visible.rfind(THINK_CLOSE)?;
     let reasoning_start = visible[..first_close]
         .rfind(THINK_OPEN)
         .map_or(0, |open| open + THINK_OPEN.len());
-    let reasoning = reconstruct_marked_slice(
-        &visible,
+    Some((
         reasoning_start..first_close,
-        &trusted_spans,
-        controls,
-    );
-    let answer = reconstruct_marked_slice(
-        &visible,
         last_close + THINK_CLOSE.len()..visible.len(),
-        &trusted_spans,
-        controls,
-    );
-    Some((reasoning, answer))
+    ))
+}
+
+fn split_legacy_reasoning(text: &str, controls: Option<&AddedTokens>) -> Option<(String, String)> {
+    if !marks::has_marks(text) {
+        let (reasoning, answer) = legacy_think_ranges(text)?;
+        return Some((text[reasoning].to_owned(), text[answer].to_owned()));
+    }
+    let (visible, trusted_spans) = marks::flatten(text).ok()?;
+    let (reasoning, answer) = legacy_think_ranges(&visible)?;
+    Some((
+        reconstruct_marked_slice(&visible, reasoning, &trusted_spans, controls),
+        reconstruct_marked_slice(&visible, answer, &trusted_spans, controls),
+    ))
 }
 
 fn reconstruct_marked_slice(
