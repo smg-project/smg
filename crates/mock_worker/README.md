@@ -514,7 +514,7 @@ experiments against it transfer to engines:
 | `--prefill-engine` | false | a gRPC prefill worker or ZMQ prefill rank runs each prompt on its engine as a request of no output, so the engine's prefix cache, its request records, its KV events and its load record see the prompt, and the prompt side's completion carries the engine's cached count once the prompt is prefilled (on ZMQ, one terminal output carrying `prefill_stats` and scheduling events); such a worker runs its engine's passes, so it takes `--worker-kv-tokens`, `--worker-pass-time-scale` and `--global-l3-blocks` as a generating worker does; `false` answers without the engine (below) |
 | `--kv-events-zmq-base-port` | off | ZMQ KV-event publishers on vLLM's or SGLang's wire; requires `--prefix-cache true`; alone uses stride-2 (`base+2i` PUB, `base+2i+1` ROUTER) (below) |
 | `--kv-events-zmq-replay-base-port` | off | paired with `--kv-events-zmq-base-port`, switches to contiguous DP layout (`pub_base+i` PUB, `replay_base+i` ROUTER) matching `engine_servicer` (below) |
-| `--kv-cache-groups` | `full_attention` | the KV cache groups a realistic engine publishes, `kind[:window],...`, one to eight of `full_attention`, `mla_attention`, `sink_full_attention`, `sliding_window:<tokens>`, `sliding_window_mla:<tokens>` and `mamba` (at most one of them one of the three main-attention kinds, at any index, and a model without one starts with a window kind; a window kind with its window, the others without): every group's events carry its index, kind and window, a window group stores only the window tail ending at the prompt's aligned replay boundary and a Mamba group the one state block there (vLLM 0.31.0's default retention), a sparse store's `token_ids` on the vLLM wire spanning the whole step as the engine writes it, and an eviction is published once per group, every group's in one batch from the mock's one pool where the engine's per-group pools may stagger them; one group only on the SGLang wire. The gRPC stream carries every group's events unfiltered (a servicer's relay forwards every group, a sparse group's store as its hashes; the gateway indexes the main group and keeps the other groups' blocks in a per-worker view that bounds its overlap the way the engine does), and the mock's own prefix hit and `cached_tokens` are the engine's fixed point over its groups (a window group's tail ending at the hit or its leading run, a Mamba group's rightmost state block, iterated until nothing moves) |
+| `--kv-cache-groups` | `full_attention` | the KV cache groups a realistic engine publishes, `kind[:window],...`, one to eight of `full_attention`, `mla_attention`, `sink_full_attention`, `sliding_window:<tokens>`, `sliding_window_mla:<tokens>` and `mamba` (at most one of them one of the three main-attention kinds, at any index, and a model without one starts with a window kind; a window kind with its window, the others without): every group's events carry its index, kind and window, a window group stores the window tails and a Mamba group the state blocks ending at both prompt replay boundaries — resend at prompt length minus one and extension at prompt length, floored to the block (vLLM 0.35.0's default retention at the prompt's boundaries; the decode state that vLLM also caches for a Mamba group when a request is freed is not modeled) — a sparse store's `token_ids` on the vLLM wire spanning the step's prompt blocks and ending no later than the prompt's last full block (a chunk that does not finish prefill ends at its own last completed block; never carrying a block completed by the first output token; dense when every prompt block of the step is retained), and an eviction is published once per group, every group's in one batch from the mock's one pool where the engine's per-group pools may stagger them; one group only on the SGLang wire. On a request resumed after a preemption, a sparse store's span still ends no later than the prompt's last full block, where vLLM's would also cover the full blocks of the replayed output (all masked for a sparse group). The gRPC stream carries every group's events unfiltered (a servicer's relay forwards every group, a sparse group's store as its hashes; the gateway indexes the main group and keeps the other groups' blocks in a per-worker view that bounds its overlap the way the engine does), and the mock's own prefix hit and `cached_tokens` are the engine's fixed point over its groups (a window group's tail ending at the hit or its leading run, a Mamba group's rightmost state block, iterated until nothing moves) |
 
 ```bash
 cargo run --release -p mock-worker -- \
@@ -623,7 +623,10 @@ compatibility and pre-bind KV-event sockets before registering or sending READY.
   `group_idx`,
   `kv_cache_spec_kind` and, for a window group, `kv_cache_spec_sliding_window`;
   one store per cache group of `--kv-cache-groups`, a sparse group's store
-  carrying the step's whole `token_ids` span while its `block_hashes` name
+  carrying the step's prompt full-block `token_ids` span (ending no later
+  than the prompt's last full block, including on a request resumed after
+  preemption where vLLM's span also covers full blocks of replayed output
+  that are masked for a sparse group) while its `block_hashes` name
   only the blocks the group retains, as the engine's `cache_full_blocks`
   writes a masked group), `BlockRemoved` (`type`,
   `block_hashes`, `medium`, `group_idx`), `AllBlocksCleared` (`type`). Block
@@ -1424,7 +1427,8 @@ distribution, e2e latency, goodput at the SLO `--slo-ttft-ms` / `--slo-itl-ms`
 (default 500 ms TTFT and 50 ms per-request mean ITL; a strict variant uses the
 per-request p99), prefix reuse = cached / prompt tokens, oracle prefix reuse,
 hit-over-oracle, per-worker request and uncached-token counts, balance,
-`unstated_completion_token_requests`) and
+`unstated_completion_token_requests`, `unstated_finish_reason_requests`,
+`missing_done_requests`, `cached_above_prompt_requests`) and
 `requests.csv` with one row per request (ending with `trace_row`, the 0-based
 index in the trace file including `--skip`, while `row` stays the 0-based index
 inside the replayed window used by `--warmup`).
@@ -1441,6 +1445,21 @@ the scored `ok` rows that used the fallback as
 `unstated_completion_token_requests` (the `--warmup` rows are left out, as in
 `invisible_token_requests`), and `replay` prints one notice on stderr with the
 count over every `ok` row of `requests.csv` when that is above `0`.
+Three additive `summary.json` counters track stream-shape and usage anomalies
+across scored `ok` rows in the same way (leaving `--warmup` and non-`ok` rows
+out, with one stderr notice per counter over every `ok` row of `requests.csv`
+when above `0`; a single row may increment more than one counter):
+`unstated_finish_reason_requests` (no chunk carried a non-null
+`choices[0].finish_reason` of any JSON type), `missing_done_requests` (the
+stream ended without a `data: [DONE]` payload; spaces around `[DONE]` are
+ignored, as around a JSON payload, and a final `data: [DONE]` line not closed
+by the blank line ending an SSE event is not seen because the reader drops an
+unclosed final event, JSON or not), and `cached_above_prompt_requests` (the
+stream stated a positive `prompt_tokens` and a `cached_tokens` strictly above
+it, evaluated before any `--admin` `cached_tokens` fill-in; rows whose stream
+stated no prompt count are not counted). None of the three
+changes `status` or adds a `requests.csv` column, and the counts say nothing
+about why a stream omitted a signal or stated that count.
 `prompt_tokens` reads `usage.prompt_tokens` (positive 32-bit unsigned integers
 only) and `cached_tokens` reads the first of
 `usage.prompt_tokens_details.cached_tokens` and `usage.cached_tokens` that holds
@@ -1460,7 +1479,11 @@ when the error object states a non-empty string). Otherwise, when the stream's
 last non-null string `choices[0].finish_reason` is `abort`, `error`, or
 `failed`, the row is marked `finish-abort`, `finish-error`, or `finish-failed`.
 Both keep the observed columns, count the row in `errors`, and leave it out of
-the `ok`-only figures, `t4.md`, and `unstated_completion_token_requests`.
+the `ok`-only figures, `t4.md`, `unstated_completion_token_requests`, and the
+three stream-shape counters. An `ok` status does not say that the stream stated
+a non-null `choices[0].finish_reason`, ended with `data: [DONE]`, stated a final
+`usage.completion_tokens`, or kept `cached_tokens <= prompt_tokens`; read those
+four `summary.json` counters instead.
 The SSE stream reader accepts `\n`, `\r\n`, and bare `\r` line ends, joins a
 frame's `data:` lines with a line feed (falling back to parsing each `data:`
 line individually when the joined payload is not one JSON value), and ignores

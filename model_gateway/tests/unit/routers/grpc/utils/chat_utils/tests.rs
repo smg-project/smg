@@ -4571,6 +4571,47 @@ fn a_tool_reference_is_judged_alike_scanned_and_gathered() {
     }
 }
 
+#[test]
+fn resolved_chat_tool_references_follow_worker_card_aliases() {
+    const OPAQUE_PROD: &str = "chat-utils-card/prod";
+    const SHADOWED_PROD: &str = "chat-utils-shadowed/prod";
+    ProviderProfile::register_model_aliases([(SHADOWED_PROD, "chat-utils-shadowed/glm-5.4")]);
+    let tools = vec![function_tool("search"), function_tool("weather")];
+    let content = vec![Value::Array(vec![tool_reference("weather")])];
+
+    let mut glm54_card = tool_reference_request(tools.clone(), content.clone());
+    glm54_card.model = "glm-5.4".to_string();
+    let provider = ProviderProfile::for_resolved_model("glm-5.4", Some(OPAQUE_PROD));
+    assert_eq!(provider, ProviderProfile::Zai);
+    provider
+        .prepare_resolved_chat(&mut glm54_card, "glm-5.4", Some(OPAQUE_PROD))
+        .expect("resolved glm-5.4");
+    glm54_card.model = OPAQUE_PROD.to_string();
+    assert_eq!(
+        super::validate_chat_template_content_parts(
+            &glm54_card,
+            provider,
+            MediaListing::AsRendered
+        ),
+        Ok(())
+    );
+
+    let mut glm52_card = tool_reference_request(tools, content);
+    glm52_card.model = "glm-5.2".to_string();
+    let provider = ProviderProfile::for_resolved_model("glm-5.2", Some(SHADOWED_PROD));
+    assert_eq!(provider, ProviderProfile::Zai);
+    provider
+        .prepare_resolved_chat(&mut glm52_card, "glm-5.2", Some(SHADOWED_PROD))
+        .expect("resolved glm-5.2");
+    glm52_card.model = SHADOWED_PROD.to_string();
+    assert!(super::validate_chat_template_content_parts(
+        &glm52_card,
+        provider,
+        MediaListing::AsRendered
+    )
+    .is_err());
+}
+
 /// A tokenizer with a chat template that records the thread of every render
 /// and the span it ran in.
 struct RecordsRenders {

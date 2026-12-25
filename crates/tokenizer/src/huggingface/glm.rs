@@ -4,7 +4,7 @@
 //! text-only GLM-5.2 and GLM-5.3 releases carry) opts out of media processing
 //! while its active template renders every media part as the official
 //! `<reminder>` text; serving aliases, vision labels and the vision
-//! checkpoints (`glm5_next`, `glm4v_moe`) do not.
+//! checkpoints (`glm5_next`, `glm_loop`, `glm4v_moe`) do not.
 
 use std::path::Path;
 
@@ -20,7 +20,9 @@ use crate::{
 /// additionally require the active template to render them: the family's own
 /// templates do, a replacement template may not.
 pub(super) enum Checkpoint {
+    /// Text-only GLM MoE DSA checkpoint (`glm_moe_dsa`, `GlmMoeDsaForCausalLM`).
     Text,
+    /// GLM-5.3-Flash and GLM-5.4 vision checkpoints (`glm5_next` / `glm_loop`).
     Flash,
 }
 
@@ -34,20 +36,31 @@ impl Checkpoint {
         match config.get("model_type")?.as_str()? {
             "glm_moe_dsa" if has("GlmMoeDsaForCausalLM") => Some(Self::Text),
             "glm5_next" if has("Glm5NextForConditionalGeneration") => Some(Self::Flash),
+            // GLM-5.4 ships GLM-5.3-Flash's template and processor.
+            "glm_loop" if has("GlmLoopForConditionalGeneration") => Some(Self::Flash),
             _ => None,
         }
     }
 
-    /// Both identity and the active template must match: earlier GLM releases
-    /// share the text architecture, and overrides may have different behavior.
-    pub(super) fn renderer(&self, source: Option<&str>) -> Option<glm53::Template> {
-        let template = glm53::Template::detect(source?)?;
+    fn renderer_for_source(&self, source: &str) -> Option<glm53::Template> {
+        let template = glm53::Template::detect(source)?;
         match (self, template) {
             (Self::Text, glm53::Template::Text) | (Self::Flash, glm53::Template::Flash) => {
                 Some(template)
             }
-            _ => None,
+            (Self::Text, glm53::Template::Flash) | (Self::Flash, glm53::Template::Text) => None,
         }
+    }
+
+    /// Both identity and every active template (with and without tools) must
+    /// match: earlier GLM releases share the text architecture, overrides may
+    /// have different behavior, and a distinct secondary template stays on Jinja.
+    pub(super) fn renderer(&self, template: &ChatTemplateState) -> Option<glm53::Template> {
+        let no_tools = template
+            .with_template_source_for_tools(false, |src| self.renderer_for_source(src))??;
+        let with_tools = template
+            .with_template_source_for_tools(true, |src| self.renderer_for_source(src))??;
+        (no_tools == with_tools).then_some(no_tools)
     }
 
     /// Resolve historical tool-call argument fallback independently for
@@ -59,7 +72,9 @@ impl Checkpoint {
     ) -> ToolCallArgumentsPolicies {
         let policy_for = |has_tools| {
             let is_official = template
-                .with_template_source_for_tools(has_tools, |src| self.renderer(Some(src)).is_some())
+                .with_template_source_for_tools(has_tools, |src| {
+                    self.renderer_for_source(src).is_some()
+                })
                 .unwrap_or(false);
             if is_official {
                 ToolCallArgumentsPolicy::GlmObjectFallback
@@ -196,12 +211,16 @@ mod tests {
         tokenizer_with_template(config, TEMPLATE)
     }
 
-    fn tokenizer_with_template(config: serde_json::Value, source: &str) -> HuggingFaceTokenizer {
+    fn tokenizer_with_file(
+        config: serde_json::Value,
+        file: &str,
+        contents: &str,
+    ) -> HuggingFaceTokenizer {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("tokenizer.json");
         std::fs::write(&path, r#"{"version":"1.0","model":{"type":"WordLevel","vocab":{"[UNK]":0},"unk_token":"[UNK]"}}"#).unwrap();
         std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
-        std::fs::write(dir.path().join("chat_template.jinja"), source).unwrap();
+        std::fs::write(dir.path().join(file), contents).unwrap();
         HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap()
     }
 
@@ -209,16 +228,15 @@ mod tests {
         config: serde_json::Value,
         tokenizer_config: serde_json::Value,
     ) -> HuggingFaceTokenizer {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("tokenizer.json");
-        std::fs::write(&path, r#"{"version":"1.0","model":{"type":"WordLevel","vocab":{"[UNK]":0},"unk_token":"[UNK]"}}"#).unwrap();
-        std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
-        std::fs::write(
-            dir.path().join("tokenizer_config.json"),
-            tokenizer_config.to_string(),
+        tokenizer_with_file(
+            config,
+            "tokenizer_config.json",
+            &tokenizer_config.to_string(),
         )
-        .unwrap();
-        HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap()
+    }
+
+    fn tokenizer_with_template(config: serde_json::Value, source: &str) -> HuggingFaceTokenizer {
+        tokenizer_with_file(config, "chat_template.jinja", source)
     }
 
     /// Metadata, template replacement, and cache wrappers preserve the resolved policy.
@@ -237,9 +255,13 @@ mod tests {
                 serde_json::json!({"model_type": "glm_moe_dsa", "architectures": ["GlmMoeDsaForCausalLM"]}),
                 TemplateText,
             ),
-            // The vision checkpoints as the hub publishes them: GLM-5.3-Flash and GLM-4.5V.
+            // The vision checkpoints as the hub publishes them: GLM-5.3-Flash, GLM-5.4 and GLM-4.5V.
             (
                 serde_json::json!({"model_type": "glm5_next", "architectures": ["Glm5NextForConditionalGeneration"], "text_config": {"model_type": "glm5_next_text"}}),
+                Preprocess,
+            ),
+            (
+                serde_json::json!({"model_type": "glm_loop", "architectures": ["GlmLoopForConditionalGeneration"], "text_config": {"model_type": "glm_loop_text"}}),
                 Preprocess,
             ),
             (
@@ -313,12 +335,22 @@ mod tests {
                 GlmObjectFallback,
             ),
             (
+                serde_json::json!({"model_type": "glm_loop", "architectures": ["GlmLoopForConditionalGeneration"], "text_config": {"model_type": "glm_loop_text"}}),
+                FLASH,
+                GlmObjectFallback,
+            ),
+            (
                 serde_json::json!({"model_type": "glm_moe_dsa", "architectures": ["GlmMoeDsaForCausalLM"]}),
                 FLASH,
                 StrictJson,
             ),
             (
                 serde_json::json!({"model_type": "glm5_next", "architectures": ["Glm5NextForConditionalGeneration"], "text_config": {"model_type": "glm5_next_text"}}),
+                TEMPLATE,
+                StrictJson,
+            ),
+            (
+                serde_json::json!({"model_type": "glm_loop", "architectures": ["GlmLoopForConditionalGeneration"], "text_config": {"model_type": "glm_loop_text"}}),
                 TEMPLATE,
                 StrictJson,
             ),
@@ -426,6 +458,11 @@ mod tests {
             ),
             (
                 serde_json::json!({"model_type": "glm5_next", "architectures": ["Glm5NextForConditionalGeneration"], "text_config": {"model_type": "glm5_next_text"}}),
+                FLASH,
+                TEMPLATE,
+            ),
+            (
+                serde_json::json!({"model_type": "glm_loop", "architectures": ["GlmLoopForConditionalGeneration"], "text_config": {"model_type": "glm_loop_text"}}),
                 FLASH,
                 TEMPLATE,
             ),
@@ -687,6 +724,21 @@ mod tests {
                 Some(glm53::Template::Flash),
             ),
             (
+                serde_json::json!({"model_type": "glm_loop", "architectures": ["GlmLoopForConditionalGeneration"]}),
+                FLASH,
+                Some(glm53::Template::Flash),
+            ),
+            (
+                serde_json::json!({"model_type": "glm_loop", "architectures": ["GlmLoopForConditionalGeneration"]}),
+                TEMPLATE,
+                None,
+            ),
+            (
+                serde_json::json!({"model_type": "glm_loop", "architectures": ["OtherModel"]}),
+                FLASH,
+                None,
+            ),
+            (
                 serde_json::json!({"model_type": "glm5_next", "architectures": ["Glm5NextForConditionalGeneration"]}),
                 TEMPLATE,
                 None,
@@ -751,5 +803,82 @@ mod tests {
                 assert_eq!(actual.continued_final_message, expected.1);
             }
         }
+    }
+
+    #[test]
+    fn native_renderer_stays_on_jinja_when_secondary_template_is_distinct() {
+        use super::super::Renderer;
+        use crate::chat_template::ConfigChatTemplates;
+
+        let load_pair = |tool_use: &str| {
+            let templates = serde_json::json!({
+                "chat_template": [
+                    {"name": "default", "template": FLASH},
+                    {"name": "tool_use", "template": tool_use},
+                ]
+            });
+            tokenizer_with_file(
+                serde_json::json!({
+                    "model_type": "glm_loop",
+                    "architectures": ["GlmLoopForConditionalGeneration"]
+                }),
+                "tokenizer_config.json",
+                &templates.to_string(),
+            )
+        };
+
+        let distinct = load_pair("{{ raise_exception('tools disabled') }}");
+        assert!(
+            matches!(distinct.renderer, Renderer::Jinja),
+            "distinct tool_use template should keep Renderer::Jinja"
+        );
+        let messages = [serde_json::json!({"role": "user", "content": "hello"})];
+        let tools = [serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "ping",
+                "description": "ping",
+                "parameters": {"type": "object"}
+            }
+        })];
+        let err = distinct
+            .apply_chat_template(
+                &messages,
+                ChatTemplateParams {
+                    tools: Some(&tools),
+                    ..Default::default()
+                },
+            )
+            .expect_err("tool request should execute the distinct tool_use template");
+        assert!(
+            err.to_string().contains("tools disabled"),
+            "expected tool_use template error, got: {err}"
+        );
+
+        let disagreeing = load_pair(TEMPLATE);
+        assert!(
+            matches!(disagreeing.renderer, Renderer::Jinja),
+            "Flash default paired with Text tool_use template should keep Renderer::Jinja"
+        );
+
+        let matching = load_pair(FLASH);
+        assert!(
+            matches!(matching.renderer, Renderer::Glm53(glm53::Template::Flash)),
+            "matching default and tool_use Flash templates should select Renderer::Glm53(Flash)"
+        );
+
+        let distinct_processor = ChatTemplateState::from_checkpoint(
+            ConfigChatTemplates {
+                default: Some(FLASH.to_string()),
+                tool_use: None,
+            },
+            Some(format!("{FLASH}CUSTOM")),
+        )
+        .unwrap();
+        assert_eq!(
+            Checkpoint::Flash.renderer(&distinct_processor),
+            None,
+            "distinct processor template should keep Jinja rendering"
+        );
     }
 }
