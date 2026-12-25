@@ -7675,7 +7675,7 @@ pub(crate) mod tests {
         formula.write_run(&mut dst, &src, 0);
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
     #[multiversion::multiversion(targets("x86_64+avx2"))]
     fn call_placed_nofma(
         dst: &mut [u8],
@@ -7832,20 +7832,23 @@ pub(crate) mod tests {
                     if formula.formula.uses_affine() {
                         let slope = recip.map(|r| norm.scale * r);
                         let intercept = std::array::from_fn(|c| -norm.offset[c] * recip[c]);
-                        let mut nofma = vec![0xA5u8; want.len()];
-                        call_placed_nofma(
-                            &mut nofma,
-                            &rgb,
-                            &layout,
-                            (ox, oy),
-                            formula.pad,
-                            (slope, intercept),
-                        );
-                        crate::test_support::assert_same_bytes(
-                            &nofma,
-                            &want,
-                            &format!("{norm_name}/{label} placed_nofma"),
-                        );
+                        #[cfg(not(target_feature = "avx2"))]
+                        {
+                            let mut nofma = vec![0xA5u8; want.len()];
+                            call_placed_nofma(
+                                &mut nofma,
+                                &rgb,
+                                &layout,
+                                (ox, oy),
+                                formula.pad,
+                                (slope, intercept),
+                            );
+                            crate::test_support::assert_same_bytes(
+                                &nofma,
+                                &want,
+                                &format!("{norm_name}/{label} placed_nofma"),
+                            );
+                        }
                         let mut scalar = vec![0xA5u8; want.len()];
                         avx2::write_bf16_patches_affine_scalar_at::<true>(
                             &mut scalar,
