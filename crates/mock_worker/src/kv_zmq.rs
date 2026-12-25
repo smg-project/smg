@@ -16,17 +16,17 @@
 //!   an END marker with eight 0xff bytes ((-1) signed); `buffer_steps` batches kept.
 //!
 //! vLLM wire (`Wire::Vllm`): events in vLLM's field order with its
-//! `omit_defaults`: a `BlockStored` carries `block_hashes`,
-//! `parent_block_hash`, `token_ids`, `block_size`, `lora_id`, `medium`,
-//! `lora_name` (required, nil when unset) and then `group_idx`,
-//! `kv_cache_spec_kind` and, for a window group, `kv_cache_spec_sliding_window`
-//! (a sparse group's store carries the step's whole token span while its
-//! hashes name only the blocks the group retains, as the engine's
-//! `cache_full_blocks` writes a masked group)
-//! (a hybrid engine publishes one store per cache group, see
-//! `crate::engine::KvCacheGroup`); a `BlockRemoved` carries `block_hashes`,
-//! `medium`, `group_idx`; hashes are unsigned 64-bit integers; replay replies are
-//! `[routing…, topic, seq, payload]` and `[routing…, b"", END, b""]`.
+//! `omit_defaults`: a `BlockStored` carries `block_hashes`, `parent_block_hash`,
+//! `token_ids`, `block_size`, `lora_id`, `medium`, `lora_name` (nil when unset),
+//! `extra_keys` when any block carries non-empty text keys (the salt on block 0,
+//! nil for later blocks), `group_idx`, `kv_cache_spec_kind`, and for a window
+//! group `kv_cache_spec_sliding_window` (a sparse group's store carries the
+//! step's whole token span while its hashes name only the blocks the group
+//! retains, as the engine's `cache_full_blocks` writes a masked group; a hybrid
+//! engine publishes one store per cache group, see `crate::engine::KvCacheGroup`);
+//! a `BlockRemoved` carries `block_hashes`, `medium`, `group_idx`; hashes are
+//! unsigned 64-bit integers; replay replies are `[routing…, topic, seq, payload]`
+//! and `[routing…, b"", END, b""]`.
 //!
 //! SGLang wire (`Wire::Sglang`): hashes are signed 64-bit integers (SGLang
 //! takes the first eight digest bytes signed); a `BlockStored` carries
