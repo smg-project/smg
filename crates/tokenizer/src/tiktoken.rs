@@ -2029,6 +2029,15 @@ impl TiktokenTokenizer {
 }
 
 impl Decoder for TiktokenTokenizer {
+    fn decoded_token_bytes(&self, id: TokenIdType, skip_special_tokens: bool) -> Option<&[u8]> {
+        let (bytes, special) = self.byte_level.as_ref()?.token_bytes(id)?;
+        Some(if special && skip_special_tokens {
+            &[]
+        } else {
+            bytes
+        })
+    }
+
     fn token_bytes(&self, token_id: TokenIdType) -> Option<Vec<u8>> {
         if self.added_texts.contains_key(&token_id) || self.skip_token_ids.contains(&token_id) {
             return None;

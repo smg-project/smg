@@ -7,11 +7,13 @@ use smg_grpc_client::FormatSetAside;
 use crate::routers::{
     error,
     grpc::{
+        backend_client::BackendClient,
         common::stages::helpers::{self, TagForStart},
         context::{
             stage_output, AttemptStamp, BuildOutput, ExecutionPlan, PlanSettings,
             PreparationOutput, RequestContext,
         },
+        proto_wrapper::ProtoGenerateRequest,
         regular::{
             stages::{backed_plan, reading},
             symphony,
@@ -64,6 +66,7 @@ pub(crate) async fn build_chat_backed_plan(
     table_tag: Option<Arc<dyn TagForStart>>,
     first_token_tag: bool,
     engine_stop_ids: Vec<u32>,
+    include_internal_content: bool,
     id_prefix: &'static str,
     settings: PlanSettings,
 ) -> Result<(ExecutionPlan, AttemptStamp), Response> {
@@ -109,6 +112,11 @@ pub(crate) async fn build_chat_backed_plan(
                 options,
             )?;
             request.extend_stop_token_ids(&engine_stop_ids);
+            if include_internal_content && matches!(client, BackendClient::Grpc(_)) {
+                if let ProtoGenerateRequest::Sglang(request) = &mut request {
+                    request.return_logprob = true;
+                }
+            }
             Ok(request)
         },
     )
@@ -193,6 +201,8 @@ impl ChatRequestBuildingStage {
             marked_by_the_model,
             chat_request.ignore_eos,
         );
+        let include_internal_content = chat_request.stream
+            && symphony::kimi_internal_content(&assignment, chat_request.stream_options.as_ref());
         let (plan, stamp) = build_chat_backed_plan(
             ctx,
             &chat_request,
@@ -206,6 +216,7 @@ impl ChatRequestBuildingStage {
             table_tag,
             first_token,
             engine_stop_ids.clone(),
+            include_internal_content,
             "chatcmpl-",
             self.settings,
         )
