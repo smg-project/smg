@@ -30,8 +30,8 @@
 //!
 //! SGLang wire (`Wire::Sglang`): hashes are signed 64-bit integers (SGLang
 //! takes the first eight digest bytes signed); a `BlockStored` carries
-//! `block_hashes`, `parent_block_hash`, `token_ids`, `block_size`, `lora_id`
-//! and nothing else (no medium, group or spec fields), one per radix node
+//! `block_hashes`, `parent_block_hash`, `token_ids`, `block_size`, `lora_id`,
+//! `cache_salt` if salted, and no medium, group or spec fields, one per radix node
 //! (here: per contiguous run of blocks a request completed); a `BlockRemoved`
 //! carries one node's hashes (here: one per evicted block); the batch's third
 //! slot (`attn_dp_rank`) names the rank of a ZMQ rank past rank 0 or of one
