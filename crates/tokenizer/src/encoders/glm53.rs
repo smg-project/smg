@@ -432,12 +432,9 @@ pub(crate) fn render(
 }
 
 /// Splits legacy assistant `content` containing `</think>` into explicit
-/// `reasoning_content` and `content` before marked GLM Flash rendering.
-///
-/// Unwrapping marks tightly bracketing the consumed `<think>` / `</think>`
-/// delimiters avoids nested marks when a trusted `ControlSpan` covered them,
-/// and splitting ahead of `continue_final_message` lets the continuation cut
-/// match the trimmed answer suffix even when whitespace follows `</think>`.
+/// `reasoning_content` and `content` before marked GLM Flash rendering,
+/// stripping dangling marks across consumed delimiters and running before
+/// `continue_final_message` so whitespace after `</think>` still cuts cleanly.
 pub(crate) fn prepare_marked_messages<'a>(messages: Cow<'a, [Value]>) -> Cow<'a, [Value]> {
     let mut out = messages;
     for idx in 0..out.len() {
@@ -495,33 +492,48 @@ fn legacy_text_with_think_close(content: &Value) -> Option<Cow<'_, str>> {
 
 fn split_legacy_reasoning(text: &str) -> Option<(String, String)> {
     let first_close = text.find(THINK_CLOSE)?;
-    let before_close = if text[..first_close].ends_with(marks::START)
-        && text[first_close + THINK_CLOSE.len()..].starts_with(marks::END)
-    {
-        &text[..first_close - marks::START.len_utf8()]
-    } else {
-        &text[..first_close]
-    };
+    let before_close = &text[..first_close];
     let reasoning = match before_close.rfind(THINK_OPEN) {
-        Some(open) => {
-            let after_open = &before_close[open + THINK_OPEN.len()..];
-            if before_close[..open].ends_with(marks::START) && after_open.starts_with(marks::END) {
-                &after_open[marks::END.len_utf8()..]
-            } else {
-                after_open
-            }
-        }
+        Some(open) => &before_close[open + THINK_OPEN.len()..],
         None => before_close,
     };
     let last_close = text.rfind(THINK_CLOSE)?;
-    let after_close = &text[last_close + THINK_CLOSE.len()..];
-    let answer =
-        if text[..last_close].ends_with(marks::START) && after_close.starts_with(marks::END) {
-            &after_close[marks::END.len_utf8()..]
-        } else {
-            after_close
-        };
-    Some((reasoning.to_owned(), answer.to_owned()))
+    let answer = &text[last_close + THINK_CLOSE.len()..];
+    Some((
+        strip_dangling_boundary_marks(reasoning),
+        strip_dangling_boundary_marks(answer),
+    ))
+}
+
+fn strip_dangling_boundary_marks(slice: &str) -> String {
+    if !marks::has_marks(slice) {
+        return slice.to_owned();
+    }
+    let first_start = slice.find(marks::START);
+    let leading_end = slice
+        .find(marks::END)
+        .filter(|&end| first_start.is_none_or(|start| end < start));
+    let last_end = slice.rfind(marks::END);
+    let trailing_start = slice
+        .rfind(marks::START)
+        .filter(|&start| last_end.is_none_or(|end| start > end));
+    if leading_end.is_none() && trailing_start.is_none() {
+        return slice.to_owned();
+    }
+    let mut out = String::with_capacity(slice.len());
+    let mut cursor = 0;
+    for (at, mark) in [
+        leading_end.map(|pos| (pos, marks::END)),
+        trailing_start.map(|pos| (pos, marks::START)),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        out.push_str(&slice[cursor..at]);
+        cursor = at + mark.len_utf8();
+    }
+    out.push_str(&slice[cursor..]);
+    out
 }
 
 /// Renders through the native GLM-5.3 path, bracketing template-emitted controls when given.
@@ -610,21 +622,30 @@ fn render_inner(
                 let mut content = visible_text(&message["content"], context);
                 let mut reasoning = message["reasoning_content"].as_str().map(str::to_owned);
                 if reasoning.is_none() && content.contains(THINK_CLOSE) {
-                    reasoning = Some(
-                        content
-                            .split(THINK_CLOSE)
+                    if context.controls.is_some() {
+                        if let Some((split_reasoning, split_content)) =
+                            split_legacy_reasoning(&content)
+                        {
+                            reasoning = Some(split_reasoning);
+                            content = split_content;
+                        }
+                    } else {
+                        reasoning = Some(
+                            content
+                                .split(THINK_CLOSE)
+                                .next()
+                                .unwrap_or_default()
+                                .rsplit(THINK_OPEN)
+                                .next()
+                                .unwrap_or_default()
+                                .to_owned(),
+                        );
+                        content = content
+                            .rsplit(THINK_CLOSE)
                             .next()
                             .unwrap_or_default()
-                            .rsplit(THINK_OPEN)
-                            .next()
-                            .unwrap_or_default()
-                            .to_owned(),
-                    );
-                    content = content
-                        .rsplit(THINK_CLOSE)
-                        .next()
-                        .unwrap_or_default()
-                        .to_owned();
+                            .to_owned();
+                    }
                 }
                 if !clear_thinking || last_user.is_none_or(|last| index > last) {
                     if let Some(reasoning) = reasoning {

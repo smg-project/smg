@@ -773,6 +773,211 @@ mod tests {
     }
 
     #[test]
+    fn glm_flash_trusted_control_span_covering_longer_token_with_think_delimiter() {
+        use std::collections::HashMap;
+
+        use serde_json::json;
+
+        use crate::traits::ControlSpan;
+
+        let tokenizer = glm_flash_tokenizer_with_extras(
+            FLASH,
+            &[
+                json!({
+                    "content": "</think>x",
+                    "single_word": false,
+                    "lstrip": false,
+                    "rstrip": false,
+                    "normalized": false,
+                    "special": false,
+                }),
+                json!({
+                    "content": "a<think>b",
+                    "single_word": false,
+                    "lstrip": false,
+                    "rstrip": false,
+                    "normalized": false,
+                    "special": false,
+                }),
+            ],
+        );
+        let jinja_kwargs = HashMap::from([("add_generation_prompt".to_string(), json!(false))]);
+        for (content, control_spans, expected_suffix, expected_image) in [
+            (
+                "old</think>xanswer",
+                &[ControlSpan {
+                    message: 1,
+                    range: 3..3 + "</think>x".len(),
+                }][..],
+                "<|assistant|><think>old</think>xanswer",
+                0,
+            ),
+            (
+                "a<think>b mid <|image|> old</think>x answer <|image|>",
+                &[
+                    ControlSpan {
+                        message: 1,
+                        range: 0.."a<think>b".len(),
+                    },
+                    ControlSpan {
+                        message: 1,
+                        range: 14..14 + "<|image|>".len(),
+                    },
+                    ControlSpan {
+                        message: 1,
+                        range: 27..27 + "</think>x".len(),
+                    },
+                    ControlSpan {
+                        message: 1,
+                        range: 44..44 + "<|image|>".len(),
+                    },
+                ][..],
+                "<|assistant|><think>b mid <|image|> old</think>x answer <|image|>",
+                2,
+            ),
+        ] {
+            for continue_final_message in [false, true] {
+                let mut ids_pair = Vec::new();
+                for template_kwargs in [None, Some(&jinja_kwargs)] {
+                    let messages = vec![
+                        json!({"role": "user", "content": "hello"}),
+                        json!({"role": "assistant", "content": content}),
+                    ];
+                    let params = ChatTemplateParams {
+                        add_generation_prompt: false,
+                        continue_final_message,
+                        template_kwargs,
+                        ..Default::default()
+                    };
+                    let output = tokenizer
+                        .apply_chat_template_with_encoding_and_controls(
+                            messages,
+                            params,
+                            None,
+                            control_spans,
+                        )
+                        .unwrap();
+                    assert_eq!(output.continued_final_message, continue_final_message);
+                    assert!(
+                        output.text.ends_with(expected_suffix),
+                        "unexpected text for {content:?}: {}",
+                        output.text
+                    );
+                    let ids = encode_output_ids(&tokenizer, output);
+                    for (spelling, count) in [
+                        ("<think>", 1),
+                        ("</think>", 1),
+                        ("</think>x", 0),
+                        ("<|image|>", expected_image),
+                    ] {
+                        let control = tokenizer.token_to_id(spelling).unwrap();
+                        assert_eq!(
+                            ids.iter().filter(|&&id| id == control).count(),
+                            count,
+                            "expected {count} id(s) for {spelling} in {content:?}"
+                        );
+                    }
+                    ids_pair.push(ids);
+                }
+                assert_eq!(
+                    ids_pair[0], ids_pair[1],
+                    "renderer parity for {content:?} (continue={continue_final_message})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn glm_flash_jinja_only_tool_use_with_processor_template_prepares_legacy_content() {
+        use serde_json::json;
+
+        use crate::traits::ControlSpan;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tokenizer.json");
+        std::fs::write(&path, glm_flash_tokenizer_json(&[]).to_string()).unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"model_type":"glm5_next","architectures":["Glm5NextForConditionalGeneration"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            json!({
+                "chat_template": [
+                    {"name": "tool_use", "template": FLASH},
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("chat_template.json"),
+            json!({"chat_template": FLASH}).to_string(),
+        )
+        .unwrap();
+
+        let tokenizer = HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap();
+        assert!(matches!(
+            tokenizer.renderer,
+            crate::huggingface::Renderer::Jinja
+        ));
+        assert!(tokenizer.chat_template.marked());
+        assert!(tokenizer.glm_flash_marked);
+
+        let tools = [json!({
+            "type": "function",
+            "function": {"name": "lookup", "parameters": {"type": "object"}}
+        })];
+        for content in ["old</think>answer", "old</think>\n\nanswer"] {
+            let close_start = content.find("</think>").unwrap();
+            let span = ControlSpan {
+                message: 1,
+                range: close_start..close_start + "</think>".len(),
+            };
+            for tools_opt in [None, Some(&tools[..])] {
+                for continue_final_message in [false, true] {
+                    let messages = vec![
+                        json!({"role": "user", "content": "hello </think>"}),
+                        json!({"role": "assistant", "content": content}),
+                    ];
+                    let params = ChatTemplateParams {
+                        tools: tools_opt,
+                        add_generation_prompt: false,
+                        continue_final_message,
+                        ..Default::default()
+                    };
+                    let output = tokenizer
+                        .apply_chat_template_with_encoding_and_controls(
+                            messages,
+                            params,
+                            None,
+                            std::slice::from_ref(&span),
+                        )
+                        .unwrap();
+                    assert_eq!(output.continued_final_message, continue_final_message);
+                    assert!(
+                        output
+                            .text
+                            .ends_with("<|assistant|><think>old</think>answer"),
+                        "unexpected text for {content:?}: {}",
+                        output.text
+                    );
+                    let ids = encode_output_ids(&tokenizer, output);
+                    for (spelling, count) in [("<think>", 1), ("</think>", 1)] {
+                        let control = tokenizer.token_to_id(spelling).unwrap();
+                        assert_eq!(
+                            ids.iter().filter(|&&id| id == control).count(),
+                            count,
+                            "expected {count} structural id(s) for {spelling} in {content:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn glm_flash_normalized_trusted_control_without_normalizer_forces_deferred_and_emits_id() {
         use std::collections::HashMap;
 

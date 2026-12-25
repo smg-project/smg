@@ -165,17 +165,19 @@ pub struct HuggingFaceTokenizer {
     /// for such a checkpoint (see `apply_chat_template_with_encoding`).
     structural_controls: bool,
     /// The special tokens between the marks, for the marked template's
-    /// context (`Some` with `structural_controls` or once a template that
-    /// builds its control spellings was marked, read while the template is
-    /// marked).
+    /// context (`Some` with `structural_controls`, the official GLM Flash
+    /// template, or a marked template that builds its control spellings;
+    /// read while the template is marked).
     special_tokens_marked: Option<SpecialTokens>,
     /// The ids, in order, of the added tokens that keep their id where a
-    /// request types them, under templates marked for the control spellings
-    /// they build (see [`EncoderCore::kept`]); `None` when there is none,
-    /// and for any other template. They count where the template renders
-    /// the prompt: a renderer with an encoder of its own writes controls
-    /// no template holds.
+    /// request types them, under the official GLM Flash template or templates
+    /// marked for built control spellings (see [`EncoderCore::kept`]); `None`
+    /// when there is none, and for any other template. They count where the
+    /// template renders the prompt: a renderer with an encoder of its own
+    /// writes controls no template holds.
     kept: Option<Box<[u32]>>,
+    /// Whether `chat_template` was marked as the official GLM Flash template.
+    glm_flash_marked: bool,
 }
 
 /// Load-time constructor for [`Decoder::sequence_decoder`].
@@ -1888,9 +1890,11 @@ impl HuggingFaceTokenizer {
             .parent()
             .is_some_and(|dir| dir.join("tekken.json").is_file());
         let mut kept = None;
+        let mut glm_flash_marked = false;
         let special_tokens_marked = if let Some(written) =
             glm::Checkpoint::mark_outputs(glm.as_ref(), || core.added(), &mut chat_template)?
         {
+            glm_flash_marked = true;
             kept = core.kept(&written);
             Some(marks::marked_special_tokens(&special_tokens))
         } else if structural_controls {
@@ -1943,6 +1947,7 @@ impl HuggingFaceTokenizer {
             structural_controls,
             special_tokens_marked,
             kept,
+            glm_flash_marked,
         })
     }
 
@@ -2684,6 +2689,7 @@ impl HuggingFaceTokenizer {
             structural_controls: false,
             special_tokens_marked: None,
             kept: None,
+            glm_flash_marked: false,
         }
     }
 
@@ -2836,6 +2842,11 @@ impl HuggingFaceTokenizer {
             if marked_jinja { control_spans } else { &[] },
             marked_jinja.then(|| self.core.added()).flatten(),
         )?;
+        let messages = if self.glm_flash_marked {
+            glm53::prepare_marked_messages(messages)
+        } else {
+            messages
+        };
         let params = inputs.split(params);
         // A template that writes nothing for the request's tools gets them
         // as a system message block (the V3.1 template, see `deepseek_v31`).
@@ -4703,6 +4714,7 @@ impl TokenizerTrait for HuggingFaceTokenizer {
         // checkpoint's own was at load: one that builds its control spellings
         // is marked, any other renders plain.
         let core = &self.core;
+        self.glm_flash_marked = glm_flash_written.is_some();
         if let Some(written) = glm_flash_written {
             self.kept = core.kept(&written);
             self.special_tokens_marked = Some(marks::marked_special_tokens(&self.special_tokens));
