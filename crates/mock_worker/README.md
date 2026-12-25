@@ -340,7 +340,17 @@ produced faster than the period waits its turn, one output per step), instead
 of one message per token;
 `GET /admin/zmq/zmq:<index>` reads what the rank pushed since it connected,
 the messages that carried request outputs and the outputs in them
-(cumulative; a reset does not clear them). A rank waits for the frontend to
+(cumulative; a reset does not clear them). A frontend `Abort` frame cancels
+each live request's forwarder, drops its outputs still waiting under
+`--zmq-step-ms`, ends it in a canned rank's open-request count, and — for a
+non-scripted realistic request — aborts it on the simulated engine at once
+(including while paused, or stopping submission during `--zmq-add-delay-ms`).
+Matching vLLM's `EngineCore.abort_requests`, a frontend abort publishes no
+`Abort` output and no `finished_requests` entry on the wire (and ignores
+unknown, already-finished, and repeated ids); a terminal that left before the
+abort stays the only one. Engine-decided aborts (an `Add` refused during
+shutdown, or an internal `Engine::abort`) still publish one `Abort` terminal
+output. A rank waits for the frontend to
 bind its handshake endpoint in three rounds of 30 s, each round it misses
 logged (a gateway binds the handshake of a worker it was started with at that
 worker's first health probe, up to one check interval after its own start),
@@ -751,7 +761,7 @@ carries its stats, the stated fields over its own counts, also after
 output states what stands as it goes out, on a rank that sends in steps as
 each step does. A canned rank counts a request as running from the moment
 its add reaches the rank (behind `--zmq-add-delay-ms`, if set) through its
-last output. A prefill rank answers as it reads the add, so its answer
+last output or frontend abort. A prefill rank answers as it reads the add, so its answer
 counts the request only where it goes out behind that delay. The gateway's
 ZMQ client zeroes a rank's running and waiting counts once none of its
 requests is open there, so a test reads those two while a request is still
