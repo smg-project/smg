@@ -7039,20 +7039,13 @@ mod tests {
                 }
             }
 
-            #[cfg(target_arch = "x86_64")]
-            {
-                if std::arch::is_x86_feature_detected!("avx2")
-                    && std::arch::is_x86_feature_detected!("fma")
-                {
-                    assert_eq!(direct_cases[0], 9, "bf16 side=336 cases must go direct");
-                    assert_eq!(direct_cases[2], 14, "f32 cases must go direct");
-                }
-                #[cfg(not(target_feature = "f16c"))]
-                if std::arch::is_x86_feature_detected!("f16c") {
-                    assert_eq!(direct_cases[1], 14, "f16 cases must go direct");
-                }
+            if host_f32_formula_runs() {
+                assert_eq!(direct_cases[0], 9, "bf16 side=336 cases must go direct");
+                assert_eq!(direct_cases[2], 14, "f32 cases must go direct");
             }
-            let _ = direct_cases;
+            if host_f16_formula_runs() {
+                assert_eq!(direct_cases[1], 14, "f16 cases must go direct");
+            }
         });
     }
 
