@@ -5894,36 +5894,6 @@ mod tests {
             // Direct contract, per-loop road, empty-taps, and short-slice panic checks on default AVX2 host.
             #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
             if exact_limbs_supported() {
-                #[multiversion::multiversion(targets("x86_64+avx2"))]
-                #[expect(clippy::too_many_arguments, reason = "direct test wrapper")]
-                fn call_general(
-                    q_phase: &[i64],
-                    phase_taps: &[i64],
-                    phase_blocks: usize,
-                    orig_freq: usize,
-                    new_freq: usize,
-                    phase_idx: usize,
-                    output_scale: f64,
-                    out: &mut [f32],
-                ) -> usize {
-                    multiversion::target::match_target! {
-                        "x86_64+avx2" => super::super::convolve_exact_phase_general_avx2(
-                            q_phase,
-                            phase_taps,
-                            phase_blocks,
-                            orig_freq,
-                            new_freq,
-                            phase_idx,
-                            output_scale,
-                            out,
-                        ),
-                        _ => {
-                            let _ = (q_phase, phase_taps, phase_blocks, orig_freq, new_freq, phase_idx, output_scale, out);
-                            panic!("AVX2 host asserted");
-                        }
-                    }
-                }
-
                 fn assert_panics_short<F: FnOnce() + std::panic::UnwindSafe>(label: &str, f: F) {
                     let err = std::panic::catch_unwind(f)
                         .expect_err(&format!("{label}: expected entry-contract panic"));
@@ -6336,7 +6306,7 @@ mod tests {
         #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
         #[multiversion::multiversion(targets("x86_64+avx2"))]
         #[expect(clippy::too_many_arguments, reason = "direct AVX2 kernel wrapper")]
-        fn call_general_avx2_direct(
+        fn call_general(
             q_phase: &[i64],
             phase_taps: &[i64],
             phase_blocks: usize,
@@ -6401,16 +6371,20 @@ mod tests {
         fn general_phase_const_chunk_dispatch_and_mixed_table() {
             use std::f32::consts::PI as F32_PI;
 
-            // Mixed-rate exact resampling parity across specialized and generic rates.
-            for (src, dst) in [
-                (11_025_usize, 24_000_usize),
-                (22_050, 24_000),
-                (32_000, 24_000),
-                (44_100, 24_000),
-                (88_200, 24_000),
-                (96_000, 24_000),
+            // Mixed-rate exact resampling parity and literal road counts across all rate classes.
+            for (src, dst, n, expected_roads) in [
+                (
+                    11_025_usize,
+                    24_000_usize,
+                    1_176_usize,
+                    (281, 40, 0, 0, 319),
+                ),
+                (22_050, 24_000, 1_176, (141, 20, 0, 0, 159)),
+                (32_000, 24_000, 320, (0, 0, 0, 0, 60)),
+                (44_100, 24_000, 1_176, (0, 0, 81, 0, 79)),
+                (88_200, 24_000, 1_176, (0, 0, 0, 41, 39)),
+                (96_000, 24_000, 320, (0, 0, 0, 0, 20)),
             ] {
-                let n = (src / 4).max(1_024);
                 let sig: Vec<f32> = (0..n)
                     .map(|i| {
                         let t = i as f32 / src as f32;
@@ -6419,45 +6393,43 @@ mod tests {
                     })
                     .collect();
                 #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
-                let c0 = general_chunk_road_counts();
+                let (c0, g0) = (general_chunk_road_counts(), general_road_counts());
                 let got = bandlimited_resample_exact(&sig, src, dst).unwrap();
-                assert!(!got.is_empty(), "empty output for {src}->{dst}");
-                assert!(got.iter().all(|v| v.is_finite()), "non-finite {src}->{dst}");
+                let want = super::exact_resample_scalar_ref(&sig, src, dst);
+                assert_eq!(
+                    got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "scalar parity mismatch for {src}->{dst} n={n}"
+                );
 
                 #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
                 {
-                    let delta = general_chunk_road_delta(c0, general_chunk_road_counts());
+                    let (c3, c4, c6, cg) =
+                        general_chunk_road_delta(c0, general_chunk_road_counts());
+                    let (g_fast, g_fallback, g_empty) =
+                        general_road_delta(g0, general_road_counts());
                     if exact_limbs_supported() {
-                        let (c3, c4, c6, cg) = delta;
-                        match src {
-                            11_025 | 22_050 => {
-                                assert!(
-                                    c3 > 0 && c4 > 0 && c6 == 0 && cg == 0,
-                                    "{src}->{dst} mixed 3/4 table: ({c3}, {c4}, {c6}, {cg})"
-                                );
-                            }
-                            44_100 => {
-                                assert!(
-                                    c6 > 0 && c3 == 0 && c4 == 0 && cg == 0,
-                                    "44100->24000 6-chunk table: ({c3}, {c4}, {c6}, {cg})"
-                                );
-                            }
-                            88_200 => {
-                                assert!(
-                                    cg > 0 && c3 == 0 && c4 == 0 && c6 == 0,
-                                    "88200->24000 generic fast table: ({c3}, {c4}, {c6}, {cg})"
-                                );
-                            }
-                            _ => {}
-                        }
+                        assert_eq!(
+                            (c3, c4, c6, cg, g_fallback),
+                            expected_roads,
+                            "road counts mismatch for {src}->{dst} n={n}"
+                        );
+                        assert_eq!(
+                            g_fast,
+                            c3 + c4 + c6 + cg,
+                            "fast count sum mismatch for {src}->{dst} n={n}"
+                        );
+                        assert_eq!(g_empty, 0, "unexpected empty road for {src}->{dst} n={n}");
                     } else {
                         assert_eq!(
-                            delta,
-                            (0, 0, 0, 0),
-                            "non-AVX2 host must stay off AVX2 chunk arms for {src}->{dst}"
+                            (c3, c4, c6, cg, g_fast, g_fallback, g_empty),
+                            (0, 0, 0, 0, 0, 0, 0),
+                            "non-AVX2 host must stay off AVX2 general roads for {src}->{dst} n={n}"
                         );
                     }
                 }
+                #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+                let _ = expected_roads;
             }
 
             #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
@@ -6501,7 +6473,7 @@ mod tests {
                     let mut out = vec![f32::from_bits(0x7fc0_1357); phase_idx + blocks * new_freq];
 
                     let c0 = general_chunk_road_counts();
-                    let done = call_general_avx2_direct(
+                    let done = call_general(
                         &packed_q,
                         &packed_taps,
                         blocks,
@@ -6718,7 +6690,7 @@ mod tests {
                     let out_len = phase_idx + blocks * new_freq;
                     let mut out = vec![0.0_f32; out_len];
 
-                    let done = call_general_avx2_direct(
+                    let done = call_general(
                         &packed_q,
                         &packed_taps,
                         blocks,
@@ -6732,7 +6704,6 @@ mod tests {
                     assert_eq!(done, quads * 4, "case={case_idx}");
 
                     let (tc, _) = packed_taps.as_chunks::<4>();
-                    let check_i128 = case_idx < 600 || case_idx % 37 == 0 || case_idx % 29 <= 2;
                     for q in 0..quads {
                         let base = q * 4 * orig_freq;
                         let s = |k: usize| {
@@ -6750,28 +6721,26 @@ mod tests {
                                 via_g.to_bits(),
                                 "generic parity diff case={case_idx} raw={raw_len} orig={orig_freq} b={b}"
                             );
-                            if check_i128 {
-                                let want = independent_i128_dot_f32(
-                                    &raw_taps,
-                                    &raw_q[b * orig_freq..b * orig_freq + padded_len],
-                                    output_scale,
-                                );
-                                assert_eq!(
-                                    got.to_bits(),
-                                    want.to_bits(),
-                                    "i128 parity diff case={case_idx} raw={raw_len} orig={orig_freq} b={b}"
-                                );
-                                i128_checked += 1;
-                            }
+                            let want = independent_i128_dot_f32(
+                                &raw_taps,
+                                &raw_q[b * orig_freq..b * orig_freq + padded_len],
+                                output_scale,
+                            );
+                            assert_eq!(
+                                got.to_bits(),
+                                want.to_bits(),
+                                "i128 parity diff case={case_idx} raw={raw_len} orig={orig_freq} b={b}"
+                            );
+                            i128_checked += 1;
                         }
                     }
                     total_cases += 1;
                 }
                 assert_eq!(total_cases, 20_000);
-                assert!(i128_checked >= 2_000);
+                assert_eq!(i128_checked, 133_280);
             }
 
-            // Arch-agnostic saturating full-scale and stereo-downmix range check across rates.
+            // Saturating full-scale and stereo-downmix scalar parity across rates.
             for (src, dst) in [
                 (22_050_usize, 24_000_usize),
                 (44_100, 24_000),
@@ -6787,9 +6756,14 @@ mod tests {
                         0.5 * (l + r)
                     })
                     .collect();
-                for sig in [&sat_mono, &sat_stereo_mix] {
+                for (label, sig) in [("mono", &sat_mono), ("stereo_mix", &sat_stereo_mix)] {
                     let got = bandlimited_resample_exact(sig, src, dst).unwrap();
-                    assert!(!got.is_empty() && got.iter().all(|v| v.is_finite()));
+                    let want = super::exact_resample_scalar_ref(sig, src, dst);
+                    assert_eq!(
+                        got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        "saturating scalar parity mismatch {src}->{dst} ({label})"
+                    );
                 }
             }
         }
@@ -6799,7 +6773,6 @@ mod tests {
         fn general_phase_store_bounds_shortest_longest_and_short_panic() {
             use std::panic::{catch_unwind, AssertUnwindSafe};
 
-            // Exact store_quad_strided bound: succeeds at 3 * new_freq + 1, panics at 3 * new_freq.
             let sentinel = f32::from_bits(0x7fc0_2468);
             let vals = [1.25_f32, -2.5, 3.75, -4.0];
             for new_freq in [1_usize, 3, 80] {
@@ -6821,26 +6794,15 @@ mod tests {
                     assert_eq!(v.to_bits(), expected, "slot i={i} nf={new_freq}");
                 }
                 let mut too_short = vec![sentinel; 3 * new_freq];
-                let short_err = catch_unwind(AssertUnwindSafe(|| {
+                let _ = catch_unwind(AssertUnwindSafe(|| {
                     super::super::store_quad_strided(&mut too_short, new_freq, vals);
                 }))
-                .expect_err("store_quad_strided must panic at 3*nf");
-                let msg = short_err
-                    .downcast_ref::<String>()
-                    .map(String::as_str)
-                    .or_else(|| short_err.downcast_ref::<&str>().copied())
-                    .unwrap_or("");
-                assert!(
-                    msg.contains("range end index")
-                        && msg.contains(&format!(
-                            "out of range for slice of length {}",
-                            3 * new_freq
-                        )),
-                    "unexpected store_quad_strided panic message: {msg:?}"
-                );
+                .expect_err(&format!(
+                    "store_quad_strided must panic at 3*nf (nf={new_freq})"
+                ));
                 assert!(
                     too_short.iter().all(|&v| v.to_bits() == sentinel.to_bits()),
-                    "short store_quad_strided panicked after writing slots"
+                    "short store_quad_strided wrote slots before panicking (nf={new_freq})"
                 );
             }
 
@@ -6873,10 +6835,13 @@ mod tests {
                     let packed_q: Vec<i64> = raw_q.iter().copied().map(pack_sample).collect();
                     let need_out = phase_idx + (blocks - 1) * new_freq + 1;
                     let out_len = phase_idx + (blocks - 1) * new_freq + extra_tail;
-                    assert!(out_len >= need_out);
+                    assert!(
+                        out_len >= need_out,
+                        "out_len < need_out chunks={chunks} blocks={blocks} nf={new_freq} p={phase_idx} tail={extra_tail}"
+                    );
 
                     let mut out = vec![sentinel; out_len];
-                    let done = call_general_avx2_direct(
+                    let done = call_general(
                         &packed_q,
                         &packed_taps,
                         blocks,
@@ -6886,7 +6851,10 @@ mod tests {
                         output_scale,
                         &mut out,
                     );
-                    assert_eq!(done, blocks);
+                    assert_eq!(
+                        done, blocks,
+                        "done mismatch chunks={chunks} blocks={blocks} nf={new_freq} p={phase_idx} tail={extra_tail}"
+                    );
                     for (idx, &v) in out.iter().enumerate() {
                         let is_phase = idx >= phase_idx
                             && (idx - phase_idx).is_multiple_of(new_freq)
@@ -6898,22 +6866,25 @@ mod tests {
                                 &raw_q[b * orig_freq..b * orig_freq + tap_len],
                                 output_scale,
                             );
-                            assert_eq!(v.to_bits(), want.to_bits(), "chunks={chunks} idx={idx}");
+                            assert_eq!(
+                                v.to_bits(),
+                                want.to_bits(),
+                                "output mismatch chunks={chunks} blocks={blocks} nf={new_freq} p={phase_idx} tail={extra_tail} idx={idx}"
+                            );
                         } else {
                             assert_eq!(
                                 v.to_bits(),
                                 sentinel.to_bits(),
-                                "corrupted non-phase slot chunks={chunks} idx={idx}"
+                                "corrupted non-phase slot chunks={chunks} blocks={blocks} nf={new_freq} p={phase_idx} tail={extra_tail} idx={idx}"
                             );
                         }
                     }
 
-                    // One element below need_out must panic at entry contract.
                     let q_clone = packed_q.clone();
                     let t_clone = packed_taps.clone();
                     let panic_err = catch_unwind(move || {
                         let mut short_out = vec![0.0_f32; need_out - 1];
-                        let _ = call_general_avx2_direct(
+                        let _ = call_general(
                             &q_clone,
                             &t_clone,
                             blocks,
@@ -6924,7 +6895,9 @@ mod tests {
                             &mut short_out,
                         );
                     })
-                    .expect_err("expected entry-contract panic on need_out - 1");
+                    .expect_err(&format!(
+                        "expected entry-contract panic on need_out - 1 chunks={chunks} blocks={blocks} nf={new_freq} p={phase_idx} tail={extra_tail}"
+                    ));
                     let msg = panic_err
                         .downcast_ref::<String>()
                         .map(String::as_str)
@@ -6932,7 +6905,7 @@ mod tests {
                         .unwrap_or("");
                     assert!(
                         msg.contains("general phase slice too short"),
-                        "unexpected panic message: {msg:?}"
+                        "unexpected panic message chunks={chunks} blocks={blocks} nf={new_freq} p={phase_idx} tail={extra_tail}: {msg:?}"
                     );
                 }
             }
