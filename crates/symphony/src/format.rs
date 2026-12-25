@@ -464,7 +464,8 @@ impl Format {
 
     /// A marker that holds one of `tokens` is a marker only where the model wrote that vocabulary
     /// token, and text where other tokens spell it. Without the ids
-    /// ([`Engine::read_markers_by_token`](crate::engine::Engine)) or the spans, the spelling decides.
+    /// ([`Engine::read_markers_by_token`](crate::engine::Engine)) or the spans, and in a call header
+    /// the engine scans again, the spelling decides.
     #[must_use]
     pub fn reads_markers_by_token(mut self, tokens: &[&str]) -> Self {
         self.markers_by_token = tokens.iter().map(ToString::to_string).collect();

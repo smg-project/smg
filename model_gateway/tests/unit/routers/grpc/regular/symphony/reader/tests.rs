@@ -3270,6 +3270,21 @@ fn a_tag_deepseek_v4_1_quotes_is_text_and_the_tag_it_writes_is_not() {
     }
 }
 
+/// The decoder holds a replacement character back, and the stop what comes before it.
+#[test]
+fn a_quoted_tag_released_with_the_real_one_is_text() {
+    let pieces = ["a", "</", "think", ">ï¿½", "</think>", "ok"];
+    for stop in [None, Some("</thinking>")] {
+        let table = Table::DeepSeekV4_1.shared();
+        let expected = ("a</think>\u{FFFD}".to_string(), "ok".to_string());
+        assert_eq!(
+            read_in_the_thought(table, &pieces, stop),
+            expected,
+            "{stop:?}"
+        );
+    }
+}
+
 #[test]
 fn a_tag_a_stop_sequence_contains_is_read_by_its_spelling() {
     let pieces = ["a", ".", "</think>", "b", "</", "think", ">", "c"];

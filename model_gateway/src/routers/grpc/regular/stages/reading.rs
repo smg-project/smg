@@ -582,11 +582,14 @@ mod tests {
             json!({"response_format": {"type": "text"}}),
             none()
         ));
-        assert!(!by_token(
+        for held in [
             json!({"response_format": {"type": "json_object"}}),
-            none()
-        ));
-        assert!(!by_token(json!({"regex": "a+"}), none()));
+            json!({"response_format": {"type": "structural_tag", "format": {"type": "any_text"}}}),
+            json!({"regex": "a+"}),
+            json!({"ebnf": "root ::= \"a\""}),
+        ] {
+            assert!(!by_token(held.clone(), none()), "{held}");
+        }
         let forced = symphony::Prepared::Constraint {
             constraint: ToolConstraint::StructuralTag("{}".to_string()),
             first_token: false,

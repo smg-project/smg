@@ -1,7 +1,12 @@
 //! A marker can arrive split across chunks, so [`Scanner`] holds back text that ends in the
 //! beginning of a marker and releases everything else as soon as it is certain.
 
-use std::{borrow::Cow, collections::VecDeque, ops::RangeInclusive, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::VecDeque,
+    ops::{Range, RangeInclusive},
+    sync::Arc,
+};
 
 use crate::input::TokenSpan;
 
@@ -25,11 +30,11 @@ impl Piece<'_> {
 /// The vocabulary tokens that make a marker, and where the model wrote them.
 #[derive(Clone, Debug)]
 pub(crate) struct Written {
-    /// By marker: where its token stands in it, and the token's id.
-    markers: Vec<Option<(usize, u32)>>,
+    /// By marker: its token's id, and where the token's text stands in it.
+    markers: Vec<Option<(u32, Range<usize>)>>,
     /// From the lowest of those ids to the highest: few of an output's tokens are in it.
     ids: RangeInclusive<u32>,
-    /// The tokens with those ids not yet passed, at their bytes in the output.
+    /// The tokens in that range not yet passed, at their bytes in the output.
     tokens: VecDeque<TokenSpan>,
     received: usize,
 }
@@ -37,17 +42,20 @@ pub(crate) struct Written {
 impl Written {
     /// Whether the marker found `left` bytes before the output's end so far has its token.
     fn wrote(&mut self, marker: usize, left: usize) -> bool {
-        let Some((at, id)) = self.markers[marker] else {
+        let Some((id, text)) = &self.markers[marker] else {
             return true;
         };
-        let start = self.received - left + at;
-        // Only the last token to start by `start` can have written the byte there; its span may
-        // begin with bytes the decoder held back.
-        let mut last = None;
-        while self.tokens.front().is_some_and(|next| next.start <= start) {
-            last = self.tokens.pop_front();
-        }
-        last.is_some_and(|last| last.token_id == id && start <= last.end)
+        let at = self.received - left;
+        let (id, start, end) = (*id, at + text.start, at + text.end);
+        self.pass(start);
+        // A span may begin with text held back from earlier tokens; its own token's comes last.
+        self.tokens
+            .front()
+            .is_some_and(|token| token.token_id == id && token.start <= start && token.end <= end)
+    }
+
+    fn pass(&mut self, at: usize) {
+        while self.tokens.pop_front_if(|token| token.end <= at).is_some() {}
     }
 }
 
@@ -212,7 +220,10 @@ impl Scanner {
         self.written = ids().min().zip(ids().max()).map(|(low, high)| {
             let own = |marker: &String| {
                 let mut tokens = tokens.iter();
-                tokens.find_map(|(token, id)| Some((marker.find(token)?, *id)))
+                tokens.find_map(|(token, id)| {
+                    let at = marker.find(token)?;
+                    Some((*id, at..at + token.len()))
+                })
             };
             Box::new(Written {
                 markers: self.markers.iter().map(own).collect(),
@@ -236,10 +247,8 @@ impl Scanner {
         let at = written.received;
         written.received += text.len();
         for span in spans {
-            if written.ids.contains(&span.token_id)
-                && !span.continued
-                && (written.markers.iter().flatten()).any(|(_, id)| *id == span.token_id)
-            {
+            if written.ids.contains(&span.token_id) {
+                written.pass(at - self.held.len());
                 written.tokens.push_back(TokenSpan {
                     start: at + span.start,
                     end: at + span.end,
@@ -513,6 +522,25 @@ mod tests {
         let pieces = scanned.pieces().map(Piece::into_owned).collect();
         scanner.reclaim(scanned);
         pieces
+    }
+
+    #[test]
+    fn a_token_whose_text_is_read_is_not_kept() {
+        const SENTINEL: &str = "｜DSML｜";
+        let mut scanner = Scanner::new(["<｜DSML｜ calls>"]);
+        scanner.read_by_token(&[(SENTINEL, 1)]);
+        let span = |start, end, token_id| TokenSpan {
+            token_id,
+            start,
+            end,
+            continued: false,
+        };
+        for _ in 0..1000 {
+            scanner.note(SENTINEL, Some(&[span(0, SENTINEL.len(), 1)]));
+            fed(&mut scanner, SENTINEL);
+            let kept = scanner.written.as_ref().map(|written| written.tokens.len());
+            assert_eq!(kept, Some(1));
+        }
     }
 
     fn finished(scanner: &mut Scanner) -> Vec<Piece<'static>> {

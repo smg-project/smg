@@ -1406,6 +1406,30 @@ mod tests {
     }
 
     #[test]
+    fn a_closing_token_without_text_leaves_the_tag_quoted_around_it_as_text() {
+        let mut hidden = delta(&["</think>"]);
+        hidden.0.clear();
+        hidden.1[0].end = 0;
+        let rest = ["</", "think", ">", "b", "</think>", "c"];
+        for before in [0, 1] {
+            let (early, late) = rest.split_at(before);
+            let deltas = [delta(&["a"]), delta(early), hidden.clone(), delta(late)];
+            let events = read_deltas(TAGS, &deltas);
+            assert_eq!(reasoning(&events), "a</think>b", "before: {before}");
+            assert_eq!(content(&events), "c", "before: {before}");
+        }
+    }
+
+    #[test]
+    fn a_quoted_tag_released_under_the_real_ones_token_is_text() {
+        let mut released = delta(&["</think>\u{FFFD}</think>", "c"]);
+        released.1[0].token_id = token_id("</think>");
+        let events = read_deltas(TAGS, &[delta(&["a"]), released]);
+        assert_eq!(reasoning(&events), "a</think>\u{FFFD}");
+        assert_eq!(content(&events), "c");
+    }
+
+    #[test]
     fn a_tag_quoted_right_after_another_tags_token_is_text() {
         let tokens = ["a", "｜DSML｜", "</", "think", ">", "b", "</think>", "c"];
         for whole in [false, true] {
