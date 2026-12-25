@@ -6886,11 +6886,18 @@ mod tests {
             ..Default::default()
         };
 
+        let mut conv_35 = vec![msg("system", "s".to_string())];
+        for i in 0..34 {
+            conv_35.push(msg(
+                if i % 2 == 0 { "user" } else { "assistant" },
+                "x".to_string(),
+            ));
+        }
+
         for (label, msgs, p, prefix, want_len, want_cap) in [
             ("a", &conv_a, &p_plain, None, 38usize, 64usize),
             ("b", &conv_b, &p_plain, None, 50, 64),
             ("c", &conv_c, &p_plain, None, 374, 512),
-            ("d", &conv_d, &p_tools, None, 534, 1024),
             ("e", &conv_e, &p_plain, None, 38, 64),
             ("a_chat", &conv_a, &p_chat, None, 22, 32),
             ("c_chat", &conv_c, &p_chat, None, 304, 512),
@@ -6922,6 +6929,7 @@ mod tests {
                 256,
                 512,
             ),
+            ("thirty_five_turns", &conv_35, &p_plain, None, 650, 1024),
         ] {
             let thinking = resolve_thinking(p.template_kwargs, p.thinking);
             let tool_turns = count_paired_tool_turns(msgs);
@@ -6953,6 +6961,52 @@ mod tests {
                 reserved, want_cap,
                 "shape {label}: reservation drifted ({reserved} != {want_cap})"
             );
+        }
+
+        let d_reserved = initial_segment_capacity(
+            &conv_d,
+            true,
+            true,
+            true,
+            count_paired_tool_turns(&conv_d),
+            true,
+            false,
+        );
+        let d_rendered =
+            render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(&conv_d), &p_tools, None)
+                .expect("shape d");
+        assert_eq!(d_rendered.segments.len(), 534);
+        assert_eq!(d_reserved, 512);
+        assert_eq!(d_rendered.segments.capacity(), 1024);
+
+        let empty_tools: [Value; 0] = [];
+        for model in [KimiXtml::K3, KimiXtml::K31] {
+            for think in [false, true] {
+                let p_none = ChatTemplateParams {
+                    add_generation_prompt: true,
+                    thinking: Some(think),
+                    tools: None,
+                    ..Default::default()
+                };
+                let p_empty = ChatTemplateParams {
+                    add_generation_prompt: true,
+                    thinking: Some(think),
+                    tools: Some(&empty_tools),
+                    ..Default::default()
+                };
+                let r_none =
+                    render_kimi_k3_xtml_prompt_cow(model, Cow::Borrowed(&conv_a), &p_none, None)
+                        .expect("tools None");
+                let r_empty =
+                    render_kimi_k3_xtml_prompt_cow(model, Cow::Borrowed(&conv_a), &p_empty, None)
+                        .expect("tools Some(&[])");
+                assert_eq!(r_empty.segments, r_none.segments);
+                assert_eq!(
+                    r_empty.segments.capacity(),
+                    r_none.segments.capacity(),
+                    "empty tools slice must reserve the same capacity as None (think={think})"
+                );
+            }
         }
 
         let p_quiet = ChatTemplateParams {
@@ -7040,14 +7094,25 @@ mod tests {
                               realistic: bool| {
             let thinking = resolve_thinking(p.template_kwargs, p.thinking);
             let tool_turns = count_paired_tool_turns(msgs);
-            let reserved = initial_segment_capacity(
+            let has_tools = p.tools.is_some_and(|t| !t.is_empty());
+            let has_prefix = prefix.is_some_and(|s| !s.is_empty());
+            let raw = raw_segment_estimate(
                 msgs,
-                p.tools.is_some_and(|t| !t.is_empty()),
+                has_tools,
                 thinking,
                 thinking,
                 tool_turns,
                 p.add_generation_prompt,
-                prefix.is_some_and(|s| !s.is_empty()),
+                has_prefix,
+            );
+            let reserved = initial_segment_capacity(
+                msgs,
+                has_tools,
+                thinking,
+                thinking,
+                tool_turns,
+                p.add_generation_prompt,
+                has_prefix,
             );
             let rendered =
                 render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(msgs), p, prefix)
@@ -7055,6 +7120,13 @@ mod tests {
             let len = rendered.segments.len();
             let cap = rendered.segments.capacity();
             let main_cap = main_model_cap(len);
+            if realistic && len > 0 {
+                assert!(
+                    raw <= 2 * len,
+                    "{label}: raw estimate {raw} exceeded 2 * len ({}) for well-formed case",
+                    2 * len
+                );
+            }
             if reserved <= main_cap {
                 fit_or_under += 1;
                 assert_eq!(
@@ -7077,9 +7149,9 @@ mod tests {
                 );
                 if realistic && main_cap > 0 {
                     assert!(
-                            cap <= 2 * main_cap,
-                            "{label}: realistic overshoot exceeded 2x main (len={len} cap={cap} main_cap={main_cap})"
-                        );
+                        cap <= 2 * main_cap,
+                        "{label}: realistic overshoot exceeded 2x main (len={len} cap={cap} main_cap={main_cap})"
+                    );
                 }
             }
             if realistic {
@@ -7221,6 +7293,124 @@ mod tests {
             );
         }
 
+        let mk_arg_obj = |k: usize| -> Value {
+            let mut m = Map::new();
+            for j in 0..k {
+                m.insert(format!("k{j}"), json!(""));
+            }
+            Value::Object(m)
+        };
+        for p_calls in [1usize, 4, 7, 12] {
+            for n_args in [0usize, 1, 3, 6] {
+                let calls: Vec<Value> = (0..p_calls)
+                    .map(|c| {
+                        json!({
+                            "id": format!("pc{c}"),
+                            "function": {"name": "f", "arguments": mk_arg_obj(n_args)}
+                        })
+                    })
+                    .collect();
+                let mut msgs =
+                    vec![json!({"role": "assistant", "content": "", "tool_calls": calls})];
+                for c in 0..p_calls {
+                    msgs.push(json!({
+                        "role": "tool",
+                        "tool_call_id": format!("pc{c}"),
+                        "name": "f",
+                        "content": ""
+                    }));
+                }
+                for (think, gen) in [(false, false), (true, true)] {
+                    let p = ChatTemplateParams {
+                        add_generation_prompt: gen,
+                        thinking: Some(think),
+                        ..Default::default()
+                    };
+                    check_case(
+                        &format!("par_p{p_calls}_a{n_args}_t{think}_g{gen}"),
+                        &msgs,
+                        &p,
+                        None,
+                        true,
+                    );
+                }
+            }
+        }
+        for extra_res in [7usize, 10, 12] {
+            let mut msgs = vec![json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "u0", "function": {"name": "f", "arguments": {}}}]
+            })];
+            for c in 0..extra_res {
+                msgs.push(json!({
+                    "role": "tool",
+                    "tool_call_id": format!("u{c}"),
+                    "name": "f",
+                    "content": ""
+                }));
+            }
+            let p = ChatTemplateParams {
+                add_generation_prompt: false,
+                thinking: Some(false),
+                ..Default::default()
+            };
+            check_case(
+                &format!("unpaired_1call_{extra_res}res"),
+                &msgs,
+                &p,
+                None,
+                true,
+            );
+        }
+        for n_calls in [1usize, 4, 8] {
+            let calls: Vec<Value> = (0..n_calls)
+                .map(
+                    |c| json!({"id": format!("oc{c}"), "function": {"name": "f", "arguments": {}}}),
+                )
+                .collect();
+            let msgs = vec![json!({"role": "assistant", "content": "", "tool_calls": calls})];
+            let p = ChatTemplateParams {
+                add_generation_prompt: false,
+                thinking: Some(false),
+                ..Default::default()
+            };
+            check_case(
+                &format!("unpaired_{n_calls}calls_0res"),
+                &msgs,
+                &p,
+                None,
+                true,
+            );
+        }
+        for minimal in [
+            vec![json!({"role": "user", "content": ""})],
+            vec![json!({"role": "system", "content": ""})],
+            vec![json!({"role": "assistant", "content": ""})],
+            vec![json!({"role": "tool", "name": "f", "content": ""})],
+        ] {
+            for (think, gen) in [(false, false), (true, false), (false, true), (true, true)] {
+                let p = ChatTemplateParams {
+                    add_generation_prompt: gen,
+                    thinking: Some(think),
+                    ..Default::default()
+                };
+                check_case("minimal_single", &minimal, &p, None, true);
+            }
+            let p_dir = ChatTemplateParams {
+                add_generation_prompt: false,
+                thinking: Some(true),
+                ..Default::default()
+            };
+            let direct = render_xtml(KimiXtml::K3, &minimal, &p_dir, None).expect("direct minimal");
+            let raw_dir = raw_segment_estimate(&minimal, false, false, true, 0, false, false);
+            assert!(
+                raw_dir <= 2 * direct.segments.len(),
+                "direct minimal raw {raw_dir} > 2 * {}",
+                direct.segments.len()
+            );
+        }
+
         for seed in 0..2_400usize {
             let turns = (next() % 81) as usize;
             let thinking = match next() % 3 {
@@ -7292,7 +7482,7 @@ mod tests {
         assert!(fit_or_under > 1_000, "fit_or_under={fit_or_under}");
         assert!(overshoot > 20, "overshoot={overshoot}");
         assert!(realistic_checked > 500, "realistic={realistic_checked}");
-        assert_eq!(fit_or_under + overshoot, 2_439);
+        assert_eq!(fit_or_under + overshoot, 2_493);
     }
 
     #[test]
