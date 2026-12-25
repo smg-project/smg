@@ -59,11 +59,21 @@ def supports_routing_labels():
     return "routing_label" in MultimodalDataItem.__struct_fields__
 
 
+def _has_vision_model(hf_config) -> bool:
+    """Return whether ``hf_config`` declares a vision encoder (nested or flattened)."""
+    if getattr(hf_config, "vision_config", None) is not None:
+        return True
+    if getattr(hf_config, "model_type", None) == "deepseek_v41":
+        layers = getattr(hf_config, "vision_n_layers", 0)
+        return type(layers) is int and layers > 0
+    return False
+
+
 def verify_contract(scheduler):
     """Require a native vision configuration and the layout export hooks."""
     MultimodalDataItem, MultimodalProcessorOutput = _import_mm_item_types()
 
-    if getattr(scheduler.model_config.hf_config, "vision_config", None) is None:
+    if not _has_vision_model(scheduler.model_config.hf_config):
         raise ValueError("managed EPD requires a vision model")
     scheduler_type = type(scheduler)
     for cls, fields in (
@@ -125,6 +135,46 @@ def _normalize_grid(grid):
     return grid
 
 
+def _validate_positive_grid_scalar(value, name):
+    """Validate a positive integer scalar or 0-d integer tensor (DeepSeek-V4.1 grid dim)."""
+    if type(value) is int:
+        if value <= 0:
+            raise ValueError(f"invalid managed media {name}: {value!r}")
+        return value
+    if hasattr(value, "ndim") and hasattr(value, "item"):
+        if value.ndim != 0:
+            raise ValueError(f"invalid managed media {name} shape: {tuple(value.shape)}")
+        if (
+            getattr(value, "is_floating_point", lambda: False)()
+            or getattr(value, "is_complex", lambda: False)()
+        ):
+            raise ValueError(f"invalid managed media {name} dtype: {getattr(value, 'dtype', None)}")
+        scalar = value.item()
+        if type(scalar) is int and scalar > 0:
+            return scalar
+    raise ValueError(f"invalid managed media {name}: {value!r}")
+
+
+def _extract_export_grid(data, is_video):
+    """Validate per-item ``model_specific_data`` and return its proto ``grid_thw`` list."""
+    keys = set(data)
+    if is_video:
+        if keys - {"video_grid_thw", "second_per_grid_ts"}:
+            raise ValueError(f"unsupported managed media metadata: {sorted(data)}")
+        return _normalize_grid(data.get("video_grid_thw", []))
+    if not keys:
+        return []
+    if keys == {"image_grid_thw"}:
+        return _normalize_grid(data["image_grid_thw"])
+    if keys == {"n_vit_h", "n_vit_w"}:
+        _validate_positive_grid_scalar(data["n_vit_h"], "n_vit_h")
+        _validate_positive_grid_scalar(data["n_vit_w"], "n_vit_w")
+        # DeepSeek-V4.1 does not use image_grid_thw or M-RoPE on Decode; omit grid_thw
+        # so decode_input never fabricates an unrelated image_grid_thw tensor.
+        return []
+    raise ValueError(f"unsupported managed media metadata: {sorted(data)}")
+
+
 def _flatten_floats(raw):
     """Flatten optional video ``second_per_grid_ts`` metadata into a list of floats."""
     if raw is None:
@@ -178,11 +228,8 @@ def export_layout(req, binding, *, require_mrope=True):
         if item.modality.name not in ("IMAGE", "VIDEO"):
             raise ValueError("managed EPD only supports image and video media")
         is_video = item.modality.name == "VIDEO"
-        grid_key = "video_grid_thw" if is_video else "image_grid_thw"
-        allowed_keys = {"video_grid_thw", "second_per_grid_ts"} if is_video else {"image_grid_thw"}
         data = item.model_specific_data
-        if set(data) - allowed_keys:
-            raise ValueError(f"unsupported managed media metadata: {sorted(data)}")
+        grid_thw = _extract_export_grid(data, is_video)
         raw_identity = getattr(item, "identity", None)
         if isinstance(raw_identity, (bytes, bytearray)) and len(raw_identity) == 32:
             full_identity = bytes(raw_identity)
@@ -206,7 +253,7 @@ def export_layout(req, binding, *, require_mrope=True):
             processor_fingerprint=getattr(item, "processor_fingerprint", None),
             offsets=[pb.Offset(start=start, end=end) for start, end in item.offsets],
             native_format=item.format.value,
-            grid_thw=_normalize_grid(data.get(grid_key, [])),
+            grid_thw=grid_thw,
             routing_label=getattr(item, "routing_label", None),
             native_hash=item.hash,
             modality=2 if is_video else 1,

@@ -35,6 +35,9 @@ _CGROUP_V1_MEMORY_LIMIT = Path("/sys/fs/cgroup/memory/memory.limit_in_bytes")
 _PROC_MEMINFO = Path("/proc/meminfo")
 _CGROUP_UNLIMITED_SENTINEL = 1 << 60
 _DTYPE_ALIASES = {"half": "float16", "float": "float32"}
+_SUPPORTED_VISUAL_DTYPES = frozenset({"float16", "bfloat16", "float32"})
+_PREFERRED_VISUAL_DTYPES = ("bfloat16", "float16")
+_VISUAL_MODULE_ATTRS = ("visual", "vision_model", "vision_tower", "vision")
 
 
 def _parse_positive_int_arg(raw, flag_name):
@@ -142,6 +145,35 @@ def _normalize_dtype(value):
     """Normalize torch dtype strings (e.g. ``torch.bfloat16``, ``half``) to canonical names."""
     dtype = str(value).removeprefix("torch.")
     return _DTYPE_ALIASES.get(dtype, dtype)
+
+
+def _resolve_visual_dtype(model, fallback_dtype):
+    """Resolve a supported floating wire dtype for the vision encoder across VLM layouts."""
+    fallback = _normalize_dtype(fallback_dtype)
+    for attr in _VISUAL_MODULE_ATTRS:
+        module = getattr(model, attr, None)
+        if module is None:
+            continue
+        dtype = getattr(module, "dtype", None)
+        if dtype is not None:
+            normalized = _normalize_dtype(dtype)
+            if normalized in _SUPPORTED_VISUAL_DTYPES:
+                return normalized
+        params = getattr(module, "parameters", None)
+        if callable(params):
+            seen = {
+                _normalize_dtype(param.dtype)
+                for param in params()
+                if getattr(param, "dtype", None) is not None
+            }
+            if fallback in _PREFERRED_VISUAL_DTYPES and fallback in seen:
+                return fallback
+            for preferred in _PREFERRED_VISUAL_DTYPES:
+                if preferred in seen:
+                    return preferred
+            if seen == {"float32"}:
+                return "float32"
+    return fallback
 
 
 def available_cpus():
@@ -372,12 +404,19 @@ async def serve(config, args):
         if not hasattr(backend.encoder.preprocessor, "max_artifact_bytes"):
             raise RuntimeError("native rank zero did not install the managed Rust bridge")
 
-        visual = getattr(backend.encoder.model, "visual", None)
         vision_dtype = encoder_dtype(
             os.environ.get("SMG_SGLANG_MM_DTYPE"),
-            lambda: _normalize_dtype(getattr(visual, "dtype", config["embedding_dtype"])),
+            lambda: _resolve_visual_dtype(backend.encoder.model, config["embedding_dtype"]),
         )
         hf_config = backend.encoder.model_config.hf_config
+        from .config_view import v41_vision
+
+        vision_geom = v41_vision(hf_config)
+        if getattr(hf_config, "model_type", None) == "deepseek_v41" and vision_geom is None:
+            raise ValueError(
+                "managed DeepSeek-V4.1 encoder requires positive vision_patch_size and "
+                "vision_downsample_ratio on the served model config"
+            )
         config.setdefault("max_context_bytes", resolve_max_context_bytes())
         config["item_cache_bytes"] = backend.encoder._smg_item_cache_budget_bytes
         config["native_host_cache_bytes"] = native_host_cache_bytes(backend.encoder)
@@ -393,6 +432,11 @@ async def serve(config, args):
         config["processor_options"].update(
             model_dir=model_dir, max_inflight=config["max_cpu"], encoder_dtype=vision_dtype
         )
+        if vision_geom is not None:
+            config["processor_options"].update(
+                vision_patch_size=vision_geom[0],
+                vision_downsample_ratio=vision_geom[1],
+            )
         config.update(
             model_path=args.model_path,
             tokenizer_path=tokenizer_dir,
