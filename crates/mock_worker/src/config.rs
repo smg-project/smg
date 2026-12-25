@@ -1227,9 +1227,11 @@ pub fn usage() -> String {
                                 one of them a main-attention kind, at any index (default full_attention),
                                 one to eight of full_attention, mla_attention, sink_full_attention,
                                 sliding_window:<tokens>, sliding_window_mla:<tokens> and mamba: a
-                                window group's stores name the window tail and a Mamba group's the
-                                state block at the prompt's replay boundary, as vLLM 0.31.0 retains
-                                them by default (one group on the SGLang wire)\n\
+                                window group retains the window tail and a Mamba group the state block
+                                at both prompt replay boundaries (resend at prompt tokens minus one and
+                                extension at prompt tokens, floored to blocks), as vLLM 0.35.0 retains
+                                them by default (the Mamba decode state it caches when a request is
+                                freed is not modeled) (one group on the SGLang wire)\n\
        --loads-like <mock|vllm>  kept for starts that name it: both values report the same\n\
                                 figures (the vLLM servicer fills all the simulator knows)\n\
        --step-reports <bool>    the load record says the wire reports every scheduler step (as\n\
