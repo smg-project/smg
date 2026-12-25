@@ -435,6 +435,14 @@ fn script_delta_judges_each_worker_on_its_own() {
             (54, 9, 0, Some(41)),
         ),
         (
+            "worker 0 idle between the reads",
+            &[Some((11, 2)), Some((17, 3))],
+            Q(Some(191)),
+            &[Some((11, 2)), Some((61, 13))],
+            Q(Some(37)),
+            (44, 10, 0, Some(37)),
+        ),
+        (
             "worker 0 unreadable at first read only",
             &[None, Some((17, 3))],
             Q(Some(191)),
@@ -521,6 +529,14 @@ fn script_delta_judges_each_worker_on_its_own() {
             &[Some((29, 5)), Some((53, 13)), Some((19, 17))],
             Q(Some(61)),
             (18, 3, 2, Some(61)),
+        ),
+        (
+            "worker count mismatch between reads",
+            &[Some((11, 2))],
+            Q(Some(191)),
+            &[Some((29, 5)), Some((53, 7))],
+            Q(Some(37)),
+            (18, 3, 1, Some(37)),
         ),
     ];
     for &(label, w0, q0, w1, q1, (hits, misses, unreadable, queued_left)) in cases {
