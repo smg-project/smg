@@ -439,6 +439,48 @@ enum OutMsg {
     },
 }
 
+/// Issues sequence-tagged sinks only after enqueuing `Control::Admit`, so every admission precedes
+/// every batch its sink can emit.
+struct Admitter {
+    next_seq: u64,
+    control_tx: mpsc::UnboundedSender<Control>,
+    out_tx: mpsc::UnboundedSender<OutMsg>,
+}
+
+impl Admitter {
+    fn new(
+        control_tx: mpsc::UnboundedSender<Control>,
+        out_tx: mpsc::UnboundedSender<OutMsg>,
+    ) -> Self {
+        Self {
+            next_seq: 1,
+            control_tx,
+            out_tx,
+        }
+    }
+
+    fn admit(&mut self, request_id: &str) -> ForwardSink {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let _ = self.control_tx.send(Control::Admit {
+            seq,
+            request_id: request_id.to_string(),
+        });
+        ForwardSink {
+            seq,
+            tx: self.out_tx.clone(),
+        }
+    }
+
+    fn abort(&self, request_id: String) {
+        let _ = self.control_tx.send(Control::Abort { request_id });
+    }
+
+    fn send_direct(&self, message: EngineCoreOutputs) {
+        let _ = self.out_tx.send(OutMsg::Direct(message));
+    }
+}
+
 struct ForwardSink {
     seq: u64,
     tx: mpsc::UnboundedSender<OutMsg>,
@@ -493,29 +535,49 @@ impl LiveRequests {
     }
 }
 
-/// The one place deciding what a forwarder may put on the socket: a batch passes only while its
-/// sequence number is live, and pending controls are applied before every batch or step.
+/// The one place deciding what a forwarder may put on the socket: owns `control_rx` so every
+/// `accept`, `take_step`, and `has_queued` call drains pending controls before acting.
 struct OutputGate {
+    control_rx: mpsc::UnboundedReceiver<Control>,
+    controls_open: bool,
     live: LiveRequests,
     steps: Option<(StepQueue, Duration)>,
     open: OpenRequests,
 }
 
 impl OutputGate {
-    fn new(step: Option<Duration>, open: OpenRequests) -> Self {
+    fn new(
+        control_rx: mpsc::UnboundedReceiver<Control>,
+        step: Option<Duration>,
+        open: OpenRequests,
+    ) -> Self {
         Self {
+            control_rx,
+            controls_open: true,
             live: LiveRequests::default(),
             steps: step.map(|period| (StepQueue::default(), period)),
             open,
         }
     }
 
-    fn has_queued(&self) -> bool {
+    fn controls_open(&self) -> bool {
+        self.controls_open
+    }
+
+    fn has_queued(&mut self) -> bool {
+        self.drain();
         self.steps.as_ref().is_some_and(|(q, _)| !q.is_empty())
     }
 
     fn step_period(&self) -> Option<Duration> {
         self.steps.as_ref().map(|&(_, period)| period)
+    }
+
+    async fn recv_control(&mut self) {
+        match self.control_rx.recv().await {
+            Some(control) => self.apply(control),
+            None => self.controls_open = false,
+        }
     }
 
     fn apply(&mut self, control: Control) {
@@ -532,20 +594,16 @@ impl OutputGate {
         }
     }
 
-    fn drain(
-        &mut self,
-        control_rx: &mut mpsc::UnboundedReceiver<Control>,
-        controls_open: &mut bool,
-    ) {
-        if !*controls_open {
+    fn drain(&mut self) {
+        if !self.controls_open {
             return;
         }
         loop {
-            match control_rx.try_recv() {
+            match self.control_rx.try_recv() {
                 Ok(control) => self.apply(control),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
-                    *controls_open = false;
+                    self.controls_open = false;
                     break;
                 }
             }
@@ -557,6 +615,7 @@ impl OutputGate {
         item: OutMsg,
         arm_step: Option<&mut Option<Instant>>,
     ) -> Option<EngineCoreOutputs> {
+        self.drain();
         let (seq, message) = match item {
             OutMsg::Direct(message) => (None, message),
             OutMsg::Forwarded { seq, message } => {
@@ -591,6 +650,7 @@ impl OutputGate {
         &mut self,
         going_out: &impl Fn(&mut EngineCoreOutputs),
     ) -> Option<(EngineCoreOutputs, Duration)> {
+        self.drain();
         let (queue, period) = self.steps.as_mut()?;
         let (mut step, finished_seqs) = queue.take_step()?;
         for seq in finished_seqs {
@@ -794,7 +854,8 @@ pub async fn serve_until(
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<OutMsg>();
     // Frontend admissions and aborts travel on one FIFO control lane to the writer so the writer
     // gates every forwarded batch and drops queued outputs without touching engine-decided aborts.
-    let (control_tx, mut control_rx) = mpsc::unbounded_channel::<Control>();
+    let (control_tx, control_rx) = mpsc::unbounded_channel::<Control>();
+    let mut admitter = Admitter::new(control_tx, out_tx);
     let (wake_tx, mut wakes) = mpsc::unbounded_channel::<u64>();
     let wake_tx = cfg.zmq_lockstep.then_some(wake_tx);
     let step = (cfg.zmq_step_ms > 0).then(|| Duration::from_millis(cfg.zmq_step_ms));
@@ -827,10 +888,10 @@ pub async fn serve_until(
     )]
     let writer = tokio::spawn(async move {
         let mut output = output;
-        let mut gate = OutputGate::new(step, writer_open);
+        let mut gate = OutputGate::new(control_rx, step, writer_open);
         let mut next_step_at: Option<Instant> = None;
-        let (mut outputs_open, mut controls_open) = (true, true);
-        while outputs_open || controls_open || gate.has_queued() {
+        let mut outputs_open = true;
+        while outputs_open || gate.controls_open() || gate.has_queued() {
             let due = async {
                 match next_step_at {
                     Some(at) => tokio::time::sleep_until(at).await,
@@ -843,7 +904,6 @@ pub async fn serve_until(
                     let Some(period) = gate.step_period() else {
                         continue;
                     };
-                    gate.drain(&mut control_rx, &mut controls_open);
                     if let Some(group) = lockstep.as_mut() {
                         // The count of forwards in flight is read before the channels are drained:
                         // a forwarder sends its terminal and only then lets the count go, so zero
@@ -852,7 +912,6 @@ pub async fn serve_until(
                         loop {
                             match out_rx.try_recv() {
                                 Ok(item) => {
-                                    gate.drain(&mut control_rx, &mut controls_open);
                                     if let Some(mut message) = gate.accept(item, None) {
                                         going_out(&mut message);
                                         if !push(&mut output, &counts, &message).await {
@@ -867,7 +926,6 @@ pub async fn serve_until(
                                 }
                             }
                         }
-                        gate.drain(&mut control_rx, &mut controls_open);
                         let has_work = unfinished || gate.has_queued();
                         if group.group.sync(has_work).await == Step::Park {
                             let drained = group.wave;
@@ -880,7 +938,6 @@ pub async fn serve_until(
                             next_step_at = None;
                             continue;
                         }
-                        gate.drain(&mut control_rx, &mut controls_open);
                         if let Some((message, _)) = gate.take_step(&going_out) {
                             if !push(&mut output, &counts, &message).await {
                                 return;
@@ -915,24 +972,18 @@ pub async fn serve_until(
                         }
                     }
                 }
-                control = control_rx.recv(), if controls_open => match control {
-                    Some(control) => gate.apply(control),
-                    None => controls_open = false,
-                },
-                received = out_rx.recv(), if outputs_open => {
-                    gate.drain(&mut control_rx, &mut controls_open);
-                    match received {
-                        Some(item) => {
-                            if let Some(mut message) = gate.accept(item, Some(&mut next_step_at)) {
-                                going_out(&mut message);
-                                if !push(&mut output, &counts, &message).await {
-                                    return;
-                                }
+                () = gate.recv_control(), if gate.controls_open() => {}
+                received = out_rx.recv(), if outputs_open => match received {
+                    Some(item) => {
+                        if let Some(mut message) = gate.accept(item, Some(&mut next_step_at)) {
+                            going_out(&mut message);
+                            if !push(&mut output, &counts, &message).await {
+                                return;
                             }
                         }
-                        None => outputs_open = false,
                     }
-                }
+                    None => outputs_open = false,
+                },
             }
         }
         // The rank leaves its group before the linger, so the group's next
@@ -943,7 +994,6 @@ pub async fn serve_until(
     });
 
     let mut stopped = false;
-    let mut next_seq: u64 = 1;
     let mut forwarders = JoinSet::new();
     let mut inflight: HashMap<String, Inflight> = HashMap::new();
     let drained = loop {
@@ -972,11 +1022,11 @@ pub async fn serve_until(
         };
         match inbound {
             Ok(EngineInbound::Add(request)) if stopped => {
-                let _ = out_tx.send(OutMsg::Direct(terminal_batch(
+                admitter.send_direct(terminal_batch(
                     engine_index,
                     request.request_id,
                     EngineCoreFinishReason::Abort,
-                )));
+                ));
             }
             Ok(EngineInbound::Add(request)) => {
                 inflight.retain(|_, entry| !entry.handle.is_finished());
@@ -986,11 +1036,12 @@ pub async fn serve_until(
                     cfg.role == Some(Role::Prefill) && cfg.prefill_engine && engine.is_some();
                 if cfg.role == Some(Role::Prefill) && !prefill_on_engine {
                     open.take_in(&request_id, Some(read_at + add_delay));
-                    let _ = out_tx.send(OutMsg::Direct(terminal_batch(
+                    let sink = admitter.admit(&request_id);
+                    let _ = sink.send(terminal_batch(
                         engine_index,
                         request_id,
                         EngineCoreFinishReason::Stop,
-                    )));
+                    ));
                     continue;
                 }
                 let prompt = request.prompt_token_ids.clone().unwrap_or_default();
@@ -1020,25 +1071,17 @@ pub async fn serve_until(
                         Ok(scripted) => scripted,
                         Err(_) => {
                             open.land(&request_id, read_at + add_delay);
-                            let _ = out_tx.send(OutMsg::Direct(terminal_batch(
+                            let sink = admitter.admit(&request_id);
+                            let _ = sink.send(terminal_batch(
                                 engine_index,
                                 request_id,
                                 EngineCoreFinishReason::Error,
-                            )));
+                            ));
                             continue;
                         }
                     }
                 };
-                let seq = next_seq;
-                next_seq += 1;
-                let _ = control_tx.send(Control::Admit {
-                    seq,
-                    request_id: request_id.clone(),
-                });
-                let sink = ForwardSink {
-                    seq,
-                    tx: out_tx.clone(),
-                };
+                let sink = admitter.admit(&request_id);
                 if let Some(answer) = scripted {
                     let answer = answer.cut_to(
                         request
@@ -1160,9 +1203,7 @@ pub async fn serve_until(
             Ok(EngineInbound::Abort(request_ids)) => {
                 for request_id in request_ids {
                     // Close the writer's gate first so nothing Engine::abort emits can slip past.
-                    let _ = control_tx.send(Control::Abort {
-                        request_id: request_id.clone(),
-                    });
+                    admitter.abort(request_id.clone());
                     if let Some(entry) = inflight.remove(&request_id) {
                         entry.handle.abort();
                         entry.engine.abort(&request_id);
@@ -1188,13 +1229,11 @@ pub async fn serve_until(
                         call.method
                     ))
                 };
-                let _ = out_tx.send(OutMsg::Direct(EngineCoreOutputs::Utility(
-                    UtilityCallOutput {
-                        engine_index,
-                        timestamp: 0.0,
-                        output: UtilityOutput::from_outcome(call.call_id, outcome),
-                    },
-                )));
+                admitter.send_direct(EngineCoreOutputs::Utility(UtilityCallOutput {
+                    engine_index,
+                    timestamp: 0.0,
+                    output: UtilityOutput::from_outcome(call.call_id, outcome),
+                }));
             }
             // A handshake timeout is the mock module's read bound, not a disconnect; an idle rank
             // must keep waiting, because the process ends when its last rank does.
@@ -1208,8 +1247,7 @@ pub async fn serve_until(
     if drained {
         // Keep the input alive until the writer's linger finishes: dropping it early makes the
         // frontend fail even queued final outputs.
-        drop(out_tx);
-        drop(control_tx);
+        drop(admitter);
         if let Err(e) = writer.await {
             tracing::error!("zmq engine {engine_index} output writer panicked: {e}");
         }
@@ -3305,7 +3343,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_aborted_prefill_engine_zmq_request_ends_with_abort_and_clears_engine_load() {
+    async fn a_prefill_engine_zmq_request_ends_silently_on_a_frontend_abort_and_with_abort_on_an_engine_abort(
+    ) {
         let index = 4_336;
         let dir = tempfile::tempdir().expect("tempdir");
         let ep = |n: &str| format!("ipc://{}", dir.path().join(n).display());
@@ -3670,10 +3709,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[expect(
-        clippy::print_stderr,
-        reason = "prints observed load after paused running abort under --nocapture"
-    )]
     async fn frontend_abort_of_paused_running_request_frees_blocks_preserves_cache_and_stays_silent(
     ) {
         let index = 4_351;
@@ -3694,14 +3729,6 @@ mod tests {
 
         rank.abort(&["run-1"]).await;
         wait_engine_idle(&engine).await;
-        let after = engine.load();
-        eprintln!(
-            "paused running abort (before resume): in_flight={} running={} waiting={} used_tokens={}",
-            engine.in_flight(),
-            after.num_running_reqs,
-            after.num_waiting_reqs,
-            after.num_used_tokens
-        );
         engine.resume();
 
         let seen = rank.finish_sentinel("sentinel-run", &prompt).await;
@@ -3747,10 +3774,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[expect(
-        clippy::print_stderr,
-        reason = "prints observed socket batches for batched abort under --nocapture"
-    )]
     async fn batched_frontend_abort_clears_live_requests_and_ignores_finished_unknown_and_duplicate_ids(
     ) {
         let index = 4_353;
@@ -3784,19 +3807,6 @@ mod tests {
         wait_engine_idle(&engine).await;
 
         let seen = rank.finish_sentinel("sentinel-mix", &prompt).await;
-        let summary: Vec<_> = seen
-            .iter()
-            .map(|b| {
-                let outs: Vec<_> = b
-                    .outputs
-                    .iter()
-                    .map(|o| (o.request_id.as_str(), o.finish_reason))
-                    .collect();
-                let done: Vec<_> = b.finished_request_ids.iter().map(|s| s.as_str()).collect();
-                (outs, done)
-            })
-            .collect();
-        eprintln!("batched abort batches up to sentinel: {summary:?}");
         assert_only_id(&seen, "sentinel-mix", "mixed abort frame");
     }
 
@@ -3971,10 +3981,10 @@ mod tests {
         can_rank.drain_shutdown().await;
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn frontend_abort_racing_with_completion_emits_at_most_one_normal_terminal() {
         let prompt: Vec<u32> = (1..=16).collect();
-        for (index, step_ms, rounds) in [(4_358, 0, 220), (4_359, 2, 50)] {
+        for (index, step_ms, rounds) in [(4_358, 0, 240), (4_359, 2, 60)] {
             let mut cfg = linear_cfg(false, 0.0);
             cfg.engine.timing = TimingModel::Linear {
                 prefill_tps: 1e9,
@@ -3984,14 +3994,29 @@ mod tests {
             cfg.zmq_step_ms = step_ms;
             let mut rank = RawRank::start(cfg, index).await;
             let engine = find_rank_engine(&format!("zmq:{index}")).await;
+            let (mut zero_terminal_rounds, mut length_terminal_rounds) = (0usize, 0usize);
 
             for round in 0..rounds {
                 let id = format!("race-{index}-{round}");
                 let sentinel = format!("sent-{index}-{round}");
-                rank.add(&id, &prompt, if round % 2 == 0 { 1 } else { 2 })
-                    .await;
-                rank.abort(&[&id]).await;
-                let seen = rank.finish_sentinel(&sentinel, &prompt).await;
+                let mut seen = Vec::new();
+                match round % 3 {
+                    0 => {
+                        rank.add(&id, &prompt, 1).await;
+                        seen.push(rank.recv_batch().await);
+                        rank.abort(&[&id]).await;
+                    }
+                    1 => {
+                        rank.add(&id, &prompt, 2).await;
+                        rank.abort(&[&id]).await;
+                    }
+                    _ => {
+                        rank.add(&id, &prompt, 2).await;
+                        seen.push(rank.recv_batch().await);
+                        rank.abort(&[&id]).await;
+                    }
+                }
+                seen.extend(rank.finish_sentinel(&sentinel, &prompt).await);
 
                 let mut terminals = Vec::new();
                 let mut finished_mentions = 0usize;
@@ -4006,7 +4031,13 @@ mod tests {
                     }
                     let mut batch_has_terminal = false;
                     for output in &batch.outputs {
-                        if output.request_id.as_str() == id {
+                        let rid = output.request_id.as_str();
+                        assert!(
+                            rid == id || rid == sentinel,
+                            "round {round} (step={step_ms}): stray output from another round: {:?}",
+                            batch.outputs
+                        );
+                        if rid == id {
                             assert!(
                                 !sentinel_started,
                                 "round {round} (step={step_ms}): late output after sentinel: {:?}",
@@ -4018,11 +4049,18 @@ mod tests {
                             }
                         }
                     }
-                    let fin_count = batch
-                        .finished_request_ids
-                        .iter()
-                        .filter(|f| f.as_str() == id)
-                        .count();
+                    let mut fin_count = 0usize;
+                    for finished in &batch.finished_request_ids {
+                        let rid = finished.as_str();
+                        assert!(
+                            rid == id || rid == sentinel,
+                            "round {round} (step={step_ms}): stray finished_requests from another round: {:?}",
+                            batch.finished_request_ids
+                        );
+                        if rid == id {
+                            fin_count += 1;
+                        }
+                    }
                     if fin_count > 0 {
                         assert!(
                             !sentinel_started,
@@ -4046,24 +4084,163 @@ mod tests {
                     terminals.len(),
                     "round {round} (step={step_ms}): mismatched finished_requests count"
                 );
+                if terminals.is_empty() {
+                    zero_terminal_rounds += 1;
+                } else {
+                    length_terminal_rounds += 1;
+                }
+            }
+            if step_ms == 0 {
+                assert!(
+                    zero_terminal_rounds > 0 && length_terminal_rounds > 0,
+                    "unstepped race must hit both outcomes: zero={zero_terminal_rounds} length={length_terminal_rounds}"
+                );
+            } else {
+                assert!(
+                    zero_terminal_rounds > 0,
+                    "stepped race must hit silent abort outcome"
+                );
             }
             wait_engine_idle(&engine).await;
+            let final_id = format!("final-{index}");
+            let final_seen = rank.finish_sentinel(&final_id, &prompt).await;
+            assert_only_id(&final_seen, &final_id, "final race drain");
+            assert!(
+                rank.batches.try_recv().is_err(),
+                "no trailing batch after final sentinel drain"
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn frontend_abort_after_delayed_submit_drains_paused_engine_silently() {
+        let index = 4_360;
+        let mut cfg = linear_cfg(false, 5.0);
+        cfg.zmq_add_delay_ms = 30;
+        let mut rank = RawRank::start(cfg, index).await;
+        let engine = find_rank_engine(&format!("zmq:{index}")).await;
+        let prompt: Vec<u32> = (1..=16).collect();
+
+        engine.pause();
+        rank.add("delayed-submitted", &prompt, 4).await;
+        wait_in_flight(&engine, 1).await;
+
+        rank.abort(&["delayed-submitted"]).await;
+        wait_engine_idle(&engine).await;
+        engine.resume();
+
+        let seen = rank.finish_sentinel("sentinel-delayed-sub", &prompt).await;
+        assert_only_id(&seen, "sentinel-delayed-sub", "post-delay abort");
+    }
+
+    #[tokio::test]
+    async fn frontend_abort_in_lockstep_group_drops_work_and_parks_with_wave_complete() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client = lockstep_pair(&dir, 4_361, 40, 0).await;
+        let engine = find_rank_engine("zmq:4361").await;
+
+        engine.pause();
+        let stream = client
+            .submit(EngineCoreRequest {
+                request_id: "lockstep-abort".to_string(),
+                prompt_token_ids: Some(vec![1, 2, 3]),
+                data_parallel_rank: Some(4_361),
+                ..Default::default()
+            })
+            .await
+            .expect("submit");
+        wait_in_flight(&engine, 1).await;
+
+        drop(stream);
+        wait_engine_idle(&engine).await;
+        engine.resume();
+
+        for name in ["zmq:4361", "zmq:4362"] {
+            assert_eq!(
+                at_rest(name, 1).await,
+                (1, 1, 2),
+                "{name} parked after abort"
+            );
+        }
+        assert_eq!(
+            rank_output_counts("zmq:4361").expect("counts").read(),
+            (0, 0),
+            "aborted lockstep request pushed no output batch"
+        );
+
+        assert_eq!(prompt(&client, "after-lockstep-abort", 4_361).await, 4);
+        for name in ["zmq:4361", "zmq:4362"] {
+            assert_eq!(
+                at_rest(name, 2).await,
+                (2, 2, 4),
+                "{name} served and parked after follow-up prompt"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn frontend_abort_drops_queued_short_circuit_prefill_and_script_error_under_step_ms() {
+        let prompt: Vec<u32> = (1..=16).collect();
+
+        let pf_index = 4_363;
+        let pf_name = format!("zmq:{pf_index}");
+        let mut pf_cfg = test_config();
+        pf_cfg.realistic = false;
+        pf_cfg.role = Some(Role::Prefill);
+        pf_cfg.zmq_step_ms = 120;
+        let mut pf_rank = RawRank::start(pf_cfg, pf_index).await;
+        stated_load::replace(&pf_name, Some(serde_json::json!({"token_usage": 0.5})))
+            .expect("statement")
+            .expect("rank known");
+        pf_rank.add("pf-abort", &prompt, 1).await;
+        pf_rank.abort(&["pf-abort"]).await;
+        let seen = pf_rank.finish_sentinel("pf-sentinel", &prompt).await;
+        assert_only_id(&seen, "pf-sentinel", "short-circuit prefill abort");
+        assert_eq!(
+            seen[0].load.expect("stated load").num_running,
+            1,
+            "aborted short-circuit prefill left OpenRequests"
+        );
+
+        let err_index = 4_364;
+        let err_name = format!("zmq:{err_index}");
+        let mut err_cfg = test_config();
+        err_cfg.realistic = false;
+        err_cfg.zmq_step_ms = 120;
+        let mut err_rank = RawRank::start(err_cfg, err_index).await;
+        stated_load::replace(&err_name, Some(serde_json::json!({"token_usage": 0.5})))
+            .expect("statement")
+            .expect("rank known");
+        let unencodable = Answer::parse(&serde_json::json!({
+            "output_text": "needs tokenizer",
+            "finish_reason": "stop",
+        }))
+        .expect("script");
+        script::enqueue(&err_name, vec![unencodable]).expect("rank");
+        err_rank.add("err-abort", &prompt, 1).await;
+        err_rank.abort(&["err-abort"]).await;
+        let seen = err_rank.finish_sentinel("err-sentinel", &prompt).await;
+        assert_only_id(&seen, "err-sentinel", "script error abort");
+        assert_eq!(
+            seen[0].load.expect("stated load").num_running,
+            1,
+            "aborted script error left OpenRequests"
+        );
     }
 
     #[test]
     fn writer_gate_drops_late_batches_after_frontend_abort_and_closes_open_requests() {
         let open = OpenRequests::of(true);
-        let mut gate = OutputGate::new(None, open.clone());
+        let (control_tx, control_rx) = mpsc::unbounded_channel();
+        let mut gate = OutputGate::new(control_rx, None, open.clone());
         open.take_in("late", Some(Instant::now()));
-        gate.apply(Control::Admit {
+        let _ = control_tx.send(Control::Admit {
             seq: 1,
             request_id: "late".into(),
         });
-        gate.apply(Control::Abort {
+        let _ = control_tx.send(Control::Abort {
             request_id: "late".into(),
         });
-        assert_eq!(open.count(), 0);
         assert!(gate
             .accept(
                 OutMsg::Forwarded {
@@ -4073,6 +4250,7 @@ mod tests {
                 None,
             )
             .is_none());
+        assert_eq!(open.count(), 0);
         assert!(gate
             .accept(
                 OutMsg::Forwarded {
@@ -4083,7 +4261,7 @@ mod tests {
             )
             .is_none());
 
-        gate.apply(Control::Admit {
+        let _ = control_tx.send(Control::Admit {
             seq: 2,
             request_id: "done".into(),
         });
@@ -4110,9 +4288,14 @@ mod tests {
     #[test]
     fn writer_gate_retires_finished_requests_in_stepped_and_unstepped_modes() {
         let noop = |_: &mut EngineCoreOutputs| {};
-        let mut stepped = OutputGate::new(Some(Duration::from_millis(10)), OpenRequests::of(false));
+        let (step_tx, step_rx) = mpsc::unbounded_channel();
+        let mut stepped = OutputGate::new(
+            step_rx,
+            Some(Duration::from_millis(10)),
+            OpenRequests::of(false),
+        );
         for (seq, id) in [(1, "a"), (2, "b")] {
-            stepped.apply(Control::Admit {
+            let _ = step_tx.send(Control::Admit {
                 seq,
                 request_id: id.into(),
             });
@@ -4177,8 +4360,9 @@ mod tests {
             "late batches after stepped finish are dropped"
         );
 
-        let mut unstepped = OutputGate::new(None, OpenRequests::of(false));
-        unstepped.apply(Control::Admit {
+        let (unstep_tx, unstep_rx) = mpsc::unbounded_channel();
+        let mut unstepped = OutputGate::new(unstep_rx, None, OpenRequests::of(false));
+        let _ = unstep_tx.send(Control::Admit {
             seq: 10,
             request_id: "u".into(),
         });
@@ -4217,6 +4401,72 @@ mod tests {
                 None,
             )
             .is_none());
+    }
+
+    #[test]
+    fn writer_gate_drains_control_lane_before_has_queued_and_take_step() {
+        let noop = |_: &mut EngineCoreOutputs| {};
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut gate =
+            OutputGate::new(rx, Some(Duration::from_millis(10)), OpenRequests::of(false));
+        let _ = tx.send(Control::Admit {
+            seq: 1,
+            request_id: "only".into(),
+        });
+        assert!(gate
+            .accept(
+                OutMsg::Forwarded {
+                    seq: 1,
+                    message: EngineCoreOutputs::RequestBatch(batch("only", vec![1], None, None)),
+                },
+                None,
+            )
+            .is_none());
+        let _ = tx.send(Control::Abort {
+            request_id: "only".into(),
+        });
+        assert!(
+            !gate.has_queued(),
+            "has_queued drains pending Abort from control_rx before checking StepQueue"
+        );
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut gate =
+            OutputGate::new(rx, Some(Duration::from_millis(10)), OpenRequests::of(false));
+        for (seq, id) in [(1, "drop"), (2, "keep")] {
+            let _ = tx.send(Control::Admit {
+                seq,
+                request_id: id.into(),
+            });
+            assert!(gate
+                .accept(
+                    OutMsg::Forwarded {
+                        seq,
+                        message: EngineCoreOutputs::RequestBatch(batch(
+                            id,
+                            vec![seq as u32],
+                            None,
+                            None
+                        )),
+                    },
+                    None,
+                )
+                .is_none());
+        }
+        let _ = tx.send(Control::Abort {
+            request_id: "drop".into(),
+        });
+        let (step, _) = gate
+            .take_step(&noop)
+            .expect("peer request still produces a step");
+        let batch_out = step.as_request_batch().expect("request batch");
+        assert_eq!(
+            requests(batch_out),
+            ["keep"],
+            "take_step drains pending Abort from control_rx before popping StepQueue"
+        );
+        assert!(gate.take_step(&noop).is_none());
     }
 
     #[tokio::test]
