@@ -389,6 +389,11 @@ fn pieces<'a>(marked: &'a str, mut piece: impl FnMut(bool, &'a str)) -> Result<(
     state.finish(marked, &mut piece)
 }
 
+/// Whether `marked` holds only properly paired, non-empty, non-nested marks.
+pub(crate) fn are_balanced(marked: &str) -> bool {
+    pieces(marked, |_, _| {}).is_ok()
+}
+
 /// The segments of a marked prompt, in order: each marked control token as a
 /// control segment, the text between as a plain segment (never empty). An
 /// error when the marks do not pair up, which a renderer never produces.

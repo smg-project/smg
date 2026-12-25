@@ -1061,6 +1061,15 @@ mod tests {
                 ],
                 "old</think>keep</think>end",
             ),
+            (
+                "trailing-developer-bare-string-parts",
+                vec![
+                    json!({"role": "user", "content": "hello"}),
+                    json!({"role": "assistant", "content": ["old</think>keep</think>end"]}),
+                    json!({"role": "developer", "content": "note"}),
+                ],
+                "old</think>keep</think>end",
+            ),
         ] {
             let mut ids_pair = Vec::new();
             for template_kwargs in [None, Some(&jinja_kwargs)] {
@@ -1127,6 +1136,65 @@ mod tests {
     }
 
     #[test]
+    fn glm_flash_lossy_marked_continuation_with_matching_header_falls_back_cleanly() {
+        use std::collections::HashMap;
+
+        use serde_json::json;
+
+        use crate::traits::ControlSpan;
+
+        let tokenizer = glm_flash_tokenizer(FLASH);
+        let jinja_kwargs = HashMap::from([("add_generation_prompt".to_string(), json!(false))]);
+        let content = "<|assistant|><think>r</think>a";
+        let span = ControlSpan {
+            message: 1,
+            range: 21..29,
+        };
+        assert_eq!(&content[span.range.clone()], "</think>");
+
+        let mut ids_pair = Vec::new();
+        for template_kwargs in [None, Some(&jinja_kwargs)] {
+            let messages = vec![
+                json!({"role": "user", "content": "hello"}),
+                json!({"role": "assistant", "content": content}),
+                json!({"role": "developer", "content": "note"}),
+            ];
+            let output = tokenizer
+                .apply_chat_template_with_encoding_and_controls(
+                    messages,
+                    ChatTemplateParams {
+                        add_generation_prompt: false,
+                        continue_final_message: true,
+                        template_kwargs,
+                        ..Default::default()
+                    },
+                    None,
+                    std::slice::from_ref(&span),
+                )
+                .unwrap();
+            assert!(!output.continued_final_message);
+            assert!(
+                output
+                    .text
+                    .ends_with("<|assistant|><think><|assistant|><think>r</think>a"),
+                "unexpected fallback text: {}",
+                output.text
+            );
+            let ids = encode_output_ids(&tokenizer, output);
+            for (spelling, count) in [("<|assistant|>", 1), ("<think>", 1), ("</think>", 1)] {
+                let control = tokenizer.token_to_id(spelling).unwrap();
+                assert_eq!(
+                    ids.iter().filter(|&&id| id == control).count(),
+                    count,
+                    "expected {count} id(s) for {spelling}"
+                );
+            }
+            ids_pair.push(ids);
+        }
+        assert_eq!(ids_pair[0], ids_pair[1]);
+    }
+
+    #[test]
     fn glm_flash_composite_delimiter_split_remarks_surviving_trusted_control() {
         use std::collections::HashMap;
 
@@ -1153,6 +1221,14 @@ mod tests {
                     "normalized": false,
                     "special": true,
                 }),
+                json!({
+                    "content": "<think><|image|></think>",
+                    "single_word": false,
+                    "lstrip": false,
+                    "rstrip": false,
+                    "normalized": false,
+                    "special": true,
+                }),
             ],
         );
         let jinja_kwargs = HashMap::from([("add_generation_prompt".to_string(), json!(false))]);
@@ -1169,6 +1245,12 @@ mod tests {
                 3..20,
                 "<|assistant|><think>old<|image|></think>answer",
                 "<|image|></think>",
+            ),
+            (
+                "\n<think><|image|></think>\n\nanswer",
+                1..25,
+                "<|assistant|><think><|image|></think>answer",
+                "<think><|image|></think>",
             ),
         ] {
             let span = ControlSpan { message: 1, range };

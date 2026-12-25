@@ -484,32 +484,49 @@ pub(crate) fn prepare_marked_messages<'a>(
         .flatten();
     for idx in 0..out.len() {
         let require_lossless = final_idx == Some(idx);
-        let needs_split = {
+        let action = {
             let msg = &out[idx];
-            msg.get("role").and_then(Value::as_str) == Some("assistant")
-                && msg
+            if msg.get("role").and_then(Value::as_str) != Some("assistant")
+                || msg
                     .get("reasoning_content")
                     .and_then(Value::as_str)
-                    .is_none()
-                && msg
+                    .is_some()
+            {
+                None
+            } else if let Some(text) = msg.get("content").and_then(legacy_text_with_think_close) {
+                if !require_lossless || is_lossless_legacy_split(&text) {
+                    Some(true)
+                } else if msg
                     .get("content")
-                    .and_then(legacy_text_with_think_close)
-                    .is_some_and(|text| !require_lossless || is_lossless_legacy_split(&text))
+                    .and_then(Value::as_array)
+                    .is_some_and(|parts| parts.iter().any(Value::is_string))
+                {
+                    Some(false)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         };
-        if !needs_split {
+        let Some(should_split) = action else {
             continue;
-        }
+        };
         let Some(obj) = out.to_mut()[idx].as_object_mut() else {
             continue;
         };
         let Some(text) = obj.get("content").and_then(legacy_text_with_think_close) else {
             continue;
         };
-        let Some((reasoning, answer)) = split_legacy_reasoning(&text, controls) else {
-            continue;
-        };
-        obj.insert("reasoning_content".into(), Value::String(reasoning));
-        obj.insert("content".into(), Value::String(answer));
+        if should_split {
+            let Some((reasoning, answer)) = split_legacy_reasoning(&text, controls) else {
+                continue;
+            };
+            obj.insert("reasoning_content".into(), Value::String(reasoning));
+            obj.insert("content".into(), Value::String(answer));
+        } else {
+            obj.insert("content".into(), Value::String(text.into_owned()));
+        }
     }
     out
 }
@@ -553,96 +570,71 @@ fn is_lossless_legacy_split(text: &str) -> bool {
 }
 
 fn split_legacy_reasoning(text: &str, controls: Option<&AddedTokens>) -> Option<(String, String)> {
-    let visible = marks::strip(text);
+    if !marks::has_marks(text) {
+        let first_close = text.find(THINK_CLOSE)?;
+        let last_close = text.rfind(THINK_CLOSE)?;
+        let reasoning_start = text[..first_close]
+            .rfind(THINK_OPEN)
+            .map_or(0, |open| open + THINK_OPEN.len());
+        return Some((
+            text[reasoning_start..first_close].to_owned(),
+            text[last_close + THINK_CLOSE.len()..].to_owned(),
+        ));
+    }
+    let (visible, trusted_spans) = marks::flatten(text).ok()?;
     let first_close = visible.find(THINK_CLOSE)?;
     let last_close = visible.rfind(THINK_CLOSE)?;
-    let reasoning_start_vis = visible[..first_close]
+    let reasoning_start = visible[..first_close]
         .rfind(THINK_OPEN)
-        .map(|open| open + THINK_OPEN.len());
-    let answer_start_vis = last_close + THINK_CLOSE.len();
-    let (reasoning, answer) = match visible {
-        Cow::Borrowed(_) => (
-            &text[reasoning_start_vis.unwrap_or(0)..first_close],
-            &text[answer_start_vis..],
-        ),
-        Cow::Owned(_) => {
-            let reasoning_start =
-                reasoning_start_vis.map_or(0, |offset| raw_offset_after_visible(text, offset));
-            let reasoning_end = raw_offset_before_visible(text, first_close);
-            let answer_start = raw_offset_after_visible(text, answer_start_vis);
-            (&text[reasoning_start..reasoning_end], &text[answer_start..])
-        }
-    };
-    Some((
-        strip_dangling_boundary_marks(reasoning, controls),
-        strip_dangling_boundary_marks(answer, controls),
-    ))
+        .map_or(0, |open| open + THINK_OPEN.len());
+    let reasoning = reconstruct_marked_slice(
+        &visible,
+        reasoning_start..first_close,
+        &trusted_spans,
+        controls,
+    );
+    let answer = reconstruct_marked_slice(
+        &visible,
+        last_close + THINK_CLOSE.len()..visible.len(),
+        &trusted_spans,
+        controls,
+    );
+    Some((reasoning, answer))
 }
 
-fn raw_offset_before_visible(text: &str, visible_offset: usize) -> usize {
-    let mut seen = 0;
-    for (idx, ch) in text.char_indices() {
-        if matches!(ch, marks::START | marks::END) {
+fn reconstruct_marked_slice(
+    visible: &str,
+    range: std::ops::Range<usize>,
+    trusted_spans: &[std::ops::Range<usize>],
+    controls: Option<&AddedTokens>,
+) -> String {
+    let mut out = String::with_capacity(range.len());
+    let mut cursor = range.start;
+    for span in trusted_spans {
+        if span.end <= range.start {
             continue;
         }
-        if seen == visible_offset {
-            return idx;
+        if span.start >= range.end {
+            break;
         }
-        seen += ch.len_utf8();
-    }
-    text.len()
-}
-
-fn raw_offset_after_visible(text: &str, visible_offset: usize) -> usize {
-    if visible_offset == 0 {
-        return 0;
-    }
-    let mut seen = 0;
-    for (idx, ch) in text.char_indices() {
-        if matches!(ch, marks::START | marks::END) {
-            continue;
+        let overlap_start = span.start.max(range.start);
+        let overlap_end = span.end.min(range.end);
+        if cursor < overlap_start {
+            out.push_str(&visible[cursor..overlap_start]);
         }
-        seen += ch.len_utf8();
-        if seen == visible_offset {
-            return idx + ch.len_utf8();
+        if span.start >= range.start && span.end <= range.end {
+            out.push(marks::START);
+            out.push_str(&visible[span.start..span.end]);
+            out.push(marks::END);
+        } else if let Some(controls) = controls {
+            marks::write_controls(&mut out, &visible[overlap_start..overlap_end], controls);
+        } else {
+            out.push_str(&visible[overlap_start..overlap_end]);
         }
+        cursor = overlap_end;
     }
-    text.len()
-}
-
-fn strip_dangling_boundary_marks(slice: &str, controls: Option<&AddedTokens>) -> String {
-    if !marks::has_marks(slice) {
-        return slice.to_owned();
-    }
-    let first_start = slice.find(marks::START);
-    let leading_end = slice
-        .find(marks::END)
-        .filter(|&end| first_start.is_none_or(|start| end < start));
-    let last_end = slice.rfind(marks::END);
-    let trailing_start = slice
-        .rfind(marks::START)
-        .filter(|&start| last_end.is_none_or(|end| start > end));
-    if leading_end.is_none() && trailing_start.is_none() {
-        return slice.to_owned();
-    }
-    let write_trusted = |out: &mut String, text: &str| match controls {
-        Some(controls) => marks::write_controls(out, text, controls),
-        None => out.push_str(text),
-    };
-    let mut out = String::with_capacity(slice.len());
-    let middle_start = match leading_end {
-        Some(end) => {
-            write_trusted(&mut out, &slice[..end]);
-            end + marks::END.len_utf8()
-        }
-        None => 0,
-    };
-    match trailing_start {
-        Some(start) => {
-            out.push_str(&slice[middle_start..start]);
-            write_trusted(&mut out, &slice[start + marks::START.len_utf8()..]);
-        }
-        None => out.push_str(&slice[middle_start..]),
+    if cursor < range.end {
+        out.push_str(&visible[cursor..range.end]);
     }
     out
 }
@@ -732,31 +724,22 @@ fn render_inner(
                 context.literal(&mut out, THINK_OPEN);
                 let mut content = visible_text(&message["content"], context);
                 let mut reasoning = message["reasoning_content"].as_str().map(str::to_owned);
-                if reasoning.is_none() {
-                    if context.controls.is_some() {
-                        if let Some((split_reasoning, split_content)) =
-                            split_legacy_reasoning(&content, context.controls)
-                        {
-                            reasoning = Some(split_reasoning);
-                            content = split_content;
-                        }
-                    } else if content.contains(THINK_CLOSE) {
-                        reasoning = Some(
-                            content
-                                .split(THINK_CLOSE)
-                                .next()
-                                .unwrap_or_default()
-                                .rsplit(THINK_OPEN)
-                                .next()
-                                .unwrap_or_default()
-                                .to_owned(),
-                        );
-                        content = content
-                            .rsplit(THINK_CLOSE)
+                if reasoning.is_none() && content.contains(THINK_CLOSE) {
+                    reasoning = Some(
+                        content
+                            .split(THINK_CLOSE)
                             .next()
                             .unwrap_or_default()
-                            .to_owned();
-                    }
+                            .rsplit(THINK_OPEN)
+                            .next()
+                            .unwrap_or_default()
+                            .to_owned(),
+                    );
+                    content = content
+                        .rsplit(THINK_CLOSE)
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned();
                 }
                 if !clear_thinking || last_user.is_none_or(|last| index > last) {
                     if let Some(reasoning) = reasoning {

@@ -5460,6 +5460,11 @@ fn cut_at_final_message(
         rendered[..tag_at].trim_end_matches(python_isspace).len()
     };
     rendered.truncate(cut);
+    if marked && !marks::are_balanced(&rendered) {
+        return Err(anyhow!(
+            "marked continuation produced unbalanced control marks"
+        ));
+    }
     Ok(rendered)
 }
 
