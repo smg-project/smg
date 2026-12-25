@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::{
-    bed::{enqueue, Bed, ScriptCounts},
+    bed::{enqueue, script_delta, Bed, ScriptCounts},
     cells::{run_client, ClientRun, Settings},
     counters::snapshot,
     hms,
@@ -189,21 +189,6 @@ pub struct Ramp {
     pub step_seconds: u64,
     pub step_warmup: u64,
     pub slo: Slo,
-}
-
-fn script_delta(before: &ScriptCounts, after: &ScriptCounts) -> ScriptCounts {
-    let reset = before.unreadable == 0
-        && after.unreadable == 0
-        && (after.hits < before.hits || after.misses < before.misses);
-    ScriptCounts {
-        hits: after.hits.saturating_sub(before.hits),
-        misses: after.misses.saturating_sub(before.misses),
-        unreadable: before
-            .unreadable
-            .saturating_add(after.unreadable)
-            .saturating_add(u64::from(reset)),
-        queued_left: after.queued_left,
-    }
 }
 
 fn run_step(

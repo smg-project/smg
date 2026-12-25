@@ -226,7 +226,11 @@ or hub id>`.
 - **Warnings** at the end of a run (failed requests, script misses = answers served by the
   engine simulator instead of the script, unreadable script counters, missing jemalloc
   statistics) mean the cell did not measure what it should: the run exits 2 with its tables
-  on disk; read `cells.json` before using its row.
+  on disk; read `cells.json` before using its row. `cpu`, `alloc`, `mem` and `bed smoke`
+  read the mock engines' script counters before and after their load and judge the difference
+  (as `live` does), so a startup probe miss is not charged and in `bed smoke` one path's miss
+  is not charged to the next; counters that cannot be read at either point or go down during
+  the load count as unreadable.
 
 Measured spreads on one shared many-core machine (1-minute load 19-36), the same binary on
 both sides, three interleaved repeats per side, 10,000 requests per cell, the gateway pinned
