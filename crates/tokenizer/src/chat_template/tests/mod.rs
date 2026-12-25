@@ -2929,10 +2929,11 @@ fn prepared_tools_nested_cache_pins_stale_depth_budget_ensure_ascii_and_bounds()
     );
     // `limit` + `sizing` fit where `OnceLock<usize>` sat only where `Mutex<()>`
     // is at most one word (futex targets such as Linux); pthread targets pay 8 B.
+    // `marks: AtomicU8` sits beside the futex `Mutex<()>`, adding one word.
     if size_of::<Mutex<()>>() <= size_of::<usize>() {
         assert_eq!(
             size_of::<TojsonBudget>(),
-            size_of::<(Vec<JsonValue>, OnceLock<usize>, AtomicUsize)>()
+            size_of::<(Vec<JsonValue>, OnceLock<usize>, AtomicUsize, AtomicU8)>()
         );
     }
 

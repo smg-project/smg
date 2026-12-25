@@ -63,14 +63,28 @@ const INIT_SCALAR: usize = 256;
 const MAX_SCALAR: usize = 2048;
 
 /// Whether `text` carries either control mark (`EF B7 90` or `EF B7 91`).
+#[inline(never)]
 pub(crate) fn has_marks(text: &str) -> bool {
-    let bytes = text.as_bytes();
+    has_marks_bytes(text.as_bytes())
+}
+
+#[inline]
+fn has_marks_bytes(bytes: &[u8]) -> bool {
     if bytes.len() < 3 {
         return false;
     }
     if bytes.len() >= HAS_MARKS_THRESHOLD {
         return next_mark_long(bytes, 0).is_some();
     }
+    if bytes.is_ascii() {
+        return false;
+    }
+    has_marks_short_non_ascii(bytes)
+}
+
+#[cold]
+#[inline(never)]
+fn has_marks_short_non_ascii(bytes: &[u8]) -> bool {
     let scan = &bytes[..bytes.len() - 2];
     let mut from = 0;
     while let Some(at) = scan[from..].iter().position(|&b| b == LEAD) {
@@ -193,7 +207,7 @@ pub(crate) fn kwargs_without_marks(
 ) -> Cow<'_, HashMap<String, Value>> {
     if kwargs
         .iter()
-        .any(|(key, value)| has_marks(key) || carries_marks(value))
+        .any(|(key, value)| has_marks_bytes(key.as_bytes()) || carries_marks(value))
     {
         Cow::Owned(
             kwargs
@@ -206,13 +220,18 @@ pub(crate) fn kwargs_without_marks(
     }
 }
 
+/// Whether any string (key or value) in `values` carries a control mark.
+pub(crate) fn slice_carries_marks(values: &[Value]) -> bool {
+    values.iter().any(carries_marks)
+}
+
 fn carries_marks(value: &Value) -> bool {
     match value {
-        Value::String(text) => has_marks(text),
+        Value::String(text) => has_marks_bytes(text.as_bytes()),
         Value::Array(items) => items.iter().any(carries_marks),
         Value::Object(map) => map
             .iter()
-            .any(|(key, value)| has_marks(key) || carries_marks(value)),
+            .any(|(key, value)| has_marks_bytes(key.as_bytes()) || carries_marks(value)),
         Value::Null | Value::Bool(_) | Value::Number(_) => false,
     }
 }
@@ -742,7 +761,11 @@ impl<'a> TemplateInputs<'a> {
         Ok((
             messages,
             Self {
-                tools: params.tools.map(without_marks),
+                tools: if params.tools.is_some() {
+                    tools_without_marks(params)
+                } else {
+                    None
+                },
                 documents: params.documents.map(without_marks),
                 template_kwargs: params.template_kwargs.map(kwargs_without_marks),
                 special_tokens: match params.special_tokens {
@@ -775,6 +798,20 @@ impl<'a> TemplateInputs<'a> {
             },
             ..params
         }
+    }
+}
+
+#[inline(never)]
+fn tools_without_marks<'a>(params: &ChatTemplateParams<'a>) -> Option<Cow<'a, [Value]>> {
+    let tools = params.tools?;
+    if params
+        .prepared_tools
+        .and_then(|prep| prep.marks_clean_for(tools))
+        == Some(true)
+    {
+        Some(Cow::Borrowed(tools))
+    } else {
+        Some(without_marks(tools))
     }
 }
 
@@ -1458,6 +1495,141 @@ mod tests {
         assert!(ge2048.0 > 2_000 && ge2048.1 > 500, "ge2048={ge2048:?}");
     }
 
+    #[test]
+    fn has_marks_bytes_matches_plain_loop_across_lengths_0_to_66_and_invalid_utf8() {
+        fn plain_has_marks_ref(bytes: &[u8]) -> bool {
+            let mut i = 0;
+            while i + 2 < bytes.len() {
+                if bytes[i] == 0xEF
+                    && bytes[i + 1] == 0xB7
+                    && (bytes[i + 2] == 0x90 || bytes[i + 2] == 0x91)
+                {
+                    return true;
+                }
+                i += 1;
+            }
+            false
+        }
+
+        let literals: [(&[u8], bool); 16] = [
+            (b"", false),
+            (b"\xEF", false),
+            (b"\xEF\xB7", false),
+            (b"\xEF\xB7\x90", true),
+            (b"\xEF\xB7\x91", true),
+            (b"\xEF\xB7\x8F", false),
+            (b"\xEF\xB7\x92", false),
+            (b"\xEF\xB6\x90", false),
+            (b"\xEE\xB7\x90", false),
+            (b"\xFF\xFE\xEF\xB7\x90", true),
+            (b"\x80\xEF\xB7\x80", false),
+            (b"abc\xEF\xB7", false),
+            (b"\xEF\xEF\xB7\x91", true),
+            ("plain_ascii_short_key".as_bytes(), false),
+            ("caf\u{00E9}_\u{4E2D}\u{6587}_\u{FF01}".as_bytes(), false),
+            ("caf\u{00E9}\u{FDD0}\u{4E2D}".as_bytes(), true),
+        ];
+        for (bytes, want) in literals {
+            assert_eq!(has_marks_bytes(bytes), want, "literal {bytes:02X?}");
+            if let Ok(s) = std::str::from_utf8(bytes) {
+                assert_eq!(has_marks(s), want, "literal str {s:?}");
+            }
+        }
+
+        // Threshold boundaries (62..=66) for ASCII, unmarked non-ASCII, and marked tail/head.
+        for len in [3usize, 7, 8, 15, 16, 31, 32, 62, 63, 64, 65, 66] {
+            let ascii = vec![b'a'; len];
+            assert!(!has_marks_bytes(&ascii), "ascii len={len}");
+            let mut non_ascii = vec![b'a'; len];
+            non_ascii[0] = 0xC3;
+            non_ascii[1] = 0xA9;
+            assert!(!has_marks_bytes(&non_ascii), "clean non-ascii len={len}");
+            for mark_tail in [0x90u8, 0x91] {
+                for pos in 0..=(len - 3) {
+                    let mut buf = vec![b'x'; len];
+                    buf[pos] = 0xEF;
+                    buf[pos + 1] = 0xB7;
+                    buf[pos + 2] = mark_tail;
+                    assert!(
+                        has_marks_bytes(&buf),
+                        "missed mark 0x{mark_tail:02X} at pos={pos} len={len}"
+                    );
+                    let s = std::str::from_utf8(&buf).unwrap();
+                    assert!(
+                        has_marks(s),
+                        "missed str mark 0x{mark_tail:02X} at pos={pos} len={len}"
+                    );
+                }
+            }
+        }
+
+        // Exhaustive over all 0..=4-byte strings from an alphabet with 0xEF, marks, and bad UTF-8.
+        const ALPHA: [u8; 8] = [b'a', 0x7F, 0x80, 0xEF, 0xB7, 0x90, 0x91, 0x92];
+        let mut tested = 0usize;
+        let mut buf = Vec::with_capacity(66);
+        for len in 0..=4usize {
+            let total = ALPHA.len().pow(len as u32);
+            for mut code in 0..total {
+                buf.clear();
+                for _ in 0..len {
+                    buf.push(ALPHA[code % ALPHA.len()]);
+                    code /= ALPHA.len();
+                }
+                let want = plain_has_marks_ref(&buf);
+                assert_eq!(has_marks_bytes(&buf), want, "exhaustive {buf:02X?}");
+                if let Ok(s) = std::str::from_utf8(&buf) {
+                    assert_eq!(has_marks(s), want, "exhaustive str {s:?}");
+                }
+                tested += 1;
+            }
+        }
+
+        // Dense generator across every length 5..=66 with truncated prefixes and invalid UTF-8.
+        const CHUNKS: [&[u8]; 13] = [
+            b"a",
+            b"ab",
+            b"\xEF",
+            b"\xEF\xB7",
+            b"\xB7\x90",
+            b"\xEF\xB7\x8F",
+            b"\xEF\xB7\x92",
+            b"\xEF\xB7\x90",
+            b"\xEF\xB7\x91",
+            b"\xC3\xA9",
+            b"\xE4\xB8\xAD",
+            b"\xFF",
+            b"\x80",
+        ];
+        let mut st = 0x5A17_0064_CAFE_BABEu64;
+        let mut next = || -> u64 {
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            st
+        };
+        for len in 5..=66usize {
+            for _ in 0..1_000 {
+                buf.clear();
+                while buf.len() < len {
+                    let c = CHUNKS[(next() as usize) % CHUNKS.len()];
+                    let take = (len - buf.len()).min(c.len());
+                    buf.extend_from_slice(&c[..take]);
+                }
+                let want = plain_has_marks_ref(&buf);
+                assert_eq!(
+                    has_marks_bytes(&buf),
+                    want,
+                    "dense len={len} buf={buf:02X?}"
+                );
+                if let Ok(s) = std::str::from_utf8(&buf) {
+                    assert_eq!(has_marks(s), want, "dense str len={len} {s:?}");
+                }
+                tested += 1;
+            }
+        }
+        assert_eq!(tested, 66_681);
+    }
+
     /// Verifies `has_marks`, `flatten`, and `segments` across dense runs, exits, and thresholds.
     #[test]
     fn dense_runs_and_mode_switches_match_oracle_at_every_boundary_offset() {
@@ -1619,6 +1791,290 @@ mod tests {
             Some(&controls),
         )
         .is_err());
+    }
+
+    #[test]
+    fn template_inputs_prepared_tools_marks_verdict_guards_strips_and_races() {
+        use std::{
+            sync::{Arc, Condvar, Mutex},
+            thread,
+            time::{Duration, Instant},
+        };
+
+        use serde_json::json;
+
+        use crate::chat_template::PreparedTools;
+
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(size_of::<PreparedTools>(), 96);
+
+        let plain = SpecialTokens::default();
+        let marked = SpecialTokens::default();
+        let clean_msgs = vec![json!({"role": "user", "content": "hi"})];
+
+        // Clean PreparedTools records true once and borrows tools without re-scanning.
+        let clean_tools = vec![
+            json!({"type": "function", "function": {"name": "get_weather", "description": "Fetch weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}),
+            json!({"type": "function", "function": {"name": "list_alerts", "description": "List active alerts", "parameters": {"type": "object"}}}),
+        ];
+        let clean_prep = PreparedTools::new(clean_tools.clone());
+        let clean_params = ChatTemplateParams {
+            tools: Some(clean_prep.tools()),
+            prepared_tools: Some(&clean_prep),
+            ..Default::default()
+        };
+        for pass in ["cold", "warm"] {
+            let (_, inputs) = TemplateInputs::new(
+                Cow::Borrowed(&clean_msgs),
+                &clean_params,
+                Some(&marked),
+                &plain,
+                &[],
+                None,
+            )
+            .unwrap();
+            assert!(
+                matches!(inputs.tools, Some(Cow::Borrowed(_))),
+                "clean tools borrowed {pass}"
+            );
+            assert_eq!(
+                clean_prep.marks_verdict_builds(),
+                1,
+                "verdict computed once {pass}"
+            );
+            let split = inputs.split(ChatTemplateParams {
+                tools: Some(clean_prep.tools()),
+                prepared_tools: Some(&clean_prep),
+                ..Default::default()
+            });
+            assert!(
+                split.prepared_tools.is_some(),
+                "clean split keeps prep {pass}"
+            );
+            assert_eq!(
+                clean_prep.marks_clean_for(clean_prep.tools()),
+                Some(true),
+                "clean verdict {pass}"
+            );
+        }
+
+        // Marks at every schema position: object key, description, nested value, enum entry.
+        let marked_cases: [(&str, Vec<Value>, Value); 4] = [
+            (
+                "object_key",
+                vec![json!({format!("bad{START}key"): "ok", "type": "function"})],
+                json!({"badkey": "ok", "type": "function"}),
+            ),
+            (
+                "description",
+                vec![
+                    json!({"type": "function", "function": {"name": "f", "description": format!("a{START}b{END}c")}}),
+                ],
+                json!({"type": "function", "function": {"name": "f", "description": "abc"}}),
+            ),
+            (
+                "nested_value",
+                vec![
+                    json!({"type": "function", "function": {"name": "f", "parameters": {"properties": {"p": {"default": format!("x{END}y")}}}}}),
+                ],
+                json!({"type": "function", "function": {"name": "f", "parameters": {"properties": {"p": {"default": "xy"}}}}}),
+            ),
+            (
+                "enum_entry",
+                vec![
+                    json!({"type": "function", "function": {"name": "f", "parameters": {"properties": {"mode": {"enum": ["fast", format!("s{START}low")]}}}}}),
+                ],
+                json!({"type": "function", "function": {"name": "f", "parameters": {"properties": {"mode": {"enum": ["fast", "slow"]}}}}}),
+            ),
+        ];
+        for (label, dirty_tools, want_tool) in marked_cases {
+            let dirty_prep = PreparedTools::new(dirty_tools);
+            assert_eq!(
+                dirty_prep.marks_clean_for(dirty_prep.tools()),
+                Some(false),
+                "{label}: verdict must be false"
+            );
+            assert_eq!(
+                dirty_prep.marks_verdict_builds(),
+                1,
+                "{label}: single build"
+            );
+            let p = ChatTemplateParams {
+                tools: Some(dirty_prep.tools()),
+                prepared_tools: Some(&dirty_prep),
+                ..Default::default()
+            };
+            let (_, inputs) = TemplateInputs::new(
+                Cow::Borrowed(&clean_msgs),
+                &p,
+                Some(&marked),
+                &plain,
+                &[],
+                None,
+            )
+            .unwrap();
+            assert!(
+                matches!(inputs.tools, Some(Cow::Owned(_))),
+                "{label}: dirty tools must be owned stripped copy"
+            );
+            assert_eq!(inputs.tools.as_deref(), Some(&[want_tool][..]), "{label}");
+            let split = inputs.split(ChatTemplateParams {
+                tools: Some(dirty_prep.tools()),
+                prepared_tools: Some(&dirty_prep),
+                ..Default::default()
+            });
+            assert!(
+                split.prepared_tools.is_none(),
+                "{label}: dirty tools must drop prepared_tools"
+            );
+        }
+
+        // Cross-slice and prefix sub-slice guard: another slice never borrows clean_prep's verdict.
+        let other_marked =
+            vec![json!({"type": "function", "function": {"name": format!("m{START}n")}})];
+        assert_eq!(clean_prep.marks_clean_for(&other_marked), None);
+        assert_eq!(clean_prep.marks_clean_for(&clean_prep.tools()[..1]), None);
+        let cross_params = ChatTemplateParams {
+            tools: Some(&other_marked),
+            prepared_tools: Some(&clean_prep),
+            ..Default::default()
+        };
+        let (_, cross_in) = TemplateInputs::new(
+            Cow::Borrowed(&clean_msgs),
+            &cross_params,
+            Some(&marked),
+            &plain,
+            &[],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            cross_in.tools.as_deref(),
+            Some(&[json!({"type": "function", "function": {"name": "mn"}})][..])
+        );
+        assert!(cross_in.split(cross_params).prepared_tools.is_none());
+
+        // Messages, documents, and kwargs are still scanned and stripped when tools are clean.
+        let dirty_msgs = vec![json!({"role": "user", "content": format!("msg{START}text")})];
+        let dirty_docs = vec![json!({"text": format!("doc{END}body")})];
+        let dirty_kwargs = HashMap::from([(format!("k{START}1"), json!(format!("v{END}1")))]);
+        let mixed_params = ChatTemplateParams {
+            tools: Some(clean_prep.tools()),
+            documents: Some(&dirty_docs),
+            template_kwargs: Some(&dirty_kwargs),
+            prepared_tools: Some(&clean_prep),
+            ..Default::default()
+        };
+        let (out_msgs, mixed_in) = TemplateInputs::new(
+            Cow::Borrowed(&dirty_msgs),
+            &mixed_params,
+            Some(&marked),
+            &plain,
+            &[],
+            None,
+        )
+        .unwrap();
+        assert!(mixed_in.messages_rewritten());
+        assert_eq!(out_msgs[0]["content"], "msgtext");
+        assert!(matches!(mixed_in.tools, Some(Cow::Borrowed(_))));
+        assert_eq!(
+            mixed_in.documents.as_deref(),
+            Some(&[json!({"text": "docbody"})][..])
+        );
+        assert_eq!(
+            mixed_in.template_kwargs.as_deref(),
+            Some(&HashMap::from([("k1".to_string(), json!("v1"))]))
+        );
+
+        // Two-fault request: marked tool + invalid control span returns control-span error first.
+        let bad_span = [ControlSpan {
+            message: 0,
+            range: 0..99,
+        }];
+        let bad_tool_prep = PreparedTools::new(vec![
+            json!({"type": "function", "function": {"name": format!("x{START}y")}}),
+        ]);
+        let err_uncached = TemplateInputs::new(
+            Cow::Borrowed(&clean_msgs),
+            &ChatTemplateParams {
+                tools: Some(bad_tool_prep.tools()),
+                ..Default::default()
+            },
+            Some(&marked),
+            &plain,
+            &bad_span,
+            None,
+        )
+        .err()
+        .expect("uncached invalid span error")
+        .to_string();
+        let err_prepared = TemplateInputs::new(
+            Cow::Borrowed(&clean_msgs),
+            &ChatTemplateParams {
+                tools: Some(bad_tool_prep.tools()),
+                prepared_tools: Some(&bad_tool_prep),
+                ..Default::default()
+            },
+            Some(&marked),
+            &plain,
+            &bad_span,
+            None,
+        )
+        .err()
+        .expect("prepared invalid span error")
+        .to_string();
+        assert_eq!(err_uncached, "invalid control span 0..99 in message 0");
+        assert_eq!(err_prepared, "invalid control span 0..99 in message 0");
+
+        // 8-thread race with failure-aware barrier: verdict computed strictly once.
+        for (label, list, want) in [
+            ("race_clean", clean_tools, true),
+            ("race_marked", other_marked, false),
+        ] {
+            let prep = Arc::new(PreparedTools::new(list));
+            let state = Arc::new((Mutex::new((0usize, false, false)), Condvar::new()));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let results: Vec<Option<bool>> = thread::scope(|s| {
+                let mut handles = Vec::with_capacity(8);
+                for idx in 0..8 {
+                    let p = Arc::clone(&prep);
+                    let st = Arc::clone(&state);
+                    match thread::Builder::new().spawn_scoped(s, move || {
+                        let (lock, cv) = &*st;
+                        let mut g = lock.lock().unwrap();
+                        g.0 += 1;
+                        if g.0 == 8 {
+                            g.1 = true;
+                            cv.notify_all();
+                        }
+                        while !g.1 && !g.2 {
+                            let rem = deadline.saturating_duration_since(Instant::now());
+                            assert!(!rem.is_zero(), "{label}: barrier timeout");
+                            let (ng, _) = cv.wait_timeout(g, rem).unwrap();
+                            g = ng;
+                        }
+                        assert!(!g.2, "{label}: aborted on spawn error");
+                        drop(g);
+                        p.marks_clean_for(p.tools())
+                    }) {
+                        Ok(h) => handles.push(h),
+                        Err(e) => {
+                            let (lock, cv) = &*state;
+                            lock.lock().unwrap().2 = true;
+                            cv.notify_all();
+                            panic!("{label}: failed to spawn worker {idx}: {e}");
+                        }
+                    }
+                }
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            assert_eq!(results, vec![Some(want); 8], "{label}");
+            assert_eq!(
+                prep.marks_verdict_builds(),
+                1,
+                "{label}: single verdict build"
+            );
+        }
     }
 
     #[test]
