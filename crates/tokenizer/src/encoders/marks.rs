@@ -1821,6 +1821,22 @@ mod tests {
         let marked = SpecialTokens::default();
         let clean_msgs = vec![json!({"role": "user", "content": "hi"})];
 
+        // Measure message-only scans once so tool scan counts stay decoupled from messages.
+        let msg_scans_start = slice_carries_marks_calls();
+        let (msg_only_out, msg_only_inputs) = TemplateInputs::new(
+            Cow::Borrowed(&clean_msgs),
+            &ChatTemplateParams::default(),
+            Some(&marked),
+            &plain,
+            &[],
+            None,
+        )
+        .unwrap();
+        let msg_scans = slice_carries_marks_calls() - msg_scans_start;
+        assert!(matches!(msg_only_out, Cow::Borrowed(_)));
+        assert!(!msg_only_inputs.messages_rewritten());
+        assert!(msg_only_inputs.tools.is_none());
+
         // Clean PreparedTools records true once and borrows tools without re-scanning.
         let clean_tools = vec![
             json!({"type": "function", "function": {"name": "get_weather", "description": "Fetch weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}),
@@ -1832,7 +1848,7 @@ mod tests {
             prepared_tools: Some(&clean_prep),
             ..Default::default()
         };
-        for (pass, want_scans) in [("cold", 2usize), ("warm", 1)] {
+        for (pass, want_tool_scans) in [("cold", 1usize), ("warm", 0)] {
             let scans0 = slice_carries_marks_calls();
             let (_, inputs) = TemplateInputs::new(
                 Cow::Borrowed(&clean_msgs),
@@ -1844,9 +1860,9 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                slice_carries_marks_calls() - scans0,
-                want_scans,
-                "clean tools scan count {pass}"
+                (slice_carries_marks_calls() - scans0) - msg_scans,
+                want_tool_scans,
+                "clean tools scan count {pass} (above {msg_scans} message scans)"
             );
             assert!(
                 matches!(inputs.tools, Some(Cow::Borrowed(_))),
@@ -1924,7 +1940,7 @@ mod tests {
                 prepared_tools: Some(&dirty_prep),
                 ..Default::default()
             };
-            for (pass, want_scans) in [("cold", 2usize), ("warm", 1)] {
+            for (pass, want_tool_scans) in [("cold", 1usize), ("warm", 0)] {
                 let scans0 = slice_carries_marks_calls();
                 let (_, inputs) = TemplateInputs::new(
                     Cow::Borrowed(&clean_msgs),
@@ -1936,9 +1952,9 @@ mod tests {
                 )
                 .unwrap();
                 assert_eq!(
-                    slice_carries_marks_calls() - scans0,
-                    want_scans,
-                    "{label}/{pass}: Some(false) must not re-scan tools"
+                    (slice_carries_marks_calls() - scans0) - msg_scans,
+                    want_tool_scans,
+                    "{label}/{pass}: Some(false) tool scan count (above {msg_scans} message scans)"
                 );
                 assert!(
                     matches!(inputs.tools, Some(Cow::Owned(_))),
@@ -2031,9 +2047,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            slice_carries_marks_calls() - scans0,
-            2,
-            "cross-slice None branch scans messages and tools"
+            (slice_carries_marks_calls() - scans0) - msg_scans,
+            1,
+            "cross-slice None branch tool scan count (above {msg_scans} message scans)"
         );
         assert!(matches!(cross_in.tools, Some(Cow::Owned(_))));
         assert_eq!(

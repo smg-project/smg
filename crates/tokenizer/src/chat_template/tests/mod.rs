@@ -2927,12 +2927,18 @@ fn prepared_tools_nested_cache_pins_stale_depth_budget_ensure_ascii_and_bounds()
             CacheKind
         )>()
     );
-    // `marks: AtomicU8` adds one word where `Mutex<()>` fills exactly one word.
-    if size_of::<Mutex<()>>() == size_of::<usize>() {
-        assert_eq!(
+    match size_of::<Mutex<()>>().cmp(&size_of::<usize>()) {
+        // `marks: AtomicU8` adds one word where `Mutex<()>` fills a full word.
+        std::cmp::Ordering::Equal => assert_eq!(
             size_of::<TojsonBudget>(),
             size_of::<(Vec<JsonValue>, OnceLock<usize>, AtomicUsize, AtomicU8)>()
-        );
+        ),
+        // `marks: AtomicU8` fits in padding where `Mutex<()>` is smaller than a word.
+        std::cmp::Ordering::Less => assert_eq!(
+            size_of::<TojsonBudget>(),
+            size_of::<(Vec<JsonValue>, OnceLock<usize>, AtomicUsize)>()
+        ),
+        std::cmp::Ordering::Greater => {}
     }
 
     let s_mark = store_calls();
