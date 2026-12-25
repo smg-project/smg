@@ -1393,12 +1393,34 @@ fn restate_stops_on_first_refusal_preserving_committed_resets_and_not_enabling_r
     assert!(!signals.has_changed().expect("watch open"));
     assert!(r.objects.take_signals_reset().is_empty());
 
-    // Once leadership is steady, retry enables rank 1 ahead of rank 0 and both accept snapshots.
+    // Accepting the first decode write and refusing the second must enable only rank 1.
+    let order_calls = AtomicUsize::new(0);
+    let moved_upper = r.objects.turn(|| {
+        r.objects
+            .restate_event_signals_locked(&r.store, Some(TERM), &|| {
+                order_calls.fetch_add(1, Ordering::SeqCst) == 0
+            })
+    });
+    assert_eq!(moved_upper, 1);
+    assert_eq!(order_calls.load(Ordering::SeqCst), 2);
+    assert!(
+        r.asks(&d1_url) && r.tables.lane_metrics().contains_key(&d1),
+        "upper rank 1 must be enabled ahead of rank 0"
+    );
+    assert!(
+        !r.asks(&d0_url) && !r.tables.lane_metrics().contains_key(&d0),
+        "rank 0 must remain off when the second decode write is refused"
+    );
+    assert!(signals.has_changed().expect("watch open"));
+    assert!(r.objects.take_signals_reset().is_empty());
+
+    // Once leadership is steady, retry enables the remaining rank 0 and both accept snapshots.
+    let _ = signals.borrow_and_update();
     let moved_retry = r.objects.turn(|| {
         r.objects
             .restate_event_signals_locked(&r.store, Some(TERM), &|| true)
     });
-    assert_eq!(moved_retry, 2);
+    assert_eq!(moved_retry, 1);
     assert!(r.asks(&d1_url) && r.asks(&d0_url));
     assert!(r.tables.lane_metrics().contains_key(&d1));
     assert!(r.tables.lane_metrics().contains_key(&d0));
