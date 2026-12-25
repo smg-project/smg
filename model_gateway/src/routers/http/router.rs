@@ -4067,6 +4067,12 @@ impl RouterTrait for Router {
                 "Realtime WebSocket is not supported for InferencePool {scope}"
             ));
         }
+        if model.trim().is_empty() {
+            return error::not_implemented(
+                "realtime_websocket_not_implemented",
+                "Deferred-model transcription requires a native gRPC realtime worker",
+            );
+        }
         let (parts, _body) = req.into_parts();
 
         Metrics::record_router_request(

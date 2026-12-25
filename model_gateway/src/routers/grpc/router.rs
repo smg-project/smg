@@ -6,7 +6,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use axum::{http::HeaderMap, response::Response};
+use axum::{extract::Request, http::HeaderMap, response::Response};
 use openai_protocol::{
     chat::ChatCompletionRequest,
     classify::ClassifyRequest,
@@ -44,6 +44,7 @@ use super::{
     mode::Mode,
     multimodal::{mm_settings, MultimodalComponents},
     pipeline::{Endpoint, PipelineDeps, RequestPipeline},
+    realtime::{limiter::NativeRealtimeLimits, NativeRealtimeHandler},
     regular::{
         responses,
         stages::{decisions::supports_worker as supports_decisions_worker, reading},
@@ -60,11 +61,12 @@ use crate::{
     routers::{
         common::{
             json_response, lora, placement,
+            realtime_native::RegistryNativeRealtimePlacer,
             snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
         },
         error,
         grpc::regular::symphony::template::Templates,
-        inference_pool::scope_of_meta,
+        inference_pool::{pool_route_unsupported, scope_of_extensions, scope_of_meta},
         RouterTrait,
     },
     tenant::storage_tenant,
@@ -86,12 +88,13 @@ pub struct GrpcRouter {
     responses_context: Option<ResponsesContext>,
     retry_config: RetryConfig,
     max_buffered_request_bytes: u64,
+    realtime: Option<Arc<NativeRealtimeHandler>>,
 }
 
 impl GrpcRouter {
     /// Errs when the multimodal components fail or, outside EPD mode, no MCP orchestrator is set;
     /// in EPD mode the Responses endpoint answers 501.
-    pub fn new(ctx: &Arc<AppContext>, mode: Mode) -> Result<Self, String> {
+    pub(crate) fn new(ctx: &Arc<AppContext>, mode: Mode) -> Result<Self, String> {
         let tokenizer_registry = ctx.tokenizer_registry.clone();
 
         let worker_registry = ctx.worker_registry.clone();
@@ -194,6 +197,19 @@ impl GrpcRouter {
             ))
         };
 
+        let realtime = (mode == Mode::Regular).then(|| {
+            let placer = Arc::new(RegistryNativeRealtimePlacer::new(Arc::clone(
+                &worker_registry,
+            )));
+            Arc::new(NativeRealtimeHandler::new(
+                placer,
+                Arc::clone(&worker_registry),
+                Arc::clone(&ctx.realtime_registry),
+                Arc::clone(&ctx.inflight_tracker),
+                NativeRealtimeLimits::default(),
+            ))
+        });
+
         Ok(GrpcRouter {
             worker_registry,
             mode,
@@ -208,7 +224,25 @@ impl GrpcRouter {
             responses_context,
             retry_config: ctx.router_config.effective_retry_config(),
             max_buffered_request_bytes: ctx.router_config.max_buffered_request_bytes,
+            realtime,
         })
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn new_regular(ctx: &Arc<AppContext>) -> Result<Self, String> {
+        Self::new(ctx, Mode::Regular)
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn with_native_realtime_placer(
+        mut self,
+        placer: Arc<dyn super::super::common::realtime_native::NativeRealtimePlacer>,
+        limits: NativeRealtimeLimits,
+    ) -> Self {
+        if let Some(existing) = &self.realtime {
+            self.realtime = Some(Arc::new(existing.with_overrides(placer, limits)));
+        }
+        self
     }
 
     /// Retry overrides are keyed by canonical model ID, so `model_id` must already be canonical; an
@@ -1167,6 +1201,21 @@ impl RouterTrait for GrpcRouter {
             return refusal;
         }
         self.route_messages_count_tokens_impl(&body).await
+    }
+
+    async fn route_realtime_ws(&self, req: Request<axum::body::Body>, model_id: &str) -> Response {
+        if let Some(scope) = scope_of_extensions(req.extensions()) {
+            return pool_route_unsupported(format!(
+                "Realtime WebSocket is not supported for InferencePool {scope}"
+            ));
+        }
+        let Some(realtime) = self.realtime.as_ref() else {
+            return error::not_implemented(
+                "realtime_websocket_not_implemented",
+                "Native Realtime WebSocket requires regular gRPC mode",
+            );
+        };
+        realtime.handle_ws(req, model_id).await
     }
 
     fn router_type(&self) -> &'static str {

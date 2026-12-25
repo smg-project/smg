@@ -18,6 +18,7 @@ pub use processors::{
     MUSE_SPARK_AUDIO_SAMPLES_PER_TOKEN, MUSE_SPARK_AUDIO_SAMPLE_RATE,
     MUSE_SPARK_SAMPLES_PER_AUDIO_KEY, NEMOTRON_AUDIO_LENGTH_KEY, NEMOTRON_MAX_PADDED_AUDIO_BYTES,
 };
+pub use transforms::StreamingPolyphaseResampler;
 
 fn reserve_refused(what: impl Display, error: TryReserveError) -> TransformError {
     TransformError::ReserveRefused(format!("{what}: {error}"))
