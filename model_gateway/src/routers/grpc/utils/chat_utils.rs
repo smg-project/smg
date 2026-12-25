@@ -909,7 +909,31 @@ pub(crate) fn validate_chat_template_content_parts(
     provider: ProviderProfile,
     media: MediaListing,
 ) -> Result<(), String> {
-    validate_chat_parts(&request.messages, Some((request, provider)), media)
+    validate_chat_parts(
+        &request.messages,
+        Some((
+            request.tools.as_deref().unwrap_or_default(),
+            provider.supports_chat_tool_references_for(request),
+        )),
+        media,
+    )
+}
+
+/// Validate content against the canonical model's tool-reference contract, ignoring any
+/// resolved-target override recorded on `request.profile_rewrites`.
+pub(crate) fn validate_canonical_chat_template_content_parts(
+    request: &ChatCompletionRequest,
+    canonical: ProviderProfile,
+    media: MediaListing,
+) -> Result<(), String> {
+    validate_chat_parts(
+        &request.messages,
+        Some((
+            request.tools.as_deref().unwrap_or_default(),
+            canonical.supports_chat_tool_references(&request.model),
+        )),
+        media,
+    )
 }
 
 /// Validate gRPC chat content outside the regular template preparation path:
@@ -948,14 +972,11 @@ impl MediaListing {
 /// tool references only in a tool message sent to the model template.
 fn validate_chat_parts(
     messages: &[ChatMessage],
-    template_request: Option<(&ChatCompletionRequest, ProviderProfile)>,
+    template_tools: Option<(&[Tool], bool)>,
     media: MediaListing,
 ) -> Result<(), String> {
-    let mut declared = DeclaredFunctions::of(
-        template_request
-            .and_then(|(request, _)| request.tools.as_deref())
-            .unwrap_or_default(),
-    );
+    let mut declared = DeclaredFunctions::of(template_tools.map_or(&[][..], |(tools, _)| tools));
+    let allow_tool_references = template_tools.is_some_and(|(_, allow)| allow);
     for message in messages {
         let content = match message {
             ChatMessage::System { content, .. }
@@ -993,11 +1014,10 @@ fn validate_chat_parts(
                             .get("type")
                             .and_then(Value::as_str)
                             .unwrap_or("<missing>");
-                        if template_request.is_some_and(|(request, provider)| {
-                            type_name == "tool_reference"
-                                && matches!(message, ChatMessage::Tool { .. })
-                                && provider.supports_chat_tool_references(&request.model)
-                        }) {
+                        if allow_tool_references
+                            && type_name == "tool_reference"
+                            && matches!(message, ChatMessage::Tool { .. })
+                        {
                             validate_tool_references(parts, &mut declared)?;
                             break;
                         }
