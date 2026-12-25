@@ -347,6 +347,12 @@ impl DeepseekV41Processor {
     /// every image.
     fn checked_plan(&self, width: u32, height: u32) -> Result<GridPlan, TransformError> {
         let plan = self.plan_image_grid(width, height);
+        if plan.n_vit_h == 0 || plan.n_vit_w == 0 {
+            return Err(TransformError::ShapeError(format!(
+                "a {width}x{height} image plans an empty {}x{} patch grid",
+                plan.n_vit_h, plan.n_vit_w
+            )));
+        }
         if let Some((bytes, limit)) = buffer_over_decoder_limit(
             plan.best_width as u64,
             plan.best_height as u64,
@@ -579,9 +585,6 @@ impl VisionPreProcessor for DeepseekV41Processor {
             return None;
         }
         let plan = self.checked_plan(width, height).ok()?;
-        if plan.n_vit_h == 0 || plan.n_vit_w == 0 {
-            return None;
-        }
         let p = self.patch_size;
         output_len(&[plan.n_vit_h, plan.n_vit_w, 3, p, p]).ok()
     }
@@ -1183,5 +1186,9 @@ mod tests {
             ..DeepseekV41Processor::new()
         };
         assert_eq!(degenerate_grid.image_input_elements(199, 100), None);
+        assert!(matches!(
+            degenerate_grid.calculate_num_tokens(199, 100),
+            Err(TransformError::ShapeError(_))
+        ));
     }
 }

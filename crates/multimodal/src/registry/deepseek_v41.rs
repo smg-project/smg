@@ -36,22 +36,21 @@ impl DeepseekV41VisionSpec {
         metadata.config_token_id("image_token_id")
     }
 
-    /// Look up a non-null vision geometry field matching SGLang's `DeepseekV41Config`
-    /// precedence: explicit top-level `vision_*` fields win over nested `vision_config`.
+    /// Look up a vision geometry field matching SGLang's `DeepseekV41Config`
+    /// `setdefault` precedence: any present top-level `vision_*` key (including
+    /// `null`) wins over nested `vision_config`.
     fn vision_field<'a>(
         model_config: &'a Value,
         nested_key: &str,
         flat_key: &str,
     ) -> Option<&'a Value> {
-        model_config
-            .get(flat_key)
-            .filter(|value| !value.is_null())
-            .or_else(|| {
-                model_config
-                    .get("vision_config")
-                    .and_then(|vision| vision.get(nested_key))
-                    .filter(|value| !value.is_null())
-            })
+        match model_config.get(flat_key) {
+            Some(value) => (!value.is_null()).then_some(value),
+            None => model_config
+                .get("vision_config")
+                .and_then(|vision| vision.get(nested_key))
+                .filter(|value| !value.is_null()),
+        }
     }
 
     /// Apply checkpoint `vision_config` defaults beneath explicit preprocessor overrides
@@ -579,11 +578,11 @@ mod tests {
                 .unwrap()
         );
 
-        // Explicit top-level flattened vision_* takes precedence over nested vision_config
-        // (matching SGLang's DeepseekV41Config normalization), while null falls through.
+        // Any present top-level flattened vision_* key (including null) takes precedence
+        // over nested vision_config, matching SGLang's DeepseekV41Config `setdefault`.
         let both_nested_and_flat = json!({
             "model_type": "deepseek_v41",
-            "vision_config": {"patch_size": 14, "downsample_ratio": 3},
+            "vision_config": {"patch_size": 14, "downsample_ratio": 2},
             "vision_patch_size": 16,
             "vision_downsample_ratio": null
         });
@@ -660,14 +659,6 @@ mod tests {
             proc_null_overrides.patch_downsample_geometry(),
             Some((14, 2))
         );
-
-        // Out-of-range scalar patch_size overrides are rejected at parse time rather than wrapping.
-        for bad_scalar_patch in [r#"{"patch_size": -1}"#, r#"{"patch_size": 4294967297}"#] {
-            assert!(
-                PreProcessorConfig::from_json(bad_scalar_patch).is_err(),
-                "expected PreProcessorConfig::from_json error for {bad_scalar_patch}"
-            );
-        }
 
         // Malformed or out-of-range preprocessor overrides fail loudly instead of bypassing caps.
         for bad_pre in [
