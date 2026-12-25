@@ -1681,6 +1681,57 @@ async fn a_shadowed_glm54_tool_reference_refusal_keeps_the_missing_decode_503() 
 }
 
 #[tokio::test]
+async fn an_aliased_glm54_responses_effort_refusal_keeps_the_missing_decode_503() {
+    use crate::middleware::ReportedRefusal;
+
+    const FAST: &str = "partial-glm54-responses/fast";
+    const LIVE: &str = "partial-glm54-responses/glm-5.4";
+
+    let ctx = grpc_ctx(pd_routing_mode()).await;
+    let seen = Seen::default();
+    serve_role(
+        &ctx,
+        &seen,
+        ModelCard::new(LIVE).with_alias(FAST),
+        WorkerType::Prefill,
+    )
+    .await;
+    let router = GrpcRouter::new(&ctx, Mode::PrefillDecode).expect("router");
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+
+    let body: ResponsesRequest = validated(json!({
+        "model": FAST,
+        "input": "hi",
+        "reasoning": {"effort": "none"},
+    }))
+    .await;
+    let response = router.route_responses(None, &tenant, body, FAST).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        error::extract_error_code_from_response(&response),
+        "no_available_workers"
+    );
+    assert!(response.headers().contains_key(RETRY_AFTER));
+    assert!(response.extensions().get::<ReportedRefusal>().is_some());
+    assert!(prompt_sent(&seen).is_none());
+
+    register_worker(
+        &ctx,
+        "grpc://127.0.0.1:9195",
+        WorkerType::Decode,
+        ModelCard::new(LIVE).with_alias(FAST),
+    );
+    let body: ResponsesRequest = validated(json!({
+        "model": FAST,
+        "input": "hi",
+        "reasoning": {"effort": "none"},
+    }))
+    .await;
+    let response = router.route_responses(None, &tenant, body, FAST).await;
+    assert_refused_before_dispatch(response, &seen, "reasoning_effort_not_allowed").await;
+}
+
+#[tokio::test]
 async fn media_plan_refusals_check_whether_the_canonical_tools_would_have_worked() {
     use crate::routers::grpc::testing::tools_message_tokenizer;
 

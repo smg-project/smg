@@ -430,8 +430,7 @@ impl GrpcRouter {
             if !served {
                 return error::model_not_found(model_id);
             }
-            let refused = effort_refusal
-                .or_else(|| refuse_tools_without_a_direct_caller(body.tools.as_deref()));
+            let refused = refuse_tools_without_a_direct_caller(body.tools.as_deref());
             let queued = body.background == Some(true) && responses_context.background.enabled();
             if let Err(response) =
                 self.check_scope_at_admission(tenant_meta, model_id, refused.is_some() || queued)
@@ -440,6 +439,15 @@ impl GrpcRouter {
             }
             if let Some(response) = refused {
                 return response;
+            }
+            if let Some(refusal) = effort_refusal {
+                return match self
+                    .pipeline
+                    .check_responses_validation_scope(tenant_meta, model_id)
+                {
+                    Ok(()) => refusal,
+                    Err(scope_refusal) => scope_refusal,
+                };
             }
 
             clear_unapplied_reasoning_keys(&mut body);
