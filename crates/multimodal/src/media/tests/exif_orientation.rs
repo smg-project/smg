@@ -689,3 +689,397 @@ fn the_header_walk_states_the_size_the_decoder_reads_and_none_it_refuses() {
         "both roads: {walked} by the walk, {decoded} by the decoder"
     );
 }
+
+fn red_blue_image() -> image::RgbImage {
+    image::RgbImage::from_fn(4, 2, |x, _| {
+        if x < 2 {
+            Rgb([255, 0, 0])
+        } else {
+            Rgb([0, 0, 255])
+        }
+    })
+}
+
+fn tiff_entry(tag: [u8; 2], kind: u16, count: u32, value: [u8; 4]) -> Vec<u8> {
+    [
+        &b"II*\0\x08\0\0\0\x01\0"[..],
+        &tag,
+        &kind.to_le_bytes(),
+        &count.to_le_bytes(),
+        &value,
+        &[0; 4],
+    ]
+    .concat()
+}
+
+fn zlib(data: &[u8]) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(data).expect("zlib write");
+    encoder.finish().expect("zlib finish")
+}
+
+fn png_chunk(kind: [u8; 4], data: &[u8]) -> Vec<u8> {
+    let len = u32::try_from(data.len()).expect("chunk length");
+    let mut crc = flate2::Crc::new();
+    crc.update(&kind);
+    crc.update(data);
+    [
+        &len.to_be_bytes()[..],
+        &kind,
+        data,
+        &crc.sum().to_be_bytes(),
+    ]
+    .concat()
+}
+
+fn png_text(kind: [u8; 4], key: &[u8], body: &[u8], compressed: bool) -> Vec<u8> {
+    let payload = if compressed {
+        zlib(body)
+    } else {
+        body.to_vec()
+    };
+    let data = if &kind == b"tEXt" {
+        [key, &[0], &payload].concat()
+    } else if &kind == b"zTXt" {
+        [key, &[0, 0], &payload].concat()
+    } else {
+        [key, &[0, u8::from(compressed), 0, 0, 0], &payload].concat()
+    };
+    png_chunk(kind, &data)
+}
+
+fn raw_profile(exif: &[u8]) -> Vec<u8> {
+    let hex: String = exif.iter().map(|b| format!("{b:02x}")).collect();
+    let mut out = format!("\nexif\n{:8}\n", exif.len());
+    for line in hex.as_bytes().chunks(72) {
+        out.push_str(std::str::from_utf8(line).expect("hex"));
+        out.push('\n');
+    }
+    out.into_bytes()
+}
+
+fn png_with(chunks: &[u8], after_idat: bool) -> Vec<u8> {
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgb8(red_blue_image())
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .expect("png");
+    let marker: &[u8; 4] = if after_idat { b"IEND" } else { b"IDAT" };
+    let at = png.windows(4).rposition(|w| w == marker).expect("chunk") - 4;
+    [&png[..at], chunks, &png[at..]].concat()
+}
+
+fn webp_with_chunks(chunks: &[([u8; 4], &[u8])]) -> Vec<u8> {
+    let riff = |fourcc: [u8; 4], payload: &[u8]| {
+        let len = u32::try_from(payload.len()).expect("len");
+        let pad: &[u8] = if payload.len() & 1 == 1 { &[0] } else { &[] };
+        [&fourcc[..], &len.to_le_bytes(), payload, pad].concat()
+    };
+    let mut base = Vec::new();
+    image::DynamicImage::ImageRgb8(red_blue_image())
+        .write_to(
+            &mut std::io::Cursor::new(&mut base),
+            image::ImageFormat::WebP,
+        )
+        .expect("webp");
+    let has_exif = chunks.iter().any(|(k, _)| k == b"EXIF");
+    let has_xmp = chunks.iter().any(|(k, _)| k == b"XMP ");
+    let flags = (u8::from(has_exif) << 3) | (u8::from(has_xmp) << 2);
+    let mut body = [
+        &b"WEBP"[..],
+        &riff(*b"VP8X", &[flags, 0, 0, 0, 3, 0, 0, 1, 0, 0]),
+        &base[12..],
+    ]
+    .concat();
+    for &(kind, payload) in chunks {
+        body.extend_from_slice(&riff(kind, payload));
+    }
+    let size = u32::try_from(body.len()).expect("size");
+    [&b"RIFF"[..], &size.to_le_bytes(), &body].concat()
+}
+
+fn webp_with(exif: Option<&[u8]>, xmp: Option<&[u8]>) -> Vec<u8> {
+    let mut chunks = Vec::new();
+    if let Some(exif) = exif {
+        chunks.push((*b"EXIF", exif));
+    }
+    if let Some(xmp) = xmp {
+        chunks.push((*b"XMP ", xmp));
+    }
+    webp_with_chunks(&chunks)
+}
+
+fn assert_oriented(label: &str, bytes: &[u8], expected: image::metadata::Orientation) {
+    let (size, orientation) = encoded_image_size(bytes, None).expect(label);
+    let dims = if orientation_swaps_axes(expected) {
+        (2, 4)
+    } else {
+        (4, 2)
+    };
+    assert_eq!(orientation, expected, "{label}: header orientation");
+    assert_eq!((size.width, size.height), dims, "{label}: header size");
+    for header_orientation in [Some(orientation), None] {
+        let img = decode_frame_bytes(
+            bytes,
+            None,
+            TransparencyPolicy::KeepAlpha,
+            header_orientation,
+        )
+        .expect(label);
+        assert_eq!(img.dimensions(), dims, "{label}: decoded size");
+        if expected == image::metadata::Orientation::Rotate90 {
+            assert!(
+                is_red(img.get_pixel(0, 0)) && is_blue(img.get_pixel(0, 3)),
+                "{label}"
+            );
+        } else if expected == image::metadata::Orientation::NoTransforms {
+            assert!(
+                is_red(img.get_pixel(0, 0)) && is_blue(img.get_pixel(3, 0)),
+                "{label}"
+            );
+        }
+    }
+}
+
+#[test]
+fn png_jpeg_and_webp_read_trailing_exif_legacy_text_and_xmp_orientation() {
+    use image::metadata::Orientation::{NoTransforms, Rotate180, Rotate90};
+
+    let tiff0 = tiff_entry([0x12, 0x01], 3, 1, [0, 0, 0, 0]);
+    let tiff1 = tiff_entry([0x12, 0x01], 3, 1, [1, 0, 0, 0]);
+    let tiff3 = tiff_entry([0x12, 0x01], 3, 1, [3, 0, 0, 0]);
+    let tiff6 = tiff_entry([0x12, 0x01], 3, 1, [6, 0, 0, 0]);
+    let tiff9 = tiff_entry([0x12, 0x01], 3, 1, [9, 0, 0, 0]);
+    let tiff9_be = [
+        &b"MM\0*\0\0\0\x08\0\x01"[..],
+        &[
+            0x01, 0x12, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 9, 0, 0,
+        ],
+        &[0; 4],
+    ]
+    .concat();
+    let corrupt_crc = |mut chunk: Vec<u8>| {
+        if let Some(last) = chunk.last_mut() {
+            *last ^= 0x01;
+        }
+        chunk
+    };
+    let make = tiff_entry([0x0F, 0x01], 2, 2, *b"A\0\0\0");
+    let pre = |t: &[u8]| [&b"Exif\0\0"[..], t].concat();
+    let prof6 = raw_profile(&pre(&tiff6));
+    let prof6_up: Vec<u8> = raw_profile(&tiff6)
+        .into_iter()
+        .map(|b| b.to_ascii_uppercase())
+        .collect();
+    let attr = br#"<rdf:Description tiff:Orientation="6"/>"#;
+    let elem = b"<rdf:Description><tiff:Orientation>6</tiff:Orientation></rdf:Description>";
+    let xmp3 = br#"<rdf:Description tiff:Orientation="3"/>"#;
+
+    let tagged = jpeg_with_orientation(6);
+    let jpg = [&tagged[..2], &tagged[2 + EXIF_SEGMENT..]].concat();
+    let je = |t: &[u8]| segment(0xE1, &pre(t));
+    let jx = |x: &[u8]| segment(0xE1, &[&b"http://ns.adobe.com/xap/1.0/\0"[..], x].concat());
+    let rk = b"Raw profile type exif";
+    let xk = b"XML:com.adobe.xmp";
+    let pre_p = |c: &[u8]| png_with(c, false);
+    let post = |c: &[u8]| png_with(c, true);
+    let exif_c = |t: &[u8]| png_chunk(*b"eXIf", t);
+    let zraw = |t: &[u8]| png_text(*b"zTXt", rk, &raw_profile(&pre(t)), true);
+    let ixmp = |x: &[u8]| png_text(*b"iTXt", xk, x, false);
+
+    for (label, bytes, expected) in [
+        ("PNG eXIf before IDAT", pre_p(&exif_c(&tiff6)), Rotate90),
+        ("PNG eXIf after IDAT", post(&exif_c(&tiff6)), Rotate90),
+        ("PNG zTXt raw before IDAT", pre_p(&zraw(&tiff6)), Rotate90),
+        ("PNG zTXt raw after IDAT", post(&zraw(&tiff6)), Rotate90),
+        (
+            "PNG tEXt raw",
+            post(&png_text(*b"tEXt", rk, &prof6, false)),
+            Rotate90,
+        ),
+        (
+            "PNG tEXt bare upper",
+            post(&png_text(*b"tEXt", rk, &prof6_up, false)),
+            Rotate90,
+        ),
+        (
+            "PNG iTXt z raw",
+            post(&png_text(*b"iTXt", rk, &prof6, true)),
+            Rotate90,
+        ),
+        ("PNG iTXt XMP before IDAT", pre_p(&ixmp(attr)), Rotate90),
+        ("PNG iTXt XMP after IDAT", post(&ixmp(attr)), Rotate90),
+        (
+            "PNG iTXt z XMP",
+            post(&png_text(*b"iTXt", xk, elem, true)),
+            Rotate90,
+        ),
+        (
+            "PNG tEXt XMP",
+            post(&png_text(*b"tEXt", xk, elem, false)),
+            Rotate90,
+        ),
+        (
+            "PNG zTXt XMP",
+            post(&png_text(*b"zTXt", xk, attr, true)),
+            Rotate90,
+        ),
+        ("JPEG XMP attr", with_header(&jpg, &jx(attr)), Rotate90),
+        ("JPEG XMP elem", with_header(&jpg, &jx(elem)), Rotate90),
+        ("WebP EXIF raw", webp_with(Some(&tiff6), None), Rotate90),
+        (
+            "WebP EXIF pre",
+            webp_with(Some(&pre(&tiff6)), None),
+            Rotate90,
+        ),
+        ("WebP XMP attr", webp_with(None, Some(attr)), Rotate90),
+        ("WebP XMP elem", webp_with(None, Some(elem)), Rotate90),
+        (
+            "PNG eXIf=1 beats XMP",
+            post(&[exif_c(&tiff1), ixmp(attr)].concat()),
+            NoTransforms,
+        ),
+        (
+            "PNG raw=1 beats XMP",
+            post(&[zraw(&tiff1), ixmp(attr)].concat()),
+            NoTransforms,
+        ),
+        (
+            "JPEG EXIF=1 beats XMP",
+            with_header(&jpg, &[je(&tiff1), jx(attr)].concat()),
+            NoTransforms,
+        ),
+        (
+            "WebP EXIF=1 beats XMP",
+            webp_with(Some(&tiff1), Some(attr)),
+            NoTransforms,
+        ),
+        (
+            "PNG eXIf fallback XMP",
+            post(&[exif_c(&make), ixmp(attr)].concat()),
+            Rotate90,
+        ),
+        (
+            "PNG raw fallback XMP",
+            post(&[zraw(&make), ixmp(attr)].concat()),
+            Rotate90,
+        ),
+        (
+            "JPEG EXIF fallback XMP",
+            with_header(&jpg, &[je(&make), jx(attr)].concat()),
+            Rotate90,
+        ),
+        (
+            "WebP EXIF fallback XMP",
+            webp_with(Some(&make), Some(attr)),
+            Rotate90,
+        ),
+        (
+            "PNG eXIf hides raw",
+            post(&[exif_c(&make), zraw(&tiff6)].concat()),
+            NoTransforms,
+        ),
+        (
+            "PNG last eXIf wins",
+            post(&[exif_c(&tiff6), exif_c(&tiff3)].concat()),
+            Rotate180,
+        ),
+        (
+            "PNG last XMP wins",
+            post(&[ixmp(attr), ixmp(xmp3)].concat()),
+            Rotate180,
+        ),
+        (
+            "PNG eXIf=0 blocks XMP",
+            post(&[exif_c(&tiff0), ixmp(attr)].concat()),
+            NoTransforms,
+        ),
+        (
+            "PNG eXIf=9 BE blocks XMP",
+            post(&[exif_c(&tiff9_be), ixmp(attr)].concat()),
+            NoTransforms,
+        ),
+        (
+            "PNG raw=9 blocks XMP",
+            post(&[zraw(&tiff9), ixmp(attr)].concat()),
+            NoTransforms,
+        ),
+        (
+            "JPEG EXIF=9 blocks XMP",
+            with_header(&jpg, &[je(&tiff9), jx(attr)].concat()),
+            NoTransforms,
+        ),
+        (
+            "WebP EXIF=9 blocks XMP",
+            webp_with(Some(&tiff9), Some(attr)),
+            NoTransforms,
+        ),
+        (
+            "PNG bad-CRC eXIf skipped",
+            pre_p(&corrupt_crc(exif_c(&tiff6))),
+            NoTransforms,
+        ),
+        (
+            "PNG bad-CRC XMP skipped",
+            post(&corrupt_crc(ixmp(attr))),
+            NoTransforms,
+        ),
+        (
+            "WebP first EXIF wins",
+            webp_with_chunks(&[(*b"EXIF", &tiff6), (*b"EXIF", &tiff3)]),
+            Rotate90,
+        ),
+        (
+            "WebP first EXIF beats later tagless EXIF",
+            webp_with_chunks(&[(*b"EXIF", &tiff6), (*b"EXIF", &make), (*b"XMP ", xmp3)]),
+            Rotate90,
+        ),
+        (
+            "WebP first XMP wins",
+            webp_with_chunks(&[(*b"XMP ", attr), (*b"XMP ", xmp3)]),
+            Rotate90,
+        ),
+    ] {
+        assert_oriented(label, &bytes, expected);
+    }
+
+    for tag in 1_u8..=8 {
+        let expected = image::metadata::Orientation::from_exif(tag).expect("1..=8");
+        for xmp in [
+            format!(r#"<rdf:Description tiff:Orientation="{tag}"/>"#),
+            format!("<rdf:Description tiff:Orientation='{tag}'/>"),
+            format!("<tiff:Orientation>{tag}</tiff:Orientation>"),
+        ] {
+            let png = post(&ixmp(xmp.as_bytes()));
+            assert_eq!(encoded_image_size(&png, None).expect("size").1, expected);
+        }
+    }
+
+    for xmp in [
+        &br#"<rdf:Description tiff:Orientation="0"/>"#[..],
+        br#"<rdf:Description tiff:Orientation="9"/>"#,
+        br#"<rdf:Description tiff:Orientation="60"/>"#,
+        br#"<rdf:Description xtiff:Orientation="6"/>"#,
+        b"</tiff:Orientation>6<x>",
+        b"<tiff:Orientation>60</tiff:Orientation>",
+        br#"<rdf:Description tiff:Orientation="9"/><tiff:Orientation>6</tiff:Orientation>"#,
+    ] {
+        assert_oriented("invalid XMP", &post(&ixmp(xmp)), NoTransforms);
+    }
+    for profile in [&b"no newlines"[..], b"\nexif\n32\nzzzz", b"\nexif\n32\n457"] {
+        let png = post(&png_text(*b"tEXt", rk, profile, false));
+        assert_oriented("invalid raw profile", &png, NoTransforms);
+    }
+    let mut bomb = vec![b' '; 1024 * 1024 + 64];
+    bomb.extend_from_slice(attr);
+    for bad in [
+        post(&png_chunk(*b"zTXt", b"Raw profile type exif\0\0bad zlib")),
+        post(&png_chunk(
+            *b"iTXt",
+            b"XML:com.adobe.xmp\0\x01\0\0\0bad zlib",
+        )),
+        post(&png_text(*b"iTXt", xk, &bomb, true)),
+    ] {
+        assert_oriented("invalid compressed chunk", &bad, NoTransforms);
+    }
+}
