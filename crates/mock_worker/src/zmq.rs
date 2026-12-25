@@ -4232,27 +4232,53 @@ mod tests {
             "aborted short-circuit prefill left OpenRequests"
         );
 
-        pf_rank.add("pf-retry", &prompt, 1).await;
-        pf_rank.abort(&["pf-retry"]).await;
-        let retried = pf_rank.finish_sentinel("pf-retry", &prompt).await;
+        let pf_retry_index = 4_368;
+        let pf_retry_name = format!("zmq:{pf_retry_index}");
+        let mut pf_retry_cfg = test_config();
+        pf_retry_cfg.realistic = false;
+        pf_retry_cfg.role = Some(Role::Prefill);
+        pf_retry_cfg.zmq_step_ms = 120;
+        let mut pf_retry_rank = RawRank::start(pf_retry_cfg, pf_retry_index).await;
+        stated_load::replace(
+            &pf_retry_name,
+            Some(serde_json::json!({"token_usage": 0.5})),
+        )
+        .expect("statement")
+        .expect("rank known");
+        pf_retry_rank.add("pf-retry", &prompt, 1).await;
+        pf_retry_rank.abort(&["pf-retry"]).await;
+        let retried = pf_retry_rank.finish_sentinel("pf-retry", &prompt).await;
         assert_only_id(&retried, "pf-retry", "same-id retry after abort");
         assert_eq!(
             retried[0].load.expect("stated load").num_running,
             1,
             "prior abort must not erase same-id retry from OpenRequests"
         );
-        let after_retry = pf_rank.finish_sentinel("pf-after-retry", &prompt).await;
-        assert_only_id(
-            &after_retry,
-            "pf-after-retry",
-            "no second pf-retry terminal",
+        let after_retry = pf_retry_rank
+            .finish_sentinel("pf-after-retry", &prompt)
+            .await;
+        let mut extra_retry_stops = 0usize;
+        for batch in &after_retry {
+            for output in &batch.outputs {
+                match output.request_id.as_str() {
+                    "pf-after-retry" => {}
+                    "pf-retry" => {
+                        assert_eq!(output.finish_reason, Some(EngineCoreFinishReason::Stop));
+                        extra_retry_stops += 1;
+                    }
+                    other => panic!("unexpected output after pf-retry: {other:?}"),
+                }
+            }
+        }
+        assert!(
+            extra_retry_stops <= 1,
+            "at most one extra Stop if first pf-retry beat abort before retry: {extra_retry_stops}"
         );
 
         let err_index = 4_364;
         let err_name = format!("zmq:{err_index}");
         let mut err_cfg = test_config();
         err_cfg.realistic = false;
-        err_cfg.zmq_add_delay_ms = 20;
         err_cfg.zmq_step_ms = 120;
         let mut err_rank = RawRank::start(err_cfg, err_index).await;
         stated_load::replace(&err_name, Some(serde_json::json!({"token_usage": 0.5})))
@@ -4276,9 +4302,22 @@ mod tests {
             "aborted script error left OpenRequests"
         );
 
-        script::enqueue(&err_name, vec![unencodable()]).expect("rank");
-        err_rank.add("err-kept", &prompt, 1).await;
-        let kept = err_rank.recv_batch().await;
+        let err_kept_index = 4_367;
+        let err_kept_name = format!("zmq:{err_kept_index}");
+        let mut err_kept_cfg = test_config();
+        err_kept_cfg.realistic = false;
+        err_kept_cfg.zmq_add_delay_ms = 20;
+        err_kept_cfg.zmq_step_ms = 120;
+        let mut err_kept_rank = RawRank::start(err_kept_cfg, err_kept_index).await;
+        stated_load::replace(
+            &err_kept_name,
+            Some(serde_json::json!({"token_usage": 0.5})),
+        )
+        .expect("statement")
+        .expect("rank known");
+        script::enqueue(&err_kept_name, vec![unencodable()]).expect("rank");
+        err_kept_rank.add("err-kept", &prompt, 1).await;
+        let kept = err_kept_rank.recv_batch().await;
         assert_eq!(kept.outputs.len(), 1);
         assert_eq!(kept.outputs[0].request_id.as_str(), "err-kept");
         assert_eq!(
@@ -4471,6 +4510,78 @@ mod tests {
             gate.live.by_seq.is_empty() && gate.live.by_id.is_empty(),
             "retry seq 4 retired on its terminal"
         );
+
+        // Manually stepped same-id retry: abort precedes delivery, so take_step emits exactly one
+        // Stop terminal with open count 1 and leaves the queue and live maps empty.
+        let stepped_open = OpenRequests::of(true);
+        let (step_tx, step_rx) = mpsc::unbounded_channel();
+        let mut stepped = OutputGate::new(
+            step_rx,
+            Some(Duration::from_millis(10)),
+            stepped_open.clone(),
+        );
+        let _ = step_tx.send(Control::Admit {
+            seq: 1,
+            request_id: "pf-retry".into(),
+            lands: Some(now),
+        });
+        assert!(stepped
+            .accept(
+                OutMsg::Forwarded {
+                    seq: 1,
+                    message: terminal_batch(0, "pf-retry".into(), EngineCoreFinishReason::Stop),
+                },
+                None,
+            )
+            .is_none());
+        let _ = step_tx.send(Control::Abort {
+            request_id: "pf-retry".into(),
+        });
+        let _ = step_tx.send(Control::Admit {
+            seq: 2,
+            request_id: "pf-retry".into(),
+            lands: Some(now),
+        });
+        assert!(stepped
+            .accept(
+                OutMsg::Forwarded {
+                    seq: 2,
+                    message: terminal_batch(0, "pf-retry".into(), EngineCoreFinishReason::Stop),
+                },
+                None,
+            )
+            .is_none());
+        assert!(stepped
+            .accept(
+                OutMsg::Forwarded {
+                    seq: 1,
+                    message: terminal_batch(0, "pf-retry".into(), EngineCoreFinishReason::Stop),
+                },
+                None,
+            )
+            .is_none());
+        let count_on_step = std::cell::Cell::new(0usize);
+        let (first, _) = stepped
+            .take_step(&|msg| {
+                count_on_step.set(stepped_open.count());
+                if let Some(done) = msg
+                    .as_request_batch()
+                    .and_then(|b| b.finished_requests.as_ref())
+                {
+                    stepped_open.end(done);
+                }
+            })
+            .expect("retry produces one stepped terminal");
+        let first_batch = first.as_request_batch().expect("request batch");
+        assert_eq!(requests(first_batch), ["pf-retry"]);
+        assert_eq!(
+            first_batch.outputs[0].finish_reason,
+            Some(EngineCoreFinishReason::Stop)
+        );
+        assert_eq!(count_on_step.get(), 1, "retry counted as open on its step");
+        assert_eq!(stepped_open.count(), 0);
+        assert!(stepped.take_step(&|_| {}).is_none(), "no second terminal");
+        assert!(stepped.live.by_seq.is_empty() && stepped.live.by_id.is_empty());
     }
 
     #[test]
