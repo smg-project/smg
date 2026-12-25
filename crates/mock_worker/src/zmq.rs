@@ -4259,16 +4259,29 @@ mod tests {
             .await;
         let mut extra_retry_stops = 0usize;
         for batch in &after_retry {
+            let mut batch_stops = Vec::new();
             for output in &batch.outputs {
+                assert_eq!(output.finish_reason, Some(EngineCoreFinishReason::Stop));
                 match output.request_id.as_str() {
-                    "pf-after-retry" => {}
+                    "pf-after-retry" => batch_stops.push("pf-after-retry"),
                     "pf-retry" => {
-                        assert_eq!(output.finish_reason, Some(EngineCoreFinishReason::Stop));
                         extra_retry_stops += 1;
+                        batch_stops.push("pf-retry");
                     }
                     other => panic!("unexpected output after pf-retry: {other:?}"),
                 }
             }
+            batch_stops.sort_unstable();
+            let mut finished: Vec<&str> = batch
+                .finished_request_ids
+                .iter()
+                .map(|f| f.as_str())
+                .collect();
+            finished.sort_unstable();
+            assert_eq!(
+                finished, batch_stops,
+                "finished_request_ids must match Stop outputs in each batch"
+            );
         }
         assert!(
             extra_retry_stops <= 1,
