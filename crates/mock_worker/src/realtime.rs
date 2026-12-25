@@ -475,6 +475,7 @@ async fn run_session(
         let deadline_ms = if !opened {
             (caps.limits.setup_timeout_ms > 0).then_some(caps.limits.setup_timeout_ms)
         } else if pending.is_empty() {
+            // Only committed utterances suspend idle timeout; uncommitted audio still expires.
             (caps.limits.idle_timeout_ms > 0).then_some(caps.limits.idle_timeout_ms)
         } else {
             None
@@ -1044,7 +1045,7 @@ async fn run_session(
                 if !out
                     .send(server_frame::Payload::Cleared(UtteranceCleared {
                         utterance_generation: clear.utterance_generation,
-                        next_generation: next,
+                        next_generation: active_gen,
                         discarded_samples: discarded,
                     }))
                     .await

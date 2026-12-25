@@ -223,7 +223,7 @@ message SessionLimits {
   uint32 max_utterance_duration_ms = 5;
   // Maximum time to receive OpenSession after stream creation in milliseconds.
   uint32 setup_timeout_ms = 6;
-  // Maximum idle time between client frames while no utterance is active.
+  // Maximum idle time between client frames while no committed utterance is pending.
   uint32 idle_timeout_ms = 7;
   // Model context window in tokens (0 = unspecified); caps long resumable runs.
   uint32 max_context_tokens = 8;

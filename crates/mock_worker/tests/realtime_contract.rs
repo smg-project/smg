@@ -1640,3 +1640,88 @@ async fn client_rejects_default_open_ack_and_sticks_failed_after_seq_violation()
         assert_eq!(second_err.message(), first_err.message());
     }
 }
+
+#[tokio::test]
+async fn clear_older_pending_generation_reports_active_next_generation_and_keeps_newer_commit() {
+    let gate1 = Arc::new(Notify::new());
+    let gate2 = Arc::new(Notify::new());
+    let mock =
+        MockRealtimeService::supported(MockRealtimeService::default_capabilities("vllm", MODEL, 1))
+            .with_script_for_generation(
+                1,
+                UtteranceScript {
+                    release_gate: Some(Arc::clone(&gate1)),
+                    final_text: "dropped".to_string(),
+                    ..Default::default()
+                },
+            )
+            .with_script_for_generation(
+                2,
+                UtteranceScript {
+                    release_gate: Some(Arc::clone(&gate2)),
+                    final_text: "kept".to_string(),
+                    ..Default::default()
+                },
+            )
+            .with_script_for_generation(
+                3,
+                UtteranceScript {
+                    final_text: "third".to_string(),
+                    ..Default::default()
+                },
+            );
+    let (addr, _stop) = spawn_mock_worker(SchedulerWire::Vllm, Some(mock)).await;
+    let client = connect_rt(addr).await;
+
+    let RealtimeOpenOutcome::Opened { mut session, .. } = client
+        .open_session(open_req("clear-older", false), 8)
+        .await
+        .unwrap()
+    else {
+        panic!("expected open");
+    };
+    let chunk = Bytes::from(vec![0u8; 640]);
+    session.sender.append(1, chunk.clone(), 0).await.unwrap();
+    session.sender.commit(1, "i1", 320).await.unwrap();
+    let _ = session.receiver.next_frame().await.unwrap().unwrap(); // Committed(1)
+
+    session.sender.append(2, chunk.clone(), 0).await.unwrap();
+    session.sender.commit(2, "i2", 320).await.unwrap();
+    let _ = session.receiver.next_frame().await.unwrap().unwrap(); // Committed(2); active_gen == 3
+
+    session.sender.clear(1).await.unwrap();
+    let f = timeout(BOUND, session.receiver.next_frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(f.payload, Some(server_frame::Payload::Cleared(c)) if c.utterance_generation == 1 && c.next_generation == 3 && c.discarded_samples == 320),
+        "expected Cleared(gen=1, next=3, discarded=320), got {f:?}"
+    );
+
+    gate1.notify_one();
+    gate2.notify_one();
+    let f = timeout(BOUND, session.receiver.next_frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(&f.payload, Some(server_frame::Payload::Final(fin)) if fin.utterance_generation == 2 && fin.text == "kept"),
+        "expected Final(gen=2), got {f:?}"
+    );
+
+    session.sender.append(3, chunk, 0).await.unwrap();
+    session.sender.commit(3, "i3", 320).await.unwrap();
+    let _ = session.receiver.next_frame().await.unwrap().unwrap(); // Committed(3)
+    let f = timeout(BOUND, session.receiver.next_frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(&f.payload, Some(server_frame::Payload::Final(fin)) if fin.utterance_generation == 3 && fin.text == "third"),
+        "expected Final(gen=3), got {f:?}"
+    );
+}

@@ -348,7 +348,13 @@ where
             };
             match first {
                 FirstElem::Token(head) => {
-                    let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0) + 1);
+                    const MAX_PREALLOC_TOKENS: usize = 4096;
+                    let cap = seq
+                        .size_hint()
+                        .unwrap_or(0)
+                        .saturating_add(1)
+                        .min(MAX_PREALLOC_TOKENS);
+                    let mut out = Vec::with_capacity(cap);
                     out.push(head);
                     while let Some(token) = seq.next_element::<u32>()? {
                         out.push(token);
@@ -498,6 +504,7 @@ mod tests {
             Some(vec![]),
             Some(vec![0]),
             Some(vec![10, 99, 151_676]),
+            Some((0..5000).collect()),
         ] {
             let req = EngineCoreRequest {
                 request_id: "r1".to_string(),
@@ -510,6 +517,27 @@ mod tests {
                 assert_eq!(decoded, req, "layout={layout:?}");
             }
         }
+    }
+
+    #[test]
+    fn prompt_token_ids_rejects_oversized_untrusted_length_headers() {
+        // 21-tuple, empty request_id, array32 claiming 0xffffffff tokens with only 1 present.
+        let truncated_list = hex("dc0015a0ddffffffff01");
+        assert!(decode_msgpack::<EngineCoreRequest>(&truncated_list).is_err());
+
+        // 21-tuple, empty request_id, ("<i4", [u64::MAX], ext(3, b"")) overflows len * 4.
+        let overflow_array = hex("dc0015a093a33c693491cfffffffffffffffffc70003");
+        let err = decode_msgpack::<EngineCoreRequest>(&overflow_array)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("overflow"), "{err}");
+
+        // 21-tuple, empty request_id, ("<i4", [0x0100_0000], ext(3, b"")) mismatches byte length.
+        let mismatch_array = hex("dc0015a093a33c693491ce01000000c70003");
+        let err = decode_msgpack::<EngineCoreRequest>(&mismatch_array)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("does not match shape"), "{err}");
     }
 
     #[test]
