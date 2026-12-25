@@ -149,7 +149,7 @@ async fn python_signature_enables_native_assistant_continuation() {
     use crate::{
         chat_template::ChatTemplateState,
         encoders::TemplateAnswers,
-        traits::{MediaHandling, ToolCallArgumentsPolicies},
+        traits::{MediaHandling, ToolCallArgumentsPolicy},
     };
 
     let renderer = PythonChatRenderer::load_with_script(Path::new("."), CHILD, TIMING)
@@ -163,7 +163,7 @@ async fn python_signature_enables_native_assistant_continuation() {
     };
     let capabilities = answers.renderer_capabilities(
         MediaHandling::Preprocess,
-        ToolCallArgumentsPolicies::default(),
+        ToolCallArgumentsPolicy::default(),
     );
     assert!(capabilities.native_assistant_continuation);
 }

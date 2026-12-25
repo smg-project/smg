@@ -2350,9 +2350,7 @@ const NATIVE_CONTINUATION: RendererCapabilities = RendererCapabilities {
     thinking_mode_words: false,
     native_assistant_continuation: true,
     raw_tool_call_arguments: false,
-    tool_call_arguments_policies: llm_tokenizer::traits::ToolCallArgumentsPolicies::uniform(
-        ToolCallArgumentsPolicy::StrictJson,
-    ),
+    tool_call_arguments_policy: ToolCallArgumentsPolicy::StrictJson,
     leading_system_only: false,
     json_requires_separate_reasoning: false,
     json_requires_empty_assistant_prefix: false,
@@ -2363,9 +2361,7 @@ const RAW_ARGUMENTS: RendererCapabilities = RendererCapabilities {
     thinking_mode_words: false,
     native_assistant_continuation: false,
     raw_tool_call_arguments: true,
-    tool_call_arguments_policies: llm_tokenizer::traits::ToolCallArgumentsPolicies::uniform(
-        ToolCallArgumentsPolicy::StrictJson,
-    ),
+    tool_call_arguments_policy: ToolCallArgumentsPolicy::StrictJson,
     leading_system_only: false,
     json_requires_separate_reasoning: false,
     json_requires_empty_assistant_prefix: false,

@@ -13,7 +13,7 @@ use crate::{
         render_instant, ChatTemplateContentFormat, ChatTemplateParams, ChatTemplateState,
     },
     encoders::glm53,
-    traits::{MediaHandling, SpecialTokens, ToolCallArgumentsPolicies, ToolCallArgumentsPolicy},
+    traits::{MediaHandling, SpecialTokens},
 };
 
 /// Presence identifies the GLM text or vision checkpoint family. Media reminders
@@ -71,104 +71,6 @@ impl Checkpoint {
             MediaHandling::Preprocess
         }
     }
-
-    /// Enable the GLM object fallback per `(tools, add_generation_prompt)` mode
-    /// when the native GLM renderer is active or that mode's template requires
-    /// mapping arguments.
-    pub(super) fn tool_call_arguments_policies(
-        template: &ChatTemplateState,
-        special_tokens: &SpecialTokens,
-        native: bool,
-    ) -> ToolCallArgumentsPolicies {
-        if native {
-            return ToolCallArgumentsPolicies::uniform(ToolCallArgumentsPolicy::GlmObjectFallback);
-        }
-        if !template.has_jinja() {
-            return ToolCallArgumentsPolicies::default();
-        }
-        let one_tool = [serde_json::json!({"type": "function", "function": {
-            "name": "probe", "description": "A probe.",
-            "parameters": {"type": "object", "properties": {"probe": {"type": "string"}}}
-        }})];
-        let probe_for = |tools: Option<&[serde_json::Value]>| {
-            let mut mode = [ToolCallArgumentsPolicy::StrictJson; 2];
-            for add_generation_prompt in [false, true] {
-                if requires_object_tool_arguments(
-                    template,
-                    special_tokens,
-                    tools,
-                    add_generation_prompt,
-                ) {
-                    mode[add_generation_prompt as usize] =
-                        ToolCallArgumentsPolicy::GlmObjectFallback;
-                }
-            }
-            mode
-        };
-        ToolCallArgumentsPolicies::new(
-            probe_for(None),
-            probe_for(Some(&[][..])),
-            probe_for(Some(&one_tool[..])),
-        )
-    }
-}
-
-fn requires_object_tool_arguments(
-    template: &ChatTemplateState,
-    special_tokens: &SpecialTokens,
-    tools: Option<&[serde_json::Value]>,
-    add_generation_prompt: bool,
-) -> bool {
-    let (text_content, empty_content) = match template.content_format_for_tools(tools.is_some()) {
-        ChatTemplateContentFormat::OpenAI => (
-            serde_json::json!([{"type": "text", "text": "probe"}]),
-            serde_json::json!([]),
-        ),
-        ChatTemplateContentFormat::String => (serde_json::json!("probe"), serde_json::json!("")),
-    };
-    let messages_with = |leading_system: bool, arguments: serde_json::Value| {
-        let mut messages = Vec::with_capacity(if leading_system { 4 } else { 3 });
-        if leading_system {
-            messages.push(serde_json::json!({"role": "system", "content": text_content}));
-        }
-        messages.extend([
-            serde_json::json!({"role": "user", "content": text_content}),
-            serde_json::json!({
-                "role": "assistant",
-                "content": empty_content,
-                "tool_calls": [{
-                    "id": "call_0",
-                    "type": "function",
-                    "function": {"name": "probe", "arguments": arguments},
-                }]
-            }),
-            serde_json::json!({
-                "role": "tool",
-                "tool_call_id": "call_0",
-                "content": text_content,
-            }),
-        ]);
-        messages
-    };
-    let now = render_instant();
-    let params = || ChatTemplateParams {
-        add_generation_prompt,
-        tools,
-        special_tokens: Some(special_tokens),
-        now: Some(now),
-        ..Default::default()
-    };
-    for leading_system in [false, true] {
-        let object_messages = messages_with(leading_system, serde_json::json!({"probe": "probe"}));
-        if template.apply(&object_messages, params()).is_err() {
-            continue;
-        }
-        let string_messages = messages_with(leading_system, serde_json::json!("probe"));
-        if template.apply(&string_messages, params()).is_err() {
-            return true;
-        }
-    }
-    false
 }
 
 /// Compare actual renders with the official text substitution. No template
@@ -264,8 +166,7 @@ mod tests {
     use crate::{traits::Tokenizer, CacheConfig, CachedTokenizer, HuggingFaceTokenizer};
 
     const TEMPLATE: &str = include_str!("../../tests/fixtures/glm53/chat_template.jinja");
-    const TOJSON_TEMPLATE: &str = "{% for m in messages %}{% for tc in m.tool_calls | default([]) %}{{ tc.function.arguments | tojson }}{% endfor %}{% endfor %}";
-    const ITEMS_TEMPLATE: &str = "{% for m in messages %}{% for tc in m.tool_calls | default([]) %}{% for k, v in tc.function.arguments.items() %}{{ k }}={{ v }}{% endfor %}{% endfor %}{% endfor %}";
+    const FLASH: &str = include_str!("../../tests/fixtures/glm53/chat_template_flash.jinja");
 
     /// Load a minimal tokenizer with checkpoint metadata and the reference template.
     fn tokenizer(config: serde_json::Value) -> HuggingFaceTokenizer {
@@ -353,215 +254,110 @@ mod tests {
         }
     }
 
-    /// Tool-call argument policy requires both GLM checkpoint metadata and an active
-    /// template whose tool-call branch requires mapping arguments; cache wrappers forward it.
+    /// Tool-call argument fallback follows the native GLM renderer, refreshes on
+    /// `set_chat_template`, and is forwarded through cache wrappers.
     #[test]
-    fn tool_call_arguments_policy_requires_checkpoint_and_active_template() {
-        use ToolCallArgumentsPolicy::{GlmObjectFallback, StrictJson};
+    fn tool_call_arguments_policy_follows_native_glm_renderer() {
+        use crate::traits::ToolCallArgumentsPolicy::{GlmObjectFallback, StrictJson};
 
-        for (config, expected) in [
+        const TOJSON_TEMPLATE: &str = "{% for m in messages %}{% for tc in m.tool_calls | default([]) %}{{ tc.function.arguments | tojson }}{% endfor %}{% endfor %}";
+
+        for (config, source, expected) in [
             (
                 serde_json::json!({"model_type": "glm_moe_dsa", "architectures": ["GlmMoeDsaForCausalLM"]}),
+                TEMPLATE,
                 GlmObjectFallback,
             ),
             (
                 serde_json::json!({"model_type": "glm5_next", "architectures": ["Glm5NextForConditionalGeneration"], "text_config": {"model_type": "glm5_next_text"}}),
+                FLASH,
                 GlmObjectFallback,
             ),
             (
+                serde_json::json!({"model_type": "glm_moe_dsa", "architectures": ["GlmMoeDsaForCausalLM"]}),
+                FLASH,
+                StrictJson,
+            ),
+            (
+                serde_json::json!({"model_type": "glm5_next", "architectures": ["Glm5NextForConditionalGeneration"], "text_config": {"model_type": "glm5_next_text"}}),
+                TEMPLATE,
+                StrictJson,
+            ),
+            (
                 serde_json::json!({"model_type": "glm4v_moe", "architectures": ["Glm4vMoeForConditionalGeneration"], "text_config": {"model_type": "glm4v_moe_text"}}),
+                FLASH,
                 StrictJson,
             ),
             (
                 serde_json::json!({"model_type": "glm5_next", "architectures": ["GlmMoeDsaForCausalLM"]}),
+                TEMPLATE,
                 StrictJson,
             ),
             (
                 serde_json::json!({"model_type": "llama", "architectures": ["LlamaForCausalLM"], "_name_or_path": "glm-5.3"}),
+                TEMPLATE,
                 StrictJson,
             ),
-            (serde_json::json!({"model_type": "glm_moe_dsa"}), StrictJson),
+            (
+                serde_json::json!({"model_type": "glm_moe_dsa"}),
+                TEMPLATE,
+                StrictJson,
+            ),
             (
                 serde_json::json!({"model_type": "glm_moe_dsa", "architectures": ["OtherModel"]}),
+                TEMPLATE,
                 StrictJson,
             ),
-            (serde_json::json!({}), StrictJson),
+            (serde_json::json!({}), TEMPLATE, StrictJson),
         ] {
-            let expected_policies = ToolCallArgumentsPolicies::uniform(expected);
-            let mut tokenizer = tokenizer(config.clone());
+            let mut tokenizer = tokenizer_with_template(config.clone(), source);
             assert_eq!(
-                tokenizer
-                    .renderer_capabilities()
-                    .tool_call_arguments_policies,
-                expected_policies,
-                "initial policy should follow checkpoint and template for {config}"
+                tokenizer.renderer_capabilities().tool_call_arguments_policy,
+                expected,
+                "initial policy should follow native GLM renderer for {config}"
             );
             assert!(
                 tokenizer.set_chat_template("{{".into()).is_err(),
                 "invalid template syntax must be rejected"
             );
             assert_eq!(
-                tokenizer
-                    .renderer_capabilities()
-                    .tool_call_arguments_policies,
-                expected_policies,
+                tokenizer.renderer_capabilities().tool_call_arguments_policy,
+                expected,
                 "failed template replacement must preserve tool argument policy for {config}"
             );
+            let custom_comment = format!("{source}{{# custom #}}");
             for replacement in [
                 "{% for m in messages %}{{ m.content }}{% endfor %}",
                 TOJSON_TEMPLATE,
+                custom_comment.as_str(),
             ] {
                 tokenizer.set_chat_template(replacement.into()).unwrap();
                 assert_eq!(
-                    tokenizer.renderer_capabilities().tool_call_arguments_policies,
-                    ToolCallArgumentsPolicies::uniform(StrictJson),
-                    "custom template that accepts string arguments must use StrictJson for {config}"
+                    tokenizer.renderer_capabilities().tool_call_arguments_policy,
+                    StrictJson,
+                    "custom replacement template must use StrictJson for {config}"
                 );
             }
-            for replacement in [ITEMS_TEMPLATE, TEMPLATE] {
-                tokenizer.set_chat_template(replacement.into()).unwrap();
-                assert_eq!(
-                    tokenizer
-                        .renderer_capabilities()
-                        .tool_call_arguments_policies,
-                    expected_policies,
-                    "object-requiring template must restore checkpoint policy for {config}"
-                );
-            }
+            tokenizer.set_chat_template(source.into()).unwrap();
+            assert_eq!(
+                tokenizer.renderer_capabilities().tool_call_arguments_policy,
+                expected,
+                "restoring official template must restore tool argument policy for {config}"
+            );
             let cached =
                 CachedTokenizer::new(std::sync::Arc::new(tokenizer), CacheConfig::default());
             assert_eq!(
-                cached.renderer_capabilities().tool_call_arguments_policies,
-                expected_policies,
+                cached.renderer_capabilities().tool_call_arguments_policy,
+                expected,
                 "CachedTokenizer must forward tool argument policy for {config}"
             );
             let nested = CachedTokenizer::new(std::sync::Arc::new(cached), CacheConfig::default());
             assert_eq!(
-                nested.renderer_capabilities().tool_call_arguments_policies,
-                expected_policies,
+                nested.renderer_capabilities().tool_call_arguments_policy,
+                expected,
                 "nested CachedTokenizer must forward tool argument policy for {config}"
             );
         }
-    }
-
-    #[test]
-    fn tool_call_arguments_policies_scope_to_tools_generation_prompt_and_system_first() {
-        use ToolCallArgumentsPolicy::{GlmObjectFallback, StrictJson};
-
-        use crate::chat_template::ConfigChatTemplates;
-
-        let special_tokens = SpecialTokens::default();
-        let default_tojson_tool_use_items = ChatTemplateState::from_config(ConfigChatTemplates {
-            default: Some(TOJSON_TEMPLATE.to_string()),
-            tool_use: Some(ITEMS_TEMPLATE.to_string()),
-        })
-        .unwrap();
-        let policies = Checkpoint::tool_call_arguments_policies(
-            &default_tojson_tool_use_items,
-            &special_tokens,
-            false,
-        );
-        assert_eq!(
-            policies,
-            ToolCallArgumentsPolicies::new(
-                [StrictJson; 2],
-                [GlmObjectFallback; 2],
-                [GlmObjectFallback; 2],
-            )
-        );
-        assert_eq!(policies.resolve(None, false), StrictJson);
-        assert_eq!(policies.resolve(None, true), StrictJson);
-        assert_eq!(policies.resolve(Some(0), false), GlmObjectFallback);
-        assert_eq!(policies.resolve(Some(1), true), GlmObjectFallback);
-
-        let default_items_tool_use_tojson = ChatTemplateState::from_config(ConfigChatTemplates {
-            default: Some(ITEMS_TEMPLATE.to_string()),
-            tool_use: Some(TOJSON_TEMPLATE.to_string()),
-        })
-        .unwrap();
-        assert_eq!(
-            Checkpoint::tool_call_arguments_policies(
-                &default_items_tool_use_tojson,
-                &special_tokens,
-                false,
-            ),
-            ToolCallArgumentsPolicies::new(
-                [GlmObjectFallback; 2],
-                [StrictJson; 2],
-                [StrictJson; 2],
-            )
-        );
-
-        let nonempty_tools_only = ChatTemplateState::new(Some(format!(
-            "{{% if tools %}}{ITEMS_TEMPLATE}{{% else %}}{TOJSON_TEMPLATE}{{% endif %}}"
-        )))
-        .unwrap();
-        let nonempty_policies =
-            Checkpoint::tool_call_arguments_policies(&nonempty_tools_only, &special_tokens, false);
-        assert_eq!(
-            nonempty_policies,
-            ToolCallArgumentsPolicies::new(
-                [StrictJson; 2],
-                [StrictJson; 2],
-                [GlmObjectFallback; 2],
-            )
-        );
-        assert_eq!(nonempty_policies.resolve(None, true), StrictJson);
-        assert_eq!(nonempty_policies.resolve(Some(0), true), StrictJson);
-        assert_eq!(nonempty_policies.resolve(Some(1), true), GlmObjectFallback);
-
-        let gen_prompt_only = ChatTemplateState::new(Some(format!(
-            "{{% if add_generation_prompt %}}{ITEMS_TEMPLATE}{{% else %}}{TOJSON_TEMPLATE}{{% endif %}}"
-        )))
-        .unwrap();
-        let gen_policies =
-            Checkpoint::tool_call_arguments_policies(&gen_prompt_only, &special_tokens, false);
-        assert_eq!(
-            gen_policies,
-            ToolCallArgumentsPolicies::new(
-                [StrictJson, GlmObjectFallback],
-                [StrictJson, GlmObjectFallback],
-                [StrictJson, GlmObjectFallback],
-            )
-        );
-        assert_eq!(gen_policies.resolve(None, false), StrictJson);
-        assert_eq!(gen_policies.resolve(None, true), GlmObjectFallback);
-
-        let system_required_tool_use = ChatTemplateState::from_config(ConfigChatTemplates {
-            default: Some(TOJSON_TEMPLATE.to_string()),
-            tool_use: Some(format!(
-                "{{% if messages[0].role != 'system' %}}{{{{ raise_exception('system required') }}}}{{% endif %}}{ITEMS_TEMPLATE}"
-            )),
-        })
-        .unwrap();
-        assert_eq!(
-            Checkpoint::tool_call_arguments_policies(
-                &system_required_tool_use,
-                &special_tokens,
-                false,
-            ),
-            ToolCallArgumentsPolicies::new(
-                [StrictJson; 2],
-                [GlmObjectFallback; 2],
-                [GlmObjectFallback; 2],
-            )
-        );
-
-        let system_required_tojson = ChatTemplateState::from_config(ConfigChatTemplates {
-            default: Some(TOJSON_TEMPLATE.to_string()),
-            tool_use: Some(format!(
-                "{{% if messages[0].role != 'system' %}}{{{{ raise_exception('system required') }}}}{{% endif %}}{TOJSON_TEMPLATE}"
-            )),
-        })
-        .unwrap();
-        assert_eq!(
-            Checkpoint::tool_call_arguments_policies(
-                &system_required_tojson,
-                &special_tokens,
-                false,
-            ),
-            ToolCallArgumentsPolicies::uniform(StrictJson)
-        );
     }
 
     /// The probes ask about the bare `image` / `video` / `audio` parts a template
@@ -728,7 +524,6 @@ mod tests {
     #[test]
     fn native_renderer_requires_checkpoint_and_known_template_and_refreshes_on_override() {
         use super::super::Renderer;
-        const FLASH: &str = include_str!("../../tests/fixtures/glm53/chat_template_flash.jinja");
         for (config, source, expected) in [
             (
                 serde_json::json!({"model_type": "glm_moe_dsa", "architectures": ["GlmMoeDsaForCausalLM"]}),

@@ -62,7 +62,7 @@ use crate::{
         append_step_text, AppendedStep, ChatTemplateOutput, ControlSpan, DecodeStep, Decoder,
         EncodeJob, Encoder, Encoding, IncrementalDecoder, MediaHandling, PromptEncoding,
         RendererCapabilities, SpecialTokens, TokenIdType, Tokenizer as TokenizerTrait,
-        ToolCallArgumentsPolicies, ToolTurn,
+        ToolCallArgumentsPolicy, ToolTurn,
     },
     unigram::{UnigramEncoder, UnigramLoadError},
     word_cache::{LateBoundModel, Listing, LoadingTokenizer, ModelView, ReadBpe, TokenizerOf},
@@ -110,10 +110,9 @@ pub struct HuggingFaceTokenizer {
     eos_token_ids: Vec<TokenIdType>,
     /// Which renderer applies chat templates for this model.
     renderer: Renderer,
-    /// Checkpoint identity and template-scoped GLM policies resolved at bind time.
+    /// Checkpoint identity and template-scoped GLM media policy resolved at bind time.
     glm: Option<glm::Checkpoint>,
     media_handling: MediaHandling,
-    tool_call_arguments_policies: ToolCallArgumentsPolicies,
     /// Checkpoint identity of the V3 architecture family, resolved when the
     /// template is bound (see `deepseek_v31`).
     deepseek_v31: Option<deepseek_v31::Checkpoint>,
@@ -1828,15 +1827,6 @@ impl HuggingFaceTokenizer {
         let media_handling = glm.as_ref().map_or_else(Default::default, |checkpoint| {
             checkpoint.media_handling(&chat_template, &special_tokens)
         });
-        let tool_call_arguments_policies = if glm.is_some() {
-            glm::Checkpoint::tool_call_arguments_policies(
-                &chat_template,
-                &special_tokens,
-                matches!(renderer, Renderer::Glm53(_)),
-            )
-        } else {
-            ToolCallArgumentsPolicies::default()
-        };
         let deepseek_v31 = tokenizer_path
             .parent()
             .and_then(deepseek_v31::Checkpoint::load);
@@ -1936,7 +1926,6 @@ impl HuggingFaceTokenizer {
             chat_template,
             glm,
             media_handling,
-            tool_call_arguments_policies,
             deepseek_v31,
             tools_block,
             response_template,
@@ -2681,7 +2670,6 @@ impl HuggingFaceTokenizer {
             renderer: Renderer::Jinja,
             glm: None,
             media_handling: Default::default(),
-            tool_call_arguments_policies: Default::default(),
             deepseek_v31: None,
             tools_block: false,
             profile: None,
@@ -4645,8 +4633,13 @@ impl TokenizerTrait for HuggingFaceTokenizer {
     /// The profile's, or the Jinja template's with the media handling and
     /// tool-call argument policy resolved for this checkpoint.
     fn renderer_capabilities(&self) -> RendererCapabilities {
+        let tool_call_arguments_policy = if matches!(self.renderer, Renderer::Glm53(_)) {
+            ToolCallArgumentsPolicy::GlmObjectFallback
+        } else {
+            ToolCallArgumentsPolicy::StrictJson
+        };
         self.template_answers()
-            .renderer_capabilities(self.media_handling, self.tool_call_arguments_policies)
+            .renderer_capabilities(self.media_handling, tool_call_arguments_policy)
     }
 
     fn messages_thinking_overrides_effort(&self) -> bool {
@@ -4706,15 +4699,6 @@ impl TokenizerTrait for HuggingFaceTokenizer {
             .map_or_else(Default::default, |checkpoint| {
                 checkpoint.media_handling(&self.chat_template, &self.special_tokens)
             });
-        self.tool_call_arguments_policies = if self.glm.is_some() {
-            glm::Checkpoint::tool_call_arguments_policies(
-                &self.chat_template,
-                &self.special_tokens,
-                glm_renderer.is_some(),
-            )
-        } else {
-            ToolCallArgumentsPolicies::default()
-        };
         self.tools_block = self.deepseek_v31.is_some()
             && deepseek_v31::Checkpoint::renders_tools_block(&self.chat_template);
         Ok(())

@@ -2508,23 +2508,10 @@ fn prepare_chat_template(
         message_index_map,
     )?;
     let capabilities = tokenizer.renderer_capabilities();
-    let continues = request.continues_final_assistant();
-    let native_continuation = continues && capabilities.native_assistant_continuation;
-    let add_generation_prompt = if continues {
-        !native_continuation
-    } else {
-        request.adds_generation_prompt()
-    };
     // The Transformers contract gives renderers parsed objects for history
     // arguments. Some native renderers and Jinja templates read the raw string.
     if !capabilities.raw_tool_call_arguments {
-        process_tool_call_arguments(
-            &mut messages,
-            capabilities.tool_call_arguments_policies.resolve(
-                request.tools.as_deref().map(<[_]>::len),
-                add_generation_prompt,
-            ),
-        );
+        process_tool_call_arguments(&mut messages, capabilities.tool_call_arguments_policy);
     }
 
     // Supply the empty description where the selected template requires one.
@@ -2578,6 +2565,8 @@ fn prepare_chat_template(
 
     // A continued assistant turn stays in the conversation when the
     // renderer can keep it open. Otherwise append its text after the header.
+    let continues = request.continues_final_assistant();
+    let native_continuation = continues && capabilities.native_assistant_continuation;
     let assistant_prefix = if continues && !native_continuation {
         if let Some(map) = &mut split_index_map {
             map.pop();
@@ -2598,7 +2587,11 @@ fn prepare_chat_template(
         forced_calls: forced_calls.flatten(),
         kwargs,
         thinking: resolve_template_thinking(request, provider),
-        add_generation_prompt,
+        add_generation_prompt: if continues {
+            !native_continuation
+        } else {
+            request.adds_generation_prompt()
+        },
         continue_final_message: native_continuation,
         assistant_prefix,
     })
