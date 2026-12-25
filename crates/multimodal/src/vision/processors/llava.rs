@@ -7406,13 +7406,6 @@ mod tests {
                 run()
             };
 
-        let proc = LlavaNextProcessor::new();
-        let expect_placed = proc.takes_patch_formula(EncoderDtype::BFloat16);
-        assert_eq!(expect_placed, host_f32_formula_runs());
-        if !expect_placed {
-            return;
-        }
-
         let mut bad_proc = LlavaNextProcessor::new();
         bad_proc.image_grid_pinpoints = vec![(336, 537_600)];
         let bad_img = DynamicImage::ImageRgb8(gradient(64, 128, 3));
@@ -7432,6 +7425,17 @@ mod tests {
         .expect_err("oversized pinpoint must fail with ShapeError before any reservation");
         assert!(matches!(err_doubly_faulty, TransformError::ShapeError(_)));
         assert_eq!(err_doubly_faulty.to_string(), want_537600);
+
+        let proc = LlavaNextProcessor::new();
+        let expect_placed = proc.takes_patch_formula(EncoderDtype::BFloat16);
+        assert_eq!(expect_placed, host_f32_formula_runs());
+        if !expect_placed {
+            assert!(
+                proc.base.transforms.patch_formula.is_none(),
+                "without host AVX2, patch_formula must decline"
+            );
+            return;
+        }
 
         {
             let formula = proc.base.transforms.patch_formula.as_ref().unwrap();
@@ -7508,30 +7512,98 @@ mod tests {
         };
 
         let std_val = 1.0_f64 / 255.0;
-        let fma_levels: [[[u8; 4]; 256]; 3] = [std::array::from_fn(|b| {
+        let fma_table: [[f32; 256]; 3] = [std::array::from_fn(|b| {
             let rescaled = (b as f64 / 255.0) as f32;
             let centred = (f64::from(rescaled) - 0.5) as f32;
-            ((f64::from(centred) * 255.0) as f32).to_le_bytes()
+            (f64::from(centred) * 255.0) as f32
         }); 3];
-        if let Some(f32_formula) = F32PatchFormula::reproducing([0.5; 3], [std_val; 3], &fma_levels)
-        {
+        assert_eq!(
+            fma_table[0][128].to_bits(),
+            0x3f00_007f,
+            "FMA-only table byte 128 must carry 0x3f00_007f"
+        );
+        let fma_levels = fma_table.map(|ch| ch.map(f32::to_le_bytes));
+        let sep_slope = (2.0_f64.powi(-30) / std_val) as f32;
+        let sep_intercept = (-0.5_f64 / std_val) as f32;
+        let sep_levels: [[[u8; 4]; 256]; 3] =
+            [std::array::from_fn(|b| ((((b as u32) * 0x0101_0101) >> 2) + 1) as f32)
+                .map(|u| (u * sep_slope + sep_intercept).to_le_bytes()); 3];
+        assert_eq!(sep_levels[0][128], 0x3f00_0000_u32.to_le_bytes());
+
+        // `affine_dispatch!` runs runtime AVX2+FMA iff AVX2+FMA are detected without static AVX2.
+        let has_runtime_fma = host_f32_formula_runs() && {
+            #[cfg(target_arch = "x86_64")]
+            {
+                std::arch::is_x86_feature_detected!("fma") && !cfg!(target_feature = "avx2")
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                false
+            }
+        };
+        if has_runtime_fma {
+            let f32_formula = F32PatchFormula::reproducing([0.5; 3], [std_val; 3], &fma_levels)
+                .expect("runtime AVX2+FMA host must accept FMA-only f32 table");
             #[cfg(target_arch = "x86_64")]
             assert!(
                 f32_formula.mul_add_params().is_none(),
-                "mean=0.5 std=1/255 must be in the FMA-only mul_add_params refusal state"
+                "FMA-only f32 table must refuse mul_add_params"
             );
             #[cfg(not(target_arch = "x86_64"))]
             let _ = f32_formula;
+        } else {
+            assert!(
+                F32PatchFormula::reproducing([0.5; 3], [std_val; 3], &fma_levels).is_none(),
+                "static-AVX2 or non-FMA build must decline FMA-only f32 table"
+            );
+            if host_f32_formula_runs() {
+                let sep_formula = F32PatchFormula::reproducing([0.5; 3], [std_val; 3], &sep_levels)
+                    .expect("static-AVX2 / no-FMA AVX2 host must accept separate-rounding table");
+                #[cfg(target_arch = "x86_64")]
+                assert!(
+                    sep_formula.mul_add_params().is_some(),
+                    "separate-rounding table must accept mul_add_params"
+                );
+                #[cfg(not(target_arch = "x86_64"))]
+                let _ = sep_formula;
+            } else {
+                assert!(
+                    F32PatchFormula::reproducing([0.5; 3], [std_val; 3], &sep_levels).is_none(),
+                    "without host AVX2, separate-rounding f32 table must decline"
+                );
+            }
         }
 
-        let proc = LlavaNextProcessor::from_configs(
+        let mut proc = LlavaNextProcessor::from_configs(
             &serde_json::json!({}),
             &PreProcessorConfig::from_json(&format!(
                 r#"{{"crop_size":{{"height":336,"width":336}},"size":{{"shortest_edge":336}},"image_grid_pinpoints":[[336,672],[672,672]],"image_mean":[0.5,0.5,0.5],"image_std":[{std_val},{std_val},{std_val}],"resample":3}}"#
             ))
             .unwrap(),
         );
-        let expect_bf16_placed = proc.takes_patch_formula(EncoderDtype::BFloat16);
+        // Install the exact FMA-only table (`table[0][128] == 0x3f00_007f`) on the processor.
+        let fma_norm = PixelNorm {
+            scale: 1.0 / 255.0,
+            offset: [0.5; 3],
+            divisor: [std_val as f32; 3],
+            channel_block: 1,
+        };
+        proc.base.transforms.norm = fma_norm;
+        proc.base.transforms.table = fma_table;
+        proc.base.transforms.patch_formula = PatchFormula::of_table(&fma_table, &fma_norm);
+        let proc = proc.with_formula_side();
+        assert_eq!(
+            proc.base.transforms.table[0][128].to_bits(),
+            0x3f00_007f,
+            "processor fixture must carry FMA-only byte-128 level 0x3f00_007f"
+        );
+
+        let expect_bf16_placed = host_f32_formula_runs();
+        assert_eq!(
+            proc.takes_patch_formula(EncoderDtype::BFloat16),
+            expect_bf16_placed,
+            "placed bf16 road must follow host AVX2 support, not F32PatchFormula::mul_add_params"
+        );
         assert!(
             !proc.takes_patch_formula(EncoderDtype::Float32),
             "float32 must never enter placed bf16 patch formula road"
@@ -7541,7 +7613,9 @@ mod tests {
             ("overview_reuse_256", 256u32, 256u32, true),
             ("letterbox_640x480", 640, 480, false),
         ] {
-            let img = DynamicImage::ImageRgb8(gradient(w, h, (w + h) as usize));
+            let mut rgb = gradient(w, h, (w + h) as usize);
+            rgb.put_pixel(0, 0, Rgb([128, 128, 128]));
+            let img = DynamicImage::ImageRgb8(rgb);
             for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
                 let _ = take_wire_road_counts();
                 let bc_before = patch_grid_probe::f32_broadcast_count();
