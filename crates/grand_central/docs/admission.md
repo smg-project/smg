@@ -1045,7 +1045,7 @@ Decision 57 gave the block these three parts.
 - **A request can be put out for nothing.**
   Under load limits of `sent.` metrics alone, a request whose send a report already let go frees no room at its end.
   The arrival that put it out waits on.
-  A waiter promoted when a higher-band arrival takes an earlier head's handed room can also put out a further request while that higher-band arrival's own victim is still ending.
+  A waiter left first by a head that gave up while its victim was still ending can also put out a further request when a higher-band arrival ahead of it takes a handed room, whether the earlier head's victim's or its own.
 
 - A request put out whose worker the load limit counts no more frees no room.
   Such a worker is not ready, or it holds no report, or it left the list.

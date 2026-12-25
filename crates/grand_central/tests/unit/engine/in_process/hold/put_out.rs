@@ -4570,46 +4570,71 @@ async fn owed_handoff_arms_only_head_it_promoted_not_waiter_exposed_by_ordinary_
         FiledBack,
     }
 
+    let queues = json!([
+        { "priority": -1, "size": 8, "timeout_ms": 10_000, "can_preempt": true },
+        { "priority": -5, "size": 8, "timeout_ms": 10_000, "can_preempt": true },
+        { "priority": -11, "size": 8, "timeout_ms": 10_000, "preemptible": "before_first_byte" },
+    ]);
+
     for mode in [Mode::WakeAll, Mode::WakeAllRefresh, Mode::FiledBack] {
-        let engine = engine_of_two(8);
-        let members = PublishedList::new(pool(3));
+        let engine = hosted(&queued(
+            holding(stock("round_robin"), 1, one_per_worker(), 8),
+            queues.clone(),
+        ));
+        let members = PublishedList::new(pool(4));
+        // Place v0 first, v_h1 second, v_h2 last so h2 (-5) puts out v_h2 and h1 (-1) puts out v_h1.
         let (v0, w0) = engine.preemptible(|| single_on(engine, &members, 0, -100, None));
-        let (v1, w1) = engine.preemptible(|| single_on(engine, &members, 1, -100, None));
-        let mut other = single_on(engine, &members, 2, -5, None).expect("room on w2");
-        let (mut v0, mut v1) = (v0.expect("room"), v1.expect("room"));
-        let (w0, w1) = (w0.expect("listed"), w1.expect("listed"));
+        let (v_h1, w_h1) = engine.preemptible(|| single_on(engine, &members, 2, -100, None));
+        let (v_h2, w_h2) = engine.preemptible(|| single_on(engine, &members, 1, -100, None));
+        let mut other = single_on(engine, &members, 3, -5, None).expect("room on w3");
+        let (mut v0, mut v_h1, mut v_h2) =
+            (v0.expect("room"), v_h1.expect("room"), v_h2.expect("room"));
+        let (w0, w_h1, w_h2) = (
+            w0.expect("listed"),
+            w_h1.expect("listed"),
+            w_h2.expect("listed"),
+        );
         v0.sent(Side::Single);
-        v1.sent(Side::Single);
+        v_h1.sent(Side::Single);
+        v_h2.sent(Side::Single);
         other.sent(Side::Single);
 
-        let ask = || request(-5, 0, None, WorkerLists::Single(members.lent()));
-        let Err(Unplaced::Held(h1)) = engine.place(&ask()) else {
-            panic!("h1 must wait");
-        };
-        let Err(Unplaced::Held(h2)) = engine.place(&ask()) else {
+        // h2 arrives first and puts out v_h2; h1 jumps ahead and puts out v_h1; h3 waits behind h2.
+        let Err(Unplaced::Held(h2)) =
+            engine.place(&request(-5, 0, None, WorkerLists::Single(members.lent())))
+        else {
             panic!("h2 must wait");
         };
-        let Err(Unplaced::Held(_h3)) = engine.place(&ask()) else {
+        assert!(put_out(&w_h2).is_some(), "h2 puts out v_h2");
+        let Err(Unplaced::Held(h1)) =
+            engine.place(&request(-1, 0, None, WorkerLists::Single(members.lent())))
+        else {
+            panic!("h1 must wait");
+        };
+        assert!(put_out(&w_h1).is_some(), "h1 puts out v_h1");
+        let Err(Unplaced::Held(h3)) =
+            engine.place(&request(-5, 0, None, WorkerLists::Single(members.lent())))
+        else {
             panic!("h3 must wait");
         };
-        assert!(put_out(&w1).is_some(), "h1 puts out victim 1");
         assert!(put_out(&w0).is_none());
+        assert_eq!(counted_out(engine), Some(2));
 
-        // Publish NOT_READY on w1 and w2 before dropping so neither reopens until the single wake pass.
-        members.workers()[1].set_status(WorkerStatus::NotReady);
+        // Publish NOT_READY on w2 and w3 before dropping v_h1 and other while v_h2 stays ending.
         members.workers()[2].set_status(WorkerStatus::NotReady);
+        members.workers()[3].set_status(WorkerStatus::NotReady);
         let setup_now = Instant::now();
         {
             let doc = engine.in_force();
             let admitted = doc.spec.engine().admitted().expect("admitted");
             let _ = admitted.swept(&engine.clock, setup_now);
         }
-        drop((v1, w1));
+        drop((v_h1, w_h1));
         drop(other);
         assert!(room_is_owed(engine));
 
-        members.workers()[1].set_status(WorkerStatus::Ready);
         members.workers()[2].set_status(WorkerStatus::Ready);
+        members.workers()[3].set_status(WorkerStatus::Ready);
         let now = Instant::now();
         let doc = engine.in_force();
         let admitted = doc.spec.engine().admitted().expect("admitted");
@@ -4643,13 +4668,27 @@ async fn owed_handoff_arms_only_head_it_promoted_not_waiter_exposed_by_ordinary_
         assert_eq!(
             engine.turn(h2).await,
             Turn::Now,
-            "{mode:?}: h2 takes unrelated w2"
+            "{mode:?}: h2 takes unrelated w3"
+        );
+        assert_eq!(
+            counted_out(engine),
+            Some(2),
+            "{mode:?}: h3 must not put out a redundant victim while h2's victim v_h2 is still ending"
         );
         assert!(
             put_out(&w0).is_none(),
-            "{mode:?}: h3 exposed by ordinary wake must not be armed by h1's handed room"
+            "{mode:?}: v0 must survive because v_h2's room is still on its way to h3"
         );
-        assert_eq!(counted_out(engine), Some(1), "{mode:?}: no extra eviction");
+
+        // v_h2 ends and hands its room to h3 while v0 keeps running.
+        drop((v_h2, w_h2));
+        assert_eq!(
+            engine.turn(h3).await,
+            Turn::Now,
+            "{mode:?}: h3 inherits h2's pending victim room"
+        );
+        assert!(put_out(&w0).is_none(), "{mode:?}: v0 still runs");
+        assert_eq!(counted_out(engine), Some(2));
         drop((v0, w0));
     }
 }
@@ -4727,13 +4766,14 @@ async fn handed_room_taking_behind_head_does_not_arm_unchanged_head() {
         json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.tokens" }] }] });
     let queues = json!([
         { "priority": -1, "size": 8, "timeout_ms": 10_000, "order": "first-fit", "can_preempt": true },
+        { "priority": -5, "size": 8, "timeout_ms": 10_000, "order": "first-fit", "can_preempt": true },
         { "priority": -11, "size": 8, "timeout_ms": 10_000, "preemptible": "before_first_byte" },
     ]);
     let engine = hosted(&queued(
         holding(stock("round_robin"), 1, load_limits, 8),
         queues,
     ));
-    let members = PublishedList::new(pool(2));
+    let members = PublishedList::new(pool(3));
     let ids = [7_u32; 100];
     let place = |at: Option<usize>, priority: i32, tokens: usize, preemptible: bool| {
         let prompt = Prompt {
@@ -4767,10 +4807,13 @@ async fn handed_room_taking_behind_head_does_not_arm_unchanged_head() {
         }
     };
 
-    // Place v1 (100 tok on w1) first and v0 (40 tok on w0) last so h1 puts out v0.
-    let (v1, w1) = place(Some(1), -100, 100, true);
-    let (mut v1, w1) = (v1.expect("room"), w1.expect("listed"));
-    v1.sent(Side::Single);
+    // w2: bystander (100 tok); w1: v_pending (100 tok for h_big); w0: stays0(60) + v0(40).
+    let (v_bystander, w_bystander) = place(Some(2), -100, 100, true);
+    let (mut v_bystander, w_bystander) = (v_bystander.expect("room"), w_bystander.expect("listed"));
+    v_bystander.sent(Side::Single);
+    let (v_pending, w_pending) = place(Some(1), -100, 100, true);
+    let (mut v_pending, w_pending) = (v_pending.expect("room"), w_pending.expect("listed"));
+    v_pending.sent(Side::Single);
     let (stays0, _) = place(Some(0), -100, 60, false);
     let mut stays0 = stays0.expect("room");
     stays0.sent(Side::Single);
@@ -4778,28 +4821,48 @@ async fn handed_room_taking_behind_head_does_not_arm_unchanged_head() {
     let (mut v0, w0) = (v0.expect("room"), w0.expect("listed"));
     v0.sent(Side::Single);
 
-    // h1 (40 tok) evicts v0 (40 tok on w0) and cancels so h_big (60 tok, Idle) reaches head.
-    let Err(Unplaced::Held(h1)) = place(None, -1, 40, false).0 else {
-        panic!("h1 must wait");
+    // h0 (60 tok) evicts v_pending (100 tok on w1) and cancels so h_big (60 tok, Idle) stands first
+    // with v_pending's room already on its way to it.
+    let Err(Unplaced::Held(h0)) = place(None, -5, 60, false).0 else {
+        panic!("h0 must wait");
     };
-    let Err(Unplaced::Held(_h_big)) = place(None, -1, 60, false).0 else {
+    let Err(Unplaced::Held(h_big)) = place(None, -5, 60, false).0 else {
         panic!("h_big must wait");
     };
-    let Err(Unplaced::Held(h_small)) = place(None, -1, 30, false).0 else {
+    let Err(Unplaced::Held(h_small)) = place(None, -5, 30, false).0 else {
         panic!("h_small must wait");
     };
-    assert!(put_out(&w0).is_some(), "h1 puts out v0");
-    assert!(put_out(&w1).is_none());
+    assert!(put_out(&w_pending).is_some(), "h0 puts out v_pending");
     let doc = engine.in_force();
-    assert!(engine.tickets.give_up(h1.id, &*doc, Instant::now()));
+    assert!(engine.tickets.give_up(h0.id, &*doc, Instant::now()));
+
+    // Higher-band h_hi (30 tok) evicts v0 (40 tok on w0) and cancels, leaving [h_big, h_small].
+    let Err(Unplaced::Held(h_hi)) = place(None, -1, 30, false).0 else {
+        panic!("h_hi must wait");
+    };
+    assert!(put_out(&w0).is_some(), "h_hi puts out v0");
+    assert!(put_out(&w_bystander).is_none());
+    assert_eq!(counted_out(engine), Some(2));
+    assert!(engine.tickets.give_up(h_hi.id, &*doc, Instant::now()));
 
     // v0 ends freeing 40 tok on w0: first-fit skips h_big (60) and gives w0 to h_small (30),
-    // leaving h_big unchanged at head; h_big was not promoted by the handoff and must not arm.
+    // leaving h_big unchanged at head while v_pending is still ending.
     drop((v0, w0));
     assert_eq!(engine.turn(h_small).await, Turn::Now);
-    assert!(
-        put_out(&w1).is_none(),
-        "handed room taken behind an unchanged head must not arm the unchanged head"
+    assert_eq!(
+        counted_out(engine),
+        Some(2),
+        "unchanged head h_big must not put out a redundant victim while v_pending is still ending"
     );
-    drop((stays0, v1, w1));
+    assert!(
+        put_out(&w_bystander).is_none(),
+        "v_bystander must survive while v_pending's room is on its way to h_big"
+    );
+
+    // v_pending ends and hands its 100-token room to h_big while v_bystander keeps running.
+    drop((v_pending, w_pending));
+    assert_eq!(engine.turn(h_big).await, Turn::Now);
+    assert!(put_out(&w_bystander).is_none());
+    assert_eq!(counted_out(engine), Some(2));
+    drop((stays0, v_bystander, w_bystander));
 }
