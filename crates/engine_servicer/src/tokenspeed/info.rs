@@ -201,7 +201,7 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<ts::GetLoadsR
             load.rebase_prefill_work(sampled_at, now);
         }
     }
-    let (loads, aggregate, dp_rank_count_verified) = rank_entries_verified(
+    let (mut loads, aggregate, dp_rank_count_verified) = rank_entries_verified(
         snapshot,
         |rank| state.shared.kv_capacity_tokens_for_rank(rank),
         &ranks,
@@ -214,6 +214,11 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<ts::GetLoadsR
             unreported_entry(state, dp_rank, max_running_requests, max_total_num_tokens)
         },
     );
+    if let Some(realtime) = state.shared.realtime_load() {
+        for entry in &mut loads {
+            crate::realtime::append_load_values(&mut entry.values, &realtime);
+        }
+    }
     if !client.is_alive() {
         return Err(Status::unavailable("engine is not alive"));
     }

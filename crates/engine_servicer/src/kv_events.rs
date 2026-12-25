@@ -732,6 +732,12 @@ pub(crate) trait RankLoads: Send + Sync {
             }
         }
     }
+
+    /// Worker-wide realtime session accounting, when a realtime backend is mounted; `None` on
+    /// unary-only servicers so `EngineLoad.values` remains empty.
+    fn realtime_load(&self) -> Option<crate::realtime::RealtimeAccountingSnapshot> {
+        None
+    }
 }
 
 /// Sets `waiting_uncached_tokens` from `queued`, the queued token-work each wire puts on its
@@ -804,6 +810,9 @@ impl<S: RankLoads> LoadSource for LoadFromState<S> {
             Some(0)
         };
         record.dp_rank_mask = state.rank_mask();
+        if let Some(realtime) = state.realtime_load() {
+            crate::realtime::append_load_values(&mut record.values, &realtime);
+        }
         Some(LoadSample {
             record,
             sampled_at: reported.map(|sample| sample.received_at),
@@ -938,6 +947,18 @@ pub(crate) fn load_changed(last: &common::EngineLoad, current: &common::EngineLo
         || last.prefill_pending_tokens != current.prefill_pending_tokens
         || last.dp_rank_count != current.dp_rank_count
         || last.dp_rank_mask != current.dp_rank_mask
+        || values_changed(&last.values, &current.values)
+}
+
+/// Compare named values by `(name, unit, value)` ignoring per-sample `age_ms` jitter; empty slices
+/// (every unary-only record without named values) return `false` without scanning.
+fn values_changed(last: &[common::NamedValue], current: &[common::NamedValue]) -> bool {
+    last.len() != current.len()
+        || last.iter().zip(current).any(|(prev, next)| {
+            prev.name != next.name
+                || prev.unit != next.unit
+                || prev.value.to_bits() != next.value.to_bits()
+        })
 }
 
 /// Ignore rate noise while publishing meaningful absolute or relative movement.

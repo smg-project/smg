@@ -30,6 +30,7 @@ use crate::{
     kv_events::{record_with_queue, KvEventRelay, RankLoads, TOKENSPEED_DISABLED_MESSAGE},
     load_report::Sample,
     metrics::{Identity, ServicerMetrics},
+    realtime::{RealtimeAccountingSnapshot, RealtimeDriver, RealtimeMount},
     servicer::{self, Shared, WireState},
     ServicerConfig, ServicerError,
 };
@@ -241,6 +242,10 @@ impl RankLoads for State {
     fn rank_count(&self) -> usize {
         self.shared.rank_count(self.model.data_parallel_size)
     }
+
+    fn realtime_load(&self) -> Option<RealtimeAccountingSnapshot> {
+        self.shared.realtime_load()
+    }
 }
 
 pub(super) struct State {
@@ -274,7 +279,7 @@ pub struct TokenSpeedServicerServer {
 impl TokenSpeedServicerServer {
     /// Validate, bind, and serve on a dedicated runtime thread.
     pub fn start(config: TokenSpeedServicerConfig) -> Result<Self, ServicerError> {
-        Self::start_inner(config, None)
+        Self::start_inner(config, None, None)
     }
 
     /// [`Self::start`] with the tokenizer supplied instead of loaded from `tokenizer_dir`, for a
@@ -283,12 +288,22 @@ impl TokenSpeedServicerServer {
         config: TokenSpeedServicerConfig,
         tokenizer: Arc<dyn Tokenizer>,
     ) -> Result<Self, ServicerError> {
-        Self::start_inner(config, Some(tokenizer))
+        Self::start_inner(config, Some(tokenizer), None)
+    }
+
+    /// [`Self::start`] with a native [`RealtimeMount`] attached to `RealtimeService`.
+    pub fn start_with_realtime(
+        config: TokenSpeedServicerConfig,
+        tokenizer: Option<Arc<dyn Tokenizer>>,
+        realtime: RealtimeMount,
+    ) -> Result<Self, ServicerError> {
+        Self::start_inner(config, tokenizer, Some(realtime))
     }
 
     fn start_inner(
         config: TokenSpeedServicerConfig,
         tokenizer: Option<Arc<dyn Tokenizer>>,
+        realtime: Option<RealtimeMount>,
     ) -> Result<Self, ServicerError> {
         config.servicer.validate()?;
         if config.model.model_path.trim().is_empty() {
@@ -315,6 +330,7 @@ impl TokenSpeedServicerServer {
                 // router-side families are their measurement.
                 processes_media: false,
                 reports_cache_hits: false,
+                serves_realtime: realtime.is_some(),
             },
             config.servicer.metrics_bind_address.is_some(),
         )?;
@@ -342,24 +358,36 @@ impl TokenSpeedServicerServer {
         .max_decoding_message_size(usize::MAX)
         .max_encoding_message_size(usize::MAX);
         let (routes, service_name) = match &state.encode_role {
-            Some(rendezvous) => (
-                Routes::new(scheduler).add_service(
-                    TokenSpeedEncoderServer::new(encode::TokenSpeedEncodeService {
-                        state: Arc::clone(&state),
-                        rendezvous: rendezvous.clone(),
-                    })
-                    .max_decoding_message_size(usize::MAX)
-                    .max_encoding_message_size(usize::MAX),
-                ),
-                ENCODER_SERVICE_NAME,
-            ),
-            None => (
-                Routes::new(scheduler).add_service(crate::realtime::unsupported_server(
-                    "tokenspeed",
-                    "TokenSpeed",
-                )),
-                SERVICE_NAME,
-            ),
+            Some(rendezvous) => {
+                if realtime.is_some() {
+                    return Err(ServicerError::InvalidConfig(
+                        "realtime service cannot be mounted in the encode role".to_string(),
+                    ));
+                }
+                (
+                    Routes::new(scheduler).add_service(
+                        TokenSpeedEncoderServer::new(encode::TokenSpeedEncodeService {
+                            state: Arc::clone(&state),
+                            rendezvous: rendezvous.clone(),
+                        })
+                        .max_decoding_message_size(usize::MAX)
+                        .max_encoding_message_size(usize::MAX),
+                    ),
+                    ENCODER_SERVICE_NAME,
+                )
+            }
+            None => {
+                let realtime_driver = RealtimeDriver::for_state(&state, realtime)?;
+                (
+                    crate::realtime::add_to_routes(
+                        Routes::new(scheduler),
+                        "tokenspeed",
+                        "TokenSpeed",
+                        realtime_driver,
+                    ),
+                    SERVICE_NAME,
+                )
+            }
         };
         let connect_state = Arc::clone(&state);
         let server = servicer::Server::start(
@@ -424,6 +452,11 @@ impl TokenSpeedServicerServer {
     /// Admitted requests still preprocessing, streaming, or unwinding an abort.
     pub fn active_requests(&self) -> usize {
         self.state.shared.registry.active()
+    }
+
+    /// Lock-free realtime session accounting when started via [`Self::start_with_realtime`].
+    pub fn realtime_accounting(&self) -> Option<RealtimeAccountingSnapshot> {
+        self.state.shared.realtime_load()
     }
 
     /// Signal shutdown and wait up to `timeout` for the server thread; in-flight streams are
