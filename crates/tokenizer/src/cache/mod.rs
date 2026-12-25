@@ -28,7 +28,8 @@ use crate::{
     python_chat::PythonChatRenderer,
     traits::{
         AppendedStep, ChatTemplateOutput, ControlSpan, DecodeStep, Decoder, Encoder, Encoding,
-        IncrementalDecoder, RendererCapabilities, SpecialTokens, TokenIdType, Tokenizer, ToolTurn,
+        IncrementalDecoder, RendererCapabilities, SpecialTokens, TokenIdType, Tokenizer,
+        ToolCallArgumentsPolicy, ToolTurn,
     },
 };
 
@@ -515,6 +516,10 @@ impl Tokenizer for CachedTokenizer {
         // reports `FromText`, silently dropping a deferred encode.
         self.inner
             .apply_chat_template_with_encoding(messages, params, assistant_prefix)
+    }
+
+    fn tool_call_arguments_policy(&self) -> ToolCallArgumentsPolicy {
+        self.inner.tool_call_arguments_policy()
     }
 
     fn apply_chat_template_with_encoding_owned(

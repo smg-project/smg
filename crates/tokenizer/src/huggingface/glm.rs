@@ -253,6 +253,82 @@ mod tests {
         }
     }
 
+    /// Tool-call argument policy follows checkpoint metadata alone and stays
+    /// unchanged across failed or successful template replacements and cache wrappers.
+    #[test]
+    fn tool_call_arguments_policy_follows_checkpoint_metadata() {
+        use crate::traits::ToolCallArgumentsPolicy::{GlmObjectFallback, StrictJson};
+
+        for (config, expected) in [
+            (
+                serde_json::json!({"model_type": "glm_moe_dsa", "architectures": ["GlmMoeDsaForCausalLM"]}),
+                GlmObjectFallback,
+            ),
+            (
+                serde_json::json!({"model_type": "glm5_next", "architectures": ["Glm5NextForConditionalGeneration"], "text_config": {"model_type": "glm5_next_text"}}),
+                GlmObjectFallback,
+            ),
+            (
+                serde_json::json!({"model_type": "glm4v_moe", "architectures": ["Glm4vMoeForConditionalGeneration"], "text_config": {"model_type": "glm4v_moe_text"}}),
+                StrictJson,
+            ),
+            (
+                serde_json::json!({"model_type": "glm5_next", "architectures": ["GlmMoeDsaForCausalLM"]}),
+                StrictJson,
+            ),
+            (
+                serde_json::json!({"model_type": "llama", "architectures": ["LlamaForCausalLM"], "_name_or_path": "glm-5.3"}),
+                StrictJson,
+            ),
+            (serde_json::json!({"model_type": "glm_moe_dsa"}), StrictJson),
+            (
+                serde_json::json!({"model_type": "glm_moe_dsa", "architectures": ["OtherModel"]}),
+                StrictJson,
+            ),
+            (serde_json::json!({}), StrictJson),
+        ] {
+            let mut tokenizer = tokenizer(config.clone());
+            assert_eq!(
+                tokenizer.tool_call_arguments_policy(),
+                expected,
+                "initial policy should follow checkpoint metadata for {config}"
+            );
+            assert!(
+                tokenizer.set_chat_template("{{".into()).is_err(),
+                "invalid template syntax must be rejected"
+            );
+            assert_eq!(
+                tokenizer.tool_call_arguments_policy(),
+                expected,
+                "failed template replacement must preserve tool argument policy for {config}"
+            );
+            for replacement in [
+                "{% for m in messages %}{{ m.content }}{% endfor %}",
+                TEMPLATE,
+            ] {
+                tokenizer.set_chat_template(replacement.into()).unwrap();
+                assert_eq!(
+                    tokenizer.tool_call_arguments_policy(),
+                    expected,
+                    "template replacement must preserve tool argument policy for {config}"
+                );
+            }
+            let cached =
+                CachedTokenizer::new(std::sync::Arc::new(tokenizer), CacheConfig::default());
+            assert_eq!(
+                cached.tool_call_arguments_policy(),
+                expected,
+                "CachedTokenizer must forward tool argument policy for {config}"
+            );
+            let nested = CachedTokenizer::new(std::sync::Arc::new(cached), CacheConfig::default());
+            assert_eq!(
+                nested.tool_call_arguments_policy(),
+                expected,
+                "nested CachedTokenizer must forward tool argument policy for {config}"
+            );
+        }
+    }
+
     /// The probes ask about the bare `image` / `video` / `audio` parts a template
     /// is handed, not about the request spellings the gateway rewrites.
     #[test]

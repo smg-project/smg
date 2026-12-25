@@ -8,7 +8,7 @@ use llm_tokenizer::{
     chat_template::{
         ChatTemplateContentFormat, ChatTemplateParams, PreparedTools, ThinkingKeyName,
     },
-    traits::{PromptEncoding, Tokenizer},
+    traits::{PromptEncoding, Tokenizer, ToolCallArgumentsPolicy},
 };
 use openai_protocol::{
     common::{Tool as ChatTool, ToolChoice as ChatToolChoice},
@@ -188,7 +188,12 @@ fn process_messages_prompt(
     }
 
     if !capabilities.raw_tool_call_arguments {
-        chat_utils::process_tool_call_arguments(&mut transformed_messages);
+        // `/v1/messages` intentionally stays on `StrictJson` so non-object `tool_use.input`
+        // values keep the documented fallback to `{}` with a warning.
+        chat_utils::process_tool_call_arguments(
+            &mut transformed_messages,
+            ToolCallArgumentsPolicy::StrictJson,
+        );
     }
 
     let described = chat_utils::described_tools(chat_tools, needs_tool_descriptions);

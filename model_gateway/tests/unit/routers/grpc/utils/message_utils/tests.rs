@@ -248,8 +248,8 @@ fn a_tool_use_input_reaches_a_renderer_that_reads_objects_as_its_object() {
     assert!(calls[0]["function"]["arguments"].is_object());
     assert!(calls[1]["function"]["arguments"].is_string());
     let mut by_text = convert(false);
-    chat_utils::process_tool_call_arguments(&mut by_text);
-    chat_utils::process_tool_call_arguments(&mut by_object);
+    chat_utils::process_tool_call_arguments(&mut by_text, ToolCallArgumentsPolicy::StrictJson);
+    chat_utils::process_tool_call_arguments(&mut by_object, ToolCallArgumentsPolicy::StrictJson);
     assert_eq!(
         serde_json::to_string(&by_object).unwrap(),
         serde_json::to_string(&by_text).unwrap()

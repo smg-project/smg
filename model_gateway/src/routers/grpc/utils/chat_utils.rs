@@ -19,7 +19,7 @@ use llm_tokenizer::{
         ChatTemplateContentFormat, ChatTemplateParams, IndexedMessageError, PreparedTools,
         TemplateFailure, TemplateRefusal, ThinkingKeyName,
     },
-    traits::{ChatTemplateOutput, Encoding, PromptEncoding, Tokenizer},
+    traits::{ChatTemplateOutput, Encoding, PromptEncoding, Tokenizer, ToolCallArgumentsPolicy},
     StopRules, StopSequenceConfig, StopSequenceDecoder,
 };
 use openai_protocol::{
@@ -683,11 +683,12 @@ pub(crate) async fn encode_prompt_blocking(
     }
 }
 
-/// Hand the template the tool-call arguments of the assistant turns in the
-/// shape the engines hand theirs: an object (what the Transformers docs ask
-/// of a tool-use template). The arguments' JSON text is parsed; an object is
-/// kept; absent arguments are an empty object.
-pub(crate) fn process_tool_call_arguments(messages: &mut [Value]) {
+/// Format assistant tool-call arguments for chat templates: JSON strings are parsed into objects
+/// and missing or null arguments become `{}` under both policies. Under
+/// [`ToolCallArgumentsPolicy::GlmObjectFallback`], non-object strings are wrapped as
+/// `{"arguments": raw}` and non-null non-string values are left unchanged. Edits the template copy
+/// only.
+pub(crate) fn process_tool_call_arguments(messages: &mut [Value], policy: ToolCallArgumentsPolicy) {
     for msg in messages {
         // One walk of the turn's few fields finds its role and its tool
         // calls: a keyed lookup hashes its key, and most turns of a
@@ -710,16 +711,55 @@ pub(crate) fn process_tool_call_arguments(messages: &mut [Value]) {
             let Some(function) = call.get_mut("function").and_then(Value::as_object_mut) else {
                 continue;
             };
-            let arguments = match function.get("arguments") {
-                Some(Value::Object(_)) => continue,
-                Some(Value::String(text)) => {
-                    arguments_object(function.get("name").and_then(Value::as_str), text)
+            match policy {
+                ToolCallArgumentsPolicy::GlmObjectFallback => match function.get_mut("arguments") {
+                    Some(arguments @ Value::String(_)) => normalize_glm_tool_arguments(arguments),
+                    Some(arguments @ Value::Null) => *arguments = json!({}),
+                    None => {
+                        function.insert("arguments".to_string(), json!({}));
+                    }
+                    Some(_) => {}
+                },
+                ToolCallArgumentsPolicy::StrictJson => {
+                    let arguments = match function.get("arguments") {
+                        Some(Value::Object(_)) => continue,
+                        Some(Value::String(text)) => {
+                            arguments_object(function.get("name").and_then(Value::as_str), text)
+                        }
+                        _ => json!({}),
+                    };
+                    if let Some(existing) = function.get_mut("arguments") {
+                        *existing = arguments;
+                    } else {
+                        function.insert("arguments".to_string(), arguments);
+                    }
                 }
-                _ => json!({}),
-            };
-            function.insert("arguments".to_string(), arguments);
+            }
         }
     }
+}
+
+fn normalize_glm_tool_arguments(arguments: &mut Value) {
+    let Value::String(text) = arguments else {
+        return;
+    };
+    // Remove leading JSON whitespace once. The fallback keeps the entire
+    // original string, including its leading and trailing whitespace.
+    // Every skipped byte is ASCII, so the first other byte is a character boundary.
+    let object = text
+        .bytes()
+        .position(|byte| !matches!(byte, b' ' | b'\t' | b'\n' | b'\r'))
+        .map_or("", |start| &text[start..]);
+    let parsed = object
+        .starts_with('{')
+        .then(|| serde_json::from_str::<Value>(object));
+    *arguments = match parsed {
+        Some(Ok(object @ Value::Object(_))) => object,
+        _ => Value::Object(serde_json::Map::from_iter([(
+            "arguments".to_owned(),
+            Value::String(std::mem::take(text)),
+        )])),
+    };
 }
 
 /// The object an `arguments` text holds, read as the engines read it: empty
@@ -2432,7 +2472,7 @@ fn prepare_chat_template(
     // The Transformers contract gives renderers parsed objects for history
     // arguments. Some native renderers and Jinja templates read the raw string.
     if !capabilities.raw_tool_call_arguments {
-        process_tool_call_arguments(&mut messages);
+        process_tool_call_arguments(&mut messages, tokenizer.tool_call_arguments_policy());
     }
 
     // Supply the empty description where the selected template requires one.
@@ -2723,3 +2763,7 @@ pub(crate) use tests::PERMIT_CASES;
 #[cfg(test)]
 #[path = "../../../../tests/unit/routers/grpc/utils/chat_utils/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/routers/grpc/utils/chat_utils/glm_history_tests.rs"]
+mod glm_history_tests;

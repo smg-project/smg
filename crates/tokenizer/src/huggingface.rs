@@ -61,7 +61,8 @@ use crate::{
     traits::{
         append_step_text, AppendedStep, ChatTemplateOutput, ControlSpan, DecodeStep, Decoder,
         EncodeJob, Encoder, Encoding, IncrementalDecoder, MediaHandling, PromptEncoding,
-        RendererCapabilities, SpecialTokens, TokenIdType, Tokenizer as TokenizerTrait, ToolTurn,
+        RendererCapabilities, SpecialTokens, TokenIdType, Tokenizer as TokenizerTrait,
+        ToolCallArgumentsPolicy, ToolTurn,
     },
     unigram::{UnigramEncoder, UnigramLoadError},
     word_cache::{LateBoundModel, Listing, LoadingTokenizer, ModelView, ReadBpe, TokenizerOf},
@@ -4409,6 +4410,14 @@ impl HuggingFaceTokenizer {
 }
 
 impl TokenizerTrait for HuggingFaceTokenizer {
+    fn tool_call_arguments_policy(&self) -> ToolCallArgumentsPolicy {
+        if self.glm.is_some() {
+            ToolCallArgumentsPolicy::GlmObjectFallback
+        } else {
+            ToolCallArgumentsPolicy::StrictJson
+        }
+    }
+
     fn vocab_size(&self) -> usize {
         match &self.core.vocabulary {
             None => self.core.tokenizer.get_vocab_size(false),
