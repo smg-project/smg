@@ -58,8 +58,25 @@ impl MuseSparkVisionSettings {
         Self::read(
             config,
             Self::cap(config, "max_video_frame_tokens").unwrap_or(DEFAULT_MAX_VIDEO_FRAME_TOKENS),
-            Self::cap(config, "video_compression_ratio").map_or(1, usize::isqrt),
+            Self::video_pool_factor(config).unwrap_or(1),
         )
+    }
+
+    /// `video_compression_ratio` is the square of the block side, so a present value that is not a
+    /// positive perfect square is an error.
+    pub(crate) fn video_pool_factor(config: &PreProcessorConfig) -> Result<usize, String> {
+        let invalid = |value: &dyn std::fmt::Display| {
+            format!("video_compression_ratio must be a positive perfect square, got {value}")
+        };
+        let ratio = config
+            .extra_usize("video_compression_ratio")
+            .map_err(|value| invalid(value))?
+            .unwrap_or(1);
+        let side = ratio.isqrt();
+        if side == 0 || side * side != ratio {
+            return Err(invalid(&ratio));
+        }
+        Ok(side)
     }
 
     /// A value `PreProcessorConfig::extra_usize` cannot read (it accepts an integral float like
@@ -77,7 +94,7 @@ impl MuseSparkVisionSettings {
                 .unwrap_or(DEFAULT_TEMPORAL_PATCH_SIZE)
                 .max(1),
             max_tokens: max_tokens.max(1),
-            pool_factor: pool_factor.max(1),
+            pool_factor,
         }
     }
 

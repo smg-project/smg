@@ -435,9 +435,18 @@ impl ModelProcessorSpec for MuseSparkSpec {
         modality: Modality,
     ) -> RegistryResult<Box<dyn VisionPreProcessor>> {
         match modality {
-            Modality::Image | Modality::Video => Ok(Box::new(
-                MuseSparkVisionProcessor::from_preprocessor_config(preprocessor_config),
-            )),
+            Modality::Image | Modality::Video => {
+                MuseSparkVisionSettings::video_pool_factor(preprocessor_config).map_err(
+                    |reason| ModelRegistryError::InvalidPreprocessorConfig {
+                        spec: self.name(),
+                        modality,
+                        reason,
+                    },
+                )?;
+                Ok(Box::new(
+                    MuseSparkVisionProcessor::from_preprocessor_config(preprocessor_config),
+                ))
+            }
             _ => Err(ModelRegistryError::unsupported(self.name(), modality)),
         }
     }
@@ -723,6 +732,35 @@ mod tests {
             .unwrap();
         let ranges = replacements[0].feature_ranges.as_ref().unwrap();
         assert!(ranges.len() == 2 && ranges.iter().all(|range| range.length == 1));
+    }
+
+    #[test]
+    fn a_video_compression_ratio_must_be_a_positive_perfect_square() {
+        let build = |ratio: Value| {
+            let config =
+                PreProcessorConfig::from_value(json!({"video_compression_ratio": ratio})).unwrap();
+            MuseSparkSpec.vision_processor(&json!({}), &config, Modality::Video)
+        };
+        for ratio in [json!(1), json!(4), json!(4.0), json!(16)] {
+            assert!(build(ratio.clone()).is_ok(), "{ratio}");
+        }
+        for ratio in [
+            json!(0),
+            json!(2),
+            json!(8),
+            json!(-4),
+            json!(2.5),
+            json!("4"),
+        ] {
+            assert!(
+                matches!(
+                    build(ratio.clone()),
+                    Err(ModelRegistryError::InvalidPreprocessorConfig { reason, .. })
+                        if reason.contains("positive perfect square")
+                ),
+                "{ratio}"
+            );
+        }
     }
 
     #[test]
