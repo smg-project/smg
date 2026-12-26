@@ -164,6 +164,9 @@ const RECONNECT_FLOOR: Duration = Duration::from_millis(INITIAL_RECONNECT_DELAY_
 /// sink, since the servicers resume after the cursor and never resend them.
 const MAX_RECONNECT_DELAY_MS: u64 = 5_000;
 
+/// Silence limit for gRPC streams after pushing a load record (4x 5 s idle heartbeat).
+const STREAM_SILENCE_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// A sink's removal of a worker can be CPU-bound; it runs off Tokio workers, with this many at once
 /// during fleet-wide drains.
 pub const MAX_CONCURRENT_SINK_REMOVALS: usize = 4;
@@ -596,6 +599,49 @@ impl<S: Stream<Item = Result<KvEventBatch, tonic::Status>> + Unpin> TrackedStrea
         })
         .await
     }
+}
+
+/// Read the next batch, failing with `DeadlineExceeded` after `limit` of silence. `silence` is
+/// re-armed only once it fires, so it must be created with `limit` and every call sharing it must
+/// pass that same `limit`: a shorter one would time out late.
+async fn next_within<St>(
+    stream: &mut TrackedStream<St>,
+    mut silence: std::pin::Pin<&mut tokio::time::Sleep>,
+    limit: Option<Duration>,
+) -> Option<(Result<KvEventBatch, tonic::Status>, Instant, Instant)>
+where
+    St: Stream<Item = Result<KvEventBatch, tonic::Status>> + Unpin,
+{
+    use std::future::Future as _;
+
+    let mut next = std::pin::pin!(cooperative(stream.next_batch()));
+    let mut waiting_since: Option<tokio::time::Instant> = None;
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(item) = next.as_mut().poll(cx) {
+            return Poll::Ready(item);
+        }
+        let Some(limit) = limit else {
+            return Poll::Pending;
+        };
+        let started = *waiting_since.get_or_insert_with(tokio::time::Instant::now);
+        let deadline = started + limit;
+        if silence.as_mut().poll(cx).is_pending() {
+            return Poll::Pending;
+        }
+        silence.as_mut().reset(deadline);
+        if silence.as_mut().poll(cx).is_pending() {
+            return Poll::Pending;
+        }
+        let now = tokio::time::Instant::now().into_std();
+        Poll::Ready(Some((
+            Err(tonic::Status::deadline_exceeded(format!(
+                "KV event stream silent for {limit:?}"
+            ))),
+            now,
+            now,
+        )))
+    })
+    .await
 }
 
 pub(super) struct Rounds;
@@ -1190,6 +1236,9 @@ impl Rounds {
         // streams buffer already-encoded frames ahead of this reader.
         let track = *sub.worker.connection_mode() != ConnectionMode::Zmq;
         let tracked = TrackedStream::new(stream, track, opened_at);
+        // Direct-ZMQ load streams replay cached samples on reopen, defeating liveness vetoes.
+        let silence_timeout = (*sub.worker.connection_mode() == ConnectionMode::Grpc)
+            .then_some(STREAM_SILENCE_TIMEOUT);
         let on_load =
             |b: &KvEventBatch, l: &EngineLoad, r, s| Self::forward_record(sub, b, l, r, s);
         let result = match sub.role {
@@ -1210,7 +1259,7 @@ impl Rounds {
                     _ = &mut *shutdown_rx => return Drained::Shutdown,
                     () = wait_resync(resync.map(|watch| (watch, sub.avail))) => StreamResult::ResyncRequested,
                     result = Self::process_stream(
-                        tracked, runtime.as_deref(), sub.worker_url, Arc::as_ref(sink), id, snapshot, on_batch, on_load,
+                        tracked, runtime.as_deref(), sub.worker_url, Arc::as_ref(sink), id, snapshot, silence_timeout, on_batch, on_load,
                     ) => result,
                 }
             }
@@ -1220,7 +1269,7 @@ impl Rounds {
                     biased;
                     _ = &mut *shutdown_rx => return Drained::Shutdown,
                     result = Self::process_records(
-                        tracked, runtime.as_deref(), sub.worker_url, on_batch, on_load,
+                        tracked, runtime.as_deref(), sub.worker_url, silence_timeout, on_batch, on_load,
                     ) => result,
                 }
             }
@@ -1232,18 +1281,26 @@ impl Rounds {
         mut stream: TrackedStream<impl Stream<Item = Result<KvEventBatch, tonic::Status>> + Unpin>,
         runtime: Option<&WorkerRuntime>,
         worker_url: &str,
+        silence_timeout: Option<Duration>,
         mut on_batch: impl FnMut(&KvEventBatch),
         mut on_load: impl FnMut(&KvEventBatch, &EngineLoad, Instant, Instant),
     ) -> StreamResult {
+        let mut silence = std::pin::pin!(tokio::time::sleep(
+            silence_timeout.unwrap_or(STREAM_SILENCE_TIMEOUT)
+        ));
+        let mut silence_limit = None;
         // Each read takes one unit of the task's coop budget, so a stream whose batches stand ready
         // gives its thread back.
-        while let Some((result, received_at, sent_by)) = cooperative(stream.next_batch()).await {
+        while let Some((result, received_at, sent_by)) =
+            next_within(&mut stream, silence.as_mut(), silence_limit).await
+        {
             let batch = match result {
                 Ok(batch) => batch,
                 Err(e) => return StreamResult::Error(e),
             };
             on_batch(&batch);
             if let Some(load) = &batch.load {
+                silence_limit = silence_timeout;
                 on_load(&batch, load, received_at, sent_by);
             }
             let disposition = if Self::is_load_only(&batch) {
@@ -1271,16 +1328,24 @@ impl Rounds {
         sink: &S,
         id: S::Id,
         snapshot: &mut Option<SnapshotProgress>,
+        silence_timeout: Option<Duration>,
         mut on_batch: impl FnMut(u16, &KvEventBatch),
         mut on_load: impl FnMut(&KvEventBatch, &EngineLoad, Instant, Instant),
     ) -> StreamResult {
         let mut misfit_rank_said = false;
-        while let Some((result, received_at, sent_by)) = cooperative(stream.next_batch()).await {
+        let mut silence = std::pin::pin!(tokio::time::sleep(
+            silence_timeout.unwrap_or(STREAM_SILENCE_TIMEOUT)
+        ));
+        let mut silence_limit = None;
+        while let Some((result, received_at, sent_by)) =
+            next_within(&mut stream, silence.as_mut(), silence_limit).await
+        {
             let batch = match result {
                 Ok(batch) => batch,
                 Err(e) => return StreamResult::Error(e),
             };
             if let Some(load) = &batch.load {
+                silence_limit = silence_timeout;
                 on_load(&batch, load, received_at, sent_by);
                 if Self::is_load_only(&batch) {
                     Metrics::record_kv_event_batch(
@@ -1467,6 +1532,7 @@ fn count_snapshot_chunk(
 mod tests {
     mod contact_tests;
     mod fallback_tests;
+    mod silence_tests;
 
     use std::sync::Mutex;
 
@@ -3119,6 +3185,7 @@ mod tests {
                 &sink,
                 7,
                 &mut None,
+                Some(STREAM_SILENCE_TIMEOUT),
                 |_, _| {},
                 |_, _, _, _| {},
             )
@@ -3304,6 +3371,7 @@ mod tests {
             &sink,
             7,
             &mut None,
+            Some(STREAM_SILENCE_TIMEOUT),
             |_, _| {},
             |_, _, _, _| {},
         )
@@ -3471,6 +3539,7 @@ mod tests {
                             &sink,
                             7,
                             &mut snapshot,
+                            Some(STREAM_SILENCE_TIMEOUT),
                             |_, _| taken.set(taken.get() + 1),
                             |_, _, _, _| {},
                         );
@@ -3481,6 +3550,7 @@ mod tests {
                             TrackedStream::new(stream, true, Instant::now()),
                             None,
                             URL,
+                            Some(STREAM_SILENCE_TIMEOUT),
                             |_| taken.set(taken.get() + 1),
                             |_, _, _, _| {},
                         );
