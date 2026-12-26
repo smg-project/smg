@@ -9523,6 +9523,45 @@ mod tests {
         assert!(router.routing_derivatives(None, &salted).text.is_some());
     }
 
+    #[tokio::test]
+    async fn a_responses_request_routes_on_a_marker_at_the_place_of_each_media_or_file_part() {
+        use openai_protocol::responses::ResponsesRequest;
+
+        let cache_aware = streaming_router(cache_aware_policy(), 1024 * 1024, vec![]);
+        let round_robin = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, vec![]);
+        let make = |input: Value| -> ResponsesRequest {
+            serde_json::from_value(json!({
+                "model": "m",
+                "input": input
+            }))
+            .unwrap()
+        };
+        let text = json!({"type": "input_text", "text": "what does it show"});
+        let image = |url: &str| json!({"type": "input_image", "image_url": url});
+        let around = |part: Value| json!([{"role": "user", "content": [text, part, text]}]);
+
+        let with_a = make(around(image("https://example.com/a.png")));
+        let with_b = make(around(image("https://example.com/b.png")));
+        assert!(round_robin
+            .routing_derivatives(None, &with_a)
+            .text
+            .is_none());
+
+        let first = cache_aware.routing_derivatives(None, &with_a).text.unwrap();
+        let other = cache_aware.routing_derivatives(None, &with_b).text.unwrap();
+        assert_eq!(first[..18], other[..18]);
+        assert_ne!(first[18..34], other[18..34]);
+        assert_eq!(first.len(), 18 + 256 + 18);
+
+        // When a valid token hint header is provided, token routing takes
+        // precedence and no text key is materialized.
+        let mut headers = HeaderMap::new();
+        headers.insert("x-smg-routing-tokens", HeaderValue::from_static("1,2,3"));
+        let hinted = cache_aware.routing_derivatives(Some(&headers), &with_a);
+        assert_eq!(hinted.tokens.as_deref(), Some(&[1u32, 2, 3][..]));
+        assert!(hinted.text.is_none());
+    }
+
     /// A typed request Grand Central placed reaches the engine by its
     /// load guard and by its answer: one dispatch where this route makes
     /// the guard, and one end with the status the attempt recorded, told

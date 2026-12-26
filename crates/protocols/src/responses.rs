@@ -1,6 +1,8 @@
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet},
+    cmp::Ordering,
+    collections::{BinaryHeap, HashMap, HashSet},
+    fmt::Write as _,
 };
 
 use serde::{
@@ -18,9 +20,10 @@ use super::{
         default_true, deserialize_null_as_empty_vec, empty_tool_name, json_type_name,
         strict_schema_missing_additional_properties, validate_json_schema_shape, validate_stop,
         ChatLogProbs, ContextManagementEntry, ConversationRef, Detail, Function, FunctionChoice,
-        GenerationRequest, PromptCacheRetention, PromptTokenUsageInfo, ResponsePrompt,
-        StreamOptions, StringOrArray, ToolChoice as ChatToolChoice,
-        ToolChoiceValue as ChatToolChoiceValue, ToolReference, Usage, UsageInfo,
+        GenerationRequest, PromptCacheRetention, PromptTokenUsageInfo, PromptVariable,
+        PromptVariableTyped, ResponsePrompt, StreamOptions, StringOrArray,
+        ToolChoice as ChatToolChoice, ToolChoiceValue as ChatToolChoiceValue, ToolReference, Usage,
+        UsageInfo,
     },
     sampling_params::{validate_top_k_value, validate_top_p_value},
 };
@@ -28,6 +31,10 @@ use crate::{
     builders::ResponsesResponseBuilder,
     common::{deserialize_null_as_empty_map, invalid},
     profile::is_openai_vendor_model,
+    routing_marker::{
+        fnv1a, fold_capped, fold_sampled, fold_value, FNV_OFFSET, PART_DIGEST_BYTES,
+        PART_MARKERS_A_REQUEST, PART_MARKER_WIDTH,
+    },
     strict_value::{strict_entries, strict_fields_with, StrictValue},
     validated::Normalizable,
 };
@@ -6594,52 +6601,344 @@ impl GenerationRequest for ResponsesRequest {
     /// `input`, so the text starts with them, as a chat request's starts with
     /// its system message: two requests that share instructions share a prefix.
     fn extract_text_for_routing(&self) -> String {
-        let mut result = String::with_capacity(256);
-        let mut has_parts = false;
+        self.joined_text::<false>()
+    }
 
-        let mut append_text = |text: &str| {
-            if has_parts {
+    fn routing_text(&self) -> String {
+        self.joined_text::<true>()
+    }
+}
+
+/// Non-text media or file payload in a Responses request that receives a marker
+/// in [`GenerationRequest::routing_text`].
+enum MarkedPart<'a> {
+    InputImage {
+        detail: Option<&'a Detail>,
+        file_id: Option<&'a str>,
+        image_url: Option<&'a str>,
+    },
+    InputFile {
+        detail: Option<&'a FileDetail>,
+        file_data: Option<&'a str>,
+        file_id: Option<&'a str>,
+        file_url: Option<&'a str>,
+        filename: Option<&'a str>,
+    },
+    PromptImage {
+        variable: &'a str,
+        detail: Option<&'a Detail>,
+        file_id: Option<&'a str>,
+        image_url: Option<&'a str>,
+    },
+    PromptFile {
+        variable: &'a str,
+        detail: Option<&'a FileDetail>,
+        file_data: Option<&'a str>,
+        file_id: Option<&'a str>,
+        file_url: Option<&'a str>,
+        filename: Option<&'a str>,
+    },
+    ComputerScreenshot {
+        file_id: Option<&'a str>,
+        image_url: Option<&'a str>,
+    },
+    ImageGenerationCall {
+        id: Option<&'a str>,
+        action: Option<&'a str>,
+        background: Option<&'a str>,
+        error: Option<&'a Value>,
+        output_format: Option<&'a str>,
+        quality: Option<&'a str>,
+        result: Option<&'a str>,
+        revised_prompt: Option<&'a str>,
+        size: Option<&'a str>,
+        status: Option<ImageGenerationCallStatus>,
+    },
+}
+
+impl ResponsesRequest {
+    /// Walks `self.instructions`, prompt media variables (when
+    /// `INCLUDE_NON_TEXT` is set), and `self.input` in order. Using a const
+    /// generic keeps the pure-text `extract_text_for_routing` path free of
+    /// marker branches while sharing one traversal so text extraction cannot
+    /// drift.
+    fn joined_text<const INCLUDE_NON_TEXT: bool>(&self) -> String {
+        fn append_text(result: &mut String, has_parts: &mut bool, text: &str) {
+            if *has_parts {
                 result.push(' ');
             }
-            has_parts = true;
+            *has_parts = true;
             result.push_str(text);
-        };
+        }
 
-        if let Some(instructions) = self.instructions.as_deref().filter(|s| !s.is_empty()) {
-            append_text(instructions);
+        fn emit_part(
+            result: &mut String,
+            has_parts: &mut bool,
+            markers: &mut usize,
+            part: MarkedPart<'_>,
+        ) {
+            if *markers < PART_MARKERS_A_REQUEST {
+                *markers += 1;
+                push_part_marker(result, part, *has_parts);
+                *has_parts = true;
+            }
+        }
+
+        fn walk_content_parts<const INCLUDE_NON_TEXT: bool>(
+            parts: &[ResponseContentPart],
+            include_text: bool,
+            result: &mut String,
+            has_parts: &mut bool,
+            markers: &mut usize,
+        ) {
+            if !include_text && *markers >= PART_MARKERS_A_REQUEST {
+                return;
+            }
+            for part in parts {
+                if !include_text && *markers >= PART_MARKERS_A_REQUEST {
+                    break;
+                }
+                match part {
+                    ResponseContentPart::OutputText { text, .. }
+                    | ResponseContentPart::InputText { text } => {
+                        if include_text {
+                            append_text(result, has_parts, text);
+                        }
+                    }
+                    ResponseContentPart::InputImage {
+                        detail,
+                        file_id,
+                        image_url,
+                    } if INCLUDE_NON_TEXT => emit_part(
+                        result,
+                        has_parts,
+                        markers,
+                        MarkedPart::InputImage {
+                            detail: detail.as_ref(),
+                            file_id: file_id.as_deref(),
+                            image_url: image_url.as_deref(),
+                        },
+                    ),
+                    ResponseContentPart::InputFile {
+                        detail,
+                        file_data,
+                        file_id,
+                        file_url,
+                        filename,
+                    } if INCLUDE_NON_TEXT => emit_part(
+                        result,
+                        has_parts,
+                        markers,
+                        MarkedPart::InputFile {
+                            detail: detail.as_ref(),
+                            file_data: file_data.as_deref(),
+                            file_id: file_id.as_deref(),
+                            file_url: file_url.as_deref(),
+                            filename: filename.as_deref(),
+                        },
+                    ),
+                    ResponseContentPart::InputImage { .. }
+                    | ResponseContentPart::InputFile { .. }
+                    | ResponseContentPart::Refusal { .. } => {}
+                }
+            }
+        }
+
+        let instructions = self.instructions.as_deref().filter(|s| !s.is_empty());
+        let has_prompt_media = INCLUDE_NON_TEXT
+            && self
+                .prompt
+                .as_ref()
+                .and_then(|prompt| prompt.variables.as_ref())
+                .is_some_and(|vars| {
+                    vars.values().any(|value| {
+                        matches!(
+                            value,
+                            PromptVariable::Typed(
+                                PromptVariableTyped::ResponseInputImage { .. }
+                                    | PromptVariableTyped::ResponseInputFile { .. }
+                            )
+                        )
+                    })
+                });
+
+        if instructions.is_none() && !has_prompt_media {
+            if let ResponseInput::Text(text) = &self.input {
+                return text.clone();
+            }
+        }
+
+        let mut result = String::with_capacity(256);
+        let mut has_parts = false;
+        let mut markers = 0usize;
+
+        if let Some(instructions) = instructions {
+            append_text(&mut result, &mut has_parts, instructions);
+        }
+
+        // Prompt template variables stay constant across turns while `input`
+        // grows, so placing their markers ahead of `input` preserves multi-turn
+        // prefix affinity.
+        if has_prompt_media {
+            if let Some(prompt) = &self.prompt {
+                push_prompt_markers(prompt, &mut result, &mut has_parts, &mut markers);
+            }
         }
 
         match &self.input {
-            ResponseInput::Text(text) => append_text(text),
+            ResponseInput::Text(text) => {
+                if !INCLUDE_NON_TEXT || instructions.is_some() || !text.is_empty() {
+                    append_text(&mut result, &mut has_parts, text);
+                }
+            }
             ResponseInput::Items(items) => {
                 for item in items {
                     match item {
-                        ResponseInputOutputItem::Message { content, .. } => content
-                            .iter()
-                            .filter_map(ResponseContentPart::text)
-                            .for_each(&mut append_text),
+                        ResponseInputOutputItem::Message { content, .. } => {
+                            walk_content_parts::<INCLUDE_NON_TEXT>(
+                                content,
+                                true,
+                                &mut result,
+                                &mut has_parts,
+                                &mut markers,
+                            );
+                        }
                         ResponseInputOutputItem::SimpleInputMessage { content, .. } => {
                             match content {
-                                StringOrContentParts::String(s) => append_text(s.as_str()),
-                                StringOrContentParts::Array(parts) => parts
-                                    .iter()
-                                    .filter_map(ResponseContentPart::text)
-                                    .for_each(&mut append_text),
+                                StringOrContentParts::String(s) => {
+                                    append_text(&mut result, &mut has_parts, s.as_str());
+                                }
+                                StringOrContentParts::Array(parts) => {
+                                    walk_content_parts::<INCLUDE_NON_TEXT>(
+                                        parts,
+                                        true,
+                                        &mut result,
+                                        &mut has_parts,
+                                        &mut markers,
+                                    );
+                                }
                             }
                         }
                         ResponseInputOutputItem::Reasoning { content, .. } => {
                             for part in content {
                                 match part {
                                     ResponseReasoningContent::ReasoningText { text } => {
-                                        append_text(text.as_str());
+                                        append_text(&mut result, &mut has_parts, text.as_str());
                                     }
                                 }
                             }
                         }
-                        ResponseInputOutputItem::AgentMessage { content, .. } => content
-                            .iter()
-                            .filter_map(AgentMessageContentPart::text)
-                            .for_each(&mut append_text),
+                        ResponseInputOutputItem::AgentMessage { content, .. } => {
+                            for text in content.iter().filter_map(AgentMessageContentPart::text) {
+                                append_text(&mut result, &mut has_parts, text);
+                            }
+                        }
+                        ResponseInputOutputItem::FunctionCallOutput {
+                            output: StringOrContentParts::Array(parts),
+                            ..
+                        } if INCLUDE_NON_TEXT => {
+                            walk_content_parts::<INCLUDE_NON_TEXT>(
+                                parts,
+                                false,
+                                &mut result,
+                                &mut has_parts,
+                                &mut markers,
+                            );
+                        }
+                        ResponseInputOutputItem::CustomToolCallOutput {
+                            output: CustomToolCallOutputContent::Parts(parts),
+                            ..
+                        } if INCLUDE_NON_TEXT => {
+                            if markers >= PART_MARKERS_A_REQUEST {
+                                continue;
+                            }
+                            for part in parts {
+                                if markers >= PART_MARKERS_A_REQUEST {
+                                    break;
+                                }
+                                match part {
+                                    CustomToolInputContentPart::InputImage {
+                                        detail,
+                                        file_id,
+                                        image_url,
+                                    } => emit_part(
+                                        &mut result,
+                                        &mut has_parts,
+                                        &mut markers,
+                                        MarkedPart::InputImage {
+                                            detail: detail.as_ref(),
+                                            file_id: file_id.as_deref(),
+                                            image_url: image_url.as_deref(),
+                                        },
+                                    ),
+                                    CustomToolInputContentPart::InputFile {
+                                        detail,
+                                        file_data,
+                                        file_id,
+                                        file_url,
+                                        filename,
+                                    } => emit_part(
+                                        &mut result,
+                                        &mut has_parts,
+                                        &mut markers,
+                                        MarkedPart::InputFile {
+                                            detail: detail.as_ref(),
+                                            file_data: file_data.as_deref(),
+                                            file_id: file_id.as_deref(),
+                                            file_url: file_url.as_deref(),
+                                            filename: filename.as_deref(),
+                                        },
+                                    ),
+                                    CustomToolInputContentPart::InputText { .. } => {}
+                                }
+                            }
+                        }
+                        ResponseInputOutputItem::ComputerCallOutput {
+                            output:
+                                ComputerCallOutputContent::ComputerScreenshot { file_id, image_url },
+                            ..
+                        } if INCLUDE_NON_TEXT => {
+                            emit_part(
+                                &mut result,
+                                &mut has_parts,
+                                &mut markers,
+                                MarkedPart::ComputerScreenshot {
+                                    file_id: file_id.as_deref(),
+                                    image_url: image_url.as_deref(),
+                                },
+                            );
+                        }
+                        ResponseInputOutputItem::ImageGenerationCall {
+                            id,
+                            action,
+                            background,
+                            error,
+                            output_format,
+                            quality,
+                            result: image_result,
+                            revised_prompt,
+                            size,
+                            status,
+                            ..
+                        } if INCLUDE_NON_TEXT => {
+                            emit_part(
+                                &mut result,
+                                &mut has_parts,
+                                &mut markers,
+                                MarkedPart::ImageGenerationCall {
+                                    id: id.as_deref(),
+                                    action: action.as_deref(),
+                                    background: background.as_deref(),
+                                    error: error.as_ref(),
+                                    output_format: output_format.as_deref(),
+                                    quality: quality.as_deref(),
+                                    result: image_result.as_deref(),
+                                    revised_prompt: revised_prompt.as_deref(),
+                                    size: size.as_deref(),
+                                    status: *status,
+                                },
+                            );
+                        }
                         ResponseInputOutputItem::AdditionalTools { .. }
                         | ResponseInputOutputItem::FunctionToolCall { .. }
                         | ResponseInputOutputItem::FunctionCallOutput { .. }
@@ -6672,6 +6971,385 @@ impl GenerationRequest for ResponsesRequest {
 
         result
     }
+}
+
+/// Emits markers for up to [`PART_MARKERS_A_REQUEST`] lexicographically smallest
+/// image and file prompt variables so `HashMap` randomization cannot perturb
+/// routing keys across processes while keeping temporary memory `O(PART_MARKERS_A_REQUEST)`.
+#[cold]
+fn push_prompt_markers(
+    prompt: &ResponsePrompt,
+    result: &mut String,
+    has_parts: &mut bool,
+    markers: &mut usize,
+) {
+    struct MediaVar<'a>(&'a str, &'a PromptVariableTyped);
+
+    impl PartialEq for MediaVar<'_> {
+        fn eq(&self, other: &Self) -> bool {
+            self.0 == other.0
+        }
+    }
+
+    impl Eq for MediaVar<'_> {}
+
+    impl PartialOrd for MediaVar<'_> {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    impl Ord for MediaVar<'_> {
+        fn cmp(&self, other: &Self) -> Ordering {
+            self.0.cmp(other.0)
+        }
+    }
+
+    let cap = PART_MARKERS_A_REQUEST.saturating_sub(*markers);
+    let Some(variables) = &prompt.variables else {
+        return;
+    };
+    if cap == 0 {
+        return;
+    }
+    let mut smallest: BinaryHeap<MediaVar<'_>> =
+        BinaryHeap::with_capacity(cap.min(variables.len()));
+    for (name, value) in variables {
+        let PromptVariable::Typed(
+            typed @ (PromptVariableTyped::ResponseInputImage { .. }
+            | PromptVariableTyped::ResponseInputFile { .. }),
+        ) = value
+        else {
+            continue;
+        };
+        if smallest.len() < cap {
+            smallest.push(MediaVar(name.as_str(), typed));
+        } else if let Some(mut top) = smallest.peek_mut() {
+            if name.as_str() < top.0 {
+                *top = MediaVar(name.as_str(), typed);
+            }
+        }
+    }
+    for MediaVar(variable, typed) in smallest.into_sorted_vec() {
+        let part = match typed {
+            PromptVariableTyped::ResponseInputImage {
+                detail,
+                file_id,
+                image_url,
+            } => MarkedPart::PromptImage {
+                variable,
+                detail: detail.as_ref(),
+                file_id: file_id.as_deref(),
+                image_url: image_url.as_deref(),
+            },
+            PromptVariableTyped::ResponseInputFile {
+                detail,
+                file_data,
+                file_id,
+                file_url,
+                filename,
+            } => MarkedPart::PromptFile {
+                variable,
+                detail: detail.as_ref(),
+                file_data: file_data.as_deref(),
+                file_id: file_id.as_deref(),
+                file_url: file_url.as_deref(),
+                filename: filename.as_deref(),
+            },
+            PromptVariableTyped::ResponseInputText { .. } => continue,
+        };
+        *markers += 1;
+        push_part_marker(result, part, *has_parts);
+        *has_parts = true;
+    }
+}
+
+#[cold]
+fn push_part_marker(buffer: &mut String, part: MarkedPart<'_>, sep: bool) {
+    let mut budget = PART_DIGEST_BYTES;
+    let digest = match part {
+        MarkedPart::InputImage {
+            detail,
+            file_id,
+            image_url,
+        } => fold_input_image(
+            fnv1a(FNV_OFFSET, b"input_image"),
+            detail,
+            file_id,
+            image_url,
+            &mut budget,
+        ),
+        MarkedPart::InputFile {
+            detail,
+            file_data,
+            file_id,
+            file_url,
+            filename,
+        } => fold_input_file(
+            fnv1a(FNV_OFFSET, b"input_file"),
+            detail,
+            file_data,
+            file_id,
+            file_url,
+            filename,
+            &mut budget,
+        ),
+        MarkedPart::PromptImage {
+            variable,
+            detail,
+            file_id,
+            image_url,
+        } => {
+            let cap = (budget / 8).min(64);
+            let state = fold_capped(
+                fnv1a(FNV_OFFSET, b"prompt_image"),
+                variable,
+                &mut budget,
+                cap,
+            );
+            fold_input_image(state, detail, file_id, image_url, &mut budget)
+        }
+        MarkedPart::PromptFile {
+            variable,
+            detail,
+            file_data,
+            file_id,
+            file_url,
+            filename,
+        } => {
+            let cap = (budget / 8).min(64);
+            let state = fold_capped(
+                fnv1a(FNV_OFFSET, b"prompt_file"),
+                variable,
+                &mut budget,
+                cap,
+            );
+            fold_input_file(
+                state,
+                detail,
+                file_data,
+                file_id,
+                file_url,
+                filename,
+                &mut budget,
+            )
+        }
+        MarkedPart::ComputerScreenshot { file_id, image_url } => {
+            let mut state = fnv1a(FNV_OFFSET, b"computer_screenshot");
+            if let Some(file_id) = file_id {
+                let tagged = fnv1a(state, b"file_id");
+                state = if image_url.is_some() {
+                    let cap = (budget / 8).min(64);
+                    fold_capped(tagged, file_id, &mut budget, cap)
+                } else {
+                    fold_sampled(tagged, file_id, &mut budget)
+                };
+            }
+            if let Some(image_url) = image_url {
+                state = fold_sampled(fnv1a(state, b"image_url"), image_url, &mut budget);
+            }
+            state
+        }
+        MarkedPart::ImageGenerationCall {
+            id,
+            action,
+            background,
+            error,
+            output_format,
+            quality,
+            result,
+            revised_prompt,
+            size,
+            status,
+        } => fold_image_generation_call(
+            fnv1a(FNV_OFFSET, b"image_generation_call"),
+            id,
+            action,
+            background,
+            error,
+            output_format,
+            quality,
+            result,
+            revised_prompt,
+            size,
+            status,
+            &mut budget,
+        ),
+    };
+    buffer.reserve(usize::from(sep) + PART_MARKER_WIDTH);
+    if sep {
+        buffer.push(' ');
+    }
+    let start = buffer.len();
+    let _ = write!(buffer, "{digest:016x}");
+    for _ in 1..PART_MARKER_WIDTH / 16 {
+        buffer.extend_from_within(start..start + 16);
+    }
+}
+
+fn detail_byte(detail: &Detail) -> u8 {
+    match detail {
+        Detail::Low => 0,
+        Detail::High => 1,
+        Detail::Auto => 2,
+        Detail::Original => 3,
+    }
+}
+
+fn file_detail_byte(detail: &FileDetail) -> u8 {
+    match detail {
+        FileDetail::Auto => 0,
+        FileDetail::Low => 1,
+        FileDetail::High => 2,
+    }
+}
+
+fn image_generation_status_byte(status: ImageGenerationCallStatus) -> u8 {
+    match status {
+        ImageGenerationCallStatus::InProgress => 0,
+        ImageGenerationCallStatus::Completed => 1,
+        ImageGenerationCallStatus::Generating => 2,
+        ImageGenerationCallStatus::Failed => 3,
+    }
+}
+
+fn fold_input_image(
+    mut state: u64,
+    detail: Option<&Detail>,
+    file_id: Option<&str>,
+    image_url: Option<&str>,
+    budget: &mut usize,
+) -> u64 {
+    if let Some(detail) = detail {
+        state = fnv1a(state, &[b'd', detail_byte(detail)]);
+    }
+    if let Some(file_id) = file_id {
+        let tagged = fnv1a(state, b"file_id");
+        state = if image_url.is_some() {
+            let cap = (*budget / 8).min(64);
+            fold_capped(tagged, file_id, budget, cap)
+        } else {
+            fold_sampled(tagged, file_id, budget)
+        };
+    }
+    if let Some(image_url) = image_url {
+        state = fold_sampled(fnv1a(state, b"image_url"), image_url, budget);
+    }
+    state
+}
+
+fn fold_input_file(
+    mut state: u64,
+    detail: Option<&FileDetail>,
+    file_data: Option<&str>,
+    file_id: Option<&str>,
+    file_url: Option<&str>,
+    filename: Option<&str>,
+    budget: &mut usize,
+) -> u64 {
+    if let Some(detail) = detail {
+        state = fnv1a(state, &[b'd', file_detail_byte(detail)]);
+    }
+    let has_payload = file_data.is_some() || file_id.is_some() || file_url.is_some();
+    if let Some(filename) = filename {
+        let tagged = fnv1a(state, b"filename");
+        state = if has_payload {
+            let cap = (*budget / 8).min(64);
+            fold_capped(tagged, filename, budget, cap)
+        } else {
+            fold_sampled(tagged, filename, budget)
+        };
+    }
+    if let Some(file_id) = file_id {
+        let tagged = fnv1a(state, b"file_id");
+        state = if file_url.is_some() || file_data.is_some() {
+            let cap = (*budget / 8).min(64);
+            fold_capped(tagged, file_id, budget, cap)
+        } else {
+            fold_sampled(tagged, file_id, budget)
+        };
+    }
+    if let Some(file_url) = file_url {
+        let tagged = fnv1a(state, b"file_url");
+        state = if file_data.is_some() {
+            let cap = (*budget / 8).min(64);
+            fold_capped(tagged, file_url, budget, cap)
+        } else {
+            fold_sampled(tagged, file_url, budget)
+        };
+    }
+    if let Some(file_data) = file_data {
+        state = fold_sampled(fnv1a(state, b"file_data"), file_data, budget);
+    }
+    state
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "borrows all ImageGenerationCall fields directly without an intermediate struct"
+)]
+fn fold_image_generation_call(
+    mut state: u64,
+    id: Option<&str>,
+    action: Option<&str>,
+    background: Option<&str>,
+    error: Option<&Value>,
+    output_format: Option<&str>,
+    quality: Option<&str>,
+    result: Option<&str>,
+    revised_prompt: Option<&str>,
+    size: Option<&str>,
+    status: Option<ImageGenerationCallStatus>,
+    budget: &mut usize,
+) -> u64 {
+    if let Some(status) = status {
+        state = fnv1a(state, &[b's', image_generation_status_byte(status)]);
+    }
+    let has_later_fields = action.is_some()
+        || background.is_some()
+        || output_format.is_some()
+        || quality.is_some()
+        || size.is_some()
+        || revised_prompt.is_some()
+        || error.is_some()
+        || result.is_some();
+    if let Some(id) = id {
+        let tagged = fnv1a(state, b"id");
+        state = if has_later_fields {
+            let cap = (*budget / 16).min(64);
+            fold_capped(tagged, id, budget, cap)
+        } else {
+            fold_sampled(tagged, id, budget)
+        };
+    }
+    for (tag, field, cap) in [
+        (b"action".as_slice(), action, 32usize),
+        (b"background".as_slice(), background, 32),
+        (b"output_format".as_slice(), output_format, 32),
+        (b"quality".as_slice(), quality, 32),
+        (b"size".as_slice(), size, 32),
+        (b"revised_prompt".as_slice(), revised_prompt, 64),
+    ] {
+        if let Some(value) = field {
+            let allowance = (*budget / 16).min(cap);
+            state = fold_capped(fnv1a(state, tag), value, budget, allowance);
+        }
+    }
+    if let Some(err) = error {
+        let tagged = fnv1a(state, b"error");
+        if result.is_some() {
+            let allowance = (*budget / 8).min(128);
+            let mut own = allowance;
+            state = fold_value(tagged, err, &mut own);
+            *budget -= allowance - own;
+        } else {
+            state = fold_value(tagged, err, budget);
+        }
+    }
+    if let Some(result) = result {
+        state = fold_sampled(fnv1a(state, b"result"), result, budget);
+    }
+    state
 }
 
 /// Validate the conversation reference's ID format.
@@ -10504,6 +11182,599 @@ mod tests {
                 "expected refusal on {bad}"
             );
         }
+    }
+
+    #[test]
+    fn routing_text_matches_extract_text_for_text_only_requests() {
+        let plain: ResponsesRequest = serde_json::from_value(serde_json::json!({
+            "model": "gpt-4o",
+            "input": "plain text prompt"
+        }))
+        .unwrap();
+        assert_eq!(plain.extract_text_for_routing(), "plain text prompt");
+        assert_eq!(plain.routing_text(), plain.extract_text_for_routing());
+
+        let with_text_prompt_vars: ResponsesRequest = serde_json::from_value(serde_json::json!({
+            "model": "gpt-4o",
+            "prompt": {
+                "id": "pmpt_1",
+                "variables": {
+                    "name": "Alice",
+                    "note": {"type": "input_text", "text": "vip"}
+                }
+            },
+            "input": "hello"
+        }))
+        .unwrap();
+        assert_eq!(with_text_prompt_vars.extract_text_for_routing(), "hello");
+        assert_eq!(
+            with_text_prompt_vars.routing_text(),
+            with_text_prompt_vars.extract_text_for_routing()
+        );
+
+        let items_only_text: ResponsesRequest = serde_json::from_value(serde_json::json!({
+            "model": "gpt-4o",
+            "input": [
+                {"type": "message", "id": "m1", "role": "user", "content": [
+                    {"type": "input_text", "text": "one"},
+                    {"type": "refusal", "refusal": "ignored refusal"}
+                ]},
+                {"role": "assistant", "content": [
+                    {"type": "output_text", "text": "two"}
+                ]},
+                {"role": "user", "content": "three"},
+                {"type": "reasoning", "id": "r1", "summary": [], "content": [
+                    {"type": "reasoning_text", "text": "four"}
+                ]},
+                {"type": "agent_message", "author": "a", "recipient": "b", "content": [
+                    {"type": "input_text", "text": "five"},
+                    {"type": "encrypted_content", "encrypted_content": "opaque"}
+                ]},
+                {"type": "function_call_output", "call_id": "c1", "output": "tool text"},
+                {"type": "custom_tool_call_output", "call_id": "c2", "output": [
+                    {"type": "input_text", "text": "custom text"}
+                ]},
+                {"type": "compaction", "encrypted_content": "enc_hist"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            items_only_text.extract_text_for_routing(),
+            "one two three four five"
+        );
+        assert_eq!(
+            items_only_text.routing_text(),
+            items_only_text.extract_text_for_routing()
+        );
+
+        // Preserve empty-string spacing semantics of extract_text_for_routing verbatim.
+        let empty_parts: ResponsesRequest = serde_json::from_value(serde_json::json!({
+            "model": "gpt-4o",
+            "input": [
+                {"role": "user", "content": ""},
+                {"role": "user", "content": "after"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(empty_parts.extract_text_for_routing(), " after");
+        assert_eq!(empty_parts.routing_text(), " after");
+    }
+
+    #[test]
+    fn routing_text_marks_all_media_and_file_variants_without_changing_extract_text() {
+        let make = |input: Value| -> ResponsesRequest {
+            serde_json::from_value(serde_json::json!({
+                "model": "gpt-4o",
+                "input": input
+            }))
+            .unwrap()
+        };
+        let text = serde_json::json!({"type": "input_text", "text": "describe this"});
+        let img_url = |url: &str| serde_json::json!({"type": "input_image", "image_url": url});
+        let img_file = |id: &str| serde_json::json!({"type": "input_image", "file_id": id});
+        let file_id = |id: &str| serde_json::json!({"type": "input_file", "file_id": id});
+        let file_url = |url: &str| serde_json::json!({"type": "input_file", "file_url": url});
+        let file_data = |data: &str| serde_json::json!({"type": "input_file", "filename": "a.pdf", "file_data": data});
+
+        // Marker format: 16 lowercase hex chars repeated 16 times = 256 chars, placed inline.
+        let inline = make(serde_json::json!([{
+            "role": "user",
+            "content": [text, img_url("https://example.com/a.png"), text]
+        }]));
+        assert_eq!(
+            inline.extract_text_for_routing(),
+            "describe this describe this"
+        );
+        let key = inline.routing_text();
+        assert!(key.starts_with("describe this ") && key.ends_with(" describe this"));
+        assert_eq!(key.len(), 14 + 256 + 14);
+        let marker = &key[14..14 + 256];
+        assert!(marker
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert_eq!(marker, marker[..16].repeat(16));
+
+        // Message (tagged with id) and SimpleInputMessage both emit identical markers.
+        let tagged_msg = make(serde_json::json!([{
+            "type": "message",
+            "id": "msg_1",
+            "role": "user",
+            "content": [text, img_url("https://example.com/a.png"), text]
+        }]));
+        assert_eq!(tagged_msg.routing_text(), key);
+        assert_eq!(
+            tagged_msg.extract_text_for_routing(),
+            "describe this describe this"
+        );
+
+        // InputImage: image_url, file_id, detail differences.
+        let key_img_a = make(serde_json::json!([{"role": "user", "content": [img_url("https://example.com/a.png")]}])).routing_text();
+        let key_img_b = make(serde_json::json!([{"role": "user", "content": [img_url("https://example.com/b.png")]}])).routing_text();
+        let key_img_file_a =
+            make(serde_json::json!([{"role": "user", "content": [img_file("file-a")]}]))
+                .routing_text();
+        let key_img_file_b =
+            make(serde_json::json!([{"role": "user", "content": [img_file("file-b")]}]))
+                .routing_text();
+        let key_img_high = make(serde_json::json!([{"role": "user", "content": [
+            {"type": "input_image", "image_url": "https://example.com/a.png", "detail": "high"}
+        ]}]))
+        .routing_text();
+        let key_img_low = make(serde_json::json!([{"role": "user", "content": [
+            {"type": "input_image", "image_url": "https://example.com/a.png", "detail": "low"}
+        ]}]))
+        .routing_text();
+        assert_eq!(key_img_a.len(), 256);
+        assert_ne!(key_img_a, key_img_b);
+        assert_ne!(key_img_file_a, key_img_file_b);
+        assert_ne!(key_img_high, key_img_low);
+        assert_ne!(key_img_high, key_img_a);
+
+        // InputFile: file_id, file_url, file_data, filename, detail differences.
+        let key_file_id_a =
+            make(serde_json::json!([{"role": "user", "content": [file_id("file-a")]}]))
+                .routing_text();
+        let key_file_url_a =
+            make(serde_json::json!([{"role": "user", "content": [file_url("file-a")]}]))
+                .routing_text();
+        let key_file_data_a =
+            make(serde_json::json!([{"role": "user", "content": [file_data("AAAA")]}]))
+                .routing_text();
+        let key_file_data_b =
+            make(serde_json::json!([{"role": "user", "content": [file_data("BBBB")]}]))
+                .routing_text();
+        let key_file_detail_hi = make(serde_json::json!([{"role": "user", "content": [
+            {"type": "input_file", "file_id": "file-a", "detail": "high"}
+        ]}]))
+        .routing_text();
+        let key_file_detail_lo = make(serde_json::json!([{"role": "user", "content": [
+            {"type": "input_file", "file_id": "file-a", "detail": "low"}
+        ]}]))
+        .routing_text();
+        assert_ne!(key_file_id_a, key_file_url_a);
+        assert_ne!(key_file_data_a, key_file_data_b);
+        assert_ne!(key_file_detail_hi, key_file_detail_lo);
+
+        // Cross-variant and cross-field domain separation.
+        assert_ne!(
+            key_img_file_a, key_file_id_a,
+            "InputImage(file_id) and InputFile(file_id) must not collide"
+        );
+        let key_img_as_url =
+            make(serde_json::json!([{"role": "user", "content": [img_url("file-a")]}]))
+                .routing_text();
+        assert_ne!(
+            key_img_file_a, key_img_as_url,
+            "InputImage file_id and image_url must not collide"
+        );
+
+        // FunctionCallOutput nested image/file parts emit markers without altering extract_text.
+        let fn_out = |part: Value| {
+            make(serde_json::json!([
+                {"role": "user", "content": [text]},
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_1",
+                    "output": [
+                        {"type": "input_text", "text": "tool caption"},
+                        part
+                    ]
+                }
+            ]))
+        };
+        assert_eq!(
+            fn_out(img_url("https://example.com/1.png")).extract_text_for_routing(),
+            "describe this"
+        );
+        assert_ne!(
+            fn_out(img_url("https://example.com/1.png")).routing_text(),
+            fn_out(img_url("https://example.com/2.png")).routing_text()
+        );
+        assert_ne!(
+            fn_out(file_id("f1")).routing_text(),
+            fn_out(file_id("f2")).routing_text()
+        );
+        assert!(!fn_out(img_url("https://example.com/1.png"))
+            .routing_text()
+            .contains("tool caption"));
+
+        // CustomToolCallOutput nested image/file parts emit markers without altering extract_text.
+        let custom_out = |part: Value| {
+            make(serde_json::json!([
+                {"role": "user", "content": [text]},
+                {
+                    "type": "custom_tool_call_output",
+                    "call_id": "call_2",
+                    "output": [
+                        {"type": "input_text", "text": "custom caption"},
+                        part
+                    ]
+                }
+            ]))
+        };
+        assert_eq!(
+            custom_out(img_url("https://example.com/1.png")).extract_text_for_routing(),
+            "describe this"
+        );
+        assert_ne!(
+            custom_out(img_url("https://example.com/1.png")).routing_text(),
+            custom_out(img_url("https://example.com/2.png")).routing_text()
+        );
+        assert_ne!(
+            custom_out(file_url("https://example.com/1.pdf")).routing_text(),
+            custom_out(file_url("https://example.com/2.pdf")).routing_text()
+        );
+
+        // ComputerCallOutput screenshot emits marker distinct from InputImage.
+        let screenshot = |url: &str| {
+            make(serde_json::json!([{
+                "type": "computer_call_output",
+                "call_id": "comp_1",
+                "output": {
+                    "type": "computer_screenshot",
+                    "image_url": url
+                }
+            }]))
+        };
+        let shot_a = screenshot("https://example.com/a.png");
+        let shot_b = screenshot("https://example.com/b.png");
+        assert_eq!(shot_a.extract_text_for_routing(), "");
+        assert_eq!(shot_a.routing_text().len(), 256);
+        assert_ne!(shot_a.routing_text(), shot_b.routing_text());
+        assert_ne!(
+            shot_a.routing_text(),
+            key_img_a,
+            "ComputerScreenshot and InputImage must not collide"
+        );
+
+        // ImageGenerationCall: base64 result, id-only reference, error JSON key order independence.
+        let ig_res = |res: &str| {
+            make(serde_json::json!([{
+                "type": "image_generation_call",
+                "id": "ig_1",
+                "status": "completed",
+                "result": res
+            }]))
+        };
+        assert_eq!(ig_res("AAA").extract_text_for_routing(), "");
+        assert_ne!(ig_res("AAA").routing_text(), ig_res("BBB").routing_text());
+        let ig_ref_1 = make(serde_json::json!([{"type": "image_generation_call", "id": "ig_1"}]));
+        let ig_ref_2 = make(serde_json::json!([{"type": "image_generation_call", "id": "ig_2"}]));
+        assert_ne!(ig_ref_1.routing_text(), ig_ref_2.routing_text());
+        assert_ne!(
+            ig_res("https://example.com/a.png").routing_text(),
+            key_img_a,
+            "ImageGenerationCall and InputImage must not collide"
+        );
+        let ig_err_1 = make(serde_json::json!([{
+            "type": "image_generation_call",
+            "id": "ig_err",
+            "status": "failed",
+            "error": {"code": "bad_prompt", "message": "blocked"}
+        }]));
+        let ig_err_2 = make(serde_json::json!([{
+            "type": "image_generation_call",
+            "id": "ig_err",
+            "status": "failed",
+            "error": {"message": "blocked", "code": "bad_prompt"}
+        }]));
+        assert_eq!(
+            ig_err_1.routing_text(),
+            ig_err_2.routing_text(),
+            "error JSON folding must be key-order independent"
+        );
+
+        // Prompt variables: images and files emit markers before input, preserve multi-turn prefix,
+        // and distinguish variable names and domain from inline parts.
+        let prompt_req = |vars: Value, input: Value| -> ResponsesRequest {
+            serde_json::from_value(serde_json::json!({
+                "model": "gpt-4o",
+                "prompt": {"id": "pmpt_1", "variables": vars},
+                "input": input
+            }))
+            .unwrap()
+        };
+        let p_img_a = prompt_req(
+            serde_json::json!({"photo": img_url("https://example.com/a.png")}),
+            serde_json::json!("analyze"),
+        );
+        let p_img_b = prompt_req(
+            serde_json::json!({"photo": img_url("https://example.com/b.png")}),
+            serde_json::json!("analyze"),
+        );
+        let p_img_renamed = prompt_req(
+            serde_json::json!({"other": img_url("https://example.com/a.png")}),
+            serde_json::json!("analyze"),
+        );
+        let p_file_a = prompt_req(
+            serde_json::json!({"doc": file_id("file-a")}),
+            serde_json::json!(""),
+        );
+        assert_eq!(p_img_a.extract_text_for_routing(), "analyze");
+        assert!(p_img_a.routing_text().ends_with(" analyze"));
+        assert_eq!(p_img_a.routing_text().len(), 256 + 1 + "analyze".len());
+        assert_ne!(p_img_a.routing_text(), p_img_b.routing_text());
+        assert_ne!(p_img_a.routing_text(), p_img_renamed.routing_text());
+        assert_eq!(p_file_a.routing_text().len(), 256);
+        assert_ne!(
+            p_file_a.routing_text(),
+            key_file_id_a,
+            "PromptFile and InputFile must not collide"
+        );
+
+        // Multi-turn prefix stability when prompt carries media and input grows.
+        let p_turn1 = prompt_req(
+            serde_json::json!({
+                "z_doc": file_id("file-z"),
+                "a_img": img_url("https://example.com/a.png")
+            }),
+            serde_json::json!([{"role": "user", "content": "first question"}]),
+        );
+        let p_turn2 = prompt_req(
+            serde_json::json!({
+                "a_img": img_url("https://example.com/a.png"),
+                "z_doc": file_id("file-z")
+            }),
+            serde_json::json!([
+                {"role": "user", "content": "first question"},
+                {"role": "assistant", "content": "answer"},
+                {"role": "user", "content": "follow-up"}
+            ]),
+        );
+        assert!(p_turn2.routing_text().starts_with(&p_turn1.routing_text()));
+    }
+
+    #[test]
+    fn routing_text_sampling_metadata_caps_and_marker_limit() {
+        let make = |input: Value| -> ResponsesRequest {
+            serde_json::from_value(serde_json::json!({
+                "model": "gpt-4o",
+                "input": input
+            }))
+            .unwrap()
+        };
+        let mutate = |len: usize, pos: usize| -> String {
+            let mut bytes = vec![b'A'; len];
+            bytes[pos] = b'Z';
+            String::from_utf8(bytes).unwrap()
+        };
+
+        // >1024B payload sampling catches mutations at head, middle, and tail,
+        // even when metadata fields are huge.
+        let long_meta = "M".repeat(4096);
+        let base_payload = "A".repeat(4096);
+        for (name, build) in [
+            (
+                "input_image",
+                Box::new(|payload: &str| {
+                    serde_json::json!([{"role": "user", "content": [{
+                        "type": "input_image",
+                        "file_id": long_meta,
+                        "image_url": payload
+                    }]}])
+                }) as Box<dyn Fn(&str) -> Value>,
+            ),
+            (
+                "input_file",
+                Box::new(|payload: &str| {
+                    serde_json::json!([{"role": "user", "content": [{
+                        "type": "input_file",
+                        "filename": long_meta,
+                        "file_id": long_meta,
+                        "file_url": long_meta,
+                        "file_data": payload
+                    }]}])
+                }),
+            ),
+            (
+                "computer_screenshot",
+                Box::new(|payload: &str| {
+                    serde_json::json!([{
+                        "type": "computer_call_output",
+                        "call_id": "c1",
+                        "output": {
+                            "type": "computer_screenshot",
+                            "file_id": long_meta,
+                            "image_url": payload
+                        }
+                    }])
+                }),
+            ),
+            (
+                "image_generation_call",
+                Box::new(|payload: &str| {
+                    serde_json::json!([{
+                        "type": "image_generation_call",
+                        "id": long_meta,
+                        "action": long_meta,
+                        "background": long_meta,
+                        "output_format": long_meta,
+                        "quality": long_meta,
+                        "size": long_meta,
+                        "revised_prompt": long_meta,
+                        "result": payload
+                    }])
+                }),
+            ),
+        ] {
+            let base_key = make(build(&base_payload)).routing_text();
+            for pos in [0usize, 2048, 4095] {
+                let mutated = mutate(4096, pos);
+                assert_ne!(
+                    make(build(&mutated)).routing_text(),
+                    base_key,
+                    "{name} must detect payload mutation at byte {pos} despite huge metadata"
+                );
+            }
+        }
+
+        // 32-marker cap: 32nd image still parts two keys, 33rd does not, and
+        // appending a later turn preserves the earlier key as a prefix.
+        let forty = |changed: usize| -> Vec<Value> {
+            (0..40)
+                .map(|i| {
+                    serde_json::json!({
+                        "type": "input_image",
+                        "image_url": format!("https://example.com/cap-{i}-{}.png", i == changed)
+                    })
+                })
+                .collect()
+        };
+        let req_for =
+            |parts: Vec<Value>| make(serde_json::json!([{"role": "user", "content": parts}]));
+        assert_ne!(
+            req_for(forty(31)).routing_text(),
+            req_for(forty(40)).routing_text()
+        );
+        assert_eq!(
+            req_for(forty(32)).routing_text(),
+            req_for(forty(40)).routing_text()
+        );
+        let mut next_turn = forty(40);
+        next_turn.push(serde_json::json!({"type": "input_text", "text": "follow up"}));
+        next_turn.push(serde_json::json!({
+            "type": "input_image",
+            "image_url": "https://example.com/turn2.png"
+        }));
+        assert!(req_for(next_turn)
+            .routing_text()
+            .starts_with(&req_for(forty(40)).routing_text()));
+
+        // Prompt media variables share the 32-marker cap with input items.
+        let mut vars = serde_json::Map::new();
+        for i in 0..32 {
+            vars.insert(
+                format!("img_{i:02}"),
+                serde_json::json!({
+                    "type": "input_image",
+                    "image_url": format!("https://example.com/p-{i}.png")
+                }),
+            );
+        }
+        let capped_by_prompt = |extra_url: &str| -> ResponsesRequest {
+            serde_json::from_value(serde_json::json!({
+                "model": "gpt-4o",
+                "prompt": {"id": "pmpt_1", "variables": vars},
+                "input": [{"role": "user", "content": [
+                    {"type": "input_text", "text": "ask"},
+                    {"type": "input_image", "image_url": extra_url}
+                ]}]
+            }))
+            .unwrap()
+        };
+        assert_eq!(
+            capped_by_prompt("https://example.com/extra-a.png").routing_text(),
+            capped_by_prompt("https://example.com/extra-b.png").routing_text()
+        );
+
+        // Bounded top-32 prompt variable selection picks the 32 lexicographically
+        // smallest keys regardless of extra keys with larger names.
+        let mut vars_over = vars.clone();
+        vars_over.insert(
+            "z_overflow_33".to_string(),
+            serde_json::json!({
+                "type": "input_image",
+                "image_url": "https://example.com/overflow-a.png"
+            }),
+        );
+        let req_over_a: ResponsesRequest = serde_json::from_value(serde_json::json!({
+            "model": "gpt-4o",
+            "prompt": {"id": "pmpt_1", "variables": vars_over},
+            "input": "ask"
+        }))
+        .unwrap();
+        let mut vars_over_b = vars.clone();
+        vars_over_b.insert(
+            "z_overflow_33".to_string(),
+            serde_json::json!({
+                "type": "input_image",
+                "image_url": "https://example.com/overflow-b.png"
+            }),
+        );
+        let req_over_b: ResponsesRequest = serde_json::from_value(serde_json::json!({
+            "model": "gpt-4o",
+            "prompt": {"id": "pmpt_1", "variables": vars_over_b},
+            "input": "ask"
+        }))
+        .unwrap();
+        assert_eq!(req_over_a.routing_text(), req_over_b.routing_text());
+
+        let mut vars_smaller = vars;
+        vars_smaller.insert(
+            "a_first".to_string(),
+            serde_json::json!({
+                "type": "input_image",
+                "image_url": "https://example.com/a-first.png"
+            }),
+        );
+        let req_smaller: ResponsesRequest = serde_json::from_value(serde_json::json!({
+            "model": "gpt-4o",
+            "prompt": {"id": "pmpt_1", "variables": vars_smaller},
+            "input": "ask"
+        }))
+        .unwrap();
+        assert_ne!(req_smaller.routing_text(), req_over_a.routing_text());
+
+        // Leading empty text piece before media preserves its leading separator,
+        // staying distinct from media without a leading empty text piece.
+        let with_leading_empty = make(serde_json::json!([{
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": ""},
+                {"type": "input_image", "file_id": "file-a"},
+                {"type": "input_text", "text": "after"}
+            ]
+        }]))
+        .routing_text();
+        let without_leading_empty = make(serde_json::json!([{
+            "role": "user",
+            "content": [
+                {"type": "input_image", "file_id": "file-a"},
+                {"type": "input_text", "text": "after"}
+            ]
+        }]))
+        .routing_text();
+        assert_eq!(with_leading_empty, format!(" {without_leading_empty}"));
+
+        // `instructions` leads both `extract_text_for_routing()` and
+        // `routing_text()`, ahead of prompt media and input markers.
+        let instructed_img: ResponsesRequest = serde_json::from_value(serde_json::json!({
+            "model": "gpt-4o",
+            "instructions": "Be terse.",
+            "input": [{
+                "role": "user",
+                "content": [
+                    {"type": "input_image", "image_url": "https://example.com/a.png"},
+                    {"type": "input_text", "text": "hi"}
+                ]
+            }]
+        }))
+        .unwrap();
+        assert_eq!(instructed_img.extract_text_for_routing(), "Be terse. hi");
+        let instructed_key = instructed_img.routing_text();
+        assert!(instructed_key.starts_with("Be terse. "));
+        assert!(instructed_key.ends_with(" hi"));
+        assert_eq!(instructed_key.len(), "Be terse. ".len() + 256 + " hi".len());
     }
 
     #[test]

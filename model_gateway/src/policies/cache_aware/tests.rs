@@ -7340,3 +7340,133 @@ async fn a_mixed_script_prompt_is_tagged_and_observed_in_bytes() {
         assert!(lines.contains(&bucket), "{bucket} in {lines:?}");
     }
 }
+
+#[test]
+fn responses_with_distinct_images_and_files_spread_across_workers_and_keep_affinity() {
+    use std::collections::HashSet;
+
+    use openai_protocol::{common::GenerationRequest, responses::ResponsesRequest};
+    use serde_json::json;
+
+    let make = |input: serde_json::Value| -> ResponsesRequest {
+        serde_json::from_value(json!({
+            "model": "gpt-4o",
+            "input": input,
+        }))
+        .unwrap()
+    };
+    let img = |id: usize| json!({"type": "input_image", "image_url": format!("https://example.com/img-{id}.png")});
+    let file = |id: usize| json!({"type": "input_file", "file_id": format!("file-{id}")});
+
+    // 60 requests sharing one short prompt before distinct images/files spread across all 8 workers.
+    // Increment each chosen worker's in-flight load in waves of 8 so each wave covers all 8 workers
+    // while max - min load stays <= 1 (well below balance_abs_threshold = 32).
+    let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+        eviction_interval_secs: 0,
+        ..Default::default()
+    });
+    let workers = make_workers(&[
+        "http://w0:8000",
+        "http://w1:8000",
+        "http://w2:8000",
+        "http://w3:8000",
+        "http://w4:8000",
+        "http://w5:8000",
+        "http://w6:8000",
+        "http://w7:8000",
+    ]);
+    let mut seen_workers = HashSet::new();
+    let mut in_flight = Vec::with_capacity(8);
+    for i in 0..60 {
+        let attachment = if i % 2 == 0 { img(i) } else { file(i) };
+        let req = make(json!([{
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "describe what appears in this attachment."},
+                attachment
+            ]
+        }]));
+        let key = req.routing_text();
+        let chosen = policy
+            .select_worker(
+                &workers,
+                &SelectWorkerInfo {
+                    request_text: Some(&key),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        seen_workers.insert(chosen);
+        workers[chosen].increment_load();
+        in_flight.push(chosen);
+        if in_flight.len() == workers.len() {
+            for idx in in_flight.drain(..) {
+                workers[idx].decrement_load();
+            }
+        }
+    }
+    for idx in in_flight.drain(..) {
+        workers[idx].decrement_load();
+    }
+    assert_eq!(seen_workers.len(), 8);
+
+    // Repeating an identical image or file request and appending a follow-up turn keep affinity.
+    for attachment in [img(999), file(999)] {
+        let turn1 = make(json!([{
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "summarize this chart"},
+                attachment.clone()
+            ]
+        }]));
+        let turn1_key = turn1.routing_text();
+        let first_worker = policy
+            .select_worker(
+                &workers,
+                &SelectWorkerInfo {
+                    request_text: Some(&turn1_key),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let repeat_worker = policy
+            .select_worker(
+                &workers,
+                &SelectWorkerInfo {
+                    request_text: Some(&turn1_key),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(repeat_worker, first_worker);
+
+        let turn2 = make(json!([
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "summarize this chart"},
+                    attachment
+                ]
+            },
+            {
+                "role": "assistant",
+                "content": "It shows quarterly revenue."
+            },
+            {
+                "role": "user",
+                "content": "Which quarter peaked?"
+            }
+        ]));
+        let turn2_key = turn2.routing_text();
+        let followup_worker = policy
+            .select_worker(
+                &workers,
+                &SelectWorkerInfo {
+                    request_text: Some(&turn2_key),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(followup_worker, first_worker);
+    }
+}

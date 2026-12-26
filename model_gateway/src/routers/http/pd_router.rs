@@ -4109,6 +4109,53 @@ mod tests {
     }
 
     #[test]
+    fn a_responses_request_routes_on_a_marker_at_the_place_of_each_media_or_file_part() {
+        let responses = |input: Value| -> ResponsesRequest {
+            serde_json::from_value(json!({
+                "model": "m",
+                "input": input
+            }))
+            .unwrap()
+        };
+        let routed = |input: Value| responses(input).routing_inputs().0.unwrap();
+        let text = json!({"type": "input_text", "text": "what does it show"});
+        let image = |url: &str| json!({"type": "input_image", "image_url": url});
+        let around = |part: Value| json!([{"role": "user", "content": [text, part, text]}]);
+
+        assert_eq!(
+            routed(json!([{"role": "user", "content": [text, text]}])),
+            "what does it show what does it show"
+        );
+        let first = routed(around(image("https://example.com/a.png")));
+        let other = routed(around(image("https://example.com/b.png")));
+        assert_eq!(first, routed(around(image("https://example.com/a.png"))));
+        assert_eq!(first[..18], other[..18]);
+        assert_ne!(first[18..34], other[18..34]);
+        assert!(first.starts_with("what does it show ") && first.ends_with(" what does it show"));
+        assert_eq!(first.len(), 18 + 256 + 18);
+        assert_eq!(first[18..274], first[18..34].repeat(16));
+
+        let shot_a = routed(json!([{
+            "type": "computer_call_output",
+            "call_id": "c1",
+            "output": {"type": "computer_screenshot", "image_url": "https://example.com/a.png"}
+        }]));
+        let shot_b = routed(json!([{
+            "type": "computer_call_output",
+            "call_id": "c1",
+            "output": {"type": "computer_screenshot", "image_url": "https://example.com/b.png"}
+        }]));
+        assert_eq!(shot_a.len(), 256);
+        assert_ne!(shot_a, shot_b);
+
+        let with_image = responses(around(image("https://example.com/a.png")));
+        let words = responses(json!([{"role": "user", "content": [text, text]}]))
+            .estimated_input_tokens(None);
+        assert_eq!(with_image.estimated_input_tokens(Some(&first)), words);
+        assert_eq!(with_image.estimated_input_tokens(None), words);
+    }
+
+    #[test]
     fn pd_route_facts_per_request_type() {
         fn req<T: serde::de::DeserializeOwned>(v: Value) -> T {
             serde_json::from_value(v).unwrap()
