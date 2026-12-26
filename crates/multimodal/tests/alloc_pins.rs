@@ -2324,6 +2324,45 @@ fn a_byte_batch_takes_the_tensor_storage_a_sent_request_returned() {
     );
 }
 
+#[test]
+fn deepseek_v41_bf16_wire_pools_resize_and_skips_padded_canvas() {
+    use image::{DynamicImage, Rgb, RgbImage};
+    use llm_multimodal::{
+        buffer_pool,
+        encoder_inputs::EncoderDtype,
+        vision::{DeepseekV41Processor, VisionPreProcessor},
+    };
+
+    let _window = window();
+    let processor = DeepseekV41Processor::new();
+    let image = DynamicImage::ImageRgb8(RgbImage::from_fn(1920, 1080, |x, y| {
+        Rgb([(x % 251) as u8, (y % 241) as u8, ((x + y) % 239) as u8])
+    }));
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let run_once = || {
+        let out = processor
+            .preprocess_wire(&[&image], EncoderDtype::BFloat16)
+            .unwrap()
+            .unwrap();
+        buffer_pool::recycle(
+            out.encoder_input
+                .into_bytes_as(EncoderDtype::BFloat16)
+                .unwrap(),
+        );
+    };
+    run_once();
+    let ((), count) = counted(run_once);
+    let _ = &count;
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        assert_eq!(count.large, 0, "warm 1080p bf16 large allocs: {count:?}");
+        assert!(count.bytes < 512 * 1024, "warm 1080p bf16 bytes: {count:?}");
+    }
+    let _ = buffer_pool::trim_if_quiet();
+    assert!(buffer_pool::trim_if_quiet() <= buffer_pool::BOUND);
+    assert_eq!(buffer_pool::trim_if_quiet(), 0);
+}
+
 /// One image's byte tensor holds exactly its length, whatever the byte pool holds: a
 /// cache that charges an entry its length can keep it. With storage of its class idle
 /// in the pool and with none, the call allocates the same: the tensor itself, at its

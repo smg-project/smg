@@ -15,11 +15,13 @@
 //! compressor alignment, so the budget is the full `max_image_tokens`
 //! and no token is reserved.
 
+use std::borrow::Cow;
+
 use image::{DynamicImage, Rgb, RgbImage};
 use ndarray::Array4;
 
 use crate::{
-    buffer_pool,
+    buffer_pool::{self, PooledFrame},
     encoder_inputs::{
         EncoderDtype, EncoderInput, ModelSpecificValue, PixelNorm, PreprocessedEncoderInputs,
     },
@@ -28,11 +30,34 @@ use crate::{
         preprocessor_config::PreProcessorConfig,
         processor::VisionPreProcessor,
         transforms::{
-            buffer_over_decoder_limit, pad_to_size_pil_rgb, resize_bicubic_pil_rgb, rgb_bytes,
-            TransformError, TENSOR_PIXEL_BYTES,
+            buffer_over_decoder_limit, contain_pad_plan, pad_to_size_pil_rgb,
+            resize_bicubic_pil_rgb, resize_bicubic_pil_rgb_pooled, rgb_bytes, TransformError,
+            TENSOR_PIXEL_BYTES,
         },
     },
 };
+
+enum PlacedBytes<'a> {
+    Unpooled(Cow<'a, [u8]>),
+    Pooled(PooledFrame),
+}
+
+impl PlacedBytes<'_> {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Unpooled(bytes) => bytes,
+            Self::Pooled(frame) => &frame.0,
+        }
+    }
+}
+
+struct PlacedRgb<'a> {
+    rgb: PlacedBytes<'a>,
+    width: usize,
+    height: usize,
+    pad_x: usize,
+    pad_y: usize,
+}
 
 /// Span role tags carried by the per-image `types` tensor (the reference's
 /// out-of-band `token_types`).
@@ -264,6 +289,44 @@ impl DeepseekV41Processor {
         }
     }
 
+    fn prepare_placed<'a>(
+        &self,
+        image: &'a DynamicImage,
+        plan: &GridPlan,
+    ) -> Result<PlacedRgb<'a>, TransformError> {
+        let (width, height, rgb) = rgb_bytes(image);
+        let (width, height) = (width as u32, height as u32);
+        let (out_w, out_h) = (plan.best_width as u32, plan.best_height as u32);
+        let (target_w, target_h, pad_x, pad_y) = match self.max_wh_ratio {
+            Some(max_wh_ratio) if f64::from(width) >= max_wh_ratio * f64::from(height) => {
+                (out_w, out_h, 0, 0)
+            }
+            _ => contain_pad_plan(width, height, out_w, out_h)?,
+        };
+        if width == target_w && height == target_h {
+            if width == 0 || height == 0 {
+                return Err(TransformError::ShapeError(format!(
+                    "PIL bicubic RGB source {width}x{height} must be non-empty"
+                )));
+            }
+            return Ok(PlacedRgb {
+                rgb: PlacedBytes::Unpooled(rgb),
+                width: target_w as usize,
+                height: target_h as usize,
+                pad_x: pad_x as usize,
+                pad_y: pad_y as usize,
+            });
+        }
+        let resized = resize_bicubic_pil_rgb_pooled(&rgb, width, height, target_w, target_h)?;
+        Ok(PlacedRgb {
+            rgb: PlacedBytes::Pooled(PooledFrame(resized)),
+            width: target_w as usize,
+            height: target_h as usize,
+            pad_x: pad_x as usize,
+            pad_y: pad_y as usize,
+        })
+    }
+
     /// The image's pixel bytes in patch order, appended to `out`: patch
     /// `(i, j)` in row-major order holds `[c, dy, dx]` elements, matching the
     /// reference `reshape(3, n_vit_h, p, n_vit_w, p).permute(1, 3, 0, 2, 4)`
@@ -289,6 +352,7 @@ impl DeepseekV41Processor {
     /// exactly this image's patches: by the writer's vector formula for a
     /// patch layout where it holds one, by [`Self::patchify_through_tables`]
     /// elsewhere.
+    #[cfg(test)]
     fn patchify_into_wire(
         &self,
         image: &RgbImage,
@@ -377,6 +441,118 @@ impl DeepseekV41Processor {
     /// [`VisionPreProcessor::preprocess_wire`]'s work once the writer exists:
     /// the batch's patches written once in the wire's dtype into one pooled
     /// buffer, each image's band behind the one before it.
+    fn write_placed_band(
+        &self,
+        placed: &PlacedRgb<'_>,
+        plan: &GridPlan,
+        writer: &WireWriter,
+        pad_rgb: [u8; 3],
+        band: &mut [u8],
+    ) {
+        let p = self.patch_size;
+        let src = placed.rgb.as_slice();
+        let row_band_bytes = plan.n_vit_w * 3 * p * p * writer.element_size();
+        let dst_stride = plan.best_width * 3;
+        let src_stride = placed.width * 3;
+        let pad_left_bytes = placed.pad_x * 3;
+        let copy_bytes = placed
+            .width
+            .min(plan.best_width.saturating_sub(placed.pad_x))
+            * 3;
+        debug_assert_eq!(plan.best_width, plan.n_vit_w * p);
+        debug_assert_eq!(plan.best_height, plan.n_vit_h * p);
+        debug_assert_eq!(src.len(), placed.width * placed.height * 3);
+        debug_assert_eq!(band.len(), plan.n_vit_h * row_band_bytes);
+
+        let mut scratch: Option<(Vec<u8>, PooledFrame)> = None;
+        let mut write_strip_rows = |row_range: std::ops::Range<usize>, dst: &mut [u8]| {
+            debug_assert_eq!(dst.len(), row_range.len() * row_band_bytes);
+            // One `p`-row RGB strip keeps border and horizontal-pad rows on `write_patches`
+            // without allocating a full padded canvas; hoisted so top+bottom borders share it.
+            let (pad_row, strip) = scratch.get_or_insert_with(|| {
+                let mut pad_row = vec![0u8; dst_stride];
+                for px in pad_row.as_chunks_mut::<3>().0 {
+                    *px = pad_rgb;
+                }
+                let mut strip = PooledFrame(buffer_pool::take_kept(p * dst_stride));
+                strip.0.clear();
+                for _ in 0..p {
+                    strip.0.extend_from_slice(&pad_row);
+                }
+                (pad_row, strip)
+            });
+            let layout = PatchGrid {
+                image: (plan.best_width, p),
+                grid: (plan.n_vit_w, 1),
+                patch: p,
+            };
+            let mut off = 0;
+            for i in row_range {
+                let top = i * p;
+                let pad_top = placed.pad_y.saturating_sub(top).min(p);
+                let src_y = top.saturating_sub(placed.pad_y);
+                let rows_in = (p - pad_top).min(placed.height.saturating_sub(src_y));
+                for dy in 0..pad_top {
+                    strip.0[dy * dst_stride..(dy + 1) * dst_stride].copy_from_slice(pad_row);
+                }
+                for dy in 0..rows_in {
+                    let s_off = (src_y + dy) * src_stride;
+                    let d_off = (pad_top + dy) * dst_stride + pad_left_bytes;
+                    strip.0[d_off..d_off + copy_bytes]
+                        .copy_from_slice(&src[s_off..s_off + copy_bytes]);
+                }
+                for dy in (pad_top + rows_in)..p {
+                    strip.0[dy * dst_stride..(dy + 1) * dst_stride].copy_from_slice(pad_row);
+                }
+                let wrote =
+                    writer.write_patches(&mut dst[off..off + row_band_bytes], &strip.0, &layout);
+                debug_assert!(wrote, "has_patch_formula guaranteed a patch formula");
+                off += row_band_bytes;
+            }
+            debug_assert_eq!(off, dst.len(), "every strip row of dst must be written");
+        };
+
+        if placed.pad_x == 0 && placed.width == plan.best_width {
+            let first_full = placed.pad_y.div_ceil(p).min(plan.n_vit_h);
+            let last_full = ((placed.pad_y + placed.height) / p)
+                .min(plan.n_vit_h)
+                .max(first_full);
+            let mut written_rows = 0;
+            if first_full > 0 {
+                write_strip_rows(0..first_full, &mut band[..first_full * row_band_bytes]);
+                written_rows += first_full;
+            }
+            if last_full > first_full {
+                let mid_rows = last_full - first_full;
+                let src_y0 = first_full * p - placed.pad_y;
+                let mid_rgb =
+                    &src[src_y0 * placed.width * 3..(src_y0 + mid_rows * p) * placed.width * 3];
+                let layout = PatchGrid {
+                    image: (placed.width, mid_rows * p),
+                    grid: (plan.n_vit_w, mid_rows),
+                    patch: p,
+                };
+                let wrote = writer.write_patches(
+                    &mut band[first_full * row_band_bytes..last_full * row_band_bytes],
+                    mid_rgb,
+                    &layout,
+                );
+                debug_assert!(wrote, "has_patch_formula guaranteed a patch formula");
+                written_rows += mid_rows;
+            }
+            if last_full < plan.n_vit_h {
+                write_strip_rows(
+                    last_full..plan.n_vit_h,
+                    &mut band[last_full * row_band_bytes..],
+                );
+                written_rows += plan.n_vit_h - last_full;
+            }
+            debug_assert_eq!(written_rows, plan.n_vit_h);
+        } else {
+            write_strip_rows(0..plan.n_vit_h, band);
+        }
+    }
+
     fn preprocess_into_wire(
         &self,
         images: &[&DynamicImage],
@@ -392,23 +568,30 @@ impl DeepseekV41Processor {
         let patch_bytes = output_len(&[3, p, p, writer.element_size()])?;
         // A pooled buffer: its bytes are a previous request's until the
         // bands are written, and the bands cover it.
-        let mut wire =
-            buffer_pool::try_take(output_len(&[total_patches, patch_bytes])?).map_err(refused)?;
+        let mut wire = PooledFrame(
+            buffer_pool::try_take(output_len(&[total_patches, patch_bytes])?).map_err(refused)?,
+        );
         let mut written = 0;
         for (image, plan) in images.iter().zip(&plans) {
-            let transformed = self.transform(image, plan)?;
             let band_bytes = plan.n_vit_h * plan.n_vit_w * patch_bytes;
-            self.patchify_into_wire(
-                &transformed,
-                plan,
-                writer,
-                &mut wire[written..written + band_bytes],
-            );
+            let band = &mut wire.0[written..written + band_bytes];
+            if writer.has_patch_formula() {
+                let placed = self.prepare_placed(image, plan)?;
+                self.write_placed_band(&placed, plan, writer, PAD_COLOR.0, band);
+            } else {
+                let transformed = self.transform(image, plan)?;
+                self.patchify_through_tables(&transformed, plan, writer, band);
+            }
             written += band_bytes;
         }
-        let encoder_input =
-            EncoderInput::wire(wire, dtype, vec![total_patches, 3, p, p], wire_norm(p))
-                .map_err(TransformError::ShapeError)?;
+        debug_assert_eq!(written, wire.0.len());
+        let encoder_input = EncoderInput::wire(
+            wire.take(),
+            dtype,
+            vec![total_patches, 3, p, p],
+            wire_norm(p),
+        )
+        .map_err(TransformError::ShapeError)?;
         Ok(with_spans(images, &plans, encoder_input))
     }
 }
@@ -1238,5 +1421,202 @@ mod tests {
             degenerate_grid.calculate_num_tokens(199, 100),
             Err(TransformError::ShapeError(_))
         ));
+    }
+
+    #[test]
+    fn bf16_in_writer_padding_pins_borders_channels_and_poisoned_pool() {
+        use crate::buffer_pool::{self, BufferPool, SENTINEL};
+
+        // `(127.0 - 127.5) / 127.5` -> bf16 `0xbb81`; `(255.0 - 127.5) / 127.5` -> `0x3f80`.
+        const PAD_BF16: [u8; 2] = 0xbb81_u16.to_le_bytes();
+        const WHITE_BF16: [u8; 2] = 0x3f80_u16.to_le_bytes();
+
+        let processor = DeepseekV41Processor::new();
+        let p = processor.patch_size;
+        let pixel_bf16 = |wire: &[u8], n_vit_w: usize, x: usize, y: usize, c: usize| -> [u8; 2] {
+            let idx = ((((y / p * n_vit_w + x / p) * 3 + c) * p + y % p) * p + x % p) * 2;
+            [wire[idx], wire[idx + 1]]
+        };
+
+        let border_cases = [
+            ("tb_even", 1708, 962, 1708, 962, 0, 2),
+            ("tb_odd", 1708, 961, 1708, 961, 0, 2),
+            ("resized_1080p", 1920, 1080, 1708, 961, 0, 2),
+            ("lr_even", 962, 1708, 962, 1708, 2, 0),
+            ("lr_odd", 961, 1708, 961, 1708, 2, 0),
+            ("exact_fit", 546, 546, 546, 546, 0, 0),
+        ];
+
+        static POISON_POOL: BufferPool = BufferPool::new();
+        buffer_pool::with_pool(&POISON_POOL, || {
+            for (label, w, h, tw, th, px, py) in border_cases {
+                for class_bytes in [
+                    buffer_pool::SMALLEST,
+                    512 << 10,
+                    1 << 20,
+                    4 << 20,
+                    8 << 20,
+                    16 << 20,
+                ] {
+                    POISON_POOL.recycle(vec![SENTINEL; class_bytes]);
+                }
+                let white =
+                    DynamicImage::ImageRgb8(RgbImage::from_pixel(w, h, Rgb([255, 255, 255])));
+                let plan = processor.plan_image_grid(w, h);
+                let out = processor
+                    .preprocess_wire(&[&white], EncoderDtype::BFloat16)
+                    .unwrap()
+                    .unwrap();
+                let bytes = out
+                    .encoder_input
+                    .into_wire_bytes_as(EncoderDtype::BFloat16)
+                    .unwrap();
+                let slice = bytes.as_slice();
+                assert_eq!(
+                    slice.len(),
+                    plan.n_vit_h * plan.n_vit_w * 3 * p * p * 2,
+                    "{label}"
+                );
+                let check_row = |y: usize, is_img: bool| {
+                    for x in 0..plan.best_width {
+                        let want = if is_img && x >= px && x < px + tw {
+                            WHITE_BF16
+                        } else {
+                            PAD_BF16
+                        };
+                        for c in 0..3 {
+                            assert_eq!(
+                                pixel_bf16(slice, plan.n_vit_w, x, y, c),
+                                want,
+                                "{label} ({x},{y}) c={c}"
+                            );
+                        }
+                    }
+                };
+                if py > 0 {
+                    check_row(py - 1, false);
+                }
+                check_row(py, true);
+                check_row(py + th - 1, true);
+                if py + th < plan.best_height {
+                    check_row(py + th, false);
+                    check_row(plan.best_height - 1, false);
+                }
+            }
+            let _ = POISON_POOL.trim_if_quiet() + POISON_POOL.trim_if_quiet();
+        });
+
+        let asym_norm = PixelNorm {
+            scale: 1.0,
+            offset: [10.0, 20.0, 30.0],
+            divisor: [100.0, 110.0, 120.0],
+            channel_block: p * p,
+        };
+        let asym_writer = WireWriter::new(&asym_norm, EncoderDtype::BFloat16).unwrap();
+        let pad_rgb = [10u8, 120, 240];
+        let mut expected_pad = [[0u8; 2]; 3];
+        for (c, slot) in expected_pad.iter_mut().enumerate() {
+            asym_writer.write_channel(slot, &[pad_rgb], c);
+        }
+        let placed = PlacedRgb {
+            rgb: PlacedBytes::Unpooled(Cow::Owned(vec![200u8; 23 * 23 * 3])),
+            width: 23,
+            height: 23,
+            pad_x: 2,
+            pad_y: 2,
+        };
+        let asym_plan = GridPlan {
+            n_vit_h: 2,
+            n_vit_w: 2,
+            n_llm_h: 1,
+            n_llm_w: 1,
+            best_height: 28,
+            best_width: 28,
+        };
+        let mut band = vec![0xAAu8; 4 * 3 * p * p * 2];
+        if asym_writer.has_patch_formula() {
+            processor.write_placed_band(&placed, &asym_plan, &asym_writer, pad_rgb, &mut band);
+            for (x, y) in [(0, 0), (27, 0), (0, 27), (27, 27), (14, 0), (14, 27)] {
+                for (c, &want) in expected_pad.iter().enumerate() {
+                    assert_eq!(pixel_bf16(&band, 2, x, y, c), want, "({x},{y}) c={c}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pooled_frame_recycles_on_error_hands_over_on_success_and_gates_road() {
+        use crate::buffer_pool::{self, BufferPool};
+
+        let processor = DeepseekV41Processor::new();
+        let p = processor.patch_size;
+        let bf16_has_formula = WireWriter::new(&wire_norm(p), EncoderDtype::BFloat16)
+            .unwrap()
+            .has_patch_formula();
+        let good = gradient(1920, 1080, 17);
+        let degenerate = DynamicImage::ImageRgb8(RgbImage::new(100_000, 1));
+        let exact = gradient(546, 546, 19);
+
+        static GUARD_POOL: BufferPool = BufferPool::new();
+        buffer_pool::with_pool(&GUARD_POOL, || {
+            let drain = || {
+                let _ = GUARD_POOL.trim_if_quiet() + GUARD_POOL.trim_if_quiet();
+                assert_eq!(GUARD_POOL.held(), 0);
+            };
+            let pair_patches: usize = processor
+                .plans(&[&good, &degenerate])
+                .unwrap()
+                .iter()
+                .map(|pl| pl.n_vit_h * pl.n_vit_w)
+                .sum();
+            let single_plan = processor.plan_image_grid(1920, 1080);
+            let single_patches = single_plan.n_vit_h * single_plan.n_vit_w;
+
+            for dtype in [
+                EncoderDtype::BFloat16,
+                EncoderDtype::Float32,
+                EncoderDtype::Float16,
+            ] {
+                drain();
+                let pair_cap = buffer_pool::allocation_capacity(
+                    pair_patches * 3 * p * p * dtype.element_size(),
+                );
+                let err = processor
+                    .preprocess_wire(&[&good, &degenerate], dtype)
+                    .unwrap()
+                    .unwrap_err();
+                assert!(matches!(err, TransformError::ShapeError(_)), "{dtype}");
+                assert!(GUARD_POOL.held() >= pair_cap, "{dtype}: error recycle");
+
+                drain();
+                let wire_bytes = single_patches * 3 * p * p * dtype.element_size();
+                let wire_cap = buffer_pool::allocation_capacity(wire_bytes);
+                let out = processor.preprocess_wire(&[&good], dtype).unwrap().unwrap();
+                let wb = out.encoder_input.into_wire_bytes_as(dtype).unwrap();
+                assert_eq!(wb.as_slice().len(), wire_bytes, "{dtype}");
+                let uses_placed = dtype == EncoderDtype::BFloat16 && bf16_has_formula;
+                assert_eq!(GUARD_POOL.held() > 0, uses_placed, "{dtype}: road gate");
+                assert!(GUARD_POOL.held() < wire_cap, "{dtype}: wire not recycled");
+                drop(wb.into_payload());
+                assert!(GUARD_POOL.held() >= wire_cap, "{dtype}: wire recycled");
+            }
+            assert!(processor
+                .preprocess_wire(&[&good], EncoderDtype::Uint8)
+                .is_none());
+
+            drain();
+            let exact_plan = processor.plan_image_grid(546, 546);
+            let borrowed = processor.prepare_placed(&exact, &exact_plan).unwrap();
+            assert!(matches!(borrowed.rgb, PlacedBytes::Unpooled(_)));
+            drop(borrowed);
+            assert_eq!(GUARD_POOL.held(), 0);
+
+            let resized = processor.prepare_placed(&good, &single_plan).unwrap();
+            assert!(matches!(resized.rgb, PlacedBytes::Pooled(_)));
+            let resize_cap = buffer_pool::allocation_capacity(resized.width * resized.height * 3);
+            drop(resized);
+            assert!(GUARD_POOL.held() >= resize_cap);
+            drain();
+        });
     }
 }
