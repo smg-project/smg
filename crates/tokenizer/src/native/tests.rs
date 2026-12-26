@@ -3149,21 +3149,24 @@ fn fast_added_bounds_speculative_work_on_interleaved_long_candidates() {
         vec![(4..8, 0)]
     );
 
-    // 5. Short prompts whose valid token exceeds `text.len() / 2` still match on the fast path
-    // when no prior speculative work has failed (`Closed` and `Single`).
-    let short_prompt = "<｜begin▁of▁sentence｜>Hi";
-    assert!(29 > short_prompt.len() / 2);
+    // 5. Short prompts whose valid token exceeds `max(text.len() / 2, HANDOVER_WORK_FLOOR)` (40 B
+    // > 32 B on a 42 B prompt) still match on the fast path when no prior speculative work has
+    // failed (`Closed` and `Single`), killing dropping `failed_work_bytes > 0` in `begin_work`.
+    let long_first_tok = "<|text_post_train_reserved_special_000|>";
+    let short_prompt = "<|text_post_train_reserved_special_000|>Hi";
+    assert_eq!(long_first_tok.len(), 40);
+    assert!(long_first_tok.len() > (short_prompt.len() / 2).max(fast_added::HANDOVER_WORK_FLOOR));
     for tokens in [
         vec![
-            Added::plain("<｜begin▁of▁sentence｜>".into(), 1),
-            Added::plain("<｜User｜>".into(), 2),
+            Added::plain(long_first_tok.into(), 1),
+            Added::plain("<|User|>".into(), 2),
         ],
-        vec![Added::plain("<｜begin▁of▁sentence｜>".into(), 1)],
+        vec![Added::plain(long_first_tok.into(), 1)],
     ] {
         let added = AddedTokens::build(&tokens).unwrap().unwrap();
         let fast = added.fast.as_ref().unwrap();
         let mut s = FastState::default();
-        assert_eq!(fast.next_match(short_prompt, &mut s), Some((0..29, 0)));
+        assert_eq!(fast.next_match(short_prompt, &mut s), Some((0..40, 0)));
         assert!(!s.handed_over, "first valid token must not hand over early");
         assert_eq!(s.failed_work_bytes, 0);
     }
