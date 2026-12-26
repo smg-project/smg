@@ -81,7 +81,10 @@ use crate::{
             header_utils, overload,
             pair_index::PdPairIndex,
             pd_admission,
-            place_request::{named_profile, place_request, tried_ids, TriedIds, PROFILE_HEADER},
+            place_request::{
+                extend_tried_urls, named_profile, place_request, tried_ids, TriedIds,
+                PROFILE_HEADER,
+            },
             prefill_admission::{PrefillCandidateError, PrefillSelectionContext},
             retry::mark_non_retryable,
             snapshot::{
@@ -151,6 +154,8 @@ pub(crate) struct PlacementInputs<'a> {
     /// A retry skips these engines while another available candidate is left; a pool with nothing
     /// else left is used whole.
     pub tried: &'a [String],
+    /// Exact worker URLs (including `@rank`) excluded on a single-worker ask.
+    pub tried_urls: &'a [String],
     pub hold: Option<&'a RequestHold>,
     pub asked_again: bool,
     pub missed: Option<&'a OnceLock<ByHost>>,
@@ -648,7 +653,7 @@ fn count_key_source(read: KeyRead) {
 enum RealtimeAsk {
     None,
     HttpRelay,
-    NativeGrpc,
+    NativeGrpc { dp_rank: Option<u16> },
 }
 
 #[inline(always)]
@@ -813,6 +818,9 @@ fn with_single_request<R>(
     if !inputs.tried.is_empty() {
         tried_ids(snapshot.routing(), pool, inputs.tried, &mut tried);
     }
+    if !inputs.tried_urls.is_empty() {
+        extend_tried_urls(snapshot.routing(), pool, inputs.tried_urls, &mut tried);
+    }
     let lacking = Cell::new(None);
     let block = Cell::new(None);
     let lifted = Cell::new(LiftedVeto::None);
@@ -828,7 +836,10 @@ fn with_single_request<R>(
     match realtime {
         RealtimeAsk::None => {}
         RealtimeAsk::HttpRelay => request.demands.realtime = true,
-        RealtimeAsk::NativeGrpc => request.demands.native_realtime = true,
+        RealtimeAsk::NativeGrpc { dp_rank } => {
+            request.demands.native_realtime = true;
+            request.demands.dp_rank = dp_rank;
+        }
     }
     request.ring = ring;
     request.refusal_amount_kept = Some(&lacking);
@@ -1216,6 +1227,9 @@ fn apply_demands(request: &mut PlaceRequest<'_>, mut demands: Demands) {
     demands.runtime = request.demands.runtime;
     demands.realtime = request.demands.realtime;
     demands.native_realtime |= request.demands.native_realtime;
+    if request.demands.dp_rank.is_some() {
+        demands.dp_rank = request.demands.dp_rank;
+    }
     if request.demands.references != References::None {
         demands.references = request.demands.references;
     }
@@ -1272,6 +1286,7 @@ impl Asking {
         registry: &WorkerRegistry,
         model_id: &str,
         pool: RoutingPool,
+        dp_rank: Option<u16>,
         inputs: &PlacementInputs<'_>,
         stated: Stated,
     ) -> Ask<'_> {
@@ -1284,7 +1299,7 @@ impl Asking {
             None,
             inputs,
             stated,
-            RealtimeAsk::NativeGrpc,
+            RealtimeAsk::NativeGrpc { dp_rank },
         )
     }
 
@@ -1334,6 +1349,10 @@ impl AskedSingle<'_> {
 
     pub(crate) fn unavailable(&self) -> Option<&DecisionUnavailable> {
         self.0.unavailable()
+    }
+
+    pub(crate) fn session(&self) -> Option<u64> {
+        self.0.session()
     }
 }
 

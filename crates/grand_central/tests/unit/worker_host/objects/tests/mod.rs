@@ -406,7 +406,9 @@ fn a_stored_workers_object_says_whether_it_takes_a_native_realtime_session() {
 
     use crate::{
         document::spec::{AppliedSpec, PolicySpec},
-        engine::{view::WireModes, Decision, Demands, InProcess, Role, ShedReason},
+        engine::{
+            demands::DpRankSupport, view::WireModes, Decision, Demands, InProcess, Role, ShedReason,
+        },
         store::{GatewayId, Reachability},
     };
 
@@ -486,21 +488,27 @@ fn a_stored_workers_object_says_whether_it_takes_a_native_realtime_session() {
     let registry = replica.objects.registry();
     let mixed = registry.model_generation("m").expect("mixed generation");
     let lent = replica.objects.lent(&mixed, Role::Single);
-    let mut stated: Vec<(Option<WorkerId>, bool)> = lent
+    let mut stated: Vec<(Option<WorkerId>, bool, DpRankSupport)> = lent
         .facts
         .expect("holder lends facts")
         .iter()
-        .map(|f| (f.id, f.demands.support.native_realtime))
+        .map(|f| {
+            (
+                f.id,
+                f.demands.support.native_realtime,
+                f.demands.support.dp_rank,
+            )
+        })
         .collect();
-    stated.sort_by_key(|(id, _)| id.map_or(0, |w| w.0));
+    stated.sort_by_key(|(id, _, _)| id.map_or(0, |w| w.0));
     let mut expected = vec![
-        (Some(native_grpc), true),
-        (Some(plain_grpc), false),
-        (Some(http_legacy), false),
-        (Some(http_native_label), false),
-        (Some(zmq_native_label), false),
+        (Some(native_grpc), true, DpRankSupport::Rank(0)),
+        (Some(plain_grpc), false, DpRankSupport::None),
+        (Some(http_legacy), false, DpRankSupport::None),
+        (Some(http_native_label), false, DpRankSupport::None),
+        (Some(zmq_native_label), false, DpRankSupport::None),
     ];
-    expected.sort_by_key(|(id, _)| id.map_or(0, |w| w.0));
+    expected.sort_by_key(|(id, _, _)| id.map_or(0, |w| w.0));
     assert_eq!(stated, expected);
 
     let mut document = PolicySpec::preset("random").expect("stock preset");

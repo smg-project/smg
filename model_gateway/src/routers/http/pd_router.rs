@@ -967,6 +967,7 @@ impl PDRouter {
                     prefill_image_prefix: None,
                     candidate_filter,
                     tried: &tried_before,
+                    tried_urls: &[],
                     hold: None,
                     asked_again: false,
                     missed: None,

@@ -24,7 +24,8 @@ use uuid::Uuid;
 pub use self::{
     alias_claims::PublishedModelAlias,
     snapshot::{
-        url_fingerprint, InferencePoolCounts, PoolMemberIndex, RoutingPool, RoutingSnapshot,
+        url_fingerprint, InferencePoolCounts, PoolMemberIndex, RealtimePoolSummary, RoutingPool,
+        RoutingSnapshot,
     },
 };
 use self::{

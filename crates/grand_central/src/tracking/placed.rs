@@ -963,6 +963,13 @@ impl Placed {
         engine.side.lock().as_unsent()?.dispatch_deadline()
     }
 
+    /// The DP rank on the remote controller target this unsent single answer holds, if any.
+    #[must_use]
+    pub fn target_dp_rank(&self) -> Option<u16> {
+        let engine = self.engine.as_deref()?.engine()?;
+        engine.side.lock().as_unsent()?.remote_target_dp_rank()
+    }
+
     /// What the request stated for the engine alone ([`Stated`]) at the decision that made this
     /// answer; only a pair's decode the engine placed holds more than nothing.
     #[inline]

@@ -32,6 +32,8 @@ pub struct Demands {
     pub media_detail: bool,
     /// Require a gRPC worker advertising native realtime support for the current protocol and rank.
     pub native_realtime: bool,
+    /// Optional exact DP rank pin for native realtime placement.
+    pub dp_rank: Option<u16>,
 }
 
 impl Demands {
@@ -54,6 +56,7 @@ impl Demands {
             media_hints: _,
             media_detail: _,
             native_realtime,
+            dp_rank,
         } = self;
         (runtime | input_window | output_window) == 0
             && (vision as u8
@@ -63,6 +66,7 @@ impl Demands {
                 | native_realtime as u8)
                 == 0
             && (cache_salt as u8 | extra_key as u8) == 0
+            && dp_rank.is_none()
             && matches!(references, References::None)
             && matches!(references_unless_stripped, References::None)
     }
@@ -98,6 +102,11 @@ impl Demands {
         }
         if self.native_realtime && !facts.support.native_realtime {
             return Some(UnmetDemand::Realtime);
+        }
+        if let Some(rank) = self.dp_rank {
+            if !facts.support.dp_rank.matches(rank) {
+                return Some(UnmetDemand::Realtime);
+            }
         }
         None
     }
@@ -193,6 +202,37 @@ pub struct DemandFacts<Support = RouteSupport> {
     pub support: Support,
 }
 
+/// Native realtime DP-rank eligibility carried on [`RouteSupport`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DpRankSupport {
+    #[default]
+    None,
+    /// Unranked multi-rank native realtime worker; caller locally verifies advertised ranks.
+    Any,
+    /// Worker bound to one DP rank.
+    Rank(u16),
+}
+
+impl DpRankSupport {
+    #[must_use]
+    pub const fn matches(self, rank: u16) -> bool {
+        match self {
+            Self::None => false,
+            Self::Any => true,
+            Self::Rank(own) => own == rank,
+        }
+    }
+
+    #[cfg(feature = "in-process")]
+    const fn shared(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Any, Self::Any) => Self::Any,
+            (Self::Rank(a), Self::Rank(b)) if a == b => Self::Rank(a),
+            _ => Self::None,
+        }
+    }
+}
+
 /// Capabilities derived from the worker's labels and wire.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -204,6 +244,8 @@ pub struct RouteSupport {
     pub media_detail: bool,
     /// Whether the worker advertises native gRPC realtime support for the gateway's wire version.
     pub native_realtime: bool,
+    /// Native realtime DP-rank eligibility (`None` for non-realtime workers to keep `Kinds` flat).
+    pub dp_rank: DpRankSupport,
 }
 
 #[cfg(feature = "in-process")]
@@ -216,6 +258,7 @@ impl RouteSupport {
             media_hints: self.media_hints && other.media_hints,
             media_detail: self.media_detail && other.media_detail,
             native_realtime: self.native_realtime && other.native_realtime,
+            dp_rank: self.dp_rank.shared(other.dp_rank),
         }
     }
 }

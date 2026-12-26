@@ -1331,6 +1331,7 @@ mod linked {
                 media_hints: true,
                 media_detail: true,
                 native_realtime: true,
+                dp_rank: Some(2),
             };
             peer.read_hello().await;
             let link = peer.link.clone();
@@ -1369,6 +1370,7 @@ mod linked {
                     media_hints: true,
                     media_detail: true,
                     native_realtime: true,
+                    dp_rank: Some(2),
                 }),
                 "{phase:?} {named:?}"
             );
@@ -1437,6 +1439,7 @@ mod linked {
                 media_hints: false,
                 media_detail: false,
                 native_realtime: false,
+                dp_rank: None,
             })
         );
     }

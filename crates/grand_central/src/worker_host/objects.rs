@@ -73,8 +73,8 @@ use super::{
 use crate::{
     document::spec::Pairing,
     engine::{
-        demands::RouteSupport, DemandFacts, EncodeClasses, EncodeMember, FixedFacts, LentList,
-        PartnerClasses, Role,
+        demands::{DpRankSupport, RouteSupport},
+        DemandFacts, EncodeClasses, EncodeMember, FixedFacts, LentList, PartnerClasses, Role,
     },
     store::{
         encoding::EncodeOffer,
@@ -1880,7 +1880,28 @@ impl<G: Generation> Objects<G> {
                 media_detail: labels::worker_takes_item_detail(worker),
                 native_realtime: worker.is_native_realtime_capable()
                     && *worker.connection_mode() == smg_worker::worker::ConnectionMode::Grpc,
+                dp_rank: Self::native_realtime_dp_rank(worker),
             },
+        }
+    }
+
+    fn native_realtime_dp_rank(worker: &dyn Worker) -> DpRankSupport {
+        if !worker.is_native_realtime_capable()
+            || *worker.connection_mode() != smg_worker::worker::ConnectionMode::Grpc
+        {
+            return DpRankSupport::None;
+        }
+        if let Some(rank) = worker.dp_rank() {
+            return u16::try_from(rank).map_or(DpRankSupport::None, DpRankSupport::Rank);
+        }
+        match worker
+            .native_realtime_capabilities()
+            .map(|caps| caps.available_dp_ranks.as_slice())
+        {
+            Some([only]) => u16::try_from(*only).map_or(DpRankSupport::None, DpRankSupport::Rank),
+            Some([]) => DpRankSupport::Rank(0),
+            Some(_) => DpRankSupport::Any,
+            None => DpRankSupport::None,
         }
     }
 

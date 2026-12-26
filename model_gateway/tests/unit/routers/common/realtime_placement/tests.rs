@@ -17,7 +17,10 @@ use mock_worker::{
     grpc::serve_with_realtime_until,
     realtime::MockRealtimeService,
 };
-use openai_protocol::{model_card::ModelCard, worker::WorkerStatus};
+use openai_protocol::{
+    model_card::ModelCard,
+    worker::{WorkerModels, WorkerStatus},
+};
 use smg_grand_central::document::PolicySpec;
 use smg_grpc_client::{NoopTraceInjector, RealtimeOpenOutcome};
 use smg_worker::{
@@ -688,19 +691,12 @@ async fn dp_rank_matching_and_partial_engine_exclusion() {
             caps(MODEL, 2, 2, vec![0, 1]),
         ),
     );
-    let filter = RealtimeRouteFilter::native_grpc(RealtimeOperation::Transcription);
-    let pool = vec![Arc::clone(&r0), Arc::clone(&r1)];
-    assert!(fully_excluded_engines(&pool, MODEL, &filter, &[r0.url().to_owned()], &[]).is_empty());
-    assert_eq!(
-        fully_excluded_engines(
-            &pool,
-            MODEL,
-            &filter,
-            &[r0.url().to_owned(), r1.url().to_owned()],
-            &[]
-        ),
-        vec!["grpc://dp:50051".to_owned()]
-    );
+    let snapshot = workers.get_routing_snapshot(MODEL);
+    let routing = snapshot.routing();
+    assert_eq!(routing.native_realtime_worker_count(), 2);
+    assert_eq!(routing.native_realtime_listener_count(), 1);
+    assert_eq!(routing.native_realtime_rank_count("grpc://dp:50051"), 2);
+    assert_eq!(routing.native_realtime_rank_count("grpc://other:50051"), 0);
 
     let mut req = native_req(MODEL, Duration::ZERO);
     let excluded = [r0.url().to_owned()];
@@ -849,9 +845,546 @@ fn error_helpers_and_display_cover_all_variants() {
             None,
             None,
             Some(Box::new(move |_| flag.store(true, Ordering::SeqCst))),
-        ),
+        )
+        .with_transport(RealtimeTransportKind::HttpRelay),
     };
-    let ext = placement.into_external_worker(None);
+    let ext = placement
+        .into_external_worker(None)
+        .expect("http relay converts to external worker");
     assert_eq!(ext.url(), A);
     assert!(dropped.load(Ordering::SeqCst));
+}
+
+#[test]
+fn try_reserve_pending_never_reserves_in_pruned_entry() {
+    let tracker = Arc::new(RealtimeAdmissionTracker::new(4));
+    let worker: Arc<dyn Worker> = Arc::new(native_worker(A, 1).build());
+
+    // Failing with max_sessions = 0 must not deadlock and must prune the empty entry.
+    assert!(tracker
+        .try_reserve_pending(worker.as_ref(), 0, MODEL)
+        .is_none());
+    assert_eq!(tracker.entries.len(), 0);
+
+    let active = AtomicUsize::new(0);
+    let max_active = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            let tracker = Arc::clone(&tracker);
+            let worker = Arc::clone(&worker);
+            let active = &active;
+            let max_active = &max_active;
+            scope.spawn(move || {
+                for _ in 0..2_000 {
+                    if let Some(slot) = tracker.try_reserve_pending(worker.as_ref(), 1, MODEL) {
+                        let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_active.fetch_max(now, Ordering::SeqCst);
+                        assert_eq!(
+                            tracker.worker_counts(worker.as_ref()).pending,
+                            1,
+                            "reservation must remain visible in the live map entry"
+                        );
+                        std::thread::yield_now();
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        drop(slot);
+                    }
+                }
+            });
+        }
+    });
+    assert_eq!(max_active.load(Ordering::SeqCst), 1);
+    assert_eq!(tracker.entries.len(), 0);
+    assert_eq!(tracker.totals(), RealtimeWorkerSlotCounts::default());
+}
+
+#[tokio::test(start_paused = true)]
+async fn classic_mode_wakes_waiter_when_new_worker_registers() {
+    let workers = Arc::new(WorkerRegistry::new());
+    let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    let placer = Arc::new(
+        GatewayRealtimePlacer::new(Arc::clone(&workers), Arc::clone(&policies)).with_max_waiting(1),
+    );
+    let _a = register(&workers, native_worker(A, 1));
+    let _held = placer
+        .place(&native_req(MODEL, Duration::ZERO))
+        .await
+        .expect("occupy A");
+
+    let mut waiter = tokio::spawn({
+        let placer = Arc::clone(&placer);
+        async move {
+            placer
+                .place(&native_req(MODEL, Duration::from_secs(5)))
+                .await
+        }
+    });
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+
+    // Waiter permit is held while waiting for registry changes.
+    let overflow = placer
+        .place(&native_req(MODEL, Duration::from_secs(5)))
+        .await
+        .expect_err("waiter cap enforced");
+    assert!(matches!(
+        overflow,
+        RealtimePlacementError::CapacityExhausted { .. }
+    ));
+
+    // Unrelated model registration must not wake the waiter into succeeding or extending deadline.
+    let _other = register(
+        &workers,
+        BasicWorkerBuilder::new("grpc://other:50053")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .model(ModelCard::new("other-model"))
+            .health_config(no_health_check())
+            .label(
+                REALTIME_NATIVE_CAPABILITIES_LABEL,
+                caps("other-model", 1, 1, vec![0]),
+            ),
+    );
+    assert!(tokio::time::timeout(Duration::from_millis(50), &mut waiter)
+        .await
+        .is_err());
+
+    // Registering a free worker for MODEL wakes the waiter promptly without releasing A.
+    let _b = register(&workers, native_worker(B, 1));
+    let placed = tokio::time::timeout(Duration::from_millis(50), waiter)
+        .await
+        .expect("waiter woke promptly")
+        .expect("join")
+        .expect("placed on B");
+    assert_eq!(placed.worker.url(), B);
+
+    // Draining worker registration keeps the original deadline instead of resetting it.
+    let start = TokioInstant::now();
+    let draining_waiter = tokio::spawn({
+        let placer = Arc::clone(&placer);
+        async move {
+            placer
+                .place(&native_req(MODEL, Duration::from_millis(100)))
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let draining: Arc<dyn Worker> = Arc::new(native_worker("grpc://c:50054", 1).build());
+    draining.set_status(WorkerStatus::Draining);
+    workers.register_or_replace(draining);
+    let err = draining_waiter
+        .await
+        .expect("join")
+        .expect_err("timed out on original deadline");
+    assert!(matches!(err, RealtimePlacementError::SetupTimeout { .. }));
+    assert!(start.elapsed() < Duration::from_millis(150));
+}
+
+#[tokio::test]
+async fn with_max_waiting_zero_allows_immediate_placement() {
+    let workers = Arc::new(WorkerRegistry::new());
+    let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    let placer = GatewayRealtimePlacer::new(Arc::clone(&workers), policies).with_max_waiting(0);
+    let _a = register(&workers, native_worker(A, 1));
+
+    let _held = placer
+        .place(&native_req(MODEL, Duration::from_secs(5)))
+        .await
+        .expect("immediate placement is permit-free");
+    let err = placer
+        .place(&native_req(MODEL, Duration::from_secs(5)))
+        .await
+        .expect_err("max_waiting=0 refuses queued slot wait");
+    assert!(matches!(
+        err,
+        RealtimePlacementError::CapacityExhausted { .. }
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn dp_sibling_ranks_share_single_listener_slot_budget() {
+    let (workers, _, placer) = make_placer();
+    let placer = Arc::new(placer);
+    let r0 = register(
+        &workers,
+        native_worker("grpc://dp:50051", 1).dp_config(0, 2).label(
+            REALTIME_NATIVE_CAPABILITIES_LABEL,
+            caps(MODEL, 1, 2, vec![0, 1]),
+        ),
+    );
+    let r1 = register(
+        &workers,
+        native_worker("grpc://dp:50051", 1).dp_config(1, 2).label(
+            REALTIME_NATIVE_CAPABILITIES_LABEL,
+            caps(MODEL, 1, 2, vec![0, 1]),
+        ),
+    );
+
+    let mut first = placer
+        .place(&RealtimePlacementRequest {
+            dp_rank: Some(0),
+            setup_timeout: Duration::ZERO,
+            ..RealtimePlacementRequest::native_grpc(MODEL, RealtimeOperation::Transcription)
+        })
+        .await
+        .expect("rank 0");
+    assert_eq!(placer.worker_counts(r0.as_ref()).pending, 1);
+    assert_eq!(placer.worker_counts(r1.as_ref()).pending, 1);
+    assert_eq!(placer.tracker.entries.len(), 1);
+    first.lease.mark_live(0).expect("live rank 0");
+    let proc_guard = first.lease.begin_processing();
+
+    // Rank 1 shares the listener budget of 1 and must not over-admit.
+    let excluded = [r0.url().to_owned()];
+    let err = placer
+        .place(&RealtimePlacementRequest {
+            exclude_workers: &excluded,
+            setup_timeout: Duration::ZERO,
+            ..RealtimePlacementRequest::native_grpc(MODEL, RealtimeOperation::Transcription)
+        })
+        .await
+        .expect_err("sibling rank shares listener cap");
+    assert!(matches!(
+        err,
+        RealtimePlacementError::CapacityExhausted { .. }
+    ));
+
+    let waiter = tokio::spawn({
+        let placer = Arc::clone(&placer);
+        async move {
+            placer
+                .place(&RealtimePlacementRequest {
+                    dp_rank: Some(1),
+                    setup_timeout: Duration::from_secs(5),
+                    ..RealtimePlacementRequest::native_grpc(MODEL, RealtimeOperation::Transcription)
+                })
+                .await
+        }
+    });
+    tokio::task::yield_now().await;
+    drop(first);
+    let second = tokio::time::timeout(Duration::from_millis(50), waiter)
+        .await
+        .expect("rank 1 waiter wakes when rank 0 drops")
+        .expect("join")
+        .expect("placed on rank 1");
+    assert_eq!(second.worker.url(), r1.url());
+    drop(second);
+
+    // Entry stays tracked until `processing` also reaches zero.
+    assert_eq!(placer.tracker.entries.len(), 1);
+    assert_eq!(placer.worker_counts(r0.as_ref()).processing, 1);
+    drop(proc_guard);
+    assert_eq!(placer.tracker.entries.len(), 0);
+}
+
+#[tokio::test]
+async fn per_model_notify_does_not_wake_unrelated_model_and_prunes() {
+    let (workers, _, placer) = make_placer();
+    assert!(!placer.has_native_realtime_worker());
+    register(
+        &workers,
+        BasicWorkerBuilder::new("http://relay:8000")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .model(ModelCard::new("model-a"))
+            .label("realtime", "true")
+            .health_config(no_health_check()),
+    );
+    register(
+        &workers,
+        BasicWorkerBuilder::new("ipc://zmq-only")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Zmq)
+            .model(ModelCard::new("model-a"))
+            .label(
+                REALTIME_NATIVE_CAPABILITIES_LABEL,
+                caps("model-a", 1, 1, vec![0]),
+            )
+            .health_config(no_health_check()),
+    );
+    assert!(!placer.has_native_realtime_worker());
+
+    let wa = register(
+        &workers,
+        native_worker(A, 1).model(ModelCard::new("model-a")).label(
+            REALTIME_NATIVE_CAPABILITIES_LABEL,
+            caps("model-a", 1, 1, vec![0]),
+        ),
+    );
+    let wb = register(
+        &workers,
+        native_worker(B, 1).model(ModelCard::new("model-b")).label(
+            REALTIME_NATIVE_CAPABILITIES_LABEL,
+            caps("model-b", 1, 1, vec![0]),
+        ),
+    );
+    assert!(placer.has_native_realtime_worker());
+
+    let tracker = Arc::clone(&placer.tracker);
+    let slot_a = tracker
+        .try_reserve_pending(wa.as_ref(), 1, "model-a")
+        .expect("slot a");
+    let slot_b = tracker
+        .try_reserve_pending(wb.as_ref(), 1, "model-b")
+        .expect("slot b");
+    let handle_a = tracker.register_model_waiter("model-a");
+    assert_eq!(tracker.model_waiters.len(), 1);
+    let mut wake_a = Box::pin(handle_a.entry.notify.notified());
+    wake_a.as_mut().enable();
+
+    drop(slot_b);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut wake_a)
+            .await
+            .is_err(),
+        "releasing model-b must not wake model-a waiter"
+    );
+    drop(slot_a);
+    tokio::time::timeout(Duration::from_millis(50), wake_a)
+        .await
+        .expect("releasing model-a wakes model-a waiter");
+    drop(handle_a);
+    assert_eq!(tracker.model_waiters.len(), 0);
+}
+
+#[tokio::test]
+async fn explicit_model_cards_still_enforce_caps_model_id_and_aliases() {
+    let (workers, _, placer) = make_placer();
+    let worker = register(
+        &workers,
+        native_worker(A, 2)
+            .models(WorkerModels::Multi(vec![
+                ModelCard::new("model-a").with_alias("alias-a"),
+                ModelCard::new("model-b"),
+            ]))
+            .label(
+                REALTIME_NATIVE_CAPABILITIES_LABEL,
+                caps("model-a", 2, 1, vec![0]),
+            ),
+    );
+    let filter = RealtimeRouteFilter::native_grpc(RealtimeOperation::Transcription);
+    assert!(is_native_realtime_eligible(
+        worker.as_ref(),
+        "model-a",
+        &filter
+    ));
+    assert!(is_native_realtime_eligible(
+        worker.as_ref(),
+        "alias-a",
+        &filter
+    ));
+    assert!(!is_native_realtime_eligible(
+        worker.as_ref(),
+        "model-b",
+        &filter
+    ));
+    assert!(placer
+        .place(&native_req("model-a", Duration::ZERO))
+        .await
+        .is_ok());
+    assert!(placer
+        .place(&native_req("alias-a", Duration::ZERO))
+        .await
+        .is_ok());
+    let err = placer
+        .place(&native_req("model-b", Duration::ZERO))
+        .await
+        .expect_err("unrelated model card rejected");
+    assert!(
+        matches!(err, RealtimePlacementError::NoEligibleWorker { .. }),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn compute_native_ask_wait_caps_to_configured_and_upper_bound() {
+    let ms = Duration::from_millis;
+    assert_eq!(compute_native_ask_wait(ms(5), Some(ms(10_000))), ms(5));
+    assert_eq!(
+        compute_native_ask_wait(ms(2_000), Some(ms(10_000))),
+        NATIVE_CONTROLLER_ASK_WAIT
+    );
+    assert_eq!(compute_native_ask_wait(ms(50), Some(ms(12))), ms(12));
+    assert_eq!(
+        compute_native_ask_wait(Duration::ZERO, Some(ms(10))),
+        Duration::from_nanos(1)
+    );
+    assert_eq!(
+        compute_native_ask_wait(ms(5), Some(Duration::ZERO)),
+        Duration::ZERO
+    );
+    assert_eq!(compute_native_ask_wait(ms(10), None), ms(10));
+    assert_eq!(
+        compute_native_ask_wait(ms(2_000), None),
+        NATIVE_CONTROLLER_ASK_WAIT
+    );
+    assert_eq!(compute_native_ask_wait(Duration::ZERO, None), ms(1));
+}
+
+#[tokio::test]
+async fn cross_transport_misuse_returns_error_without_leaking_or_dropping() {
+    // Classic NativeGrpc -> into_external_worker releases slot and load guard.
+    let (workers, _, placer) = make_placer();
+    let a = register(&workers, native_worker(A, 1));
+    let native = placer
+        .place(&native_req(MODEL, Duration::ZERO))
+        .await
+        .expect("native");
+    let err = native
+        .into_external_worker(None)
+        .expect_err("must reject NativeGrpc -> ExternalWorker");
+    assert!(matches!(
+        err,
+        RealtimePlacementError::NoEligibleWorker { .. }
+    ));
+    assert_eq!(a.load(), 0);
+    assert_eq!(
+        placer.worker_counts(a.as_ref()),
+        RealtimeWorkerSlotCounts::default()
+    );
+    assert_eq!(placer.tracker.entries.len(), 0);
+
+    // Embedded NativeGrpc -> into_external_worker releases slot, load, and lease.
+    let (workers, policies, placer) = make_placer();
+    let a = register(&workers, native_worker(A, 1));
+    let heard = hearing_engine_on(&policies);
+    let native = placer
+        .place(&native_req(MODEL, Duration::ZERO))
+        .await
+        .expect("embedded native");
+    assert!(native.into_external_worker(None).is_err());
+    assert_eq!(a.load(), 0);
+    assert_eq!(placer.tracker.entries.len(), 0);
+    assert!(heard
+        .lock()
+        .expect("lock")
+        .iter()
+        .any(|e| e.starts_with("released")));
+
+    // Embedded HttpRelay -> mark_dispatched rejects without dropping `placed`.
+    let (workers, policies, placer) = make_placer();
+    let relay = register(
+        &workers,
+        BasicWorkerBuilder::new("http://relay:8000")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .model(ModelCard::new(MODEL))
+            .label("realtime", "true")
+            .health_config(no_health_check()),
+    );
+    let heard = hearing_engine_on(&policies);
+    let mut http = placer
+        .place(&RealtimePlacementRequest::http_relay(MODEL))
+        .await
+        .expect("http relay");
+    let err = http
+        .lease
+        .mark_dispatched()
+        .expect_err("must reject mark_dispatched on HttpRelay");
+    assert!(matches!(
+        err,
+        RealtimePlacementError::NoEligibleWorker { .. }
+    ));
+    assert_eq!(http.lease.phase(), RealtimeLeasePhase::Pending);
+    assert_eq!(*heard.lock().expect("lock"), vec!["issued"]);
+    let ext = http
+        .into_external_worker(None)
+        .expect("subsequent conversion still succeeds");
+    assert_eq!(ext.url(), relay.url());
+    drop(ext);
+}
+
+#[test]
+fn shed_under_realtime_maps_to_retryable_workers_unavailable() {
+    let (err, check_pool) = map_native_verdict(
+        MODEL,
+        MODEL,
+        MissVerdict::Other(PlacementFailure::ShedUnder("realtime")),
+    );
+    assert!(!check_pool);
+    assert!(
+        matches!(
+            err,
+            RealtimePlacementError::WorkersUnavailable {
+                retry_after_secs: 1,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert!(err.is_retryable());
+}
+
+#[tokio::test(start_paused = true)]
+async fn overflowing_setup_timeout_saturates_to_far_future_deadline() {
+    let (workers, _, placer) = make_placer();
+    let placer = Arc::new(placer);
+    let _a = register(&workers, native_worker(A, 1));
+    let held = placer
+        .place(&native_req(MODEL, Duration::ZERO))
+        .await
+        .expect("occupy slot");
+
+    let mut waiter = tokio::spawn({
+        let placer = Arc::clone(&placer);
+        async move { placer.place(&native_req(MODEL, Duration::MAX)).await }
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut waiter)
+            .await
+            .is_err(),
+        "Duration::MAX must park instead of expiring immediately"
+    );
+    drop(held);
+    let placed = tokio::time::timeout(Duration::from_millis(50), waiter)
+        .await
+        .expect("wakes on release")
+        .expect("join")
+        .expect("placed");
+    assert_eq!(placed.worker.url(), A);
+}
+
+#[tokio::test]
+async fn embedded_retry_after_full_listener_does_not_double_charge_rpm() {
+    let (workers, policies, placer) = make_placer();
+    let a = register(&workers, native_worker(A, 1));
+    let b = register(&workers, native_worker(B, 1));
+    let base: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "profiles":{"p":{"filter":["healthy","not-overloaded","not-tried"],"score":["least-requests"],"pick":"best"}},
+        "bindings":[{"match":{"model":"*"},"profile":"p"}]}"#,
+    )
+    .expect("valid base spec");
+    let spec = placement::hold::limited_spec(
+        base,
+        serde_json::json!([{ "by": "admission", "requests_per_minute": 1, "mode": "enforce" }]),
+    );
+    let config = RouterConfig::default();
+    let applied = config
+        .hosted_policy(&spec, &config.stage_table(None))
+        .expect("valid limited spec");
+    engine_on(&policies, applied);
+
+    // Give B one in-flight guard and fill A's tracker slot so the first pick MUST land on A.
+    let _busy_b = WorkerLoadGuard::with_key(Arc::clone(&b), None);
+    let _held_a = placer
+        .tracker
+        .try_reserve_pending(a.as_ref(), 1, MODEL)
+        .expect("occupy a");
+
+    // Probe either A -> retry B (must share one RPM charge) or B directly.
+    let placed = placer
+        .place(&native_req(MODEL, Duration::ZERO))
+        .await
+        .expect("retry from full A to B must not double-charge RPM");
+    assert_eq!(placed.worker.url(), b.url());
+    drop(placed);
+
+    // A second independent request must now be refused by the RPM=1 limit.
+    let second = placer
+        .place(&native_req(MODEL, Duration::ZERO))
+        .await
+        .expect_err("RPM=1 exhausted");
+    assert!(matches!(second, RealtimePlacementError::PolicyRefused(_)));
 }

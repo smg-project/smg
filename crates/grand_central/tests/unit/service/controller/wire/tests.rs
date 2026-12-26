@@ -600,6 +600,7 @@ fn demanded() -> (proto::Demands, Demands) {
         media_hints: true,
         media_detail: true,
         native_realtime: true,
+        dp_rank: Some(2),
     };
     let read = Demands {
         runtime: 7,
@@ -616,6 +617,7 @@ fn demanded() -> (proto::Demands, Demands) {
         media_hints: true,
         media_detail: true,
         native_realtime: true,
+        dp_rank: Some(2),
     };
     (stated, read)
 }
@@ -726,6 +728,16 @@ fn a_part_of_a_demand_out_of_its_range_is_refused_by_its_name() {
         assert_eq!(
             ranged(|demands| demands.references = 4),
             Some(Refusal::OutOfRange("demands.references")),
+            "{phase:?}"
+        );
+        assert_eq!(
+            ranged(|demands| demands.dp_rank = Some(u32::from(u16::MAX))),
+            None,
+            "{phase:?}"
+        );
+        assert_eq!(
+            ranged(|demands| demands.dp_rank = Some(u32::from(u16::MAX) + 1)),
+            Some(Refusal::OutOfRange("demands.dp_rank")),
             "{phase:?}"
         );
     }

@@ -21,7 +21,7 @@ use smg_grand_central::{
 };
 use smg_worker::{
     identity::basic::{Worker, WorkerType},
-    registry::{RoutingPool, RoutingSnapshot},
+    registry::{url_fingerprint, RoutingPool, RoutingSnapshot},
 };
 use tracing::warn;
 
@@ -213,6 +213,32 @@ pub(crate) fn tried_ids(
     }
 }
 
+/// Append exact worker `url` IDs from `pool` via the prebuilt fingerprint index (O(1) per URL).
+pub(crate) fn extend_tried_urls(
+    snapshot: &RoutingSnapshot,
+    pool: RoutingPool,
+    tried_urls: &[String],
+    ids: &mut TriedIds,
+) {
+    let Some(index) = snapshot.pool_member_index(pool) else {
+        return;
+    };
+    let workers = snapshot.pool(pool);
+    for (at, url) in tried_urls.iter().enumerate() {
+        if tried_urls[..at].contains(url) {
+            continue;
+        }
+        if let Some(worker) = index.worker_by_url_fingerprint(workers, url_fingerprint(url)) {
+            if worker.url() == url {
+                let id = worker_id(worker.as_ref());
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+    }
+}
+
 /// Keys must match classic selection under the same `CacheNamespace`; token IDs take precedence
 /// over text.
 impl PromptEntry for PlacementInputs<'_> {
@@ -281,7 +307,8 @@ pub(crate) fn place_request<'a>(
     request.prompt.entry = Some(inputs);
     request.headers = headers;
     request.request_id = inputs.rid;
-    request.attempt = u8::try_from(inputs.tried.len()).unwrap_or(u8::MAX);
+    request.attempt =
+        u8::try_from(inputs.tried.len().saturating_add(inputs.tried_urls.len())).unwrap_or(u8::MAX);
     request.asked_again = inputs.asked_again;
     request.tried = tried;
     request.admits = inputs
@@ -375,6 +402,7 @@ mod tests {
             prefill_image_prefix: None,
             candidate_filter: Some(&filter),
             tried: &engines,
+            tried_urls: &[],
             hold: None,
             asked_again: false,
             missed: None,

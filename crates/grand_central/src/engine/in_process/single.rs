@@ -744,17 +744,17 @@ pub(super) fn decide_lent(
         let engine = spec.engine();
         engine.every_retry_turns() && records.turns_a_retry(engine, cx)
     };
-    let decision = if facts.tried.is_empty()
-        || !(records.has_ranks() || (turns_retries(&whole) && turned()))
-    {
-        by_facts::<false, _>(
-            own, members, records, &live, facts, cx, maker, late, now, whole, lent,
-        )
-    } else {
-        retried(
-            own, members, records, &live, facts, cx, maker, late, now, whole,
-        )
-    };
+    let widens_tried = records.has_ranks() && !cx.demands.native_realtime;
+    let decision =
+        if facts.tried.is_empty() || !(widens_tried || (turns_retries(&whole) && turned())) {
+            by_facts::<false, _>(
+                own, members, records, &live, facts, cx, maker, late, now, whole, lent,
+            )
+        } else {
+            retried(
+                own, members, records, &live, facts, cx, maker, late, now, whole,
+            )
+        };
     if let Some(meeting) = meeting {
         MEETING.set(meeting);
     }
@@ -805,7 +805,7 @@ pub(super) fn decide_pin(
         .unread(unread);
     let epochs = own.affinity.epochs();
     let (engine, workers) = (spec.engine(), members.workers());
-    let keyed = if !facts.tried.is_empty() && records.has_ranks() {
+    let keyed = if !facts.tried.is_empty() && records.has_ranks() && !cx.demands.native_realtime {
         let tried = PoolRecords::tried_engines([records], facts.tried, || TRIED.take());
         let mut widened = RequestFacts {
             tried: tried.as_deref().unwrap_or(facts.tried),
@@ -1112,7 +1112,9 @@ fn retried(
     now: Instant,
     whole: impl WholeDecision,
 ) -> Decision {
-    let tried = PoolRecords::tried_engines([records], facts.tried, || TRIED.take());
+    let tried = (!cx.demands.native_realtime)
+        .then(|| PoolRecords::tried_engines([records], facts.tried, || TRIED.take()))
+        .flatten();
     let mut widened = RequestFacts {
         tried: tried.as_deref().unwrap_or(facts.tried),
         ..*facts

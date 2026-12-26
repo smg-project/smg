@@ -1,5 +1,10 @@
 use async_trait::async_trait;
-use axum::http::StatusCode;
+use axum::{
+    body::Body,
+    extract::Request,
+    http::{header::CONTENT_TYPE, StatusCode},
+    response::Response,
+};
 use openai_protocol::{model_card::ModelCard, worker::WorkerSpec};
 use smg_worker::{
     identity::basic::{ConnectionMode, RuntimeType, WorkerType},
@@ -32,6 +37,14 @@ impl RouterTrait for NamedStub {
 
     fn router_type(&self) -> &'static str {
         self.0
+    }
+
+    async fn route_realtime_webrtc(&self, _req: Request<Body>, _model: &str) -> Response {
+        Response::builder()
+            .status(StatusCode::ACCEPTED)
+            .header("x-router", self.0)
+            .body(Body::empty())
+            .expect("valid stub response")
     }
 }
 
@@ -317,5 +330,220 @@ async fn rest_and_webrtc_stay_off_grpc_regular_while_ws_prefers_http_then_native
         gw.select_realtime_ws_router("both")
             .map(|r| r.router_type()),
         Some("http")
+    );
+}
+
+#[test]
+fn named_http_relay_miss_reaches_http_regular_for_external_refresh() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let spec: WorkerSpec = serde_json::from_value(serde_json::json!({
+        "url": "https://api.openai.com/v1",
+        "runtime_type": "external",
+        "provider": "openai",
+        "models": [{"id": "gpt-realtime"}],
+    }))
+    .expect("external spec");
+    register_worker(&registry, BasicWorkerBuilder::from_spec(spec));
+    register_worker(
+        &registry,
+        BasicWorkerBuilder::new("grpc://native-only:50052")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .model(ModelCard::new("native-only"))
+            .label(
+                REALTIME_NATIVE_CAPABILITIES_LABEL,
+                native_caps("native-only", 1, vec![0]),
+            ),
+    );
+
+    register_worker(
+        &registry,
+        BasicWorkerBuilder::new("http://plain-wildcard:8009")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http),
+    );
+
+    let gw = igw_gateway(registry);
+    let http = RealtimeRouteFilter::http_relay();
+    let native = RealtimeRouteFilter::native_grpc(RealtimeOperation::Transcription);
+    assert_eq!(
+        gw.select_realtime_router(Some("new-model"), &http)
+            .map(|r| r.router_type()),
+        Some("http")
+    );
+    assert_eq!(
+        gw.select_realtime_ws_router("new-model")
+            .map(|r| r.router_type()),
+        Some("http")
+    );
+    assert!(gw
+        .select_realtime_router(Some("new-model"), &native)
+        .is_none());
+    assert!(gw
+        .select_realtime_router(Some("native-only"), &http)
+        .is_none());
+    assert_eq!(
+        gw.select_realtime_ws_router("native-only")
+            .map(|r| r.router_type()),
+        Some("grpc")
+    );
+
+    // An external worker whose provider router is absent must return None, not fall back.
+    let missing_provider = Arc::new(WorkerRegistry::new());
+    let ext_spec: WorkerSpec = serde_json::from_value(serde_json::json!({
+        "url": "https://api.openai.com/v1",
+        "runtime_type": "external",
+        "provider": "openai",
+        "models": [{"id": "gpt-realtime"}],
+    }))
+    .expect("external spec");
+    register_worker(&missing_provider, BasicWorkerBuilder::from_spec(ext_spec));
+    register_worker(
+        &missing_provider,
+        BasicWorkerBuilder::new("http://relay:8001")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .label("realtime", "true"),
+    );
+    let mut gw_no_provider = Gateway::new(missing_provider);
+    gw_no_provider.enable_igw = true;
+    gw_no_provider.register_router(router_ids::HTTP_REGULAR, Arc::new(NamedStub("http")));
+    assert!(gw_no_provider
+        .select_realtime_router(Some("gpt-realtime"), &http)
+        .is_none());
+
+    let no_external = Arc::new(WorkerRegistry::new());
+    register_worker(
+        &no_external,
+        BasicWorkerBuilder::new("http://relay:8001")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .model(ModelCard::new("known"))
+            .label("realtime", "true"),
+    );
+    let gw_local = igw_gateway(no_external);
+    assert!(gw_local
+        .select_realtime_router(Some("new-model"), &http)
+        .is_none());
+}
+
+#[tokio::test]
+async fn multipart_webrtc_ignores_query_model_while_sdp_keeps_filtering() {
+    let webrtc_req = |content_type: &str| {
+        Request::builder()
+            .header(CONTENT_TYPE, content_type)
+            .body(Body::empty())
+            .expect("valid request")
+    };
+
+    let registry = Arc::new(WorkerRegistry::new());
+    register_worker(
+        &registry,
+        BasicWorkerBuilder::new("http://relay:8001")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .model(ModelCard::new("asr"))
+            .label("realtime", "true"),
+    );
+    let gw = igw_gateway(registry);
+
+    for ct in [
+        "multipart/form-data; boundary=---abc",
+        "MULTIPART/FORM-DATA ; boundary=xyz",
+    ] {
+        let resp = gw.route_realtime_webrtc(webrtc_req(ct), "unused").await;
+        assert_eq!(resp.status(), StatusCode::ACCEPTED, "{ct}");
+        assert_eq!(
+            resp.headers().get("x-router").and_then(|v| v.to_str().ok()),
+            Some("http")
+        );
+    }
+
+    let sdp_miss = gw
+        .route_realtime_webrtc(webrtc_req("application/sdp"), "unused")
+        .await;
+    assert_eq!(sdp_miss.status(), StatusCode::NOT_FOUND);
+
+    let sdp_hit = gw
+        .route_realtime_webrtc(webrtc_req("application/sdp"), "asr")
+        .await;
+    assert_eq!(sdp_hit.status(), StatusCode::ACCEPTED);
+
+    let native_only = Arc::new(WorkerRegistry::new());
+    register_worker(
+        &native_only,
+        BasicWorkerBuilder::new("grpc://native:50052")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .model(ModelCard::new("asr"))
+            .label(
+                REALTIME_NATIVE_CAPABILITIES_LABEL,
+                native_caps("asr", 1, vec![0]),
+            ),
+    );
+    let gw_native = igw_gateway(native_only);
+    let resp = gw_native
+        .route_realtime_webrtc(webrtc_req("multipart/form-data; boundary=---abc"), "unused")
+        .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn wildcard_http_relay_serves_named_requests_without_stealing_native_only() {
+    let registry = Arc::new(WorkerRegistry::new());
+    register_worker(
+        &registry,
+        BasicWorkerBuilder::new("http://wildcard:8000")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .label("realtime", "true"),
+    );
+    register_worker(
+        &registry,
+        BasicWorkerBuilder::new("grpc://native-only:50052")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .model(ModelCard::new("native-only"))
+            .label(
+                REALTIME_NATIVE_CAPABILITIES_LABEL,
+                native_caps("native-only", 1, vec![0]),
+            ),
+    );
+    let gw = igw_gateway(registry);
+    let http = RealtimeRouteFilter::http_relay();
+    assert_eq!(
+        gw.select_realtime_router(Some("unlisted-model"), &http)
+            .map(|r| r.router_type()),
+        Some("http")
+    );
+    assert_eq!(
+        gw.select_realtime_ws_router("unlisted-model")
+            .map(|r| r.router_type()),
+        Some("http")
+    );
+    assert_eq!(
+        gw.select_realtime_ws_router("native-only")
+            .map(|r| r.router_type()),
+        Some("grpc")
+    );
+    let session: RealtimeSessionCreateRequest =
+        serde_json::from_value(serde_json::json!({"type": "realtime", "model": "native-only"}))
+            .expect("session request");
+    assert_eq!(
+        gw.route_realtime_session(None, None, &session)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let sdp = Request::builder()
+        .header(CONTENT_TYPE, "application/sdp")
+        .body(Body::empty())
+        .expect("sdp request");
+    assert_eq!(
+        gw.route_realtime_webrtc(sdp, "native-only").await.status(),
+        StatusCode::NOT_FOUND
     );
 }

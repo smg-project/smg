@@ -145,6 +145,7 @@ pub(crate) fn stated_demands(stated: &proto::Demands) -> Result<Demands, Refusal
         media_hints,
         media_detail,
         native_realtime,
+        dp_rank,
     } = *stated;
     let read = |value: i32, path| match proto::demands::References::try_from(value) {
         Ok(proto::demands::References::None) => Ok(References::None),
@@ -161,6 +162,9 @@ pub(crate) fn stated_demands(stated: &proto::Demands) -> Result<Demands, Refusal
     let Ok(decoding) = u8::try_from(decoding) else {
         return Err(Refusal::OutOfRange("demands.decoding"));
     };
+    let dp_rank = dp_rank
+        .map(|rank| u16::try_from(rank).map_err(|_| Refusal::OutOfRange("demands.dp_rank")))
+        .transpose()?;
     Ok(Demands {
         runtime,
         vision,
@@ -176,5 +180,6 @@ pub(crate) fn stated_demands(stated: &proto::Demands) -> Result<Demands, Refusal
         media_hints,
         media_detail,
         native_realtime,
+        dp_rank,
     })
 }

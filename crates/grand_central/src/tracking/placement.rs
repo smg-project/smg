@@ -1056,6 +1056,10 @@ impl Placement<'_> {
         self.held.guard()?.dispatch_deadline()
     }
 
+    pub(super) fn remote_target_dp_rank(&self) -> Option<u16> {
+        self.held.guard()?.remote_target_dp_rank()
+    }
+
     /// A pair's decode still chosen when its prefill's end was said left with that end: its send
     /// then says nothing and the decode runs unbooked.
     pub fn sent(&mut self, side: Side) {

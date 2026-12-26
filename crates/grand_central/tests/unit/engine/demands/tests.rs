@@ -366,6 +366,21 @@ fn stripping_the_decode_preserves_its_window_and_cache_partition() {
     );
     worker.support.native_realtime = true;
     assert!(native.met_by(true, worker));
+
+    use crate::engine::demands::DpRankSupport;
+    let pinned = Demands {
+        native_realtime: true,
+        dp_rank: Some(2),
+        ..Demands::default()
+    };
+    assert!(!pinned.is_none());
+    assert_eq!(pinned.unmet_by(true, worker), Some(UnmetDemand::Realtime));
+    worker.support.dp_rank = DpRankSupport::Rank(1);
+    assert_eq!(pinned.unmet_by(true, worker), Some(UnmetDemand::Realtime));
+    worker.support.dp_rank = DpRankSupport::Rank(2);
+    assert!(pinned.met_by(true, worker));
+    worker.support.dp_rank = DpRankSupport::Any;
+    assert!(pinned.met_by(true, worker));
 }
 
 #[test]
@@ -498,6 +513,8 @@ fn the_demands_stand_in_a_hosts_order_each_with_its_stage() {
 #[cfg(feature = "in-process")]
 #[test]
 fn a_lists_entry_keeps_what_every_worker_of_the_list_states() {
+    use crate::engine::demands::DpRankSupport;
+
     let worker = DemandFacts {
         runtime: 7,
         references: true,
@@ -512,6 +529,7 @@ fn a_lists_entry_keeps_what_every_worker_of_the_list_states() {
             media_hints: true,
             media_detail: true,
             native_realtime: true,
+            dp_rank: DpRankSupport::Rank(2),
         },
     };
     let alike = LeastStated::of([(true, worker), (true, worker), (true, worker)]);

@@ -503,6 +503,7 @@ fn a_requests_demands_cross_the_wire_part_by_part() {
         media_hints: true,
         media_detail: true,
         native_realtime: true,
+        dp_rank: Some(2),
     };
     let stated = proto::Demands {
         runtime: 7,
@@ -519,6 +520,7 @@ fn a_requests_demands_cross_the_wire_part_by_part() {
         media_hints: true,
         media_detail: true,
         native_realtime: true,
+        dp_rank: Some(2),
     };
     assert_eq!(read(whole), (Some(stated), whole));
     let none = Demands::default();
@@ -552,6 +554,14 @@ fn a_requests_demands_cross_the_wire_part_by_part() {
         },
         Demands {
             native_realtime: true,
+            ..none
+        },
+        Demands {
+            dp_rank: Some(0),
+            ..none
+        },
+        Demands {
+            dp_rank: Some(3),
             ..none
         },
         Demands {
