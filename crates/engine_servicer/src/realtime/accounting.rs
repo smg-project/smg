@@ -315,6 +315,16 @@ impl AudioReservation {
         self.bytes
     }
 
+    /// Move all reserved bytes and audio duration from `other` into `self` without altering global
+    /// counters.
+    pub(crate) fn absorb(&mut self, mut other: Self) {
+        debug_assert!(Arc::ptr_eq(&self.inner, &other.inner));
+        self.bytes = self.bytes.saturating_add(other.bytes);
+        self.audio_ms = self.audio_ms.saturating_add(other.audio_ms);
+        other.bytes = 0;
+        other.audio_ms = 0;
+    }
+
     /// Atomically reserve `add_bytes` against `max_aggregate_buffered_bytes` and add `add_ms` to
     /// `backlog_ms`. Returns `false` without mutating either counter when the aggregate byte cap
     /// would be exceeded.

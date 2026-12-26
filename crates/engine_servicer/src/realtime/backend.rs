@@ -17,7 +17,7 @@ use smg_grpc_client::{
     },
     realtime_proto::{CloseReason, ErrorCode, PartialKind, TranscriptUsage},
 };
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::{futures::Notified, mpsc, Notify, Semaphore};
 
 use crate::metrics::ServicerMetrics;
 
@@ -104,13 +104,19 @@ where
         .map_err(Into::into)
 }
 
+#[derive(Default)]
+struct CreditsInner {
+    entries: Mutex<Vec<(u64, u64, u32)>>,
+    notify: Notify,
+}
+
 /// Bounded, non-blocking sideband for reporting consumed PCM independently of `events`.
 ///
 /// Aggregates `(bytes, audio_ms)` per `utterance_generation` so credits stay bounded to active and
 /// queued generations even when transcript backpressure fills `events`.
 #[derive(Clone, Default)]
 pub struct RealtimeAudioCredits {
-    inner: Arc<Mutex<Vec<(u64, u64, u32)>>>,
+    inner: Arc<CreditsInner>,
     max_entries: usize,
 }
 
@@ -118,7 +124,7 @@ impl fmt::Debug for RealtimeAudioCredits {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RealtimeAudioCredits")
             .field("max_entries", &self.max_entries)
-            .field("pending_generations", &self.inner.lock().len())
+            .field("pending_generations", &self.inner.entries.lock().len())
             .finish()
     }
 }
@@ -126,36 +132,47 @@ impl fmt::Debug for RealtimeAudioCredits {
 impl RealtimeAudioCredits {
     pub(crate) fn new(max_entries: usize) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(Vec::new())),
+            inner: Arc::new(CreditsInner::default()),
             max_entries: max_entries.max(1),
         }
     }
 
-    /// Record consumed `bytes` and `audio_ms` for `utterance_generation` without awaiting.
+    /// Record consumed `bytes` and `audio_ms` for `utterance_generation` without awaiting, waking
+    /// the session driver when an update is recorded.
     ///
     /// Returns `false` only if distinct un-drained generations already hit the entry cap.
     pub fn record(&self, utterance_generation: u64, bytes: u64, audio_ms: u32) -> bool {
         if bytes == 0 && audio_ms == 0 {
             return true;
         }
-        let mut entries = self.inner.lock();
-        if let Some(entry) = entries
-            .iter_mut()
-            .find(|entry| entry.0 == utterance_generation)
-        {
-            entry.1 = entry.1.saturating_add(bytes);
-            entry.2 = entry.2.saturating_add(audio_ms);
-            return true;
+        let recorded = {
+            let mut entries = self.inner.entries.lock();
+            if let Some(entry) = entries
+                .iter_mut()
+                .find(|entry| entry.0 == utterance_generation)
+            {
+                entry.1 = entry.1.saturating_add(bytes);
+                entry.2 = entry.2.saturating_add(audio_ms);
+                true
+            } else if entries.len() < self.max_entries {
+                entries.push((utterance_generation, bytes, audio_ms));
+                true
+            } else {
+                false
+            }
+        };
+        if recorded {
+            self.inner.notify.notify_one();
         }
-        if entries.len() >= self.max_entries {
-            return false;
-        }
-        entries.push((utterance_generation, bytes, audio_ms));
-        true
+        recorded
+    }
+
+    pub(crate) fn notified(&self) -> Notified<'_> {
+        self.inner.notify.notified()
     }
 
     pub(crate) fn drain(&self) -> Vec<(u64, u64, u32)> {
-        let mut entries = self.inner.lock();
+        let mut entries = self.inner.entries.lock();
         if entries.is_empty() {
             Vec::new()
         } else {
