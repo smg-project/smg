@@ -443,7 +443,9 @@ async fn glm53_medium_effort_is_rendered_as_high() {
 async fn glm53_flash_continues_an_answer_after_a_literal_think_opener() {
     use serde_json::json;
 
-    let port = spawn_stub(GatedScheduler::default()).await;
+    let scheduler = GatedScheduler::default();
+    let seen_ids = Arc::clone(&scheduler.seen_input_ids);
+    let port = spawn_stub(scheduler).await;
     let registry = Arc::new(WorkerRegistry::new());
     register_worker_with_labels(&registry, port, WorkerType::Regular, LANGUAGE_MODEL_ONLY);
     let deps = PipelineDeps::new(
@@ -465,6 +467,8 @@ async fn glm53_flash_continues_an_answer_after_a_literal_think_opener() {
     .await;
     Arc::get_mut(&mut components).unwrap().parser_resolver =
         utils::ParserResolver::new(registry, Some("glm".into()), None);
+    let tokenizer = components.tokenizer_registry.get(MODEL).unwrap();
+    let opener = tokenizer.token_to_id("<think>").unwrap();
     let response = chat_response(&pipeline, components, json!({
         "model":MODEL, "continue_final_message":true, "add_generation_prompt":false,
         "messages":[{"role":"user","content":"example"},{"role":"assistant","content":"Example: <think>"}]
@@ -473,6 +477,9 @@ async fn glm53_flash_continues_an_answer_after_a_literal_think_opener() {
         .await
         .unwrap();
     let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    // Only the template's empty thought contributes a control ID.
+    let prompts = seen_ids.lock().unwrap();
+    assert_eq!(prompts[0].iter().filter(|&&id| id == opener).count(), 1);
     assert_eq!(
         body["choices"][0]["message"]["content"], "token100",
         "{body}"

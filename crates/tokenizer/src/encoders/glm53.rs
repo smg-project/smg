@@ -731,8 +731,8 @@ fn render_inner(
         .is_some_and(truthy);
     let mut out = String::new();
     context.literal(&mut out, BOS);
-    context.literal(&mut out, SYSTEM);
-    let _ = write!(out, "Reasoning Effort: {effort}");
+    context.literal(&mut out, "<|system|>Reasoning Effort: ");
+    out.push_str(effort);
     if !tools.is_empty() {
         context.literal(&mut out, &TOOLS_PREFIX);
         for tool in tools.iter().map(unwrap_tool) {

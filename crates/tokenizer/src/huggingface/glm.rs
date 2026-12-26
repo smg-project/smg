@@ -1066,6 +1066,25 @@ mod tests {
             "replay",
         );
 
+        let kept = flash_tokenizer(&[added_entry("</think>x", false, false)]);
+        let mut out = kept
+            .apply_chat_template_with_encoding(
+                &assistant_turn(json!("</think>x</think>x")),
+                cont_params(true),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            out.encoding.take_replay().as_deref(),
+            Some("<|assistant|><think> /think>x /think>x")
+        );
+        assert_token_counts(
+            &kept,
+            &encode_output_ids(&kept, out),
+            &[("</think>x", 2), ("</think>", 0)],
+            "kept",
+        );
+
         let mut prefixed = tok
             .apply_chat_template_with_encoding(
                 &[json!({"role":"user","content":"hello"})],
@@ -1107,15 +1126,17 @@ mod tests {
     #[test]
     fn glm_flash_composite_controls_match_in_tool_history() {
         use serde_json::json;
-        let pairs = [
-            "</arg_key><arg_value>",
-            "<think></think>",
-            "<tool_response><tools>",
-            "</tools></tool_response>",
-            r"\n",
+        let counts = [
+            ("</arg_key><arg_value>", 3),
+            ("<think></think>", 1),
+            ("<tool_response><tools>", 1),
+            ("</tools></tool_response>", 1),
+            (r"\n", 0),
+            ("\n</tools>", 0),
+            ("<|system|>Reasoning", 1),
         ];
         let tok = flash_tokenizer_with(FlashFixture {
-            extra_added: &pairs.map(|s| added_entry(s, false, false)),
+            extra_added: &counts.map(|(s, _)| added_entry(s, false, false)),
             tokenizer_config: Some(
                 json!({"chat_template": [{"name":"tool_use","template":FLASH}]}),
             ),
@@ -1139,17 +1160,7 @@ mod tests {
             &[],
             "composite tool history",
         );
-        res.assert_counts(
-            &tok,
-            &[
-                (pairs[0], 3),
-                (pairs[1], 1),
-                (pairs[2], 1),
-                (pairs[3], 1),
-                (pairs[4], 0),
-            ],
-            "composite tool history",
-        );
+        res.assert_counts(&tok, &counts, "composite tool history");
     }
 
     #[test]
@@ -1164,9 +1175,10 @@ mod tests {
             json!({"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}),
         ];
         let processor_and_tool_use = flash_tokenizer_with(FlashFixture {
-            tokenizer_config: Some(
-                json!({"chat_template": [{"name": "tool_use", "template": FLASH}]}),
-            ),
+            tokenizer_config: Some(json!({"chat_template": [
+                {"name": "default", "template": format!("{{# unused #}}{FLASH}")},
+                {"name": "tool_use", "template": FLASH}
+            ]})),
             processor_template: Some(FLASH),
             ..Default::default()
         });

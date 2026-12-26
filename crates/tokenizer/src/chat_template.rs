@@ -3819,6 +3819,15 @@ fn contested<'a>(spellings: &[&str], mut added: impl Iterator<Item = (&'a str, b
     })
 }
 
+/// Lex output literals with the same whitespace rules as `build_environment`.
+fn render_whitespace() -> WhitespaceConfig {
+    WhitespaceConfig {
+        trim_blocks: true,
+        lstrip_blocks: true,
+        ..WhitespaceConfig::default()
+    }
+}
+
 /// What `source`, a chat template, writes by itself: its raw text and its
 /// string literals, each piece a text of its own, then each run of two or
 /// more pieces that stand side by side, joined, and last every piece in
@@ -3847,14 +3856,7 @@ fn written_text(source: &str, built: impl Fn(usize) -> bool) -> Vec<String> {
     let mut pieces = 0_usize;
     // Every piece in the order of the source, with nothing between.
     let mut glued = String::with_capacity(source.len());
-    // A newline after a block or a comment that ends a line is not written,
-    // nor the blanks before a block that begins one.
-    let whitespace = WhitespaceConfig {
-        trim_blocks: true,
-        lstrip_blocks: true,
-        ..WhitespaceConfig::default()
-    };
-    for item in tokenize(source, false, SyntaxConfig, whitespace) {
+    for item in tokenize(source, false, SyntaxConfig, render_whitespace()) {
         let Ok((token, span)) = item else {
             return vec![source.to_owned()];
         };
@@ -7270,20 +7272,18 @@ impl ChatTemplateState {
         special_tokens: &SpecialTokens,
     ) -> Result<Option<Vec<String>>> {
         use crate::encoders::glm53;
-        for state in [
-            Some(&*self),
-            self.tool_use.as_deref(),
-            self.processor.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if !state.is_glm_flash()? {
+        for has_tools in [false, true] {
+            if !self.template_for_tools(has_tools).is_glm_flash()? {
                 return Ok(None);
             }
         }
         let mut written = Vec::new();
-        self.mark_flash_literals(controls, &mut written)?;
+        if self.tool_use.is_none() || self.processor.is_none() {
+            self.mark_flash_literals(controls, &mut written)?;
+        } else {
+            // Both modes select a child, so the default contributes no spellings.
+            self.marked = true;
+        }
         for secondary in [&mut self.tool_use, &mut self.processor]
             .into_iter()
             .flatten()
@@ -7322,7 +7322,7 @@ impl ChatTemplateState {
             let mut marked = String::with_capacity(source.len());
             let mut cursor = 0;
             let mut printing = false;
-            for item in tokenize(source, false, SyntaxConfig, WhitespaceConfig::default()) {
+            for item in tokenize(source, false, SyntaxConfig, render_whitespace()) {
                 let (token, span) = item?;
                 match token {
                     Token::VariableStart => printing = true,

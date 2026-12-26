@@ -4370,12 +4370,17 @@ impl HuggingFaceTokenizer {
         // where the template renders the prompt.
         let is_marked_template = matches!(self.renderer, Renderer::Jinja | Renderer::Glm53(_));
         let kept = self.kept.as_deref().filter(|_| is_marked_template);
-        // The matchers read the raw text: under a pipeline that matches an
-        // added token after normalization the prompt is encoded by segments.
-        let flat_encode_is_segment_encode =
-            self.core
-                .can_encode_from_text(&text, &controls, is_marked_template, kept);
-        let encoding = if flat_encode_is_segment_encode {
+        // Even a token kept by the flat encode can contain a literal parser tag.
+        let replay = if flash {
+            glm53::replay_turn(&text, &controls, |tag| self.core.is_added(tag))
+        } else {
+            None
+        };
+        let encoding = if replay.is_none()
+            && self
+                .core
+                .can_encode_from_text(&text, &controls, is_marked_template, kept)
+        {
             PromptEncoding::FromText
         } else {
             let mut segments = marks::segments(&marked)?;
@@ -4397,9 +4402,7 @@ impl HuggingFaceTokenizer {
             let core = Arc::clone(&self.core);
             let mut job =
                 EncodeJob::new(move || core.encode_segments(&segments).map(Encoding::Plain));
-            if flash {
-                job.replay = glm53::replay_turn(&text, &controls, |tag| self.core.is_added(tag));
-            }
+            job.replay = replay;
             PromptEncoding::Deferred(job)
         };
         Ok(ChatTemplateOutput {
