@@ -46,6 +46,10 @@ impl ModelProcessorSpec for Phi3VisionSpec {
         batched_with_image_sizes()
     }
 
+    fn keep_on_cpu_keys(&self) -> Vec<String> {
+        vec!["image_sizes".to_string()]
+    }
+
     fn vision_processor(
         &self,
         _model_config: &Value,
@@ -133,6 +137,7 @@ mod tests {
         let registry = ModelRegistry::new();
         let spec = registry.lookup(&metadata).expect("phi3 alias");
         assert_eq!(spec.name(), "phi3_v");
+        assert_eq!(spec.keep_on_cpu_keys_for(Modality::Image), ["image_sizes"]);
     }
 
     #[test]
