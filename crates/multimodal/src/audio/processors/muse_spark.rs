@@ -819,6 +819,7 @@ mod tests {
             let poison_ptr = poisoned.as_ptr() as usize;
             give_f32_to_shelf(poisoned);
             let _ = take_f32_shelf_counts();
+            let _ = take_f32_shelf_lease_attempts();
 
             let out = processor
                 .preprocess_decoded(std::slice::from_ref(&clip_above_floor))
@@ -828,6 +829,11 @@ mod tests {
                 (takes, returns),
                 (1, 0),
                 "clip above SHELF_FLOOR must take one shelf lease"
+            );
+            assert_eq!(
+                take_f32_shelf_lease_attempts(),
+                1,
+                "clip above SHELF_FLOOR must record one shelf lease attempt"
             );
             let flat = out.encoder_input.flat_f32();
             assert_eq!(
@@ -1067,7 +1073,6 @@ mod tests {
                 .unwrap();
                 assert_eq!(overflow_cfg.shelf_capacity_for_first_clip(1), None);
                 let shelf_bait = vec![f32::from_bits(poison_bits); 720_000];
-                let bait_bytes = shelf_bait.capacity() * size_of::<f32>();
                 give_f32_to_shelf(shelf_bait);
                 let _ = take_f32_shelf_counts();
                 let _ = take_f32_shelf_lease_attempts();
@@ -1133,7 +1138,6 @@ mod tests {
                     (1, 0),
                     "ordinary hit must take the planted shelf bait"
                 );
-                let _ = bait_bytes;
                 assert_eq!(trim_shelf_if_quiet(), 0);
                 assert_eq!(trim_shelf_if_quiet(), 0);
             }
