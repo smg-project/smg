@@ -1,0 +1,199 @@
+name: BFCL wheel for ef1e2b1a (CPU only)
+
+# One fixed, merged SMG source revision. No input ref, model, release, or GPU jobs.
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bfcl-wheel-ef1e2b1a
+  cancel-in-progress: false
+
+jobs:
+  build-wheel:
+    if: >-
+      github.repository == 'smg-project/smg' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      github.ref_protected &&
+      vars.SMG_RUNNER_CPU == 'smg-org-ci-cpu'
+    runs-on: ${{ vars.SMG_RUNNER_CPU }}
+    timeout-minutes: 120
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CI_PYTHON_VERSION: '3.12'
+      # This entry builds a fresh CPU venv; it cannot adopt a GPU carrier venv.
+      SMG_CI_BACKEND: ''
+      SMG_BAKED_VENV: ''
+      SMG_BUILD_PREPARED_ENV: '0'
+    steps:
+      - name: Require the bounded CPU runner envelope
+        shell: bash
+        run: |
+          set -euo pipefail
+          # CPU limits: scripts/k8s-runner-resources/runner-values-cpu.yaml and
+          # scripts/tests/test_runner_values_policy.py; the org CPU set inherits that template.
+          # Unsupported, missing or unbounded kernel data stops before checkout/install/build.
+          python3 -I -S -B - <<'PY'
+          import json, os, platform
+          from pathlib import Path
+
+          def read(path, cap):
+              with open(path, 'rb') as stream:
+                  raw = stream.read(cap + 1)
+              if len(raw) > cap:
+                  raise RuntimeError('resource metadata exceeds bound')
+              return raw.decode('ascii').strip()
+
+          info = {'status': 'HOLD', 'configured_cpu_limit': 8,
+                  'configured_memory_limit_bytes': 16 * 1024**3,
+                  'minimum_available_disk_bytes': 16 * 1024**3,
+                  'administrative_runner_group': 'not observable in process'}
+          try:
+              info['runner_name'] = os.environ['RUNNER_NAME']
+              info['runner_environment'] = os.environ['RUNNER_ENVIRONMENT']
+              info['hostname'] = platform.node()
+              if (platform.system() != 'Linux' or platform.machine() != 'x86_64'
+                      or info['runner_environment'] != 'self-hosted'
+                      or not info['runner_name'].startswith('smg-org-ci-cpu-')):
+                  raise RuntimeError('unsupported CPU runner identity')
+              if not os.environ.get('KUBERNETES_SERVICE_HOST') or any(
+                      key.startswith('SLURM_') for key in os.environ):
+                  raise RuntimeError('expected Kubernetes CPU entry without Slurm environment')
+              info['kubernetes_service_environment_present'] = True
+              membership = read('/proc/self/cgroup', 4096)
+              info['self_cgroup'] = membership
+              if membership != '0::/':
+                  raise RuntimeError('only a unified cgroup namespace root is supported')
+              mounts = []
+              for line in read('/proc/self/mountinfo', 131072).splitlines():
+                  before, after = line.split(' - ', 1)
+                  fields, fs = before.split(), after.split()
+                  if fields[4] == '/sys/fs/cgroup':
+                      mounts.append((fields[3], fs[0]))
+              if mounts != [('/', 'cgroup2')]:
+                  raise RuntimeError('current cgroup root/mount identity is unsupported')
+              cpu = read('/sys/fs/cgroup/cpu.max', 128)
+              memory = read('/sys/fs/cgroup/memory.max', 128)
+              info.update(cpu_max=cpu, memory_max=memory)
+              quota, period = cpu.split()
+              if not (quota.isdecimal() and period.isdecimal() and memory.isdecimal()):
+                  raise RuntimeError('unknown or unbounded aggregate CPU/memory limit')
+              quota, period, memory = int(quota), int(period), int(memory)
+              if not (period > 0 and quota == 8 * period and memory == 16 * 1024**3):
+                  raise RuntimeError('kernel limits do not match the configured 8CPU/16GiB CPU pool')
+              # A finite per-process virtual-address ceiling; aggregate RSS stays cgroup-bounded.
+              # Twice admitted memory leaves virtual mapping headroom; it is not an RSS grant.
+              info['per_process_address_space_kib'] = 2 * memory // 1024
+              space = os.statvfs(os.environ['RUNNER_TEMP'])
+              info['available_bytes_before_materials'] = space.f_bavail * space.f_frsize
+              # New CPU engineering floor, not a quota or a measured cold-build upper bound.
+              if info['available_bytes_before_materials'] < info['minimum_available_disk_bytes']:
+                  raise RuntimeError('less than the 16GiB CPU-build free-space minimum; quota unknown')
+              if (read('/proc/self/cgroup', 4096) != membership
+                      or read('/sys/fs/cgroup/cpu.max', 128) != cpu
+                      or read('/sys/fs/cgroup/memory.max', 128) != str(memory)):
+                  raise RuntimeError('resource membership or limits changed during observation')
+              info['status'] = 'PASS_BOUNDED_ATTEMPT_ONLY'
+              info['filesystem_quota'] = 'UNKNOWN; free space is not quota'
+              report = Path(os.environ['RUNNER_TEMP']) / (
+                  'bfcl-ef1e-resource-' + os.environ['GITHUB_RUN_ID'] + '-'
+                  + os.environ['GITHUB_RUN_ATTEMPT'] + '.json')
+              with os.fdopen(os.open(report, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as stream:
+                  json.dump(info, stream, sort_keys=True)
+                  stream.write('\n')
+              with open(os.environ['GITHUB_ENV'], 'a') as stream:
+                  stream.write('BFCL_ADDRESS_SPACE_KIB='
+                               + str(info['per_process_address_space_kib']) + '\n')
+          except Exception as error:
+              info.update(status='HOLD_ZERO_INSTALL_AND_COMPILE', reason=str(error))
+              print(json.dumps(info, sort_keys=True))
+              raise SystemExit(1)
+          print(json.dumps(info, sort_keys=True))
+          PY
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ef1e2b1aacec3ad910ad2f819e6b5e330fbc5544
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Verify source and a clean build directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = ef1e2b1aacec3ad910ad2f819e6b5e330fbc5544
+          test "$(git rev-parse 'HEAD^{tree}')" = e7f0f1df6f7dc679c8afb99a97a47e43df8df305
+          status=$(git status --porcelain --untracked-files=all)
+          test -z "$status"
+          test ! -e bindings/python/dist && test ! -L bindings/python/dist || exit 1
+          printf '%s  %s\n' e0d726e95a9906f535dc0371f6caf259ff8680d856c8d140425c22579e4910c4 scripts/ci_build_wheel.sh | sha256sum -c -
+          # mkdir fails on any prior directory or symlink; compiled outputs are job-owned.
+          build_root="$RUNNER_TEMP/bfcl-ef1e-build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          mkdir -m 700 "$build_root"
+          mkdir -m 700 "$build_root/cargo-target" "$build_root/cargo-build"
+          {
+            printf 'CARGO_TARGET_DIR=%s\n' "$build_root/cargo-target"
+            printf 'CARGO_BUILD_BUILD_DIR=%s\n' "$build_root/cargo-build"
+          } >> "$GITHUB_ENV"
+          nproc
+          df -h .
+          for file in /sys/fs/cgroup/cpu.max /sys/fs/cgroup/memory.max; do
+            if [[ -r "$file" ]]; then printf '%s: ' "$file"; cat "$file"; fi
+          done
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache: 'false'
+      - name: Set up Python
+        run: bash scripts/ci_setup_python_venv.sh
+
+      - name: Build the CI wheel and record provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          source .venv/bin/activate
+          python3 -I -c 'import sys; sys.exit(sys.version_info[:2] != (3, 12))'
+          test "$(rustc --version | cut -d' ' -f2)" = 1.100.0
+          # These shell limits are inherited by the real CI/compiler process chain.
+          test "$BFCL_ADDRESS_SPACE_KIB" = 33554432
+          ulimit -v "$BFCL_ADDRESS_SPACE_KIB"
+          test "$(ulimit -Sv)" = "$BFCL_ADDRESS_SPACE_KIB" && test "$(ulimit -Hv)" = "$BFCL_ADDRESS_SPACE_KIB"
+          ulimit -n 16384
+          bash scripts/ci_build_wheel.sh
+          git diff --exit-code --quiet HEAD --
+          shopt -s nullglob
+          wheels=(bindings/python/dist/*.whl)
+          test "${#wheels[@]}" -eq 1
+          wheel=${wheels[0]}
+          test -s "$wheel" && test ! -L "$wheel" && test -f "$wheel" || exit 1
+          [[ "$wheel" == bindings/python/dist/smg-*.whl ]]
+          out="$RUNNER_TEMP/bfcl-ef1e-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          mkdir -m 700 "$out"
+          cp -- "$wheel" "$out/"
+          {
+            printf 'repository=%s\nworkflow_sha=%s\nworkflow_ref=%s\n' "$GITHUB_REPOSITORY" "$GITHUB_WORKFLOW_SHA" "$GITHUB_WORKFLOW_REF"
+            printf 'source_sha=%s\ntree=%s\n' "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')"
+            printf 'run=%s\nattempt=%s\nrunner=%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$RUNNER_NAME"
+            printf 'cargo_target_dir=%s\ncargo_build_dir=%s\n' "$CARGO_TARGET_DIR" "$CARGO_BUILD_BUILD_DIR"
+            printf 'nofile=%s/%s\ncargo_jobs=%s\n' "$(ulimit -Sn)" "$(ulimit -Hn)" "$CARGO_BUILD_JOBS"
+            printf 'address_space_kib=%s/%s\n' "$(ulimit -Sv)" "$(ulimit -Hv)"
+            cat "$RUNNER_TEMP/bfcl-ef1e-resource-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.json"
+            sha256sum Cargo.lock scripts/ci_build_wheel.sh
+            python3 --version
+            rustc --version
+            cargo --version
+            maturin --version
+            python3 -m pip list --format=freeze | grep -iE '^(pip|maturin|ziglang)=='
+          } > "$out/BUILD.txt"
+          (cd "$out" && sha256sum -- *.whl BUILD.txt > SHA256SUMS && sha256sum -c SHA256SUMS)
+
+      - name: Upload one wheel and its checksums
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: smg-bfcl-ef1e2b1a-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bfcl-ef1e-${{ github.run_id }}-${{ github.run_attempt }}/
+          if-no-files-found: error
+          retention-days: 7
