@@ -2944,51 +2944,151 @@ fn segments_from_matches(
 
 #[test]
 fn fast_added_closed_table_rejects_hash_bucket_collision_differing_only_in_closer() {
-    // Two 4-byte literals whose FxBuildHasher slots collide in a 4-bucket FlatTokenTable (`& 3`)
-    // while differing solely in their closing delimiter (`>` vs `]`).
-    let mask = 3usize;
-    assert_eq!(
-        FxBuildHasher.hash_one(b"<a1>") as usize & mask,
-        FxBuildHasher.hash_one(b"<a1]") as usize & mask,
-    );
+    use super::fast_added::FastBucketKind;
 
-    // Absent colliding key: `<a1]` lands directly on `<a1>`'s bucket and must be rejected by
-    // the full-slice byte comparison.
-    let absent_vocab = vec![
+    // Discover at runtime two 4-byte literals differing only in their closing delimiter (`>` vs `]`)
+    // that share the same home slot under the built table's actual bucket mask.
+    let probe_vocab = vec![
         Added::plain("<a1>".into(), 10),
         Added::plain("<b0]".into(), 20),
     ];
+    let probe = AddedTokens::build(&probe_vocab).unwrap().unwrap();
+    let mask = match &probe.fast.as_ref().unwrap().buckets[0].1 {
+        FastBucketKind::Closed(_, _, _, table) => table.buckets.len() - 1,
+        FastBucketKind::Single(_, _) => panic!("expected Closed bucket"),
+    };
+    let (present_key, colliding_key) = (b'a'..=b'z')
+        .flat_map(|c1| (b'0'..=b'9').map(move |c2| (c1, c2)))
+        .map(|(c1, c2)| {
+            (
+                format!("<{}{}>", c1 as char, c2 as char),
+                format!("<{}{}]", c1 as char, c2 as char),
+            )
+        })
+        .find(|(a, b)| {
+            (FxBuildHasher.hash_one(a.as_bytes()) as usize & mask)
+                == (FxBuildHasher.hash_one(b.as_bytes()) as usize & mask)
+        })
+        .expect("pigeonhole collision over 260 pairs for 4-slot mask");
+    let other_closer = if present_key == "<b0>" {
+        "<c0]".to_owned()
+    } else {
+        "<b0]".to_owned()
+    };
+
+    let absent_vocab = vec![
+        Added::plain(present_key.clone(), 10),
+        Added::plain(other_closer.clone(), 20),
+    ];
     let absent = AddedTokens::build(&absent_vocab).unwrap().unwrap();
     assert!(absent.fast.is_some());
+    let absent_input = format!("x{colliding_key}y{present_key}z{other_closer}");
     assert_eq!(
-        absent.tokens("x<a1]y<a1>z<b0]").collect::<Vec<_>>(),
+        absent.tokens(&absent_input).collect::<Vec<_>>(),
         vec![(6..10, 10), (11..15, 20)],
     );
     assert_eq!(
-        split_segments_owned(&absent, "x<a1]y<a1>z<b0]"),
+        split_segments_owned(&absent, &absent_input),
         vec![
-            (None, "x<a1]y".to_owned()),
+            (None, format!("x{colliding_key}y")),
             (Some(10), String::new()),
             (None, "z".to_owned()),
             (Some(20), String::new()),
         ],
     );
 
-    // Present colliding pair: `<a1>` and `<a1]` share the same home bucket; `<a1]` must probe
-    // past `<a1>` and resolve to id 20 rather than id 10.
     let both_vocab = vec![
-        Added::plain("<a1>".into(), 10),
-        Added::plain("<a1]".into(), 20),
+        Added::plain(present_key.clone(), 10),
+        Added::plain(colliding_key.clone(), 20),
     ];
     let both = AddedTokens::build(&both_vocab).unwrap().unwrap();
-    assert!(both.fast.is_some());
+    let both_mask = match &both.fast.as_ref().unwrap().buckets[0].1 {
+        FastBucketKind::Closed(_, _, _, table) => table.buckets.len() - 1,
+        FastBucketKind::Single(_, _) => panic!("expected Closed bucket"),
+    };
     assert_eq!(
-        both.tokens("<a1]<a1>").collect::<Vec<_>>(),
+        FxBuildHasher.hash_one(present_key.as_bytes()) as usize & both_mask,
+        FxBuildHasher.hash_one(colliding_key.as_bytes()) as usize & both_mask,
+    );
+    let both_input = format!("{colliding_key}{present_key}");
+    assert_eq!(
+        both.tokens(&both_input).collect::<Vec<_>>(),
         vec![(0..4, 20), (4..8, 10)],
     );
     assert_eq!(
-        split_segments_owned(&both, "<a1]<a1>"),
+        split_segments_owned(&both, &both_input),
         vec![(Some(20), String::new()), (Some(10), String::new())],
+    );
+}
+
+#[test]
+fn fast_added_bounds_speculative_work_on_interleaved_long_candidates() {
+    use super::fast_added::{FastState, HANDOVER_WORK_FACTOR};
+
+    // 1. Interleaved Closed long-token false starts reset consecutive misses on `ab`, but
+    // cumulative failed work triggers handover with total hashed bytes <= (1 + K) * len.
+    let long_closed = format!("<{}>", "q".repeat(60_000));
+    let closed_tokens = vec![
+        Added::plain("<a>".into(), 1),
+        Added::plain("ab".into(), 2),
+        Added::plain(long_closed, 3),
+    ];
+    let closed_added = AddedTokens::build(&closed_tokens).unwrap().unwrap();
+    let closed_fast = closed_added.fast.as_ref().unwrap();
+    let closed_input = format!("{}>", "<ab".repeat(20_000));
+    let mut state = FastState::default();
+    let mut matched_bytes = 0usize;
+    while let Some((range, _)) = closed_fast.next_match(&closed_input, &mut state) {
+        matched_bytes += range.len();
+    }
+    assert!(state.handed_over);
+    assert!(state.failed_work_bytes <= HANDOVER_WORK_FACTOR * closed_input.len());
+    assert!(
+        state.failed_work_bytes + matched_bytes <= (1 + HANDOVER_WORK_FACTOR) * closed_input.len(),
+        "hashed {} bytes for {} input bytes",
+        state.failed_work_bytes + matched_bytes,
+        closed_input.len()
+    );
+    let got: Vec<_> = closed_added.matches(&closed_input).collect();
+    assert_eq!(got.len(), 20_000);
+    assert_eq!(got[0], (1..3, 1));
+    assert_eq!(got[19_999], (59_998..60_000, 1));
+    assert_eq!(
+        got,
+        closed_added
+            .matches_automaton_from(&closed_input, 0)
+            .collect::<Vec<_>>()
+    );
+
+    // 2. Interleaved Single long-token false starts hit the same cumulative work bound.
+    let long_single = format!("{}z", "acc".repeat(10_000));
+    let single_tokens = vec![Added::plain(long_single, 10), Added::plain("cc".into(), 20)];
+    let single_added = AddedTokens::build(&single_tokens).unwrap().unwrap();
+    let single_fast = single_added.fast.as_ref().unwrap();
+    let single_input = "acc".repeat(20_000);
+    let mut single_state = FastState::default();
+    let mut single_matched_bytes = 0usize;
+    while let Some((range, _)) = single_fast.next_match(&single_input, &mut single_state) {
+        single_matched_bytes += range.len();
+    }
+    assert!(single_state.handed_over);
+    assert!(single_state.failed_work_bytes <= HANDOVER_WORK_FACTOR * single_input.len());
+    assert!(
+        single_state.failed_work_bytes + single_matched_bytes
+            <= (1 + HANDOVER_WORK_FACTOR) * single_input.len(),
+        "compared {} bytes for {} input bytes",
+        single_state.failed_work_bytes + single_matched_bytes,
+        single_input.len()
+    );
+    let single_got: Vec<_> = single_added.matches(&single_input).collect();
+    assert_eq!(single_got.len(), 20_000);
+    assert_eq!(single_got[0], (1..3, 1));
+    assert_eq!(single_got[19_999], (59_998..60_000, 1));
+    assert_eq!(
+        single_got,
+        single_added
+            .matches_automaton_from(&single_input, 0)
+            .collect::<Vec<_>>()
     );
 }
 
@@ -3152,6 +3252,7 @@ fn fast_added_matches_automaton_and_naive_oracle_across_adversarial_texts() {
             "<|".repeat(200),
             "<|a".repeat(100),
             "<|<|im_start|>|>｜DSML｜｜DSML｜<dsml:</dsml:[INST][/INST]/plain<".to_owned(),
+            "<|a|><|ab|>".to_owned(),
             "no lead bytes at all here 1234567890".to_owned(),
             "trailing<".to_owned(),
             "trailing\u{FF5C}".to_owned(),
@@ -3195,6 +3296,15 @@ fn fast_added_matches_automaton_and_naive_oracle_across_adversarial_texts() {
             total_hits += got.len();
         }
     }
+    let dup_added = AddedTokens::build(&vocabs[5]).unwrap().unwrap();
+    assert_eq!(
+        dup_added.matches("<|a|><|ab|>").collect::<Vec<_>>(),
+        vec![(0..5, 0), (5..11, 2)]
+    );
+    assert_eq!(
+        split_segments_owned(&dup_added, "<|a|><|ab|>"),
+        vec![(Some(1), String::new()), (Some(3), String::new())]
+    );
     assert!(
         total_hits > 5_000,
         "expected > 5,000 hits, got {total_hits}"
@@ -3204,8 +3314,7 @@ fn fast_added_matches_automaton_and_naive_oracle_across_adversarial_texts() {
 #[test]
 fn fast_added_two_set_preserves_raw_before_normalized_order_and_independent_handover() {
     // Deterministic 256-token ByteLevel BPE where every raw byte maps to its exact byte value
-    // (0..=255), so added tokens start at 256 and expected token IDs are fixed literals verified
-    // directly against `main` (`3951c51d3`).
+    // (0..=255), so added tokens start at 256 and the expected token IDs are fixed literals.
     let mut base_bytes: Vec<u32> = (33..=126).chain(161..=172).chain(174..=255).collect();
     let mut base_chars = base_bytes.clone();
     let mut next_cp = 0u32;
