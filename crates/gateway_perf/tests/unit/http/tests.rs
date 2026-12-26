@@ -4,6 +4,7 @@ use std::{
     net::TcpListener,
     sync::{Arc, Mutex},
     thread,
+    time::Instant,
 };
 
 use super::*;
@@ -137,17 +138,22 @@ fn get_post_and_delete_round_trip_with_content_length_and_chunked_bodies() {
 fn close_listener(listener: TcpListener) {
     let addr = listener.local_addr().unwrap();
     drop(listener);
-    // A child forked by another test holds a copy until its exec; wait until the port refuses.
-    let err = (0..10_000)
-        .find_map(|_| match TcpStream::connect(addr) {
-            Ok(_) => {
-                thread::sleep(Duration::from_millis(1));
-                None
-            }
-            Err(err) => Some(err),
-        })
-        .expect("listener port did not refuse within 10s");
-    assert_eq!(err.kind(), ErrorKind::ConnectionRefused, "{err}");
+    // A child forked by another test holds a copy until its exec; probe with short
+    // timeouts so a full accept queue cannot stall on SYN retransmits past the close.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "listener port {addr} did not refuse within 10s"
+        );
+        match TcpStream::connect_timeout(&addr, remaining.min(Duration::from_millis(50))) {
+            Ok(_) => thread::sleep(Duration::from_millis(1).min(remaining)),
+            Err(err) if err.kind() == ErrorKind::ConnectionRefused => return,
+            Err(err) if err.kind() == ErrorKind::TimedOut => {}
+            Err(err) => panic!("probing closed listener {addr}: {err}"),
+        }
+    }
 }
 
 #[test]
