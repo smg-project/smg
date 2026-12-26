@@ -4,11 +4,13 @@
 use std::{
     collections::{hash_map::RandomState, VecDeque},
     hash::{BuildHasher, Hasher},
+    num::NonZeroUsize,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Weak,
+        Arc, LazyLock, Weak,
     },
     task::{Context, Poll, Wake, Waker},
+    thread::available_parallelism,
     time::{Duration, Instant},
 };
 
@@ -164,10 +166,21 @@ const RECONNECT_FLOOR: Duration = Duration::from_millis(INITIAL_RECONNECT_DELAY_
 /// sink, since the servicers resume after the cursor and never resend them.
 const MAX_RECONNECT_DELAY_MS: u64 = 5_000;
 
-/// A sink's removal of a worker can be CPU-bound; it runs off Tokio workers, with this many at once
-/// during fleet-wide drains.
-pub const MAX_CONCURRENT_SINK_REMOVALS: usize = 4;
+const MIN_CONCURRENT_SINK_REMOVALS: usize = 4;
+
+/// Upper bound on concurrent CPU-bound worker removals off Tokio workers during fleet-wide drains;
+/// runtime concurrency scales with `available_parallelism()` in `[4, MAX_CONCURRENT_SINK_REMOVALS]`.
+pub const MAX_CONCURRENT_SINK_REMOVALS: usize = 32;
 pub static SINK_REMOVAL_PERMITS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_SINK_REMOVALS);
+
+fn sink_removal_concurrency(available_parallelism: usize) -> usize {
+    available_parallelism.clamp(MIN_CONCURRENT_SINK_REMOVALS, MAX_CONCURRENT_SINK_REMOVALS)
+}
+
+static HOST_SINK_REMOVAL_PERMITS: LazyLock<Semaphore> = LazyLock::new(|| {
+    let cpus = available_parallelism().map_or(MIN_CONCURRENT_SINK_REMOVALS, NonZeroUsize::get);
+    Semaphore::new(sink_removal_concurrency(cpus))
+});
 
 enum StreamResult {
     Ended,
@@ -605,7 +618,29 @@ impl Rounds {
         worker_url: &str,
         f: impl FnOnce() -> usize + Send + 'static,
     ) -> usize {
-        let Ok(permit) = SINK_REMOVAL_PERMITS.acquire().await else {
+        Self::run_sink_removal_with(
+            &HOST_SINK_REMOVAL_PERMITS,
+            &SINK_REMOVAL_PERMITS,
+            worker_url,
+            f,
+        )
+        .await
+    }
+
+    async fn run_sink_removal_with(
+        host_permits: &'static Semaphore,
+        permits: &'static Semaphore,
+        worker_url: &str,
+        f: impl FnOnce() -> usize + Send + 'static,
+    ) -> usize {
+        let Ok(host_permit) = host_permits.acquire().await else {
+            error!(
+                worker_url = %Endpoint::redacted_str(worker_url),
+                "Host index cleanup semaphore closed"
+            );
+            return 1;
+        };
+        let Ok(permit) = permits.acquire().await else {
             error!(
                 worker_url = %Endpoint::redacted_str(worker_url),
                 "Index cleanup semaphore closed"
@@ -613,7 +648,7 @@ impl Rounds {
             return 1;
         };
         let result = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
+            let _permits = (permit, host_permit);
             f()
         })
         .await;
@@ -6073,6 +6108,568 @@ mod tests {
                 ResyncReason::SnapshotAbandoned,
                 ResyncReason::OutOfRange,
             ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sink_removals_scale_with_host_parallelism_up_to_cap() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Condvar, PoisonError,
+        };
+
+        assert_eq!(sink_removal_concurrency(0), MIN_CONCURRENT_SINK_REMOVALS);
+        assert_eq!(sink_removal_concurrency(1), MIN_CONCURRENT_SINK_REMOVALS);
+        assert_eq!(sink_removal_concurrency(2), MIN_CONCURRENT_SINK_REMOVALS);
+        assert_eq!(sink_removal_concurrency(4), 4);
+        assert_eq!(sink_removal_concurrency(16), 16);
+        assert_eq!(sink_removal_concurrency(64), MAX_CONCURRENT_SINK_REMOVALS);
+
+        struct CountingSink {
+            target: usize,
+            wait: Duration,
+            hold: Duration,
+            in_flight: AtomicUsize,
+            peak: AtomicUsize,
+            done: Mutex<bool>,
+            ready: Condvar,
+        }
+        impl CountingSink {
+            fn new(target: usize, wait: Duration, hold: Duration) -> Self {
+                Self {
+                    target,
+                    wait,
+                    hold,
+                    in_flight: AtomicUsize::new(0),
+                    peak: AtomicUsize::new(0),
+                    done: Mutex::new(false),
+                    ready: Condvar::new(),
+                }
+            }
+            fn peak(&self) -> usize {
+                self.peak.load(Ordering::Acquire)
+            }
+        }
+        impl KvEventSink for CountingSink {
+            type Id = usize;
+            type Batch = KvEventBatch;
+            fn admit(&self, _: Self::Id, _: u16, _: BatchFacts, _: &Self::Batch) -> BatchOutcome {
+                BatchOutcome::Applied
+            }
+            fn reconnected(&self, _: Self::Id) {}
+            fn resync(&self, _: Self::Id, _: Option<u16>, _: ResyncReason) {}
+            fn cursor(&self, _: Self::Id, _: u16) -> Option<KvCursor> {
+                None
+            }
+            fn removed(&self, _: Self::Id) {
+                let now = self.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+                self.peak.fetch_max(now, Ordering::AcqRel);
+                {
+                    let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+                    if now >= self.target {
+                        *done = true;
+                        self.ready.notify_all();
+                    } else if !*done {
+                        let _ = self
+                            .ready
+                            .wait_timeout_while(done, self.wait, |reached| !*reached);
+                    }
+                }
+                if !self.hold.is_zero() {
+                    let hold = Mutex::new(());
+                    let guard = hold.lock().unwrap_or_else(PoisonError::into_inner);
+                    let _ = Condvar::new().wait_timeout_while(guard, self.hold, |()| true);
+                }
+                self.in_flight.fetch_sub(1, Ordering::AcqRel);
+            }
+            fn block_size(&self, _: &str) -> Option<u32> {
+                None
+            }
+            fn set_block_size(&self, _: &str, _: u32) {}
+        }
+
+        let smoke = Arc::new(CountingSink::new(1, Duration::ZERO, Duration::ZERO));
+        let smoke_bg = Arc::clone(&smoke);
+        assert_eq!(
+            Rounds::run_sink_removal("grpc://127.0.0.1:8000", move || smoke_bg.removed_count(0))
+                .await,
+            1
+        );
+        assert_eq!(smoke.peak(), 1);
+
+        const PARALLEL: usize = 8;
+        static TEST_HOST: Semaphore = Semaphore::const_new(MAX_CONCURRENT_SINK_REMOVALS);
+        static TEST_GLOBAL: Semaphore = Semaphore::const_new(MAX_CONCURRENT_SINK_REMOVALS);
+        let wide = Arc::new(CountingSink::new(
+            PARALLEL,
+            Duration::from_secs(2),
+            Duration::ZERO,
+        ));
+        let mut tasks = tokio::task::JoinSet::new();
+        for id in 0..PARALLEL {
+            let sink = Arc::clone(&wide);
+            tasks.spawn(async move {
+                Rounds::run_sink_removal_with(
+                    &TEST_HOST,
+                    &TEST_GLOBAL,
+                    "grpc://127.0.0.1:8000",
+                    move || sink.removed_count(id),
+                )
+                .await
+            });
+        }
+        let mut total = 0;
+        while let Some(res) = tasks.join_next().await {
+            total += res.expect("removal task joins");
+        }
+        assert_eq!(total, PARALLEL);
+        assert_eq!(wide.peak(), PARALLEL);
+
+        static SMALL_HOST: Semaphore = Semaphore::const_new(3);
+        static WIDE_GLOBAL: Semaphore = Semaphore::const_new(MAX_CONCURRENT_SINK_REMOVALS);
+        let capped = Arc::new(CountingSink::new(
+            3,
+            Duration::from_secs(2),
+            Duration::from_millis(40),
+        ));
+        let mut tasks = tokio::task::JoinSet::new();
+        for id in 0..6 {
+            let sink = Arc::clone(&capped);
+            tasks.spawn(async move {
+                Rounds::run_sink_removal_with(
+                    &SMALL_HOST,
+                    &WIDE_GLOBAL,
+                    "grpc://127.0.0.1:8000",
+                    move || sink.removed_count(id),
+                )
+                .await
+            });
+        }
+        let mut total = 0;
+        while let Some(res) = tasks.join_next().await {
+            total += res.expect("capped removal task joins");
+        }
+        assert_eq!(total, 6);
+        assert_eq!(capped.peak(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sparse_stamps_and_trailing_refreshes_preserve_incarnation_reconciliation_and_poll_suppression(
+    ) {
+        use tokio::sync::Notify;
+
+        use super::super::collector::{KvEventCollector, KvEventHost};
+        use crate::{
+            load::monitor::{poll_group_once_for_test, WorkerMonitor},
+            test_support::WorkerRegistry,
+            worker::{WorkerGroupKey, WorkerStatus, WorkerType},
+        };
+
+        #[derive(Default)]
+        struct TrackingSink {
+            admitted: Mutex<Vec<(u64, u64, bool)>>,
+            resyncs: Mutex<Vec<ResyncReason>>,
+            cursor: Mutex<Option<KvCursor>>,
+            reached_new_life: Notify,
+        }
+        impl KvEventSink for TrackingSink {
+            type Id = usize;
+            type Batch = KvEventBatch;
+            fn admit(&self, _: usize, _: u16, facts: BatchFacts, _: &KvEventBatch) -> BatchOutcome {
+                self.admitted
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((
+                        facts.sequence,
+                        facts.publisher_incarnation,
+                        facts.snapshot.is_some(),
+                    ));
+                *self
+                    .cursor
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(KvCursor {
+                    applied: facts.sequence,
+                    publisher_incarnation: facts.publisher_incarnation,
+                    replay_pending: false,
+                    degraded: false,
+                });
+                if facts.sequence == 1 && facts.publisher_incarnation == 99 {
+                    self.reached_new_life.notify_one();
+                }
+                BatchOutcome::Applied
+            }
+            fn reconnected(&self, _: usize) {}
+            fn resync(&self, _: usize, _: Option<u16>, reason: ResyncReason) {
+                self.resyncs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(reason);
+                if reason != ResyncReason::SnapshotAbandoned {
+                    *self
+                        .cursor
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                }
+            }
+            fn cursor(&self, _: usize, _: u16) -> Option<KvCursor> {
+                *self
+                    .cursor
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            }
+            fn removed(&self, _: usize) {}
+            fn block_size(&self, _: &str) -> Option<u32> {
+                None
+            }
+            fn set_block_size(&self, _: &str, _: u32) {}
+        }
+
+        struct SinkHost(Arc<TrackingSink>);
+        impl KvEventHost for SinkHost {
+            type Sink = TrackingSink;
+            type Ticket = ();
+            fn enroll(&self, _: &Arc<dyn Worker>, _: &str) {}
+            fn open(
+                &self,
+                (): (),
+                _: &Arc<dyn Worker>,
+                _: &str,
+            ) -> Option<KvEventFeed<TrackingSink>> {
+                Some((Arc::clone(&self.0), 1))
+            }
+        }
+
+        let live = |seq: u64, inc: u64, load: Option<EngineLoad>| KvEventBatch {
+            sequence_number: seq,
+            dp_rank: Some(0),
+            publisher_incarnation: inc,
+            load,
+            ..stored_batch(&[(i64::try_from(seq).expect("seq fits i64"), 16)])
+        };
+        let load_only =
+            |seq: u64, inc: u64, running: u32, max_tokens: Option<i32>, sample: u64| KvEventBatch {
+                sequence_number: seq,
+                dp_rank: Some(0),
+                publisher_incarnation: inc,
+                load: Some(EngineLoad {
+                    running_requests: running,
+                    max_total_num_tokens: max_tokens,
+                    dp_rank_count: Some(1),
+                    sample,
+                    load_only: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+
+        let chunk0_stamped = KvEventBatch {
+            sequence_number: 9,
+            dp_rank: Some(0),
+            publisher_incarnation: 77,
+            snapshot: Some(KvSnapshotChunk {
+                index: 0,
+                count: 2,
+                blocks: 2,
+                unknown_before: 0,
+            }),
+            load: Some(EngineLoad {
+                running_requests: 4,
+                waiting_requests: 1,
+                max_total_num_tokens: Some(8_192),
+                dp_rank_count: Some(1),
+                sample: 2,
+                load_only: false,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let chunk1_suppressed = KvEventBatch {
+            sequence_number: 10,
+            dp_rank: Some(0),
+            publisher_incarnation: 77,
+            snapshot: Some(KvSnapshotChunk {
+                index: 1,
+                count: 2,
+                blocks: 2,
+                unknown_before: 0,
+            }),
+            load: None,
+            ..Default::default()
+        };
+
+        let round1 = vec![
+            Ok(load_only(0, 77, 2, Some(8_192), 1)),
+            Ok(chunk0_stamped),
+            Ok(load_only(9, 77, 5, None, 3)),
+            Ok(chunk1_suppressed),
+            Ok(live(11, 77, None)),
+            Ok(live(12, 77, None)),
+            Ok(live(13, 77, None)),
+            Ok(live(
+                14,
+                77,
+                Some(EngineLoad {
+                    running_requests: 8,
+                    dp_rank_count: Some(1),
+                    sample: 4,
+                    load_only: false,
+                    ..Default::default()
+                }),
+            )),
+            Ok(live(15, 77, None)),
+            Ok(load_only(15, 77, 9, None, 5)),
+        ];
+        let engine = Arc::new(ScriptedEngine::new(Script::Sequence(vec![
+            Script::Stream(round1),
+            Script::Refuse(Status::out_of_range("incarnation mismatch")),
+            Script::StreamOpen(vec![Ok(live(1, 99, None))]),
+        ])));
+        let connector: Arc<dyn EngineConnector> = Arc::<ScriptedEngine>::clone(&engine);
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://sparse-incarnation.invalid:50051")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .engine_connector(connector)
+                .build(),
+        );
+        worker.set_status(WorkerStatus::Ready);
+
+        let registry = Arc::new(WorkerRegistry::new());
+        registry.register(Arc::clone(&worker)).expect("register");
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Aware),
+            60,
+            false,
+            true,
+        ));
+        let sink = Arc::new(TrackingSink::default());
+        let collector = KvEventCollector::new(Arc::new(SinkHost(Arc::clone(&sink))));
+        collector.set_worker_registry(&registry);
+        collector.set_load_sink(&monitor);
+
+        let new_life = sink.reached_new_life.notified();
+        collector
+            .reconcile_worker(&worker, |_| Some(SubscriptionKind::Events))
+            .await;
+        tokio::time::timeout(Duration::from_secs(5), new_life)
+            .await
+            .expect("subscriber resynced to new incarnation after sparse stream");
+
+        monitor.flush_pushed_for_test();
+        let admitted = sink
+            .admitted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(
+            admitted,
+            vec![
+                (9, 77, true),
+                (10, 77, true),
+                (11, 77, false),
+                (12, 77, false),
+                (13, 77, false),
+                (14, 77, false),
+                (15, 77, false),
+                (1, 99, false),
+            ]
+        );
+        assert_eq!(
+            *sink
+                .resyncs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec![ResyncReason::Snapshot, ResyncReason::OutOfRange]
+        );
+        let calls: Vec<(u64, u64)> = engine
+            .calls()
+            .into_iter()
+            .map(|(req, _)| (req.start_sequence_number, req.publisher_incarnation))
+            .collect();
+        assert_eq!(calls, vec![(0, 0), (15, 77), (0, 0)]);
+
+        let rt = worker.runtime_state().expect("runtime");
+        assert_eq!(rt.load_record_seq(), 5);
+        assert!(rt.pushes_load_records());
+        let snap = monitor.load_snapshot();
+        let entry = snap.get(worker.url()).expect("pushed load published");
+        assert_eq!(entry.loads[0].num_running_reqs, 9);
+        assert_eq!(entry.loads[0].max_total_num_tokens, 8_192);
+        let group_key = WorkerGroupKey {
+            model_id: worker.model_id().to_string(),
+            worker_type: WorkerType::Regular,
+            connection_mode: ConnectionMode::Grpc,
+        };
+        poll_group_once_for_test(
+            &monitor,
+            &group_key,
+            Duration::from_secs(10),
+            tokio::time::Instant::now().into_std(),
+        )
+        .await;
+        let totals = monitor.poll_totals();
+        assert_eq!(
+            (totals.suppressed, totals.polls, totals.fallbacks),
+            (1, 0, 0)
+        );
+        liveness::sweep_with(
+            &worker,
+            Duration::from_secs(2),
+            Duration::from_secs(3),
+            Duration::from_secs(15),
+        );
+        assert_eq!(worker.stall_reason(), None);
+
+        collector.reconcile_worker(&worker, |_| None).await;
+        assert!(monitor.load_snapshot().get(worker.url()).is_none());
+        assert!(!monitor.has_receipt(worker.url(), 0));
+        assert!(!rt.pushes_load_records());
+        collector.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn load_only_and_rate_limited_replayed_batches_do_not_observe_event_lag() {
+        use kv_index::{ApplyError, GroupViews, SequenceHash, StoredBlock, WorkerGroups};
+
+        use super::super::apply::{apply_batch_measured, BlockIndex, HeldBlocks, WorkerIndexState};
+
+        #[derive(Default)]
+        struct NoopHeld;
+        impl HeldBlocks for NoopHeld {
+            fn contains_key(&self, _: SequenceHash) -> bool {
+                false
+            }
+            fn len(&self) -> usize {
+                0
+            }
+            fn hashes(&self) -> Vec<SequenceHash> {
+                Vec::new()
+            }
+        }
+
+        #[derive(Default)]
+        struct NoopIndex {
+            groups: GroupViews,
+        }
+        impl BlockIndex for NoopIndex {
+            type Held = NoopHeld;
+            fn apply_stored(
+                &self,
+                _: u32,
+                _: &[StoredBlock],
+                _: Option<SequenceHash>,
+                _: &mut NoopHeld,
+            ) -> Result<(), ApplyError> {
+                Ok(())
+            }
+            fn apply_removed(&self, _: u32, _: &[SequenceHash], _: &mut NoopHeld) {}
+            fn apply_cleared(&self, _: u32, _: &mut NoopHeld) {}
+            fn groups(&self, worker: u32) -> Arc<WorkerGroups> {
+                self.groups.get_or_create(worker)
+            }
+        }
+
+        struct LagRecordingSink {
+            url: &'static str,
+            indexer: NoopIndex,
+            state: Mutex<WorkerIndexState<NoopHeld>>,
+            observed: Mutex<Vec<(u64, bool, bool)>>,
+        }
+        impl KvEventSink for LagRecordingSink {
+            type Id = u8;
+            type Batch = KvEventBatch;
+            fn admit(
+                &self,
+                _: u8,
+                _: u16,
+                facts: BatchFacts,
+                batch: &KvEventBatch,
+            ) -> BatchOutcome {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let stats = apply_batch_measured(batch, self.url, 1, &self.indexer, &mut state);
+                self.observed
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((facts.sequence, batch.replayed, stats.lag.is_some()));
+                BatchOutcome::Applied
+            }
+            fn reconnected(&self, _: u8) {}
+            fn resync(&self, _: u8, _: Option<u16>, _: ResyncReason) {}
+            fn cursor(&self, _: u8, _: u16) -> Option<KvCursor> {
+                None
+            }
+            fn removed(&self, _: u8) {}
+            fn block_size(&self, _: &str) -> Option<u32> {
+                None
+            }
+            fn set_block_size(&self, _: &str, _: u32) {}
+        }
+
+        const OLD_TS: f64 = 1_700_000_000.0;
+        let load_only_batch = |seq: u64, sample: u64| KvEventBatch {
+            sequence_number: seq,
+            timestamp: OLD_TS,
+            dp_rank: Some(0),
+            publisher_incarnation: 77,
+            replayed: false,
+            load: Some(EngineLoad {
+                running_requests: 3,
+                sample,
+                load_only: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let rate_limited = |seq: u64, replayed: bool| KvEventBatch {
+            sequence_number: seq,
+            timestamp: OLD_TS,
+            dp_rank: Some(0),
+            publisher_incarnation: 77,
+            replayed,
+            load: None,
+            ..stored_batch(&[(i64::try_from(seq).expect("seq fits i64"), 16)])
+        };
+        let script = Script::Stream(vec![
+            Ok(load_only_batch(0, 1)),
+            Ok(rate_limited(1, true)),
+            Ok(load_only_batch(1, 2)),
+            Ok(rate_limited(2, false)),
+            Ok(load_only_batch(2, 3)),
+        ]);
+        let (worker, _engine) = connected(script);
+        let sink = Arc::new(LagRecordingSink {
+            url: URL,
+            indexer: NoopIndex::default(),
+            state: Mutex::new(WorkerIndexState::default()),
+            observed: Mutex::new(Vec::new()),
+        });
+        let avail = parking_lot::Mutex::new(());
+        let sub = WorkerSubscription {
+            worker: &worker,
+            worker_url: worker.url(),
+            roster: EngineRoster::single_cell(&worker),
+            role: Role::Index { sink: &sink, id: 1 },
+            model_id: "m",
+            load_sink: None,
+            wake: None,
+            avail: &avail,
+            incarnation: AtomicU64::new(0),
+        };
+        let (_keep, mut shutdown_rx) = oneshot::channel();
+        let round = Rounds::subscription_round(&sub, &mut Backoff::new(), &mut shutdown_rx).await;
+        assert!(matches!(round, Round::Backoff));
+        assert_eq!(
+            *sink
+                .observed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec![(1, true, false), (2, false, true)],
+            "load_only batches never enter apply; rate-limited replayed skips lag while live records it"
         );
     }
 }
