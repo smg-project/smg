@@ -214,10 +214,11 @@ def _supports_compact_proto(pb) -> bool:
 
 def supports_compact_layout() -> bool:
     """Return True when installed ``smg-grpc-proto`` stubs support compact v2 manifests."""
-    try:
-        return _supports_compact_proto(_proto())
-    except Exception:
-        return False
+    pb = _proto()
+    desc = getattr(pb.PreparedDecodeInput, "DESCRIPTOR", None)
+    if getattr(desc, "fields_by_name", None) is None:
+        raise RuntimeError("installed smg-grpc-proto PreparedDecodeInput lacks DESCRIPTOR")
+    return _supports_compact_proto(pb)
 
 
 def _pack_u32_le(values) -> tuple[array, bytes]:
@@ -326,9 +327,7 @@ def _encode_mrope_runs(value, seq_len: int, *, force: bool = False) -> bytes | N
     if seq_len <= 0 or seq_len > MAX_TOKENS:
         raise ValueError("native integer metadata exceeds its bound")
     if value.ndim != 2 or tuple(value.shape) != (3, seq_len):
-        if force:
-            raise ValueError("native position metadata shape must be (3, seq_len)")
-        return None
+        raise ValueError("native position metadata shape must be (3, seq_len)")
     p = value.detach().cpu().to(dtype=torch.int64)
     lo = int(p.min().item())
     hi = int(p.max().item())
@@ -521,24 +520,22 @@ def export_layout(req, binding, *, require_mrope=True):
         require_mrope or mm.mrope_positions is not None or mm.mrope_position_delta is not None
     )
     if has_mrope:
-        runs_le = _encode_mrope_runs(mm.mrope_positions, seq_len) if compact else None
+        pos = mm.mrope_positions
+        if pos is not None and (
+            getattr(pos, "ndim", None) != 2 or tuple(pos.shape) != (3, seq_len)
+        ):
+            raise ValueError("native position metadata shape must be (3, seq_len)")
+        runs_le = _encode_mrope_runs(pos, seq_len) if compact else None
         if runs_le is not None:
             output.mrope_runs_le = runs_le
         else:
-            output.mrope_positions.CopyFrom(_integers(mm.mrope_positions, MAX_TOKENS * 3))
+            output.mrope_positions.CopyFrom(_integers(pos, MAX_TOKENS * 3))
         output.mrope_delta.CopyFrom(_integers(mm.mrope_position_delta, 1))
     token_types = getattr(mm, "token_type_ids", None)
     if token_types is None:
         token_types = getattr(req, "token_type_ids", None)
     if token_types is not None:
         output.token_types.CopyFrom(_integers(token_types, MAX_TOKENS))
-    byte_size_fn = getattr(output, "ByteSize", None)
-    if callable(byte_size_fn) and byte_size_fn() > MAX_MANIFEST_BYTES:
-        if has_mrope and getattr(output, "mrope_runs_le", b""):
-            output.mrope_runs_le = b""
-            output.mrope_positions.CopyFrom(_integers(mm.mrope_positions, MAX_TOKENS * 3))
-        if byte_size_fn() > MAX_MANIFEST_BYTES:
-            raise ValueError("managed P manifest exceeds byte limit")
     return output
 
 

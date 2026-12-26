@@ -4614,7 +4614,10 @@ async fn prepared_server_info_advertises_compact_layouts_only_when_engine_declar
     for advertise_v2 in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let handshake = handshake_address(dir.path());
-        let managed = managed_test_config("decode");
+        let mut managed = managed_test_config("decode");
+        // Prepopulate v2 in config to prove server_info derives supported_layouts solely from the
+        // live engine handshake and clears it for legacy schedulers.
+        managed.capabilities.supported_layouts = vec![LAYOUT.into(), LAYOUT_COMPACT.into()];
         let mut ready = sglang_ready_response();
         ready.sglang_managed = Some(ManagedSglangHandshake {
             version: 1,

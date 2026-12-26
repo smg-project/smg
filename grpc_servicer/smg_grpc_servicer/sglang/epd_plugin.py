@@ -404,10 +404,19 @@ def before_queue(original, scheduler, req, *args, **kwargs):
     if _sender is not None:
         import zmq
 
-        try:
-            _sender.send_multipart(
-                [req.rid.encode(), manifest.SerializeToString()], flags=zmq.NOBLOCK
+        raw = manifest.SerializeToString()
+        if len(raw) > native.MAX_MANIFEST_BYTES:
+            logging.getLogger(__name__).warning(
+                "managed metadata exceeds byte limit rid=%s bytes=%d limit=%d",
+                req.rid,
+                len(raw),
+                native.MAX_MANIFEST_BYTES,
             )
+            if _single_rank_tp(scheduler):
+                req.set_finish_with_abort("managed layout refused: manifest exceeds byte limit")
+            return original(scheduler, req, *args, **kwargs)
+        try:
+            _sender.send_multipart([req.rid.encode(), raw], flags=zmq.NOBLOCK)
         except zmq.ZMQError:
             logging.getLogger(__name__).exception(
                 "managed metadata publication failed rid=%s", req.rid

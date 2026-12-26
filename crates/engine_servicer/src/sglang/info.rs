@@ -142,16 +142,18 @@ pub(super) fn server_info(state: &State) -> sg::GetServerInfoResponse {
     if let Some(config) = &state.managed_config {
         let managed_ready = state.prepared.get().is_some_and(|runtime| runtime.ready());
         let mut capability = config.capabilities(managed_ready);
-        if state
+        capability.supported_layouts = if state
             .shared
             .engine()
             .is_ok_and(|client| client.ranks_support_compact_managed_layout())
         {
-            capability.supported_layouts = vec![
+            vec![
                 smg_grpc_client::sglang_managed::LAYOUT.into(),
                 smg_grpc_client::sglang_managed::LAYOUT_COMPACT.into(),
-            ];
-        }
+            ]
+        } else {
+            Vec::new()
+        };
         for (key, value) in [
             (
                 "sglang_prepared",

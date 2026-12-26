@@ -1788,6 +1788,23 @@ def test_compact_prepared_input_ids_and_derived_padding_without_torch(monkeypatc
     assert native._supports_compact_proto(pb_legacy) is False
     assert native._supports_compact_proto(SimpleNamespace(PreparedDecodeInput=object)) is False
 
+    # supports_compact_layout() propagates import and malformed-descriptor errors instead of
+    # silently advertising v1 for a broken smg-grpc-proto install.
+    monkeypatch.setattr(
+        native,
+        "_proto",
+        lambda: (_ for _ in ()).throw(ImportError("missing smg_grpc_proto")),
+    )
+    with pytest.raises(ImportError, match="missing smg_grpc_proto"):
+        native.supports_compact_layout()
+    monkeypatch.setattr(native, "_proto", lambda: SimpleNamespace(PreparedDecodeInput=object))
+    with pytest.raises(RuntimeError, match="lacks DESCRIPTOR"):
+        native.supports_compact_layout()
+    monkeypatch.setattr(native, "_proto", lambda: pb_legacy)
+    assert native.supports_compact_layout() is False
+    monkeypatch.setattr(native, "_proto", lambda: pb_compact)
+    assert native.supports_compact_layout() is True
+
     binding_v2 = SimpleNamespace(prefill_rid="p-compact", layout_contract=native.LAYOUT_COMPACT)
     binding_v1 = SimpleNamespace(prefill_rid="p-compact", layout_contract=native.LAYOUT)
     # Multi-offset video item with two odd-length spans and cycling pad_values=[700, 701].
@@ -1857,12 +1874,71 @@ def test_compact_prepared_input_ids_and_derived_padding_without_torch(monkeypatc
     assert legacy.unpadded_ids == multi_unpadded
     assert legacy.padded_ids == multi_padded
 
-    # Over-limit ByteSize fails fast inside export_layout instead of timing out at P.
+    # Over-limit serialized manifest aborts locally on TP=1 in before_queue without publishing.
     monkeypatch.setattr(native, "_proto", lambda: pb_compact)
     monkeypatch.setattr(native, "MAX_MANIFEST_BYTES", 8)
-    with pytest.raises(ValueError, match="exceeds byte limit"):
-        native.export_layout(req, binding_v2, require_mrope=False)
+    published = []
+    aborted = []
+    serialize_calls = []
+    monkeypatch.setattr(
+        plugin,
+        "_sender",
+        SimpleNamespace(send_multipart=lambda parts, flags=0: published.append(parts)),
+    )
+    monkeypatch.setattr(
+        plugin, "_envelope", lambda _r: ({"role": "prefill", "text_only": False}, binding_v2)
+    )
+
+    class _OversizedManifest:
+        images = []
+
+        def SerializeToString(self):
+            serialize_calls.append(1)
+            return b"0123456789"
+
+    monkeypatch.setattr(native, "export_layout", lambda *_a, **_kw: _OversizedManifest())
+    oversized_req = SimpleNamespace(
+        rid="p-oversize",
+        to_finish=None,
+        multimodal_inputs=mm,
+        sampling_params=SimpleNamespace(custom_params={plugin.ENVELOPE: {"role": "prefill"}}),
+        set_finish_with_abort=lambda msg: aborted.append(msg),
+    )
+    queued_oversize = []
+    plugin.before_queue(
+        lambda _s, r: queued_oversize.append(r),
+        SimpleNamespace(model_config=SimpleNamespace(model_is_mrope=False), tp_size=1),
+        oversized_req,
+    )
+    assert serialize_calls == [1]
+    assert published == []
+    assert len(aborted) == 1 and "exceeds byte limit" in aborted[0]
+    assert queued_oversize == [oversized_req]
     monkeypatch.setattr(native, "MAX_MANIFEST_BYTES", 32 * 1024 * 1024)
+    monkeypatch.setattr(plugin, "_sender", None)
+
+    # Malformed non-(3, seq_len) position tensor is rejected before publication on both v1 and v2.
+    bad_shape_mm = SimpleNamespace(
+        **{
+            **mm.__dict__,
+            "mrope_positions": SimpleNamespace(ndim=3, shape=(3, 1, len(multi_unpadded))),
+        }
+    )
+    bad_shape_req = SimpleNamespace(**{**req.__dict__, "multimodal_inputs": bad_shape_mm})
+    monkeypatch.undo()
+    monkeypatch.setitem(
+        sys.modules, "torch", SimpleNamespace(tensor=lambda v, dtype=None: v, int64="int64")
+    )
+    monkeypatch.setattr(
+        native,
+        "_import_mm_types",
+        lambda: (_FakeItem, _FakeOutput, _FakeModality, lambda v: SimpleNamespace(value=v)),
+    )
+    monkeypatch.setattr(native, "_import_mm_item_types", lambda: (_FakeItem, _FakeOutput))
+    monkeypatch.setattr(native, "_proto", lambda: pb_compact)
+    for bad_binding in (binding_v1, binding_v2):
+        with pytest.raises(ValueError, match="shape must be \\(3, seq_len\\)"):
+            native.export_layout(bad_shape_req, bad_binding, require_mrope=True)
 
     # decode_input refuses compact fields under a v1 binding, empty/stale-schema manifests,
     # ambiguous padded_ids, ambiguous M-RoPE, and missing mrope_delta.
@@ -2003,7 +2079,7 @@ def test_compact_mrope_rle_roundtrip_threshold_and_validation(monkeypatch):
     assert restored.dtype == torch.int64
     assert torch.equal(restored, positions)
 
-    # Narrow 5-column grid (64x5 = 320 tokens, 64 runs = 3584 B > dense varint ~1920 B) picks dense.
+    # Narrow 5-column grid (64x5 = 320 tokens, 64 runs = 3584 B > dense varint 960 B) picks dense.
     rows_5 = []
     for row in range(64):
         rows_5.append(
@@ -2106,24 +2182,9 @@ def test_compact_mrope_rle_roundtrip_threshold_and_validation(monkeypatch):
     assert exported.mrope_runs_le == runs_le
     assert not exported.HasField("mrope_positions")
 
-    # If RLE ever pushes ByteSize() past MAX_MANIFEST_BYTES while dense fits, export retries dense.
-    monkeypatch.setattr(native, "_encode_mrope_runs", lambda *_a, **_kw: b"\x00" * 4096)
-    monkeypatch.setattr(native, "MAX_MANIFEST_BYTES", 2048)
-    _TorchManifest_orig = _TorchManifest.__init__
-
-    def _init_with_pos(self, **kw):
-        _TorchManifest_orig(self, **kw)
-        self.mrope_positions = _ProtoMsg()
-
-    monkeypatch.setattr(_TorchManifest, "__init__", _init_with_pos)
-    retried = native.export_layout(
-        req_264,
-        SimpleNamespace(prefill_rid="p-rle", layout_contract=native.LAYOUT_COMPACT),
-        require_mrope=True,
-    )
-    assert retried.mrope_runs_le == b""
-    assert len(retried.mrope_positions.values) == 3 * 264
-    monkeypatch.setattr(native, "MAX_MANIFEST_BYTES", 32 * 1024 * 1024)
+    # Malformed 3-D position tensor (3, 1, N) is rejected directly instead of falling back to dense.
+    with pytest.raises(ValueError, match="shape must be \\(3, seq_len\\)"):
+        native._encode_mrope_runs(positions.unsqueeze(1), 264)
     monkeypatch.undo()
 
     # Short 1- and 2-token sequences fall back unless forced, and round-trip when forced.
