@@ -121,6 +121,19 @@ struct SessionRecord {
     closed: Option<CloseReason>,
 }
 
+struct LiveCounter(Arc<AtomicUsize>);
+impl LiveCounter {
+    fn enter(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(counter))
+    }
+}
+impl Drop for LiveCounter {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 struct MockHandle {
     events: Mutex<Option<mpsc::Sender<RealtimeBackendEvent>>>,
     audio_credits: RealtimeAudioCredits,
@@ -130,7 +143,11 @@ struct MockHandle {
     block_on_auto_final: Arc<AtomicBool>,
     emit_consumed_on_append: Arc<AtomicBool>,
     append_gate: Arc<Mutex<Option<Arc<Notify>>>>,
+    append_gates_by_gen: Arc<Mutex<HashMap<u64, Arc<Notify>>>>,
     append_entered: Arc<Notify>,
+    append_live_futures: Arc<AtomicUsize>,
+    cancel_observed_live_appends: Arc<AtomicUsize>,
+    close_observed_live_appends: Arc<AtomicUsize>,
     commit_gate: Arc<Mutex<Option<Arc<Notify>>>>,
     commit_entered: Arc<Notify>,
     cancel_gate: Arc<Mutex<Option<Arc<Notify>>>>,
@@ -191,13 +208,18 @@ impl RealtimeSessionHandle for MockHandle {
         &self,
         chunk: RealtimeAudioChunk,
     ) -> BoxFuture<'_, Result<(), RealtimeBackendError>> {
+        let live = LiveCounter::enter(&self.append_live_futures);
         Box::pin(async move {
+            let _live = live;
             let generation = chunk.utterance_generation;
             let bytes = chunk.pcm.len() as u64;
             let audio_ms = (chunk.sample_count.saturating_mul(1_000) / 16_000) as u32;
             lock(&self.record).appended.push(chunk);
             self.activity.notify_waiters();
-            let gate = lock(&self.append_gate).clone();
+            let gate = lock(&self.append_gates_by_gen)
+                .get(&generation)
+                .cloned()
+                .or_else(|| lock(&self.append_gate).clone());
             if let Some(gate) = gate {
                 self.append_entered.notify_waiters();
                 gate.notified().await;
@@ -278,6 +300,10 @@ impl RealtimeSessionHandle for MockHandle {
         utterance_generation: u64,
     ) -> BoxFuture<'_, Result<(), RealtimeBackendError>> {
         Box::pin(async move {
+            self.cancel_observed_live_appends.fetch_max(
+                self.append_live_futures.load(Ordering::Acquire),
+                Ordering::AcqRel,
+            );
             lock(&self.record).cancelled.push(utterance_generation);
             self.activity.notify_waiters();
             let gate = lock(&self.cancel_gate).clone();
@@ -294,6 +320,10 @@ impl RealtimeSessionHandle for MockHandle {
 
     fn close(&self, reason: CloseReason) -> BoxFuture<'_, ()> {
         Box::pin(async move {
+            self.close_observed_live_appends.fetch_max(
+                self.append_live_futures.load(Ordering::Acquire),
+                Ordering::AcqRel,
+            );
             lock(&self.record).closed = Some(reason);
             self.activity.notify_waiters();
         })
@@ -394,7 +424,11 @@ impl RealtimeSessionBackend for MockBackend {
                 block_on_auto_final: Arc::clone(&self.block_on_auto_final),
                 emit_consumed_on_append: Arc::clone(&self.emit_consumed_on_append),
                 append_gate: Arc::new(Mutex::new(None)),
+                append_gates_by_gen: Arc::new(Mutex::new(HashMap::new())),
                 append_entered: Arc::new(Notify::new()),
+                append_live_futures: Arc::new(AtomicUsize::new(0)),
+                cancel_observed_live_appends: Arc::new(AtomicUsize::new(0)),
+                close_observed_live_appends: Arc::new(AtomicUsize::new(0)),
                 commit_gate: Arc::new(Mutex::new(None)),
                 commit_entered: Arc::new(Notify::new()),
                 cancel_gate: Arc::new(Mutex::new(None)),
@@ -4372,12 +4406,11 @@ async fn superseded_commit_preserves_generation_transition_for_later_frames() {
     );
 
     // (a) Append(1) blocked + [Commit(1), Append(2), Cancel(1)] -> Cancelled(1), no Committed(1),
-    // and Append(2) + Commit(2) succeed without STALE_GENERATION.
+    // and Append(2) + Commit(2) succeed without STALE_GENERATION (gen 1 gate stays locked).
     let mut s1 = LocalSession::start(&harness.driver);
     s1.open("sup-cancel-1").bounded().await;
     let h1 = harness.backend.wait_handle("sup-cancel-1").bounded().await;
-    let gate1 = Arc::new(Notify::new());
-    *lock(&h1.append_gate) = Some(Arc::clone(&gate1));
+    lock(&h1.append_gates_by_gen).insert(1, Arc::new(Notify::new()));
     let entered1 = h1.append_entered.notified();
     s1.send_payload(client_frame::Payload::Append(AudioAppend {
         utterance_generation: 1,
@@ -4403,9 +4436,6 @@ async fn superseded_commit_preserves_generation_transition_for_later_frames() {
         reason: "drop-gen-1".to_string(),
     }))
     .await;
-    wait_until(|| h1.snapshot().3 == vec![1]).await;
-    *lock(&h1.append_gate) = None;
-    gate1.notify_waiters();
     assert!(matches!(
         s1.recv_frame().bounded().await.unwrap().payload,
         Some(server_frame::Payload::Error(e))
@@ -4423,12 +4453,12 @@ async fn superseded_commit_preserves_generation_transition_for_later_frames() {
     ));
     assert_eq!(h1.committed_generations(), vec![2]);
 
-    // (b) Append(1) blocked + [Commit(1), Append(2), Commit(2), Cancel(1)].
+    // (b) Append(1) blocked + [Commit(1), Append(2), Commit(2), Cancel(1)] keeps wire order:
+    // Committed(2) precedes Cancelled(1), with no spurious Committed(1).
     let mut s2 = LocalSession::start(&harness.driver);
     s2.open("sup-cancel-2").bounded().await;
     let h2 = harness.backend.wait_handle("sup-cancel-2").bounded().await;
-    let gate2 = Arc::new(Notify::new());
-    *lock(&h2.append_gate) = Some(Arc::clone(&gate2));
+    lock(&h2.append_gates_by_gen).insert(1, Arc::new(Notify::new()));
     let entered2 = h2.append_entered.notified();
     s2.send_payload(client_frame::Payload::Append(AudioAppend {
         utterance_generation: 1,
@@ -4460,17 +4490,14 @@ async fn superseded_commit_preserves_generation_transition_for_later_frames() {
         reason: "drop-1".to_string(),
     }))
     .await;
-    wait_until(|| h2.snapshot().3 == vec![1]).await;
-    *lock(&h2.append_gate) = None;
-    gate2.notify_waiters();
+    assert!(matches!(
+        s2.recv_frame().bounded().await.unwrap().payload,
+        Some(server_frame::Payload::Committed(c)) if c.utterance_generation == 2
+    ));
     assert!(matches!(
         s2.recv_frame().bounded().await.unwrap().payload,
         Some(server_frame::Payload::Error(e))
             if !e.fatal && e.code == ErrorCode::Cancelled as i32 && e.utterance_generation == Some(1)
-    ));
-    assert!(matches!(
-        s2.recv_frame().bounded().await.unwrap().payload,
-        Some(server_frame::Payload::Committed(c)) if c.utterance_generation == 2
     ));
     assert_eq!(h2.committed_generations(), vec![2]);
 
@@ -4478,8 +4505,7 @@ async fn superseded_commit_preserves_generation_transition_for_later_frames() {
     let mut s3 = LocalSession::start(&harness.driver);
     s3.open("sup-clear-1").bounded().await;
     let h3 = harness.backend.wait_handle("sup-clear-1").bounded().await;
-    let gate3 = Arc::new(Notify::new());
-    *lock(&h3.append_gate) = Some(Arc::clone(&gate3));
+    lock(&h3.append_gates_by_gen).insert(1, Arc::new(Notify::new()));
     let entered3 = h3.append_entered.notified();
     s3.send_payload(client_frame::Payload::Append(AudioAppend {
         utterance_generation: 1,
@@ -4504,9 +4530,6 @@ async fn superseded_commit_preserves_generation_transition_for_later_frames() {
         utterance_generation: 1,
     }))
     .await;
-    wait_until(|| h3.snapshot().2 == vec![1]).await;
-    *lock(&h3.append_gate) = None;
-    gate3.notify_waiters();
     assert!(matches!(
         s3.recv_frame().bounded().await.unwrap().payload,
         Some(server_frame::Payload::Cleared(c))
@@ -4686,5 +4709,610 @@ async fn already_buffered_cancel_interrupts_subsequent_blocked_append_without_ti
         Some(server_frame::Payload::Committed(c)) if c.utterance_generation == 3
     ));
     drop(s);
+    wait_zero(harness.driver.accounting()).await;
+}
+
+#[tokio::test]
+async fn fatal_preflight_drops_unpolled_append_future_before_backend_close() {
+    let harness = DriverHarness::new(
+        MockBackend::new(default_caps(1)),
+        RealtimeDriverConfig {
+            outbound_capacity: 1,
+            close_flush_timeout: Duration::from_millis(20),
+            ..Default::default()
+        },
+    );
+    let mut s = LocalSession::start(&harness.driver);
+    s.open("preflight-drop").bounded().await;
+    let handle = harness
+        .backend
+        .wait_handle("preflight-drop")
+        .bounded()
+        .await;
+
+    // Fill outbound so `drive()` pauses `event_rx.recv()`, then close `events` before `Append(1)`.
+    handle
+        .emit(RealtimeBackendEvent::Partial(RealtimePartialEvent {
+            utterance_generation: 1,
+            kind: PartialKind::StableDelta,
+            text: "hold".to_string(),
+            engine_request_id: "e1".to_string(),
+            submission_ordinal: 1,
+            audio_end_ms: 0,
+            token_count: 1,
+        }))
+        .await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    handle.close_events();
+
+    s.send_payload(client_frame::Payload::Append(AudioAppend {
+        utterance_generation: 1,
+        pcm: Bytes::from(vec![1u8; PCM_16K_20MS_BYTES]),
+        sample_offset: 0,
+    }))
+    .await;
+    wait_zero(harness.driver.accounting()).await;
+    assert_eq!(
+        handle.cancel_observed_live_appends.load(Ordering::Acquire),
+        0,
+        "unpolled append future must be dropped before cancel_utterance / teardown"
+    );
+    assert_eq!(
+        handle.close_observed_live_appends.load(Ordering::Acquire),
+        0,
+        "unpolled append future must be dropped before close"
+    );
+    assert_eq!(handle.append_live_futures.load(Ordering::Acquire), 0);
+
+    assert!(matches!(
+        s.recv_frame().bounded().await.unwrap().payload,
+        Some(server_frame::Payload::Partial(p)) if p.text == "hold"
+    ));
+    assert!(matches!(
+        s.recv_frame().bounded().await.unwrap().payload,
+        Some(server_frame::Payload::Error(e)) if e.fatal && e.code == ErrorCode::EngineFailure as i32
+    ));
+    assert!(matches!(
+        s.recv_frame().bounded().await.unwrap().payload,
+        Some(server_frame::Payload::Closed(c)) if c.reason == CloseReason::EngineError as i32
+    ));
+}
+
+#[tokio::test]
+async fn projected_commits_stay_fifo_after_mid_io_final() {
+    let harness = DriverHarness::new(
+        MockBackend::new(default_caps(1)),
+        RealtimeDriverConfig {
+            max_pending_commits: 1,
+            ..Default::default()
+        },
+    );
+    let mut s = LocalSession::start(&harness.driver);
+    s.open("fifo-proj").bounded().await;
+    let handle = harness.backend.wait_handle("fifo-proj").bounded().await;
+
+    for (gen, item) in [(1, "i1"), (2, "i2")] {
+        s.send_payload(client_frame::Payload::Append(AudioAppend {
+            utterance_generation: gen,
+            pcm: Bytes::from(vec![gen as u8; PCM_16K_20MS_BYTES]),
+            sample_offset: 0,
+        }))
+        .await;
+        s.send_payload(client_frame::Payload::Commit(CommitUtterance {
+            utterance_generation: gen,
+            item_id: item.to_string(),
+            total_samples: PCM_16K_20MS_SAMPLES,
+        }))
+        .await;
+        assert!(matches!(
+            s.recv_frame().bounded().await.unwrap().payload,
+            Some(server_frame::Payload::Committed(c)) if c.utterance_generation == gen
+        ));
+    }
+
+    let gate3 = Arc::new(Notify::new());
+    lock(&handle.append_gates_by_gen).insert(3, Arc::clone(&gate3));
+    let entered3 = handle.append_entered.notified();
+    s.send_payload(client_frame::Payload::Append(AudioAppend {
+        utterance_generation: 3,
+        pcm: Bytes::from(vec![3u8; PCM_16K_20MS_BYTES]),
+        sample_offset: 0,
+    }))
+    .await;
+    entered3.bounded().await;
+
+    // Mid-I/O Final(1) empties `in_flight` while gen 2 remains queued.
+    handle
+        .emit(RealtimeBackendEvent::Final(RealtimeFinalEvent {
+            utterance_generation: 1,
+            item_id: "i1".to_string(),
+            text: "gen-1".to_string(),
+            engine_request_id: "e1".to_string(),
+            submission_ordinal: 1,
+            usage: TranscriptUsage::default(),
+            detected_language: None,
+        }))
+        .await;
+    assert!(matches!(
+        s.recv_frame().bounded().await.unwrap().payload,
+        Some(server_frame::Payload::Final(f)) if f.utterance_generation == 1
+    ));
+
+    // Send Commit(3), Clear(2), Append(4), Commit(4), Append(5) while Append(3) is blocked.
+    s.send_payload(client_frame::Payload::Commit(CommitUtterance {
+        utterance_generation: 3,
+        item_id: "i3".to_string(),
+        total_samples: PCM_16K_20MS_SAMPLES,
+    }))
+    .await;
+    s.send_payload(client_frame::Payload::Clear(ClearUtterance {
+        utterance_generation: 2,
+    }))
+    .await;
+    s.send_payload(client_frame::Payload::Append(AudioAppend {
+        utterance_generation: 4,
+        pcm: Bytes::from(vec![4u8; PCM_16K_20MS_BYTES]),
+        sample_offset: 0,
+    }))
+    .await;
+    s.send_payload(client_frame::Payload::Commit(CommitUtterance {
+        utterance_generation: 4,
+        item_id: "i4".to_string(),
+        total_samples: PCM_16K_20MS_SAMPLES,
+    }))
+    .await;
+    s.send_payload(client_frame::Payload::Append(AudioAppend {
+        utterance_generation: 5,
+        pcm: Bytes::from(vec![5u8; PCM_16K_20MS_BYTES]),
+        sample_offset: 0,
+    }))
+    .await;
+    // Wait until Append(5) has been read and reserved (gens 2, 3, 4, 5 = 4 chunks).
+    wait_until(|| {
+        harness.driver.accounting().snapshot().buffered_bytes == (PCM_16K_20MS_BYTES * 4) as u64
+    })
+    .await;
+
+    lock(&handle.append_gates_by_gen).remove(&3);
+    gate3.notify_waiters();
+    assert!(matches!(
+        s.recv_frame().bounded().await.unwrap().payload,
+        Some(server_frame::Payload::Committed(c)) if c.utterance_generation == 3
+    ));
+    assert!(matches!(
+        s.recv_frame().bounded().await.unwrap().payload,
+        Some(server_frame::Payload::Cleared(c))
+            if c.utterance_generation == 2 && c.next_generation == 4
+    ));
+    assert!(matches!(
+        s.recv_frame().bounded().await.unwrap().payload,
+        Some(server_frame::Payload::Committed(c)) if c.utterance_generation == 4
+    ));
+    drop(s);
+    wait_zero(harness.driver.accounting()).await;
+}
+
+#[tokio::test]
+async fn event_fencing_uses_projected_state_and_ignores_empty_commit_and_future_clear() {
+    let mut caps = default_caps(1);
+    caps.limits.max_buffered_bytes = (PCM_16K_20MS_BYTES * 2) as u64;
+    let harness = DriverHarness::new(MockBackend::new(caps), RealtimeDriverConfig::default());
+    let mut s = LocalSession::start(&harness.driver);
+    s.open("fence-empty").bounded().await;
+    let handle = harness.backend.wait_handle("fence-empty").bounded().await;
+
+    s.send_payload(client_frame::Payload::Append(AudioAppend {
+        utterance_generation: 1,
+        pcm: Bytes::from(vec![1u8; PCM_16K_20MS_BYTES]),
+        sample_offset: 0,
+    }))
+    .await;
+    s.send_payload(client_frame::Payload::Commit(CommitUtterance {
+        utterance_generation: 1,
+        item_id: "i1".to_string(),
+        total_samples: PCM_16K_20MS_SAMPLES,
+    }))
+    .await;
+    assert!(matches!(
+        s.recv_frame().bounded().await.unwrap().payload,
+        Some(server_frame::Payload::Committed(c)) if c.utterance_generation == 1
+    ));
+
+    let gate2 = Arc::new(Notify::new());
+    lock(&handle.append_gates_by_gen).insert(2, Arc::clone(&gate2));
+    let entered2 = handle.append_entered.notified();
+    s.send_payload(client_frame::Payload::Append(AudioAppend {
+        utterance_generation: 2,
+        pcm: Bytes::from(vec![2u8; PCM_16K_20MS_BYTES]),
+        sample_offset: 0,
+    }))
+    .await;
+    entered2.bounded().await;
+
+    s.send_payload(client_frame::Payload::Commit(CommitUtterance {
+        utterance_generation: 2,
+        item_id: "i2".to_string(),
+        total_samples: PCM_16K_20MS_SAMPLES,
+    }))
+    .await;
+    s.send_payload(client_frame::Payload::Commit(CommitUtterance {
+        utterance_generation: 3,
+        item_id: "i3-empty".to_string(),
+        total_samples: 0,
+    }))
+    .await;
+    s.send_payload(client_frame::Payload::Clear(ClearUtterance {
+        utterance_generation: 4,
+    }))
+    .await;
+    tokio::time::sleep(Duration::from_millis(15)).await;
+
+    // Empty Commit(3) does not advance active_gen, so Clear(4) is future and must NOT fence Final(1).
+    handle
+        .emit(RealtimeBackendEvent::Final(RealtimeFinalEvent {
+            utterance_generation: 1,
+            item_id: "i1".to_string(),
+            text: "gen-1".to_string(),
+            engine_request_id: "e1".to_string(),
+            submission_ordinal: 1,
+            usage: TranscriptUsage::default(),
+            detected_language: None,
+        }))
+        .await;
+    assert!(matches!(
+        s.recv_frame().bounded().await.unwrap().payload,
+        Some(server_frame::Payload::Final(f)) if f.utterance_generation == 1
+    ));
+    assert_eq!(
+        harness.driver.accounting().snapshot().buffered_bytes,
+        PCM_16K_20MS_BYTES as u64
+    );
+
+    // Append(3) now fits in the two-chunk cap (gens 2 and 3).
+    s.send_payload(client_frame::Payload::Append(AudioAppend {
+        utterance_generation: 3,
+        pcm: Bytes::from(vec![3u8; PCM_16K_20MS_BYTES]),
+        sample_offset: 0,
+    }))
+    .await;
+    wait_until(|| {
+        harness.driver.accounting().snapshot().buffered_bytes == (PCM_16K_20MS_BYTES * 2) as u64
+    })
+    .await;
+
+    lock(&handle.append_gates_by_gen).remove(&2);
+    gate2.notify_waiters();
+    assert!(matches!(
+        s.recv_frame().bounded().await.unwrap().payload,
+        Some(server_frame::Payload::Committed(c)) if c.utterance_generation == 2
+    ));
+    assert!(matches!(
+        s.recv_frame().bounded().await.unwrap().payload,
+        Some(server_frame::Payload::Error(e))
+            if !e.fatal && e.code == ErrorCode::EmptyCommit as i32 && e.utterance_generation == Some(3)
+    ));
+    assert!(matches!(
+        s.recv_frame().bounded().await.unwrap().payload,
+        Some(server_frame::Payload::Error(e))
+            if !e.fatal
+                && e.code == ErrorCode::StaleGeneration as i32
+                && e.utterance_generation == Some(4)
+    ));
+    drop(s);
+    wait_zero(harness.driver.accounting()).await;
+}
+
+#[tokio::test]
+async fn superseded_commit_keeps_intervening_invalid_cancel_stale_in_wire_order() {
+    let harness = DriverHarness::new(
+        MockBackend::new(default_caps(2)),
+        RealtimeDriverConfig::default(),
+    );
+
+    // (a) Append(1) blocked + [Commit(1), Cancel(3), Clear(2)] followed by Append(3):
+    // Cancel(3) stays invalid (STALE_GENERATION) in wire order, Clear(2) runs once -> next_gen=3.
+    let mut s1 = LocalSession::start(&harness.driver);
+    s1.open("wire-order-1").bounded().await;
+    let h1 = harness.backend.wait_handle("wire-order-1").bounded().await;
+    lock(&h1.append_gates_by_gen).insert(1, Arc::new(Notify::new()));
+    let entered1 = h1.append_entered.notified();
+    s1.send_payload(client_frame::Payload::Append(AudioAppend {
+        utterance_generation: 1,
+        pcm: Bytes::from(vec![1u8; PCM_16K_20MS_BYTES]),
+        sample_offset: 0,
+    }))
+    .await;
+    entered1.bounded().await;
+    s1.send_payload(client_frame::Payload::Commit(CommitUtterance {
+        utterance_generation: 1,
+        item_id: "i1".to_string(),
+        total_samples: PCM_16K_20MS_SAMPLES,
+    }))
+    .await;
+    s1.send_payload(client_frame::Payload::Cancel(CancelUtterance {
+        utterance_generation: 3,
+        reason: "future-cancel".to_string(),
+    }))
+    .await;
+    s1.send_payload(client_frame::Payload::Clear(ClearUtterance {
+        utterance_generation: 2,
+    }))
+    .await;
+    assert!(matches!(
+        s1.recv_frame().bounded().await.unwrap().payload,
+        Some(server_frame::Payload::Error(e))
+            if !e.fatal
+                && e.code == ErrorCode::StaleGeneration as i32
+                && e.utterance_generation == Some(3)
+    ));
+    assert!(matches!(
+        s1.recv_frame().bounded().await.unwrap().payload,
+        Some(server_frame::Payload::Cleared(c))
+            if c.utterance_generation == 2 && c.next_generation == 3
+    ));
+    assert_eq!(h1.snapshot().2, vec![2]);
+
+    s1.send_payload(client_frame::Payload::Append(AudioAppend {
+        utterance_generation: 3,
+        pcm: Bytes::from(vec![3u8; PCM_16K_20MS_BYTES]),
+        sample_offset: 0,
+    }))
+    .await;
+    s1.send_payload(client_frame::Payload::Commit(CommitUtterance {
+        utterance_generation: 3,
+        item_id: "i3".to_string(),
+        total_samples: PCM_16K_20MS_SAMPLES,
+    }))
+    .await;
+    assert!(matches!(
+        s1.recv_frame().bounded().await.unwrap().payload,
+        Some(server_frame::Payload::Committed(c)) if c.utterance_generation == 3
+    ));
+
+    // (b) Chained second interrupt: Append(1) blocked + [Commit(1), Append(2), Commit(2),
+    // Append(3), Clear(1)], then Append(2) blocked + Cancel(2).
+    let mut s2 = LocalSession::start(&harness.driver);
+    s2.open("wire-order-2").bounded().await;
+    let h2 = harness.backend.wait_handle("wire-order-2").bounded().await;
+    lock(&h2.append_gates_by_gen).insert(1, Arc::new(Notify::new()));
+    lock(&h2.append_gates_by_gen).insert(2, Arc::new(Notify::new()));
+    let entered_g1 = h2.append_entered.notified();
+    s2.send_payload(client_frame::Payload::Append(AudioAppend {
+        utterance_generation: 1,
+        pcm: Bytes::from(vec![1u8; PCM_16K_20MS_BYTES]),
+        sample_offset: 0,
+    }))
+    .await;
+    entered_g1.bounded().await;
+    s2.send_payload(client_frame::Payload::Commit(CommitUtterance {
+        utterance_generation: 1,
+        item_id: "i1".to_string(),
+        total_samples: PCM_16K_20MS_SAMPLES,
+    }))
+    .await;
+    s2.send_payload(client_frame::Payload::Append(AudioAppend {
+        utterance_generation: 2,
+        pcm: Bytes::from(vec![2u8; PCM_16K_20MS_BYTES]),
+        sample_offset: 0,
+    }))
+    .await;
+    s2.send_payload(client_frame::Payload::Commit(CommitUtterance {
+        utterance_generation: 2,
+        item_id: "i2".to_string(),
+        total_samples: PCM_16K_20MS_SAMPLES,
+    }))
+    .await;
+    s2.send_payload(client_frame::Payload::Append(AudioAppend {
+        utterance_generation: 3,
+        pcm: Bytes::from(vec![3u8; PCM_16K_20MS_BYTES]),
+        sample_offset: 0,
+    }))
+    .await;
+    let entered_g2 = h2.append_entered.notified();
+    s2.send_payload(client_frame::Payload::Clear(ClearUtterance {
+        utterance_generation: 1,
+    }))
+    .await;
+    entered_g2.bounded().await;
+    s2.send_payload(client_frame::Payload::Cancel(CancelUtterance {
+        utterance_generation: 2,
+        reason: "second-interrupt".to_string(),
+    }))
+    .await;
+    assert!(matches!(
+        s2.recv_frame().bounded().await.unwrap().payload,
+        Some(server_frame::Payload::Cleared(c))
+            if c.utterance_generation == 1 && c.next_generation == 3
+    ));
+    assert!(matches!(
+        s2.recv_frame().bounded().await.unwrap().payload,
+        Some(server_frame::Payload::Error(e))
+            if !e.fatal && e.code == ErrorCode::Cancelled as i32 && e.utterance_generation == Some(2)
+    ));
+    s2.send_payload(client_frame::Payload::Commit(CommitUtterance {
+        utterance_generation: 3,
+        item_id: "i3".to_string(),
+        total_samples: PCM_16K_20MS_SAMPLES,
+    }))
+    .await;
+    assert!(matches!(
+        s2.recv_frame().bounded().await.unwrap().payload,
+        Some(server_frame::Payload::Committed(c)) if c.utterance_generation == 3
+    ));
+    drop((s1, s2));
+    wait_zero(harness.driver.accounting()).await;
+}
+
+#[tokio::test]
+async fn queue_full_commit_defers_eof_and_pauses_read_ahead_until_slot_frees() {
+    let harness = DriverHarness::new(
+        MockBackend::new(default_caps(2)),
+        RealtimeDriverConfig {
+            max_pending_commits: 1,
+            ..Default::default()
+        },
+    );
+
+    // (a) Queue-full Commit(3) followed by EOF while commit_utterance(1) is blocked still emits
+    // non-fatal INVALID_STATE before cancelling uncommitted gen 3 and draining gens 1 and 2.
+    let mut s1 = LocalSession::start(&harness.driver);
+    s1.open("qfull-eof").bounded().await;
+    let h1 = harness.backend.wait_handle("qfull-eof").bounded().await;
+    s1.send_payload(client_frame::Payload::Append(AudioAppend {
+        utterance_generation: 1,
+        pcm: Bytes::from(vec![1u8; PCM_16K_20MS_BYTES]),
+        sample_offset: 0,
+    }))
+    .await;
+    let commit_gate = Arc::new(Notify::new());
+    *lock(&h1.commit_gate) = Some(Arc::clone(&commit_gate));
+    let entered = h1.commit_entered.notified();
+    s1.send_payload(client_frame::Payload::Commit(CommitUtterance {
+        utterance_generation: 1,
+        item_id: "i1".to_string(),
+        total_samples: PCM_16K_20MS_SAMPLES,
+    }))
+    .await;
+    entered.bounded().await;
+    assert!(matches!(
+        s1.recv_frame().bounded().await.unwrap().payload,
+        Some(server_frame::Payload::Committed(c)) if c.utterance_generation == 1
+    ));
+
+    for (gen, item) in [(2, "i2"), (3, "i3")] {
+        s1.send_payload(client_frame::Payload::Append(AudioAppend {
+            utterance_generation: gen,
+            pcm: Bytes::from(vec![gen as u8; PCM_16K_20MS_BYTES]),
+            sample_offset: 0,
+        }))
+        .await;
+        s1.send_payload(client_frame::Payload::Commit(CommitUtterance {
+            utterance_generation: gen,
+            item_id: item.to_string(),
+            total_samples: PCM_16K_20MS_SAMPLES,
+        }))
+        .await;
+    }
+    s1.half_close();
+    tokio::time::sleep(Duration::from_millis(15)).await;
+
+    *lock(&h1.commit_gate) = None;
+    commit_gate.notify_waiters();
+    assert!(matches!(
+        s1.recv_frame().bounded().await.unwrap().payload,
+        Some(server_frame::Payload::Committed(c)) if c.utterance_generation == 2
+    ));
+    assert!(matches!(
+        s1.recv_frame().bounded().await.unwrap().payload,
+        Some(server_frame::Payload::Error(e))
+            if !e.fatal
+                && e.code == ErrorCode::InvalidState as i32
+                && e.utterance_generation == Some(3)
+    ));
+    wait_until(|| h1.snapshot().3 == vec![3]).await;
+    for (gen, item) in [(1, "i1"), (2, "i2")] {
+        h1.emit(RealtimeBackendEvent::Final(RealtimeFinalEvent {
+            utterance_generation: gen,
+            item_id: item.to_string(),
+            text: format!("gen-{gen}"),
+            engine_request_id: format!("e{gen}"),
+            submission_ordinal: 1,
+            usage: TranscriptUsage::default(),
+            detected_language: None,
+        }))
+        .await;
+        assert!(matches!(
+            s1.recv_frame().bounded().await.unwrap().payload,
+            Some(server_frame::Payload::Final(f)) if f.utterance_generation == gen
+        ));
+        if gen == 1 {
+            wait_until(|| h1.committed_generations() == vec![1, 2]).await;
+        }
+    }
+    assert!(matches!(
+        s1.recv_frame().bounded().await.unwrap().payload,
+        Some(server_frame::Payload::Closed(c))
+            if c.reason == CloseReason::ClientHalfClose as i32
+                && c.last_completed_generation == Some(2)
+    ));
+
+    // (b) Pipelined Append(4) behind queue-full Commit(3) stays unread while Append(3) is blocked
+    // and succeeds once Final(1) arrives before replay.
+    let mut s2 = LocalSession::start(&harness.driver);
+    s2.open("qfull-append4").bounded().await;
+    let h2 = harness.backend.wait_handle("qfull-append4").bounded().await;
+    for (gen, item) in [(1, "i1"), (2, "i2")] {
+        s2.send_payload(client_frame::Payload::Append(AudioAppend {
+            utterance_generation: gen,
+            pcm: Bytes::from(vec![gen as u8; PCM_16K_20MS_BYTES]),
+            sample_offset: 0,
+        }))
+        .await;
+        s2.send_payload(client_frame::Payload::Commit(CommitUtterance {
+            utterance_generation: gen,
+            item_id: item.to_string(),
+            total_samples: PCM_16K_20MS_SAMPLES,
+        }))
+        .await;
+        assert!(matches!(
+            s2.recv_frame().bounded().await.unwrap().payload,
+            Some(server_frame::Payload::Committed(c)) if c.utterance_generation == gen
+        ));
+    }
+    let gate3 = Arc::new(Notify::new());
+    lock(&h2.append_gates_by_gen).insert(3, Arc::clone(&gate3));
+    let entered3 = h2.append_entered.notified();
+    s2.send_payload(client_frame::Payload::Append(AudioAppend {
+        utterance_generation: 3,
+        pcm: Bytes::from(vec![3u8; PCM_16K_20MS_BYTES]),
+        sample_offset: 0,
+    }))
+    .await;
+    entered3.bounded().await;
+    s2.send_payload(client_frame::Payload::Commit(CommitUtterance {
+        utterance_generation: 3,
+        item_id: "i3".to_string(),
+        total_samples: PCM_16K_20MS_SAMPLES,
+    }))
+    .await;
+    s2.send_payload(client_frame::Payload::Append(AudioAppend {
+        utterance_generation: 4,
+        pcm: Bytes::from(vec![4u8; PCM_16K_20MS_BYTES]),
+        sample_offset: 0,
+    }))
+    .await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        harness.driver.accounting().snapshot().open_slots,
+        1,
+        "Append(4) must wait instead of failing fatally as STALE_GENERATION"
+    );
+
+    h2.emit(RealtimeBackendEvent::Final(RealtimeFinalEvent {
+        utterance_generation: 1,
+        item_id: "i1".to_string(),
+        text: "gen-1".to_string(),
+        engine_request_id: "e1".to_string(),
+        submission_ordinal: 1,
+        usage: TranscriptUsage::default(),
+        detected_language: None,
+    }))
+    .await;
+    assert!(matches!(
+        s2.recv_frame().bounded().await.unwrap().payload,
+        Some(server_frame::Payload::Final(f)) if f.utterance_generation == 1
+    ));
+    wait_until(|| {
+        harness.driver.accounting().snapshot().buffered_bytes == (PCM_16K_20MS_BYTES * 3) as u64
+    })
+    .await;
+    lock(&h2.append_gates_by_gen).remove(&3);
+    gate3.notify_waiters();
+    assert!(matches!(
+        s2.recv_frame().bounded().await.unwrap().payload,
+        Some(server_frame::Payload::Committed(c)) if c.utterance_generation == 3
+    ));
+    wait_until(|| h2.snapshot().0 == 4).await;
+    drop(s2);
     wait_zero(harness.driver.accounting()).await;
 }

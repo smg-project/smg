@@ -880,9 +880,10 @@ struct PendingCommit {
     buffered: AudioReservation,
 }
 
-enum SupersededControl {
-    Cancel { generation: u64, reason: String },
-    Clear { target_gen: u64 },
+struct SupersededGeneration {
+    generation: u64,
+    has_appended: bool,
+    buffered: AudioReservation,
 }
 
 enum PeekedInbound {
@@ -890,9 +891,12 @@ enum PeekedInbound {
         frame: ClientFrame,
         reservation: Option<AudioReservation>,
     },
-    /// Control moved ahead of later-generation frames when superseding a buffered `Commit`; its
-    /// original wire sequence number stays accounted for by `ConsumedFrameSeq`.
-    ControlNoSeq(SupersededControl),
+    /// Replaces a superseded buffered `Commit(generation)` in place so wire order and sequence
+    /// numbers stay intact while `active_gen` advances and the reservation waits for the queued
+    /// `Cancel`/`Clear` to be confirmed by the backend.
+    SupersededCommitAdvance {
+        generation: u64,
+    },
     ConsumedFrameSeq,
     Status(Status),
     Eof,
@@ -1375,6 +1379,7 @@ async fn run_session<S>(
         uncommitted,
         in_flight: None,
         pending_commits: VecDeque::new(),
+        superseded_generations: Vec::new(),
         last_completed: None,
         client_eof: false,
         event_rx,
@@ -1407,6 +1412,7 @@ struct ActiveSession<S> {
     uncommitted: UncommittedAudio,
     in_flight: Option<InFlightUtterance>,
     pending_commits: VecDeque<PendingCommit>,
+    superseded_generations: Vec<SupersededGeneration>,
     last_completed: Option<u64>,
     client_eof: bool,
     event_rx: mpsc::Receiver<RealtimeBackendEvent>,
@@ -1430,11 +1436,18 @@ where
     }
 
     fn oldest_live_gen(&self) -> u64 {
-        self.in_flight
-            .as_ref()
-            .map(|flight| flight.generation)
-            .or_else(|| self.pending_commits.front().map(|commit| commit.generation))
-            .unwrap_or(self.active_gen)
+        [
+            self.in_flight.as_ref().map(|flight| flight.generation),
+            self.pending_commits.front().map(|commit| commit.generation),
+            self.superseded_generations
+                .first()
+                .map(|entry| entry.generation),
+            Some(self.active_gen),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(self.active_gen)
     }
 
     fn total_session_buffered_bytes(&self, extra_bytes: u64) -> Option<u64> {
@@ -1444,6 +1457,9 @@ where
             .map_or(0, |flight| flight.buffered.bytes());
         for commit in &self.pending_commits {
             total = total.checked_add(commit.buffered.bytes())?;
+        }
+        for entry in &self.superseded_generations {
+            total = total.checked_add(entry.buffered.bytes())?;
         }
         total = total.checked_add(self.uncommitted.buffered.bytes())?;
         for item in &self.peeked_inbound {
@@ -1618,18 +1634,31 @@ where
                 self.handle_client_frame(frame, reservation, idle_deadline)
                     .await
             }
-            PeekedInbound::ControlNoSeq(control) => {
-                if !self.has_committed_work() {
-                    *idle_deadline = self.next_idle_deadline();
+            PeekedInbound::SupersededCommitAdvance { generation } => {
+                self.seq.advance_one();
+                if self.active_gen == generation {
+                    let Some(next_gen) = generation.checked_add(1) else {
+                        self.finish_fatal(
+                            ErrorCode::ProtocolViolation,
+                            "utterance_generation counter overflow",
+                            Some(generation),
+                            String::new(),
+                        )
+                        .await;
+                        return Step::Exit;
+                    };
+                    let moved = std::mem::replace(
+                        &mut self.uncommitted,
+                        UncommittedAudio::new(&self.inner.accounting),
+                    );
+                    self.superseded_generations.push(SupersededGeneration {
+                        generation,
+                        has_appended: moved.has_appended,
+                        buffered: moved.buffered,
+                    });
+                    self.active_gen = next_gen;
                 }
-                match control {
-                    SupersededControl::Cancel { generation, reason } => {
-                        self.handle_cancel(generation, reason, idle_deadline).await
-                    }
-                    SupersededControl::Clear { target_gen } => {
-                        self.execute_clear(target_gen, true, idle_deadline).await
-                    }
-                }
+                Step::Continue
             }
             PeekedInbound::ConsumedFrameSeq => {
                 self.seq.advance_one();
@@ -2098,31 +2127,20 @@ where
     }
 
     async fn handle_clear(&mut self, target_gen: u64, idle_deadline: &mut Option<Instant>) -> Step {
-        self.execute_clear(target_gen, false, idle_deadline).await
-    }
-
-    async fn execute_clear(
-        &mut self,
-        target_gen: u64,
-        allow_future_superseded: bool,
-        idle_deadline: &mut Option<Instant>,
-    ) -> Step {
-        if !allow_future_superseded {
-            let oldest_live = self.oldest_live_gen();
-            if target_gen < oldest_live || target_gen > self.active_gen {
-                return self
-                    .emit_non_fatal(
-                        ErrorCode::StaleGeneration,
-                        "stale or future clear generation",
-                        Some(target_gen),
-                        String::new(),
-                    )
-                    .await;
-            }
+        let oldest_live = self.oldest_live_gen();
+        if target_gen < oldest_live || target_gen > self.active_gen {
+            return self
+                .emit_non_fatal(
+                    ErrorCode::StaleGeneration,
+                    "stale or future clear generation",
+                    Some(target_gen),
+                    String::new(),
+                )
+                .await;
         }
-        let clears_active = target_gen >= self.active_gen;
-        let next_active = if clears_active {
-            let Some(next_gen) = target_gen.checked_add(1) else {
+        let matches_active = target_gen == self.active_gen;
+        let next_active = if matches_active {
+            let Some(next_gen) = self.active_gen.checked_add(1) else {
                 self.finish_fatal(
                     ErrorCode::ProtocolViolation,
                     "utterance_generation counter overflow",
@@ -2193,13 +2211,20 @@ where
                 );
             }
         }
-        if clears_active {
-            let prev_active = self.active_gen;
-            discarded = discarded.saturating_add(self.uncommitted.reset());
-            self.out.discard_generation(prev_active);
-            if target_gen != prev_active {
-                self.out.discard_generation(target_gen);
+        self.superseded_generations.retain(|entry| {
+            if entry.generation <= target_gen {
+                self.out.discard_generation(entry.generation);
+                self.inner
+                    .metrics
+                    .realtime_utterance(RealtimeUtteranceOutcome::Cleared, None);
+                false
+            } else {
+                true
             }
+        });
+        if matches_active {
+            discarded = discarded.saturating_add(self.uncommitted.reset());
+            self.out.discard_generation(target_gen);
             self.active_gen = next_active;
         }
         self.drain_fenced_backend_events();
@@ -2233,8 +2258,12 @@ where
             .pending_commits
             .iter()
             .any(|commit| commit.generation == target_gen);
+        let matches_superseded = self
+            .superseded_generations
+            .iter()
+            .any(|entry| entry.generation == target_gen);
         let matches_active = target_gen == self.active_gen;
-        if !matches_in_flight && !matches_pending && !matches_active {
+        if !matches_in_flight && !matches_pending && !matches_superseded && !matches_active {
             return self
                 .emit_non_fatal(
                     ErrorCode::StaleGeneration,
@@ -2315,6 +2344,15 @@ where
                     Some(commit.committed_at.elapsed()),
                 );
             }
+        } else if let Some(pos) = self
+            .superseded_generations
+            .iter()
+            .position(|entry| entry.generation == target_gen)
+        {
+            self.superseded_generations.remove(pos);
+            self.inner
+                .metrics
+                .realtime_utterance(RealtimeUtteranceOutcome::Cancelled, None);
         }
         self.out.discard_generation(target_gen);
         self.drain_fenced_backend_events();
@@ -2380,6 +2418,45 @@ where
                 }
                 ControlResult::Exited => return Step::Exit,
             }
+        }
+        while let Some(entry) = self.superseded_generations.first() {
+            let generation = entry.generation;
+            let has_appended = entry.has_appended;
+            if has_appended {
+                let handle = Arc::clone(&self.handle);
+                match self
+                    .call_backend_control(handle.cancel_utterance(generation))
+                    .await
+                {
+                    ControlResult::Done(Ok(())) => {}
+                    ControlResult::Done(Err(error)) => {
+                        self.superseded_generations[0].has_appended = false;
+                        self.finish_fatal(
+                            error.code,
+                            error.message,
+                            error.utterance_generation.or(Some(generation)),
+                            error.engine_request_id,
+                        )
+                        .await;
+                        return Step::Exit;
+                    }
+                    ControlResult::Timeout => {
+                        self.superseded_generations[0].has_appended = false;
+                        self.finish_fatal(
+                            ErrorCode::EngineFailure,
+                            "backend cancel_utterance timed out on half-close",
+                            Some(generation),
+                            String::new(),
+                        )
+                        .await;
+                        return Step::Exit;
+                    }
+                    ControlResult::Exited => return Step::Exit,
+                }
+            }
+            self.superseded_generations.remove(0);
+            self.out.discard_generation(generation);
+            self.drain_fenced_backend_events();
         }
         if !self.has_committed_work() {
             if matches!(self.finish_if_backend_failed(true).await, Step::Exit) {
@@ -2547,6 +2624,12 @@ where
             .find(|commit| commit.generation == utterance_generation)
         {
             commit.buffered.release(bytes, audio_ms);
+        } else if let Some(entry) = self
+            .superseded_generations
+            .iter_mut()
+            .find(|entry| entry.generation == utterance_generation)
+        {
+            entry.buffered.release(bytes, audio_ms);
         } else if utterance_generation == self.active_gen {
             self.uncommitted.buffered.release(bytes, audio_ms);
         }
@@ -2746,54 +2829,39 @@ where
         }
     }
 
-    fn is_fenced_by_peeked_inbound(&self, generation: u64) -> bool {
-        let mut max_active = Some(self.active_gen);
-        for item in &self.peeked_inbound {
-            match item {
-                PeekedInbound::Frame { frame, .. } => match frame.payload.as_ref() {
-                    Some(client_frame::Payload::Cancel(cancel)) => {
-                        if cancel.utterance_generation == generation {
-                            return true;
-                        }
-                        if max_active == Some(cancel.utterance_generation) {
-                            max_active = cancel.utterance_generation.checked_add(1);
-                        }
+    fn is_fenced_by_peeked_inbound(
+        &self,
+        generation: u64,
+        op_gen: u64,
+        is_commit: bool,
+        op_samples: u64,
+    ) -> bool {
+        let mut proj = self.initial_projected_state(is_commit, op_samples);
+        if !proj.is_live_generation(generation) {
+            return false;
+        }
+        let max_pending = self.inner.config.max_pending_commits;
+        for (idx, item) in self.peeked_inbound.iter().enumerate() {
+            let closes = matches!(
+                item,
+                PeekedInbound::Status(_)
+                    | PeekedInbound::Frame {
+                        frame: ClientFrame {
+                            payload: Some(client_frame::Payload::Close(_)),
+                            ..
+                        },
+                        ..
                     }
-                    Some(client_frame::Payload::Clear(clear)) => {
-                        if max_active.is_some_and(|active| {
-                            generation <= clear.utterance_generation
-                                && clear.utterance_generation <= active
-                        }) {
-                            return true;
-                        }
-                    }
-                    Some(client_frame::Payload::Commit(commit)) => {
-                        if max_active == Some(commit.utterance_generation) {
-                            max_active = commit.utterance_generation.checked_add(1);
-                        }
-                    }
-                    Some(client_frame::Payload::Close(_)) => return true,
-                    _ => {}
-                },
-                PeekedInbound::ControlNoSeq(SupersededControl::Cancel {
-                    generation: g, ..
-                }) => {
-                    if *g == generation {
-                        return true;
-                    }
-                    if max_active == Some(*g) {
-                        max_active = g.checked_add(1);
-                    }
-                }
-                PeekedInbound::ControlNoSeq(SupersededControl::Clear { target_gen }) => {
-                    if generation <= *target_gen {
-                        return true;
-                    }
-                    max_active = max_active
-                        .and_then(|active| target_gen.checked_add(1).map(|next| active.max(next)));
-                }
-                PeekedInbound::ConsumedFrameSeq | PeekedInbound::Status(_) | PeekedInbound::Eof => {
-                }
+            );
+            if closes {
+                return true;
+            }
+            proj.step_item(idx, item, op_gen, self.frame_bytes, max_pending);
+            if !proj.is_live_generation(generation) {
+                return true;
+            }
+            if proj.commit_queue_uncertain {
+                break;
             }
         }
         false
@@ -2813,8 +2881,15 @@ where
                 .iter()
                 .map(|commit| commit.generation)
                 .collect(),
+            superseded_gens: self
+                .superseded_generations
+                .iter()
+                .map(|entry| entry.generation)
+                .collect(),
             frame_offset: 0,
-            first_op_commit_idx: None,
+            has_live_op_commit: false,
+            commit_queue_uncertain: false,
+            advancing_commit_indices: Vec::new(),
         }
     }
 
@@ -2840,13 +2915,9 @@ where
     ) -> bool {
         match item {
             PeekedInbound::Status(_) => true,
-            PeekedInbound::Eof => !is_commit && proj.first_op_commit_idx.is_none(),
-            PeekedInbound::ConsumedFrameSeq => false,
-            PeekedInbound::ControlNoSeq(SupersededControl::Cancel { generation, .. }) => {
-                *generation == op_gen
-            }
-            PeekedInbound::ControlNoSeq(SupersededControl::Clear { target_gen }) => {
-                op_gen <= *target_gen
+            PeekedInbound::Eof => !is_commit && !proj.has_live_op_commit,
+            PeekedInbound::ConsumedFrameSeq | PeekedInbound::SupersededCommitAdvance { .. } => {
+                false
             }
             PeekedInbound::Frame { frame, .. } => match frame.payload.as_ref() {
                 Some(client_frame::Payload::Close(_)) => true,
@@ -2868,10 +2939,10 @@ where
         idx: usize,
         op_gen: u64,
         is_commit: bool,
-        first_op_commit_idx: Option<usize>,
+        advancing_commit_indices: &[usize],
     ) {
         let mut tail = self.peeked_inbound.split_off(idx);
-        let Some(mut interrupting) = tail.pop_front() else {
+        let Some(interrupting) = tail.pop_front() else {
             self.peeked_inbound.extend(tail);
             return;
         };
@@ -2888,79 +2959,58 @@ where
         );
         if drop_all {
             for item in &mut self.peeked_inbound {
-                if matches!(item, PeekedInbound::Frame { .. }) {
+                if matches!(
+                    item,
+                    PeekedInbound::Frame { .. } | PeekedInbound::SupersededCommitAdvance { .. }
+                ) {
                     *item = PeekedInbound::ConsumedFrameSeq;
                 }
             }
-            self.peeked_inbound
-                .retain(|item| !matches!(item, PeekedInbound::ControlNoSeq(_)));
         } else if !is_commit {
-            let (max_gen, promoted) = match &interrupting {
-                PeekedInbound::Eof => (Some(op_gen), None),
+            let max_gen = match &interrupting {
+                PeekedInbound::Eof => Some(op_gen),
                 PeekedInbound::Frame { frame, .. } => match frame.payload.as_ref() {
-                    Some(client_frame::Payload::Cancel(cancel)) => (
-                        Some(op_gen),
-                        Some(SupersededControl::Cancel {
-                            generation: cancel.utterance_generation,
-                            reason: cancel.reason.clone(),
-                        }),
-                    ),
-                    Some(client_frame::Payload::Clear(clear)) => (
-                        Some(clear.utterance_generation),
-                        Some(SupersededControl::Clear {
-                            target_gen: clear.utterance_generation,
-                        }),
-                    ),
-                    _ => (None, None),
+                    Some(client_frame::Payload::Cancel(_)) => Some(op_gen),
+                    Some(client_frame::Payload::Clear(clear)) => Some(clear.utterance_generation),
+                    _ => None,
                 },
-                PeekedInbound::ControlNoSeq(SupersededControl::Cancel { generation, .. }) => {
-                    (Some(*generation), None)
-                }
-                PeekedInbound::ControlNoSeq(SupersededControl::Clear { target_gen }) => {
-                    (Some(*target_gen), None)
-                }
-                PeekedInbound::ConsumedFrameSeq | PeekedInbound::Status(_) => (None, None),
+                PeekedInbound::ConsumedFrameSeq
+                | PeekedInbound::SupersededCommitAdvance { .. }
+                | PeekedInbound::Status(_) => None,
             };
             if let Some(max_gen) = max_gen {
-                for item in &mut self.peeked_inbound {
-                    let supersede = match item {
+                // Keep every control frame in its original wire position; only replace covered
+                // `Append`/`Commit` frames in place so intervening controls keep wire validity.
+                for (i, item) in self.peeked_inbound.iter_mut().enumerate() {
+                    let replacement = match item {
                         PeekedInbound::Frame { frame, .. } => match frame.payload.as_ref() {
-                            Some(client_frame::Payload::Append(append)) => {
-                                op_gen <= append.utterance_generation
-                                    && append.utterance_generation <= max_gen
+                            Some(client_frame::Payload::Append(append))
+                                if op_gen <= append.utterance_generation
+                                    && append.utterance_generation <= max_gen =>
+                            {
+                                Some(PeekedInbound::ConsumedFrameSeq)
                             }
-                            Some(client_frame::Payload::Commit(commit)) => {
-                                op_gen <= commit.utterance_generation
-                                    && commit.utterance_generation <= max_gen
+                            Some(client_frame::Payload::Commit(commit))
+                                if op_gen <= commit.utterance_generation
+                                    && commit.utterance_generation <= max_gen =>
+                            {
+                                if advancing_commit_indices.contains(&i) {
+                                    Some(PeekedInbound::SupersededCommitAdvance {
+                                        generation: commit.utterance_generation,
+                                    })
+                                } else if commit.total_samples > 0 {
+                                    Some(PeekedInbound::ConsumedFrameSeq)
+                                } else {
+                                    None
+                                }
                             }
-                            Some(client_frame::Payload::Cancel(cancel)) => {
-                                max_gen > op_gen
-                                    && op_gen < cancel.utterance_generation
-                                    && cancel.utterance_generation <= max_gen
-                            }
-                            _ => false,
+                            _ => None,
                         },
-                        _ => false,
+                        _ => None,
                     };
-                    if supersede {
-                        *item = PeekedInbound::ConsumedFrameSeq;
+                    if let Some(next) = replacement {
+                        *item = next;
                     }
-                }
-                if let (Some(commit_idx), Some(control)) = (first_op_commit_idx, promoted) {
-                    self.peeked_inbound
-                        .insert(commit_idx + 1, PeekedInbound::ControlNoSeq(control));
-                    interrupting = PeekedInbound::ConsumedFrameSeq;
-                }
-                if max_gen > op_gen {
-                    self.peeked_inbound.retain(|item| {
-                        !matches!(
-                            item,
-                            PeekedInbound::ControlNoSeq(SupersededControl::Cancel {
-                                generation,
-                                ..
-                            }) if op_gen < *generation && *generation <= max_gen
-                        )
-                    });
                 }
             }
         }
@@ -2977,13 +3027,13 @@ where
             .enumerate()
             .find_map(|(idx, item)| {
                 if Self::item_interrupts_io(item, op_gen, is_commit, &proj) {
-                    return Some((idx, proj.first_op_commit_idx));
+                    return Some(idx);
                 }
                 proj.step_item(idx, item, op_gen, self.frame_bytes, max_pending);
                 None
             });
-        if let Some((idx, first_op_commit_idx)) = found {
-            self.supersede_peeked_prefix(idx, op_gen, is_commit, first_op_commit_idx);
+        if let Some(idx) = found {
+            self.supersede_peeked_prefix(idx, op_gen, is_commit, &proj.advancing_commit_indices);
             return true;
         }
         false
@@ -3229,7 +3279,12 @@ where
         Ok(Some(reservation))
     }
 
-    fn flush_stashed_in_io(&mut self, op_gen: u64, is_commit: bool) -> Result<usize, IoOutcome> {
+    fn flush_stashed_in_io(
+        &mut self,
+        op_gen: u64,
+        is_commit: bool,
+        op_samples: u64,
+    ) -> Result<usize, IoOutcome> {
         loop {
             let tx_capacity = self.out.tx.capacity();
             if self.out.has_pending()
@@ -3239,7 +3294,12 @@ where
             }
             let push_result = match self.stashed_events.front() {
                 Some(RealtimeBackendEvent::Partial(partial))
-                    if !self.is_fenced_by_peeked_inbound(partial.utterance_generation) =>
+                    if !self.is_fenced_by_peeked_inbound(
+                        partial.utterance_generation,
+                        op_gen,
+                        is_commit,
+                        op_samples,
+                    ) =>
                 {
                     let Some(RealtimeBackendEvent::Partial(partial)) =
                         self.stashed_events.pop_front()
@@ -3257,7 +3317,12 @@ where
                 Some(RealtimeBackendEvent::Final(final_ev))
                     if !is_commit
                         && final_ev.utterance_generation != op_gen
-                        && !self.is_fenced_by_peeked_inbound(final_ev.utterance_generation) =>
+                        && !self.is_fenced_by_peeked_inbound(
+                            final_ev.utterance_generation,
+                            op_gen,
+                            is_commit,
+                            op_samples,
+                        ) =>
                 {
                     let Some(RealtimeBackendEvent::Final(final_ev)) =
                         self.stashed_events.pop_front()
@@ -3273,7 +3338,9 @@ where
                     if !is_commit
                         && !error.fatal
                         && error.utterance_generation.is_some_and(|gen| {
-                            gen != op_gen && !self.is_fenced_by_peeked_inbound(gen)
+                            gen != op_gen
+                                && !self
+                                    .is_fenced_by_peeked_inbound(gen, op_gen, is_commit, op_samples)
                         }) =>
                 {
                     let Some(RealtimeBackendEvent::Error(error)) = self.stashed_events.pop_front()
@@ -3307,121 +3374,114 @@ where
     where
         F: Future<Output = Result<(), RealtimeBackendError>>,
     {
-        self.drain_audio_credits();
-        if let Some(error) = self.take_fatal_stashed() {
-            self.finish_fatal(
-                error.code,
-                error.message,
-                error.utterance_generation.or(Some(op_gen)),
-                error.engine_request_id,
-            )
-            .await;
-            return IoCall::Exited;
-        }
-        if self.event_rx_closed {
-            self.finish_fatal(
-                ErrorCode::EngineFailure,
-                "backend closed realtime event stream",
-                Some(op_gen),
-                String::new(),
-            )
-            .await;
-            return IoCall::Exited;
-        }
-        if self.scan_peeked_for_interrupt(op_gen, is_commit, op_samples) {
-            return IoCall::Interrupted;
-        }
         let io_deadline = Instant::now() + self.inner.config.backend_io_timeout;
-        // Drop `fut` before calling `cancel_utterance` / `close` so hooks stop running first.
+        // Always drop `fut` before teardown releases its PCM reservation or closes the backend.
         let outcome = {
-            tokio::pin!(fut);
-            let io_sleep = tokio::time::sleep_until(io_deadline);
-            tokio::pin!(io_sleep);
-            loop {
-                self.drain_audio_credits();
-                if let Some(error) = self.take_fatal_stashed() {
-                    break IoOutcome::FatalBackend(Box::new(error));
-                }
-                if self.event_rx_closed {
-                    break IoOutcome::EventStreamClosed;
-                }
-                match self.out.try_flush_pending() {
-                    PushOutcome::Ok => {}
-                    PushOutcome::PeerClosed => break IoOutcome::Disconnect,
-                    PushOutcome::Overflow | PushOutcome::SeqOverflow => {
-                        break IoOutcome::ProtocolLimit;
+            self.drain_audio_credits();
+            if let Some(error) = self.take_fatal_stashed() {
+                drop(fut);
+                IoOutcome::FatalBackend(Box::new(error))
+            } else if self.event_rx_closed {
+                drop(fut);
+                IoOutcome::EventStreamClosed
+            } else if self.scan_peeked_for_interrupt(op_gen, is_commit, op_samples) {
+                drop(fut);
+                IoOutcome::Interrupted
+            } else {
+                tokio::pin!(fut);
+                let io_sleep = tokio::time::sleep_until(io_deadline);
+                tokio::pin!(io_sleep);
+                loop {
+                    self.drain_audio_credits();
+                    if let Some(error) = self.take_fatal_stashed() {
+                        break IoOutcome::FatalBackend(Box::new(error));
                     }
-                }
-                let tx_capacity = match self.flush_stashed_in_io(op_gen, is_commit) {
-                    Ok(capacity) => capacity,
-                    Err(exit) => break exit,
-                };
-                let await_capacity =
-                    !self.out.peer_closed && (self.out.has_pending() || tx_capacity == 0);
-                let poll_events =
-                    !self.event_rx_closed && self.stashed_events.len() < self.max_stashed_events;
-                let inbound_ended = self.peeked_inbound.back().is_some_and(|item| {
-                    matches!(item, PeekedInbound::Eof | PeekedInbound::Status(_))
-                });
-                let poll_inbound = !self.client_eof
-                    && !inbound_ended
-                    && self.peeked_inbound.len() < MAX_PEEKED_INBOUND_FRAMES;
-                tokio::select! {
-                    biased;
-                    _ = &mut self.disconnect_rx => break IoOutcome::Disconnect,
-                    _ = &mut self.cancel_rx => break IoOutcome::Shutdown,
-                    res = &mut fut => break IoOutcome::Done(res),
-                    () = &mut io_sleep => break IoOutcome::Timeout,
-                    () = self.audio_credits.notified() => {
-                        self.drain_audio_credits();
+                    if self.event_rx_closed {
+                        break IoOutcome::EventStreamClosed;
                     }
-                    permit = self.out.tx.clone().reserve_owned(), if await_capacity => {
-                        if self.out.has_pending() {
-                            match self.out.flush_one_owned(permit) {
-                                PushOutcome::Ok => {}
-                                PushOutcome::PeerClosed => break IoOutcome::Disconnect,
-                                PushOutcome::Overflow | PushOutcome::SeqOverflow => {
-                                    break IoOutcome::ProtocolLimit;
+                    match self.out.try_flush_pending() {
+                        PushOutcome::Ok => {}
+                        PushOutcome::PeerClosed => break IoOutcome::Disconnect,
+                        PushOutcome::Overflow | PushOutcome::SeqOverflow => {
+                            break IoOutcome::ProtocolLimit;
+                        }
+                    }
+                    let tx_capacity = match self.flush_stashed_in_io(op_gen, is_commit, op_samples)
+                    {
+                        Ok(capacity) => capacity,
+                        Err(exit) => break exit,
+                    };
+                    let await_capacity =
+                        !self.out.peer_closed && (self.out.has_pending() || tx_capacity == 0);
+                    let poll_events = !self.event_rx_closed
+                        && self.stashed_events.len() < self.max_stashed_events;
+                    let inbound_ended = self.peeked_inbound.back().is_some_and(|item| {
+                        matches!(item, PeekedInbound::Eof | PeekedInbound::Status(_))
+                    });
+                    let proj = self.project_peeked_prefix(op_gen, is_commit, op_samples);
+                    let poll_inbound = !self.client_eof
+                        && !inbound_ended
+                        && !proj.commit_queue_uncertain
+                        && self.peeked_inbound.len() < MAX_PEEKED_INBOUND_FRAMES;
+                    tokio::select! {
+                        biased;
+                        _ = &mut self.disconnect_rx => break IoOutcome::Disconnect,
+                        _ = &mut self.cancel_rx => break IoOutcome::Shutdown,
+                        res = &mut fut => break IoOutcome::Done(res),
+                        () = &mut io_sleep => break IoOutcome::Timeout,
+                        () = self.audio_credits.notified() => {
+                            self.drain_audio_credits();
+                        }
+                        permit = self.out.tx.clone().reserve_owned(), if await_capacity => {
+                            if self.out.has_pending() {
+                                match self.out.flush_one_owned(permit) {
+                                    PushOutcome::Ok => {}
+                                    PushOutcome::PeerClosed => break IoOutcome::Disconnect,
+                                    PushOutcome::Overflow | PushOutcome::SeqOverflow => {
+                                        break IoOutcome::ProtocolLimit;
+                                    }
                                 }
+                            } else if permit.is_err() {
+                                self.out.peer_closed = true;
+                                break IoOutcome::Disconnect;
                             }
-                        } else if permit.is_err() {
-                            self.out.peer_closed = true;
-                            break IoOutcome::Disconnect;
                         }
-                    }
-                    event = self.event_rx.recv(), if poll_events => match event {
-                        Some(RealtimeBackendEvent::Error(error)) if error.fatal => {
-                            break IoOutcome::FatalBackend(Box::new(error));
-                        }
-                        Some(event) => self.ingest_backend_event(event),
-                        None => {
-                            self.event_rx_closed = true;
-                            break IoOutcome::EventStreamClosed;
-                        }
-                    },
-                    item = self.inbound.next(), if poll_inbound => {
-                        let proj = self.project_peeked_prefix(op_gen, is_commit, op_samples);
-                        let peeked = match item {
-                            Some(Ok(frame)) => {
-                                match self.validate_and_reserve_parked_frame(&frame, &proj) {
-                                    Ok(reservation) => PeekedInbound::Frame { frame, reservation },
-                                    Err(outcome) => break outcome,
+                        event = self.event_rx.recv(), if poll_events => match event {
+                            Some(RealtimeBackendEvent::Error(error)) if error.fatal => {
+                                break IoOutcome::FatalBackend(Box::new(error));
+                            }
+                            Some(event) => self.ingest_backend_event(event),
+                            None => {
+                                self.event_rx_closed = true;
+                                break IoOutcome::EventStreamClosed;
+                            }
+                        },
+                        item = self.inbound.next(), if poll_inbound => {
+                            let peeked = match item {
+                                Some(Ok(frame)) => {
+                                    match self.validate_and_reserve_parked_frame(&frame, &proj) {
+                                        Ok(reservation) => {
+                                            PeekedInbound::Frame { frame, reservation }
+                                        }
+                                        Err(outcome) => break outcome,
+                                    }
                                 }
+                                Some(Err(status)) => PeekedInbound::Status(status),
+                                None => PeekedInbound::Eof,
+                            };
+                            let interrupts =
+                                Self::item_interrupts_io(&peeked, op_gen, is_commit, &proj);
+                            let idx = self.peeked_inbound.len();
+                            self.peeked_inbound.push_back(peeked);
+                            if interrupts {
+                                self.supersede_peeked_prefix(
+                                    idx,
+                                    op_gen,
+                                    is_commit,
+                                    &proj.advancing_commit_indices,
+                                );
+                                break IoOutcome::Interrupted;
                             }
-                            Some(Err(status)) => PeekedInbound::Status(status),
-                            None => PeekedInbound::Eof,
-                        };
-                        let interrupts = Self::item_interrupts_io(&peeked, op_gen, is_commit, &proj);
-                        let idx = self.peeked_inbound.len();
-                        self.peeked_inbound.push_back(peeked);
-                        if interrupts {
-                            self.supersede_peeked_prefix(
-                                idx,
-                                op_gen,
-                                is_commit,
-                                proj.first_op_commit_idx,
-                            );
-                            break IoOutcome::Interrupted;
                         }
                     }
                 }
@@ -3630,6 +3690,12 @@ where
                 .metrics
                 .realtime_utterance(outcome, Some(commit.committed_at.elapsed()));
         }
+        let superseded = std::mem::take(&mut self.superseded_generations);
+        for entry in &superseded {
+            if entry.has_appended {
+                generations.push(entry.generation);
+            }
+        }
         if self.uncommitted.has_appended {
             self.uncommitted.has_appended = false;
             generations.push(self.active_gen);
@@ -3660,6 +3726,7 @@ where
         }
         drop(in_flight);
         drop(pending);
+        drop(superseded);
         self.uncommitted.reset();
     }
 
@@ -3832,8 +3899,11 @@ struct ProjectedState {
     samples: u64,
     in_flight_gen: Option<u64>,
     pending_gens: Vec<u64>,
+    superseded_gens: Vec<u64>,
     frame_offset: u64,
-    first_op_commit_idx: Option<usize>,
+    has_live_op_commit: bool,
+    commit_queue_uncertain: bool,
+    advancing_commit_indices: Vec<usize>,
 }
 
 impl ProjectedState {
@@ -3841,10 +3911,22 @@ impl ProjectedState {
         self.in_flight_gen.is_none() || self.pending_gens.len() < max_pending_commits
     }
 
+    fn is_live_generation(&self, generation: u64) -> bool {
+        self.active_gen == Some(generation)
+            || self.in_flight_gen == Some(generation)
+            || self.pending_gens.contains(&generation)
+    }
+
     fn oldest_live_gen(&self) -> Option<u64> {
-        self.in_flight_gen
-            .or_else(|| self.pending_gens.first().copied())
-            .or(self.active_gen)
+        [
+            self.in_flight_gen,
+            self.pending_gens.first().copied(),
+            self.superseded_gens.first().copied(),
+            self.active_gen,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     fn promote_pending(&mut self) {
@@ -3865,11 +3947,13 @@ impl ProjectedState {
             PeekedInbound::ConsumedFrameSeq => {
                 self.frame_offset = self.frame_offset.saturating_add(1);
             }
-            PeekedInbound::ControlNoSeq(SupersededControl::Cancel { generation, .. }) => {
-                self.apply_cancel(*generation, op_gen);
-            }
-            PeekedInbound::ControlNoSeq(SupersededControl::Clear { target_gen }) => {
-                self.apply_clear(*target_gen, op_gen, true);
+            PeekedInbound::SupersededCommitAdvance { generation } => {
+                self.frame_offset = self.frame_offset.saturating_add(1);
+                if self.active_gen == Some(*generation) {
+                    self.superseded_gens.push(*generation);
+                    self.active_gen = generation.checked_add(1);
+                    self.samples = 0;
+                }
             }
             PeekedInbound::Frame { frame, .. } => {
                 self.frame_offset = self.frame_offset.saturating_add(1);
@@ -3882,27 +3966,27 @@ impl ProjectedState {
                     }
                     Some(client_frame::Payload::Commit(commit))
                         if self.active_gen == Some(commit.utterance_generation)
-                            && !(self.samples == 0 && commit.total_samples == 0)
-                            && self.can_queue_commit(max_pending_commits) =>
+                            && !(self.samples == 0 && commit.total_samples == 0) =>
                     {
-                        if self.in_flight_gen.is_none() {
-                            self.in_flight_gen = Some(commit.utterance_generation);
-                        } else {
+                        // Defer EOF behind any explicit non-empty commit even if queue-full.
+                        if commit.utterance_generation == op_gen {
+                            self.has_live_op_commit = true;
+                        }
+                        if self.can_queue_commit(max_pending_commits) {
                             self.pending_gens.push(commit.utterance_generation);
+                            self.promote_pending();
+                            self.advancing_commit_indices.push(idx);
+                            self.active_gen = commit.utterance_generation.checked_add(1);
+                            self.samples = 0;
+                        } else {
+                            self.commit_queue_uncertain = true;
                         }
-                        if commit.utterance_generation == op_gen
-                            && self.first_op_commit_idx.is_none()
-                        {
-                            self.first_op_commit_idx = Some(idx);
-                        }
-                        self.active_gen = commit.utterance_generation.checked_add(1);
-                        self.samples = 0;
                     }
                     Some(client_frame::Payload::Cancel(cancel)) => {
                         self.apply_cancel(cancel.utterance_generation, op_gen);
                     }
                     Some(client_frame::Payload::Clear(clear)) => {
-                        self.apply_clear(clear.utterance_generation, op_gen, false);
+                        self.apply_clear(clear.utterance_generation, op_gen);
                     }
                     _ => {}
                 }
@@ -3920,31 +4004,36 @@ impl ProjectedState {
             self.promote_pending();
         } else if let Some(pos) = self.pending_gens.iter().position(|&gen| gen == generation) {
             self.pending_gens.remove(pos);
+        } else if let Some(pos) = self
+            .superseded_gens
+            .iter()
+            .position(|&gen| gen == generation)
+        {
+            self.superseded_gens.remove(pos);
         }
         if generation == op_gen {
-            self.first_op_commit_idx = None;
+            self.has_live_op_commit = false;
         }
     }
 
-    fn apply_clear(&mut self, target_gen: u64, op_gen: u64, allow_future: bool) {
-        if !allow_future {
-            let valid = self.oldest_live_gen().is_some_and(|old| target_gen >= old)
-                && self.active_gen.is_some_and(|active| target_gen <= active);
-            if !valid {
-                return;
-            }
+    fn apply_clear(&mut self, target_gen: u64, op_gen: u64) {
+        let valid = self.oldest_live_gen().is_some_and(|old| target_gen >= old)
+            && self.active_gen.is_some_and(|active| target_gen <= active);
+        if !valid {
+            return;
         }
         if self.in_flight_gen.is_some_and(|gen| gen <= target_gen) {
             self.in_flight_gen = None;
         }
         self.pending_gens.retain(|&gen| gen > target_gen);
+        self.superseded_gens.retain(|&gen| gen > target_gen);
         self.promote_pending();
-        if self.active_gen.is_some_and(|active| active <= target_gen) {
+        if self.active_gen == Some(target_gen) {
             self.active_gen = target_gen.checked_add(1);
             self.samples = 0;
         }
         if op_gen <= target_gen {
-            self.first_op_commit_idx = None;
+            self.has_live_op_commit = false;
         }
     }
 }
