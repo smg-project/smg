@@ -7208,6 +7208,135 @@ fn messages_with_distinct_images_spread_across_workers_and_keep_affinity() {
     assert_eq!(followup_worker, first_worker);
 }
 
+#[test]
+fn decisions_with_distinct_images_spread_across_workers_and_keep_affinity() {
+    use std::collections::HashSet;
+
+    use openai_protocol::{common::GenerationRequest, decisions::DecisionsRequest};
+    use serde_json::json;
+
+    let make = |input: serde_json::Value| -> DecisionsRequest {
+        serde_json::from_value(json!({
+            "model": "decision-model",
+            "input": input,
+            "questions": [{"type": "predicate", "instructions": "Is this acceptable?"}],
+        }))
+        .unwrap()
+    };
+    let img = |id: usize| {
+        json!({
+            "type": "input_image",
+            "image_url": format!("data:image/png;base64,img{id:04}"),
+        })
+    };
+
+    // 60 requests sharing one short prompt before distinct images spread across all 8 workers.
+    // Increment each chosen worker's in-flight load in waves of 8 so tie-breaking is deterministic
+    // while max - min load stays <= 1 (well below balance_abs_threshold = 32).
+    let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+        eviction_interval_secs: 0,
+        ..Default::default()
+    });
+    let workers = make_workers(&[
+        "http://w0:8000",
+        "http://w1:8000",
+        "http://w2:8000",
+        "http://w3:8000",
+        "http://w4:8000",
+        "http://w5:8000",
+        "http://w6:8000",
+        "http://w7:8000",
+    ]);
+    let mut seen_workers = HashSet::new();
+    let mut in_flight = Vec::with_capacity(8);
+    for i in 0..60 {
+        let req = make(json!([{
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "classify what appears in this image."},
+                img(i)
+            ]
+        }]));
+        let key = req.routing_text();
+        let chosen = policy
+            .select_worker(
+                &workers,
+                &SelectWorkerInfo {
+                    request_text: Some(&key),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        seen_workers.insert(chosen);
+        workers[chosen].increment_load();
+        in_flight.push(chosen);
+        if in_flight.len() == workers.len() {
+            for idx in in_flight.drain(..) {
+                workers[idx].decrement_load();
+            }
+        }
+    }
+    for idx in in_flight.drain(..) {
+        workers[idx].decrement_load();
+    }
+    assert_eq!(seen_workers.len(), 8);
+
+    // Repeating an identical image request and extending it with a follow-up evidence message
+    // both keep worker affinity.
+    let first_req = make(json!([{
+        "role": "user",
+        "content": [
+            {"type": "input_text", "text": "evaluate this chart"},
+            img(999)
+        ]
+    }]));
+    let first_key = first_req.routing_text();
+    let first_worker = policy
+        .select_worker(
+            &workers,
+            &SelectWorkerInfo {
+                request_text: Some(&first_key),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let repeat_worker = policy
+        .select_worker(
+            &workers,
+            &SelectWorkerInfo {
+                request_text: Some(&first_key),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(repeat_worker, first_worker);
+
+    let extended_req = make(json!([
+        {
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "evaluate this chart"},
+                img(999)
+            ]
+        },
+        {
+            "role": "user",
+            "content": "Focus on the fourth quarter."
+        }
+    ]));
+    let extended_key = extended_req.routing_text();
+    let followup_worker = policy
+        .select_worker(
+            &workers,
+            &SelectWorkerInfo {
+                request_text: Some(&extended_key),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(followup_worker, first_worker);
+}
+
 /// The class the request's selection tag holds for the worker `info` picks,
 /// with the decisions counter's lines.
 async fn picked_class(
