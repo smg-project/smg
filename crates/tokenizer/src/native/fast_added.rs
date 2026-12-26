@@ -11,12 +11,33 @@ pub(super) const MAX_FAST_FIRST_BYTES: usize = 3;
 const MIN_FAST_TOKEN_BYTES: usize = 2;
 /// Consecutive failed candidates before handing the remaining slice to the automaton.
 pub(super) const HANDOVER_MISS_LIMIT: u8 = 16;
+/// Failed speculative hash or compare bytes per input byte before handover (`K = 3` total).
+pub(super) const HANDOVER_WORK_FACTOR: usize = 2;
+
+/// Shared masked-hash linear-probe lookup for flat byte-span tables (`FlatTokenTable`, `ExactControls`).
+#[inline(always)]
+pub(super) fn probe_flat_table<T>(
+    bytes: &[u8],
+    bucket_count: usize,
+    key: &[u8],
+    mut at_slot: impl FnMut(usize) -> Option<(Range<usize>, T)>,
+) -> Option<T> {
+    let mask = bucket_count - 1;
+    let mut slot = FxBuildHasher.hash_one(key) as usize & mask;
+    while let Some((span, value)) = at_slot(slot) {
+        if &bytes[span] == key {
+            return Some(value);
+        }
+        slot = (slot + 1) & mask;
+    }
+    None
+}
 
 /// Flat open-addressed table mapping exact token bytes to their first index in `AddedTokens::ids`.
 pub(super) struct FlatTokenTable {
     bytes: Box<[u8]>,
     entries: Box<[(u32, u16, u16)]>,
-    buckets: Box<[u16]>,
+    pub(super) buckets: Box<[u16]>,
 }
 
 impl FlatTokenTable {
@@ -58,21 +79,24 @@ impl FlatTokenTable {
 
     #[inline(always)]
     fn get(&self, key: &[u8]) -> Option<usize> {
-        let mask = self.buckets.len() - 1;
-        let mut slot = FxBuildHasher.hash_one(key) as usize & mask;
-        while self.buckets[slot] != Self::EMPTY {
-            let (start, len, index) = self.entries[usize::from(self.buckets[slot])];
-            if &self.bytes[start as usize..start as usize + usize::from(len)] == key {
-                return Some(usize::from(index));
+        probe_flat_table(&self.bytes, self.buckets.len(), key, |slot| {
+            let bucket = self.buckets[slot];
+            if bucket == Self::EMPTY {
+                return None;
             }
-            slot = (slot + 1) & mask;
-        }
-        None
+            let (start, len, index) = self.entries[usize::from(bucket)];
+            Some((
+                start as usize..start as usize + usize::from(len),
+                usize::from(index),
+            ))
+        })
     }
 }
 
 pub(super) enum FastBucketKind {
     Single(Box<[u8]>, usize),
+    /// Every token ends in one of the two closers and none holds either at bytes `1..len - 1`,
+    /// so the first closer after a lead byte is the only end a match there can have.
     Closed(u8, u8, usize, FlatTokenTable),
 }
 
@@ -90,7 +114,21 @@ pub(super) struct FastState {
     pub(super) at: usize,
     close_pos: [usize; MAX_FAST_FIRST_BYTES],
     misses: u8,
+    /// Cumulative bytes hashed or compared on failed candidates; never reset by matches.
+    pub(super) failed_work_bytes: usize,
     pub(super) handed_over: bool,
+}
+
+impl FastState {
+    #[inline(always)]
+    fn begin_work(&mut self, len: usize, start: usize, budget: usize) -> bool {
+        if self.failed_work_bytes.saturating_add(len) > budget {
+            self.at = start;
+            self.handed_over = true;
+            return false;
+        }
+        true
+    }
 }
 
 fn sorted_unique(mut bytes: Vec<u8>) -> Vec<u8> {
@@ -140,12 +178,11 @@ impl FastAdded {
                     return None;
                 };
                 let second_closer = *closers.last()?;
-                let has_internal_closer = |(bytes, _): &(&[u8], usize)| {
-                    bytes[1..bytes.len() - 1]
-                        .iter()
-                        .any(|&byte| byte == first_closer || byte == second_closer)
-                };
-                if items.iter().any(has_internal_closer) {
+                let is_closer = |&byte: &u8| byte == first_closer || byte == second_closer;
+                if !items.iter().all(|(bytes, _)| {
+                    bytes.last().is_some_and(is_closer)
+                        && !bytes[1..bytes.len() - 1].iter().any(is_closer)
+                }) {
                     return None;
                 }
                 let max_len = items.iter().map(|(bytes, _)| bytes.len()).max()?;
@@ -171,6 +208,7 @@ impl FastAdded {
         state: &mut FastState,
     ) -> Option<(Range<usize>, usize)> {
         let bytes = text.as_bytes();
+        let work_budget = bytes.len().saturating_mul(HANDOVER_WORK_FACTOR);
         let [first_a, first_b, first_c] = self.firsts;
         loop {
             let rest = bytes.get(state.at..)?;
@@ -191,9 +229,19 @@ impl FastAdded {
             let mut matched = None;
             if (seconds[usize::from(second >> 6)] >> (second & 63)) & 1 != 0 {
                 matched = match kind {
-                    FastBucketKind::Single(token, index) => (bytes.get(start..start + token.len())
-                        == Some(token.as_ref()))
-                    .then_some((start..start + token.len(), *index)),
+                    FastBucketKind::Single(token, index) => {
+                        bytes.get(start..start + token.len()).and_then(|candidate| {
+                            if !state.begin_work(token.len(), start, work_budget) {
+                                return None;
+                            }
+                            if candidate == token.as_ref() {
+                                Some((start..start + token.len(), *index))
+                            } else {
+                                state.failed_work_bytes += token.len();
+                                None
+                            }
+                        })
+                    }
                     FastBucketKind::Closed(first_closer, second_closer, max_len, table) => {
                         if state.close_pos[bucket_index] <= start {
                             let tail = &bytes[start + 1..];
@@ -208,13 +256,24 @@ impl FastAdded {
                         let close_pos = state.close_pos[bucket_index];
                         (close_pos != usize::MAX && close_pos - start < *max_len)
                             .then(|| {
+                                let len = close_pos + 1 - start;
+                                if !state.begin_work(len, start, work_budget) {
+                                    return None;
+                                }
                                 table
                                     .get(&bytes[start..=close_pos])
                                     .map(|index| (start..close_pos + 1, index))
+                                    .or_else(|| {
+                                        state.failed_work_bytes += len;
+                                        None
+                                    })
                             })
                             .flatten()
                     }
                 };
+                if state.handed_over {
+                    return None;
+                }
             }
             if let Some((range, index)) = matched {
                 state.at = range.end;

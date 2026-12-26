@@ -1307,21 +1307,18 @@ impl ExactControls {
     }
 
     fn get(&self, key: &[u8]) -> Option<bool> {
-        let mask = self.buckets.len() - 1;
-        let mut slot = FxBuildHasher.hash_one(key) as usize & mask;
-        loop {
+        fast_added::probe_flat_table(&self.bytes, self.buckets.len(), key, |slot| {
             let entry = self.buckets[slot];
             if entry == Self::EMPTY {
                 return None;
             }
             let (start, packed) = self.spans[entry as usize];
             let len = (packed & !Self::NON_PREFIX_BIT) as usize;
-            let start = start as usize;
-            if &self.bytes[start..start + len] == key {
-                return Some(packed & Self::NON_PREFIX_BIT != 0);
-            }
-            slot = (slot + 1) & mask;
-        }
+            Some((
+                start as usize..start as usize + len,
+                packed & Self::NON_PREFIX_BIT != 0,
+            ))
+        })
     }
 }
 
