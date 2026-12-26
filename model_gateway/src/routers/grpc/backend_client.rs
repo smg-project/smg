@@ -50,7 +50,7 @@ use tokio::sync::OnceCell;
 use crate::{
     observability::metrics::{metrics_labels, Metrics},
     routers::{
-        common::placement::CountAtSend,
+        common::{attempt_ledger::Charges, placement::CountAtSend},
         grpc::{
             client::{
                 GenerateRequestBuildOptions, GrpcClient, HealthCheckResponse, TokenSpeedMmBuilder,
@@ -1053,17 +1053,21 @@ impl std::fmt::Display for EncodeDispatchFailure {
 
 /// Record the circuit-breaker outcome and worker-error metric for a completed SGLang encode RPC.
 ///
-/// Called only after the RPC settles: a dropped future (client disconnect, prefill/decode failure,
-/// or sibling fan-out cancellation) skips this function and leaves the encoder uncharged.
+/// Breaker outcomes go through `charges` so one logical request (including multi-sample fan-out
+/// or multi-part dispatches) charges each encoder at most one breaker failure, while worker error
+/// metrics are still counted per RPC. Called only after the RPC settles: a dropped future (client
+/// disconnect, prefill/decode failure, or sibling fan-out cancellation) skips this function and
+/// leaves the encoder uncharged.
 pub(crate) fn record_sglang_encode_outcome(
     worker: &dyn Worker,
     outcome: &Result<(), EncodeDispatchFailure>,
+    charges: &Charges,
 ) {
     match outcome {
-        Ok(()) => worker.record_outcome(StatusCode::OK.as_u16()),
+        Ok(()) => charges.record_outcome(worker, StatusCode::OK.as_u16()),
         Err(EncodeDispatchFailure::Status(status)) => {
             if let Some(code) = status.breaker_status() {
-                worker.record_outcome(code);
+                charges.record_outcome(worker, code);
             }
             UpstreamClass::account_dispatch_failure(
                 worker.worker_type().as_metric_label(),
@@ -1072,7 +1076,7 @@ pub(crate) fn record_sglang_encode_outcome(
             );
         }
         Err(EncodeDispatchFailure::Transport(_)) => {
-            worker.record_outcome(StatusCode::BAD_GATEWAY.as_u16());
+            charges.record_outcome(worker, StatusCode::BAD_GATEWAY.as_u16());
             Metrics::record_worker_error(
                 worker.worker_type().as_metric_label(),
                 worker.connection_mode().as_metric_label(),
@@ -1082,8 +1086,8 @@ pub(crate) fn record_sglang_encode_outcome(
     }
 }
 
-/// Dispatch one SGLang `Encode` RPC to `worker` and record its circuit-breaker outcome and worker
-/// error metric once the call resolves.
+/// Dispatch one SGLang `Encode` RPC to `worker` and record its circuit-breaker outcome (through
+/// `charges`) and worker error metric once the call resolves.
 ///
 /// Local TLS policy refusals (`STALE_POOL_TLS_POLICY`) and backend-type mismatches do not charge
 /// the worker's breaker or error counter; a dropped future leaves the worker uncharged as well.
@@ -1092,6 +1096,7 @@ pub(crate) async fn send_sglang_encode_rpc(
     request: sglang_encoder::EncodeRequest,
     timeout: Duration,
     count: CountAtSend,
+    charges: &Charges,
 ) -> Result<(), EncodeDispatchFailure> {
     let backend = match get_backend_client(worker).await {
         Ok(Some(backend)) => backend,
@@ -1099,7 +1104,7 @@ pub(crate) async fn send_sglang_encode_rpc(
             let outcome = Err(EncodeDispatchFailure::Transport(
                 "encoder connection unavailable".to_string(),
             ));
-            record_sglang_encode_outcome(worker, &outcome);
+            record_sglang_encode_outcome(worker, &outcome, charges);
             return outcome;
         }
         Err(err) => {
@@ -1109,7 +1114,7 @@ pub(crate) async fn send_sglang_encode_rpc(
             );
             let outcome = Err(EncodeDispatchFailure::Transport(err.to_string()));
             if !is_policy_refusal {
-                record_sglang_encode_outcome(worker, &outcome);
+                record_sglang_encode_outcome(worker, &outcome, charges);
             }
             return outcome;
         }
@@ -1125,7 +1130,7 @@ pub(crate) async fn send_sglang_encode_rpc(
         .encode_native(request, timeout)
         .await
         .map_err(|status| EncodeDispatchFailure::Status(Box::new(status)));
-    record_sglang_encode_outcome(worker, &outcome);
+    record_sglang_encode_outcome(worker, &outcome, charges);
     outcome
 }
 
@@ -1453,6 +1458,14 @@ pub(crate) mod tests {
         worker: &dyn Worker,
         req_id: &str,
     ) -> Result<(), EncodeDispatchFailure> {
+        send_encode_with_charges(worker, req_id, &Charges::default()).await
+    }
+
+    pub(crate) async fn send_encode_with_charges(
+        worker: &dyn Worker,
+        req_id: &str,
+        charges: &Charges,
+    ) -> Result<(), EncodeDispatchFailure> {
         send_sglang_encode_rpc(
             worker,
             sglang_encoder::EncodeRequest {
@@ -1466,6 +1479,7 @@ pub(crate) mod tests {
             },
             Duration::from_secs(5),
             CountAtSend::default(),
+            charges,
         )
         .await
     }
@@ -2499,8 +2513,14 @@ pub(crate) mod tests {
                 Box::pin(send_encode(e2.as_ref(), "fanout-part-1")),
             ]);
             let (result, ()) = tokio::join!(fanout, async {
-                e1_arrived_rx.await.expect("part 0 arrived on e1");
-                e2_arrived_rx.await.expect("part 1 arrived on e2");
+                tokio::time::timeout(Duration::from_secs(2), e1_arrived_rx)
+                    .await
+                    .expect("part 0 timed out reaching e1")
+                    .expect("part 0 arrived on e1");
+                tokio::time::timeout(Duration::from_secs(2), e2_arrived_rx)
+                    .await
+                    .expect("part 1 timed out reaching e2")
+                    .expect("part 1 arrived on e2");
                 let _ = e1_release_tx.send(Err(tonic::Status::unavailable("e1 crashed")));
             });
             assert!(result.is_err());
@@ -2519,6 +2539,61 @@ pub(crate) mod tests {
             encode_error_count(&rendered, metrics_labels::ERROR_BACKEND),
             Some(1),
             "only e1's failure may increment smg_worker_errors_total:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn multiple_failing_encode_samples_from_one_request_charge_the_breaker_once() {
+        use crate::routers::common::attempt_ledger::AttemptLedger;
+
+        let rendered = with_encode_metrics_rt(|_| async {
+            let (worker, server) = spawn_scripted_sglang_encoder(
+                vec![
+                    ScriptedEncodeReply::Immediate(Err(tonic::Status::unavailable("not ready"))),
+                    ScriptedEncodeReply::Immediate(Err(tonic::Status::unavailable("not ready"))),
+                    ScriptedEncodeReply::Immediate(Err(tonic::Status::unavailable("not ready"))),
+                ],
+                encode_cb(2, Duration::from_secs(60)),
+            )
+            .await;
+
+            // Two failing samples from one multi-sample request share one `Charges` handle and
+            // must not open a failure_threshold=2 breaker by themselves.
+            let request_one = AttemptLedger::default();
+            let charges = request_one.charges().clone();
+            let (first, second) = tokio::join!(
+                send_encode_with_charges(worker.as_ref(), "req1-sample-0", &charges),
+                send_encode_with_charges(worker.as_ref(), "req1-sample-1", &charges),
+            );
+            assert!(first.is_err(), "sample 0 must return UNAVAILABLE");
+            assert!(second.is_err(), "sample 1 must return UNAVAILABLE");
+            assert_eq!(
+                worker.circuit_breaker_state(),
+                CircuitState::Closed,
+                "two failing samples from one request must charge the breaker at most once"
+            );
+            assert!(worker.is_available());
+
+            // A failing encode from a second request supplies the second distinct breaker charge.
+            let request_two = AttemptLedger::default();
+            assert!(send_encode_with_charges(
+                worker.as_ref(),
+                "req2-sample-0",
+                request_two.charges(),
+            )
+            .await
+            .is_err());
+            assert_eq!(
+                worker.circuit_breaker_state(),
+                CircuitState::Open,
+                "a second failing request must open the threshold-2 encoder breaker"
+            );
+            server.abort();
+        });
+        assert_eq!(
+            encode_error_count(&rendered, metrics_labels::ERROR_BACKEND),
+            Some(3),
+            "worker error metrics must still count every failed encode RPC:\n{rendered}"
         );
     }
 }

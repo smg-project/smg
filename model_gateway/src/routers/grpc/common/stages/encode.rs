@@ -42,7 +42,7 @@ use super::{
 #[cfg(test)]
 use crate::routers::grpc::context;
 use crate::routers::{
-    common::placement::CountAtSend,
+    common::{attempt_ledger::Charges, placement::CountAtSend},
     error,
     grpc::{
         backend_client::{
@@ -781,8 +781,9 @@ impl PreparedInputPart {
         self,
         timeout: Duration,
         count: CountAtSend,
+        charges: &Charges,
     ) -> Result<(), EncodeDispatchFailure> {
-        send_sglang_encode_rpc(self.worker.as_ref(), self.request, timeout, count).await
+        send_sglang_encode_rpc(self.worker.as_ref(), self.request, timeout, count, charges).await
     }
 }
 
@@ -809,19 +810,22 @@ impl PreparedInputJob {
         encoders.into()
     }
 
+    /// Dispatch every prepared encode part concurrently, sharing `charges` so one request charges
+    /// each encode worker at most one circuit-breaker failure.
     pub(crate) async fn dispatch(
         mut self,
         count: CountAtSend,
+        charges: Charges,
     ) -> Result<(), EncodeDispatchFailure> {
         let timeout = self.timeout;
         if self.parts.len() == 1 {
             if let Some(part) = self.parts.pop() {
-                return part.dispatch(timeout, count).await;
+                return part.dispatch(timeout, count, &charges).await;
             }
         }
         let counts = count.legs(self.parts.len());
         let sends = self.parts.into_iter().zip(counts);
-        try_join_all(sends.map(|(part, count)| part.dispatch(timeout, count)))
+        try_join_all(sends.map(|(part, count)| part.dispatch(timeout, count, &charges)))
             .await
             .map(|_| ())
     }

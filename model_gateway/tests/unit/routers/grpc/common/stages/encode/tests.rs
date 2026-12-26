@@ -1211,7 +1211,7 @@ mod prepared_input_plan {
             deadline: tokio::time::Instant::now() + Duration::from_secs(1),
         };
         assert_eq!(
-            job.dispatch(CountAtSend::default())
+            job.dispatch(CountAtSend::default(), Charges::default())
                 .await
                 .unwrap_err()
                 .to_string(),
@@ -1665,7 +1665,7 @@ mod prepared_input_plan {
         prepared_over(&[(IMAGE, "https://example.test/single.png", None)])
             .job(&mut base_gen_request(), &selection_for(&[&enc_a]))
             .expect("single-encoder job")
-            .dispatch(CountAtSend::default())
+            .dispatch(CountAtSend::default(), Charges::default())
             .await
             .expect("single-encoder dispatch succeeds");
 
@@ -1694,7 +1694,7 @@ mod prepared_input_plan {
             &selection_for(&[&enc_a, &enc_b, &enc_a, &enc_b, &enc_a]),
         )
         .expect("sharded multi-encoder job")
-        .dispatch(CountAtSend::default())
+        .dispatch(CountAtSend::default(), Charges::default())
         .await
         .expect("sharded multi-encoder dispatch succeeds");
 
@@ -1707,6 +1707,7 @@ mod prepared_input_plan {
                 EncodeRequest::default(),
                 Duration::from_secs(1),
                 CountAtSend::default(),
+                &Charges::default(),
             )
             .await
             .expect_err("refused encoder send");
@@ -1721,6 +1722,7 @@ mod prepared_input_plan {
             },
             Duration::from_secs(1),
             CountAtSend::default(),
+            &Charges::default(),
         )
         .await
         .expect_err("post-send encoder failure");

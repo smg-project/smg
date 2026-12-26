@@ -906,7 +906,7 @@ async fn execute_fanout_pd(
                 .map(|job| {
                     let encoders = job.encoders();
                     let deadline = job.deadline();
-                    let send = job.dispatch(count.share());
+                    let send = job.dispatch(count.share(), ledger.charges().clone());
                     (Some(launch_prepared_encode(encoders, send)), Some(deadline))
                 })
                 .collect()
@@ -1028,6 +1028,7 @@ pub(super) async fn execute_epd_dispatch(
             encode,
             encode_watch,
             &mut prefill,
+            ledger,
         )
         .await?;
         let result = execute_pd_dispatch(
@@ -1073,6 +1074,7 @@ async fn prepare_epd_attempt(
     encode: Option<EncodeOutputs>,
     carried: &mut Option<EncodeWatch>,
     prefill: &mut PrefillAhead,
+    ledger: &AttemptLedger,
 ) -> Result<(Option<Vec<PushCleanup>>, Option<tokio::time::Instant>), Response> {
     match encode {
         Some(EncodeOutputs::PreparedInput(input)) => {
@@ -1087,7 +1089,7 @@ async fn prepare_epd_attempt(
                 .map_err(|s| s.to_http_error("prepared_input", s.message().to_owned()))?;
             let encoders = job.encoders();
             let deadline = job.deadline();
-            let send = job.dispatch(prefill.share_count());
+            let send = job.dispatch(prefill.share_count(), ledger.charges().clone());
             *carried = Some(launch_prepared_encode(encoders, send));
             Ok((None, Some(deadline)))
         }
@@ -4480,6 +4482,7 @@ pub(crate) mod tests {
             None,
             &mut carried,
             &mut classic_ahead(&tokenspeed_pair()),
+            &AttemptLedger::default(),
         )
         .await
         .expect("nothing to encode");
@@ -4799,6 +4802,7 @@ pub(crate) mod tests {
                 None,
                 &mut carried,
                 &mut classic_ahead(&tokenspeed_pair()),
+                &AttemptLedger::default(),
             )
             .await
             .expect("nothing to encode");
@@ -5366,6 +5370,7 @@ pub(crate) mod tests {
             None,
             &mut carried,
             &mut classic_ahead(&retry_workers),
+            &AttemptLedger::default(),
         )
         .await
         .expect("retry carries first attempt's encode watch");
