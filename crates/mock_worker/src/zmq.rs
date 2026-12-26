@@ -2170,6 +2170,91 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn scripted_request_finished_requests_is_none_without_coordinator_and_set_with_one() {
+        for (reason, want_reason, include_finished, seq, prompt_len, tok_a, tok_b) in [
+            (
+                "stop",
+                EngineCoreFinishReason::Stop,
+                false,
+                21u64,
+                31usize,
+                51u32,
+                61u32,
+            ),
+            ("stop", EngineCoreFinishReason::Stop, true, 22, 32, 52, 62),
+            (
+                "error",
+                EngineCoreFinishReason::Error,
+                false,
+                23,
+                33,
+                53,
+                63,
+            ),
+            ("error", EngineCoreFinishReason::Error, true, 24, 34, 54, 64),
+            (
+                "abort",
+                EngineCoreFinishReason::Abort,
+                false,
+                25,
+                35,
+                55,
+                65,
+            ),
+            ("abort", EngineCoreFinishReason::Abort, true, 26, 36, 56, 66),
+        ] {
+            let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+            let (control_tx, _control_rx) = mpsc::unbounded_channel();
+            let sink = ForwardSink {
+                seq,
+                tx: out_tx,
+                control_tx,
+            };
+            let id = format!("scr-direct-{reason}-{include_finished}");
+            let answer = scripted_answer(&[tok_a, tok_b], None, 0, reason).answer;
+            within(
+                scripted_request(
+                    id.clone(),
+                    0,
+                    prompt_len,
+                    answer,
+                    None,
+                    sink,
+                    None,
+                    include_finished,
+                    InFlight::enter(),
+                ),
+                &id,
+            )
+            .await;
+            let OutMsg::Forwarded { message: first, .. } =
+                within(out_rx.recv(), &id).await.expect("first frame")
+            else {
+                panic!("{id}: expected forwarded first frame");
+            };
+            let first = first.as_request_batch().expect("first batch");
+            assert_eq!(first.outputs[0].finish_reason, None, "{id}");
+            assert_eq!(first.finished_requests, None, "{id} non-terminal");
+
+            let OutMsg::Forwarded {
+                seq: got_seq,
+                message: last,
+            } = within(out_rx.recv(), &id).await.expect("terminal frame")
+            else {
+                panic!("{id}: expected forwarded terminal frame");
+            };
+            let last = last.as_request_batch().expect("terminal batch");
+            assert_eq!(got_seq, seq, "{id}");
+            assert_eq!(last.outputs[0].finish_reason, Some(want_reason), "{id}");
+            assert_eq!(
+                last.finished_requests,
+                include_finished.then(|| BTreeSet::from([id.clone()])),
+                "{id}"
+            );
+        }
+    }
+
     #[test]
     fn a_step_states_its_open_requests_and_the_load_as_it_goes_out() {
         let name = "zmq:a-step-states";
@@ -4806,7 +4891,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn class_a_finished_requests_follows_handshake_coordinator_and_external_lb() {
+    async fn scheduler_driven_finishes_state_finished_requests_only_under_an_internal_lb_coordinator(
+    ) {
         for (mode, coord, ext_lb, want_set, base) in [
             ("default", None, None, false, 4_401u32),
             (
@@ -4912,7 +4998,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn class_b_finished_requests_is_always_set_and_frontend_abort_stays_silent() {
+    async fn engine_decided_finishes_always_state_finished_requests_and_a_frontend_abort_stays_silent(
+    ) {
         let check_b = |batch: &RawBatch, id: &str, want: EngineCoreFinishReason, tag: &str| {
             assert_eq!(
                 (
@@ -6548,14 +6635,32 @@ mod tests {
             }
         };
 
+        let sync_wave = || async {
+            for i in start..start + 3 {
+                within(
+                    client.call_utility(
+                        &EngineId::from_engine_index(i),
+                        "reset_prefix_cache",
+                        Vec::new(),
+                        Duration::from_secs(5),
+                    ),
+                    "utility barrier",
+                )
+                .await
+                .expect("utility reply arrives after WaveComplete");
+            }
+        };
+
         assert_eq!(run_one("wave1-a", start, 2).await, 2);
         for i in start..start + 3 {
             assert_eq!(at_rest(&format!("zmq:{i}"), 1).await, (1, 1, 2));
         }
+        sync_wave().await;
         assert_eq!(run_one("wave2-b", start + 1, 3).await, 3);
         for i in start..start + 3 {
             assert_eq!(at_rest(&format!("zmq:{i}"), 2).await, (2, 2, 4));
         }
+        sync_wave().await;
         let (t1, t2) = tokio::join!(
             run_one("wave3-a", start, 5),
             run_one("wave3-b", start + 2, 6)
