@@ -270,7 +270,10 @@ opt-level = 3
 [profile.ci]
 inherits = "release"
 opt-level = 2       # Lighter optimization (still fast runtime, much faster compile)
-lto = "thin"        # Thin LTO - good balance
+# Disable LTO in CI wheel builds: ThinLTO embeds LLVM bitcode into every rlib
+# (bloating the Actions rust-cache) and adds >5 min of link time on PR builds;
+# release artifacts keep [profile.release] fat LTO.
+lto = false
 codegen-units = 16  # More parallelization for faster builds
 strip = true
 
