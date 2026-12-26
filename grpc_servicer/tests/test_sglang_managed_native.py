@@ -1000,7 +1000,12 @@ def test_advertise_preserves_ready_response_struct_and_wire_payload(monkeypatch,
     assert advertised.data_parallel_size == 4
     assert advertised.data_parallel_rank == 2
     assert advertised.max_model_len == 8192
-    expected_managed = {"version": 1, "role": role, "layout": plugin.native.LAYOUT}
+    expected_managed = {
+        "version": 1,
+        "role": role,
+        "layout": plugin.native.LAYOUT,
+        "envelope": "b64",
+    }
     assert advertised.sglang_managed == expected_managed
 
     decoded = msgspec.msgpack.decode(wire.encode(advertised))
@@ -1099,6 +1104,7 @@ def test_advertise_ready_response_completes_zmq_msgpack_handshake(monkeypatch, r
                 "version": 1,
                 "role": role,
                 "layout": plugin.native.LAYOUT,
+                "envelope": "b64",
             }
 
             thread.join(timeout=10)
@@ -1637,3 +1643,144 @@ def test_deepseek_v41_export_and_decode_omit_grid_and_mrope_and_reject_invalid_m
             binding,
             require_mrope=False,
         )
+
+
+def test_decode_envelope_bytes_accepts_b64_and_legacy_hex_with_bounds(monkeypatch):
+    """Envelope decoder accepts b64: and legacy hex strings under strict byte bounds."""
+    import base64
+
+    for payload in (b"", b"\x00", b"\x01\x02", b"\x01\x02\x03", b"\x00\xff\xfe\x80\x7f"):
+        b64_value = "b64:" + base64.b64encode(payload).decode("ascii")
+        assert plugin._decode_envelope_bytes(b64_value, "manifest") == payload
+        assert plugin._decode_envelope_bytes(payload.hex(), "manifest") == payload
+
+    monkeypatch.setattr(plugin.native, "MAX_MANIFEST_BYTES", 5)
+
+    assert (
+        plugin._decode_envelope_bytes(
+            "b64:" + base64.b64encode(b"12345").decode("ascii"), "manifest"
+        )
+        == b"12345"
+    )
+    assert plugin._decode_envelope_bytes(b"12345".hex(), "manifest") == b"12345"
+
+    # Base64 string exceeding pre-decode char cap (max_b64_len = 4 + 8 = 12 for 5 bytes).
+    with pytest.raises(ValueError, match="exceeds byte bound"):
+        plugin._decode_envelope_bytes("b64:" + "!" * 13, "manifest")
+
+    # Base64 string within pre-decode char cap (12 chars) whose decoded length is 6 > 5 bytes.
+    six_byte_b64 = "b64:" + base64.b64encode(b"123456").decode("ascii")
+    assert len(six_byte_b64) == 12
+    with pytest.raises(ValueError, match="exceeds byte bound"):
+        plugin._decode_envelope_bytes(six_byte_b64, "manifest")
+
+    # Legacy hex string exceeding 2x MAX_MANIFEST_BYTES.
+    with pytest.raises(ValueError, match="exceeds byte bound"):
+        plugin._decode_envelope_bytes(b"123456".hex(), "manifest")
+
+    # Invalid base64 syntax, misaligned length, excess/leading/discontinuous padding, whitespace,
+    # non-ASCII, and unsupported non-string value types.
+    for bad_b64 in (
+        "b64:not!",
+        "b64:abc",
+        "b64:TWFu=",
+        "b64:TWFu====",
+        "b64:\u00e9===",
+        "b64:====",
+        "b64: AA==",
+        "b64:AAAA    ",
+        "b64:AAAA!!!!",
+        "b64:AA=A",
+    ):
+        with pytest.raises(ValueError, match="invalid base64"):
+            plugin._decode_envelope_bytes(bad_b64, "binding")
+
+    # Exercise Python 3.10 decoder selection without mutating the shared stdlib binascii module.
+    real_b64decode = base64.b64decode
+    fallback_calls = []
+
+    def _legacy_a2b_base64(_data, **_kwargs):
+        raise TypeError("a2b_base64() got an unexpected keyword argument 'strict_mode'")
+
+    def _recording_b64decode(payload, validate=False):
+        fallback_calls.append(validate)
+        return real_b64decode(payload, validate=validate)
+
+    monkeypatch.setattr(plugin, "binascii", SimpleNamespace(a2b_base64=_legacy_a2b_base64))
+    monkeypatch.setattr(plugin, "base64", SimpleNamespace(b64decode=_recording_b64decode))
+    monkeypatch.setattr(plugin, "_B64_DECODE_STRICT", plugin._select_b64_decoder())
+    assert (
+        plugin._decode_envelope_bytes(
+            "b64:" + base64.b64encode(b"12345").decode("ascii"), "manifest"
+        )
+        == b"12345"
+    )
+    assert fallback_calls == [True]
+    with pytest.raises(ValueError, match="invalid base64"):
+        plugin._decode_envelope_bytes("b64:not!", "binding")
+
+    for bad_type in (None, 123, b"12345", bytearray(b"12345"), memoryview(b"12345"), ["aa"]):
+        with pytest.raises(ValueError, match="must be str"):
+            plugin._decode_envelope_bytes(bad_type, "binding")
+
+
+@pytest.mark.parametrize("encoding", ["b64", "hex"])
+def test_prepare_request_roundtrips_b64_and_legacy_hex_envelopes(monkeypatch, encoding):
+    """Decode prepare_request decodes binding and manifest across b64: and legacy hex."""
+    import base64
+
+    binding_raw = b"\x08\x01\x12\x07binding"
+    manifest_raw = b"\x08\x01\x12\x08manifest"
+
+    def _encode(data: bytes):
+        if encoding == "b64":
+            return "b64:" + base64.b64encode(data).decode("ascii")
+        return data.hex()
+
+    seen_binding = []
+    seen_manifest = []
+
+    class _BindingStub:
+        @classmethod
+        def FromString(cls, payload: bytes):
+            seen_binding.append(payload)
+            return SimpleNamespace(bootstrap=SimpleNamespace(room=42))
+
+    class _ManifestStub:
+        @classmethod
+        def FromString(cls, payload: bytes):
+            seen_manifest.append(payload)
+            return SimpleNamespace(unpadded_ids=[10, 151655, 20], images=[object()])
+
+    monkeypatch.setenv(plugin.ROLE_ENV, "decode")
+    monkeypatch.setattr(
+        plugin.native,
+        "_proto",
+        lambda: SimpleNamespace(InputBinding=_BindingStub, PreparedDecodeInput=_ManifestStub),
+    )
+    monkeypatch.setattr(plugin.native, "decode_input", lambda _m, require_mrope=True: "bound-mm")
+
+    envelope = {
+        "role": "decode",
+        "binding": _encode(binding_raw),
+        "manifest": _encode(manifest_raw),
+        "text_only": False,
+    }
+    recv_req = SimpleNamespace(
+        rid=f"decode-{encoding}",
+        mm_inputs=None,
+        need_wait_for_mm_inputs=False,
+        input_ids=[1],
+        input_text="ignored",
+        sampling_params=SimpleNamespace(custom_params={plugin.ENVELOPE: envelope}),
+    )
+    scheduler = SimpleNamespace(model_config=SimpleNamespace(model_is_mrope=True))
+
+    handled = []
+    plugin.prepare_request(lambda _s, req, **kw: handled.append((req, kw)), scheduler, recv_req)
+    assert len(handled) == 1 and "mm_input_error" not in handled[0][1]
+    assert seen_binding == [binding_raw]
+    assert seen_manifest == [manifest_raw]
+    assert recv_req.mm_inputs == "bound-mm"
+    assert recv_req.input_ids == [10, 151655, 20]
+    assert recv_req.input_text is None
