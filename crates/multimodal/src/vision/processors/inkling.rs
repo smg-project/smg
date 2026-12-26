@@ -23,6 +23,10 @@ const PAD_RAW_VALUE: f32 = -1.0 / 255.0;
 /// against huge decoded images; override via the `in_patch_limit` config key.
 pub(crate) const DEFAULT_INKLING_MAX_PATCHES: usize = 32_768;
 
+/// Minimum RGB8 byte length borrowed in place; below `buffer_pool::SMALLEST` (256 KiB) keep the
+/// plain `to_rgb8()` path.
+const BORROW_RGB_MIN_BYTES: usize = buffer_pool::SMALLEST;
+
 #[derive(Debug, Clone)]
 pub struct InklingImageProcessor {
     patch_size: usize,
@@ -220,16 +224,52 @@ impl InklingImageProcessor {
         move |raw, channel| (raw - norm.offset[channel]) / norm.divisor[channel]
     }
 
+    fn can_borrow_rgb8<'a>(&self, image: &'a DynamicImage) -> Option<(usize, usize, &'a [u8])> {
+        let DynamicImage::ImageRgb8(rgb) = image else {
+            return None;
+        };
+        let (width, height) = (rgb.width(), rgb.height());
+        if self.scaled_image_dimensions(width, height) != (width, height) {
+            return None;
+        }
+        let (w, h) = (width as usize, height as usize);
+        let bytes = w.checked_mul(h)?.checked_mul(3)?;
+        if bytes < BORROW_RGB_MIN_BYTES {
+            return None;
+        }
+        rgb.as_raw().get(..bytes).map(|raw| (w, h, raw))
+    }
+
     fn append_image_patches<E: Copy, C: PatchCells<E>>(
         &self,
         image: &DynamicImage,
         cells: &C,
         output: &mut Vec<E>,
     ) {
+        if let Some((width, height, raw)) = self.can_borrow_rgb8(image) {
+            #[cfg(test)]
+            tests::RGB_BORROW_CALLS.with(|c| c.set(c.get() + 1));
+            self.append_rgb_patches(width, height, raw, cells, output);
+            return;
+        }
         let rgb = self.prepare_rgb_image(image);
-        let width = rgb.width() as usize;
-        let height = rgb.height() as usize;
-        let raw = rgb.as_raw();
+        self.append_rgb_patches(
+            rgb.width() as usize,
+            rgb.height() as usize,
+            rgb.as_raw(),
+            cells,
+            output,
+        );
+    }
+
+    fn append_rgb_patches<E: Copy, C: PatchCells<E>>(
+        &self,
+        width: usize,
+        height: usize,
+        raw: &[u8],
+        cells: &C,
+        output: &mut Vec<E>,
+    ) {
         let (_, npw, _) = self.patch_grid(width, height);
         let (pixels, _) = raw.as_chunks::<3>();
         let pad_row = cells.padding(self.patch_size);
@@ -1114,5 +1154,125 @@ mod tests {
             float16,
             "a set mean and std, float16"
         );
+    }
+
+    thread_local! {
+        pub(super) static RGB_BORROW_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn borrow_rgb8_gates_threshold_rescale_formats_and_slack_tail() {
+        let take_borrows = || RGB_BORROW_CALLS.with(|c| c.replace(0));
+        let plain = InklingImageProcessor::new();
+
+        // Exact 3-byte RGB counts straddling 262,144 B (256 KiB) via 1D strip.
+        let strip_proc = InklingImageProcessor {
+            patch_size: 256,
+            temporal_patch_size: 1,
+            ..InklingImageProcessor::new()
+        };
+        for (w, want_borrow) in [(87_381_u32, 0_usize), (87_382, 1)] {
+            let image = crate::test_support::lcg_rgb_image(w, 1, w);
+            take_borrows();
+            let floats = strip_proc.preprocess(&[&image]).unwrap();
+            assert_eq!(take_borrows(), want_borrow, "{w}x1 preprocess");
+            let wire = strip_proc
+                .preprocess_wire(&[&image], EncoderDtype::BFloat16)
+                .unwrap()
+                .unwrap();
+            assert_eq!(take_borrows(), want_borrow, "{w}x1 bf16");
+            assert_eq!(
+                wire.encoder_input.write_as(EncoderDtype::BFloat16),
+                floats.encoder_input.write_as(EncoderDtype::BFloat16),
+                "{w}x1 bf16"
+            );
+        }
+
+        // 2D sizes below (196,608 B, 261,960 B) and above (262,848 B) 256 KiB across all wires.
+        for (w, h, want_borrow) in [(256_u32, 256_u32, 0_usize), (295, 296, 0), (296, 296, 1)] {
+            let image = crate::test_support::lcg_rgb_image(w, h, w.wrapping_mul(31) ^ h);
+            take_borrows();
+            let floats = plain.preprocess(&[&image]).unwrap();
+            assert_eq!(take_borrows(), want_borrow, "{w}x{h} preprocess");
+            for dtype in [
+                EncoderDtype::BFloat16,
+                EncoderDtype::Float16,
+                EncoderDtype::Float32,
+            ] {
+                let wire = plain.preprocess_wire(&[&image], dtype).unwrap().unwrap();
+                assert_eq!(take_borrows(), want_borrow, "{w}x{h} {dtype}");
+                assert_eq!(
+                    wire.encoder_input.write_as(dtype),
+                    floats.encoder_input.write_as(dtype),
+                    "{w}x{h} {dtype}"
+                );
+            }
+        }
+
+        // Rescaled images above 256 KiB must keep the resize path and never borrow.
+        let cfg = PreProcessorConfig::from_json(r#"{"rescale_image_frac": 0.5}"#).unwrap();
+        let rescaled = InklingImageProcessor::from_preprocessor_config(&cfg).unwrap();
+        let large = crate::test_support::lcg_rgb_image(320, 320, 77);
+        take_borrows();
+        let res_floats = rescaled.preprocess(&[&large]).unwrap();
+        assert_eq!(take_borrows(), 0, "rescaled preprocess");
+        assert_eq!(res_floats.item_sizes, vec![(160, 160)]);
+        let res_wire = rescaled
+            .preprocess_wire(&[&large], EncoderDtype::BFloat16)
+            .unwrap()
+            .unwrap();
+        assert_eq!(take_borrows(), 0, "rescaled wire");
+        assert_eq!(
+            res_wire.encoder_input.write_as(EncoderDtype::BFloat16),
+            res_floats.encoder_input.write_as(EncoderDtype::BFloat16)
+        );
+
+        // Non-RGB8 formats above 256 KiB keep the conversion path.
+        let rgba = DynamicImage::ImageRgba8(large.to_rgba8());
+        let luma = DynamicImage::ImageLuma8(large.to_luma8());
+        for (label, img) in [("rgba8", &rgba), ("luma8", &luma)] {
+            take_borrows();
+            let f = plain.preprocess(&[img]).unwrap();
+            let w = plain
+                .preprocess_wire(&[img], EncoderDtype::BFloat16)
+                .unwrap()
+                .unwrap();
+            assert_eq!(take_borrows(), 0, "{label}");
+            assert_eq!(
+                w.encoder_input.write_as(EncoderDtype::BFloat16),
+                f.encoder_input.write_as(EncoderDtype::BFloat16),
+                "{label}"
+            );
+        }
+
+        // Borrowed RGB8 with slack tail bytes stays intact, unrecycled, and reusable across calls.
+        static ISOLATED_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        let exact = crate::test_support::lcg_rgb_image(296, 296, 99);
+        let mut with_slack = exact.as_rgb8().unwrap().as_raw().clone();
+        with_slack.extend(std::iter::repeat_n(0xA5_u8, 128));
+        let slack_ptr = with_slack.as_ptr();
+        let slack_img = DynamicImage::ImageRgb8(RgbImage::from_raw(296, 296, with_slack).unwrap());
+        let want = plain
+            .preprocess_wire(&[&exact], EncoderDtype::BFloat16)
+            .unwrap()
+            .unwrap()
+            .encoder_input
+            .write_as(EncoderDtype::BFloat16);
+        buffer_pool::with_pool(&ISOLATED_POOL, || {
+            let _ = ISOLATED_POOL.trim_if_quiet() + ISOLATED_POOL.trim_if_quiet();
+            take_borrows();
+            for call in 0..2 {
+                let got = plain
+                    .preprocess_wire(&[&slack_img], EncoderDtype::BFloat16)
+                    .unwrap()
+                    .unwrap()
+                    .encoder_input
+                    .write_as(EncoderDtype::BFloat16);
+                assert_eq!(got, want, "slack borrow call {call}");
+            }
+            assert_eq!(take_borrows(), 2);
+            assert_eq!(slack_img.as_rgb8().unwrap().as_raw().as_ptr(), slack_ptr);
+            assert_eq!(ISOLATED_POOL.held(), 0);
+        });
     }
 }

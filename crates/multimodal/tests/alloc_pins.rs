@@ -1510,9 +1510,8 @@ fn gemma4_retried_malformed_clip_evicts_no_kept_kernels() {
     }
 }
 
-/// The Inkling processor's rescaled path walks the resized image where the resize left it:
-/// it allocates what the resize and the plain preprocess of the resized image allocate,
-/// less the one copy the plain path takes of an RGB8 image, three bytes a pixel.
+/// The Inkling processor's rescaled path walks the resized image where the resize left it,
+/// matching the resize plus the plain zero-copy borrow of the 640x480 RGB8 image.
 #[test]
 fn an_inkling_rescale_copies_no_resized_image() {
     use llm_multimodal::vision::processors::InklingImageProcessor;
@@ -1540,8 +1539,8 @@ fn an_inkling_rescale_copies_no_resized_image() {
             resize.calls + walk.calls - whole.calls,
             resize.bytes + walk.bytes - whole.bytes
         ),
-        (1, 3 * 640 * 480),
-        "the rescaled preprocess allocates no copy of the resized image"
+        (0, 0),
+        "neither the rescaled nor the plain path allocates a copy of the resized RGB8 image"
     );
 }
 
