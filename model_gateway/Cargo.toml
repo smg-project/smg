@@ -163,10 +163,6 @@ image = { version = "0.25.10", default-features = false }
 wasmtime = { workspace = true }
 tempfile = "3.27"
 
-[build-dependencies]
-chrono = { workspace = true, features = ["clock"] }
-toml = "1.1"
-
 [dev-dependencies]
 tokio-tungstenite = "0.29.0"
 # No dev-dependency may depend on `smg` (no self dependency, no `smg-test-harness`):
@@ -192,7 +188,7 @@ metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
 http-body-util = "0.1"
 portpicker = "0.1"
 lazy_static = "1.5"
-wasm-encoder = "0.263"
+wasm-encoder = "0.254"
 rsa = "0.10"
 validator = "0.20.0"
 tracing-test = "0.2"
