@@ -401,13 +401,6 @@ struct CachedSourceMeta {
     token_count: u32,
 }
 
-struct PreDecodeHit {
-    item_keys: Vec<String>,
-    grid_thw: Vec<[i64; 3]>,
-    token_counts: Vec<u32>,
-    embedding_tokens: u64,
-}
-
 struct PreDecodeCache {
     by_source: HashMap<[u8; 32], (CachedSourceMeta, u64)>,
     order: VecDeque<([u8; 32], u64)>,
@@ -427,29 +420,21 @@ impl PreDecodeCache {
         }
     }
 
-    /// Return cached item keys and layout metadata only when every item in the batch hits.
-    fn lookup_all(&self, source_keys: &[Option<[u8; 32]>]) -> Option<PreDecodeHit> {
-        if source_keys.is_empty() {
-            return None;
+    /// Partition `source_keys` into per-index cached hits and uncached miss indices in prompt order.
+    fn lookup_partial(
+        &self,
+        source_keys: &[Option<[u8; 32]>],
+    ) -> (Vec<(usize, CachedSourceMeta)>, Vec<usize>) {
+        let mut hits = Vec::new();
+        let mut miss_indices = Vec::new();
+        for (idx, maybe_key) in source_keys.iter().enumerate() {
+            if let Some((meta, _)) = maybe_key.and_then(|src| self.by_source.get(&src)) {
+                hits.push((idx, meta.clone()));
+            } else {
+                miss_indices.push(idx);
+            }
         }
-        let mut item_keys = Vec::with_capacity(source_keys.len());
-        let mut grid_thw = Vec::with_capacity(source_keys.len());
-        let mut token_counts = Vec::with_capacity(source_keys.len());
-        let mut embedding_tokens = 0u64;
-        for maybe_key in source_keys {
-            let src_key = (*maybe_key)?;
-            let (meta, _) = self.by_source.get(&src_key)?;
-            item_keys.push(meta.item_key_hex.clone());
-            grid_thw.push(meta.grid_thw);
-            token_counts.push(meta.token_count);
-            embedding_tokens = embedding_tokens.saturating_add(u64::from(meta.token_count));
-        }
-        Some(PreDecodeHit {
-            item_keys,
-            grid_thw,
-            token_counts,
-            embedding_tokens,
-        })
+        (hits, miss_indices)
     }
 
     fn insert(&mut self, source_key: [u8; 32], meta: CachedSourceMeta) {
@@ -1045,6 +1030,103 @@ impl EncoderRuntime {
         (receipt, timed_out_sent)
     }
 
+    /// Return whether Python confirmed release and requested a full-decode retry on cache eviction.
+    fn is_cache_miss_retry(receipt: &PendingReply, timed_out_sent: bool) -> bool {
+        !timed_out_sent
+            && receipt.as_ref().is_ok_and(|val| {
+                val.get("released").and_then(Value::as_bool) == Some(true)
+                    && val.get("cache_miss").and_then(Value::as_bool) == Some(true)
+            })
+    }
+
+    /// Evict keys named by Python on a `cache_miss` receipt, falling back to `fallback_keys`.
+    fn evict_cache_miss(&self, receipt: &PendingReply, fallback_keys: &[String]) {
+        if let Ok(ref val) = receipt {
+            if let Ok(mut cache) = self.pre_decode_cache.lock() {
+                if let Some(evicted) = val.get("cache_evicted").and_then(Value::as_array) {
+                    cache.evict_item_keys(evicted.iter().filter_map(Value::as_str));
+                } else {
+                    cache.evict_item_keys(fallback_keys.iter().map(String::as_str));
+                }
+            }
+        }
+    }
+
+    /// Flatten per-item `(grid_thw, token_count)` pairs across compact batches when counts match.
+    fn compact_item_metas(
+        batches: &[NativeBatchMeta],
+        expected: usize,
+    ) -> Option<Vec<([i64; 3], u32)>> {
+        let flat: Vec<([i64; 3], u32)> = batches
+            .iter()
+            .filter(|b| b.grid_thw.len() == b.placeholder_lengths.len())
+            .flat_map(|b| {
+                b.grid_thw
+                    .iter()
+                    .copied()
+                    .zip(b.placeholder_lengths.iter().copied())
+            })
+            .collect();
+        (flat.len() == expected).then_some(flat)
+    }
+
+    /// Acquire `self.cpu`, run `self.processor`, and validate deadline and cancellation before IPC.
+    async fn run_processor(
+        &self,
+        modality: EncoderModality,
+        items: Vec<EncoderMediaItem>,
+        memory: &Arc<EncoderMemory>,
+        release_control: bool,
+        cancelled: &mut watch::Receiver<bool>,
+        owner: &EncodeOwner,
+    ) -> Result<(EncoderArtifact, u64), Status> {
+        let cpu = tokio::select! {
+            biased;
+            () = wait_cancel(cancelled, owner.deadline) => {
+                return Err(if *owner.cancel.borrow() {
+                    Status::cancelled("encoder cancelled while waiting for CPU")
+                } else {
+                    Status::deadline_exceeded("encoder timed out waiting for CPU")
+                });
+            }
+            permit = self.cpu.clone().acquire_owned() => permit
+                .map_err(|_| Status::unavailable("encoder CPU supply closed"))?,
+        };
+        owner.running.store(true, Ordering::Release);
+        if *owner.cancel.borrow() {
+            return Err(Status::cancelled("encoder cancelled before preprocessing"));
+        }
+        if Instant::now() >= owner.deadline {
+            return Err(Status::deadline_exceeded(
+                "encoder expired before preprocessing",
+            ));
+        }
+        let artifact = (self.processor)(modality, items, memory.clone()).await;
+        if release_control {
+            self.release_queued_control(owner);
+        }
+        drop(cpu);
+        let artifact = artifact?;
+        let remaining_ms = u64::try_from(
+            owner
+                .deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX);
+        if *owner.cancel.borrow() {
+            return Err(Status::cancelled("encoder cancelled after preprocessing"));
+        }
+        if remaining_ms == 0 {
+            return Err(Status::deadline_exceeded(
+                "encoder expired after preprocessing",
+            ));
+        }
+        Ok((artifact, remaining_ms))
+    }
+
+    /// Execute one admitted encode request, serving all-hit or partial-hit pre-decode matches
+    /// when possible and falling back to full-request decoding on native cache race evictions.
     async fn execute(
         self: Arc<Self>,
         request: EncodeRequest,
@@ -1102,26 +1184,34 @@ impl EncoderRuntime {
 
         // If Python reports a race eviction (`cache_miss=true`), fall through to the normal decode
         // path under the same owner and permit.
-        let cached_hit = if can_pre_decode_cache {
+        let (hits, miss_indices) = if can_pre_decode_cache {
             self.pre_decode_cache
                 .lock()
                 .ok()
-                .and_then(|cache| cache.lookup_all(&source_keys))
+                .map(|cache| cache.lookup_partial(&source_keys))
+                .unwrap_or_default()
         } else {
-            None
+            (Vec::new(), Vec::new())
         };
-        if let Some(PreDecodeHit {
-            item_keys: hit_keys,
-            grid_thw: hit_grids,
-            token_counts: hit_counts,
-            embedding_tokens: hit_tokens,
-        }) = cached_hit
-        {
+        if !hits.is_empty() && miss_indices.is_empty() {
+            let mut hit_keys = Vec::with_capacity(hits.len());
+            let mut hit_grids = Vec::with_capacity(hits.len());
+            let mut hit_counts = Vec::with_capacity(hits.len());
+            let mut hit_tokens = 0u64;
+            for (_, meta) in hits {
+                hit_tokens = hit_tokens.saturating_add(u64::from(meta.token_count));
+                hit_keys.push(meta.item_key_hex);
+                hit_grids.push(meta.grid_thw);
+                hit_counts.push(meta.token_count);
+            }
             owner.running.store(true, Ordering::Release);
-            let remaining_ms = owner
-                .deadline
-                .saturating_duration_since(Instant::now())
-                .as_millis() as u64;
+            let remaining_ms = u64::try_from(
+                owner
+                    .deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis(),
+            )
+            .unwrap_or(u64::MAX);
             if *owner.cancel.borrow() || remaining_ms == 0 {
                 drop(permit);
                 let status = if *owner.cancel.borrow() {
@@ -1158,21 +1248,8 @@ impl EncoderRuntime {
                     &owner,
                 )
                 .await;
-            let is_cache_miss_retry = !timed_out_sent
-                && receipt.as_ref().is_ok_and(|val| {
-                    val.get("released").and_then(Value::as_bool) == Some(true)
-                        && val.get("cache_miss").and_then(Value::as_bool) == Some(true)
-                });
-            if is_cache_miss_retry {
-                if let Ok(ref val) = receipt {
-                    if let Ok(mut cache) = self.pre_decode_cache.lock() {
-                        if let Some(evicted) = val.get("cache_evicted").and_then(Value::as_array) {
-                            cache.evict_item_keys(evicted.iter().filter_map(Value::as_str));
-                        } else {
-                            cache.evict_item_keys(hit_keys.iter().map(String::as_str));
-                        }
-                    }
-                }
+            if Self::is_cache_miss_retry(&receipt, timed_out_sent) {
+                self.evict_cache_miss(&receipt, &hit_keys);
                 if *owner.cancel.borrow() || Instant::now() >= owner.deadline {
                     drop(permit);
                     let status = if *owner.cancel.borrow() {
@@ -1192,51 +1269,133 @@ impl EncoderRuntime {
                 self.finish_execute(&rid, permit, &owner, receipt, timed_out_sent);
                 return;
             }
+        } else if !hits.is_empty() && !miss_indices.is_empty() {
+            let miss_items: Vec<EncoderMediaItem> =
+                miss_indices.iter().map(|&idx| items[idx].clone()).collect();
+            let miss_memory = self.cpu_memory();
+            let (miss_artifact, remaining_ms) = match self
+                .run_processor(
+                    modality,
+                    miss_items,
+                    &miss_memory,
+                    false,
+                    &mut cancelled,
+                    &owner,
+                )
+                .await
+            {
+                Ok(ready) => ready,
+                Err(error) => {
+                    drop(miss_memory);
+                    drop(permit);
+                    self.fail_before_execute(&rid, &owner, error);
+                    return;
+                }
+            };
+            match miss_artifact.payload {
+                EncoderPayload::Compact {
+                    batches,
+                    shm_name,
+                    shm_nbytes,
+                    shm_guard,
+                    inline_pixels,
+                } if !batches.is_empty() => {
+                    if let Some(miss_metas) = Self::compact_item_metas(&batches, miss_indices.len())
+                    {
+                        let mut hit_indices = Vec::with_capacity(hits.len());
+                        let mut hit_keys = Vec::with_capacity(hits.len());
+                        let mut hit_grids = Vec::with_capacity(hits.len());
+                        let mut hit_counts = Vec::with_capacity(hits.len());
+                        let mut hit_tokens = 0u64;
+                        let mut full_metas = vec![([0i64; 3], 0u32); item_count];
+                        for (idx, meta) in hits {
+                            full_metas[idx] = (meta.grid_thw, meta.token_count);
+                            hit_tokens = hit_tokens.saturating_add(u64::from(meta.token_count));
+                            hit_indices.push(idx);
+                            hit_keys.push(meta.item_key_hex);
+                            hit_grids.push(meta.grid_thw);
+                            hit_counts.push(meta.token_count);
+                        }
+                        for (&idx, &meta) in miss_indices.iter().zip(&miss_metas) {
+                            full_metas[idx] = meta;
+                        }
+                        let total_tokens =
+                            hit_tokens.saturating_add(miss_artifact.embedding_tokens);
+                        let (receipt, timed_out_sent) = self
+                            .send_and_await_execute(
+                                &rid,
+                                serde_json::json!({
+                                    "operation": "execute",
+                                    "rid": rid,
+                                    "prefill_host": prefill_host,
+                                    "remaining_ms": remaining_ms,
+                                    "image_count": item_count,
+                                    "item_count": item_count,
+                                    "modality": modality.as_str(),
+                                    "num_parts": num_parts,
+                                    "part_idx": part_idx,
+                                    "embedding_tokens": total_tokens,
+                                    "artifact_v2": {
+                                        "kind": "partial_cache_hit",
+                                        "hit_indices": hit_indices,
+                                        "item_keys": hit_keys,
+                                        "grid_thw": hit_grids,
+                                        "token_counts": hit_counts,
+                                        "miss_indices": miss_indices,
+                                        "shm_name": shm_name,
+                                        "shm_nbytes": shm_nbytes,
+                                        "batches": batches,
+                                    },
+                                }),
+                                inline_pixels,
+                                &mut cancelled,
+                                &owner,
+                            )
+                            .await;
+                        if Self::is_cache_miss_retry(&receipt, timed_out_sent) {
+                            drop(shm_guard);
+                            drop(miss_memory);
+                            self.evict_cache_miss(&receipt, &hit_keys);
+                            if *owner.cancel.borrow() || Instant::now() >= owner.deadline {
+                                drop(permit);
+                                let status = if *owner.cancel.borrow() {
+                                    Status::cancelled("encoder cancelled after cache miss")
+                                } else {
+                                    Status::deadline_exceeded("encoder expired after cache miss")
+                                };
+                                self.fail_before_execute(&rid, &owner, status);
+                                return;
+                            }
+                        } else {
+                            if let Ok(ref val) = receipt {
+                                if val.get("released").and_then(Value::as_bool) == Some(true) {
+                                    self.apply_cache_feedback(val, &source_keys, Some(&full_metas));
+                                }
+                            }
+                            drop(shm_guard);
+                            if !Self::safely_released(&receipt) {
+                                miss_memory.forget();
+                            }
+                            drop(miss_memory);
+                            self.finish_execute(&rid, permit, &owner, receipt, timed_out_sent);
+                            return;
+                        }
+                    } else {
+                        drop(shm_guard);
+                        drop(miss_memory);
+                    }
+                }
+                EncoderPayload::LegacyProto(_) | EncoderPayload::Compact { .. } => {
+                    drop(miss_memory);
+                }
+            }
         }
 
         let memory = self.cpu_memory();
-        let prepared = async {
-            let cpu = tokio::select! {
-                biased;
-                () = wait_cancel(&mut cancelled, owner.deadline) => {
-                    return Err(if *owner.cancel.borrow() {
-                        Status::cancelled("encoder cancelled while waiting for CPU")
-                    } else {
-                        Status::deadline_exceeded("encoder timed out waiting for CPU")
-                    });
-                }
-                permit = self.cpu.clone().acquire_owned() => permit
-                    .map_err(|_| Status::unavailable("encoder CPU supply closed"))?,
-            };
-            owner.running.store(true, Ordering::Release);
-            if *owner.cancel.borrow() {
-                return Err(Status::cancelled("encoder cancelled before preprocessing"));
-            }
-            if Instant::now() >= owner.deadline {
-                return Err(Status::deadline_exceeded(
-                    "encoder expired before preprocessing",
-                ));
-            }
-            let artifact = (self.processor)(modality, items, memory.clone()).await;
-            self.release_queued_control(&owner);
-            drop(cpu);
-            let artifact = artifact?;
-            let remaining_ms = owner
-                .deadline
-                .saturating_duration_since(Instant::now())
-                .as_millis() as u64;
-            if *owner.cancel.borrow() {
-                return Err(Status::cancelled("encoder cancelled after preprocessing"));
-            }
-            if remaining_ms == 0 {
-                return Err(Status::deadline_exceeded(
-                    "encoder expired after preprocessing",
-                ));
-            }
-            Ok((artifact, remaining_ms))
-        }
-        .await;
-        let (artifact, remaining_ms) = match prepared {
+        let (artifact, remaining_ms) = match self
+            .run_processor(modality, items, &memory, true, &mut cancelled, &owner)
+            .await
+        {
             Ok(ready) => ready,
             Err(error) => {
                 drop(memory);
@@ -1267,21 +1426,9 @@ impl EncoderRuntime {
                 shm_guard,
                 inline_pixels,
             } => {
-                let metas = if can_pre_decode_cache {
-                    let flat: Vec<([i64; 3], u32)> = batches
-                        .iter()
-                        .filter(|b| b.grid_thw.len() == b.placeholder_lengths.len())
-                        .flat_map(|b| {
-                            b.grid_thw
-                                .iter()
-                                .copied()
-                                .zip(b.placeholder_lengths.iter().copied())
-                        })
-                        .collect();
-                    (flat.len() == item_count).then_some(flat)
-                } else {
-                    None
-                };
+                let metas = can_pre_decode_cache
+                    .then(|| Self::compact_item_metas(&batches, item_count))
+                    .flatten();
                 if let Some(fields) = command.as_object_mut() {
                     fields.insert(
                         "artifact_v2".into(),

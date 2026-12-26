@@ -4555,3 +4555,551 @@ def test_deepseek_v41_real_sglang_config_and_mm_encoder_build_items():
     assert built_subset[0].model_specific_data == {"n_vit_h": 39, "n_vit_w": 39}
     if hasattr(built_subset[0], "processor_fingerprint"):
         assert built_subset[0].processor_fingerprint == fake_encoder.cache_namespace
+
+
+def _install_mini_torch_if_absent(monkeypatch):
+    """Install a lightweight torch stand-in when PyTorch is absent so bridge tests always run."""
+    try:
+        import torch  # noqa: F401
+    except ModuleNotFoundError:
+        pass
+    else:
+        return None
+
+    class _MiniTensor:
+        def __init__(self, data, dtype, shape):
+            self.data = data
+            self.dtype = dtype
+            self.shape = tuple(shape)
+            self.ndim = len(self.shape)
+
+        def __len__(self):
+            return self.shape[0] if self.shape else 0
+
+        def reshape(self, shape):
+            return _MiniTensor(self.data, self.dtype, shape)
+
+        def tolist(self):
+            return list(self.data)
+
+        def __getitem__(self, slc):
+            if isinstance(slc, slice):
+                start, stop, _ = slc.indices(self.shape[0])
+                return _MiniTensor(
+                    self.data[start:stop], self.dtype, (stop - start, *self.shape[1:])
+                )
+            return self.data[slc]
+
+    def _frombuffer(buf, *, dtype, count, offset=0):
+        width = {"float32": 4, "float16": 2, "bfloat16": 2, "int64": 8}[dtype]
+        return _MiniTensor(bytes(buf[offset : offset + count * width]), dtype, (count,))
+
+    def _tensor(rows, *, dtype):
+        shape = (len(rows), len(rows[0])) if rows else (0,)
+        return _MiniTensor(list(rows), dtype, shape)
+
+    def _cat(tensors, dim=0):
+        assert dim == 0
+        first = tensors[0]
+        if isinstance(first.data, (bytes, bytearray)):
+            joined = b"".join(t.data for t in tensors)
+            return _MiniTensor(
+                joined, first.dtype, (sum(t.shape[0] for t in tensors), *first.shape[1:])
+            )
+        joined = [row for t in tensors for row in t.data]
+        return _MiniTensor(joined, first.dtype, (len(joined), *first.shape[1:]))
+
+    fake = SimpleNamespace(
+        float32="float32",
+        float16="float16",
+        bfloat16="bfloat16",
+        int64="int64",
+        frombuffer=_frombuffer,
+        tensor=_tensor,
+        cat=_cat,
+        empty=lambda shape, dtype="bfloat16": _MiniTensor(b"", dtype, shape),
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake)
+    return fake
+
+
+def test_partial_cache_hit_materialize_interleaves_hits_and_misses_and_fuses_batches(monkeypatch):
+    """RustPreprocessorBridge interleaves partial_cache_hit slots in order across standard and V4.1."""
+    _install_mini_torch_if_absent(monkeypatch)
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.disaggregation.encoder.preprocessor",
+        SimpleNamespace(EncoderPreprocessResult=SimpleNamespace),
+    )
+
+    ns = epd_encoder._build_stable_identity_namespace(
+        SimpleNamespace(model_type="qwen3_vl", _embedding_dtype="bfloat16"), "smg-image-grid-v1"
+    )
+    key0 = epd_encoder._derive_item_key_from_rust_hash(ns, "IMAGE", "11" * 32, [1, 2, 2])
+    key2 = epd_encoder._derive_item_key_from_rust_hash(ns, "IMAGE", "33" * 32, [1, 4, 4])
+    key_miss1 = epd_encoder._derive_item_key_from_rust_hash(ns, "IMAGE", "22" * 32, [1, 2, 4])
+    key_miss3 = epd_encoder._derive_item_key_from_rust_hash(ns, "IMAGE", "44" * 32, [1, 6, 6])
+    key_solo_hit = epd_encoder._derive_item_key_from_rust_hash(ns, "IMAGE", "55" * 32, [1, 2, 2])
+    key_solo_miss = epd_encoder._derive_item_key_from_rust_hash(ns, "IMAGE", "66" * 32, [1, 2, 2])
+
+    emb0, emb2, emb_solo = object(), object(), object()
+    miss_px1 = struct.pack("8f", *[1.0] * 8)
+    miss_px3 = struct.pack("36f", *[3.0] * 36)
+    solo_px = struct.pack("4f", *[5.0] * 4)
+
+    partial_req = {
+        "req_id": "r-partial",
+        "mm_items": [
+            {
+                epd_encoder.ARTIFACT_V2_KEY: {
+                    "kind": "partial_cache_hit",
+                    "hit_indices": [0, 2],
+                    "miss_indices": [1, 3],
+                    "item_keys": [key0.hex(), key2.hex()],
+                    "grid_thw": [[1, 2, 2], [1, 4, 4]],
+                    "token_counts": [4, 16],
+                    "pinned_embeddings": [emb0, emb2],
+                    "shm_name": None,
+                    "shm_nbytes": 0,
+                    "inline_pixels": miss_px1 + miss_px3,
+                    "batches": [
+                        {
+                            "pixel_dtype": "float32",
+                            "pixel_shape": [8, 1],
+                            "pixel_offset": 0,
+                            "pixel_nbytes": len(miss_px1),
+                            "grid_thw": [[1, 2, 4]],
+                            "placeholder_lengths": [8],
+                            "item_hashes": ["22" * 32],
+                        },
+                        {
+                            "pixel_dtype": "float32",
+                            "pixel_shape": [36, 1],
+                            "pixel_offset": len(miss_px1),
+                            "pixel_nbytes": len(miss_px3),
+                            "grid_thw": [[1, 6, 6]],
+                            "placeholder_lengths": [36],
+                            "item_hashes": ["44" * 32],
+                        },
+                    ],
+                }
+            },
+            None,
+            None,
+            None,
+        ],
+    }
+
+    sink = {}
+    bridge = epd_encoder.RustPreprocessorBridge(
+        None, 1024 * 1024, stable_identity_ns=ns, identity_sink=sink, tp_size=1
+    )
+    res, items_per_req = bridge._materialize_batch([partial_req], SimpleNamespace(name="IMAGE"))
+    assert items_per_req == [4]
+    assert res.grid_thw.tolist() == [[1, 2, 2], [1, 2, 4], [1, 4, 4], [1, 6, 6]]
+    assert res.token_counts == [4, 8, 16, 36]
+    assert res._smg_pinned_embeddings == [emb0, None, emb2, None]
+    assert res._smg_pixel_item_indices == [1, 3]
+    assert res._smg_item_keys == [key0, key_miss1, key2, key_miss3]
+    assert sink["r-partial"] == [k.hex() for k in (key0, key_miss1, key2, key_miss3)]
+    assert res.mm_inputs["pixel_values"].shape == (44, 1)
+
+    # Fuse [cache_hit(1), partial_cache_hit(4), compact(1)] in one batch.
+    hit_req = {
+        "req_id": "r-hit",
+        "mm_items": [
+            {
+                epd_encoder.ARTIFACT_V2_KEY: {
+                    "kind": "cache_hit",
+                    "item_keys": [key_solo_hit.hex()],
+                    "grid_thw": [[1, 2, 2]],
+                    "token_counts": [4],
+                    "pinned_embeddings": [emb_solo],
+                }
+            }
+        ],
+    }
+    compact_req = {
+        "req_id": "r-compact",
+        "mm_items": [
+            {
+                epd_encoder.ARTIFACT_V2_KEY: {
+                    "kind": "compact",
+                    "shm_name": None,
+                    "shm_nbytes": 0,
+                    "inline_pixels": solo_px,
+                    "batches": [
+                        {
+                            "pixel_dtype": "float32",
+                            "pixel_shape": [4, 1],
+                            "pixel_offset": 0,
+                            "pixel_nbytes": len(solo_px),
+                            "grid_thw": [[1, 2, 2]],
+                            "placeholder_lengths": [4],
+                            "item_hashes": ["66" * 32],
+                        }
+                    ],
+                }
+            }
+        ],
+    }
+    fused, fused_counts = bridge._materialize_batch(
+        [hit_req, partial_req, compact_req], SimpleNamespace(name="IMAGE")
+    )
+    assert fused_counts == [1, 4, 1]
+    assert fused._smg_pinned_embeddings == [emb_solo, emb0, None, emb2, None, None]
+    assert fused._smg_pixel_item_indices == [2, 4, 5]
+    assert fused._smg_item_keys == [
+        key_solo_hit,
+        key0,
+        key_miss1,
+        key2,
+        key_miss3,
+        key_solo_miss,
+    ]
+    assert fused.mm_inputs["pixel_values"].shape == (48, 1)
+
+    # DeepSeek-V4.1 partial_cache_hit builds `_smg_pixel_mm_items` only for misses.
+    FakeOutput, _ = _install_fake_v41_sglang_modules(monkeypatch)
+    v41_bridge = epd_encoder.RustPreprocessorBridge(
+        None,
+        64 * 1024 * 1024,
+        model_type="deepseek_v41",
+        v41_vision=(2, 3),
+        item_cache_enabled=True,
+    )
+    v41_miss_bytes = b"\x00" * (24 * 3 * 2 * 2 * 4)
+    v41_partial = {
+        "req_id": "v41-partial",
+        "mm_items": [
+            {
+                epd_encoder.ARTIFACT_V2_KEY: {
+                    "kind": "partial_cache_hit",
+                    "hit_indices": [0, 2],
+                    "miss_indices": [1],
+                    "item_keys": ["11" * 32, "33" * 32],
+                    "grid_thw": [[1, 3, 3], [1, 3, 3]],
+                    "token_counts": [4, 4],
+                    "pinned_embeddings": [emb0, emb2],
+                    "shm_name": None,
+                    "shm_nbytes": 0,
+                    "inline_pixels": v41_miss_bytes,
+                    "batches": [
+                        {
+                            "pixel_dtype": "float32",
+                            "pixel_shape": [24, 3, 2, 2],
+                            "pixel_offset": 0,
+                            "pixel_nbytes": len(v41_miss_bytes),
+                            "grid_thw": [[1, 4, 6]],
+                            "placeholder_lengths": [8],
+                            "item_hashes": ["22" * 32],
+                        }
+                    ],
+                }
+            },
+            None,
+            None,
+        ],
+    }
+    v41_res, v41_counts = v41_bridge._materialize_batch(
+        [v41_partial], SimpleNamespace(name="IMAGE")
+    )
+    assert v41_counts == [3]
+    assert type(v41_res.mm_inputs) is dict
+    assert v41_res._smg_v41_output_cls is FakeOutput
+    assert v41_res._smg_pixel_item_indices == [1]
+    assert v41_res._smg_pinned_embeddings == [emb0, None, emb2]
+    assert len(v41_res._smg_pixel_mm_items) == 1
+    assert v41_res._smg_pixel_mm_items[0].model_specific_data == {"n_vit_h": 4, "n_vit_w": 6}
+
+    # Invalid partial_cache_hit layouts are rejected explicitly.
+    with pytest.raises(ValueError, match="images only"):
+        bridge._materialize_batch([partial_req], SimpleNamespace(name="VIDEO"))
+    for bad_patch in (
+        {"hit_indices": [0, 1], "miss_indices": [1, 3]},
+        {"hit_indices": [2, 0], "miss_indices": [1, 3]},
+        {"hit_indices": [], "miss_indices": [0, 1, 2, 3]},
+        {"token_counts": [4, 0]},
+    ):
+        bad_art = {**partial_req["mm_items"][0][epd_encoder.ARTIFACT_V2_KEY], **bad_patch}
+        bad_req = {
+            "req_id": "r-bad",
+            "mm_items": [{epd_encoder.ARTIFACT_V2_KEY: bad_art}, None, None, None],
+        }
+        with pytest.raises(ValueError, match="partial_cache_hit"):
+            bridge._materialize_batch([bad_req], SimpleNamespace(name="IMAGE"))
+
+
+@pytest.mark.asyncio
+async def test_native_encoder_partial_cache_hit_pins_and_unlinks_shm_on_eviction(monkeypatch):
+    """NativeEncoder.execute pins hits for partial_cache_hit and unlinks SHM on race eviction."""
+    monkeypatch.setenv("SMG_SGLANG_ENCODER_ITEM_CACHE_MB", "4")
+    dispatched = []
+    unlinked = []
+    reserved = []
+    monkeypatch.setattr(epd_encoder, "_unlink_shm_best_effort", lambda name: unlinked.append(name))
+
+    async def fake_execute_pipeline(encoder, submitter, native, **_kw):
+        dispatched.append(dict(native["mm_items"][0][epd_encoder.ARTIFACT_V2_KEY]))
+
+    server_mod = SimpleNamespace(
+        meta_registry=SimpleNamespace(publish=lambda *a, **kw: asyncio.sleep(0))
+    )
+    runtime_mod = SimpleNamespace(execute_encode_pipeline=fake_execute_pipeline)
+    for name, mod in [
+        ("sglang", SimpleNamespace()),
+        ("sglang.srt", SimpleNamespace()),
+        ("sglang.srt.disaggregation", SimpleNamespace()),
+        (
+            "sglang.srt.disaggregation.encoder",
+            SimpleNamespace(server=server_mod, runtime=runtime_mod),
+        ),
+        ("sglang.srt.disaggregation.encoder.server", server_mod),
+        ("sglang.srt.disaggregation.encoder.runtime", runtime_mod),
+        ("sglang.srt.managers", SimpleNamespace()),
+        (
+            "sglang.srt.managers.req_types",
+            SimpleNamespace(Modality=SimpleNamespace(IMAGE="img", VIDEO="vid")),
+        ),
+    ]:
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    class _FakeTensor:
+        def __init__(self, nbytes):
+            self.nbytes = nbytes
+            self.is_cuda = False
+            self.device = SimpleNamespace(type="cpu")
+
+        def numel(self):
+            return self.nbytes
+
+        def element_size(self):
+            return 1
+
+    class _FakeEncoderCache(_FakeEncoder):
+        tp_size = 1
+        transfer_backend = "zmq"
+        _embedding_dims = {"img": 4}
+        _element_size = 2
+
+        def __init__(self):
+            super().__init__()
+            self._smg_item_cache = epd_encoder.PerItemEmbeddingCache(4 * 1024 * 1024)
+            self._smg_req_item_identities = {}
+
+    enc = _FakeEncoderCache()
+    key0 = b"\x11" * 32
+    key2 = b"\x33" * 32
+    emb0 = _FakeTensor(32)
+    emb2 = _FakeTensor(64)
+    enc._smg_item_cache.put(key0, emb0)
+    enc._smg_item_cache.put(key2, emb2)
+
+    owner = epd_encoder.NativeEncoder(
+        {"max_receivers": 2},
+        SimpleNamespace(encoder=enc, scheduler=SimpleNamespace()),
+        reserve_cpu=lambda n: reserved.append(n) or object(),
+    )
+
+    # 1. All hit keys present: pins both embeddings, reserves host bytes, attaches inline pixels.
+    receipt = await owner.execute(
+        {
+            "rid": "r-partial-ok",
+            "prefill_host": "10.0.0.1",
+            "remaining_ms": 5000,
+            "embedding_tokens": 12,
+            "item_count": 3,
+            "modality": "image",
+            "artifact_v2": {
+                "kind": "partial_cache_hit",
+                "hit_indices": [0, 2],
+                "miss_indices": [1],
+                "item_keys": [key0.hex(), key2.hex()],
+                "grid_thw": [[1, 2, 2], [1, 2, 2]],
+                "token_counts": [4, 4],
+                "shm_name": None,
+                "shm_nbytes": 0,
+                "batches": [{"grid_thw": [[1, 2, 2]]}],
+            },
+        },
+        b"miss-pixels",
+    )
+    assert receipt["released"] is True
+    assert receipt["error"] is None
+    assert len(dispatched) == 1
+    art_sent = dispatched[0]
+    assert art_sent["pinned_embeddings"] == [emb0, emb2]
+    assert art_sent["inline_pixels"] == b"miss-pixels"
+    assert reserved and reserved[0] >= 32 + 64
+
+    # 2. Race eviction of one hit key: returns cache_miss without running pipeline and unlinks SHM.
+    missing_hex = "99" * 32
+    miss_receipt = await owner.execute(
+        {
+            "rid": "r-partial-evicted",
+            "prefill_host": "10.0.0.1",
+            "remaining_ms": 5000,
+            "embedding_tokens": 12,
+            "item_count": 3,
+            "modality": "image",
+            "artifact_v2": {
+                "kind": "partial_cache_hit",
+                "hit_indices": [0, 2],
+                "miss_indices": [1],
+                "item_keys": [key0.hex(), missing_hex],
+                "grid_thw": [[1, 2, 2], [1, 2, 2]],
+                "token_counts": [4, 4],
+                "shm_name": "smg-epd-evicted-miss",
+                "shm_nbytes": 16,
+                "batches": [{"grid_thw": [[1, 2, 2]]}],
+            },
+        },
+        b"",
+    )
+    assert miss_receipt["released"] is True
+    assert miss_receipt["cache_miss"] is True
+    assert missing_hex in miss_receipt["cache_evicted"]
+    assert len(dispatched) == 1, "pipeline must not execute on partial_cache_hit race eviction"
+    assert "r-partial-evicted" not in owner.entries
+    assert unlinked == ["smg-epd-evicted-miss"]
+
+    # 3. Non-image modality or malformed indices reject before entry registration and unlink SHM.
+    with pytest.raises(epd_encoder.Rejected) as exc_info:
+        await owner.execute(
+            {
+                "rid": "r-partial-video",
+                "prefill_host": "10.0.0.1",
+                "remaining_ms": 5000,
+                "embedding_tokens": 12,
+                "item_count": 2,
+                "modality": "video",
+                "artifact_v2": {
+                    "kind": "partial_cache_hit",
+                    "hit_indices": [0],
+                    "miss_indices": [1],
+                    "item_keys": [key0.hex()],
+                    "grid_thw": [[1, 2, 2]],
+                    "token_counts": [4],
+                    "shm_name": "smg-epd-bad-video",
+                    "shm_nbytes": 16,
+                    "batches": [{"grid_thw": [[1, 2, 2]]}],
+                },
+            },
+            b"",
+        )
+    assert exc_info.value.code == epd_encoder.grpc.StatusCode.INVALID_ARGUMENT
+    assert "smg-epd-bad-video" in unlinked
+
+
+@pytest.mark.asyncio
+async def test_partial_cache_hit_end_to_end_cached_direct_embedding(monkeypatch):
+    """partial_cache_hit runs ViT only for misses, preserves order, and populates cache."""
+    torch = pytest.importorskip("torch")
+    monkeypatch.setenv("SMG_SGLANG_ENCODER_ITEM_CACHE_MB", "4")
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.disaggregation.encoder.preprocessor",
+        SimpleNamespace(EncoderPreprocessResult=SimpleNamespace),
+    )
+
+    ns = epd_encoder._build_stable_identity_namespace(
+        SimpleNamespace(model_type="qwen3_vl", _embedding_dtype="bfloat16"), "smg-image-grid-v1"
+    )
+    forward_indices = []
+
+    class FakeEncoder(_FakeEncoder):
+        tp_size = 1
+        _has_native_item_cache = True
+        _embedding_dims = {"img": 4}
+
+        def __init__(self):
+            super().__init__()
+            self._smg_item_cache = epd_encoder.PerItemEmbeddingCache(4 * 1024 * 1024)
+            self.preprocessor = SimpleNamespace(
+                get_num_patches=lambda row, _mod: int(row[0]) * int(row[1]) * int(row[2])
+            )
+
+        def _build_model_mm_items(self, mm_feature, preprocess_result, indices, modality):
+            grid = preprocess_result.grid_thw
+            offsets = [0]
+            cur = 0
+            for row in grid.tolist():
+                cur += self.preprocessor.get_num_patches(row, modality)
+                offsets.append(cur)
+            return [(idx, mm_feature[offsets[idx] : offsets[idx + 1]]) for idx in indices]
+
+    enc = FakeEncoder()
+    key0 = epd_encoder._derive_item_key_from_rust_hash(ns, "IMAGE", "11" * 32, [1, 2, 2])
+    key2 = epd_encoder._derive_item_key_from_rust_hash(ns, "IMAGE", "33" * 32, [1, 2, 2])
+    emb0 = torch.full((1, 4), 10.0)
+    emb2 = torch.full((1, 4), 30.0)
+    enc._smg_item_cache.put(key0, emb0)
+    enc._smg_item_cache.put(key2, emb2)
+
+    bytes_m1 = struct.pack("4f", 1.0, 2.0, 3.0, 4.0)
+    bytes_m3 = struct.pack("4f", 5.0, 5.0, 5.0, 5.0)
+    req = {
+        "req_id": "r-partial-e2e",
+        "mm_items": [
+            {
+                epd_encoder.ARTIFACT_V2_KEY: {
+                    "kind": "partial_cache_hit",
+                    "hit_indices": [0, 2],
+                    "miss_indices": [1, 3],
+                    "item_keys": [key0.hex(), key2.hex()],
+                    "grid_thw": [[1, 2, 2], [1, 2, 2]],
+                    "token_counts": [1, 1],
+                    "pinned_embeddings": [emb0, emb2],
+                    "shm_name": None,
+                    "shm_nbytes": 0,
+                    "inline_pixels": bytes_m1 + bytes_m3,
+                    "batches": [
+                        {
+                            "pixel_dtype": "float32",
+                            "pixel_shape": [8, 1],
+                            "pixel_offset": 0,
+                            "pixel_nbytes": len(bytes_m1) + len(bytes_m3),
+                            "grid_thw": [[1, 2, 2], [1, 2, 2]],
+                            "placeholder_lengths": [1, 1],
+                            "item_hashes": ["22" * 32, "44" * 32],
+                        }
+                    ],
+                }
+            },
+            None,
+            None,
+            None,
+        ],
+    }
+
+    bridge = epd_encoder.RustPreprocessorBridge(
+        enc.preprocessor, 4096, stable_identity_ns=ns, tp_size=1
+    )
+    preproc, items_per_req = bridge._materialize_batch([req], SimpleNamespace(name="IMAGE"))
+    assert items_per_req == [4]
+
+    def get_feature_fn(mm_items):
+        forward_indices.append([idx for idx, _ in mm_items])
+        return torch.cat(
+            [feat.sum(dim=0, keepdim=True).expand(1, 4).clone() for _, feat in mm_items]
+        )
+
+    async def fallback(*_a, **_kw):
+        raise AssertionError("original must not run on partial_cache_hit")
+
+    ctx = SimpleNamespace(
+        is_health_check=False,
+        modality=SimpleNamespace(name="IMAGE"),
+        num_items=4,
+        mm_feature=preproc.mm_inputs["pixel_values"],
+        preprocess_result=preproc,
+        get_feature_fn=get_feature_fn,
+    )
+    out = await epd_encoder.cached_compute_direct_embedding(fallback, enc, ctx, keep_on_gpu=False)
+    assert forward_indices == [[0, 1]], "ViT must execute only on the two remapped miss items"
+    assert torch.equal(out[0:1], torch.full((1, 4), 10.0))
+    assert torch.equal(out[1:2], torch.full((1, 4), 10.0))
+    assert torch.equal(out[2:3], torch.full((1, 4), 30.0))
+    assert torch.equal(out[3:4], torch.full((1, 4), 20.0))
+    assert enc._smg_item_cache.contains(preproc._smg_item_keys[1])
+    assert enc._smg_item_cache.contains(preproc._smg_item_keys[3])
