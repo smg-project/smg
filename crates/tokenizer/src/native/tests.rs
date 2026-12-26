@@ -3026,7 +3026,7 @@ fn fast_added_bounds_speculative_work_on_interleaved_long_candidates() {
     use super::fast_added::FastState;
 
     // 1. Interleaved Closed long-token false starts reset consecutive misses on `ab`, but
-    // cumulative failed work triggers handover with total hashed bytes <= 3 * len (K = 3).
+    // cumulative failed work triggers handover with total touched bytes <= 3 * len.
     let long_closed = format!("<{}>", "q".repeat(60_000));
     let closed_tokens = vec![
         Added::plain("<a>".into(), 1),
@@ -3044,9 +3044,9 @@ fn fast_added_bounds_speculative_work_on_interleaved_long_candidates() {
     assert!(state.handed_over);
     assert!(state.failed_work_bytes <= 2 * closed_input.len());
     assert!(
-        state.failed_work_bytes + matched_bytes <= 3 * closed_input.len(),
-        "hashed {} bytes for {} input bytes",
-        state.failed_work_bytes + matched_bytes,
+        state.failed_work_bytes + 2 * matched_bytes <= 3 * closed_input.len(),
+        "touched {} bytes for {} input bytes",
+        state.failed_work_bytes + 2 * matched_bytes,
         closed_input.len()
     );
     let got: Vec<_> = closed_added.matches(&closed_input).collect();
@@ -3060,7 +3060,45 @@ fn fast_added_bounds_speculative_work_on_interleaved_long_candidates() {
             .collect::<Vec<_>>()
     );
 
-    // 2. Interleaved Single long-token false starts hit the same cumulative work bound.
+    // 2. Interleaved medium-length candidates pin the `text.len() / 2` failed-work budget directly,
+    // including misses whose home bucket is EMPTY (exercising the pre-hash `begin_work` guard).
+    let med_tokens = vec![
+        Added::plain("<a>".into(), 1),
+        Added::plain(format!("<{}>", "q".repeat(120)), 2),
+    ];
+    let med_added = AddedTokens::build(&med_tokens).unwrap().unwrap();
+    let med_fast = med_added.fast.as_ref().unwrap();
+    let med_table = med_fast
+        .buckets
+        .iter()
+        .find_map(|fast_added::FastBucket(_, kind)| match kind {
+            fast_added::FastBucketKind::Closed(_, _, _, table) => Some(table),
+            fast_added::FastBucketKind::Single(_, _) => None,
+        })
+        .expect("closed table");
+    let med_mask = med_table.buckets.len() - 1;
+    let empty_miss = (60usize..120)
+        .map(|k| format!("<{}>", "q".repeat(k)))
+        .find(|cand| {
+            let slot = FxBuildHasher.hash_one(cand.as_bytes()) as usize & med_mask;
+            med_table.buckets[slot] == u16::MAX
+        })
+        .expect("empty home slot exists at <= 2/3 load");
+    let med_unit = format!("{empty_miss}<a>");
+    let med_input = med_unit.repeat(64);
+    let mut med_state = FastState::default();
+    while med_fast.next_match(&med_input, &mut med_state).is_some() {}
+    assert!(med_state.handed_over);
+    assert_eq!(med_state.at % med_unit.len(), 0);
+    assert!(med_state.failed_work_bytes <= med_input.len() / 2);
+    assert_eq!(
+        med_added.matches(&med_input).collect::<Vec<_>>(),
+        med_added
+            .matches_automaton_from(&med_input, 0)
+            .collect::<Vec<_>>()
+    );
+
+    // 3. Interleaved Single long-token false starts hit the same cumulative work bound.
     let long_single = format!("{}z", "acc".repeat(10_000));
     let single_tokens = vec![Added::plain(long_single, 10), Added::plain("cc".into(), 20)];
     let single_added = AddedTokens::build(&single_tokens).unwrap().unwrap();
@@ -3072,7 +3110,7 @@ fn fast_added_bounds_speculative_work_on_interleaved_long_candidates() {
         single_matched_bytes += range.len();
     }
     assert!(single_state.handed_over);
-    assert!(single_state.failed_work_bytes <= 2 * single_input.len());
+    assert!(single_state.failed_work_bytes <= single_input.len());
     assert!(
         single_state.failed_work_bytes + single_matched_bytes <= 3 * single_input.len(),
         "compared {} bytes for {} input bytes",
@@ -3089,6 +3127,136 @@ fn fast_added_bounds_speculative_work_on_interleaved_long_candidates() {
             .matches_automaton_from(&single_input, 0)
             .collect::<Vec<_>>()
     );
+
+    // 4. Budget exhaustion right before a valid token must resume at `start`, never `start + 1`.
+    let edge_tokens = vec![Added::plain("aaab".into(), 1)];
+    let edge_added = AddedTokens::build(&edge_tokens).unwrap().unwrap();
+    let edge_fast = edge_added.fast.as_ref().unwrap();
+    // 32 bytes -> budget = 16; four 4-byte misses at 0..=3 exhaust it right before `aaab` at 4..8.
+    let edge_input = format!("aaaaaaab{}", "z".repeat(24));
+    let mut edge_state = FastState::default();
+    assert_eq!(edge_fast.next_match(&edge_input, &mut edge_state), None);
+    assert!(edge_state.handed_over);
+    assert_eq!(edge_state.at, 4);
+    assert_eq!(edge_state.failed_work_bytes, 16);
+    assert_eq!(
+        edge_added.matches(&edge_input).collect::<Vec<_>>(),
+        vec![(4..8, 0)]
+    );
+    assert_eq!(
+        edge_added.matches("aaaaaaab").collect::<Vec<_>>(),
+        vec![(4..8, 0)]
+    );
+
+    // 5. Short prompts whose valid token exceeds `text.len() / 2` still match on the fast path
+    // when no prior speculative work has failed (`Closed` and `Single`).
+    let short_prompt = "<｜begin▁of▁sentence｜>Hi";
+    assert!(29 > short_prompt.len() / 2);
+    for tokens in [
+        vec![
+            Added::plain("<｜begin▁of▁sentence｜>".into(), 1),
+            Added::plain("<｜User｜>".into(), 2),
+        ],
+        vec![Added::plain("<｜begin▁of▁sentence｜>".into(), 1)],
+    ] {
+        let added = AddedTokens::build(&tokens).unwrap().unwrap();
+        let fast = added.fast.as_ref().unwrap();
+        let mut s = FastState::default();
+        assert_eq!(fast.next_match(short_prompt, &mut s), Some((0..29, 0)));
+        assert!(!s.handed_over, "first valid token must not hand over early");
+        assert_eq!(s.failed_work_bytes, 0);
+    }
+}
+
+#[test]
+fn fast_added_bounds_collision_probe_comparisons() {
+    use std::collections::HashMap;
+
+    use super::fast_added::{FastBucket, FastBucketKind, FastState};
+
+    let build_colliding_cluster = |cluster: usize, tok_len: usize| -> (Vec<Added>, String) {
+        let cap = (cluster + cluster / 2 + 1).next_power_of_two().max(4);
+        let mask = cap - 1;
+        let prefix = format!("<{}", "q".repeat(tok_len - 10));
+        let mut by_slot: HashMap<usize, Vec<String>> = HashMap::new();
+        for i in 0u64..10_000_000 {
+            let s = format!("{prefix}{i:08x}>");
+            let slot = FxBuildHasher.hash_one(s.as_bytes()) as usize & mask;
+            let list = by_slot.entry(slot).or_default();
+            list.push(s);
+            if list.len() == cluster + 1 {
+                let mut toks = list.clone();
+                let absent = toks.pop().unwrap();
+                let mut added: Vec<Added> = toks
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, content)| Added::plain(content, idx as u32 + 1))
+                    .collect();
+                added.push(Added::plain("ab".into(), 900_000));
+                return (added, absent);
+            }
+        }
+        panic!("no colliding cluster found for size {cluster}");
+    };
+
+    // Literal 32- and 64-entry clusters of 1,023-byte tokens, clusters from 2 up to 256, and the
+    // format's longest 65,535-byte token (`u16::MAX`).
+    for &(cluster, tok_len, reps, max_handover_at) in &[
+        (2, 64, 16, 132),
+        (16, 256, 32, 258),
+        (24, 512, 24, 0),
+        (32, 1023, 64, 1025),
+        (64, 1023, 64, 0),
+        (256, 1023, 64, 0),
+        (4, 65_535, 6, 0),
+    ] {
+        let (tokens, absent) = build_colliding_cluster(cluster, tok_len);
+        let added = AddedTokens::build(&tokens).unwrap().unwrap();
+        let fast = added.fast.as_ref().unwrap();
+        let table = fast
+            .buckets
+            .iter()
+            .find_map(|FastBucket(_, kind)| match kind {
+                FastBucketKind::Closed(_, _, _, table) => Some(table),
+                FastBucketKind::Single(_, _) => None,
+            })
+            .expect("closed table");
+        // Verify the test fixture truly forms a contiguous colliding cluster of length >= cluster.
+        let mask = table.buckets.len() - 1;
+        let home = FxBuildHasher.hash_one(absent.as_bytes()) as usize & mask;
+        let mut run = 0usize;
+        while table.buckets[(home + run) & mask] != u16::MAX {
+            run += 1;
+        }
+        assert!(run >= cluster, "expected cluster >= {cluster}, got {run}");
+
+        let input = format!("{absent}ab").repeat(reps);
+        let mut state = FastState::default();
+        let mut matched_bytes = 0usize;
+        while let Some((range, _)) = fast.next_match(&input, &mut state) {
+            matched_bytes += range.len();
+        }
+        assert!(
+            state.handed_over,
+            "colliding cluster {cluster} x {tok_len} must trigger budget handover"
+        );
+        assert!(
+            state.at <= max_handover_at,
+            "cluster {cluster} handed over too late at {} (limit {max_handover_at})",
+            state.at
+        );
+        assert!(
+            state.failed_work_bytes <= input.len() / 2,
+            "failed work {} exceeded half of input {}",
+            state.failed_work_bytes,
+            input.len()
+        );
+        assert!(state.failed_work_bytes + 2 * matched_bytes <= 3 * input.len());
+        let got: Vec<_> = added.matches(&input).collect();
+        let want: Vec<_> = added.matches_automaton_from(&input, 0).collect();
+        assert_eq!(got.len(), reps);
+        assert_eq!(got, want);
+    }
 }
 
 #[test]
