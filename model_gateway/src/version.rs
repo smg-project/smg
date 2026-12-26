@@ -108,3 +108,7 @@ pub fn print_banner(host: &str, port: u16, mode: &str) {
     }
     println!();
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/version/tests.rs"]
+mod tests;

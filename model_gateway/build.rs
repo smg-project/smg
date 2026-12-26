@@ -1,6 +1,12 @@
-use std::{path::PathBuf, process::Command};
+use std::{
+    env, fs,
+    path::PathBuf,
+    process::{Command, ExitCode},
+    time::{SystemTime, UNIX_EPOCH},
+};
 
-const DEFAULT_VERSION: &str = "0.0.0";
+mod build_time;
+
 const DEFAULT_PROJECT_NAME: &str = "smg";
 /// Set (non-empty) by a local or self-hosted pipeline that builds consecutive commits in one warm
 /// target directory (the repository's CI checks out fresh): the baked version follows HEAD.
@@ -12,27 +18,40 @@ macro_rules! set_env {
     };
 }
 
-fn main() {
+fn main() -> ExitCode {
     // The git rebuild triggers are opt-in: a `git stash` or `git reset --hard` moves the HEAD
     // reflog and would recompile the gateway's targets.
-    println!("cargo:rerun-if-changed=Cargo.toml");
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=build_time.rs");
     println!("cargo:rerun-if-env-changed={VERSION_FOLLOWS_HEAD}");
-    if std::env::var_os(VERSION_FOLLOWS_HEAD).is_some_and(|value| !value.is_empty()) {
+    println!(
+        "cargo:rerun-if-env-changed={}",
+        build_time::SOURCE_DATE_EPOCH
+    );
+    if env::var_os(VERSION_FOLLOWS_HEAD).is_some_and(|value| !value.is_empty()) {
         for file in git_state_files() {
             println!("cargo:rerun-if-changed={}", file.display());
         }
     }
 
-    let version = read_cargo_version().unwrap_or_else(|_| DEFAULT_VERSION.to_string());
-    let target = std::env::var("TARGET").unwrap_or_else(|_| get_rustc_host().unwrap_or_default());
-    let profile = std::env::var("PROFILE").unwrap_or_default();
+    let timestamp = match build_time::resolve_build_time(
+        env::var(build_time::SOURCE_DATE_EPOCH),
+        current_unix_secs,
+    ) {
+        Ok(timestamp) => timestamp,
+        Err(err) => {
+            println!("cargo::error={err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let version = env!("CARGO_PKG_VERSION");
+    let target = env::var("TARGET").unwrap_or_else(|_| get_rustc_host().unwrap_or_default());
+    let profile = env::var("PROFILE").unwrap_or_default();
 
     set_env!("PROJECT_NAME", DEFAULT_PROJECT_NAME);
     set_env!("VERSION", version);
-    set_env!(
-        "BUILD_TIME",
-        chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC")
-    );
+    set_env!("BUILD_TIME", timestamp);
     set_env!(
         "BUILD_MODE",
         if profile == "release" {
@@ -62,6 +81,7 @@ fn main() {
         "CARGO_VERSION",
         cargo_version().unwrap_or_else(|| "unknown".into())
     );
+    ExitCode::SUCCESS
 }
 
 /// Only existing files: cargo treats a missing trigger as always stale. Index and working tree are
@@ -85,17 +105,14 @@ fn git_state_files() -> Vec<PathBuf> {
 
 fn git_path(name: &str) -> Option<PathBuf> {
     let path = run_cmd("git", &["rev-parse", "--git-path", name])?;
-    std::fs::canonicalize(path).ok()
+    fs::canonicalize(path).ok()
 }
 
-fn read_cargo_version() -> Result<String, Box<dyn std::error::Error>> {
-    let content = std::fs::read_to_string("Cargo.toml")?;
-    let toml: toml::Value = toml::from_str(&content)?;
-    toml.get("package")
-        .and_then(|p| p.get("version"))
-        .and_then(|v| v.as_str())
-        .map(String::from)
-        .ok_or_else(|| "Missing version in Cargo.toml".into())
+/// Returns the current Unix timestamp in seconds (or `0` if the system clock predates the epoch).
+fn current_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
 fn run_cmd(cmd: &str, args: &[&str]) -> Option<String> {

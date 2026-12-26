@@ -101,7 +101,10 @@ metrics = "0.24.6"
 metrics-exporter-prometheus = { version = "0.18.3", default-features = false, features = ["http-listener"] }
 openssl = "0.10.81"
 opentelemetry = "0.32"
-opentelemetry-proto = { version = "0.33", features = ["gen-tonic"] }
+# Subset of `opentelemetry-otlp`'s features: enabling `default` (`full`) here would
+# change the `opentelemetry-proto` -> `opentelemetry-otlp` -> `smg` hashes so
+# `cargo test -p smg --doc --features smg/test-util` could not reuse this rlib.
+opentelemetry-proto = { version = "0.32", default-features = false, features = ["gen-tonic", "trace"] }
 portpicker = "0.1"
 regex = "1.12"
 rsa = "0.10"
@@ -116,7 +119,7 @@ tower = { version = "0.5", features = ["full"] }
 tracing-opentelemetry = "0.33"
 url = "2.5.8"
 validator = "0.20.0"
-wasm-encoder = "0.263"
+wasm-encoder = "0.254"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 zip = "9.0"
 
