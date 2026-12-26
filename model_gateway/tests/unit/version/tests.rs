@@ -58,6 +58,33 @@ fn source_date_epoch_malformed_fails_with_actionable_diagnostic() {
 }
 
 #[test]
+fn source_date_epoch_four_digit_year_bounds() {
+    let max_ts =
+        build_time::resolve_build_time(Ok(build_time::MAX_SOURCE_DATE_EPOCH.to_string()), || {
+            panic!("clock fallback must not run when SOURCE_DATE_EPOCH is set")
+        })
+        .expect("9999-12-31 23:59:59 UTC is valid");
+    assert_eq!(max_ts, "9999-12-31 23:59:59 UTC");
+    assert_eq!(max_ts.len(), "YYYY-MM-DD HH:MM:SS UTC".len());
+
+    let overflow_year = (build_time::MAX_SOURCE_DATE_EPOCH + 1).to_string();
+    for raw in ["-1", overflow_year.as_str(), "1700000000000"] {
+        let err = build_time::resolve_build_time(Ok(raw.to_string()), || {
+            panic!("clock fallback must not run for out-of-range SOURCE_DATE_EPOCH {raw:?}")
+        })
+        .expect_err("out-of-range SOURCE_DATE_EPOCH must fail");
+        assert!(
+            err.contains(build_time::SOURCE_DATE_EPOCH),
+            "diagnostic should name SOURCE_DATE_EPOCH: {err}"
+        );
+        assert!(
+            err.contains(&format!("{raw:?}")),
+            "diagnostic should include offending value {raw:?}: {err}"
+        );
+    }
+}
+
+#[test]
 fn format_utc_timestamp_handles_calendar_boundaries() {
     let cases = [
         (-86_400, "1969-12-31 00:00:00 UTC"),

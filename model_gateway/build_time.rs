@@ -3,26 +3,38 @@ use std::env;
 /// Environment variable specifying reproducible build timestamps in seconds since the Unix epoch.
 pub(crate) const SOURCE_DATE_EPOCH: &str = "SOURCE_DATE_EPOCH";
 
+/// Maximum Unix timestamp (`9999-12-31 23:59:59 UTC`) representable as a four-digit UTC year.
+pub(crate) const MAX_SOURCE_DATE_EPOCH: i64 = 253_402_300_799;
+
 /// Resolves the build timestamp in `YYYY-MM-DD HH:MM:SS UTC`.
 ///
 /// Uses `now()` only when `SOURCE_DATE_EPOCH` is absent. Returns an actionable error when the
-/// variable is present with non-UTF-8 bytes or a value that is not a base-10 integer.
+/// variable is present with non-UTF-8 bytes, a non-integer value, or an epoch outside the
+/// four-digit UTC year range (`0..=253_402_300_799`, `1970-01-01` to `9999-12-31 UTC`).
 pub(crate) fn resolve_build_time(
     source_date_epoch: Result<String, env::VarError>,
     now: impl FnOnce() -> i64,
 ) -> Result<String, String> {
     let secs = match source_date_epoch {
-        Err(env::VarError::NotPresent) => now(),
+        Err(env::VarError::NotPresent) => now().clamp(0, MAX_SOURCE_DATE_EPOCH),
         Err(env::VarError::NotUnicode(_)) => {
             return Err(format!(
                 "{SOURCE_DATE_EPOCH} must be valid UTF-8 integer seconds since the Unix epoch"
             ));
         }
-        Ok(raw) => raw.parse::<i64>().map_err(|err| {
-            format!(
-                "invalid {SOURCE_DATE_EPOCH} {raw:?}: expected integer seconds since the Unix epoch ({err})"
-            )
-        })?,
+        Ok(raw) => {
+            let secs = raw.parse::<i64>().map_err(|err| {
+                format!(
+                    "invalid {SOURCE_DATE_EPOCH} {raw:?}: expected integer seconds since the Unix epoch ({err})"
+                )
+            })?;
+            if !(0..=MAX_SOURCE_DATE_EPOCH).contains(&secs) {
+                return Err(format!(
+                    "invalid {SOURCE_DATE_EPOCH} {raw:?}: expected seconds in 0..={MAX_SOURCE_DATE_EPOCH} (1970-01-01 to 9999-12-31 UTC)"
+                ));
+            }
+            secs
+        }
     };
     Ok(format_utc_timestamp(secs))
 }
