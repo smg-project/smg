@@ -38,6 +38,7 @@ fn select(
     router
         .select_worker_for_model(
             placement::OwnPlacer(router.policy_registry.engine()),
+            None,
             model,
             inputs,
             None,

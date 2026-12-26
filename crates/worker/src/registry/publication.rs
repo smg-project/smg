@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use super::{
-    dispatch::DispatchProjection, Generation, PublishedModelAlias, RoutingSnapshot, Worker,
+    dispatch::DispatchProjection, Generation, PublishedModelAlias, RegisteredWorker,
+    RoutingSnapshot, Worker, WorkerRegistry,
 };
 
 type Workers = Arc<[Arc<dyn Worker>]>;
@@ -148,8 +149,8 @@ impl<G: RoutedGeneration> Publication<G> for Routed {
 /// seeded from one generation and are only discarded after every pending model has built.
 #[derive(Debug)]
 pub(super) struct PendingModel {
-    pub(super) members: Vec<Arc<dyn Worker>>,
-    pub(super) dispatch: DispatchProjection,
+    members: Vec<Arc<dyn Worker>>,
+    dispatch: DispatchProjection,
 }
 
 impl PendingModel {
@@ -165,6 +166,25 @@ impl PendingModel {
             members: previous.members().to_vec(),
             dispatch: DispatchProjection::from_generation(previous),
         }
+    }
+
+    pub(super) fn members(&self) -> &[Arc<dyn Worker>] {
+        &self.members
+    }
+
+    pub(super) fn upsert(&mut self, registered: &RegisteredWorker) {
+        let worker = &registered.worker;
+        self.remove(|member| member.url() == worker.url());
+        self.dispatch.push_member(registered);
+        self.members.push(Arc::clone(worker));
+    }
+
+    pub(super) fn build<G: Generation>(&mut self, model_id: &str) -> Arc<G> {
+        WorkerRegistry::<G>::model_value(
+            model_id,
+            Arc::from(self.members.as_slice()),
+            &mut self.dispatch,
+        )
     }
 
     pub(super) fn remove(&mut self, matches: impl Fn(&Arc<dyn Worker>) -> bool) {
