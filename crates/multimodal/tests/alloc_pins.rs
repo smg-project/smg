@@ -1540,11 +1540,8 @@ fn an_inkling_rescale_copies_no_resized_image() {
         "plain 640x480 RGB8 walk must borrow without large allocation: {walk:?}"
     );
     assert_eq!(
-        (
-            resize.calls + walk.calls - whole.calls,
-            resize.bytes + walk.bytes - whole.bytes
-        ),
-        (0, 0),
+        (whole.calls, whole.bytes),
+        (resize.calls + walk.calls, resize.bytes + walk.bytes),
         "neither the rescaled nor the plain path allocates a copy of the resized RGB8 image"
     );
 }
