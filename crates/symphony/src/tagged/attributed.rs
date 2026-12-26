@@ -679,14 +679,25 @@ impl Assembler {
             Stage::FunctionTail { name, start } => {
                 let tail = self.object.carried[start..].to_string();
                 self.object.carried.push_str(marker);
-                self.start_call(name, &tail, out);
+                self.start_call(self.attribute(name), &tail, out);
             }
             Stage::ParameterTail { key, start } => {
                 let tail = self.object.carried[start..].to_string();
                 self.object.carried.push_str(marker);
-                self.open_value(key, &tail, declared, out);
+                self.open_value(self.attribute(key), &tail, declared, out);
             }
             other => self.stage = other,
+        }
+    }
+
+    /// A name or a key as the request spells it. XTML's template escapes both (the grammar's
+    /// `xtml::escape`), so `&quot;` is undone first and `&amp;` last.
+    fn attribute(&self, written: String) -> String {
+        match self.tags.typing {
+            Typing::TypeAttribute if written.contains('&') => {
+                written.replace("&quot;", "\"").replace("&amp;", "&")
+            }
+            _ => written,
         }
     }
 

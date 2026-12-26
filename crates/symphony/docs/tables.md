@@ -499,6 +499,9 @@ What this table says beyond the DeepSeek one:
   function's name; the call's closing tag leaves it, and the call's end carries its bytes. A
   second call before the first closed ends the first (`call + call_open = call`), and the
   block's close ends a call still open (`call + tools_close = message`).
+- **A tool's name and an argument's key are escaped.** The template writes `&` as `&amp;` and `"`
+  as `&quot;` in an attribute, as the grammar does, and the assembler undoes both. A value is text
+  between tags and has no escape.
 - **The end-of-turn tag ends whatever is open.** `<|close|>message<|sep|>` is a token the model
   cannot write by accident, so from any state it ends the region and returns to `message`: a
   thought or an answer cut by it is closed, a call is closed into its object, and the tag
