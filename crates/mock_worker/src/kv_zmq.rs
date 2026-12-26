@@ -2183,6 +2183,91 @@ mod tests {
     }
 
     #[test]
+    fn vllm_wire_relays_decode_blocks_one_pass_later_and_omits_last_token_block() {
+        let out = vec![201, 202, 203, 204, 205, 206];
+        let p1: Vec<u32> = (10..16).collect();
+        let p2: Vec<u32> = p1
+            .iter()
+            .copied()
+            .chain(out.iter().copied())
+            .chain([301])
+            .collect();
+        let keys = Engine::block_keys(&p2, 4);
+        let params = EngineParams {
+            block_size: 4,
+            output_prefix: out,
+            ..EngineParams::default()
+        };
+        let seq_passes =
+            crate::engine::step_passes_for_test(&params, &[("t1", p1, 6), ("t2", p2, 0)]);
+        assert_eq!(seq_passes[0].0, 0);
+        assert_eq!(seq_passes[1].0, 8, "turn 2 misses t1's last-token block k2");
+
+        let (mut relay, mut seq, mut eid) = (Normalizer::new(), 0u64, 0u64);
+        let mut published: std::collections::BTreeSet<(Option<u32>, i64)> =
+            std::collections::BTreeSet::new();
+        let mut relay_passes =
+            |passes: &[Option<(common::KvEventBatch, crate::engine::StepSpans)>]| {
+                passes
+                    .iter()
+                    .map(|slot| {
+                        let Some((batch, spans)) = slot else {
+                            return Vec::new();
+                        };
+                        seq += 1;
+                        let bytes = encode_batch(batch, Some(0), Wire::Vllm, spans);
+                        let wire: WireBatch = rmp_serde::from_slice(&bytes).expect("decodes");
+                        let norm = relay.normalize_batch(wire, seq, &mut eid);
+                        assert_eq!(relay.counts().dropped, [0; 9]);
+                        let mut out_stores = Vec::new();
+                        for ev in norm.events {
+                            if let Some(common::kv_cache_event::Data::Stored(s)) = ev.data {
+                                if let Some(parent) = s.parent_block_hash {
+                                    assert!(published.contains(&(s.group_idx, parent)));
+                                }
+                                let blocks: Vec<(u64, Vec<u32>)> = s
+                                    .blocks
+                                    .iter()
+                                    .map(|b| {
+                                        assert!(published.insert((s.group_idx, b.block_hash)));
+                                        (b.block_hash as u64, b.token_ids.clone())
+                                    })
+                                    .collect();
+                                out_stores.push((s.parent_block_hash, blocks));
+                            }
+                        }
+                        out_stores
+                    })
+                    .collect::<Vec<_>>()
+            };
+
+        let t1_relayed = relay_passes(&seq_passes[0].1);
+        assert_eq!(
+            t1_relayed,
+            vec![
+                vec![(None, vec![(keys[0], vec![10, 11, 12, 13])])],
+                vec![],
+                vec![(
+                    Some(keys[0] as i64),
+                    vec![(keys[1], vec![14, 15, 201, 202])]
+                )],
+                vec![],
+                vec![],
+                vec![],
+            ],
+            "k1 relayed on pass 3 (one pass after token 202) and last-token k2 never relayed"
+        );
+        let t2_relayed = relay_passes(&seq_passes[1].1);
+        assert_eq!(
+            t2_relayed,
+            vec![vec![(
+                Some(keys[1] as i64),
+                vec![(keys[2], vec![203, 204, 205, 206])]
+            )]]
+        );
+    }
+
+    #[test]
     fn vllm_window_only_chunked_store_keeps_its_unretained_predecessor() {
         let p = EngineParams {
             block_size: 4,
