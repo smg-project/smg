@@ -641,8 +641,8 @@ impl Scanner {
         };
         let (c, _) = roles.at_by::<true>(text, pos)?;
         let after = pos + 1;
-        // A combining mark is a lead-in and a letter-run character at once, so the body is tried at
-        // the character itself as well.
+        // A custom pattern can give an ASCII byte both a lead and a letter role (shipped cased
+        // patterns keep the two ASCII sets disjoint), so the body is tried at pos as well.
         if c & Role::Lead1.bit() != 0 {
             if let Some(end) = self.ascii_lower(
                 classes,
