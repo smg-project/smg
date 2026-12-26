@@ -2069,6 +2069,125 @@ S={{ sort_maps|sort|tojson }}/{{ sort_seqs|sort|tojson }}";
 }
 
 #[test]
+fn owned_static_pair_rejects_case_whitespace_and_cross_pair_near_misses() {
+    let probe_tpl = "\
+R={{ v.role is defined }}/{{ v['role'] is defined }}|\
+C={{ v.content is defined }}/{{ v['content'] is defined }}|\
+T={{ v.type is defined }}/{{ v.text is defined }}|\
+N={{ v.name is defined }}/{{ v.arguments is defined }}|\
+K={% for k in v %}{{ k }}={{ v[k] }},{% endfor %}|\
+P={{ v }}|J={{ v|tojson }}";
+    let env = build_environment(probe_tpl.to_owned()).unwrap();
+    let tmpl = env.get_template("chat").unwrap();
+
+    // Case-folded, whitespace-padded, prefixed, and cross-pair near-misses
+    // pinned against exact literals recorded on base through build_environment.
+    let near_misses: [(&str, &str, &str); 13] = [
+        (
+            "Role",
+            "Content",
+            "R=False/False|C=False/False|T=False/False|N=False/False|K=Role=v0,Content=v1,|P={'Role': 'v0', 'Content': 'v1'}|J={\"Role\": \"v0\", \"Content\": \"v1\"}",
+        ),
+        (
+            "Content",
+            "Role",
+            "R=False/False|C=False/False|T=False/False|N=False/False|K=Content=v0,Role=v1,|P={'Content': 'v0', 'Role': 'v1'}|J={\"Content\": \"v0\", \"Role\": \"v1\"}",
+        ),
+        (
+            "role",
+            "Content",
+            "R=True/True|C=False/False|T=False/False|N=False/False|K=role=v0,Content=v1,|P={'role': 'v0', 'Content': 'v1'}|J={\"role\": \"v0\", \"Content\": \"v1\"}",
+        ),
+        (
+            "Type",
+            "Text",
+            "R=False/False|C=False/False|T=False/False|N=False/False|K=Type=v0,Text=v1,|P={'Type': 'v0', 'Text': 'v1'}|J={\"Type\": \"v0\", \"Text\": \"v1\"}",
+        ),
+        (
+            "Text",
+            "Type",
+            "R=False/False|C=False/False|T=False/False|N=False/False|K=Text=v0,Type=v1,|P={'Text': 'v0', 'Type': 'v1'}|J={\"Text\": \"v0\", \"Type\": \"v1\"}",
+        ),
+        (
+            "Name",
+            "Arguments",
+            "R=False/False|C=False/False|T=False/False|N=False/False|K=Name=v0,Arguments=v1,|P={'Name': 'v0', 'Arguments': 'v1'}|J={\"Name\": \"v0\", \"Arguments\": \"v1\"}",
+        ),
+        (
+            "Arguments",
+            "Name",
+            "R=False/False|C=False/False|T=False/False|N=False/False|K=Arguments=v0,Name=v1,|P={'Arguments': 'v0', 'Name': 'v1'}|J={\"Arguments\": \"v0\", \"Name\": \"v1\"}",
+        ),
+        (
+            "role ",
+            "content",
+            "R=False/False|C=True/True|T=False/False|N=False/False|K=role =v0,content=v1,|P={'role ': 'v0', 'content': 'v1'}|J={\"role \": \"v0\", \"content\": \"v1\"}",
+        ),
+        (
+            "role",
+            " content",
+            "R=True/True|C=False/False|T=False/False|N=False/False|K=role=v0, content=v1,|P={'role': 'v0', ' content': 'v1'}|J={\"role\": \"v0\", \" content\": \"v1\"}",
+        ),
+        (
+            "role_id",
+            "content_extra",
+            "R=False/False|C=False/False|T=False/False|N=False/False|K=role_id=v0,content_extra=v1,|P={'role_id': 'v0', 'content_extra': 'v1'}|J={\"role_id\": \"v0\", \"content_extra\": \"v1\"}",
+        ),
+        (
+            "role",
+            "text",
+            "R=True/True|C=False/False|T=False/True|N=False/False|K=role=v0,text=v1,|P={'role': 'v0', 'text': 'v1'}|J={\"role\": \"v0\", \"text\": \"v1\"}",
+        ),
+        (
+            "type",
+            "content",
+            "R=False/False|C=True/True|T=True/False|N=False/False|K=type=v0,content=v1,|P={'type': 'v0', 'content': 'v1'}|J={\"type\": \"v0\", \"content\": \"v1\"}",
+        ),
+        (
+            "name",
+            "role",
+            "R=True/True|C=False/False|T=False/False|N=True/False|K=name=v0,role=v1,|P={'name': 'v0', 'role': 'v1'}|J={\"name\": \"v0\", \"role\": \"v1\"}",
+        ),
+    ];
+
+    for (k0, k1, expected_literal) in near_misses {
+        let mut map = serde_json::Map::new();
+        map.insert(k0.into(), JsonValue::String("v0".into()));
+        map.insert(k1.into(), JsonValue::String("v1".into()));
+        let raw = JsonValue::Object(map);
+
+        let v_map = json_to_value(&raw);
+        let om = v_map
+            .downcast_object_ref::<OwnedMap>()
+            .expect("2-key near-miss must use inline OwnedMap");
+        assert!(
+            !om.is_static_pair(),
+            "({k0:?}, {k1:?}) must not match static_pair_keys via json_to_value"
+        );
+        assert!(om.is_inline());
+
+        let v_msg = OwnedMessage::value(raw.clone(), WideOwnedMessage::Lazy);
+        assert!(
+            v_msg.downcast_object_ref::<OwnedMap>().is_none(),
+            "({k0:?}, {k1:?}) must not take OwnedMap static-pair path in OwnedMessage::value"
+        );
+        assert!(v_msg
+            .downcast_object_ref::<OwnedMessage<[OnceLock<Value>; OWNED_MESSAGE_INLINE_MAX]>>()
+            .is_some());
+
+        let ref_v = Value::from_serialize(&raw);
+        for (label, got_v) in [("borrowed", v_map), ("msg", v_msg)] {
+            let got = tmpl.render(minijinja::context!(v => got_v)).unwrap();
+            let want = tmpl
+                .render(minijinja::context!(v => ref_v.clone()))
+                .unwrap();
+            assert_eq!(got, expected_literal, "({k0:?}, {k1:?}) {label} literal");
+            assert_eq!(got, want, "({k0:?}, {k1:?}) {label} from_serialize");
+        }
+    }
+}
+
+#[test]
 fn owned_message_wide_fields_fall_back_to_hashed_map() {
     let make_wide = |n: usize| -> serde_json::Value {
         let map: serde_json::Map<String, serde_json::Value> = (0..n)
