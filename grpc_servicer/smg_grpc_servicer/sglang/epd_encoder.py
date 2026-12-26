@@ -48,24 +48,16 @@ _PINNED_UNCONFIRMED_COPY_REFS_LOCK = threading.RLock()
 _PINNED_UNCONFIRMED_COPY_REFS = []
 
 
-def _pin_unconfirmed_copy_refs(refs, *, encoder=None, slices=(), req_id=None):
+def _pin_unconfirmed_copy_refs(refs, *, encoder=None, batch_rids=()):
     """Retain buffers/reservations whose in-flight device copy could not be confirmed."""
     with _PINNED_UNCONFIRMED_COPY_REFS_LOCK:
         _PINNED_UNCONFIRMED_COPY_REFS.append(refs)
-    if encoder is not None:
-        encoder._smg_unconfirmed_copy_seq = getattr(encoder, "_smg_unconfirmed_copy_seq", 0) + 1
-        slice_ids = getattr(encoder, "_smg_unconfirmed_slice_ids", None)
-        if not isinstance(slice_ids, set):
-            slice_ids = set()
-            encoder._smg_unconfirmed_slice_ids = slice_ids
-        for item in slices:
-            slice_ids.add(id(item))
-        if isinstance(req_id, str) and req_id:
-            unconfirmed_rids = getattr(encoder, "_smg_unconfirmed_rids", None)
-            if not isinstance(unconfirmed_rids, set):
-                unconfirmed_rids = set()
-                encoder._smg_unconfirmed_rids = unconfirmed_rids
-            unconfirmed_rids.add(req_id)
+    if encoder is not None and batch_rids:
+        unconfirmed_rids = getattr(encoder, "_smg_unconfirmed_rids", None)
+        if not isinstance(unconfirmed_rids, set):
+            unconfirmed_rids = set()
+            encoder._smg_unconfirmed_rids = unconfirmed_rids
+        unconfirmed_rids.update(r for r in batch_rids if isinstance(r, str) and r)
     logger.warning("Pinned unconfirmed encoder copy buffers/reservations after device sync failure")
 
 
@@ -891,6 +883,13 @@ class RustPreprocessorBridge:
         if v41_items and not has_cache_hit:
             mm_inputs = self._v41_output_cls(mm_inputs, mm_items=v41_items)
         result = EncoderPreprocessResult(mm_inputs=mm_inputs, grid_thw=grid, token_counts=counts)
+        batch_rids = tuple(
+            req["req_id"]
+            for req in requests
+            if isinstance(req, dict) and isinstance(req.get("req_id"), str) and req["req_id"]
+        )
+        if batch_rids:
+            result._smg_batch_rids = batch_rids
         if all_keys_valid and len(all_keys) == len(counts):
             result._smg_item_keys = all_keys
         if has_cache_hit:
@@ -1194,6 +1193,7 @@ async def _assemble_embedding_slices(
     owner=None,
     keepalive=None,
     encoder=None,
+    batch_rids=(),
 ):
     """Assemble ``[t_i, ...]`` slices into one contiguous buffer (or staging pool slot) on ``target_device``."""
     import torch
@@ -1300,8 +1300,7 @@ async def _assemble_embedding_slices(
                 _pin_unconfirmed_copy_refs(
                     (slices, retained, keepalive),
                     encoder=encoder,
-                    slices=slices,
-                    req_id=req_id,
+                    batch_rids=batch_rids,
                 )
         elif copy_started and not confirmed_box[0] and (has_async_h2d or has_async_d2d):
             drained = _drain_device_copy(
@@ -1313,8 +1312,7 @@ async def _assemble_embedding_slices(
                 _pin_unconfirmed_copy_refs(
                     (out, slices, retained, keepalive),
                     encoder=encoder,
-                    slices=slices,
-                    req_id=req_id,
+                    batch_rids=batch_rids,
                 )
         raise
 
@@ -1375,6 +1373,13 @@ async def cached_compute_direct_embedding(original, encoder, ctx, *, keep_on_gpu
     staging_pool = getattr(encoder, "_smg_mooncake_staging_pool", None)
     items_per_req = getattr(ctx, "items_per_req", None)
     req_id = getattr(ctx, "req_id", None)
+    raw_batch_rids = getattr(preproc, "_smg_batch_rids", None)
+    if raw_batch_rids:
+        batch_rids = tuple(r for r in raw_batch_rids if isinstance(r, str) and r)
+    elif isinstance(req_id, str) and req_id:
+        batch_rids = (req_id,)
+    else:
+        batch_rids = ()
     active_pool = (
         staging_pool
         if (
@@ -1399,6 +1404,7 @@ async def cached_compute_direct_embedding(original, encoder, ctx, *, keep_on_gpu
             req_id=req_id,
             owner=preproc,
             encoder=encoder,
+            batch_rids=batch_rids,
         )
         try:
             _record_item_cache_metrics(ctx, cache, hit_count, hit_tokens, total_tokens)
@@ -1505,6 +1511,7 @@ async def cached_compute_direct_embedding(original, encoder, ctx, *, keep_on_gpu
         owner=preproc,
         keepalive=_cache_hits_memory,
         encoder=encoder,
+        batch_rids=batch_rids,
     )
 
 
@@ -2410,7 +2417,8 @@ def _install_mooncake_staging_pool(encoder):
                 copy_started = False
                 event_recorded = False
                 copy_confirmed = pool.device.type == "cpu"
-                sync_attempted = False
+                event_sync_attempted = False
+                device_sync_attempted = False
                 try:
                     src = embedding if embedding.is_contiguous() else embedding.contiguous()
                     staged = raw_view.view(embedding.dtype).reshape(embedding.shape)
@@ -2421,12 +2429,12 @@ def _install_mooncake_staging_pool(encoder):
                         event.record(stream)
                         event_recorded = True
                         if not has_stage_batch:
-                            sync_attempted = True
+                            event_sync_attempted = True
                             event.synchronize()
                             event = None
                             copy_confirmed = True
                     elif device_sync is not None:
-                        sync_attempted = True
+                        device_sync_attempted = True
                         device_sync()
                         copy_confirmed = True
                     lease = pool.acquire_lease(slot_id, event=event)
@@ -2435,9 +2443,11 @@ def _install_mooncake_staging_pool(encoder):
                         pool,
                         slot_id,
                         safe=not copy_started or copy_confirmed,
-                        event=None if sync_attempted or not event_recorded else event,
-                        stream=None if sync_attempted else stream,
-                        device_sync=None if sync_attempted else device_sync,
+                        event=None if event_sync_attempted or not event_recorded else event,
+                        stream=None if event_sync_attempted else stream,
+                        device_sync=(
+                            None if event_sync_attempted or device_sync_attempted else device_sync
+                        ),
                     )
                     raise
                 mm_data.embedding = staged
@@ -3018,8 +3028,6 @@ class NativeEntry:
     destinations: set = field(default_factory=set)
     cleanup: asyncio.Task | None = None
     staging_memory: object | None = None
-    pinned_slice_ids: set = field(default_factory=set)
-    copy_unconfirmed: bool = False
 
     @contextmanager
     def retain(self, *, cancelling=False):
@@ -3396,18 +3404,12 @@ class NativeEncoder:
             prefill_host=command["prefill_host"],
             part_idx=part_idx,
             shm_name=shm_name,
-            pinned_slice_ids=(
-                {id(t) for t in artifact_v2.get("pinned_embeddings") or ()}
-                if isinstance(artifact_v2, dict)
-                else set()
-            ),
         )
         self.abandoned.pop(rid, None)
         self.entries[rid] = entry
         self._wake_waiters(rid, "registered")
         error = None
         resource_exhausted = False
-        unconfirmed_before = getattr(self.backend.encoder, "_smg_unconfirmed_copy_seq", 0)
         try:
             tokens = command["embedding_tokens"]
             require(type(tokens) is int and tokens > 0, "invalid embedding token count")
@@ -3454,8 +3456,6 @@ class NativeEncoder:
             resource_exhausted = (
                 isinstance(exc, Rejected) and exc.code == grpc.StatusCode.RESOURCE_EXHAUSTED
             )
-            if getattr(self.backend.encoder, "_smg_unconfirmed_copy_seq", 0) > unconfirmed_before:
-                entry.copy_unconfirmed = True
             error = _err(exc)
         receipt = await self._finish(entry, error)
         if resource_exhausted and receipt["released"]:
@@ -3496,14 +3496,9 @@ class NativeEncoder:
                 _unlink_shm_best_effort(entry.shm_name)
                 entry.shm_name = None
         encoder = self.backend.encoder
-        unconfirmed_ids = getattr(encoder, "_smg_unconfirmed_slice_ids", None)
         unconfirmed_rids = getattr(encoder, "_smg_unconfirmed_rids", None)
-        copy_unconfirmed = (
-            entry.copy_unconfirmed
-            or (isinstance(unconfirmed_rids, set) and rid in unconfirmed_rids)
-            or (isinstance(unconfirmed_ids, set) and bool(entry.pinned_slice_ids & unconfirmed_ids))
-        )
-        if copy_unconfirmed:
+        if isinstance(unconfirmed_rids, set) and rid in unconfirmed_rids:
+            unconfirmed_rids.discard(rid)
             if entry.staging_memory is not None:
                 _pin_unconfirmed_copy_refs(entry.staging_memory)
             entry.sends.clear()

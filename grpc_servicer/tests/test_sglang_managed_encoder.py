@@ -5398,24 +5398,61 @@ async def test_missing_device_sync_api_forbids_async_copy_and_prestaging(monkeyp
 
 @pytest.mark.asyncio
 async def test_incomplete_event_api_falls_back_to_stream_and_device_fences(monkeypatch):
-    """Events missing ``synchronize()`` are rejected before submission and guarded during rollback."""
+    """Incomplete events fall back to stream/device fences after copy submission and on rollback."""
     stream_syncs = [0]
     device_syncs = [0]
+    pending_writes = []
+    dev_sync_observed_pending = []
+    fail_device_sync = [False]
 
     class _NoSyncEvent:
         def record(self, _stream=None):
             return None
 
+    class _NoRecordEvent:
+        def synchronize(self):
+            return None
+
+    active_event_cls = [_NoSyncEvent]
+
+    def _run_stream_sync():
+        stream_syncs[0] += 1
+        while pending_writes:
+            pending_writes.pop(0)()
+
+    def _run_device_sync(_dev=None):
+        device_syncs[0] += 1
+        dev_sync_observed_pending.append(len(pending_writes))
+        if fail_device_sync[0]:
+            raise RuntimeError("device sync failed")
+        while pending_writes:
+            pending_writes.pop(0)()
+
     incomplete_mod = SimpleNamespace(
-        Event=_NoSyncEvent,
-        current_stream=lambda _dev: SimpleNamespace(
-            synchronize=lambda: stream_syncs.__setitem__(0, stream_syncs[0] + 1)
-        ),
-        synchronize=lambda _dev=None: device_syncs.__setitem__(0, device_syncs[0] + 1),
+        Event=lambda: active_event_cls[0](),
+        current_stream=lambda _dev: SimpleNamespace(synchronize=_run_stream_sync),
+        synchronize=_run_device_sync,
     )
     _fake_torch, rec = _install_hit_fake_torch(
         monkeypatch, device_type="cuda", device_mod=incomplete_mod
     )
+    orig_copy = _HitFakeTensor.copy_
+
+    def _deferred_nonblocking_copy(self, src, non_blocking=False):
+        if non_blocking and self.device.type != "cpu":
+            rec["copies"].append(
+                (self.device, src.device, src.is_pinned(), non_blocking, self.nbytes)
+            )
+            payload = src.raw_bytes()
+            dst_buf, dst_off, dst_len = self._buf, self._offset, self.nbytes
+            pending_writes.append(
+                lambda: dst_buf.__setitem__(slice(dst_off, dst_off + dst_len), payload)
+            )
+            return self
+        return orig_copy(self, src, non_blocking=non_blocking)
+
+    monkeypatch.setattr(_HitFakeTensor, "copy_", _deferred_nonblocking_copy)
+
     dev = _HitFakeDevice("cuda", 0)
     event, stream, dev_sync = epd_encoder._prepare_device_sync(dev)
     assert event is None and stream is not None and callable(dev_sync)
@@ -5424,20 +5461,48 @@ async def test_incomplete_event_api_falls_back_to_stream_and_device_fences(monke
     assert epd_encoder._drain_device_copy(event=_NoSyncEvent(), stream=stream, device_sync=dev_sync)
     assert stream_syncs[0] == 1
 
-    # Assembly falls back to device_sync cleanly without AttributeError or stranded slots.
+    # 1. Assembly with event missing synchronize() defers copy until device_sync runs AFTER copy.
     engine = SimpleNamespace(register=lambda _p, _n: None, deregister=lambda _p: None)
-    pool = epd_encoder.MooncakeStagingPool(device=dev, size_bytes=2048, engine=engine)
+    encoder = SimpleNamespace(
+        rank=0,
+        tp_size=1,
+        transfer_backend="mooncake",
+        device="cuda",
+        gpu_id=0,
+        engine=engine,
+        _register_shared_mr=lambda *_a: pytest.fail("pool must handle staging"),
+        _deregister_shared_mr=lambda *_a: None,
+    )
+    monkeypatch.setattr(epd_encoder, "_mooncake_staging_pool_bytes", lambda _d, **_kw: 2048)
+    pool = epd_encoder._install_mooncake_staging_pool(encoder)
+    assert pool is not None
     pinned_hit = _make_hit_tensor(0x44, 2, 4, "cpu", pinned=True, recorder=rec)
     try:
         owner = SimpleNamespace()
         out = await epd_encoder._assemble_embedding_slices(
             [pinned_hit], dev, staging_pool=pool, req_id="req-nosync-ev", owner=owner
         )
-        assert device_syncs[0] == 1 and pool.in_flight_slots == 1
+        assert device_syncs[0] == 1 and dev_sync_observed_pending == [1]
+        assert not pending_writes and pool.in_flight_slots == 1
         assert out.raw_bytes() == pinned_hit.raw_bytes()
         pool.discard_prestaged("req-nosync-ev")
         assert pool.in_flight_slots == 0
+
+        # 2. Fallback MR registration with event missing record() and failing device_sync still
+        #    drains via the unused issuing stream and releases the slot.
+        active_event_cls[0] = _NoRecordEvent
+        fail_device_sync[0] = True
+        stream_syncs[0] = 0
+        dev_src = _make_hit_tensor(0x77, 2, 4, dev, recorder=rec)
+        mm_fb = SimpleNamespace(req_id="req-fb-drain", embedding=dev_src, _mr_ptr=None)
+        with pytest.raises(RuntimeError, match="device sync failed"):
+            encoder._register_shared_mr(mm_fb, dev_src)
+        assert stream_syncs[0] == 1 and not pending_writes, (
+            "rollback must drain pending write via unused stream after device_sync fails"
+        )
+        assert pool.in_flight_slots == 0 and not pool._pinned_failed_slots
     finally:
+        pending_writes.clear()
         pool.close()
 
 
@@ -5445,7 +5510,7 @@ async def test_incomplete_event_api_falls_back_to_stream_and_device_fences(monke
 async def test_quarantined_id_cache_hit_retains_staging_reservation_and_reports_unreleased(
     monkeypatch,
 ):
-    """Unconfirmed copy quarantine retains NativeEntry CPU reservations and returns released=False."""
+    """Only requests participating in an unconfirmed failed batch are quarantined and unreleased."""
     import weakref
 
     dev = _HitFakeDevice("cuda", 0)
@@ -5476,13 +5541,16 @@ async def test_quarantined_id_cache_hit_retains_staging_reservation_and_reports_
         stream_sync=lambda: (_ for _ in ()).throw(RuntimeError("stream sync failed")),
         device_sync=lambda: (_ for _ in ()).throw(RuntimeError("device sync failed")),
     )
-    cache = epd_encoder.PerItemEmbeddingCache(32)
+    cache = epd_encoder.PerItemEmbeddingCache(64)
     hit_key = b"z" * 32
+    other_key = b"x" * 32
     miss_key = b"y" * 32
     hit_tensor = _make_hit_tensor(0x66, 2, 4, "cpu", pinned=True, recorder=rec)
+    other_tensor = _make_hit_tensor(0x22, 2, 4, "cpu", pinned=True, recorder=rec)
     evicted_ref = weakref.ref(hit_tensor)
     cache.put(hit_key, hit_tensor)
-    del hit_tensor
+    cache.put(other_key, other_tensor)
+    del hit_tensor, other_tensor
     miss_tensor = _make_hit_tensor(0x99, 2, 4, dev, recorder=rec)
 
     async def _noop_async(_rid):
@@ -5494,7 +5562,7 @@ async def test_quarantined_id_cache_hit_retains_staging_reservation_and_reports_
         transfer_backend="mooncake",
         device="cuda",
         gpu_id=0,
-        _smg_item_cache_budget_bytes=32,
+        _smg_item_cache_budget_bytes=64,
         _smg_item_cache=cache,
         _smg_reserve_cpu_bytes=lambda n: _Reservation(n),
         _build_model_mm_items=lambda _f, _p, idxs, _m: list(idxs),
@@ -5506,19 +5574,38 @@ async def test_quarantined_id_cache_hit_retains_staging_reservation_and_reports_
     async def _fallback(*_a, **_kw):
         pytest.fail("item cache path must handle request")
 
+    cancel_gate = asyncio.Event()
+    failed_done = asyncio.Event()
+
     async def _fake_execute_pipeline(enc, _submitter, native, **_kw):
+        rid = native["req_id"]
+        if rid == "rid-delivered":
+            # Independently delivered hit sharing ``hit_key`` completes cleanly.
+            entry = native_encoder.entries[rid]
+            entry.delivered.set()
+            return
+        if rid == "rid-cancelled":
+            # Unrelated overlapping request waits until failed batch completes, then cancels.
+            cancel_gate.set()
+            await failed_done.wait()
+            raise asyncio.CancelledError
+        # Non-first ID-cache-hit request in a fused batch whose ctx.req_id is a different rid.
         pinned = native["mm_items"][0][epd_encoder.ARTIFACT_V2_KEY]["pinned_embeddings"]
         ctx = _make_hit_ctx(
-            [hit_key, miss_key],
+            [miss_key, hit_key],
             [2, 2],
-            {1: miss_tensor},
+            {0: miss_tensor},
             device=dev,
             recorder=rec,
             items_per_req=[1, 1],
-            req_id=native["req_id"],
+            req_id="rid-fused-first",
         )
-        ctx.preprocess_result._smg_pinned_embeddings = [pinned[0], None]
-        await epd_encoder.cached_compute_direct_embedding(_fallback, enc, ctx, keep_on_gpu=True)
+        ctx.preprocess_result._smg_batch_rids = ("rid-fused-first", rid)
+        ctx.preprocess_result._smg_pinned_embeddings = [None, pinned[0]]
+        try:
+            await epd_encoder.cached_compute_direct_embedding(_fallback, enc, ctx, keep_on_gpu=True)
+        finally:
+            failed_done.set()
 
     published_errors = []
     fake_server = SimpleNamespace(
@@ -5541,28 +5628,49 @@ async def test_quarantined_id_cache_hit_retains_staging_reservation_and_reports_
         SimpleNamespace(encoder=encoder, scheduler=None, send_sockets=None),
         reserve_cpu=lambda n: _Reservation(n),
     )
-    cmd = {
-        "rid": "rid-quarantine",
-        "remaining_ms": 5000,
-        "prefill_host": "127.0.0.1:0",
-        "num_parts": 1,
-        "part_idx": 0,
-        "item_count": 1,
-        "embedding_tokens": 2,
-        "modality": "image",
-        "artifact_v2": {"kind": "cache_hit", "item_keys": [hit_key.hex()]},
-    }
+
+    def _cmd(rid, key_bytes):
+        return {
+            "rid": rid,
+            "remaining_ms": 5000,
+            "prefill_host": "127.0.0.1:0",
+            "num_parts": 1,
+            "part_idx": 0,
+            "item_count": 1,
+            "embedding_tokens": 2,
+            "modality": "image",
+            "artifact_v2": {"kind": "cache_hit", "item_keys": [key_bytes.hex()]},
+        }
+
     try:
-        receipt = await native_encoder.execute(cmd, b"")
-        assert receipt["released"] is False, (
-            "quarantined unconfirmed copy must report released=False so Rust stops admission"
+        # Start overlapping cancelled hit on another key, run failed fused batch (non-first hit),
+        # and run an independently delivered hit sharing the exact same cached tensor.
+        cancel_task = asyncio.create_task(
+            native_encoder.execute(_cmd("rid-cancelled", other_key), b"")
         )
-        assert "event sync failed" in receipt["error"]
+        await cancel_gate.wait()
+        failed_receipt = await native_encoder.execute(_cmd("rid-fused-hit", hit_key), b"")
+        cancel_receipt = await cancel_task
+        delivered_receipt = await native_encoder.execute(_cmd("rid-delivered", hit_key), b"")
+
+        assert failed_receipt["released"] is False, (
+            "non-first ID-cache hit in failed fused batch must report released=False"
+        )
+        assert "event sync failed" in failed_receipt["error"]
+        assert cancel_receipt["released"] is True, (
+            "overlapping cancelled hit outside the failed batch must still release cleanly"
+        )
+        assert delivered_receipt["released"] is True and delivered_receipt["error"] is None, (
+            "independently delivered hit sharing a cached tensor must not be quarantined"
+        )
+        # Evict hit_key from cache so only the quarantined copy retains it.
+        cache.put(b"e" * 32, _make_hit_tensor(0x11, 2, 4, "cpu", recorder=rec))
+        cache.put(b"f" * 32, _make_hit_tensor(0x12, 2, 4, "cpu", recorder=rec))
         await asyncio.sleep(0.05)
         gc.collect()
         assert evicted_ref() is not None, "evicted ID-cache hit must remain pinned"
-        assert active_reservations[0] >= 32, (
-            "ID-cache hit CPU reservation must stay charged while slice is quarantined"
+        assert active_reservations[0] == 32, (
+            "only the quarantined entry's 32-byte reservation should remain charged"
         )
     finally:
         with epd_encoder._PINNED_UNCONFIRMED_COPY_REFS_LOCK:
