@@ -1751,14 +1751,6 @@ def test_compact_prepared_input_ids_and_derived_padding_without_torch(monkeypatc
             kw.setdefault("images", _Repeated(_ProtoMsg))
             super().__init__(**kw)
 
-        def ByteSize(self):
-            return (
-                len(self.unpadded_ids) * 4
-                + len(self.padded_ids) * 4
-                + len(self.unpadded_ids_le)
-                + len(self.mrope_runs_le)
-            )
-
     class _LegacyManifest(_CompactManifest):
         DESCRIPTOR = SimpleNamespace(fields_by_name={"unpadded_ids", "padded_ids"})
 
@@ -1874,17 +1866,13 @@ def test_compact_prepared_input_ids_and_derived_padding_without_torch(monkeypatc
     assert legacy.unpadded_ids == multi_unpadded
     assert legacy.padded_ids == multi_padded
 
-    # Over-limit serialized manifest aborts locally on TP=1 in before_queue without publishing.
+    # Over-limit serialized manifest aborts deterministically on every TP rank (sender and
+    # follower) in before_queue without publishing, serializing once per rank.
     monkeypatch.setattr(native, "_proto", lambda: pb_compact)
     monkeypatch.setattr(native, "MAX_MANIFEST_BYTES", 8)
     published = []
     aborted = []
     serialize_calls = []
-    monkeypatch.setattr(
-        plugin,
-        "_sender",
-        SimpleNamespace(send_multipart=lambda parts, flags=0: published.append(parts)),
-    )
     monkeypatch.setattr(
         plugin, "_envelope", lambda _r: ({"role": "prefill", "text_only": False}, binding_v2)
     )
@@ -1897,23 +1885,26 @@ def test_compact_prepared_input_ids_and_derived_padding_without_torch(monkeypatc
             return b"0123456789"
 
     monkeypatch.setattr(native, "export_layout", lambda *_a, **_kw: _OversizedManifest())
-    oversized_req = SimpleNamespace(
-        rid="p-oversize",
-        to_finish=None,
-        multimodal_inputs=mm,
-        sampling_params=SimpleNamespace(custom_params={plugin.ENVELOPE: {"role": "prefill"}}),
-        set_finish_with_abort=lambda msg: aborted.append(msg),
-    )
-    queued_oversize = []
-    plugin.before_queue(
-        lambda _s, r: queued_oversize.append(r),
-        SimpleNamespace(model_config=SimpleNamespace(model_is_mrope=False), tp_size=1),
-        oversized_req,
-    )
-    assert serialize_calls == [1]
+    sender_stub = SimpleNamespace(send_multipart=lambda parts, flags=0: published.append(parts))
+    for rank_sender in (sender_stub, None):
+        monkeypatch.setattr(plugin, "_sender", rank_sender)
+        oversized_req = SimpleNamespace(
+            rid="p-oversize",
+            to_finish=None,
+            multimodal_inputs=mm,
+            sampling_params=SimpleNamespace(custom_params={plugin.ENVELOPE: {"role": "prefill"}}),
+            set_finish_with_abort=lambda msg: aborted.append(msg),
+        )
+        queued_oversize = []
+        plugin.before_queue(
+            lambda _s, r: queued_oversize.append(r),
+            SimpleNamespace(model_config=SimpleNamespace(model_is_mrope=False), tp_size=2),
+            oversized_req,
+        )
+        assert queued_oversize == [oversized_req]
+    assert serialize_calls == [1, 1]
     assert published == []
-    assert len(aborted) == 1 and "exceeds byte limit" in aborted[0]
-    assert queued_oversize == [oversized_req]
+    assert len(aborted) == 2 and all("exceeds byte limit" in msg for msg in aborted)
     monkeypatch.setattr(native, "MAX_MANIFEST_BYTES", 32 * 1024 * 1024)
     monkeypatch.setattr(plugin, "_sender", None)
 
@@ -2130,14 +2121,6 @@ def test_compact_mrope_rle_roundtrip_threshold_and_validation(monkeypatch):
             kw.setdefault("token_types", None)
             kw.setdefault("images", _Repeated())
             super().__init__(**kw)
-
-        def ByteSize(self):
-            dense = (
-                len(self.mrope_positions.values)
-                if getattr(self.mrope_positions, "values", None)
-                else 0
-            )
-            return len(self.unpadded_ids_le) + len(self.mrope_runs_le) + dense
 
     monkeypatch.setattr(
         native,

@@ -398,23 +398,15 @@ def before_queue(original, scheduler, req, *args, **kwargs):
         manifest = native.export_layout(
             req, binding, require_mrope=getattr(scheduler.model_config, "model_is_mrope", True)
         )
+        raw = manifest.SerializeToString()
+        if len(raw) > native.MAX_MANIFEST_BYTES:
+            raise ValueError("managed P manifest exceeds byte limit")
     except Exception as error:
         req.set_finish_with_abort(f"managed layout refused: {error}")
         return original(scheduler, req, *args, **kwargs)
     if _sender is not None:
         import zmq
 
-        raw = manifest.SerializeToString()
-        if len(raw) > native.MAX_MANIFEST_BYTES:
-            logging.getLogger(__name__).warning(
-                "managed metadata exceeds byte limit rid=%s bytes=%d limit=%d",
-                req.rid,
-                len(raw),
-                native.MAX_MANIFEST_BYTES,
-            )
-            if _single_rank_tp(scheduler):
-                req.set_finish_with_abort("managed layout refused: manifest exceeds byte limit")
-            return original(scheduler, req, *args, **kwargs)
         try:
             _sender.send_multipart([req.rid.encode(), raw], flags=zmq.NOBLOCK)
         except zmq.ZMQError:
