@@ -41,7 +41,11 @@ pub struct DeadBootstrapPort {
 /// Where the port a probe connects to came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BootstrapPortSource {
+    /// Explicitly configured or discovered on the worker as `bootstrap_port`.
     Registered,
+    /// Advertised by the engine itself (for example, a managed encoder's `receive_endpoint`).
+    Advertised,
+    /// Fallback to [`DEFAULT_BOOTSTRAP_PORT`] when no port was registered.
     Default,
 }
 
@@ -50,6 +54,7 @@ impl BootstrapPortSource {
     pub fn label(self) -> &'static str {
         match self {
             Self::Registered => "registered",
+            Self::Advertised => "advertised",
             Self::Default => "default",
         }
     }
@@ -63,32 +68,38 @@ fn is_store_prefill_worker(worker: &dyn Worker) -> bool {
 }
 
 /// Host (IPv6 bracketed, as a worker URL spells it) and port of a managed encoder's advertised
-/// HTTP receive facade; `None` when empty, unparsable, non-HTTP, or missing a port.
-fn parse_receive_endpoint(raw: &str) -> Option<(String, u16)> {
-    let endpoint = Endpoint::parse_unranked(raw).ok()?;
-    if !matches!(endpoint.scheme(), None | Some(Scheme::Http | Scheme::Https)) {
-        return None;
+/// HTTP receive facade, or the reason it cannot be probed.
+fn parse_receive_endpoint(raw: &str) -> Result<(String, u16), &'static str> {
+    if raw.trim().is_empty() {
+        return Err("receive_endpoint is empty");
     }
-    let port = endpoint.port()?;
+    let endpoint = Endpoint::parse_unranked(raw).map_err(|_| "receive_endpoint is unparsable")?;
+    if !matches!(endpoint.scheme(), None | Some(Scheme::Http | Scheme::Https)) {
+        return Err("receive_endpoint scheme is not http or https");
+    }
+    let port = endpoint.port().ok_or("receive_endpoint has no port")?;
     let host = match endpoint.host() {
         Host::Ip(IpAddr::V6(addr)) => format!("[{addr}]"),
         Host::Ip(IpAddr::V4(addr)) => addr.to_string(),
         Host::Name(name) => name.clone(),
-        Host::IpcPath(_) => return None,
+        Host::IpcPath(_) => return Err("receive_endpoint uses an IPC path"),
     };
-    Some((host, port))
+    Ok((host, port))
 }
 
 /// Host and port of a managed SGLang encode worker's advertised HTTP receive facade.
-fn prepared_input_receive_address(worker: &dyn Worker) -> Option<(String, u16)> {
+///
+/// Returns `None` when the worker advertises no `prepared_input` encoder capability, and
+/// `Some(Err(reason))` when it advertises `role == "encoder"` with an unusable `receive_endpoint`.
+fn prepared_input_receive_address(
+    worker: &dyn Worker,
+) -> Option<Result<(String, u16), &'static str>> {
     let capability = worker.prepared_input()?;
-    (capability.role == "encoder")
-        .then(|| parse_receive_endpoint(&capability.receive_endpoint))
-        .flatten()
+    (capability.role == "encoder").then(|| parse_receive_endpoint(&capability.receive_endpoint))
 }
 
 /// The host, port and port source that `worker`'s disaggregated partners dial; `None` when no
-/// partner is handed a rendezvous or receive address.
+/// partner is handed a rendezvous or receive address, or when `worker.bootstrap_host()` is empty.
 fn partners_bootstrap_address(worker: &dyn Worker) -> Option<(String, u16, BootstrapPortSource)> {
     if is_store_prefill_worker(worker) {
         return None;
@@ -97,21 +108,23 @@ fn partners_bootstrap_address(worker: &dyn Worker) -> Option<(String, u16, Boots
         let host = worker.bootstrap_host();
         (!host.is_empty()).then(|| (host.to_string(), port, source))
     };
+    let spec = &worker.metadata().spec;
+    if matches!(worker.worker_type(), WorkerType::Encode) {
+        return match encode_handoff(spec.runtime_type) {
+            Some(EncodeHandoff::Rendezvous) => match worker.bootstrap_port() {
+                Some(port) => host_and(port, BootstrapPortSource::Registered),
+                None => host_and(DEFAULT_BOOTSTRAP_PORT, BootstrapPortSource::Default),
+            },
+            Some(EncodeHandoff::PreparedInput) => prepared_input_receive_address(worker)
+                .and_then(Result::ok)
+                .map(|(host, port)| (host, port, BootstrapPortSource::Advertised)),
+            Some(EncodeHandoff::Push) | None => None,
+        };
+    }
     if let Some(port) = worker.bootstrap_port() {
         return host_and(port, BootstrapPortSource::Registered);
     }
-    let spec = &worker.metadata().spec;
     match worker.worker_type() {
-        WorkerType::Encode => match encode_handoff(spec.runtime_type) {
-            Some(EncodeHandoff::Rendezvous) => {
-                host_and(DEFAULT_BOOTSTRAP_PORT, BootstrapPortSource::Default)
-            }
-            Some(EncodeHandoff::PreparedInput) => {
-                let (host, port) = prepared_input_receive_address(worker)?;
-                Some((host, port, BootstrapPortSource::Registered))
-            }
-            Some(EncodeHandoff::Push) | None => None,
-        },
         WorkerType::Prefill => {
             let default_applies = match spec.runtime_type {
                 RuntimeType::Vllm => spec.kv_connector.as_deref() == Some(MOONCAKE_CONNECTOR),
@@ -129,18 +142,18 @@ fn partners_bootstrap_address(worker: &dyn Worker) -> Option<(String, u16, Boots
                 .then(|| host_and(DEFAULT_BOOTSTRAP_PORT, BootstrapPortSource::Default))
                 .flatten()
         }
-        WorkerType::Regular | WorkerType::Decode => None,
+        WorkerType::Regular | WorkerType::Decode | WorkerType::Encode => None,
     }
 }
 
-/// `None` when no partner is handed a bootstrap or receive port.
+/// `None` when no partner is handed a bootstrap or receive address, or `bootstrap_host()` is empty.
 #[cfg(any(test, feature = "test-util"))]
 fn effective_bootstrap_port(worker: &dyn Worker) -> Option<(u16, BootstrapPortSource)> {
     partners_bootstrap_address(worker).map(|(_, port, source)| (port, source))
 }
 
-/// The bootstrap port the partners of `worker` are handed and where it came from, or `None` when
-/// they are handed none; for a host's tests.
+/// The bootstrap or receive port the partners of `worker` are handed and where it came from, or
+/// `None` when they are handed none or `worker.bootstrap_host()` is empty; for a host's tests.
 #[cfg(any(test, feature = "test-util"))]
 pub fn effective_bootstrap_port_for_test(
     worker: &dyn Worker,
@@ -184,8 +197,8 @@ async fn probe_bootstrap_port(host: &str, port: u16, timeout: Duration) -> Resul
     }
 }
 
-/// Probe, in a task of its own off the registration path, the bootstrap port the partners of
-/// `worker` are handed.
+/// Probe, in a task of its own off the registration path, the bootstrap or receive port the
+/// partners of `worker` are handed.
 pub fn spawn_bootstrap_port_probe(worker: &dyn Worker) {
     if is_store_prefill_worker(worker) {
         if let Some(port) = worker.bootstrap_port() {
@@ -199,6 +212,40 @@ pub fn spawn_bootstrap_port_probe(worker: &dyn Worker) {
             );
         }
         return;
+    }
+    if matches!(worker.worker_type(), WorkerType::Encode) {
+        let handoff = encode_handoff(worker.metadata().spec.runtime_type);
+        if handoff != Some(EncodeHandoff::Rendezvous) {
+            if let Some(port) = worker.bootstrap_port() {
+                info!(
+                    worker = %worker.redacted_url(),
+                    bootstrap_port = port,
+                    runtime = %worker.metadata().spec.runtime_type,
+                    "Bootstrap port registered on a non-rendezvous encode worker is not used: \
+                     its partners do not rendezvous on the port"
+                );
+            }
+        }
+        if handoff == Some(EncodeHandoff::PreparedInput) {
+            if let Some(Err(reason)) = prepared_input_receive_address(worker) {
+                let raw = worker
+                    .prepared_input()
+                    .map_or("", |cap| cap.receive_endpoint.as_str());
+                let redacted = if raw.trim().is_empty() {
+                    "<empty>".to_string()
+                } else {
+                    Endpoint::redacted_str_unranked(raw)
+                };
+                warn!(
+                    worker = %worker.redacted_url(),
+                    receive_endpoint = %redacted,
+                    reason,
+                    "Managed encode worker advertised an unusable receive_endpoint: the worker \
+                     is registered, but prefill partners will fail to fetch embeddings"
+                );
+                return;
+            }
+        }
     }
     let Some((host, port, source)) = partners_bootstrap_address(worker) else {
         return;
@@ -277,7 +324,7 @@ mod tests {
     }
 
     #[test]
-    fn a_registered_bootstrap_port_is_the_one_probed_whatever_the_worker() {
+    fn a_registered_bootstrap_port_is_the_one_probed_when_the_handoff_uses_it() {
         for (worker_type, runtime, connector) in [
             (WorkerType::Prefill, RuntimeType::Sglang, None),
             (
@@ -285,7 +332,7 @@ mod tests {
                 RuntimeType::Vllm,
                 Some("NixlConnector"),
             ),
-            (WorkerType::Encode, RuntimeType::Sglang, None),
+            (WorkerType::Encode, RuntimeType::TokenSpeed, None),
             (WorkerType::Decode, RuntimeType::TokenSpeed, None),
             (WorkerType::Regular, RuntimeType::Vllm, None),
         ] {
@@ -294,6 +341,22 @@ mod tests {
                 effective_bootstrap_port(&worker),
                 Some((9090, BootstrapPortSource::Registered)),
                 "{worker_type} {runtime} {connector:?}"
+            );
+        }
+        // Non-rendezvous encode workers never hand partners a registered bootstrap_port.
+        for runtime in [
+            RuntimeType::Sglang,
+            RuntimeType::Vllm,
+            RuntimeType::Trtllm,
+            RuntimeType::Mlx,
+            RuntimeType::Generic,
+            RuntimeType::Unspecified,
+        ] {
+            let worker = worker_of(WorkerType::Encode, runtime, None, Some(9090));
+            assert_eq!(
+                effective_bootstrap_port(&worker),
+                None,
+                "encode {runtime} with registered port"
             );
         }
     }
@@ -387,6 +450,7 @@ mod tests {
 
     #[test]
     fn a_managed_sglang_encode_worker_probes_its_advertised_receive_endpoint() {
+        assert_eq!(BootstrapPortSource::Advertised.label(), "advertised");
         for (endpoint, expected_host, expected_port) in [
             ("http://10.0.0.9:30001", "10.0.0.9", 30001),
             (
@@ -406,49 +470,66 @@ mod tests {
                 Some((
                     expected_host.to_string(),
                     expected_port,
-                    BootstrapPortSource::Registered,
+                    BootstrapPortSource::Advertised,
                 )),
                 "receive_endpoint {endpoint:?} should supply both host and port"
             );
             assert_eq!(
                 effective_bootstrap_port(&worker),
-                Some((expected_port, BootstrapPortSource::Registered)),
+                Some((expected_port, BootstrapPortSource::Advertised)),
                 "effective_bootstrap_port should match receive_endpoint {endpoint:?}"
             );
         }
     }
 
-    #[test]
-    fn a_managed_sglang_encode_worker_with_an_explicit_bootstrap_port_honors_it_first() {
+    #[tokio::test]
+    async fn a_registered_bootstrap_port_never_masks_a_dead_sglang_receive_endpoint() {
+        let live_bootstrap = TcpListener::bind("127.0.0.1:0").expect("bind live bootstrap");
+        let live_bootstrap_port = live_bootstrap.local_addr().expect("local addr").port();
+        let closed_receiver = RefusedAddress::reserve();
+        let closed_receive_port = closed_receiver.port();
+
         let worker = sglang_prepared_encode_worker(
-            "grpc://10.0.0.1:30010",
+            "grpc://127.0.0.1:30010",
             "encoder",
-            "http://10.0.0.9:30001",
-            Some(9090),
+            &format!("http://127.0.0.1:{closed_receive_port}"),
+            Some(live_bootstrap_port),
         );
         assert_eq!(
             partners_bootstrap_address(&worker),
             Some((
-                "10.0.0.1".to_string(),
-                9090,
-                BootstrapPortSource::Registered
+                "127.0.0.1".to_string(),
+                closed_receive_port,
+                BootstrapPortSource::Advertised,
             )),
-            "explicit bootstrap_port must take precedence over receive_endpoint"
+            "prepared-input handoff must target receive_endpoint over registered bootstrap_port"
+        );
+        let dead = probe_partners_bootstrap_port(&worker)
+            .await
+            .expect("dead receive_endpoint is probed")
+            .expect_err("live bootstrap_port must not mask a closed receive_endpoint");
+        assert_eq!(
+            (dead.host.as_str(), dead.port, dead.source),
+            (
+                "127.0.0.1",
+                closed_receive_port,
+                BootstrapPortSource::Advertised
+            )
         );
     }
 
     #[test]
     fn a_managed_sglang_encode_worker_without_a_usable_receive_endpoint_is_not_probed() {
-        for (role, endpoint) in [
-            ("encoder", ""),
-            ("encoder", "   "),
-            ("encoder", "http://10.0.0.9"),
-            ("encoder", "http://10.0.0.9:0"),
-            ("encoder", "http://[::1"),
-            ("encoder", "not a url"),
-            ("encoder", "ipc:///tmp/encoder.sock"),
-            ("encoder", "grpc://10.0.0.9:30010"),
-            ("prefill", "http://10.0.0.9:30001"),
+        for (role, endpoint, expect_err) in [
+            ("encoder", "", true),
+            ("encoder", "   ", true),
+            ("encoder", "http://10.0.0.9", true),
+            ("encoder", "http://10.0.0.9:0", true),
+            ("encoder", "http://[::1", true),
+            ("encoder", "not a url", true),
+            ("encoder", "ipc:///tmp/encoder.sock", true),
+            ("encoder", "grpc://10.0.0.9:30010", true),
+            ("prefill", "http://10.0.0.9:30001", false),
         ] {
             let worker =
                 sglang_prepared_encode_worker("grpc://10.0.0.1:30010", role, endpoint, None);
@@ -457,7 +538,33 @@ mod tests {
                 None,
                 "role={role:?} endpoint={endpoint:?} must not fall back to default port 8998"
             );
+            assert_eq!(
+                matches!(prepared_input_receive_address(&worker), Some(Err(_))),
+                expect_err,
+                "role={role:?} endpoint={endpoint:?} diagnostic classification"
+            );
         }
+    }
+
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn registration_probe_warns_on_unusable_receive_endpoint_and_notes_unused_bootstrap_port()
+    {
+        let broken = sglang_prepared_encode_worker(
+            "grpc://10.0.0.1:30010",
+            "encoder",
+            "http://s3cret-token@10.0.0.9",
+            Some(9090),
+        );
+        spawn_bootstrap_port_probe(&broken);
+        assert!(logs_contain(
+            "Bootstrap port registered on a non-rendezvous encode worker is not used"
+        ));
+        assert!(logs_contain(
+            "Managed encode worker advertised an unusable receive_endpoint"
+        ));
+        assert!(logs_contain("receive_endpoint has no port"));
+        assert!(!logs_contain("s3cret-token"));
     }
 
     #[tokio::test]
@@ -490,7 +597,7 @@ mod tests {
             .expect_err("closed receive_endpoint must report DeadBootstrapPort");
         assert_eq!(
             (dead.host.as_str(), dead.port, dead.source),
-            ("127.0.0.1", closed_port, BootstrapPortSource::Registered)
+            ("127.0.0.1", closed_port, BootstrapPortSource::Advertised)
         );
 
         if let Ok(v6_listener) = TcpListener::bind("[::1]:0") {
