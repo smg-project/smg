@@ -1315,7 +1315,12 @@ impl LlavaNextProcessor {
                         let empty = tile_grid((0, 0));
                         formula.write_placed(tiles_dst, &[], &empty, (0, 0));
                     } else {
-                        let label = canvas_resize_label((new_w, new_h), paste, plan.target, filter);
+                        let label = canvas_resize_label(resizes_into_canvas(
+                            (new_w, new_h),
+                            paste,
+                            plan.target,
+                            filter,
+                        ));
                         let pic = resize_to_rgb_pooled(image, (new_w, new_h), filter, label)?;
                         let layout = tile_grid((new_w as usize, new_h as usize));
                         let origin = (paste.0 as usize, paste.1 as usize);
@@ -1903,16 +1908,21 @@ fn pad_rgb_into_canvas(
     Ok(RgbBuf::Recycled(canvas))
 }
 
+/// Whether the picture is resized directly into (or already fills) the canvas-sized buffer.
 #[inline]
-fn canvas_resize_label(
+fn resizes_into_canvas(
     scaled: (u32, u32),
     paste: (u32, u32),
     target: (u32, u32),
     filter: FilterType,
-) -> &'static str {
-    let reuse_canvas = (paste == (0, 0) && scaled == target)
-        || (paste.0 == 0 && scaled.0 == target.0 && filter == FilterType::CatmullRom);
-    if reuse_canvas {
+) -> bool {
+    (paste == (0, 0) && scaled == target)
+        || (paste.0 == 0 && scaled.0 == target.0 && filter == FilterType::CatmullRom)
+}
+
+#[inline]
+fn canvas_resize_label(into_canvas: bool) -> &'static str {
+    if into_canvas {
         "LLaVA-NeXT canvas"
     } else {
         "LLaVA-NeXT resize"
@@ -1936,8 +1946,9 @@ fn resize_and_pad_canvas(
         canvas.fill(0);
         return Ok(RgbBuf::Recycled(canvas));
     }
-    let label = canvas_resize_label((new_w, new_h), (paste_x, paste_y), target, filter);
-    if label == "LLaVA-NeXT canvas" {
+    let into_canvas = resizes_into_canvas((new_w, new_h), (paste_x, paste_y), target, filter);
+    let label = canvas_resize_label(into_canvas);
+    if into_canvas {
         let row_bytes = target.0 as usize * 3;
         let (top_bytes, pic_bytes) = (paste_y as usize * row_bytes, new_h as usize * row_bytes);
         let mut canvas = take_pooled(canvas_bytes, label)?;
