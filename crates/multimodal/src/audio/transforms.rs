@@ -981,33 +981,18 @@ fn prepare_fresh_exact_vec(target_len: usize) -> Result<Vec<f32>, TransformError
 
 fn prepare_shelf_exact_lease(
     target_len: usize,
-    samples_per_token: usize,
-    fill_value: f32,
+    min_capacity: impl FnOnce(usize) -> usize,
 ) -> Result<F32ShelfLease, TransformError> {
-    let reserve_len = if samples_per_token > 0 {
-        target_len
-            .div_ceil(samples_per_token)
-            .saturating_mul(samples_per_token)
-    } else {
-        target_len
-    };
+    let reserve_len = min_capacity(target_len).max(target_len);
     let mut lease = try_take_f32_from_shelf_lease(reserve_len)
         .map_err(|error| reserve_refused("failed to allocate resampled audio", error))?;
     let buf = lease.as_mut();
-    // Every element in `0..target_len` is overwritten by the strip loop below, so a warm
-    // shelf lease whose length is already `>= target_len` only needs truncation.
-    if buf.len() < target_len {
-        buf.try_reserve_exact(target_len - buf.len())
-            .map_err(|error| reserve_refused("failed to allocate resampled audio", error))?;
-        buf.resize(target_len, fill_value);
-    } else {
-        buf.truncate(target_len);
-    }
+    // Every element in `0..target_len` is overwritten by the strip loop or copy below; `resize`
+    // truncates warm leases without zero-filling already-initialized elements.
+    buf.resize(target_len, 0.0);
     Ok(lease)
 }
 
-/// Resamples `samples` into an exact-capacity `Vec<f32>` using the exact integer polyphase kernel.
-/// Streaming in L2 strips computes the exact same rational per output as whole-clip quantization.
 #[cfg(test)]
 pub(super) fn bandlimited_resample_exact(
     samples: &[f32],
@@ -1022,7 +1007,9 @@ pub(super) fn bandlimited_resample_exact(
     )
 }
 
-/// Resamples `samples` into a fresh exact-capacity `Vec<f32>` reusing a caller-verified `peak`.
+/// Resamples `samples` into a fresh exact-capacity `Vec<f32>`. `peak` must equal
+/// `peak_abs_if_finite(samples)` (checked in debug builds; a wrong peak alters output bits or
+/// breaks the quantization limb bound in release).
 pub(super) fn bandlimited_resample_exact_with_peak(
     samples: &[f32],
     src_sample_rate: usize,
@@ -1039,15 +1026,16 @@ pub(super) fn bandlimited_resample_exact_with_peak(
     )
 }
 
-/// Resamples `samples` straight into an `F32ShelfLease` sized for `padded_len` (rounded up to a
-/// multiple of `samples_per_token`) without zero-filling already-initialized lease elements.
+/// Resamples `samples` into an `F32ShelfLease` whose capacity is at least
+/// `min_capacity(target_len)` (computed after cap/kernel checks). `peak` must equal
+/// `peak_abs_if_finite(samples)`; the lease returns at unpadded length `target_len` and any
+/// right-padding remains the caller's responsibility.
 pub(super) fn bandlimited_resample_exact_into_shelf(
     samples: &[f32],
     src_sample_rate: usize,
     dst_sample_rate: usize,
     peak: f32,
-    samples_per_token: usize,
-    fill_value: f32,
+    min_capacity: impl FnOnce(usize) -> usize,
 ) -> Result<F32ShelfLease, TransformError> {
     bandlimited_resample_exact_core(
         samples,
@@ -1055,7 +1043,7 @@ pub(super) fn bandlimited_resample_exact_into_shelf(
         dst_sample_rate,
         Some(peak),
         EXACT_RESAMPLE_STRIP_SAMPLES,
-        |target_len| prepare_shelf_exact_lease(target_len, samples_per_token, fill_value),
+        |target_len| prepare_shelf_exact_lease(target_len, min_capacity),
     )
 }
 
@@ -1076,6 +1064,9 @@ fn bandlimited_resample_exact_with_strip(
     )
 }
 
+/// [`bandlimited_resample`]'s Hann-windowed sinc filter (width 6, rolloff 0.99) evaluated on
+/// fixed-point `i64` grids in exact `i128` arithmetic, rounding each output to `f32` once.
+/// Streaming in L2 strips computes the exact same rational per output as whole-clip quantization.
 fn bandlimited_resample_exact_core<B: ExactOutputBuf>(
     samples: &[f32],
     src_sample_rate: usize,
@@ -1136,15 +1127,17 @@ fn bandlimited_resample_exact_core<B: ExactOutputBuf>(
 
     // Samples sit on the 2^-40 grid of the peak bound 2^peak_exponent.
     let peak = match verified_peak {
-        Some(peak) if peak.is_finite() => peak,
-        _ => {
-            let Some(peak) = peak_abs_if_finite(samples) else {
-                return Err(TransformError::ShapeError(
-                    "audio samples must be finite".to_string(),
-                ));
-            };
+        Some(peak) => {
+            debug_assert_eq!(
+                peak_abs_if_finite(samples),
+                Some(peak),
+                "caller peak must match samples"
+            );
             peak
         }
+        None => peak_abs_if_finite(samples).ok_or_else(|| {
+            TransformError::ShapeError("audio samples must be finite".to_string())
+        })?,
     };
     let peak_exponent = frexp_exponent(peak);
     let sample_scale = 2f64.powi(EXACT_RESAMPLE_SAMPLE_BITS - peak_exponent);
@@ -4053,7 +4046,7 @@ mod tests {
             }
         }
 
-        // Production caller path (`bandlimited_resample_exact`) must hit the magic road, never fallback.
+        // Exact resampler (`bandlimited_resample_exact`) must hit the magic road, never fallback.
         {
             let prod_clip: Vec<f32> = (0..64).map(|i| (i as f32 * 0.13).sin() * 0.75).collect();
             #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
@@ -5711,7 +5704,7 @@ mod tests {
                 );
             }
 
-            // Production caller (`bandlimited_resample_exact`) across silence, full scale,
+            // Exact resampler (`bandlimited_resample_exact`) across silence, full scale,
             // alternating extremes, short (< 4 and 4..7 blocks), single-strip, and multi-strip
             // lengths (dirty scratch reuse on strip 2) for 48->24, 16->24, 44.1->24, and 8->24 kHz.
             for (src, dst, kind) in [

@@ -590,6 +590,7 @@ fn muse_spark_shelf_direct_resample_reuses_poisoned_lease_and_bounds_memory() {
         (16_000_usize, 30_usize, 720_000_usize, 720_000_usize),
         (44_100, 15, 360_000, 360_960),
         (48_000, 30, 720_000, 720_000),
+        (8_000, 15, 360_000, 360_960),
     ] {
         clear_shelf();
         let expected_bytes = expected_len * size_of::<f32>();
@@ -630,6 +631,11 @@ fn muse_spark_shelf_direct_resample_reuses_poisoned_lease_and_bounds_memory() {
         });
         let arr = out.encoder_input.as_f32();
         let slice = arr.as_slice().expect("contiguous");
+        assert_eq!(
+            slice.len(),
+            expected_len,
+            "rate={rate}: warm output length must include right padding"
+        );
         assert_eq!(
             slice.as_ptr() as usize,
             dirty_ptr,

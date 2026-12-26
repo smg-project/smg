@@ -177,6 +177,12 @@ impl MuseSparkAudioProcessor {
         self.preprocess_clips(clips)
     }
 
+    fn shelf_capacity_for_first_clip(&self, target_len: usize) -> Option<usize> {
+        self.token_count(target_len)
+            .checked_mul(self.params.samples_per_token)
+            .filter(|&padded| u32::try_from(padded).is_ok())
+    }
+
     fn preprocess_clips<D: Borrow<DecodedAudio>>(
         &self,
         clips: &[D],
@@ -200,35 +206,35 @@ impl MuseSparkAudioProcessor {
                     "audio clip at batch index {clip_index} contains no samples"
                 )));
             }
-            let start = match samples_lease.as_mut() {
-                Some(lease) => lease.as_mut().len(),
-                None => samples.len(),
-            };
+            let start = samples_lease
+                .as_mut()
+                .map_or(samples.len(), |lease| lease.as_mut().len());
             if clip.sample_rate == self.params.sample_rate {
                 if !all_finite_f32(&clip.samples) {
                     return Err(TransformError::ShapeError(format!(
                         "audio clip at batch index {clip_index} contains a non-finite sample"
                     )));
                 }
-                let buf = match samples_lease.as_mut() {
-                    Some(lease) => lease.as_mut(),
-                    None => &mut samples,
-                };
-                buf.extend_from_slice(&clip.samples);
+                samples_lease
+                    .as_mut()
+                    .map_or(&mut samples, F32ShelfLease::as_mut)
+                    .extend_from_slice(&clip.samples);
             } else {
                 let Some(peak) = peak_abs_if_finite(&clip.samples) else {
                     return Err(TransformError::ShapeError(format!(
                         "audio clip at batch index {clip_index} contains a non-finite sample"
                     )));
                 };
-                if start == 0 {
+                if start == 0 && u32::try_from(samples_per_token).is_ok() {
                     let lease = bandlimited_resample_exact_into_shelf(
                         &clip.samples,
                         clip.sample_rate,
                         self.params.sample_rate,
                         peak,
-                        samples_per_token,
-                        self.params.padding_value,
+                        |target_len| {
+                            self.shelf_capacity_for_first_clip(target_len)
+                                .unwrap_or(target_len)
+                        },
                     )?;
                     samples_lease = Some(lease);
                 } else {
@@ -238,17 +244,19 @@ impl MuseSparkAudioProcessor {
                         self.params.sample_rate,
                         peak,
                     )?;
-                    let buf = match samples_lease.as_mut() {
-                        Some(lease) => lease.as_mut(),
-                        None => &mut samples,
-                    };
-                    buf.extend_from_slice(&resampled_clip);
+                    let buf = samples_lease
+                        .as_mut()
+                        .map_or(&mut samples, F32ShelfLease::as_mut);
+                    if buf.is_empty() {
+                        *buf = resampled_clip;
+                    } else {
+                        buf.extend_from_slice(&resampled_clip);
+                    }
                 }
             }
-            let buf = match samples_lease.as_mut() {
-                Some(lease) => lease.as_mut(),
-                None => &mut samples,
-            };
+            let buf = samples_lease
+                .as_mut()
+                .map_or(&mut samples, F32ShelfLease::as_mut);
             let resampled = buf.len() - start;
             if resampled == 0 {
                 return Err(TransformError::ShapeError(format!(
@@ -267,10 +275,7 @@ impl MuseSparkAudioProcessor {
             item_sizes.push((rows, 1));
             row_counts.push(padded as i64);
         }
-        let samples = match samples_lease {
-            Some(lease) => lease.into_vec(),
-            None => samples,
-        };
+        let samples = samples_lease.map_or(samples, F32ShelfLease::into_vec);
         let rows = samples.len();
         let encoder_input = Array2::from_shape_vec((rows, 1), samples).map_err(|error| {
             TransformError::ShapeError(format!("invalid audio sample buffer: {error}"))
@@ -719,8 +724,8 @@ mod tests {
             "non-finite precedes impractical kernel size",
         );
         let mut over_cap_nan = DecodedAudio {
-            samples: vec![0.0_f32; 1_000_000],
-            sample_rate: 1,
+            samples: vec![0.0_f32; 300_000],
+            sample_rate: 100,
         };
         over_cap_nan.samples[0] = f32::INFINITY;
         assert_shape_eq(
@@ -730,9 +735,10 @@ mod tests {
             "audio clip at batch index 0 contains a non-finite sample",
             "non-finite precedes resampled cap",
         );
+        // 300,000 @ 100 Hz -> 72,000,000 f32s = 288,000,000 B (> 256 MiB default cap, fits u32).
         let over_cap_clean = DecodedAudio {
-            samples: vec![0.0_f32; 1_000_000],
-            sample_rate: 1,
+            samples: vec![0.0_f32; 300_000],
+            sample_rate: 100,
         };
         match processor
             .preprocess_decoded(std::slice::from_ref(&over_cap_clean))
@@ -742,7 +748,7 @@ mod tests {
                 stage, bytes, knob, ..
             } => {
                 assert_eq!(stage, "resampled");
-                assert_eq!(bytes, 96_000_000_000);
+                assert_eq!(bytes, 288_000_000);
                 assert_eq!(knob, "SMG_AUDIO_MAX_DECODED_BYTES");
             }
             other => panic!("expected over-cap DecodedTooLarge, got {other:?}"),
@@ -981,6 +987,42 @@ mod tests {
                 "returned lease must remain parked on shelf until quiet trim"
             );
             assert_eq!(trim_shelf_if_quiet(), 0);
+
+            // Hostile config (`patch_sizes: [65536, 65536]` -> padded = 2^32 > u32::MAX on 64-bit)
+            // must not ask the shelf for an unrepresentable padded length.
+            #[cfg(target_pointer_width = "64")]
+            {
+                let hostile = MuseSparkAudioProcessor::from_configs(
+                    &json!({"audio_config": {"patch_sizes": [65_536, 65_536]}}),
+                    &PreProcessorConfig::default(),
+                )
+                .unwrap();
+                assert_eq!(hostile.shelf_capacity_for_first_clip(1), None);
+                let half = MuseSparkAudioProcessor::from_configs(
+                    &json!({"audio_config": {"patch_sizes": [65_536, 32_768]}}),
+                    &PreProcessorConfig::default(),
+                )
+                .unwrap();
+                assert_eq!(half.shelf_capacity_for_first_clip(1), Some(1_usize << 31));
+                assert_eq!(
+                    half.shelf_capacity_for_first_clip((1_usize << 31) + 1),
+                    None
+                );
+                let shelf_bait = vec![f32::from_bits(poison_bits); 720_000];
+                give_f32_to_shelf(shelf_bait);
+                let _ = take_f32_shelf_counts();
+                let bad_ratio = decoded(1_610, 161);
+                assert!(hostile
+                    .preprocess_decoded(std::slice::from_ref(&bad_ratio))
+                    .is_err());
+                assert_eq!(
+                    take_f32_shelf_counts(),
+                    (0, 0),
+                    "hostile samples_per_token must not touch shelf"
+                );
+                let _ = trim_shelf_if_quiet();
+                let _ = trim_shelf_if_quiet();
+            }
         });
     }
 }
