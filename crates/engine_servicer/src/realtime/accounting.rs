@@ -2,8 +2,8 @@
 //!
 //! Counters (`open_slots`, `pending_opens`, `processing_utterances`, `backlog_ms`,
 //! `buffered_bytes`) use `AcqRel`/`Acquire` atomics with lock-free per-field reads (no cross-field
-//! snapshot mutex). Every transition bumps the shared `LoadSignal` for `load_stream` (coalesced by
-//! its 20 ms minimum gap, plus idle heartbeats); Prometheus gauges are sampled at scrape time.
+//! snapshot mutex). Count transitions and audio dead-band crossings bump the shared `LoadSignal`
+//! for `load_stream` (coalesced by its 20 ms minimum gap, plus idle heartbeats); Prometheus gauges
 //! Every reservation returns an RAII guard whose `Drop` subtracts the exact amount on any exit.
 
 use std::sync::{
@@ -26,6 +26,46 @@ pub const LOAD_VALUE_BACKLOG_MS: &str = "realtime_backlog_ms";
 pub const LOAD_VALUE_BUFFERED_BYTES: &str = "realtime_buffered_bytes";
 /// `EngineLoad.values` entry name for the worker's configured realtime session slot cap.
 pub const LOAD_VALUE_MAX_SESSIONS: &str = "realtime_max_sessions";
+
+pub(crate) const LOAD_BUFFERED_BYTES_ABS_STEP: u64 = 32_768;
+pub(crate) const LOAD_BACKLOG_MS_ABS_STEP: u64 = 1_000;
+const LOAD_AUDIO_REL_STEP: f64 = 0.10;
+
+/// Returns `true` when crossing `0.0 <-> >0.0` or moving by at least `abs_step` or 10%.
+pub(crate) fn metric_crossed_deadband(prev: f64, next: f64, abs_step: f64) -> bool {
+    if prev.is_nan() || next.is_nan() {
+        return prev.to_bits() != next.to_bits();
+    }
+    if prev == next {
+        return false;
+    }
+    if prev == 0.0 || next == 0.0 {
+        return true;
+    }
+    let delta = (next - prev).abs();
+    delta >= abs_step || delta >= LOAD_AUDIO_REL_STEP * prev.abs().max(next.abs())
+}
+
+fn maybe_bump_axis(counter: &AtomicU64, last: &AtomicU64, abs_step: u64) -> bool {
+    let mut prev = last.load(Ordering::Acquire);
+    let mut bumped = false;
+    loop {
+        let cur = counter.load(Ordering::Acquire);
+        if !metric_crossed_deadband(prev as f64, cur as f64, abs_step as f64) {
+            return bumped;
+        }
+        match last.compare_exchange_weak(prev, cur, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {
+                bumped = true;
+                if counter.load(Ordering::Acquire) == cur {
+                    return true;
+                }
+                prev = cur;
+            }
+            Err(observed) => prev = observed,
+        }
+    }
+}
 
 /// Lock-free point-in-time reading of a servicer's realtime session accounting.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -60,7 +100,37 @@ struct Inner {
     processing_utterances: AtomicU32,
     backlog_ms: AtomicU64,
     buffered_bytes: AtomicU64,
+    last_signaled_bytes: AtomicU64,
+    last_signaled_ms: AtomicU64,
     load_signal: LoadSignal,
+}
+
+impl Inner {
+    fn bump_count(&self) {
+        self.last_signaled_bytes.store(
+            self.buffered_bytes.load(Ordering::Acquire),
+            Ordering::Release,
+        );
+        self.last_signaled_ms
+            .store(self.backlog_ms.load(Ordering::Acquire), Ordering::Release);
+        self.load_signal.bump();
+    }
+
+    fn maybe_bump_audio(&self) {
+        let bytes_bumped = maybe_bump_axis(
+            &self.buffered_bytes,
+            &self.last_signaled_bytes,
+            LOAD_BUFFERED_BYTES_ABS_STEP,
+        );
+        let ms_bumped = maybe_bump_axis(
+            &self.backlog_ms,
+            &self.last_signaled_ms,
+            LOAD_BACKLOG_MS_ABS_STEP,
+        );
+        if bytes_bumped || ms_bumped {
+            self.load_signal.bump();
+        }
+    }
 }
 
 /// Shared, lock-free accounting and admission caps for one realtime session driver.
@@ -92,6 +162,8 @@ impl RealtimeAccounting {
                 processing_utterances: AtomicU32::new(0),
                 backlog_ms: AtomicU64::new(0),
                 buffered_bytes: AtomicU64::new(0),
+                last_signaled_bytes: AtomicU64::new(0),
+                last_signaled_ms: AtomicU64::new(0),
                 load_signal,
             }),
         }
@@ -119,16 +191,15 @@ impl RealtimeAccounting {
 
     pub(crate) fn enter_pending_open(&self) -> PendingOpenGuard {
         self.inner.pending_opens.fetch_add(1, Ordering::AcqRel);
-        self.inner.load_signal.bump();
+        self.inner.bump_count();
         PendingOpenGuard {
             inner: Arc::clone(&self.inner),
             active: true,
         }
     }
 
-    /// Atomically claim one slot up to `max_sessions`, returning the RAII guard and the new live
-    /// slot count (including the claimed slot).
-    pub(crate) fn try_acquire_slot(&self) -> Option<(SlotGuard, u32)> {
+    /// Atomically claim one slot up to `max_sessions`.
+    pub(crate) fn try_acquire_slot(&self) -> Option<SlotGuard> {
         let mut current = self.inner.open_slots.load(Ordering::Acquire);
         loop {
             if current >= self.inner.max_sessions {
@@ -142,13 +213,10 @@ impl RealtimeAccounting {
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
-                    self.inner.load_signal.bump();
-                    return Some((
-                        SlotGuard {
-                            inner: Arc::clone(&self.inner),
-                        },
-                        next,
-                    ));
+                    self.inner.bump_count();
+                    return Some(SlotGuard {
+                        inner: Arc::clone(&self.inner),
+                    });
                 }
                 Err(observed) => current = observed,
             }
@@ -159,7 +227,7 @@ impl RealtimeAccounting {
         self.inner
             .processing_utterances
             .fetch_add(1, Ordering::AcqRel);
-        self.inner.load_signal.bump();
+        self.inner.bump_count();
         ProcessingGuard {
             inner: Arc::clone(&self.inner),
         }
@@ -185,7 +253,7 @@ impl PendingOpenGuard {
         if self.active {
             self.active = false;
             self.inner.pending_opens.fetch_sub(1, Ordering::AcqRel);
-            self.inner.load_signal.bump();
+            self.inner.bump_count();
         }
     }
 }
@@ -195,7 +263,7 @@ impl Drop for PendingOpenGuard {
         if self.active {
             self.active = false;
             self.inner.pending_opens.fetch_sub(1, Ordering::AcqRel);
-            self.inner.load_signal.bump();
+            self.inner.bump_count();
         }
     }
 }
@@ -208,7 +276,7 @@ pub(crate) struct SlotGuard {
 impl Drop for SlotGuard {
     fn drop(&mut self) {
         self.inner.open_slots.fetch_sub(1, Ordering::AcqRel);
-        self.inner.load_signal.bump();
+        self.inner.bump_count();
     }
 }
 
@@ -222,7 +290,7 @@ impl Drop for ProcessingGuard {
         self.inner
             .processing_utterances
             .fetch_sub(1, Ordering::AcqRel);
-        self.inner.load_signal.bump();
+        self.inner.bump_count();
     }
 }
 
@@ -268,7 +336,7 @@ impl AudioReservation {
         self.bytes += add_bytes;
         self.audio_ms += add_ms;
         if add_bytes > 0 || add_ms > 0 {
-            self.inner.load_signal.bump();
+            self.inner.maybe_bump_audio();
         }
         true
     }
@@ -288,7 +356,7 @@ impl AudioReservation {
             self.inner.backlog_ms.fetch_sub(drop_ms, Ordering::AcqRel);
         }
         if drop_bytes > 0 || drop_ms > 0 {
-            self.inner.load_signal.bump();
+            self.inner.maybe_bump_audio();
         }
     }
 
@@ -306,7 +374,7 @@ impl AudioReservation {
             self.inner.backlog_ms.fetch_sub(drop_ms, Ordering::AcqRel);
         }
         if drop_bytes > 0 || drop_ms > 0 {
-            self.inner.load_signal.bump();
+            self.inner.maybe_bump_audio();
         }
     }
 }

@@ -52,8 +52,8 @@ impl RealtimeOffload {
         T: Send + 'static,
         E: Into<RealtimeBackendError> + Send + 'static,
     {
-        let _permit = match &self.semaphore {
-            Some(semaphore) => Some(semaphore.acquire().await.map_err(|_| {
+        let permit = match &self.semaphore {
+            Some(semaphore) => Some(Arc::clone(semaphore).acquire_owned().await.map_err(|_| {
                 RealtimeBackendError::fatal(
                     ErrorCode::Internal,
                     "realtime preprocessing pool closed",
@@ -62,7 +62,12 @@ impl RealtimeOffload {
             None => None,
         };
         let started = self.metrics.enabled().then(tokio::time::Instant::now);
-        let result = tokio::task::spawn_blocking(work).await.map_err(|error| {
+        let result = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            work()
+        })
+        .await
+        .map_err(|error| {
             let message = if error.is_panic() {
                 "realtime preprocessing task panicked"
             } else {
@@ -321,9 +326,9 @@ pub enum RealtimeBackendEvent {
 
 /// Per-session backend handle driven by one `RealtimeDriver` (at most one commit in flight).
 ///
-/// Offload CPU-heavy PCM preprocessing via [`RealtimeOpenRequest::offload`] or [`run_blocking`],
-/// keep `clear_utterance`/`cancel_utterance`/`close` non-blocking on the event channel, keep the
-/// `events` sender alive while healthy (drop signals `ENGINE_FAILURE`), and never log PCM or text.
+/// Offload CPU-heavy PCM preprocessing via [`RealtimeOpenRequest::offload`] or [`run_blocking`].
+/// Never await a bounded `events.send` in any method (use `try_send` or a backend-owned task),
+/// keep `events` alive while healthy (drop signals `ENGINE_FAILURE`), and never log PCM or text.
 pub trait RealtimeSessionHandle: Send + Sync + 'static {
     /// Accept one validated raw PCM chunk for `chunk.utterance_generation`.
     fn append_audio(
@@ -331,10 +336,11 @@ pub trait RealtimeSessionHandle: Send + Sync + 'static {
         chunk: RealtimeAudioChunk,
     ) -> BoxFuture<'_, Result<(), RealtimeBackendError>>;
 
-    /// Schedule finalization for `request.utterance_generation`.
+    /// Schedule finalization for `request.utterance_generation` (at most one commit in flight;
+    /// later commits stay queued in the driver until this one settles).
     ///
-    /// Returning `Ok(())` lets the driver emit `UtteranceCommitted` before polling subsequent
-    /// backend events (zero or more `Partial`s, then at most one `Final` or `Error`).
+    /// `UtteranceCommitted` is already queued before this call; emit zero or more `Partial`s,
+    /// then at most one `Final` or `Error`.
     fn commit_utterance(
         &self,
         request: RealtimeCommitRequest,
@@ -354,7 +360,7 @@ pub trait RealtimeSessionHandle: Send + Sync + 'static {
         utterance_generation: u64,
     ) -> BoxFuture<'_, Result<(), RealtimeBackendError>>;
 
-    /// Best-effort hook invoked before the handle is dropped when the session ends.
+    /// Best-effort hook before drop; abort all remaining engine work (including pre-commit work).
     fn close(&self, _reason: CloseReason) -> BoxFuture<'_, ()> {
         Box::pin(std::future::ready(()))
     }

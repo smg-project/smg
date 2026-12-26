@@ -950,14 +950,29 @@ pub(crate) fn load_changed(last: &common::EngineLoad, current: &common::EngineLo
         || values_changed(&last.values, &current.values)
 }
 
-/// Compare named values by `(name, unit, value)` ignoring per-sample `age_ms` jitter; empty slices
-/// (every unary-only record without named values) return `false` without scanning.
-fn values_changed(last: &[common::NamedValue], current: &[common::NamedValue]) -> bool {
+/// Compare named values by `(name, unit, value)` ignoring `age_ms`; applies a dead-band to
+/// `realtime_buffered_bytes` and `realtime_backlog_ms` while comparing count gauges exactly.
+pub(crate) fn values_changed(last: &[common::NamedValue], current: &[common::NamedValue]) -> bool {
     last.len() != current.len()
         || last.iter().zip(current).any(|(prev, next)| {
-            prev.name != next.name
-                || prev.unit != next.unit
-                || prev.value.to_bits() != next.value.to_bits()
+            if prev.name != next.name || prev.unit != next.unit {
+                return true;
+            }
+            match prev.name.as_str() {
+                crate::realtime::LOAD_VALUE_BUFFERED_BYTES => {
+                    crate::realtime::metric_crossed_deadband(
+                        prev.value,
+                        next.value,
+                        crate::realtime::LOAD_BUFFERED_BYTES_ABS_STEP as f64,
+                    )
+                }
+                crate::realtime::LOAD_VALUE_BACKLOG_MS => crate::realtime::metric_crossed_deadband(
+                    prev.value,
+                    next.value,
+                    crate::realtime::LOAD_BACKLOG_MS_ABS_STEP as f64,
+                ),
+                _ => prev.value.to_bits() != next.value.to_bits(),
+            }
         })
 }
 

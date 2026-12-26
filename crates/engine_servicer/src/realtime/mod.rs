@@ -10,7 +10,10 @@ mod accounting;
 mod backend;
 mod driver;
 
-pub(crate) use accounting::append_load_values;
+pub(crate) use accounting::{
+    append_load_values, metric_crossed_deadband, LOAD_BACKLOG_MS_ABS_STEP,
+    LOAD_BUFFERED_BYTES_ABS_STEP,
+};
 pub use accounting::{
     RealtimeAccounting, RealtimeAccountingSnapshot, LOAD_VALUE_BACKLOG_MS,
     LOAD_VALUE_BUFFERED_BYTES, LOAD_VALUE_MAX_SESSIONS, LOAD_VALUE_OPEN_SLOTS,

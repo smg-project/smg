@@ -67,6 +67,7 @@ pub(crate) struct RequestRegistry {
     generation: AtomicU64,
     draining: AtomicBool,
     warming: AtomicBool,
+    shutting_down: AtomicBool,
     warmup_nonce: Option<String>,
     active: AtomicUsize,
     shutdown_epoch: watch::Sender<u64>,
@@ -80,6 +81,7 @@ impl Default for RequestRegistry {
             generation: AtomicU64::new(0),
             draining: AtomicBool::new(false),
             warming: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
             warmup_nonce: None,
             active: AtomicUsize::new(0),
             shutdown_epoch,
@@ -195,6 +197,10 @@ impl RequestRegistry {
         self.shutdown_epoch.subscribe()
     }
 
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
+    }
+
     fn register_as(
         self: &Arc<Self>,
         request_id: &str,
@@ -243,6 +249,9 @@ impl RequestRegistry {
     pub(crate) fn set_accepting(&self, accepting: bool) {
         let _entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         self.draining.store(!accepting, Ordering::Release);
+        if accepting {
+            self.shutting_down.store(false, Ordering::Release);
+        }
     }
 
     pub(crate) fn is_accepting(&self) -> bool {
@@ -289,6 +298,7 @@ impl RequestRegistry {
         for (_, (_, cancel)) in tables.sessions.drain() {
             let _ = cancel.send(CancelReason::Shutdown);
         }
+        self.shutting_down.store(true, Ordering::Release);
         self.shutdown_epoch
             .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
         Ok(())
