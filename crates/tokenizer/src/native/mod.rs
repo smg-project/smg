@@ -31,6 +31,7 @@ mod block;
 mod byte_split;
 mod cased;
 mod chain;
+mod fast_added;
 mod learned_pieces;
 mod long_entries;
 mod merge;
@@ -42,6 +43,7 @@ mod short_pieces;
 mod unicode;
 mod wide_pieces;
 
+use fast_added::{FastAdded, FastState};
 use learned_pieces::LearnedPieces;
 use long_entries::LongEntryFilter;
 use merge::{ByteTokens, MergeTable, WholeTokens, WHOLE_SAMPLE};
@@ -775,6 +777,7 @@ pub(crate) struct AddedTokens {
     ids: Vec<u32>,
     strips: Option<Vec<(bool, bool)>>,
     prefixes: Option<Prefixes>,
+    fast: Option<FastAdded>,
 }
 
 struct Prefixes {
@@ -1071,14 +1074,43 @@ impl AddedTokens {
                         .collect()
                 }),
             prefixes,
+            fast: FastAdded::of(tokens),
         }))
+    }
+
+    fn matches<'a>(&'a self, text: &'a str) -> impl Iterator<Item = (Range<usize>, usize)> + 'a {
+        let mut state = FastState::default();
+        let mut slow = self
+            .fast
+            .is_none()
+            .then(|| self.matches_automaton_from(text, 0));
+        std::iter::from_fn(move || {
+            if let Some(iter) = &mut slow {
+                return iter.next();
+            }
+            self.fast
+                .as_ref()?
+                .next_match(text, &mut state)
+                .or_else(|| {
+                    state
+                        .handed_over
+                        .then(|| {
+                            slow.insert(self.matches_automaton_from(text, state.at))
+                                .next()
+                        })
+                        .flatten()
+                })
+        })
     }
 
     /// A match the widening before it leaves empty is no match, as the reference drops that empty
     /// split. The search goes on from a match's own end, not its widened one, as the reference's
     /// loop does.
-    fn matches<'a>(&'a self, text: &'a str) -> impl Iterator<Item = (Range<usize>, usize)> + 'a {
-        let mut at = 0;
+    fn matches_automaton_from<'a>(
+        &'a self,
+        text: &'a str,
+        mut at: usize,
+    ) -> impl Iterator<Item = (Range<usize>, usize)> + 'a {
         let mut taken = 0;
         let mut sought = Sought::default();
         std::iter::from_fn(move || loop {
@@ -1111,6 +1143,7 @@ impl AddedTokens {
     }
 
     /// The reference's whitespace is Unicode `White_Space`, which is `char::is_whitespace`.
+    #[inline(always)]
     fn stripped(
         &self,
         text: &str,
@@ -1154,9 +1187,15 @@ impl AddedTokens {
             .map(|(range, index)| (range, self.ids[index]))
     }
 
-    fn split<'t>(&self, text: &'t str, mut f: impl FnMut(Segment<'t>)) {
+    #[inline(always)]
+    fn emit_split<'t>(
+        &self,
+        text: &'t str,
+        matches: impl Iterator<Item = (Range<usize>, usize)>,
+        mut f: impl FnMut(Segment<'t>),
+    ) {
         let mut cursor = 0;
-        for (range, index) in self.matches(text) {
+        for (range, index) in matches {
             if cursor < range.start {
                 f(Segment::Text(&text[cursor..range.start]));
             }
@@ -1165,6 +1204,39 @@ impl AddedTokens {
         }
         if cursor < text.len() {
             f(Segment::Text(&text[cursor..]));
+        }
+    }
+
+    #[inline(never)]
+    fn split_fast<'t>(&self, text: &'t str, f: impl FnMut(Segment<'t>)) {
+        self.emit_split(text, self.matches(text), f);
+    }
+}
+
+/// Dispatch between absent, automaton, and fast-path added tokens, decided once at load.
+enum AddedSlot {
+    None,
+    Automaton(AddedTokens),
+    Fast(AddedTokens),
+}
+
+impl AddedSlot {
+    fn of(tokens: &[Added]) -> Result<Self, Declined> {
+        Ok(match AddedTokens::build(tokens)? {
+            None => Self::None,
+            Some(added) if added.fast.is_some() => Self::Fast(added),
+            Some(added) => Self::Automaton(added),
+        })
+    }
+
+    #[inline(always)]
+    fn split<'t>(&self, text: &'t str, mut f: impl FnMut(Segment<'t>)) {
+        match self {
+            Self::Automaton(added) => {
+                added.emit_split(text, added.matches_automaton_from(text, 0), f);
+            }
+            Self::Fast(added) => added.split_fast(text, f),
+            Self::None => f(Segment::Text(text)),
         }
     }
 }
@@ -1579,8 +1651,8 @@ pub(crate) struct NativeEncoder {
     end_anchored: bool,
     mapped_from: Option<usize>,
     image_opens: Option<Box<[bool; 256]>>,
-    raw_added: Option<AddedTokens>,
-    normalized_added: Option<AddedTokens>,
+    raw_added: AddedSlot,
+    normalized_added: AddedSlot,
     stages: Vec<Stage>,
     space_inside: bool,
     byte_split: bool,
@@ -1697,8 +1769,8 @@ impl NativeEncoder {
             image_opens: Self::image_opening_bytes(&stages, mapped_from, &alphabet),
             nfc_quick: (normalizer == Normalizer::Nfc).then(NfcQuick::read),
             normalizer,
-            raw_added: AddedTokens::build(&raw)?,
-            normalized_added: AddedTokens::build(&normalized)?,
+            raw_added: AddedSlot::of(&raw)?,
+            normalized_added: AddedSlot::of(&normalized)?,
             byte_split: stages.iter().any(|stage| stage.pattern.has_byte_split()),
             space_inside: stages
                 .iter()
@@ -1769,8 +1841,8 @@ impl NativeEncoder {
             image_opens: None,
             normalizer: Normalizer::None,
             nfc_quick: None,
-            raw_added: AddedTokens::build(&raw)?,
-            normalized_added: AddedTokens::build(&normalized)?,
+            raw_added: AddedSlot::of(&raw)?,
+            normalized_added: AddedSlot::of(&normalized)?,
             stages: Vec::new(),
             space_inside: false,
             byte_split: false,
@@ -2620,8 +2692,8 @@ impl NativeEncoder {
             .collect();
         Ok(Self {
             normalizer: Normalizer::None,
-            raw_added: AddedTokens::build(&specials)?,
-            normalized_added: None,
+            raw_added: AddedSlot::of(&specials)?,
+            normalized_added: AddedSlot::None,
             nfc_quick: None,
             end_anchored: false,
             mapped_from: None,
@@ -3111,13 +3183,10 @@ impl NativeEncoder {
             self.push_text(text, chunked, &mut units);
             return units;
         }
-        match &self.raw_added {
-            Some(raw) => raw.split(text, |segment| match segment {
-                Segment::Added(id) => units.push(Segment::Added(id)),
-                Segment::Text(text) => self.push_normalized(text, chunked, &mut units),
-            }),
-            None => self.push_normalized(text, chunked, &mut units),
-        }
+        self.raw_added.split(text, |segment| match segment {
+            Segment::Added(id) => units.push(Segment::Added(id)),
+            Segment::Text(text) => self.push_normalized(text, chunked, &mut units),
+        });
         units
     }
 
@@ -3141,24 +3210,22 @@ impl NativeEncoder {
         let push = |text: &'t str, gaps: &mut Vec<Gap<'t>>| {
             gaps.push(Gap::Text(normalize(text, form, quick)));
         };
-        match self.raw_added.as_ref().filter(|_| added) {
-            Some(raw) => raw.split(text, |segment| match segment {
+        if added {
+            self.raw_added.split(text, |segment| match segment {
                 Segment::Added(id) => gaps.push(Gap::Added(id)),
                 Segment::Text(text) => push(text, &mut gaps),
-            }),
-            None => push(text, &mut gaps),
+            });
+        } else {
+            push(text, &mut gaps);
         }
         gaps
     }
 
     fn push_normalized<'t>(&self, text: &'t str, chunked: bool, units: &mut Units<'t>) {
-        match &self.normalized_added {
-            Some(added) => added.split(text, |segment| match segment {
-                Segment::Added(id) => units.push(Segment::Added(id)),
-                Segment::Text(text) => self.push_text(text, chunked, units),
-            }),
-            None => self.push_text(text, chunked, units),
-        }
+        self.normalized_added.split(text, |segment| match segment {
+            Segment::Added(id) => units.push(Segment::Added(id)),
+            Segment::Text(text) => self.push_text(text, chunked, units),
+        });
     }
 
     fn push_text<'t>(&self, text: &'t str, chunked: bool, units: &mut Units<'t>) {

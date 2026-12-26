@@ -2748,6 +2748,648 @@ fn non_ascii_first_bytes_hands_over_at_fallback_threshold_without_changing_match
     }
 }
 
+fn naive_leftmost_longest(tokens: &[Added], text: &str) -> Vec<(Range<usize>, usize)> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let mut best: Option<(usize, usize)> = None;
+        for (idx, tok) in tokens.iter().enumerate() {
+            let tb = tok.content.as_bytes();
+            if bytes[pos..].starts_with(tb) && best.is_none_or(|(blen, _)| tb.len() > blen) {
+                best = Some((tb.len(), idx));
+            }
+        }
+        if let Some((len, idx)) = best {
+            out.push((pos..pos + len, idx));
+            pos += len;
+        } else {
+            pos += 1;
+        }
+    }
+    out
+}
+
+#[test]
+fn fast_added_gates_accept_and_refuse_every_boundary_condition() {
+    use super::fast_added::FastBucketKind;
+    let mk = |items: &[&str]| -> Vec<Added> {
+        items
+            .iter()
+            .enumerate()
+            .map(|(i, s)| Added::plain((*s).to_owned(), 100 + i as u32))
+            .collect()
+    };
+
+    let three_leads = AddedTokens::build(&mk(&["<|a|>", "[B]", "/plain"]))
+        .unwrap()
+        .unwrap();
+    let fast3 = three_leads.fast.as_ref().expect("3 first bytes accepted");
+    assert_eq!(fast3.n_firsts, 3);
+    assert!(matches!(fast3.buckets[0].1, FastBucketKind::Single(_, _)));
+    assert!(matches!(fast3.buckets[1].1, FastBucketKind::Single(_, _)));
+    assert!(matches!(fast3.buckets[2].1, FastBucketKind::Single(_, _)));
+
+    let four_leads = AddedTokens::build(&mk(&["<|a|>", "[B]", "/c", "{d}"]))
+        .unwrap()
+        .unwrap();
+    assert!(four_leads.fast.is_none());
+
+    let gemma3_shaped = AddedTokens::build(&mk(&[
+        "<pad>",
+        "[MASK]",
+        "\t\t",
+        "\n\n",
+        "\u{2581}\u{2581}",
+    ]))
+    .unwrap()
+    .unwrap();
+    assert!(gemma3_shaped.fast.is_none());
+    assert!(matches!(
+        AddedSlot::of(&mk(&[
+            "<pad>",
+            "[MASK]",
+            "\t\t",
+            "\n\n",
+            "\u{2581}\u{2581}"
+        ]))
+        .unwrap(),
+        AddedSlot::Automaton(_)
+    ));
+    assert!(matches!(
+        AddedSlot::of(&mk(&["<|a|>", "[B]", "/plain"])).unwrap(),
+        AddedSlot::Fast(_)
+    ));
+    assert!(matches!(AddedSlot::of(&[]).unwrap(), AddedSlot::None));
+
+    let mut stripped = mk(&["<|a|>", "<|b|>"]);
+    stripped[1].lstrip = true;
+    assert!(AddedTokens::build(&stripped)
+        .unwrap()
+        .unwrap()
+        .fast
+        .is_none());
+    let mut rstripped = mk(&["<|a|>", "<|b|>"]);
+    rstripped[0].rstrip = true;
+    assert!(AddedTokens::build(&rstripped)
+        .unwrap()
+        .unwrap()
+        .fast
+        .is_none());
+
+    assert!(AddedTokens::build(&mk(&["<", "<|a|>"]))
+        .unwrap()
+        .unwrap()
+        .fast
+        .is_none());
+    let len2 = AddedTokens::build(&mk(&["<>", "<|a|>"])).unwrap().unwrap();
+    assert!(len2.fast.is_some());
+
+    let internal_closer = AddedTokens::build(&mk(&["<a|>", "<a|>x>"]))
+        .unwrap()
+        .unwrap();
+    assert!(internal_closer.fast.is_none());
+    assert_eq!(
+        internal_closer.matches("<a|>x>").collect::<Vec<_>>(),
+        vec![(0..6, 1)]
+    );
+    let mut prefix_segs = Vec::new();
+    let ic_slot = AddedSlot::of(&mk(&["<a|>", "<a|>x>"])).unwrap();
+    assert!(matches!(ic_slot, AddedSlot::Automaton(_)));
+    ic_slot.split("p<a|>x>q", |seg| match seg {
+        Segment::Added(id) => prefix_segs.push((Some(id), "")),
+        Segment::Text(t) => prefix_segs.push((None, t)),
+    });
+    assert_eq!(prefix_segs, vec![(None, "p"), (Some(101), ""), (None, "q")]);
+
+    // Three distinct closing bytes disable Closed on that bucket.
+    let three_closers = AddedTokens::build(&mk(&["<a:>", "<b:", "<c]"]))
+        .unwrap()
+        .unwrap();
+    assert!(three_closers.fast.is_none());
+
+    // Two closers without internal occurrences qualify as Closed (DeepSeek-shaped `<` + `0xef`).
+    let ds = AddedTokens::build(&mk(&[
+        "<｜User｜>",
+        "<｜Assistant｜>",
+        "<dsml:",
+        "</dsml:",
+        "｜DSML｜",
+    ]))
+    .unwrap()
+    .unwrap();
+    let ds_fast = ds.fast.as_ref().expect("DeepSeek-shaped set accepted");
+    assert_eq!(ds_fast.n_firsts, 2);
+    assert!(matches!(
+        ds_fast.buckets[0].1,
+        FastBucketKind::Closed(_, _, _, _)
+    ));
+    assert!(matches!(ds_fast.buckets[1].1, FastBucketKind::Single(_, _)));
+
+    // A vocabulary whose bucket contains internal closers declines FastAdded cleanly.
+    let mm = AddedTokens::build(&mk(&[
+        "<fim_prefix>",
+        "<fim_suffix>",
+        "]~b]",
+        "]<]speech[>[",
+    ]))
+    .unwrap()
+    .unwrap();
+    assert!(mm.fast.is_none());
+
+    // Duplicate spelling retains the earliest pattern index.
+    let dup = AddedTokens::build(&[
+        Added::plain("<|dup|>".into(), 10),
+        Added::plain("<|dup|>".into(), 20),
+        Added::plain("<|other|>".into(), 30),
+    ])
+    .unwrap()
+    .unwrap();
+    assert_eq!(dup.tokens("<|dup|>").collect::<Vec<_>>(), vec![(0..7, 10)]);
+}
+
+fn split_segments_owned(added: &AddedTokens, text: &str) -> Vec<(Option<u32>, String)> {
+    let mut out = Vec::new();
+    let mut push = |seg| match seg {
+        Segment::Added(id) => out.push((Some(id), String::new())),
+        Segment::Text(t) => out.push((None, t.to_owned())),
+    };
+    if added.fast.is_some() {
+        added.split_fast(text, &mut push);
+    } else {
+        added.emit_split(text, added.matches_automaton_from(text, 0), &mut push);
+    }
+    out
+}
+
+fn segments_from_matches(
+    tokens: &[Added],
+    text: &str,
+    matches: &[(Range<usize>, usize)],
+) -> Vec<(Option<u32>, String)> {
+    let mut out = Vec::new();
+    let mut cursor = 0;
+    for (range, idx) in matches {
+        if cursor < range.start {
+            out.push((None, text[cursor..range.start].to_owned()));
+        }
+        out.push((Some(tokens[*idx].id), String::new()));
+        cursor = range.end;
+    }
+    if cursor < text.len() {
+        out.push((None, text[cursor..].to_owned()));
+    }
+    out
+}
+
+#[test]
+fn fast_added_closed_table_rejects_hash_bucket_collision_differing_only_in_closer() {
+    // Two 4-byte literals whose FxBuildHasher slots collide in a 4-bucket FlatTokenTable (`& 3`)
+    // while differing solely in their closing delimiter (`>` vs `]`).
+    let mask = 3usize;
+    assert_eq!(
+        FxBuildHasher.hash_one(b"<a1>") as usize & mask,
+        FxBuildHasher.hash_one(b"<a1]") as usize & mask,
+    );
+
+    // Absent colliding key: `<a1]` lands directly on `<a1>`'s bucket and must be rejected by
+    // the full-slice byte comparison.
+    let absent_vocab = vec![
+        Added::plain("<a1>".into(), 10),
+        Added::plain("<b0]".into(), 20),
+    ];
+    let absent = AddedTokens::build(&absent_vocab).unwrap().unwrap();
+    assert!(absent.fast.is_some());
+    assert_eq!(
+        absent.tokens("x<a1]y<a1>z<b0]").collect::<Vec<_>>(),
+        vec![(6..10, 10), (11..15, 20)],
+    );
+    assert_eq!(
+        split_segments_owned(&absent, "x<a1]y<a1>z<b0]"),
+        vec![
+            (None, "x<a1]y".to_owned()),
+            (Some(10), String::new()),
+            (None, "z".to_owned()),
+            (Some(20), String::new()),
+        ],
+    );
+
+    // Present colliding pair: `<a1>` and `<a1]` share the same home bucket; `<a1]` must probe
+    // past `<a1>` and resolve to id 20 rather than id 10.
+    let both_vocab = vec![
+        Added::plain("<a1>".into(), 10),
+        Added::plain("<a1]".into(), 20),
+    ];
+    let both = AddedTokens::build(&both_vocab).unwrap().unwrap();
+    assert!(both.fast.is_some());
+    assert_eq!(
+        both.tokens("<a1]<a1>").collect::<Vec<_>>(),
+        vec![(0..4, 20), (4..8, 10)],
+    );
+    assert_eq!(
+        split_segments_owned(&both, "<a1]<a1>"),
+        vec![(Some(20), String::new()), (Some(10), String::new())],
+    );
+}
+
+#[test]
+fn fast_added_miss_handover_switches_at_exact_miss_limit() {
+    use super::fast_added::FastState;
+
+    let ds_tokens = vec![
+        Added::plain("<｜User｜>".into(), 1),
+        Added::plain("<dsml:".into(), 2),
+        Added::plain("｜DSML｜".into(), 3),
+    ];
+    let ds = AddedTokens::build(&ds_tokens).unwrap().unwrap();
+    let probe_handover = |added: &AddedTokens, text: &str| -> bool {
+        let f = added.fast.as_ref().unwrap();
+        let mut st = FastState::default();
+        while f.next_match(text, &mut st).is_some() {}
+        st.handed_over
+    };
+
+    let p15_na = "\u{FF0C}a".repeat(15);
+    let p15_asc = "<x".repeat(15);
+    let under = format!("{p15_na}<｜User｜>{p15_asc}｜DSML｜");
+    assert!(!probe_handover(&ds, &under));
+    assert_eq!(
+        ds.matches(&under).collect::<Vec<_>>(),
+        naive_leftmost_longest(&ds_tokens, &under)
+    );
+    assert_eq!(
+        split_segments_owned(&ds, &under),
+        vec![
+            (None, p15_na),
+            (Some(1), String::new()),
+            (None, p15_asc),
+            (Some(3), String::new()),
+        ]
+    );
+
+    let p16_na = "\u{FF0C}a".repeat(16);
+    let at_na = format!("{p16_na}<｜User｜>中文，。？！<dsml:｜DSML｜<｜User｜>");
+    assert!(probe_handover(&ds, &at_na));
+    let got_a: Vec<_> = ds.matches(&at_na).collect();
+    assert_eq!(got_a, naive_leftmost_longest(&ds_tokens, &at_na));
+    assert_eq!(
+        got_a,
+        ds.matches_automaton_from(&at_na, 0).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        split_segments_owned(&ds, &at_na),
+        vec![
+            (None, p16_na),
+            (Some(1), String::new()),
+            (None, "中文，。？！".to_owned()),
+            (Some(2), String::new()),
+            (Some(3), String::new()),
+            (Some(1), String::new()),
+        ]
+    );
+
+    let p16_asc = "<|".repeat(16);
+    let at_asc = format!("{p16_asc}<｜User｜>mid｜DSML｜");
+    assert!(probe_handover(&ds, &at_asc));
+    let got_asc: Vec<_> = ds.matches(&at_asc).collect();
+    assert_eq!(got_asc, naive_leftmost_longest(&ds_tokens, &at_asc));
+    assert_eq!(
+        got_asc,
+        ds.matches_automaton_from(&at_asc, 0).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        split_segments_owned(&ds, &at_asc),
+        vec![
+            (None, p16_asc),
+            (Some(1), String::new()),
+            (None, "mid".to_owned()),
+            (Some(3), String::new()),
+        ]
+    );
+
+    let p16_lt = "<".repeat(16);
+    let adj = format!("{p16_lt}<｜User｜>");
+    assert!(probe_handover(&ds, &adj));
+    assert_eq!(
+        ds.matches(&adj).collect::<Vec<_>>(),
+        vec![(16..adj.len(), 0)]
+    );
+    assert_eq!(
+        split_segments_owned(&ds, &adj),
+        vec![(None, p16_lt), (Some(1), String::new())]
+    );
+}
+
+#[test]
+fn fast_added_matches_automaton_and_naive_oracle_across_adversarial_texts() {
+    let mk = |items: &[&str]| -> Vec<Added> {
+        items
+            .iter()
+            .enumerate()
+            .map(|(i, s)| Added::plain((*s).to_owned(), 1000 + i as u32))
+            .collect()
+    };
+    let vocabs: Vec<Vec<Added>> = vec![
+        mk(&[
+            "<|begin_of_text|>",
+            "<|im_start|>",
+            "<|im_end|>",
+            "<|eot_id|>",
+        ]),
+        mk(&["<unk>", "<s>", "</s>", "[INST]", "[/INST]", "[TOOL_CALLS]"]),
+        mk(&[
+            "<｜begin▁of▁sentence｜>",
+            "<｜User｜>",
+            "<dsml:",
+            "</dsml:",
+            "｜DSML｜",
+        ]),
+        mk(&["<|endoftext|>", "<|user|>", "[MASK]", "[gMASK]", "/plain"]),
+        mk(&["<>", "<ax>", "<ab:", "<abc>", "<abe>"]),
+        vec![
+            Added::plain("<|a|>".into(), 1),
+            Added::plain("<|a|>".into(), 2),
+            Added::plain("<|ab|>".into(), 3),
+        ],
+    ];
+    let atoms = [
+        "<|im_start|>",
+        "<|im_end|>",
+        "<|im_sta",
+        "im_start|>",
+        "<|im_xstart|>",
+        "<|<|im_start|>|>",
+        "<>",
+        "<:",
+        "<",
+        ">",
+        ":",
+        "[INST]",
+        "[/INST]",
+        "[",
+        "]",
+        "]<]speech[>[",
+        "]~b]",
+        "/plain",
+        "/pl",
+        "<｜User｜>",
+        "<dsml:",
+        "</dsml:",
+        "｜DSML｜",
+        "\u{FF5C}",
+        "\u{FF01}",
+        "plain ",
+        "a>b<c",
+    ];
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut total_hits = 0usize;
+    for (v_idx, tokens) in vocabs.iter().enumerate() {
+        let added = AddedTokens::build(tokens).unwrap().unwrap();
+        assert!(added.fast.is_some(), "vocab={v_idx} must qualify");
+        let fixed = [
+            String::new(),
+            "<".repeat(200),
+            "<|".repeat(200),
+            "<|a".repeat(100),
+            "<|<|im_start|>|>｜DSML｜｜DSML｜<dsml:</dsml:[INST][/INST]/plain<".to_owned(),
+            "no lead bytes at all here 1234567890".to_owned(),
+            "trailing<".to_owned(),
+            "trailing\u{FF5C}".to_owned(),
+        ];
+        for text in fixed.iter().map(String::as_str) {
+            let got: Vec<_> = added.matches(text).collect();
+            let auto: Vec<_> = added.matches_automaton_from(text, 0).collect();
+            let naive = naive_leftmost_longest(tokens, text);
+            assert_eq!(got, auto, "vocab={v_idx} automaton mismatch on {text:?}");
+            assert_eq!(got, naive, "vocab={v_idx} naive mismatch on {text:?}");
+            assert_eq!(
+                split_segments_owned(&added, text),
+                segments_from_matches(tokens, text, &naive),
+                "vocab={v_idx} split mismatch on {text:?}"
+            );
+            total_hits += got.len();
+        }
+        for round in 0..2_500 {
+            let parts = 1 + (round % 10);
+            let mut text = String::new();
+            for _ in 0..parts {
+                let idx = (pseudo_random(&mut state) as usize) % atoms.len();
+                text.push_str(atoms[idx]);
+            }
+            let got: Vec<_> = added.matches(&text).collect();
+            let auto: Vec<_> = added.matches_automaton_from(&text, 0).collect();
+            let naive = naive_leftmost_longest(tokens, &text);
+            assert_eq!(
+                got, auto,
+                "vocab={v_idx} round={round} automaton mismatch on {text:?}"
+            );
+            assert_eq!(
+                got, naive,
+                "vocab={v_idx} round={round} naive mismatch on {text:?}"
+            );
+            assert_eq!(
+                split_segments_owned(&added, &text),
+                segments_from_matches(tokens, &text, &naive),
+                "vocab={v_idx} round={round} split mismatch on {text:?}"
+            );
+            total_hits += got.len();
+        }
+    }
+    assert!(
+        total_hits > 5_000,
+        "expected > 5,000 hits, got {total_hits}"
+    );
+}
+
+#[test]
+fn fast_added_two_set_preserves_raw_before_normalized_order_and_independent_handover() {
+    // Deterministic 256-token ByteLevel BPE where every raw byte maps to its exact byte value
+    // (0..=255), so added tokens start at 256 and expected token IDs are fixed literals verified
+    // directly against `main` (`3951c51d3`).
+    let mut base_bytes: Vec<u32> = (33..=126).chain(161..=172).chain(174..=255).collect();
+    let mut base_chars = base_bytes.clone();
+    let mut next_cp = 0u32;
+    for byte in 0..256u32 {
+        if !base_bytes.contains(&byte) {
+            base_bytes.push(byte);
+            base_chars.push(256 + next_cp);
+            next_cp += 1;
+        }
+    }
+    let mut pairs: Vec<(u32, u32)> = base_bytes.into_iter().zip(base_chars).collect();
+    pairs.sort_by_key(|p| p.0);
+    let vocab_entries: String = pairs
+        .into_iter()
+        .enumerate()
+        .map(|(id, (_, cp))| {
+            let key = serde_json::to_string(&char::from_u32(cp).unwrap().to_string()).unwrap();
+            format!("{key}:{id}")
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let build_two_set = |normalizer_json: &str,
+                         raw_tokens: &[&str],
+                         norm_tokens: &[&str]|
+     -> (HfTokenizer, NativeEncoder) {
+        let mut added = Vec::new();
+        let mut id = 256u32;
+        for &content in raw_tokens {
+            let esc = serde_json::to_string(content).unwrap();
+            added.push(format!(
+                r#"{{"id":{id},"content":{esc},"single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}}"#
+            ));
+            id += 1;
+        }
+        for &content in norm_tokens {
+            let esc = serde_json::to_string(content).unwrap();
+            added.push(format!(
+                r#"{{"id":{id},"content":{esc},"single_word":false,"lstrip":false,"rstrip":false,"normalized":true,"special":false}}"#
+            ));
+            id += 1;
+        }
+        let json = format!(
+            r#"{{"version":"1.0","truncation":null,"padding":null,"added_tokens":[{}],"normalizer":{normalizer_json},"pre_tokenizer":{{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true}},"post_processor":null,"decoder":{{"type":"ByteLevel","add_prefix_space":true,"trim_offsets":true,"use_regex":true}},"model":{{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false,"byte_fallback":false,"ignore_merges":false,"vocab":{{{vocab_entries}}},"merges":[]}}}}"#,
+            added.join(",")
+        );
+        let hf = HfTokenizer::from_bytes(json.as_bytes()).expect("hf tokenizer");
+        let native = NativeEncoder::from_tokenizer(&hf).expect("native encoder");
+        (hf, native)
+    };
+
+    // 1. Both Fast, Normalizer::None: raw `<a]` (256) is a prefix of normalized `<a]x:` (258).
+    // Consulting raw first yields [256, b'x', b':', 259, 257]; reversed order would emit 258.
+    let (hf_ff, enc_ff) = build_two_set("null", &["<a]", "<r]"], &["<a]x:", "<n>"]);
+    assert!(matches!(enc_ff.raw_added, AddedSlot::Fast(_)));
+    assert!(matches!(enc_ff.normalized_added, AddedSlot::Fast(_)));
+    assert_eq!(
+        enc_ff
+            .encode(Some(hf_ff.get_model()), "<a]x:<n><r]", false)
+            .unwrap(),
+        vec![256, 120, 58, 259, 257],
+    );
+
+    // 2. Both Fast, Normalizer::Nfc: raw `<\u{00E9}>` (256) and NFC-normalized `<e\u{0301}>` (258)
+    // share `<\u{00E9}>`; raw `<p]` (257) prefixes `<p]q:` (259). Composed input hits raw
+    // (256, 257); decomposed input misses raw and matches normalized (258) after NFC.
+    let (hf_nfc, enc_nfc) = build_two_set(
+        r#"{"type":"NFC"}"#,
+        &["<\u{00E9}>", "<p]"],
+        &["<e\u{0301}>", "<p]q:"],
+    );
+    assert!(matches!(enc_nfc.raw_added, AddedSlot::Fast(_)));
+    assert!(matches!(enc_nfc.normalized_added, AddedSlot::Fast(_)));
+    assert_eq!(
+        enc_nfc
+            .encode(Some(hf_nfc.get_model()), "<\u{00E9}><p]q:", false)
+            .unwrap(),
+        vec![256, 257, 113, 58],
+    );
+    assert_eq!(
+        enc_nfc
+            .encode(Some(hf_nfc.get_model()), "<e\u{0301}>", false)
+            .unwrap(),
+        vec![258],
+    );
+
+    // 3. (Fast, Automaton): raw qualifies; normalized has internal closer `]` so uses Automaton.
+    let (hf_fa, enc_fa) = build_two_set("null", &["<a]"], &["<a]x]", "<b]"]);
+    assert!(matches!(enc_fa.raw_added, AddedSlot::Fast(_)));
+    assert!(matches!(enc_fa.normalized_added, AddedSlot::Automaton(_)));
+    assert_eq!(
+        enc_fa
+            .encode(Some(hf_fa.get_model()), "<a]x]<b]", false)
+            .unwrap(),
+        vec![256, 120, 93, 258],
+    );
+
+    // 4. (Automaton, Fast): raw has 4 distinct lead bytes so uses Automaton; normalized is Fast.
+    let (hf_af, enc_af) = build_two_set("null", &["<a]", "[b]", "/c", "{d}"], &["<a]x:", "<n>"]);
+    assert!(matches!(enc_af.raw_added, AddedSlot::Automaton(_)));
+    assert!(matches!(enc_af.normalized_added, AddedSlot::Fast(_)));
+    assert_eq!(
+        enc_af
+            .encode(Some(hf_af.get_model()), "<a]x:<n>", false)
+            .unwrap(),
+        vec![256, 120, 58, 261],
+    );
+
+    // 5. (Automaton, Automaton): both sets use Automaton; raw still wins at position 0.
+    let (hf_aa, enc_aa) = build_two_set("null", &["<a]", "[b]", "/c", "{d}"], &["<a]x]", "<b]"]);
+    assert!(matches!(enc_aa.raw_added, AddedSlot::Automaton(_)));
+    assert!(matches!(enc_aa.normalized_added, AddedSlot::Automaton(_)));
+    assert_eq!(
+        enc_aa
+            .encode(Some(hf_aa.get_model()), "<a]x]<b]", false)
+            .unwrap(),
+        vec![256, 120, 93, 261],
+    );
+
+    // 6. Independent per-set handover: 16 raw misses hand raw over to automaton while still
+    // matching raw `<a]` (256) before normalized; 15 raw misses + 15 normalized misses leave
+    // neither set handed over when probed independently.
+    let p16 = "<x".repeat(16);
+    let handover_text = format!("{p16}<a]x:<n>");
+    let mut expected_handover = Vec::new();
+    for _ in 0..16 {
+        expected_handover.extend_from_slice(&[60, 120]);
+    }
+    expected_handover.extend_from_slice(&[256, 120, 58, 259]);
+    assert_eq!(
+        enc_ff
+            .encode(Some(hf_ff.get_model()), &handover_text, false)
+            .unwrap(),
+        expected_handover,
+    );
+
+    let (hf_ind, enc_ind) = build_two_set("null", &["<a]"], &["[n>"]);
+    let raw_15 = "<x".repeat(15);
+    let norm_15 = "[x".repeat(15);
+    let ind_text = format!("{raw_15}<a]{norm_15}[n>");
+    let mut expected_ind = Vec::new();
+    for _ in 0..15 {
+        expected_ind.extend_from_slice(&[60, 120]);
+    }
+    expected_ind.push(256);
+    for _ in 0..15 {
+        expected_ind.extend_from_slice(&[91, 120]);
+    }
+    expected_ind.push(257);
+    assert_eq!(
+        enc_ind
+            .encode(Some(hf_ind.get_model()), &ind_text, false)
+            .unwrap(),
+        expected_ind,
+    );
+    let AddedSlot::Fast(raw_toks) = &enc_ind.raw_added else {
+        panic!("expected fast raw slot");
+    };
+    let AddedSlot::Fast(norm_toks) = &enc_ind.normalized_added else {
+        panic!("expected fast normalized slot");
+    };
+    let mut raw_state = FastState::default();
+    while raw_toks
+        .fast
+        .as_ref()
+        .unwrap()
+        .next_match(&ind_text, &mut raw_state)
+        .is_some()
+    {}
+    let mut norm_state = FastState::default();
+    while norm_toks
+        .fast
+        .as_ref()
+        .unwrap()
+        .next_match(&norm_15, &mut norm_state)
+        .is_some()
+    {}
+    assert!(!raw_state.handed_over, "15 raw misses must not hand over");
+    assert!(
+        !norm_state.handed_over,
+        "15 normalized misses must not hand over"
+    );
+}
+
 #[test]
 fn ranges_equal_verifies_controls_gaps_prefixes_and_invalid_spans() {
     let tokens = deepseek_shaped_added(&[
