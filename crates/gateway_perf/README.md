@@ -230,6 +230,8 @@ or hub id>`.
   soak window and `bed smoke` path requires the client's `summary.json` to state `sent`, `ok`,
   `failed`, `skipped` and `unfinished` as unsigned integers: any missing or non-unsigned-integer
   counter is recorded as 0 but warns on the cell or soak record (and fails the `bed smoke` path).
+  A `bed smoke` path also fails when `unfinished` or `skipped` is above 0, and names the nonzero
+  count on its line.
   `cpu`, `alloc`, `mem` and `bed smoke`
   read the mock engines' script counters before and after their load and judge each worker's
   difference on its own (as `live` does), so a startup probe miss is not charged and in `bed
