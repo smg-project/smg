@@ -1,10 +1,11 @@
 use std::{ops::Deref, slice::Iter};
 
-use super::{Engine, Filter, Profile};
+use super::{vetoed::is_limits, Engine, Filter, Profile};
 
 /// Per-profile stage metadata: `(hard_count, filter_count, interleaved_indices, non_unit_shares)`.
+/// The fifth field says whether a filter states its own capacity limits.
 #[derive(Debug)]
-pub(super) struct StagePlan(u32, u32, Option<Box<[u32]>>, Option<Box<[f32]>>);
+pub(super) struct StagePlan(u32, u32, Option<Box<[u32]>>, Option<Box<[f32]>>, bool);
 
 impl StagePlan {
     pub(super) fn of(profile: &Profile) -> Self {
@@ -36,7 +37,8 @@ impl StagePlan {
             let n = if t > 0.0 { 1.0 / t } else { 1.0 };
             s.iter().map(|w| w.weight * n).collect()
         });
-        Self(hard as u32, len as u32, split, shares)
+        let limits = profile.filters.iter().any(|f| is_limits(&**f));
+        Self(hard as u32, len as u32, split, shares, limits)
     }
 
     #[cfg(feature = "in-process")]
@@ -77,6 +79,9 @@ impl<'a> Planned<'a> {
     /// True when no scorer exists or a sole scorer has unit share (`combine` handles empty first).
     pub(super) const fn sole_unit(self) -> bool {
         self.1 .3.is_none()
+    }
+    pub(super) const fn has_capacity_limits(self) -> bool {
+        self.1 .4
     }
     #[inline(always)]
     pub(super) fn filter_parts(self) -> FilterParts<'a> {
@@ -122,6 +127,11 @@ fn plan_at(plans: &[StagePlan], at: usize) -> &StagePlan {
 }
 
 impl Engine {
+    /// Whether a profile's `has-capacity` states limits of its own.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn has_capacity_limits(&self) -> bool {
+        self.plans.iter().any(|plan| plan.4)
+    }
     pub(super) fn planned(&self, i: u16) -> Option<Planned<'_>> {
         let at = usize::from(i);
         Some(Planned::new(self.profiles.get(at)?, self.plans.get(at)?))

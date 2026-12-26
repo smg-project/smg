@@ -54,10 +54,10 @@ pub use self::{
     refusal::RefusalSpec,
     stages::{
         AffinitySource, BestParams, BestWithTemperatureParams, BoundedLoadParams, BucketParams,
-        Capacity, ConsistentHashParams, CostMargin, FilterSpec, FilterStage, HasCapacityParams,
-        HasRoomParams, KvPressureParams, LeastCostParams, LeastLoadParams, PickSpec, PickStage,
-        PrefixAffinityParams, ResidentWorkParams, ScoreSpec, ScoreStage, SpillParams, Unreported,
-        WarmupSliceParams, Weight,
+        Capacity, CapacityLimit, ConsistentHashParams, CostMargin, FilterSpec, FilterStage,
+        HasCapacityParams, HasRoomParams, KvPressureParams, LeastCostParams, LeastLoadParams,
+        PickSpec, PickStage, PrefixAffinityParams, ResidentWorkParams, ScoreSpec, ScoreStage,
+        SpillParams, Unreported, WarmupSliceParams, Weight,
     },
     view_lists::{ViewListPositions, ViewLists},
 };
@@ -1590,7 +1590,7 @@ pub enum Override {
 pub const MAX_ADMISSIONS: usize = 16;
 
 /// The most load limits an admission keeps.
-const MAX_ADMISSION_LOAD_LIMITS: usize = 6;
+pub(crate) const MAX_ADMISSION_LOAD_LIMITS: usize = 6;
 
 /// The longest wait an admission may promise a ticket, in milliseconds:
 /// under one hour.

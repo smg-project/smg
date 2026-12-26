@@ -358,10 +358,21 @@ impl<'a> Live<'a> {
         self.now_micros
     }
 
+    #[cfg(test)]
     #[inline(never)]
     fn write<const REST: bool>(&self, worker: &Arc<dyn Worker>, row: &mut Candidate) -> bool {
+        self.write_for::<REST>(worker, row, false)
+    }
+
+    #[inline(never)]
+    fn write_for<const REST: bool>(
+        &self,
+        worker: &Arc<dyn Worker>,
+        row: &mut Candidate,
+        reads_window: bool,
+    ) -> bool {
         self.object_as::<REST>(None, worker.as_ref(), row);
-        self.report_and_age(worker, row)
+        self.report_and_age(worker, row, reads_window)
     }
 
     #[inline(never)]
@@ -370,16 +381,22 @@ impl<'a> Live<'a> {
         state: &WorkerRuntime,
         worker: &Arc<dyn Worker>,
         row: &mut Candidate,
+        reads_window: bool,
     ) -> bool {
         self.object_as::<false>(Some(state), worker.as_ref(), row);
-        self.report_and_age(worker, row)
+        self.report_and_age(worker, row, reads_window)
     }
 
     #[inline(always)]
-    fn report_and_age(&self, worker: &Arc<dyn Worker>, row: &mut Candidate) -> bool {
+    fn report_and_age(
+        &self,
+        worker: &Arc<dyn Worker>,
+        row: &mut Candidate,
+        reads_window: bool,
+    ) -> bool {
         let reported = self
             .loads
-            .is_some_and(|loads| report_into(worker, loads, self.clock, row));
+            .is_some_and(|loads| report_into(worker, loads, self.clock, row, reads_window));
         self.stamp(row);
         reported
     }
@@ -554,6 +571,23 @@ fn apply_scored_row_regular<const STAMPS: bool>(
     row.load_publication = scored.publication.get();
 }
 
+/// Writes `worker`'s snapshot running window into `row` when one is stated, keeping the
+/// registration window already in `row` otherwise.
+#[inline(never)]
+fn apply_window(
+    scored: Option<&ScoredRow>,
+    worker: &dyn Worker,
+    loads: &LoadSnapshot,
+    row: &mut Candidate,
+) {
+    if let Some(window) = scored
+        .and_then(|s| (s.summary.max_running > 0).then_some(s.summary.max_running))
+        .or_else(|| loads.scored_and_window(worker).1)
+    {
+        row.running_window = window;
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn report_into_slow(
@@ -562,9 +596,12 @@ fn report_into_slow(
     clock: &DecisionClock,
     row: &mut Candidate,
 ) -> bool {
-    let Some((sample, slot)) = loads.scored_for(worker.as_ref()) else {
+    let (scored, window) = loads.scored_and_window(worker.as_ref());
+    row.running_window = window.unwrap_or(row.running_window);
+    let Some(scored) = scored else {
         return false;
     };
+    let (sample, slot) = (scored.sample, scored.decode_slot);
     if row.role == Role::Decode {
         row.decode_slot = slot;
     }
@@ -586,7 +623,11 @@ fn report_into(
     loads: &LoadSnapshot,
     clock: &DecisionClock,
     row: &mut Candidate,
+    reads_window: bool,
 ) -> bool {
+    if reads_window {
+        return report_into_slow(worker, loads, clock, row);
+    }
     let Some(scored) = loads.scored_row_for(worker.as_ref()) else {
         return false;
     };
@@ -741,6 +782,7 @@ type Held = Guard<Option<Arc<Reported>>>;
 pub struct PoolRecords {
     fixed: Box<[Candidate]>,
     regular: bool,
+    has_capacity_limits: bool,
     ids: Box<[WorkerId]>,
     demand_facts: Option<Box<[DemandFacts]>>,
     least: LeastStated,
@@ -840,6 +882,13 @@ impl PoolRecords {
                 }
             })
             .collect();
+        let has_capacity_limits = spec.engine().has_capacity_limits();
+        // Only a `has-capacity` with limits reads the window: a spec with none pays nothing here.
+        if has_capacity_limits {
+            for (row, worker) in fixed.iter_mut().zip(workers) {
+                row.running_window = worker.metadata().running_window.map_or(0, u32::from);
+            }
+        }
         let ids: Box<[WorkerId]> = fixed.iter().map(|row| row.id).collect();
         let places = Places::of(&ids);
         let (engine_rows, engine_ends) = engines_of(workers, &mut fixed);
@@ -875,6 +924,7 @@ impl PoolRecords {
             states: states.unwrap_or_default(),
             whole_key: RoundRobin::whole_key(&fixed),
             regular: fixed.iter().all(|row| row.role == Role::Single),
+            has_capacity_limits,
             fixed,
             ids,
             demand_facts,
@@ -1371,9 +1421,9 @@ impl PoolRecords {
                 let mut all = true;
                 for (at, (r, w)) in rows.iter_mut().zip(workers).enumerate() {
                     all &= match s.and_then(|s| s.get(at)) {
-                        Some(st) => live.write_counted(st.as_ref(), w, r),
-                        None if live.rest => live.write::<true>(w, r),
-                        None => live.write::<false>(w, r),
+                        Some(st) => live.write_counted(st.as_ref(), w, r, self.has_capacity_limits),
+                        None if live.rest => live.write_for::<true>(w, r, self.has_capacity_limits),
+                        None => live.write_for::<false>(w, r, self.has_capacity_limits),
                     };
                 }
                 return (rows.as_mut_slice(), all);
@@ -1480,8 +1530,17 @@ impl PoolRecords {
                                 .and_then(|states| states.get(fixed.position as usize))
                                 .map(|state| state.as_ref());
                             all &= match state {
-                                Some(state) => live.write_counted(state, worker, &mut row),
-                                None => live.write::<REST>(worker, &mut row),
+                                Some(state) => live.write_counted(
+                                    state,
+                                    worker,
+                                    &mut row,
+                                    self.has_capacity_limits,
+                                ),
+                                None => live.write_for::<REST>(
+                                    worker,
+                                    &mut row,
+                                    self.has_capacity_limits,
+                                ),
                             };
                             row
                         }));
@@ -1703,10 +1762,16 @@ impl PoolRecords {
                         live.clock.micros_from_anchor(scored.oldest_packed)
                     {
                         apply_scored_row(scored, sampled_at_micros, &mut row);
+                        if self.has_capacity_limits {
+                            apply_window(Some(scored), worker.as_ref(), loads, &mut row);
+                        }
                     } else {
                         all &= report_into_slow(worker, loads, live.clock, &mut row);
                     }
                 } else {
+                    if self.has_capacity_limits {
+                        apply_window(None, worker.as_ref(), loads, &mut row);
+                    }
                     all = false;
                 }
                 row
@@ -1817,10 +1882,15 @@ impl PoolRecords {
                 if let Some(sampled_at_micros) = live.clock.micros_from_anchor(scored.oldest_packed)
                 {
                     apply_scored_row(scored, sampled_at_micros, &mut row);
+                    if self.has_capacity_limits {
+                        apply_window(Some(scored), worker.as_ref(), loads, &mut row);
+                    }
                     live.stamp(&mut row);
                 } else if report_into_slow(worker, loads, live.clock, &mut row) {
                     live.stamp(&mut row);
                 }
+            } else if self.has_capacity_limits {
+                apply_window(None, worker.as_ref(), loads, &mut row);
             }
         }
         Some(row)
@@ -2074,6 +2144,7 @@ impl<'a> Singly<'a> {
             && self.use_runtime
             && !self.live.counts_sessions()
             && self.records.regular
+            && !self.records.has_capacity_limits
             && self.handles.len() == self.workers.len()
             && origin != i64::MIN
         {
@@ -2088,6 +2159,7 @@ impl<'a> Singly<'a> {
         let origin = self.live.clock.origin_packed;
         if (REST || (self.use_runtime && self.simple))
             && !self.live.stamps()
+            && !self.records.has_capacity_limits
             && self.handles.len() == self.workers.len()
             && origin != i64::MIN
         {
@@ -2331,11 +2403,11 @@ impl<'a> Singly<'a> {
             *row = *fixed;
             return;
         };
-        if self.live.loads.is_none() {
+        let Some(loads) = self.live.loads else {
             *row = *fixed;
             self.write_live::<REST>(at, worker, row);
             return;
-        }
+        };
         if self.has_reported.get() {
             self.write_reported::<REST>(at, fixed, worker, row);
             return;
@@ -2346,20 +2418,22 @@ impl<'a> Singly<'a> {
             (Some(table), Some(h)) if h.load_key().slot().is_some() => {
                 table.get_arc(h.load_key(), worker)
             }
-            _ => self
-                .live
-                .loads
-                .and_then(|loads| loads.scored_row_for(worker.as_ref())),
+            _ => loads.scored_row_for(worker.as_ref()),
         };
         if let Some(scored) = scored {
             if let Some(sampled_at_micros) =
                 self.live.clock.micros_from_anchor(scored.oldest_packed)
             {
                 apply_scored_row(scored, sampled_at_micros, row);
+                if self.records.has_capacity_limits {
+                    apply_window(Some(scored), worker.as_ref(), loads, row);
+                }
                 self.live.age(row);
             } else {
                 self.apply_slow_report(worker, row);
             }
+        } else if self.records.has_capacity_limits {
+            apply_window(None, worker.as_ref(), loads, row);
         }
     }
 }

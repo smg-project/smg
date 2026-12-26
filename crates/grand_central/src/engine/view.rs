@@ -869,7 +869,7 @@ impl AffinityHolder {
 }
 
 /// One candidate row: a worker, or one DP rank of a data-parallel worker:
-/// what every decision reads. Its fields take 119 bytes, and the row is
+/// what every decision reads. Its fields take 123 bytes, and the row is
 /// aligned to a 64-byte cache line: 128 bytes in memory, every row on a
 /// line's start.
 ///
@@ -947,6 +947,8 @@ pub struct Candidate {
     pub(crate) decode_slot: Option<std::num::NonZeroU32>,
     /// Publication number of `load` in the worker snapshot; zero for none.
     pub(crate) load_publication: u64,
+    /// Retained report window or registration fallback (`max_num_seqs`); zero for none.
+    pub(crate) running_window: u32,
     /// The session key of the request is pinned to this worker. A host
     /// writes it into a row it copies for the decision.
     pub session_hit: bool,

@@ -23,7 +23,7 @@ A *soft* filter steps aside when it would drop the last ones.
 
 No filter takes a parameter under its bare name.
 `has-room` can be written with a rule.
-`has-capacity` can be written as `{has-capacity: {refuse_when_all_overloaded: true}}`.
+`has-capacity` can be written with `limits`, `refuse_when_all_overloaded`, and `refusal`.
 
 ### When every worker is overloaded
 

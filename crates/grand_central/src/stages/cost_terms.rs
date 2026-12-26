@@ -154,7 +154,7 @@ impl Coefficients {
         Some(sum)
     }
 
-    #[cfg(feature = "in-process")]
+    #[inline(always)]
     pub(crate) fn report_sum(&self, row: &LoadRow) -> Option<f64> {
         let lacks_resident = self.resident_tokens != 0.0 && !row.resident_counted;
         let lacks_waiting = self.waiting_uncached_tokens != 0.0

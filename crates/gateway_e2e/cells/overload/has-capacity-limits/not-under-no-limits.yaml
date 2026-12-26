@@ -1,0 +1,18 @@
+# Same profile without has-capacity.limits: worker a has zero waiting requests
+# and serves every request regardless of prompt or answer size.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter:
+      - healthy
+      - has-capacity:
+          refuse_when_all_overloaded: true
+          refusal:
+            status: 529
+            headers:
+              x-busy: profile-limits
+    score: [{ least-cost: { terms: { load.queued: 1 }, unreported: missing-as-zero } }]
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: default
