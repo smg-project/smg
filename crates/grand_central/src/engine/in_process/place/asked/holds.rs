@@ -17,7 +17,7 @@ use super::opens;
 use crate::{
     engine::{
         decision::{Decision, Pick},
-        framework::{EncodeItems, EncodePlaced},
+        framework::{encode_classes_fit, EncodeItems, EncodePlaced},
         in_process::{
             encode::EncodeLists, lists::LentList, made::ready_by, pair::PairLists, place::admitted,
             request::PlaceRequest, WorkerLists,
@@ -306,7 +306,8 @@ pub(super) fn taken(places: Option<&[u32]>, place: usize) -> bool {
 pub(super) fn columns_fit(lists: &EncodeLists<'_>, items: Option<&EncodeItems<'_>>) -> bool {
     items.is_none_or(|items| items.keys.is_empty())
         || (lists.facts.len() == lists.encoders.workers.len()
-            && lists.prefill_classes.len() == lists.pair.prefill.workers.len())
+            && lists.prefill_classes.len() == lists.pair.prefill.workers.len()
+            && encode_classes_fit(lists.classes, lists.encoders.workers.len()))
 }
 
 pub(super) fn encoders_hold<G: Generation>(

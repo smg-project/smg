@@ -64,6 +64,9 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
   Where the overload veto left no encoder open, the encode profile places the items among the encoders over their thresholds.
   Under `shed_when_all_vetoed: true` they shed as saturated there.
 
+- Under `shed_when_all_vetoed: false`, the pass also lifts the veto once beside an open encoder when none serves a non-stalled pair.
+  An open encoder still takes the items whenever the chosen pair's class has one.
+
 - An encoder under a liveness doubt takes no item.
   Any other want of an open encoder is a missing endpoint, under `encoders` or a narrower name.
   That holds where a hard filter listed behind the veto refuses an encoder the veto kept.

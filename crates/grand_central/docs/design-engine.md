@@ -911,9 +911,8 @@ Only a session key can use `session_key_keeps_overloaded_owner`.
    An encode request's encoders enter a rule of their own.
    Where the overload filter leaves none of them, the refusal is `Saturated` under a binding that sheds, and a gateway answers its client by its own lines behind it (section 9.2).
    Under one that steers the encode pass reads the encoders once more with the overload veto lifted, and places the items among them.
-   An encoder that is open under the veto keeps it standing for every other.
-   So classic may still send an item to an encoder over its thresholds where the engine does not.
-   That is beside an open encoder that serves no pair classic can place (section 9.2).
+   Where an open encoder exists beside an overloaded one and no open encoder serves a non-stalled pair, the pass retries once with the overload veto lifted (section 9.2).
+   An open encoder still takes the item whenever the chosen pair's class has one.
 
    Under `single`, a ring with `session_key_keeps_overloaded_owner: true` keeps a session on its overloaded owner even beside free workers.
    The binding must steer and every eligible worker must be a single worker.

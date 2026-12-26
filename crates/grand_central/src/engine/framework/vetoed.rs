@@ -896,6 +896,9 @@ pub(super) fn paired<const SHADOW: bool>(
     if both_open {
         let classes = scratch.pool_partners::<SHADOW>(table, &decode);
         if standing.any(|row| classed(classes, row.pair_class)) {
+            if !SHADOW && steers && scratch.want_overload_pair {
+                scratch.overload_pair = has_overload_pair([prefill, decode], table, scratch);
+            }
             return None;
         }
     }
@@ -929,6 +932,9 @@ pub(super) fn paired<const SHADOW: bool>(
                 }
                 return Some(Decision::Pick(taken));
             }
+            if !SHADOW {
+                scratch.liveness_full = true;
+            }
             taken.trace
         };
         trace.lifted = LiftedVeto::None;
@@ -940,6 +946,37 @@ pub(super) fn paired<const SHADOW: bool>(
         scratch.pool_partners::<false>(table, &decode);
     }
     None
+}
+
+#[cold]
+#[inline(never)]
+fn has_overload_pair(
+    [prefill, decode]: [Half<'_>; 2],
+    table: &PairTable<'_>,
+    scratch: &mut Scratch,
+) -> bool {
+    let pcx = lifted_cx(prefill.cx, true, false);
+    let dcx = lifted_cx(decode.cx, true, false);
+    let (open, pool) = (&scratch.classes, &scratch.firsts);
+    let (wanted, marks) = (&mut scratch.decode.before_soft, &mut scratch.marks);
+    wanted.clear();
+    for row in prefill
+        .places()
+        .filter(|r| r.pair_class != 0 && classed(pool, r.pair_class) && prefill.stands(r, &pcx))
+    {
+        if decode.facts.tried.is_empty() && classed(open, row.pair_class) {
+            return true;
+        }
+        wanted.push(row.pair_class);
+    }
+    !wanted.is_empty() && {
+        wanted.sort_unstable();
+        wanted.dedup();
+        table.listed(wanted, marks);
+        decode
+            .places()
+            .any(|r| r.pair_class != 0 && classed(wanted, r.pair_class) && decode.stands(r, &dcx))
+    }
 }
 
 impl Scratch {

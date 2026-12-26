@@ -1868,8 +1868,14 @@ When the binding and its profiles [refuse overload](stages.md#when-every-worker-
   Under `false` the items go to encoders over their thresholds where the veto left none open.
   Under `true` they are shed as saturated there.
 
-- One encoder open under the veto keeps it standing for every other: no item is steered past an open encoder.
-  A hard filter listed behind the veto that refuses an encoder the veto kept leaves a missing endpoint, under either word.
+- Under `false`, an open encoder keeps the veto standing for every other while some open encoder serves a non-stalled pair.
+  Where none does, the pass lifts the veto once, and an open encoder still takes the items where the chosen pair's class has one.
+
+- Where the lifted pass places nothing, the prior stalled pair or liveness wait stands.
+  A declined policy, missed `target_worker`, failed `closed` plugin filter, or non-liveness `has-capacity` wait from the lift stands instead.
+  A `closed` plugin filter failing before the lift stops it.
+
+- A hard filter listed behind the veto that refuses an encoder the veto kept leaves a missing endpoint, under either word.
 
 ### Sessions
 

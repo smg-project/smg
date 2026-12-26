@@ -7830,10 +7830,34 @@ pub(crate) fn hearing_encode_on(policies: &PolicyRegistry) -> Heard {
     hearing_under(policies, document.expect("the three sides' presets"), false)
 }
 
-fn hearing_under(policies: &PolicyRegistry, mut document: PolicySpec, sides: bool) -> Heard {
+pub(crate) fn hearing_encode_refused_on(policies: &PolicyRegistry) -> Heard {
+    let mut document = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin")
+        .expect("the three sides' presets");
+    document
+        .profiles
+        .get_mut("encode")
+        .expect("the encode side's profile")
+        .filter
+        .push("nobody".into());
+    let mut stages = StageRegistry::builtin();
+    stages
+        .filter("nobody", || Box::new(Nobody))
+        .expect("a free name");
+    hearing_under_in(policies, document, stages, false)
+}
+
+fn hearing_under(policies: &PolicyRegistry, document: PolicySpec, sides: bool) -> Heard {
+    hearing_under_in(policies, document, StageRegistry::builtin(), sides)
+}
+
+fn hearing_under_in(
+    policies: &PolicyRegistry,
+    mut document: PolicySpec,
+    mut stages: StageRegistry,
+    sides: bool,
+) -> Heard {
     let heard = Heard::default();
     let kept = Arc::clone(&heard);
-    let mut stages = StageRegistry::builtin();
     let hears = move || Hears {
         heard: Arc::clone(&kept),
         sides,

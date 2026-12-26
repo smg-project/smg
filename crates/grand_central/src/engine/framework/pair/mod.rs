@@ -3,10 +3,10 @@
 use super::{
     binding_labels::{debug_assert_held, debug_assert_sides_held},
     carries_a_column, classed, counts_no_place, filter, keeps_its_first, live_sides,
-    number_not_counted, places, reason_of, rows_not_written, run_pair_side, run_profile_joined,
-    run_side, shed, target_missed, undecided, vetoed, written, AllVetoed, AscendingMask, Count,
-    Engine, Entry, Filter, Half, PairPools, PairTable, Planned, Scratch, Set, ShedOver,
-    UNWRITTEN_ROOM,
+    number_not_counted, pair_sides, places, reason_of, rows_not_written, run_pair_side,
+    run_profile_joined, run_side, shed, target_missed, undecided, vetoed, written, AllVetoed,
+    AscendingMask, Count, Engine, Entry, Filter, Half, PairPools, PairTable, Planned, Scratch, Set,
+    ShedOver, UNWRITTEN_ROOM,
 };
 #[cfg(feature = "in-process")]
 use super::{
@@ -349,8 +349,31 @@ impl Engine {
         scratch: &mut Scratch,
         room: &mut Decision,
     ) {
+        let mut closed = None;
+        self.decide_pair_body(
+            (facts, pool, &pools),
+            (cx, decode_cx),
+            (&mut closed, scratch),
+            room,
+        );
+        if let Some(guard) = closed {
+            scratch.closed_failure = guard.finish(room);
+        }
+    }
+
+    #[inline(always)]
+    fn decide_pair_body(
+        &self,
+        (facts, pool, pools): (&RequestFacts<'_>, &PoolFacts<'_>, &PairPools<'_>),
+        (cx, decode_cx): (&Constraints<'_>, &Constraints<'_>),
+        (closed, scratch): (&mut Option<super::ClosedFailureGuard>, &mut Scratch),
+        room: &mut Decision,
+    ) {
         // A shed-over word an earlier decision left is cleared here ([`Scratch::shed_over`]).
         scratch.shed_over = None;
+        scratch.liveness_full = false;
+        scratch.overload_pair = false;
+        scratch.closed_failure = None;
         #[cfg(feature = "in-process")]
         scratch.set_decode_turn(None);
         scratch.single.reset_exclusions();
@@ -385,9 +408,7 @@ impl Engine {
         };
         debug_assert_sides_held(entry.labels, [(prefills, cx), (decodes, decode_cx)]);
         let (binding, vetoed) = (&entry.binding, entry.vetoed);
-        let canary = entry.canary.as_ref().filter(|canary| canary.takes(facts));
-        let sides = canary.map_or_else(|| live_sides(binding), |canary| canary.sides());
-        let ([prefill_index, decode_index], canary) = (sides, canary.is_some());
+        let ([prefill_index, decode_index], canary) = pair_sides(entry, facts);
         let (Some(prefill_profile), Some(decode_profile)) =
             (self.planned(prefill_index), self.planned(decode_index))
         else {
@@ -404,6 +425,7 @@ impl Engine {
             *room = rows_not_written(bare, declining);
             return;
         }
+        *closed = (prefill_shown || decode_shown).then(super::ClosedFailureGuard::enter);
         let _prefill_opened =
             prefill_shown.then(|| prefill_profile.open(&prefill_facts, prefills, pool));
         let _decode_opened =
@@ -832,7 +854,7 @@ impl Engine {
                     &mut scratch.decode,
                     self.set_turns[usize::from(decode_index)],
                     #[cfg(feature = "in-process")]
-                    (&pools, class, firsts),
+                    (pools, class, firsts),
                     room,
                 );
             }
@@ -1212,6 +1234,7 @@ impl Engine {
             return shed(ShedReason::NoEndpoints, PREFILL_GONE, under).of_side(PairSide::Prefill);
         };
         let shown = self.marks[usize::from(index)].scoped();
+        let _closed = shown.then(super::ClosedFailureGuard::enter);
         if shown && !decode_cx.stalled.is_empty() {
             return rows_not_written(bare, index);
         }

@@ -473,3 +473,164 @@ async fn a_served_encode_requests_side_its_rule_keeps_is_issued_to_no_stage() {
         assert_eq!(*told.lock(), words, "{kept:?}");
     }
 }
+
+#[tokio::test]
+async fn unproven_list_epd_closed_decode_plugin_failure_sheds_under_plugin_not_busy() {
+    use std::{sync::Arc, time::Instant};
+
+    use super::{bed_over, declined, journaled_at, LeasePlace};
+    use crate::{
+        document::spec,
+        engine::{
+            decision::{Decision, Target},
+            framework::{DecisionScope, TieBand},
+            view::{Candidate, PoolFacts, RequestFacts},
+        },
+        plugins::shared::{BoundPlugin, Failure, Fallback, PluginFilter},
+        tracking::lease::{
+            EventSet, Lease, Membership, Outcome as LeaseOutcome, ReleaseReason, Side, Signal,
+        },
+    };
+
+    #[derive(Debug)]
+    struct AlwaysFailsClosed;
+
+    impl DecisionScope for AlwaysFailsClosed {
+        fn open(&self, _: &RequestFacts<'_>, _: &[Candidate], _: &PoolFacts<'_>) {}
+
+        fn close(&self) {}
+    }
+
+    impl BoundPlugin for AlwaysFailsClosed {
+        fn name(&self) -> &'static str {
+            "fails-closed"
+        }
+
+        fn failure(&self) -> Failure {
+            Failure::Closed
+        }
+
+        fn needs(&self) -> spec::Needs {
+            spec::Needs::default()
+        }
+
+        fn observes(&self) -> EventSet {
+            EventSet::NONE
+        }
+
+        fn take_observer(&self) -> bool {
+            false
+        }
+
+        fn retain(&self, _: &RequestFacts<'_>, _: &mut Vec<u32>) -> Result<(), Fallback> {
+            Err(Fallback)
+        }
+
+        fn keep(&self, _: &RequestFacts<'_>, _: u32) -> Result<bool, Fallback> {
+            Err(Fallback)
+        }
+
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[u32],
+            _: &mut [f32],
+        ) -> Result<TieBand, Fallback> {
+            Err(Fallback)
+        }
+
+        fn pick(&self, _: &RequestFacts<'_>, _: &[u32], _: &[f32]) -> Result<u32, Fallback> {
+            Err(Fallback)
+        }
+
+        fn observe_issued(&self, _: &Lease, _: &Decision) {}
+
+        fn observe_dispatched(&self, _: &Lease, _: &Target, _: Side, _: u32) {}
+
+        fn observe_completed(&self, _: &Lease, _: &LeaseOutcome) {}
+
+        fn observe_released(&self, _: &Lease, _: ReleaseReason) {}
+
+        fn observe_membership(&self, _: &Membership<'_>) {}
+
+        fn observe_signal(&self, _: &Signal<'_>) {}
+    }
+
+    let mut catalog = StageRegistry::builtin();
+    let plugin = Arc::new(AlwaysFailsClosed);
+    catalog
+        .filter("fails-closed", move || {
+            Box::new(PluginFilter::new(Arc::clone(&plugin), None).failing(Failure::Closed))
+        })
+        .expect("register fails-closed plugin filter");
+    let document = r#"{
+      "apiVersion": "smg.policy/v1",
+      "generation": 1,
+      "profiles": {
+        "encoders": { "filter": ["healthy", "not-overloaded"], "pick": "random" },
+        "prefills": { "filter": ["healthy", "not-overloaded"], "pick": "random" },
+        "decodes": { "filter": ["healthy", "not-overloaded", "fails-closed"], "pick": "random" }
+      },
+      "bindings": [
+        { "plan": "epd",
+          "profile": { "encode": "encoders", "prefill": "prefills", "decode": "decodes" } }
+      ]
+    }"#;
+    let document: PolicySpec = serde_json::from_str(document).expect("a valid epd document");
+    let digest = document.digest().expect("digest");
+    let spec = AppliedSpec::validate_digested(&document, digest, &catalog, &[])
+        .expect("catalog holds every stage");
+
+    let journaled = journaled_at(&LeasePlace::Process, 0, 1);
+    journaled.0.lead_taken(1, true);
+    journaled.0.lead_opened(Instant::now());
+    let mut bed = bed_over(journaled, Some(spec), true, (1, 8), []);
+    assert!(bed.store.list_unproven(bed.script.taken));
+
+    let connector_member =
+        |bed: &super::Bed, name: &str, role: Role, connector: &str| -> WorkerId {
+            let mut facts = member_facts(ENCODED, (name, role), PUSHING, DemandFacts::default());
+            facts.encode.connector = Some(connector.to_owned());
+            written_ready(&bed.store, &bed.reads.objects, facts)
+        };
+    connector_member(&bed, "ee0", Role::Encode, "a");
+    connector_member(&bed, "ee1", Role::Encode, "b");
+    let ep0 = connector_member(&bed, "ep0", Role::Prefill, "b");
+    member_of(
+        &bed.store,
+        &bed.reads.objects,
+        ENCODED,
+        "ed0",
+        Role::Decode,
+        PUSHING,
+    );
+    bed.reads
+        .objects
+        .registry()
+        .get_by_url("http://ee1:8000")
+        .expect("ee1 object")
+        .set_overloaded(true);
+
+    let answer = bed
+        .ask(frame_of(ENCODED, 1, 1, WireModes::NONE, None))
+        .await;
+    assert_eq!(
+        *outcome(&answer),
+        declined(proto::ShedReason::NoEndpoints, "fails-closed"),
+        "populated EPD closed decode plugin failure must shed under plugin name, not Busy"
+    );
+
+    let row = bed.reads.objects.read_row(ep0).expect("ep0 row");
+    bed.reads
+        .objects
+        .remove(&bed.store, row.id, row.revision)
+        .expect("remove ep0");
+    let answer = bed
+        .ask(frame_of(ENCODED, 2, 1, WireModes::NONE, None))
+        .await;
+    assert_eq!(
+        busy(&answer),
+        Reason::Unspecified,
+        "genuinely empty prefill pool on an unproven list still returns Busy"
+    );
+}

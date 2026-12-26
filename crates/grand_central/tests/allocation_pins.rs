@@ -5,6 +5,11 @@
 
 mod common;
 
+#[cfg(feature = "wasm")]
+#[path = "support/wasm_guest.rs"]
+#[expect(dead_code, reason = "uses only the record guest fixture")]
+mod wasm_guest;
+
 #[path = "allocation_pins/byte_bounds.rs"]
 mod byte_bounds;
 
@@ -2775,4 +2780,519 @@ fn a_session_affinity_decision_after_the_first_allocates_nothing() {
         Some(1)
     );
     assert_eq!(allocations, 0, "a session-affinity decision allocated");
+}
+
+#[cfg(any(feature = "wasm", feature = "controller"))]
+#[test]
+fn an_epd_deferred_encoder_decision_allocates_nothing_when_widening_is_impossible_or_warmed() {
+    use smg_grand_central::{
+        engine::{
+            DecisionScope, EncodeClasses, EncodeItems, EncodeMember, EncodePlaced, EncodePool,
+            EncoderFacts, Phase, Role,
+        },
+        store::{EncodeHandoff, EncodeOffer},
+    };
+
+    #[derive(Debug)]
+    struct AlwaysKeep;
+
+    impl Filter for AlwaysKeep {
+        fn name(&self) -> &'static str {
+            "always-keep"
+        }
+
+        fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+            true
+        }
+
+        fn row_wise(&self) -> bool {
+            true
+        }
+    }
+
+    #[derive(Debug)]
+    struct ScopedKeep;
+
+    impl DecisionScope for ScopedKeep {
+        fn open(&self, _: &RequestFacts<'_>, _: &[Candidate], _: &PoolFacts<'_>) {}
+
+        fn close(&self) {}
+    }
+
+    impl Filter for ScopedKeep {
+        fn name(&self) -> &'static str {
+            "scoped-keep"
+        }
+
+        fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+            true
+        }
+
+        fn scope(&self) -> Option<&dyn DecisionScope> {
+            Some(self)
+        }
+    }
+
+    let mut stages = StageRegistry::builtin();
+    assert!(
+        AlwaysKeep.row_wise(),
+        "AlwaysKeep must be row-wise so deferred indexing stays active in allocation_pins"
+    );
+    stages
+        .filter("always-keep", || Box::new(AlwaysKeep))
+        .expect("free filter name");
+    stages
+        .filter("scoped-keep", || Box::new(ScopedKeep))
+        .expect("free filter name");
+
+    let mut unscoped_spec =
+        PolicySpec::epd_presets("round_robin", "round_robin", "round_robin").expect("epd preset");
+    unscoped_spec
+        .profiles
+        .get_mut("encode")
+        .expect("encode")
+        .filter
+        .push("always-keep".into());
+    let unscoped = unscoped_spec
+        .validate_in(&stages, &[])
+        .expect("valid unscoped epd");
+
+    let mut scoped_spec = unscoped_spec.clone();
+    scoped_spec
+        .profiles
+        .get_mut("decode")
+        .expect("decode")
+        .filter
+        .push("scoped-keep".into());
+    let scoped = scoped_spec
+        .validate_in(&stages, &[])
+        .expect("valid scoped epd");
+
+    const UNRELATED: u32 = 64;
+    let encoders: Vec<Candidate> = (0..=UNRELATED)
+        .map(|at| {
+            let mut row = Candidate::ready(at, WorkerId(10_000 + u64::from(at)), Role::Encode);
+            row.ec_compatible = true;
+            row.vision = true;
+            row.health.overloaded = at > 0;
+            row
+        })
+        .collect();
+    let enc_offers: Vec<EncodeOffer> = (0..=UNRELATED)
+        .map(|at| {
+            let mut offer = EncodeOffer::default();
+            offer.handoff = EncodeHandoff::Push;
+            offer.producer = true;
+            offer.connector = Some(format!("c{at}"));
+            offer
+        })
+        .collect();
+    let derived = EncodeClasses::derive(
+        enc_offers.iter().map(|o| EncodeMember::of("r", o)),
+        std::iter::empty(),
+    );
+    let enc_facts: Vec<EncoderFacts> = derived.encoder_facts(&enc_offers);
+    let mut prefill = Candidate::ready(0, WorkerId(20_000), Role::Prefill);
+    prefill.pair_class = 1;
+    prefill.ec_compatible = true;
+    prefill.vision = true;
+    let prefills = [prefill];
+    let mut decode = Candidate::ready(0, WorkerId(30_000), Role::Decode);
+    decode.pair_class = 1;
+    decode.vision = true;
+    let decodes = [decode];
+    let prefill_classes = [1u32];
+
+    let mut pools = PairPools::default();
+    pools.prefills = &prefills;
+    pools.decodes = &decodes;
+    let mut encode = EncodePool::default();
+    encode.encoders = &encoders;
+    encode.facts = &enc_facts;
+    encode.prefill_classes = &prefill_classes;
+    encode.classes = Some(&derived);
+
+    let keys = [Identity::hashed(11)];
+    let mut items = EncodeItems::default();
+    items.keys = &keys;
+    let mut req = facts(1);
+    req.phase = Phase::Prefill;
+    req.media.images = 1;
+    let p = pool(1);
+    let cx = Constraints::default();
+    let mut scratch = Scratch::new();
+    let mut placed = EncodePlaced::new();
+
+    let decision = unscoped.decide_encode_pair(
+        &req,
+        &p,
+        pools,
+        encode,
+        items,
+        &cx,
+        &cx,
+        &cx,
+        &mut scratch,
+        &mut placed,
+    );
+    assert!(decision.pick().is_some());
+
+    let (decision, allocations) = allocations_during(|| {
+        scoped.decide_encode_pair(
+            &req,
+            &p,
+            pools,
+            encode,
+            items,
+            &cx,
+            &cx,
+            &cx,
+            &mut scratch,
+            &mut placed,
+        )
+    });
+    assert!(decision.pick().is_some());
+    assert_eq!(
+        allocations, 0,
+        "scoped epd decision where widening is impossible must not allocate a deferred index"
+    );
+
+    let open_last_encoders: Vec<Candidate> = (0..=UNRELATED + 1)
+        .map(|at| {
+            let mut row = Candidate::ready(at, WorkerId(11_000 + u64::from(at)), Role::Encode);
+            row.ec_compatible = true;
+            row.vision = true;
+            row.health.overloaded = at < UNRELATED;
+            row
+        })
+        .collect();
+    let open_last_facts: Vec<EncoderFacts> = (0..=UNRELATED + 1)
+        .map(|at| {
+            let mut fact = EncoderFacts::default();
+            fact.class = if at < UNRELATED {
+                3
+            } else if at == UNRELATED {
+                1
+            } else {
+                2
+            };
+            fact.handoff = EncodeHandoff::Push;
+            fact
+        })
+        .collect();
+    let open_last_prefills: Vec<Candidate> = (0..UNRELATED)
+        .map(|at| {
+            let mut row = Candidate::ready(at, WorkerId(21_000 + u64::from(at)), Role::Prefill);
+            row.pair_class = 1;
+            row.ec_compatible = true;
+            row.vision = true;
+            row
+        })
+        .collect();
+    let open_last_classes: Vec<u32> = (0..UNRELATED).map(|at| (at % 2) + 1).collect();
+    let mut open_last_pools = PairPools::default();
+    open_last_pools.prefills = &open_last_prefills;
+    open_last_pools.decodes = &decodes;
+    let mut open_last_encode = EncodePool::default();
+    open_last_encode.encoders = &open_last_encoders;
+    open_last_encode.facts = &open_last_facts;
+    open_last_encode.prefill_classes = &open_last_classes;
+    let open_last_pool = pool(UNRELATED);
+    let mut open_last_scratch = Scratch::new();
+    assert!(unscoped
+        .decide_encode_pair(
+            &req,
+            &open_last_pool,
+            open_last_pools,
+            open_last_encode,
+            items,
+            &cx,
+            &cx,
+            &cx,
+            &mut open_last_scratch,
+            &mut placed,
+        )
+        .pick()
+        .is_some());
+    let (decision, open_last_allocs) = allocations_during(|| {
+        scoped.decide_encode_pair(
+            &req,
+            &open_last_pool,
+            open_last_pools,
+            open_last_encode,
+            items,
+            &cx,
+            &cx,
+            &cx,
+            &mut open_last_scratch,
+            &mut placed,
+        )
+    });
+    assert!(decision.pick().is_some());
+    assert_eq!(
+        open_last_allocs, 0,
+        "scoped row-wise open_last decision must not scan prefills or allocate deferred buffers during read"
+    );
+
+    let ((), repeated_allocs) = allocations_during(|| {
+        for seed in 2..=17u64 {
+            req.seed = seed;
+            let decision = scoped.decide_encode_pair(
+                &req,
+                &p,
+                pools,
+                encode,
+                items,
+                &cx,
+                &cx,
+                &cx,
+                &mut scratch,
+                &mut placed,
+            );
+            assert!(decision.pick().is_some());
+        }
+    });
+    assert_eq!(
+        repeated_allocs, 0,
+        "warmed scoped epd decisions with overloaded deferred encoders must allocate nothing"
+    );
+
+    let mut prefill_b = prefill;
+    prefill_b.position = 0;
+    let mut prefill_a = Candidate::ready(1, WorkerId(20_001), Role::Prefill);
+    prefill_a.pair_class = 1;
+    prefill_a.ec_compatible = true;
+    prefill_a.vision = true;
+    let widened_prefills = [prefill_b, prefill_a];
+    let widened_classes = [3u32, 2u32];
+    pools.prefills = &widened_prefills;
+    encode.prefill_classes = &widened_classes;
+
+    let mut widened_req = facts(1);
+    widened_req.phase = Phase::Prefill;
+    widened_req.media.images = 1;
+    let wp = pool(2);
+    assert!(scoped
+        .decide_encode_pair(
+            &widened_req,
+            &wp,
+            pools,
+            encode,
+            items,
+            &cx,
+            &cx,
+            &cx,
+            &mut scratch,
+            &mut placed,
+        )
+        .pick()
+        .is_some());
+    let ((), widened_allocs) = allocations_during(|| {
+        for seed in 2..=17u64 {
+            widened_req.seed = seed;
+            let decision = scoped.decide_encode_pair(
+                &widened_req,
+                &wp,
+                pools,
+                encode,
+                items,
+                &cx,
+                &cx,
+                &cx,
+                &mut scratch,
+                &mut placed,
+            );
+            assert!(decision.pick().is_some());
+        }
+    });
+    assert_eq!(
+        widened_allocs, 0,
+        "warmed widened scoped epd decisions must allocate nothing"
+    );
+
+    #[cfg(feature = "wasm")]
+    {
+        use std::sync::{
+            atomic::{AtomicU32, Ordering},
+            Arc,
+        };
+
+        use smg_grand_central::{
+            engine::{Decision, ShedReason},
+            plugins::{
+                shared::{BreakerSpec, Failure, OpenDecisions},
+                wasm::{Plugin, PluginSpec, Runtime, WasmFilter},
+            },
+        };
+
+        #[derive(Debug)]
+        struct CountingRowWise(Arc<AtomicU32>);
+
+        impl Filter for CountingRowWise {
+            fn name(&self) -> &'static str {
+                "counting-row-wise"
+            }
+
+            fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+
+            fn row_wise(&self) -> bool {
+                true
+            }
+        }
+
+        let runtime = Arc::new(Runtime::new(&OpenDecisions::new()).expect("wasm runtime"));
+        let mut plugin_spec = PluginSpec::new("fails-closed", wasm_guest::record_guest());
+        plugin_spec.config = vec![wasm_guest::mode::DECLINE_FILTER];
+        plugin_spec.failure = Failure::Closed;
+        plugin_spec.breaker = BreakerSpec::default();
+        plugin_spec.breaker.failures = 1;
+        plugin_spec.breaker.window_micros = 60_000_000;
+        plugin_spec.breaker.cooldown_micros = 60_000_000;
+        let plugin = Plugin::load(&runtime, plugin_spec).expect("fails-closed plugin loads");
+
+        let asks = Arc::new(AtomicU32::new(0));
+        let mut fc_stages = StageRegistry::builtin();
+        let asks_reg = Arc::clone(&asks);
+        fc_stages
+            .filter("counting-row-wise", move || {
+                Box::new(CountingRowWise(Arc::clone(&asks_reg)))
+            })
+            .expect("free filter name");
+        let bound = plugin.bind();
+        fc_stages
+            .filter("fails-closed", move || {
+                Box::new(WasmFilter::new(Arc::clone(&bound), None))
+            })
+            .expect("free filter name");
+
+        let mut fc_spec = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin")
+            .expect("epd preset");
+        fc_spec
+            .profiles
+            .get_mut("encode")
+            .expect("encode")
+            .filter
+            .push("counting-row-wise".into());
+        fc_spec
+            .profiles
+            .get_mut("decode")
+            .expect("decode")
+            .filter
+            .push("fails-closed".into());
+        let fail_closed = fc_spec
+            .validate_in(&fc_stages, &[])
+            .expect("valid fail-closed epd");
+
+        let mut fc_offers: Vec<EncodeOffer> = (0..=UNRELATED)
+            .map(|at| {
+                let mut offer = EncodeOffer::default();
+                offer.handoff = EncodeHandoff::Push;
+                offer.producer = true;
+                offer.connector = Some(format!("fc{at}"));
+                offer
+            })
+            .collect();
+        for tag in ["a", "b", "a", "b"] {
+            let mut offer = EncodeOffer::default();
+            offer.handoff = EncodeHandoff::Push;
+            offer.producer = true;
+            offer.connector = Some(tag.to_owned());
+            fc_offers.push(offer);
+        }
+        let fc_derived = EncodeClasses::derive(
+            fc_offers.iter().map(|o| EncodeMember::of("r", o)),
+            std::iter::empty(),
+        );
+        let fc_facts: Vec<EncoderFacts> = fc_derived.encoder_facts(&fc_offers);
+        let class_a = fc_facts[(UNRELATED + 1) as usize].class;
+        let class_b = fc_facts[(UNRELATED + 2) as usize].class;
+        let fc_encoders: Vec<Candidate> = (0..=UNRELATED + 4)
+            .map(|at| {
+                let mut row = Candidate::ready(at, WorkerId(12_000 + u64::from(at)), Role::Encode);
+                row.ec_compatible = true;
+                row.vision = true;
+                row.health.overloaded = at > 0;
+                row
+            })
+            .collect();
+        let fc_prefill_classes = [class_b, class_a];
+        let mut fc_encode = EncodePool::default();
+        fc_encode.encoders = &fc_encoders;
+        fc_encode.facts = &fc_facts;
+        fc_encode.prefill_classes = &fc_prefill_classes;
+        fc_encode.classes = Some(&fc_derived);
+
+        let mut fc_req = facts(1);
+        fc_req.phase = Phase::Prefill;
+        fc_req.media.images = 1;
+        fc_req.budget_micros = 0;
+        let mut fc_scratch = Scratch::new();
+
+        asks.store(0, Ordering::Relaxed);
+        let decision = fail_closed.decide_encode_pair(
+            &fc_req,
+            &wp,
+            pools,
+            fc_encode,
+            items,
+            &cx,
+            &cx,
+            &cx,
+            &mut fc_scratch,
+            &mut placed,
+        );
+        assert!(
+            matches!(
+                decision,
+                Decision::Shed(shed)
+                    if shed.reason == ShedReason::NoEndpoints && shed.emptied_by == "fails-closed"
+            ),
+            "expected fail-closed refusal, got {decision:?}"
+        );
+        assert_eq!(
+            asks.load(Ordering::Relaxed),
+            2,
+            "fail-closed warmup must run row-wise filter on open encoder 0 and matched class only"
+        );
+
+        asks.store(0, Ordering::Relaxed);
+        let ((), fc_allocs) = allocations_during(|| {
+            for seed in 2..=17u64 {
+                fc_req.seed = seed;
+                let decision = fail_closed.decide_encode_pair(
+                    &fc_req,
+                    &wp,
+                    pools,
+                    fc_encode,
+                    items,
+                    &cx,
+                    &cx,
+                    &cx,
+                    &mut fc_scratch,
+                    &mut placed,
+                );
+                assert!(
+                    matches!(
+                        decision,
+                        Decision::Shed(shed)
+                            if shed.reason == ShedReason::NoEndpoints
+                                && shed.emptied_by == "fails-closed"
+                    ),
+                    "expected fail-closed refusal, got {decision:?}"
+                );
+            }
+        });
+        assert_eq!(
+            asks.load(Ordering::Relaxed),
+            32,
+            "each warmed multi-class fail-closed refusal must enter admits_matched_deferred"
+        );
+        assert_eq!(
+            fc_allocs, 0,
+            "warmed multi-class fail-closed deferred diagnosis must allocate nothing"
+        );
+    }
 }

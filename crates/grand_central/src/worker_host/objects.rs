@@ -2044,7 +2044,11 @@ impl Objects<Members> {
         );
         let offers = encoders.iter().map(|row| offer(row.as_ref(), &none));
         let prefill_classes = (0..prefills.len()).map(|at| classes.prefill_class(at));
-        EncodeColumns::new(classes.encoder_facts(offers), prefill_classes.collect())
+        EncodeColumns::new(
+            classes.encoder_facts(offers),
+            prefill_classes.collect(),
+            classes,
+        )
     }
 
     fn remainders<const N: usize>(

@@ -245,12 +245,9 @@ request ──> route (HTTP or gRPC, any family)
 
   The request states a second rule of its route there: a decode of such a runtime is one that an encoder serves, by the classic rule's own test.
 
-  With no shed option, encoders that are all over their overload thresholds take the items under both **[built]**.
-  The encode pass lifts the veto where it left no encoder open (section 5.6, step 8).
-  One fleet differs from classic there still, and it is **[planned]**: an encoder over its thresholds beside one under them.
-  Classic may use the first where the second serves no pair it can place.
-  The engine keeps the veto while an encoder is open.
-  So classic places the request where the engine's reads the 503, or the two place it on two pairs.
+  With no shed option, encoders over their overload thresholds take the items under both **[built]**.
+  The encode pass lifts the veto where no encoder is open (section 5.6, step 8).
+  It also lifts the veto beside an open encoder when no open encoder serves a non-stalled pair **[built]**; an open encoder still takes the items whenever the chosen pair's class has one.
 
   Four answers are not the classic lines'.
   Prefills all at their admission limit make the route wait for a slot, as a pair's do.

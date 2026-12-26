@@ -953,9 +953,13 @@ async fn image_and_text_admit_different_revisions() {
     other.set_status(WorkerStatus::Ready);
     decode.set_status(WorkerStatus::NotReady);
     recompute(&state, &registry, &config);
+    assert!(state.readiness().workers_ready && !state.readiness().text_only);
+    registry.set_overload_shed(true);
+    recompute(&state, &registry, &config);
     let response = state.readiness_response();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(json_of(response).await["degraded_mode"], "text_only");
+    registry.set_overload_shed(false);
 
     spare.set_status(WorkerStatus::NotReady);
     recompute(&state, &registry, &prepared_config());
@@ -1003,7 +1007,11 @@ async fn overload_uses_eligible_encoder_classes_and_handoffs() {
         ))
         .unwrap();
     recompute(&state, &registry, &config);
+    assert!(state.readiness().workers_ready && !state.readiness().text_only);
+    registry.set_overload_shed(true);
+    recompute(&state, &registry, &config);
     assert!(state.readiness().text_only);
+    registry.set_overload_shed(false);
 
     config.grand_central = false;
     recompute(&state, &registry, &config);

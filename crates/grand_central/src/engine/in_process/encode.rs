@@ -40,6 +40,7 @@ use crate::engine::{
     in_process::lists::LentList,
     records::{with_shadow::Lends, HeldCells, Live, PoolRecords},
     view::{AffinityFacts, Constraints, Phase, RequestFacts, Role, Session, SessionCountedUnder},
+    EncodeClasses,
 };
 
 mod decision;
@@ -76,6 +77,8 @@ pub struct EncodeLists<'a> {
     pub encoders_held: &'a [u32],
     pub facts: &'a [EncoderFacts],
     pub prefill_classes: &'a [u32],
+    /// When set, must be the derivation that produced [`Self::facts`] and [`Self::prefill_classes`].
+    pub classes: Option<&'a EncodeClasses>,
     /// `true` is always safe; `false` is valid only where no encoder in [`Self::facts`] uses
     /// prepared input.
     pub prepared_input: bool,
@@ -100,6 +103,7 @@ impl<'a> EncodeLists<'a> {
             encoders_held: &[],
             facts,
             prefill_classes,
+            classes: None,
             prepared_input: true,
         }
     }
@@ -568,6 +572,7 @@ impl EncodeLists<'_> {
                     signal_cells,
                     facts: self.facts,
                     prefill_classes: self.prefill_classes,
+                    classes: self.classes,
                     demands: records.demand_facts(),
                     limit: Some(&limit),
                     ..EncodePool::default()

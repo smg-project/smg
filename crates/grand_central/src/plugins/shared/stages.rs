@@ -10,7 +10,7 @@ use crate::{
     document::spec::Needs,
     engine::{
         decision::{Decision, Target, Targets},
-        framework::{DecisionScope, Filter, Picker, Scorer, TieBand},
+        framework::{note_closed_failure, DecisionScope, Filter, Picker, Scorer, TieBand},
         view::{Candidate, Constraints, Phase, RequestFacts, WorkerId},
     },
     stages::{
@@ -285,7 +285,13 @@ impl<B: BoundPlugin> Filter for PluginFilter<B> {
             Ok(keep) => keep,
             Err(Fallback) => match &self.fallback {
                 Some(fallback) => fallback.keep(facts, candidate, cx),
-                None => self.failure() == Failure::Open,
+                None => {
+                    let failure = self.failure();
+                    if failure == Failure::Closed && !self.soft {
+                        note_closed_failure(self.bound.name());
+                    }
+                    failure == Failure::Open
+                }
             },
         }
     }
@@ -320,6 +326,9 @@ impl<B: BoundPlugin> Filter for PluginFilter<B> {
                 Some(fallback) => fallback.retain(facts, candidates, cx, kept),
                 None => {
                     if self.failure() == Failure::Closed {
+                        if !self.soft {
+                            note_closed_failure(self.bound.name());
+                        }
                         kept.clear();
                     }
                 }

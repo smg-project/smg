@@ -69,6 +69,7 @@ fn epd_lists<'a>(
         encoders_held: &[],
         facts: &[ENCODER_FACT],
         prefill_classes: &[1, 1, 1][..prefill.lent().workers.len()],
+        classes: None,
         prepared_input: false,
     }
 }
