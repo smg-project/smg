@@ -12,7 +12,7 @@ use std::{
     io,
     pin::pin,
     sync::{
-        atomic::{fence, AtomicBool, Ordering},
+        atomic::{fence, AtomicBool, AtomicU64, Ordering},
         Arc, OnceLock, Weak,
     },
     task::{Context, Poll, Wake, Waker},
@@ -24,7 +24,6 @@ use h2::{
     Ping, PingPong,
 };
 use rustls::pki_types::ServerName;
-use smg_worker::worker::TransportState;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
@@ -34,7 +33,7 @@ use tokio_rustls::TlsConnector;
 use tonic::codegen::{http::Uri, Bytes};
 use tracing::{debug, info, warn};
 
-use super::{keep_alive_timeout_status, BoxError, Shared};
+use super::{keep_alive_timeout_status, BoxError, Shared, TransportNotice};
 use crate::RequestDeadline;
 
 pub(super) const ALPN_H2: &[u8] = b"h2";
@@ -97,13 +96,39 @@ pub(super) struct Connection {
 #[derive(Debug, Default)]
 pub(super) struct End {
     keep_alive_timed_out: AtomicBool,
-    pub(super) confirmed: AtomicBool,
+    /// Confirmation epoch: even values (`0, 2, ...`) are unconfirmed; odd values (`1, 3, ...`)
+    /// are confirmed. A failed dial steps to the next even epoch so older calls cannot confirm.
+    pub(super) confirm_gen: AtomicU64,
     pub(super) closed: AtomicBool,
     pub(super) failed_reported: AtomicBool,
     pub(super) peer_addr: OnceLock<std::net::SocketAddr>,
 }
 
 impl End {
+    pub(super) fn unconfirmed_epoch(&self) -> Option<u64> {
+        let epoch = self.confirm_gen.load(Ordering::Acquire);
+        (epoch & 1 == 0).then_some(epoch)
+    }
+
+    pub(super) fn is_at_epoch(&self, epoch: u64) -> bool {
+        self.confirm_gen.load(Ordering::Acquire) == epoch
+    }
+
+    pub(super) fn try_confirm(&self, epoch: u64) -> bool {
+        epoch & 1 == 0
+            && self
+                .confirm_gen
+                .compare_exchange(epoch, epoch + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+    }
+
+    pub(super) fn advance_unconfirmed_epoch(&self) {
+        self.confirm_gen
+            .update(Ordering::AcqRel, Ordering::Acquire, |epoch| {
+                (epoch + 2) & !1
+            });
+    }
+
     /// The error a call reports for `error`, an h2 fault on this connection.
     /// A fault with a frame reason (a GOAWAY, a stream reset, a protocol
     /// error) is h2's own error, so tonic picks the gRPC code from the
@@ -416,7 +441,7 @@ where
         ended.closed.store(true, Ordering::Release);
         fence(Ordering::SeqCst);
         if let Some(shared) = owner.and_then(|w| w.upgrade()) {
-            shared.notify(Some(&ended), TransportState::Failed);
+            shared.notify(TransportNotice::ConnectionFailed(&ended));
         }
     });
     Ok(Connection { requests, end })

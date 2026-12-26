@@ -33,6 +33,7 @@ mod tests;
 #[cfg(feature = "test-util")]
 use std::io::{Error as IoError, ErrorKind, Result as IoResult};
 use std::{
+    collections::VecDeque,
     fmt,
     future::{poll_fn, Future},
     pin::{pin, Pin},
@@ -71,7 +72,7 @@ use tonic::{
     },
     Code, ConnectError,
 };
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use self::connection::{Connection, DialFailure, End, KeepAliveTimeout, TlsDial, ALPN_H2};
 use crate::RequestDeadline;
@@ -110,6 +111,12 @@ pub struct Channel {
     policy: Option<Arc<dyn GrpcSendPolicy>>,
 }
 
+#[derive(Debug)]
+struct ConfirmToken {
+    shared: Weak<Shared>,
+    epoch: u64,
+}
+
 /// The response's body: h2's receive stream as an HTTP body, each data frame's bytes released back
 /// to the stream's window as it is read, the trailers last.
 #[derive(Debug)]
@@ -117,7 +124,7 @@ pub struct RecvBody {
     stream: RecvStream,
     write: Option<BodyWrite>,
     end: Arc<End>,
-    confirm: Option<Weak<Shared>>,
+    confirm: Option<ConfirmToken>,
     framing: GrpcFraming,
 }
 
@@ -212,6 +219,10 @@ impl Service<Request<tonic::body::Body>> for Channel {
             };
             // A queued call or a retained client's Abort can outlive plaintext permission.
             check_policy(policy.as_deref())?;
+            let confirm = confirm.and_then(|shared| {
+                let epoch = connection.end.unconfirmed_epoch()?;
+                Some(ConfirmToken { shared, epoch })
+            });
             let (response, stream) = connection
                 .requests
                 .send_request(request, ended)
@@ -474,6 +485,80 @@ type CustomDial = Arc<
         + Sync,
 >;
 
+enum TransportNotice<'a> {
+    ConnectionFailed(&'a Arc<End>),
+    ConnectionConfirmed { end: &'a Arc<End>, epoch: u64 },
+    DialFailed,
+}
+
+struct QueuedEvent {
+    state: TransportState,
+    /// The live connection at decision time (`None` before the first live connection).
+    for_live: Option<Weak<End>>,
+    /// Odd epoch written by `try_confirm` for `Connected`, `None` for `Failed`.
+    confirmed_epoch: Option<u64>,
+    /// `Some(id)` when enqueued by the active drainer (or with no drainer), `None` for any
+    /// foreign thread while another thread is draining; only `Some(current)` resumes a panic.
+    origin: Option<std::thread::ThreadId>,
+    /// Consecutive coalesced `Failed` notices for the same `(for_live, origin)` (`>= 1`).
+    count: usize,
+}
+
+#[derive(Default)]
+struct EventQueue {
+    drainer: Option<std::thread::ThreadId>,
+    entries: VecDeque<QueuedEvent>,
+}
+
+impl EventQueue {
+    fn elect_and_origin(&mut self) -> (bool, Option<std::thread::ThreadId>) {
+        let current = std::thread::current().id();
+        let elected = self.drainer.is_none();
+        if elected {
+            self.drainer = Some(current);
+        }
+        let origin = (self.drainer == Some(current)).then_some(current);
+        (elected, origin)
+    }
+}
+
+struct ClearDrainer<'a> {
+    events: &'a Mutex<EventQueue>,
+    owner: std::thread::ThreadId,
+}
+
+impl Drop for ClearDrainer<'_> {
+    fn drop(&mut self) {
+        let mut queue = lock_ignoring_poison(self.events);
+        if queue.drainer == Some(self.owner) {
+            queue.drainer = None;
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn release_panic_payload(payload: Box<dyn std::any::Any + Send>) {
+    let mut next = Some(payload);
+    for _ in 0..4 {
+        let Some(payload) = next.take() else { return };
+        next = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload))).err();
+    }
+    std::mem::forget(next);
+}
+
+fn same_live(left: Option<&Weak<End>>, right: Option<&Weak<End>>) -> bool {
+    match (left, right) {
+        (Some(a), Some(b)) => std::ptr::eq(a.as_ptr(), b.as_ptr()),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn lock_ignoring_poison<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 pub(crate) struct Shared {
     /// The `http://` or `https://` origin: the scheme and authority of every call's URI.
     origin: Uri,
@@ -496,7 +581,10 @@ pub(crate) struct Shared {
     /// it waited.
     dials: AtomicU64,
     transport_hook: Option<TransportStateHook>,
-    notify_lock: Mutex<()>,
+    /// Decided transport states waiting in FIFO order and the thread currently draining them.
+    /// Election and clearing happen atomically with enqueue and the final empty pop under this
+    /// lock; hooks run with neither `events` nor `live` held (under `dial` on a failed dial).
+    events: Mutex<EventQueue>,
     /// A pinned channel sends on this one connection and never dials.
     pinned: Option<Connection>,
     #[cfg(feature = "test-util")]
@@ -531,7 +619,7 @@ impl Channel {
             dial: tokio::sync::Mutex::new(None),
             dials: AtomicU64::new(0),
             transport_hook: None,
-            notify_lock: Mutex::new(()),
+            events: Mutex::default(),
             pinned: None,
             custom_dial: Some(custom_dial),
         });
@@ -562,7 +650,7 @@ impl Channel {
     {
         let slot = Mutex::new(Some(io));
         Self::connect_with_connector(move || {
-            let io = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+            let io = lock_ignoring_poison(&slot).take();
             let closed = || IoError::new(ErrorKind::NotConnected, "in-memory transport closed");
             std::future::ready(io.ok_or_else(closed))
         })
@@ -801,33 +889,163 @@ impl Shared {
             dial: tokio::sync::Mutex::new(None),
             dials: AtomicU64::new(0),
             transport_hook,
-            notify_lock: Mutex::new(()),
+            events: Mutex::default(),
             pinned: None,
             #[cfg(feature = "test-util")]
             custom_dial: None,
         }))
     }
 
-    fn notify(&self, end: Option<&Arc<End>>, state: TransportState) {
-        if let Some(hook) = &self.transport_hook {
-            let _g = self.notify_lock.lock();
-            match end {
-                Some(e) if self.live().is_some_and(|l| Arc::ptr_eq(&l.end, e)) => match state {
-                    TransportState::Failed if !e.failed_reported.swap(true, Ordering::AcqRel) => {}
-                    TransportState::Connected
-                        if !e.closed.load(Ordering::Acquire)
-                            && !e.failed_reported.load(Ordering::Acquire)
-                            && !e.confirmed.swap(true, Ordering::AcqRel) => {}
-                    _ => return,
-                },
-                Some(_) => return,
-                None => {
-                    if let (TransportState::Failed, Some(l)) = (state, self.live()) {
-                        l.end.confirmed.store(true, Ordering::Release);
+    /// Decides one transport state, stamps `for_live`, and atomically enqueues and elects a
+    /// drainer under `events`, then runs the hook outside `events` and `live`.
+    fn notify(&self, notice: TransportNotice<'_>) {
+        let Some(hook) = &self.transport_hook else {
+            return;
+        };
+        let mut queue = lock_ignoring_poison(&self.events);
+        let (state, for_live, confirmed_epoch) = match notice {
+            TransportNotice::ConnectionFailed(end) => {
+                let is_live = self.live().is_some_and(|live| Arc::ptr_eq(&live.end, end));
+                if !is_live || end.failed_reported.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                (TransportState::Failed, Some(Arc::downgrade(end)), None)
+            }
+            TransportNotice::ConnectionConfirmed { end, epoch } => {
+                let is_live = self.live().is_some_and(|live| Arc::ptr_eq(&live.end, end));
+                if !is_live
+                    || end.closed.load(Ordering::Acquire)
+                    || end.failed_reported.load(Ordering::Acquire)
+                    || !end.try_confirm(epoch)
+                {
+                    return;
+                }
+                (
+                    TransportState::Connected,
+                    Some(Arc::downgrade(end)),
+                    Some(epoch + 1),
+                )
+            }
+            TransportNotice::DialFailed => {
+                let for_live = lock_ignoring_poison(&self.live).as_ref().map(|live| {
+                    live.end.advance_unconfirmed_epoch();
+                    Arc::downgrade(&live.end)
+                });
+                (TransportState::Failed, for_live, None)
+            }
+        };
+        let (elected, origin) = queue.elect_and_origin();
+        Self::push_event(
+            &mut queue,
+            QueuedEvent {
+                state,
+                for_live,
+                confirmed_epoch,
+                origin,
+                count: 1,
+            },
+        );
+        drop(queue);
+        if elected {
+            self.drain_events(hook);
+        }
+    }
+
+    fn push_event(queue: &mut EventQueue, event: QueuedEvent) {
+        if event.state == TransportState::Failed {
+            // A failure on `for_live` invalidates any queued `Connected` for that connection.
+            queue.entries.retain(|queued| {
+                queued.confirmed_epoch.is_none()
+                    || !same_live(queued.for_live.as_ref(), event.for_live.as_ref())
+            });
+            if let Some(last) = queue.entries.back_mut().filter(|last| {
+                last.state == TransportState::Failed
+                    && last.origin == event.origin
+                    && same_live(last.for_live.as_ref(), event.for_live.as_ref())
+            }) {
+                last.count = last.count.saturating_add(1);
+                return;
+            }
+        }
+        queue.entries.push_back(event);
+    }
+
+    fn superseded_by(event: &QueuedEvent, current_live: Option<&Connection>) -> bool {
+        match (&event.for_live, current_live) {
+            (Some(stamp), Some(live)) => {
+                if !std::ptr::eq(stamp.as_ptr(), Arc::as_ptr(&live.end)) {
+                    return true;
+                }
+                let Some(confirmed_epoch) = event.confirmed_epoch else {
+                    return false;
+                };
+                live.end.closed.load(Ordering::Acquire)
+                    || live.end.failed_reported.load(Ordering::Acquire)
+                    || !live.end.is_at_epoch(confirmed_epoch)
+            }
+            (None, Some(_)) => true,
+            _ => false,
+        }
+    }
+
+    fn is_superseded(&self, event: &QueuedEvent) -> bool {
+        Self::superseded_by(event, self.live().as_ref())
+    }
+
+    fn discard_superseded_events(&self) {
+        let mut queue = lock_ignoring_poison(&self.events);
+        let current = self.live();
+        queue
+            .entries
+            .retain(|queued| !Self::superseded_by(queued, current.as_ref()));
+    }
+
+    fn drain_events(&self, hook: &TransportStateHook) {
+        let current_thread = std::thread::current().id();
+        let mut own_panic: Option<Box<dyn std::any::Any + Send>> = None;
+        let _clear_drainer = ClearDrainer {
+            events: &self.events,
+            owner: current_thread,
+        };
+        loop {
+            let next = {
+                let mut queue = lock_ignoring_poison(&self.events);
+                let popped = queue.entries.pop_front();
+                if popped.is_none() {
+                    queue.drainer = None;
+                }
+                popped
+            };
+            let Some(event) = next else {
+                break;
+            };
+            for _ in 0..event.count {
+                if self.is_superseded(&event) {
+                    break;
+                }
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    hook(event.state);
+                }));
+                if let Err(payload) = outcome {
+                    if event.origin == Some(current_thread) {
+                        if own_panic.is_none() {
+                            own_panic = Some(payload);
+                        } else {
+                            release_panic_payload(payload);
+                        }
+                    } else {
+                        warn!(
+                            "transport state hook panicked on deferred {:?} event",
+                            event.state
+                        );
+                        release_panic_payload(payload);
                     }
                 }
             }
-            hook(state);
+        }
+        drop(_clear_drainer);
+        if let Some(payload) = own_panic {
+            std::panic::resume_unwind(payload);
         }
     }
 
@@ -841,7 +1059,7 @@ impl Shared {
             dial: tokio::sync::Mutex::new(None),
             dials: AtomicU64::new(0),
             transport_hook: None,
-            notify_lock: Mutex::new(()),
+            events: Mutex::default(),
             pinned: Some(conn),
             #[cfg(feature = "test-util")]
             custom_dial: None,
@@ -849,10 +1067,7 @@ impl Shared {
     }
 
     fn live(&self) -> Option<Connection> {
-        self.live
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        lock_ignoring_poison(&self.live).clone()
     }
 
     /// The shared connection, ready to take a stream: the live one once it
@@ -911,15 +1126,12 @@ impl Shared {
         #[cfg(not(feature = "test-util"))]
         let dialled =
             connection::connect(&self.origin, dial_deadline, self.tls.as_ref(), None, owner).await;
-        let connection = dialled.inspect_err(|_| self.notify(None, TransportState::Failed))?;
-        let previous = self
-            .live
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .replace(connection.clone());
+        let connection = dialled.inspect_err(|_| self.notify(TransportNotice::DialFailed))?;
+        let previous = lock_ignoring_poison(&self.live).replace(connection.clone());
+        self.discard_superseded_events();
         fence(Ordering::SeqCst);
         if connection.end.closed.load(Ordering::Acquire) {
-            self.notify(Some(&connection.end), TransportState::Failed);
+            self.notify(TransportNotice::ConnectionFailed(&connection.end));
         }
         if previous.is_some() {
             info!(
@@ -938,7 +1150,7 @@ async fn exchange(
     stream: SendStream<Bytes>,
     body: tonic::body::Body,
     end: Arc<End>,
-    confirm: Option<Weak<Shared>>,
+    confirm: Option<ConfirmToken>,
     ended: bool,
 ) -> Result<Response<RecvBody>, BoxError> {
     let mut response = pin!(response);
@@ -957,8 +1169,8 @@ async fn exchange(
     .await?
     .map_err(|e| end.failure(e))?;
     let (mut parts, stream) = head.into_parts();
-    let confirm = confirm.filter(|_| {
-        !end.confirmed.load(Ordering::Acquire)
+    let confirm = confirm.filter(|token| {
+        end.is_at_epoch(token.epoch)
             && parts.status == 200
             && !stream.is_end_stream()
             && !parts.headers.get(&GRPC_STATUS).is_some_and(|s| {
@@ -1149,8 +1361,13 @@ impl http_body::Body for RecvBody {
                         .get(&GRPC_STATUS)
                         .is_some_and(|s| Code::from_bytes(s.as_bytes()) == Code::Ok)
                 {
-                    if let Some(shared) = this.confirm.take().and_then(|w| w.upgrade()) {
-                        shared.notify(Some(&this.end), TransportState::Connected);
+                    if let Some(token) = this.confirm.take() {
+                        if let Some(shared) = token.shared.upgrade() {
+                            shared.notify(TransportNotice::ConnectionConfirmed {
+                                end: &this.end,
+                                epoch: token.epoch,
+                            });
+                        }
                     }
                 }
                 redact_grpc_status(&mut trailers);
