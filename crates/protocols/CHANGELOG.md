@@ -122,7 +122,9 @@ All notable changes to `openai-protocol` are recorded here, newest first.
   kind), 32 markers a request at most, each made from a digest of the part's reference that reads
   1,024 bytes at most. `CreateMessageRequest` and `CountMessageTokensRequest` state the same for
   images, documents, container uploads, images and documents nested in tool and MCP tool results,
-  and web-fetch result documents. The gateway's HTTP routes key chat and Messages requests on it.
+  and web-fetch result documents. `InteractionsRequest` states the same for images, audio clips,
+  documents, videos, thought-summary images, and media nested in function and MCP server tool
+  results. The gateway's HTTP routes key chat and Messages requests on it.
 - `into_chat_tools` and the by-value `From<CustomTool> for Tool` and `From<InputSchema> for Value`:
   a caller that owns a Messages request's tools converts them into chat tools without copying the
   schemas (the properties and the additional fields move in); the by-reference forms stay for a

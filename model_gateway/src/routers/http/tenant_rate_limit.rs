@@ -15,7 +15,7 @@ use openai_protocol::{
     decisions::DecisionsRequest,
     embedding::EmbeddingRequest,
     generate::GenerateRequest,
-    interactions::InteractionsRequest,
+    interactions::{Content, InteractionsInput, InteractionsRequest, TurnContent},
     messages::{
         CountMessageTokensRequest, CreateMessageRequest, InputContent, InputContentBlock,
         InputMessage, SystemContent, SystemContentBlock, ToolResultContent, ToolResultContentBlock,
@@ -267,8 +267,42 @@ impl TenantCharge for ClassifyRequest {
     }
 }
 
+/// Counts the whitespace-separated words of an Interactions request's text
+/// inputs directly from borrowed strings, matching `extract_text_for_routing`
+/// without allocating a concatenated copy or counting routing markers as words.
+fn interactions_routed_words(input: &InteractionsInput) -> usize {
+    fn content_words(content: &Content) -> usize {
+        match content {
+            Content::Text {
+                text: Some(text), ..
+            } => word_count(text),
+            _ => 0,
+        }
+    }
+
+    match input {
+        InteractionsInput::Text(text) => word_count(text),
+        InteractionsInput::Content(content) => content_words(content),
+        InteractionsInput::Contents(contents) => contents.iter().map(content_words).sum(),
+        InteractionsInput::Turns(turns) => turns
+            .iter()
+            .map(|turn| match &turn.content {
+                Some(TurnContent::Text(text)) => word_count(text),
+                Some(TurnContent::Contents(contents)) => contents.iter().map(content_words).sum(),
+                None => 0,
+            })
+            .sum(),
+    }
+}
+
 /// The system instruction, which routing text leaves out.
 impl TenantCharge for InteractionsRequest {
+    /// Counts the input's own text words directly without reading markers from
+    /// `routing_text` and without copying the input into a fresh buffer.
+    fn estimated_input_tokens(&self, _routing_text: Option<&str>) -> u32 {
+        tokens_for_words(interactions_routed_words(&self.input) + self.unrouted_words())
+    }
+
     fn unrouted_words(&self) -> usize {
         self.system_instruction.as_deref().map_or(0, word_count)
     }

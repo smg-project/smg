@@ -996,6 +996,53 @@ fn an_estimate_reads_the_same_with_or_without_the_routing_text() {
             ]}],
         })));
     }
+    let plain_interactions = request::<InteractionsRequest>(json!({
+        "model": "m",
+        "system_instruction": "system prompt",
+        "input": [{"type": "text", "text": TEN_WORDS}],
+    }));
+    // 10 input words + 2 system_instruction words = 12 words -> ceil(12 * 1.3) = 16 tokens.
+    let plain_interactions_tokens = plain_interactions.estimated_input_tokens(None);
+    assert_eq!(plain_interactions_tokens, 16);
+    for media_block in [
+        json!({"type": "image", "uri": "https://example.com/a.png"}),
+        json!({"type": "audio", "uri": "https://example.com/a.wav", "mime_type": "audio/wav"}),
+        json!({"type": "document", "uri": "https://example.com/a.pdf", "mime_type": "application/pdf"}),
+        json!({"type": "video", "uri": "https://example.com/a.mp4", "mime_type": "video/mp4"}),
+        json!({"type": "thought", "summary": [{"type": "image", "uri": "https://example.com/t.png"}]}),
+        json!({
+            "type": "function_result",
+            "call_id": "c1",
+            "result": [{"type": "image", "uri": "https://example.com/f.png"}]
+        }),
+        json!({
+            "type": "mcp_server_tool_result",
+            "call_id": "c2",
+            "result": {"items": [{"type": "document", "uri": "https://example.com/m.pdf"}]}
+        }),
+    ] {
+        let contents_req = request::<InteractionsRequest>(json!({
+            "model": "m",
+            "system_instruction": "system prompt",
+            "input": [{"type": "text", "text": TEN_WORDS}, media_block.clone()],
+        }));
+        same(&contents_req);
+        assert_eq!(
+            contents_req.estimated_input_tokens(Some(&contents_req.routing_text())),
+            plain_interactions_tokens
+        );
+
+        let turns_req = request::<InteractionsRequest>(json!({
+            "model": "m",
+            "system_instruction": "system prompt",
+            "input": [{"role": "user", "content": [{"type": "text", "text": TEN_WORDS}, media_block]}],
+        }));
+        same(&turns_req);
+        assert_eq!(
+            turns_req.estimated_input_tokens(Some(&turns_req.routing_text())),
+            plain_interactions_tokens
+        );
+    }
 }
 
 /// A call's arguments count the words of the value they parse to: a key

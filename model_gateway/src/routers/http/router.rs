@@ -9523,6 +9523,47 @@ mod tests {
         assert!(router.routing_derivatives(None, &salted).text.is_some());
     }
 
+    #[tokio::test]
+    async fn an_interactions_request_routes_on_a_marker_at_the_place_of_each_media_block() {
+        use openai_protocol::interactions::InteractionsRequest;
+
+        let router = streaming_router(cache_aware_policy(), 1024 * 1024, vec![]);
+        let round_robin = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, vec![]);
+        let make = |input: Value| -> InteractionsRequest {
+            serde_json::from_value(json!({
+                "model": "m",
+                "input": input
+            }))
+            .unwrap()
+        };
+        let text = json!({"type": "text", "text": "what does it show"});
+        let image = |uri: &str| json!({"type": "image", "uri": uri});
+        let around = |block: Value| json!([text, block, text]);
+        let routed = |input: Value| router.routing_derivatives(None, &make(input)).text.unwrap();
+
+        assert_eq!(
+            routed(json!([text, text])),
+            "what does it show what does it show"
+        );
+        let first = routed(around(image("https://example.com/a.png")));
+        let other = routed(around(image("https://example.com/b.png")));
+        assert_eq!(first, routed(around(image("https://example.com/a.png"))));
+        assert_eq!(first[..18], other[..18]);
+        assert_ne!(first[18..34], other[18..34]);
+        assert!(first.starts_with("what does it show ") && first.ends_with(" what does it show"));
+        assert_eq!(first.len(), 18 + 256 + 18);
+        assert_eq!(first[18..274], first[18..34].repeat(16));
+
+        let with_image = make(around(image("https://example.com/a.png")));
+        assert!(round_robin
+            .routing_derivatives(None, &with_image)
+            .text
+            .is_none());
+        let words = make(json!([text, text])).estimated_input_tokens(None);
+        assert_eq!(with_image.estimated_input_tokens(Some(&first)), words);
+        assert_eq!(with_image.estimated_input_tokens(None), words);
+    }
+
     /// A typed request Grand Central placed reaches the engine by its
     /// load guard and by its answer: one dispatch where this route makes
     /// the guard, and one end with the status the attempt recorded, told
