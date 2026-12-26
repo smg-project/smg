@@ -545,6 +545,9 @@ pub struct QwenVLProcessorBase {
     /// A frame size `(height, width)` the family planned for one clip, taken
     /// in place of the size `smart_resize_video` gives.
     video_frame_target: Option<(usize, usize)>,
+    /// The long-side cap of MiniMax's aligned size, which images take in place
+    /// of the size the pixel bounds give.
+    pub(super) aligned_image_long_side: Option<u32>,
     transforms: QwenTransforms,
 }
 
@@ -601,6 +604,7 @@ impl QwenVLProcessorBase {
             raise_rounded_sides_to_factor: false,
             video_timing: QwenVideoTiming::SampledRate,
             video_frame_target: None,
+            aligned_image_long_side: None,
         }
     }
 
@@ -874,6 +878,10 @@ impl QwenVLProcessorBase {
         w_bar = w_bar.max(factor);
 
         let pixel_bytes = TENSOR_PIXEL_BYTES.saturating_mul(self.config.temporal_patch_size as u64);
+        if let Some(long_side) = self.aligned_image_long_side {
+            let (w, h) = crate::minimax_resize::aligned(width as u32, height as u32, long_side);
+            (h_bar, w_bar) = (h as usize, w as usize);
+        }
         if let Some((bytes, limit)) =
             buffer_over_decoder_limit(w_bar as u64, h_bar as u64, pixel_bytes)
         {
