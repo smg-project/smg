@@ -9,7 +9,6 @@ use async_trait::async_trait;
 use axum::response::Response;
 use futures::future::try_join_all;
 use llm_multimodal::{ImageDetail, MediaContentPart};
-use sha2::{Digest, Sha256};
 #[cfg(test)]
 use smg_grpc_client::sglang_managed::proto;
 use smg_grpc_client::{
@@ -628,17 +627,18 @@ fn to_prepared_detail(detail: ImageDetail) -> PreparedDetail {
     }
 }
 
+/// Computes a 32-byte BLAKE3 routing digest for a prepared media item and its detail tier.
 fn item_digest(item: &vllm::MediaRef, detail: Option<ImageDetail>) -> Vec<u8> {
-    let mut hasher = Sha256::new();
-    hasher.update(item.modality.to_le_bytes());
-    hasher.update((item.url.len() as u64).to_le_bytes());
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&item.modality.to_le_bytes());
+    hasher.update(&(item.url.len() as u64).to_le_bytes());
     hasher.update(item.url.as_bytes());
-    hasher.update([match detail {
+    hasher.update(&[match detail {
         None | Some(ImageDetail::Auto) => 0,
         Some(ImageDetail::Low) => 1,
         Some(ImageDetail::High) => 2,
     }]);
-    hasher.finalize().to_vec()
+    hasher.finalize().as_bytes().to_vec()
 }
 
 impl PreparedInputPlan {

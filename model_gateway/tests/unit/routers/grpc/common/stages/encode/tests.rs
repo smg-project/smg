@@ -1992,3 +1992,42 @@ async fn tokenspeed_zmq_encode_dispatch_counts_sent_frames_and_skips_refused_sen
         "unconnected ZMQ encode must stay zero:\n{rendered}"
     );
 }
+
+#[test]
+fn item_digest_uses_blake3_and_separates_modality_url_and_detail() {
+    let image = vllm::MediaRef {
+        modality: common_proto::Modality::Image as i32,
+        url: "data:image/png;base64,AAAA".to_string(),
+        ..Default::default()
+    };
+    let video = vllm::MediaRef {
+        modality: common_proto::Modality::Video as i32,
+        ..image.clone()
+    };
+    let other_url = vllm::MediaRef {
+        url: "data:image/png;base64,AAAB".to_string(),
+        ..image.clone()
+    };
+
+    let auto_none = item_digest(&image, None);
+    let auto_some = item_digest(&image, Some(ImageDetail::Auto));
+    let low = item_digest(&image, Some(ImageDetail::Low));
+    let high = item_digest(&image, Some(ImageDetail::High));
+    let video_auto = item_digest(&video, None);
+    let other_auto = item_digest(&other_url, None);
+
+    let mut expected = blake3::Hasher::new();
+    expected.update(&image.modality.to_le_bytes());
+    expected.update(&(image.url.len() as u64).to_le_bytes());
+    expected.update(image.url.as_bytes());
+    expected.update(&[0]);
+
+    assert_eq!(auto_none.len(), 32);
+    assert_eq!(auto_none, expected.finalize().as_bytes());
+    assert_eq!(auto_none, auto_some);
+    assert_ne!(auto_none, low);
+    assert_ne!(auto_none, high);
+    assert_ne!(low, high);
+    assert_ne!(auto_none, video_auto);
+    assert_ne!(auto_none, other_auto);
+}
