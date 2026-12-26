@@ -3498,6 +3498,31 @@ mod tests {
             );
             assert_eq!(ISOLATED_POOL.held(), 262_144);
 
+            // Equal-width 2-byte Wire conversions (bf16 <-> f16) must not enter direct copy.
+            for (held, asked, expected_err) in [
+                (
+                    EncoderDtype::BFloat16,
+                    EncoderDtype::Float16,
+                    "encoder input holds bfloat16 wire values, which cannot be written as float16",
+                ),
+                (
+                    EncoderDtype::Float16,
+                    EncoderDtype::BFloat16,
+                    "encoder input holds float16 wire values, which cannot be written as bfloat16",
+                ),
+            ] {
+                let cross_wire = EncoderInputView::Wire {
+                    bytes: &wire_bytes,
+                    dtype: held,
+                    shape: vec![256, 512],
+                    norm,
+                };
+                let cross_err = cross_wire.try_write_as(asked).unwrap_err();
+                assert_eq!(take_direct_copy_empty_calls(), 0);
+                assert_eq!(cross_err, expected_err);
+                assert_eq!(ISOLATED_POOL.held(), 262_144);
+            }
+
             // Transposed U8 view at pooled size reuses a poisoned buffer.
             let u8_raw: Vec<u8> = (0..262_144).map(|i| ((i * 19 + 5) % 251) as u8).collect();
             let u8_arr = Array::from_shape_vec((256, 1024), u8_raw.clone())
