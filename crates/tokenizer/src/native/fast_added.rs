@@ -11,10 +11,13 @@ pub(super) const MAX_FAST_FIRST_BYTES: usize = 3;
 const MIN_FAST_TOKEN_BYTES: usize = 2;
 /// Consecutive failed candidates before handing the remaining slice to the automaton.
 pub(super) const HANDOVER_MISS_LIMIT: u8 = 16;
-/// Failed-candidate work budget divisor (`text.len() / 2` bytes of failed speculative hashing and
-/// probe-chain comparisons before handover; with non-overlapping matched bytes hashed and compared
-/// once each, a scan touches at most `3 * text.len()` bytes in all).
+/// Failed-candidate work budget divisor: failed hashing and probe comparisons are bounded by
+/// `max(text.len() / 2, HANDOVER_WORK_FLOOR)` bytes once any prior work has failed (or one first
+/// candidate of at most `2 * len` bytes), plus non-overlapping matched bytes (`<= 2 * text.len()`),
+/// so a scan touches at most `3 * text.len()` bytes for `text.len() >= 64`.
 pub(super) const HANDOVER_WORK_DIVISOR: usize = 2;
+/// Minimum failed-candidate budget in bytes so short single-tag inputs finish a short probe chain.
+pub(super) const HANDOVER_WORK_FLOOR: usize = 32;
 
 /// Flat open-addressed table mapping exact token bytes to their first index in `AddedTokens::ids`.
 pub(super) struct FlatTokenTable {
@@ -218,7 +221,7 @@ impl FastAdded {
         state: &mut FastState,
     ) -> Option<(Range<usize>, usize)> {
         let bytes = text.as_bytes();
-        let work_budget = bytes.len() / HANDOVER_WORK_DIVISOR;
+        let work_budget = (bytes.len() / HANDOVER_WORK_DIVISOR).max(HANDOVER_WORK_FLOOR);
         let [first_a, first_b, first_c] = self.firsts;
         loop {
             let rest = bytes.get(state.at..)?;
