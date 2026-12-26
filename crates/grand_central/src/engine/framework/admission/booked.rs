@@ -363,15 +363,19 @@ pub(crate) trait Booked: Copy {
 impl LoadLimits {
     /// Checks `part` against `load` on a steady restate turn; where `rejudge`, asks an in-flight
     /// restate to recheck on exit and retries if it already finished.
+    #[inline(always)]
     fn takes(
         &self,
         load: &WorkerLoad,
         pool: usize,
         (level, part): (usize, Part),
         rejudge: bool,
+        plain: Option<u64>,
     ) -> bool {
         let turn = load.restating.load(SeqCst);
-        if !has_room(load.over.load(SeqCst) & self.queue_rules, level) {
+        let over = load.over.load(SeqCst);
+        let word = plain.map_or_else(|| self.usable_word(over), |mask| over & mask);
+        if !has_room(word, level) {
             return false;
         }
         if turn & 1 != 0 {
@@ -434,7 +438,7 @@ impl LoadLimits {
         mut turn: u32,
     ) -> bool {
         loop {
-            if !has_room(load.over.load(SeqCst) & self.queue_rules, level) {
+            if !has_room(self.usable_word(load.over.load(SeqCst)), level) {
                 return false;
             }
             if turn & 1 != 0 {
@@ -473,8 +477,11 @@ impl LoadLimits {
                 (a.max(s), b.max(q), most, at)
             }));
         };
+        let plain = (self.request_rules == 0).then_some(self.queue_rules);
         for member in members.iter() {
-            if !has_room(member.over.load(SeqCst) & self.queue_rules, level) {
+            let over = member.over.load(SeqCst);
+            let word = plain.map_or_else(|| self.usable_word(over), |mask| over & mask);
+            if !has_room(word, level) {
                 continue;
             }
             let turn = member.restating.load(SeqCst);
@@ -550,10 +557,11 @@ impl LoadLimits {
         let Some(sizing) = self.pools.get(pool).and_then(|room| room.sizing.as_deref()) else {
             return true;
         };
+        let plain = (self.request_rules == 0).then_some(self.queue_rules);
         sizing
             .members()
             .iter()
-            .any(|member| self.takes(member, pool, asked, rejudge))
+            .any(|member| self.takes(member, pool, asked, rejudge, plain))
     }
 }
 
