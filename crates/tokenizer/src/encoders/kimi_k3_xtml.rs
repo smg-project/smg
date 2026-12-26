@@ -439,20 +439,27 @@ pub(crate) const SYSTEM_REWRITES: SystemRewrites = SystemRewrites {
 /// memory (`1,024 * size_of::<PromptSegment>() = 32 KiB` on 64-bit).
 const MAX_INITIAL_SEGMENTS: usize = 1024;
 
+/// Extra segments per `tool` message beyond the 10 shared with user/system turns.
+const TOOL_MESSAGE_SEGMENTS: usize = 10;
+/// Extra segments per paired tool call with empty arguments (call + result = 33 vs 20 base).
+const PAIRED_EMPTY_CALL_SEGMENTS: usize = 14;
+/// Extra segments per paired tool call with non-empty arguments (call + args + result).
+const PAIRED_TOOL_SEGMENTS: usize = 36;
+
 /// Expected `render_xtml_cow` segment count before power-of-two rounding: 8
-/// per internal system directive (tools, effort, tool-choice, response-format),
-/// 6 for the generation opener, 1 for a prefill, 10 per user/system turn,
-/// 16/23 per assistant turn (chat/thinking), 20 per tool turn, and +36 per
-/// paired tool turn.
+/// per internal system directive, 6 for the generation opener, 1 for a prefill,
+/// 10 per user/system turn, 16/23 per assistant turn (chat/thinking),
+/// `10 + TOOL_MESSAGE_SEGMENTS` per tool turn, plus `PAIRED_EMPTY_CALL_SEGMENTS`
+/// or `PAIRED_TOOL_SEGMENTS` per paired tool call.
 fn raw_segment_estimate(
     messages: &[Value],
     directives: usize,
     thinking: bool,
-    role_counts: (usize, usize),
+    assistant_turns: usize,
+    tool_bonus: usize,
     add_generation_prompt: bool,
     has_prefix: bool,
 ) -> usize {
-    let (assistant_turns, tool_bonus) = role_counts;
     let fixed = directives * 8 + usize::from(add_generation_prompt) * 6 + usize::from(has_prefix);
     let msg_segs = match messages.len() {
         n if n > 0 && messages[0].is_object() => {
@@ -511,16 +518,16 @@ fn render_xtml_cow(
     };
     // Re-sort tool results by `tool_call_id` only when a run actually changes
     // order or resolved tool name; tool-call arguments normalize on the fly.
-    let (assistant_turns, prefix_tool_turns, dirty_run) = scan_tool_runs(&messages);
-    let (mut messages, tool_turns) = match dirty_run {
+    let (assistant_turns, prefix_tool_bonus, dirty_run) = scan_tool_runs(&messages);
+    let (mut messages, tool_bonus) = match dirty_run {
         Some(at) => {
-            let (normalized, tail_tool_turns) = normalize_from(&messages, at);
+            let (normalized, tail_tool_bonus) = normalize_from(&messages, at);
             (
                 Cow::Owned(normalized),
-                prefix_tool_turns.saturating_add(tail_tool_turns.saturating_mul(36)),
+                prefix_tool_bonus.saturating_add(tail_tool_bonus),
             )
         }
-        None => (messages, prefix_tool_turns),
+        None => (messages, prefix_tool_bonus),
     };
 
     let thinking = resolve_thinking(params.template_kwargs, params.thinking);
@@ -531,16 +538,20 @@ fn render_xtml_cow(
     } else {
         Ok(None)
     };
+    let response_format = params
+        .template_kwargs
+        .and_then(|kwargs| kwargs.get("response_format"));
     let directives = usize::from(has_tools)
         + usize::from(effort_res.as_ref().is_ok_and(Option::is_some))
         + usize::from(tool_choice_kind(params.template_kwargs).is_some())
-        + usize::from(response_format_kind(params.template_kwargs).is_some());
+        + usize::from(response_format.and_then(response_format_kind).is_some());
 
     let raw_est = raw_segment_estimate(
         &messages,
         directives,
         thinking,
-        (assistant_turns, tool_turns),
+        assistant_turns,
+        tool_bonus,
         params.add_generation_prompt,
         has_prefix,
     );
@@ -595,10 +606,7 @@ fn render_xtml_cow(
     // mirror `build_chat_segments`.
     push_tool_choice(&mut out, params.template_kwargs);
 
-    if let Some(response_format) = params
-        .template_kwargs
-        .and_then(|kwargs| kwargs.get("response_format"))
-    {
+    if let Some(response_format) = response_format {
         push_response_format(&mut out, response_format, params.template_kwargs)?;
     }
 
@@ -1393,8 +1401,7 @@ fn push_thinking_effort(out: &mut Vec<PromptSegment>, effort: &str) {
     push_internal_system_owned(out, k3_tags::SYS_THINKING_EFFORT, body);
 }
 
-fn response_format_kind(template_kwargs: Option<&HashMap<String, Value>>) -> Option<&str> {
-    let rf = template_kwargs?.get("response_format")?;
+fn response_format_kind(rf: &Value) -> Option<&str> {
     rf.get("type")
         .and_then(Value::as_str)
         .or_else(|| rf.as_str())
@@ -1411,7 +1418,7 @@ fn push_response_format(
     response_format: &Value,
     template_kwargs: Option<&HashMap<String, Value>>,
 ) -> Result<()> {
-    match response_format_kind(template_kwargs) {
+    match response_format_kind(response_format) {
         Some("json_object") => push_internal_system_message(
             out,
             k3_tags::SYS_RESPONSE_FORMAT,
@@ -1831,12 +1838,38 @@ fn assistant_tool_calls(msg: &Value) -> Option<&[Value]> {
 struct DirtyToolRun<'a> {
     start: usize,
     index: ToolCallIndex<'a>,
-    calls_len: usize,
+    calls: &'a [Value],
     preceding_results: usize,
 }
 
-/// Counts assistant turns, returns the tool segment bonus (`10` per `tool`
-/// message plus `36` per paired result before any dirty run), and locates
+fn call_has_empty_args(tool_call: &Value) -> bool {
+    let fnobj = function_or_self(tool_call);
+    match fnobj
+        .as_object()
+        .and_then(|o| small_map::get(o, "arguments", SMALL_OBJECT_MAX))
+    {
+        None | Some(Value::Null) => true,
+        Some(Value::Object(m)) => m.is_empty(),
+        Some(Value::String(s)) => matches!(s.trim(), "" | "{}"),
+        _ => false,
+    }
+}
+
+fn paired_run_bonus(calls: &[Value], base: usize, run_len: usize) -> usize {
+    let end = calls.len().min(base.saturating_add(run_len));
+    let mut bonus = 0usize;
+    for call in calls.get(base..end).unwrap_or(&[]) {
+        bonus = bonus.saturating_add(if call_has_empty_args(call) {
+            PAIRED_EMPTY_CALL_SEGMENTS
+        } else {
+            PAIRED_TOOL_SEGMENTS
+        });
+    }
+    bonus
+}
+
+/// Counts assistant turns, returns the tool segment bonus (`TOOL_MESSAGE_SEGMENTS`
+/// per `tool` message plus per-paired-call bonus before any dirty run), and locates
 /// the first `tool` run needing normalization with its [`ToolCallIndex`].
 fn scan_tool_runs<'a>(messages: &'a [Value]) -> (usize, usize, Option<DirtyToolRun<'a>>) {
     let mut assistant_turns = 0usize;
@@ -1851,15 +1884,10 @@ fn scan_tool_runs<'a>(messages: &'a [Value]) -> (usize, usize, Option<DirtyToolR
     if tool_turns == 0 {
         return (assistant_turns, 0, None);
     }
-    let bonus = |p: usize| {
-        tool_turns
-            .saturating_mul(10)
-            .saturating_add(p.saturating_mul(36))
-    };
+    let mut tool_bonus = tool_turns.saturating_mul(TOOL_MESSAGE_SEGMENTS);
     let mut current_tool_calls: Option<&'a [Value]> = None;
     let mut current_index: Option<ToolCallIndex<'a>> = None;
     let mut tool_index = 0usize;
-    let mut paired_tool_turns = 0usize;
     let mut i = 0usize;
     while i < messages.len() {
         let role = role_of(&messages[i]);
@@ -1907,19 +1935,18 @@ fn scan_tool_runs<'a>(messages: &'a [Value]) -> (usize, usize, Option<DirtyToolR
         {
             return (
                 assistant_turns,
-                bonus(paired_tool_turns),
+                tool_bonus,
                 current_index.map(|index| DirtyToolRun {
                     start,
                     index,
-                    calls_len: calls.len(),
+                    calls,
                     preceding_results: base,
                 }),
             );
         }
-        paired_tool_turns =
-            paired_tool_turns.saturating_add(run_len.min(calls.len().saturating_sub(base)));
+        tool_bonus = tool_bonus.saturating_add(paired_run_bonus(calls, base, run_len));
     }
-    (assistant_turns, bonus(paired_tool_turns), None)
+    (assistant_turns, tool_bonus, None)
 }
 
 /// Re-sort each run of consecutive `tool` messages into the most recent
@@ -1935,11 +1962,11 @@ fn normalize_from<'a>(messages: &'a [Value], at: DirtyToolRun<'a>) -> (Vec<Value
     let DirtyToolRun {
         start: mut i,
         index: mut current_index,
-        calls_len: mut current_calls_len,
+        calls: mut current_calls,
         preceding_results: mut tool_index,
     } = at;
     output.extend_from_slice(&messages[..i]);
-    let mut paired_tool_turns = 0usize;
+    let mut tail_tool_bonus = 0usize;
     let n = messages.len();
 
     while i < n {
@@ -1948,7 +1975,7 @@ fn normalize_from<'a>(messages: &'a [Value], at: DirtyToolRun<'a>) -> (Vec<Value
 
         if role == Some("assistant") {
             let calls = assistant_tool_calls(message);
-            current_calls_len = calls.map_or(0, <[Value]>::len);
+            current_calls = calls.unwrap_or(&[]);
             current_index = calls.map_or(ToolCallIndex::Scan(&[]), ToolCallIndex::from_slice);
             tool_index = 0;
             output.push(message.clone());
@@ -1983,8 +2010,8 @@ fn normalize_from<'a>(messages: &'a [Value], at: DirtyToolRun<'a>) -> (Vec<Value
         }
         let base = tool_index;
         tool_index += offset;
-        paired_tool_turns =
-            paired_tool_turns.saturating_add(offset.min(current_calls_len.saturating_sub(base)));
+        tail_tool_bonus =
+            tail_tool_bonus.saturating_add(paired_run_bonus(current_calls, base, offset));
 
         if unresolved {
             for item in &run {
@@ -2008,7 +2035,7 @@ fn normalize_from<'a>(messages: &'a [Value], at: DirtyToolRun<'a>) -> (Vec<Value
         }
     }
 
-    (output, paired_tool_turns)
+    (output, tail_tool_bonus)
 }
 
 fn role_of(message: &Value) -> Option<&str> {
@@ -2350,14 +2377,14 @@ pub(crate) mod tests {
             .iter()
             .filter(|m| role_of(m) == Some("tool"))
             .count();
-        let (_, prefix, dirty) = scan_tool_runs(messages);
+        let (_, prefix_bonus, dirty) = scan_tool_runs(messages);
         let total_bonus = match dirty {
-            Some(at) => prefix.saturating_add(normalize_from(messages, at).1.saturating_mul(36)),
-            None => prefix,
+            Some(at) => prefix_bonus.saturating_add(normalize_from(messages, at).1),
+            None => prefix_bonus,
         };
-        let extra = total_bonus - tool_msgs * 10;
-        assert_eq!(extra % 36, 0);
-        extra / 36
+        let extra = total_bonus - tool_msgs * TOOL_MESSAGE_SEGMENTS;
+        assert_eq!(extra % PAIRED_EMPTY_CALL_SEGMENTS, 0);
+        extra / PAIRED_EMPTY_CALL_SEGMENTS
     }
 
     fn needs_tool_result_normalization(messages: &[Value]) -> bool {
@@ -2370,7 +2397,7 @@ pub(crate) mod tests {
             DirtyToolRun {
                 start: 0,
                 index: ToolCallIndex::Scan(&[]),
-                calls_len: 0,
+                calls: &[],
                 preceding_results: 0,
             },
         )
@@ -5359,7 +5386,7 @@ pub(crate) mod tests {
                 small_map::count_lookups(|| apply_kimi_k3_xtml(&shaped, &p_think).unwrap());
             assert_eq!(got, small_out, "len={len}");
             if expect_wide {
-                assert_eq!((lin, hash), (0, 34), "len={len}");
+                assert_eq!((lin, hash), (0, 38), "len={len}");
             } else {
                 assert!(lin > 0 && hash == 0, "len={len} lin={lin} hash={hash}");
             }
@@ -5383,7 +5410,7 @@ pub(crate) mod tests {
                 if expect_wide {
                     assert_eq!(
                         (owned_lin, owned_hash),
-                        (0, 34),
+                        (0, 38),
                         "owned len={len} think={think}"
                     );
                 } else {
@@ -6060,11 +6087,11 @@ pub(crate) mod tests {
                 let (got, lin, hash) =
                     small_map::count_lookups(|| apply_kimi_k3_xtml(&wide, &p).unwrap());
                 assert_eq!(got, expected, "unread={unread} prefix_first={prefix_first}");
-                // Instrumented lookups only: the inner 2-key tool_call/function maps scan (6),
+                // Instrumented lookups only: the inner 2-key tool_call/function maps scan (8),
                 // while outer wide messages hash 12 times (`role_of`, `assistant_tool_calls`, and tool checks).
                 assert_eq!(
                     (lin, hash),
-                    (6, 12),
+                    (8, 12),
                     "unread={unread} prefix_first={prefix_first}"
                 );
             }
@@ -7052,7 +7079,7 @@ pub(crate) mod tests {
                 &p_chat_nogen,
                 None,
                 250,
-                512,
+                256,
             ),
         ] {
             INITIAL_SEGMENT_CAP.with(|c| c.set(usize::MAX));
@@ -7087,7 +7114,7 @@ pub(crate) mod tests {
                 }
                 "c_chat" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 260),
                 "c" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 331),
-                "par_7_zero_arg_calls" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 408),
+                "par_7_zero_arg_calls" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 254),
                 _ => {}
             }
         }
@@ -7316,7 +7343,7 @@ pub(crate) mod tests {
             None,
         )
         .expect("dirty 10");
-        assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 252);
+        assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 230);
         assert_eq!(INITIAL_SEGMENT_CAP.with(Cell::get), 256);
         assert_eq!(r_dirty_10.segments.capacity(), 256);
 

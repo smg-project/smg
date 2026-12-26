@@ -221,11 +221,10 @@ impl PromptSegment {
 
     #[inline]
     pub(crate) fn seam_offsets(&self) -> &'static [u8] {
-        self.seams
-            .checked_sub(1)
-            .and_then(|i| k3_tags::STATIC_SEAM_TABLES.get(usize::from(i)))
-            .copied()
-            .unwrap_or(&[])
+        match self.seams {
+            0 => &[],
+            i => k3_tags::STATIC_SEAM_TABLES[usize::from(i) - 1],
+        }
     }
 
     #[inline]
@@ -592,5 +591,17 @@ mod tests {
             &[0..a.len(), a.len()..a.len() + t.len()]
         ));
         assert!(!ends_with_generation_header_spans(&valid, &[]));
+    }
+
+    #[test]
+    #[should_panic]
+    fn seam_offsets_panics_on_out_of_range_index() {
+        let broken = PromptSegment {
+            text: SegmentText(Cow::Borrowed("broken")),
+            allow_special: false,
+            seams: (k3_tags::STATIC_SEAM_TABLES.len() + 1) as u8,
+        };
+        assert!(broken.has_seams());
+        let _ = broken.seam_offsets();
     }
 }
