@@ -9,7 +9,7 @@ use std::{
     fs, io, iter,
     ops::Range,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
     },
 };
@@ -1148,12 +1148,20 @@ impl PreparedTools {
             limit: AtomicUsize::new(0),
             used: AtomicUsize::new(0),
             sizing: Mutex::new(()),
+            marks: AtomicU8::new(MARKS_UNSET),
         });
         #[cfg(test)]
-        Self::native_build_counts()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&(Arc::as_ptr(&budget) as usize));
+        {
+            let key = Arc::as_ptr(&budget) as usize;
+            Self::native_build_counts()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&key);
+            Self::marks_verdict_counts()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&key);
+        }
         let items = budget
             .tools
             .iter()
@@ -1202,6 +1210,66 @@ impl PreparedTools {
     /// is read for.
     pub(crate) fn is_of(&self, tools: &[JsonValue]) -> bool {
         std::ptr::eq(self.tools().as_ptr(), tools.as_ptr()) && self.tools().len() == tools.len()
+    }
+
+    /// Cached verdict of whether `tools` holds no control mark when `tools`
+    /// is the exact slice this `PreparedTools` was built from.
+    #[inline]
+    pub(crate) fn marks_clean_for(&self, tools: &[JsonValue]) -> Option<bool> {
+        if !self.is_of(tools) {
+            return None;
+        }
+        match self.budget.marks.load(Ordering::Relaxed) {
+            MARKS_CLEAN => Some(true),
+            MARKS_DIRTY => Some(false),
+            _ => Some(self.compute_marks_clean()),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn compute_marks_clean(&self) -> bool {
+        let _guard = self
+            .budget
+            .sizing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match self.budget.marks.load(Ordering::Relaxed) {
+            MARKS_CLEAN => return true,
+            MARKS_DIRTY => return false,
+            _ => {}
+        }
+        #[cfg(test)]
+        {
+            let mut counts = Self::marks_verdict_counts()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *counts
+                .entry(Arc::as_ptr(&self.budget) as usize)
+                .or_insert(0) += 1;
+        }
+        let clean = !marks::slice_carries_marks(self.tools());
+        self.budget.marks.store(
+            if clean { MARKS_CLEAN } else { MARKS_DIRTY },
+            Ordering::Relaxed,
+        );
+        clean
+    }
+
+    #[cfg(test)]
+    fn marks_verdict_counts() -> &'static Mutex<HashMap<usize, usize>> {
+        static COUNTS: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+        COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn marks_verdict_builds(&self) -> usize {
+        Self::marks_verdict_counts()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(Arc::as_ptr(&self.budget) as usize))
+            .copied()
+            .unwrap_or(0)
     }
 
     #[inline]
@@ -1410,6 +1478,11 @@ const RESERVED_TOOL_KEY_BYTES: usize = 8;
 const EXACT_LIMIT_BIT: usize = 1usize << (usize::BITS - 1);
 const LIMIT_VALUE_MASK: usize = !EXACT_LIMIT_BIT;
 
+/// Lazy marks-clean states stored in [`TojsonBudget::marks`].
+const MARKS_UNSET: u8 = 0;
+const MARKS_CLEAN: u8 = 1;
+const MARKS_DIRTY: u8 = 2;
+
 /// Shared byte budget for one [`PreparedTools`] set, sized lazily on the first
 /// charge via `min_json_len` and upgraded to exact `compact_json_len` on overflow.
 struct TojsonBudget {
@@ -1420,8 +1493,10 @@ struct TojsonBudget {
     /// Capped bytes reserved by list/nested/native texts and every entry's owned
     /// option keys (never exceeds `limit`); top-level tool texts sit outside it.
     used: AtomicUsize,
-    /// Serializes one-time lower-bound sizing, exact sizing, and native slot fills.
+    /// Serializes one-time lower-bound sizing, exact sizing, marks checks, and native slot fills.
     sizing: Mutex<()>,
+    /// Lazily cached verdict (`0` unset, `1` clean, `2` marked) of `tools`.
+    marks: AtomicU8,
 }
 
 /// Which cache node owns a [`TojsonCache`], deciding what bytes reserve budget.
@@ -7954,12 +8029,8 @@ impl ChatTemplateState {
     /// written. Resolved when the template is bound (see
     /// `Self::writes_tool_call_arguments_as_text`).
     pub fn raw_tool_call_arguments(&self) -> bool {
-        // In a named pair the `tool_use` template is the one with the
-        // tool-call branch, and every request that renders a tool call goes
-        // through it; the default template (plain chat, as a rule) has no
-        // answer of its own, and a processor's template is taken as the
-        // default only when it answers as `tool_use` does (see
-        // `Self::from_checkpoint`).
+        // Preserve the named pair's shared answer for custom templates. A
+        // known object-only slot takes precedence during request preparation.
         self.tool_use
             .as_ref()
             .map_or(self.raw_tool_call_arguments, |tool_use| {

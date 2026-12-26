@@ -56,6 +56,55 @@ pub enum MediaHandling {
     TextOnly,
 }
 
+/// Historical tool-call argument handling before chat-template rendering.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ToolCallArgumentsPolicy {
+    /// Parse JSON object strings and replace non-object or missing arguments with `{}`.
+    #[default]
+    StrictJson,
+    /// Official GLM templates iterate over argument keys. Parse JSON object strings,
+    /// treat missing, null or blank arguments as `{}`, and preserve other non-object
+    /// values as `{"arguments": value}` so the template can render them.
+    GlmObjectFallback,
+}
+
+/// Historical tool-call argument policies keyed by whether a request declares `tools`, matching
+/// the template slot chosen at render time (`default`/`processor` vs named `tool_use`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ToolCallArgumentsPolicies {
+    pub without_tools: ToolCallArgumentsPolicy,
+    pub with_tools: ToolCallArgumentsPolicy,
+}
+
+impl ToolCallArgumentsPolicies {
+    /// Apply the same argument policy to requests with and without `tools`.
+    pub const fn uniform(policy: ToolCallArgumentsPolicy) -> Self {
+        Self {
+            without_tools: policy,
+            with_tools: policy,
+        }
+    }
+
+    /// Return `None` to forward arguments verbatim. Official GLM templates
+    /// always need an object, even beside a `tool_use` template that takes
+    /// raw text. Other slots keep the renderer's existing raw argument rule.
+    pub fn normalization(
+        self,
+        has_tools: bool,
+        raw_tool_call_arguments: bool,
+    ) -> Option<ToolCallArgumentsPolicy> {
+        let policy = if has_tools {
+            self.with_tools
+        } else {
+            self.without_tools
+        };
+        match policy {
+            ToolCallArgumentsPolicy::GlmObjectFallback => Some(policy),
+            ToolCallArgumentsPolicy::StrictJson => (!raw_tool_call_arguments).then_some(policy),
+        }
+    }
+}
+
 /// One message of a chat request as [`Tokenizer::rendered_tool_result_order`] reads it, one per
 /// message in request order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,9 +138,12 @@ pub struct RendererCapabilities {
     /// The renderer continues a trailing assistant message itself; the gateway must keep the
     /// message instead of popping it into a text prefix.
     pub native_assistant_continuation: bool,
-    /// The renderer parses tool-call `arguments` strings itself or writes them as sent; the gateway
-    /// must forward them as written instead of pre-parsing them.
+    /// Whether the renderer ordinarily takes arguments as written. A named
+    /// pair reports the `tool_use` template's answer here.
     pub raw_tool_call_arguments: bool,
+    /// [`ToolCallArgumentsPolicies::normalization`] combines the renderer's raw
+    /// argument flag with the selected template's object requirement.
+    pub tool_call_arguments_policies: ToolCallArgumentsPolicies,
     /// A `system` message after the first renders as bare text with no role marker, so on the
     /// Messages path the gateway renders one past the leading run of system messages as a user turn
     /// at its position.

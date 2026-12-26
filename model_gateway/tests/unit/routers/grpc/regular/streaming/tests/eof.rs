@@ -2622,6 +2622,197 @@ async fn deepseek_does_not_emit_aggregate_usage_without_complete_frames() {
     }
 }
 
+#[tokio::test]
+async fn chat_stream_omits_final_usage_chunk_on_incomplete_eof() {
+    for partial in [false, true] {
+        let mut frames = vec![chunk(0, "hello")];
+        if partial {
+            frames.extend([complete_with_prompt(0, "stop", 7), chunk(1, "unfinished")]);
+        }
+        let req: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "eof-test",
+            "messages": [],
+            "stream": true,
+            "n": if partial { 2 } else { 1 },
+            "stream_options": {"include_usage": true}
+        }))
+        .expect("chat request");
+        let (result, events) =
+            chat_events_with_spec(frames, ChatResponseSpec::from(&req), "0").await;
+        assert!(result.is_ok(), "clean EOF must succeed: {result:?}");
+        assert_eq!(
+            chat_text(&events, 0, "content"),
+            "hello",
+            "choice 0 content must survive incomplete EOF: {events:?}"
+        );
+        if partial {
+            assert_eq!(
+                chat_text(&events, 1, "content"),
+                "unfinished",
+                "choice 1 content must survive incomplete EOF: {events:?}"
+            );
+            assert_eq!(
+                choice_trail(&events, 0).last(),
+                Some(&(None, Some("stop"))),
+                "completed choice 0 must still emit its finish chunk: {events:?}"
+            );
+            assert!(
+                choice_trail(&events, 1)
+                    .iter()
+                    .all(|(_, finish)| finish.is_none()),
+                "incomplete choice 1 must not fabricate a finish_reason: {events:?}"
+            );
+        } else {
+            assert!(
+                choice_trail(&events, 0)
+                    .iter()
+                    .all(|(_, finish)| finish.is_none()),
+                "incomplete choice 0 must not fabricate a finish_reason: {events:?}"
+            );
+        }
+        assert!(
+            events
+                .iter()
+                .all(|event| !event["choices"].as_array().unwrap().is_empty()),
+            "incomplete EOF must not emit a usage-only chunk: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .all(|event| event.get("usage") == Some(&Value::Null)),
+            "incomplete EOF must not emit aggregate usage: {events:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn chat_stream_keeps_continuous_usage_on_finish_chunk_without_final_usage_on_incomplete_eof()
+{
+    let frames = vec![
+        chunk(0, "hello"),
+        complete_with_prompt(0, "stop", 7),
+        chunk(1, "unfinished"),
+    ];
+    let req: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+        "model": "eof-test",
+        "messages": [],
+        "stream": true,
+        "n": 2,
+        "stream_options": {
+            "include_usage": true,
+            "continuous_usage_stats": true
+        }
+    }))
+    .expect("chat request");
+    let (result, events) = chat_events_with_spec(frames, ChatResponseSpec::from(&req), "0").await;
+    assert!(result.is_ok(), "clean EOF must succeed: {result:?}");
+    assert_eq!(
+        chat_text(&events, 0, "content"),
+        "hello",
+        "choice 0 content must survive incomplete EOF: {events:?}"
+    );
+    assert_eq!(
+        chat_text(&events, 1, "content"),
+        "unfinished",
+        "choice 1 content must survive incomplete EOF: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .all(|event| !event["choices"].as_array().unwrap().is_empty()),
+        "incomplete EOF must not emit a final usage-only chunk: {events:?}"
+    );
+    assert!(
+        choice_trail(&events, 1)
+            .iter()
+            .all(|(_, finish)| finish.is_none()),
+        "incomplete choice 1 must not fabricate a finish_reason: {events:?}"
+    );
+    let finish_events: Vec<&Value> = events
+        .iter()
+        .filter(|event| !event["choices"][0]["finish_reason"].is_null())
+        .collect();
+    assert_eq!(
+        finish_events.len(),
+        1,
+        "only completed choice 0 should emit a finish chunk: {events:?}"
+    );
+    let finish_event = finish_events[0];
+    assert_eq!(
+        finish_event["choices"][0]["index"], 0,
+        "finish chunk must belong to completed choice 0: {finish_event}"
+    );
+    assert_eq!(
+        finish_event["choices"][0]["finish_reason"], "stop",
+        "completed choice 0 must report its finish_reason: {finish_event}"
+    );
+    assert_eq!(
+        finish_event["usage"]["prompt_tokens"], 7,
+        "finish chunk must retain the running prompt token snapshot: {finish_event}"
+    );
+    assert_eq!(
+        finish_event["usage"]["completion_tokens"], 15,
+        "finish chunk must retain the running completion token snapshot across choices: {finish_event}"
+    );
+    assert_eq!(
+        finish_event["usage"]["total_tokens"], 22,
+        "finish chunk must retain the running total token snapshot: {finish_event}"
+    );
+}
+
+#[tokio::test]
+async fn chat_stream_emits_final_usage_chunk_when_every_expected_choice_completes() {
+    for choices in [1u32, 2u32] {
+        let mut frames = Vec::new();
+        for index in 0..choices {
+            frames.push(chunk(index, "hello"));
+            let mut done = complete_with_prompt(index, "stop", 7);
+            if let Some(GenerationEvent::Complete(complete)) = &mut done.response {
+                complete.completion_tokens = 5;
+            }
+            frames.push(done);
+        }
+        let req: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "eof-test",
+            "messages": [],
+            "stream": true,
+            "n": choices,
+            "stream_options": {"include_usage": true}
+        }))
+        .expect("chat request");
+        let (result, events) =
+            chat_events_with_spec(frames, ChatResponseSpec::from(&req), "0").await;
+        assert!(result.is_ok(), "completed stream must succeed: {result:?}");
+        for index in 0..choices {
+            assert_eq!(
+                choice_trail(&events, index).last(),
+                Some(&(None, Some("stop"))),
+                "choice {index} must finish cleanly: {events:?}"
+            );
+        }
+        let final_event = events.last().expect("final usage-only chunk");
+        assert!(
+            final_event["choices"].as_array().unwrap().is_empty(),
+            "last event must be the usage-only chunk: {events:?}"
+        );
+        assert_eq!(
+            final_event["usage"]["prompt_tokens"], 7,
+            "shared prompt count takes max across choices: {final_event}"
+        );
+        assert_eq!(
+            final_event["usage"]["completion_tokens"],
+            5 * choices,
+            "completion count sums across choices: {final_event}"
+        );
+        assert!(
+            events[..events.len() - 1]
+                .iter()
+                .all(|event| event.get("usage") == Some(&Value::Null)),
+            "earlier chunks keep the null usage placeholder: {events:?}"
+        );
+    }
+}
+
 async fn messages_blocks(
     format: &str,
     tool_choice: Option<messages::ToolChoice>,

@@ -360,6 +360,364 @@ impl OpenRequests {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SubmitState {
+    Waiting,
+    Submitted,
+    Aborted,
+}
+
+/// Orders a delayed engine submit (`HandOver::After`) against a racing frontend abort: the
+/// `SubmitState` lock guards only the state transition and a non-blocking send, never an `.await`.
+enum EngineHandOff {
+    None,
+    Submitted(Engine),
+    Pending {
+        engine: Engine,
+        state: Arc<Mutex<SubmitState>>,
+    },
+}
+
+impl EngineHandOff {
+    fn pending(engine: Engine) -> (Self, Arc<Mutex<SubmitState>>) {
+        let state = Arc::new(Mutex::new(SubmitState::Waiting));
+        (
+            Self::Pending {
+                engine,
+                state: state.clone(),
+            },
+            state,
+        )
+    }
+
+    fn try_submit(state: &Mutex<SubmitState>, submit: impl FnOnce()) -> bool {
+        let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+        if *guard != SubmitState::Waiting {
+            return false;
+        }
+        *guard = SubmitState::Submitted;
+        submit();
+        true
+    }
+
+    fn abort(&self, request_id: &str) {
+        match self {
+            Self::None => {}
+            Self::Submitted(engine) => engine.abort(request_id.to_string()),
+            Self::Pending { engine, state } => {
+                let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+                match *guard {
+                    SubmitState::Waiting => *guard = SubmitState::Aborted,
+                    SubmitState::Submitted => {
+                        *guard = SubmitState::Aborted;
+                        engine.abort(request_id.to_string());
+                    }
+                    SubmitState::Aborted => {}
+                }
+            }
+        }
+    }
+}
+
+struct Inflight {
+    handle: AbortHandle,
+    engine: EngineHandOff,
+}
+
+/// FIFO control lane to the writer: `serve_until` sends `Admit` before its sink exists (and
+/// `Abort` before `Engine::abort`), and forwarders send `Land` before their first output on `out_rx`.
+enum Control {
+    Admit {
+        seq: u64,
+        request_id: String,
+        lands: Option<Instant>,
+    },
+    Land {
+        seq: u64,
+        at: Instant,
+    },
+    Abort {
+        request_id: String,
+    },
+}
+
+enum OutMsg {
+    Direct(EngineCoreOutputs),
+    Forwarded {
+        seq: u64,
+        message: EngineCoreOutputs,
+    },
+}
+
+/// Issues sequence-tagged sinks only after enqueuing `Control::Admit`, so every admission precedes
+/// every batch its sink can emit.
+struct Admitter {
+    next_seq: u64,
+    control_tx: mpsc::UnboundedSender<Control>,
+    out_tx: mpsc::UnboundedSender<OutMsg>,
+}
+
+impl Admitter {
+    fn new(
+        control_tx: mpsc::UnboundedSender<Control>,
+        out_tx: mpsc::UnboundedSender<OutMsg>,
+    ) -> Self {
+        Self {
+            next_seq: 1,
+            control_tx,
+            out_tx,
+        }
+    }
+
+    fn admit(&mut self, request_id: &str, lands: Option<Instant>) -> ForwardSink {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let _ = self.control_tx.send(Control::Admit {
+            seq,
+            request_id: request_id.to_string(),
+            lands,
+        });
+        ForwardSink {
+            seq,
+            tx: self.out_tx.clone(),
+            control_tx: self.control_tx.clone(),
+        }
+    }
+
+    fn abort(&self, request_id: String) {
+        let _ = self.control_tx.send(Control::Abort { request_id });
+    }
+
+    fn send_direct(&self, message: EngineCoreOutputs) {
+        let _ = self.out_tx.send(OutMsg::Direct(message));
+    }
+}
+
+struct ForwardSink {
+    seq: u64,
+    tx: mpsc::UnboundedSender<OutMsg>,
+    control_tx: mpsc::UnboundedSender<Control>,
+}
+
+impl ForwardSink {
+    fn send(&self, message: EngineCoreOutputs) -> bool {
+        self.tx
+            .send(OutMsg::Forwarded {
+                seq: self.seq,
+                message,
+            })
+            .is_ok()
+    }
+
+    fn land_at(&self, at: Instant) {
+        let _ = self.control_tx.send(Control::Land { seq: self.seq, at });
+    }
+
+    fn lander(&self) -> impl FnOnce() + Send + 'static {
+        let (seq, control_tx) = (self.seq, self.control_tx.clone());
+        move || {
+            let _ = control_tx.send(Control::Land {
+                seq,
+                at: Instant::now(),
+            });
+        }
+    }
+}
+
+#[derive(Default)]
+struct LiveRequests {
+    by_seq: HashMap<u64, String>,
+    by_id: HashMap<String, Vec<u64>>,
+}
+
+impl LiveRequests {
+    fn admit(&mut self, seq: u64, request_id: String) {
+        self.by_seq.insert(seq, request_id.clone());
+        self.by_id.entry(request_id).or_default().push(seq);
+    }
+
+    fn is_live(&self, seq: u64) -> bool {
+        self.by_seq.contains_key(&seq)
+    }
+
+    fn id_of(&self, seq: u64) -> Option<&str> {
+        self.by_seq.get(&seq).map(String::as_str)
+    }
+
+    fn finish_seq(&mut self, seq: u64) {
+        if let Some(id) = self.by_seq.remove(&seq) {
+            if let Some(seqs) = self.by_id.get_mut(&id) {
+                seqs.retain(|&s| s != seq);
+                if seqs.is_empty() {
+                    self.by_id.remove(&id);
+                }
+            }
+        }
+    }
+
+    fn abort(&mut self, request_id: &str) -> bool {
+        let Some(seqs) = self.by_id.remove(request_id) else {
+            return false;
+        };
+        for seq in seqs {
+            self.by_seq.remove(&seq);
+        }
+        true
+    }
+}
+
+/// The one place deciding what a forwarder may put on the socket: owns `control_rx` so every
+/// `accept`, `take_step`, and `has_queued` call drains pending controls before acting.
+struct OutputGate {
+    control_rx: mpsc::UnboundedReceiver<Control>,
+    controls_open: bool,
+    live: LiveRequests,
+    steps: Option<(StepQueue, Duration)>,
+    open: OpenRequests,
+}
+
+impl OutputGate {
+    fn new(
+        control_rx: mpsc::UnboundedReceiver<Control>,
+        step: Option<Duration>,
+        open: OpenRequests,
+    ) -> Self {
+        Self {
+            control_rx,
+            controls_open: true,
+            live: LiveRequests::default(),
+            steps: step.map(|period| (StepQueue::default(), period)),
+            open,
+        }
+    }
+
+    fn controls_open(&self) -> bool {
+        self.controls_open
+    }
+
+    fn has_queued(&mut self) -> bool {
+        self.drain();
+        self.steps.as_ref().is_some_and(|(q, _)| !q.is_empty())
+    }
+
+    fn step_period(&self) -> Option<Duration> {
+        self.steps.as_ref().map(|&(_, period)| period)
+    }
+
+    async fn recv_control(&mut self) {
+        match self.control_rx.recv().await {
+            Some(control) => self.apply(control),
+            None => self.controls_open = false,
+        }
+    }
+
+    fn apply(&mut self, control: Control) {
+        match control {
+            Control::Admit {
+                seq,
+                request_id,
+                lands,
+            } => {
+                self.open.take_in(&request_id, lands);
+                self.live.admit(seq, request_id);
+            }
+            Control::Land { seq, at } => {
+                if let Some(id) = self.live.id_of(seq) {
+                    self.open.land(id, at);
+                }
+            }
+            Control::Abort { request_id } => {
+                if self.live.abort(&request_id) {
+                    if let Some((queue, _)) = self.steps.as_mut() {
+                        queue.abort(&request_id);
+                    }
+                    self.open.end(std::iter::once(&request_id));
+                }
+            }
+        }
+    }
+
+    fn drain(&mut self) {
+        if !self.controls_open {
+            return;
+        }
+        loop {
+            match self.control_rx.try_recv() {
+                Ok(control) => self.apply(control),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.controls_open = false;
+                    break;
+                }
+            }
+        }
+    }
+
+    fn accept(
+        &mut self,
+        item: OutMsg,
+        arm_step: Option<&mut Option<Instant>>,
+    ) -> Option<EngineCoreOutputs> {
+        self.drain();
+        let (seq, message) = match item {
+            OutMsg::Direct(message) => (None, message),
+            OutMsg::Forwarded { seq, message } => {
+                if !self.live.is_live(seq) {
+                    return None;
+                }
+                (Some(seq), message)
+            }
+        };
+        match (message, self.steps.as_mut()) {
+            (EngineCoreOutputs::RequestBatch(batch), Some((queue, period))) => {
+                queue.push_for(seq, batch);
+                if let Some(next_at) = arm_step {
+                    if next_at.is_none() {
+                        *next_at = Some(Instant::now() + *period);
+                    }
+                }
+                None
+            }
+            (message, _) => {
+                if let Some(seq) = seq {
+                    if is_terminal(&message) {
+                        self.live.finish_seq(seq);
+                    }
+                }
+                Some(message)
+            }
+        }
+    }
+
+    fn take_step(
+        &mut self,
+        going_out: &impl Fn(&mut EngineCoreOutputs),
+    ) -> Option<(EngineCoreOutputs, Duration)> {
+        self.drain();
+        let (queue, period) = self.steps.as_mut()?;
+        let (mut step, finished_seqs) = queue.take_step()?;
+        for seq in finished_seqs {
+            self.live.finish_seq(seq);
+        }
+        going_out(&mut step);
+        Some((step, *period))
+    }
+}
+
+fn is_terminal(message: &EngineCoreOutputs) -> bool {
+    let EngineCoreOutputs::RequestBatch(batch) = message else {
+        return false;
+    };
+    batch
+        .finished_requests
+        .as_ref()
+        .is_some_and(|ids| !ids.is_empty())
+        || batch
+            .outputs
+            .iter()
+            .any(|output| output.finish_reason.is_some())
+}
+
 fn wave_start_is_for(engine_index: u32, exclude_engine_index: Option<u32>) -> bool {
     exclude_engine_index != Some(engine_index)
 }
@@ -536,10 +894,11 @@ pub async fn serve_until(
         let _publisher = tokio::spawn(kv_zmq::run_logged(e.clone(), kv, pending::<()>()));
     }
 
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<EngineCoreOutputs>();
-    // The frontend's aborts take their own lane to the writer so that only they drop a request's
-    // waiting outputs; an answer the engine ends with `Abort` keeps its tokens.
-    let (abort_tx, mut abort_rx) = mpsc::unbounded_channel::<(String, EngineCoreOutputs)>();
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<OutMsg>();
+    // Frontend admissions and aborts travel on one FIFO control lane to the writer so the writer
+    // gates every forwarded batch and drops queued outputs without touching engine-decided aborts.
+    let (control_tx, control_rx) = mpsc::unbounded_channel::<Control>();
+    let mut admitter = Admitter::new(control_tx, out_tx);
     let (wake_tx, mut wakes) = mpsc::unbounded_channel::<u64>();
     let wake_tx = cfg.zmq_lockstep.then_some(wake_tx);
     let step = (cfg.zmq_step_ms > 0).then(|| Duration::from_millis(cfg.zmq_step_ms));
@@ -550,14 +909,6 @@ pub async fn serve_until(
         let (name, engine, open) = (name.clone(), engine.clone(), open.clone());
         move |message: &mut EngineCoreOutputs| {
             state_out(message, &name, engine.as_ref(), &open, clock);
-        }
-    };
-    let next_step = {
-        let going_out = going_out.clone();
-        move |queue: &mut StepQueue| {
-            let mut step = queue.next_step()?;
-            going_out(&mut step);
-            Some(step)
         }
     };
     let add_delay = Duration::from_millis(cfg.zmq_add_delay_ms);
@@ -575,17 +926,14 @@ pub async fn serve_until(
     });
     #[expect(
         clippy::disallowed_methods,
-        reason = "the writer ends with the output and abort channels; a drain awaits it"
+        reason = "the writer ends with the output and control channels; a drain awaits it"
     )]
     let writer = tokio::spawn(async move {
         let mut output = output;
-        let mut steps = step.map(|period| (StepQueue::default(), period));
+        let mut gate = OutputGate::new(control_rx, step, open);
         let mut next_step_at: Option<Instant> = None;
-        let (mut outputs_open, mut aborts_open) = (true, true);
-        while outputs_open
-            || aborts_open
-            || steps.as_ref().is_some_and(|(queue, _)| !queue.is_empty())
-        {
+        let mut outputs_open = true;
+        while outputs_open || gate.controls_open() || gate.has_queued() {
             let due = async {
                 match next_step_at {
                     Some(at) => tokio::time::sleep_until(at).await,
@@ -595,7 +943,7 @@ pub async fn serve_until(
             tokio::select! {
                 biased;
                 () = due => {
-                    let Some((queue, period)) = steps.as_mut() else {
+                    let Some(period) = gate.step_period() else {
                         continue;
                     };
                     if let Some(group) = lockstep.as_mut() {
@@ -605,10 +953,12 @@ pub async fn serve_until(
                         let unfinished = group.unfinished.load(Ordering::SeqCst) > 0;
                         loop {
                             match out_rx.try_recv() {
-                                Ok(EngineCoreOutputs::RequestBatch(batch)) => queue.push(batch),
-                                Ok(message) => {
-                                    if !push(&mut output, &counts, &message).await {
-                                        return;
+                                Ok(item) => {
+                                    if let Some(mut message) = gate.accept(item, None) {
+                                        going_out(&mut message);
+                                        if !push(&mut output, &counts, &message).await {
+                                            return;
+                                        }
                                     }
                                 }
                                 Err(TryRecvError::Empty) => break,
@@ -618,26 +968,7 @@ pub async fn serve_until(
                                 }
                             }
                         }
-                        loop {
-                            match abort_rx.try_recv() {
-                                Ok((request_id, EngineCoreOutputs::RequestBatch(batch))) => {
-                                    queue.abort(&request_id);
-                                    queue.push(batch);
-                                }
-                                Ok((request_id, other)) => {
-                                    queue.abort(&request_id);
-                                    if !push(&mut output, &counts, &other).await {
-                                        return;
-                                    }
-                                }
-                                Err(TryRecvError::Empty) => break,
-                                Err(TryRecvError::Disconnected) => {
-                                    aborts_open = false;
-                                    break;
-                                }
-                            }
-                        }
-                        let has_work = unfinished || !queue.is_empty();
+                        let has_work = unfinished || gate.has_queued();
                         if group.group.sync(has_work).await == Step::Park {
                             let drained = group.wave;
                             group.wave += 1;
@@ -649,31 +980,31 @@ pub async fn serve_until(
                             next_step_at = None;
                             continue;
                         }
-                        if let Some(message) = next_step(queue) {
+                        if let Some((message, _)) = gate.take_step(&going_out) {
                             if !push(&mut output, &counts, &message).await {
                                 return;
                             }
                         }
-                        next_step_at = Some(Instant::now() + *period);
+                        next_step_at = Some(Instant::now() + period);
                         continue;
                     }
-                    match next_step(queue) {
-                        Some(message) => {
+                    match gate.take_step(&going_out) {
+                        Some((message, period)) => {
                             if !push(&mut output, &counts, &message).await {
                                 return;
                             }
-                            next_step_at = Some(Instant::now() + *period);
+                            next_step_at = Some(Instant::now() + period);
                         }
                         None => next_step_at = None,
                     }
                 }
                 Some(wave) = wakes.recv(), if lockstep.is_some() => {
-                    if let (Some(group), Some((_, period))) = (lockstep.as_mut(), steps.as_ref()) {
+                    if let (Some(group), Some(period)) = (lockstep.as_mut(), gate.step_period()) {
                         if wave >= group.wave {
                             group.wave = wave;
                             counts.woken(wave);
                             if next_step_at.is_none() {
-                                next_step_at = Some(Instant::now() + *period);
+                                next_step_at = Some(Instant::now() + period);
                             }
                         } else {
                             tracing::debug!(
@@ -683,43 +1014,17 @@ pub async fn serve_until(
                         }
                     }
                 }
-                received = out_rx.recv(), if outputs_open => match (received, steps.as_mut()) {
-                    (Some(EngineCoreOutputs::RequestBatch(batch)), Some((queue, period))) => {
-                        queue.push(batch);
-                        if next_step_at.is_none() {
-                            next_step_at = Some(Instant::now() + *period);
-                        }
-                    }
-                    (Some(mut message), _) => {
-                        going_out(&mut message);
-                        if !push(&mut output, &counts, &message).await {
-                            return;
-                        }
-                    }
-                    (None, _) => outputs_open = false,
-                },
-                aborted = abort_rx.recv(), if aborts_open => match (aborted, steps.as_mut()) {
-                    (Some((request_id, terminal)), Some((queue, period))) => {
-                        queue.abort(&request_id);
-                        match terminal {
-                            EngineCoreOutputs::RequestBatch(batch) => queue.push(batch),
-                            other => {
-                                if !push(&mut output, &counts, &other).await {
-                                    return;
-                                }
+                () = gate.recv_control(), if gate.controls_open() => {}
+                received = out_rx.recv(), if outputs_open => match received {
+                    Some(item) => {
+                        if let Some(mut message) = gate.accept(item, Some(&mut next_step_at)) {
+                            going_out(&mut message);
+                            if !push(&mut output, &counts, &message).await {
+                                return;
                             }
                         }
-                        if next_step_at.is_none() {
-                            next_step_at = Some(Instant::now() + *period);
-                        }
                     }
-                    (Some((_, mut terminal)), None) => {
-                        going_out(&mut terminal);
-                        if !push(&mut output, &counts, &terminal).await {
-                            return;
-                        }
-                    }
-                    (None, _) => aborts_open = false,
+                    None => outputs_open = false,
                 },
             }
         }
@@ -732,7 +1037,7 @@ pub async fn serve_until(
 
     let mut stopped = false;
     let mut forwarders = JoinSet::new();
-    let mut inflight: HashMap<String, AbortHandle> = HashMap::new();
+    let mut inflight: HashMap<String, Inflight> = HashMap::new();
     let drained = loop {
         let inbound = tokio::select! {
             inbound = input.recv() => inbound,
@@ -759,21 +1064,21 @@ pub async fn serve_until(
         };
         match inbound {
             Ok(EngineInbound::Add(request)) if stopped => {
-                let _ = out_tx.send(terminal_batch(
+                admitter.send_direct(terminal_batch(
                     engine_index,
                     request.request_id,
                     EngineCoreFinishReason::Abort,
                 ));
             }
             Ok(EngineInbound::Add(request)) => {
-                inflight.retain(|_, forwarder| !forwarder.is_finished());
+                inflight.retain(|_, entry| !entry.handle.is_finished());
                 let request_id = request.request_id.clone();
                 let read_at = Instant::now();
                 let prefill_on_engine =
                     cfg.role == Some(Role::Prefill) && cfg.prefill_engine && engine.is_some();
                 if cfg.role == Some(Role::Prefill) && !prefill_on_engine {
-                    open.take_in(&request_id, Some(read_at + add_delay));
-                    let _ = out_tx.send(terminal_batch(
+                    let sink = admitter.admit(&request_id, Some(read_at + add_delay));
+                    let _ = sink.send(terminal_batch(
                         engine_index,
                         request_id,
                         EngineCoreFinishReason::Stop,
@@ -795,19 +1100,16 @@ pub async fn serve_until(
                 let in_flight = InFlight::enter();
                 let hand_over = HandOver::new(add_delay, &unfinished);
                 let lands = matches!(hand_over, HandOver::Now(_)).then_some(read_at);
-                open.take_in(&request_id, lands);
-                let land = {
-                    let (open, request_id) = (open.clone(), request_id.clone());
-                    move || open.land(&request_id, Instant::now())
-                };
+                let sink = admitter.admit(&request_id, lands);
+                let land = sink.lander();
                 let scripted = if prefill_on_engine {
                     None
                 } else {
                     match script::take_ids(&cfg, &name, &prompt) {
                         Ok(scripted) => scripted,
                         Err(_) => {
-                            open.land(&request_id, read_at + add_delay);
-                            let _ = out_tx.send(terminal_batch(
+                            sink.land_at(read_at + add_delay);
+                            let _ = sink.send(terminal_batch(
                                 engine_index,
                                 request_id,
                                 EngineCoreFinishReason::Error,
@@ -835,7 +1137,7 @@ pub async fn serve_until(
                         prompt.len(),
                         answer,
                         top_logprobs,
-                        out_tx.clone(),
+                        sink,
                         engine.clone(),
                         in_flight,
                     );
@@ -844,7 +1146,13 @@ pub async fn serve_until(
                         land();
                         scripted.await;
                     });
-                    inflight.insert(request_id, forwarder);
+                    inflight.insert(
+                        request_id,
+                        Inflight {
+                            handle: forwarder,
+                            engine: EngineHandOff::None,
+                        },
+                    );
                     continue;
                 }
                 let (gen_tx, gen_rx) = mpsc::unbounded_channel::<GenEvent>();
@@ -877,39 +1185,65 @@ pub async fn serve_until(
                     request_id.clone(),
                     engine_index,
                     gen_rx,
-                    out_tx.clone(),
+                    sink,
                     engine.clone(),
                     prefill_on_engine,
                     in_flight,
                 );
-                let forwarder = match hand_over {
+                let (forwarder, hand_off) = match hand_over {
                     HandOver::Now(unfinished) => {
                         start();
-                        forwarders.spawn(async move {
+                        let handle = forwarders.spawn(async move {
                             let _unfinished = unfinished;
                             forward.await;
-                        })
+                        });
+                        let hand_off = engine
+                            .clone()
+                            .map_or(EngineHandOff::None, EngineHandOff::Submitted);
+                        (handle, hand_off)
                     }
-                    late @ HandOver::After(..) => forwarders.spawn(async move {
-                        let _unfinished = late.landed().await;
-                        land();
-                        start();
-                        forward.await;
-                    }),
+                    late @ HandOver::After(..) => {
+                        let (hand_off, submit_state) = match engine.clone() {
+                            Some(engine) => {
+                                let (hand_off, state) = EngineHandOff::pending(engine);
+                                (hand_off, Some(state))
+                            }
+                            None => (EngineHandOff::None, None),
+                        };
+                        let handle = forwarders.spawn(async move {
+                            let _unfinished = late.landed().await;
+                            let submitted = match submit_state {
+                                Some(state) => EngineHandOff::try_submit(&state, start),
+                                None => {
+                                    start();
+                                    true
+                                }
+                            };
+                            if !submitted {
+                                return;
+                            }
+                            land();
+                            forward.await;
+                        });
+                        (handle, hand_off)
+                    }
                 };
-                inflight.insert(request_id, forwarder);
+                inflight.insert(
+                    request_id,
+                    Inflight {
+                        handle: forwarder,
+                        engine: hand_off,
+                    },
+                );
             }
             Ok(EngineInbound::Abort(request_ids)) => {
                 for request_id in request_ids {
-                    if let Some(handle) = inflight.remove(&request_id) {
-                        handle.abort();
+                    // Close the writer's gate first so nothing Engine::abort emits can slip past.
+                    admitter.abort(request_id.clone());
+                    if let Some(entry) = inflight.remove(&request_id) {
+                        entry.handle.abort();
+                        entry.engine.abort(&request_id);
                     }
-                    let terminal = terminal_batch(
-                        engine_index,
-                        request_id.clone(),
-                        EngineCoreFinishReason::Abort,
-                    );
-                    let _ = abort_tx.send((request_id, terminal));
                 }
             }
             Ok(EngineInbound::StartDpWave {
@@ -931,7 +1265,7 @@ pub async fn serve_until(
                         call.method
                     ))
                 };
-                let _ = out_tx.send(EngineCoreOutputs::Utility(UtilityCallOutput {
+                admitter.send_direct(EngineCoreOutputs::Utility(UtilityCallOutput {
                     engine_index,
                     timestamp: 0.0,
                     output: UtilityOutput::from_outcome(call.call_id, outcome),
@@ -949,8 +1283,7 @@ pub async fn serve_until(
     if drained {
         // Keep the input alive until the writer's linger finishes: dropping it early makes the
         // frontend fail even queued final outputs.
-        drop(out_tx);
-        drop(abort_tx);
+        drop(admitter);
         if let Err(e) = writer.await {
             tracing::error!("zmq engine {engine_index} output writer panicked: {e}");
         }
@@ -963,7 +1296,7 @@ async fn forward_request(
     request_id: String,
     engine_index: u32,
     mut gen_rx: mpsc::UnboundedReceiver<GenEvent>,
-    out_tx: mpsc::UnboundedSender<EngineCoreOutputs>,
+    out: ForwardSink,
     engine: Option<Engine>,
     prefill_only: bool,
     _in_flight: InFlight,
@@ -995,7 +1328,7 @@ async fn forward_request(
                     prefill,
                     events,
                 );
-                if out_tx.send(batch).is_err() {
+                if !out.send(batch) {
                     return;
                 }
             }
@@ -1023,7 +1356,7 @@ async fn forward_request(
                     prefill,
                     events,
                 );
-                let _ = out_tx.send(batch);
+                let _ = out.send(batch);
                 return;
             }
         }
@@ -1070,7 +1403,7 @@ async fn scripted_request(
     prompt_len: usize,
     answer: Answer,
     top_logprobs: Option<usize>,
-    out_tx: mpsc::UnboundedSender<EngineCoreOutputs>,
+    out: ForwardSink,
     engine: Option<Engine>,
     _in_flight: InFlight,
 ) {
@@ -1133,7 +1466,7 @@ async fn scripted_request(
             finished_requests: frame.last.then(|| BTreeSet::from([request_id.clone()])),
             ..Default::default()
         });
-        if out_tx.send(batch).is_err() {
+        if !out.send(batch) {
             return;
         }
     }
@@ -1233,6 +1566,7 @@ async fn push(
 }
 
 struct Pending {
+    seq: Option<u64>,
     output: Option<EngineCoreOutput>,
     finished: bool,
 }
@@ -1245,7 +1579,12 @@ struct StepQueue {
 }
 
 impl StepQueue {
+    #[cfg(test)]
     fn push(&mut self, batch: RequestBatchOutputs) {
+        self.push_for(None, batch);
+    }
+
+    fn push_for(&mut self, seq: Option<u64>, batch: RequestBatchOutputs) {
         let finished = batch.finished_requests.unwrap_or_default();
         let mut named = BTreeSet::new();
         for output in batch.outputs {
@@ -1253,12 +1592,14 @@ impl StepQueue {
             named.insert(String::from(&output.request_id));
             self.queue_of(String::from(&output.request_id))
                 .push_back(Pending {
+                    seq,
                     output: Some(output),
                     finished: done,
                 });
         }
         for request_id in finished.into_iter().filter(|id| !named.contains(id)) {
             self.queue_of(request_id).push_back(Pending {
+                seq,
                 output: None,
                 finished: true,
             });
@@ -1277,8 +1618,14 @@ impl StepQueue {
     }
 
     fn abort(&mut self, request_id: &str) {
-        if let Some(queue) = self.waiting.get_mut(request_id) {
-            queue.clear();
+        if self.waiting.remove(request_id).is_some() {
+            self.order.retain(|id| id != request_id);
+            if self.order.is_empty() {
+                self.header = RequestBatchOutputs {
+                    engine_index: self.header.engine_index,
+                    ..Default::default()
+                };
+            }
         }
     }
 
@@ -1289,12 +1636,18 @@ impl StepQueue {
         self.waiting.entry(request_id).or_default()
     }
 
+    #[cfg(test)]
     fn next_step(&mut self) -> Option<EngineCoreOutputs> {
+        self.take_step().map(|(step, _)| step)
+    }
+
+    fn take_step(&mut self) -> Option<(EngineCoreOutputs, Vec<u64>)> {
         if self.order.is_empty() {
             return None;
         }
         let mut outputs = Vec::with_capacity(self.order.len());
         let mut finished = BTreeSet::new();
+        let mut finished_seqs = Vec::new();
         for request_id in &self.order {
             let Some(pending) = self
                 .waiting
@@ -1308,6 +1661,9 @@ impl StepQueue {
             }
             if pending.finished {
                 finished.insert(request_id.clone());
+                if let Some(seq) = pending.seq {
+                    finished_seqs.push(seq);
+                }
             }
         }
         let waiting = &mut self.waiting;
@@ -1324,11 +1680,14 @@ impl StepQueue {
         });
         let header = std::mem::take(&mut self.header);
         self.header.engine_index = header.engine_index;
-        Some(EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
-            outputs,
-            finished_requests: (!finished.is_empty()).then_some(finished),
-            ..header
-        }))
+        Some((
+            EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+                outputs,
+                finished_requests: (!finished.is_empty()).then_some(finished),
+                ..header
+            }),
+            finished_seqs,
+        ))
     }
 }
 
@@ -1432,7 +1791,7 @@ mod tests {
             vllm::{
                 request::{EngineCoreRequest, EngineCoreRequestType},
                 sampling::EngineCoreSamplingParams,
-                VllmProtocol,
+                VllmLayout, VllmProtocol,
             },
             EngineProtocol,
         },
@@ -1601,7 +1960,6 @@ mod tests {
             stated_load::replace(name, Some(usage)).expect("a statement");
         };
         let stop = Some(EngineCoreFinishReason::Stop);
-        let abort = Some(EngineCoreFinishReason::Abort);
         let now = Some(Instant::now());
         let later = now.map(|now| now + Duration::from_secs(3600));
         let mut queue = StepQueue::default();
@@ -1623,7 +1981,6 @@ mod tests {
         assert_eq!(step(&mut queue), Some((2, 0.5)), "the last step of `a`");
         queue.push(batch("b", vec![4], stop, None));
         queue.abort("a");
-        queue.push(batch("a", Vec::new(), abort, None));
         assert_eq!(step(&mut queue), Some((1, 0.5)), "`b` alone is open");
         assert_eq!(open.count(), 0);
         open.take_in("c", now);
@@ -1631,11 +1988,11 @@ mod tests {
         queue.push(batch("c", vec![6], None, None));
         assert_eq!(step(&mut queue), Some((1, 0.5)));
         queue.abort("c");
-        queue.push(batch("c", Vec::new(), abort, None));
-        assert_eq!(step(&mut queue), Some((1, 0.5)), "its acknowledgement");
+        open.end([&"c".to_string()]);
+        assert!(queue.next_step().is_none(), "abort emits no step");
+        assert_eq!(open.count(), 0);
         open.take_in("d", None);
-        queue.push(batch("d", Vec::new(), abort, None));
-        assert_eq!(step(&mut queue), Some((0, 0.5)));
+        open.end([&"d".to_string()]);
         open.land("d", Instant::now());
         assert_eq!(open.count(), 0);
         open.take_in("q", later);
@@ -1704,30 +2061,21 @@ mod tests {
         queue.push(batch("a", vec![2], None, None));
         queue.push(batch("b", vec![3], None, None));
         queue.abort("a");
-        queue.push(batch(
-            "a",
-            Vec::new(),
-            Some(EngineCoreFinishReason::Abort),
-            None,
-        ));
         let first = step_of(&mut queue);
-        assert_eq!(requests(&first), ["a", "b"]);
-        assert_eq!(
-            first.outputs[0].finish_reason,
-            Some(EngineCoreFinishReason::Abort)
-        );
-        assert!(
-            first.outputs[0].new_token_ids.is_empty(),
-            "the waiting tokens are gone"
-        );
-        assert_eq!(
-            first.finished_requests,
-            Some(BTreeSet::from(["a".to_string()]))
-        );
+        assert_eq!(requests(&first), ["b"]);
+        assert_eq!(first.outputs[0].new_token_ids, [3]);
+        assert_eq!(first.finished_requests, None);
         assert!(
             queue.next_step().is_none(),
             "nothing of a's is left behind the abort"
         );
+        queue.push(batch("only", vec![9], None, None));
+        queue.abort("only");
+        assert!(
+            queue.is_empty(),
+            "aborting the sole queued request empties the queue"
+        );
+        assert!(queue.next_step().is_none());
     }
 
     #[test]
@@ -3099,7 +3447,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_aborted_prefill_engine_zmq_request_ends_with_abort_and_clears_engine_load() {
+    async fn a_prefill_engine_zmq_request_ends_silently_on_a_frontend_abort_and_with_abort_on_an_engine_abort(
+    ) {
         let index = 4_336;
         let dir = tempfile::tempdir().expect("tempdir");
         let ep = |n: &str| format!("ipc://{}", dir.path().join(n).display());
@@ -3209,16 +3558,33 @@ mod tests {
             )
             .await
             .expect("abort");
-            let batch = tokio::time::timeout(Duration::from_secs(5), batches.recv())
-                .await
-                .expect("abort batch")
-                .expect("open")
-                .expect("batch");
-            assert_aborted(batch, id, None);
+            wait_drained(&engine).await;
             if !running {
                 engine.resume();
             }
-            wait_drained(&engine).await;
+            let sentinel = format!("{id}-sentinel");
+            let (payload, aux) = encode_add(&sentinel, (1..=16).collect());
+            send_message(
+                &mut transport.input_send,
+                &engine_id,
+                EngineCoreRequestType::Add.to_frame(),
+                payload.into(),
+                aux,
+            )
+            .await
+            .expect("sentinel add");
+            let batch = tokio::time::timeout(Duration::from_secs(5), batches.recv())
+                .await
+                .expect("sentinel batch")
+                .expect("open")
+                .expect("batch");
+            assert_eq!(batch.outputs.len(), 1, "{id}: {:?}", batch.outputs);
+            assert_eq!(batch.outputs[0].request_id.as_str(), sentinel);
+            assert_eq!(
+                batch.outputs[0].finish_reason,
+                Some(EngineCoreFinishReason::Stop)
+            );
+            assert_eq!(batch.finished_request_ids, [sentinel]);
         }
 
         engine.pause();
@@ -3247,6 +3613,1275 @@ mod tests {
         output_task.abort();
         let _ = stop.send(true);
         tasks.iter().for_each(tokio::task::JoinHandle::abort);
+    }
+
+    type RawBatch = engine_zmq_client::protocol::EngineBatch<EngineCoreOutput>;
+
+    struct RawRank {
+        _dir: tempfile::TempDir,
+        input: zeromq::RouterSendHalf,
+        engine_id: EngineId,
+        layout: VllmLayout,
+        batches: mpsc::Receiver<engine_zmq_client::Result<RawBatch>>,
+        output_task: tokio::task::JoinHandle<()>,
+        stop: watch::Sender<bool>,
+        tasks: Vec<tokio::task::JoinHandle<()>>,
+    }
+
+    impl Drop for RawRank {
+        fn drop(&mut self) {
+            self.output_task.abort();
+            let _ = self.stop.send(true);
+            self.tasks.iter().for_each(tokio::task::JoinHandle::abort);
+        }
+    }
+
+    impl RawRank {
+        async fn start(cfg: Config, index: u32) -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let ep = |n: &str| format!("ipc://{}", dir.path().join(n).display());
+            let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+            let (stop, tasks) = spawn_ranks(Arc::new(cfg), &hs, &[index]);
+            let transport = connect_handshake(&hs, 1, &inp, &out, Duration::from_secs(10))
+                .await
+                .expect("handshake");
+            let engine_id = transport.engines[0].engine_id.clone();
+            let layout = VllmProtocol::read_layout(&transport.engines[0].ready_response);
+            let (tx, batches) = mpsc::channel(256);
+            #[expect(clippy::disallowed_methods, reason = "aborted on Drop")]
+            let output_task = tokio::spawn(run_output_loop::<VllmProtocol>(
+                transport.output_socket,
+                tx,
+                layout,
+            ));
+            Self {
+                _dir: dir,
+                input: transport.input_send,
+                engine_id,
+                layout,
+                batches,
+                output_task,
+                stop,
+                tasks,
+            }
+        }
+
+        async fn add(&mut self, id: &str, prompt: &[u32], max_tokens: u32) {
+            let req = EngineCoreRequest {
+                request_id: id.to_string(),
+                prompt_token_ids: Some(prompt.to_vec()),
+                sampling_params: Some(EngineCoreSamplingParams {
+                    max_tokens,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let (payload, aux) = VllmProtocol::encode_add(&req, &self.layout).expect("encode add");
+            send_message(
+                &mut self.input,
+                &self.engine_id,
+                EngineCoreRequestType::Add.to_frame(),
+                payload.into(),
+                aux,
+            )
+            .await
+            .expect("send add");
+        }
+
+        async fn abort(&mut self, ids: &[&str]) {
+            let payload = rmp_serde::to_vec(ids).expect("encode abort");
+            send_message(
+                &mut self.input,
+                &self.engine_id,
+                EngineCoreRequestType::Abort.to_frame(),
+                payload.into(),
+                Vec::new(),
+            )
+            .await
+            .expect("send abort");
+        }
+
+        async fn recv_batch(&mut self) -> RawBatch {
+            tokio::time::timeout(Duration::from_secs(10), self.batches.recv())
+                .await
+                .expect("batch within 10s")
+                .expect("output loop open")
+                .expect("batch ok")
+        }
+
+        async fn finish_sentinel(&mut self, id: &str, prompt: &[u32]) -> Vec<RawBatch> {
+            self.add(id, prompt, 1).await;
+            let mut seen = Vec::new();
+            loop {
+                let batch = self.recv_batch().await;
+                let done = batch
+                    .outputs
+                    .iter()
+                    .any(|o| o.request_id.as_str() == id && o.finished())
+                    || batch.finished_request_ids.iter().any(|f| f.as_str() == id);
+                seen.push(batch);
+                if done {
+                    return seen;
+                }
+            }
+        }
+
+        async fn drain_shutdown(mut self) {
+            let _ = self.stop.send(true);
+            for task in self.tasks.drain(..) {
+                tokio::time::timeout(Duration::from_secs(5), task)
+                    .await
+                    .expect("rank drains cancelled forwarders promptly")
+                    .expect("rank task ok");
+            }
+        }
+    }
+
+    async fn wait_engine_idle(engine: &Engine) {
+        let settled = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let load = engine.load();
+                if engine.in_flight() == 0
+                    && load.num_running_reqs == 0
+                    && load.num_waiting_reqs == 0
+                    && load.num_used_tokens == 0
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        if settled.is_err() {
+            let load = engine.load();
+            panic!(
+                "engine did not clear aborted request: in_flight={} running={} waiting={} used_tokens={}",
+                engine.in_flight(),
+                load.num_running_reqs,
+                load.num_waiting_reqs,
+                load.num_used_tokens,
+            );
+        }
+    }
+
+    fn assert_only_id(batches: &[RawBatch], want: &str, tag: &str) {
+        for batch in batches {
+            for output in &batch.outputs {
+                assert_eq!(output.request_id.as_str(), want, "{tag}: {output:?}");
+            }
+            for finished in &batch.finished_request_ids {
+                assert_eq!(
+                    finished.as_str(),
+                    want,
+                    "{tag}: {:?}",
+                    batch.finished_request_ids
+                );
+            }
+        }
+    }
+
+    fn linear_cfg(prefix_cache: bool, decode_base_ms: f64) -> Config {
+        let mut cfg = prefill_cfg(prefix_cache);
+        cfg.engine.timing = TimingModel::Linear {
+            prefill_tps: 100_000.0,
+            decode_base_ms,
+            decode_per_req_ms: 0.0,
+        };
+        cfg
+    }
+
+    #[tokio::test]
+    async fn frontend_abort_of_paused_waiting_request_drains_engine_silently() {
+        let index = 4_350;
+        let mut rank = RawRank::start(linear_cfg(true, 5.0), index).await;
+        let engine = find_rank_engine(&format!("zmq:{index}")).await;
+        let prompt: Vec<u32> = (1..=40).collect();
+
+        engine.pause();
+        rank.add("wait-1", &prompt, 4).await;
+        wait_in_flight(&engine, 1).await;
+        assert!(engine.output_silence().is_some());
+
+        rank.abort(&["wait-1"]).await;
+        wait_engine_idle(&engine).await;
+        assert_eq!(engine.load().num_waiting_reqs, 0);
+        assert!(engine.output_silence().is_none());
+        engine.resume();
+
+        let seen = rank.finish_sentinel("sentinel-wait", &prompt).await;
+        assert_only_id(&seen, "sentinel-wait", "paused waiting");
+    }
+
+    #[tokio::test]
+    async fn frontend_abort_of_paused_running_request_frees_blocks_preserves_cache_and_stays_silent(
+    ) {
+        let index = 4_351;
+        let mut rank = RawRank::start(linear_cfg(true, 400.0), index).await;
+        let engine = find_rank_engine(&format!("zmq:{index}")).await;
+        let prompt: Vec<u32> = (1..=40).collect();
+
+        rank.add("run-1", &prompt, 20).await;
+        let first = rank.recv_batch().await;
+        assert_eq!(first.outputs.len(), 1);
+        assert_eq!(first.outputs[0].request_id.as_str(), "run-1");
+        assert_eq!(first.outputs[0].finish_reason, None);
+
+        engine.pause();
+        let before = engine.load();
+        assert_eq!(before.num_running_reqs, 1);
+        assert!(before.num_used_tokens > 0);
+
+        rank.abort(&["run-1"]).await;
+        wait_engine_idle(&engine).await;
+        engine.resume();
+
+        let seen = rank.finish_sentinel("sentinel-run", &prompt).await;
+        assert_only_id(&seen, "sentinel-run", "paused running");
+        let sentinel_first = seen
+            .iter()
+            .flat_map(|b| &b.outputs)
+            .next()
+            .expect("sentinel first output");
+        assert_eq!(
+            sentinel_first.prefill_stats,
+            Some(want_prefill(40, 8, 32)),
+            "cached prefix blocks stay reusable after abort"
+        );
+    }
+
+    #[tokio::test]
+    async fn frontend_abort_after_normal_finish_is_silent() {
+        let index = 4_352;
+        let mut rank = RawRank::start(linear_cfg(false, 1.0), index).await;
+        let prompt: Vec<u32> = (1..=16).collect();
+
+        rank.add("done-1", &prompt, 2).await;
+        let mut terminals = Vec::new();
+        loop {
+            let batch = rank.recv_batch().await;
+            for output in &batch.outputs {
+                assert_eq!(output.request_id.as_str(), "done-1");
+                if let Some(reason) = output.finish_reason {
+                    terminals.push(reason);
+                }
+            }
+            if !terminals.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(terminals, [EngineCoreFinishReason::Length]);
+
+        rank.abort(&["done-1"]).await;
+        rank.abort(&["done-1"]).await;
+        let seen = rank.finish_sentinel("sentinel-done", &prompt).await;
+        assert_only_id(&seen, "sentinel-done", "after normal finish");
+    }
+
+    #[tokio::test]
+    async fn batched_frontend_abort_clears_live_requests_and_ignores_finished_unknown_and_duplicate_ids(
+    ) {
+        let index = 4_353;
+        let mut cfg = linear_cfg(false, 400.0);
+        cfg.engine.max_running = 1;
+        let mut rank = RawRank::start(cfg, index).await;
+        let engine = find_rank_engine(&format!("zmq:{index}")).await;
+        let prompt: Vec<u32> = (1..=16).collect();
+
+        let fin = rank.finish_sentinel("fin", &prompt).await;
+        assert_only_id(&fin, "fin", "pre-finished request");
+
+        engine.pause();
+        rank.add("run", &prompt, 20).await;
+        wait_in_flight(&engine, 1).await;
+        rank.add("wait", &prompt, 4).await;
+        wait_in_flight(&engine, 2).await;
+        engine.resume();
+
+        let first = rank.recv_batch().await;
+        assert_eq!(first.outputs[0].request_id.as_str(), "run");
+        assert_eq!(
+            (
+                engine.load().num_running_reqs,
+                engine.load().num_waiting_reqs
+            ),
+            (1, 1)
+        );
+
+        rank.abort(&["run", "wait", "fin", "unknown", "run"]).await;
+        wait_engine_idle(&engine).await;
+
+        let seen = rank.finish_sentinel("sentinel-mix", &prompt).await;
+        assert_only_id(&seen, "sentinel-mix", "mixed abort frame");
+    }
+
+    #[tokio::test]
+    async fn frontend_abort_during_add_delay_never_submits_to_engine() {
+        let index = 4_354;
+        let name = format!("zmq:{index}");
+        let mut cfg = linear_cfg(false, 1.0);
+        cfg.zmq_add_delay_ms = 150;
+        let mut rank = RawRank::start(cfg, index).await;
+        let engine = find_rank_engine(&name).await;
+        let prompt: Vec<u32> = (1..=16).collect();
+
+        rank.add("delayed-1", &prompt, 4).await;
+        rank.abort(&["delayed-1"]).await;
+
+        let seen = rank.finish_sentinel("sentinel-delay", &prompt).await;
+        assert_only_id(&seen, "sentinel-delay", "abort during add delay");
+        wait_engine_idle(&engine).await;
+
+        let admitted: Vec<String> = crate::engine::records_since(0, usize::MAX)
+            .into_iter()
+            .filter(|record| record.worker == name)
+            .map(|record| record.request_id)
+            .collect();
+        assert_eq!(
+            admitted,
+            ["sentinel-delay"],
+            "aborted delayed request must never reach the engine"
+        );
+    }
+
+    #[tokio::test]
+    async fn frontend_abort_in_stepped_mode_drops_queued_tokens_while_peer_completes() {
+        let index = 4_355;
+        let mut cfg = linear_cfg(false, 1.0);
+        cfg.zmq_step_ms = 120;
+        let mut rank = RawRank::start(cfg, index).await;
+        let engine = find_rank_engine(&format!("zmq:{index}")).await;
+        let prompt: Vec<u32> = (1..=16).collect();
+
+        rank.add("step-abort", &prompt, 20).await;
+        rank.add("step-keep", &prompt, 6).await;
+
+        let first = rank.recv_batch().await;
+        assert!(
+            first
+                .outputs
+                .iter()
+                .any(|o| o.request_id.as_str() == "step-abort" && !o.finished()),
+            "first step carries an early token of step-abort: {:?}",
+            first.outputs
+        );
+        wait_engine_idle(&engine).await;
+
+        let mut keep_tokens: usize = first
+            .outputs
+            .iter()
+            .filter(|o| o.request_id.as_str() == "step-keep")
+            .map(|o| o.new_token_ids.len())
+            .sum();
+        let mut keep_done = first
+            .outputs
+            .iter()
+            .any(|o| o.request_id.as_str() == "step-keep" && o.finished());
+
+        rank.abort(&["step-abort"]).await;
+        rank.add("sentinel-step", &prompt, 1).await;
+        let mut sentinel_done = false;
+        while !(keep_done && sentinel_done) {
+            let batch = rank.recv_batch().await;
+            for output in &batch.outputs {
+                assert_ne!(
+                    output.request_id.as_str(),
+                    "step-abort",
+                    "queued output of aborted request leaked: {:?}",
+                    batch.outputs
+                );
+                if output.request_id.as_str() == "step-keep" {
+                    keep_tokens += output.new_token_ids.len();
+                    if output.finish_reason == Some(EngineCoreFinishReason::Length) {
+                        keep_done = true;
+                    }
+                }
+                if output.request_id.as_str() == "sentinel-step" && output.finished() {
+                    sentinel_done = true;
+                }
+            }
+            assert!(
+                !batch
+                    .finished_request_ids
+                    .iter()
+                    .any(|f| f.as_str() == "step-abort"),
+                "aborted request appeared in finished_requests: {:?}",
+                batch.finished_request_ids
+            );
+        }
+        assert_eq!(keep_tokens, 6, "peer request delivered every token");
+    }
+
+    #[tokio::test]
+    async fn frontend_abort_of_scripted_and_canned_requests_clears_open_requests_silently() {
+        let prompt: Vec<u32> = (1..=16).collect();
+
+        let scr_index = 4_356;
+        let scr_name = format!("zmq:{scr_index}");
+        let mut scr_rank = RawRank::start(linear_cfg(false, 1.0), scr_index).await;
+        let scr_engine = find_rank_engine(&scr_name).await;
+        let slow_script = Answer::parse(&serde_json::json!({
+            "output_ids": [10, 11, 12],
+            "output_text": "",
+            "delay_ms": 60_000,
+            "finish_reason": "stop",
+        }))
+        .expect("script");
+        script::enqueue(&scr_name, vec![slow_script]).expect("rank");
+        scr_rank.add("scr-1", &prompt, 4).await;
+        let first = scr_rank.recv_batch().await;
+        assert_eq!(first.outputs[0].request_id.as_str(), "scr-1");
+        assert_eq!(first.outputs[0].new_token_ids, [10]);
+        scr_rank.abort(&["scr-1"]).await;
+        let seen = scr_rank.finish_sentinel("sentinel-scr", &prompt).await;
+        assert_only_id(&seen, "sentinel-scr", "scripted abort");
+        assert_eq!(scr_engine.in_flight(), 0);
+        scr_rank.drain_shutdown().await;
+
+        let can_index = 4_357;
+        let can_name = format!("zmq:{can_index}");
+        let mut can_cfg = test_config();
+        can_cfg.realistic = false;
+        can_cfg.gen_delay = Duration::from_secs(60);
+        let mut can_rank = RawRank::start(can_cfg, can_index).await;
+        stated_load::replace(&can_name, Some(serde_json::json!({"token_usage": 0.25})))
+            .expect("statement")
+            .expect("rank known");
+
+        let canned_script = Answer::parse(&serde_json::json!({
+            "output_ids": [20, 21],
+            "output_text": "",
+            "delay_ms": 60_000,
+            "finish_reason": "stop",
+        }))
+        .expect("script");
+        script::enqueue(&can_name, vec![canned_script]).expect("rank");
+        can_rank.add("can-scr", &prompt, 4).await;
+        let first = can_rank.recv_batch().await;
+        assert_eq!(first.outputs[0].request_id.as_str(), "can-scr");
+        assert_eq!(first.load.expect("stated load").num_running, 1);
+        can_rank.abort(&["can-scr"]).await;
+
+        let sentinel_prompt: Vec<u32> = (435_701..=435_716).collect();
+        let instant_sentinel = Answer::parse(&serde_json::json!({
+            "input_ids": sentinel_prompt,
+            "output_ids": [99],
+            "output_text": "",
+            "finish_reason": "stop",
+        }))
+        .expect("script");
+        script::enqueue(&can_name, vec![instant_sentinel]).expect("rank");
+        can_rank.add("can-gen", &prompt, 4).await;
+        can_rank.abort(&["can-gen"]).await;
+
+        let seen = can_rank
+            .finish_sentinel("sentinel-can", &sentinel_prompt)
+            .await;
+        assert_only_id(&seen, "sentinel-can", "canned abort");
+        assert_eq!(
+            seen[0].load.expect("stated load").num_running,
+            1,
+            "aborted scripted and canned requests left OpenRequests"
+        );
+        can_rank.drain_shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn frontend_abort_racing_with_completion_emits_at_most_one_normal_terminal() {
+        let prompt: Vec<u32> = (1..=16).collect();
+        for (index, step_ms, rounds) in [(4_358, 0, 240), (4_359, 2, 60)] {
+            let mut cfg = linear_cfg(false, 0.0);
+            cfg.engine.timing = TimingModel::Linear {
+                prefill_tps: 1e9,
+                decode_base_ms: 0.0,
+                decode_per_req_ms: 0.0,
+            };
+            cfg.zmq_step_ms = step_ms;
+            let mut rank = RawRank::start(cfg, index).await;
+            let engine = find_rank_engine(&format!("zmq:{index}")).await;
+
+            for round in 0..rounds {
+                let id = format!("race-{index}-{round}");
+                let sentinel = format!("sent-{index}-{round}");
+                let mut seen = Vec::new();
+                match round % 3 {
+                    0 => {
+                        rank.add(&id, &prompt, 1).await;
+                        seen.push(rank.recv_batch().await);
+                        rank.abort(&[&id]).await;
+                    }
+                    1 => {
+                        rank.add(&id, &prompt, 2).await;
+                        rank.abort(&[&id]).await;
+                    }
+                    _ => {
+                        rank.add(&id, &prompt, 2).await;
+                        seen.push(rank.recv_batch().await);
+                        rank.abort(&[&id]).await;
+                    }
+                }
+                seen.extend(rank.finish_sentinel(&sentinel, &prompt).await);
+
+                let mut terminals = Vec::new();
+                let mut finished_mentions = 0usize;
+                let mut sentinel_started = false;
+                for batch in &seen {
+                    let has_sentinel = batch
+                        .outputs
+                        .iter()
+                        .any(|o| o.request_id.as_str() == sentinel);
+                    if has_sentinel {
+                        sentinel_started = true;
+                    }
+                    let mut batch_has_terminal = false;
+                    for output in &batch.outputs {
+                        let rid = output.request_id.as_str();
+                        assert!(
+                            rid == id || rid == sentinel,
+                            "round {round} (step={step_ms}): stray output from another round: {:?}",
+                            batch.outputs
+                        );
+                        if rid == id {
+                            assert!(
+                                !sentinel_started,
+                                "round {round} (step={step_ms}): late output after sentinel: {:?}",
+                                batch.outputs
+                            );
+                            if let Some(reason) = output.finish_reason {
+                                terminals.push(reason);
+                                batch_has_terminal = true;
+                            }
+                        }
+                    }
+                    let mut fin_count = 0usize;
+                    for finished in &batch.finished_request_ids {
+                        let rid = finished.as_str();
+                        assert!(
+                            rid == id || rid == sentinel,
+                            "round {round} (step={step_ms}): stray finished_requests from another round: {:?}",
+                            batch.finished_request_ids
+                        );
+                        if rid == id {
+                            fin_count += 1;
+                        }
+                    }
+                    if fin_count > 0 {
+                        assert!(
+                            !sentinel_started,
+                            "round {round} (step={step_ms}): late finished_requests after sentinel: {:?}",
+                            batch.finished_request_ids
+                        );
+                        assert!(
+                            batch_has_terminal,
+                            "round {round} (step={step_ms}): finished_requests without terminal output: {:?}",
+                            batch.finished_request_ids
+                        );
+                        finished_mentions += fin_count;
+                    }
+                }
+                assert!(
+                    terminals.is_empty() || terminals == [EngineCoreFinishReason::Length],
+                    "round {round} (step={step_ms}): unexpected terminals {terminals:?}"
+                );
+                assert_eq!(
+                    finished_mentions,
+                    terminals.len(),
+                    "round {round} (step={step_ms}): mismatched finished_requests count"
+                );
+            }
+            wait_engine_idle(&engine).await;
+            let final_id = format!("final-{index}");
+            let final_seen = rank.finish_sentinel(&final_id, &prompt).await;
+            assert_only_id(&final_seen, &final_id, "final race drain");
+            assert!(
+                rank.batches.try_recv().is_err(),
+                "no trailing batch after final sentinel drain"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn frontend_abort_after_delayed_submit_drains_paused_engine_silently() {
+        let index = 4_360;
+        let mut cfg = linear_cfg(false, 5.0);
+        cfg.zmq_add_delay_ms = 30;
+        let mut rank = RawRank::start(cfg, index).await;
+        let engine = find_rank_engine(&format!("zmq:{index}")).await;
+        let prompt: Vec<u32> = (1..=16).collect();
+
+        engine.pause();
+        rank.add("delayed-submitted", &prompt, 4).await;
+        wait_in_flight(&engine, 1).await;
+
+        rank.abort(&["delayed-submitted"]).await;
+        wait_engine_idle(&engine).await;
+        engine.resume();
+
+        let seen = rank.finish_sentinel("sentinel-delayed-sub", &prompt).await;
+        assert_only_id(&seen, "sentinel-delayed-sub", "post-delay abort");
+    }
+
+    #[tokio::test]
+    async fn frontend_abort_in_lockstep_group_drops_work_and_parks_with_wave_complete() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client = lockstep_pair(&dir, 4_361, 40, 0).await;
+        let engine = find_rank_engine("zmq:4361").await;
+
+        engine.pause();
+        let stream = client
+            .submit(EngineCoreRequest {
+                request_id: "lockstep-abort".to_string(),
+                prompt_token_ids: Some(vec![1, 2, 3]),
+                data_parallel_rank: Some(4_361),
+                ..Default::default()
+            })
+            .await
+            .expect("submit");
+        wait_in_flight(&engine, 1).await;
+
+        drop(stream);
+        wait_engine_idle(&engine).await;
+        engine.resume();
+
+        for name in ["zmq:4361", "zmq:4362"] {
+            assert_eq!(
+                at_rest(name, 1).await,
+                (1, 1, 2),
+                "{name} parked after abort"
+            );
+        }
+        assert_eq!(
+            rank_output_counts("zmq:4361").expect("counts").read(),
+            (0, 0),
+            "aborted lockstep request pushed no output batch"
+        );
+        for index in [4_361, 4_362] {
+            client
+                .call_utility(
+                    &EngineId::from_engine_index(index),
+                    "reset_prefix_cache",
+                    Vec::new(),
+                    Duration::from_secs(5),
+                )
+                .await
+                .expect("utility reply arrives after WaveComplete");
+        }
+
+        assert_eq!(prompt(&client, "after-lockstep-abort", 4_361).await, 4);
+        for name in ["zmq:4361", "zmq:4362"] {
+            assert_eq!(
+                at_rest(name, 2).await,
+                (2, 2, 4),
+                "{name} served and parked after follow-up prompt"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn frontend_abort_drops_queued_short_circuit_prefill_and_script_error_under_step_ms() {
+        let prompt: Vec<u32> = (1..=16).collect();
+
+        let pf_index = 4_363;
+        let pf_name = format!("zmq:{pf_index}");
+        let mut pf_cfg = test_config();
+        pf_cfg.realistic = false;
+        pf_cfg.role = Some(Role::Prefill);
+        pf_cfg.zmq_step_ms = 120;
+        let mut pf_rank = RawRank::start(pf_cfg, pf_index).await;
+        stated_load::replace(&pf_name, Some(serde_json::json!({"token_usage": 0.5})))
+            .expect("statement")
+            .expect("rank known");
+        pf_rank.add("pf-abort", &prompt, 1).await;
+        pf_rank.abort(&["pf-abort"]).await;
+        let seen = pf_rank.finish_sentinel("pf-sentinel", &prompt).await;
+        assert_only_id(&seen, "pf-sentinel", "short-circuit prefill abort");
+        assert_eq!(
+            seen[0].load.expect("stated load").num_running,
+            1,
+            "aborted short-circuit prefill left OpenRequests"
+        );
+
+        let pf_retry_index = 4_368;
+        let pf_retry_name = format!("zmq:{pf_retry_index}");
+        let mut pf_retry_cfg = test_config();
+        pf_retry_cfg.realistic = false;
+        pf_retry_cfg.role = Some(Role::Prefill);
+        pf_retry_cfg.zmq_step_ms = 120;
+        let mut pf_retry_rank = RawRank::start(pf_retry_cfg, pf_retry_index).await;
+        stated_load::replace(
+            &pf_retry_name,
+            Some(serde_json::json!({"token_usage": 0.5})),
+        )
+        .expect("statement")
+        .expect("rank known");
+        pf_retry_rank.add("pf-retry", &prompt, 1).await;
+        pf_retry_rank.abort(&["pf-retry"]).await;
+        let retried = pf_retry_rank.finish_sentinel("pf-retry", &prompt).await;
+        assert_only_id(&retried, "pf-retry", "same-id retry after abort");
+        assert_eq!(
+            retried[0].load.expect("stated load").num_running,
+            1,
+            "prior abort must not erase same-id retry from OpenRequests"
+        );
+        let after_retry = pf_retry_rank
+            .finish_sentinel("pf-after-retry", &prompt)
+            .await;
+        let mut extra_retry_stops = 0usize;
+        for batch in &after_retry {
+            let mut batch_stops = Vec::new();
+            for output in &batch.outputs {
+                assert_eq!(output.finish_reason, Some(EngineCoreFinishReason::Stop));
+                match output.request_id.as_str() {
+                    "pf-after-retry" => batch_stops.push("pf-after-retry"),
+                    "pf-retry" => {
+                        extra_retry_stops += 1;
+                        batch_stops.push("pf-retry");
+                    }
+                    other => panic!("unexpected output after pf-retry: {other:?}"),
+                }
+            }
+            batch_stops.sort_unstable();
+            let mut finished: Vec<&str> = batch
+                .finished_request_ids
+                .iter()
+                .map(|f| f.as_str())
+                .collect();
+            finished.sort_unstable();
+            assert_eq!(
+                finished, batch_stops,
+                "finished_request_ids must match Stop outputs in each batch"
+            );
+        }
+        assert!(
+            extra_retry_stops <= 1,
+            "at most one extra Stop if first pf-retry beat abort before retry: {extra_retry_stops}"
+        );
+
+        let err_index = 4_364;
+        let err_name = format!("zmq:{err_index}");
+        let mut err_cfg = test_config();
+        err_cfg.realistic = false;
+        err_cfg.zmq_step_ms = 120;
+        let mut err_rank = RawRank::start(err_cfg, err_index).await;
+        stated_load::replace(&err_name, Some(serde_json::json!({"token_usage": 0.5})))
+            .expect("statement")
+            .expect("rank known");
+        let unencodable = || {
+            Answer::parse(&serde_json::json!({
+                "output_text": "needs tokenizer",
+                "finish_reason": "stop",
+            }))
+            .expect("script")
+        };
+        script::enqueue(&err_name, vec![unencodable()]).expect("rank");
+        err_rank.add("err-abort", &prompt, 1).await;
+        err_rank.abort(&["err-abort"]).await;
+        let seen = err_rank.finish_sentinel("err-sentinel", &prompt).await;
+        assert_only_id(&seen, "err-sentinel", "script error abort");
+        assert_eq!(
+            seen[0].load.expect("stated load").num_running,
+            1,
+            "aborted script error left OpenRequests"
+        );
+
+        let err_kept_index = 4_367;
+        let err_kept_name = format!("zmq:{err_kept_index}");
+        let mut err_kept_cfg = test_config();
+        err_kept_cfg.realistic = false;
+        err_kept_cfg.zmq_add_delay_ms = 20;
+        err_kept_cfg.zmq_step_ms = 120;
+        let mut err_kept_rank = RawRank::start(err_kept_cfg, err_kept_index).await;
+        stated_load::replace(
+            &err_kept_name,
+            Some(serde_json::json!({"token_usage": 0.5})),
+        )
+        .expect("statement")
+        .expect("rank known");
+        script::enqueue(&err_kept_name, vec![unencodable()]).expect("rank");
+        err_kept_rank.add("err-kept", &prompt, 1).await;
+        let kept = err_kept_rank.recv_batch().await;
+        assert_eq!(kept.outputs.len(), 1);
+        assert_eq!(kept.outputs[0].request_id.as_str(), "err-kept");
+        assert_eq!(
+            kept.outputs[0].finish_reason,
+            Some(EngineCoreFinishReason::Error)
+        );
+        assert_eq!(
+            kept.load.expect("stated load").num_running,
+            1,
+            "unaborted script error counts as open on its Error terminal"
+        );
+    }
+
+    #[tokio::test]
+    async fn canned_rank_counts_delayed_scripted_and_canned_requests_as_open_once_landed() {
+        let index = 4_365;
+        let name = format!("zmq:{index}");
+        let prompt: Vec<u32> = (1..=16).collect();
+        let mut cfg = test_config();
+        cfg.realistic = false;
+        cfg.zmq_add_delay_ms = 20;
+        let mut rank = RawRank::start(cfg, index).await;
+        stated_load::replace(&name, Some(serde_json::json!({"token_usage": 0.25})))
+            .expect("statement")
+            .expect("rank known");
+
+        let scripted = Answer::parse(&serde_json::json!({
+            "output_ids": [31],
+            "output_text": "",
+            "finish_reason": "stop",
+        }))
+        .expect("script");
+        script::enqueue(&name, vec![scripted]).expect("rank");
+        let scr_seen = rank.finish_sentinel("delayed-scr", &prompt).await;
+        assert_only_id(&scr_seen, "delayed-scr", "delayed scripted");
+        assert_eq!(
+            scr_seen[0].load.expect("stated load").num_running,
+            1,
+            "delayed scripted answer counts as open once landed"
+        );
+
+        let can_seen = rank.finish_sentinel("delayed-can", &prompt).await;
+        assert_only_id(&can_seen, "delayed-can", "delayed canned");
+        assert!(
+            !can_seen.is_empty()
+                && can_seen
+                    .iter()
+                    .all(|b| b.load.expect("stated load").num_running == 1),
+            "delayed canned request counts as open on every output once landed"
+        );
+
+        let err_index = 4_366;
+        let err_name = format!("zmq:{err_index}");
+        let mut err_cfg = test_config();
+        err_cfg.realistic = false;
+        err_cfg.zmq_add_delay_ms = 60_000;
+        let mut err_rank = RawRank::start(err_cfg, err_index).await;
+        stated_load::replace(&err_name, Some(serde_json::json!({"token_usage": 0.25})))
+            .expect("statement")
+            .expect("rank known");
+        let unencodable = Answer::parse(&serde_json::json!({
+            "output_text": "needs tokenizer",
+            "finish_reason": "stop",
+        }))
+        .expect("script");
+        script::enqueue(&err_name, vec![unencodable]).expect("rank");
+        err_rank.add("delayed-err", &prompt, 1).await;
+        let err_batch = err_rank.recv_batch().await;
+        assert_eq!(err_batch.outputs.len(), 1);
+        assert_eq!(err_batch.outputs[0].request_id.as_str(), "delayed-err");
+        assert_eq!(
+            err_batch.outputs[0].finish_reason,
+            Some(EngineCoreFinishReason::Error)
+        );
+        assert_eq!(
+            err_batch.load.expect("stated load").num_running,
+            0,
+            "unstepped script error going out ahead of add_delay has not landed yet"
+        );
+    }
+
+    #[test]
+    fn writer_gate_drops_late_batches_after_frontend_abort_and_closes_open_requests() {
+        let open = OpenRequests::of(true);
+        let (control_tx, control_rx) = mpsc::unbounded_channel();
+        let mut gate = OutputGate::new(control_rx, None, open.clone());
+        let now = Instant::now();
+        let _ = control_tx.send(Control::Admit {
+            seq: 1,
+            request_id: "late".into(),
+            lands: Some(now),
+        });
+        let _ = control_tx.send(Control::Abort {
+            request_id: "late".into(),
+        });
+        assert!(gate
+            .accept(
+                OutMsg::Forwarded {
+                    seq: 1,
+                    message: EngineCoreOutputs::RequestBatch(batch("late", vec![1], None, None)),
+                },
+                None,
+            )
+            .is_none());
+        assert_eq!(open.count(), 0);
+        assert!(gate
+            .accept(
+                OutMsg::Forwarded {
+                    seq: 1,
+                    message: terminal_batch(0, "late".into(), EngineCoreFinishReason::Length),
+                },
+                None,
+            )
+            .is_none());
+
+        let _ = control_tx.send(Control::Admit {
+            seq: 2,
+            request_id: "done".into(),
+            lands: Some(now),
+        });
+        assert!(gate
+            .accept(
+                OutMsg::Forwarded {
+                    seq: 2,
+                    message: terminal_batch(0, "done".into(), EngineCoreFinishReason::Length),
+                },
+                None,
+            )
+            .is_some());
+        assert!(gate
+            .accept(
+                OutMsg::Forwarded {
+                    seq: 2,
+                    message: terminal_batch(0, "done".into(), EngineCoreFinishReason::Abort),
+                },
+                None,
+            )
+            .is_none());
+        open.end([&"done".to_string()]);
+
+        // Add(x) -> Abort(x) -> Add(x) queued before drain keeps the retry's OpenRequests entry
+        // intact, and a stale Land from the aborted sequence is ignored.
+        let _ = control_tx.send(Control::Admit {
+            seq: 3,
+            request_id: "retry".into(),
+            lands: None,
+        });
+        let _ = control_tx.send(Control::Abort {
+            request_id: "retry".into(),
+        });
+        let _ = control_tx.send(Control::Admit {
+            seq: 4,
+            request_id: "retry".into(),
+            lands: None,
+        });
+        let _ = control_tx.send(Control::Land { seq: 3, at: now });
+        assert!(
+            gate.accept(
+                OutMsg::Forwarded {
+                    seq: 3,
+                    message: terminal_batch(0, "retry".into(), EngineCoreFinishReason::Stop),
+                },
+                None,
+            )
+            .is_none(),
+            "stale terminal from aborted seq 3 is dropped while retry seq 4 is live"
+        );
+        assert!(gate
+            .accept(
+                OutMsg::Forwarded {
+                    seq: 4,
+                    message: EngineCoreOutputs::RequestBatch(batch("retry", vec![5], None, None)),
+                },
+                None,
+            )
+            .is_some());
+        assert_eq!(open.count(), 0, "stale Land from aborted seq 3 ignored");
+        let _ = control_tx.send(Control::Land { seq: 4, at: now });
+        assert!(gate
+            .accept(
+                OutMsg::Forwarded {
+                    seq: 4,
+                    message: terminal_batch(0, "retry".into(), EngineCoreFinishReason::Stop),
+                },
+                None,
+            )
+            .is_some());
+        assert_eq!(open.count(), 1, "retry landed and stayed in OpenRequests");
+        assert!(
+            gate.live.by_seq.is_empty() && gate.live.by_id.is_empty(),
+            "retry seq 4 retired on its terminal"
+        );
+
+        // Manually stepped same-id retry: abort precedes delivery, so take_step emits exactly one
+        // Stop terminal with open count 1 and leaves the queue and live maps empty.
+        let stepped_open = OpenRequests::of(true);
+        let (step_tx, step_rx) = mpsc::unbounded_channel();
+        let mut stepped = OutputGate::new(
+            step_rx,
+            Some(Duration::from_millis(10)),
+            stepped_open.clone(),
+        );
+        let _ = step_tx.send(Control::Admit {
+            seq: 1,
+            request_id: "pf-retry".into(),
+            lands: Some(now),
+        });
+        assert!(stepped
+            .accept(
+                OutMsg::Forwarded {
+                    seq: 1,
+                    message: terminal_batch(0, "pf-retry".into(), EngineCoreFinishReason::Stop),
+                },
+                None,
+            )
+            .is_none());
+        let _ = step_tx.send(Control::Abort {
+            request_id: "pf-retry".into(),
+        });
+        let _ = step_tx.send(Control::Admit {
+            seq: 2,
+            request_id: "pf-retry".into(),
+            lands: Some(now),
+        });
+        assert!(stepped
+            .accept(
+                OutMsg::Forwarded {
+                    seq: 2,
+                    message: terminal_batch(0, "pf-retry".into(), EngineCoreFinishReason::Stop),
+                },
+                None,
+            )
+            .is_none());
+        assert!(stepped
+            .accept(
+                OutMsg::Forwarded {
+                    seq: 1,
+                    message: terminal_batch(0, "pf-retry".into(), EngineCoreFinishReason::Stop),
+                },
+                None,
+            )
+            .is_none());
+        let count_on_step = std::cell::Cell::new(0usize);
+        let (first, _) = stepped
+            .take_step(&|msg| {
+                count_on_step.set(stepped_open.count());
+                if let Some(done) = msg
+                    .as_request_batch()
+                    .and_then(|b| b.finished_requests.as_ref())
+                {
+                    stepped_open.end(done);
+                }
+            })
+            .expect("retry produces one stepped terminal");
+        let first_batch = first.as_request_batch().expect("request batch");
+        assert_eq!(requests(first_batch), ["pf-retry"]);
+        assert_eq!(
+            first_batch.outputs[0].finish_reason,
+            Some(EngineCoreFinishReason::Stop)
+        );
+        assert_eq!(count_on_step.get(), 1, "retry counted as open on its step");
+        assert_eq!(stepped_open.count(), 0);
+        assert!(stepped.take_step(&|_| {}).is_none(), "no second terminal");
+        assert!(stepped.live.by_seq.is_empty() && stepped.live.by_id.is_empty());
+    }
+
+    #[test]
+    fn writer_gate_retires_finished_requests_in_stepped_and_unstepped_modes() {
+        let noop = |_: &mut EngineCoreOutputs| {};
+        let (step_tx, step_rx) = mpsc::unbounded_channel();
+        let mut stepped = OutputGate::new(
+            step_rx,
+            Some(Duration::from_millis(10)),
+            OpenRequests::of(false),
+        );
+        for (seq, id) in [(1, "a"), (2, "b")] {
+            let _ = step_tx.send(Control::Admit {
+                seq,
+                request_id: id.into(),
+                lands: None,
+            });
+        }
+        let queued = [
+            (
+                1,
+                EngineCoreOutputs::RequestBatch(batch("a", vec![1], None, None)),
+            ),
+            (
+                1,
+                terminal_batch(0, "a".into(), EngineCoreFinishReason::Length),
+            ),
+            (
+                2,
+                EngineCoreOutputs::RequestBatch(batch("b", vec![2], None, None)),
+            ),
+            (
+                2,
+                EngineCoreOutputs::RequestBatch(batch("b", vec![3], None, None)),
+            ),
+            (
+                2,
+                terminal_batch(0, "b".into(), EngineCoreFinishReason::Length),
+            ),
+        ];
+        for (seq, message) in queued {
+            assert!(stepped
+                .accept(OutMsg::Forwarded { seq, message }, None)
+                .is_none());
+        }
+        assert!(stepped.take_step(&noop).is_some());
+        assert_eq!(
+            (stepped.live.by_seq.len(), stepped.live.by_id.len()),
+            (2, 2)
+        );
+        assert!(stepped.take_step(&noop).is_some());
+        assert_eq!(
+            (stepped.live.by_seq.len(), stepped.live.by_id.len()),
+            (1, 1)
+        );
+        assert!(!stepped.live.is_live(1));
+        assert!(stepped.take_step(&noop).is_some());
+        assert!(stepped.take_step(&noop).is_none());
+        assert!(
+            stepped.live.by_seq.is_empty() && stepped.live.by_id.is_empty(),
+            "stepped terminals retire both maps of LiveRequests"
+        );
+        for (seq, id) in [(1, "a"), (2, "b")] {
+            assert!(stepped
+                .accept(
+                    OutMsg::Forwarded {
+                        seq,
+                        message: EngineCoreOutputs::RequestBatch(batch(id, vec![9], None, None)),
+                    },
+                    None,
+                )
+                .is_none());
+        }
+        assert!(
+            !stepped.has_queued(),
+            "late batches after stepped finish are dropped"
+        );
+
+        let (unstep_tx, unstep_rx) = mpsc::unbounded_channel();
+        let mut unstepped = OutputGate::new(unstep_rx, None, OpenRequests::of(false));
+        let _ = unstep_tx.send(Control::Admit {
+            seq: 10,
+            request_id: "u".into(),
+            lands: None,
+        });
+        assert!(unstepped
+            .accept(
+                OutMsg::Forwarded {
+                    seq: 10,
+                    message: EngineCoreOutputs::RequestBatch(batch("u", vec![7], None, None)),
+                },
+                None,
+            )
+            .is_some());
+        assert_eq!(
+            (unstepped.live.by_seq.len(), unstepped.live.by_id.len()),
+            (1, 1)
+        );
+        assert!(unstepped
+            .accept(
+                OutMsg::Forwarded {
+                    seq: 10,
+                    message: terminal_batch(0, "u".into(), EngineCoreFinishReason::Length),
+                },
+                None,
+            )
+            .is_some());
+        assert!(
+            unstepped.live.by_seq.is_empty() && unstepped.live.by_id.is_empty(),
+            "unstepped terminal retires both maps of LiveRequests"
+        );
+        assert!(unstepped
+            .accept(
+                OutMsg::Forwarded {
+                    seq: 10,
+                    message: EngineCoreOutputs::RequestBatch(batch("u", vec![8], None, None)),
+                },
+                None,
+            )
+            .is_none());
+    }
+
+    #[test]
+    fn writer_gate_drains_control_lane_before_has_queued_and_take_step() {
+        let noop = |_: &mut EngineCoreOutputs| {};
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut gate =
+            OutputGate::new(rx, Some(Duration::from_millis(10)), OpenRequests::of(false));
+        let _ = tx.send(Control::Admit {
+            seq: 1,
+            request_id: "only".into(),
+            lands: None,
+        });
+        assert!(gate
+            .accept(
+                OutMsg::Forwarded {
+                    seq: 1,
+                    message: EngineCoreOutputs::RequestBatch(batch("only", vec![1], None, None)),
+                },
+                None,
+            )
+            .is_none());
+        let _ = tx.send(Control::Abort {
+            request_id: "only".into(),
+        });
+        assert!(
+            !gate.has_queued(),
+            "has_queued drains pending Abort from control_rx before checking StepQueue"
+        );
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut gate =
+            OutputGate::new(rx, Some(Duration::from_millis(10)), OpenRequests::of(false));
+        for (seq, id) in [(1, "drop"), (2, "keep")] {
+            let _ = tx.send(Control::Admit {
+                seq,
+                request_id: id.into(),
+                lands: None,
+            });
+            assert!(gate
+                .accept(
+                    OutMsg::Forwarded {
+                        seq,
+                        message: EngineCoreOutputs::RequestBatch(batch(
+                            id,
+                            vec![seq as u32],
+                            None,
+                            None
+                        )),
+                    },
+                    None,
+                )
+                .is_none());
+        }
+        let _ = tx.send(Control::Abort {
+            request_id: "drop".into(),
+        });
+        let (step, _) = gate
+            .take_step(&noop)
+            .expect("peer request still produces a step");
+        let batch_out = step.as_request_batch().expect("request batch");
+        assert_eq!(
+            requests(batch_out),
+            ["keep"],
+            "take_step drains pending Abort from control_rx before popping StepQueue"
+        );
+        assert!(gate.take_step(&noop).is_none());
+    }
+
+    #[tokio::test]
+    async fn delayed_handoff_prevents_submit_after_abort_and_aborts_if_already_submitted() {
+        let engine = Engine::spawn(EngineParams::default());
+        engine.pause();
+
+        let (hand_off, state) = EngineHandOff::pending(engine.clone());
+        hand_off.abort("never-submitted");
+        let mut called = false;
+        assert!(!EngineHandOff::try_submit(&state, || called = true));
+        assert!(!called);
+        assert_eq!(engine.in_flight(), 0);
+
+        let (hand_off, state) = EngineHandOff::pending(engine.clone());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        assert!(EngineHandOff::try_submit(&state, || {
+            engine.submit_salted(
+                NewRequest {
+                    request_id: "late-submit".into(),
+                    prompt_token_ids: vec![1, 2, 3],
+                    max_new: 4,
+                    choice: 0,
+                    events: tx,
+                },
+                None,
+            );
+        }));
+        wait_in_flight(&engine, 1).await;
+        hand_off.abort("late-submit");
+        wait_engine_idle(&engine).await;
     }
 
     #[tokio::test]

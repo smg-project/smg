@@ -1407,4 +1407,36 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn validate_manifest_accepts_deepseek_v41_without_grid_or_mrope() {
+        let binding = sample_binding();
+        let manifest = PreparedDecodeInput {
+            version: VERSION,
+            binding: Some(binding.clone()),
+            unpadded_ids: vec![1, 129_264, 129_264, 129_264, 129_264, 2],
+            padded_ids: vec![1, 1_000_001, 1_000_001, 1_000_001, 1_000_001, 2],
+            images: vec![ImageMetadata {
+                occurrence: 0,
+                full_identity: vec![7; 32],
+                pad_values: vec![1_000_001],
+                processor_fingerprint: None,
+                offsets: vec![Offset { start: 1, end: 4 }],
+                native_format: 1,
+                grid_thw: Vec::new(),
+                routing_label: None,
+                native_hash: 42,
+                modality: 1,
+                second_per_grid_ts: Vec::new(),
+            }],
+            mrope_positions: None,
+            mrope_delta: None,
+            token_types: None,
+            image_token_id: 129_264,
+            image_start_id: 0,
+            image_end_id: 0,
+            video_token_id: 0,
+        };
+        assert!(validate_manifest(&manifest, &binding, Limits::default()).is_ok());
+    }
 }

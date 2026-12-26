@@ -2,7 +2,7 @@ use std::{future::Future, sync::mpsc};
 
 use llm_tokenizer::{
     chat_template::{ChatTemplateContentFormat, ThinkingKeyName},
-    traits::RendererCapabilities,
+    traits::{RendererCapabilities, ToolCallArgumentsPolicies},
 };
 use openai_protocol::{
     chat::{ChatCompletionRequest, ChatMessage, MessageContent},
@@ -2350,6 +2350,9 @@ const NATIVE_CONTINUATION: RendererCapabilities = RendererCapabilities {
     thinking_mode_words: false,
     native_assistant_continuation: true,
     raw_tool_call_arguments: false,
+    tool_call_arguments_policies: ToolCallArgumentsPolicies::uniform(
+        ToolCallArgumentsPolicy::StrictJson,
+    ),
     leading_system_only: false,
     json_requires_separate_reasoning: false,
     json_requires_empty_assistant_prefix: false,
@@ -2360,6 +2363,9 @@ const RAW_ARGUMENTS: RendererCapabilities = RendererCapabilities {
     thinking_mode_words: false,
     native_assistant_continuation: false,
     raw_tool_call_arguments: true,
+    tool_call_arguments_policies: ToolCallArgumentsPolicies::uniform(
+        ToolCallArgumentsPolicy::StrictJson,
+    ),
     leading_system_only: false,
     json_requires_separate_reasoning: false,
     json_requires_empty_assistant_prefix: false,
@@ -2757,7 +2763,7 @@ fn arguments_text_in_history_reaches_the_template_as_the_engines_hand_it() {
                 "function": {"name": "apply_patch", "arguments": arguments}
             }]
         })];
-        process_tool_call_arguments(&mut messages);
+        process_tool_call_arguments(&mut messages, ToolCallArgumentsPolicy::StrictJson);
         messages[0]["tool_calls"][0]["function"]["arguments"].take()
     };
     let parsed = rendered(json!("{\"patch\": \"x\", \"at\": 1}"));
@@ -4416,7 +4422,7 @@ fn tool_call_arguments_are_parsed_in_any_field_order_and_of_an_assistant_alone()
         json!({"role": "assistant", "tool_calls": [call]}),
     ];
     messages.extend(untouched.iter().cloned());
-    process_tool_call_arguments(&mut messages);
+    process_tool_call_arguments(&mut messages, ToolCallArgumentsPolicy::StrictJson);
     for turn in &messages[..2] {
         assert_eq!(
             turn["tool_calls"][0]["function"]["arguments"],

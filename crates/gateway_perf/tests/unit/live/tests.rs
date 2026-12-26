@@ -29,6 +29,7 @@ fn summary_with(offered: f64, ttft_p99: f64, achieved: Option<f64>, failed: u64)
         "ok": 1_000 - failed,
         "failed": failed,
         "skipped": 0,
+        "unfinished": 0,
         "achieved_rps": achieved.unwrap_or(offered),
         "ttft_ms": {"p50": 1.0, "p99": ttft_p99},
         "e2e_ms": {"p50": 2.0, "p99": 10.0},
@@ -69,6 +70,7 @@ fn capacity_is_the_highest_holding_step_with_the_strict_reading_beside() {
     assert_eq!(cap.failing_steps_below_hold, [400.0]);
     assert!(!cap.at_ceiling);
     assert!(cap.rule.contains("highest offered step"));
+    assert!(cap.rule.contains("client summary counters readable"));
     assert!(cap.rule.contains("script counters clean"));
     assert!(capacity(vec![step(200.0, 5.0, None, 0), step(400.0, 5.0, None, 0)]).at_ceiling);
     assert_eq!(capacity(vec![step(100.0, 900.0, None, 0)]).hold, None);
@@ -120,6 +122,95 @@ fn a_request_the_drain_cut_off_counts_as_an_error() {
         cut.reasons[0].starts_with("errors 1/1000 > "),
         "{:?}",
         cut.reasons
+    );
+
+    let skipped_summary = json!({
+        "sent": 1_000,
+        "ok": 1_000,
+        "failed": 0,
+        "skipped": 1,
+        "unfinished": 0,
+        "achieved_rps": 400.0,
+        "ttft_ms": {"p50": 1.0, "p99": 5.0},
+        "e2e_ms": {"p50": 2.0, "p99": 10.0},
+    });
+    let skipped = judge_step(&skipped_summary, 0.5, 400.0, &slo(), clean_script());
+    assert!(!skipped.holds);
+    assert_eq!(skipped.failed, 1);
+    assert_eq!(skipped.reasons.len(), 1, "{:?}", skipped.reasons);
+    assert!(
+        skipped.reasons[0].starts_with("errors 1/1000 > "),
+        "{:?}",
+        skipped.reasons
+    );
+}
+
+#[test]
+fn a_summary_with_unreadable_request_counters_keeps_a_step_from_holding() {
+    let healthy = json!({
+        "sent": 1_000,
+        "ok": 1_000,
+        "failed": 0,
+        "skipped": 0,
+        "unfinished": 0,
+        "achieved_rps": 400.0,
+        "ttft_ms": {"p50": 1.0, "p99": 5.0},
+        "e2e_ms": {"p50": 2.0, "p99": 10.0},
+    });
+    let good = judge_step(&healthy, 0.5, 400.0, &slo(), clean_script());
+    assert!(good.holds, "{:?}", good.reasons);
+    assert!(good.reasons.is_empty(), "{:?}", good.reasons);
+    assert_eq!((good.sent, good.ok, good.failed), (1_000, 1_000, 0));
+    assert!((good.cpu_ms_per_request.unwrap() - 0.5).abs() < 1e-12);
+
+    let mut without_failed = healthy.clone();
+    without_failed.as_object_mut().unwrap().remove("failed");
+    let missing_failed = judge_step(&without_failed, 0.5, 400.0, &slo(), clean_script());
+    assert!(
+        !missing_failed.holds,
+        "holds={} reasons={:?}",
+        missing_failed.holds, missing_failed.reasons
+    );
+    assert_eq!(
+        missing_failed.reasons,
+        ["client summary counters unreadable (failed)"]
+    );
+    assert_eq!(
+        (
+            missing_failed.sent,
+            missing_failed.ok,
+            missing_failed.failed
+        ),
+        (1_000, 1_000, 0)
+    );
+
+    let mut without_sent = healthy.clone();
+    let obj = without_sent.as_object_mut().unwrap();
+    obj.remove("sent");
+    obj.insert("failed".to_string(), json!(5));
+    let missing_sent = judge_step(&without_sent, 0.5, 400.0, &slo(), clean_script());
+    assert!(
+        !missing_sent.holds,
+        "holds={} reasons={:?}",
+        missing_sent.holds, missing_sent.reasons
+    );
+    assert_eq!(
+        missing_sent.reasons,
+        ["client summary counters unreadable (sent)"]
+    );
+    assert_eq!(
+        (missing_sent.sent, missing_sent.ok, missing_sent.failed),
+        (0, 1_000, 5)
+    );
+    assert_eq!(missing_sent.cpu_ms_per_request, None);
+
+    let mut bad_skipped = healthy;
+    bad_skipped["skipped"] = json!("0");
+    let string_skipped = judge_step(&bad_skipped, 0.5, 400.0, &slo(), clean_script());
+    assert!(!string_skipped.holds);
+    assert_eq!(
+        string_skipped.reasons,
+        ["client summary counters unreadable (skipped)"]
     );
 }
 
@@ -264,12 +355,12 @@ fn script_delta_subtracts_startup_baseline_and_keeps_unreadable_or_reset_invalid
 fn live_exit_code_is_two_on_any_script_miss_or_unreadable_counter_and_zero_on_clean_slo_failures() {
     let clean_ramp = capacity(vec![step(200.0, 5.0, None, 0), step(400.0, 500.0, None, 1)]);
     assert_eq!(live_exit_code(&[("pr", clean_ramp.clone())]), 0);
-    assert!(script_warnings("stream", &[("pr", clean_ramp.clone())]).is_empty());
+    assert!(step_warnings("stream", &[("pr", clean_ramp.clone())]).is_empty());
 
     let cap_hold_miss = capacity(vec![step_with(200.0, 5.0, 0, counts(998, 2, 0, Some(0)))]);
     assert_eq!(live_exit_code(&[("pr", cap_hold_miss.clone())]), 2);
     assert_eq!(
-        script_warnings("stream", &[("pr", cap_hold_miss)]),
+        step_warnings("stream", &[("pr", cap_hold_miss)]),
         ["pr/stream/rate-200: 2 script misses (answers served by the engine simulator)"]
     );
 
@@ -285,7 +376,7 @@ fn live_exit_code_is_two_on_any_script_miss_or_unreadable_counter_and_zero_on_cl
     ]);
     assert_eq!(live_exit_code(&[("pr", cap_unreadable.clone())]), 2);
     assert_eq!(
-        script_warnings("chat", &[("pr", cap_unreadable.clone())]),
+        step_warnings("chat", &[("pr", cap_unreadable.clone())]),
         ["pr/chat/rate-400: 1 script counters unreadable (misses unknown)"]
     );
 
@@ -300,6 +391,47 @@ fn live_exit_code_is_two_on_any_script_miss_or_unreadable_counter_and_zero_on_cl
     assert_eq!(
         live_exit_code(&[("base", clean_ramp.clone()), ("pr", clean_ramp)]),
         0
+    );
+}
+
+#[test]
+fn live_exit_code_and_step_warnings_flag_unreadable_client_summary_counters() {
+    let mut bad_summary = summary_with(400.0, 5.0, None, 0);
+    bad_summary.as_object_mut().unwrap().remove("failed");
+    let bad_step = judge_step(&bad_summary, 0.5, 400.0, &slo(), clean_script());
+    assert_eq!(bad_step.unreadable_summary_counters, ["failed"]);
+
+    let clean_ramp = capacity(vec![step(200.0, 5.0, None, 0), step(400.0, 500.0, None, 1)]);
+    assert_eq!(live_exit_code(&[("pr", clean_ramp.clone())]), 0);
+    assert!(step_warnings("chat", &[("pr", clean_ramp.clone())]).is_empty());
+
+    let unreadable_ramp = capacity(vec![step(200.0, 5.0, None, 0), bad_step]);
+    assert_eq!(live_exit_code(&[("pr", unreadable_ramp.clone())]), 2);
+    assert_eq!(
+        step_warnings("chat", &[("pr", unreadable_ramp.clone())]),
+        ["pr/chat/rate-400: client summary counters unreadable (failed)"]
+    );
+    assert_eq!(
+        live_exit_code(&[
+            ("base", clean_ramp.clone()),
+            ("pr", unreadable_ramp.clone())
+        ]),
+        2
+    );
+    assert_eq!(
+        live_exit_code(&[("base", unreadable_ramp), ("pr", clean_ramp)]),
+        2
+    );
+
+    let both_step = judge_step(&bad_summary, 0.5, 400.0, &slo(), counts(995, 5, 0, Some(0)));
+    let both_ramp = capacity(vec![both_step]);
+    assert_eq!(live_exit_code(&[("pr", both_ramp.clone())]), 2);
+    assert_eq!(
+        step_warnings("chat", &[("pr", both_ramp)]),
+        [
+            "pr/chat/rate-400: client summary counters unreadable (failed)",
+            "pr/chat/rate-400: 5 script misses (answers served by the engine simulator)",
+        ]
     );
 }
 
@@ -387,6 +519,114 @@ fn finish_live_writes_reports_appends_summary_and_returns_status() {
         fs::read_to_string(&summary_path).unwrap(),
         format!("prior\n{sum_md}")
     );
+}
+
+#[test]
+fn finish_live_exits_two_and_warns_on_unreadable_client_summary_counters() {
+    use std::collections::BTreeMap;
+
+    use crate::bed::BedConfig;
+
+    let spec = path_named("chat").unwrap();
+    let ramp = Ramp {
+        rates: vec![200.0, 400.0],
+        step_seconds: 20,
+        step_warmup: 3,
+        slo: slo(),
+    };
+    let make_settings = |out: &Path| {
+        let cfg = BedConfig::new(Path::new("/bed.sh"), Path::new("/m"), Path::new("/l"), "/t");
+        Settings::new(out, cfg, BTreeMap::new(), Vec::new())
+    };
+
+    let mut bad_summary = summary_with(400.0, 5.0, None, 0);
+    let obj = bad_summary.as_object_mut().unwrap();
+    obj.remove("failed");
+    obj.remove("unfinished");
+    let bad_step = judge_step(&bad_summary, 0.5, 400.0, &slo(), clean_script());
+    let healthy_step = step(200.0, 5.0, None, 0);
+
+    let bad_dir = tempfile::tempdir().unwrap();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let rc = finish_live_with(
+        &make_settings(bad_dir.path()),
+        spec,
+        &ramp,
+        vec![("pr", vec![healthy_step.clone(), bad_step.clone()])],
+        None,
+        |line| out.push(line.to_string()),
+        |line| err.push(line.to_string()),
+    )
+    .unwrap();
+    assert_eq!(rc, 2);
+    assert!(
+        out.iter().any(|l| {
+            l == "WARNINGS:\n  pr/chat/rate-400: client summary counters unreadable (failed, unfinished)"
+        }),
+        "{out:?}"
+    );
+    assert_eq!(
+        err,
+        ["gateway-perf: 1 step warning(s); the run did not measure what it should"]
+    );
+    let json_doc: Value =
+        serde_json::from_str(&fs::read_to_string(bad_dir.path().join("live.json")).unwrap())
+            .unwrap();
+    assert!(
+        json_doc["sides"]["pr"]["steps"][0]
+            .as_object()
+            .unwrap()
+            .get("unreadable_summary_counters")
+            .is_none(),
+        "healthy step must omit unreadable_summary_counters: {}",
+        json_doc["sides"]["pr"]["steps"][0]
+    );
+    assert_eq!(
+        json_doc["sides"]["pr"]["steps"][1]["unreadable_summary_counters"],
+        json!(["failed", "unfinished"])
+    );
+    let decoded_bad: Step =
+        serde_json::from_value(json_doc["sides"]["pr"]["steps"][1].clone()).unwrap();
+    assert_eq!(
+        decoded_bad.unreadable_summary_counters,
+        ["failed", "unfinished"]
+    );
+    let decoded_healthy: Step =
+        serde_json::from_value(json_doc["sides"]["pr"]["steps"][0].clone()).unwrap();
+    assert!(decoded_healthy.unreadable_summary_counters.is_empty());
+
+    let slo_dir = tempfile::tempdir().unwrap();
+    let mut slo_out = Vec::new();
+    let mut slo_err = Vec::new();
+    let rc = finish_live_with(
+        &make_settings(slo_dir.path()),
+        spec,
+        &ramp,
+        vec![("pr", vec![healthy_step, step(400.0, 500.0, None, 0)])],
+        None,
+        |line| slo_out.push(line.to_string()),
+        |line| slo_err.push(line.to_string()),
+    )
+    .unwrap();
+    assert_eq!(rc, 0);
+    assert!(
+        !slo_out.iter().any(|l| l.starts_with("WARNINGS:")),
+        "{slo_out:?}"
+    );
+    assert!(slo_err.is_empty(), "{slo_err:?}");
+    let slo_doc: Value =
+        serde_json::from_str(&fs::read_to_string(slo_dir.path().join("live.json")).unwrap())
+            .unwrap();
+    for s in slo_doc["sides"]["pr"]["steps"].as_array().unwrap() {
+        assert!(
+            s.as_object()
+                .unwrap()
+                .get("unreadable_summary_counters")
+                .is_none(),
+            "readable step must omit unreadable_summary_counters: {s}"
+        );
+    }
 }
 
 #[test]

@@ -223,10 +223,14 @@ or hub id>`.
 - **Some paths have a per-process band**: the `tools` path's allocation count can differ by
   a few calls per request between two processes of ONE binary (a hash order decided at
   start); a change there is one that moves every head cell out of the base cells' range.
-- **Warnings** at the end of a run (failed requests, script misses = answers served by the
-  engine simulator instead of the script, unreadable script counters, missing jemalloc
-  statistics) mean the cell did not measure what it should: the run exits 2 with its tables
-  on disk; read `cells.json` before using its row. `cpu`, `alloc`, `mem` and `bed smoke`
+- **Warnings** at the end of a run (failed requests, unreadable client summary counters, script
+  misses = answers served by the engine simulator instead of the script, unreadable script
+  counters, missing jemalloc statistics) mean the cell did not measure what it should: the run
+  exits 2 with its tables on disk; read `cells.json` before using its row. Every loaded cell,
+  soak window and `bed smoke` path requires the client's `summary.json` to state `sent`, `ok`,
+  `failed`, `skipped` and `unfinished` as unsigned integers: any missing or non-unsigned-integer
+  counter is recorded as 0 but warns on the cell or soak record (and fails the `bed smoke` path).
+  `cpu`, `alloc`, `mem` and `bed smoke`
   read the mock engines' script counters before and after their load and judge each worker's
   difference on its own (as `live` does), so a startup probe miss is not charged and in `bed
   smoke` one path's miss is not charged to the next; a worker unreadable at either point (or
@@ -268,8 +272,10 @@ absent there and the exact allocation counts carry the judgement; the artifact's
 
 ## The capacity rule of `perf-live`
 
-A step holds when TTFT p99, end-to-end p99 and the error rate are within the SLO flags and
-the achieved rate is within 95 % of the offered one. The capacity is the HIGHEST offered step
+A step holds when TTFT p99, end-to-end p99 and the error rate are within the SLO flags, the
+achieved rate is within 95 % of the offered one, and the client's `summary.json` states `sent`,
+`ok`, `failed`, `skipped` and `unfinished` as unsigned integers (any missing or
+non-unsigned-integer counter keeps the step from holding). The capacity is the HIGHEST offered step
 that holds; the strict reading (the last holding step before the first failing one) is printed
 beside it, with the failing steps below the hold named. Steps run on a fresh gateway each, so a
 step never inherits the previous step's queue. `live` reads the mock engines' script counters
@@ -279,8 +285,9 @@ a step with script misses (answers served by the engine simulator instead of the
 unreadable counters (including a worker answer without both `hits` and `misses` as unsigned
 integers), or a worker whose counters went down during the step (counted as unreadable, adding
 nothing to hits or misses) does not hold.
-When any step of any side has misses or unreadable counters, `live` writes `live.json` and
-`live.md` and exits 2, as `cpu`, `alloc` and `mem` do; SLO breaches on clean steps still exit 0.
+When any step of any side has script misses, unreadable script counters, or unreadable client
+summary counters, `live` writes `live.json` and `live.md` and exits 2, as `cpu`, `alloc` and
+`mem` do; SLO breaches on steps with readable summaries and clean script counters still exit 0.
 
 ## The crate
 

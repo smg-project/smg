@@ -244,6 +244,11 @@ pub trait VisionPreProcessor: Send + Sync {
         None
     }
 
+    /// Effective `(patch_size, downsample_ratio)` for startup geometry checks when applicable.
+    fn patch_downsample_geometry(&self) -> Option<(usize, usize)> {
+        None
+    }
+
     /// Get the model family name for identification.
     fn model_name(&self) -> &'static str;
 

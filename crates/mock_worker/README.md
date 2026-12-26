@@ -340,7 +340,17 @@ produced faster than the period waits its turn, one output per step), instead
 of one message per token;
 `GET /admin/zmq/zmq:<index>` reads what the rank pushed since it connected,
 the messages that carried request outputs and the outputs in them
-(cumulative; a reset does not clear them). A rank waits for the frontend to
+(cumulative; a reset does not clear them). A frontend `Abort` frame cancels
+each live request's forwarder, drops its outputs still waiting under
+`--zmq-step-ms`, ends it in a canned rank's open-request count, and — for a
+non-scripted realistic request — aborts it on the simulated engine at once
+(including while paused, or stopping submission during `--zmq-add-delay-ms`).
+Matching vLLM's `EngineCore.abort_requests`, a frontend abort publishes no
+`Abort` output and no `finished_requests` entry on the wire (and ignores
+unknown, already-finished, and repeated ids); a terminal that left before the
+abort stays the only one. Engine-decided aborts (an `Add` refused during
+shutdown, or an internal `Engine::abort`) still publish one `Abort` terminal
+output. A rank waits for the frontend to
 bind its handshake endpoint in three rounds of 30 s, each round it misses
 logged (a gateway binds the handshake of a worker it was started with at that
 worker's first health probe, up to one check interval after its own start),
@@ -514,7 +524,7 @@ experiments against it transfer to engines:
 | `--prefill-engine` | false | a gRPC prefill worker or ZMQ prefill rank runs each prompt on its engine as a request of no output, so the engine's prefix cache, its request records, its KV events and its load record see the prompt, and the prompt side's completion carries the engine's cached count once the prompt is prefilled (on ZMQ, one terminal output carrying `prefill_stats` and scheduling events); such a worker runs its engine's passes, so it takes `--worker-kv-tokens`, `--worker-pass-time-scale` and `--global-l3-blocks` as a generating worker does; `false` answers without the engine (below) |
 | `--kv-events-zmq-base-port` | off | ZMQ KV-event publishers on vLLM's or SGLang's wire; requires `--prefix-cache true`; alone uses stride-2 (`base+2i` PUB, `base+2i+1` ROUTER) (below) |
 | `--kv-events-zmq-replay-base-port` | off | paired with `--kv-events-zmq-base-port`, switches to contiguous DP layout (`pub_base+i` PUB, `replay_base+i` ROUTER) matching `engine_servicer` (below) |
-| `--kv-cache-groups` | `full_attention` | the KV cache groups a realistic engine publishes, `kind[:window],...`, one to eight of `full_attention`, `mla_attention`, `sink_full_attention`, `sliding_window:<tokens>`, `sliding_window_mla:<tokens>` and `mamba` (at most one of them one of the three main-attention kinds, at any index, and a model without one starts with a window kind; a window kind with its window, the others without): every group's events carry its index, kind and window, a window group stores the window tails and a Mamba group the state blocks ending at both prompt replay boundaries — resend at prompt length minus one and extension at prompt length, floored to the block (vLLM 0.35.0's default retention at the prompt's boundaries; the decode state that vLLM also caches for a Mamba group when a request is freed is not modeled) — a sparse store's `token_ids` on the vLLM wire spanning the step's prompt blocks and ending no later than the prompt's last full block (a chunk that does not finish prefill ends at its own last completed block; never carrying a block completed by the first output token; dense when every prompt block of the step is retained), and an eviction is published once per group, every group's in one batch from the mock's one pool where the engine's per-group pools may stagger them; one group only on the SGLang wire. On a request resumed after a preemption, a sparse store's span still ends no later than the prompt's last full block, where vLLM's would also cover the full blocks of the replayed output (all masked for a sparse group). The gRPC stream carries every group's events unfiltered (a servicer's relay forwards every group, a sparse group's store as its hashes; the gateway indexes the main group and keeps the other groups' blocks in a per-worker view that bounds its overlap the way the engine does), and the mock's own prefix hit and `cached_tokens` are the engine's fixed point over its groups (a window group's tail ending at the hit or its leading run, a Mamba group's rightmost state block, iterated until nothing moves) |
+| `--kv-cache-groups` | `full_attention` | the KV cache groups a realistic engine publishes, `kind[:window],...`, one to eight of `full_attention`, `mla_attention`, `sink_full_attention`, `sliding_window:<tokens>`, `sliding_window_mla:<tokens>` and `mamba` (at most one of them one of the three main-attention kinds, at any index, and a model without one starts with a window kind; a window kind with its window, the others without): every group's events carry its index, kind and window, a window group stores the window tails and a Mamba group the state blocks ending at both prompt replay boundaries — resend at prompt length minus one and extension at prompt length, floored to the block (vLLM 0.35.0's default retention at the prompt's boundaries; the decode state that vLLM also caches for a Mamba group when a request is freed is not modeled) — a sparse store's `token_ids` on the vLLM wire spanning the step's prompt blocks and ending no later than the prompt's last full block (a chunk that does not finish prefill ends at its own last completed block; never carrying a block completed by the first output token; dense when every prompt block of the step is retained), and an eviction is published once per group, every group's in one batch from the mock's one pool where the engine's per-group pools may stagger them; one group only on the SGLang wire. On a request resumed after a preemption, a sparse store's span still ends no later than the prompt's last full block, where vLLM's would also cover the full blocks of the replayed output (all masked for a sparse group). A full prompt block computed in prefill gains a sparse group's bit and store even when an earlier request already registered the block without that group; a block a group already holds (including any already-registered block in a main-attention group) gets no second store, where vLLM's non-deduplicating pool would emit a duplicate. When a request's computed blocks start with already-registered blocks, a sparse store's span begins at the first computed block and its parent is the block before it (none from block 0), matching vLLM's `cache_full_blocks` over the step's new full blocks. The gRPC stream carries every group's events unfiltered (a servicer's relay forwards every group, a sparse group's store as its hashes; the gateway indexes the main group and keeps the other groups' blocks in a per-worker view that bounds its overlap the way the engine does), and the mock's own prefix hit and `cached_tokens` are the engine's fixed point over its groups (a window group's tail ending at the hit or its leading run, a Mamba group's rightmost state block, iterated until nothing moves) |
 
 ```bash
 cargo run --release -p mock-worker -- \
@@ -622,13 +632,14 @@ compatibility and pre-bind KV-event sockets before registering or sending READY.
   from its parent and forwards a parentless store without block 0 unsalted),
   `group_idx`,
   `kv_cache_spec_kind` and, for a window group, `kv_cache_spec_sliding_window`;
-  one store per cache group of `--kv-cache-groups`, a sparse group's store
-  carrying the step's prompt full-block `token_ids` span (ending no later
-  than the prompt's last full block, including on a request resumed after
-  preemption where vLLM's span also covers full blocks of replayed output
-  that are masked for a sparse group) while its `block_hashes` name
-  only the blocks the group retains, as the engine's `cache_full_blocks`
-  writes a masked group), `BlockRemoved` (`type`,
+  one store per cache group of `--kv-cache-groups` (split when a sparse group
+  already holds a block in the middle of a run), a sparse group's store
+  carrying the run's prompt full-block `token_ids` span (ending at the last
+  stored block and no later than the prompt's last full block, including on a
+  request resumed after preemption where vLLM's span also covers full blocks of
+  replayed output that are masked for a sparse group) while its `block_hashes`
+  name only the retained blocks the group does not yet hold, as the engine's
+  `cache_full_blocks` writes a masked group), `BlockRemoved` (`type`,
   `block_hashes`, `medium`, `group_idx`), `AllBlocksCleared` (`type`). Block
   hashes are unsigned 64-bit integers (vLLM's int form of the same bits the
   gRPC stream carries signed).
@@ -754,7 +765,7 @@ carries its stats, the stated fields over its own counts, also after
 output states what stands as it goes out, on a rank that sends in steps as
 each step does. A canned rank counts a request as running from the moment
 its add reaches the rank (behind `--zmq-add-delay-ms`, if set) through its
-last output. A prefill rank answers as it reads the add, so its answer
+last output or frontend abort. A prefill rank answers as it reads the add, so its answer
 counts the request only where it goes out behind that delay. The gateway's
 ZMQ client zeroes a rank's running and waiting counts once none of its
 requests is open there, so a test reads those two while a request is still

@@ -19,7 +19,7 @@ use llm_tokenizer::{
         ChatTemplateContentFormat, ChatTemplateParams, IndexedMessageError, PreparedTools,
         TemplateFailure, TemplateRefusal, ThinkingKeyName,
     },
-    traits::{ChatTemplateOutput, Encoding, PromptEncoding, Tokenizer},
+    traits::{ChatTemplateOutput, Encoding, PromptEncoding, Tokenizer, ToolCallArgumentsPolicy},
     StopRules, StopSequenceConfig, StopSequenceDecoder,
 };
 use openai_protocol::{
@@ -683,11 +683,12 @@ pub(crate) async fn encode_prompt_blocking(
     }
 }
 
-/// Hand the template the tool-call arguments of the assistant turns in the
-/// shape the engines hand theirs: an object (what the Transformers docs ask
-/// of a tool-use template). The arguments' JSON text is parsed; an object is
-/// kept; absent arguments are an empty object.
-pub(crate) fn process_tool_call_arguments(messages: &mut [Value]) {
+/// Format assistant tool-call arguments for chat templates: JSON strings are parsed into objects
+/// and missing, null, or blank arguments become `{}` under both policies. Under
+/// [`ToolCallArgumentsPolicy::GlmObjectFallback`], other non-object values are wrapped as
+/// `{"arguments": value}` with a warning so GLM renderers always receive an object. Edits the
+/// template copy only.
+pub(crate) fn process_tool_call_arguments(messages: &mut [Value], policy: ToolCallArgumentsPolicy) {
     for msg in messages {
         // One walk of the turn's few fields finds its role and its tool
         // calls: a keyed lookup hashes its key, and most turns of a
@@ -710,16 +711,94 @@ pub(crate) fn process_tool_call_arguments(messages: &mut [Value]) {
             let Some(function) = call.get_mut("function").and_then(Value::as_object_mut) else {
                 continue;
             };
-            let arguments = match function.get("arguments") {
-                Some(Value::Object(_)) => continue,
-                Some(Value::String(text)) => {
-                    arguments_object(function.get("name").and_then(Value::as_str), text)
+            match policy {
+                ToolCallArgumentsPolicy::GlmObjectFallback => {
+                    let (mut tool, mut arguments) = ("", None);
+                    for (key, value) in function.iter_mut() {
+                        match key.as_str() {
+                            "name" => tool = value.as_str().unwrap_or(""),
+                            "arguments" => arguments = Some(value),
+                            _ => {}
+                        }
+                    }
+                    match arguments {
+                        Some(Value::Object(_)) => {}
+                        Some(arguments @ Value::String(_)) => {
+                            normalize_glm_tool_arguments(tool, arguments);
+                        }
+                        Some(arguments @ Value::Null) => *arguments = json!({}),
+                        Some(other) => {
+                            tracing::warn!(
+                                tool,
+                                "tool call arguments in history are not a JSON object; wrapped \
+                                 under arguments key"
+                            );
+                            *other = wrap_glm_tool_argument(other.take());
+                        }
+                        None => {
+                            function.insert("arguments".to_string(), json!({}));
+                        }
+                    }
                 }
-                _ => json!({}),
-            };
-            function.insert("arguments".to_string(), arguments);
+                ToolCallArgumentsPolicy::StrictJson => {
+                    let arguments = match function.get("arguments") {
+                        Some(Value::Object(_)) => continue,
+                        Some(Value::String(text)) => {
+                            arguments_object(function.get("name").and_then(Value::as_str), text)
+                        }
+                        _ => json!({}),
+                    };
+                    if let Some(existing) = function.get_mut("arguments") {
+                        *existing = arguments;
+                    } else {
+                        function.insert("arguments".to_string(), arguments);
+                    }
+                }
+            }
         }
     }
+}
+
+fn wrap_glm_tool_argument(value: Value) -> Value {
+    Value::Object(serde_json::Map::from_iter([(
+        "arguments".to_owned(),
+        value,
+    )]))
+}
+
+fn normalize_glm_tool_arguments(tool: &str, arguments: &mut Value) {
+    let Value::String(text) = arguments else {
+        return;
+    };
+    if text.trim().is_empty() {
+        *arguments = json!({});
+        return;
+    }
+    let starts_with_brace = text
+        .bytes()
+        .find(|byte| !matches!(byte, b' ' | b'\t' | b'\n' | b'\r'))
+        == Some(b'{');
+    let parsed = starts_with_brace.then(|| serde_json::from_str::<Value>(text));
+    *arguments = match parsed {
+        Some(Ok(object @ Value::Object(_))) => object,
+        Some(Err(error)) => {
+            tracing::warn!(
+                tool,
+                bytes = text.len(),
+                %error,
+                "tool call arguments in history are not valid JSON; wrapped under arguments key"
+            );
+            wrap_glm_tool_argument(Value::String(std::mem::take(text)))
+        }
+        None | Some(Ok(_)) => {
+            tracing::warn!(
+                tool,
+                bytes = text.len(),
+                "tool call arguments in history are not a JSON object; wrapped under arguments key"
+            );
+            wrap_glm_tool_argument(Value::String(std::mem::take(text)))
+        }
+    };
 }
 
 /// The object an `arguments` text holds, read as the engines read it: empty
@@ -2438,8 +2517,8 @@ fn prepare_chat_template(
     needs_tool_descriptions: &dyn Fn() -> bool,
     clamps_effort: &dyn Fn() -> bool,
 ) -> Result<PreparedChat, PromptError> {
-    let content_format =
-        tokenizer.chat_template_content_format_for_request(request.tools.is_some());
+    let has_tools = request.tools.is_some();
+    let content_format = tokenizer.chat_template_content_format_for_request(has_tools);
     let (mut messages, mut split_index_map) = process_content_format_keyed(
         &request.messages,
         content_format,
@@ -2449,10 +2528,11 @@ fn prepare_chat_template(
         message_index_map,
     )?;
     let capabilities = tokenizer.renderer_capabilities();
-    // The Transformers contract gives renderers parsed objects for history
-    // arguments. Some native renderers and Jinja templates read the raw string.
-    if !capabilities.raw_tool_call_arguments {
-        process_tool_call_arguments(&mut messages);
+    if let Some(policy) = capabilities
+        .tool_call_arguments_policies
+        .normalization(has_tools, capabilities.raw_tool_call_arguments)
+    {
+        process_tool_call_arguments(&mut messages, policy);
     }
 
     // Supply the empty description where the selected template requires one.
@@ -2743,3 +2823,7 @@ pub(crate) use tests::PERMIT_CASES;
 #[cfg(test)]
 #[path = "../../../../tests/unit/routers/grpc/utils/chat_utils/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/routers/grpc/utils/chat_utils/glm_history_tests.rs"]
+mod glm_history_tests;
