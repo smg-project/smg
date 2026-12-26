@@ -3440,7 +3440,7 @@ fn llava_next_oversized_pinpoint_refuses_without_large_allocation() {
 }
 
 #[test]
-fn llava_next_overview_reuse_canvas_oom_returns_reserve_refused() {
+fn llava_next_overview_reuse_buffer_oom_behavior_by_dtype() {
     use llm_multimodal::vision::{LlavaNextProcessor, TransformError};
 
     let _window = window();
@@ -3450,6 +3450,7 @@ fn llava_next_overview_reuse_canvas_oom_returns_reserve_refused() {
         image::Rgb([x as u8, y as u8, (x ^ y) as u8])
     }));
     let canvas_cap = buffer_pool::allocation_capacity(336 * 672 * 3);
+    let overview_cap = buffer_pool::allocation_capacity(336 * 336 * 3);
     let mut checked = 0usize;
     for dtype in [
         EncoderDtype::BFloat16,
@@ -3470,14 +3471,41 @@ fn llava_next_overview_reuse_canvas_oom_returns_reserve_refused() {
                 .join()
                 .expect("the call's thread")
         });
-        assert!(
-            matches!(
-                res,
-                Some(Err(TransformError::ReserveRefused(ref msg)))
-                    if msg.contains("cannot reserve LLaVA-NeXT canvas:")
-            ),
-            "{dtype}: expected ReserveRefused for canvas, got {res:?}"
-        );
+        if dtype == EncoderDtype::BFloat16 {
+            // The placed bfloat16 road writes overview tiles directly into the wire without
+            // allocating the padded 336x672 RGB canvas; refusing the overview buffer still fails.
+            assert!(
+                matches!(res, Some(Ok(_))),
+                "{dtype}: placed road must not allocate canvas_cap ({canvas_cap}), got {res:?}"
+            );
+            let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+            let ov_res = std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        let _refuse = common::counting_alloc::refuse(overview_cap);
+                        processor.preprocess_wire(&[&image], dtype)
+                    })
+                    .join()
+                    .expect("the call's thread")
+            });
+            assert!(
+                matches!(
+                    ov_res,
+                    Some(Err(TransformError::ReserveRefused(ref msg)))
+                        if msg.contains("cannot reserve LLaVA-NeXT overview:")
+                ),
+                "{dtype}: expected ReserveRefused for overview, got {ov_res:?}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    res,
+                    Some(Err(TransformError::ReserveRefused(ref msg)))
+                        if msg.contains("cannot reserve LLaVA-NeXT canvas:")
+                ),
+                "{dtype}: expected ReserveRefused for canvas, got {res:?}"
+            );
+        }
     }
     #[cfg(target_arch = "x86_64")]
     if matches!(row_path(), "avx2" | "avx512") {

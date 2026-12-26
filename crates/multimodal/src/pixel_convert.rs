@@ -918,6 +918,30 @@ impl PatchFormula {
         }
     }
 
+    /// Writes `rgb` placed at `(origin.0, origin.1)` in `layout`'s tile grid, filling borders
+    /// outside the picture with `self.pad` (the `bfloat16` bytes of pixel zero).
+    pub(crate) fn write_placed(
+        &self,
+        dst: &mut [u8],
+        rgb: &[u8],
+        layout: &PatchGrid,
+        origin: (usize, usize),
+    ) {
+        debug_assert_eq!(Some(rgb.len()), layout.image_bytes());
+        debug_assert_eq!(
+            Some(dst.len()),
+            layout.cells().and_then(|cells| cells.checked_mul(2))
+        );
+        #[cfg(target_arch = "x86_64")]
+        self.formula
+            .write_patches_placed(dst, rgb, layout, origin, self.pad);
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (dst, rgb, layout, origin);
+            match *self {}
+        }
+    }
+
     pub(crate) fn write_planes(&self, dst: &mut [u8], rgb: &[u8]) {
         debug_assert_eq!(rgb.len() % 3, 0);
         debug_assert_eq!(dst.len(), rgb.len() * 2);
@@ -958,10 +982,24 @@ impl PatchGrid {
         dst: &mut [u8],
         rgb: &[u8],
         pad: [[u8; N]; 3],
+        run: impl FnMut([&mut [u8]; 3], &[u8]),
+    ) {
+        self.rows_at::<N, false>(dst, rgb, (0, 0), pad, run);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn rows_at<const N: usize, const PLACED: bool>(
+        &self,
+        dst: &mut [u8],
+        rgb: &[u8],
+        origin: (usize, usize),
+        pad: [[u8; N]; 3],
         mut run: impl FnMut([&mut [u8]; 3], &[u8]),
     ) {
         let (image_w, image_h) = self.image;
         let (grid_w, grid_h) = self.grid;
+        let (ox, oy) = if PLACED { origin } else { (0, 0) };
         let patch = self.patch;
         // The walk's one length check: with other lengths the chunk iterators would end early and
         // leave cells of `dst` unwritten; checked products also stop overflowing layouts.
@@ -976,32 +1014,60 @@ impl PatchGrid {
         let stride = image_w.saturating_mul(3).max(1);
         let row_bytes = patch * N;
         let block_bytes = patch * row_bytes;
+        let img_x_end = ox.saturating_add(image_w);
+        let img_y_end = oy.saturating_add(image_h);
         let mut patches = dst.chunks_exact_mut(3 * block_bytes);
         for top in (0..grid_h).map(|row| row * patch) {
             for left in (0..grid_w).map(|column| column * patch) {
                 let Some(cells) = patches.next() else {
                     return;
                 };
-                let inside = image_w.saturating_sub(left).min(patch);
-                let rows_inside = if inside > 0 {
-                    image_h.saturating_sub(top).min(patch)
+                let (y_start, top_pad_bytes, x_start, left_pad, inside, rows_inside) = if PLACED {
+                    let ys = top.max(oy).min(top + patch);
+                    let ye = (top + patch).min(img_y_end).max(ys);
+                    let xs = left.max(ox).min(left + patch);
+                    let xe = (left + patch).min(img_x_end).max(xs);
+                    let inside = xe - xs;
+                    let rows_inside = if inside > 0 { ye - ys } else { 0 };
+                    (
+                        ys,
+                        (ys - top) * row_bytes,
+                        xs,
+                        (xs - left) * N,
+                        inside,
+                        rows_inside,
+                    )
                 } else {
-                    0
+                    let inside = image_w.saturating_sub(left).min(patch);
+                    let rows_inside = if inside > 0 {
+                        image_h.saturating_sub(top).min(patch)
+                    } else {
+                        0
+                    };
+                    (top, 0, left, 0, inside, rows_inside)
                 };
                 let pixels = if rows_inside > 0 {
-                    &rgb[(top * image_w + left) * 3..]
+                    &rgb[((y_start - oy) * image_w + (x_start - ox)) * 3..]
                 } else {
                     &[]
                 };
                 let (red, rest) = cells.split_at_mut(block_bytes);
                 let (green, blue) = rest.split_at_mut(block_bytes);
-                let [red, green, blue] = padded([red, green, blue], rows_inside * row_bytes, pad);
+                let [red, green, blue] = padded_range::<N, PLACED>(
+                    [red, green, blue],
+                    top_pad_bytes,
+                    rows_inside * row_bytes,
+                    pad,
+                );
                 let rows = red
                     .chunks_exact_mut(row_bytes)
                     .zip(green.chunks_exact_mut(row_bytes))
                     .zip(blue.chunks_exact_mut(row_bytes));
                 for (((red, green), blue), line) in rows.zip(pixels.chunks(stride)) {
-                    run(padded([red, green, blue], inside * N, pad), line);
+                    run(
+                        padded_range::<N, PLACED>([red, green, blue], left_pad, inside * N, pad),
+                        line,
+                    );
                 }
             }
         }
@@ -1009,15 +1075,37 @@ impl PatchGrid {
 }
 
 #[cfg(target_arch = "x86_64")]
+#[inline(never)]
+fn fill_cells<const N: usize>(slice: &mut [u8], pad: [u8; N]) {
+    slice.as_chunks_mut::<N>().0.fill(pad);
+}
+
+#[cfg(target_arch = "x86_64")]
 #[inline]
-fn padded<const N: usize>(
+fn padded_range<const N: usize, const PLACED: bool>(
     mut blocks: [&mut [u8]; 3],
-    len: usize,
+    lead_len: usize,
+    kept_len: usize,
     pad: [[u8; N]; 3],
 ) -> [&mut [u8]; 3] {
     for (block, pad) in blocks.iter_mut().zip(&pad) {
-        let (kept, beyond) = std::mem::take(block).split_at_mut(len);
-        beyond.as_chunks_mut::<N>().0.fill(*pad);
+        let rest = if PLACED {
+            let (lead, rest) = std::mem::take(block).split_at_mut(lead_len);
+            if !lead.is_empty() {
+                fill_cells(lead, *pad);
+            }
+            rest
+        } else {
+            std::mem::take(block)
+        };
+        let (kept, tail) = rest.split_at_mut(kept_len);
+        if PLACED {
+            if !tail.is_empty() {
+                fill_cells(tail, *pad);
+            }
+        } else {
+            tail.as_chunks_mut::<N>().0.fill(*pad);
+        }
         *block = kept;
     }
     blocks
@@ -1578,10 +1666,43 @@ mod formula {
         ) {
             match &self.kind {
                 Bf16Kind::Affine(s, i) => {
-                    vector::write_bf16_patches_affine(dst, rgb, layout, pad, (*s, *i));
+                    vector::write_bf16_patches_affine::<false>(
+                        dst,
+                        rgb,
+                        layout,
+                        (0, 0),
+                        pad,
+                        (*s, *i),
+                    );
                 }
                 Bf16Kind::ThreeOp(s, o, r) => {
-                    vector::write_bf16_patches(dst, rgb, layout, pad, *s, *o, *r);
+                    vector::write_bf16_patches::<false>(dst, rgb, layout, (0, 0), pad, *s, *o, *r);
+                }
+            }
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        pub(crate) fn write_patches_placed(
+            &self,
+            dst: &mut [u8],
+            rgb: &[u8],
+            layout: &PatchGrid,
+            origin: (usize, usize),
+            pad: [[u8; 2]; 3],
+        ) {
+            match &self.kind {
+                Bf16Kind::Affine(s, i) => {
+                    vector::write_bf16_patches_affine::<true>(
+                        dst,
+                        rgb,
+                        layout,
+                        origin,
+                        pad,
+                        (*s, *i),
+                    );
+                }
+                Bf16Kind::ThreeOp(s, o, r) => {
+                    vector::write_bf16_patches::<true>(dst, rgb, layout, origin, pad, *s, *o, *r);
                 }
             }
         }
@@ -1983,17 +2104,18 @@ pub(crate) mod avx2 {
     }
 
     #[multiversion(targets("x86_64+avx2+fma", "x86_64+avx2"))]
-    pub(super) fn write_bf16_patches_affine(
+    pub(super) fn write_bf16_patches_affine<const PLACED: bool>(
         dst: &mut [u8],
         rgb: &[u8],
         layout: &PatchGrid,
+        origin: (usize, usize),
         pad: [[u8; 2]; 3],
         affine: ([f32; 3], [f32; 3]),
     ) {
         affine_dispatch!(
-            write_bf16_patches_fma(dst, rgb, layout, pad, affine),
-            write_bf16_patches_avx2_affine(dst, rgb, layout, pad, affine),
-            write_bf16_patches_affine_scalar(dst, rgb, layout, pad, affine)
+            write_bf16_patches_fma::<PLACED>(dst, rgb, layout, origin, pad, affine),
+            write_bf16_patches_avx2_affine::<PLACED>(dst, rgb, layout, origin, pad, affine),
+            write_bf16_patches_affine_scalar_at::<PLACED>(dst, rgb, layout, origin, pad, affine)
         );
     }
 
@@ -2847,11 +2969,11 @@ pub(crate) mod avx2 {
     }
 
     macro_rules! write_bf16_patches_body {
-        ($dst:expr, $rgb:expr, $layout:expr, $pad:expr, $slope:expr, $intercept:expr, $mul_add:ident) => {{
+        ($placed:ident, $dst:expr, $rgb:expr, $layout:expr, $origin:expr, $pad:expr, $slope:expr, $intercept:expr, $mul_add:ident) => {{
             let slope = $slope.map(|v| _mm256_set1_ps(v));
             let intercept = $intercept.map(|v| _mm256_set1_ps(v));
             let bias = _mm256_set1_epi32(0x8000);
-            $layout.rows($dst, $rgb, $pad, |cells, pixels| {
+            $layout.rows_at::<2, $placed>($dst, $rgb, $origin, $pad, |cells, pixels| {
                 write_bf16_gathered_affine!(cells, pixels, slope, intercept, bias, $mul_add);
             });
         }};
@@ -2939,25 +3061,29 @@ pub(crate) mod avx2 {
     }
 
     #[target_feature(enable = "avx2,fma")]
-    fn write_bf16_patches_fma(
+    fn write_bf16_patches_fma<const PLACED: bool>(
         dst: &mut [u8],
         rgb: &[u8],
         layout: &PatchGrid,
+        origin: (usize, usize),
         pad: [[u8; 2]; 3],
         (slope, intercept): ([f32; 3], [f32; 3]),
     ) {
-        write_bf16_patches_body!(dst, rgb, layout, pad, slope, intercept, fma_op);
+        write_bf16_patches_body!(PLACED, dst, rgb, layout, origin, pad, slope, intercept, fma_op);
     }
 
     #[target_feature(enable = "avx2")]
-    fn write_bf16_patches_avx2_affine(
+    pub(super) fn write_bf16_patches_avx2_affine<const PLACED: bool>(
         dst: &mut [u8],
         rgb: &[u8],
         layout: &PatchGrid,
+        origin: (usize, usize),
         pad: [[u8; 2]; 3],
         (slope, intercept): ([f32; 3], [f32; 3]),
     ) {
-        write_bf16_patches_body!(dst, rgb, layout, pad, slope, intercept, mul_add_op);
+        write_bf16_patches_body!(
+            PLACED, dst, rgb, layout, origin, pad, slope, intercept, mul_add_op
+        );
     }
 
     #[cfg(test)]
@@ -2970,19 +3096,32 @@ pub(crate) mod avx2 {
         affine: ([f32; 3], [f32; 3]),
     ) {
         kernel_or_plain!(
-            write_bf16_patches_avx2_affine(dst, rgb, layout, pad, affine),
-            write_bf16_patches_affine_scalar(dst, rgb, layout, pad, affine)
+            write_bf16_patches_avx2_affine::<false>(dst, rgb, layout, (0, 0), pad, affine),
+            write_bf16_patches_affine_scalar_at::<false>(dst, rgb, layout, (0, 0), pad, affine)
         );
     }
 
+    #[cfg(test)]
     pub(super) fn write_bf16_patches_affine_scalar(
         dst: &mut [u8],
         rgb: &[u8],
         layout: &PatchGrid,
         pad: [[u8; 2]; 3],
+        affine: ([f32; 3], [f32; 3]),
+    ) {
+        write_bf16_patches_affine_scalar_at::<false>(dst, rgb, layout, (0, 0), pad, affine);
+    }
+
+    #[inline(never)]
+    pub(super) fn write_bf16_patches_affine_scalar_at<const PLACED: bool>(
+        dst: &mut [u8],
+        rgb: &[u8],
+        layout: &PatchGrid,
+        origin: (usize, usize),
+        pad: [[u8; 2]; 3],
         (slope, intercept): ([f32; 3], [f32; 3]),
     ) {
-        layout.rows(dst, rgb, pad, |cells, pixels| {
+        layout.rows_at::<2, PLACED>(dst, rgb, origin, pad, |cells, pixels| {
             let pixels = pixels.as_chunks::<3>().0;
             for (ch, cells) in cells.into_iter().enumerate() {
                 for (out, px) in cells.as_chunks_mut::<2>().0.iter_mut().zip(pixels) {
@@ -3009,18 +3148,27 @@ pub(crate) mod avx2 {
     }
 
     #[multiversion(targets("x86_64+avx2"))]
-    pub(super) fn write_bf16_patches(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "placed patch grid adds origin beside scale, offset, and reciprocal"
+    )]
+    pub(super) fn write_bf16_patches<const PLACED: bool>(
         dst: &mut [u8],
         rgb: &[u8],
         layout: &PatchGrid,
+        origin: (usize, usize),
         pad: [[u8; 2]; 3],
         scale: f32,
         offset: [f32; 3],
         reciprocal: [f32; 3],
     ) {
         kernel_or_plain!(
-            write_bf16_patches_avx2(dst, rgb, layout, pad, scale, offset, reciprocal),
-            write_bf16_patches_scalar(dst, rgb, layout, pad, scale, offset, reciprocal)
+            write_bf16_patches_avx2::<PLACED>(
+                dst, rgb, layout, origin, pad, scale, offset, reciprocal
+            ),
+            write_bf16_patches_scalar_at::<PLACED>(
+                dst, rgb, layout, origin, pad, scale, offset, reciprocal
+            )
         );
     }
 
@@ -3496,17 +3644,22 @@ pub(crate) mod avx2 {
     }
 
     #[target_feature(enable = "avx2")]
-    fn write_bf16_patches_avx2(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "placed patch grid adds origin beside scale, offset, and reciprocal"
+    )]
+    fn write_bf16_patches_avx2<const PLACED: bool>(
         dst: &mut [u8],
         rgb: &[u8],
         layout: &PatchGrid,
+        origin: (usize, usize),
         pad: [[u8; 2]; 3],
         scale: f32,
         offset: [f32; 3],
         reciprocal: [f32; 3],
     ) {
         let formula = Bf16Rgb::new(scale, offset, reciprocal);
-        layout.rows(dst, rgb, pad, |cells, pixels| {
+        layout.rows_at::<2, PLACED>(dst, rgb, origin, pad, |cells, pixels| {
             write_bf16_gathered(cells, pixels, &formula);
         });
     }
@@ -3554,6 +3707,7 @@ pub(crate) mod avx2 {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn write_bf16_patches_scalar(
         dst: &mut [u8],
         rgb: &[u8],
@@ -3563,7 +3717,34 @@ pub(crate) mod avx2 {
         offset: [f32; 3],
         reciprocal: [f32; 3],
     ) {
-        layout.rows(dst, rgb, pad, |cells, pixels| {
+        write_bf16_patches_scalar_at::<false>(
+            dst,
+            rgb,
+            layout,
+            (0, 0),
+            pad,
+            scale,
+            offset,
+            reciprocal,
+        );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "placed patch grid adds origin beside scale, offset, and reciprocal"
+    )]
+    #[inline(never)]
+    pub(super) fn write_bf16_patches_scalar_at<const PLACED: bool>(
+        dst: &mut [u8],
+        rgb: &[u8],
+        layout: &PatchGrid,
+        origin: (usize, usize),
+        pad: [[u8; 2]; 3],
+        scale: f32,
+        offset: [f32; 3],
+        reciprocal: [f32; 3],
+    ) {
+        layout.rows_at::<2, PLACED>(dst, rgb, origin, pad, |cells, pixels| {
             let pixels = pixels.as_chunks::<3>().0;
             for (channel, cells) in cells.into_iter().enumerate() {
                 let (offset, reciprocal) = (offset[channel], reciprocal[channel]);
@@ -8343,6 +8524,262 @@ pub(crate) mod tests {
                         &want_plane,
                         &format!("bound parity blk={blk} ch={ch} twin={expect_twin}"),
                     );
+                }
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    #[multiversion::multiversion(targets("x86_64+avx2"))]
+    fn call_placed_nofma(
+        dst: &mut [u8],
+        rgb: &[u8],
+        layout: &PatchGrid,
+        origin: (usize, usize),
+        pad: [[u8; 2]; 3],
+        affine: ([f32; 3], [f32; 3]),
+    ) {
+        multiversion::target::match_target! {
+            "x86_64+avx2" => avx2::write_bf16_patches_avx2_affine::<true>(
+                dst, rgb, layout, origin, pad, affine,
+            ),
+            _ => avx2::write_bf16_patches_affine_scalar_at::<true>(
+                dst, rgb, layout, origin, pad, affine,
+            ),
+        }
+    }
+
+    #[test]
+    fn patch_grid_placed_matches_padded_canvas_and_zero_origin_across_configurations() {
+        let norms = [
+            (
+                "clip",
+                true,
+                PixelNorm {
+                    scale: 1.0 / 255.0,
+                    offset: [
+                        0.481_454_66_f64 as f32,
+                        0.457_827_5,
+                        0.408_210_73_f64 as f32,
+                    ],
+                    divisor: [
+                        0.268_629_54_f64 as f32,
+                        0.261_302_58_f64 as f32,
+                        0.275_777_11_f64 as f32,
+                    ],
+                    channel_block: 196,
+                },
+            ),
+            (
+                "half",
+                true,
+                PixelNorm {
+                    scale: 1.0,
+                    offset: [127.5, 127.5, 127.5],
+                    divisor: [127.5, 127.5, 127.5],
+                    channel_block: 196,
+                },
+            ),
+            (
+                "distinct",
+                true,
+                PixelNorm {
+                    scale: 1.0 / 255.0,
+                    offset: [0.1, 0.5, 0.9],
+                    divisor: [0.2, 0.4, 0.8],
+                    channel_block: 196,
+                },
+            ),
+            (
+                "three_op",
+                false,
+                PixelNorm {
+                    scale: 1.0,
+                    offset: [127.9, 60.0, 20.0],
+                    divisor: [109.0, 100.0, 100.0],
+                    channel_block: 196,
+                },
+            ),
+        ];
+
+        let assert_declines_and_falls_back =
+            |norm_name: &str,
+             table: &[[f32; 256]; 3],
+             norm: &PixelNorm,
+             bf16_tables: &[[[u8; 2]; 256]; 3]| {
+                assert!(
+                    PatchFormula::of_table(table, norm).is_none(),
+                    "{norm_name}: host without vector kernel must decline PatchFormula::of_table"
+                );
+                let writer = WireWriter::of_table(table, EncoderDtype::BFloat16)
+                    .expect("bf16 table WireWriter must exist without SIMD");
+                let mut row = [0u8; 4];
+                writer.write_run(&mut row, &[0, 128], 0);
+                assert_eq!(&row[..2], &bf16_tables[0][0]);
+                assert_eq!(&row[2..4], &bf16_tables[0][128]);
+            };
+
+        #[cfg(not(target_arch = "x86_64"))]
+        for (norm_name, _, norm) in norms {
+            let table = norm.table_f32();
+            let bf16_tables = table.map(|ch| ch.map(|v| f32_to_bf16_bits(v).to_le_bytes()));
+            assert_declines_and_falls_back(norm_name, &table, &norm, &bf16_tables);
+        }
+
+        // `PatchFormula::of_table` exists only on `x86_64` with runtime `avx2::detected()`.
+        #[cfg(target_arch = "x86_64")]
+        {
+            let placements = [
+                ("exact_fit", (2, 2), 20, (40, 40), (0, 0)),
+                ("top_bottom", (2, 2), 20, (40, 26), (0, 7)),
+                ("left_right", (2, 2), 20, (26, 40), (7, 0)),
+                ("one_row_band", (2, 2), 20, (40, 38), (0, 1)),
+                ("one_col_band", (2, 2), 20, (38, 40), (1, 0)),
+                ("centered_all_sides", (3, 2), 18, (31, 21), (11, 7)),
+                ("partial_last_row", (2, 2), 19, (38, 25), (0, 6)),
+                ("all_border", (2, 2), 16, (0, 0), (0, 0)),
+            ];
+
+            let scalar_placed_ref = |rgb: &[u8],
+                                     (w, h): (usize, usize),
+                                     (ox, oy): (usize, usize),
+                                     (gw, gh): (usize, usize),
+                                     patch: usize,
+                                     tables: &[[[u8; 2]; 256]; 3]|
+             -> Vec<u8> {
+                let mut out = Vec::with_capacity(gw * gh * 3 * patch * patch * 2);
+                for gy in 0..gh {
+                    for gx in 0..gw {
+                        for (ch, ch_table) in tables.iter().enumerate() {
+                            for py in 0..patch {
+                                let cy = gy * patch + py;
+                                for px in 0..patch {
+                                    let cx = gx * patch + px;
+                                    let byte = if cx >= ox && cx < ox + w && cy >= oy && cy < oy + h
+                                    {
+                                        rgb[((cy - oy) * w + (cx - ox)) * 3 + ch]
+                                    } else {
+                                        0
+                                    };
+                                    out.extend_from_slice(&ch_table[usize::from(byte)]);
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            };
+
+            let patch_formula_detected = avx2::detected();
+            for (norm_name, expect_affine, norm) in norms {
+                let table = norm.table_f32();
+                let bf16_tables = table.map(|ch| ch.map(|v| f32_to_bf16_bits(v).to_le_bytes()));
+                #[cfg(not(target_feature = "avx2"))]
+                patch_grid_probe::without_avx2(|| {
+                    assert!(
+                        PatchFormula::of_table(&table, &norm).is_none(),
+                        "{norm_name}: hidden AVX2 must decline PatchFormula::of_table"
+                    );
+                });
+                let formula = if patch_formula_detected {
+                    PatchFormula::of_table(&table, &norm).unwrap_or_else(|| {
+                        panic!("{norm_name}: detected host must build PatchFormula")
+                    })
+                } else {
+                    assert_declines_and_falls_back(norm_name, &table, &norm, &bf16_tables);
+                    continue;
+                };
+                assert_eq!(
+                    formula.formula.uses_affine(),
+                    expect_affine,
+                    "{norm_name}: unexpected Affine/ThreeOp selection"
+                );
+                if matches!(norm_name, "distinct" | "three_op") {
+                    assert_ne!(formula.pad[0], formula.pad[1], "{norm_name}: r!=g pad");
+                    assert_ne!(formula.pad[1], formula.pad[2], "{norm_name}: g!=b pad");
+                    assert_ne!(formula.pad[0], formula.pad[2], "{norm_name}: r!=b pad");
+                }
+
+                for (label, grid, patch, (w, h), (ox, oy)) in placements {
+                    let (cw, ch) = (grid.0 * patch, grid.1 * patch);
+                    let rgb = crate::test_support::gradient_rgb(w, h, w * 7 + h + 3);
+                    let want = scalar_placed_ref(&rgb, (w, h), (ox, oy), grid, patch, &bf16_tables);
+                    let layout = PatchGrid {
+                        image: (w, h),
+                        grid,
+                        patch,
+                    };
+                    let mut got = vec![0xA5u8; want.len()];
+                    formula.write_placed(&mut got, &rgb, &layout, (ox, oy));
+                    crate::test_support::assert_same_bytes(
+                        &got,
+                        &want,
+                        &format!("{norm_name}/{label} write_placed"),
+                    );
+
+                    let recip = norm.divisor.map(|d| 1.0 / d);
+                    if formula.formula.uses_affine() {
+                        let slope = recip.map(|r| norm.scale * r);
+                        let intercept = std::array::from_fn(|c| -norm.offset[c] * recip[c]);
+                        #[cfg(not(target_feature = "avx2"))]
+                        {
+                            let mut nofma = vec![0xA5u8; want.len()];
+                            call_placed_nofma(
+                                &mut nofma,
+                                &rgb,
+                                &layout,
+                                (ox, oy),
+                                formula.pad,
+                                (slope, intercept),
+                            );
+                            crate::test_support::assert_same_bytes(
+                                &nofma,
+                                &want,
+                                &format!("{norm_name}/{label} placed_nofma"),
+                            );
+                        }
+                        let mut scalar = vec![0xA5u8; want.len()];
+                        avx2::write_bf16_patches_affine_scalar_at::<true>(
+                            &mut scalar,
+                            &rgb,
+                            &layout,
+                            (ox, oy),
+                            formula.pad,
+                            (slope, intercept),
+                        );
+                        crate::test_support::assert_same_bytes(
+                            &scalar,
+                            &want,
+                            &format!("{norm_name}/{label} placed_affine_scalar"),
+                        );
+                    } else {
+                        let mut scalar = vec![0xA5u8; want.len()];
+                        avx2::write_bf16_patches_scalar_at::<true>(
+                            &mut scalar,
+                            &rgb,
+                            &layout,
+                            (ox, oy),
+                            formula.pad,
+                            norm.scale,
+                            norm.offset,
+                            recip,
+                        );
+                        crate::test_support::assert_same_bytes(
+                            &scalar,
+                            &want,
+                            &format!("{norm_name}/{label} placed_threeop_scalar"),
+                        );
+                    }
+
+                    if (ox, oy) == (0, 0) && (w, h) == (cw, ch) {
+                        let mut direct = vec![0x3Cu8; want.len()];
+                        formula.write(&mut direct, &rgb, &layout);
+                        crate::test_support::assert_same_bytes(
+                            &direct,
+                            &want,
+                            &format!("{norm_name}/{label} zero_origin write"),
+                        );
+                    }
                 }
             }
         }
