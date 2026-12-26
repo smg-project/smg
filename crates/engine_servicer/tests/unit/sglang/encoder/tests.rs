@@ -2376,7 +2376,8 @@ async fn partial_pre_decode_hit_budgets_cloned_miss_payload_and_falls_back_when_
 
     let img_a = "data:image/png;base64,AA==";
     let img_small = "data:image/png;base64,BB==";
-    let img_large = format!("data:image/png;base64,{}", "C".repeat(320));
+    let img_mid = format!("data:image/png;base64,{}", "C".repeat(160));
+    let img_large = format!("data:image/png;base64,{}", "D".repeat(320));
     let key_a = "11".repeat(32);
 
     let mut seed_req = encode_request("seed-budget");
@@ -2418,6 +2419,30 @@ async fn partial_pre_decode_hit_budgets_cloned_miss_payload_and_falls_back_when_
     small.await.unwrap().unwrap();
     assert_eq!(h.runtime.cpu_budget.used.load(Ordering::Acquire), 0);
 
+    let mut mid_req = encode_request("partial-mid-clone-exhausts-processor");
+    mid_req.mm_items = vec![img_a.into(), img_mid.clone()];
+    let mid = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move { rt.encode(mid_req, Duration::from_secs(5)).await }
+    });
+    let mid_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(mid_cmd["artifact_v2"]["kind"], "compact");
+    let expected_mid_clone = size_of::<EncoderMediaItem>() + img_mid.len();
+    assert_eq!(
+        observed_budget_on_entry.lock().unwrap()[2],
+        expected_mid_clone,
+        "intermediate miss clone fits initially before clone + processor bytes exhaust cpu_budget"
+    );
+    assert_eq!(
+        observed_budget_on_entry.lock().unwrap()[3],
+        0,
+        "clone-induced ResourceExhausted must release speculative reservations and retry zero-copy"
+    );
+    h.send_reply(json!({"sequence": mid_cmd["sequence"], "result": {"released": true}}))
+        .await;
+    mid.await.unwrap().unwrap();
+    assert_eq!(h.runtime.cpu_budget.used.load(Ordering::Acquire), 0);
+
     let mut large_req = encode_request("partial-tight-fallback");
     large_req.mm_items = vec![img_a.into(), img_large];
     let large = tokio::spawn({
@@ -2427,13 +2452,89 @@ async fn partial_pre_decode_hit_budgets_cloned_miss_payload_and_falls_back_when_
     let large_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
     assert_eq!(large_cmd["artifact_v2"]["kind"], "compact");
     assert_eq!(
-        observed_budget_on_entry.lock().unwrap()[2],
+        observed_budget_on_entry.lock().unwrap()[4],
         0,
         "fallback path moves items without duplicating them"
     );
     h.send_reply(json!({"sequence": large_cmd["sequence"], "result": {"released": true}}))
         .await;
     large.await.unwrap().unwrap();
+    assert_eq!(h.runtime.cpu_budget.used.load(Ordering::Acquire), 0);
+}
+
+#[tokio::test]
+async fn finish_processor_aborts_before_invoking_processor_when_cancelled_or_expired() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_proc = calls.clone();
+    let processor: EncoderProcessor = Arc::new(move |_, _, _| {
+        calls_proc.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Err(Status::internal("processor must not run")) })
+    });
+
+    let mut cfg = test_config();
+    cfg.max_cpu = 1;
+    cfg.max_cpu_work_bytes = Some(256);
+    let h =
+        EncoderHarness::start_with_config(cfg, true, CANCEL_RECEIPT_GRACE, Some(processor)).await;
+
+    let (cancel_tx, _) = watch::channel(true);
+    let cancelled_owner = EncodeOwner {
+        deadline: Instant::now() + Duration::from_secs(5),
+        cancel: cancel_tx,
+        result: watch::channel(None).0,
+        running: AtomicBool::new(false),
+        queued_control_bytes: AtomicUsize::new(0),
+    };
+    let clone_guard = h.runtime.cpu_memory();
+    clone_guard.reserve(64).unwrap();
+    let memory = h.runtime.cpu_memory();
+    let cpu = h.runtime.cpu.clone().acquire_owned().await.unwrap();
+    let cancel_err = h
+        .runtime
+        .finish_processor(
+            cpu,
+            EncoderModality::Image,
+            Vec::new(),
+            Some(clone_guard),
+            &memory,
+            false,
+            &cancelled_owner,
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(cancel_err.code(), tonic::Code::Cancelled);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(h.runtime.cpu.available_permits(), 1);
+    assert_eq!(h.runtime.cpu_budget.used.load(Ordering::Acquire), 0);
+
+    let expired_owner = EncodeOwner {
+        deadline: Instant::now(),
+        cancel: watch::channel(false).0,
+        result: watch::channel(None).0,
+        running: AtomicBool::new(false),
+        queued_control_bytes: AtomicUsize::new(0),
+    };
+    let clone_guard = h.runtime.cpu_memory();
+    clone_guard.reserve(64).unwrap();
+    let cpu = h.runtime.cpu.clone().acquire_owned().await.unwrap();
+    let expired_err = h
+        .runtime
+        .finish_processor(
+            cpu,
+            EncoderModality::Image,
+            Vec::new(),
+            Some(clone_guard),
+            &memory,
+            false,
+            &expired_owner,
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(expired_err.code(), tonic::Code::DeadlineExceeded);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(h.runtime.cpu.available_permits(), 1);
     assert_eq!(h.runtime.cpu_budget.used.load(Ordering::Acquire), 0);
 }
 

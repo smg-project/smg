@@ -1113,6 +1113,19 @@ impl EncoderRuntime {
         (flat.len() == expected).then_some(flat)
     }
 
+    /// Return the failure status when `owner` was cancelled or expired before preprocessing starts.
+    fn status_before_preprocess(owner: &EncodeOwner) -> Option<Status> {
+        if *owner.cancel.borrow() {
+            Some(Status::cancelled("encoder cancelled before preprocessing"))
+        } else if Instant::now() >= owner.deadline {
+            Some(Status::deadline_exceeded(
+                "encoder expired before preprocessing",
+            ))
+        } else {
+            None
+        }
+    }
+
     /// Acquire `self.cpu` and verify cancellation and deadline before starting preprocessing.
     async fn acquire_cpu_for_preprocess(
         &self,
@@ -1131,13 +1144,8 @@ impl EncoderRuntime {
             permit = self.cpu.clone().acquire_owned() => permit
                 .map_err(|_| Status::unavailable("encoder CPU supply closed"))?,
         };
-        if *owner.cancel.borrow() {
-            return Err(Status::cancelled("encoder cancelled before preprocessing"));
-        }
-        if Instant::now() >= owner.deadline {
-            return Err(Status::deadline_exceeded(
-                "encoder expired before preprocessing",
-            ));
+        if let Some(status) = Self::status_before_preprocess(owner) {
+            return Err(status);
         }
         Ok(cpu)
     }
@@ -1158,6 +1166,9 @@ impl EncoderRuntime {
         release_control: bool,
         owner: &EncodeOwner,
     ) -> Result<(EncoderArtifact, u64), Status> {
+        if let Some(status) = Self::status_before_preprocess(owner) {
+            return Err(status);
+        }
         owner.running.store(true, Ordering::Release);
         let artifact = (self.processor)(modality, items, memory.clone()).await;
         // `items` was moved into `self.processor` and dropped before returning.
@@ -1501,6 +1512,14 @@ impl EncoderRuntime {
                 },
                 Ok(None) => {
                     drop(miss_memory);
+                }
+                Err(error) if error.code() == tonic::Code::ResourceExhausted => {
+                    drop(miss_memory);
+                    if let Some(status) = Self::status_before_preprocess(&owner) {
+                        drop(permit);
+                        self.fail_before_execute(&rid, &owner, status);
+                        return;
+                    }
                 }
                 Err(error) => {
                     drop(miss_memory);
