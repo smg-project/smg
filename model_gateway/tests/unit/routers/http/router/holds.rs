@@ -787,6 +787,21 @@ async fn a_placement_handed_back_by_a_mutating_worker_is_reused_and_mutates_the_
                 .worker_registry
                 .register_or_replace(Arc::new(dp_worker));
             assert!(router.worker_registry.remove_by_url(plain_url).is_some());
+            // Removing `plain_url` marks it NotReady at once, so dropping `ahead` cannot wake the
+            // ticket from it; staff `[dp_worker]` into admission to open a booked turn.
+            let staffed = placement::OwnPlacer(router.policy_registry.engine()).select_single(
+                &router.worker_registry,
+                &router.policy_registry,
+                "m",
+                RoutingPool::HttpRegular,
+                None,
+                PlacementInputs::default(),
+                placement::Stated::nothing,
+            );
+            assert!(
+                staffed.is_err(),
+                "staffing the replacement list wakes the waiting ticket before a new arrival"
+            );
         },
     )
     .await;
@@ -2519,6 +2534,7 @@ async fn igw_honors_same_poll_preemption_when_model_switches_to_grpc() {
 
 #[tokio::test(start_paused = true)]
 async fn igw_commits_live_wait_and_dispatches_to_grpc_without_preemption() {
+    use openai_protocol::worker::WorkerStatus;
     use tokio_stream::wrappers::UnboundedReceiverStream;
     use tower::ServiceExt;
 
@@ -2600,7 +2616,9 @@ async fn igw_commits_live_wait_and_dispatches_to_grpc_without_preemption() {
         .expect("low request must enter buffering handler");
     assert_eq!(engine_lines(engine), [(1.0, 1.0)]);
 
-    assert!(registry.remove_by_url(http_url).is_some());
+    let removed_http = registry
+        .remove_by_url(http_url)
+        .expect("removed http worker");
     registry.register_or_replace(Arc::new(grpc_worker_of("grpc://127.0.0.1:50054", "m")));
 
     tx.send(Ok(Bytes::copy_from_slice(&full_body[split..])))
@@ -2612,9 +2630,26 @@ async fn igw_commits_live_wait_and_dispatches_to_grpc_without_preemption() {
         .expect("low request must enter gRPC stub router");
     assert_eq!(
         engine_lines(engine),
-        [(0.0, 1.0)],
-        "HTTP booking must be released once wait.commit() succeeds before gRPC runs"
+        [(0.0, 0.0)],
+        "removed NotReady HTTP worker must leave load-limit usage immediately while gRPC runs"
     );
+    // Re-registering the same `Arc` reuses its `Since` tally so a leaked HTTP booking would fill it.
+    removed_http.set_status(WorkerStatus::Ready);
+    registry.register_or_replace(Arc::clone(&removed_http));
+    let probe = placement::OwnPlacer(ctx.policy_registry.engine())
+        .select_single(
+            &ctx.worker_registry,
+            &ctx.policy_registry,
+            "m",
+            RoutingPool::HttpRegular,
+            None,
+            PlacementInputs::default(),
+            placement::Stated::nothing,
+        )
+        .expect("HTTP booking must be released once wait.commit() succeeds before gRPC runs");
+    drop(probe);
+    assert_eq!(engine_lines(engine), [(0.0, 1.0)]);
+    assert!(registry.remove_by_url(http_url).is_some());
     release_grpc.notify_one();
 
     let answer = tokio::time::timeout(Duration::from_secs(5), low)

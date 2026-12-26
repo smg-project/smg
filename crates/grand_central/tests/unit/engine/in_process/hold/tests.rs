@@ -1811,6 +1811,7 @@ async fn a_worker_read_panic_in_restate_counts_upkeep_fault_publishes_latch_and_
     }] });
 
     for panic_bit in [PANIC_URL, PANIC_ROUTING_STATE, PANIC_STATUS, PANIC_METADATA] {
+        let expected_faults = u64::from(panic_bit != PANIC_STATUS);
         for panicker in [0_usize, 1] {
             let other = 1 - panicker;
             let engine = hosted(&holding(stock("round_robin"), 1, load_limits.clone(), 8));
@@ -1851,8 +1852,8 @@ async fn a_worker_read_panic_in_restate_counts_upkeep_fault_publishes_latch_and_
             engine.reported(&open_other, t1);
             assert_eq!(
                 engine.upkeep_faults(),
-                before_pub + 1,
-                "bit={panic_bit} panicker={panicker}: publication panic must count one upkeep fault"
+                before_pub + expected_faults,
+                "bit={panic_bit} panicker={panicker}: publication fault count must match worker reads"
             );
             assert_eq!(engine.faults(), 0, "no decision fault");
             let wait1 = pin!(engine.turn(ticket1));
@@ -1882,8 +1883,8 @@ async fn a_worker_read_panic_in_restate_counts_upkeep_fault_publishes_latch_and_
             engine.upkeep(t2 + Duration::from_secs(1));
             assert_eq!(
                 engine.upkeep_faults(),
-                before_sweep + 1,
-                "bit={panic_bit} panicker={panicker}: sweep panic must count one upkeep fault"
+                before_sweep + expected_faults,
+                "bit={panic_bit} panicker={panicker}: sweep fault count must match worker reads"
             );
             assert_eq!(engine.faults(), 0, "no decision fault on sweep");
             let wait2 = pin!(engine.turn(ticket2));
