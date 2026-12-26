@@ -440,7 +440,7 @@ pub(crate) const SYSTEM_REWRITES: SystemRewrites = SystemRewrites {
 const MAX_INITIAL_SEGMENTS: usize = 1024;
 
 /// Extra segments per `tool` message beyond the 10 shared with user/system turns
-/// (9 when content is empty, +1 when non-empty).
+/// (9 when content is empty, +1 for non-empty string, +`parts.len()` for an array).
 const TOOL_MESSAGE_SEGMENTS: usize = 9;
 /// Segments for one calling assistant turn's `<tools>...</tools>` wrapper.
 const TOOLS_WRAPPER_SEGMENTS: usize = 6;
@@ -1884,6 +1884,7 @@ fn tool_content_segments(msg: &Value) -> usize {
         .and_then(|o| small_map::get(o, "content", SMALL_OBJECT_MAX))
     {
         Some(Value::String(s)) => usize::from(!s.is_empty()),
+        Some(Value::Array(parts)) => parts.len(),
         _ => 0,
     }
 }
@@ -7070,6 +7071,23 @@ pub(crate) mod tests {
             }),
             json!({"role": "tool", "tool_call_id": "c0", "name": "f", "content": "ok"}),
         ];
+        let mut conv_tool_array_4 = vec![json!({
+            "role": "assistant",
+            "name": "b",
+            "content": "ok",
+            "tool_calls": [
+                {"id": "c0", "function": {"name": "f", "arguments": {}}},
+                {"id": "c1", "function": {"name": "f", "arguments": {}}}
+            ]
+        })];
+        for c in 0..4 {
+            conv_tool_array_4.push(json!({
+                "role": "tool",
+                "tool_call_id": format!("c{c}"),
+                "name": "f",
+                "content": [{"type": "text", "text": "ok"}]
+            }));
+        }
         let p_tools_chat_gen = ChatTemplateParams {
             add_generation_prompt: true,
             thinking: Some(false),
@@ -7166,6 +7184,14 @@ pub(crate) mod tests {
                 67,
                 128,
             ),
+            (
+                "tool_array_content_four_results",
+                &conv_tool_array_4,
+                &p_chat_nogen,
+                None,
+                130,
+                256,
+            ),
         ] {
             INITIAL_SEGMENT_CAP.with(|c| c.set(usize::MAX));
             let rendered =
@@ -7205,6 +7231,9 @@ pub(crate) mod tests {
                 "par_7_non_object_calls" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 253),
                 "single_empty_call_declared_tools" => {
                     assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 70);
+                }
+                "tool_array_content_four_results" => {
+                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 130);
                 }
                 _ => {}
             }
@@ -8418,7 +8447,7 @@ pub(crate) mod tests {
 
     #[test]
     fn call_has_empty_args_agrees_with_resolve_tool_arguments() {
-        let arg_cases: [(&str, Option<Value>); 30] = [
+        let arg_cases: [(&str, Option<Value>); 35] = [
             ("missing", None),
             ("null", Some(Value::Null)),
             ("bool_false", Some(json!(false))),
@@ -8441,6 +8470,11 @@ pub(crate) mod tests {
             ("str_nbsp_braces", Some(json!("\u{00a0}{}"))),
             ("str_inner_nbsp", Some(json!("{\u{00a0}}"))),
             ("str_formfeed_braces", Some(json!("{\x0c}"))),
+            ("str_braces_x", Some(json!("{x}"))),
+            ("str_braces_sp_x", Some(json!("{ x }"))),
+            ("str_braces_trail_x", Some(json!("{}x"))),
+            ("str_braces_lead_x", Some(json!("x{}"))),
+            ("str_nested_braces", Some(json!("{{}}"))),
             ("str_json_null", Some(json!("null"))),
             ("str_json_bool", Some(json!("true"))),
             ("str_json_num", Some(json!("42"))),
@@ -8494,9 +8528,9 @@ pub(crate) mod tests {
 
     #[test]
     fn tool_call_segment_estimate_holds_across_generated_conversations() {
-        // Excluded shapes (1 extra Vec doubling, +0 B net): conversations with zero `role: "tool"`
-        // messages (unpaired calls only, skipped to keep text-only chats free of `tool_calls`
-        // lookups) and multi-key JSON-encoded argument strings (uncountable without JSON parsing).
+        // Excluded shapes (1 extra Vec doubling, +0 B net): zero-`tool`-message unpaired chats,
+        // multi-key JSON-encoded argument strings, and multi-part (>=2) content arrays on
+        // non-`tool` roles (`system`, `user`, `assistant`).
         let arg_pool: [Option<Value>; 22] = [
             None,
             Some(Value::Null),
@@ -8521,6 +8555,31 @@ pub(crate) mod tests {
             Some(json!("{bad")),
             Some(json!("{\"k\":\"v\"}")),
         ];
+        let part_pool: [Value; 8] = [
+            json!({"type": "text", "text": "ok"}),
+            json!({"type": "image"}),
+            json!({"type": "image_url", "image_url": {"url": "u"}}),
+            json!({"type": "audio", "url": "x"}),
+            json!({"text": "bare"}),
+            json!({"type": "text", "text": ""}),
+            json!({"type": "text", "text": 123}),
+            json!(42),
+        ];
+        let scalar_or_single_content: [Option<Value>; 13] = [
+            None,
+            Some(Value::Null),
+            Some(json!("")),
+            Some(json!("ok")),
+            Some(json!([])),
+            Some(Value::Array(vec![part_pool[0].clone()])),
+            Some(Value::Array(vec![part_pool[1].clone()])),
+            Some(Value::Array(vec![part_pool[2].clone()])),
+            Some(Value::Array(vec![part_pool[3].clone()])),
+            Some(Value::Array(vec![part_pool[4].clone()])),
+            Some(Value::Array(vec![part_pool[5].clone()])),
+            Some(Value::Array(vec![part_pool[6].clone()])),
+            Some(Value::Array(vec![part_pool[7].clone()])),
+        ];
         let tools = [json!({
             "type": "function",
             "function": {"name": "f", "description": "d", "parameters": {"type": "object"}}
@@ -8532,84 +8591,168 @@ pub(crate) mod tests {
                 .wrapping_add(1_442_695_040_888_963_407);
             (seed >> 33) as usize
         };
+        let pick_content =
+            |allow_multi: bool, next_fn: &mut dyn FnMut() -> usize| -> Option<Value> {
+                let pick = next_fn() % if allow_multi { 17 } else { 13 };
+                if pick < 13 {
+                    scalar_or_single_content[pick].clone()
+                } else {
+                    let n_parts = if pick < 15 { 2 } else { 8 };
+                    let parts: Vec<Value> = (0..n_parts)
+                        .map(|_| part_pool[next_fn() % part_pool.len()].clone())
+                        .collect();
+                    Some(Value::Array(parts))
+                }
+            };
         let mut checked_within_cap = 0usize;
         let mut checked_above_cap = 0usize;
-        for case_idx in 0..512usize {
-            let turns = 1 + (case_idx % 4);
-            let thinking = (case_idx & 4) != 0;
-            let declare_tools = (case_idx & 8) != 0;
-            let add_gen = (case_idx & 16) != 0;
-            let mut msgs: Vec<Value> = Vec::new();
-            if next() % 2 == 0 {
-                msgs.push(json!({"role": "user", "content": "hi"}));
-            }
-            let mut total_results = 0usize;
-            for t in 0..turns {
-                let n_calls = 1 + (next() % 8);
-                let mut calls = Vec::with_capacity(n_calls);
-                for c in 0..n_calls {
-                    let arg = &arg_pool[next() % arg_pool.len()];
-                    let call_id = format!("t{t}c{c}");
-                    let flat_shape = next() % 3 == 0;
-                    let mut obj = Map::new();
-                    obj.insert("id".to_string(), json!(call_id));
-                    if flat_shape {
-                        obj.insert("name".to_string(), json!("f"));
-                        if let Some(v) = arg {
-                            obj.insert("arguments".to_string(), v.clone());
-                        }
-                    } else {
-                        let mut f = Map::new();
-                        f.insert("name".to_string(), json!("f"));
-                        if let Some(v) = arg {
-                            f.insert("arguments".to_string(), v.clone());
-                        }
-                        obj.insert("function".to_string(), Value::Object(f));
-                    }
-                    calls.push(Value::Object(obj));
-                }
-                let mut asst = Map::new();
-                asst.insert("role".to_string(), json!("assistant"));
-                asst.insert(
-                    "content".to_string(),
-                    json!(if next() % 2 == 0 { "" } else { "step" }),
-                );
-                if next() % 3 == 0 {
-                    asst.insert("name".to_string(), json!("bot"));
-                }
-                if thinking && next() % 2 == 0 {
-                    asst.insert("reasoning_content".to_string(), json!("plan"));
-                }
-                asst.insert("tool_calls".to_string(), Value::Array(calls));
-                msgs.push(Value::Object(asst));
-
-                let mode = next() % 4;
-                let mut n_res = match mode {
-                    0 => n_calls,
-                    1 => 1 + (next() % n_calls),
-                    2 => 0,
-                    _ => n_calls,
-                };
-                if t + 1 == turns && total_results + n_res == 0 {
-                    n_res = 1;
-                }
-                let dirty_order = mode == 3 && n_res > 1;
-                for r in 0..n_res {
-                    let id_idx = if dirty_order { n_res - 1 - r } else { r };
-                    msgs.push(json!({
+        for case_idx in 0..513usize {
+            let (msgs, p) = if case_idx == 0 {
+                let mut m = vec![json!({
+                    "role": "assistant",
+                    "name": "b",
+                    "content": "ok",
+                    "tool_calls": [
+                        {"id": "c0", "function": {"name": "f", "arguments": {}}},
+                        {"id": "c1", "function": {"name": "f", "arguments": {}}}
+                    ]
+                })];
+                for c in 0..4 {
+                    m.push(json!({
                         "role": "tool",
-                        "tool_call_id": format!("t{t}c{id_idx}"),
-                        "name": if dirty_order { "stale" } else { "f" },
-                        "content": if next() % 2 == 0 { "" } else { "ok" }
+                        "tool_call_id": format!("c{c}"),
+                        "name": "f",
+                        "content": [{"type": "text", "text": "ok"}]
                     }));
                 }
-                total_results += n_res;
-            }
-            let p = ChatTemplateParams {
-                add_generation_prompt: add_gen,
-                thinking: Some(thinking),
-                tools: declare_tools.then_some(&tools[..]),
-                ..Default::default()
+                (
+                    m,
+                    ChatTemplateParams {
+                        add_generation_prompt: false,
+                        thinking: Some(false),
+                        ..Default::default()
+                    },
+                )
+            } else {
+                let turns = 1 + (case_idx % 4);
+                let thinking = (case_idx & 4) != 0;
+                let declare_tools = (case_idx & 8) != 0;
+                let add_gen = (case_idx & 16) != 0;
+                let mut msgs: Vec<Value> = Vec::new();
+                if next() % 2 == 0 {
+                    let mut sys = Map::new();
+                    sys.insert("role".to_string(), json!("system"));
+                    if next() % 2 == 0 {
+                        sys.insert("name".to_string(), json!("sys"));
+                    }
+                    if let Some(c) = pick_content(false, &mut next) {
+                        sys.insert("content".to_string(), c);
+                    }
+                    msgs.push(Value::Object(sys));
+                }
+                if next() % 2 == 0 {
+                    let mut usr = Map::new();
+                    usr.insert("role".to_string(), json!("user"));
+                    if next() % 2 == 0 {
+                        usr.insert("name".to_string(), json!("u"));
+                    }
+                    if let Some(c) = pick_content(false, &mut next) {
+                        usr.insert("content".to_string(), c);
+                    }
+                    msgs.push(Value::Object(usr));
+                }
+                if next() % 3 == 0 {
+                    let mut plain_a = Map::new();
+                    plain_a.insert("role".to_string(), json!("assistant"));
+                    if let Some(c) = pick_content(false, &mut next) {
+                        plain_a.insert("content".to_string(), c);
+                    }
+                    msgs.push(Value::Object(plain_a));
+                }
+                if next() % 4 == 0 {
+                    let mut stand = Map::new();
+                    stand.insert("role".to_string(), json!("tool"));
+                    stand.insert("name".to_string(), json!("f"));
+                    if let Some(c) = pick_content(true, &mut next) {
+                        stand.insert("content".to_string(), c);
+                    }
+                    msgs.push(Value::Object(stand));
+                }
+                let mut total_results = msgs.iter().filter(|m| role_of(m) == Some("tool")).count();
+                for t in 0..turns {
+                    let n_calls = 1 + (next() % 8);
+                    let mut calls = Vec::with_capacity(n_calls);
+                    for c in 0..n_calls {
+                        let arg = &arg_pool[next() % arg_pool.len()];
+                        let call_id = format!("t{t}c{c}");
+                        let flat_shape = next() % 3 == 0;
+                        let mut obj = Map::new();
+                        obj.insert("id".to_string(), json!(call_id));
+                        if flat_shape {
+                            obj.insert("name".to_string(), json!("f"));
+                            if let Some(v) = arg {
+                                obj.insert("arguments".to_string(), v.clone());
+                            }
+                        } else {
+                            let mut f = Map::new();
+                            f.insert("name".to_string(), json!("f"));
+                            if let Some(v) = arg {
+                                f.insert("arguments".to_string(), v.clone());
+                            }
+                            obj.insert("function".to_string(), Value::Object(f));
+                        }
+                        calls.push(Value::Object(obj));
+                    }
+                    let mut asst = Map::new();
+                    asst.insert("role".to_string(), json!("assistant"));
+                    if let Some(c) = pick_content(false, &mut next) {
+                        asst.insert("content".to_string(), c);
+                    }
+                    if next() % 3 == 0 {
+                        asst.insert("name".to_string(), json!("bot"));
+                    }
+                    if thinking && next() % 2 == 0 {
+                        asst.insert("reasoning_content".to_string(), json!("plan"));
+                    }
+                    asst.insert("tool_calls".to_string(), Value::Array(calls));
+                    msgs.push(Value::Object(asst));
+
+                    let mode = next() % 4;
+                    let mut n_res = match mode {
+                        0 => n_calls,
+                        1 => 1 + (next() % n_calls),
+                        2 => 0,
+                        _ => n_calls,
+                    };
+                    if t + 1 == turns && total_results + n_res == 0 {
+                        n_res = 1;
+                    }
+                    let dirty_order = mode == 3 && n_res > 1;
+                    for r in 0..n_res {
+                        let id_idx = if dirty_order { n_res - 1 - r } else { r };
+                        let mut tm = Map::new();
+                        tm.insert("role".to_string(), json!("tool"));
+                        tm.insert("tool_call_id".to_string(), json!(format!("t{t}c{id_idx}")));
+                        tm.insert(
+                            "name".to_string(),
+                            json!(if dirty_order { "stale" } else { "f" }),
+                        );
+                        if let Some(c) = pick_content(true, &mut next) {
+                            tm.insert("content".to_string(), c);
+                        }
+                        msgs.push(Value::Object(tm));
+                    }
+                    total_results += n_res;
+                }
+                (
+                    msgs,
+                    ChatTemplateParams {
+                        add_generation_prompt: add_gen,
+                        thinking: Some(thinking),
+                        tools: declare_tools.then_some(&tools[..]),
+                        ..Default::default()
+                    },
+                )
             };
             RAW_SEGMENT_ESTIMATE.with(|c| c.set(usize::MAX));
             INITIAL_SEGMENT_CAP.with(|c| c.set(usize::MAX));
