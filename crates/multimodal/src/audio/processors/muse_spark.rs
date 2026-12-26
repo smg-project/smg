@@ -1048,7 +1048,8 @@ mod tests {
 
                 let admissible_30s = decoded(480_000, 16_000);
                 let admissible_10s = decoded(160_000, 16_000);
-                for clip in [&admissible_30s, &admissible_10s] {
+                let admissible_miss = decoded(200_000, 16_000);
+                for clip in [&admissible_30s, &admissible_10s, &admissible_miss] {
                     assert!(
                         processor
                             .preprocess_decoded(std::slice::from_ref(clip))
@@ -1098,12 +1099,42 @@ mod tests {
                         "{label}: hostile samples_per_token must not take or touch the shelf"
                     );
                 }
-                assert_eq!(trim_shelf_if_quiet(), 0);
+
+                // Positive controls on the same bait: an ordinary request records 1 lease attempt
+                // both on an above-floor miss (300,000 < 360,000 bait window) and on a hit.
+                let _ = take_f32_shelf_lease_attempts();
+                let _ = take_f32_shelf_counts();
+                let _ = processor
+                    .preprocess_decoded(std::slice::from_ref(&admissible_miss))
+                    .unwrap();
                 assert_eq!(
-                    trim_shelf_if_quiet(),
-                    bait_bytes,
-                    "planted shelf bait must remain untouched on the shelf"
+                    take_f32_shelf_lease_attempts(),
+                    1,
+                    "ordinary above-floor miss must record one shelf lease attempt"
                 );
+                assert_eq!(
+                    take_f32_shelf_counts(),
+                    (0, 0),
+                    "ordinary above-floor miss outside bait window must not take the bait"
+                );
+
+                let _ = take_f32_shelf_lease_attempts();
+                let _ = take_f32_shelf_counts();
+                let _ = processor
+                    .preprocess_decoded(std::slice::from_ref(&admissible_30s))
+                    .unwrap();
+                assert_eq!(
+                    take_f32_shelf_lease_attempts(),
+                    1,
+                    "ordinary hit must record one shelf lease attempt"
+                );
+                assert_eq!(
+                    take_f32_shelf_counts(),
+                    (1, 0),
+                    "ordinary hit must take the planted shelf bait"
+                );
+                let _ = bait_bytes;
+                assert_eq!(trim_shelf_if_quiet(), 0);
                 assert_eq!(trim_shelf_if_quiet(), 0);
             }
         });
