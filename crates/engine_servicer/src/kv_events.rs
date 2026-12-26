@@ -964,12 +964,14 @@ pub(crate) fn values_changed(last: &[common::NamedValue], current: &[common::Nam
                         prev.value,
                         next.value,
                         crate::realtime::LOAD_BUFFERED_BYTES_ABS_STEP as f64,
+                        crate::realtime::LOAD_BUFFERED_BYTES_FLOOR as f64,
                     )
                 }
                 crate::realtime::LOAD_VALUE_BACKLOG_MS => crate::realtime::metric_crossed_deadband(
                     prev.value,
                     next.value,
                     crate::realtime::LOAD_BACKLOG_MS_ABS_STEP as f64,
+                    crate::realtime::LOAD_BACKLOG_MS_FLOOR as f64,
                 ),
                 _ => prev.value.to_bits() != next.value.to_bits(),
             }

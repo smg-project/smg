@@ -57,9 +57,9 @@ use crate::{
     realtime::{
         accounting::{AudioReservation, ProcessingGuard, RealtimeAccounting, SlotGuard},
         backend::{
-            RealtimeAudioChunk, RealtimeBackendError, RealtimeBackendEvent, RealtimeCommitRequest,
-            RealtimeFinalEvent, RealtimeOffload, RealtimeOpenRequest, RealtimePartialEvent,
-            RealtimeSessionBackend, RealtimeSessionHandle,
+            RealtimeAudioChunk, RealtimeAudioCredits, RealtimeBackendError, RealtimeBackendEvent,
+            RealtimeCommitRequest, RealtimeFinalEvent, RealtimeOffload, RealtimeOpenRequest,
+            RealtimePartialEvent, RealtimeSessionBackend, RealtimeSessionHandle,
         },
     },
     requests::{CancelReason, RequestRegistry, SessionRegisterError, SessionRegistration},
@@ -74,6 +74,8 @@ const DEFAULT_MAX_PENDING_COMMITS: usize = 8;
 const DEFAULT_RETRY_AFTER_MS: u32 = 500;
 const DEFAULT_CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_millis(50);
 const DEFAULT_BACKEND_CLOSE_TIMEOUT: Duration = Duration::from_millis(100);
+const DEFAULT_BACKEND_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_PEEKED_INBOUND_FRAMES: usize = 16;
 const DECODING_HEADROOM_BYTES: usize = 64 * 1024;
 
 type TerminalTail = Arc<Mutex<VecDeque<Result<ServerFrame, Status>>>>;
@@ -102,9 +104,14 @@ pub struct RealtimeDriverConfig {
     /// Maximum wait to flush terminal frames (`SessionClosed`) when the consumer's outbound queue
     /// is full.
     pub close_flush_timeout: Duration,
-    /// Maximum wait for backend `cancel_utterance` / `close` hooks during disconnect, timeout, or
-    /// server shutdown.
+    /// Hard timeout for `clear_utterance`, `cancel_utterance` (including half-close), and `close`.
+    ///
+    /// Expiring during `Clear`, `Cancel`, or half-close ends the session fatally with
+    /// `ENGINE_FAILURE`, so adapters should dispatch the abort without awaiting a long prefill.
     pub backend_close_timeout: Duration,
+    /// Maximum wait for one `append_audio` or `commit_utterance` hook call (must be non-zero).
+    /// Expiring drops the hook future and ends the session fatally with `ENGINE_FAILURE`.
+    pub backend_io_timeout: Duration,
 }
 
 impl Default for RealtimeDriverConfig {
@@ -119,6 +126,7 @@ impl Default for RealtimeDriverConfig {
             retry_after_ms: DEFAULT_RETRY_AFTER_MS,
             close_flush_timeout: DEFAULT_CLOSE_FLUSH_TIMEOUT,
             backend_close_timeout: DEFAULT_BACKEND_CLOSE_TIMEOUT,
+            backend_io_timeout: DEFAULT_BACKEND_IO_TIMEOUT,
         }
     }
 }
@@ -144,6 +152,9 @@ impl RealtimeDriverConfig {
             return Err(invalid(
                 "realtime max_aggregate_buffered_bytes must be positive",
             ));
+        }
+        if self.backend_io_timeout.is_zero() {
+            return Err(invalid("realtime backend_io_timeout must be positive"));
         }
         Ok(())
     }
@@ -537,11 +548,11 @@ impl OutboundQueue {
         })
     }
 
-    fn can_accept_backend_event(&self) -> bool {
+    fn can_accept_backend_event_with_capacity(&self, tx_capacity: usize) -> bool {
         !self.peer_closed
             && !self.has_pending_data()
             && self.pending.len().saturating_add(2) < self.max_pending
-            && self.tx.capacity() > 0
+            && tx_capacity > 0
     }
 
     fn push_control(&mut self, payload: server_frame::Payload) -> PushOutcome {
@@ -864,12 +875,14 @@ struct PendingCommit {
     item_id: String,
     samples: u64,
     duration_ms: u32,
+    committed_at: Instant,
     partial_seq: u64,
     buffered: AudioReservation,
 }
 
 enum PeekedInbound {
     Frame(ClientFrame),
+    ConsumedFrameSeq,
     Status(Status),
     Eof,
 }
@@ -894,8 +907,12 @@ impl SeqTracker {
         Self { expected: Some(1) }
     }
 
-    fn matches(&self, seq: u64) -> bool {
-        self.expected == Some(seq)
+    fn expected_after(&self, offset: u64) -> Option<u64> {
+        self.expected?.checked_add(offset)
+    }
+
+    fn advance_one(&mut self) {
+        self.expected = self.expected.and_then(|seq| seq.checked_add(1));
     }
 
     fn check_and_advance(&mut self, seq: u64) -> Result<(), String> {
@@ -1211,6 +1228,8 @@ async fn run_session<S>(
     };
 
     let (event_tx, event_rx) = mpsc::channel(inner.config.backend_event_capacity);
+    let audio_credits =
+        RealtimeAudioCredits::new(inner.config.max_pending_commits.saturating_add(4));
     let open_request = RealtimeOpenRequest {
         session_id: validated.session_id.clone(),
         protocol_version: validated.protocol_version,
@@ -1225,6 +1244,7 @@ async fn run_session<S>(
         trace_headers,
         limits,
         offload: inner.offload.clone(),
+        audio_credits: audio_credits.clone(),
     };
 
     let handle = {
@@ -1326,7 +1346,7 @@ async fn run_session<S>(
     let mut active = ActiveSession {
         inner,
         inbound,
-        peeked_inbound: None,
+        peeked_inbound: VecDeque::new(),
         handle,
         out,
         seq,
@@ -1348,6 +1368,7 @@ async fn run_session<S>(
         client_eof: false,
         event_rx,
         event_rx_closed: false,
+        audio_credits,
         stashed_events: VecDeque::new(),
         max_stashed_events,
     };
@@ -1357,7 +1378,7 @@ async fn run_session<S>(
 struct ActiveSession<S> {
     inner: Arc<DriverInner>,
     inbound: S,
-    peeked_inbound: Option<PeekedInbound>,
+    peeked_inbound: VecDeque<PeekedInbound>,
     handle: Arc<dyn RealtimeSessionHandle>,
     out: OutboundQueue,
     seq: SeqTracker,
@@ -1379,6 +1400,7 @@ struct ActiveSession<S> {
     client_eof: bool,
     event_rx: mpsc::Receiver<RealtimeBackendEvent>,
     event_rx_closed: bool,
+    audio_credits: RealtimeAudioCredits,
     stashed_events: VecDeque<RealtimeBackendEvent>,
     max_stashed_events: usize,
 }
@@ -1427,6 +1449,7 @@ where
     async fn drive(&mut self) {
         let mut idle_deadline = self.next_idle_deadline();
         loop {
+            self.drain_audio_credits();
             match self.out.try_flush_pending() {
                 PushOutcome::Ok => {}
                 PushOutcome::PeerClosed => {
@@ -1438,7 +1461,7 @@ where
                     return;
                 }
             }
-            if let Some(peeked) = self.peeked_inbound.take() {
+            if let Some(peeked) = self.peeked_inbound.pop_front() {
                 if matches!(
                     self.handle_inbound_item(peeked, &mut idle_deadline).await,
                     Step::Exit
@@ -1456,8 +1479,11 @@ where
                 }
                 continue;
             }
-            // Wait until pending control frames flush so queued data never jumps behind controls.
-            if !self.out.has_pending() && self.out.can_accept_backend_event() {
+            // Snapshot `tx.capacity()` once so stashed-event handling and `select!` cannot disagree.
+            let tx_capacity = self.out.tx.capacity();
+            let can_accept = !self.out.has_pending()
+                && self.out.can_accept_backend_event_with_capacity(tx_capacity);
+            if can_accept {
                 if let Some(event) = self.stashed_events.pop_front() {
                     if matches!(
                         self.handle_backend_event(event, &mut idle_deadline).await,
@@ -1485,14 +1511,14 @@ where
             {
                 idle_deadline = self.next_idle_deadline();
             }
-            // Wait on `reserve()` whenever pending frames remain OR the bounded channel is full,
-            // so draining a single slot wakes the loop to resume polling backend events.
-            let await_capacity =
-                !self.out.peer_closed && (self.out.has_pending() || self.out.tx.capacity() == 0);
-            let poll_events = !self.event_rx_closed
-                && self.stashed_events.is_empty()
-                && !self.out.has_pending()
-                && self.out.can_accept_backend_event();
+            let (await_capacity, poll_events) = drive_select_flags(
+                self.out.peer_closed,
+                self.out.has_pending(),
+                !self.stashed_events.is_empty(),
+                self.event_rx_closed,
+                can_accept,
+                tx_capacity,
+            );
             let poll_inbound = !self.client_eof;
 
             tokio::select! {
@@ -1563,6 +1589,10 @@ where
     ) -> Step {
         match item {
             PeekedInbound::Frame(frame) => self.handle_client_frame(frame, idle_deadline).await,
+            PeekedInbound::ConsumedFrameSeq => {
+                self.seq.advance_one();
+                Step::Continue
+            }
             PeekedInbound::Status(status) => {
                 debug!(code = ?status.code(), "realtime inbound stream failed");
                 self.cancel_all_work(RealtimeUtteranceOutcome::Aborted)
@@ -1902,6 +1932,7 @@ where
             item_id: commit.item_id.clone(),
             samples,
             duration_ms,
+            committed_at: Instant::now(),
             partial_seq: moved.partial_seq,
             buffered: moved.buffered,
         });
@@ -1926,9 +1957,28 @@ where
 
     async fn dispatch_next_commit(&mut self, idle_deadline: &mut Option<Instant>) -> Step {
         while self.in_flight.is_none() {
+            if matches!(
+                self.finish_if_backend_failed(self.stashed_events.is_empty())
+                    .await,
+                Step::Exit
+            ) {
+                return Step::Exit;
+            }
             let Some(next) = self.pending_commits.pop_front() else {
                 break;
             };
+            if let Some(error) = self.take_stashed_error_for(next.generation) {
+                self.inner.metrics.realtime_utterance(
+                    RealtimeUtteranceOutcome::Error,
+                    Some(next.committed_at.elapsed()),
+                );
+                self.out.discard_generation(next.generation);
+                self.drain_fenced_backend_events();
+                if matches!(self.handle_post_open_backend_error(error).await, Step::Exit) {
+                    return Step::Exit;
+                }
+                continue;
+            }
             let processing = self.inner.accounting.enter_processing();
             let request = RealtimeCommitRequest {
                 utterance_generation: next.generation,
@@ -1942,7 +1992,7 @@ where
                 item_id: next.item_id,
                 samples: next.samples,
                 duration_ms: next.duration_ms,
-                committed_at: Instant::now(),
+                committed_at: next.committed_at,
                 partial_seq: next.partial_seq,
                 buffered: next.buffered,
                 _processing: processing,
@@ -1974,6 +2024,9 @@ where
             }
         }
         if !self.has_committed_work() && self.client_eof {
+            if matches!(self.finish_if_backend_failed(true).await, Step::Exit) {
+                return Step::Exit;
+            }
             close_backend(
                 &self.handle,
                 CloseReason::ClientHalfClose,
@@ -1987,7 +2040,11 @@ where
             .await;
             return Step::Exit;
         }
-        *idle_deadline = self.next_idle_deadline();
+        if self.has_committed_work() {
+            *idle_deadline = None;
+        } else if idle_deadline.is_none() {
+            *idle_deadline = self.next_idle_deadline();
+        }
         Step::Continue
     }
 
@@ -2070,9 +2127,10 @@ where
             if let Some(commit) = self.pending_commits.pop_front() {
                 discarded = discarded.saturating_add(commit.samples);
                 self.out.discard_generation(commit.generation);
-                self.inner
-                    .metrics
-                    .realtime_utterance(RealtimeUtteranceOutcome::Cleared, None);
+                self.inner.metrics.realtime_utterance(
+                    RealtimeUtteranceOutcome::Cleared,
+                    Some(commit.committed_at.elapsed()),
+                );
             }
         }
         if matches_active {
@@ -2187,10 +2245,12 @@ where
             .iter()
             .position(|commit| commit.generation == target_gen)
         {
-            self.pending_commits.remove(pos);
-            self.inner
-                .metrics
-                .realtime_utterance(RealtimeUtteranceOutcome::Cancelled, None);
+            if let Some(commit) = self.pending_commits.remove(pos) {
+                self.inner.metrics.realtime_utterance(
+                    RealtimeUtteranceOutcome::Cancelled,
+                    Some(commit.committed_at.elapsed()),
+                );
+            }
         }
         self.out.discard_generation(target_gen);
         self.drain_fenced_backend_events();
@@ -2258,6 +2318,9 @@ where
             }
         }
         if !self.has_committed_work() {
+            if matches!(self.finish_if_backend_failed(true).await, Step::Exit) {
+                return Step::Exit;
+            }
             close_backend(
                 &self.handle,
                 CloseReason::ClientHalfClose,
@@ -2385,10 +2448,12 @@ where
                 .iter()
                 .position(|commit| commit.generation == generation)
             {
-                self.pending_commits.remove(pos);
-                self.inner
-                    .metrics
-                    .realtime_utterance(RealtimeUtteranceOutcome::Error, None);
+                if let Some(commit) = self.pending_commits.remove(pos) {
+                    self.inner.metrics.realtime_utterance(
+                        RealtimeUtteranceOutcome::Error,
+                        Some(commit.committed_at.elapsed()),
+                    );
+                }
             } else if generation != self.active_gen {
                 self.inner.metrics.realtime_stale_event_dropped();
                 return None;
@@ -2450,7 +2515,7 @@ where
                 ) {
                     return Step::Exit;
                 }
-                if !self.has_committed_work() {
+                if !self.has_committed_work() && idle_deadline.is_none() {
                     *idle_deadline = self.next_idle_deadline();
                 }
                 Step::Continue
@@ -2469,7 +2534,8 @@ where
                         if matches!(self.push_control_or_exit(payload).await, Step::Exit) {
                             return Step::Exit;
                         }
-                        if !self.has_committed_work() {
+                        // Only set when none is active so backend errors cannot extend idle time.
+                        if !self.has_committed_work() && idle_deadline.is_none() {
                             *idle_deadline = self.next_idle_deadline();
                         }
                     }
@@ -2509,7 +2575,14 @@ where
         self.stashed_events.push_back(event);
     }
 
+    fn drain_audio_credits(&mut self) {
+        for (generation, bytes, audio_ms) in self.audio_credits.drain() {
+            self.apply_audio_consumed(generation, bytes, audio_ms);
+        }
+    }
+
     fn drain_ready_backend_events(&mut self) {
+        self.drain_audio_credits();
         while !self.event_rx_closed && self.stashed_events.len() < self.max_stashed_events {
             match self.event_rx.try_recv() {
                 Ok(event) => self.ingest_backend_event(event),
@@ -2520,6 +2593,56 @@ where
                 }
             }
         }
+    }
+
+    fn take_fatal_stashed(&mut self) -> Option<RealtimeBackendError> {
+        let pos = self
+            .stashed_events
+            .iter()
+            .position(|event| matches!(event, RealtimeBackendEvent::Error(error) if error.fatal))?;
+        match self.stashed_events.remove(pos) {
+            Some(RealtimeBackendEvent::Error(error)) => Some(error),
+            _ => None,
+        }
+    }
+
+    fn take_stashed_error_for(&mut self, generation: u64) -> Option<RealtimeBackendError> {
+        let pos = self.stashed_events.iter().position(|event| {
+            matches!(
+                event,
+                RealtimeBackendEvent::Error(error)
+                    if !error.fatal && error.utterance_generation == Some(generation)
+            )
+        })?;
+        match self.stashed_events.remove(pos) {
+            Some(RealtimeBackendEvent::Error(error)) => Some(error),
+            _ => None,
+        }
+    }
+
+    async fn finish_if_backend_failed(&mut self, treat_closed_as_fatal: bool) -> Step {
+        self.drain_ready_backend_events();
+        if let Some(error) = self.take_fatal_stashed() {
+            self.finish_fatal(
+                error.code,
+                error.message,
+                error.utterance_generation,
+                error.engine_request_id,
+            )
+            .await;
+            return Step::Exit;
+        }
+        if treat_closed_as_fatal && self.event_rx_closed {
+            self.finish_fatal(
+                ErrorCode::EngineFailure,
+                "backend closed realtime event stream",
+                self.in_flight.as_ref().map(|flight| flight.generation),
+                String::new(),
+            )
+            .await;
+            return Step::Exit;
+        }
+        Step::Continue
     }
 
     fn drain_fenced_backend_events(&mut self) {
@@ -2559,53 +2682,141 @@ where
         }
     }
 
-    fn should_interrupt_io(&self, item: &PeekedInbound, op_gen: u64, is_commit: bool) -> bool {
+    fn is_fenced_by_peeked_inbound(&self, generation: u64) -> bool {
+        self.peeked_inbound.iter().any(|item| match item {
+            PeekedInbound::Frame(frame) => match frame.payload.as_ref() {
+                Some(client_frame::Payload::Cancel(cancel)) => {
+                    cancel.utterance_generation == generation
+                }
+                Some(client_frame::Payload::Clear(clear)) => {
+                    generation <= clear.utterance_generation
+                        && clear.utterance_generation <= self.active_gen
+                }
+                Some(client_frame::Payload::Close(_)) => true,
+                _ => false,
+            },
+            _ => false,
+        })
+    }
+
+    fn classify_interrupt_io(
+        &self,
+        item: &PeekedInbound,
+        op_gen: u64,
+        is_commit: bool,
+        expected_seq: Option<u64>,
+    ) -> InterruptKind {
         match item {
-            PeekedInbound::Status(_) => true,
-            PeekedInbound::Eof => !is_commit,
+            PeekedInbound::Status(_) => InterruptKind::Control,
+            PeekedInbound::Eof if !is_commit => InterruptKind::Control,
+            PeekedInbound::Eof | PeekedInbound::ConsumedFrameSeq => InterruptKind::None,
             PeekedInbound::Frame(frame) => {
-                if frame.encoded_len() > self.max_frame_bytes || !self.seq.matches(frame.seq) {
-                    return true;
+                if frame.encoded_len() > self.max_frame_bytes || Some(frame.seq) != expected_seq {
+                    return InterruptKind::ProtocolError;
                 }
                 match frame.payload.as_ref() {
-                    Some(client_frame::Payload::Close(_)) => true,
-                    Some(client_frame::Payload::Cancel(cancel)) => {
-                        cancel.utterance_generation == op_gen
+                    Some(client_frame::Payload::Close(_)) => InterruptKind::Control,
+                    Some(client_frame::Payload::Cancel(cancel))
+                        if cancel.utterance_generation == op_gen =>
+                    {
+                        InterruptKind::Control
                     }
-                    Some(client_frame::Payload::Clear(clear)) => {
-                        op_gen <= clear.utterance_generation
-                            && clear.utterance_generation <= self.active_gen
+                    Some(client_frame::Payload::Clear(clear))
+                        if op_gen <= clear.utterance_generation
+                            && clear.utterance_generation <= self.active_gen =>
+                    {
+                        InterruptKind::Control
                     }
-                    _ => false,
+                    _ => InterruptKind::None,
                 }
             }
         }
     }
 
-    fn flush_stashed_in_io(&mut self, op_gen: u64, is_commit: bool) -> Option<IoOutcome> {
-        while !self.out.has_pending() && self.out.can_accept_backend_event() {
+    fn supersede_peeked_before_interrupt(
+        &mut self,
+        interrupting: &PeekedInbound,
+        op_gen: u64,
+        is_commit: bool,
+    ) {
+        let drop_all = matches!(
+            interrupting,
+            PeekedInbound::Status(_)
+                | PeekedInbound::Frame(ClientFrame {
+                    payload: Some(client_frame::Payload::Close(_)),
+                    ..
+                })
+        );
+        let drop_op_gen = !is_commit
+            && matches!(
+                interrupting,
+                PeekedInbound::Eof
+                    | PeekedInbound::Frame(ClientFrame {
+                        payload: Some(
+                            client_frame::Payload::Cancel(_) | client_frame::Payload::Clear(_)
+                        ),
+                        ..
+                    })
+            );
+        if !drop_all && !drop_op_gen {
+            return;
+        }
+        for item in &mut self.peeked_inbound {
+            let supersede = match item {
+                PeekedInbound::Frame(_) if drop_all => true,
+                PeekedInbound::Frame(frame) => {
+                    matches!(
+                        frame.payload.as_ref(),
+                        Some(client_frame::Payload::Append(append))
+                            if append.utterance_generation == op_gen
+                    ) || matches!(
+                        frame.payload.as_ref(),
+                        Some(client_frame::Payload::Commit(commit))
+                            if commit.utterance_generation == op_gen
+                    )
+                }
+                _ => false,
+            };
+            if supersede {
+                *item = PeekedInbound::ConsumedFrameSeq;
+            }
+        }
+    }
+
+    fn flush_stashed_in_io(&mut self, op_gen: u64, is_commit: bool) -> Result<usize, IoOutcome> {
+        loop {
+            let tx_capacity = self.out.tx.capacity();
+            if self.out.has_pending()
+                || !self.out.can_accept_backend_event_with_capacity(tx_capacity)
+            {
+                return Ok(tx_capacity);
+            }
             let push_result = match self.stashed_events.front() {
-                Some(RealtimeBackendEvent::Partial(_)) => {
+                Some(RealtimeBackendEvent::Partial(partial))
+                    if !self.is_fenced_by_peeked_inbound(partial.utterance_generation) =>
+                {
                     let Some(RealtimeBackendEvent::Partial(partial)) =
                         self.stashed_events.pop_front()
                     else {
-                        break;
+                        return Ok(tx_capacity);
                     };
                     match self.build_partial_payload(partial) {
                         Ok(Some((payload, generation))) => self.out.push_data(payload, generation),
                         Ok(None) => continue,
                         Err((code, message, generation, req_id)) => {
-                            return Some(IoOutcome::Fatal(code, message, generation, req_id));
+                            return Err(IoOutcome::Fatal(code, message, generation, req_id));
                         }
                     }
                 }
                 Some(RealtimeBackendEvent::Final(final_ev))
-                    if !is_commit && final_ev.utterance_generation != op_gen =>
+                    if !is_commit
+                        && final_ev.utterance_generation != op_gen
+                        && !self.is_fenced_by_peeked_inbound(final_ev.utterance_generation) =>
                 {
                     let Some(RealtimeBackendEvent::Final(final_ev)) =
                         self.stashed_events.pop_front()
                     else {
-                        break;
+                        return Ok(tx_capacity);
                     };
                     match self.build_final_payload(final_ev) {
                         Some((payload, generation)) => self.out.push_data(payload, generation),
@@ -2615,38 +2826,49 @@ where
                 Some(RealtimeBackendEvent::Error(error))
                     if !is_commit
                         && !error.fatal
-                        && error.utterance_generation.is_some_and(|gen| gen != op_gen) =>
+                        && error.utterance_generation.is_some_and(|gen| {
+                            gen != op_gen && !self.is_fenced_by_peeked_inbound(gen)
+                        }) =>
                 {
                     let Some(RealtimeBackendEvent::Error(error)) = self.stashed_events.pop_front()
                     else {
-                        break;
+                        return Ok(tx_capacity);
                     };
                     match self.apply_non_fatal_backend_error(error) {
                         Some(payload) => self.out.push_control(payload),
                         None => continue,
                     }
                 }
-                _ => break,
+                _ => return Ok(tx_capacity),
             };
             match push_result {
                 PushOutcome::Ok => {}
-                PushOutcome::PeerClosed => return Some(IoOutcome::Disconnect),
+                PushOutcome::PeerClosed => return Err(IoOutcome::Disconnect),
                 PushOutcome::Overflow | PushOutcome::SeqOverflow => {
-                    return Some(IoOutcome::ProtocolLimit);
+                    return Err(IoOutcome::ProtocolLimit);
                 }
             }
         }
-        None
     }
 
     async fn call_backend_io<F>(&mut self, op_gen: u64, is_commit: bool, fut: F) -> IoCall
     where
         F: Future<Output = Result<(), RealtimeBackendError>>,
     {
+        let io_deadline = Instant::now() + self.inner.config.backend_io_timeout;
         // Drop `fut` before calling `cancel_utterance` / `close` so hooks stop running first.
         let outcome = {
             tokio::pin!(fut);
+            let io_sleep = tokio::time::sleep_until(io_deadline);
+            tokio::pin!(io_sleep);
             loop {
+                self.drain_audio_credits();
+                if let Some(error) = self.take_fatal_stashed() {
+                    break IoOutcome::FatalBackend(Box::new(error));
+                }
+                if self.event_rx_closed {
+                    break IoOutcome::EventStreamClosed;
+                }
                 match self.out.try_flush_pending() {
                     PushOutcome::Ok => {}
                     PushOutcome::PeerClosed => break IoOutcome::Disconnect,
@@ -2654,19 +2876,26 @@ where
                         break IoOutcome::ProtocolLimit;
                     }
                 }
-                if let Some(exit) = self.flush_stashed_in_io(op_gen, is_commit) {
-                    break exit;
-                }
-                let await_capacity = !self.out.peer_closed
-                    && (self.out.has_pending() || self.out.tx.capacity() == 0);
+                let tx_capacity = match self.flush_stashed_in_io(op_gen, is_commit) {
+                    Ok(capacity) => capacity,
+                    Err(exit) => break exit,
+                };
+                let await_capacity =
+                    !self.out.peer_closed && (self.out.has_pending() || tx_capacity == 0);
                 let poll_events =
                     !self.event_rx_closed && self.stashed_events.len() < self.max_stashed_events;
-                let poll_inbound = !self.client_eof && self.peeked_inbound.is_none();
+                let inbound_ended = self.peeked_inbound.back().is_some_and(|item| {
+                    matches!(item, PeekedInbound::Eof | PeekedInbound::Status(_))
+                });
+                let poll_inbound = !self.client_eof
+                    && !inbound_ended
+                    && self.peeked_inbound.len() < MAX_PEEKED_INBOUND_FRAMES;
                 tokio::select! {
                     biased;
                     _ = &mut self.disconnect_rx => break IoOutcome::Disconnect,
                     _ = &mut self.cancel_rx => break IoOutcome::Shutdown,
                     res = &mut fut => break IoOutcome::Done(res),
+                    () = &mut io_sleep => break IoOutcome::Timeout,
                     permit = self.out.tx.clone().reserve_owned(), if await_capacity => {
                         if self.out.has_pending() {
                             match self.out.flush_one_owned(permit) {
@@ -2682,8 +2911,14 @@ where
                         }
                     }
                     event = self.event_rx.recv(), if poll_events => match event {
+                        Some(RealtimeBackendEvent::Error(error)) if error.fatal => {
+                            break IoOutcome::FatalBackend(Box::new(error));
+                        }
                         Some(event) => self.ingest_backend_event(event),
-                        None => self.event_rx_closed = true,
+                        None => {
+                            self.event_rx_closed = true;
+                            break IoOutcome::EventStreamClosed;
+                        }
                     },
                     item = self.inbound.next(), if poll_inbound => {
                         let peeked = match item {
@@ -2691,9 +2926,23 @@ where
                             Some(Err(status)) => PeekedInbound::Status(status),
                             None => PeekedInbound::Eof,
                         };
-                        let interrupt = self.should_interrupt_io(&peeked, op_gen, is_commit);
-                        self.peeked_inbound = Some(peeked);
-                        if interrupt {
+                        let frame_offset = self
+                            .peeked_inbound
+                            .iter()
+                            .filter(|entry| {
+                                matches!(
+                                    entry,
+                                    PeekedInbound::Frame(_) | PeekedInbound::ConsumedFrameSeq
+                                )
+                            })
+                            .count() as u64;
+                        let expected_seq = self.seq.expected_after(frame_offset);
+                        let kind = self.classify_interrupt_io(&peeked, op_gen, is_commit, expected_seq);
+                        if matches!(kind, InterruptKind::Control) {
+                            self.supersede_peeked_before_interrupt(&peeked, op_gen, is_commit);
+                        }
+                        self.peeked_inbound.push_back(peeked);
+                        if !matches!(kind, InterruptKind::None) {
                             break IoOutcome::Interrupted;
                         }
                     }
@@ -2716,6 +2965,41 @@ where
             IoOutcome::Fatal(code, message, generation, req_id) => {
                 self.finish_fatal(code, message, Some(generation), req_id)
                     .await;
+                IoCall::Exited
+            }
+            IoOutcome::FatalBackend(error) => {
+                self.finish_fatal(
+                    error.code,
+                    error.message,
+                    error.utterance_generation.or(Some(op_gen)),
+                    error.engine_request_id,
+                )
+                .await;
+                IoCall::Exited
+            }
+            IoOutcome::EventStreamClosed => {
+                self.finish_fatal(
+                    ErrorCode::EngineFailure,
+                    "backend closed realtime event stream",
+                    Some(op_gen),
+                    String::new(),
+                )
+                .await;
+                IoCall::Exited
+            }
+            IoOutcome::Timeout => {
+                let message = if is_commit {
+                    "backend commit_utterance timed out"
+                } else {
+                    "backend append_audio timed out"
+                };
+                self.finish_fatal(
+                    ErrorCode::EngineFailure,
+                    message,
+                    Some(op_gen),
+                    String::new(),
+                )
+                .await;
                 IoCall::Exited
             }
             IoOutcome::Interrupted => IoCall::Interrupted,
@@ -2849,7 +3133,9 @@ where
         let pending: Vec<PendingCommit> = self.pending_commits.drain(..).collect();
         for commit in &pending {
             generations.push(commit.generation);
-            self.inner.metrics.realtime_utterance(outcome, None);
+            self.inner
+                .metrics
+                .realtime_utterance(outcome, Some(commit.committed_at.elapsed()));
         }
         if self.uncommitted.has_appended {
             self.uncommitted.has_appended = false;
@@ -2861,14 +3147,22 @@ where
             if remaining.is_zero() {
                 break;
             }
-            if tokio::time::timeout(remaining, self.handle.cancel_utterance(generation))
-                .await
-                .is_err()
-            {
-                warn!(
-                    generation,
-                    "realtime backend cancel timed out during teardown"
-                );
+            match tokio::time::timeout(remaining, self.handle.cancel_utterance(generation)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    warn!(
+                        generation,
+                        code = ?error.code,
+                        "realtime backend cancel failed during teardown"
+                    );
+                }
+                Err(_) => {
+                    warn!(
+                        generation,
+                        "realtime backend cancel timed out during teardown"
+                    );
+                    break;
+                }
             }
         }
         drop(in_flight);
@@ -3027,6 +3321,25 @@ where
     }
 }
 
+pub(super) fn drive_select_flags(
+    peer_closed: bool,
+    has_pending: bool,
+    has_stashed: bool,
+    event_rx_closed: bool,
+    can_accept: bool,
+    tx_capacity: usize,
+) -> (bool, bool) {
+    let await_capacity = !peer_closed && (has_pending || tx_capacity == 0 || has_stashed);
+    let poll_events = !event_rx_closed && !has_stashed && can_accept;
+    (await_capacity, poll_events)
+}
+
+enum InterruptKind {
+    None,
+    ProtocolError,
+    Control,
+}
+
 type PartialPayload = Option<(server_frame::Payload, u64)>;
 type FatalEventError = (ErrorCode, &'static str, u64, String);
 
@@ -3035,6 +3348,9 @@ enum IoOutcome {
     Shutdown,
     ProtocolLimit,
     Fatal(ErrorCode, &'static str, u64, String),
+    FatalBackend(Box<RealtimeBackendError>),
+    EventStreamClosed,
+    Timeout,
     Interrupted,
     Done(Result<(), RealtimeBackendError>),
 }

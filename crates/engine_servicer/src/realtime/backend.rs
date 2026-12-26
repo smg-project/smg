@@ -9,6 +9,7 @@ use std::{collections::BTreeMap, fmt, sync::Arc};
 
 use bytes::Bytes;
 use futures::future::BoxFuture;
+use parking_lot::Mutex;
 use smg_grpc_client::{
     realtime::{
         NativeRealtimeCapabilities, RealtimeAudioFormat, RealtimeOperation, RealtimeSessionLimits,
@@ -103,6 +104,66 @@ where
         .map_err(Into::into)
 }
 
+/// Bounded, non-blocking sideband for reporting consumed PCM independently of `events`.
+///
+/// Aggregates `(bytes, audio_ms)` per `utterance_generation` so credits stay bounded to active and
+/// queued generations even when transcript backpressure fills `events`.
+#[derive(Clone, Default)]
+pub struct RealtimeAudioCredits {
+    inner: Arc<Mutex<Vec<(u64, u64, u32)>>>,
+    max_entries: usize,
+}
+
+impl fmt::Debug for RealtimeAudioCredits {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RealtimeAudioCredits")
+            .field("max_entries", &self.max_entries)
+            .field("pending_generations", &self.inner.lock().len())
+            .finish()
+    }
+}
+
+impl RealtimeAudioCredits {
+    pub(crate) fn new(max_entries: usize) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Vec::new())),
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    /// Record consumed `bytes` and `audio_ms` for `utterance_generation` without awaiting.
+    ///
+    /// Returns `false` only if distinct un-drained generations already hit the entry cap.
+    pub fn record(&self, utterance_generation: u64, bytes: u64, audio_ms: u32) -> bool {
+        if bytes == 0 && audio_ms == 0 {
+            return true;
+        }
+        let mut entries = self.inner.lock();
+        if let Some(entry) = entries
+            .iter_mut()
+            .find(|entry| entry.0 == utterance_generation)
+        {
+            entry.1 = entry.1.saturating_add(bytes);
+            entry.2 = entry.2.saturating_add(audio_ms);
+            return true;
+        }
+        if entries.len() >= self.max_entries {
+            return false;
+        }
+        entries.push((utterance_generation, bytes, audio_ms));
+        true
+    }
+
+    pub(crate) fn drain(&self) -> Vec<(u64, u64, u32)> {
+        let mut entries = self.inner.lock();
+        if entries.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut *entries)
+        }
+    }
+}
+
 /// Validated session opening request handed to [`RealtimeSessionBackend::open_session`] after
 /// admission checks, duplicate-ID registration, and atomic slot reservation succeed.
 #[derive(Clone)]
@@ -121,6 +182,8 @@ pub struct RealtimeOpenRequest {
     pub limits: RealtimeSessionLimits,
     /// Offload handle for executing CPU-heavy PCM preprocessing off the gRPC runtime.
     pub offload: RealtimeOffload,
+    /// Non-blocking credit handle for releasing consumed PCM when `events` is backpressured.
+    pub audio_credits: RealtimeAudioCredits,
 }
 
 impl fmt::Debug for RealtimeOpenRequest {
@@ -346,24 +409,26 @@ pub trait RealtimeSessionHandle: Send + Sync + 'static {
         request: RealtimeCommitRequest,
     ) -> BoxFuture<'_, Result<(), RealtimeBackendError>>;
 
-    /// Discard uncommitted audio and abort any pending or in-flight work for generations
-    /// `<= utterance_generation`. The driver also fences late backend events for those generations.
+    /// Discard uncommitted audio and abort pending or in-flight work for `<= utterance_generation`.
+    ///
+    /// Bounded by `backend_close_timeout`; expiry ends the session fatally with `ENGINE_FAILURE`,
+    /// so send the abort and return promptly without awaiting a long prefill step.
     fn clear_utterance(
         &self,
         utterance_generation: u64,
     ) -> BoxFuture<'_, Result<(), RealtimeBackendError>>;
 
     /// Abort active or committed work for `utterance_generation` without closing the session.
-    /// The driver also fences late backend events for that generation.
+    ///
+    /// Bounded by `backend_close_timeout`; expiry ends the session fatally with `ENGINE_FAILURE`,
+    /// so send the abort and return promptly without awaiting a long prefill step.
     fn cancel_utterance(
         &self,
         utterance_generation: u64,
     ) -> BoxFuture<'_, Result<(), RealtimeBackendError>>;
 
     /// Best-effort hook before drop; abort all remaining engine work (including pre-commit work).
-    fn close(&self, _reason: CloseReason) -> BoxFuture<'_, ()> {
-        Box::pin(std::future::ready(()))
-    }
+    fn close(&self, reason: CloseReason) -> BoxFuture<'_, ()>;
 }
 
 /// Engine-neutral factory for bounded native gRPC realtime sessions.

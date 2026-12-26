@@ -4,7 +4,8 @@
 //! `buffered_bytes`) use `AcqRel`/`Acquire` atomics with lock-free per-field reads (no cross-field
 //! snapshot mutex). Count transitions and audio dead-band crossings bump the shared `LoadSignal`
 //! for `load_stream` (coalesced by its 20 ms minimum gap, plus idle heartbeats); Prometheus gauges
-//! Every reservation returns an RAII guard whose `Drop` subtracts the exact amount on any exit.
+//! are sampled at scrape time. Every reservation returns an RAII guard whose `Drop` subtracts the
+//! exact amount on any exit.
 
 use std::sync::{
     atomic::{AtomicU32, AtomicU64, Ordering},
@@ -28,11 +29,15 @@ pub const LOAD_VALUE_BUFFERED_BYTES: &str = "realtime_buffered_bytes";
 pub const LOAD_VALUE_MAX_SESSIONS: &str = "realtime_max_sessions";
 
 pub(crate) const LOAD_BUFFERED_BYTES_ABS_STEP: u64 = 32_768;
+pub(crate) const LOAD_BUFFERED_BYTES_FLOOR: u64 = 8_192;
 pub(crate) const LOAD_BACKLOG_MS_ABS_STEP: u64 = 1_000;
+pub(crate) const LOAD_BACKLOG_MS_FLOOR: u64 = 250;
 const LOAD_AUDIO_REL_STEP: f64 = 0.10;
 
-/// Returns `true` when crossing `0.0 <-> >0.0` or moving by at least `abs_step` or 10%.
-pub(crate) fn metric_crossed_deadband(prev: f64, next: f64, abs_step: f64) -> bool {
+/// Returns `true` on `0.0 <-> >0.0` or when moving by at least `min(abs_step, max(10%, floor))`.
+///
+/// `load_stream` coalesces updates within 20 ms; exact zero edges preserve backlog-empty signals.
+pub(crate) fn metric_crossed_deadband(prev: f64, next: f64, abs_step: f64, floor: f64) -> bool {
     if prev.is_nan() || next.is_nan() {
         return prev.to_bits() != next.to_bits();
     }
@@ -43,15 +48,16 @@ pub(crate) fn metric_crossed_deadband(prev: f64, next: f64, abs_step: f64) -> bo
         return true;
     }
     let delta = (next - prev).abs();
-    delta >= abs_step || delta >= LOAD_AUDIO_REL_STEP * prev.abs().max(next.abs())
+    let threshold = abs_step.min((LOAD_AUDIO_REL_STEP * prev.abs().max(next.abs())).max(floor));
+    delta >= threshold
 }
 
-fn maybe_bump_axis(counter: &AtomicU64, last: &AtomicU64, abs_step: u64) -> bool {
+fn maybe_bump_axis(counter: &AtomicU64, last: &AtomicU64, abs_step: u64, floor: u64) -> bool {
     let mut prev = last.load(Ordering::Acquire);
     let mut bumped = false;
     loop {
         let cur = counter.load(Ordering::Acquire);
-        if !metric_crossed_deadband(prev as f64, cur as f64, abs_step as f64) {
+        if !metric_crossed_deadband(prev as f64, cur as f64, abs_step as f64, floor as f64) {
             return bumped;
         }
         match last.compare_exchange_weak(prev, cur, Ordering::AcqRel, Ordering::Acquire) {
@@ -121,11 +127,13 @@ impl Inner {
             &self.buffered_bytes,
             &self.last_signaled_bytes,
             LOAD_BUFFERED_BYTES_ABS_STEP,
+            LOAD_BUFFERED_BYTES_FLOOR,
         );
         let ms_bumped = maybe_bump_axis(
             &self.backlog_ms,
             &self.last_signaled_ms,
             LOAD_BACKLOG_MS_ABS_STEP,
+            LOAD_BACKLOG_MS_FLOOR,
         );
         if bytes_bumped || ms_bumped {
             self.load_signal.bump();
