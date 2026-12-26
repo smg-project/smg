@@ -61,7 +61,8 @@ use crate::{
     traits::{
         append_step_text, AppendedStep, ChatTemplateOutput, ControlSpan, DecodeStep, Decoder,
         EncodeJob, Encoder, Encoding, IncrementalDecoder, MediaHandling, PromptEncoding,
-        RendererCapabilities, SpecialTokens, TokenIdType, Tokenizer as TokenizerTrait, ToolTurn,
+        RendererCapabilities, SpecialTokens, TokenIdType, Tokenizer as TokenizerTrait,
+        ToolCallArgumentsPolicies, ToolTurn,
     },
     unigram::{UnigramEncoder, UnigramLoadError},
     word_cache::{LateBoundModel, Listing, LoadingTokenizer, ModelView, ReadBpe, TokenizerOf},
@@ -109,9 +110,10 @@ pub struct HuggingFaceTokenizer {
     eos_token_ids: Vec<TokenIdType>,
     /// Which renderer applies chat templates for this model.
     renderer: Renderer,
-    /// Checkpoint identity and media policy resolved when binding the template.
+    /// Checkpoint identity and template-scoped GLM policies resolved at bind time.
     glm: Option<glm::Checkpoint>,
     media_handling: MediaHandling,
+    tool_call_arguments_policies: ToolCallArgumentsPolicies,
     /// Checkpoint identity of the V3 architecture family, resolved when the
     /// template is bound (see `deepseek_v31`).
     deepseek_v31: Option<deepseek_v31::Checkpoint>,
@@ -1823,9 +1825,10 @@ impl HuggingFaceTokenizer {
             .and_then(|checkpoint| checkpoint.renderer(&chat_template))
             .map(Renderer::Glm53)
             .unwrap_or(renderer);
-        let media_handling = glm.as_ref().map_or_else(Default::default, |checkpoint| {
-            checkpoint.media_handling(&chat_template, &special_tokens)
-        });
+        let (media_handling, tool_call_arguments_policies) =
+            glm.as_ref().map_or_else(Default::default, |checkpoint| {
+                checkpoint.policies(&chat_template, &special_tokens)
+            });
         let deepseek_v31 = tokenizer_path
             .parent()
             .and_then(deepseek_v31::Checkpoint::load);
@@ -1925,6 +1928,7 @@ impl HuggingFaceTokenizer {
             chat_template,
             glm,
             media_handling,
+            tool_call_arguments_policies,
             deepseek_v31,
             tools_block,
             response_template,
@@ -2669,6 +2673,7 @@ impl HuggingFaceTokenizer {
             renderer: Renderer::Jinja,
             glm: None,
             media_handling: Default::default(),
+            tool_call_arguments_policies: Default::default(),
             deepseek_v31: None,
             tools_block: false,
             profile: None,
@@ -4629,11 +4634,11 @@ impl TokenizerTrait for HuggingFaceTokenizer {
         self.template_answers().prefill_opens_think_block()
     }
 
-    /// The profile's, or the Jinja template's with the media handling resolved
-    /// for this checkpoint.
+    /// The profile's, or the Jinja template's with the media handling and
+    /// tool-call argument policies resolved for this checkpoint.
     fn renderer_capabilities(&self) -> RendererCapabilities {
         self.template_answers()
-            .renderer_capabilities(self.media_handling)
+            .renderer_capabilities(self.media_handling, self.tool_call_arguments_policies)
     }
 
     fn messages_thinking_overrides_effort(&self) -> bool {
@@ -4662,7 +4667,7 @@ impl TokenizerTrait for HuggingFaceTokenizer {
                 checkpoint
                     .renderer(&next)
                     .map_or(Renderer::Jinja, Renderer::Glm53),
-                checkpoint.media_handling(&next, &self.special_tokens),
+                checkpoint.policies(&next, &self.special_tokens),
             )
         });
         if let Some(controls) = self
@@ -4673,10 +4678,11 @@ impl TokenizerTrait for HuggingFaceTokenizer {
             next.mark_controls(controls)?;
         }
         self.chat_template = next;
-        if let Some((renderer, media_handling)) = glm_state {
+        if let Some((renderer, (media_handling, tool_call_arguments_policies))) = glm_state {
             self.renderer = renderer;
             self.profile = self.renderer.profile();
             self.media_handling = media_handling;
+            self.tool_call_arguments_policies = tool_call_arguments_policies;
         }
         // Without the vocabulary file the new template is judged as the
         // checkpoint's own was at load: one that builds its control spellings

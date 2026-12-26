@@ -7815,12 +7815,8 @@ impl ChatTemplateState {
     /// written. Resolved when the template is bound (see
     /// `Self::writes_tool_call_arguments_as_text`).
     pub fn raw_tool_call_arguments(&self) -> bool {
-        // In a named pair the `tool_use` template is the one with the
-        // tool-call branch, and every request that renders a tool call goes
-        // through it; the default template (plain chat, as a rule) has no
-        // answer of its own, and a processor's template is taken as the
-        // default only when it answers as `tool_use` does (see
-        // `Self::from_checkpoint`).
+        // Preserve the named pair's shared answer for custom templates. A
+        // known object-only slot takes precedence during request preparation.
         self.tool_use
             .as_ref()
             .map_or(self.raw_tool_call_arguments, |tool_use| {
