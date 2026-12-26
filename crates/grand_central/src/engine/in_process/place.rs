@@ -421,7 +421,7 @@ pub(super) fn picked_local<'d>(
     answer
 }
 
-fn picked_own(decision: &Decision) -> Result<&Pick, Unplaced> {
+pub(super) fn picked_own(decision: &Decision) -> Result<&Pick, Unplaced> {
     match decision {
         Decision::Pick(pick) => Ok(pick),
         Decision::Queue(queue) => Err(Unplaced::Held(Ticket {

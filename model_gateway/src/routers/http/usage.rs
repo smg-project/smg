@@ -14,7 +14,10 @@ use serde::{
 use super::tenant_rate_limit::usage_from_body;
 use crate::{
     observability::metrics::{metrics_labels, Metrics},
-    routers::common::{place_request::Callers, placement::RequestEnd},
+    routers::common::{
+        place_request::Callers,
+        placement::{AdmissionGuard, RequestEnd},
+    },
 };
 
 #[derive(Deserialize)]
@@ -1331,6 +1334,74 @@ impl StreamUsageObserver {
         let mut observer = Self::reading(target, route, states);
         observer.held = Some(Vec::new());
         Some(observer)
+    }
+
+    pub(crate) async fn settle_provider(
+        guard: AdmissionGuard,
+        route: &'static str,
+        is_stream: bool,
+        asked: bool,
+        response: Response,
+    ) -> Response {
+        use axum::body::{to_bytes, Body};
+        use futures_util::{stream::unfold, StreamExt};
+
+        use crate::routers::{common::stream::GuardedStream, error::internal_error};
+        let active = !guard.is_empty() && response.status().is_success();
+        if !active || (!is_stream && !guard.needs_usage()) {
+            return response;
+        }
+        let (parts, body) = response.into_parts();
+        let to = |u: ReportedUsage| {
+            let c = u.cached_tokens.unwrap_or(0);
+            (u.input_tokens, u.output_tokens, c)
+        };
+        if is_stream {
+            let body = if guard.needs_usage() {
+                let mut obs = Self::reading(None, route, Some(CachedPart::Stated));
+                obs.held = asked.then(Vec::new);
+                Body::from_stream(unfold(
+                    (Some(body.into_data_stream()), obs, Some(guard)),
+                    move |(s, mut obs, mut g)| async move {
+                        let mut s = s?;
+                        while let Some(item) = s.next().await {
+                            let b = match item {
+                                Ok(b) => b,
+                                Err(e) => return Some((Err(e), (None, obs, None))),
+                            };
+                            if let Some(c) = obs.read(b) {
+                                return Some((Ok(c), (Some(s), obs, g)));
+                            }
+                        }
+                        let tail = obs.behind(Bytes::new());
+                        if let Some(g) = g.take() {
+                            let (i, o, c) = obs.tracker.reported().map_or((0, 0, 0), to);
+                            g.succeeded(i, o, c);
+                        }
+                        (!tail.is_empty()).then_some((Ok(tail), (None, obs, None)))
+                    },
+                ))
+            } else {
+                Body::from_stream(GuardedStream::new(body.into_data_stream(), guard))
+            };
+            return Response::from_parts(parts, body);
+        }
+        let bytes = match to_bytes(body, usize::MAX).await {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                return internal_error(
+                    "read_response_body_failed",
+                    format!("Failed to get response body: {e}"),
+                );
+            }
+        };
+        let u = extract_buffered_usage(route, &bytes).map(to).or_else(|| {
+            let u = usage_from_body(route, 1, &bytes)?;
+            Some((u.actual_input_tokens.into(), u.completion_tokens.into(), 0))
+        });
+        let (i, o, c) = u.unwrap_or((0, 0, 0));
+        guard.succeeded(i, o, c);
+        Response::from_parts(parts, Body::from(bytes))
     }
 
     pub(crate) fn feed(&mut self, chunk: &[u8]) {

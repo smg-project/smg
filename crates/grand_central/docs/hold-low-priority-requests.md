@@ -28,6 +28,7 @@ An admission can also set rate limits: [Rate limit tenants](rate-limit-tenants.m
 9. A request that waits past its longest wait is refused, and so is a new one that finds the hold full.
 10. At a shutdown, the gateway refuses every request that it still holds.
 11. Each queue keeps its own longest wait and cap, as [Which requests it holds](#which-requests-it-holds) explains.
+12. Holds also apply to models served by a provider router, while the provider router still chooses the external worker.
 
 ## A worked example
 

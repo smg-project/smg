@@ -1,6 +1,6 @@
 //! Placement and whole decisions in the host process.
 
-mod admitted;
+pub(super) mod admitted;
 mod binding_labels;
 mod budget;
 mod by_canary;
@@ -316,6 +316,7 @@ pub(crate) struct PoolMembers {
     encoders_load_limit: AtomicU8,
     unlabelled: AtomicU8,
     listed: AtomicU64,
+    provider_staffed: (AtomicU64, admitted::StaffedSet),
 }
 
 const LABELLED_UNSAID: u8 = 0;
@@ -1415,6 +1416,7 @@ impl InProcess {
             encoders_load_limit: AtomicU8::new(admitted::UNASKED),
             unlabelled: AtomicU8::new(LABELLED_UNSAID),
             listed: AtomicU64::new(PoolMembers::LISTED_UNASKED),
+            provider_staffed: Default::default(),
         }
     }
 }

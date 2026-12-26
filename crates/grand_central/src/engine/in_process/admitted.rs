@@ -11,6 +11,8 @@ use std::{
     time::Instant,
 };
 
+use arc_swap::ArcSwapOption;
+use rustc_hash::FxHashSet;
 use smg_worker::load::state::LoadSnapshot;
 
 #[cfg(feature = "follower")]
@@ -24,6 +26,7 @@ use super::{
     request::PlaceRequest,
     short_eq::eq as str_eq,
     tickets::{Rooms, TRUED_UP},
+    unplaced::Unplaced,
     Asker, InProcess, Loaded, PoolMembers,
 };
 use crate::{
@@ -45,6 +48,7 @@ use crate::{
 
 /// `None` where no binding of the model names an admission that is on.
 pub(super) type LoadLimitsWord = Option<(Arc<LoadLimits>, bool)>;
+pub(super) type StaffedSet = ArcSwapOption<FxHashSet<u64>>;
 
 pub(super) type Pools<'m, 'a> = (&'a [&'m PoolMembers], Option<LentList<'m>>);
 
@@ -102,6 +106,23 @@ impl PoolMembers {
             .filter(|_| str_eq(named, model))
             .map(|(load_limits, every)| (load_limits, *every));
         Some(found)
+    }
+
+    /// `0` marks an empty first slot (`LoadLimits::number()` starts at 1).
+    fn provider_staffed(&self, n: u64) -> bool {
+        let (first, more) = &self.provider_staffed;
+        first.load(Acquire) == n || more.load().as_deref().is_some_and(|s| s.contains(&n))
+    }
+    #[cold]
+    fn mark_provider_staffed(&self, n: u64) {
+        let (first, more) = &self.provider_staffed;
+        if matches!(first.compare_exchange(0, n, Release, Acquire), Err(v) if v != n) {
+            more.rcu(|cur| {
+                let mut next = cur.as_deref().cloned().unwrap_or_default();
+                next.insert(n);
+                Some(Arc::new(next))
+            });
+        }
     }
 
     /// The byte is of the list's first model: a gateway's list is one model's.
@@ -1172,6 +1193,160 @@ impl InProcess {
         let now = tokio::time::Instant::now().into_std();
         let wake = || self.tickets.wake_one((room, model), document, now);
         pair::keeping_turns(document.spec.engine(), wake);
+    }
+
+    #[must_use]
+    pub fn has_admissions(&self) -> bool {
+        self.in_force().spec.engine().admitted().is_some()
+    }
+    /// Runs spec admission (rate limits and load-limit holds) without worker selection.
+    pub fn admit(&'static self, req: &PlaceRequest<'_>) -> Result<AdmissionGuard, Unplaced> {
+        use super::{call::Call, place::picked_own, WorkerLists::Single};
+        use crate::engine::{decision, framework, view::Role};
+        let (doc, ok) = (self.in_force(), || Ok(AdmissionGuard::default()));
+        let (engine, a) = (doc.spec.engine(), doc.spec.engine().admitted());
+        let Some(adm) = a else { return ok() };
+        let (own, now) = (self.under(&doc).for_request(req), Instant::now());
+        let (_band, call) = (own.band_made(req, true), Call::default());
+        let made = Made::asked(own, req, &call);
+        let mut facts = made.matched_whole(&doc.spec);
+        (facts.streaming, facts.max_output_tokens, facts.seed) =
+            (req.streaming, req.max_output_tokens, crate::fresh_seed());
+        let at = engine.binding_position_of(&facts, Phase::Single);
+        let at = at.filter(|&a| adm.named_at(a));
+        let Some(at) = at else { return ok() };
+        let unplaced = |d: Decision| {
+            let u = picked_own(&d).err().unwrap_or(Unplaced::NoWorkers);
+            self.count_unplaced(&u);
+            u
+        };
+        let word = charge_keeping(own, &facts, req.body_tokens, FIRST, Some(&made), None, now)
+            .map_err(unplaced)?;
+        let key = admission::booked::Key::Seed(facts.seed);
+        let finish = |booked, charged| {
+            Ok(AdmissionGuard((booked || charged).then(|| {
+                Box::new(Guard {
+                    engine: self,
+                    doc: doc.arc(),
+                    seed: facts.seed,
+                    booked,
+                    charged,
+                })
+            })))
+        };
+        let done = || finish(false, adm.charged(key, word));
+        let Single(ws) = req.lists else { return done() };
+        let a = adm.of_binding(at).filter(|_| !ws.workers.is_empty());
+        let l = a.and_then(|a| adm.load_limits(a, facts.model));
+        let Some(l) = l else { return done() };
+        let (m, n) = (own.members_of(ws), l.number());
+        if !m.provider_staffed(n) {
+            let read = own.loads_read(&made);
+            let (r, at) = (m.records(&doc.spec, &own.clock), (&own.clock, now));
+            let joins = [Some((0, (&m.workers, Some(m.live()), r.ids(), None, 0)))];
+            let mut wake = StaffWake(own, now, admission::DeferredDrops::default());
+            let cbs = (|_| !m.provider_staffed(n), |_| m.mark_provider_staffed(n));
+            adm.staffed_into_pools(&l, &joins, read.snapshot(), at, &mut wake.2, cbs);
+        }
+        let (reopened, faults) = adm.refresh_for(&l, (&own.clock, now));
+        own.note_upkeep(faults);
+        let recheck = l.needs_unobservable_recheck()
+            && (adm.recheck_unobservable_in_flight(&l) | adm.takes_owed());
+        if reopened | recheck {
+            self.word_caught(|| self.tickets.reported(own.document, now));
+        }
+        let on = || {
+            let rows = m.records(&doc.spec, &own.clock).fixed();
+            let len = rows.len().min(m.workers.len());
+            let v = adm.verdicts(&l, Some(facts.priority));
+            let (s, w) = ((facts.seed as usize) % len, len.min(framework::DRAW_FROM));
+            let k = |p: usize| (rows[p].id, rows[p].dp_rank);
+            let (open, at) = (|p| v.open_ready(Role::Single, k(p)), |i| (s + i) % len);
+            let p = (0..w)
+                .map(at)
+                .find(|&p| m.workers[p].routing_state().eligible() && open(p))
+                .or_else(|| (w..len).map(at).find(|&p| open(p)))
+                .unwrap_or(s);
+            let mut t = decision::Target::default();
+            ((t.id, t.dp_rank), t.position) = (k(p), u32::try_from(p).unwrap_or(u32::MAX));
+            t
+        };
+        if l.holds(facts.priority) {
+            let keeps = l.hold().keeps();
+            return match hold::step(own, &l, &facts, FIRST, Some(&made), None, now, keeps) {
+                hold::Step::Answer(d) => Err(unplaced(d)),
+                hold::Step::Go => done(),
+                hold::Step::Booked(b) => {
+                    let mut pick = decision::Pick::default();
+                    pick.targets.push(on());
+                    let mut d = Decision::Pick(pick);
+                    b.keep_charged(own, FIRST, key, &mut d, word);
+                    finish(d.pick().is_some_and(|p| p.targets.booked()), word.any())
+                }
+            };
+        }
+        if l.hold().keeps() && l.prices_sends() {
+            let r = adm.record_charged(key, (&l, admission::Part::of(&facts), FIRST, &on()), word);
+            return finish(r.0, r.1);
+        }
+        done()
+    }
+}
+
+#[derive(Debug)]
+struct Guard {
+    engine: &'static InProcess,
+    doc: Arc<InForce>,
+    seed: u64,
+    booked: bool,
+    charged: bool,
+}
+
+/// Admission hold and rate-limit settlement handle returned by [`InProcess::admit`].
+#[derive(Debug, Default)]
+#[must_use = "dropping an active AdmissionGuard releases its booking and clears unsettled charges"]
+pub struct AdmissionGuard(Option<Box<Guard>>);
+
+impl AdmissionGuard {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+    #[must_use]
+    pub fn needs_usage(&self) -> bool {
+        self.0.as_ref().is_some_and(|h| h.charged)
+    }
+    /// Settles token limits against reported counts and releases any held load-limit booking.
+    pub fn succeeded(mut self, i: u64, o: u64, c: u64) {
+        self.finish(Some((i, o, c)));
+    }
+    fn finish(&mut self, counts: Option<(u64, u64, u64)>) {
+        use crate::tracking::lease::{Outcome, TransportClass};
+        let Some(h) = self.0.take() else { return };
+        let a = h.doc.spec.engine().admitted();
+        let Some(a) = a else { return };
+        let key = admission::booked::Key::Seed(h.seed);
+        if h.charged {
+            let now = || h.engine.clock.micros(Instant::now());
+            if let Some((i, o, c)) = counts {
+                let sat = |n: u64| u32::try_from(n).unwrap_or(u32::MAX);
+                let mut out = Outcome::reported(200, TransportClass::Ok);
+                (out.tokens_in, out.tokens_out, out.tokens_cached) = (sat(i), sat(o), sat(c));
+                a.settled_under(key, &out, now);
+            } else {
+                a.give_up_key(key, now);
+            }
+        }
+        if h.booked {
+            a.unbook(key, FIRST);
+            h.engine.wake_owed_in_word(&h.doc);
+        }
+    }
+}
+
+impl Drop for AdmissionGuard {
+    fn drop(&mut self) {
+        self.finish(None);
     }
 }
 

@@ -299,7 +299,7 @@ impl Booking<'_> {
         }
     }
 
-    fn keep_charged(
+    pub(super) fn keep_charged(
         self,
         own: Loaded<'_, '_>,
         later: u8,

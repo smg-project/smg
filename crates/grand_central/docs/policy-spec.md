@@ -1772,8 +1772,9 @@ The second binding takes none of them.
 
 - With no such family the draw keeps the placed families' sizes, and the drawn family sheds the request.
 
-- A provider's request reads no binding.
-  Neither does a call the gateway sends to every worker, or to the first healthy one.
+- A provider's request reads its matching single binding for admission (rate limits and holds).
+  Its provider router still chooses the external worker without the binding's profile or labels.
+  A call sent to every worker, or to the first healthy one, reads no binding.
 
 - The gateway's regular HTTP router states a request that names no model under the one model it serves, typed or streamed through unread: that model's binding holds it.
   Where it serves several, it states the wildcard `unknown`, and a labelled binding that names a model does not take it.

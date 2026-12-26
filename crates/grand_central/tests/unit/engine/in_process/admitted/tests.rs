@@ -49,6 +49,7 @@ mod ended;
 mod fleet;
 mod labels;
 mod limits;
+mod provider;
 mod request_terms;
 mod sent_counts;
 mod shared;

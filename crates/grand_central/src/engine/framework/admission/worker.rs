@@ -94,6 +94,14 @@ impl Admitted {
         }
     }
 
+    pub(crate) fn refresh_for(&self, l: &LoadLimits, at: (&DecisionClock, Instant)) -> (bool, u64) {
+        let live = |(r, c): (&LoadLimitRule, &AtomicU32)| c.load(Acquire) != 0 && r.reads_report();
+        if l.report_rules != 0 && (l.hears_no_report() || l.limits().any(live)) {
+            return self.refresh(at.0, at.1);
+        }
+        (false, 0)
+    }
+
     #[inline]
     pub(crate) fn refresh(&self, clock: &DecisionClock, now: Instant) -> (bool, u64) {
         let through = self.valid_through.load(Acquire);
@@ -177,6 +185,10 @@ impl Verdicts<'_> {
                 .then_some((&**member, pool))
                 .ok_or(()),
         )
+    }
+    pub(crate) fn open_ready(&self, role: Role, key: (WorkerId, u16)) -> bool {
+        self.standing(role, key)
+            .is_none_or(|s| s.is_ok_and(|(m, _)| m.load.over.load(SeqCst) & NOT_READY == 0))
     }
 }
 
