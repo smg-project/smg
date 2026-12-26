@@ -866,7 +866,7 @@ A constraint the engine's backend cannot enforce is refused before the engine,
 the same way on every Rust servicer: a JSON-schema feature xgrammar drops
 (`multipleOf`, `uniqueItems`, a string `format` it lacks, ...) wherever
 xgrammar is the backend, whether the schema is a `response_format`'s or inside
-a forced tool call's structural tag; bounds that leave no value (a `minimum`
+a constrained tool call's structural tag; bounds that leave no value (a `minimum`
 above its `maximum`, or at it where one of the two is exclusive, an integer
 range with no whole number in it, `minItems` above `maxItems`; read where
 the converter compiles a schema, not inside a `const`, `enum`, `default` or
@@ -968,11 +968,17 @@ nodes the engine's grammar compiler takes (`GetServerInfo.structural_tag_vocabul
 the `structural_tag_vocabulary` label): `older` when the xgrammar installed
 beside the engine predates the `optional`, `plus`, `star` and `token` nodes
 (0.1.33 is the first release with them) under `xgrammar` or `auto`, read off
-the distribution's metadata at start-up without importing it; absent for a
-current xgrammar or another backend. A router spells such a worker's structural
-tags without `optional`, `plus` and `star`, the same language, instead of a
-compile-time refusal per request; a `token` node stays as derived, so a table
-that writes single-token markers still meets the older compiler's refusal.
+the distribution's metadata at start-up without importing it;
+`xgrammar-0.1.33` from that release on; absent for another backend, and for
+a vLLM engine without a tokenizer or with a diffusion model. The deprecated
+Python servicer does not pin xgrammar under `auto`, so it reports
+`xgrammar-0.1.33` under `xgrammar` alone. Under `constrained_decoding:
+requested`, a router sends a strict tool's grammar under `tool_choice: "auto"`
+only to a worker that reports `xgrammar-0.1.33`. It spells an `older` worker's
+structural tags without `optional`, `plus` and `star`, the same language,
+instead of a compile-time refusal per request; a `token` node stays as
+derived, so a table that writes single-token markers still meets the older
+compiler's refusal.
 
 #### CUDA-graph capture cap
 
@@ -1285,8 +1291,9 @@ it judges nothing ahead of the engine.
 The Rust servicer's launcher also writes the `structural_tag_vocabulary` key
 (`older`) when the xgrammar installed beside the engine predates the
 `optional`, `plus`, `star` and `token` structural-tag nodes (0.1.33 is the
-first release with them), under `xgrammar` or a backend not yet resolved; a
-router spells such a worker's structural tags without `optional`, `plus` and
+first release with them), under `xgrammar` or a backend not yet resolved, and
+`xgrammar-0.1.33` from that release on under `xgrammar`; a router spells an `older`
+worker's structural tags without `optional`, `plus` and
 `star` (a `token` node stays as derived).
 
 Both TokenSpeed servicers also report the engine's constrained-decoding policy,
@@ -1426,8 +1433,9 @@ does not know (a plugin of the scheduler's) is left to the engine.
 The Rust servicer's launcher also writes the `structural_tag_vocabulary` key
 (`older`) when the xgrammar installed beside the engine predates the
 `optional`, `plus`, `star` and `token` structural-tag nodes (0.1.33 is the
-first release with them), under `xgrammar` or an unresolved backend; a router
-spells such a worker's structural tags without `optional`, `plus` and `star` (a
+first release with them), under `xgrammar` or an unresolved backend, and
+`xgrammar-0.1.33` from that release on under `xgrammar`; a router spells an `older`
+worker's structural tags without `optional`, `plus` and `star` (a
 `token` node stays as derived).
 
 #### Preloaded LoRA adapters
@@ -1854,7 +1862,8 @@ engine's guided-decoding backend takes
 label): `older` when the xgrammar installed beside the engine predates the
 `optional`, `plus`, `star` and `token` nodes (0.1.33 is the first release with
 them) under `guided_decoding_backend: xgrammar`, read off the distribution's
-metadata at start-up; absent otherwise. A router spells such a worker's
+metadata at start-up; `xgrammar-0.1.33` from that release on; absent otherwise. A router
+spells an `older` worker's
 structural tags without `optional`, `plus` and `star` (a `token` node stays as
 derived). The engine's own servicer does not report the field.
 

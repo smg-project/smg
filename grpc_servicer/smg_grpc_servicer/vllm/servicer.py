@@ -37,7 +37,6 @@ from smg_grpc_servicer.constrained_decoding import (
     VLLM_SCHEMA_BACKENDS,
     answer_schema_in_place_of_tag,
     answer_schema_the_engine_judges,
-    structural_tag_vocabulary,
     warn_not_a_refusal,
 )
 from smg_grpc_servicer.kv_relay import Engine, relay
@@ -101,6 +100,7 @@ from smg_grpc_servicer.vllm.model_info import (
     mm_item_limits,
     model_facts,
     server_facts,
+    tag_vocabulary,
 )
 from smg_grpc_servicer.vllm.ready_capacity import install_ready_capacity_hook
 from smg_grpc_servicer.vllm.scheduler_loads import (
@@ -1163,12 +1163,11 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
         if "cache_partition_fields" in info.DESCRIPTOR.fields_by_name:
             info.cache_partition_fields = "cache_salt"
         # The vocabulary of structural-tag nodes the engine's grammar backend
-        # takes, as the Rust launcher reports it: the Router spells an older
-        # xgrammar's structural tags in the older vocabulary.
+        # takes. Unlike the Rust servicer, this one does not pin xgrammar, so it
+        # reports only an older one under `auto`.
         if "structural_tag_vocabulary" in info.DESCRIPTOR.fields_by_name:
-            view = EngineConfigView(self.engine.vllm_config)
-            info.structural_tag_vocabulary = structural_tag_vocabulary(
-                str(view.structured_outputs.backend or "auto")
+            info.structural_tag_vocabulary = tag_vocabulary(
+                self.engine.vllm_config, pins_xgrammar=False
             )
         ec_config = getattr(self.engine.vllm_config, "ec_transfer_config", None)
         if "supports_ec_transfer" in info.DESCRIPTOR.fields_by_name:

@@ -103,6 +103,43 @@ fn a_retry_takes_only_workers_that_decide_the_constraint_alike() {
 }
 
 #[test]
+fn a_strict_tool_takes_a_grammar_under_auto_where_every_engine_sent_it_compiles_one() {
+    let compiles = ("structural_tag_vocabulary", "xgrammar-0.1.33");
+    let always = ("constrained_decoding", "always");
+    let taken = |workers: &WorkerSelection| WorkerDecoding::of(Some(workers)).strict_tools;
+    let engine = |role: WorkerType, labels: &[(&str, &str)]| {
+        let mut engine = BasicWorkerBuilder::new("grpc://engine:50051").worker_type(role);
+        for (key, value) in labels {
+            engine = engine.label(*key, *value);
+        }
+        Arc::new(engine.build())
+    };
+    assert!(taken(&worker(&[compiles])));
+    for labels in [
+        &[][..],
+        &[("structural_tag_vocabulary", "older")],
+        &[always, compiles],
+    ] {
+        assert!(!taken(&worker(labels)), "{labels:?}");
+    }
+    for (prefill, decode, both) in [
+        (&[compiles][..], &[compiles][..], true),
+        (&[always, compiles], &[compiles], true),
+        (&[compiles], &[always, compiles], false),
+        (&[], &[compiles], false),
+        (&[compiles], &[], false),
+    ] {
+        let pair = WorkerSelection::Disaggregated {
+            encode_assignments: None,
+            prefill: engine(WorkerType::Prefill, prefill),
+            decode: engine(WorkerType::Decode, decode).into(),
+            runtime_type: openai_protocol::worker::RuntimeType::TokenSpeed,
+        };
+        assert_eq!(taken(&pair), both, "{prefill:?} {decode:?}");
+    }
+}
+
+#[test]
 fn the_structural_tag_vocabulary_follows_the_label_of_the_decode_worker() {
     assert_eq!(WorkerDecoding::of(None).vocabulary, TagVocabulary::Current);
     assert_eq!(

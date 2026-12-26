@@ -656,12 +656,12 @@ impl JsonSchema for WorkerModels {
 }
 
 /// When the gateway hands a worker's engine a grammar: only when the request
-/// asks for one (a forced tool choice or a JSON response format), which every
-/// worker does unless told otherwise, or on every turn, for a model trained
-/// to be read through one. Set on the worker spec, as the `constrained_decoding`
-/// worker label, or reported by the engine's servicer in server info; the spec
-/// wins over the labels, and a configured label over a discovered one
-/// ([`ConstrainedDecoding::of`]).
+/// asks for one (a forced tool choice, a strict tool the model may call, or a
+/// JSON response format), which every worker does unless told otherwise, or on
+/// every turn, for a model trained to be read through one. Set on the worker
+/// spec, as the `constrained_decoding` worker label, or reported by the engine's
+/// servicer in server info; the spec wins over the labels, and a configured
+/// label over a discovered one ([`ConstrainedDecoding::of`]).
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default, schemars::JsonSchema,
 )]
@@ -738,6 +738,9 @@ pub enum TagVocabulary {
 impl TagVocabulary {
     /// The worker label that carries it.
     pub const LABEL: &'static str = "structural_tag_vocabulary";
+    /// The label's value for [`Self::Current`], from an engine known to compile it. It is named
+    /// after the xgrammar release that brought its nodes; later releases report the same value.
+    pub const XGRAMMAR_0_1_33: &'static str = "xgrammar-0.1.33";
     /// The label's value for [`Self::Older`].
     pub const OLDER: &'static str = "older";
 

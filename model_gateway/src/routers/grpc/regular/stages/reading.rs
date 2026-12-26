@@ -342,7 +342,8 @@ pub(crate) fn decide(
         .components
         .parser_resolver
         .names_for(ctx.state.parser_names.as_ref(), model);
-    let decoding = utils::WorkerDecoding::of(ctx.state.workers.as_ref());
+    let mut decoding = utils::WorkerDecoding::of(ctx.state.workers.as_ref());
+    decoding.strict_tools = decoding.strict_tools && asks.may_call_a_strict_tool(declared);
     let decided = symphony::worker_constraint(
         decoding,
         prepared,
@@ -372,6 +373,7 @@ pub(crate) fn decide(
                 reasoning_open,
                 model_opens_thought,
                 thought_closed,
+                only_strict: decoding.strict_tools,
                 templates: Arc::clone(&ctx.components.templates),
             }
         },
@@ -458,6 +460,107 @@ mod tests {
                 decided.assignment.prompt,
             ),
             constraint: decided.tool_constraints,
+        }
+    }
+
+    #[test]
+    fn a_strict_tool_the_model_may_call_takes_a_grammar_where_the_engine_compiles_one() {
+        let tool = |name: &str, strict: bool| {
+            json!({"type": "function", "function": {
+                "name": name, "strict": strict, "parameters": {
+                    "type": "object", "properties": {"zip": {"type": "string"}},
+                    "required": ["zip"], "additionalProperties": false,
+                },
+            }})
+        };
+        let worker = |vocabulary: Option<&str>| {
+            let mut worker = BasicWorkerBuilder::new("grpc://engine:50051")
+                .worker_type(WorkerType::Regular)
+                .label("constrained_decoding_start", "after_reasoning");
+            if let Some(vocabulary) = vocabulary {
+                worker = worker.label("structural_tag_vocabulary", vocabulary);
+            }
+            worker.build()
+        };
+        let constrained = |vocabulary: Option<&str>, asked: serde_json::Value| {
+            let mut body = json!({"model": "deepseek-ai/DeepSeek-V4.1-Flash", "messages": []});
+            body.as_object_mut()
+                .expect("an object")
+                .extend(asked.as_object().expect("an object").clone());
+            let chat: Arc<ChatCompletionRequest> =
+                Arc::new(serde_json::from_value(body).expect("a chat request"));
+            let mut ctx = RequestContext::for_chat(
+                Arc::clone(&chat),
+                None,
+                chat.model.as_str().into(),
+                components(),
+            );
+            ctx.state.workers = Some(WorkerSelection::Single {
+                worker: Arc::new(worker(vocabulary)).into(),
+            });
+            let tools = chat.tools.clone().unwrap_or_default();
+            let decided = decide(
+                &mut ctx,
+                Asks::Chat(&chat),
+                &tools,
+                "",
+                Ok(symphony::Prepared::None),
+                |_| Auto {
+                    request: AutoRequest::Chat(
+                        Arc::clone(&chat),
+                        ProviderProfile::for_model(&chat.model),
+                    ),
+                    reasoning_open: false,
+                    thought_closed: false,
+                },
+            )
+            .map_err(|response| response.status())
+            .expect("nothing refused");
+            assert!(decided
+                .table_tag
+                .is_none_or(|tag| tag.only_where_compiled()));
+            decided.tool_constraints
+        };
+        let tools = json!([tool("a", true), tool("b", false)]);
+        let (kind, tag) = constrained(Some("xgrammar-0.1.33"), json!({"tools": tools}))
+            .expect("the strict tool's");
+        assert_eq!(kind, "structural_tag");
+        assert!(tag.contains("triggered_tags"), "{tag}");
+        let qwen = json!({"model": "Qwen/Qwen2.5-7B-Instruct", "tools": tools});
+        let (_, tag) = constrained(Some("xgrammar-0.1.33"), qwen).expect("the strict tool's");
+        assert_eq!(
+            tag.matches(r#""required":["zip"]"#).count(),
+            1,
+            "`b` is not held: {tag}"
+        );
+        let lfm = |tools| {
+            let asked = json!({"model": "LiquidAI/LFM2.5-1.2B-Instruct", "tools": tools});
+            constrained(Some("xgrammar-0.1.33"), asked)
+        };
+        assert!(lfm(json!([tool("a", true)])).is_some());
+        assert_eq!(lfm(tools.clone()), None, "`b` would be held");
+        let llama = json!({"model": "meta-llama/Llama-3.1-8B-Instruct", "tools": tools});
+        assert_eq!(
+            constrained(Some("xgrammar-0.1.33"), llama),
+            None,
+            "the answer would be held"
+        );
+        for free in [
+            json!({"tools": [tool("b", false)]}),
+            json!({"tools": tools, "tool_choice": "none"}),
+            json!({"tools": tools, "tool_choice": {
+                "type": "allowed_tools", "mode": "auto",
+                "tools": [{"type": "function", "name": "b"}],
+            }}),
+        ] {
+            assert_eq!(
+                constrained(Some("xgrammar-0.1.33"), free.clone()),
+                None,
+                "{free}"
+            );
+        }
+        for silent in [None, Some("older")] {
+            assert_eq!(constrained(silent, json!({"tools": tools})), None);
         }
     }
 
