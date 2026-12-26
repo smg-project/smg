@@ -131,14 +131,20 @@ pub struct EngineCoreReadyResponse {
     pub vision_downsample_ratio: Option<u64>,
 }
 
-/// Role and layout advertised by the opt-in SMG scheduler plugin.
+/// Role, layout, and optional envelope encoding advertised by the opt-in SMG scheduler plugin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagedSglangHandshake {
     pub version: u32,
     pub role: String,
     pub layout: String,
+    /// Additional supported layouts advertised by newer plugins (e.g. compact v2); omitted by
+    /// legacy plugins that only speak `layout`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub layouts: Vec<String>,
+    /// Control envelope encoding advertised by the plugin (e.g. `"b64"`); omitted by older
+    /// plugins that only decode legacy hex strings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub envelope: Option<String>,
 }
 
 impl ManagedSglangHandshake {
@@ -464,5 +470,26 @@ mod tests {
         assert!(compact_cap.supports_layout("sglang_native_manifest_v1"));
         assert!(compact_cap.supports_layout("sglang_native_manifest_v2"));
         assert!(!compact_cap.supports_layout("sglang_native_manifest_v99"));
+    }
+
+    #[test]
+    fn ready_response_defaults_missing_managed_envelope_and_preserves_b64() {
+        let ready = default_ready_response();
+        let mut value = serde_json::to_value(ready).unwrap();
+        value["sglang_managed"] = serde_json::json!({
+            "version": 1,
+            "role": "decode",
+            "layout": "sglang_native_manifest_v1",
+        });
+        let legacy: EngineCoreReadyResponse =
+            decode_msgpack(&rmp_serde::to_vec_named(&value).unwrap()).unwrap();
+        let legacy_cap = legacy.sglang_managed.expect("managed capability");
+        assert_eq!(legacy_cap.envelope, None);
+
+        value["sglang_managed"]["envelope"] = "b64".into();
+        let modern: EngineCoreReadyResponse =
+            decode_msgpack(&rmp_serde::to_vec_named(&value).unwrap()).unwrap();
+        let modern_cap = modern.sglang_managed.expect("managed capability");
+        assert_eq!(modern_cap.envelope.as_deref(), Some("b64"));
     }
 }

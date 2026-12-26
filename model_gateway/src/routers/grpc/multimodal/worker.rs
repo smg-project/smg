@@ -822,6 +822,14 @@ impl WorkerMediaPipeline {
         limits.join(", ")
     }
 
+    /// Effective per-request item limit and its source description for `modality`, matching the
+    /// limit enforced by `check_item_counts`.
+    pub fn effective_item_limit(&self, modality: Modality) -> Option<(usize, String)> {
+        self.item_limits
+            .get(&modality)
+            .map(|limit| (limit.limit, limit.source.describe(modality)))
+    }
+
     /// The engine's video frame budget the pipeline samples under, if known.
     pub fn video_frame_budget(&self) -> Option<usize> {
         self.components.video_frame_budget
@@ -1458,6 +1466,10 @@ mod tests {
         assert_eq!(
             pipeline.item_limits_summary(),
             "image=1 (the engine's --limit-mm-per-prompt)"
+        );
+        assert_eq!(
+            pipeline.effective_item_limit(Modality::Image),
+            Some((1, "the engine's --limit-mm-per-prompt".to_string()))
         );
         assert_eq!(pipeline.encoder_budget(), Some(192_000));
 

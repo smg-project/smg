@@ -24,6 +24,7 @@ use smg_grpc_client::{
 use smg_worker::identity::basic::WorkerType;
 use smg_worker::{
     connection::http_client::STALE_POOL_TLS_POLICY,
+    health::liveness,
     identity::basic::{
         is_tls_policy_current, ConnectionMode, RuntimeType, Worker, WorkerLoadGuard,
     },
@@ -789,7 +790,12 @@ impl PreparedInputPart {
         timeout: Duration,
         count: CountAtSend,
     ) -> Result<(), EncodeDispatchFailure> {
-        send_sglang_encode_rpc(self.worker.as_ref(), self.request, timeout, count).await
+        let result =
+            send_sglang_encode_rpc(self.worker.as_ref(), self.request, timeout, count).await;
+        if result.is_ok() {
+            liveness::on_sibling_contact(&self.worker);
+        }
+        result
     }
 }
 

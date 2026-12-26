@@ -35,9 +35,10 @@ use std::io::{Error as IoError, ErrorKind, Result as IoResult};
 use std::{
     fmt,
     future::{poll_fn, Future},
+    net::SocketAddr,
     pin::{pin, Pin},
     sync::{
-        atomic::{fence, AtomicU64, Ordering},
+        atomic::{fence, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex, PoisonError, Weak,
     },
     task::{ready, Context, Poll, Waker},
@@ -474,6 +475,15 @@ type CustomDial = Arc<
         + Sync,
 >;
 
+/// Default pooled HTTP/2 connection count per encode endpoint.
+pub(crate) const ENCODE_CONNS_PER_ENDPOINT: usize = 4;
+
+struct SiblingPool {
+    peer: SocketAddr,
+    slots: Box<[Arc<Shared>]>,
+    next: AtomicUsize,
+}
+
 pub(crate) struct Shared {
     /// The `http://` or `https://` origin: the scheme and authority of every call's URI.
     origin: Uri,
@@ -499,6 +509,11 @@ pub(crate) struct Shared {
     notify_lock: Mutex<()>,
     /// A pinned channel sends on this one connection and never dials.
     pinned: Option<Connection>,
+    /// Optional peer address pinned on TCP dials and redials (used by siblings).
+    dial_pin: Option<SocketAddr>,
+    /// Encode siblings pinned to the live peer; `None` where none may be dialled. Locked before
+    /// `live`: `next_sibling` reads the peer under it, `dial` retires a stale pool under it.
+    siblings: Option<Mutex<Option<SiblingPool>>>,
     #[cfg(feature = "test-util")]
     custom_dial: Option<CustomDial>,
 }
@@ -533,6 +548,8 @@ impl Channel {
             transport_hook: None,
             notify_lock: Mutex::new(()),
             pinned: None,
+            dial_pin: None,
+            siblings: None,
             custom_dial: Some(custom_dial),
         });
         Self {
@@ -609,8 +626,48 @@ impl Channel {
         peer_of(&self.shared.origin)
     }
 
+    /// The next of this channel's `count` sibling connections, round-robin, under this handle's
+    /// send policy. The first call with `count > 0` sizes the pool for every clone, earlier ones
+    /// included; each sibling dials lazily, pins to the primary's live peer, and reports to no
+    /// transport hook. Non-pooling, off-TCP, unconnected/closed-primary, or `count == 0` channels
+    /// return `self.clone()`.
+    pub(crate) fn next_sibling(&self, count: usize) -> Self {
+        let Some(siblings) = self.shared.siblings.as_ref().filter(|_| count > 0) else {
+            return self.clone();
+        };
+        let mut guard = siblings.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(peer) = self.peer_addr() else {
+            *guard = None;
+            return self.clone();
+        };
+        let pool = match guard.as_ref() {
+            Some(existing) if existing.peer == peer => existing,
+            _ => guard.insert(SiblingPool {
+                peer,
+                slots: (0..count)
+                    .map(|_| self.shared.new_sibling(peer))
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+                next: AtomicUsize::new(0),
+            }),
+        };
+        let index = pool.next.fetch_add(1, Ordering::Relaxed) % pool.slots.len();
+        Self {
+            shared: Arc::clone(&pool.slots[index]),
+            policy: self.policy.clone(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sibling_pool_initialized(&self) -> bool {
+        self.shared
+            .siblings
+            .as_ref()
+            .is_some_and(|s| s.lock().unwrap_or_else(PoisonError::into_inner).is_some())
+    }
+
     /// The remote socket address of the live connection; `None` without one, or off TCP.
-    pub fn peer_addr(&self) -> Option<std::net::SocketAddr> {
+    pub fn peer_addr(&self) -> Option<SocketAddr> {
         self.shared
             .pinned
             .clone()
@@ -803,6 +860,8 @@ impl Shared {
             transport_hook,
             notify_lock: Mutex::new(()),
             pinned: None,
+            dial_pin: None,
+            siblings: Some(Mutex::new(None)),
             #[cfg(feature = "test-util")]
             custom_dial: None,
         }))
@@ -843,6 +902,33 @@ impl Shared {
             transport_hook: None,
             notify_lock: Mutex::new(()),
             pinned: Some(conn),
+            dial_pin: None,
+            siblings: None,
+            #[cfg(feature = "test-util")]
+            custom_dial: None,
+        })
+    }
+
+    /// Unconnected sibling sharing origin, auth, timeout, and TLS, pinned to `dial_pin`. Omits
+    /// `transport_hook` because worker liveness reads the hook as one primary transport, so
+    /// sibling churn must not fail the worker nor sibling success clear a primary failure.
+    fn new_sibling(&self, dial_pin: SocketAddr) -> Arc<Self> {
+        Arc::new(Self {
+            origin: self.origin.clone(),
+            authorization: self.authorization.clone(),
+            connect_timeout: self.connect_timeout,
+            tls: self
+                .tls
+                .as_ref()
+                .map(|TlsDial(connector, sni)| TlsDial(connector.clone(), sni.clone())),
+            live: Mutex::new(None),
+            dial: tokio::sync::Mutex::new(None),
+            dials: AtomicU64::new(0),
+            transport_hook: None,
+            notify_lock: Mutex::new(()),
+            pinned: None,
+            dial_pin: Some(dial_pin),
+            siblings: None,
             #[cfg(feature = "test-util")]
             custom_dial: None,
         })
@@ -906,17 +992,45 @@ impl Shared {
         let dialled = if let Some(custom_dial) = &self.custom_dial {
             custom_dial(dial_deadline, owner).await
         } else {
-            connection::connect(&self.origin, dial_deadline, self.tls.as_ref(), None, owner).await
+            connection::connect(
+                &self.origin,
+                dial_deadline,
+                self.tls.as_ref(),
+                self.dial_pin,
+                owner,
+            )
+            .await
         };
         #[cfg(not(feature = "test-util"))]
-        let dialled =
-            connection::connect(&self.origin, dial_deadline, self.tls.as_ref(), None, owner).await;
+        let dialled = connection::connect(
+            &self.origin,
+            dial_deadline,
+            self.tls.as_ref(),
+            self.dial_pin,
+            owner,
+        )
+        .await;
         let connection = dialled.inspect_err(|_| self.notify(None, TransportState::Failed))?;
-        let previous = self
-            .live
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .replace(connection.clone());
+        let previous = {
+            let mut siblings_guard = self
+                .siblings
+                .as_ref()
+                .map(|s| s.lock().unwrap_or_else(PoisonError::into_inner));
+            let previous = self
+                .live
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .replace(connection.clone());
+            if let Some(guard) = siblings_guard.as_mut() {
+                if guard
+                    .as_ref()
+                    .is_some_and(|pool| Some(pool.peer) != connection.end.peer_addr.get().copied())
+                {
+                    **guard = None;
+                }
+            }
+            previous
+        };
         fence(Ordering::SeqCst);
         if connection.end.closed.load(Ordering::Acquire) {
             self.notify(Some(&connection.end), TransportState::Failed);
