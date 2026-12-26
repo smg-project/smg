@@ -9722,6 +9722,142 @@ fn cased_ascii_lean_road_gates_and_handoff_at_512_bytes() {
 }
 
 #[test]
+fn cased_ascii_lean_reports_piece_declined_on_match_gap_and_tail() {
+    let mut state = 0x5C0F_E000_0000_0077u64;
+    let table = bytes_char();
+    let without_byte = |drop_byte: u8| {
+        let mut vocab = Vocab::default();
+        for ch in table
+            .iter()
+            .filter(|&&ch| ch != table[usize::from(drop_byte)])
+        {
+            let id = vocab.len() as u32;
+            vocab.insert(ch.to_string(), id);
+        }
+        let mut bpe = BPE::builder()
+            .vocab_and_merges(vocab, Merges::new())
+            .build()
+            .expect("bpe");
+        bpe.unk_token = Some("<unk>".to_owned());
+        bpe
+    };
+
+    let cased_shape = Shape {
+        name: "cased-declined",
+        normalizer: Normalizer::None,
+        pre_tokenizers: vec![
+            split(CASED, SplitDelimiterBehavior::Isolated, false),
+            byte_level(false),
+        ],
+        ignore_merges: false,
+        special: &["<|endoftext|>"],
+        added: &[],
+        stripped: &[],
+    };
+    let mut cased_tok = tokenizer_of(&cased_shape, &mut state);
+    cased_tok.with_model(without_byte(0x7F));
+    let cased_nat = NativeEncoder::from_tokenizer(&cased_tok).expect("native path");
+
+    CASED_ASCII_UNITS.with(|n| n.set(0));
+    CASED_GENERAL_UNITS.with(|n| n.set(0));
+    let ok_ids = cased_nat
+        .encode(Some(cased_tok.get_model()), "plain text", false)
+        .expect("ASCII without missing byte succeeds");
+    assert_eq!(
+        ok_ids,
+        cased_tok
+            .encode("plain text", false)
+            .expect("reference encode")
+            .get_ids()
+    );
+    assert_eq!(CASED_ASCII_UNITS.with(Cell::get), 1);
+    assert_eq!(CASED_GENERAL_UNITS.with(Cell::get), 0);
+
+    CASED_ASCII_UNITS.with(|n| n.set(0));
+    CASED_GENERAL_UNITS.with(|n| n.set(0));
+    assert_eq!(
+        cased_nat.encode(Some(cased_tok.get_model()), "plain text\u{7F}", false),
+        Err(Fallback::PieceDeclined),
+        "declined piece on cased ASCII lean path must return PieceDeclined"
+    );
+    assert_eq!(CASED_ASCII_UNITS.with(Cell::get), 1);
+    assert_eq!(CASED_GENERAL_UNITS.with(Cell::get), 0);
+    assert!(cased_tok.encode("plain text\u{7F}", false).is_err());
+
+    CASED_ASCII_UNITS.with(|n| n.set(0));
+    CASED_GENERAL_UNITS.with(|n| n.set(0));
+    assert_eq!(
+        cased_nat.encode(Some(cased_tok.get_model()), "plain text\u{7F}é", false),
+        Err(Fallback::PieceDeclined),
+        "general path must also return PieceDeclined for missing byte"
+    );
+    assert_eq!(CASED_ASCII_UNITS.with(Cell::get), 0);
+    assert_eq!(CASED_GENERAL_UNITS.with(Cell::get), 1);
+
+    let non_tiling_pat = CASED
+        .replace(r"[^\r\n\p{L}\p{N}]?", r"[^\r\n\p{L}\p{N}_]?")
+        .replace(r"[^\s\p{L}\p{N}]+", r"[^\s\p{L}\p{N}_]+");
+    let gap_shape = Shape {
+        name: "cased-non-tiling-declined",
+        normalizer: Normalizer::None,
+        pre_tokenizers: vec![
+            split(&non_tiling_pat, SplitDelimiterBehavior::Isolated, false),
+            byte_level(false),
+        ],
+        ignore_merges: false,
+        special: &["<|endoftext|>"],
+        added: &[],
+        stripped: &[],
+    };
+    let mut gap_tok = tokenizer_of(&gap_shape, &mut state);
+    gap_tok.with_model(without_byte(b'_'));
+    let gap_nat = NativeEncoder::from_tokenizer(&gap_tok).expect("native gap path");
+
+    for (label, sample) in [("interior_gap", "a_b"), ("trailing_gap", "ab_")] {
+        CASED_ASCII_UNITS.with(|n| n.set(0));
+        CASED_GENERAL_UNITS.with(|n| n.set(0));
+        assert_eq!(
+            gap_nat.encode(Some(gap_tok.get_model()), sample, false),
+            Err(Fallback::PieceDeclined),
+            "{label} ({sample:?}) must report PieceDeclined on cased ASCII lean path"
+        );
+        assert_eq!(CASED_ASCII_UNITS.with(Cell::get), 1);
+        assert_eq!(CASED_GENERAL_UNITS.with(Cell::get), 0);
+        assert!(gap_tok.encode(sample, false).is_err());
+    }
+
+    let removed_gap_shape = Shape {
+        name: "cased-non-tiling-removed",
+        normalizer: Normalizer::None,
+        pre_tokenizers: vec![
+            split(&non_tiling_pat, SplitDelimiterBehavior::Removed, true),
+            byte_level(false),
+        ],
+        ignore_merges: false,
+        special: &["<|endoftext|>"],
+        added: &[],
+        stripped: &[],
+    };
+    let rem_tok = tokenizer_of(&removed_gap_shape, &mut state);
+    let rem_nat = seeded(&rem_tok);
+    for sample in ["a_b", "_a_b_", "ab_"] {
+        CASED_ASCII_UNITS.with(|n| n.set(0));
+        CASED_GENERAL_UNITS.with(|n| n.set(0));
+        let got = rem_nat
+            .encode_with(Some(rem_tok.get_model()), sample, false, false)
+            .expect("removed-gap ASCII encode");
+        let want = rem_tok
+            .encode(sample, false)
+            .expect("reference removed-gap encode")
+            .get_ids()
+            .to_vec();
+        assert_eq!(got, want, "removed-gap ids diverged on {sample:?}");
+        assert_eq!(CASED_ASCII_UNITS.with(Cell::get), 1);
+        assert_eq!(CASED_GENERAL_UNITS.with(Cell::get), 0);
+    }
+}
+
+#[test]
 fn chain_walk_splits_window_long_and_edge_keys() {
     let mut state = 0x5C0F_E000_0000_1257u64;
     let chain_shape = shapes()
