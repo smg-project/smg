@@ -511,6 +511,8 @@ pub(crate) struct Shared {
     pinned: Option<Connection>,
     /// Optional peer address pinned on TCP dials and redials (used by siblings).
     dial_pin: Option<SocketAddr>,
+    /// Encode siblings pinned to the live peer; `None` where none may be dialled. Locked before
+    /// `live`: `next_sibling` reads the peer under it, `dial` retires a stale pool under it.
     siblings: Option<Mutex<Option<SiblingPool>>>,
     #[cfg(feature = "test-util")]
     custom_dial: Option<CustomDial>,

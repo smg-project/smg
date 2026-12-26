@@ -3762,18 +3762,24 @@ async fn sibling_channels_inherit_auth_policy_tls_and_isolate_transport_hook() {
         hook_events.lock().expect("events").is_empty(),
         "sibling dial failure must not notify primary transport hook"
     );
+    drop(hooked_sibling);
+    drop(hooked);
     primary_peer_task.abort();
     let _ = primary_peer_task.await;
 
     let ok_peer = OkPeer::start("127.0.0.1:0").await;
+    let ok_hook_events = Arc::new(Mutex::new(Vec::<TransportState>::new()));
+    let ok_hook_dial = EngineDial::default().with_transport_hook(Some({
+        let ok_hook_events = Arc::clone(&ok_hook_events);
+        Arc::new(move |state| ok_hook_events.lock().expect("events").push(state))
+    }));
     let ok_hooked = super::connect_channel_with(
         &ok_peer.url.replacen("http://", "grpc://", 1),
         DEFAULT_CONNECT_TIMEOUT,
-        &hook_dial,
+        &ok_hook_dial,
     )
     .await
     .expect("connect hooked channel to live peer");
-    hook_events.lock().expect("events").clear();
     let mut ok_sibling = ok_hooked.next_sibling(2);
     assert!(!Arc::ptr_eq(&ok_hooked.shared, &ok_sibling.shared));
     let response = call(
@@ -3791,9 +3797,11 @@ async fn sibling_channels_inherit_auth_policy_tls_and_isolate_transport_hook() {
             .expect("collect sibling body");
     }
     assert!(
-        hook_events.lock().expect("events").is_empty(),
+        ok_hook_events.lock().expect("events").is_empty(),
         "sibling reply must not emit Connected on primary transport hook"
     );
+    drop(ok_sibling);
+    drop(ok_hooked);
     ok_peer.stop().await;
 
     let mut ca_params = CertificateParams::default();
