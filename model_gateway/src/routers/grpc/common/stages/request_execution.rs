@@ -881,6 +881,27 @@ fn build_fanout_prepared_encodes(
     Ok(jobs)
 }
 
+/// Build and launch one prepared-input encode watch per fan-out sample, sharing `ledger`'s
+/// per-request charge tracker across all samples.
+fn launch_fanout_prepared_encodes(
+    subs: &mut [ProtoGenerateRequest],
+    input: PreparedInputPlan,
+    workers: &WorkerSelection,
+    count: &mut CountAtSend,
+    ledger: &AttemptLedger,
+) -> Result<Vec<(EncodeWatch, tokio::time::Instant)>, Response> {
+    build_fanout_prepared_encodes(subs, input, workers).map(|jobs| {
+        jobs.into_iter()
+            .map(|job| {
+                let encoders = job.encoders();
+                let deadline = job.deadline();
+                let send = job.dispatch(count.share(), ledger.charges().clone());
+                (launch_prepared_encode(encoders, send), deadline)
+            })
+            .collect()
+    })
+}
+
 #[expect(clippy::too_many_arguments)]
 async fn execute_fanout_pd(
     proto_request: ProtoGenerateRequest,
@@ -901,14 +922,9 @@ async fn execute_fanout_pd(
     );
     let child_encodes: Vec<(Option<EncodeWatch>, Option<tokio::time::Instant>)> =
         if let Some(input) = prepared {
-            build_fanout_prepared_encodes(&mut subs, input, workers)?
+            launch_fanout_prepared_encodes(&mut subs, input, workers, &mut count, ledger)?
                 .into_iter()
-                .map(|job| {
-                    let encoders = job.encoders();
-                    let deadline = job.deadline();
-                    let send = job.dispatch(count.share(), ledger.charges().clone());
-                    (Some(launch_prepared_encode(encoders, send)), Some(deadline))
-                })
+                .map(|(watch, deadline)| (Some(watch), Some(deadline)))
                 .collect()
         } else {
             vec![(encode, None); subs.len()]
@@ -4812,53 +4828,68 @@ pub(crate) mod tests {
         }
     }
 
+    fn prepared_epd_cap(role: WorkerType) -> String {
+        let mut cap = encode::test_capability(role, 1);
+        cap.bootstrap_host = "10.0.0.8".into();
+        cap.bootstrap_port = 8998;
+        cap.receive_endpoint = "10.0.0.9:5000".into();
+        cap.ready = true;
+        serde_json::to_string(&cap).expect("capability json")
+    }
+
+    fn prepared_epd_worker(role: WorkerType) -> Arc<dyn Worker> {
+        use smg_worker::pd::prepared_input::CAPABILITY_LABEL;
+
+        let cap = prepared_epd_cap(role);
+        let url = format!("grpc://{}:30000", role.as_metric_label());
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .runtime_type(RuntimeType::Sglang)
+                .connection_mode(ConnectionMode::Grpc)
+                .worker_type(role)
+                .label(CAPABILITY_LABEL, cap)
+                .build(),
+        )
+    }
+
+    fn prepared_image_plan(n: u32) -> PreparedInputPlan {
+        use crate::routers::grpc::context::RequestContext;
+
+        let req = Arc::new(
+            serde_json::from_value(serde_json::json!({
+                "model": "qwen3-vl",
+                "n": n,
+                "messages": [{"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": "https://example.test/a.png"}}
+                ]}]
+            }))
+            .expect("chat request"),
+        );
+        let ctx = RequestContext::for_chat(req, None, "qwen3-vl".into(), encode::test_components());
+        encode::plan_prepared_input(&ctx)
+            .expect("valid prepared plan")
+            .expect("image produces a prepared plan")
+    }
+
     #[test]
     fn pd_fanout_splits_prepared_epd_samples_with_unique_rooms_and_rids() {
         use std::collections::HashSet;
 
         use prost::Message as _;
         use smg_grpc_client::sglang_managed::{proto as managed_proto, LAYOUT, VERSION};
-        use smg_worker::pd::prepared_input::CAPABILITY_LABEL;
 
-        use crate::routers::grpc::context::{EncodeWorkerAssignment, RequestContext};
+        use crate::routers::grpc::context::EncodeWorkerAssignment;
 
-        let make_worker = |role: WorkerType| -> Arc<dyn Worker> {
-            let mut cap = encode::test_capability(role, 1);
-            cap.bootstrap_host = "10.0.0.8".into();
-            cap.bootstrap_port = 8998;
-            cap.receive_endpoint = "10.0.0.9:5000".into();
-            cap.ready = true;
-            let url = format!("grpc://{}:30000", cap.role);
-            Arc::new(
-                BasicWorkerBuilder::new(url)
-                    .runtime_type(RuntimeType::Sglang)
-                    .connection_mode(ConnectionMode::Grpc)
-                    .worker_type(role)
-                    .label(CAPABILITY_LABEL, serde_json::to_string(&cap).unwrap())
-                    .build(),
-            )
-        };
         let workers = WorkerSelection::Disaggregated {
             encode_assignments: Some(vec![EncodeWorkerAssignment {
                 item_index: 0,
-                worker: make_worker(WorkerType::Encode),
+                worker: prepared_epd_worker(WorkerType::Encode),
             }]),
-            prefill: make_worker(WorkerType::Prefill),
-            decode: make_worker(WorkerType::Decode).into(),
+            prefill: prepared_epd_worker(WorkerType::Prefill),
+            decode: prepared_epd_worker(WorkerType::Decode).into(),
             runtime_type: RuntimeType::Sglang,
         };
-        let req = Arc::new(
-            serde_json::from_value(serde_json::json!({
-                "model": "qwen3-vl",
-                "n": 3,
-                "messages": [{"role": "user", "content": [
-                    {"type": "image_url", "image_url": {"url": "https://example.test/a.png"}}
-                ]}]
-            }))
-            .unwrap(),
-        );
-        let ctx = RequestContext::for_chat(req, None, "qwen3-vl".into(), encode::test_components());
-        let prepared = encode::plan_prepared_input(&ctx).unwrap().unwrap();
+        let prepared = prepared_image_plan(3);
         let proto_request = ProtoGenerateRequest::Sglang(Box::new(sglang::GenerateRequest {
             request_id: "epd-fan".to_string(),
             sampling_params: Some(sglang::SamplingParams {
@@ -4985,6 +5016,138 @@ pub(crate) mod tests {
         assert!(
             !polled.load(Ordering::SeqCst),
             "biased select must drop send without polling when the watch is already closed"
+        );
+    }
+
+    #[test]
+    fn fanout_prepared_encodes_charge_the_breaker_at_most_once_per_request() {
+        use smg_worker::{
+            health::circuit_breaker::CircuitState, pd::prepared_input::CAPABILITY_LABEL,
+        };
+
+        use crate::routers::grpc::{
+            backend_client::tests::{
+                encode_cb, encode_error_count, spawn_scripted_sglang_encoder_with_labels,
+                with_encode_metrics_rt, ScriptedEncodeReply,
+            },
+            context::EncodeWorkerAssignment,
+        };
+
+        let rendered = with_encode_metrics_rt(|_| async {
+            let encode_cap = prepared_epd_cap(WorkerType::Encode);
+            let (encoder, server) = spawn_scripted_sglang_encoder_with_labels(
+                vec![
+                    ScriptedEncodeReply::Immediate(Err(tonic::Status::unavailable("not ready"))),
+                    ScriptedEncodeReply::Immediate(Err(tonic::Status::unavailable("not ready"))),
+                    ScriptedEncodeReply::Immediate(Err(tonic::Status::unavailable("not ready"))),
+                ],
+                encode_cb(2, Duration::from_secs(60)),
+                &[(CAPABILITY_LABEL, encode_cap.as_str())],
+            )
+            .await;
+            let workers = WorkerSelection::Disaggregated {
+                encode_assignments: Some(vec![EncodeWorkerAssignment {
+                    item_index: 0,
+                    worker: Arc::clone(&encoder),
+                }]),
+                prefill: prepared_epd_worker(WorkerType::Prefill),
+                decode: prepared_epd_worker(WorkerType::Decode).into(),
+                runtime_type: RuntimeType::Sglang,
+            };
+
+            // Request 1: two fan-out samples through the production launcher share one ledger, so
+            // retaining both watches until both UNAVAILABLE RPCs settle must keep a threshold-2
+            // breaker closed.
+            let req1 = ProtoGenerateRequest::Sglang(Box::new(sglang::GenerateRequest {
+                request_id: "epd-fan-1".to_string(),
+                sampling_params: Some(sglang::SamplingParams {
+                    n: 2,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }));
+            let mut subs = pd_fanout_requests(&req1, 2, &workers, None);
+            let ledger_one = AttemptLedger::default();
+            let mut count_one = CountAtSend::default();
+            let mut watches: Vec<EncodeWatch> = launch_fanout_prepared_encodes(
+                &mut subs,
+                prepared_image_plan(2),
+                &workers,
+                &mut count_one,
+                &ledger_one,
+            )
+            .expect("launch fan-out encodes")
+            .into_iter()
+            .map(|(watch, _deadline)| watch)
+            .collect();
+            assert_eq!(watches.len(), 2);
+            for watch in &mut watches {
+                let failure =
+                    tokio::time::timeout(Duration::from_secs(2), next_encode_failure(watch))
+                        .await
+                        .expect("fan-out encode failure timed out")
+                        .expect("fan-out encode must report failure");
+                assert!(matches!(
+                    failure,
+                    EncodeDispatchFailure::Status(ref status)
+                        if status.code() == tonic::Code::Unavailable
+                ));
+            }
+            assert_eq!(
+                encoder.circuit_breaker_state(),
+                CircuitState::Closed,
+                "two failing fan-out samples from one request must charge the breaker at most once"
+            );
+            assert!(encoder.is_available());
+            drop(watches);
+
+            // Request 2: a distinct request through `prepare_epd_attempt` supplies the second
+            // breaker failure and opens the threshold-2 encoder breaker.
+            let mut req2 = ProtoGenerateRequest::Sglang(Box::new(sglang::GenerateRequest {
+                request_id: "epd-single-2".to_string(),
+                disaggregated_params: Some(sglang::DisaggregatedParams {
+                    bootstrap_host: "10.0.0.8".to_string(),
+                    bootstrap_port: 8998,
+                    bootstrap_room: 42,
+                }),
+                ..Default::default()
+            }));
+            let mut carried = None;
+            let ledger_two = AttemptLedger::default();
+            prepare_epd_attempt(
+                &mut req2,
+                &workers,
+                Some(EncodeOutputs::PreparedInput(Box::new(prepared_image_plan(
+                    1,
+                )))),
+                &mut carried,
+                &mut classic_ahead(&workers),
+                &ledger_two,
+            )
+            .await
+            .expect("prepare second request");
+            let mut watch = carried.expect("second request watch");
+            let failure =
+                tokio::time::timeout(Duration::from_secs(2), next_encode_failure(&mut watch))
+                    .await
+                    .expect("second encode failure timed out")
+                    .expect("second encode must report failure");
+            assert!(matches!(
+                failure,
+                EncodeDispatchFailure::Status(ref status)
+                    if status.code() == tonic::Code::Unavailable
+            ));
+            assert_eq!(
+                encoder.circuit_breaker_state(),
+                CircuitState::Open,
+                "a second failing request must open the threshold-2 encoder breaker"
+            );
+            server.abort();
+        });
+        assert_eq!(
+            encode_error_count(&rendered, metrics_labels::ERROR_BACKEND),
+            Some(3),
+            "worker error metrics must still count every failed encode RPC:\n{rendered}"
         );
     }
 
