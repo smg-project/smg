@@ -139,10 +139,126 @@ fn a_request_the_drain_cut_off_counts_as_an_error() {
     assert_eq!(skipped.failed, 1);
     assert_eq!(skipped.reasons.len(), 1, "{:?}", skipped.reasons);
     assert!(
-        skipped.reasons[0].starts_with("errors 1/1000 > "),
+        skipped.reasons[0].starts_with("errors 1/1001 > "),
         "{:?}",
         skipped.reasons
     );
+}
+
+#[test]
+fn error_rate_uses_requests_due_as_denominator_at_the_slo_boundary() {
+    let boundary_slo = Slo {
+        error_rate: 0.01,
+        ..slo()
+    };
+    let at_boundary = json!({
+        "sent": 99_000,
+        "ok": 99_000,
+        "failed": 0,
+        "skipped": 1_000,
+        "unfinished": 0,
+        "achieved_rps": 500.0,
+        "ttft_ms": {"p50": 1.0, "p99": 5.0},
+        "e2e_ms": {"p50": 2.0, "p99": 10.0},
+    });
+    let holds = judge_step(&at_boundary, 19.8, 500.0, &boundary_slo, clean_script());
+    assert!(
+        holds.holds,
+        "holds={} reasons={:?}",
+        holds.holds, holds.reasons
+    );
+    assert_eq!(
+        (holds.sent, holds.ok, holds.failed, holds.skipped),
+        (99_000, 99_000, 1_000, 1_000)
+    );
+    assert!((holds.cpu_ms_per_request.unwrap() - 0.2).abs() < 1e-12);
+
+    let over_boundary = json!({
+        "sent": 99_000,
+        "ok": 99_000,
+        "failed": 0,
+        "skipped": 1_001,
+        "unfinished": 0,
+        "achieved_rps": 500.0,
+        "ttft_ms": {"p50": 1.0, "p99": 5.0},
+        "e2e_ms": {"p50": 2.0, "p99": 10.0},
+    });
+    let fails = judge_step(&over_boundary, 19.8, 500.0, &boundary_slo, clean_script());
+    assert!(!fails.holds);
+    assert_eq!(
+        (fails.sent, fails.ok, fails.failed, fails.skipped),
+        (99_000, 99_000, 1_001, 1_001)
+    );
+    assert_eq!(fails.reasons, ["errors 1001/100001 > 0.01"]);
+    assert!((fails.cpu_ms_per_request.unwrap() - 0.2).abs() < 1e-12);
+}
+
+#[test]
+fn nothing_sent_with_skipped_requests_fails_the_error_rate_rule() {
+    let boundary_slo = Slo {
+        error_rate: 0.01,
+        ..slo()
+    };
+    let summary = json!({
+        "sent": 0,
+        "ok": 0,
+        "failed": 0,
+        "skipped": 5,
+        "unfinished": 0,
+        "achieved_rps": 0.0,
+        "ttft_ms": {"p50": 0.0, "p99": 0.0},
+        "e2e_ms": {"p50": 0.0, "p99": 0.0},
+    });
+    let none_sent = judge_step(&summary, 0.2, 200.0, &boundary_slo, clean_script());
+    assert!(!none_sent.holds);
+    assert_eq!(
+        (
+            none_sent.sent,
+            none_sent.ok,
+            none_sent.failed,
+            none_sent.skipped
+        ),
+        (0, 0, 5, 5)
+    );
+    assert_eq!(none_sent.cpu_ms_per_request, None);
+    assert_eq!(
+        none_sent.reasons,
+        ["errors 5/5 > 0.01", "achieved 0 < 95% of offered 200 req/s"]
+    );
+}
+
+#[test]
+fn failed_skipped_and_unfinished_requests_sum_over_requests_due() {
+    let summary = json!({
+        "sent": 400,
+        "ok": 388,
+        "failed": 7,
+        "skipped": 13,
+        "unfinished": 5,
+        "achieved_rps": 300.0,
+        "ttft_ms": {"p50": 1.0, "p99": 5.0},
+        "e2e_ms": {"p50": 2.0, "p99": 10.0},
+    });
+    let tight = Slo {
+        error_rate: 0.06,
+        ..slo()
+    };
+    let fails = judge_step(&summary, 0.6, 300.0, &tight, clean_script());
+    assert!(!fails.holds);
+    assert_eq!(
+        (fails.sent, fails.ok, fails.failed, fails.skipped),
+        (400, 388, 25, 13)
+    );
+    assert_eq!(fails.reasons, ["errors 25/413 > 0.06"]);
+    assert!((fails.cpu_ms_per_request.unwrap() - 1.5).abs() < 1e-12);
+
+    let loose = Slo {
+        error_rate: 0.061,
+        ..slo()
+    };
+    let holds = judge_step(&summary, 0.6, 300.0, &loose, clean_script());
+    assert!(holds.holds, "{:?}", holds.reasons);
+    assert!((holds.cpu_ms_per_request.unwrap() - 1.5).abs() < 1e-12);
 }
 
 #[test]
@@ -659,6 +775,80 @@ fn step_json_round_trips_script_counters_and_loads_old_live_json() {
     assert!(old.steps[0].holds);
 }
 
+#[test]
+fn step_json_omits_zero_skipped_includes_nonzero_and_defaults_when_absent() {
+    use std::collections::BTreeMap;
+
+    use crate::bed::BedConfig;
+
+    let spec = path_named("chat").unwrap();
+    let ramp = Ramp {
+        rates: vec![200.0, 400.0],
+        step_seconds: 20,
+        step_warmup: 3,
+        slo: Slo {
+            error_rate: 0.01,
+            ..slo()
+        },
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = BedConfig::new(Path::new("/bed.sh"), Path::new("/m"), Path::new("/l"), "/t");
+    let settings = Settings::new(dir.path(), cfg, BTreeMap::new(), Vec::new());
+
+    let no_skipped = step(200.0, 5.0, None, 0);
+    let with_skipped_summary = json!({
+        "sent": 400,
+        "ok": 388,
+        "failed": 7,
+        "skipped": 13,
+        "unfinished": 5,
+        "achieved_rps": 400.0,
+        "ttft_ms": {"p50": 1.0, "p99": 5.0},
+        "e2e_ms": {"p50": 2.0, "p99": 10.0},
+    });
+    let with_skipped = judge_step(&with_skipped_summary, 0.6, 400.0, &ramp.slo, clean_script());
+
+    let rc = finish_live_with(
+        &settings,
+        spec,
+        &ramp,
+        vec![("pr", vec![no_skipped, with_skipped])],
+        None,
+        |_| {},
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(rc, 0);
+
+    let json_doc: Value =
+        serde_json::from_str(&fs::read_to_string(dir.path().join("live.json")).unwrap()).unwrap();
+    let step0 = &json_doc["sides"]["pr"]["steps"][0];
+    let step1 = &json_doc["sides"]["pr"]["steps"][1];
+    assert!(
+        step0.as_object().unwrap().get("skipped").is_none(),
+        "step without skipped requests must omit skipped: {step0}"
+    );
+    assert_eq!(step1["skipped"], json!(13));
+    assert_eq!(step1["sent"], json!(400));
+    assert_eq!(step1["failed"], json!(25));
+
+    let decoded_absent: Step = serde_json::from_value(step0.clone()).unwrap();
+    assert_eq!(decoded_absent.skipped, 0);
+    let reencoded_absent = serde_json::to_value(&decoded_absent).unwrap();
+    assert!(reencoded_absent
+        .as_object()
+        .unwrap()
+        .get("skipped")
+        .is_none());
+
+    let decoded_present: Step = serde_json::from_value(step1.clone()).unwrap();
+    assert_eq!(decoded_present.skipped, 13);
+    assert_eq!(decoded_present.sent, 400);
+    assert_eq!(decoded_present.failed, 25);
+    let reencoded_present = serde_json::to_value(&decoded_present).unwrap();
+    assert_eq!(reencoded_present["skipped"], json!(13));
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn run_step_reads_script_counters_from_the_mock_admin_api() {
@@ -839,6 +1029,106 @@ fn the_markdown_shows_script_counters_for_clean_missed_and_unreadable_steps() {
     assert!(
         text.contains(
             "| 500 / 0 (2 unreadable) | no: 2 script counters unreadable (misses unknown) |"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn markdown_and_step_line_show_errors_over_requests_due_when_requests_are_skipped() {
+    let boundary_slo = Slo {
+        error_rate: 0.01,
+        ..slo()
+    };
+    let ramp = Ramp {
+        rates: vec![200.0, 400.0, 800.0],
+        step_seconds: 20,
+        step_warmup: 3,
+        slo: boundary_slo.clone(),
+    };
+    let at_boundary = judge_step(
+        &json!({
+            "sent": 99_000,
+            "ok": 99_000,
+            "failed": 0,
+            "skipped": 1_000,
+            "unfinished": 0,
+            "achieved_rps": 200.0,
+            "ttft_ms": {"p50": 1.0, "p99": 5.0},
+            "e2e_ms": {"p50": 2.0, "p99": 10.0},
+        }),
+        19.8,
+        200.0,
+        &boundary_slo,
+        clean_script(),
+    );
+    let over_boundary = judge_step(
+        &json!({
+            "sent": 99_000,
+            "ok": 99_000,
+            "failed": 0,
+            "skipped": 1_001,
+            "unfinished": 0,
+            "achieved_rps": 400.0,
+            "ttft_ms": {"p50": 1.0, "p99": 5.0},
+            "e2e_ms": {"p50": 2.0, "p99": 10.0},
+        }),
+        19.8,
+        400.0,
+        &boundary_slo,
+        clean_script(),
+    );
+    let none_sent = judge_step(
+        &json!({
+            "sent": 0,
+            "ok": 0,
+            "failed": 0,
+            "skipped": 5,
+            "unfinished": 0,
+            "achieved_rps": 0.0,
+            "ttft_ms": {"p50": 0.0, "p99": 0.0},
+            "e2e_ms": {"p50": 0.0, "p99": 0.0},
+        }),
+        0.2,
+        800.0,
+        &boundary_slo,
+        clean_script(),
+    );
+
+    assert_eq!(
+        step_line(&at_boundary),
+        "    achieved 200 req/s, TTFT p50/p99 1.0/5.0 ms, e2e p99 10.0 ms, CPU 0.2 ms/req, holds"
+    );
+    assert_eq!(
+        step_line(&over_boundary),
+        "    achieved 400 req/s, TTFT p50/p99 1.0/5.0 ms, e2e p99 10.0 ms, CPU 0.2 ms/req, \
+         FAILS: errors 1001/100001 > 0.01"
+    );
+    assert_eq!(
+        step_line(&none_sent),
+        "    achieved 0 req/s, TTFT p50/p99 0.0/0.0 ms, e2e p99 0.0 ms, CPU None ms/req, \
+         FAILS: errors 5/5 > 0.01; achieved 0 < 95% of offered 800 req/s"
+    );
+
+    let cap = capacity(vec![at_boundary, over_boundary, none_sent]);
+    let text = live_markdown(path_named("chat").unwrap(), &ramp, &[("pr", cap)], "");
+    assert!(
+        text.contains(
+            "| pr | 200 | 200 | 1.0 / 5.0 | 2.0 / 10.0 | 1000/100000 | 0.2 | 0 | 1000 / 0 | yes |"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "| pr | 400 | 400 | 1.0 / 5.0 | 2.0 / 10.0 | 1001/100001 | 0.2 | 0 | 1000 / 0 | \
+             no: errors 1001/100001 > 0.01 |"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "| pr | 800 | 0 | 0.0 / 0.0 | 0.0 / 0.0 | 5/5 | None | 0 | 1000 / 0 | \
+             no: errors 5/5 > 0.01; achieved 0 < 95% of offered 800 req/s |"
         ),
         "{text}"
     );

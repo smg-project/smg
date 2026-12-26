@@ -26,6 +26,14 @@ pub struct Slo {
     pub achieved_fraction: f64,
 }
 
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if passes &T"
+)]
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Step {
@@ -34,6 +42,8 @@ pub struct Step {
     pub sent: u64,
     pub ok: u64,
     pub failed: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub skipped: u64,
     pub ttft_p50_ms: Option<f64>,
     pub ttft_p99_ms: Option<f64>,
     pub e2e_p50_ms: Option<f64>,
@@ -84,9 +94,11 @@ pub fn judge_step(
 ) -> Step {
     let counters = read_summary_counters(summary);
     let sent = counters.sent;
+    let skipped = counters.skipped;
+    let due = sent.saturating_add(skipped);
     let failed = counters
         .failed
-        .saturating_add(counters.skipped)
+        .saturating_add(skipped)
         .saturating_add(counters.unfinished);
     let ttft = quantile(summary, "ttft_ms", "p99");
     let e2e = quantile(summary, "e2e_ms", "p99");
@@ -109,9 +121,9 @@ pub fn judge_step(
             py_float(slo.e2e_p99_ms)
         ));
     }
-    if sent > 0 && failed as f64 / sent as f64 > slo.error_rate {
+    if due > 0 && failed as f64 / due as f64 > slo.error_rate {
         reasons.push(format!(
-            "errors {failed}/{sent} > {}",
+            "errors {failed}/{due} > {}",
             py_g(slo.error_rate, 6)
         ));
     }
@@ -137,6 +149,7 @@ pub fn judge_step(
         sent,
         ok: counters.ok,
         failed,
+        skipped,
         ttft_p50_ms: quantile(summary, "ttft_ms", "p50"),
         ttft_p99_ms: ttft,
         e2e_p50_ms: quantile(summary, "e2e_ms", "p50"),
@@ -452,7 +465,7 @@ pub fn live_markdown(
                 opt(s.e2e_p50_ms),
                 opt(s.e2e_p99_ms),
                 s.failed,
-                s.sent,
+                s.sent.saturating_add(s.skipped),
                 opt(s.cpu_ms_per_request.map(round3)),
                 s.rss_mb_end,
                 script_cell(&s.script),
