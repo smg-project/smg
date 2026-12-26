@@ -7015,13 +7015,22 @@ pub(crate) mod tests {
             .collect();
         let mut conv_par_7_zero_arg =
             vec![json!({"role": "assistant", "content": "", "tool_calls": par_7_calls})];
+        let par_7_arg_calls: Vec<Value> = (0..7)
+            .map(|c| {
+                json!({"id": format!("p{c}"), "function": {"name": "f", "arguments": {"k": "v"}}})
+            })
+            .collect();
+        let mut conv_par_7_with_args =
+            vec![json!({"role": "assistant", "content": "", "tool_calls": par_7_arg_calls})];
         for c in 0..7 {
-            conv_par_7_zero_arg.push(json!({
+            let tool_msg = json!({
                 "role": "tool",
                 "tool_call_id": format!("p{c}"),
                 "name": "f",
                 "content": ""
-            }));
+            });
+            conv_par_7_zero_arg.push(tool_msg.clone());
+            conv_par_7_with_args.push(tool_msg);
         }
         let p_chat_nogen = ChatTemplateParams {
             add_generation_prompt: false,
@@ -7081,6 +7090,14 @@ pub(crate) mod tests {
                 250,
                 256,
             ),
+            (
+                "par_7_with_arg_calls",
+                &conv_par_7_with_args,
+                &p_chat_nogen,
+                None,
+                355,
+                512,
+            ),
         ] {
             INITIAL_SEGMENT_CAP.with(|c| c.set(usize::MAX));
             let rendered =
@@ -7115,6 +7132,7 @@ pub(crate) mod tests {
                 "c_chat" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 260),
                 "c" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 331),
                 "par_7_zero_arg_calls" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 254),
+                "par_7_with_arg_calls" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 408),
                 _ => {}
             }
         }
