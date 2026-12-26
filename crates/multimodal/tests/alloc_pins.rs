@@ -1523,9 +1523,9 @@ fn an_inkling_rescale_copies_no_resized_image() {
         Ok(()),
         "the pins count the calling thread alone: this test must own the process's mode"
     );
-    let plain = InklingImageProcessor::new();
-    let config = PreProcessorConfig::from_json(r#"{"rescale_image_frac": 2.0}"#).expect("config");
-    let rescaled = InklingImageProcessor::from_preprocessor_config(&config).expect("processor");
+    let config = PreProcessorConfig::from_json(r#"{"rescale_image_frac": null}"#).expect("config");
+    let plain = InklingImageProcessor::from_preprocessor_config(&config).expect("processor");
+    let rescaled = InklingImageProcessor::new();
     let small = DynamicImage::ImageRgb8(RgbImage::from_fn(320, 240, |x, y| {
         image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
     }));

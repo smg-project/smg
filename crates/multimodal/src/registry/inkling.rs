@@ -33,6 +33,15 @@ impl InklingSpec {
             .and_then(|config| config.get("decoder_dmodel"))
             .is_some_and(|value| !value.is_null())
     }
+
+    /// The engine's name for the per-item counts that split a batch.
+    fn counts_key(modality: Modality) -> Option<&'static str> {
+        match modality {
+            Modality::Image => Some("num_patches"),
+            Modality::Audio => Some("num_audio_tokens"),
+            Modality::Video | Modality::ImageEmbeds => None,
+        }
+    }
 }
 
 impl ModelProcessorSpec for InklingSpec {
@@ -188,13 +197,21 @@ impl ModelProcessorSpec for InklingSpec {
     }
 
     fn encoder_field_layouts_for(&self, modality: Modality) -> EncoderFieldLayouts {
-        match modality {
-            Modality::Image | Modality::Audio => EncoderFieldLayouts::new(
-                FieldLayout::flat("tokens_per_item"),
-                HashMap::from([("tokens_per_item".to_string(), FieldLayout::Batched)]),
-            ),
-            Modality::Video | Modality::ImageEmbeds => EncoderFieldLayouts::default(),
-        }
+        Self::counts_key(modality)
+            .map(|key| {
+                EncoderFieldLayouts::new(
+                    FieldLayout::flat(key),
+                    HashMap::from([(key.to_string(), FieldLayout::Batched)]),
+                )
+            })
+            .unwrap_or_default()
+    }
+
+    fn keep_on_cpu_keys_for(&self, modality: Modality) -> Vec<String> {
+        Self::counts_key(modality)
+            .into_iter()
+            .map(str::to_string)
+            .collect()
     }
 }
 
@@ -207,7 +224,7 @@ mod tests {
     use super::InklingSpec;
     use crate::{
         registry::{test_helpers::*, ModelMetadata, ModelProcessorSpec, ModelRegistry},
-        types::{ImageSize, Modality, PlaceholderRange},
+        types::{FieldLayout, ImageSize, Modality, PlaceholderRange},
     };
 
     fn tokenizer() -> TestTokenizer {
@@ -261,6 +278,22 @@ mod tests {
         use crate::registry::MediaPartOrder;
 
         assert_eq!(InklingSpec.media_part_order(), MediaPartOrder::Authored);
+    }
+
+    #[test]
+    fn the_counts_of_a_batch_take_the_names_the_engine_reads() {
+        for (modality, key) in [
+            (Modality::Image, "num_patches"),
+            (Modality::Audio, "num_audio_tokens"),
+        ] {
+            let layouts = InklingSpec.encoder_field_layouts_for(modality);
+            assert_eq!(layouts.encoder_input, FieldLayout::flat(key));
+            assert_eq!(
+                layouts.model_specific,
+                HashMap::from([(key.to_string(), FieldLayout::Batched)])
+            );
+            assert_eq!(InklingSpec.keep_on_cpu_keys_for(modality), [key]);
+        }
     }
 
     #[test]

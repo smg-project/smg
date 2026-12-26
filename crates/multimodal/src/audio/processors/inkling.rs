@@ -200,7 +200,7 @@ impl InklingAudioProcessor {
 
         Ok(
             PreprocessedEncoderInputs::new(encoder_input, token_counts, item_sizes).with_extra(
-                "tokens_per_item",
+                "num_audio_tokens",
                 ModelSpecificValue::int_1d(tokens_per_item),
             ),
         )
