@@ -1,16 +1,16 @@
 use std::{
     env, fs,
     path::PathBuf,
-    process::Command,
+    process::{Command, ExitCode},
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const DEFAULT_VERSION: &str = "0.0.0";
+mod build_time;
+
 const DEFAULT_PROJECT_NAME: &str = "smg";
 /// Set (non-empty) by a local or self-hosted pipeline that builds consecutive commits in one warm
 /// target directory (the repository's CI checks out fresh): the baked version follows HEAD.
 const VERSION_FOLLOWS_HEAD: &str = "SMG_VERSION_FOLLOWS_HEAD";
-const SOURCE_DATE_EPOCH: &str = "SOURCE_DATE_EPOCH";
 
 macro_rules! set_env {
     ($name:expr, $value:expr) => {
@@ -18,25 +18,40 @@ macro_rules! set_env {
     };
 }
 
-fn main() {
+fn main() -> ExitCode {
     // The git rebuild triggers are opt-in: a `git stash` or `git reset --hard` moves the HEAD
     // reflog and would recompile the gateway's targets.
-    println!("cargo:rerun-if-changed=Cargo.toml");
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=build_time.rs");
     println!("cargo:rerun-if-env-changed={VERSION_FOLLOWS_HEAD}");
-    println!("cargo:rerun-if-env-changed={SOURCE_DATE_EPOCH}");
+    println!(
+        "cargo:rerun-if-env-changed={}",
+        build_time::SOURCE_DATE_EPOCH
+    );
     if env::var_os(VERSION_FOLLOWS_HEAD).is_some_and(|value| !value.is_empty()) {
         for file in git_state_files() {
             println!("cargo:rerun-if-changed={}", file.display());
         }
     }
 
-    let version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| DEFAULT_VERSION.to_string());
+    let timestamp = match build_time::resolve_build_time(
+        env::var(build_time::SOURCE_DATE_EPOCH),
+        current_unix_secs,
+    ) {
+        Ok(timestamp) => timestamp,
+        Err(err) => {
+            println!("cargo::error={err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let version = env!("CARGO_PKG_VERSION");
     let target = env::var("TARGET").unwrap_or_else(|_| get_rustc_host().unwrap_or_default());
     let profile = env::var("PROFILE").unwrap_or_default();
 
     set_env!("PROJECT_NAME", DEFAULT_PROJECT_NAME);
     set_env!("VERSION", version);
-    set_env!("BUILD_TIME", build_time());
+    set_env!("BUILD_TIME", timestamp);
     set_env!(
         "BUILD_MODE",
         if profile == "release" {
@@ -66,6 +81,7 @@ fn main() {
         "CARGO_VERSION",
         cargo_version().unwrap_or_else(|| "unknown".into())
     );
+    ExitCode::SUCCESS
 }
 
 /// Only existing files: cargo treats a missing trigger as always stale. Index and working tree are
@@ -92,40 +108,11 @@ fn git_path(name: &str) -> Option<PathBuf> {
     fs::canonicalize(path).ok()
 }
 
-/// Returns the build timestamp in `YYYY-MM-DD HH:MM:SS UTC`, honoring `SOURCE_DATE_EPOCH` when set.
-fn build_time() -> String {
-    let secs = env::var(SOURCE_DATE_EPOCH)
-        .ok()
-        .and_then(|value| value.trim().parse::<i64>().ok())
-        .unwrap_or_else(|| {
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-        });
-    format_utc_timestamp(secs)
-}
-
-/// Formats a Unix timestamp in seconds as `YYYY-MM-DD HH:MM:SS UTC` using Howard Hinnant's
-/// proleptic Gregorian civil-from-days algorithm.
-fn format_utc_timestamp(unix_secs: i64) -> String {
-    let days = unix_secs.div_euclid(86_400);
-    let sod = unix_secs.rem_euclid(86_400);
-    let hour = sod / 3_600;
-    let minute = (sod % 3_600) / 60;
-    let second = sod % 60;
-
-    let z = days.saturating_add(719_468);
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(month <= 2);
-
-    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC")
+/// Returns the current Unix timestamp in seconds (or `0` if the system clock predates the epoch).
+fn current_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
 fn run_cmd(cmd: &str, args: &[&str]) -> Option<String> {
