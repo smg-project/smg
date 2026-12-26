@@ -2949,7 +2949,7 @@ async fn retain_retry_replaces_same_publication_snapshot_to_release_obsolete_fle
             let mut deferred = DeferredDrops::default();
             admitted.staffed_into_pools(
                 &limits_c,
-                &[Some((0, (list, None, ids, None, 0)))],
+                (&[Some((0, (list, None, ids, None, 0)))], None),
                 Some(snap),
                 (&clock, at),
                 &mut deferred,
@@ -3087,7 +3087,7 @@ async fn retain_retry_keeps_newer_same_stream_snapshot_on_reverse_order_joins() 
             let mut deferred = DeferredDrops::default();
             admitted.staffed_into_pools(
                 &limits_c,
-                &[Some((0, (list, None, ids, None, 0)))],
+                (&[Some((0, (list, None, ids, None, 0)))], None),
                 Some(snap),
                 (&clock, at),
                 &mut deferred,
@@ -3207,7 +3207,7 @@ fn retained_report_retry_readiness_panic_keeps_zero_counted_utilization_at_one()
     let mut deferred = DeferredDrops::default();
     let (_, faults) = admitted.staffed_into_pools(
         &other_limits,
-        &[Some((0, (&others, None, &[other_id], None, 0)))],
+        (&[Some((0, (&others, None, &[other_id], None, 0)))], None),
         Some(&snap),
         (&clock, t1),
         &mut deferred,

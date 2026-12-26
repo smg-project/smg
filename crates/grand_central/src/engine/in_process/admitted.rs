@@ -37,7 +37,7 @@ use crate::{
             limits::{self, Charged, Held, Limit, NoRoom},
             ADMISSIONS,
         },
-        view::{Phase, RequestFacts, WireModes},
+        view::{Phase, RequestFacts, Role, WireModes},
         HeldDecision,
     },
     tracking::lease::Said,
@@ -326,6 +326,7 @@ impl<'d> Loaded<'_, 'd> {
         };
         let schedules = admitted.schedules(admission);
         let mut joins = [None; admission::POOLS];
+        let mut single_regular = None;
         for (pool, &m) in batch.iter().enumerate() {
             if m.load_limits[pool].get().is_some() {
                 continue;
@@ -335,6 +336,15 @@ impl<'d> Loaded<'_, 'd> {
                 continue;
             }
             let r = m.records(spec, &self.clock);
+            if pool == 0 {
+                single_regular = if place.1 != Phase::Single {
+                    Some(false)
+                } else if !m.workers.is_empty() {
+                    Some(r.regular())
+                } else {
+                    None
+                };
+            }
             let cut = (labels != 0).then_some(r.carrying(labels));
             joins[pool] = Some((pool, (&m.workers, Some(m.live()), r.ids(), cut, labels)));
         }
@@ -351,7 +361,7 @@ impl<'d> Loaded<'_, 'd> {
             };
             admitted.staffed_into_pools(
                 &load_limits,
-                &joins,
+                (&joins, single_regular),
                 loads,
                 (&self.clock, now),
                 &mut wake.2,
@@ -1031,9 +1041,74 @@ impl InProcess {
         }
     }
 
+    pub(super) fn restaff_unlisted(&self, now: Instant, defer_wake: bool) {
+        let doc = self.in_force();
+        let engine = doc.spec.engine();
+        let (Some(lists), Some(admitted)) = (self.lists.get(), engine.admitted()) else {
+            return;
+        };
+        let expired = admitted.expired_single_pools();
+        if expired.is_empty() {
+            return;
+        }
+        let newest = self.loads.newest_if(doc.reads_loads);
+        let loads = newest.as_ref().and_then(|g| g.as_ref().map(|kept| &kept.1));
+        let loaded = self.under(&doc);
+        let mut batches = Vec::with_capacity(expired.len());
+        for (adm, model, lim) in expired {
+            let Some((_, _, _, labels)) = engine
+                .admission_for(&model, Phase::Single)
+                .filter(|found| found.0 == adm)
+            else {
+                continue;
+            };
+            let (mut owned, mut ok) = (Vec::new(), true);
+            let mut take = |lent: LentList<'_>| {
+                if lent.workers.is_empty() {
+                    return;
+                }
+                ok &= self
+                    .held(|| {
+                        let m = loaded.members_of(lent);
+                        let r = m.records(&doc.spec, &self.clock);
+                        let cut = (labels != 0).then(|| r.carrying(labels).into());
+                        owned.push((
+                            (
+                                Arc::clone(m.workers()),
+                                Some(Arc::clone(m.live())),
+                                r.ids().into(),
+                                cut,
+                            ),
+                            labels,
+                        ));
+                    })
+                    .is_some();
+            };
+            let answered = self
+                .held(|| lists.role_lists_of(&model, Role::Single, &mut take))
+                .unwrap_or(false);
+            if answered && ok && !owned.is_empty() {
+                batches.push((lim, owned));
+            }
+        }
+        if batches.is_empty() {
+            return;
+        }
+        let mut drops = admission::DeferredDrops::default();
+        let (_, faults) =
+            admitted.restaff_single_pools(&batches, loads, (&self.clock, now), &mut drops);
+        self.note_upkeep(faults);
+        if defer_wake {
+            drop(drops);
+        } else {
+            drops.finish(|| self.tickets.reported(&*doc, now));
+        }
+    }
+
     pub(super) fn admitted_swept(&self, now: Instant) -> admission::DeferredDrops {
         let document = self.in_force();
         self.follow_hosts(&document, now);
+        let _ = self.held(|| self.restaff_unlisted(now, true));
         if let Some(admitted) = document.spec.engine().admitted() {
             let (deferred, faults) = admitted.swept(&self.clock, now);
             self.note_upkeep(faults);

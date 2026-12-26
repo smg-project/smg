@@ -88,7 +88,7 @@ impl Admitted {
         let loads = loads.map(|l| Arc::new(l.clone()));
         self.staffed_into_pools(
             load_limits,
-            &[Some((pool, list))],
+            (&[Some((pool, list))], None),
             loads.as_ref(),
             (clock, now),
             deferred,
@@ -130,7 +130,7 @@ impl Admitted {
         let loads = loads.map(|l| Arc::new(l.clone()));
         self.staffed_into_pools(
             load_limits,
-            &[Some((pool, list))],
+            (&[Some((pool, list))], None),
             loads.as_ref(),
             (clock, now),
             &mut deferred,
@@ -6336,7 +6336,7 @@ fn panicking_subscriber_during_retirement_logging_keeps_join_panic_unlocked_and_
             ];
             let _ = admitted.staffed_into_pools(
                 &lim1,
-                &pools,
+                (&pools, None),
                 Some(&loads_open),
                 (&clock, at1),
                 &mut guard.deferred,
@@ -6428,7 +6428,7 @@ fn panicking_subscriber_during_retirement_logging_keeps_join_panic_unlocked_and_
             let pools = [Some((0, (&list1c, None, &[id1c][..], None, 0)))];
             let _ = admitted.staffed_into_pools(
                 &lim1,
-                &pools,
+                (&pools, None),
                 Some(&loads_open3),
                 (&clock, at3),
                 &mut guard.deferred,
@@ -6616,7 +6616,7 @@ fn panicking_subscriber_on_edge_warn_still_publishes_latches_and_wakes_other_poo
             let pools = [Some((0, (&empty0, None, &[][..], None, 0)))];
             let (woke, faults) = admitted.staffed_into_pools(
                 &lim0,
-                &pools,
+                (&pools, None),
                 Some(&loads_open1),
                 (&clock, at1),
                 &mut guard.deferred,

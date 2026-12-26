@@ -1310,7 +1310,7 @@ fn reactivated_since_keeps_memberships_nonzero_before_sync_senders() {
         ];
         let _ = admitted.staffed_into_pools(
             &limits_a,
-            &pools,
+            (&pools, None),
             None,
             (&clock, now + Duration::from_secs(2)),
             &mut deferred,

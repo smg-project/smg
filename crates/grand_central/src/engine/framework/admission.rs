@@ -2576,12 +2576,30 @@ fn retain_retry(retry: &mut RetryMap, key: Key, held: &Held, given: Option<&Arc<
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SinglePool {
+    #[default]
+    Unset,
+    Regular,
+    Mixed,
+}
+
+impl SinglePool {
+    fn note(&mut self, regular: bool) {
+        *self = match (*self, regular) {
+            (Self::Unset | Self::Regular, true) => Self::Regular,
+            _ => Self::Mixed,
+        };
+    }
+}
+
 #[derive(Debug)]
 struct Known {
     admission: usize,
     model: Arc<str>,
     load_limits: Arc<LoadLimits>,
     lists: [Vec<Listed>; POOLS],
+    single_pool: SinglePool,
     said: Box<[edges::Said]>,
 }
 
@@ -2879,6 +2897,17 @@ pub(crate) type JoinList<'a> = (
 );
 
 pub(crate) type PoolJoin<'a> = (usize, JoinList<'a>);
+pub(crate) type OwnedPoolList = (
+    Workers,
+    Option<Arc<()>>,
+    Box<[WorkerId]>,
+    Option<Box<[u32]>>,
+);
+pub(crate) type SingleRestaff = (Arc<LoadLimits>, Vec<(OwnedPoolList, u64)>);
+
+fn needs_single_restaff(lists: &[Listed]) -> bool {
+    lists.is_empty() || lists.iter().any(|entry| !listed_live(entry))
+}
 
 enum Update<'a> {
     Join(
@@ -3508,6 +3537,7 @@ impl Admitted {
             model,
             load_limits: Arc::clone(&load_limits),
             lists: Default::default(),
+            single_pool: SinglePool::Unset,
             said,
         });
         // Publish last so lock-free readers see a room already registered in `kept.known`.
@@ -3521,7 +3551,7 @@ impl Admitted {
     pub(crate) fn staffed_into_pools(
         &self,
         load_limits: &Arc<LoadLimits>,
-        pools: &[Option<PoolJoin<'_>>],
+        (pools, single_regular): (&[Option<PoolJoin<'_>>], Option<bool>),
         loads: Option<&Arc<LoadSnapshot>>,
         (clock, now): (&DecisionClock, Instant),
         deferred: &mut DeferredDrops,
@@ -3569,6 +3599,13 @@ impl Admitted {
             }
         }
         let woke = if joined != 0 {
+            if joined & !1 != 0 {
+                kept.known[known_idx].single_pool = SinglePool::Mixed;
+            } else if joined & 1 != 0 {
+                if let Some(regular) = single_regular {
+                    kept.known[known_idx].single_pool.note(regular);
+                }
+            }
             let update = Update::Join(loads, &mut restate_panic);
             let woke = self.restated(
                 &mut kept,
@@ -3602,6 +3639,75 @@ impl Admitted {
         if let Some(panic) = join_panic {
             resume_unwind(panic);
         }
+        (woke, faults)
+    }
+
+    pub(crate) fn expired_single_pools(&self) -> Vec<(usize, Arc<str>, Arc<LoadLimits>)> {
+        let kept = self.kept.lock();
+        kept.known
+            .iter()
+            .filter(|k| k.single_pool == SinglePool::Regular && needs_single_restaff(&k.lists[0]))
+            .map(|k| {
+                (
+                    k.admission,
+                    Arc::clone(&k.model),
+                    Arc::clone(&k.load_limits),
+                )
+            })
+            .collect()
+    }
+
+    pub(crate) fn restaff_single_pools(
+        &self,
+        batches: &[SingleRestaff],
+        loads: Option<&Arc<LoadSnapshot>>,
+        (clock, now): (&DecisionClock, Instant),
+        deferred: &mut DeferredDrops,
+    ) -> (bool, u64) {
+        let DeferredDrops {
+            workers,
+            reopened,
+            payloads,
+            rooms,
+        } = deferred;
+        let mut defer = LoadDefer::enter(payloads);
+        let before = defer.sink().faults;
+        let mut kept = self.kept.lock();
+        let mut any = false;
+        for (lim, lists) in batches {
+            let Some(&idx) = kept.known_by_number.get(&lim.number()) else {
+                continue;
+            };
+            let k = &kept.known[idx];
+            if k.single_pool != SinglePool::Regular || !needs_single_restaff(&k.lists[0]) {
+                continue;
+            }
+            for ((ws, live, ids, cut), labels) in lists {
+                let list = (ws, live.as_ref(), &**ids, cut.as_deref(), *labels);
+                self.join_pool(&mut kept, idx, lim, 0, list, (workers, reopened));
+                any = true;
+            }
+        }
+        let mut restate_panic = None;
+        let woke = if any {
+            self.restated(
+                &mut kept,
+                Update::Join(loads, &mut restate_panic),
+                Some((workers, reopened, rooms)),
+                defer.sink(),
+                clock,
+                now,
+            )
+        } else {
+            false
+        };
+        if let Some(panic) = restate_panic {
+            defer.sink().payloads.push(panic);
+            defer.sink().faults += 1;
+        }
+        let faults = defer.sink().faults - before;
+        drop(kept);
+        drop(defer);
         (woke, faults)
     }
 

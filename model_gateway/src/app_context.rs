@@ -54,7 +54,7 @@ use crate::{
             placement::NO_PLAN_BOUND_CODE,
             prefill_admission::PrefillAdmission,
             realtime::RealtimeRegistry,
-            snapshot::{ModelWorkerSnapshot, WorkerMonitor, WorkerRegistry},
+            snapshot::{ModelWorkerSnapshot, RegistryLists, WorkerMonitor, WorkerRegistry},
         },
         gateway::Gateway,
         grpc::{
@@ -1214,6 +1214,7 @@ impl AppContextBuilder {
         })?;
         // One engine for the life of the process: its placements borrow it.
         let (engine, task) = InProcess::start(spec, data);
+        engine.set_lists(Arc::new(RegistryLists(Arc::clone(workers))));
         // The engine's task holds nothing a shutdown waits for; it ends with the runtime.
         runtime.spawn(task);
         // The maker stands before the engine does: a registration finds

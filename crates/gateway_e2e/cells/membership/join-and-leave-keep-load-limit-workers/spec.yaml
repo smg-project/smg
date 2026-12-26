@@ -1,0 +1,20 @@
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy]
+    pick: round-robin
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 4
+          metrics: [{ name: load.queued }, { name: sent.requests }]
+    scheduler:
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - size: 8
+          timeout_ms: 5000
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: gate

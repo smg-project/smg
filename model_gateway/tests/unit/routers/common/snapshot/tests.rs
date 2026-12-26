@@ -1309,3 +1309,57 @@ fn snapshot_pool_summaries_stay_correct_across_membership_changes() {
         .summary()
         .is_none());
 }
+
+#[test]
+fn registry_lists_hands_single_role_pools_without_fill_ahead_or_empty_cell_leak() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let http_w: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://rl-http:8000")
+            .connection_mode(ConnectionMode::Http)
+            .worker_type(WorkerType::Regular)
+            .health_config(no_health_check())
+            .models(vec![ModelCard::new("llama-3")])
+            .build(),
+    );
+    http_w.set_status(WorkerStatus::Ready);
+    let grpc_w = ready_grpc_worker("grpc://rl-grpc:8001", "llama-3", WorkerType::Regular);
+    registry.register(http_w).expect("register http");
+    registry.register(grpc_w).expect("register grpc");
+    let lists = RegistryLists(Arc::clone(&registry));
+
+    let mut filled = 0usize;
+    lists.lists_of("llama-3", &mut |_| filled += 1);
+    assert_eq!(
+        filled, 0,
+        "lists_of must hand nothing so fill-ahead stays off"
+    );
+
+    let (mut single_lists, mut single_workers) = (0usize, 0usize);
+    assert!(lists.role_lists_of("llama-3", Role::Single, &mut |lent| {
+        single_lists += 1;
+        single_workers += lent.workers.len();
+    }));
+    assert_eq!((single_lists, single_workers), (2, 2));
+
+    for other in [Role::Prefill, Role::Decode, Role::Encode] {
+        let mut handed = 0usize;
+        assert!(
+            !lists.role_lists_of("llama-3", other, &mut |_| handed += 1),
+            "PR 1 must return false for non-single role {other:?}"
+        );
+        assert_eq!(handed, 0);
+    }
+
+    let mut absent_handed = 0usize;
+    assert!(lists.role_lists_of("absent-model", Role::Single, &mut |_| {
+        absent_handed += 1;
+    }));
+    assert_eq!(absent_handed, 0);
+    let empty_snap = registry.get_routing_snapshot("absent-model");
+    assert!(
+        empty_snap.lent[RoutingPool::HttpRegular.index()]
+            .get()
+            .is_none(),
+        "absent model must not initialize shared empty_generation PublishedList"
+    );
+}
