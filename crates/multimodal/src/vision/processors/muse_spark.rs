@@ -40,6 +40,9 @@ pub(crate) struct MuseSparkVisionSettings {
     pub temporal_patch_size: usize,
     /// Merged-token cap: per image for an image config, per frame for a video config.
     pub max_tokens: usize,
+    /// Side of the blocks of merged tokens the encoder averages into one, for a video config
+    /// (`video_compression_ratio` is its square).
+    pub pool_factor: usize,
 }
 
 impl MuseSparkVisionSettings {
@@ -47,6 +50,7 @@ impl MuseSparkVisionSettings {
         Self::read(
             config,
             Self::cap(config, "max_image_tokens").unwrap_or(DEFAULT_MAX_IMAGE_TOKENS),
+            1,
         )
     }
 
@@ -54,7 +58,25 @@ impl MuseSparkVisionSettings {
         Self::read(
             config,
             Self::cap(config, "max_video_frame_tokens").unwrap_or(DEFAULT_MAX_VIDEO_FRAME_TOKENS),
+            Self::video_pool_factor(config).unwrap_or(1),
         )
+    }
+
+    /// `video_compression_ratio` is the square of the block side, so a present value that is not a
+    /// positive perfect square is an error.
+    pub(crate) fn video_pool_factor(config: &PreProcessorConfig) -> Result<usize, String> {
+        let invalid = |value: &dyn std::fmt::Display| {
+            format!("video_compression_ratio must be a positive perfect square, got {value}")
+        };
+        let ratio = config
+            .extra_usize("video_compression_ratio")
+            .map_err(|value| invalid(value))?
+            .unwrap_or(1);
+        let side = ratio.isqrt();
+        if side == 0 || side * side != ratio {
+            return Err(invalid(&ratio));
+        }
+        Ok(side)
     }
 
     /// A value `PreProcessorConfig::extra_usize` cannot read (it accepts an integral float like
@@ -63,7 +85,7 @@ impl MuseSparkVisionSettings {
         config.extra_usize(key).ok().flatten()
     }
 
-    fn read(config: &PreProcessorConfig, max_tokens: usize) -> Self {
+    fn read(config: &PreProcessorConfig, max_tokens: usize, pool_factor: usize) -> Self {
         Self {
             patch_size: config.get_patch_size(DEFAULT_PATCH_SIZE).max(1),
             merge_size: config.merge_size.unwrap_or(DEFAULT_MERGE_SIZE).max(1),
@@ -72,11 +94,20 @@ impl MuseSparkVisionSettings {
                 .unwrap_or(DEFAULT_TEMPORAL_PATCH_SIZE)
                 .max(1),
             max_tokens: max_tokens.max(1),
+            pool_factor,
         }
     }
 
+    fn patches_per_side(&self) -> usize {
+        self.merge_size * self.pool_factor
+    }
+
+    pub(crate) fn patches_per_token(&self) -> usize {
+        self.patches_per_side() * self.patches_per_side()
+    }
+
     fn factor(&self) -> usize {
-        self.patch_size * self.merge_size
+        self.patch_size * self.patches_per_side()
     }
 
     fn patch_features(&self) -> usize {
@@ -103,8 +134,8 @@ impl MuseSparkVisionSettings {
         Ok(ResizePlan {
             height: grid_rows * self.factor(),
             width: grid_cols * self.factor(),
-            grid_h: grid_rows * self.merge_size,
-            grid_w: grid_cols * self.merge_size,
+            grid_h: grid_rows * self.patches_per_side(),
+            grid_w: grid_cols * self.patches_per_side(),
             tokens,
         })
     }
@@ -895,10 +926,11 @@ mod tests {
                 merge_size: 2,
                 temporal_patch_size: 2,
                 max_tokens: 4096,
+                pool_factor: 1,
             }
         );
         let video = MuseSparkVisionSettings::for_video(&video_config());
-        assert_eq!(video.max_tokens, 256);
+        assert_eq!((video.max_tokens, video.pool_factor), (256, 1));
         let defaults = MuseSparkVisionSettings::for_video(&PreProcessorConfig::default());
         assert_eq!(defaults.max_tokens, DEFAULT_MAX_VIDEO_FRAME_TOKENS);
         assert_eq!(
@@ -932,12 +964,14 @@ mod tests {
             merge_size: 2,
             temporal_patch_size: 2,
             max_tokens: 4096,
+            pool_factor: 1,
         };
         let video = MuseSparkVisionSettings {
             patch_size: 14,
             merge_size: 2,
             temporal_patch_size: 2,
             max_tokens: DEFAULT_MAX_VIDEO_FRAME_TOKENS,
+            pool_factor: 1,
         };
         for (settings, served, refused) in [(&images, 114_715, 114_716), (&video, 4_059, 4_060)] {
             let cap = settings.max_tokens;
@@ -1267,6 +1301,42 @@ mod tests {
     }
 
     #[test]
+    fn compressed_video_frames_align_to_the_blocks_the_encoder_averages() {
+        let config = PreProcessorConfig::from_json(
+            r#"{"max_video_frame_tokens": 256, "video_compression_ratio": 4}"#,
+        )
+        .unwrap();
+        let video = MuseSparkVisionSettings::for_video(&config);
+        // Grids and token counts of the Muse Glimmer 1.5 reference processor.
+        for (height, width, want) in [
+            (240, 320, (16, 20, 20)),
+            (480, 854, (36, 64, 144)),
+            (1080, 1920, (48, 84, 252)),
+            (30, 40, (4, 4, 1)),
+            (2000, 500, (128, 32, 256)),
+        ] {
+            let plan = video.plan(height, width).unwrap();
+            assert_eq!(
+                (plan.grid_h, plan.grid_w, plan.tokens),
+                want,
+                "{height}x{width}"
+            );
+            assert_eq!(plan.tokens, want.0 * want.1 / video.patches_per_token());
+        }
+        assert_eq!(MuseSparkVisionSettings::for_images(&config).pool_factor, 1);
+
+        let frame = DynamicImage::ImageRgb8(RgbImage::new(320, 240));
+        let output = MuseSparkVisionProcessor::from_preprocessor_config(&config)
+            .preprocess_video(
+                &[frame.clone(), frame.clone(), frame],
+                &VideoClipOptions::sampled_at(2.0),
+            )
+            .unwrap();
+        assert_eq!(output.feature_token_counts, [40]);
+        assert_eq!(output.encoder_input.shape()[0], 2 * 16 * 20);
+    }
+
+    #[test]
     fn a_batch_and_a_clip_take_their_rows_alone_from_the_pool() {
         use crate::buffer_pool::{self, BufferPool};
 
@@ -1441,6 +1511,7 @@ mod tests {
                     merge_size: 1,
                     temporal_patch_size: temporal,
                     max_tokens: 1024,
+                    pool_factor: 1,
                 };
                 for frames in [&[f0.as_slice()][..], &[f0.as_slice(), f1.as_slice()][..]] {
                     let expected = reference_patchify(frames, plan, settings);

@@ -1,6 +1,6 @@
-//! Muse Spark: the reference processor rewrites each `<|patch|>`, `<|video|>` and `<|audio|>`
-//! anchor in place, and the anchor is also the fill token, so every replacement declares its
-//! feature ranges.
+//! Muse Spark and Muse Glimmer: the reference processors rewrite each `<|patch|>`, `<|video|>` and
+//! `<|audio|>` anchor in place, and the anchor is also the fill token, so every replacement
+//! declares its feature ranges.
 
 use std::collections::HashMap;
 
@@ -23,15 +23,18 @@ use crate::{
     },
     vision::{
         processors::{
-            muse_spark::{DEFAULT_MERGE_SIZE, DEFAULT_TEMPORAL_PATCH_SIZE},
+            muse_spark::{MuseSparkVisionSettings, DEFAULT_TEMPORAL_PATCH_SIZE},
             MuseSparkVisionProcessor,
         },
         PreProcessorConfig, VisionPreProcessor,
     },
 };
 
-const MODEL_TYPE: &str = "muse_spark";
-const ARCHITECTURE: &str = "MuseSparkForConditionalGeneration";
+const MODEL_TYPES: [&str; 2] = ["muse_spark", "muse_glimmer"];
+const ARCHITECTURES: [&str; 2] = [
+    "MuseSparkForConditionalGeneration",
+    "MuseGlimmerForConditionalGeneration",
+];
 const IMAGE_START: &str = "<|image_start|>";
 const IMAGE_END: &str = "<|image_end|>";
 const VIDEO_START: &str = "<|vid_start|>";
@@ -241,11 +244,8 @@ impl MuseSparkSpec {
         let start = metadata.token_id(VIDEO_START)?;
         let end = metadata.token_id(VIDEO_END)?;
         let separator = metadata.token_id(VIDEO_SEPARATOR)?;
-        let merge = config.merge_size.unwrap_or(DEFAULT_MERGE_SIZE).max(1);
-        let temporal = config
-            .temporal_patch_size
-            .unwrap_or(DEFAULT_TEMPORAL_PATCH_SIZE)
-            .max(1);
+        let settings = MuseSparkVisionSettings::for_video(config);
+        let temporal = settings.temporal_patch_size;
         let sample_fps = config
             .get_extra::<f64>("fps")
             .filter(|fps| fps.is_finite() && *fps > 0.0)
@@ -258,7 +258,7 @@ impl MuseSparkSpec {
             .enumerate()
             .map(|(item, &total)| {
                 let [groups, grid_h, grid_w] = Self::video_grid(preprocessed, item)?;
-                let per_group = grid_h * grid_w / (merge * merge);
+                let per_group = grid_h * grid_w / settings.patches_per_token();
                 if groups == 0 || per_group == 0 || total != groups * per_group {
                     return Err(ModelRegistryError::InvalidPreprocessedField {
                         field: "video_grid_thw".to_string(),
@@ -307,7 +307,7 @@ impl ModelProcessorSpec for MuseSparkSpec {
     fn matches(&self, metadata: &ModelMetadata) -> bool {
         if metadata
             .config_model_type()
-            .is_some_and(|model_type| model_type == MODEL_TYPE)
+            .is_some_and(|model_type| MODEL_TYPES.contains(&model_type))
         {
             return true;
         }
@@ -318,13 +318,14 @@ impl ModelProcessorSpec for MuseSparkSpec {
             .is_some_and(|architectures| {
                 architectures
                     .iter()
-                    .any(|arch| arch.as_str() == Some(ARCHITECTURE))
+                    .filter_map(Value::as_str)
+                    .any(|arch| ARCHITECTURES.contains(&arch))
             })
         {
             return true;
         }
-        let id = metadata.model_id.to_ascii_lowercase();
-        id.contains("muse-spark") || id.contains("muse_spark")
+        let id = metadata.model_id.to_ascii_lowercase().replace('_', "-");
+        id.contains("muse-spark") || id.contains("muse-glimmer")
     }
 
     /// The family's renderer is positional: a string template gets the media parts where the
@@ -434,9 +435,18 @@ impl ModelProcessorSpec for MuseSparkSpec {
         modality: Modality,
     ) -> RegistryResult<Box<dyn VisionPreProcessor>> {
         match modality {
-            Modality::Image | Modality::Video => Ok(Box::new(
-                MuseSparkVisionProcessor::from_preprocessor_config(preprocessor_config),
-            )),
+            Modality::Image | Modality::Video => {
+                MuseSparkVisionSettings::video_pool_factor(preprocessor_config).map_err(
+                    |reason| ModelRegistryError::InvalidPreprocessorConfig {
+                        spec: self.name(),
+                        modality,
+                        reason,
+                    },
+                )?;
+                Ok(Box::new(
+                    MuseSparkVisionProcessor::from_preprocessor_config(preprocessor_config),
+                ))
+            }
             _ => Err(ModelRegistryError::unsupported(self.name(), modality)),
         }
     }
@@ -682,6 +692,75 @@ mod tests {
             config: &json!({"model_type": "llama"}),
         };
         assert!(!MuseSparkSpec.matches(&other));
+    }
+
+    #[test]
+    fn muse_glimmer_takes_its_images_and_videos_through_the_family() {
+        let tokenizer = tokenizer();
+        let config = json!({
+            "model_type": "muse_glimmer",
+            "image_token_id": PATCH_ID,
+            "video_token_id": VIDEO_ID,
+        });
+        let by_type = metadata(&tokenizer, &config);
+        let registry = ModelRegistry::new();
+        assert_eq!(registry.lookup(&by_type).unwrap().name(), "muse_spark");
+        assert_eq!(
+            MuseSparkSpec.modality_limits(&by_type).unwrap(),
+            HashMap::from([(Modality::Image, usize::MAX), (Modality::Video, usize::MAX),])
+        );
+        let by_architecture = json!({"architectures": ["MuseGlimmerForConditionalGeneration"]});
+        assert!(MuseSparkSpec.matches(&metadata(&tokenizer, &by_architecture)));
+        let by_id = ModelMetadata {
+            model_id: "meta-models/Muse-Glimmer-1.5-30B",
+            tokenizer: &tokenizer,
+            config: &json!({}),
+        };
+        assert!(MuseSparkSpec.matches(&by_id));
+
+        // 1.5 averages 2 x 2 merged tokens of a video into one.
+        let compressed =
+            PreProcessorConfig::from_json(r#"{"video_compression_ratio": 4}"#).unwrap();
+        let replacements = MuseSparkSpec
+            .prompt_replacements_with_media(
+                &by_type,
+                &video(2, 2),
+                Modality::Video,
+                &sampled(30.0, vec![0, 15, 30, 45]),
+                &compressed,
+            )
+            .unwrap();
+        let ranges = replacements[0].feature_ranges.as_ref().unwrap();
+        assert!(ranges.len() == 2 && ranges.iter().all(|range| range.length == 1));
+    }
+
+    #[test]
+    fn a_video_compression_ratio_must_be_a_positive_perfect_square() {
+        let build = |ratio: Value| {
+            let config =
+                PreProcessorConfig::from_value(json!({"video_compression_ratio": ratio})).unwrap();
+            MuseSparkSpec.vision_processor(&json!({}), &config, Modality::Video)
+        };
+        for ratio in [json!(1), json!(4), json!(4.0), json!(16)] {
+            assert!(build(ratio.clone()).is_ok(), "{ratio}");
+        }
+        for ratio in [
+            json!(0),
+            json!(2),
+            json!(8),
+            json!(-4),
+            json!(2.5),
+            json!("4"),
+        ] {
+            assert!(
+                matches!(
+                    build(ratio.clone()),
+                    Err(ModelRegistryError::InvalidPreprocessorConfig { reason, .. })
+                        if reason.contains("positive perfect square")
+                ),
+                "{ratio}"
+            );
+        }
     }
 
     #[test]
