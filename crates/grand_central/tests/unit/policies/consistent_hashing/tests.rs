@@ -842,27 +842,28 @@ fn keeps(rule: &ConsistentHash, loads: &[u32]) -> bool {
 #[test]
 fn an_owner_past_both_margins_of_the_bounded_load_rule_is_passed_over() {
     let rule = bounded(1.25, 10);
-    assert!(keeps(&rule, &[12, 1, 2, 0]), "the relative margin alone");
+    assert!(keeps(&rule, &[7, 3, 3, 2]), "the relative margin alone");
     assert!(
         keeps(&rule, &[130, 100, 110, 90]),
         "the absolute margin alone"
     );
     assert!(!keeps(&rule, &[140, 100, 110, 90]), "both margins");
-    assert!(keeps(&rule, &[14, 1, 0, 0]));
-    assert!(!keeps(&rule, &[15, 1, 0, 2]));
+    assert!(keeps(&rule, &[8, 3, 2, 2]));
+    assert!(!keeps(&rule, &[9, 2, 2, 2]));
     assert!(!keeps(&bounded(2.0, 4), &[14, 3, 4, 5]));
-    assert!(keeps(&rule, &[14, 3, 4, 5]));
+    assert!(keeps(&rule, &[35, 22, 21, 21]));
+    assert!(!keeps(&rule, &[36, 22, 21, 20]));
     let defaults = ConsistentHash::new(Some(&BoundedLoadParams::default()));
-    assert!(keeps(&defaults, &[14, 1, 0, 0]));
-    assert!(!keeps(&defaults, &[15, 1, 0, 2]));
+    assert!(keeps(&defaults, &[8, 3, 2, 2]));
+    assert!(!keeps(&defaults, &[9, 2, 2, 2]));
     assert!(keeps(&bounded(1.0, 0), &[0, 0, 0, 0]));
 }
 
 #[test]
 fn the_bounded_load_rule_counts_the_request_being_placed_in_the_mean() {
     let rule = bounded(1.25, 10);
-    assert!(keeps(&rule, &[21, 0]));
-    assert!(!keeps(&rule, &[22, 0]));
+    assert!(keeps(&rule, &[13, 0]));
+    assert!(!keeps(&rule, &[14, 0]));
 }
 
 #[test]
@@ -915,7 +916,7 @@ fn the_bounded_load_rule_takes_its_mean_over_the_survivors_alone() {
     let mut loads = [0; 4];
     (loads[order[0]], loads[last]) = (30, 1_000);
     assert!(passes_over(&rule, 5, loads, last));
-    loads[order[0]] = 15;
+    loads[order[0]] = 6;
     assert!(!passes_over(&rule, 5, loads, last));
 }
 
@@ -1068,8 +1069,8 @@ fn an_owner_passed_over_hands_the_key_to_the_next_boundary_down_and_then_to_nobo
     };
     let bounded = levelled(Some(&rule));
     assert_eq!(under(&bounded, 0, 0), ranks(deep));
-    assert_eq!(under(&bounded, 13, 0), ranks(deep));
-    assert_eq!(under(&bounded, 14, 0), ranks(shallow));
+    assert_eq!(under(&bounded, 5, 0), ranks(deep));
+    assert_eq!(under(&bounded, 6, 0), ranks(shallow));
     let nobody = under(&bounded, 30, 30);
     assert!(nobody.iter().all(|&score| score == 0.0), "{nobody:?}");
     assert_eq!(under(&levelled(None), 30, 30), ranks(deep));
@@ -1612,4 +1613,233 @@ fn ordered_pool_beside_shared_pools_walks_past_draw_bound_foreign_misses() {
     expected.sort_by(|a, b| b.0.total_cmp(&a.0));
     let expected: Vec<u32> = expected.into_iter().map(|(_, i)| i).collect();
     assert_eq!(kept, expected);
+}
+
+#[test]
+fn small_fleet_bounded_load_spills_busy_owner_and_preserves_explicit_small_margins() {
+    let rule = bounded(1.25, 10);
+    assert!(keeps(&rule, &[8, 3, 2, 2]));
+    assert!(!keeps(&rule, &[9, 2, 2, 2]));
+    assert!(keeps(&rule, &[17, 10, 8, 6]));
+    assert!(!keeps(&rule, &[18, 10, 8, 5]));
+    assert!(keeps(&rule, &[35, 22, 21, 21]));
+    assert!(!keeps(&rule, &[36, 22, 21, 20]));
+
+    assert!(keeps(&bounded(1.25, 0), &[5, 3, 3, 4]));
+    assert!(!keeps(&bounded(1.25, 0), &[6, 3, 3, 3]));
+    assert!(keeps(&bounded(1.25, 2), &[6, 3, 3, 3]));
+    assert!(!keeps(&bounded(1.25, 2), &[7, 3, 3, 2]));
+    assert!(keeps(&bounded(1.25, 3), &[7, 3, 3, 2]));
+    assert!(!keeps(&bounded(1.25, 3), &[8, 3, 2, 2]));
+    assert!(keeps(&bounded(1.25, 4), &[8, 3, 2, 2]));
+    assert!(!keeps(&bounded(1.25, 4), &[9, 2, 2, 2]));
+    assert!(keeps(&bounded(1.25, 4), &[14, 11, 9, 7]));
+    assert!(!keeps(&bounded(1.25, 4), &[15, 10, 9, 7]));
+}
+
+#[test]
+fn effective_margin_matches_poisson_swing_cap() {
+    let reference = |mean: f64, cap: u32| {
+        f64::from(cap).min(
+            (2.0 * mean.sqrt())
+                .ceil()
+                .max(f64::from(MIN_ABSOLUTE_MARGIN)),
+        )
+    };
+    let caps = [0u32, 1, 2, 3, 4, 5, 10, 64, 1_000, u32::MAX];
+    let means = [
+        0.0,
+        0.25,
+        1.0,
+        3.999_999,
+        4.0,
+        4.000_001,
+        6.25,
+        6.250_001,
+        9.0,
+        10.5,
+        12.25,
+        16.0,
+        20.25,
+        24.999_999,
+        25.0,
+        25.000_001,
+        100.0,
+        1e12,
+        u64::MAX as f64,
+        f64::INFINITY,
+    ];
+    for cap in caps {
+        for mean in means {
+            assert_eq!(
+                effective_margin(mean, cap),
+                reference(mean, cap),
+                "mean={mean}, cap={cap}"
+            );
+        }
+    }
+    let edge = (f64::from(u32::MAX) / 2.0).powi(2);
+    for delta in [-1e6, -1.0, 0.0, 1.0, 1e6] {
+        let mean = edge + delta;
+        assert_eq!(
+            effective_margin(mean, u32::MAX),
+            reference(mean, u32::MAX),
+            "edge delta={delta}"
+        );
+    }
+}
+
+#[test]
+fn prefix_hash_small_fleet_preserves_shared_prefix_affinity_and_cuts_skew() {
+    use std::{array, cmp::Reverse, collections::BinaryHeap};
+
+    use crate::{
+        document::spec::PolicySpec,
+        engine::{Constraints, PoolFacts, Scratch},
+    };
+
+    let engine = PolicySpec::preset("prefix_hash")
+        .expect("a preset of this build")
+        .validate()
+        .expect("the preset validates");
+    let pool_facts = PoolFacts {
+        pool_size: 4,
+        generation: 1,
+        ..PoolFacts::default()
+    };
+    let cx = Constraints::default();
+
+    let simulate = |shared_prefixes: Option<usize>| -> (f64, usize, u32, f64) {
+        let mut pool: Vec<Candidate> = (0..4)
+            .map(|i| Candidate {
+                position: i,
+                id: WorkerId(u64::from(i) + 1),
+                key: i + 1,
+                health: Health {
+                    healthy: true,
+                    ..Health::default()
+                },
+                ..Candidate::default()
+            })
+            .collect();
+        let mut idle = pool.clone();
+        let mut scratch = Scratch::new();
+        let mut completions: BinaryHeap<Reverse<(u64, usize)>> = BinaryHeap::new();
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next_u64 = || {
+            rng = rng
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            rng
+        };
+
+        let requests = 2_000u64;
+        let mut owner_hits = 0usize;
+        let mut spills = 0usize;
+        let mut peak_in_flight = 0u32;
+        let mut served = [0u64; 4];
+
+        for tick in 0..requests {
+            while let Some(&Reverse((done_at, worker))) = completions.peek() {
+                if done_at > tick {
+                    break;
+                }
+                completions.pop();
+                pool[worker].in_flight -= 1;
+            }
+            let prefix_id = match shared_prefixes {
+                Some(count) => {
+                    let u = (next_u64() >> 32) as usize;
+                    if u % 5 < 3 {
+                        u % (count / 8).max(1)
+                    } else {
+                        u % count
+                    }
+                }
+                None => tick as usize,
+            };
+            let blocks: [u64; 16] = array::from_fn(|j| {
+                ((prefix_id as u64).wrapping_add(1))
+                    .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                    .wrapping_add(j as u64)
+            });
+            let facts = RequestFacts {
+                model: "m",
+                prompt_tokens: 256,
+                block_hashes: &blocks,
+                seed: tick,
+                ..RequestFacts::default()
+            };
+            for row in &mut idle {
+                row.in_flight = 0;
+            }
+            let owner = engine
+                .decide(&facts, &pool_facts, &idle, &cx, &mut scratch)
+                .pick()
+                .expect("a pick")
+                .targets
+                .first()
+                .expect("a target")
+                .position as usize;
+            let chosen = engine
+                .decide(&facts, &pool_facts, &pool, &cx, &mut scratch)
+                .pick()
+                .expect("a pick")
+                .targets
+                .first()
+                .expect("a target")
+                .position as usize;
+            if chosen == owner {
+                owner_hits += 1;
+            } else {
+                spills += 1;
+            }
+            pool[chosen].in_flight += 1;
+            served[chosen] += 1;
+            peak_in_flight = peak_in_flight.max(pool[chosen].in_flight);
+            let duration = match (next_u64() >> 40) % 10 {
+                0 => 48,
+                1..=3 => 20,
+                _ => 9,
+            };
+            completions.push(Reverse((tick + duration, chosen)));
+        }
+
+        let mean = served.iter().sum::<u64>() as f64 / 4.0;
+        let max_over_mean = served.iter().copied().max().unwrap_or(0) as f64 / mean;
+        (
+            owner_hits as f64 / requests as f64,
+            spills,
+            peak_in_flight,
+            max_over_mean,
+        )
+    };
+
+    let (shared_owner_share, shared_spills, shared_peak, _shared_ratio) = simulate(Some(64));
+    assert!(
+        shared_owner_share >= 0.85,
+        "shared prefixes keep high ring-owner share: {shared_owner_share:.3}"
+    );
+    assert!(
+        shared_spills > 0,
+        "small-fleet swing cap must spill hot owners on shared prefixes (got 0 spills, peak {shared_peak})"
+    );
+    assert!(
+        shared_peak <= 12,
+        "shared-prefix peak in-flight stays bounded: {shared_peak}"
+    );
+
+    let (_unique_owner_share, unique_spills, unique_peak, unique_ratio) = simulate(None);
+    assert!(
+        unique_spills > 0,
+        "small-fleet swing cap must spill busy owners on unique prompts (got 0 spills, peak {unique_peak})"
+    );
+    assert!(
+        unique_peak <= 12,
+        "unique-prompt peak in-flight stays bounded: {unique_peak}"
+    );
+    assert!(
+        unique_ratio <= 1.10,
+        "unique-prompt worker max/mean stays near 1.0: {unique_ratio:.3}"
+    );
 }

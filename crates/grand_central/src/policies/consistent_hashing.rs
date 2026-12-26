@@ -525,6 +525,21 @@ impl Iterator for Keys<'_> {
     }
 }
 
+const MIN_ABSOLUTE_MARGIN: u32 = 4;
+
+fn effective_margin(mean: f64, cap: u32) -> f64 {
+    if cap <= MIN_ABSOLUTE_MARGIN || mean <= 4.0 {
+        return f64::from(cap.min(MIN_ABSOLUTE_MARGIN));
+    }
+    let raw = 2.0 * mean.sqrt();
+    let max = f64::from(cap);
+    if raw >= max {
+        return max;
+    }
+    let floored = raw as u32;
+    f64::from(floored + u32::from(f64::from(floored) < raw))
+}
+
 /// Never row-wise: the owner must be among the rows scored, so no rows are drawn first.
 #[derive(Debug)]
 pub struct ConsistentHash {
@@ -682,7 +697,7 @@ impl ConsistentHash {
                 .map(|&k| u64::from(facts.in_flight(&candidates[k as usize])))
                 .sum();
             let mean = (total as f64 + 1.0) / kept.len() as f64;
-            (mean * factor).max(mean + f64::from(margin))
+            (mean * factor).max(mean + effective_margin(mean, margin))
         })
     }
 

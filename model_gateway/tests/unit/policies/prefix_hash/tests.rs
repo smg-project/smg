@@ -388,7 +388,7 @@ fn test_absolute_margin_absorbs_small_count_noise() {
         ..Default::default()
     });
 
-    // Average 10.25: the relative bound (12.8) refuses 13, the absolute one (20.25) takes it.
+    // Average 10.25: the relative bound (12.8) refuses 13, the swing margin (17.25) takes it.
     assert!(policy.load_ok(13, 40, 4));
     assert!(!policy.load_ok(21, 40, 4));
 }
@@ -409,6 +409,33 @@ fn test_relative_margin_still_binds_at_high_load() {
 #[test]
 fn test_absolute_margin_defaults_on() {
     assert_eq!(PrefixHashConfig::default().balance_abs_threshold, 10);
+}
+
+#[test]
+fn test_small_fleet_swing_cap_binds_and_respects_explicit_cap() {
+    let default_policy = PrefixHashPolicy::with_defaults();
+    assert!(default_policy.load_ok(8, 15, 4));
+    assert!(!default_policy.load_ok(9, 15, 4));
+    assert!(default_policy.load_ok(17, 40, 4));
+    assert!(!default_policy.load_ok(18, 40, 4));
+    assert!(default_policy.load_ok(35, 99, 4));
+    assert!(!default_policy.load_ok(36, 99, 4));
+
+    let tight = PrefixHashPolicy::new(PrefixHashConfig {
+        load_factor: 1.25,
+        balance_abs_threshold: 2,
+        ..Default::default()
+    });
+    assert!(tight.load_ok(6, 15, 4));
+    assert!(!tight.load_ok(7, 15, 4));
+
+    let zero = PrefixHashPolicy::new(PrefixHashConfig {
+        load_factor: 1.25,
+        balance_abs_threshold: 0,
+        ..Default::default()
+    });
+    assert!(zero.load_ok(5, 15, 4));
+    assert!(!zero.load_ok(6, 15, 4));
 }
 
 #[test]

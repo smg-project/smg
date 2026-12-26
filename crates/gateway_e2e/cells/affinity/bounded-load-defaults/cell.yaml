@@ -1,4 +1,4 @@
-shows: Under consistent-hash with a bare bounded_load, an owner holding 20 requests keeps its keys and one holding 24 loses every key to the other worker.
+shows: Under consistent-hash with a bare bounded_load, an owner holding 12 requests keeps its keys and one holding 18 loses every key to the other worker.
 
 workers:
   # One decode pass every 100 ms: a held request of 6,000 tokens stays in
@@ -18,24 +18,25 @@ script:
   - until:
       report_read: { worker: b, running: 2 }
   - send:
-      as: hold-twenty
-      count: 20
+      as: hold-twelve
+      count: 12
       open: true
       headers: { x-pin: a }
       body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
-  # 20 in flight over a mean of (20 + 0 + 1) / 2: the margin of 10 gives 20.5.
+  # 12 in flight over a mean of (12 + 0 + 1) / 2 = 6.5: the swing margin of
+  # ceil(2 * sqrt(6.5)) = 6 gives 12.5, where factor 1.25 alone gives 8.125.
   - send:
       as: under
       count: 32
       headers: { x-session-id: "under-${n}" }
       body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
   - send:
-      as: hold-four
-      count: 4
+      as: hold-six
+      count: 6
       open: true
       headers: { x-pin: a }
       body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
-  # 24 in flight over a mean of 12.5: the margin gives 22.5.
+  # 18 in flight over a mean of 9.5: the swing margin of ceil(2 * sqrt(9.5)) = 7 gives 16.5.
   - send:
       as: over
       count: 32

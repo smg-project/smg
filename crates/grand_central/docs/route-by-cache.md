@@ -208,7 +208,8 @@ A standalone service's own ring keys a prompt through the last whole block in th
 On that ring a prompt shorter than one whole block has no key, and `least-requests` places it.
 [In remote mode](#in-remote-mode) says which of the two rings places a prompt there.
 
-`bounded_load` skips a key's owner whose requests in flight exceed both `factor` times the workers' mean and that mean plus `abs_margin`.
+`bounded_load` skips a key's owner whose requests in flight exceed both `factor` times the workers' mean and that mean plus a margin.
+That margin is the smaller of `abs_margin` and twice the mean's square root, rounded up, and 4 at the least.
 Its `factor` defaults to 1.25 and its `abs_margin` to 10, once `bounded_load` is written.
 `least-requests` places a request that is left with no owner.
 The ring's next worker gets the key of an owner that is down or was already tried.

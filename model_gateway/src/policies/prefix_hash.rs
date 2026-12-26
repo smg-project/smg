@@ -17,8 +17,8 @@ pub struct PrefixHashConfig {
     /// overload requires exceeding both this threshold and the absolute margin above average.
     pub load_factor: f64,
 
-    /// Absolute margin above average, in requests (default 10). It limits false positives
-    /// when each router replica sees only a small share of a worker's load.
+    /// Upper cap on the absolute margin above average, in requests (default 10).
+    /// Effective margin is `min(cap, max(4, ceil(2 * sqrt(avg))))`.
     pub balance_abs_threshold: usize,
 
     /// Resolved shared token positions where engines retain prefix state, in ascending order.
@@ -59,6 +59,7 @@ impl Branch {
 }
 
 const CHARS_PER_TOKEN: usize = 4;
+const MIN_ABSOLUTE_MARGIN: f64 = 4.0;
 
 /// Consistent hashing of prefixes for KV cache locality, with load-based fallback.
 #[derive(Debug)]
@@ -169,8 +170,9 @@ impl PrefixHashPolicy {
         }
 
         let avg_load = (total_load + 1) as f64 / num_workers as f64;
-        let threshold = (avg_load * self.config.load_factor)
-            .max(avg_load + self.config.balance_abs_threshold as f64);
+        let swing = (2.0 * avg_load.sqrt()).ceil().max(MIN_ABSOLUTE_MARGIN);
+        let effective = (self.config.balance_abs_threshold as f64).min(swing);
+        let threshold = (avg_load * self.config.load_factor).max(avg_load + effective);
 
         (worker_load as f64) <= threshold
     }
