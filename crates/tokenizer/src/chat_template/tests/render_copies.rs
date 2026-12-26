@@ -1861,11 +1861,57 @@ fn owned_move_bounds_static_pairs_and_engine_observables() {
             .is_some());
     }
 
-    // 4. All 10 engine observables compared against Value::from_serialize.
+    // Two-key non-static-pair fallback stays inline OwnedMessage; non-string
+    // content on static-pair messages stays OwnedMap(Pair) with exact values.
+    let non_static_msg = OwnedMessage::value(
+        json!({"role": "assistant", "tool_calls": []}),
+        WideOwnedMessage::Lazy,
+    );
+    assert!(non_static_msg.downcast_object_ref::<OwnedMap>().is_none());
+    assert!(non_static_msg
+        .downcast_object_ref::<OwnedMessage<[OnceLock<Value>; OWNED_MESSAGE_INLINE_MAX]>>()
+        .is_some());
+    let non_static_keys: Vec<String> = non_static_msg
+        .try_iter()
+        .unwrap()
+        .map(|k| k.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(non_static_keys, vec!["role", "tool_calls"]);
+    assert_eq!(
+        non_static_msg.get_attr("role").unwrap().as_str(),
+        Some("assistant")
+    );
+    assert_eq!(
+        non_static_msg.get_attr("tool_calls").unwrap().len(),
+        Some(0)
+    );
+
+    for content in [json!(null), json!(42), json!({"k": [1, 2]})] {
+        let raw = json!({"role": "user", "content": content});
+        let expected = Value::from_serialize(&raw);
+        let got = OwnedMessage::value(raw, WideOwnedMessage::Lazy);
+        assert!(got
+            .downcast_object_ref::<OwnedMap>()
+            .is_some_and(OwnedMap::is_static_pair));
+        assert_eq!(got, expected);
+        assert_eq!(
+            got.get_attr("content").unwrap(),
+            expected.get_attr("content").unwrap()
+        );
+    }
+
+    // Pin process-wide singleton layout sizes (2x OnceLock<Value> + Arc<SmallSeq> + Arc<OwnedMap>).
+    assert_eq!(size_of::<OnceLock<Value>>(), 32);
+    assert_eq!(size_of::<SmallSeq>(), 48);
+    assert_eq!(size_of::<OwnedMap>(), 104);
+
+    // 4. All engine observables through build_environment, pinned against
+    // literal outputs recorded on main plus Value::from_serialize.
     let s22 = "a".repeat(22);
     let s23 = "b".repeat(23);
     let probe_tpl = "\
-K={{ v is mapping }}/{{ v is sequence }}/{{ v is string }}/{{ v is number }}/{{ v is boolean }}/{{ v is none }}|\
+K={{ v is mapping }}/{{ v is sequence }}/{{ v is iterable }}/{{ v is string }}/{{ v is number }}/{{ v is boolean }}/{{ v is none }}|\
+P={{ v }}|\
 L={{ v|length if (v is mapping or v is sequence or v is string) else -1 }}|\
 E={{ v == ref_v }}/{{ v != ref_v }}|\
 J={{ v|tojson }}/{{ v|tojson(sort_keys=true) }}|\
@@ -1874,17 +1920,16 @@ O={% for k in v %}{{ k }}={{ v[k] }},{% endfor %}|\
 R={% for k in v|reverse %}{{ k }},{% endfor %}|\
 I={% for k, x in v.items() %}{{ k }}:{{ x }},{% endfor %}|\
 A={{ v.role is defined }}/{{ v['role'] is defined }}/{{ v.missing is undefined }}/{{ v['missing'] is undefined }}|\
+N={{ 1 in v }}/{{ v[1] is undefined }}|\
 G={{ v.get('missing') is none }}/{{ v.get('missing', 'd') }}/{{ 'role' in v }}/{{ 'missing' in v }}\
 {% elif v is sequence %}\
 O={% for x in v %}{{ x }},{% endfor %}|\
 R={% for x in v|reverse %}{{ x }},{% endfor %}|\
-X={{ v[0] if v|length > 0 else '' }}/{{ v[-1] if v|length > 0 else '' }}/{{ v[1:]|tojson }}/{{ 1 in v }}\
+X={{ v[0] if v|length > 0 else '' }}/{{ v[-1] if v|length > 0 else '' }}/{{ v[1:]|tojson }}/{{ 1 in v }}|\
+B={{ v['0'] is undefined }}/{{ v[-99] is undefined }}/{{ v[99] is undefined }}\
 {% endif %}";
-    let mut env = Environment::new();
-    env.add_filter("tojson", tojson_filter);
-    env.set_unknown_method_callback(python_method_callback);
-    env.add_template("obs", probe_tpl).unwrap();
-    let tmpl = env.get_template("obs").unwrap();
+    let env = build_environment(probe_tpl.to_owned()).unwrap();
+    let tmpl = env.get_template("chat").unwrap();
 
     let mut rev_pair = serde_json::Map::new();
     rev_pair.insert("content".into(), json!([{"text": s23, "type": "text"}]));
@@ -1897,20 +1942,53 @@ X={{ v[0] if v|length > 0 else '' }}/{{ v[-1] if v|length > 0 else '' }}/{{ v[1:
     let mut five_ord = four_ord.clone();
     five_ord.insert("u".into(), json!("日本語\u{1f600}"));
 
-    let cases = [
-        json!([]),
-        json!([1]),
-        json!([1, "two"]),
-        json!([1, 2, 3, 4, 5]),
-        json!({}),
-        json!({"only": ""}),
-        json!({"role": "user", "content": [{"type": "text", "text": s22}]}),
-        JsonValue::Object(rev_pair),
-        json!({"name": "fn_x", "arguments": {"p": 1.5, "n": -1, "ok": false}}),
-        JsonValue::Object(four_ord),
-        JsonValue::Object(five_ord),
+    let cases: [(JsonValue, &str); 11] = [
+        (
+            json!([]),
+            "K=False/True/True/False/False/False/False|P=[]|L=0|E=True/False|J=[]/[]|O=|R=|X=//[]/False|B=True/True/True",
+        ),
+        (
+            json!([1]),
+            "K=False/True/True/False/False/False/False|P=[1]|L=1|E=True/False|J=[1]/[1]|O=1,|R=1,|X=1/1/[]/True|B=True/True/True",
+        ),
+        (
+            json!([1, "two"]),
+            "K=False/True/True/False/False/False/False|P=[1, 'two']|L=2|E=True/False|J=[1, \"two\"]/[1, \"two\"]|O=1,two,|R=two,1,|X=1/two/[\"two\"]/True|B=True/True/True",
+        ),
+        (
+            json!([1, 2, 3, 4, 5]),
+            "K=False/True/True/False/False/False/False|P=[1, 2, 3, 4, 5]|L=5|E=True/False|J=[1, 2, 3, 4, 5]/[1, 2, 3, 4, 5]|O=1,2,3,4,5,|R=5,4,3,2,1,|X=1/5/[2, 3, 4, 5]/True|B=True/True/True",
+        ),
+        (
+            json!({}),
+            "K=True/False/True/False/False/False/False|P={}|L=0|E=True/False|J={}/{}|O=|R=|I=|A=False/False/True/True|N=False/True|G=True/d/False/False",
+        ),
+        (
+            json!({"only": ""}),
+            "K=True/False/True/False/False/False/False|P={'only': ''}|L=1|E=True/False|J={\"only\": \"\"}/{\"only\": \"\"}|O=only=,|R=only,|I=only:,|A=False/False/True/True|N=False/True|G=True/d/False/False",
+        ),
+        (
+            json!({"role": "user", "content": [{"type": "text", "text": s22}]}),
+            "K=True/False/True/False/False/False/False|P={'role': 'user', 'content': [{'type': 'text', 'text': 'aaaaaaaaaaaaaaaaaaaaaa'}]}|L=2|E=True/False|J={\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"aaaaaaaaaaaaaaaaaaaaaa\"}]}/{\"content\": [{\"text\": \"aaaaaaaaaaaaaaaaaaaaaa\", \"type\": \"text\"}], \"role\": \"user\"}|O=role=user,content=[{'type': 'text', 'text': 'aaaaaaaaaaaaaaaaaaaaaa'}],|R=role,content,|I=role:user,content:[{'type': 'text', 'text': 'aaaaaaaaaaaaaaaaaaaaaa'}],|A=True/True/True/True|N=False/True|G=True/d/True/False",
+        ),
+        (
+            JsonValue::Object(rev_pair),
+            "K=True/False/True/False/False/False/False|P={'content': [{'text': 'bbbbbbbbbbbbbbbbbbbbbbb', 'type': 'text'}], 'role': 'user'}|L=2|E=True/False|J={\"content\": [{\"text\": \"bbbbbbbbbbbbbbbbbbbbbbb\", \"type\": \"text\"}], \"role\": \"user\"}/{\"content\": [{\"text\": \"bbbbbbbbbbbbbbbbbbbbbbb\", \"type\": \"text\"}], \"role\": \"user\"}|O=content=[{'text': 'bbbbbbbbbbbbbbbbbbbbbbb', 'type': 'text'}],role=user,|R=content,role,|I=content:[{'text': 'bbbbbbbbbbbbbbbbbbbbbbb', 'type': 'text'}],role:user,|A=True/True/True/True|N=False/True|G=True/d/True/False",
+        ),
+        (
+            json!({"name": "fn_x", "arguments": {"p": 1.5, "n": -1, "ok": false}}),
+            "K=True/False/True/False/False/False/False|P={'name': 'fn_x', 'arguments': {'p': 1.5, 'n': -1, 'ok': False}}|L=2|E=True/False|J={\"name\": \"fn_x\", \"arguments\": {\"p\": 1.5, \"n\": -1, \"ok\": false}}/{\"arguments\": {\"n\": -1, \"ok\": false, \"p\": 1.5}, \"name\": \"fn_x\"}|O=name=fn_x,arguments={'p': 1.5, 'n': -1, 'ok': False},|R=name,arguments,|I=name:fn_x,arguments:{'p': 1.5, 'n': -1, 'ok': False},|A=False/False/True/True|N=False/True|G=True/d/False/False",
+        ),
+        (
+            JsonValue::Object(four_ord),
+            "K=True/False/True/False/False/False/False|P={'z': None, 'a': -9223372036854775808, 'm': 18446744073709551615, 'b': 'aaaaaaaaaaaaaaaaaaaaaa'}|L=4|E=True/False|J={\"z\": null, \"a\": -9223372036854775808, \"m\": 18446744073709551615, \"b\": \"aaaaaaaaaaaaaaaaaaaaaa\"}/{\"a\": -9223372036854775808, \"b\": \"aaaaaaaaaaaaaaaaaaaaaa\", \"m\": 18446744073709551615, \"z\": null}|O=z=None,a=-9223372036854775808,m=18446744073709551615,b=aaaaaaaaaaaaaaaaaaaaaa,|R=z,a,m,b,|I=z:None,a:-9223372036854775808,m:18446744073709551615,b:aaaaaaaaaaaaaaaaaaaaaa,|A=False/False/True/True|N=False/True|G=True/d/False/False",
+        ),
+        (
+            JsonValue::Object(five_ord),
+            "K=True/False/True/False/False/False/False|P={'z': None, 'a': -9223372036854775808, 'm': 18446744073709551615, 'b': 'aaaaaaaaaaaaaaaaaaaaaa', 'u': '日本語😀'}|L=5|E=True/False|J={\"z\": null, \"a\": -9223372036854775808, \"m\": 18446744073709551615, \"b\": \"aaaaaaaaaaaaaaaaaaaaaa\", \"u\": \"日本語😀\"}/{\"a\": -9223372036854775808, \"b\": \"aaaaaaaaaaaaaaaaaaaaaa\", \"m\": 18446744073709551615, \"u\": \"日本語😀\", \"z\": null}|O=z=None,a=-9223372036854775808,m=18446744073709551615,b=aaaaaaaaaaaaaaaaaaaaaa,u=日本語😀,|R=z,a,m,b,u,|I=z:None,a:-9223372036854775808,m:18446744073709551615,b:aaaaaaaaaaaaaaaaaaaaaa,u:日本語😀,|A=False/False/True/True|N=False/True|G=True/d/False/False",
+        ),
     ];
-    for (idx, raw) in cases.into_iter().enumerate() {
+    for (idx, (raw, expected_literal)) in cases.into_iter().enumerate() {
         let ref_v = Value::from_serialize(&raw);
         for (label, got_v) in [
             ("borrowed", json_to_value(&raw)),
@@ -1922,6 +2000,10 @@ X={{ v[0] if v|length > 0 else '' }}/{{ v[-1] if v|length > 0 else '' }}/{{ v[1:
             let want = tmpl
                 .render(minijinja::context!(v => ref_v.clone(), ref_v => ref_v.clone()))
                 .unwrap();
+            assert_eq!(
+                got, expected_literal,
+                "case {idx} ({label}) literal mismatch"
+            );
             assert_eq!(got, want, "case {idx} ({label}) observable mismatch");
             assert_eq!(
                 format!("{got_v:?}"),
@@ -1930,6 +2012,60 @@ X={{ v[0] if v|length > 0 else '' }}/{{ v[-1] if v|length > 0 else '' }}/{{ v[1:
             );
         }
     }
+
+    // Method-name key collisions, cross-carrier OwnedMap(Pair) == OwnedMessage,
+    // |unique (Hash), and |sort (Ord) pinned to literal recorded from main.
+    let extra_tpl = "\
+C4={{ col.items }}/{{ col['items'] }}/{{ col.keys }}/{{ col.values }}/{{ col.get }}/{{ col.items()|list|tojson }}/{{ col.get('items') }}|\
+C2={{ col2.items }}/{{ col2['get'] }}/{{ col2.items()|list|tojson }}/{{ col2.get('get') }}|\
+EQ={{ pair_v == msg_v }}/{{ pair_v == ref_v }}|\
+U={{ dup_maps|unique|tojson }}/{{ dup_seqs|unique|tojson }}|\
+S={{ sort_maps|sort|tojson }}/{{ sort_seqs|sort|tojson }}";
+    let env2 = build_environment(extra_tpl.to_owned()).unwrap();
+    let tmpl2 = env2.get_template("chat").unwrap();
+    let col = json_to_value(&json!({"items": 1, "keys": 2, "values": 3, "get": 4}));
+    let col2 = json_to_value(&json!({"items": "iv", "get": "gv"}));
+    let mut pair_fields = serde_json::Map::new();
+    pair_fields.insert("role".into(), json!("user"));
+    pair_fields.insert("content".into(), json!("hi"));
+    let pair_raw = JsonValue::Object(pair_fields.clone());
+    let pair_v = json_to_value(&pair_raw);
+    let msg_v = Value::from_object(OwnedMessage::new(
+        pair_fields,
+        [const { OnceLock::new() }; OWNED_MESSAGE_INLINE_MAX],
+    ));
+    let ref_v = Value::from_serialize(&pair_raw);
+    let dup_maps = json_to_value(&json!([
+        {"role": "user", "content": "a"},
+        {"role": "user", "content": "a"},
+        {"role": "assistant", "content": "b"},
+        {"k": 1},
+        {"k": 1}
+    ]));
+    let dup_seqs = json_to_value(&json!([[1, 2], [1, 2], [1], [], []]));
+    let sort_maps = json_to_value(&json!([
+        {"role": "user", "content": "z"},
+        {"role": "assistant", "content": "a"},
+        {"role": "user", "content": "a"}
+    ]));
+    let sort_seqs = json_to_value(&json!([[2, 1], [1], [1, 2], []]));
+    let got_extra = tmpl2
+        .render(minijinja::context!(
+            col => col,
+            col2 => col2,
+            pair_v => pair_v,
+            msg_v => msg_v,
+            ref_v => ref_v,
+            dup_maps => dup_maps,
+            dup_seqs => dup_seqs,
+            sort_maps => sort_maps,
+            sort_seqs => sort_seqs
+        ))
+        .unwrap();
+    assert_eq!(
+        got_extra,
+        "C4=1/1/2/3/4/[[\"items\", 1], [\"keys\", 2], [\"values\", 3], [\"get\", 4]]/1|C2=iv/gv/[[\"items\", \"iv\"], [\"get\", \"gv\"]]/gv|EQ=True/True|U=[{\"role\": \"user\", \"content\": \"a\"}, {\"role\": \"assistant\", \"content\": \"b\"}, {\"k\": 1}]/[[1, 2], [1], []]|S=[{\"role\": \"assistant\", \"content\": \"a\"}, {\"role\": \"user\", \"content\": \"a\"}, {\"role\": \"user\", \"content\": \"z\"}]/[[], [1], [1, 2], [2, 1]]"
+    );
 }
 
 #[test]

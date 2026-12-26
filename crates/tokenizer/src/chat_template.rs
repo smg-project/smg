@@ -5951,6 +5951,22 @@ impl OwnedMap {
         Value::from_object(Self(OwnedMapEntries::Boxed(entries.into_boxed_slice())))
     }
 
+    #[inline]
+    fn try_from_static_pair(map: &serde_json::Map<String, JsonValue>) -> Option<Value> {
+        if map.len() != 2 {
+            return None;
+        }
+        let mut it = map.iter();
+        let ((k0, v0), (k1, v1)) = (it.next()?, it.next()?);
+        let (sk0, sk1) = static_pair_keys(k0, k1)?;
+        Some(Self::from_static_pair(
+            sk0,
+            json_to_value(v0),
+            sk1,
+            json_to_value(v1),
+        ))
+    }
+
     #[inline(never)]
     fn from_map(map: &serde_json::Map<String, JsonValue>) -> Value {
         let len = map.len();
@@ -5964,21 +5980,20 @@ impl OwnedMap {
                 Some((k0, v0)) => Self::from_one(Value::from(k0.as_str()), json_to_value(v0)),
                 None => Self::empty(),
             },
-            OWNED_MAP_INLINE_MAX => match (it.next(), it.next()) {
-                (Some((k0, v0)), Some((k1, v1))) => {
-                    if let Some((sk0, sk1)) = static_pair_keys(k0, k1) {
-                        Self::from_static_pair(sk0, json_to_value(v0), sk1, json_to_value(v1))
-                    } else {
-                        Self::from_pair(
-                            Value::from(k0.as_str()),
-                            json_to_value(v0),
-                            Value::from(k1.as_str()),
-                            json_to_value(v1),
-                        )
-                    }
+            OWNED_MAP_INLINE_MAX => {
+                if let Some(pair) = Self::try_from_static_pair(map) {
+                    pair
+                } else if let (Some((k0, v0)), Some((k1, v1))) = (it.next(), it.next()) {
+                    Self::from_pair(
+                        Value::from(k0.as_str()),
+                        json_to_value(v0),
+                        Value::from(k1.as_str()),
+                        json_to_value(v1),
+                    )
+                } else {
+                    Self::empty()
                 }
-                _ => Self::empty(),
-            },
+            }
             _ => {
                 let mut entries = Vec::with_capacity(len);
                 for (k, v) in it {
@@ -6105,10 +6120,10 @@ fn json_to_value(json: &JsonValue) -> Value {
 const OWNED_MESSAGE_INLINE_MAX: usize = 4;
 
 /// One chat message handed to the template as a map that owns its JSON and
-/// converts a field at its first read, so a message the caller hands over
-/// is not copied into a map of the template engine: a template reads two or
-/// three fields of a message and the rest is never converted. It reads as
-/// the converted map does: the same keys in the same order, the same values.
+/// converts fields lazily on first read, except 2-key static-pair messages
+/// (`role`/`content`, `type`/`text`, `name`/`arguments`), which
+/// [`OwnedMessage::value`] converts eagerly into [`OwnedMap`] and bypasses
+/// `OwnedMessage::field`. Both paths expose the same keys, order, and values.
 struct OwnedMessage<S = Box<[OnceLock<Value>]>> {
     fields: serde_json::Map<String, JsonValue>,
     values: S,
@@ -6122,29 +6137,15 @@ thread_local! {
 }
 
 impl OwnedMessage {
+    /// Converts a caller-owned JSON message; 2-key static-pair objects return
+    /// an eager [`OwnedMap`] and never reach `OwnedMessage::field`.
     #[inline(never)]
     fn value(message: JsonValue, wide: WideOwnedMessage) -> Value {
         match message {
-            JsonValue::Object(fields) if fields.len() == 2 => {
-                let mut it = fields.iter();
-                if let (Some((k0, v0)), Some((k1, v1))) = (it.next(), it.next()) {
-                    if let Some((sk0, sk1)) = static_pair_keys(k0, k1) {
-                        return OwnedMap::from_static_pair(
-                            sk0,
-                            json_to_value(v0),
-                            sk1,
-                            json_to_value(v1),
-                        );
-                    }
-                }
-                #[cfg(test)]
-                OWNED_MESSAGE_INLINE_CALLS.with(|c| c.set(c.get() + 1));
-                Value::from_object(OwnedMessage::new(
-                    fields,
-                    [const { OnceLock::new() }; OWNED_MESSAGE_INLINE_MAX],
-                ))
-            }
             JsonValue::Object(fields) if fields.len() <= OWNED_MESSAGE_INLINE_MAX => {
+                if let Some(pair) = OwnedMap::try_from_static_pair(&fields) {
+                    return pair;
+                }
                 #[cfg(test)]
                 OWNED_MESSAGE_INLINE_CALLS.with(|c| c.set(c.get() + 1));
                 Value::from_object(OwnedMessage::new(

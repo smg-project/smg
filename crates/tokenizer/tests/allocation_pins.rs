@@ -752,9 +752,7 @@ fn renders_of(tokenizer: &dyn Tokenizer) -> (usize, usize) {
 /// The render of an OpenAI-format template wraps every string content as a
 /// one-item part list first. On a borrowed slice that is a copy of every
 /// message; on a vector the caller hands over it happens in place, the
-/// prompt the same. Today: 169 calls against 94 for the seven messages of
-/// a two-turn tool conversation, after a warm-up render; a copy added to
-/// either path moves its count.
+/// prompt the same.
 #[test]
 fn an_owned_render_of_an_openai_format_template_wraps_in_place_and_copies_no_message() {
     let (_dir, tokenizer) = parts_template_tokenizer();
@@ -811,6 +809,43 @@ fn the_cached_wrappers_owned_render_wraps_in_place_as_the_renderers_does() {
         (borrowed_calls, owned_calls),
         (159, 84),
         "allocation calls of the borrowed and the owned render through the cached wrapper"
+    );
+}
+
+#[test]
+fn owned_static_pair_messages_stay_inline_in_compact_maps() {
+    use serde_json::json;
+
+    let (_dir, tok) = parts_template_tokenizer();
+    let build = || -> Vec<serde_json::Value> {
+        (0..20)
+            .map(|i| {
+                json!({
+                    "role": if i % 2 == 0 { "user" } else { "assistant" },
+                    "content": [{ "type": "text", "text": "x".repeat(300) }]
+                })
+            })
+            .collect()
+    };
+    let _ = tok
+        .apply_chat_template_with_encoding_owned(build(), ChatTemplateParams::default(), None)
+        .expect("warm");
+    let msgs = build();
+    let before_bytes = bytes();
+    let (out, owned_calls) = allocations_during(|| {
+        tok.apply_chat_template_with_encoding_owned(msgs, ChatTemplateParams::default(), None)
+            .expect("owned 20-turn parts")
+    });
+    let owned_bytes = bytes() - before_bytes;
+    assert!(out.text.len() > 6_000);
+    // 20 messages x (OwnedMap(Pair) + SmallSeq + OwnedMap(Pair) + Arc<str>) + VM/output overhead.
+    assert_eq!(
+        owned_calls, 251,
+        "20-turn owned multipart render must stay inline without Vec/Box wrapper churn"
+    );
+    assert_eq!(
+        owned_bytes, 59_206,
+        "20-turn owned multipart render must use compact OwnedMap instead of lazy OwnedMessage"
     );
 }
 
@@ -3024,42 +3059,5 @@ fn kimi_k3_xtml_stale_name_non_string_call_id_indexes_once_pin() {
         7,
         "stale-name object call id added {} allocs ({obj_calls} vs {str_calls})",
         obj_calls - str_calls
-    );
-}
-
-#[test]
-fn owned_static_pair_messages_inline_and_drop_json_eagerly() {
-    use serde_json::json;
-
-    let (_dir, tok) = parts_template_tokenizer();
-    let build = || -> Vec<serde_json::Value> {
-        (0..20)
-            .map(|i| {
-                json!({
-                    "role": if i % 2 == 0 { "user" } else { "assistant" },
-                    "content": [{ "type": "text", "text": "x".repeat(300) }]
-                })
-            })
-            .collect()
-    };
-    let _ = tok
-        .apply_chat_template_with_encoding_owned(build(), ChatTemplateParams::default(), None)
-        .expect("warm");
-    let msgs = build();
-    let before_bytes = bytes();
-    let (out, owned_calls) = allocations_during(|| {
-        tok.apply_chat_template_with_encoding_owned(msgs, ChatTemplateParams::default(), None)
-            .expect("owned 20-turn parts")
-    });
-    let owned_bytes = bytes() - before_bytes;
-    assert!(out.text.len() > 6_000);
-    // 20 messages x (StaticPairMap + SmallSeq + StaticPairMap + Arc<str>) + VM/output overhead.
-    assert_eq!(
-        owned_calls, 251,
-        "20-turn owned multipart render must stay inline without Vec/Box wrapper churn"
-    );
-    assert_eq!(
-        owned_bytes, 59_206,
-        "20-turn owned multipart render must use compact OwnedMap instead of lazy OwnedMessage"
     );
 }
