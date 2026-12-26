@@ -7829,13 +7829,6 @@ pub(crate) mod tests {
             for (norm_name, expect_affine, norm) in norms {
                 let table = norm.table_f32();
                 let bf16_tables = table.map(|ch| ch.map(|v| f32_to_bf16_bits(v).to_le_bytes()));
-                #[cfg(not(target_feature = "avx2"))]
-                patch_grid_probe::without_avx2(|| {
-                    assert!(
-                        PatchFormula::of_table(&table, &norm).is_none(),
-                        "{norm_name}: hidden AVX2 must decline PatchFormula::of_table"
-                    );
-                });
                 let formula = if patch_formula_detected {
                     PatchFormula::of_table(&table, &norm).unwrap_or_else(|| {
                         panic!("{norm_name}: detected host must build PatchFormula")

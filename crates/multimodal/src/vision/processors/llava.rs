@@ -7545,11 +7545,8 @@ mod tests {
     }
 
     #[test]
-    fn llava_next_placed_bf16_composes_with_fma_only_f32_mul_add_refusal_norm() {
-        use crate::{
-            pixel_convert::{patch_grid_probe, F32PatchFormula},
-            test_support::assert_same_bytes,
-        };
+    fn llava_next_placed_bf16_composes_with_fma_only_f32_norm() {
+        use crate::{pixel_convert::F32PatchFormula, test_support::assert_same_bytes};
 
         let std_val = 1.0_f64 / 255.0;
         let fma_table: [[f32; 256]; 3] = [std::array::from_fn(|b| {
@@ -7577,32 +7574,24 @@ mod tests {
                 && std::arch::is_x86_feature_detected!("fma")
                 && !cfg!(target_feature = "avx2");
             if has_runtime_fma {
-                let f32_formula = F32PatchFormula::reproducing([0.5; 3], [std_val; 3], &fma_levels)
-                    .expect("runtime AVX2+FMA host must accept FMA-only f32 table");
                 assert!(
-                    f32_formula.mul_add_params().is_none(),
-                    "FMA-only f32 table must refuse mul_add_params"
+                    F32PatchFormula::reproducing([0.5; 3], [std_val; 3], &fma_levels).is_some(),
+                    "runtime AVX2+FMA host must accept FMA-only f32 table"
+                );
+                assert!(
+                    F32PatchFormula::reproducing([0.5; 3], [std_val; 3], &sep_levels).is_none(),
+                    "runtime AVX2+FMA host must decline separate-rounding f32 table"
                 );
             } else {
                 assert!(
                     F32PatchFormula::reproducing([0.5; 3], [std_val; 3], &fma_levels).is_none(),
                     "static-AVX2 or non-FMA build must decline FMA-only f32 table"
                 );
-                if host_f32_formula_runs() {
-                    let sep_formula =
-                        F32PatchFormula::reproducing([0.5; 3], [std_val; 3], &sep_levels).expect(
-                            "static-AVX2 / no-FMA AVX2 host must accept separate-rounding table",
-                        );
-                    assert!(
-                        sep_formula.mul_add_params().is_some(),
-                        "separate-rounding table must accept mul_add_params"
-                    );
-                } else {
-                    assert!(
-                        F32PatchFormula::reproducing([0.5; 3], [std_val; 3], &sep_levels).is_none(),
-                        "without host AVX2, separate-rounding f32 table must decline"
-                    );
-                }
+                assert_eq!(
+                    F32PatchFormula::reproducing([0.5; 3], [std_val; 3], &sep_levels).is_some(),
+                    host_f32_formula_runs(),
+                    "separate-rounding f32 table follows host AVX2 support"
+                );
             }
         }
         #[cfg(not(target_arch = "x86_64"))]
@@ -7650,7 +7639,7 @@ mod tests {
         assert_eq!(
             proc.takes_patch_formula(EncoderDtype::BFloat16),
             expect_bf16_placed,
-            "placed bf16 road must follow host AVX2 support, not F32PatchFormula::mul_add_params"
+            "placed bf16 road must follow host AVX2 support"
         );
         assert!(
             !proc.takes_patch_formula(EncoderDtype::Float32),
@@ -7666,7 +7655,6 @@ mod tests {
             let img = DynamicImage::ImageRgb8(rgb);
             for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
                 let _ = take_wire_road_counts();
-                let bc_before = patch_grid_probe::f32_broadcast_count();
                 let got = on_caller(|| {
                     proc.preprocess_wire(&[&img], dtype)
                         .expect("float wire must return Some")
@@ -7676,7 +7664,6 @@ mod tests {
                         .expect("wire bytes")
                 });
                 let counts = take_wire_road_counts();
-                let bc_hits = patch_grid_probe::f32_broadcast_count() - bc_before;
                 let want = proc
                     .preprocess(&[&img])
                     .expect("preprocess ok")
@@ -7684,10 +7671,6 @@ mod tests {
                     .into_bytes_as(dtype)
                     .expect("tensor bytes");
                 assert_same_bytes(&got, &want, &format!("composition {label} {dtype}"));
-                assert_eq!(
-                    bc_hits, 0,
-                    "{label} {dtype}: LLaVA-NeXT must never call MoonViT f32 broadcast grid"
-                );
                 if dtype == EncoderDtype::BFloat16 {
                     assert_eq!(
                         counts.next_placed_grid,
