@@ -3,7 +3,7 @@ name = "data-connector"
 version = "3.0.1"
 edition = "2021"
 description = "Storage backends for conversations and responses"
-license = "Apache-2.0"
+license-file.workspace = true
 repository = "https://github.com/smg-project/smg"
 authors = [
     "Simo Lin <linsimo.mark@gmail.com>",

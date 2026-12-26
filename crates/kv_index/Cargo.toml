@@ -3,7 +3,7 @@ name = "kv-index"
 version = "3.1.0"
 edition = "2021"
 description = "Radix tree implementations for prefix matching and cache-aware routing"
-license = "Apache-2.0"
+license-file.workspace = true
 repository = "https://github.com/smg-project/smg"
 authors = [
     "Simo Lin <linsimo.mark@gmail.com>",

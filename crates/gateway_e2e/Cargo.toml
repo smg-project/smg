@@ -2,6 +2,7 @@
 name = "gateway-e2e"
 version = "0.1.0"
 edition = "2021"
+license-file.workspace = true
 publish = false
 description = "End-to-end cells for the policy spec: the real gateway binary in front of mock workers, with a small spec, a traffic script and the expected answers a cell"
 

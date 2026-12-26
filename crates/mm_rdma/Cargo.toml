@@ -3,7 +3,7 @@ name = "smg-mm-rdma"
 version = "0.1.2"
 edition = "2021"
 description = "Multimodal pixel RDMA (NIXL) transport for the SMG gateway"
-license = "Apache-2.0"
+license-file.workspace = true
 repository = "https://github.com/smg-project/smg"
 
 [features]

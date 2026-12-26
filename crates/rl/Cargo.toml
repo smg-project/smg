@@ -3,7 +3,7 @@ name = "smg-rl"
 version = "3.0.0"
 edition = "2021"
 description = "RL control plane for SMG: worker discovery, engine-route passthrough, and fan-out"
-license = "Apache-2.0"
+license-file.workspace = true
 repository = "https://github.com/smg-project/smg"
 authors = [
     "Keyang Ru <rukeyang@gmail.com>",

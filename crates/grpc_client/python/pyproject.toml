@@ -25,8 +25,8 @@ dependencies = [
     "protobuf>=6.33.5",
 ]
 readme = "README.md"
-license = "Apache-2.0"
-license-files = ["LICENSE"]
+license = "LicenseRef-MITNC-1.0"
+license-files = ["LICENSE", "LICENSE-APACHE"]
 authors = [
     {name = "Chang Su", email = "mckvtl@gmail.com"},
     {name = "Simo Lin", email = "linsimo.mark@gmail.com"},

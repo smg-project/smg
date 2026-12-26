@@ -3,7 +3,7 @@ name = "wfaas"
 version = "2.0.1"
 edition = "2021"
 description = "Workflow-as-a-Service engine for managing multi-step operations"
-license = "Apache-2.0"
+license-file.workspace = true
 repository = "https://github.com/smg-project/smg"
 authors = [
     "Simo Lin <linsimo.mark@gmail.com>",

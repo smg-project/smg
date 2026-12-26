@@ -270,7 +270,7 @@ writes:
 - a manifest with the line above, the allocator's dependency and the release
   profile the stock controller is built with;
 - the allocator's page setting (`.cargo/config.toml`);
-- this checkout's toolchain pin and lock file.
+- this checkout's toolchain pin, lock file and licenses.
 
 The line names no revision, so the first build takes the crate at the tip of
 the repository's default branch and the lock keeps it there. `cargo test`
@@ -294,10 +294,10 @@ CI builds this image beside the stock controller's, starts it and reads
 cross build, where the final stage runs the binary. It pushes none of them.
 
 `PACKAGE` names a package of the workspace the file builds in. A repository
-of your own copies the file. The file reads `rust-toolchain.toml` and
-`Cargo.lock` at the root of its build context, where cargo also reads
-`.cargo/config.toml`. It builds a package that depends on the crate. No job
-builds an image from such a copy: CI's images are this workspace's.
+of your own copies the file. Its build context needs `rust-toolchain.toml`,
+`Cargo.lock`, `.cargo/config.toml`, `LICENSE` and `LICENSES/Apache-2.0.txt`.
+`own-repository.sh` includes all five files. CI builds images only from
+this workspace.
 
 The Helm chart runs `registry/repository:tag` from
 `grandCentral.image.registry`, `grandCentral.image.repository` and

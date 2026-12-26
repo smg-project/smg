@@ -3,7 +3,7 @@ name = "engine-servicer"
 version = "3.0.0"
 edition = "2021"
 description = "Rust gRPC servicers for inference engines: the engine's own proto, served over the same-host ZMQ wire"
-license = "Apache-2.0"
+license-file.workspace = true
 repository = "https://github.com/smg-project/smg"
 
 [features]

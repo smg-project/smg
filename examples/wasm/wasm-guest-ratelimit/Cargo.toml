@@ -2,6 +2,9 @@
 name = "wasm-guest-ratelimit"
 version = "0.1.0"
 edition = "2021"
+license-file = "../../../LICENSE"
+
+[workspace]
 
 [lib]
 crate-type = ["cdylib"]

@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 description = "A controller of your own: the smg-grand-central crate with one scorer added in code"
-license = "Apache-2.0"
+license-file.workspace = true
 
 # The one dependency a controller of your own needs: the crate with the
 # listeners and the binary's run loop (`controller`). By path here, because

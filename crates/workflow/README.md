@@ -421,4 +421,4 @@ Error types:
 
 ## License
 
-Apache-2.0
+[MITNC-1.0](../../LICENSE)

@@ -75,4 +75,5 @@ No import changes are needed on the remote side — vLLM already imports from `s
 
 ## License
 
-Apache-2.0
+[MITNC-1.0](LICENSE). NVIDIA's `trtllm_service.proto` retains its
+[Apache 2.0 license](LICENSE-APACHE).

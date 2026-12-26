@@ -4,6 +4,7 @@ members = ["model_gateway", "model_gateway/test_harness", "model_gateway/integra
 resolver = "2"
 
 [workspace.package]
+license-file = "LICENSE"
 # The oldest toolchain the workspace builds with; rust-toolchain.toml pins the same release.
 rust-version = "1.100"
 

@@ -3,7 +3,7 @@ name = "engine-zmq-adapter"
 version = "0.6.0"
 edition = "2021"
 description = "Each engine's own gRPC-proto surface over the same-host ZMQ engine wire"
-license = "Apache-2.0"
+license-file.workspace = true
 repository = "https://github.com/smg-project/smg"
 
 [features]

@@ -2,6 +2,7 @@
 name = "wasm-guest-storage-hook"
 version = "0.1.0"
 edition = "2021"
+license-file = "../../../LICENSE"
 
 [workspace]
 
