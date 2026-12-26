@@ -1018,8 +1018,8 @@ fn a_row_the_ring_does_not_hold_is_the_whole_passes_to_place() {
     let (targets, by_walk) = keyed_by(&ring, "conv-9", &rows, engines, 1);
     let by_pass = keyed(&whole, "conv-9", &rows, Engines::default(), 1);
     assert_eq!(targets, by_pass);
-    assert_eq!(targets.len(), 3, "{targets:?}");
-    assert_eq!(targets[2], owner, "the row the ring lost, last");
+    assert_eq!(targets.len(), 2, "{targets:?}");
+    assert!(!targets.contains(&owner), "the retired row is excluded");
     assert!(
         !by_walk,
         "a pool shown with a row the ring fenced is not walked"

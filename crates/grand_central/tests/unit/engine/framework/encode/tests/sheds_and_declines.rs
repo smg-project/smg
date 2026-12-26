@@ -615,3 +615,47 @@ fn encoders_over_their_limits_under_has_capacity_are_saturated() {
     let decision = bed.decide_in(&shedding, &mut Scratch::new());
     assert_eq!(shed_of(&decision).0, ShedReason::NoEndpoints);
 }
+
+#[test]
+fn epd_skips_retired_idle_encoder_and_lifts_overload_for_live_encoder() {
+    use crate::{stages::lifecycle::Lifecycle, tracking::lease::Membership};
+
+    let spec = PolicySpec::epd_presets("consistent_hashing", "power_of_two", "power_of_two")
+        .expect("epd presets");
+    let engine = spec.validate().expect("epd spec validates");
+
+    let mut bed = Bed::new();
+    bed.encoders = vec![row(0, Role::Encode, 0, 0), row(1, Role::Encode, 0, 0)];
+    bed.facts = vec![pushing(1), pushing(1)];
+    let (init, init_placed) = bed.decide_with(&engine);
+    assert!(init.pick().is_some(), "initial epd pick: {init:?}");
+    let retired = init_placed.encoders()[0].id;
+    let live_pos = usize::from(bed.encoders[0].id == retired);
+    let live = bed.encoders[live_pos].id;
+
+    // Retire the idle encoder while the compatible live encoder is overloaded.
+    engine.on_membership(&Membership::Removed(retired));
+    bed.encoders[live_pos] = overloaded(bed.encoders[live_pos]);
+
+    let (decision, placed) = bed.decide_with(&engine);
+    let pick = decision
+        .pick()
+        .expect("epd must lift overload onto live encoder instead of shedding");
+    assert_eq!(placed.encoders().len(), 1);
+    assert_eq!(placed.encoders()[0].id, live);
+    assert!(placed.overload_lifted);
+    assert_eq!(pick.trace.lifted, LiftedVeto::Overload);
+
+    // Under AllVetoed::Shed the same pool must report Saturated on encoders.
+    let mut shedding = spec.validate().expect("epd spec validates");
+    shedding.shed_when_all_vetoed(0);
+    let mut scratch = Scratch::new();
+    let _ = bed.decide_asked_in(&shedding, &bed.asked().0, &bed.asked().1, &mut scratch);
+    shedding.on_membership(&Membership::Removed(retired));
+    let decision = bed.decide_in(&shedding, &mut scratch);
+    assert_eq!(
+        shed_of(&decision),
+        (ShedReason::Saturated, "not-overloaded")
+    );
+    assert_eq!(scratch.shed_over(), Some(ShedOver::Encoders));
+}

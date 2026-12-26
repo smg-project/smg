@@ -1,7 +1,7 @@
 //! The `consistent_hashing` policy: the ring owner of a decision's key scores first and the ring's
 //! next members after it, so a commit that misses the owner falls to the member the key walks to.
 
-use std::{cell::RefCell, cmp::Ordering, iter, mem, time::Instant};
+use std::{cell::RefCell, cmp::Ordering, iter, mem, sync::Arc, time::Instant};
 
 use parking_lot::{RwLock, RwLockReadGuard};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -10,7 +10,7 @@ use crate::{
     document::spec::{BoundedLoadParams, KeySourceSpec, Needs, ProfileSpec, MANUAL_SESSION_HEADER},
     engine::{
         decision::MAX_TARGETS,
-        framework::{Scorer, TieBand, DRAW_BOUND},
+        framework::{FenceFlag, Scorer, TieBand, DRAW_BOUND},
         view::{Candidate, PoolFacts, RequestFacts, WorkerId},
     },
     policies::{
@@ -18,7 +18,10 @@ use crate::{
         prefix_hash::{prefix_key, HeadRule, Prefix},
         standard_filters,
     },
-    stages::{lifecycle::Lifecycle, retired_workers::RetiredWorkers},
+    stages::{
+        lifecycle::Lifecycle,
+        retired_workers::{Fence, RetiredWorkers},
+    },
     tracking::lease::Membership,
     Draw,
 };
@@ -95,6 +98,8 @@ pub struct Ring {
     buckets: Vec<u32>,
     bucket_shift: u8,
     fence: RetiredWorkers,
+    pool_fence: RetiredWorkers,
+    lent_seen: FxHashSet<WorkerId>,
     shown: Vec<(u32, bool)>,
     shown_epoch: u64,
     shown_by: Vec<u32>,
@@ -257,7 +262,11 @@ impl Ring {
             .into_iter()
             .filter(|&(id, _)| !fence.holds(id))
             .collect();
-        self.add_many(fresh)
+        let added = self.add_many(fresh);
+        if !self.members.is_empty() {
+            self.lent_seen.clear();
+        }
+        added
     }
 
     /// [`Ring::learn`] the rows of pool `pool` and, unless `epoch` is older than the last shown,
@@ -340,6 +349,8 @@ impl Ring {
     /// Lift the fence on `id`: the feed named it as a member again.
     pub fn admit(&mut self, id: WorkerId) {
         self.fence.admit(id);
+        self.pool_fence.admit(id);
+        let _ = self.members.is_empty() && self.lent_seen.insert(id);
         self.forget_shown();
     }
 
@@ -374,18 +385,27 @@ impl Ring {
         self.forget_shown();
         // A fence a named id holds stood before the pruning, which fences the unnamed ids.
         let fenced = !self.fence.is_empty();
-        if !self.members.is_empty() {
-            let keep: FxHashSet<WorkerId> = ids.iter().copied().collect();
-            self.prune(&keep, now);
+        let keep: FxHashSet<WorkerId> = ids.iter().copied().collect();
+        if self.members.is_empty() {
+            for &id in self.lent_seen.iter().filter(|id| !keep.contains(id)) {
+                self.fence.retire(id, now);
+                self.pool_fence.retire(id, now);
+            }
+            self.lent_seen = keep;
+        } else {
+            self.lent_seen.clear();
+            for id in self.prune(&keep, now) {
+                self.pool_fence.retire(id, now);
+            }
         }
-        if fenced {
+        if fenced || !self.pool_fence.is_empty() {
             for &id in ids {
                 self.admit(id);
             }
         }
     }
 
-    fn prune(&mut self, keep: &FxHashSet<WorkerId>, now: Instant) {
+    fn prune(&mut self, keep: &FxHashSet<WorkerId>, now: Instant) -> Vec<WorkerId> {
         const LEFT: u32 = u32::MAX;
         let gone: Vec<WorkerId> = self
             .members
@@ -435,6 +455,7 @@ impl Ring {
                 self.rebuild_buckets();
             }
         }
+        gone
     }
 
     #[inline(always)]
@@ -531,6 +552,7 @@ pub struct ConsistentHash {
     bounded: Option<(f64, u32)>,
     prefix: Option<Prefix>,
     ring: RwLock<Ring>,
+    fenced: FenceFlag,
 }
 
 impl ConsistentHash {
@@ -540,6 +562,7 @@ impl ConsistentHash {
                 .map(|rule| (rule.factor.unwrap_or(1.25), rule.abs_margin.unwrap_or(10))),
             prefix: None,
             ring: RwLock::new(Ring::new()),
+            fenced: Arc::new(Fence::new("consistent-hash")),
         }
     }
 
@@ -841,17 +864,26 @@ impl Lifecycle for ConsistentHash {
     fn on_membership(&self, change: &Membership<'_>) {
         let now = Instant::now();
         let mut ring = self.ring.write();
+        let lent = ring.members.is_empty();
+        let drop = |r: &mut Ring, id| {
+            if r.remove(id, now) || lent {
+                r.pool_fence.retire(id, now);
+            }
+            let _ = lent && r.lent_seen.remove(&id);
+        };
         match *change {
             Membership::Added(id) => ring.admit(id),
-            Membership::Removed(id) => {
-                ring.remove(id, now);
-            }
+            Membership::Removed(id) => drop(&mut ring, id),
             Membership::Replaced { old, new } => {
-                ring.remove(old, now);
+                drop(&mut ring, old);
                 ring.admit(new);
             }
             Membership::Snapshot(ids) => ring.retain_only(ids, now),
-            Membership::Relabelled(_) | Membership::Resized(_) | Membership::Left { .. } => {}
+            Membership::Relabelled(_) | Membership::Resized(_) | Membership::Left { .. } => return,
+        }
+        ring.pool_fence.expire(now);
+        if self.fenced.is_flagged() || !ring.pool_fence.is_empty() {
+            self.fenced.publish(&ring.pool_fence, now);
         }
     }
 }
@@ -941,7 +973,10 @@ impl Scorer for ConsistentHash {
         place_of: &dyn Fn(WorkerId) -> Option<u32>,
         keep: &mut dyn FnMut(u32) -> bool,
     ) -> usize {
-        if self.bounded.is_some() || self.prefix.is_some() {
+        if self.bounded.is_some()
+            || self.prefix.is_some()
+            || (self.fenced.is_flagged() && self.fenced.has_live_cold())
+        {
             return 0;
         }
         let most = most.clamp(1, MAX_TARGETS);
@@ -1023,6 +1058,10 @@ impl Scorer for ConsistentHash {
             );
         });
         TieBand::NORMALIZED
+    }
+
+    fn fence(&self) -> Option<&FenceFlag> {
+        Some(&self.fenced)
     }
 
     fn needs(&self) -> Needs {

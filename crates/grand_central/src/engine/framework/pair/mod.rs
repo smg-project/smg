@@ -200,7 +200,7 @@ mod kept {
     pub(in crate::engine::framework) fn side_asked_again<const TOP: bool>(
         (profile, index): (Planned<'_>, u16),
         (facts, pool, cx): (&RequestFacts<'_>, &PoolFacts<'_>, &Constraints<'_>),
-        set: Set<'_>,
+        mut set: Set<'_>,
         buf: &mut Buffers,
         turns: bool,
         partners: Option<(&PairPools<'_>, u32, bool)>,
@@ -220,6 +220,9 @@ mod kept {
                 profile, index, facts, pool, set, cx, buf, None, turns, room,
             );
         };
+        if profile.has_retired() {
+            set.fold = None;
+        }
         let rows = set.candidates;
         let emptied = (!fold_survivors(facts, set, cx, buf))
             .then(|| filter(profile, facts, cx, buf, set))
@@ -293,9 +296,10 @@ fn open_healthy_decodes(
     decodes: &[Candidate],
     decode_cx: &Constraints<'_>,
     table: &PairTable<'_>,
-    asked_whole: bool,
+    (asked_whole, healthy): (bool, bool),
     scratch: &mut Scratch,
 ) -> u32 {
+    let mut check = healthy_cursor(decode_cx);
     open_decodes(
         decode_profile,
         decode_facts,
@@ -304,7 +308,7 @@ fn open_healthy_decodes(
         table,
         asked_whole,
         scratch,
-        healthy_cursor(decode_cx),
+        |d| (!healthy || check(d)) && !decode_profile.blocks(d.id),
     )
 }
 
@@ -421,14 +425,14 @@ impl Engine {
         let decode_healthy = self.session_needs_healthy(binding, decode_index, true, &decode_facts);
         let table = pools.table;
         let asked_whole = self.row_tests[usize::from(decode_index)].is_none();
-        let mut key = if decode_healthy {
+        let mut key = if decode_healthy || decode_profile.fenced() {
             open_healthy_decodes(
                 decode_profile,
                 &decode_facts,
                 decodes,
                 decode_cx,
                 &table,
-                asked_whole,
+                (asked_whole, decode_healthy),
                 scratch,
             )
         } else {
@@ -464,6 +468,7 @@ impl Engine {
                 let mut kept = places::rows(decodes, decode_cx)
                     .filter(|d| {
                         d.pair_class != 0
+                            && !decode_profile.blocks(d.id)
                             && (!decode_healthy || healthy(d))
                             && hard().all(|f| f.keep(&all, d, &pass))
                     })
@@ -1319,7 +1324,9 @@ impl Engine {
         let open = |among: &[u32], facts: &RequestFacts<'_>, cx: &Constraints<'_>| {
             let mut healthy = healthy_cursor(cx);
             let mut kept = |d: &Candidate| {
-                (!decode_healthy || healthy(d)) && hard().all(|f| f.keep(facts, d, cx))
+                !profile.blocks(d.id)
+                    && (!decode_healthy || healthy(d))
+                    && hard().all(|f| f.keep(facts, d, cx))
             };
             places::rows(decodes, decode_cx).any(|d| classed(among, d.pair_class) && kept(d))
         };

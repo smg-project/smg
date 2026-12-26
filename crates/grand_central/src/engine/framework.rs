@@ -119,6 +119,9 @@ use stage_run::{
 };
 use vetoed::{AllVetoed, Count, Half};
 
+#[doc(hidden)]
+pub use crate::stages::retired_workers::FenceFlag;
+
 /// Drops candidates before scoring; a `soft` filter steps aside when it would leave nothing.
 pub trait Filter: Any + Send + Sync + Debug {
     /// The filter's one name for its whole life.
@@ -416,6 +419,11 @@ pub trait Scorer: Lifecycle + Debug {
     /// The engine arms the pins for the record it hands the scorer: a wrapper hands that record on.
     fn reads_session_pins(&self) -> bool {
         false
+    }
+
+    #[doc(hidden)]
+    fn fence(&self) -> Option<&FenceFlag> {
+        None
     }
 
     /// Whether this scorer or a shared plugin behind it reads prompt sizes from lease events.
@@ -2715,6 +2723,9 @@ fn filter_with_healthy(
         return done;
     }
     let candidates = set.candidates;
+    if let Some(stage) = profile.prune(candidates, &mut buf.kept) {
+        return Some(stage);
+    }
     let parts = profile.filter_parts();
     let (hard_len, soft_len) = match parts {
         FilterParts::InOrder(h, s) => (h.len(), s.len()),
@@ -2841,6 +2852,9 @@ fn filter_plain(
         ControlFlow::Break(done) => return done,
     };
     let candidates = set.candidates;
+    if let Some(stage) = profile.prune(candidates, &mut buf.kept) {
+        return Some(stage);
+    }
     let (hard, soft) = match profile.filter_parts() {
         FilterParts::InOrder(hard, soft) => (hard, soft),
         FilterParts::Reordered(h, s) => {
@@ -3484,13 +3498,16 @@ fn run_side<const OF_A_PAIR: bool, const TOP: bool>(
     index: u16,
     facts: &RequestFacts<'_>,
     pool: &PoolFacts<'_>,
-    set: Set<'_>,
+    mut set: Set<'_>,
     cx: &Constraints<'_>,
     buf: &mut Buffers,
     first: Option<(WorkerId, u16)>,
     turns: bool,
     room: &mut Decision,
 ) {
+    if profile.has_retired() {
+        set.fold = None;
+    }
     let candidates = set.candidates;
     let folded = set.fold.is_some() && fold_side(facts, set, cx, buf);
     if !folded {
@@ -4031,7 +4048,9 @@ fn whole_pass(
 ) -> Decision {
     let at = usize::from(index);
     let profile = || engine.planned_at(index);
-    let rows = engine.row_tests[at].map(|t| if set.healthy { t.with_healthy() } else { t });
+    let rows = engine
+        .fold_at(at)
+        .map(|t| if set.healthy { t.with_healthy() } else { t });
     set.fold = rows;
     let candidates = set.candidates;
     let led = match rows {
@@ -6011,6 +6030,8 @@ pub struct Engine {
     hears: EventSet,
     stages_hear: EventSet,
     plans: Vec<StagePlan>,
+    fence: Option<FenceFlag>,
+    fences: Box<[Option<FenceFlag>]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7391,12 +7412,15 @@ impl Engine {
             let needs = shadow.and_then(|shadow| profile_needs.get(shadow));
             needs.is_some_and(|needs| needs.ring)
         });
-        let plans = profiles.iter().map(StagePlan::of).collect();
+        let plans: Vec<_> = profiles.iter().map(StagePlan::of).collect();
+        let (fence, fences) = StagePlan::engine_fences(&plans);
         Self {
             #[cfg(feature = "in-process")]
             born: vec![generation; profiles.len()],
             profiles: profiles.into_iter().map(Arc::new).collect(),
             plans,
+            fence,
+            fences,
             bindings,
             by_model,
             every_model,
@@ -7693,8 +7717,10 @@ impl Engine {
         for (at, stood) in kept.into_iter().enumerate() {
             let Some(stood) = stood else { continue };
             self.profiles[at] = Arc::clone(&standing.profiles[stood]);
+            self.plans[at].4.clone_from(&standing.plans[stood].4);
             self.born[at] = standing.born[stood];
         }
+        (self.fence, self.fences) = StagePlan::engine_fences(&self.plans);
     }
 
     #[cfg(feature = "in-process")]
@@ -10520,7 +10546,7 @@ impl Engine {
         scratch: &mut Scratch,
     ) -> Decision {
         let candidates = set.candidates;
-        let folded = self.row_tests[usize::from(index)];
+        let folded = self.fold_at(usize::from(index));
         let healthy = !self.has_healthy(index);
         let set = Set {
             fold: folded.map(RowTests::with_healthy),
@@ -10739,7 +10765,7 @@ impl Engine {
         debug_assert!(!WHOLE || set.plain(), "a side's set is not the whole pool");
         let buf = &mut scratch.single;
         let candidates = set.candidates;
-        let fold = self.row_tests[usize::from(index)];
+        let fold = self.fold_at(usize::from(index));
         let folded = if WHOLE {
             fold.and_then(|tests| leads(tests, facts, candidates, cx, buf))
                 .is_some_and(|tests| {

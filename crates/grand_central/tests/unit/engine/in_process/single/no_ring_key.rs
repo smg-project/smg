@@ -407,3 +407,31 @@ fn a_request_stated_ahead_says_whether_it_states_a_clients_key() {
     assert!(keyed.states_client_key(&spec));
     assert!(!keyed.states_session_key(&spec), "no session's key");
 }
+
+#[test]
+fn a_keyless_ring_request_skips_a_retired_worker_on_the_short_road() {
+    let engine = engine_of(&ring());
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let gone = worker_id(list[0].as_ref());
+
+    // Unfenced: the short road picks the sole live worker.
+    let before = answered_to(&engine, &Says::neither(request(), &members));
+    assert!(matches!(before, Decided::Alone(_)), "{before:?}");
+
+    // Retired: the short road defers and the full pass sheds instead of returning the retired worker.
+    engine.on_membership(&Membership::Removed(gone));
+    let after = decided_for(&engine, &Says::neither(request(), &members));
+    match after.decision {
+        Decision::Shed(shed) => {
+            assert_eq!(shed.reason, ShedReason::NoEndpoints);
+            assert_eq!(shed.emptied_by, "consistent-hash");
+        }
+        other => panic!("expected NoEndpoints shed for retired sole worker, got {other:?}"),
+    }
+
+    // Re-admitted: the short road resumes.
+    engine.on_membership(&Membership::Added(gone));
+    let restored = answered_to(&engine, &Says::neither(request(), &members));
+    assert!(matches!(restored, Decided::Alone(_)), "{restored:?}");
+}

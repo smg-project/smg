@@ -1063,3 +1063,62 @@ fn half_hard_skips_overload_name_scan_when_not_reaching_has_capacity() {
         "Half::hard must not scan filter names before reaching HasCapacity"
     );
 }
+
+#[test]
+fn per_profile_fence_flags_stay_unflagged_on_multi_ch_engines() {
+    use crate::{
+        document::spec::PolicySpec,
+        engine::view::{Identity, Role},
+        stages::lifecycle::Lifecycle,
+        tracking::lease::Membership,
+    };
+
+    let spec: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","profiles":{"a":{"filter":["healthy","not-overloaded"],"score":["consistent-hash"],"pick":"best"},"b":{"filter":["healthy","not-overloaded"],"score":["consistent-hash"],"pick":"best"},"c":{"filter":["healthy","not-overloaded"],"score":[],"pick":"round-robin"}},"bindings":[{"match":{"model":"ma"},"profile":"a"},{"match":{"model":"mb"},"profile":"b"},{"match":{"model":"mc"},"profile":"c"}]}"#,
+    )
+    .expect("spec parses");
+    let engine = spec.validate().expect("spec validates");
+    let idx = |name: &str| {
+        engine
+            .profiles()
+            .iter()
+            .position(|p| p.name == name)
+            .expect("profile")
+    };
+    let (pa, pb, pc) = (idx("a"), idx("b"), idx("c"));
+
+    // Two CH profiles must keep independent flags, never a permanently-true merged flag.
+    assert!(!engine.plans[pa].fenced());
+    assert!(!engine.plans[pb].fenced());
+    assert!(!engine.plans[pc].fenced());
+
+    let row = |pos, id: u64| Candidate {
+        key: id as u32,
+        ..Candidate::ready(pos, WorkerId(id), Role::Single)
+    };
+    let rows_a = [row(0, 1_000), row(1, 1_001)];
+    let rows_b = [row(0, 2_000), row(1, 2_001)];
+    let pool = PoolFacts {
+        pool_size: 2,
+        generation: 1,
+        ..PoolFacts::default()
+    };
+    let cx = Constraints::default();
+    let mut scratch = Scratch::new();
+    let req = |model| RequestFacts {
+        model,
+        session_key: Identity::hashed(7),
+        ..RequestFacts::default()
+    };
+    let _ = engine.decide(&req("ma"), &pool, &rows_a, &cx, &mut scratch);
+    let _ = engine.decide(&req("mb"), &pool, &rows_b, &cx, &mut scratch);
+
+    engine.on_membership(&Membership::Removed(rows_a[0].id));
+    assert!(engine.plans[pa].fenced());
+    assert!(!engine.plans[pb].fenced());
+    assert!(!engine.plans[pc].fenced());
+
+    engine.on_membership(&Membership::Added(rows_a[0].id));
+    assert!(!engine.plans[pa].fenced());
+    assert!(!engine.plans[pb].fenced());
+}
