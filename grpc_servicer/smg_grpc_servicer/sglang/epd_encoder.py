@@ -48,10 +48,24 @@ _PINNED_UNCONFIRMED_COPY_REFS_LOCK = threading.RLock()
 _PINNED_UNCONFIRMED_COPY_REFS = []
 
 
-def _pin_unconfirmed_copy_refs(refs):
-    """Retain references to buffers whose in-flight device copy could not be confirmed."""
+def _pin_unconfirmed_copy_refs(refs, *, encoder=None, slices=(), req_id=None):
+    """Retain buffers/reservations whose in-flight device copy could not be confirmed."""
     with _PINNED_UNCONFIRMED_COPY_REFS_LOCK:
         _PINNED_UNCONFIRMED_COPY_REFS.append(refs)
+    if encoder is not None:
+        encoder._smg_unconfirmed_copy_seq = getattr(encoder, "_smg_unconfirmed_copy_seq", 0) + 1
+        slice_ids = getattr(encoder, "_smg_unconfirmed_slice_ids", None)
+        if not isinstance(slice_ids, set):
+            slice_ids = set()
+            encoder._smg_unconfirmed_slice_ids = slice_ids
+        for item in slices:
+            slice_ids.add(id(item))
+        if isinstance(req_id, str) and req_id:
+            unconfirmed_rids = getattr(encoder, "_smg_unconfirmed_rids", None)
+            if not isinstance(unconfirmed_rids, set):
+                unconfirmed_rids = set()
+                encoder._smg_unconfirmed_rids = unconfirmed_rids
+            unconfirmed_rids.add(req_id)
     logger.warning("Pinned unconfirmed encoder copy buffers/reservations after device sync failure")
 
 
@@ -1105,11 +1119,18 @@ def _tensor_is_pinned(tensor):
 def _drain_device_copy(*, event=None, stream=None, device_sync=None):
     """Synchronize an in-flight device copy, falling back across available fences."""
     fences = []
-    if event is not None:
-        fences.append(event.synchronize)
-    if callable(getattr(stream, "synchronize", None)):
-        fences.append(stream.synchronize)
-    if device_sync is not None:
+    for target in (event, stream):
+        if target is not None:
+            try:
+                fn = getattr(target, "synchronize", None)
+            except Exception as lookup_err:
+                logger.warning(
+                    "Encoder device fence lookup failed during rollback: %s", str(lookup_err)
+                )
+                continue
+            if callable(fn):
+                fences.append(fn)
+    if callable(device_sync):
         fences.append(device_sync)
     for fence in fences:
         try:
@@ -1136,7 +1157,10 @@ def _rollback_staging_slot(pool, slot_id, *, safe, event=None, stream=None, devi
 
 async def _sync_and_confirm(event, device_sync, confirmed_box=None, attempted_box=None):
     """Await device sync off-loop, updating ``confirmed_box[0]`` on completion even when re-raising."""
-    sync_fn = event.synchronize if event is not None else device_sync
+    event_sync = getattr(event, "synchronize", None) if event is not None else None
+    sync_fn = (
+        event_sync if callable(event_sync) else (device_sync if callable(device_sync) else None)
+    )
     if sync_fn is None:
         return False, False
     ran, done = [False], [False]
@@ -1162,7 +1186,14 @@ async def _sync_and_confirm(event, device_sync, confirmed_box=None, attempted_bo
 
 
 async def _assemble_embedding_slices(
-    slices, target_device, *, staging_pool=None, req_id=None, owner=None, keepalive=None
+    slices,
+    target_device,
+    *,
+    staging_pool=None,
+    req_id=None,
+    owner=None,
+    keepalive=None,
+    encoder=None,
 ):
     """Assemble ``[t_i, ...]`` slices into one contiguous buffer (or staging pool slot) on ``target_device``."""
     import torch
@@ -1266,7 +1297,12 @@ async def _assemble_embedding_slices(
                 device_sync=device_sync,
             )
             if not safe and (has_async_h2d or has_async_d2d):
-                _pin_unconfirmed_copy_refs((slices, retained, keepalive))
+                _pin_unconfirmed_copy_refs(
+                    (slices, retained, keepalive),
+                    encoder=encoder,
+                    slices=slices,
+                    req_id=req_id,
+                )
         elif copy_started and not confirmed_box[0] and (has_async_h2d or has_async_d2d):
             drained = _drain_device_copy(
                 event=rollback_event,
@@ -1274,7 +1310,12 @@ async def _assemble_embedding_slices(
                 device_sync=device_sync,
             )
             if not drained:
-                _pin_unconfirmed_copy_refs((out, slices, retained, keepalive))
+                _pin_unconfirmed_copy_refs(
+                    (out, slices, retained, keepalive),
+                    encoder=encoder,
+                    slices=slices,
+                    req_id=req_id,
+                )
         raise
 
 
@@ -1357,8 +1398,14 @@ async def cached_compute_direct_embedding(original, encoder, ctx, *, keep_on_gpu
             staging_pool=active_pool,
             req_id=req_id,
             owner=preproc,
+            encoder=encoder,
         )
-        _record_item_cache_metrics(ctx, cache, hit_count, hit_tokens, total_tokens)
+        try:
+            _record_item_cache_metrics(ctx, cache, hit_count, hit_tokens, total_tokens)
+        except BaseException:
+            if active_pool is not None:
+                active_pool.discard_prestaged(req_id)
+            raise
         return result
 
     pixel_item_indices = getattr(preproc, "_smg_pixel_item_indices", None)
@@ -1457,6 +1504,7 @@ async def cached_compute_direct_embedding(original, encoder, ctx, *, keep_on_gpu
         req_id=req_id,
         owner=preproc,
         keepalive=_cache_hits_memory,
+        encoder=encoder,
     )
 
 
@@ -1577,7 +1625,13 @@ def _prepare_device_sync(device):
     event_cls = getattr(device_mod, "Event", None)
     current_stream = getattr(device_mod, "current_stream", None)
     if callable(event_cls) and callable(current_stream):
-        return event_cls(), current_stream(device), device_sync
+        event = event_cls()
+        stream = current_stream(device)
+        if callable(getattr(event, "record", None)) and callable(
+            getattr(event, "synchronize", None)
+        ):
+            return event, stream, device_sync
+        return None, stream, device_sync
     return None, None, device_sync
 
 
@@ -2675,6 +2729,9 @@ async def _release_rank0_request(
                 raise AttributeError("encoder missing release_request hook")
         else:
             await release(rid)
+        staging_pool = getattr(encoder, "_smg_mooncake_staging_pool", None)
+        if staging_pool is not None:
+            staging_pool.discard_prestaged(rid)
         if not clear_abandoned_on_error:
             clear_abandoned = getattr(encoder, "clear_abandoned_request", None)
             if not callable(clear_abandoned):
@@ -2961,6 +3018,8 @@ class NativeEntry:
     destinations: set = field(default_factory=set)
     cleanup: asyncio.Task | None = None
     staging_memory: object | None = None
+    pinned_slice_ids: set = field(default_factory=set)
+    copy_unconfirmed: bool = False
 
     @contextmanager
     def retain(self, *, cancelling=False):
@@ -3337,12 +3396,18 @@ class NativeEncoder:
             prefill_host=command["prefill_host"],
             part_idx=part_idx,
             shm_name=shm_name,
+            pinned_slice_ids=(
+                {id(t) for t in artifact_v2.get("pinned_embeddings") or ()}
+                if isinstance(artifact_v2, dict)
+                else set()
+            ),
         )
         self.abandoned.pop(rid, None)
         self.entries[rid] = entry
         self._wake_waiters(rid, "registered")
         error = None
         resource_exhausted = False
+        unconfirmed_before = getattr(self.backend.encoder, "_smg_unconfirmed_copy_seq", 0)
         try:
             tokens = command["embedding_tokens"]
             require(type(tokens) is int and tokens > 0, "invalid embedding token count")
@@ -3389,6 +3454,8 @@ class NativeEncoder:
             resource_exhausted = (
                 isinstance(exc, Rejected) and exc.code == grpc.StatusCode.RESOURCE_EXHAUSTED
             )
+            if getattr(self.backend.encoder, "_smg_unconfirmed_copy_seq", 0) > unconfirmed_before:
+                entry.copy_unconfirmed = True
             error = _err(exc)
         receipt = await self._finish(entry, error)
         if resource_exhausted and receipt["released"]:
@@ -3428,7 +3495,25 @@ class NativeEncoder:
             if entry.shm_name is not None:
                 _unlink_shm_best_effort(entry.shm_name)
                 entry.shm_name = None
-        cache = getattr(self.backend.encoder, "_smg_item_cache", None)
+        encoder = self.backend.encoder
+        unconfirmed_ids = getattr(encoder, "_smg_unconfirmed_slice_ids", None)
+        unconfirmed_rids = getattr(encoder, "_smg_unconfirmed_rids", None)
+        copy_unconfirmed = (
+            entry.copy_unconfirmed
+            or (isinstance(unconfirmed_rids, set) and rid in unconfirmed_rids)
+            or (isinstance(unconfirmed_ids, set) and bool(entry.pinned_slice_ids & unconfirmed_ids))
+        )
+        if copy_unconfirmed:
+            if entry.staging_memory is not None:
+                _pin_unconfirmed_copy_refs(entry.staging_memory)
+            entry.sends.clear()
+            entry.staging_memory = None
+            del self.entries[rid]
+            return {
+                "released": False,
+                "error": error or "unconfirmed device copy during embedding assembly",
+            }
+        cache = getattr(encoder, "_smg_item_cache", None)
         if cache is not None:
             cache_evicted = cache.drain_evictions() or None
             if error is None and req_identities and cache.max_bytes > 0:

@@ -4723,6 +4723,7 @@ def _install_hit_fake_torch(
     device_sync=None,
 ):
     """Install a device-agnostic fake ``torch`` module forbidding ``torch.cat`` on the hit path."""
+    monkeypatch.delenv(epd_encoder.MOONCAKE_POOL_MB_ENV, raising=False)
     rec = {
         "copies": [],
         "to_calls": [],
@@ -5391,6 +5392,258 @@ async def test_missing_device_sync_api_forbids_async_copy_and_prestaging(monkeyp
 
         encoder._deregister_shared_mr(mm_data)
         assert fallback_deregistered == [out.data_ptr()] and mm_data._mr_ptr is None
+    finally:
+        pool.close()
+
+
+@pytest.mark.asyncio
+async def test_incomplete_event_api_falls_back_to_stream_and_device_fences(monkeypatch):
+    """Events missing ``synchronize()`` are rejected before submission and guarded during rollback."""
+    stream_syncs = [0]
+    device_syncs = [0]
+
+    class _NoSyncEvent:
+        def record(self, _stream=None):
+            return None
+
+    incomplete_mod = SimpleNamespace(
+        Event=_NoSyncEvent,
+        current_stream=lambda _dev: SimpleNamespace(
+            synchronize=lambda: stream_syncs.__setitem__(0, stream_syncs[0] + 1)
+        ),
+        synchronize=lambda _dev=None: device_syncs.__setitem__(0, device_syncs[0] + 1),
+    )
+    _fake_torch, rec = _install_hit_fake_torch(
+        monkeypatch, device_type="cuda", device_mod=incomplete_mod
+    )
+    dev = _HitFakeDevice("cuda", 0)
+    event, stream, dev_sync = epd_encoder._prepare_device_sync(dev)
+    assert event is None and stream is not None and callable(dev_sync)
+
+    # Direct rollback drain with an incomplete event still falls through to stream/device fences.
+    assert epd_encoder._drain_device_copy(event=_NoSyncEvent(), stream=stream, device_sync=dev_sync)
+    assert stream_syncs[0] == 1
+
+    # Assembly falls back to device_sync cleanly without AttributeError or stranded slots.
+    engine = SimpleNamespace(register=lambda _p, _n: None, deregister=lambda _p: None)
+    pool = epd_encoder.MooncakeStagingPool(device=dev, size_bytes=2048, engine=engine)
+    pinned_hit = _make_hit_tensor(0x44, 2, 4, "cpu", pinned=True, recorder=rec)
+    try:
+        owner = SimpleNamespace()
+        out = await epd_encoder._assemble_embedding_slices(
+            [pinned_hit], dev, staging_pool=pool, req_id="req-nosync-ev", owner=owner
+        )
+        assert device_syncs[0] == 1 and pool.in_flight_slots == 1
+        assert out.raw_bytes() == pinned_hit.raw_bytes()
+        pool.discard_prestaged("req-nosync-ev")
+        assert pool.in_flight_slots == 0
+    finally:
+        pool.close()
+
+
+@pytest.mark.asyncio
+async def test_quarantined_id_cache_hit_retains_staging_reservation_and_reports_unreleased(
+    monkeypatch,
+):
+    """Unconfirmed copy quarantine retains NativeEntry CPU reservations and returns released=False."""
+    import weakref
+
+    dev = _HitFakeDevice("cuda", 0)
+    active_reservations = [0]
+
+    class _Reservation:
+        def __init__(self, nbytes):
+            self.nbytes = nbytes
+            active_reservations[0] += nbytes
+
+        def __del__(self):
+            active_reservations[0] -= self.nbytes
+
+    class _BrokenEvent:
+        def record(self, _stream=None):
+            return None
+
+        def query(self):
+            return False
+
+        def synchronize(self):
+            raise RuntimeError("event sync failed")
+
+    _fake_torch, rec = _install_hit_fake_torch(
+        monkeypatch,
+        device_type="cuda",
+        event_cls=_BrokenEvent,
+        stream_sync=lambda: (_ for _ in ()).throw(RuntimeError("stream sync failed")),
+        device_sync=lambda: (_ for _ in ()).throw(RuntimeError("device sync failed")),
+    )
+    cache = epd_encoder.PerItemEmbeddingCache(32)
+    hit_key = b"z" * 32
+    miss_key = b"y" * 32
+    hit_tensor = _make_hit_tensor(0x66, 2, 4, "cpu", pinned=True, recorder=rec)
+    evicted_ref = weakref.ref(hit_tensor)
+    cache.put(hit_key, hit_tensor)
+    del hit_tensor
+    miss_tensor = _make_hit_tensor(0x99, 2, 4, dev, recorder=rec)
+
+    async def _noop_async(_rid):
+        return None
+
+    encoder = SimpleNamespace(
+        rank=0,
+        tp_size=1,
+        transfer_backend="mooncake",
+        device="cuda",
+        gpu_id=0,
+        _smg_item_cache_budget_bytes=32,
+        _smg_item_cache=cache,
+        _smg_reserve_cpu_bytes=lambda n: _Reservation(n),
+        _build_model_mm_items=lambda _f, _p, idxs, _m: list(idxs),
+        abandon_request=_noop_async,
+        release_request=_noop_async,
+        clear_abandoned_request=lambda _rid: None,
+    )
+
+    async def _fallback(*_a, **_kw):
+        pytest.fail("item cache path must handle request")
+
+    async def _fake_execute_pipeline(enc, _submitter, native, **_kw):
+        pinned = native["mm_items"][0][epd_encoder.ARTIFACT_V2_KEY]["pinned_embeddings"]
+        ctx = _make_hit_ctx(
+            [hit_key, miss_key],
+            [2, 2],
+            {1: miss_tensor},
+            device=dev,
+            recorder=rec,
+            items_per_req=[1, 1],
+            req_id=native["req_id"],
+        )
+        ctx.preprocess_result._smg_pinned_embeddings = [pinned[0], None]
+        await epd_encoder.cached_compute_direct_embedding(_fallback, enc, ctx, keep_on_gpu=True)
+
+    published_errors = []
+    fake_server = SimpleNamespace(
+        meta_registry=SimpleNamespace(
+            publish=lambda rid, *a, error=None: asyncio.sleep(
+                0, result=published_errors.append((rid, error))
+            )
+        )
+    )
+    fake_runtime = SimpleNamespace(execute_encode_pipeline=_fake_execute_pipeline)
+    fake_req_types = SimpleNamespace(
+        Modality=SimpleNamespace(from_str=lambda s: SimpleNamespace(name=s.upper()))
+    )
+    monkeypatch.setitem(sys.modules, "sglang.srt.disaggregation.encoder.server", fake_server)
+    monkeypatch.setitem(sys.modules, "sglang.srt.disaggregation.encoder.runtime", fake_runtime)
+    monkeypatch.setitem(sys.modules, "sglang.srt.managers.req_types", fake_req_types)
+
+    native_encoder = epd_encoder.NativeEncoder(
+        {"max_images": 16},
+        SimpleNamespace(encoder=encoder, scheduler=None, send_sockets=None),
+        reserve_cpu=lambda n: _Reservation(n),
+    )
+    cmd = {
+        "rid": "rid-quarantine",
+        "remaining_ms": 5000,
+        "prefill_host": "127.0.0.1:0",
+        "num_parts": 1,
+        "part_idx": 0,
+        "item_count": 1,
+        "embedding_tokens": 2,
+        "modality": "image",
+        "artifact_v2": {"kind": "cache_hit", "item_keys": [hit_key.hex()]},
+    }
+    try:
+        receipt = await native_encoder.execute(cmd, b"")
+        assert receipt["released"] is False, (
+            "quarantined unconfirmed copy must report released=False so Rust stops admission"
+        )
+        assert "event sync failed" in receipt["error"]
+        await asyncio.sleep(0.05)
+        gc.collect()
+        assert evicted_ref() is not None, "evicted ID-cache hit must remain pinned"
+        assert active_reservations[0] >= 32, (
+            "ID-cache hit CPU reservation must stay charged while slice is quarantined"
+        )
+    finally:
+        with epd_encoder._PINNED_UNCONFIRMED_COPY_REFS_LOCK:
+            epd_encoder._PINNED_UNCONFIRMED_COPY_REFS.clear()
+        for _ in range(50):
+            gc.collect()
+            if active_reservations[0] == 0:
+                break
+            await asyncio.sleep(0.01)
+        assert active_reservations[0] == 0
+
+
+@pytest.mark.asyncio
+async def test_prestaged_slot_discarded_when_metrics_fails_or_rank0_releases(monkeypatch):
+    """Pre-staging cleans up on post-assembly metrics failure and in ``_release_rank0_request``."""
+    _fake_torch, rec = _install_hit_fake_torch(monkeypatch, device_type="cuda")
+    dev = _HitFakeDevice("cuda", 0)
+    engine = SimpleNamespace(register=lambda _p, _n: None, deregister=lambda _p: None)
+    cache = epd_encoder.PerItemEmbeddingCache(4096)
+
+    async def _noop_async(_rid):
+        return None
+
+    encoder = SimpleNamespace(
+        rank=0,
+        tp_size=1,
+        transfer_backend="mooncake",
+        device="cuda",
+        gpu_id=0,
+        engine=engine,
+        _smg_item_cache_budget_bytes=cache.max_bytes,
+        _smg_item_cache=cache,
+        _register_shared_mr=lambda *_a: None,
+        _deregister_shared_mr=lambda *_a: None,
+        _build_model_mm_items=lambda _f, _p, idxs, _m: list(idxs),
+        abandon_request=_noop_async,
+        release_request=_noop_async,
+        clear_abandoned_request=lambda _rid: None,
+    )
+    monkeypatch.setattr(epd_encoder, "_mooncake_staging_pool_bytes", lambda _d, **_kw: 256)
+    pool = epd_encoder._install_mooncake_staging_pool(encoder)
+    assert pool is not None
+
+    k0 = b"m" * 32
+    cache.put(k0, _make_hit_tensor(0x33, 2, 4, "cpu", pinned=True, recorder=rec))
+
+    async def _fallback(*_a, **_kw):
+        pytest.fail("item cache path must handle request")
+
+    try:
+        # 1. Metrics failure right after all-hit assembly immediately discards pre-staged slot.
+        orig_metrics = epd_encoder._record_item_cache_metrics
+        monkeypatch.setattr(
+            epd_encoder,
+            "_record_item_cache_metrics",
+            lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("metrics boom")),
+        )
+        ctx_m = _make_hit_ctx(
+            [k0], [2], {}, device=dev, recorder=rec, items_per_req=[1], req_id="req-metrics-err"
+        )
+        with pytest.raises(RuntimeError, match="metrics boom"):
+            await epd_encoder.cached_compute_direct_embedding(
+                _fallback, encoder, ctx_m, keep_on_gpu=True
+            )
+        assert pool.in_flight_slots == 0, "metrics failure must discard pre-staged slot immediately"
+
+        # 2. Failure after cached_compute_direct_embedding returns (before _stage_embeddings) is
+        #    reclaimed by _release_rank0_request even while the returned tensor stays referenced.
+        monkeypatch.setattr(epd_encoder, "_record_item_cache_metrics", orig_metrics)
+        ctx_r = _make_hit_ctx(
+            [k0], [2], {}, device=dev, recorder=rec, items_per_req=[1], req_id="req-pre-stage-err"
+        )
+        held_result = await epd_encoder.cached_compute_direct_embedding(
+            _fallback, encoder, ctx_r, keep_on_gpu=True
+        )
+        assert pool.in_flight_slots == 1
+        await epd_encoder._release_rank0_request(encoder, "req-pre-stage-err")
+        assert pool.in_flight_slots == 0, (
+            "_release_rank0_request must discard unclaimed pre-staged slot even if tensor is held"
+        )
+        assert held_result._smg_prestaged_lease.lease is None
     finally:
         pool.close()
 
