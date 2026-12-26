@@ -332,14 +332,17 @@ impl StreamNamespace {
         };
         let mut buf = self.targeted_buffer.lock();
         if self.targeted_buffer_bytes.load(Ordering::Relaxed) > max_used {
-            self.targeted_drained.wait_while_for(
+            let wait = self.targeted_drained.wait_while_for(
                 &mut buf,
                 |_| {
                     self.targeted_buffer_bytes.load(Ordering::Relaxed) > max_used && still_waiting()
                 },
                 timeout,
             );
-            if self.targeted_buffer_bytes.load(Ordering::Relaxed) > max_used || !still_waiting() {
+            if wait.timed_out()
+                || self.targeted_buffer_bytes.load(Ordering::Relaxed) > max_used
+                || !still_waiting()
+            {
                 return false;
             }
         }

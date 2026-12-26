@@ -1,9 +1,6 @@
 use std::{
     collections::BTreeSet,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        mpsc,
-    },
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 use smg_mesh::{MeshKV, StreamConfig, StreamRouting};
@@ -963,8 +960,8 @@ async fn responder_publishes_pages_targeted_at_requester() {
     assert_eq!(all_entries.len(), 2);
 }
 
-#[test]
-fn responder_preserves_token_pages_across_slow_targeted_fifo_drains() {
+#[tokio::test]
+async fn responder_preserves_token_pages_across_slow_targeted_fifo_drains() {
     // Each Token entry is slightly larger than half a production page: one
     // entry per page, and one page per FIFO drain. No oversized-entry path.
     const WORDS: usize = TREE_REPAIR_PAGE_BYTE_CAP / 8 + 1;
@@ -1002,35 +999,20 @@ fn responder_preserves_token_pages_across_slow_targeted_fifo_drains() {
         TreeKind::Token,
         None,
     );
-    let (started_tx, started_rx) = mpsc::channel();
-    let (done_tx, done_rx) = mpsc::channel();
-    let sender = std::thread::spawn(move || {
-        started_tx.send(()).unwrap();
-        adapter.respond_to_repair_request(request, || true);
-        done_tx.send(()).unwrap();
-    });
-    started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-    // Let the legacy producer run to completion without draining (it keeps
-    // only its last page); a backpressured producer needs the consumer below.
-    let mut done = done_rx.recv_timeout(Duration::from_secs(1)).is_ok();
-    let until = Instant::now() + Duration::from_secs(15);
+    adapter.handle_incoming_repair_request(&[Bytes::from(bincode::serialize(&request).unwrap())]);
     let mut received = Vec::new();
-    loop {
-        received.extend(drain_page_publishes(&mesh));
-        if done {
-            break;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let done = adapter.serving_repairs.is_empty();
+            received.extend(drain_page_publishes(&mesh));
+            if done {
+                break;
+            }
         }
-        assert!(
-            Instant::now() < until,
-            "responder stalled despite FIFO drains"
-        );
-        done = match done_rx.recv_timeout(Duration::from_millis(10)) {
-            Ok(()) => true,
-            Err(mpsc::RecvTimeoutError::Timeout) => false,
-            Err(err) => panic!("responder stopped unexpectedly: {err}"),
-        };
-    }
-    sender.join().unwrap();
+    })
+    .await
+    .expect("responder stalled despite FIFO drains");
     assert_eq!(received.len(), N, "prefix pages silently evicted");
     for (i, (peer, key, payload)) in received.into_iter().enumerate() {
         let page: TreeRepairPage = bincode::deserialize(&payload).unwrap();
