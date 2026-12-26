@@ -1479,6 +1479,8 @@ async fn scripted_request(
         } else {
             (None, None)
         };
+        let states_set = frame.last
+            && (include_finished || finish_reason == Some(EngineCoreFinishReason::Abort));
         let batch = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
             engine_index,
             outputs: vec![EngineCoreOutput {
@@ -1491,8 +1493,7 @@ async fn scripted_request(
                 ..Default::default()
             }],
             scheduler_stats: load,
-            finished_requests: (frame.last && include_finished)
-                .then(|| BTreeSet::from([request_id.clone()])),
+            finished_requests: states_set.then(|| BTreeSet::from([request_id.clone()])),
             ..Default::default()
         });
         if !out.send(batch) {
@@ -2172,37 +2173,87 @@ mod tests {
 
     #[tokio::test]
     async fn scripted_request_finished_requests_is_none_without_coordinator_and_set_with_one() {
-        for (reason, want_reason, include_finished, seq, prompt_len, tok_a, tok_b) in [
+        for (reason, want_reason, include_finished, want_set, seq, prompt_len, tok_a, tok_b) in [
             (
                 "stop",
                 EngineCoreFinishReason::Stop,
+                false,
                 false,
                 21u64,
                 31usize,
                 51u32,
                 61u32,
             ),
-            ("stop", EngineCoreFinishReason::Stop, true, 22, 32, 52, 62),
+            (
+                "stop",
+                EngineCoreFinishReason::Stop,
+                true,
+                true,
+                22,
+                32,
+                52,
+                62,
+            ),
+            (
+                "length",
+                EngineCoreFinishReason::Length,
+                false,
+                false,
+                27,
+                37,
+                57,
+                67,
+            ),
+            (
+                "length",
+                EngineCoreFinishReason::Length,
+                true,
+                true,
+                28,
+                38,
+                58,
+                68,
+            ),
             (
                 "error",
                 EngineCoreFinishReason::Error,
+                false,
                 false,
                 23,
                 33,
                 53,
                 63,
             ),
-            ("error", EngineCoreFinishReason::Error, true, 24, 34, 54, 64),
+            (
+                "error",
+                EngineCoreFinishReason::Error,
+                true,
+                true,
+                24,
+                34,
+                54,
+                64,
+            ),
             (
                 "abort",
                 EngineCoreFinishReason::Abort,
                 false,
+                true,
                 25,
                 35,
                 55,
                 65,
             ),
-            ("abort", EngineCoreFinishReason::Abort, true, 26, 36, 56, 66),
+            (
+                "abort",
+                EngineCoreFinishReason::Abort,
+                true,
+                true,
+                26,
+                36,
+                56,
+                66,
+            ),
         ] {
             let (out_tx, mut out_rx) = mpsc::unbounded_channel();
             let (control_tx, _control_rx) = mpsc::unbounded_channel();
@@ -2249,7 +2300,7 @@ mod tests {
             assert_eq!(last.outputs[0].finish_reason, Some(want_reason), "{id}");
             assert_eq!(
                 last.finished_requests,
-                include_finished.then(|| BTreeSet::from([id.clone()])),
+                want_set.then(|| BTreeSet::from([id.clone()])),
                 "{id}"
             );
         }
@@ -5064,7 +5115,11 @@ mod tests {
                 &serde_json::json!({"output_text": "needs tokenizer", "finish_reason": "stop"}),
             )
             .expect("script");
-            script::enqueue(&format!("zmq:{err_idx}"), vec![bad]).expect("rank");
+            script::enqueue(
+                &format!("zmq:{err_idx}"),
+                vec![bad, scripted_answer(&[45], None, 0, "abort")],
+            )
+            .expect("rank");
             let err_id = format!("err-{mode}");
             within(
                 err_rank.add(&err_id, &(1..=21).collect::<Vec<_>>(), 4),
@@ -5075,6 +5130,16 @@ mod tests {
                 &err_rank.recv_batch().await,
                 &err_id,
                 EngineCoreFinishReason::Error,
+                mode,
+            );
+            let scr_abort_id = format!("scr-abort-{mode}");
+            let scr_abort_batch = err_rank
+                .finish_request(&scr_abort_id, &(1..=23).collect::<Vec<_>>(), 7)
+                .await;
+            check_b(
+                &scr_abort_batch,
+                &scr_abort_id,
+                EngineCoreFinishReason::Abort,
                 mode,
             );
 
