@@ -272,8 +272,17 @@ struct RealisticHttp {
 
 impl RealisticHttp {
     async fn start(max_running: usize, decode_base_ms: f64) -> anyhow::Result<Self> {
+        Self::start_with_overhead(max_running, decode_base_ms, 0.0).await
+    }
+
+    async fn start_with_overhead(
+        max_running: usize,
+        decode_base_ms: f64,
+        request_overhead_ms: f64,
+    ) -> anyhow::Result<Self> {
         let engine = EngineParams {
             max_running,
+            request_overhead_ms,
             timing: TimingModel::Linear {
                 prefill_tps: 8000.0,
                 decode_base_ms,
@@ -789,55 +798,93 @@ async fn dropping_the_running_http_stream_frees_its_slot_while_paused() -> anyho
     w.assert_ops(0, before + 1, Some("blocker")).await
 }
 
-#[tokio::test]
-async fn a_worker_cut_on_the_last_token_sends_no_stale_engine_abort() -> anyhow::Result<()> {
+async fn assert_idle_throughput(
+    w: &RealisticHttp,
+    expected_tp: f64,
+    fence: bool,
+    ctx: &str,
+) -> anyhow::Result<()> {
+    wait_for_status(&w.http, &w.loads, |s| {
+        http_load_triple(s) == Some((0, 0, 0))
+            && s["loads"][0]["gen_throughput"]
+                .as_f64()
+                .is_some_and(|tp| tp > 0.0)
+    })
+    .await
+    .with_context(|| ctx.to_string())?;
+    if fence {
+        timeout(Duration::from_secs(5), w.fault_post("restart-publisher"))
+            .await
+            .context("timed out fencing engine")??;
+    } else {
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+    }
+    let loads = timeout(Duration::from_secs(5), get_json(&w.http, &w.loads))
+        .await
+        .context("timed out reading loads")??;
+    assert_eq!(http_load_triple(&loads), Some((0, 0, 0)), "{ctx}: {loads}");
+    let tp = loads["loads"][0]["gen_throughput"]
+        .as_f64()
+        .context("gen_throughput")?;
+    assert!(
+        (tp - expected_tp).abs() < 1e-6,
+        "{ctx}: expected untouched gen_throughput {expected_tp}, got {tp}"
+    );
+    Ok(())
+}
+
+async fn assert_stale_worker_cut(
+    overhead_ms: f64,
+    max_tokens: u32,
+    expected_tp: f64,
+    rid: &str,
+) -> anyhow::Result<()> {
     for stream in [false, true] {
-        let w = RealisticHttp::start(4, 10.0).await?;
+        let w = RealisticHttp::start_with_overhead(4, 10.0, overhead_ms).await?;
         let before = w.abort_count().await?;
         w.fault_post("fail?after_tokens=1&status=503&count=1")
             .await?;
         let req = json!({
-            "rid": "last-token-cut",
+            "rid": rid,
             "messages": [{"role": "user", "content": "hello"}],
-            "max_tokens": 2,
+            "max_tokens": max_tokens,
             "stream": stream,
         });
-        let resp = w
-            .http
-            .post(format!("{}/v1/chat/completions", w.base))
-            .json(&req)
-            .send()
-            .await?;
+        let resp = timeout(
+            Duration::from_secs(5),
+            w.http
+                .post(format!("{}/v1/chat/completions", w.base))
+                .json(&req)
+                .send(),
+        )
+        .await
+        .with_context(|| format!("{rid}: timed out waiting for response"))??;
         if stream {
             assert_eq!(resp.status(), 200);
-            assert!(resp.bytes().await.is_err(), "streamed last-token cut");
+            let cut = timeout(Duration::from_secs(5), resp.bytes())
+                .await
+                .with_context(|| format!("{rid}: timed out draining streamed cut"))?;
+            assert!(cut.is_err(), "{rid}: streamed cut");
         } else {
             assert_eq!(resp.status(), 503);
         }
 
-        wait_for_status(&w.http, &w.loads, |s| {
-            s["loads"][0]["num_running_reqs"] == 0
-                && s["loads"][0]["gen_throughput"]
-                    .as_f64()
-                    .is_some_and(|tp| tp > 0.0)
-        })
-        .await?;
-        for _ in 0..16 {
-            tokio::task::yield_now().await;
-        }
-        let tp = get_json(&w.http, &w.loads).await?["loads"][0]["gen_throughput"]
-            .as_f64()
-            .context("gen_throughput")?;
-        assert!(
-            (tp - 30.0).abs() < 1e-6,
-            "stream={stream}: expected untouched gen_throughput 30.0, got {tp}"
-        );
+        assert_idle_throughput(&w, expected_tp, true, &format!("{rid} stream={stream}")).await?;
         assert_eq!(
             fault_count(&get_json(&w.http, &w.fault).await?, "cut_total"),
             Some(1)
         );
         w.assert_ops(0, before, None).await?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_worker_cut_on_the_last_token_leaves_throughput_and_load_unchanged() -> anyhow::Result<()>
+{
+    assert_stale_worker_cut(0.0, 2, 30.0, "last-token-cut").await?;
 
     // A client drop before that final token must still abort the running engine request.
     let w = RealisticHttp::start(4, 10.0).await?;
@@ -854,26 +901,43 @@ async fn a_worker_cut_on_the_last_token_sends_no_stale_engine_abort() -> anyhow:
     w.wait_running("running before early drop").await?;
     w.pause_and_fence().await?;
     drop(resp);
-    w.wait_load((0, 0, 0), "early client drop aborts even with cut_at_end")
-        .await?;
+    w.wait_load(
+        (0, 0, 0),
+        "early client drop aborts even when a last-token cut is armed",
+    )
+    .await?;
     w.assert_ops(0, before + 1, Some("drop-before-last-cut"))
         .await?;
     w.fault_post("resume").await
 }
 
 #[tokio::test]
-async fn a_normally_completed_http_request_sends_no_engine_abort() -> anyhow::Result<()> {
+async fn a_worker_cut_with_delayed_delivery_leaves_throughput_and_load_unchanged(
+) -> anyhow::Result<()> {
+    assert_stale_worker_cut(100.0, 3, 51.0, "delayed-cut").await
+}
+
+#[tokio::test]
+async fn a_normally_completed_http_request_leaves_throughput_and_load_unchanged(
+) -> anyhow::Result<()> {
     for stream in [false, true] {
         let w = RealisticHttp::start(4, 10.0).await?;
         let before = w.abort_count().await?;
-        let body = w
-            .post_json(
-                "/v1/chat/completions",
-                &json!({"rid": "clean-end", "messages": [{"role": "user", "content": "hello"}], "max_tokens": 2, "stream": stream}),
-            )
-            .await?
-            .text()
-            .await?;
+        let body = timeout(
+            Duration::from_secs(5),
+            async {
+                w.post_json(
+                    "/v1/chat/completions",
+                    &json!({"rid": "clean-end", "messages": [{"role": "user", "content": "hello"}], "max_tokens": 2, "stream": stream}),
+                )
+                .await?
+                .text()
+                .await
+                .map_err(anyhow::Error::from)
+            },
+        )
+        .await
+        .context("timed out waiting for completed response")??;
         if stream {
             assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
         } else {
@@ -883,25 +947,13 @@ async fn a_normally_completed_http_request_sends_no_engine_abort() -> anyhow::Re
             );
         }
 
-        wait_for_status(&w.http, &w.loads, |s| {
-            s["loads"][0]["num_running_reqs"] == 0
-                && s["loads"][0]["gen_throughput"]
-                    .as_f64()
-                    .is_some_and(|tp| tp > 0.0)
-        })
+        assert_idle_throughput(
+            &w,
+            30.0,
+            false,
+            &format!("normal completion stream={stream}"),
+        )
         .await?;
-        for _ in 0..16 {
-            tokio::task::yield_now().await;
-        }
-        // A 2-token linear decode (10 ms) leaves EWMA throughput at 0.3 * 100 = 30.0.
-        // A stray Engine::abort after completion wakes the idle loop for an empty pass (21.0).
-        let tp = get_json(&w.http, &w.loads).await?["loads"][0]["gen_throughput"]
-            .as_f64()
-            .context("gen_throughput")?;
-        assert!(
-            (tp - 30.0).abs() < 1e-6,
-            "stream={stream}: expected untouched gen_throughput 30.0, got {tp}"
-        );
         w.assert_ops(0, before, None).await?;
     }
     Ok(())

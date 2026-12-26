@@ -3651,6 +3651,59 @@ mod tests {
         assert_eq!(engine.fault_status().cut_total, 1, "one cut, counted once");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn abort_on_rank_zero_leaves_rank_one_gen_throughput_untouched() {
+        let (service, _stop) = scheduler_with_ranks(2, 65_418);
+        let rank1_tp = || async {
+            TokenSpeedScheduler::get_loads(&service, Request::new(Default::default()))
+                .await
+                .expect("loads")
+                .into_inner()
+                .loads[1]
+                .gen_throughput
+        };
+        let finish = |frames: Vec<Result<ts::GenerateResponse, Status>>| match frames.last() {
+            Some(Ok(ts::GenerateResponse {
+                response: Some(ts::generate_response::Response::Complete(c)),
+                ..
+            })) => c.finish_reason.clone(),
+            other => panic!("expected Complete, got {other:?}"),
+        };
+        let req = |id, rank, max_new| Request::new(generate_request(id, Some(rank), max_new));
+        let warm = TokenSpeedScheduler::generate(&service, req("r1-warm", 1, 4))
+            .await
+            .expect("rank 1")
+            .into_inner();
+        let frames: Vec<_> = tokio::time::timeout(Duration::from_secs(5), warm.collect())
+            .await
+            .expect("rank 1 finished");
+        assert_eq!(finish(frames), "length");
+        tokio::time::sleep(Duration::from_millis(7)).await;
+        let before = rank1_tp().await;
+        assert!(before > 0.0);
+
+        service.ranks[0].engine.pause();
+        let on_rank0 = TokenSpeedScheduler::generate(&service, req("r0-aborted", 0, 6))
+            .await
+            .expect("rank 0")
+            .into_inner();
+        tokio::time::sleep(Duration::from_millis(9)).await;
+        let abort_req = ts::AbortRequest {
+            request_id: "r0-aborted".to_string(),
+            ..Default::default()
+        };
+        TokenSpeedScheduler::abort(&service, Request::new(abort_req))
+            .await
+            .expect("abort rpc");
+        let frames: Vec<_> = tokio::time::timeout(Duration::from_secs(5), on_rank0.collect())
+            .await
+            .expect("rank 0 aborted");
+        assert_eq!(finish(frames), "abort");
+        tokio::time::sleep(Duration::from_millis(11)).await;
+        let after = rank1_tp().await;
+        assert_eq!(after.to_bits(), before.to_bits(), "{before} -> {after}");
+    }
+
     #[tokio::test]
     async fn a_prefill_worker_under_prefill_engine_runs_the_prompt_on_its_engine() {
         let (service, _stop) = MockScheduler::for_tests(
