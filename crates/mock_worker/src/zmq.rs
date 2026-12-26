@@ -2172,7 +2172,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scripted_request_finished_requests_is_none_without_coordinator_and_set_with_one() {
+    async fn scripted_request_finished_requests_sets_abort_always_and_gates_other_finishes() {
         for (reason, want_reason, include_finished, want_set, seq, prompt_len, tok_a, tok_b) in [
             (
                 "stop",
