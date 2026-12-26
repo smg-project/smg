@@ -150,7 +150,8 @@ fn close_listener(listener: TcpListener) {
         match TcpStream::connect_timeout(&addr, remaining.min(Duration::from_millis(50))) {
             Ok(_) => thread::sleep(Duration::from_millis(1).min(remaining)),
             Err(err) if err.kind() == ErrorKind::ConnectionRefused => return,
-            Err(err) if err.kind() == ErrorKind::TimedOut => {}
+            // A copy that closes mid-handshake resets the probe rather than refusing it.
+            Err(err) if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::ConnectionReset) => {}
             Err(err) => panic!("probing closed listener {addr}: {err}"),
         }
     }
