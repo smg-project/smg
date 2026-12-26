@@ -2110,13 +2110,10 @@ impl<G: Generation> WorkerRegistry<G> {
             }
         }
 
-        let Some(RegisteredWorker {
-            worker: old_worker,
-            dispatch: old_dispatch,
-        }) = self.registration(worker_id)
-        else {
+        let Some(old) = self.registration(worker_id) else {
             return false;
         };
+        let old_worker = &old.worker;
 
         if let Some(Expected {
             revision: expected,
@@ -2155,7 +2152,7 @@ impl<G: Generation> WorkerRegistry<G> {
 
         // Capture before deindexing untracks `old_worker`, so the monitor
         // event names every group it leaves.
-        let old_indexed_models = self.indexed_model_ids(&old_worker);
+        let old_indexed_models = self.indexed_model_ids(old_worker);
 
         // Read before `new_worker` is current, so no refresh of its cards
         // falls between the fleet's read of them and the index's.
@@ -2164,18 +2161,19 @@ impl<G: Generation> WorkerRegistry<G> {
 
         // Release the verdict while `old_worker` is still the current handle and before the swap,
         // or a flag carried onto a different model set leaks its counter.
-        let entering = Some(Arc::clone(&new_worker));
         let intended_status = new_worker.status();
         let health_check_disabled = new_worker.metadata().health_config.disable_health_check;
         let mut promote_to_ready = false;
         self.record_registered_models(&new_worker, new_model_ids.iter().map(String::as_str));
         let new_models: HashSet<String> = new_model_ids.into_iter().collect();
-        let same_handle = Arc::ptr_eq(&old_worker, &new_worker);
+        let same_handle = Arc::ptr_eq(old_worker, &new_worker);
         let prepare = || {
             // Keep the predecessor usable while waiting for the overload lock, but retire
             // its binding before the successor can change their shared runtime.
-            let reuse_dispatch = old_dispatch.prepare_replacement(same_handle, intended_status);
-            if !reuse_dispatch && !new_worker.inherit_shared_state_from(&*old_worker) {
+            let reuse_dispatch = old
+                .dispatch
+                .prepare_replacement(same_handle, intended_status);
+            if !reuse_dispatch && !new_worker.inherit_shared_state_from(old_worker.as_ref()) {
                 tracing::warn!(
                     worker_id = %worker_id.as_str(),
                     worker_url = old_worker.redacted_url(),
@@ -2239,18 +2237,11 @@ impl<G: Generation> WorkerRegistry<G> {
                 }
             }
         };
-        let (left, mut update) =
-            self.leave_with_flag_lowered(worker_id, Some(&old_worker), entering, prepare);
-        #[expect(
-            clippy::expect_used,
-            reason = "the replacement was installed under the ID and membership locks, both still held"
-        )]
-        let registered = self
-            .registration(worker_id)
-            .expect("replacement is current");
-        self.note_entering(&mut update, new_worker.as_ref(), left.is_some());
+        let (registered, mut update) =
+            self.replace_with_flag_lowered(worker_id, &old, &new_worker, prepare);
+        self.note_entering(&mut update, new_worker.as_ref(), true);
 
-        Metrics::worker_replaced(old_worker.url(), Arc::downgrade(&old_worker));
+        Metrics::worker_replaced(old_worker.url(), Arc::downgrade(old_worker));
         self.pool_sizes
             .replaced(old_worker.as_ref(), new_worker.as_ref());
 
@@ -2269,12 +2260,12 @@ impl<G: Generation> WorkerRegistry<G> {
         }
 
         let old_models: HashSet<String> = self
-            .models_left_by_in(&update, &old_worker)
+            .models_left_by_in(&update, old_worker)
             .into_iter()
             .collect();
 
         let carries_an_import = replacement == Replacement::Carry
-            && self.marked_as_import(&update, &old_models, &old_worker);
+            && self.marked_as_import(&update, &old_models, old_worker);
         let entered_origin = if carries_an_import {
             WorkerOrigin::Mesh
         } else {
@@ -2294,7 +2285,7 @@ impl<G: Generation> WorkerRegistry<G> {
             });
         }
         for removed_model in old_models.difference(&new_models) {
-            self.unindex_model(&mut update, removed_model, &old_worker);
+            self.unindex_model(&mut update, removed_model, old_worker);
         }
         for added_model in new_models.difference(&old_models) {
             self.index_model(&mut update, added_model, &registered, entered_origin);
@@ -2341,7 +2332,7 @@ impl<G: Generation> WorkerRegistry<G> {
             }
         }
         self.sync_pending_promotions_flag(&update);
-        self.membership_changed(update, left.is_some());
+        self.membership_changed(update, true);
 
         if !defer_publish {
             self.warn_on_sampling_defaults_divergence_for_worker(&new_worker);
@@ -2402,7 +2393,7 @@ impl<G: Generation> WorkerRegistry<G> {
         self.announce_with_models(
             WorkerEvent::Replaced {
                 worker_id: worker_id.clone(),
-                old: old_worker,
+                old: old.worker,
                 new: new_worker,
             },
             old_indexed_models,
@@ -2844,7 +2835,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 update
                     .pending_models
                     .iter()
-                    .filter(|(_, m)| has(&m.members))
+                    .filter(|(_, m)| has(m.members()))
                     .map(|(id, _)| id.clone()),
             )
             .collect()
@@ -2956,7 +2947,7 @@ impl<G: Generation> WorkerRegistry<G> {
             .as_ref()
             .and_then(|worker| self.indexed_model_ids(worker));
         let (removed, mut update) =
-            self.leave_with_flag_lowered(worker_id, leaving.as_ref(), None, || {
+            self.remove_with_flag_lowered(worker_id, leaving.as_ref(), || {
                 if let Some(worker) = &leaving {
                     self.demote_before_removal(worker);
                 }
@@ -3470,7 +3461,7 @@ impl<G: Generation> WorkerRegistry<G> {
     fn has_effective_model(&self, update: &FleetUpdate, model_id: &str) -> bool {
         update.pending_models.get(model_id).map_or_else(
             || self.model_index.contains_key(model_id),
-            |m| !m.members.is_empty(),
+            |m| !m.members().is_empty(),
         )
     }
 
@@ -3485,12 +3476,13 @@ impl<G: Generation> WorkerRegistry<G> {
             self.add_worker_to_model_index(model_id, registered, origin);
             return;
         }
-        let worker = &registered.worker;
         let pending = self.pending_model_members(update, model_id);
-        pending.remove(|member| member.url() == worker.url());
-        pending.dispatch.push_member(registered);
-        pending.members.push(Arc::clone(worker));
-        self.settle_model_retry(model_id, &pending.members, Some((worker, origin)));
+        pending.upsert(registered);
+        self.settle_model_retry(
+            model_id,
+            pending.members(),
+            Some((&registered.worker, origin)),
+        );
     }
 
     fn unindex_model(&self, update: &mut FleetUpdate, model_id: &str, worker: &Arc<dyn Worker>) {
@@ -3504,7 +3496,7 @@ impl<G: Generation> WorkerRegistry<G> {
         }
         let pending = self.pending_model_members(update, model_id);
         pending.remove(|member| Arc::ptr_eq(member, worker));
-        self.settle_model_retry(model_id, &pending.members, None);
+        self.settle_model_retry(model_id, pending.members(), None);
     }
 
     fn sync_group_index(
@@ -3667,15 +3659,10 @@ impl<G: Generation> WorkerRegistry<G> {
         let mut built_models = Vec::with_capacity(update.pending_models.len());
         let mut emptied_models = FxHashSet::default();
         for (model_id, pending) in &mut update.pending_models {
-            if pending.members.is_empty() {
+            if pending.members().is_empty() {
                 emptied_models.insert(model_id.clone());
             } else {
-                let next = Self::model_value(
-                    model_id,
-                    Arc::from(pending.members.as_slice()),
-                    &mut pending.dispatch,
-                );
-                built_models.push((model_id.clone(), next));
+                built_models.push((model_id.clone(), pending.build::<G>(model_id)));
             }
         }
 
@@ -5019,8 +5006,8 @@ pub struct WorkerRegistryStats {
     pub circuit_breaker_half_open: usize,
 }
 
-/// A worker leaves `workers` only in [`WorkerRegistry::leave_with_flag_lowered`],
-/// under the hold of the overload edge lock that lowered its flag.
+/// Replacement and removal both write `workers` under the overload edge lock that
+/// lowered the departing worker's flag.
 mod overload_edge {
     use std::sync::{atomic::Ordering, Arc};
 
@@ -5073,27 +5060,59 @@ mod overload_edge {
             empty
         }
 
-        pub(super) fn leave_with_flag_lowered(
+        /// The caller holds the ID lock from reading `old` through publication.
+        pub(super) fn replace_with_flag_lowered(
+            &self,
+            worker_id: &WorkerId,
+            old: &RegisteredWorker,
+            new: &Arc<dyn Worker>,
+            prepare: impl FnOnce(),
+        ) -> (RegisteredWorker, parking_lot::MutexGuard<'_, FleetUpdate>) {
+            self.leave_with_flag_lowered(Some(&old.worker), Some(new), prepare, |update| {
+                if Arc::ptr_eq(&old.worker, new) {
+                    return old.clone();
+                }
+                let registered = RegisteredWorker::new::<G>(Arc::clone(new), update);
+                self.workers.insert(worker_id.clone(), registered.clone());
+                self.forget_registered_models(&old.worker);
+                registered
+            })
+        }
+
+        pub(super) fn remove_with_flag_lowered(
             &self,
             worker_id: &WorkerId,
             leaving: Option<&Arc<dyn Worker>>,
-            entering: Option<Arc<dyn Worker>>,
             prepare: impl FnOnce(),
         ) -> (
             Option<Arc<dyn Worker>>,
             parking_lot::MutexGuard<'_, FleetUpdate>,
         ) {
+            self.leave_with_flag_lowered(leaving, None, prepare, |_| {
+                let (_, row) = self.workers.remove(worker_id)?;
+                self.forget_registered_models(&row.worker);
+                Some(row.worker)
+            })
+        }
+
+        fn leave_with_flag_lowered<T>(
+            &self,
+            leaving: Option<&Arc<dyn Worker>>,
+            entering: Option<&Arc<dyn Worker>>,
+            prepare: impl FnOnce(),
+            write: impl FnOnce(&mut FleetUpdate) -> T,
+        ) -> (T, parking_lot::MutexGuard<'_, FleetUpdate>) {
             let mut edge = self.hold_overload_edge();
             let veto = |w: &Arc<dyn Worker>| w.runtime_state().filter(|r| r.is_overloaded());
             let leaving_veto = leaving.and_then(veto);
-            let entering_veto = entering.as_ref().and_then(veto);
+            let entering_veto = entering.and_then(veto);
             let same = leaving_veto
                 .as_ref()
                 .zip(entering_veto.as_ref())
                 .is_some_and(|(a, b)| Arc::ptr_eq(a, b));
             let (leaving_veto, entering_veto) =
                 (leaving_veto.is_some(), entering_veto.is_some() && !same);
-            let mut empty = match (&entering, leaving_veto, entering_veto) {
+            let mut empty = match (entering, leaving_veto, entering_veto) {
                 (Some(w), true, true) => Some(self.update_overload_counts(&mut edge, w, true)),
                 (_, _, true) => None,
                 _ => leaving.and_then(|w| self.apply_overload_edge(&mut edge, w, false)),
@@ -5101,45 +5120,22 @@ mod overload_edge {
             prepare();
             // After `prepare` swaps in the predecessor's clear runtime; `Worker::set_overloaded`
             // publishes the flag on it so its `available` code is not trusted.
-            if let Some(w) = entering.as_ref().filter(|_| !leaving_veto && entering_veto) {
+            if let Some(w) = entering.filter(|_| !leaving_veto && entering_veto) {
                 w.set_overloaded(true);
                 self.overload_edges.fetch_add(1, Ordering::Relaxed);
                 empty = Some(self.update_overload_counts(&mut edge, w, true));
             } else if empty.is_none() {
-                empty = match entering.as_ref().filter(|w| veto(w).is_some()) {
+                empty = match entering.filter(|w| veto(w).is_some()) {
                     Some(w) => Some(self.update_overload_counts(&mut edge, w, true)),
                     None => leaving
                         .filter(|w| edge.counted.contains_key(w.url()))
                         .map(|w| self.update_overload_counts(&mut edge, w, false)),
                 };
             }
-            let (left, update) = self.write_worker_entry(&edge, worker_id, entering);
-            drop(edge);
-            self.forget_emptied_overload_counts(empty);
-            (left, update)
-        }
 
-        fn write_worker_entry(
-            &self,
-            _edge: &EdgeHeld<'_>,
-            worker_id: &WorkerId,
-            entering: Option<Arc<dyn Worker>>,
-        ) -> (
-            Option<Arc<dyn Worker>>,
-            parking_lot::MutexGuard<'_, FleetUpdate>,
-        ) {
             let mut update = self.global_routing_update.lock();
-            let current = self.get(worker_id);
-            if current
-                .as_ref()
-                .zip(entering.as_ref())
-                .is_some_and(|(old, new)| Arc::ptr_eq(old, new))
-            {
-                return (current, update);
-            }
-
-            let old_base = current.as_deref().and_then(Self::ranked_dp_base);
-            let new_base = entering.as_deref().and_then(Self::ranked_dp_base);
+            let old_base = leaving.map(Arc::as_ref).and_then(Self::ranked_dp_base);
+            let new_base = entering.map(Arc::as_ref).and_then(Self::ranked_dp_base);
             let base_changed = old_base != new_base;
             // Retire the old base before the entry changes and count the new one after it, so the
             // index never names a base no live rank carries; while it lags, a 404 only masks more.
@@ -5148,24 +5144,15 @@ mod overload_edge {
                     self.decrement_ranked_dp_base(base);
                 }
             }
-            let left = match &entering {
-                Some(worker) => {
-                    let registered = RegisteredWorker::new::<G>(Arc::clone(worker), &mut update);
-                    self.workers
-                        .insert(worker_id.clone(), registered)
-                        .map(|row| row.worker)
-                }
-                None => self.workers.remove(worker_id).map(|(_, row)| row.worker),
-            };
+            let result = write(&mut update);
             if base_changed {
                 if let Some(base) = new_base {
                     self.increment_ranked_dp_base(base);
                 }
             }
-            if let Some(old) = &left {
-                self.forget_registered_models(old);
-            }
-            (left, update)
+            drop(edge);
+            self.forget_emptied_overload_counts(empty);
+            (result, update)
         }
     }
 }

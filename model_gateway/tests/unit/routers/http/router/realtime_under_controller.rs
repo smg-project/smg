@@ -277,7 +277,14 @@ async fn issue_9777_selection_binds_the_controller_winner_in_the_snapshot_lent_a
         let stated = placement::Stated::nothing;
         let ask = || router.ask_worker(&asking, MODEL, &inputs, None, stated());
         let resolve = |answer| {
-            router.select_asked_worker_for_model(&asking, answer, MODEL, inputs, None, stated)
+            router.select_worker_for_model(
+                asking.placer(),
+                Some(answer),
+                MODEL,
+                inputs,
+                None,
+                stated,
+            )
         };
         let released = || booked(&served, row) == 0;
         let ready = async {

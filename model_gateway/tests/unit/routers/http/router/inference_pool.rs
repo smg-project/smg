@@ -471,6 +471,59 @@ async fn a_cancel_asks_each_http_regular_and_decode_worker_and_no_other() {
 }
 
 #[tokio::test]
+async fn a_cancel_rechecks_pool_tls_policy_when_a_queued_target_starts() {
+    use std::collections::HashSet;
+
+    use smg_worker::connection::backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard};
+
+    let key = InferencePoolKey::new("ml", "pool-p").unwrap();
+    let policies = Arc::new(PoolBackendTlsRegistry::new());
+    let allow_plaintext =
+        || policies.replace_snapshot(Default::default(), HashSet::from([key.clone()]));
+    allow_plaintext();
+    let (front, misses) =
+        fixed_status_upstream(&["/{slot}/v1/responses/{id}/cancel"], StatusCode::NOT_FOUND).await;
+    let (last, hits) = fixed_status_upstream(&["/v1/responses/{id}/cancel"], StatusCode::OK).await;
+    let mut workers: Vec<_> = (0..32)
+        .map(|slot| pool_worker(&format!("{front}/{slot}"), Some("ml/pool-p")))
+        .collect();
+    workers.push(
+        BasicWorkerBuilder::new(last)
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Decode)
+            .health_config(no_health_check())
+            .label(INFERENCE_POOL_LABEL, "ml/pool-p")
+            .label(DISCOVERY_PROVIDER_LABEL, INFERENCE_POOL_DISCOVERY_PROVIDER)
+            .http_client_policy_guard(PoolTlsPolicyGuard::plaintext(
+                Arc::clone(&policies),
+                key.clone(),
+            ))
+            .build(),
+    );
+    let router = streaming_router(PolicyConfig::RoundRobin, 1024, workers);
+    let caller = meta_with_scope(Arc::new(InferencePoolScope::new(key.clone(), None)));
+
+    // The loopback servers cannot answer in this first poll on the current-thread runtime.
+    // The decode worker is bound but still outside the 32 active branches.
+    let mut cancel = std::pin::pin!(router.cancel_response(None, &caller, "one"));
+    assert!(futures_util::poll!(&mut cancel).is_pending());
+    policies.replace(Default::default());
+    let response = cancel.await;
+    assert_eq!(misses.load(Ordering::SeqCst), 32);
+    assert!(!response.status().is_success());
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "plaintext was revoked before refill"
+    );
+
+    allow_plaintext();
+    let response = router.cancel_response(None, &caller, "two").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn retry_stays_inside_pool_and_ledger_does_not_retry_sole_pool_worker() {
     let paths = ["/v1/chat/completions"];
     let (url_a, hits_a) = fixed_status_upstream(&paths, StatusCode::INTERNAL_SERVER_ERROR).await;
@@ -1099,6 +1152,7 @@ async fn a_scoped_handback_to_another_model_uses_indexed_pool_counts_without_sca
     let placed = router
         .select_worker_for_model(
             placement::OwnPlacer(router.policy_registry.engine()),
+            None,
             "m",
             PlacementInputs::default(),
             None,
