@@ -360,7 +360,16 @@ Matching vLLM's `EngineCore.abort_requests`, a frontend abort publishes no
 unknown, already-finished, and repeated ids); a terminal that left before the
 abort stays the only one. Engine-decided aborts (an `Add` refused during
 shutdown, or an internal `Engine::abort`) still publish one `Abort` terminal
-output. A rank waits for the frontend to
+output. Scheduler-driven terminal batches (normal finishes on realistic, canned,
+and prefill short-circuit ranks, and scripted answers ending with `stop`,
+`length`, or `error`) carry `EngineCoreOutputs.finished_requests` only when the
+startup handshake named a `coordinator_output` without
+`data_parallel_external_lb: true`, matching vLLM's `include_finished_set` rule
+(so this repository's default frontend handshake omits the field).
+Engine-decided finishes outside a scheduler step (an `Add` refused while
+stopping, a script error on `Add`, an internal `Engine::abort`, or a scripted
+`abort`) always carry `finished_requests`, matching vLLM's
+`_send_finish_outputs_to_client`. A rank waits for the frontend to
 bind its handshake endpoint in three rounds of 30 s, each round it misses
 logged (a gateway binds the handshake of a worker it was started with at that
 worker's first health probe, up to one check interval after its own start),

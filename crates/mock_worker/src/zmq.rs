@@ -15,7 +15,7 @@ use engine_zmq_client::{
         default_ready_response, hello_in_group, wait_for_endpoint, EngineInbound, MockEngineOutput,
     },
     protocol::{
-        handshake::REQUEST_KIND_ADD,
+        handshake::{HandshakeInitMessage, REQUEST_KIND_ADD},
         vllm::{
             logprobs::{Logprobs, PositionLogprobs, TokenLogprob},
             output::{
@@ -351,10 +351,14 @@ impl OpenRequests {
             .map_or(0, |ids| ids.values().filter(landed).count())
     }
 
-    fn end<'a>(&self, finished: impl IntoIterator<Item = &'a String>) {
+    fn end(&self, finished: impl IntoIterator<Item = impl AsRef<str>>) {
+        let mut finished = finished.into_iter().peekable();
+        if finished.peek().is_none() {
+            return;
+        }
         if let Some(mut ids) = self.ids() {
             for request_id in finished {
-                ids.remove(request_id);
+                ids.remove(request_id.as_ref());
             }
         }
     }
@@ -718,6 +722,15 @@ fn is_terminal(message: &EngineCoreOutputs) -> bool {
             .any(|output| output.finish_reason.is_some())
 }
 
+fn include_finished_set(init: &HandshakeInitMessage) -> bool {
+    let external_lb = init
+        .parallel_config
+        .get("data_parallel_external_lb")
+        .and_then(OpaqueValue::as_bool)
+        .unwrap_or(false);
+    init.addresses.coordinator_output.is_some() && !external_lb
+}
+
 fn wave_start_is_for(engine_index: u32, exclude_engine_index: Option<u32>) -> bool {
     exclude_engine_index != Some(engine_index)
 }
@@ -881,6 +894,7 @@ pub async fn serve_until(
     };
     tracing::info!("zmq mock engine {engine_index} connected to {handshake_address}");
 
+    let include_finished = include_finished_set(&mock.init);
     let (mut input, output) = mock.split();
     let engine = cfg
         .realistic
@@ -1068,6 +1082,7 @@ pub async fn serve_until(
                     engine_index,
                     request.request_id,
                     EngineCoreFinishReason::Abort,
+                    true,
                 ));
             }
             Ok(EngineInbound::Add(request)) => {
@@ -1082,6 +1097,7 @@ pub async fn serve_until(
                         engine_index,
                         request_id,
                         EngineCoreFinishReason::Stop,
+                        include_finished,
                     ));
                     continue;
                 }
@@ -1113,6 +1129,7 @@ pub async fn serve_until(
                                 engine_index,
                                 request_id,
                                 EngineCoreFinishReason::Error,
+                                true,
                             ));
                             continue;
                         }
@@ -1139,6 +1156,7 @@ pub async fn serve_until(
                         top_logprobs,
                         sink,
                         engine.clone(),
+                        include_finished,
                         in_flight,
                     );
                     let forwarder = forwarders.spawn(async move {
@@ -1188,6 +1206,7 @@ pub async fn serve_until(
                     sink,
                     engine.clone(),
                     prefill_on_engine,
+                    include_finished,
                     in_flight,
                 );
                 let (forwarder, hand_off) = match hand_over {
@@ -1292,6 +1311,10 @@ pub async fn serve_until(
     forwarders.detach_all();
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one request's wire facts, handed to its forwarder task"
+)]
 async fn forward_request(
     request_id: String,
     engine_index: u32,
@@ -1299,6 +1322,7 @@ async fn forward_request(
     out: ForwardSink,
     engine: Option<Engine>,
     prefill_only: bool,
+    include_finished: bool,
     _in_flight: InFlight,
 ) {
     let mut prefill_reported = engine.is_none();
@@ -1324,6 +1348,7 @@ async fn forward_request(
                     request_id.clone(),
                     vec![token_id],
                     None,
+                    false,
                     load,
                     prefill,
                     events,
@@ -1343,6 +1368,7 @@ async fn forward_request(
                 if prefill_only && finish == EngineCoreFinishReason::Length {
                     finish = EngineCoreFinishReason::Stop;
                 }
+                let include_set = include_finished || finish == EngineCoreFinishReason::Abort;
                 let prefill = (!prefill_reported).then(|| {
                     prefill_stats(prompt_tokens, cached_tokens, prefill_completed(finish))
                 });
@@ -1352,6 +1378,7 @@ async fn forward_request(
                     request_id,
                     Vec::new(),
                     Some(finish),
+                    include_set,
                     load,
                     prefill,
                     events,
@@ -1405,6 +1432,7 @@ async fn scripted_request(
     top_logprobs: Option<usize>,
     out: ForwardSink,
     engine: Option<Engine>,
+    include_finished: bool,
     _in_flight: InFlight,
 ) {
     let mut frames = answer.token_frames();
@@ -1451,6 +1479,8 @@ async fn scripted_request(
         } else {
             (None, None)
         };
+        let states_set = frame.last
+            && (include_finished || finish_reason == Some(EngineCoreFinishReason::Abort));
         let batch = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
             engine_index,
             outputs: vec![EngineCoreOutput {
@@ -1463,7 +1493,7 @@ async fn scripted_request(
                 ..Default::default()
             }],
             scheduler_stats: load,
-            finished_requests: frame.last.then(|| BTreeSet::from([request_id.clone()])),
+            finished_requests: states_set.then(|| BTreeSet::from([request_id.clone()])),
             ..Default::default()
         });
         if !out.send(batch) {
@@ -1526,16 +1556,20 @@ async fn canned_generate(
     });
 }
 
+#[expect(clippy::too_many_arguments, reason = "one request's wire batch fields")]
 fn token_batch(
     engine_index: u32,
     request_id: String,
     new_token_ids: Vec<u32>,
     finish_reason: Option<EngineCoreFinishReason>,
+    include_finished: bool,
     scheduler_stats: Option<SchedulerStats>,
     prefill_stats: Option<PrefillStats>,
     events: Option<Vec<EngineCoreEvent>>,
 ) -> EngineCoreOutputs {
-    let finished_requests = finish_reason.map(|_| BTreeSet::from([request_id.clone()]));
+    let finished_requests = finish_reason
+        .filter(|_| include_finished)
+        .map(|_| BTreeSet::from([request_id.clone()]));
     EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
         engine_index,
         outputs: vec![EngineCoreOutput {
@@ -1568,7 +1602,8 @@ async fn push(
 struct Pending {
     seq: Option<u64>,
     output: Option<EngineCoreOutput>,
-    finished: bool,
+    terminal: bool,
+    report_finished: bool,
 }
 
 #[derive(Default)]
@@ -1588,20 +1623,23 @@ impl StepQueue {
         let finished = batch.finished_requests.unwrap_or_default();
         let mut named = BTreeSet::new();
         for output in batch.outputs {
-            let done = finished.contains(output.request_id.as_str());
+            let report_finished = finished.contains(output.request_id.as_str());
+            let terminal = report_finished || output.finish_reason.is_some();
             named.insert(String::from(&output.request_id));
             self.queue_of(String::from(&output.request_id))
                 .push_back(Pending {
                     seq,
                     output: Some(output),
-                    finished: done,
+                    terminal,
+                    report_finished,
                 });
         }
         for request_id in finished.into_iter().filter(|id| !named.contains(id)) {
             self.queue_of(request_id).push_back(Pending {
                 seq,
                 output: None,
-                finished: true,
+                terminal: true,
+                report_finished: true,
             });
         }
         self.header.engine_index = batch.engine_index;
@@ -1659,8 +1697,10 @@ impl StepQueue {
             if let Some(output) = pending.output {
                 outputs.push(output);
             }
-            if pending.finished {
+            if pending.report_finished {
                 finished.insert(request_id.clone());
+            }
+            if pending.terminal {
                 if let Some(seq) = pending.seq {
                     finished_seqs.push(seq);
                 }
@@ -1695,12 +1735,14 @@ fn terminal_batch(
     engine_index: u32,
     request_id: String,
     finish_reason: EngineCoreFinishReason,
+    include_finished: bool,
 ) -> EngineCoreOutputs {
     token_batch(
         engine_index,
         request_id,
         Vec::new(),
         Some(finish_reason),
+        include_finished,
         None,
         None,
         None,
@@ -1750,9 +1792,13 @@ fn state_out(
     if let Some(stated) = stated_stats(name, engine, open) {
         batch.scheduler_stats = Some(stated);
     }
-    if let Some(finished) = &batch.finished_requests {
-        open.end(finished);
-    }
+    let finished_outputs = batch
+        .outputs
+        .iter()
+        .filter(|output| output.finish_reason.is_some())
+        .map(|output| output.request_id.as_str());
+    let finished_set = batch.finished_requests.iter().flatten().map(String::as_str);
+    open.end(finished_outputs.chain(finished_set));
 }
 
 fn stated_stats(
@@ -1800,7 +1846,7 @@ mod tests {
     };
     use futures::StreamExt;
     use smg_grpc_client::vllm_proto::{self as vllm, vllm_engine_client::VllmEngineClient};
-    use tokio::io::AsyncReadExt;
+    use tokio::{io::AsyncReadExt, sync::oneshot};
     use tonic::transport::Channel;
 
     use super::*;
@@ -1842,10 +1888,23 @@ mod tests {
             num_running_reqs: running,
             ..Default::default()
         });
-        token_batch(0, request_id.to_string(), ids, finish, stats, None, None)
-            .as_request_batch()
-            .cloned()
-            .expect("a batch")
+        let include_finished = matches!(
+            finish,
+            Some(EngineCoreFinishReason::Abort | EngineCoreFinishReason::Error)
+        );
+        token_batch(
+            0,
+            request_id.to_string(),
+            ids,
+            finish,
+            include_finished,
+            stats,
+            None,
+            None,
+        )
+        .as_request_batch()
+        .cloned()
+        .expect("a batch")
     }
 
     fn step_of(queue: &mut StepQueue) -> RequestBatchOutputs {
@@ -1914,10 +1973,7 @@ mod tests {
         );
         let second = step_of(&mut queue);
         assert_eq!(requests(&second), ["a"]);
-        assert_eq!(
-            second.finished_requests,
-            Some(BTreeSet::from(["a".to_string()]))
-        );
+        assert_eq!(second.finished_requests, None);
         assert_eq!(
             second.outputs[0].finish_reason,
             Some(EngineCoreFinishReason::Length)
@@ -1941,6 +1997,313 @@ mod tests {
             Some(BTreeSet::from(["b".to_string()]))
         );
         assert!(queue.next_step().is_none());
+    }
+
+    fn init_message(
+        inputs: Vec<String>,
+        outputs: Vec<String>,
+        coordinator_input: Option<&str>,
+        coordinator_output: Option<&str>,
+        external_lb: Option<bool>,
+    ) -> HandshakeInitMessage {
+        use engine_zmq_client::protocol::handshake::HandshakeAddresses;
+        let parallel_config = external_lb
+            .map(|flag| {
+                [(
+                    "data_parallel_external_lb".into(),
+                    OpaqueValue::Boolean(flag),
+                )]
+                .into()
+            })
+            .unwrap_or_default();
+        HandshakeInitMessage {
+            addresses: HandshakeAddresses {
+                inputs,
+                outputs,
+                coordinator_input: coordinator_input.map(str::to_string),
+                coordinator_output: coordinator_output.map(str::to_string),
+                frontend_stats_publish_address: None,
+            },
+            parallel_config,
+        }
+    }
+
+    #[test]
+    fn step_queue_keeps_finished_requests_only_when_input_sets_it() {
+        let mut queue = StepQueue::default();
+        let push = |q: &mut StepQueue, seq, id: &str, tok, r, set| {
+            let b = token_batch(0, id.into(), vec![tok], Some(r), set, None, None, None)
+                .as_request_batch()
+                .cloned()
+                .expect("batch");
+            q.push_for(Some(seq), b);
+        };
+        push(
+            &mut queue,
+            11,
+            "r-no-set",
+            5,
+            EngineCoreFinishReason::Length,
+            false,
+        );
+        push(
+            &mut queue,
+            22,
+            "r-with-set",
+            7,
+            EngineCoreFinishReason::Abort,
+            true,
+        );
+        let (step, finished_seqs) = queue.take_step().expect("mixed step");
+        let step = step.as_request_batch().expect("request batch");
+        assert_eq!(requests(step), ["r-no-set", "r-with-set"]);
+        assert_eq!(
+            step.finished_requests,
+            Some(BTreeSet::from(["r-with-set".into()]))
+        );
+        assert_eq!(finished_seqs, [11, 22]);
+
+        push(
+            &mut queue,
+            33,
+            "r-alone",
+            9,
+            EngineCoreFinishReason::Stop,
+            false,
+        );
+        let (alone, alone_seqs) = queue.take_step().expect("alone step");
+        let alone = alone.as_request_batch().expect("request batch");
+        assert_eq!(requests(alone), ["r-alone"]);
+        assert_eq!(
+            (alone.finished_requests.as_ref(), alone_seqs),
+            (None, vec![33])
+        );
+    }
+
+    #[test]
+    fn finished_requests_handshake_checks_coordinator_output_and_external_lb() {
+        for (coord_in, coord_out, ext_lb, want) in [
+            (None, None, None, false),
+            (Some("ipc://ci"), None, None, false),
+            (None, Some("ipc://co"), None, true),
+            (None, Some("ipc://co"), Some(false), true),
+            (None, Some("ipc://co"), Some(true), false),
+            (None, None, Some(true), false),
+        ] {
+            let init = init_message(
+                vec!["ipc://in.sock".into()],
+                vec!["ipc://out.sock".into()],
+                coord_in,
+                coord_out,
+                ext_lb,
+            );
+            assert_eq!(include_finished_set(&init), want);
+        }
+    }
+
+    #[tokio::test]
+    async fn forward_request_finished_requests_sets_abort_always_and_gates_length_and_error() {
+        for (reason, want_reason, include_finished, want_set, seq, prompt_tokens) in [
+            (
+                "length",
+                EngineCoreFinishReason::Length,
+                false,
+                false,
+                11u64,
+                21u32,
+            ),
+            ("length", EngineCoreFinishReason::Length, true, true, 12, 22),
+            ("error", EngineCoreFinishReason::Error, false, false, 13, 23),
+            ("error", EngineCoreFinishReason::Error, true, true, 14, 24),
+            ("abort", EngineCoreFinishReason::Abort, false, true, 15, 25),
+            ("abort", EngineCoreFinishReason::Abort, true, true, 16, 26),
+        ] {
+            let (gen_tx, gen_rx) = mpsc::unbounded_channel();
+            let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+            let (control_tx, _control_rx) = mpsc::unbounded_channel();
+            let sink = ForwardSink {
+                seq,
+                tx: out_tx,
+                control_tx,
+            };
+            let id = format!("fwd-{reason}-{include_finished}");
+            gen_tx
+                .send(GenEvent::Done {
+                    finish_reason: reason,
+                    prompt_tokens,
+                    completion_tokens: 0,
+                    cached_tokens: 0,
+                    scheduling: Vec::new(),
+                })
+                .expect("send done");
+            drop(gen_tx);
+            within(
+                forward_request(
+                    id.clone(),
+                    0,
+                    gen_rx,
+                    sink,
+                    None,
+                    false,
+                    include_finished,
+                    InFlight::enter(),
+                ),
+                &id,
+            )
+            .await;
+            let OutMsg::Forwarded {
+                seq: got_seq,
+                message,
+            } = within(out_rx.recv(), &id).await.expect("forwarded batch")
+            else {
+                panic!("{id}: expected forwarded batch");
+            };
+            let batch = message.as_request_batch().expect("request batch");
+            assert_eq!(got_seq, seq, "{id}");
+            assert_eq!(batch.outputs.len(), 1, "{id}");
+            assert_eq!(batch.outputs[0].request_id.as_str(), id, "{id}");
+            assert_eq!(batch.outputs[0].finish_reason, Some(want_reason), "{id}");
+            assert_eq!(
+                batch.finished_requests,
+                want_set.then(|| BTreeSet::from([id.clone()])),
+                "{id}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn scripted_request_finished_requests_sets_abort_always_and_gates_other_finishes() {
+        for (reason, want_reason, include_finished, want_set, seq, prompt_len, tok_a, tok_b) in [
+            (
+                "stop",
+                EngineCoreFinishReason::Stop,
+                false,
+                false,
+                21u64,
+                31usize,
+                51u32,
+                61u32,
+            ),
+            (
+                "stop",
+                EngineCoreFinishReason::Stop,
+                true,
+                true,
+                22,
+                32,
+                52,
+                62,
+            ),
+            (
+                "length",
+                EngineCoreFinishReason::Length,
+                false,
+                false,
+                27,
+                37,
+                57,
+                67,
+            ),
+            (
+                "length",
+                EngineCoreFinishReason::Length,
+                true,
+                true,
+                28,
+                38,
+                58,
+                68,
+            ),
+            (
+                "error",
+                EngineCoreFinishReason::Error,
+                false,
+                false,
+                23,
+                33,
+                53,
+                63,
+            ),
+            (
+                "error",
+                EngineCoreFinishReason::Error,
+                true,
+                true,
+                24,
+                34,
+                54,
+                64,
+            ),
+            (
+                "abort",
+                EngineCoreFinishReason::Abort,
+                false,
+                true,
+                25,
+                35,
+                55,
+                65,
+            ),
+            (
+                "abort",
+                EngineCoreFinishReason::Abort,
+                true,
+                true,
+                26,
+                36,
+                56,
+                66,
+            ),
+        ] {
+            let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+            let (control_tx, _control_rx) = mpsc::unbounded_channel();
+            let sink = ForwardSink {
+                seq,
+                tx: out_tx,
+                control_tx,
+            };
+            let id = format!("scr-direct-{reason}-{include_finished}");
+            let answer = scripted_answer(&[tok_a, tok_b], None, 0, reason).answer;
+            within(
+                scripted_request(
+                    id.clone(),
+                    0,
+                    prompt_len,
+                    answer,
+                    None,
+                    sink,
+                    None,
+                    include_finished,
+                    InFlight::enter(),
+                ),
+                &id,
+            )
+            .await;
+            let OutMsg::Forwarded { message: first, .. } =
+                within(out_rx.recv(), &id).await.expect("first frame")
+            else {
+                panic!("{id}: expected forwarded first frame");
+            };
+            let first = first.as_request_batch().expect("first batch");
+            assert_eq!(first.outputs[0].finish_reason, None, "{id}");
+            assert_eq!(first.finished_requests, None, "{id} non-terminal");
+
+            let OutMsg::Forwarded {
+                seq: got_seq,
+                message: last,
+            } = within(out_rx.recv(), &id).await.expect("terminal frame")
+            else {
+                panic!("{id}: expected forwarded terminal frame");
+            };
+            let last = last.as_request_batch().expect("terminal batch");
+            assert_eq!(got_seq, seq, "{id}");
+            assert_eq!(last.outputs[0].finish_reason, Some(want_reason), "{id}");
+            assert_eq!(
+                last.finished_requests,
+                want_set.then(|| BTreeSet::from([id.clone()])),
+                "{id}"
+            );
+        }
     }
 
     #[test]
@@ -2117,6 +2480,7 @@ mod tests {
             "a".to_string(),
             vec![4],
             None,
+            false,
             None,
             None,
             None,
@@ -3584,7 +3948,7 @@ mod tests {
                 batch.outputs[0].finish_reason,
                 Some(EngineCoreFinishReason::Stop)
             );
-            assert_eq!(batch.finished_request_ids, [sentinel]);
+            assert!(batch.finished_request_ids.is_empty());
         }
 
         engine.pause();
@@ -3616,6 +3980,12 @@ mod tests {
     }
 
     type RawBatch = engine_zmq_client::protocol::EngineBatch<EngineCoreOutput>;
+
+    async fn within<T>(fut: impl Future<Output = T>, tag: &str) -> T {
+        tokio::time::timeout(Duration::from_secs(10), fut)
+            .await
+            .unwrap_or_else(|_| panic!("{tag}: timed out after 10s"))
+    }
 
     struct RawRank {
         _dir: tempfile::TempDir,
@@ -3663,6 +4033,108 @@ mod tests {
                 output_task,
                 stop,
                 tasks,
+            }
+        }
+
+        async fn start_with_init(
+            cfg: Config,
+            index: u32,
+            coordinator_output: Option<&str>,
+            external_lb: Option<bool>,
+        ) -> (Self, oneshot::Receiver<()>) {
+            use engine_zmq_client::{
+                codec::{decode_msgpack, encode_msgpack},
+                protocol::handshake::ReadyMessage,
+            };
+            use zeromq::{
+                prelude::{Socket, SocketRecv, SocketSend},
+                PullSocket, RouterSocket, ZmqMessage,
+            };
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let ep = |n: &str| format!("ipc://{}", dir.path().join(n).display());
+            let (mut in_sock, mut out_sock, mut hs_sock) =
+                (RouterSocket::new(), PullSocket::new(), RouterSocket::new());
+            let in_addr = within(in_sock.bind(&ep("in.sock")), "in")
+                .await
+                .expect("in")
+                .to_string();
+            let out_addr = within(out_sock.bind(&ep("out.sock")), "out")
+                .await
+                .expect("out")
+                .to_string();
+            let hs = ep("hs.sock");
+            within(hs_sock.bind(&hs), "hs").await.expect("hs");
+
+            let (stop, mut stop_rx) = watch::channel(false);
+            let (stopping_tx, stopping_rx) = oneshot::channel();
+            #[expect(clippy::disallowed_methods, reason = "aborted on Drop")]
+            let task = tokio::spawn(serve_until(Arc::new(cfg), hs, index, async move {
+                let _ = stop_rx.wait_for(|done| *done).await;
+                let _ = stopping_tx.send(());
+            }));
+
+            let engine_id = EngineId::from_engine_index(index);
+            let status = |f: &[u8]| decode_msgpack::<ReadyMessage>(f).expect("status").status;
+            let hello = within(hs_sock.recv(), "HELLO")
+                .await
+                .expect("HELLO")
+                .into_vec();
+            assert_eq!(hello[0], engine_id.to_frame());
+            assert_eq!(status(&hello[1]).as_deref(), Some("HELLO"));
+
+            let init = init_message(
+                vec![in_addr],
+                vec![out_addr],
+                None,
+                coordinator_output,
+                external_lb,
+            );
+            let mut init_msg = ZmqMessage::from(engine_id.to_frame());
+            init_msg.push_back(encode_msgpack(&init).expect("INIT").into());
+            within(hs_sock.send(init_msg), "INIT").await.expect("INIT");
+
+            let ready = within(hs_sock.recv(), "READY")
+                .await
+                .expect("READY")
+                .into_vec();
+            assert_eq!(status(&ready[1]).as_deref(), Some("READY"));
+            let reg = within(in_sock.recv(), "reg").await.expect("reg").into_vec();
+            let ready_response: EngineCoreReadyResponse = decode_msgpack(&reg[1]).expect("ready");
+            let (input, _) = in_sock.split();
+            let layout = VllmProtocol::read_layout(&ready_response);
+            let (tx, batches) = mpsc::channel(256);
+            #[expect(clippy::disallowed_methods, reason = "aborted on Drop")]
+            let output_task = tokio::spawn(run_output_loop::<VllmProtocol>(out_sock, tx, layout));
+            let rank = Self {
+                _dir: dir,
+                input,
+                engine_id,
+                layout,
+                batches,
+                output_task,
+                stop,
+                tasks: vec![task],
+            };
+            (rank, stopping_rx)
+        }
+
+        async fn finish_request(&mut self, id: &str, prompt: &[u32], max_tokens: u32) -> RawBatch {
+            within(self.add(id, prompt, max_tokens), "add").await;
+            loop {
+                let batch = self.recv_batch().await;
+                if batch
+                    .outputs
+                    .iter()
+                    .any(|o| o.request_id.as_str() == id && o.finished())
+                {
+                    return batch;
+                }
+                assert!(
+                    batch.finished_request_ids.is_empty(),
+                    "{id}: {:?}",
+                    batch.finished_request_ids
+                );
             }
         }
 
@@ -4184,8 +4656,8 @@ mod tests {
                 );
                 assert_eq!(
                     finished_mentions,
-                    terminals.len(),
-                    "round {round} (step={step_ms}): mismatched finished_requests count"
+                    0,
+                    "round {round} (step={step_ms}): no coordinator in handshake, finished_requests must be empty"
                 );
             }
             wait_engine_idle(&engine).await;
@@ -4327,28 +4799,17 @@ mod tests {
             .await;
         let mut extra_retry_stops = 0usize;
         for batch in &after_retry {
-            let mut batch_stops = Vec::new();
             for output in &batch.outputs {
                 assert_eq!(output.finish_reason, Some(EngineCoreFinishReason::Stop));
                 match output.request_id.as_str() {
-                    "pf-after-retry" => batch_stops.push("pf-after-retry"),
-                    "pf-retry" => {
-                        extra_retry_stops += 1;
-                        batch_stops.push("pf-retry");
-                    }
+                    "pf-after-retry" => {}
+                    "pf-retry" => extra_retry_stops += 1,
                     other => panic!("unexpected output after pf-retry: {other:?}"),
                 }
             }
-            batch_stops.sort_unstable();
-            let mut finished: Vec<&str> = batch
-                .finished_request_ids
-                .iter()
-                .map(|f| f.as_str())
-                .collect();
-            finished.sort_unstable();
-            assert_eq!(
-                finished, batch_stops,
-                "finished_request_ids must match Stop outputs in each batch"
+            assert!(
+                batch.finished_request_ids.is_empty(),
+                "short-circuit prefill without coordinator omits finished_requests"
             );
         }
         assert!(
@@ -4480,6 +4941,302 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn scheduler_driven_finishes_state_finished_requests_only_under_an_internal_lb_coordinator(
+    ) {
+        for (mode, coord, ext_lb, want_set, base) in [
+            ("default", None, None, false, 4_401u32),
+            (
+                "coordinator",
+                Some("ipc://coord-out.sock"),
+                None,
+                true,
+                4_405,
+            ),
+            (
+                "external-lb",
+                Some("ipc://coord-out.sock"),
+                Some(true),
+                false,
+                4_409,
+            ),
+        ] {
+            let start = |cfg: Config, idx: u32| async move {
+                if coord.is_none() && ext_lb.is_none() {
+                    within(RawRank::start(cfg, idx), mode).await
+                } else {
+                    RawRank::start_with_init(cfg, idx, coord, ext_lb).await.0
+                }
+            };
+            let check = |batch: &RawBatch, id: &str, want: EngineCoreFinishReason, kind: &str| {
+                let expected: Vec<&str> = if want_set { vec![id] } else { Vec::new() };
+                assert_eq!(
+                    (
+                        batch.outputs.len(),
+                        batch.outputs[0].request_id.as_str(),
+                        batch.outputs[0].finish_reason
+                    ),
+                    (1, id, Some(want)),
+                    "{mode}/{kind}"
+                );
+                assert_eq!(batch.finished_request_ids, expected, "{mode}/{kind}");
+            };
+
+            let mut real = start(linear_cfg(false, 0.0), base).await;
+            let id = format!("real-{mode}");
+            let last = real
+                .finish_request(&id, &(1..=17).collect::<Vec<_>>(), 2)
+                .await;
+            check(&last, &id, EngineCoreFinishReason::Length, "realistic");
+
+            let can_cfg = Config {
+                realistic: false,
+                output_tokens: 3,
+                ..test_config()
+            };
+            let mut canned = start(can_cfg, base + 1).await;
+            let id = format!("can-{mode}");
+            let last = canned
+                .finish_request(&id, &(1..=19).collect::<Vec<_>>(), 0)
+                .await;
+            check(&last, &id, EngineCoreFinishReason::Stop, "canned");
+
+            let scr_idx = base + 2;
+            let mut scripted = start(
+                Config {
+                    realistic: false,
+                    ..test_config()
+                },
+                scr_idx,
+            )
+            .await;
+            script::enqueue(
+                &format!("zmq:{scr_idx}"),
+                vec![
+                    scripted_answer(&[41, 42], None, 0, "stop"),
+                    scripted_answer(&[43], None, 0, "error"),
+                ],
+            )
+            .expect("script rank");
+            let id = format!("scr-{mode}");
+            let last = scripted
+                .finish_request(&id, &(1..=23).collect::<Vec<_>>(), 5)
+                .await;
+            check(&last, &id, EngineCoreFinishReason::Stop, "scripted");
+            let err_id = format!("scr-err-{mode}");
+            let last_err = scripted
+                .finish_request(&err_id, &(1..=31).collect::<Vec<_>>(), 6)
+                .await;
+            check(
+                &last_err,
+                &err_id,
+                EngineCoreFinishReason::Error,
+                "scripted-error",
+            );
+
+            let pf_cfg = Config {
+                realistic: false,
+                role: Some(Role::Prefill),
+                ..test_config()
+            };
+            let mut prefill = start(pf_cfg, base + 3).await;
+            let id = format!("pf-{mode}");
+            let last = prefill
+                .finish_request(&id, &(1..=29).collect::<Vec<_>>(), 1)
+                .await;
+            check(&last, &id, EngineCoreFinishReason::Stop, "prefill");
+        }
+    }
+
+    #[tokio::test]
+    async fn engine_decided_finishes_always_state_finished_requests_and_a_frontend_abort_stays_silent(
+    ) {
+        let check_b = |batch: &RawBatch, id: &str, want: EngineCoreFinishReason, tag: &str| {
+            assert_eq!(
+                (
+                    batch.outputs.len(),
+                    batch.outputs[0].request_id.as_str(),
+                    batch.outputs[0].finish_reason
+                ),
+                (1, id, Some(want)),
+                "{tag}"
+            );
+            assert_eq!(batch.finished_request_ids, [id], "{tag}");
+        };
+        for (mode, coord, ext_lb, base) in [
+            ("default", None, None, 4_413u32),
+            ("coordinator", Some("ipc://coord-out.sock"), None, 4_416),
+            (
+                "external-lb",
+                Some("ipc://coord-out.sock"),
+                Some(true),
+                4_419,
+            ),
+        ] {
+            let (mut stopping_rank, stopping_rx) =
+                RawRank::start_with_init(linear_cfg(false, 0.0), base, coord, ext_lb).await;
+            let stop_engine = within(find_rank_engine(&format!("zmq:{base}")), "engine").await;
+            stop_engine.pause();
+            within(
+                stopping_rank.add("hold", &(1..=13).collect::<Vec<_>>(), 3),
+                "hold",
+            )
+            .await;
+            wait_in_flight(&stop_engine, 1).await;
+            let _ = stopping_rank.stop.send(true);
+            within(stopping_rx, "stopping").await.expect("stopping ack");
+            let ref_id = format!("refused-{mode}");
+            within(
+                stopping_rank.add(&ref_id, &(1..=15).collect::<Vec<_>>(), 2),
+                "refused",
+            )
+            .await;
+            check_b(
+                &stopping_rank.recv_batch().await,
+                &ref_id,
+                EngineCoreFinishReason::Abort,
+                mode,
+            );
+            stop_engine.resume();
+            drop(stopping_rank);
+
+            let err_idx = base + 1;
+            let (mut err_rank, _) = RawRank::start_with_init(
+                Config {
+                    realistic: false,
+                    ..test_config()
+                },
+                err_idx,
+                coord,
+                ext_lb,
+            )
+            .await;
+            let bad = Answer::parse(
+                &serde_json::json!({"output_text": "needs tokenizer", "finish_reason": "stop"}),
+            )
+            .expect("script");
+            script::enqueue(
+                &format!("zmq:{err_idx}"),
+                vec![bad, scripted_answer(&[45], None, 0, "abort")],
+            )
+            .expect("rank");
+            let err_id = format!("err-{mode}");
+            within(
+                err_rank.add(&err_id, &(1..=21).collect::<Vec<_>>(), 4),
+                "err",
+            )
+            .await;
+            check_b(
+                &err_rank.recv_batch().await,
+                &err_id,
+                EngineCoreFinishReason::Error,
+                mode,
+            );
+            let scr_abort_id = format!("scr-abort-{mode}");
+            let scr_abort_batch = err_rank
+                .finish_request(&scr_abort_id, &(1..=23).collect::<Vec<_>>(), 7)
+                .await;
+            check_b(
+                &scr_abort_batch,
+                &scr_abort_id,
+                EngineCoreFinishReason::Abort,
+                mode,
+            );
+
+            let eng_idx = base + 2;
+            let (mut eng_rank, _) =
+                RawRank::start_with_init(linear_cfg(false, 0.0), eng_idx, coord, ext_lb).await;
+            let engine = within(find_rank_engine(&format!("zmq:{eng_idx}")), "eng").await;
+            engine.pause();
+            let ea_id = format!("eng-abort-{mode}");
+            within(eng_rank.add(&ea_id, &(1..=27).collect::<Vec<_>>(), 5), "ea").await;
+            wait_in_flight(&engine, 1).await;
+            engine.abort(ea_id.clone());
+            check_b(
+                &eng_rank.recv_batch().await,
+                &ea_id,
+                EngineCoreFinishReason::Abort,
+                mode,
+            );
+            wait_engine_idle(&engine).await;
+
+            let fe_id = format!("fe-abort-{mode}");
+            within(eng_rank.add(&fe_id, &(1..=31).collect::<Vec<_>>(), 6), "fe").await;
+            wait_in_flight(&engine, 1).await;
+            within(eng_rank.abort(&[&fe_id]), "abort").await;
+            wait_engine_idle(&engine).await;
+            engine.resume();
+            let sent_id = format!("fe-sent-{mode}");
+            let seen = within(
+                eng_rank.finish_sentinel(&sent_id, &(1..=37).collect::<Vec<_>>()),
+                "sent",
+            )
+            .await;
+            assert_only_id(&seen, &sent_id, mode);
+        }
+    }
+
+    #[tokio::test]
+    async fn bookkeeping_without_finished_requests_clears_open_and_engine_counts() {
+        for (index, step_ms, count, out_tokens, prompt_len, usage) in [
+            (4_422u32, 0u64, 8usize, 2u32, 11u32, 0.31f64),
+            (4_423, 5, 6, 3, 13, 0.43),
+        ] {
+            let cfg = Config {
+                realistic: false,
+                output_tokens: out_tokens,
+                zmq_step_ms: step_ms,
+                ..test_config()
+            };
+            let name = format!("zmq:{index}");
+            let mut rank = within(RawRank::start(cfg, index), "start canned").await;
+            stated_load::replace(&name, Some(serde_json::json!({"token_usage": usage})))
+                .expect("ok")
+                .expect("known");
+            let prompt: Vec<u32> = (1..=prompt_len).collect();
+            for n in 0..count {
+                let id = format!("canned-{index}-{n}");
+                let last = rank.finish_request(&id, &prompt, out_tokens).await;
+                assert!(last.finished_request_ids.is_empty(), "{id}");
+                assert_eq!(last.load.expect("load").num_running, 1, "{id}");
+            }
+        }
+
+        let real_idx = 4_424u32;
+        let real_name = format!("zmq:{real_idx}");
+        let mut real = within(
+            RawRank::start(linear_cfg(false, 0.0), real_idx),
+            "start real",
+        )
+        .await;
+        let engine = within(find_rank_engine(&real_name), "find real").await;
+        stated_load::replace(&real_name, Some(serde_json::json!({"token_usage": 0.67})))
+            .expect("ok")
+            .expect("known");
+        let prompt: Vec<u32> = (1..=19).collect();
+        let mut pending_ids: BTreeSet<String> = (0..3).map(|n| format!("conc-{n}")).collect();
+        for id in &pending_ids {
+            within(real.add(id, &prompt, 7), "add conc").await;
+        }
+        while !pending_ids.is_empty() {
+            let batch = real.recv_batch().await;
+            assert!(batch.finished_request_ids.is_empty());
+            for out in &batch.outputs {
+                if out.finished() {
+                    pending_ids.remove(out.request_id.as_str());
+                }
+            }
+        }
+        for n in 0..4 {
+            let last = real.finish_request(&format!("seq-{n}"), &prompt, 7).await;
+            assert!(last.finished_request_ids.is_empty());
+        }
+        wait_engine_idle(&engine).await;
+        let rest =
+            stated_stats(&real_name, Some(&engine), &OpenRequests::of(false)).expect("stats");
+        assert_eq!((rest.num_running_reqs, rest.num_waiting_reqs), (0, 0));
+    }
+
     #[test]
     fn writer_gate_drops_late_batches_after_frontend_abort_and_closes_open_requests() {
         let open = OpenRequests::of(true);
@@ -4508,7 +5265,12 @@ mod tests {
             .accept(
                 OutMsg::Forwarded {
                     seq: 1,
-                    message: terminal_batch(0, "late".into(), EngineCoreFinishReason::Length),
+                    message: terminal_batch(
+                        0,
+                        "late".into(),
+                        EngineCoreFinishReason::Length,
+                        false
+                    ),
                 },
                 None,
             )
@@ -4523,7 +5285,12 @@ mod tests {
             .accept(
                 OutMsg::Forwarded {
                     seq: 2,
-                    message: terminal_batch(0, "done".into(), EngineCoreFinishReason::Length),
+                    message: terminal_batch(
+                        0,
+                        "done".into(),
+                        EngineCoreFinishReason::Length,
+                        false
+                    ),
                 },
                 None,
             )
@@ -4532,7 +5299,7 @@ mod tests {
             .accept(
                 OutMsg::Forwarded {
                     seq: 2,
-                    message: terminal_batch(0, "done".into(), EngineCoreFinishReason::Abort),
+                    message: terminal_batch(0, "done".into(), EngineCoreFinishReason::Abort, true),
                 },
                 None,
             )
@@ -4559,7 +5326,7 @@ mod tests {
             gate.accept(
                 OutMsg::Forwarded {
                     seq: 3,
-                    message: terminal_batch(0, "retry".into(), EngineCoreFinishReason::Stop),
+                    message: terminal_batch(0, "retry".into(), EngineCoreFinishReason::Stop, false),
                 },
                 None,
             )
@@ -4581,7 +5348,7 @@ mod tests {
             .accept(
                 OutMsg::Forwarded {
                     seq: 4,
-                    message: terminal_batch(0, "retry".into(), EngineCoreFinishReason::Stop),
+                    message: terminal_batch(0, "retry".into(), EngineCoreFinishReason::Stop, false),
                 },
                 None,
             )
@@ -4610,7 +5377,12 @@ mod tests {
             .accept(
                 OutMsg::Forwarded {
                     seq: 1,
-                    message: terminal_batch(0, "pf-retry".into(), EngineCoreFinishReason::Stop),
+                    message: terminal_batch(
+                        0,
+                        "pf-retry".into(),
+                        EngineCoreFinishReason::Stop,
+                        false
+                    ),
                 },
                 None,
             )
@@ -4627,7 +5399,12 @@ mod tests {
             .accept(
                 OutMsg::Forwarded {
                     seq: 2,
-                    message: terminal_batch(0, "pf-retry".into(), EngineCoreFinishReason::Stop),
+                    message: terminal_batch(
+                        0,
+                        "pf-retry".into(),
+                        EngineCoreFinishReason::Stop,
+                        false
+                    ),
                 },
                 None,
             )
@@ -4636,7 +5413,12 @@ mod tests {
             .accept(
                 OutMsg::Forwarded {
                     seq: 1,
-                    message: terminal_batch(0, "pf-retry".into(), EngineCoreFinishReason::Stop),
+                    message: terminal_batch(
+                        0,
+                        "pf-retry".into(),
+                        EngineCoreFinishReason::Stop,
+                        false
+                    ),
                 },
                 None,
             )
@@ -4645,12 +5427,7 @@ mod tests {
         let (first, _) = stepped
             .take_step(&|msg| {
                 count_on_step.set(stepped_open.count());
-                if let Some(done) = msg
-                    .as_request_batch()
-                    .and_then(|b| b.finished_requests.as_ref())
-                {
-                    stepped_open.end(done);
-                }
+                state_out(msg, "zmq:stepped-pf-retry", None, &stepped_open, now);
             })
             .expect("retry produces one stepped terminal");
         let first_batch = first.as_request_batch().expect("request batch");
@@ -4688,7 +5465,7 @@ mod tests {
             ),
             (
                 1,
-                terminal_batch(0, "a".into(), EngineCoreFinishReason::Length),
+                terminal_batch(0, "a".into(), EngineCoreFinishReason::Length, false),
             ),
             (
                 2,
@@ -4700,7 +5477,7 @@ mod tests {
             ),
             (
                 2,
-                terminal_batch(0, "b".into(), EngineCoreFinishReason::Length),
+                terminal_batch(0, "b".into(), EngineCoreFinishReason::Length, false),
             ),
         ];
         for (seq, message) in queued {
@@ -4765,7 +5542,7 @@ mod tests {
             .accept(
                 OutMsg::Forwarded {
                     seq: 10,
-                    message: terminal_batch(0, "u".into(), EngineCoreFinishReason::Length),
+                    message: terminal_batch(0, "u".into(), EngineCoreFinishReason::Length, false),
                 },
                 None,
             )
@@ -4783,6 +5560,97 @@ mod tests {
                 None,
             )
             .is_none());
+    }
+
+    #[test]
+    fn writer_gate_and_state_out_retire_without_finished_requests_field() {
+        let now = Instant::now();
+        let fwd = |seq, message| OutMsg::Forwarded { seq, message };
+        let no_set = |id: &str, tok: u32| {
+            token_batch(
+                0,
+                id.into(),
+                vec![tok],
+                Some(EngineCoreFinishReason::Stop),
+                false,
+                None,
+                None,
+                None,
+            )
+        };
+        let tok =
+            |id: &str, t: u32| EngineCoreOutputs::RequestBatch(batch(id, vec![t], None, None));
+
+        let stepped_open = OpenRequests::of(true);
+        let (step_tx, step_rx) = mpsc::unbounded_channel();
+        let mut stepped = OutputGate::new(
+            step_rx,
+            Some(Duration::from_millis(15)),
+            stepped_open.clone(),
+        );
+        let _ = step_tx.send(Control::Admit {
+            seq: 101,
+            request_id: "step-no-set".into(),
+            lands: Some(now),
+        });
+        assert!(stepped
+            .accept(fwd(101, tok("step-no-set", 11)), None)
+            .is_none());
+        assert!(stepped
+            .accept(fwd(101, no_set("step-no-set", 22)), None)
+            .is_none());
+        let go_step =
+            |msg: &mut EngineCoreOutputs| state_out(msg, "zmq:gate-step", None, &stepped_open, now);
+        assert!(stepped.take_step(&go_step).is_some());
+        assert_eq!((stepped_open.count(), stepped.live.is_live(101)), (1, true));
+        let (last, _) = stepped.take_step(&go_step).expect("terminal step");
+        assert_eq!(
+            last.as_request_batch().expect("batch").finished_requests,
+            None
+        );
+        assert!(stepped.live.by_seq.is_empty() && stepped.live.by_id.is_empty());
+        assert_eq!(stepped_open.count(), 0);
+        assert!(stepped
+            .accept(fwd(101, tok("step-no-set", 33)), None)
+            .is_none());
+
+        let direct_open = OpenRequests::of(true);
+        let (dir_tx, dir_rx) = mpsc::unbounded_channel();
+        let mut unstepped = OutputGate::new(dir_rx, None, direct_open.clone());
+        let _ = dir_tx.send(Control::Admit {
+            seq: 202,
+            request_id: "direct-no-set".into(),
+            lands: Some(now),
+        });
+        let mut out = unstepped
+            .accept(fwd(202, no_set("direct-no-set", 44)), None)
+            .expect("terminal");
+        state_out(&mut out, "zmq:gate-direct", None, &direct_open, now);
+        assert_eq!(
+            out.as_request_batch().expect("batch").finished_requests,
+            None
+        );
+        assert!(unstepped.live.by_seq.is_empty() && unstepped.live.by_id.is_empty());
+        assert_eq!(direct_open.count(), 0);
+
+        let _ = step_tx.send(Control::Admit {
+            seq: 303,
+            request_id: "ack-only".into(),
+            lands: Some(now),
+        });
+        let ack_msg = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+            engine_index: 0,
+            finished_requests: Some(BTreeSet::from(["ack-only".into()])),
+            ..Default::default()
+        });
+        assert!(stepped.accept(fwd(303, ack_msg), None).is_none());
+        let (ack, _) = stepped.take_step(&go_step).expect("ack step");
+        assert_eq!(
+            ack.as_request_batch().expect("batch").finished_requests,
+            Some(BTreeSet::from(["ack-only".into()]))
+        );
+        assert!(stepped.live.by_seq.is_empty() && stepped.live.by_id.is_empty());
+        assert_eq!(stepped_open.count(), 0);
     }
 
     #[test]
@@ -4946,7 +5814,12 @@ mod tests {
                 .expect("an answer in ten seconds")
                 .expect("the output loop runs")
                 .expect("a batch");
-            assert_eq!(batch.finished_request_ids.len(), 1, "the one answer");
+            assert_eq!(batch.outputs.len(), 1, "the one answer");
+            assert!(batch.outputs[0].finished(), "the one answer finished");
+            assert!(
+                batch.finished_request_ids.is_empty(),
+                "no coordinator in handshake"
+            );
             let load = batch.load.expect("the answer states the rank's load");
             assert_eq!(
                 (load.num_running, load.kv_cache_usage),
@@ -5752,6 +6625,123 @@ mod tests {
                 "{name} after the second prompt"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn stepped_lockstep_group_completes_waves_without_finished_requests() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+        let start = 4_425u32;
+        let cfg = Arc::new(Config {
+            zmq_count: 3,
+            zmq_start_index: start,
+            zmq_step_ms: 10,
+            zmq_lockstep: true,
+            ..linear_cfg(false, 0.0)
+        });
+        let (stop, tasks) = spawn_ranks(cfg, &ep("hs.sock"), &[start, start + 1, start + 2]);
+        let transport = connect_handshake(
+            &ep("hs.sock"),
+            3,
+            &ep("in.sock"),
+            &ep("out.sock"),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("frontend handshake");
+        let client = EngineCoreClient::new(transport);
+        let wait_parks = |name: String, min: u64| async move {
+            within(
+                async {
+                    loop {
+                        if let Some(p) = rank_output_counts(&name)
+                            .map(|c| c.waves().0)
+                            .filter(|&p| p >= min)
+                        {
+                            return p;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                },
+                &name,
+            )
+            .await
+        };
+
+        let run_one = |id: &'static str, rank: u32, max_tokens: u32| {
+            let client = &client;
+            async move {
+                let req = EngineCoreRequest {
+                    request_id: id.into(),
+                    prompt_token_ids: Some((1..=max_tokens + 2).collect()),
+                    sampling_params: Some(EngineCoreSamplingParams {
+                        max_tokens,
+                        ..Default::default()
+                    }),
+                    data_parallel_rank: Some(rank),
+                    ..Default::default()
+                };
+                let mut stream = within(client.submit(req), id).await.expect("submit");
+                within(
+                    async {
+                        let mut tokens = 0usize;
+                        while let Some(item) = stream.next().await {
+                            let out = item.expect("output ok");
+                            tokens += out.new_token_ids.len();
+                            if out.finished() {
+                                return tokens;
+                            }
+                        }
+                        panic!("{id}: ended without terminal");
+                    },
+                    id,
+                )
+                .await
+            }
+        };
+
+        let sync_wave = || async {
+            for i in start..start + 3 {
+                within(
+                    client.call_utility(
+                        &EngineId::from_engine_index(i),
+                        "reset_prefix_cache",
+                        Vec::new(),
+                        Duration::from_secs(5),
+                    ),
+                    "utility barrier",
+                )
+                .await
+                .expect("utility reply arrives after WaveComplete");
+            }
+        };
+
+        assert_eq!(run_one("wave1-a", start, 2).await, 2);
+        for i in start..start + 3 {
+            assert_eq!(at_rest(&format!("zmq:{i}"), 1).await, (1, 1, 2));
+        }
+        sync_wave().await;
+        assert_eq!(run_one("wave2-b", start + 1, 3).await, 3);
+        for i in start..start + 3 {
+            assert_eq!(at_rest(&format!("zmq:{i}"), 2).await, (2, 2, 4));
+        }
+        sync_wave().await;
+        let (t1, t2) = tokio::join!(
+            run_one("wave3-a", start, 5),
+            run_one("wave3-b", start + 2, 6)
+        );
+        assert_eq!((t1, t2), (5, 6));
+        let mut p3 = Vec::new();
+        for i in start..start + 3 {
+            let name = format!("zmq:{i}");
+            p3.push((name.clone(), wait_parks(name, 3).await));
+        }
+        assert_eq!(run_one("wave4-c", start + 2, 7).await, 7);
+        for (name, after_3) in p3 {
+            wait_parks(name, after_3 + 1).await;
+        }
+        let _ = stop.send(true);
+        tasks.iter().for_each(tokio::task::JoinHandle::abort);
     }
 
     #[tokio::test]
