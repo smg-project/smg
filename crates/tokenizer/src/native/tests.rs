@@ -3129,19 +3129,20 @@ fn fast_added_bounds_speculative_work_on_interleaved_long_candidates() {
     );
 
     // 4. Budget exhaustion right before a valid token must resume at `start`, never `start + 1`.
+    // With `HANDOVER_WORK_FLOOR = 32`, eight 4-byte misses at 0..=7 exhaust the 32-byte budget
+    // right before `aaab` at 8..12.
     let edge_tokens = vec![Added::plain("aaab".into(), 1)];
     let edge_added = AddedTokens::build(&edge_tokens).unwrap().unwrap();
     let edge_fast = edge_added.fast.as_ref().unwrap();
-    // 32 bytes -> budget = 16; four 4-byte misses at 0..=3 exhaust it right before `aaab` at 4..8.
-    let edge_input = format!("aaaaaaab{}", "z".repeat(24));
+    let edge_input = "aaaaaaaaaaab";
     let mut edge_state = FastState::default();
-    assert_eq!(edge_fast.next_match(&edge_input, &mut edge_state), None);
+    assert_eq!(edge_fast.next_match(edge_input, &mut edge_state), None);
     assert!(edge_state.handed_over);
-    assert_eq!(edge_state.at, 4);
-    assert_eq!(edge_state.failed_work_bytes, 16);
+    assert_eq!(edge_state.at, 8);
+    assert_eq!(edge_state.failed_work_bytes, 32);
     assert_eq!(
-        edge_added.matches(&edge_input).collect::<Vec<_>>(),
-        vec![(4..8, 0)]
+        edge_added.matches(edge_input).collect::<Vec<_>>(),
+        vec![(8..12, 0)]
     );
     assert_eq!(
         edge_added.matches("aaaaaaab").collect::<Vec<_>>(),
@@ -3257,6 +3258,47 @@ fn fast_added_bounds_collision_probe_comparisons() {
         assert_eq!(got.len(), reps);
         assert_eq!(got, want);
     }
+
+    // Short-text floor: a genuine 14-byte tag behind an occupied unequal-length slot stays on the
+    // fast path without handing over (kills removing `HANDOVER_WORK_FLOOR`).
+    let tag = "<|end_of_msg|>";
+    let tag_home = FxBuildHasher.hash_one(tag.as_bytes()) as usize & 3;
+    let collider = (0u64..10_000)
+        .map(|i| format!("<c{i:02}>"))
+        .find(|cand| (FxBuildHasher.hash_one(cand.as_bytes()) as usize & 3) == tag_home)
+        .expect("unequal-length slot collider");
+    let tag_tokens = vec![Added::plain(collider, 1), Added::plain(tag.into(), 2)];
+    let tag_added = AddedTokens::build(&tag_tokens).unwrap().unwrap();
+    let tag_fast = tag_added.fast.as_ref().unwrap();
+    let mut tag_state = FastState::default();
+    assert_eq!(tag_fast.next_match(tag, &mut tag_state), Some((0..14, 1)));
+    assert!(
+        !tag_state.handed_over,
+        "floor must keep collided short tag on fast scan"
+    );
+
+    // Short hostile text still hands over at the 32-byte floor (kills raising floor to 1 MB).
+    let (short_tokens, short_absent) = build_colliding_cluster(16, 12);
+    let short_added = AddedTokens::build(&short_tokens).unwrap().unwrap();
+    let short_fast = short_added.fast.as_ref().unwrap();
+    let short_hostile = format!("{short_absent}ab").repeat(3);
+    assert!(short_hostile.len() < 64);
+    let mut short_state = FastState::default();
+    while short_fast
+        .next_match(&short_hostile, &mut short_state)
+        .is_some()
+    {}
+    assert!(
+        short_state.handed_over,
+        "short hostile text must still hand over"
+    );
+    assert!(short_state.failed_work_bytes <= 32);
+    assert_eq!(
+        short_added.matches(&short_hostile).collect::<Vec<_>>(),
+        short_added
+            .matches_automaton_from(&short_hostile, 0)
+            .collect::<Vec<_>>()
+    );
 }
 
 #[test]
