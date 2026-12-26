@@ -72,7 +72,7 @@
       "documented": "The Create chat completion page and published OpenAPI schema declare max_completion_tokens and max_tokens as optional integer-or-null parameters with no minimum bound.",
       "kind": "by_design",
       "source": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
-      "reason": "Refused by design via #[validate(range(min = 1))] on ChatCompletionRequest.max_tokens and max_completion_tokens in crates/protocols/src/chat.rs (the shared positive output-token floor across Chat and Responses).",
+      "reason": "Refused by design via check_range in ChatCompletionRequest::validate_fields (schema #[schemars(range(min = 1))] on max_tokens and max_completion_tokens) in crates/protocols/src/chat.rs (the shared positive output-token floor across Chat and Responses).",
       "case_ids": [
         "request_max_completion_tokens_zero_refused",
         "request_max_tokens_zero_refused"
