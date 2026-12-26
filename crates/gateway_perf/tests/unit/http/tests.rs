@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeMap,
+    io::ErrorKind,
     net::TcpListener,
     sync::{Arc, Mutex},
     thread,
@@ -133,19 +134,36 @@ fn get_post_and_delete_round_trip_with_content_length_and_chunked_bodies() {
     }
 }
 
+fn close_listener(listener: TcpListener) {
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    // A child forked by another test holds a copy until its exec; wait until the port refuses.
+    let err = (0..10_000)
+        .find_map(|_| match TcpStream::connect(addr) {
+            Ok(_) => {
+                thread::sleep(Duration::from_millis(1));
+                None
+            }
+            Err(err) => Some(err),
+        })
+        .expect("listener port did not refuse within 10s");
+    assert_eq!(err.kind(), ErrorKind::ConnectionRefused, "{err}");
+}
+
 #[test]
 fn a_closed_port_is_an_error_not_a_hang() {
-    // Hold the port on a connected non-listening socket so nothing else can bind it.
+    // Keep both streams so the bound port stays reserved without anything listening on it.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let peer = listener.accept().unwrap();
-    let port = client.local_addr().unwrap().port();
+    let port = listener.local_addr().unwrap().port();
+    let client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let (peer, _) = listener.accept().unwrap();
+    close_listener(listener);
     let err = get(
         &format!("http://127.0.0.1:{port}/x"),
         Duration::from_millis(500),
     )
     .unwrap_err();
-    drop((client, peer, listener));
+    drop((client, peer));
     assert!(err.to_string().contains("connecting"), "{err:#}");
 }
 

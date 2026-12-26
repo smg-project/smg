@@ -11,11 +11,17 @@ const TEST_PORT_FIRST: u16 = 30000;
 const TEST_PORT_LAST: u16 = 64000;
 
 fn bind_test_port() -> (TcpListener, u16) {
-    let holder = (TEST_PORT_FIRST..=TEST_PORT_LAST - 1000)
-        .find_map(|port| TcpListener::bind(("127.0.0.1", port)).ok())
-        .unwrap();
-    let port = holder.local_addr().unwrap().port();
-    (holder, port)
+    for port in TEST_PORT_FIRST..=TEST_PORT_LAST - 1000 {
+        match TcpListener::bind(("127.0.0.1", port)) {
+            Ok(holder) => return (holder, port),
+            Err(err) if err.kind() == io::ErrorKind::AddrInUse => continue,
+            Err(err) => panic!("binding test port 127.0.0.1:{port}: {err}"),
+        }
+    }
+    panic!(
+        "no free test port in {TEST_PORT_FIRST}-{}",
+        TEST_PORT_LAST - 1000
+    );
 }
 
 #[test]
