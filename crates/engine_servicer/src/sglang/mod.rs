@@ -409,7 +409,8 @@ impl SglangServicerServer {
             })
             .max_decoding_message_size(usize::MAX)
             .max_encoding_message_size(usize::MAX),
-        );
+        )
+        .add_service(crate::realtime::unsupported_server("sglang", "SGLang"));
         let mut metadata = None;
         if let Some(config) = managed_config {
             let native_state = Arc::downgrade(&state);
