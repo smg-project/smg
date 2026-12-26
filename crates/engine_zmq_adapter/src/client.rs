@@ -3064,7 +3064,6 @@ mod tests {
         let client = client.unwrap();
         let mut rank0 = rank0.unwrap();
         let _rank1 = rank1.unwrap();
-        client.note_engine_ranks_are_replicas();
 
         let binding = managed::InputBinding {
             prefill_rid: "prefill-mixed".into(),
@@ -3072,7 +3071,7 @@ mod tests {
             bootstrap: Some(managed::Bootstrap {
                 host: "prefill".into(),
                 port: 8998,
-                room: 6, // 6 % 2 == 0 -> routes to rank 0, which advertised b64
+                room: 6,
             }),
             layout_contract: smg_grpc_client::sglang_managed::LAYOUT.into(),
             processor_contract: "qwen3".into(),
@@ -3089,9 +3088,12 @@ mod tests {
         };
         let raw_wire = manifest.encode_to_vec();
 
+        let mut req = managed_decode_request();
+        // Pin to rank 0 (which declares b64) while rank 1 omits it: hex fallback still applies.
+        req.data_parallel_rank = Some(0);
         let _stream = client
             .generate_sglang_managed(
-                managed_decode_request(),
+                req,
                 &binding,
                 None,
                 Some(ManagedDecodeInput::new(ids, raw_wire.clone())),
