@@ -1564,3 +1564,125 @@ async fn the_reads_of_a_worker_show_an_address_that_is_not_plain_in_the_log_form
         "the refusal of a PUT with another address names neither: {put}"
     );
 }
+
+#[tokio::test]
+async fn late_patch_during_parked_create_worker_still_blocks_duplicate_post_and_allows_delete() {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+
+    use crate::workflow::WorkflowEngines;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let router_config = RouterConfig::default();
+    let context = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
+    assert!(context
+        .workflow_engines
+        .set(WorkflowEngines::new(&router_config))
+        .is_ok());
+    let queue = JobQueue::new(
+        JobQueueConfig {
+            queue_capacity: 2,
+            max_concurrent_jobs: 0,
+        },
+        Arc::downgrade(&context),
+    );
+    assert!(context.worker_job_queue.set(Arc::clone(&queue)).is_ok());
+
+    // Occupy the dispatcher's semaphore wait so rx stops draining and reserve_slot fills capacity.
+    queue
+        .submit(registration("http://dispatcher-blocker:8000"))
+        .await
+        .expect("blocker submits");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while queue.get_load_info().0 > 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "dispatcher did not pull blocker from channel"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    let held = Arc::new(std::sync::OnceLock::new());
+    assert!(held.set(Arc::clone(&queue)).is_ok());
+    let service = WorkerService::new(Arc::clone(&registry), held, router_config);
+
+    let url = "grpc://10.0.0.52:8000";
+    register_worker(&registry, url, Some("m"));
+    let old_id = registry.get_id_by_url(url).expect("live worker id");
+
+    let slot1 = QueueTest::reserve_slot(&queue)
+        .await
+        .expect("slot 1 reserved");
+    let slot2 = QueueTest::reserve_slot(&queue)
+        .await
+        .expect("slot 2 reserved");
+
+    let patch_body: WorkerUpdateRequest =
+        serde_json::from_value(json!({"priority": 2})).expect("valid patch");
+    let mut patch = Box::pin(service.update_worker(old_id.as_str(), patch_body));
+    assert!(
+        poll_fn(|cx| Poll::Ready(patch.as_mut().poll(cx)))
+            .await
+            .is_pending(),
+        "PATCH parks while queue is full"
+    );
+
+    assert!(registry.remove(&old_id).is_some());
+
+    let mut first_post = Box::pin(service.create_worker(worker_spec(url)));
+    assert!(
+        poll_fn(|cx| Poll::Ready(first_post.as_mut().poll(cx)))
+            .await
+            .is_pending(),
+        "first POST parks while queue is full"
+    );
+    let first_id = registry
+        .get_id_by_url_or_reservation(url)
+        .expect("first POST reserved an id");
+
+    drop(slot1);
+    patch.await.expect("late PATCH admits once slot 1 opens");
+
+    let mut second_post = Box::pin(service.create_worker(worker_spec(url)));
+    let second_polled = poll_fn(|cx| Poll::Ready(second_post.as_mut().poll(cx))).await;
+    assert!(
+        matches!(
+            &second_polled,
+            Poll::Ready(Err(WorkerServiceError::CreateInProgress {
+                worker_id: Some(ref id),
+                ..
+            })) if *id == first_id
+        ),
+        "second POST must be refused as CreateInProgress even after late PATCH, got {second_polled:?}"
+    );
+
+    // The URL's status entry is the PATCH's now: a DELETE still finds the parked registration.
+    service
+        .delete_worker(first_id.as_str())
+        .await
+        .expect("DELETE of the parked id is accepted");
+    assert!(
+        QueueTest::state(&queue)
+            .cancelled_before_start
+            .contains(&first_id),
+        "a DELETE must mark the parked POST's id after a late PATCH took its status entry"
+    );
+
+    drop(slot2);
+    let created = first_post
+        .await
+        .expect("first POST succeeds once slot 2 opens");
+    assert_eq!(created.worker_id, first_id);
+    assert!(
+        queue.has_registration_in_flight(url),
+        "queued POST must retain active_registrations"
+    );
+    assert!(
+        QueueTest::state(&queue)
+            .cancelled_before_start
+            .contains(&first_id),
+        "queued POST must retain the DELETE cancel mark"
+    );
+}
