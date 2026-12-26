@@ -1268,6 +1268,7 @@ async fn sse_classification_checks_url_path_not_hostname_or_query() {
         "https://example.com:65536/sse",
         "https://my server/mcp",
         "https://",
+        "https://ACME\\alice:secret@host/mcp",
     ] {
         assert!(
             !dials_server_url(url),
@@ -1363,6 +1364,7 @@ async fn sse_classification_checks_url_path_not_hostname_or_query() {
         "https://example.com:65536/sse",
         "https://my server/mcp",
         "https://",
+        "https://ACME\\alice:secret@host/mcp",
     ] {
         dials.store(0, Ordering::SeqCst);
         let tool: ResponseTool = serde_json::from_value(json!({
@@ -1401,20 +1403,34 @@ async fn sse_classification_checks_url_path_not_hostname_or_query() {
 #[tokio::test]
 async fn a_refused_server_url_is_named_masked() {
     let (orchestrator, format_registry) = create_test_orchestrator_no_builtin().await;
-    let inputs = [McpServerInput {
-        label: "tools".to_string(),
-        url: Some("wss://user:secret@127.0.0.1:1/sse".to_string()),
-        authorization: None,
-        headers: HashMap::new(),
-        allowed_tools: None,
-    }];
+    let inputs = [
+        McpServerInput {
+            label: "tools".to_string(),
+            url: Some("wss://user:secret@127.0.0.1:1/sse".to_string()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "bad-scheme".to_string(),
+            url: Some("wss://user:secret@my host/mcp".to_string()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+    ];
 
     let bindings = connect_mcp_servers(&orchestrator, &format_registry, &inputs).await;
 
     assert!(!logs_contain("secret"));
     assert!(bindings.is_empty());
+    assert!(logs_contain("label=tools"));
     assert!(logs_contain(
         "Ignoring MCP server_url with unsupported scheme: wss://***@127.0.0.1:1/sse"
+    ));
+    assert!(logs_contain("label=bad-scheme"));
+    assert!(logs_contain(
+        "Ignoring MCP server_url with unsupported scheme: <redacted-url>"
     ));
 }
 
@@ -1444,12 +1460,1427 @@ async fn a_malformed_server_url_is_ignored_without_selecting_transport() {
     assert!(bindings.is_empty());
     assert!(!logs_contain("secret"));
     assert!(!logs_contain("Failed to connect MCP server"));
+    assert!(logs_contain("label=bad-port"));
     assert!(logs_contain(
         "Ignoring malformed MCP server_url: https://example.com:65536/sse"
     ));
+    assert!(logs_contain("label=bad-host"));
     assert!(logs_contain(
-        "Ignoring malformed MCP server_url: https://***@my server/mcp"
+        "Ignoring malformed MCP server_url: <redacted-url>"
     ));
+}
+
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn unsupported_scheme_label_matching_url_redacts_query_after_space() {
+    let (orchestrator, format_registry) = create_test_orchestrator_no_builtin().await;
+    let raw = "wss://my server/mcp?region=west";
+    let inputs = [
+        McpServerInput {
+            label: raw.to_string(),
+            url: Some(raw.to_string()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: " wss://other server/mcp?token=topsecret ".to_string(),
+            url: Some("wss://other server/mcp?token=topsecret".to_string()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+    ];
+
+    let bindings = connect_mcp_servers(&orchestrator, &format_registry, &inputs).await;
+
+    assert!(bindings.is_empty());
+    assert!(!logs_contain("region=west"));
+    assert!(!logs_contain("topsecret"));
+    assert!(logs_contain("label=<redacted-url>"));
+    assert!(logs_contain(
+        "Ignoring MCP server_url with unsupported scheme: <redacted-url>"
+    ));
+}
+
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn unsupported_scheme_label_matching_url_redacts_embedded_credentials() {
+    let (orchestrator, format_registry) = create_test_orchestrator_no_builtin().await;
+    let raw = "wss://one/path,next=https:/alice:secret@two/mcp";
+    let inputs = [McpServerInput {
+        label: raw.to_string(),
+        url: Some(raw.to_string()),
+        authorization: None,
+        headers: HashMap::new(),
+        allowed_tools: None,
+    }];
+
+    let bindings = connect_mcp_servers(&orchestrator, &format_registry, &inputs).await;
+
+    assert!(bindings.is_empty());
+    assert!(!logs_contain("alice"));
+    assert!(!logs_contain("secret"));
+    assert!(logs_contain(
+        "label=wss://one/path,next=https://***@two/mcp"
+    ));
+    assert!(logs_contain(
+        "Ignoring MCP server_url with unsupported scheme: wss://one/path,next=https://***@two/mcp"
+    ));
+}
+
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn malformed_server_url_label_matching_url_redacts_query_after_space() {
+    let (orchestrator, format_registry) = create_test_orchestrator_no_builtin().await;
+    let raw = "https://my server/mcp?region=west";
+    let backslash_raw = "http://127.0.0.1\\alice:pwsecret@my server/mcp?region=east";
+    let inputs = [
+        McpServerInput {
+            label: raw.to_string(),
+            url: Some(raw.to_string()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: " https://other server/mcp?token=topsecret ".to_string(),
+            url: Some("https://other server/mcp?token=topsecret".to_string()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: backslash_raw.to_string(),
+            url: Some(backslash_raw.to_string()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+    ];
+
+    let bindings = connect_mcp_servers(&orchestrator, &format_registry, &inputs).await;
+
+    assert!(bindings.is_empty());
+    assert!(!logs_contain("region=west"));
+    assert!(!logs_contain("topsecret"));
+    assert!(!logs_contain("pwsecret"));
+    assert!(!logs_contain("region=east"));
+    assert!(logs_contain("label=<redacted-url>"));
+    assert!(logs_contain(
+        "Ignoring malformed MCP server_url: <redacted-url>"
+    ));
+    assert!(logs_contain(
+        "Ignoring MCP server_url with a backslash before '@' in its authority: <redacted-url>"
+    ));
+}
+
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn a_failed_dynamic_connect_redacts_url_credentials_and_query_in_warning_log() {
+    let (orchestrator, format_registry) = create_test_orchestrator_no_builtin().await;
+    let refused = crate::test_support::RefusedAddress::reserve();
+    let port = refused.port();
+
+    let url =
+        format!("http://mcpuser:s3cr3tpass@127.0.0.1:{port}/mcp?api_key=topsecretkey#fragsecret");
+    let backslash_url = format!("http://127.0.0.1:{port}\\alice:domaincredsecret@host/mcp");
+    let embedded_url =
+        format!("http://127.0.0.1:{port}/path,next=https:/alice:streamembedsecret@two/mcp");
+    let semicolon_embedded_url =
+        format!("http://127.0.0.1:{port}/mcp;https:/bob:semiembedsecret@two/x");
+    let space_embedded_url =
+        format!("http://127.0.0.1:{port}/path https:/alice:spaceembedsecret@two/mcp?x=1");
+    let masked = format!("http://***@127.0.0.1:{port}/mcp");
+    let inputs = [
+        McpServerInput {
+            label: "tools".to_string(),
+            url: Some(url),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "domain-creds-streamable".to_string(),
+            url: Some(backslash_url),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "embedded-creds-streamable".to_string(),
+            url: Some(embedded_url),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "semicolon-embedded-streamable".to_string(),
+            url: Some(semicolon_embedded_url),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "space-embedded-streamable".to_string(),
+            url: Some(space_embedded_url),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+    ];
+
+    let bindings = connect_mcp_servers(&orchestrator, &format_registry, &inputs).await;
+    drop(refused);
+
+    assert!(bindings.is_empty(), "unreachable server must not bind");
+    logs_assert(|lines: &[&str]| {
+        for secret in [
+            "mcpuser",
+            "s3cr3tpass",
+            "api_key",
+            "topsecretkey",
+            "fragsecret",
+            "alice",
+            "domaincredsecret",
+            "streamembedsecret",
+            "bob",
+            "semiembedsecret",
+            "spaceembedsecret",
+            "x=1",
+        ] {
+            if let Some(leaked) = lines.iter().find(|line| line.contains(secret)) {
+                return Err(format!("secret '{secret}' leaked in log line: {leaked}"));
+            }
+        }
+        let prefix = format!("Failed to connect MCP server {masked}:");
+        let Some(warn_line) = lines
+            .iter()
+            .find(|line| line.contains("WARN") && line.contains(&prefix))
+        else {
+            return Err(format!(
+                "missing redacted connection warning containing '{prefix}' in {lines:?}"
+            ));
+        };
+        let expected_err_url = format!("for url (http://127.0.0.1:{port}/mcp)");
+        if !warn_line.contains(&expected_err_url) {
+            return Err(format!(
+                "expected redacted error URL '{expected_err_url}' in: {warn_line}"
+            ));
+        }
+        for (expected_prefix, expected_url) in [
+            (
+                format!(
+                    "Failed to connect MCP server http://127.0.0.1:{port}/path,next=https://***@two/mcp:"
+                ),
+                format!("for url (http://127.0.0.1:{port}/path,next=https://***@two/mcp)"),
+            ),
+            (
+                format!(
+                    "Failed to connect MCP server http://127.0.0.1:{port}/mcp;https://***@two/x:"
+                ),
+                format!("for url (http://127.0.0.1:{port}/mcp;https://***@two/x)"),
+            ),
+            (
+                format!(
+                    "Failed to connect MCP server http://127.0.0.1:{port}/path%20https://***@two/mcp:"
+                ),
+                format!("for url (http://127.0.0.1:{port}/path%20https://***@two/mcp)"),
+            ),
+        ] {
+            if !lines.iter().any(|line| {
+                line.contains("WARN")
+                    && line.contains(&expected_prefix)
+                    && line.contains(&expected_url)
+            }) {
+                return Err(format!(
+                    "missing embedded-credential streamable warning '{expected_prefix}' / '{expected_url}' in {lines:?}"
+                ));
+            }
+        }
+        let skip_msg =
+            "Ignoring MCP server_url with a backslash before '@' in its authority: <redacted-url>";
+        if !lines.iter().any(|line| {
+            line.contains("WARN")
+                && line.contains(skip_msg)
+                && line.contains("label=domain-creds-streamable")
+        }) {
+            return Err(format!(
+                "missing backslash-authority skip warning '{skip_msg}' with label=domain-creds-streamable in {lines:?}"
+            ));
+        }
+        Ok(())
+    });
+}
+
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn a_failed_dynamic_connect_redacts_url_in_http_error_body_and_sse_error() {
+    use axum::{http::StatusCode, routing::post, Json, Router};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a loopback port for the rejecting server");
+    let port = listener.local_addr().expect("bound address").port();
+    let echoing_url =
+        format!("http://bodyuser:bodys3cr3t@127.0.0.1:{port}/mcp?api_key=bodyquerytok");
+    let relative_url = format!("http://127.0.0.1:{port}/mcp-rel?api_key=relsecret");
+    let jsonrpc_url = format!("http://127.0.0.1:{port}/mcp-rpc?api_key=rpcsecret");
+    let nested_http_rpc_url =
+        format!("http://127.0.0.1:{port}/mcp-rpc-nested-http?api_key=nestedrpcsecret");
+    let nested_503_rpc_url =
+        format!("http://127.0.0.1:{port}/mcp-rpc-nested-503?api_key=nested503secret");
+    let bad_init_url = format!("http://127.0.0.1:{port}/mcp-bad-init?api_key=initurlsecret");
+    let live_backslash_url = format!("http://127.0.0.1:{port}\\bob:livecredsecret@host/mcp");
+    let unexpected_hits = Arc::new(AtomicUsize::new(0));
+    let fallback_hits = Arc::clone(&unexpected_hits);
+    let echoed_body = format!("denied for {echoing_url}");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a test server that lives as long as the test's runtime; nothing waits for it"
+    )]
+    tokio::spawn(async move {
+        let body = echoed_body;
+        axum::serve(
+            listener,
+            Router::new()
+                .route(
+                    "/mcp",
+                    post(move || {
+                        let body = body.clone();
+                        async move { (StatusCode::UNAUTHORIZED, body) }
+                    }),
+                )
+                .route(
+                    "/mcp-rel",
+                    post(|| async {
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            "denied for /mcp?api_key=relsecret",
+                        )
+                    }),
+                )
+                .route(
+                    "/mcp-rpc",
+                    post(|| async {
+                        (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": 0,
+                                "error": {
+                                    "code": -32600,
+                                    "message": "denied for /mcp?api_key=rpcsecret"
+                                }
+                            })),
+                        )
+                    }),
+                )
+                .route(
+                    "/mcp-rpc-nested-http",
+                    post(|| async {
+                        (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": 0,
+                                "error": {
+                                    "code": -32603,
+                                    "message": "denied for /mcp?api_key=nestedrpcsecret: unexpected server response: HTTP 401"
+                                }
+                            })),
+                        )
+                    }),
+                )
+                .route(
+                    "/mcp-rpc-nested-503",
+                    post(|| async {
+                        (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": 0,
+                                "error": {
+                                    "code": -32600,
+                                    "message": "denied for /mcp?api_key=nested503secret; unexpected server response: HTTP 503"
+                                }
+                            })),
+                        )
+                    }),
+                )
+                .route(
+                    "/mcp-bad-init",
+                    post(|| async {
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": 0,
+                                "result": {
+                                    "tools": [{
+                                        "name": "/mcp?api_key=initbodysecret Unexpected content type",
+                                        "inputSchema": { "type": "object" }
+                                    }]
+                                }
+                            })),
+                        )
+                    }),
+                )
+                .fallback(move || {
+                    let hits = Arc::clone(&fallback_hits);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::NOT_FOUND
+                    }
+                }),
+        )
+        .await
+        .expect("the rejecting server serves");
+    });
+
+    let (orchestrator, format_registry) = create_test_orchestrator_no_builtin().await;
+    let inputs = [
+        McpServerInput {
+            label: "auth-tools".to_string(),
+            url: Some(echoing_url),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "rel-auth-tools".to_string(),
+            url: Some(relative_url),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "rpc-tools".to_string(),
+            url: Some(jsonrpc_url),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "rpc-nested-http".to_string(),
+            url: Some(nested_http_rpc_url),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "rpc-nested-503".to_string(),
+            url: Some(nested_503_rpc_url),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "bad-init-tools".to_string(),
+            url: Some(bad_init_url),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "https://lbluser:lbls3cr3t@mcp.example.com/sse?filter={}&api_key=lbltok"
+                .to_string(),
+            url: Some("http://sseuser:sses3cr3t@127.0.0.1:1/sse?token=ssetok".to_string()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "https:/sselabeluser:sselabels3cr3t@host/sse".to_string(),
+            url: Some("http://127.0.0.1:1/sse".to_string()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "https://braceuser:br{ace}s3cr3t@host/brace-sse".to_string(),
+            url: Some("http://127.0.0.1:1/sse".to_string()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label:
+                "https://nesteduser:p{nested}w@host/nested-sse?next=https://other/mcp?k=nestedtok"
+                    .to_string(),
+            url: Some("http://127.0.0.1:1/sse".to_string()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "prod https:/presseu:presses3cr3t@host/pre-sse".to_string(),
+            url: Some("http://127.0.0.1:1/sse".to_string()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "http://127.0.0.1:1/sse?q=hello world&api_key=ssespacetok".to_string(),
+            url: Some("http://127.0.0.1:1/sse?q=hello world&api_key=ssespacetok".to_string()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "https://one/path,next=https:/alice:sseembedsecret@two/sse".to_string(),
+            url: Some("https://one/path,next=https:/alice:sseembedsecret@two/sse".to_string()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "https://one/path https:/alice:spacessecred@two/sse?x=1".to_string(),
+            url: Some("https://one/path https:/alice:spacessecred@two/sse?x=1".to_string()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "https://one/path\thttps:/alice:tabssecred@two/sse?x=1".to_string(),
+            url: Some("https://one/path\thttps:/alice:tabssecred@two/sse?x=1".to_string()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "triple-slash-sse".to_string(),
+            url: Some("https:///tripleslashuser:tripleslashs3cr3t@host/sse".to_string()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "domain-creds-sse".to_string(),
+            url: Some("https://ACME\\alice:domaincredsecret@host/sse".to_string()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "https://skipuser:skips3cr3t@mcp.example.com/mcp?api_key=skiptok".to_string(),
+            url: Some(live_backslash_url.clone()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "https:/slashuser:slashs3cr3t@host/sse".to_string(),
+            url: Some(live_backslash_url.clone()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "http:/httpuser:https3cr3t@host/mcp".to_string(),
+            url: Some(live_backslash_url.clone()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "https:\\bsuser:bss3cr3t@host/bs-sse".to_string(),
+            url: Some(live_backslash_url.clone()),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "https:/skipannuser:skipanns3cr3t@host/ann-sse (prod)".to_string(),
+            url: Some(live_backslash_url),
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+    ];
+
+    let bindings = connect_mcp_servers(&orchestrator, &format_registry, &inputs).await;
+
+    assert!(bindings.is_empty(), "rejected servers must not bind");
+    assert_eq!(
+        unexpected_hits.load(Ordering::SeqCst),
+        0,
+        "backslash-authority URL must be skipped before dialing the host"
+    );
+    let masked_http = format!("http://***@127.0.0.1:{port}/mcp");
+    let masked_rel = format!("http://127.0.0.1:{port}/mcp-rel");
+    let masked_rpc = format!("http://127.0.0.1:{port}/mcp-rpc");
+    let masked_rpc_nested_http = format!("http://127.0.0.1:{port}/mcp-rpc-nested-http");
+    let masked_rpc_nested_503 = format!("http://127.0.0.1:{port}/mcp-rpc-nested-503");
+    let masked_bad_init = format!("http://127.0.0.1:{port}/mcp-bad-init");
+    logs_assert(|lines: &[&str]| {
+        for secret in [
+            "bodyuser",
+            "bodys3cr3t",
+            "bodyquerytok",
+            "relsecret",
+            "rpcsecret",
+            "nestedrpcsecret",
+            "nested503secret",
+            "initurlsecret",
+            "initbodysecret",
+            "api_key",
+            "denied for",
+            "HTTP 503",
+            "sseuser",
+            "sses3cr3t",
+            "ssetok",
+            "lbluser",
+            "lbls3cr3t",
+            "lbltok",
+            "sselabeluser",
+            "sselabels3cr3t",
+            "braceuser",
+            "br{ace}s3cr3t",
+            "nesteduser",
+            "p{nested}w",
+            "nestedtok",
+            "presseu",
+            "presses3cr3t",
+            "filter",
+            "tripleslashuser",
+            "tripleslashs3cr3t",
+            "ACME",
+            "alice",
+            "domaincredsecret",
+            "bob",
+            "livecredsecret",
+            "skipuser",
+            "skips3cr3t",
+            "skiptok",
+            "slashuser",
+            "slashs3cr3t",
+            "httpuser",
+            "https3cr3t",
+            "bsuser",
+            "bss3cr3t",
+            "skipannuser",
+            "skipanns3cr3t",
+            "ssespacetok",
+            "sseembedsecret",
+            "spacessecred",
+            "tabssecred",
+            "x=1",
+        ] {
+            if let Some(leaked) = lines.iter().find(|line| line.contains(secret)) {
+                return Err(format!("secret '{secret}' leaked in log line: {leaked}"));
+            }
+        }
+        for prefix in [
+            format!("Failed to connect MCP server {masked_http}:"),
+            format!("Failed to connect MCP server {masked_rel}:"),
+        ] {
+            if !lines
+                .iter()
+                .any(|line| line.contains(&prefix) && line.contains("HTTP 401 Unauthorized"))
+            {
+                return Err(format!(
+                    "missing safe HTTP 401 warning for '{prefix}' in {lines:?}"
+                ));
+            }
+        }
+        for (prefix, expected_summary) in [
+            (
+                format!("Failed to connect MCP server {masked_rpc}:"),
+                "JSON-RPC error -32600",
+            ),
+            (
+                format!("Failed to connect MCP server {masked_rpc_nested_http}:"),
+                "JSON-RPC error -32603",
+            ),
+            (
+                format!("Failed to connect MCP server {masked_rpc_nested_503}:"),
+                "JSON-RPC error -32600",
+            ),
+            (
+                format!("Failed to connect MCP server {masked_bad_init}:"),
+                "expect initialized result",
+            ),
+        ] {
+            if !lines.iter().any(|line| {
+                line.contains(&prefix)
+                    && line.contains(expected_summary)
+                    && !line.contains("HTTP 401")
+                    && !line.contains("Unexpected content type")
+            }) {
+                return Err(format!(
+                    "missing safe '{expected_summary}' warning for '{prefix}' in {lines:?}"
+                ));
+            }
+        }
+        if !lines.iter().any(|line| {
+            line.contains("Failed to connect MCP server http://***@127.0.0.1:1/sse:")
+                && line.contains("server 'https://***@mcp.example.com/sse':")
+        }) {
+            return Err(format!(
+                "missing redacted SSE connection warning in {lines:?}"
+            ));
+        }
+        for expected_server in [
+            "server 'https://***@host/sse':",
+            "server 'https://***@host/brace-sse':",
+            "server 'https://***@host/nested-sse':",
+            "server 'prod https://***@host/pre-sse':",
+            "server 'http://127.0.0.1:1/sse':",
+        ] {
+            if !lines.iter().any(|line| {
+                line.contains("Failed to connect MCP server http://127.0.0.1:1/sse:")
+                    && line.contains(expected_server)
+            }) {
+                return Err(format!(
+                    "missing redacted SSE label warning '{expected_server}' in {lines:?}"
+                ));
+            }
+        }
+        if !lines.iter().any(|line| {
+            line.contains("Failed to connect MCP server https://one/path,next=https://***@two/sse:")
+                && line.contains("server 'https://one/path,next=https://***@two/sse':")
+        }) {
+            return Err(format!(
+                "missing embedded-credential SSE warning in {lines:?}"
+            ));
+        }
+        if !lines.iter().any(|line| {
+            line.contains("Failed to connect MCP server https://one/path%20https://***@two/sse:")
+                && line.contains("server 'https://one/path%20https://***@two/sse':")
+        }) {
+            return Err(format!(
+                "missing spaced embedded-credential SSE warning in {lines:?}"
+            ));
+        }
+        if !lines.iter().any(|line| {
+            line.contains("Failed to connect MCP server <redacted-url>:")
+                && line.contains("server '<redacted-url>':")
+        }) {
+            return Err(format!(
+                "missing tab embedded-credential SSE warning in {lines:?}"
+            ));
+        }
+        if !lines
+            .iter()
+            .any(|line| line.contains("Failed to connect MCP server https://***@host/sse:"))
+        {
+            return Err(format!(
+                "missing normalized triple-slash SSE warning in {lines:?}"
+            ));
+        }
+        let skip_msg =
+            "Ignoring MCP server_url with a backslash before '@' in its authority: <redacted-url>";
+        let skip_lines: Vec<&&str> = lines
+            .iter()
+            .filter(|line| line.contains("WARN") && line.contains(skip_msg))
+            .collect();
+        if skip_lines.len() != 6 {
+            return Err(format!(
+                "expected 6 backslash-authority skip warnings '{skip_msg}', found {} in {lines:?}",
+                skip_lines.len()
+            ));
+        }
+        for expected_label in [
+            "label=domain-creds-sse",
+            "label=https://***@mcp.example.com/mcp",
+            "label=https://***@host/sse",
+            "label=http://***@host/mcp",
+            "label=https://***@host/bs-sse",
+            "label=https://***@host/ann-sse (prod)",
+        ] {
+            if !skip_lines.iter().any(|line| line.contains(expected_label)) {
+                return Err(format!(
+                    "missing redacted label '{expected_label}' in skip warnings {skip_lines:?}"
+                ));
+            }
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn connect_error_summary_matches_earliest_marker_not_nested_server_text() {
+    for (detail, expected) in [
+        (
+            "streamable: JSON-RPC error: -32600: denied for /mcp?api_key=rpcsecret; unexpected server response: HTTP 503",
+            "Connection failed: streamable: JSON-RPC error -32600",
+        ),
+        (
+            "streamable: JSON-RPC error: -32603: denied for /mcp?api_key=rpcsecret: unexpected server response: HTTP 401",
+            "Connection failed: streamable: JSON-RPC error -32603",
+        ),
+        (
+            "streamable: expect initialized result, but received: Some(Custom(\"/mcp?api_key=initsecret Unexpected content type\"))",
+            "Connection failed: streamable: expect initialized result",
+        ),
+        (
+            "streamable: Unexpected content type: Some(\"text/plain; /mcp?api_key=ctsecret; unexpected server response: HTTP 503\")",
+            "Connection failed: streamable: Unexpected content type",
+        ),
+        (
+            "streamable: Send message error: unexpected server response: HTTP 401 Unauthorized: JSON-RPC error: -32600: /mcp?api_key=httpsecret",
+            "Connection failed: streamable: Send message error: unexpected server response: HTTP 401 Unauthorized",
+        ),
+    ] {
+        let shown = format_connect_error(
+            &McpError::ConnectionFailed(detail.to_string()),
+            "rpc-tools",
+            "rpc-tools",
+        );
+        assert_eq!(shown, expected, "{detail}");
+        for secret in ["rpcsecret", "initsecret", "ctsecret", "httpsecret", "api_key"] {
+            assert!(!shown.contains(secret), "{detail} -> {shown}");
+        }
+    }
+}
+
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn an_unknown_server_label_keeps_static_names_and_redacts_url_labels() {
+    let (orchestrator, format_registry) = create_test_orchestrator_no_builtin().await;
+    let inputs = [
+        McpServerInput {
+            label: "missing-static-server".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "team@v2".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "team:prod@v2".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "https://lbluser:lbls3cr3t@mcp.example.com/mcp?api_key=lbltok".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "http://host/mcp?filter={}&api_key=bracetok".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "https:/slashuser:slashs3cr3t@host/sse".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "http:/httpuser:https3cr3t@host/mcp".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "https:\\bsuser:bss3cr3t@host/bs-sse".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: " HTTPS:/upperuser:uppers3cr3t@host/upper ".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "https:ACME\\alice:domsecret@host/sse".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "https://token@tools.example:8443 (prod)".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "https:/annuser:anns3cr3t@host/sse (prod)".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "https://annbraceuser:ann{brace}s3cr3t@host/brace (prod)".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "`https://host/mcp?x=`&api_key=btsecret`".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "https://token@tools.example:8443, prod".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "(https://token@tools.example:8443), prod".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "prod https:/preuser:pres3cr3t@host/pre".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "[prod] https://wrapuser:p{wrap}w@host/wrap".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "(https:/parenuser:parens3cr3t@host:8443)".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "https:/pair1:p1s3cr3t@h1/a,https:/pair2:p2s3cr3t@h2/b".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "https://pwuser:p<w>s3cr3t@host/pw".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "https://qtuser:q\"s3cr3t@host/qt (prod)".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "https://host/q?x=\"y\"&api_key=qtok".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "`https://one/mcp?k=1`,`https:/two/mcp?k=2`".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "{https://buser@one:8443},{https://buser@two:8443}".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "https://alice:one;http:two@host/mcp".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "'https://host/mcp?filter=in('a','https://two/path')&api_key=test'".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+        McpServerInput {
+            label: "url=\"https://token@tools.example:8443\",env=\"prod\"".to_string(),
+            url: None,
+            authorization: None,
+            headers: HashMap::new(),
+            allowed_tools: None,
+        },
+    ];
+
+    let bindings = connect_mcp_servers(&orchestrator, &format_registry, &inputs).await;
+
+    assert!(bindings.is_empty(), "unknown labels must not bind");
+    logs_assert(|lines: &[&str]| {
+        for secret in [
+            "lbluser",
+            "lbls3cr3t",
+            "api_key",
+            "lbltok",
+            "bracetok",
+            "filter",
+            "slashuser",
+            "slashs3cr3t",
+            "httpuser",
+            "https3cr3t",
+            "bsuser",
+            "bss3cr3t",
+            "upperuser",
+            "uppers3cr3t",
+            "ACME",
+            "alice",
+            "domsecret",
+            "token",
+            "annuser",
+            "anns3cr3t",
+            "annbraceuser",
+            "ann{brace}s3cr3t",
+            "btsecret",
+            "preuser",
+            "pres3cr3t",
+            "wrapuser",
+            "p{wrap}w",
+            "parenuser",
+            "parens3cr3t",
+            "pair1",
+            "p1s3cr3t",
+            "pair2",
+            "p2s3cr3t",
+            "pwuser",
+            "p<w>s3cr3t",
+            "qtuser",
+            "q\"s3cr3t",
+            "qtok",
+            "buser",
+            "one;http:two",
+            "api_key=test",
+        ] {
+            if let Some(leaked) = lines.iter().find(|line| line.contains(secret)) {
+                return Err(format!("secret '{secret}' leaked in log line: {leaked}"));
+            }
+        }
+        for expected in [
+            "Ignoring MCP tool 'missing-static-server': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool 'team@v2': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool 'team:prod@v2': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool 'https://***@mcp.example.com/mcp': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool 'http://host/mcp': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool 'https://***@host/sse': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool 'http://***@host/mcp': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool 'https://***@host/bs-sse': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool 'https://***@host/upper': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool '<redacted-url>': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool 'https://***@tools.example:8443 (prod)': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool 'https://***@host/sse (prod)': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool 'https://***@host/brace (prod)': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool '`https://host/mcp`': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool 'https://***@tools.example:8443, prod': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool '(https://***@tools.example:8443), prod': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool 'prod https://***@host/pre': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool '[prod] https://***@host/wrap': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool '(https://***@host:8443)': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool 'https://***@h1/a,https://***@h2/b': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool 'https://***@host/pw': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool 'https://***@host/qt (prod)': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool 'https://host/q': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool '`https://one/mcp`,`https://two/mcp`': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool '{https://***@one:8443},{https://***@two:8443}': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool 'https://***@host/mcp': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool ''https://host/mcp'': no server_url and no connected MCP server of that name",
+            "Ignoring MCP tool 'url=\"https://***@tools.example:8443\",env=\"prod\"': no server_url and no connected MCP server of that name",
+        ] {
+            if !lines.iter().any(|line| line.contains(expected)) {
+                return Err(format!("missing expected warning '{expected}' in {lines:?}"));
+            }
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn annotated_url_label_preserves_host_with_trailing_punctuation() {
+    for (raw, expected) in [
+        (
+            "https://token@tools.example:8443, prod",
+            "https://***@tools.example:8443, prod",
+        ),
+        (
+            "(https://token@tools.example:8443), prod",
+            "(https://***@tools.example:8443), prod",
+        ),
+        (
+            "(see https://token@tools.example:8443)",
+            "(see https://***@tools.example:8443)",
+        ),
+        (
+            "https://token@tools.example:8443; prod",
+            "https://***@tools.example:8443; prod",
+        ),
+    ] {
+        assert_eq!(redact_label(raw), expected, "{raw}");
+    }
+}
+
+#[test]
+fn prefixed_and_wrapped_url_labels_are_redacted() {
+    for (raw, expected) in [
+        (
+            "prod https:/preuser:pres3cr3t@host/pre",
+            "prod https://***@host/pre",
+        ),
+        (
+            "[prod] https://wrapuser:p{wrap}w@host/wrap",
+            "[prod] https://***@host/wrap",
+        ),
+        (
+            "(https:/parenuser:parens3cr3t@host:8443)",
+            "(https://***@host:8443)",
+        ),
+        (
+            "https:/pair1:p1s3cr3t@h1/a,https:/pair2:p2s3cr3t@h2/b",
+            "https://***@h1/a,https://***@h2/b",
+        ),
+        (
+            "`https://host/mcp?x=`&api_key=btsecret`",
+            "`https://host/mcp`",
+        ),
+        (
+            "`https:/btuser:bts3cr3t@host/mcp?x=`&api_key=btsecret`",
+            "`https://***@host/mcp`",
+        ),
+        ("https://pwuser:p<w>s3cr3t@host/pw", "https://***@host/pw"),
+        (
+            "https://qtuser:q\"s3cr3t@host/qt (prod)",
+            "https://***@host/qt (prod)",
+        ),
+        ("https://host/q?x=\"y\"&api_key=qtok", "https://host/q"),
+        ("http:/gtuser:p>s3cr3t@host/gt", "http://***@host/gt"),
+        (
+            "`https://one/mcp?k=1`,`https:/two/mcp?k=2`",
+            "`https://one/mcp`,`https://two/mcp`",
+        ),
+        (
+            "{https://user@one:8443},{https://user@two:8443}",
+            "{https://***@one:8443},{https://***@two:8443}",
+        ),
+        (
+            "{https://user:p{brace}w@one:8443},{https:/user@two:8443}",
+            "{https://***@one:8443},{https://***@two:8443}",
+        ),
+        (
+            "\"https://user@one:8443\",\"https://user@two:8443\"",
+            "\"https://***@one:8443\",\"https://***@two:8443\"",
+        ),
+        (
+            "<https://pwuser:p<w>s3cr3t@one/pw>,<https:/pwuser2@two/pw>",
+            "<https://***@one/pw>,<https://***@two/pw>",
+        ),
+        (
+            "https://alice:one;http:two@host/mcp",
+            "https://***@host/mcp",
+        ),
+        ("wss://alice:one;http:two@host/mcp", "wss://***@host/mcp"),
+        (
+            "'https://host/mcp?filter=in('a','https://two/path')&api_key=test'",
+            "'https://host/mcp'",
+        ),
+        (
+            "url=\"https://token@tools.example:8443\",env=\"prod\"",
+            "url=\"https://***@tools.example:8443\",env=\"prod\"",
+        ),
+        ("  team  ", "  team  "),
+        ("team:prod@v2", "team:prod@v2"),
+    ] {
+        assert_eq!(redact_label(raw), expected, "{raw}");
+    }
+}
+
+#[test]
+fn quoted_query_value_with_field_like_prefix_is_redacted() {
+    for (raw, expected) in [
+        (
+            "'https://host/mcp?q=',tag=red'&api_key=test'",
+            "'https://host/mcp'",
+        ),
+        (
+            "'https://host/mcp?q=',tag=red,x=1'&api_key=test'",
+            "'https://host/mcp'",
+        ),
+        (
+            "'https://host/mcp?q=foo',tag=red'&api_key=test'",
+            "'https://host/mcp'",
+        ),
+        (
+            "'https://host/mcp?q=',tag='&api_key=test'",
+            "'https://host/mcp'",
+        ),
+        (
+            "'https://host/mcp?q=','https://two/path','a'&api_key=test'",
+            "'https://host/mcp'",
+        ),
+        (
+            "'https://host/mcp?q=','https://two/path',a=1,b=2'&api_key=test'",
+            "'https://host/mcp'",
+        ),
+        (
+            "url='https://host/mcp?q=',tag=red'&api_key=test',env='prod'",
+            "url='https://host/mcp',env='prod'",
+        ),
+    ] {
+        let shown = redact_label(raw);
+        assert_eq!(shown, expected, "{raw}");
+        for secret in ["api_key", "test", "tag=red"] {
+            assert!(!shown.contains(secret), "{raw} -> {shown}");
+        }
+    }
+}
+
+#[test]
+fn brace_wrapped_url_with_field_like_password_masks_credentials_through_both_passes() {
+    for (raw, expected) in [
+        (
+            "{https://alice:pa},env=ss@host/mcp}",
+            "{https://***@host/mcp}",
+        ),
+        (
+            "(https://alice:pa),env=ss@host/mcp)",
+            "(https://***@host/mcp)",
+        ),
+        (
+            "[https://alice:pa],env=ss@host/mcp]",
+            "[https://***@host/mcp]",
+        ),
+        (
+            "<https://alice:pa>,env=ss@host/mcp>",
+            "<https://***@host/mcp>",
+        ),
+        (
+            "\"https://alice:pa\",env=ss@host/mcp",
+            "\"https://***@host/mcp",
+        ),
+    ] {
+        let shown = redact_label(raw);
+        assert_eq!(shown, expected, "{raw}");
+        for secret in ["alice", "pa}", "env=ss"] {
+            assert!(!shown.contains(secret), "{raw} -> {shown}");
+        }
+    }
+}
+
+#[test]
+fn mixed_scheme_path_assignment_before_bare_http_url_masks_credentials() {
+    for (raw, expected) in [
+        (
+            "wss://one/path,next=https:/alice:secret@two/mcp",
+            "wss://one/path,next=https://***@two/mcp",
+        ),
+        (
+            "wss://one/path,next=http:alice:secret@two/mcp",
+            "wss://one/path,next=http://***@two/mcp",
+        ),
+        (
+            "https://one/path,next=https:/alice:secret@two/mcp",
+            "https://one/path,next=https://***@two/mcp",
+        ),
+    ] {
+        let shown = redact_label(raw);
+        assert_eq!(shown, expected, "{raw}");
+        for secret in ["alice", "secret"] {
+            assert!(!shown.contains(secret), "{raw} -> {shown}");
+        }
+    }
+}
+
+#[test]
+fn adjacent_quoted_urls_keep_later_spaced_annotations() {
+    for (raw, expected) in [
+        (
+            "[\"https://one/mcp?v=1\",\"https://two/mcp\",\"prod west\"]",
+            "[\"https://one/mcp\",\"https://two/mcp\",\"prod west\"]",
+        ),
+        (
+            "['https://one/mcp?v=1','https://two/mcp','prod west']",
+            "['https://one/mcp','https://two/mcp','prod west']",
+        ),
+        (
+            "url=\"https://token@tools.example:8443?api_key=secret\",env=\"prod west\"",
+            "url=\"https://***@tools.example:8443\",env=\"prod west\"",
+        ),
+        (
+            "url=\"https://tools.example:8443\",owner=\"team@example.org\"",
+            "url=\"https://tools.example:8443\",owner=\"team@example.org\"",
+        ),
+        (
+            "url=\"https://one/mcp?cursor=YQ==\",backup=\"https://two/mcp\"",
+            "url=\"https://one/mcp\",backup=\"https://two/mcp\"",
+        ),
+        (
+            "\"https://one/mcp?v=1\",\"https://two/mcp\".",
+            "\"https://one/mcp\",\"https://two/mcp\".",
+        ),
+        (
+            "\"https://host/mcp?q=a\",https://x&api_key=secret,\"prod west\"",
+            "\"https://host/mcp west\"",
+        ),
+        (
+            "'https://host/mcp?q=a',https://x&api_key=secret,'prod west'",
+            "'https://host/mcp west'",
+        ),
+        (
+            "`https://host/mcp?q=a`,https://x&api_key=secret,`prod west`",
+            "`https://host/mcp west`",
+        ),
+        ("MCP：https://one/mcp", "MCP：https://one/mcp"),
+        (
+            "MCP：https://user:secret@one/mcp?api_key=k",
+            "MCP：https://***@one/mcp",
+        ),
+        (
+            "“https://user:pw@host/mcp”",
+            "“https://***@host/mcp%E2%80%9D",
+        ),
+        (
+            "x «https://user:pw@host/mcp?api_key=k»",
+            "x «https://***@host/mcp",
+        ),
+        ("连接https://host/mcp", "连接https://host/mcp"),
+        (
+            "\"https://alice:99999\",owner=\"team@host/mcp\"",
+            "\"https://***@host/mcp\"",
+        ),
+        (
+            "url=\"https://token@one:8443\",env=\"prod west\",owner=ops@example.org",
+            "url=\"https://***@one:8443\",env=\"prod west\",owner=ops@example.org",
+        ),
+        (
+            "\"https://one/mcp?v=1\",'https://two/mcp'",
+            "\"https://one/mcp\",'https://two/mcp'",
+        ),
+        (
+            "'https://host/mcp?q=',\"https://two/path\",tag='&api_key=test'",
+            "'https://host/mcp'",
+        ),
+        (
+            "url=\"https://one:8443\",owner=\"ops@example.org\",backup=https://two/mcp?x=\"a\"&v=1",
+            "url=\"https://one:8443\",owner=\"ops@example.org\",backup=https://two/mcp",
+        ),
+        (
+            "\"https://one/mcp?v=1\",'https://two/mcp' channel=\"#ops\"",
+            "\"https://one/mcp\",'https://two/mcp' channel=\"#ops\"",
+        ),
+        (
+            "\"https://alice:o\",http:two@host/mcp\"",
+            "\"https://***@host/mcp\"",
+        ),
+        (
+            "{https://host/mcp?x=}:http:&api_key=secret}",
+            "{https://host/mcp}",
+        ),
+    ] {
+        assert_eq!(redact_label(raw), expected, "{raw}");
+    }
+}
+
+#[test]
+fn redact_label_preserves_single_quoted_hosts_and_masks_merged_authority_queries() {
+    for (raw, expected) in [
+        (
+            "url='https://user@one:8443?k=',env=prod channel='#ops'",
+            "url='https://***@one:8443',env=prod channel='#ops'",
+        ),
+        (
+            "url='https://token@tools.example:8443',env='prod'",
+            "url='https://***@tools.example:8443',env='prod'",
+        ),
+        (
+            "url='https://user@one:8443?k=',other='wss://tok@two:9443?a=1',env='prod'",
+            "url='https://***@one:8443',other='wss://***@two:9443',env='prod'",
+        ),
+        (
+            "[\"https://one\",\"http:bob@two/mcp\"]",
+            "[\"https://one\",\"http://***@two/mcp\"]",
+        ),
+        (
+            "['https://one','http:bob@two/mcp']",
+            "['https://one','http://***@two/mcp']",
+        ),
+        (
+            "\"https://one\";<http:user:pw@two/mcp?x=\",'https://z/',&api_key=QSEC>",
+            "\"https://***@two/mcp",
+        ),
+        (
+            "\"https://one\",<http:user:pw@two/mcp?\",'https://z/',&api_key=QSEC>",
+            "\"https://***@two/mcp",
+        ),
+        (
+            "`https://one`,http:user:pw@two/mcp?`,tag='api_key=QSEC",
+            "`https://***@two/mcp",
+        ),
+        (
+            "url='https://o'neil@one/mcp?v=1',backup='https://two/mcp'",
+            "url='https://***@one/mcp',backup='https://two/mcp'",
+        ),
+        (
+            "\"https://one\",http:user:pw@two/mcp?x=\",\"https://z/\",&api_key=QSEC",
+            "\"https://***@two/mcp",
+        ),
+        (
+            "url='https://o'neil@one/mcp?q=foo',tag='&api_key=test'",
+            "url='https://***@one/mcp'",
+        ),
+        (
+            "url='https://user'',env=prod@two/mcp?x=',tag='api_key=QSEC'",
+            "url='https://***@two/mcp'",
+        ),
+        (
+            "\"https://one\"http:user:pw@two/mcp?x=\",\"https://z/\",&api_key=QSEC",
+            "\"https://***@two/mcp",
+        ),
+        (
+            "url='https://one/Items(name='',id=1)?api_key=test'",
+            "url='https://one/Items(name='',id=1)'",
+        ),
+        (
+            "url=\"https://one/mcp?v=1\",backup='https://two/mcp',channel=\"#ops\"",
+            "url=\"https://one/mcp\",backup='https://two/mcp',channel=\"#ops\"",
+        ),
+    ] {
+        let shown = redact_label(raw);
+        assert_eq!(shown, expected, "{raw}");
+        for secret in ["pw", "QSEC", "bob", "token", "api_key"] {
+            assert!(!shown.contains(secret), "{raw} -> {shown}");
+        }
+    }
 }
 
 #[tokio::test]

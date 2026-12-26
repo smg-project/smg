@@ -1,12 +1,15 @@
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     sync::Arc,
 };
 
-use axum::response::Response;
+use axum::{http::StatusCode, response::Response};
 use openai_protocol::responses::{McpAllowedTools, ResponseTool, ResponsesRequest};
 use serde_json::{json, Value};
-use smg_mcp::{BuiltinToolType, McpOrchestrator, McpServerBinding, McpServerConfig, McpTransport};
+use smg_mcp::{
+    BuiltinToolType, McpError, McpOrchestrator, McpServerBinding, McpServerConfig, McpTransport,
+};
 use tracing::{debug, warn};
 use url::Url;
 
@@ -16,7 +19,9 @@ use crate::{
         self, apply_hosted_tool_overrides, extract_hosted_tool_overrides, FormatRegistry,
         ResponseFormat,
     },
-    worker::redacted_url,
+    worker::{
+        backslash_hides_userinfo, redact_http_urls_in_text, redact_urls_in_text, redacted_url,
+    },
 };
 
 /// Default maximum tool loop iterations (safety limit).
@@ -54,9 +59,11 @@ fn has_sse_segments(parsed: &Url) -> bool {
         .is_some_and(|mut segments| segments.any(|segment| segment == "sse"))
 }
 
-/// A `server_url` that `connect_mcp_servers` dials: valid HTTP(S), not the removed SSE transport.
+/// A `server_url` that `connect_mcp_servers` dials: valid HTTP(S) without hidden userinfo or SSE.
 fn dials_server_url(url: &str) -> bool {
-    is_http_server_url(url) && Url::parse(url).is_ok_and(|parsed| !has_sse_segments(&parsed))
+    is_http_server_url(url)
+        && !backslash_hides_userinfo(url)
+        && Url::parse(url).is_ok_and(|parsed| !has_sse_segments(&parsed))
 }
 
 /// Connect each input's HTTP(S) URL, or bind a connected server by label when the URL is absent,
@@ -76,17 +83,28 @@ pub async fn connect_mcp_servers(
             .filter(|s| !s.is_empty())
         {
             if !is_http_server_url(server_url) {
+                let masked_url = redact_server_url(server_url);
                 warn!(
+                    label = %redact_skip_label(&input.label, server_url, &masked_url),
                     "Ignoring MCP server_url with unsupported scheme: {}",
-                    redacted_url(server_url)
+                    masked_url
+                );
+                continue;
+            }
+            if backslash_hides_userinfo(server_url) {
+                warn!(
+                    label = %redact_skip_label(&input.label, server_url, "<redacted-url>"),
+                    "Ignoring MCP server_url with a backslash before '@' in its authority: <redacted-url>"
                 );
                 continue;
             }
 
             let Ok(parsed_url) = Url::parse(server_url) else {
+                let masked_url = redact_server_url(server_url);
                 warn!(
+                    label = %redact_skip_label(&input.label, server_url, &masked_url),
                     "Ignoring malformed MCP server_url: {}",
-                    redacted_url(server_url)
+                    masked_url
                 );
                 continue;
             };
@@ -145,7 +163,13 @@ pub async fn connect_mcp_servers(
                     }
                 }
                 Err(err) => {
-                    warn!("Failed to connect MCP server {}: {}", server_key, err);
+                    let masked_key = redact_server_url(&server_key);
+                    let shown_label = redact_skip_label(&input.label, &server_key, &masked_key);
+                    warn!(
+                        "Failed to connect MCP server {}: {}",
+                        masked_key,
+                        format_connect_error(&err, &input.label, &shown_label)
+                    );
                 }
             }
         }
@@ -154,7 +178,7 @@ pub async fn connect_mcp_servers(
         else if !mcp_orchestrator.has_static_server(&input.label) {
             warn!(
                 "Ignoring MCP tool '{}': no server_url and no connected MCP server of that name",
-                input.label
+                redact_label(&input.label)
             );
         } else if !mcp_servers.iter().any(|b| b.server_key == input.label) {
             mcp_servers.push(McpServerBinding {
@@ -168,6 +192,117 @@ pub async fn connect_mcp_servers(
     }
 
     mcp_servers
+}
+
+fn trim_label(s: &str) -> &str {
+    s.trim_matches(|c: char| c.is_whitespace() || c.is_ascii_control())
+}
+
+fn redact_label(label: &str) -> Cow<'_, str> {
+    match redact_http_urls_in_text(trim_label(label)) {
+        Cow::Owned(masked) => Cow::Owned(masked),
+        Cow::Borrowed(_) => Cow::Borrowed(label),
+    }
+}
+
+fn redact_server_url(url: &str) -> Cow<'_, str> {
+    let before_query = url.split(['?', '#']).next().unwrap_or(url);
+    if before_query.contains(['\t', '\r', '\n']) && before_query.contains('@') {
+        return Cow::Owned("<redacted-url>".to_string());
+    }
+    match redacted_url(url) {
+        Cow::Borrowed(masked) => redact_http_urls_in_text(masked),
+        Cow::Owned(masked) => Cow::Owned(redact_http_urls_in_text(&masked).into_owned()),
+    }
+}
+
+fn redact_error_text(text: &str) -> Cow<'_, str> {
+    match redact_urls_in_text(text) {
+        Cow::Borrowed(text) => redact_http_urls_in_text(text),
+        Cow::Owned(masked) => Cow::Owned(redact_http_urls_in_text(&masked).into_owned()),
+    }
+}
+
+fn redact_skip_label<'a>(label: &'a str, server_url: &str, masked_url: &'a str) -> Cow<'a, str> {
+    let trimmed_url = trim_label(server_url);
+    if label == server_url || (!trimmed_url.is_empty() && trim_label(label) == trimmed_url) {
+        Cow::Borrowed(masked_url)
+    } else {
+        redact_label(label)
+    }
+}
+
+fn format_connect_error(err: &McpError, label: &str, shown_label: &str) -> String {
+    const HTTP_STATUS: &str = "unexpected server response: ";
+    const JSON_RPC: &str = "JSON-RPC error: ";
+    const MARKERS: [&str; 11] = [
+        HTTP_STATUS,
+        JSON_RPC,
+        "Unexpected content type",
+        "expect initialized response",
+        "expect initialized result",
+        "conflict initialized response id",
+        "uncorrelated error response",
+        "no compatible protocol version",
+        "Deserialize error",
+        "SSE error",
+        "Session re-initialization failed",
+    ];
+    if let McpError::ConnectionFailed(detail) = err {
+        if let Some((at, marker)) = MARKERS
+            .into_iter()
+            .filter_map(|marker| detail.find(marker).map(|at| (at, marker)))
+            .min_by_key(|&(at, _)| at)
+        {
+            return match marker {
+                HTTP_STATUS => {
+                    let rest = &detail[at + marker.len()..];
+                    let status = rest.strip_prefix("HTTP ").and_then(|s| {
+                        let d = s.get(..3)?;
+                        let exact = d.bytes().all(|b| b.is_ascii_digit())
+                            && !s.as_bytes().get(3).is_some_and(u8::is_ascii_digit);
+                        exact.then(|| d.parse().ok().and_then(|c| StatusCode::from_u16(c).ok()))?
+                    });
+                    let prefix = redact_error_text(&detail[..at]);
+                    match status {
+                        Some(s) => format!(
+                            "Connection failed: {prefix}unexpected server response: HTTP {s}"
+                        ),
+                        None => format!("Connection failed: {prefix}unexpected server response"),
+                    }
+                }
+                JSON_RPC => {
+                    let rest = &detail[at + marker.len()..];
+                    let prefix = redact_error_text(&detail[..at]);
+                    match rest
+                        .split_once(':')
+                        .and_then(|(c, _)| c.trim().parse::<i64>().ok())
+                    {
+                        Some(code) => format!("Connection failed: {prefix}JSON-RPC error {code}"),
+                        None => format!("Connection failed: {prefix}JSON-RPC error"),
+                    }
+                }
+                _ => {
+                    let kept = redact_error_text(&detail[..at + marker.len()]);
+                    format!("Connection failed: {kept}")
+                }
+            };
+        }
+    }
+    if let McpError::Transport(detail) = err {
+        if let Some(rest) = detail
+            .strip_prefix("server '")
+            .and_then(|s| s.strip_prefix(label))
+            .and_then(|s| s.strip_prefix("':"))
+        {
+            return format!(
+                "Transport error: server '{}':{}",
+                shown_label,
+                redact_error_text(rest)
+            );
+        }
+    }
+    redact_error_text(&err.to_string()).into_owned()
 }
 
 /// A built-in tool's configured MCP target and output format.
