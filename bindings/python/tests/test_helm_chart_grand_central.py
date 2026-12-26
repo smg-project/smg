@@ -2994,28 +2994,39 @@ def test_a_mounted_document_that_does_not_run_is_rejected_and_the_running_one_st
 def test_the_image_job_builds_the_example_for_both_platforms_and_pushes_nothing():
     """The example controller's image is built by the image's file with the
     package argument naming the example: once for the runner's platform and
-    once for arm64 by the file's own cross build, behind an emulation step,
-    since the final stage runs the binary. No step of the job pushes an image
-    or logs in to a registry."""
+    once for arm64 by the file's own cross build, behind an emulation step in
+    the same job, since the final stage runs the binary. No step of any job
+    pushes an image or logs in to a registry."""
     document = yaml.safe_load(IMAGE_WORKFLOW.read_text())
-    steps = document["jobs"]["image"]["steps"]
+    jobs = document["jobs"]
     package = "--build-arg PACKAGE=grand-central-example"
-    builds = [at for at, step in enumerate(steps) if package in step.get("run", "")]
+    builds = [
+        (job_name, at, step)
+        for job_name, job in jobs.items()
+        for at, step in enumerate(job["steps"])
+        if package in step.get("run", "")
+    ]
     assert len(builds) == 2, f"{len(builds)} step(s) build the example's image"
-    for at in builds:
-        assert "--file docker/grand-central.Dockerfile" in steps[at]["run"]
-    (cross,) = [at for at in builds if "--platform" in steps[at]["run"]]
-    assert "--platform linux/arm64" in steps[cross]["run"]
+    for _, _, step in builds:
+        assert "--file docker/grand-central.Dockerfile" in step["run"]
+    ((cross_job, cross_at, cross_step),) = [
+        entry for entry in builds if "--platform" in entry[2]["run"]
+    ]
+    assert "--platform linux/arm64" in cross_step["run"]
+    cross_steps = jobs[cross_job]["steps"]
     emulated = [
         at
-        for at, step in enumerate(steps)
+        for at, step in enumerate(cross_steps)
         if step.get("uses", "").startswith("docker/setup-qemu-action@")
     ]
-    assert emulated and emulated[0] < cross, "the arm64 build's final stage runs the binary"
-    for step in steps:
-        told = step.get("run", "") + " " + step.get("uses", "")
-        for word in ("docker push", "--push", "docker login", "login-action"):
-            assert word not in told, f"the step {step.get('name')!r} holds {word!r}"
+    assert emulated and emulated[0] < cross_at, "the arm64 build's final stage runs the binary"
+    for job_name, job in jobs.items():
+        for step in job["steps"]:
+            told = step.get("run", "") + " " + step.get("uses", "")
+            for word in ("docker push", "--push", "docker login", "login-action"):
+                assert word not in told, (
+                    f"the step {step.get('name')!r} in job {job_name!r} holds {word!r}"
+                )
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="a port is kept on Linux alone")
