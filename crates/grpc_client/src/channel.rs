@@ -479,7 +479,7 @@ type CustomDial = Arc<
 pub(crate) const ENCODE_CONNS_PER_ENDPOINT: usize = 4;
 
 struct SiblingPool {
-    peer: Option<SocketAddr>,
+    peer: SocketAddr,
     slots: Box<[Arc<Shared>]>,
     next: AtomicUsize,
 }
@@ -525,16 +525,6 @@ impl Channel {
         Fut: Future<Output = IoResult<IO>> + Send + 'static,
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        Self::from_connector_inner(connector, false)
-    }
-
-    #[cfg(feature = "test-util")]
-    fn from_connector_inner<F, Fut, IO>(connector: F, single_stream: bool) -> Self
-    where
-        F: Fn() -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = IoResult<IO>> + Send + 'static,
-        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    {
         let origin = Uri::from_static("http://in-memory.invalid");
         let peer = peer_of(&origin);
         let connector = Arc::new(connector);
@@ -557,7 +547,7 @@ impl Channel {
             notify_lock: Mutex::new(()),
             pinned: None,
             dial_pin: None,
-            siblings: (!single_stream).then(|| Mutex::new(None)),
+            siblings: None,
             custom_dial: Some(custom_dial),
         });
         Self {
@@ -586,16 +576,12 @@ impl Channel {
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let slot = Mutex::new(Some(io));
-        let channel = Self::from_connector_inner(
-            move || {
-                let io = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
-                let closed = || IoError::new(ErrorKind::NotConnected, "in-memory transport closed");
-                std::future::ready(io.ok_or_else(closed))
-            },
-            true,
-        );
-        channel.shared.dial().await?;
-        Ok(channel)
+        Self::connect_with_connector(move || {
+            let io = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+            let closed = || IoError::new(ErrorKind::NotConnected, "in-memory transport closed");
+            std::future::ready(io.ok_or_else(closed))
+        })
+        .await
     }
 
     /// A channel to `endpoint` that dials on its first call.
@@ -641,17 +627,17 @@ impl Channel {
     /// The next of this channel's `count` sibling connections, round-robin, under this handle's
     /// send policy. The first call with `count > 0` sizes the pool for every clone, earlier ones
     /// included; each sibling dials lazily, pins to the primary's live peer, and reports to no
-    /// transport hook. Non-pooling, closed-primary, or `count == 0` channels return `self.clone()`.
+    /// transport hook. Non-pooling, off-TCP, unconnected/closed-primary, or `count == 0` channels
+    /// return `self.clone()`.
     pub(crate) fn next_sibling(&self, count: usize) -> Self {
         let Some(siblings) = self.shared.siblings.as_ref().filter(|_| count > 0) else {
             return self.clone();
         };
-        if self.shared.primary_tcp_closed() {
-            *siblings.lock().unwrap_or_else(PoisonError::into_inner) = None;
-            return self.clone();
-        }
-        let peer = self.peer_addr();
         let mut guard = siblings.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(peer) = self.peer_addr() else {
+            *guard = None;
+            return self.clone();
+        };
         let pool = match guard.as_ref() {
             Some(existing) if existing.peer == peer => existing,
             _ => guard.insert(SiblingPool {
@@ -921,16 +907,10 @@ impl Shared {
         })
     }
 
-    fn primary_tcp_closed(&self) -> bool {
-        self.live().is_some_and(|conn| {
-            conn.end.closed.load(Ordering::Acquire) && conn.end.peer_addr.get().is_some()
-        })
-    }
-
-    /// Unconnected sibling sharing origin, auth, timeout, TLS, and test connector. Omits
+    /// Unconnected sibling sharing origin, auth, timeout, and TLS, pinned to `dial_pin`. Omits
     /// `transport_hook` because worker liveness reads the hook as one primary transport, so
     /// sibling churn must not fail the worker nor sibling success clear a primary failure.
-    fn new_sibling(&self, dial_pin: Option<SocketAddr>) -> Arc<Self> {
+    fn new_sibling(&self, dial_pin: SocketAddr) -> Arc<Self> {
         Arc::new(Self {
             origin: self.origin.clone(),
             authorization: self.authorization.clone(),
@@ -945,10 +925,10 @@ impl Shared {
             transport_hook: None,
             notify_lock: Mutex::new(()),
             pinned: None,
-            dial_pin,
+            dial_pin: Some(dial_pin),
             siblings: None,
             #[cfg(feature = "test-util")]
-            custom_dial: self.custom_dial.clone(),
+            custom_dial: None,
         })
     }
 
@@ -1029,16 +1009,26 @@ impl Shared {
         )
         .await;
         let connection = dialled.inspect_err(|_| self.notify(None, TransportState::Failed))?;
-        let previous = self
-            .live
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .replace(connection.clone());
-        if let (Some(prev), Some(siblings)) = (&previous, &self.siblings) {
-            if prev.end.peer_addr.get() != connection.end.peer_addr.get() {
-                *siblings.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        let previous = {
+            let mut siblings_guard = self
+                .siblings
+                .as_ref()
+                .map(|s| s.lock().unwrap_or_else(PoisonError::into_inner));
+            let previous = self
+                .live
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .replace(connection.clone());
+            if let Some(guard) = siblings_guard.as_mut() {
+                if guard
+                    .as_ref()
+                    .is_some_and(|pool| Some(pool.peer) != connection.end.peer_addr.get().copied())
+                {
+                    **guard = None;
+                }
             }
-        }
+            previous
+        };
         fence(Ordering::SeqCst);
         if connection.end.closed.load(Ordering::Acquire) {
             self.notify(Some(&connection.end), TransportState::Failed);

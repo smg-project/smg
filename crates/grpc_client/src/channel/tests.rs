@@ -3579,28 +3579,26 @@ async fn sibling_pool_pins_to_primary_peer_across_dns_cutover_and_retires_on_pee
 
     peer_a.stop().await;
     tokio::time::timeout(Duration::from_secs(2), async {
-        while !primary.shared.primary_tcp_closed() {
+        while primary.peer_addr().is_some() {
             tokio::task::yield_now().await;
         }
     })
     .await
     .expect("primary observes peer_a shutdown");
 
-    let mut redial = primary.next_sibling(4);
-    assert!(Arc::ptr_eq(&primary.shared, &redial.shared));
+    call(
+        &mut primary.clone(),
+        request("/service/HealthCheck", tonic::body::Body::empty()),
+    )
+    .await
+    .expect("primary health check redials peer_b");
+    assert_eq!(primary.peer_addr(), Some(addr_b));
     assert!(!primary.sibling_pool_initialized());
     for weak in old_siblings {
         assert_eq!(weak.strong_count(), 0);
     }
 
-    call(
-        &mut redial,
-        request("/service/Encode", tonic::body::Body::empty()),
-    )
-    .await
-    .expect("primary redials peer_b");
-    assert_eq!(primary.peer_addr(), Some(addr_b));
-
+    let mut peer_b_siblings = Vec::new();
     for _ in 0..4 {
         let mut sibling = primary.next_sibling(4);
         call(
@@ -3610,10 +3608,25 @@ async fn sibling_pool_pins_to_primary_peer_across_dns_cutover_and_retires_on_pee
         .await
         .expect("new sibling pool connects to peer_b");
         assert_eq!(sibling.peer_addr(), Some(addr_b));
+        peer_b_siblings.push(Arc::downgrade(&sibling.shared));
     }
     assert_eq!(peer_b.connections(), 5);
 
     peer_b.stop().await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while primary.peer_addr().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("primary observes peer_b shutdown");
+
+    let fallback = primary.next_sibling(4);
+    assert!(Arc::ptr_eq(&primary.shared, &fallback.shared));
+    assert!(!primary.sibling_pool_initialized());
+    for weak in peer_b_siblings {
+        assert_eq!(weak.strong_count(), 0);
+    }
 }
 
 #[tokio::test]
@@ -3713,15 +3726,29 @@ async fn sibling_channels_inherit_auth_policy_tls_and_isolate_transport_hook() {
         let _ = task.await;
     }
 
-    let refused = testing::refused_endpoint();
     let hook_events = Arc::new(Mutex::new(Vec::<TransportState>::new()));
     let hook_dial = EngineDial::default().with_transport_hook(Some({
         let hook_events = Arc::clone(&hook_events);
         Arc::new(move |state| hook_events.lock().expect("events").push(state))
     }));
-    let hooked = Channel::unconnected_with(&refused.url, DEFAULT_CONNECT_TIMEOUT, &hook_dial)
-        .expect("unconnected hooked channel");
+
+    let single_accept_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let single_addr = single_accept_listener.local_addr().expect("addr");
+    #[expect(clippy::disallowed_methods, reason = "test-only one-accept peer")]
+    let primary_peer_task = tokio::spawn(async move {
+        let (stream, _) = single_accept_listener.accept().await.expect("accept");
+        drop(single_accept_listener);
+        serve_grpc_ok(stream, |_| {}).await;
+    });
+    let hooked = super::connect_channel_with(
+        &format!("grpc://{single_addr}"),
+        DEFAULT_CONNECT_TIMEOUT,
+        &hook_dial,
+    )
+    .await
+    .expect("connect primary before listener closes");
     let mut hooked_sibling = hooked.next_sibling(2);
+    assert!(!Arc::ptr_eq(&hooked.shared, &hooked_sibling.shared));
     assert!(
         call(
             &mut hooked_sibling,
@@ -3729,21 +3756,26 @@ async fn sibling_channels_inherit_auth_policy_tls_and_isolate_transport_hook() {
         )
         .await
         .is_err(),
-        "dial to refused endpoint must fail"
+        "sibling dial after listener drop must fail"
     );
     assert!(
         hook_events.lock().expect("events").is_empty(),
         "sibling dial failure must not notify primary transport hook"
     );
+    primary_peer_task.abort();
+    let _ = primary_peer_task.await;
 
     let ok_peer = OkPeer::start("127.0.0.1:0").await;
-    let ok_hooked = Channel::unconnected_with(
+    let ok_hooked = super::connect_channel_with(
         &ok_peer.url.replacen("http://", "grpc://", 1),
         DEFAULT_CONNECT_TIMEOUT,
         &hook_dial,
     )
-    .expect("unconnected hooked channel to live peer");
+    .await
+    .expect("connect hooked channel to live peer");
+    hook_events.lock().expect("events").clear();
     let mut ok_sibling = ok_hooked.next_sibling(2);
+    assert!(!Arc::ptr_eq(&ok_hooked.shared, &ok_sibling.shared));
     let response = call(
         &mut ok_sibling,
         request("/service/Encode", tonic::body::Body::empty()),
@@ -3872,6 +3904,11 @@ async fn next_sibling_falls_back_to_primary_for_zero_pinned_and_single_stream_ch
     let pinned_pick = pinned.next_sibling(4);
     assert!(Arc::ptr_eq(&pinned.shared, &pinned_pick.shared));
     assert!(!pinned.sibling_pool_initialized());
+
+    let unconnected = Channel::unconnected(&url, DEFAULT_CONNECT_TIMEOUT).expect("unconnected");
+    let unconnected_pick = unconnected.next_sibling(4);
+    assert!(Arc::ptr_eq(&unconnected.shared, &unconnected_pick.shared));
+    assert!(!unconnected.sibling_pool_initialized());
 
     let sibling = primary.next_sibling(4);
     let nested = sibling.next_sibling(4);
