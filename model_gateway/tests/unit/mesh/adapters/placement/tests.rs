@@ -226,6 +226,28 @@ fn placement_removal_during_lookup_keeps_the_deepest_live_eligible_holders() {
 }
 
 #[test]
+fn placement_many_bands_keep_the_deepest_record_per_eligible_worker() {
+    let d = Directory::new();
+    let tokens = [7; 2048];
+    let p = probe(&tokens);
+    for len in [512, 1024, 2048] {
+        let tip = probe(&tokens[..len]);
+        for url in ["a", "b", "c", "d", "e", "f", "g"] {
+            d.record(&tip, url, None);
+        }
+    }
+    let eligible = ["c", "a", "c", "b"].into_iter();
+    let hit = d.lookup(&p, &tokens, 0, 0.1, eligible).unwrap();
+    assert_eq!(hit.units, 2048);
+    assert_eq!(hit.holders, ["c", "a", "b"].map(TenantId::from));
+    let shorter = probe(&tokens[..1024]);
+    d.record(&shorter, "h", None);
+    let hit = d.lookup(&p, &tokens, 0, 0.1, ["h"].into_iter()).unwrap();
+    assert_eq!(hit.units, 1024);
+    assert_eq!(hit.origin(Some("h")), Some("local"));
+}
+
+#[test]
 fn placement_expiry_duplicate_and_removal_do_not_resurrect() {
     let d = Directory::new();
     let tokens = vec![1; 2048];

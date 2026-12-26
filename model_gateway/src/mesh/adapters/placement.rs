@@ -11,6 +11,7 @@ use std::{
 use bytes::Bytes;
 use kv_index::TenantId;
 use parking_lot::{Mutex, RwLock};
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use smg_mesh::StreamNamespace;
 use smg_worker::identity::basic::Worker;
@@ -393,13 +394,37 @@ impl Directory {
             return None;
         }
         let mut candidates: Vec<(&str, &Record)> = Vec::new();
-        for url in eligible {
-            let worker = id(blake3::hash(url.as_bytes()));
-            if candidates.iter().any(|(_, r)| r.wire.worker == worker) {
-                continue;
+        // The two usual bands are cheaper to scan than to index.
+        if records.len() <= 2 * WAYS {
+            for url in eligible {
+                if candidates.len() == records.len() {
+                    continue;
+                }
+                let worker = id(blake3::hash(url.as_bytes()));
+                if candidates.iter().any(|(_, r)| r.wire.worker == worker) {
+                    continue;
+                }
+                for r in records.iter().rev().filter(|r| r.wire.worker == worker) {
+                    candidates.push((url, r));
+                }
             }
-            for r in records.iter().rev().filter(|r| r.wire.worker == worker) {
-                candidates.push((url, r));
+        } else {
+            // Each insertion links to the next shorter match without a Vec per worker.
+            let mut heads = FxHashMap::with_capacity_and_hasher(records.len(), Default::default());
+            let previous: Vec<_> = records
+                .iter()
+                .enumerate()
+                .map(|(i, r)| heads.insert(r.wire.worker, i))
+                .collect();
+            for url in eligible {
+                if heads.is_empty() {
+                    continue;
+                }
+                let mut index = heads.remove(&id(blake3::hash(url.as_bytes())));
+                while let Some(i) = index {
+                    candidates.push((url, &records[i]));
+                    index = previous[i];
+                }
             }
         }
         // A removal during matching can leave a shorter prefix as the best live hit.
