@@ -2078,6 +2078,7 @@ name = "engine-servicer"
 version = "3.0.0"
 dependencies = [
  "axum",
+ "base64 0.23.1",
  "blake3",
  "bytes",
  "chrono",
@@ -2117,6 +2118,7 @@ dependencies = [
 name = "engine-zmq-adapter"
 version = "0.6.0"
 dependencies = [
+ "base64 0.23.1",
  "bytes",
  "engine-zmq-client",
  "futures",

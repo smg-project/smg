@@ -136,6 +136,71 @@ def _extract_artifact_v2(request):
     return None
 
 
+def _validate_partial_indices(hit_indices, miss_indices, item_count):
+    """Validate that hit and miss index lists are strictly increasing and partition 0..item_count."""
+    if (
+        not isinstance(hit_indices, list)
+        or not isinstance(miss_indices, list)
+        or not hit_indices
+        or not miss_indices
+        or len(hit_indices) + len(miss_indices) != item_count
+    ):
+        raise ValueError("invalid managed partial_cache_hit index layout")
+    seen = set()
+    for seq in (hit_indices, miss_indices):
+        prev = -1
+        for idx in seq:
+            if type(idx) is not int or idx <= prev or idx >= item_count or idx in seen:
+                raise ValueError("invalid managed partial_cache_hit index layout")
+            seen.add(idx)
+            prev = idx
+
+
+def _active_item_cache(encoder):
+    """Return the active TP=1 per-item embedding cache for ``encoder``, or ``None``."""
+    budget_bytes = _encoder_item_cache_budget_bytes(encoder)
+    if budget_bytes <= 0 or _resolve_encoder_tp_size(encoder) != 1:
+        return None
+    return getattr(encoder, "_smg_item_cache", None)
+
+
+def _evicted_with_cache(encoder, missing_keys):
+    """Combine missing key strings with any pending evictions drained from the active cache."""
+    evicted = [k for k in missing_keys if isinstance(k, str)]
+    cache = _active_item_cache(encoder)
+    if cache is not None:
+        evicted.extend(cache.drain_evictions())
+    return evicted
+
+
+def _pin_cached_embeddings(encoder, item_keys_hex):
+    """Pin cached host embeddings for ``item_keys_hex``, or return evicted keys on any miss."""
+    cache = _active_item_cache(encoder)
+    if cache is None or not item_keys_hex:
+        return None, _evicted_with_cache(encoder, item_keys_hex)
+    pinned = []
+    missing = []
+    for key_hex in item_keys_hex:
+        if not isinstance(key_hex, str):
+            missing.append(key_hex)
+            continue
+        try:
+            key_bytes = bytes.fromhex(key_hex)
+        except ValueError:
+            missing.append(key_hex)
+            continue
+        tensor = cache.get(key_bytes)
+        if tensor is None:
+            missing.append(key_hex)
+        else:
+            pinned.append(tensor)
+    if missing:
+        evicted = [k for k in missing if isinstance(k, str)]
+        evicted.extend(cache.drain_evictions())
+        return None, evicted
+    return pinned, None
+
+
 def _validate_shm_path(name):
     """Validate an EPD `/dev/shm` segment name and return its full path."""
     if (
@@ -653,8 +718,48 @@ class RustPreprocessorBridge:
                     total_item_offset += item_count
                     continue
 
-                if kind != "compact":
+                if kind not in ("compact", "partial_cache_hit"):
                     raise ValueError(f"unsupported managed artifact_v2 kind: {kind!r}")
+
+                is_partial_hit = kind == "partial_cache_hit"
+                expected_items = len(request["mm_items"])
+                hit_indices = None
+                miss_indices = None
+                hit_grid_rows = None
+                hit_token_counts = None
+                hit_pinned = None
+                hit_keys = None
+                if is_partial_hit:
+                    if is_video:
+                        raise ValueError("partial_cache_hit artifact is supported for images only")
+                    hit_indices = art_v2.get("hit_indices")
+                    miss_indices = art_v2.get("miss_indices")
+                    _validate_partial_indices(hit_indices, miss_indices, expected_items)
+                    hit_keys_hex = art_v2.get("item_keys") or []
+                    hit_grid_rows = art_v2.get("grid_thw") or []
+                    hit_token_counts = art_v2.get("token_counts") or []
+                    hit_pinned = art_v2.get("pinned_embeddings") or []
+                    hit_count = len(hit_indices)
+                    if (
+                        len(hit_keys_hex) != hit_count
+                        or len(hit_grid_rows) != hit_count
+                        or len(hit_token_counts) != hit_count
+                        or len(hit_pinned) != hit_count
+                        or any(not isinstance(k, str) for k in hit_keys_hex)
+                        or any(type(c) is not int or c <= 0 for c in hit_token_counts)
+                        or any(
+                            not isinstance(row, (list, tuple)) or len(row) != 3
+                            for row in hit_grid_rows
+                        )
+                    ):
+                        raise ValueError("invalid managed partial_cache_hit artifact layout")
+                    hit_grid = torch.tensor(hit_grid_rows, dtype=torch.int64)
+                    if hit_grid.ndim != 2 or hit_grid.shape[1] != 3:
+                        raise ValueError("invalid Rust media grid")
+                    hit_keys = [bytes.fromhex(k) for k in hit_keys_hex]
+                    expected_compact_items = len(miss_indices)
+                else:
+                    expected_compact_items = expected_items
 
                 batches = art_v2.get("batches") or []
                 if not batches:
@@ -675,6 +780,9 @@ class RustPreprocessorBridge:
                     copy_pixels = True
 
                 item_count = 0
+                req_counts = []
+                req_grid_rows = []
+                req_grids = []
                 req_keys = []
                 req_keys_valid = True
                 for batch in batches:
@@ -723,7 +831,7 @@ class RustPreprocessorBridge:
                     batch_counts = self._batch_token_counts_from_lengths(
                         batch["placeholder_lengths"], grid, modality, is_video
                     )
-                    counts.extend(batch_counts)
+                    req_counts.extend(batch_counts)
                     if is_deepseek_v41:
                         _validate_deepseek_v41_batch(
                             pixel, grid_rows, batch_counts, self.v41_vision
@@ -773,21 +881,62 @@ class RustPreprocessorBridge:
                     else:
                         req_keys_valid = False
                     pixels.append(pixel)
-                    grids.append(grid)
+                    req_grids.append(grid)
+                    if is_partial_hit:
+                        req_grid_rows.extend(grid_rows)
                     item_count += len(grid)
-                if item_count != len(request["mm_items"]):
+                if item_count != expected_compact_items:
                     raise ValueError("Rust artifact lost a media occurrence")
-                items_per_req.append(item_count)
-                pinned_embs.extend([None] * item_count)
-                pixel_item_indices.extend(range(total_item_offset, total_item_offset + item_count))
-                total_item_offset += item_count
-                if req_keys_valid and len(req_keys) == item_count:
-                    req_id = request.get("req_id")
-                    if isinstance(req_id, str) and req_id and self.identity_sink is not None:
-                        self.identity_sink[req_id] = [key.hex() for key in req_keys]
-                    all_keys.extend(req_keys)
+                if is_partial_hit:
+                    full_grid_rows = [None] * expected_items
+                    full_counts = [0] * expected_items
+                    full_pinned = [None] * expected_items
+                    full_keys = (
+                        [None] * expected_items
+                        if (req_keys_valid and len(req_keys) == item_count)
+                        else None
+                    )
+                    for pos, orig_idx in enumerate(hit_indices):
+                        full_grid_rows[orig_idx] = hit_grid_rows[pos]
+                        full_counts[orig_idx] = int(hit_token_counts[pos])
+                        full_pinned[orig_idx] = hit_pinned[pos]
+                        if full_keys is not None:
+                            full_keys[orig_idx] = hit_keys[pos]
+                    for pos, orig_idx in enumerate(miss_indices):
+                        full_grid_rows[orig_idx] = req_grid_rows[pos]
+                        full_counts[orig_idx] = req_counts[pos]
+                        if full_keys is not None:
+                            full_keys[orig_idx] = req_keys[pos]
+                    grids.append(torch.tensor(full_grid_rows, dtype=torch.int64))
+                    counts.extend(full_counts)
+                    pinned_embs.extend(full_pinned)
+                    pixel_item_indices.extend(total_item_offset + idx for idx in miss_indices)
+                    items_per_req.append(expected_items)
+                    has_cache_hit = True
+                    total_item_offset += expected_items
+                    if full_keys is not None:
+                        req_id = request.get("req_id")
+                        if isinstance(req_id, str) and req_id and self.identity_sink is not None:
+                            self.identity_sink[req_id] = [key.hex() for key in full_keys]
+                        all_keys.extend(full_keys)
+                    else:
+                        all_keys_valid = False
                 else:
-                    all_keys_valid = False
+                    grids.extend(req_grids)
+                    counts.extend(req_counts)
+                    items_per_req.append(item_count)
+                    pinned_embs.extend([None] * item_count)
+                    pixel_item_indices.extend(
+                        range(total_item_offset, total_item_offset + item_count)
+                    )
+                    total_item_offset += item_count
+                    if req_keys_valid and len(req_keys) == item_count:
+                        req_id = request.get("req_id")
+                        if isinstance(req_id, str) and req_id and self.identity_sink is not None:
+                            self.identity_sink[req_id] = [key.hex() for key in req_keys]
+                        all_keys.extend(req_keys)
+                    else:
+                        all_keys_valid = False
                 continue
 
             # Legacy protobuf artifact path (retained for backward compatibility and unit tests).
@@ -3361,38 +3510,46 @@ class NativeEncoder:
             kind = artifact_v2.get("kind")
             if kind == "cache_hit":
                 item_keys_hex = artifact_v2.get("item_keys") or []
-                budget_bytes = _encoder_item_cache_budget_bytes(self.backend.encoder)
-                cache = (
-                    getattr(self.backend.encoder, "_smg_item_cache", None)
-                    if budget_bytes > 0 and _resolve_encoder_tp_size(self.backend.encoder) == 1
-                    else None
-                )
-                pinned = []
-                missing = []
-                cache_miss = False
-                if cache is None or item_count <= 0 or len(item_keys_hex) != item_count:
-                    missing = list(item_keys_hex)
-                    cache_miss = True
+                if item_count <= 0 or len(item_keys_hex) != item_count:
+                    pinned, evicted = None, _evicted_with_cache(self.backend.encoder, item_keys_hex)
                 else:
-                    for key_hex in item_keys_hex:
-                        try:
-                            key_bytes = bytes.fromhex(key_hex)
-                        except (TypeError, ValueError):
-                            missing.append(key_hex)
-                            cache_miss = True
-                            continue
-                        tensor = cache.get(key_bytes)
-                        if tensor is None:
-                            missing.append(key_hex)
-                            cache_miss = True
-                        else:
-                            pinned.append(tensor)
-                if cache_miss:
-                    evicted = list(missing)
-                    if cache is not None:
-                        evicted.extend(cache.drain_evictions())
+                    pinned, evicted = _pin_cached_embeddings(self.backend.encoder, item_keys_hex)
+                if pinned is None:
                     return {"released": True, "cache_miss": True, "cache_evicted": evicted}
                 artifact_v2 = {**artifact_v2, "pinned_embeddings": pinned}
+            elif kind == "partial_cache_hit":
+                shm_name = artifact_v2.get("shm_name")
+                if modality_str.lower() != "image":
+                    if shm_name is not None:
+                        _unlink_shm_best_effort(shm_name)
+                    raise Rejected(
+                        grpc.StatusCode.INVALID_ARGUMENT,
+                        "partial_cache_hit artifact is supported for images only",
+                    )
+                hit_indices = artifact_v2.get("hit_indices")
+                miss_indices = artifact_v2.get("miss_indices")
+                item_keys_hex = artifact_v2.get("item_keys") or []
+                try:
+                    _validate_partial_indices(hit_indices, miss_indices, item_count)
+                except ValueError as exc:
+                    if shm_name is not None:
+                        _unlink_shm_best_effort(shm_name)
+                    raise Rejected(grpc.StatusCode.INVALID_ARGUMENT, str(exc)) from exc
+                if len(item_keys_hex) != len(hit_indices):
+                    if shm_name is not None:
+                        _unlink_shm_best_effort(shm_name)
+                    raise Rejected(
+                        grpc.StatusCode.INVALID_ARGUMENT,
+                        "invalid managed partial_cache_hit item_keys",
+                    )
+                pinned, evicted = _pin_cached_embeddings(self.backend.encoder, item_keys_hex)
+                if pinned is None:
+                    if shm_name is not None:
+                        _unlink_shm_best_effort(shm_name)
+                    return {"released": True, "cache_miss": True, "cache_evicted": evicted}
+                artifact_v2 = {**artifact_v2, "pinned_embeddings": pinned}
+                if shm_name is None:
+                    artifact_v2["inline_pixels"] = artifact
             elif kind == "compact":
                 shm_name = artifact_v2.get("shm_name")
                 if shm_name is None:

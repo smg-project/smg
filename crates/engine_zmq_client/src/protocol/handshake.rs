@@ -131,12 +131,16 @@ pub struct EngineCoreReadyResponse {
     pub vision_downsample_ratio: Option<u64>,
 }
 
-/// Role and layout advertised by the opt-in SMG scheduler plugin.
+/// Role, layout, and optional envelope encoding advertised by the opt-in SMG scheduler plugin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagedSglangHandshake {
     pub version: u32,
     pub role: String,
     pub layout: String,
+    /// Control envelope encoding advertised by the plugin (e.g. `"b64"`); omitted by older
+    /// plugins that only decode legacy hex strings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub envelope: Option<String>,
 }
 
 /// The request type an engine lists for the generate path (`add`).
@@ -420,5 +424,26 @@ mod tests {
                 decode_msgpack(&rmp_serde::to_vec_named(&value).unwrap()).unwrap();
             assert_eq!(decoded.multimodal_encoder_dtype.as_deref(), Some(dtype));
         }
+    }
+
+    #[test]
+    fn ready_response_defaults_missing_managed_envelope_and_preserves_b64() {
+        let ready = default_ready_response();
+        let mut value = serde_json::to_value(ready).unwrap();
+        value["sglang_managed"] = serde_json::json!({
+            "version": 1,
+            "role": "decode",
+            "layout": "sglang_native_manifest_v1",
+        });
+        let legacy: EngineCoreReadyResponse =
+            decode_msgpack(&rmp_serde::to_vec_named(&value).unwrap()).unwrap();
+        let legacy_cap = legacy.sglang_managed.expect("managed capability");
+        assert_eq!(legacy_cap.envelope, None);
+
+        value["sglang_managed"]["envelope"] = "b64".into();
+        let modern: EngineCoreReadyResponse =
+            decode_msgpack(&rmp_serde::to_vec_named(&value).unwrap()).unwrap();
+        let modern_cap = modern.sglang_managed.expect("managed capability");
+        assert_eq!(modern_cap.envelope.as_deref(), Some("b64"));
     }
 }
