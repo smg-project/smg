@@ -874,18 +874,18 @@ _SGLANG_PREPARED_ROLES = {
 
 
 def _effective_mock_wire(extra_engine_args: Sequence[str] | None) -> str | None:
-    """Resolve the effective mock gRPC scheduler wire (class override beats lane env)."""
+    """Resolve the effective mock gRPC scheduler wire (class override beats lane env).
+
+    Matches ``mock-worker``'s two-token ``--grpc-wire VALUE`` CLI parser.
+    """
     args = list(extra_engine_args or ())
     override: str | None = None
     index = 0
     while index < len(args):
-        arg = args[index]
-        if arg == "--grpc-wire" and index + 1 < len(args):
-            override = args[index + 1].strip().lower()
+        if args[index] == "--grpc-wire" and index + 1 < len(args):
+            override = args[index + 1]
             index += 2
             continue
-        if arg.startswith("--grpc-wire="):
-            override = arg.split("=", 1)[1].strip().lower()
         index += 1
     return override if override else get_mock_wire()
 
@@ -1031,7 +1031,10 @@ def _setup_epd(
         ):
             _configure_mock_sglang_epd(all_workers)
             extra_gw_args = list(gateway_config.get("extra_args") or [])
-            if not _has_cli_flag(extra_gw_args, "--backend"):
+            if not (
+                _has_cli_flag(extra_gw_args, "--backend")
+                or _has_cli_flag(extra_gw_args, "--runtime")
+            ):
                 gateway_config = {
                     **gateway_config,
                     "extra_args": [*extra_gw_args, "--backend", "sglang"],

@@ -17,11 +17,16 @@ _MODEL = "Qwen/Qwen3-VL-8B-Instruct"
 
 
 def _mock_worker(
-    worker_type: WorkerType, *, port: int, bootstrap_port: int | None = None
+    worker_type: WorkerType,
+    *,
+    port: int,
+    bootstrap_port: int | None = None,
+    host: str = "127.0.0.1",
 ) -> Worker:
     return Worker(
         model_id=_MODEL,
         engine="mock",
+        host=host,
         port=port,
         gpu_ids=[],
         mode=ConnectionMode.GRPC,
@@ -36,17 +41,26 @@ def test_effective_mock_wire_prefers_last_class_override_over_lane_env(monkeypat
     assert setup._effective_mock_wire(["--engine", "realistic"]) == "vllm"
     assert setup._effective_mock_wire(["--grpc-wire", "sglang"]) == "sglang"
     assert (
-        setup._effective_mock_wire(["--grpc-wire", "sglang", "--grpc-wire=tokenspeed"])
+        setup._effective_mock_wire(["--grpc-wire", "sglang", "--grpc-wire", "tokenspeed"])
         == "tokenspeed"
     )
     monkeypatch.delenv(ENV_MOCK_WIRE, raising=False)
     assert setup._effective_mock_wire(None) is None
 
 
-def test_sglang_prepared_info_patch_populates_role_capabilities_and_pairing():
-    encode = _mock_worker(WorkerType.ENCODE, port=31001, bootstrap_port=31901)
-    prefill = _mock_worker(WorkerType.PREFILL, port=31002, bootstrap_port=31902)
-    decode = _mock_worker(WorkerType.DECODE, port=31003)
+@pytest.mark.parametrize(
+    ("host", "expected_receive_endpoint"),
+    [
+        ("127.0.0.1", "http://127.0.0.1:31901"),
+        ("::1", "http://[::1]:31901"),
+    ],
+)
+def test_sglang_prepared_info_patch_populates_role_capabilities_and_pairing(
+    host, expected_receive_endpoint
+):
+    encode = _mock_worker(WorkerType.ENCODE, port=31001, bootstrap_port=31901, host=host)
+    prefill = _mock_worker(WorkerType.PREFILL, port=31002, bootstrap_port=31902, host=host)
+    decode = _mock_worker(WorkerType.DECODE, port=31003, host=host)
 
     encode_patch = setup._sglang_prepared_info_patch(encode)
     prefill_patch = setup._sglang_prepared_info_patch(prefill)
@@ -57,7 +71,8 @@ def test_sglang_prepared_info_patch_populates_role_capabilities_and_pairing():
     decode_cap = json.loads(decode_patch["sglang_prepared"])
 
     assert encode_cap["role"] == "encoder"
-    assert encode_cap["receive_endpoint"] == "http://127.0.0.1:31901"
+    assert encode_cap["receive_endpoint"] == expected_receive_endpoint
+    assert encode_cap["bootstrap_host"] == host
     assert encode_cap["bootstrap_port"] == 31901
     assert encode_patch["mm_processor"] == "smg"
     assert encode_patch["mm_media_ref_schemes"] == "http,https,data"
@@ -108,6 +123,12 @@ def test_has_cli_flag_detects_separate_and_equals_forms():
             ["--prefill-policy", "round_robin", "--backend", "sglang"],
             True,
             ["--prefill-policy", "round_robin", "--backend", "sglang"],
+        ),
+        (
+            "sglang",
+            ["--prefill-policy", "round_robin", "--runtime", "vllm"],
+            True,
+            ["--prefill-policy", "round_robin", "--runtime", "vllm"],
         ),
         ("vllm", ["--prefill-policy", "round_robin"], False, ["--prefill-policy", "round_robin"]),
     ],

@@ -19,10 +19,12 @@ media item has a room, and nothing moves.
 The SGLang form runs managed prepared-input EPD under ``--backend sglang``:
 each role advertises a matching ``sglang_prepared`` capability contract (plus
 ``mm_processor=smg`` on the encode worker and a shared ``sglang_prepared_key``
-across prefill and decode), the encode worker serves ``SglangEncoder.Encode``
-(returning an empty acknowledgement while staging embeddings), and the prefill
-side's ``Generate`` emits ``PreparedDecodeInput`` that the gateway relays to
-the decode side.
+across prefill and decode), the gateway calls the encode worker's
+``SglangEncoder.Encode`` and relays the prefill side's ``PreparedDecodeInput``
+to the decode side. The mock worker serves the encode role on this wire too:
+the fixture states each role's capability through the mock's admin API
+(``/admin/info/{port}``) before the gateway starts, the mock's ``Encode``
+counts the media and answers an empty acknowledgement, and nothing moves.
 
 Each class starts one encode, one prefill and one decode mock worker on its
 wire, each running the mock's engine (so the admin pause has an engine to
@@ -118,10 +120,31 @@ def _engine_hook(worker, name: str) -> None:
     response.raise_for_status()
 
 
+def _received_cursor(worker) -> int:
+    """Latest receipt sequence number recorded on `worker`'s admin API."""
+    resp = httpx.get(f"{worker.admin_url}/admin/received/all", timeout=5.0)
+    assert resp.status_code == 200, (
+        f"GET /admin/received/all returned {resp.status_code}: {resp.text}"
+    )
+    return int(resp.json().get("next") or 0)
+
+
+def _received_request_ids(worker, since: int) -> list[str]:
+    """Request IDs received by `worker` strictly after receipt sequence `since`."""
+    resp = httpx.get(f"{worker.admin_url}/admin/received/all", params={"since": since}, timeout=5.0)
+    assert resp.status_code == 200, (
+        f"GET /admin/received/all returned {resp.status_code}: {resp.text}"
+    )
+    return [str(record["request_id"]) for record in resp.json().get("records") or []]
+
+
 class _EncodePrefillDecodeTurns:
     """The three turns every wire's class drives: a text turn that needs no
     encoder, an image turn that goes through the encode worker and the same
     image turn streamed."""
+
+    def _verify_image_turn_handoff(self, prefill_since: int, decode_since: int) -> None:
+        """Wire-specific check run after each image turn completes."""
 
     def test_a_text_turn_runs_on_prefill_and_decode_alone(self, setup_backend, mock_answers):
         """A text turn needs no encoder: the scripted answer comes back with a
@@ -151,8 +174,10 @@ class _EncodePrefillDecodeTurns:
         could end the request ahead of its encode."""
         _backend, model, client, _gateway = setup_backend
         encoded_before = _encodes_served()
+        prefill_before = _received_cursor(_class_worker(WorkerType.PREFILL))
         mock_answers.enqueue(_IMAGE_ANSWER)
         decode = _class_worker(WorkerType.DECODE)
+        decode_before = _received_cursor(decode)
         with ThreadPoolExecutor(max_workers=1) as pool:
             _engine_hook(decode, "pause")
             try:
@@ -176,6 +201,7 @@ class _EncodePrefillDecodeTurns:
         assert _encodes_served() == encoded_before + 1, (
             "the encode worker served the image turn's encode side"
         )
+        self._verify_image_turn_handoff(prefill_before, decode_before)
 
     def test_a_streamed_image_turn_runs_through_the_encoder(self, setup_backend, mock_answers):
         """A streamed image turn goes the image turn's way: the encode
@@ -189,8 +215,10 @@ class _EncodePrefillDecodeTurns:
         decode chunk, so a bare create would end the turn early."""
         _backend, model, client, _gateway = setup_backend
         encoded_before = _encodes_served()
+        prefill_before = _received_cursor(_class_worker(WorkerType.PREFILL))
         mock_answers.enqueue(_IMAGE_ANSWER)
         decode = _class_worker(WorkerType.DECODE)
+        decode_before = _received_cursor(decode)
 
         def streamed_turn():
             return collect_streamed_chat(
@@ -221,6 +249,7 @@ class _EncodePrefillDecodeTurns:
         assert _encodes_served() == encoded_before + 1, (
             "the encode worker served the streamed image turn's encode side"
         )
+        self._verify_image_turn_handoff(prefill_before, decode_before)
 
 
 def _healthy_roles(gateway, runtime: str) -> dict[str, dict]:
@@ -302,16 +331,28 @@ class TestTokenSpeedWireEncodePrefillDecode(_EncodePrefillDecodeTurns):
 @pytest.mark.gateway(
     log_level="debug",
     log_dir=str(_LOG_DIR / "sglang"),
-    extra_args=[*_GATEWAY_ARGS, "--backend", "sglang"],
+    extra_args=_GATEWAY_ARGS,
 )
 @pytest.mark.parametrize(
     "setup_backend", [pytest.param(("epd_grpc", (1, 1, 1)), id="1e1p1d")], indirect=True
 )
 class TestSglangWireEncodePrefillDecode(_EncodePrefillDecodeTurns):
     """The three roles on the SGLang wire of the mock, through the gateway:
-    under ``--backend sglang``, the gateway runs managed prepared-input EPD,
-    calling ``SglangEncoder.Encode`` on the encode worker and relaying the
-    prefill side's ``PreparedDecodeInput`` to the decode worker."""
+    ``_setup_epd`` enables managed prepared-input EPD (``--backend sglang``
+    and per-role ``sglang_prepared`` server-info overrides), and the gateway
+    calls ``SglangEncoder.Encode`` on the encode worker and relays the prefill
+    side's ``PreparedDecodeInput`` to the decode worker."""
+
+    def _verify_image_turn_handoff(self, prefill_since: int, decode_since: int) -> None:
+        """Verify prefill and decode executed the managed prepared-input attempt
+        (matching ``<attempt>-p`` and ``<attempt>-d`` request IDs)."""
+        prefill_ids = _received_request_ids(_class_worker(WorkerType.PREFILL), prefill_since)
+        decode_ids = _received_request_ids(_class_worker(WorkerType.DECODE), decode_since)
+        assert len(prefill_ids) == 1 and prefill_ids[0].endswith("-p"), prefill_ids
+        assert len(decode_ids) == 1 and decode_ids[0].endswith("-d"), decode_ids
+        assert prefill_ids[0].removesuffix("-p") == decode_ids[0].removesuffix("-d"), (
+            f"prepared attempt mismatch: prefill={prefill_ids[0]!r}, decode={decode_ids[0]!r}"
+        )
 
     def test_the_three_roles_register_under_this_wire(self, setup_backend):
         """The encode, the prefill and the decode worker register under the
