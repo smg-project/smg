@@ -667,6 +667,8 @@ async fn submit_realistic(
         choice: 0,
         events: tx,
     });
+    // `cut_after` fires on token index `after`, and the engine releases a request in the pass that
+    // emits its last token, so a cut that can only land there needs no abort.
     let cut_at_end = cut
         .as_ref()
         .is_some_and(|&(after, _, _)| max_new.saturating_sub(1) <= after);
