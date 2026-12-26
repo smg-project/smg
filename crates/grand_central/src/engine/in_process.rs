@@ -56,6 +56,7 @@ pub(super) mod unplaced;
 mod with_shadow;
 
 use std::{
+    any::Any,
     cell::{Cell, RefCell},
     fmt,
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
@@ -1281,8 +1282,8 @@ impl InProcess {
         &self.clock
     }
 
-    /// How many stage panics were caught during lease issue, dispatch, completion, release or
-    /// membership changes.
+    /// How many panics were caught during lease issue, dispatch, completion, release, membership
+    /// changes, or waking the next queued waiter after a faulted ticketed placement.
     #[must_use]
     pub fn unheard(&self) -> u64 {
         self.held.words.load(Ordering::Relaxed)
@@ -1788,41 +1789,64 @@ impl<'d> Loaded<'_, 'd> {
     }
 }
 
-impl InProcess {
+impl Loaded<'_, '_> {
     #[inline(always)]
     fn caught<R>(
-        &self,
+        self,
         decide: impl FnOnce() -> Result<R, DecisionRefused>,
     ) -> Result<R, DecisionRefused> {
         match catch_unwind(AssertUnwindSafe(decide)) {
             Ok(decided) => decided,
-            Err(payload) => {
-                release(payload);
-                self.held.decisions.fetch_add(1, Ordering::Relaxed);
-                Err(DecisionRefused::Faulted)
+            Err(payload) => Err(self.faulted(payload)),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn faulted(self, payload: Box<dyn Any + Send>) -> DecisionRefused {
+        let dropped = hold::take_dropped_turn();
+        release(payload);
+        self.held.decisions.fetch_add(1, Ordering::Relaxed);
+        if let Some((room, model)) = dropped {
+            let owned = self
+                .document
+                .spec
+                .engine()
+                .admitted()
+                .is_some_and(|admitted| admitted.owns_room(&room));
+            if !owned
+                || self
+                    .word_caught(|| self.wake_one(self.document, &room, &model))
+                    .is_none()
+            {
+                room.owe();
             }
         }
+        DecisionRefused::Faulted
     }
 
     /// Set `asking` only during a host rule call. As in [`Made::asks`], its panic must reach the
     /// caller with its payload and count no engine fault. Other panics follow [`Self::caught`].
     #[inline(always)]
     fn caught_asking<R>(
-        &self,
+        self,
         asking: &Cell<bool>,
         decide: impl FnOnce() -> Result<R, DecisionRefused>,
     ) -> Result<R, DecisionRefused> {
         match catch_unwind(AssertUnwindSafe(decide)) {
             Ok(decided) => decided,
-            Err(payload) if asking.get() => resume_unwind(payload),
-            Err(payload) => {
-                release(payload);
-                self.held.decisions.fetch_add(1, Ordering::Relaxed);
-                Err(DecisionRefused::Faulted)
+            Err(payload) if asking.get() => {
+                if let Some((room, _)) = hold::take_dropped_turn() {
+                    room.owe();
+                }
+                resume_unwind(payload)
             }
+            Err(payload) => Err(self.faulted(payload)),
         }
     }
+}
 
+impl InProcess {
     /// Like [`Decides::decide_under`] with a clock read once to date a decision.
     pub fn decide_at(
         &self,
@@ -2774,7 +2798,7 @@ impl InProcess {
         #[cfg(test)]
         let maker = &Handed(maker);
         let own = self.under(document);
-        self.caught(|| {
+        own.caught(|| {
             let mut request = own.made(maker, false, false);
             Ok(match maker.workers() {
                 WorkerLists::Pair(lists) | WorkerLists::Encode(EncodeLists { pair: lists, .. }) => {

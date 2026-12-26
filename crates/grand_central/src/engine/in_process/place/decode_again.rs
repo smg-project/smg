@@ -144,7 +144,7 @@ impl InProcess {
     ) -> Result<Option<DecideOutcome>, DecisionRefused> {
         let document = self.in_force();
         let own = self.under(&document);
-        self.caught(|| {
+        own.caught(|| {
             let records = own.members_of(list).records(&own.document.spec, &own.clock);
             let place = records.held_place(first.id, first.position);
             let lent = place.and_then(|place| list.workers.get(place as usize));
@@ -198,7 +198,7 @@ impl InProcess {
             }
             Some(Err(_)) => {
                 let own = self.under(&document);
-                self.caught(|| {
+                own.caught(|| {
                     let request = own.made(maker, false, false);
                     let declined = single::declined(own, &request, PROFILE_OVERRIDE);
                     Ok(single::issued(own, declined, &request, now))

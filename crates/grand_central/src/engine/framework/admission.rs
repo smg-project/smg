@@ -808,7 +808,6 @@ impl LoadLimits {
             .is_ok()
         {
             self.latched();
-            self.owe();
             return true;
         }
         false
@@ -987,7 +986,7 @@ impl LoadLimits {
         }
     }
 
-    fn owe(&self) {
+    pub(crate) fn owe(&self) {
         if self.latch.load(SeqCst) & WAITS != 0 {
             self.owes.0.store(true, SeqCst);
         }
@@ -4809,6 +4808,10 @@ impl Admitted {
     #[inline(always)]
     pub(crate) fn takes_owed(&self) -> bool {
         self.owes.0.load(Relaxed) && self.owes.0.swap(false, SeqCst)
+    }
+
+    pub(crate) fn owns_room(&self, room: &LoadLimits) -> bool {
+        Arc::ptr_eq(&self.owes, &room.owes)
     }
 
     #[cfg(test)]

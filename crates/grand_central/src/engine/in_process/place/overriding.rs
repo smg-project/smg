@@ -132,7 +132,7 @@ impl InProcess {
         lists: impl IntoIterator<Item = LentList<'a>>,
     ) -> Result<(), DecisionRefused> {
         let in_force = self.under(document);
-        self.caught(|| {
+        in_force.caught(|| {
             for list in lists {
                 in_force.members_of(list);
             }
@@ -158,7 +158,7 @@ impl InProcess {
         document: &InForce,
         maker: &Made<'_, '_>,
     ) -> Result<Option<u32>, DecisionRefused> {
-        self.caught(|| {
+        self.under(document).caught(|| {
             let facts = maker.matched(&document.spec);
             let engine = document.spec.engine();
             Ok(engine.binding_position_of(&facts, facts.phase))

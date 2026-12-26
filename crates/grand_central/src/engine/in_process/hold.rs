@@ -5,6 +5,7 @@ use std::{
     cell::Cell,
     marker::PhantomData,
     sync::Arc,
+    thread,
     time::{Duration, Instant},
 };
 
@@ -101,6 +102,25 @@ pub(super) struct Booking<'m> {
     _not_send: PhantomData<*const ()>,
 }
 
+thread_local! {
+    /// A `Booking` dropped while unwinding leaves its turn here; the enclosing `Loaded::caught` drains it.
+    static DROPPED_TURN: Cell<Option<(Arc<LoadLimits>, Arc<str>)>> = const { Cell::new(None) };
+}
+
+#[cold]
+#[inline(never)]
+fn leave_dropped_turn(room: Arc<LoadLimits>, model: Arc<str>) {
+    if let Some((earlier, _)) = DROPPED_TURN.replace(Some((room, model))) {
+        earlier.owe();
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn take_dropped_turn() -> Option<(Arc<LoadLimits>, Arc<str>)> {
+    DROPPED_TURN.take()
+}
+
 impl Booking<'_> {
     #[inline(always)]
     pub(super) fn loaded<'e, 'd>(&self, own: Loaded<'e, 'd>) -> Loaded<'e, 'd> {
@@ -115,14 +135,23 @@ impl Booking<'_> {
     #[inline(never)]
     fn drop_turn(&mut self) {
         self.finish_paid(true);
-        if self.turn.take().is_none() {
+        let Some(model) = self.turn.take() else {
             return;
-        }
+        };
         let held = self.load_limits.begin_unbook_hold();
-        self.load_limits.unbook(self.pools);
-        if held {
+        let released = self.load_limits.unbook_quiet(self.pools);
+        let lifted = if held {
             self.load_limits.mark_unobservable_stale();
-            self.load_limits.end_unbook_hold();
+            self.load_limits.end_unbook_hold_quiet()
+        } else {
+            false
+        };
+        if released || lifted || self.load_limits.reads_in_flight() {
+            if thread::panicking() {
+                leave_dropped_turn(Arc::clone(self.load_limits), model);
+            } else {
+                self.load_limits.owe();
+            }
         }
     }
 }
@@ -139,25 +168,45 @@ impl Drop for Booking<'_> {
 /// On unwind during post-unbook refresh, marks unobservable capacity stale before releasing the
 /// latch hold.
 struct UnbookHoldGuard<'a> {
-    load_limits: &'a LoadLimits,
+    load_limits: &'a Arc<LoadLimits>,
+    model: Option<Arc<str>>,
+    released: bool,
     held: bool,
 }
 
 impl UnbookHoldGuard<'_> {
-    fn finish(mut self) -> bool {
+    fn lift(&mut self) -> bool {
         if self.held {
             self.held = false;
             return self.load_limits.end_unbook_hold_quiet();
         }
         false
     }
+
+    fn disarm(mut self) {
+        self.model = None;
+    }
 }
 
 impl Drop for UnbookHoldGuard<'_> {
     fn drop(&mut self) {
-        if self.held {
+        let lifted = if self.held {
             self.load_limits.mark_unobservable_stale();
-            self.load_limits.end_unbook_hold();
+            self.load_limits.end_unbook_hold_quiet()
+        } else {
+            false
+        };
+        let wake = self.released || lifted || self.load_limits.reads_in_flight();
+        if let Some(model) = self.model.take() {
+            if wake {
+                if thread::panicking() {
+                    leave_dropped_turn(Arc::clone(self.load_limits), model);
+                } else {
+                    self.load_limits.owe();
+                }
+            }
+        } else if lifted {
+            self.load_limits.owe();
         }
     }
 }
@@ -176,6 +225,8 @@ impl Drop for RollbackBooking<'_> {
     fn drop(&mut self) {
         if self.armed {
             if self.pools != 0 {
+                #[cfg(test)]
+                tests::run_at_the_rollback_unbook();
                 self.admitted.rollback_unbook(self.key, self.pools);
             }
             if self.charged_stored {
@@ -224,23 +275,31 @@ impl Booking<'_> {
             .flatten();
         let mut hold = UnbookHoldGuard {
             load_limits,
+            model: None,
+            released: false,
             held: false,
         };
+        let mut rechecked = false;
         if let Some(admitted) = admitted {
-            let _ = admitted.recheck_unobservable_in_flight(load_limits);
+            rechecked |= admitted.recheck_unobservable_in_flight(load_limits);
         }
         hold.held = unobservable && load_limits.begin_unbook_hold();
         let Some(model) = self.turn.take() else {
             return;
         };
-        let released = load_limits.unbook_quiet(self.pools);
+        hold.released = load_limits.unbook_quiet(self.pools) || rechecked;
+        hold.model = Some(model);
         if let Some(admitted) = admitted {
-            let _ = admitted.recheck_unobservable_in_flight(load_limits);
+            rechecked |= admitted.recheck_unobservable_in_flight(load_limits);
         }
-        let lifted = hold.finish();
-        if (released || lifted || load_limits.reads_in_flight()) && load_limits.has_waiters() {
-            own.wake_one(own.document, load_limits, &model);
+        let lifted = hold.lift();
+        hold.released |= rechecked || lifted;
+        if let Some(model) = hold.model.as_deref() {
+            if (hold.released || load_limits.reads_in_flight()) && load_limits.has_waiters() {
+                own.wake_one(own.document, load_limits, model);
+            }
         }
+        hold.disarm();
         self.finish_paid(false);
     }
 
