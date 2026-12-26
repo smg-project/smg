@@ -134,7 +134,26 @@ pub async fn serve_with_listener_until(
     listener: TcpListener,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) {
-    serve_on(cfg, listener, None, Subscriptions::Enabled, shutdown).await;
+    serve_on(cfg, listener, None, Subscriptions::Enabled, None, shutdown).await;
+}
+
+/// Serve a mock gRPC worker with an optional `smg.grpc.realtime.v1.RealtimeService` mounted on the
+/// same listener. Pass `None` to emulate an older worker that predates the service.
+pub async fn serve_with_realtime_until(
+    cfg: Arc<Config>,
+    listener: TcpListener,
+    realtime: Option<crate::realtime::MockRealtimeService>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) {
+    serve_on(
+        cfg,
+        listener,
+        None,
+        Subscriptions::Enabled,
+        realtime,
+        shutdown,
+    )
+    .await;
 }
 
 pub async fn serve_polled_until(
@@ -142,7 +161,15 @@ pub async fn serve_polled_until(
     listener: TcpListener,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) {
-    serve_on(cfg, listener, None, Subscriptions::Unimplemented, shutdown).await;
+    serve_on(
+        cfg,
+        listener,
+        None,
+        Subscriptions::Unimplemented,
+        None,
+        shutdown,
+    )
+    .await;
 }
 
 pub async fn serve_with_listeners_until(
@@ -156,6 +183,7 @@ pub async fn serve_with_listeners_until(
         listener,
         Some(bootstrap),
         Subscriptions::Enabled,
+        None,
         shutdown,
     )
     .await;
@@ -232,6 +260,7 @@ async fn serve_on(
     listener: TcpListener,
     bootstrap: Option<TcpListener>,
     subscriptions: Subscriptions,
+    realtime: Option<crate::realtime::MockRealtimeService>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) {
     let addr = listener.local_addr().ok();
@@ -332,6 +361,7 @@ async fn serve_on(
             }
         }
     });
+    let realtime = realtime.map(|service| service.with_shutdown(stopped.clone()));
     let service = MockScheduler {
         cfg,
         name,
@@ -410,6 +440,7 @@ async fn serve_on(
             ),
         };
         if let Err(e) = routes
+            .add_optional_service(realtime.map(crate::realtime::MockRealtimeService::into_server))
             .add_service(HealthServer::new(health))
             .serve_with_incoming_shutdown(incoming, pending())
             .await

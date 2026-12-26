@@ -59,6 +59,7 @@ use smg_worker::worker::{
 };
 #[cfg(feature = "test-util")]
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::oneshot;
 use tokio_rustls::TlsConnector;
 use tonic::{
     codegen::{
@@ -110,12 +111,30 @@ pub struct Channel {
     policy: Option<Arc<dyn GrpcSendPolicy>>,
 }
 
+#[derive(Debug)]
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+#[derive(Debug)]
+enum WriteDriver {
+    Inline(BodyWrite),
+    Detached {
+        _guard: AbortOnDrop,
+        error: oneshot::Receiver<BoxError>,
+    },
+}
+
 /// The response's body: h2's receive stream as an HTTP body, each data frame's bytes released back
 /// to the stream's window as it is read, the trailers last.
 #[derive(Debug)]
 pub struct RecvBody {
     stream: RecvStream,
-    write: Option<BodyWrite>,
+    write: Option<WriteDriver>,
     end: Arc<End>,
     confirm: Option<Weak<Shared>>,
     framing: GrpcFraming,
@@ -189,13 +208,15 @@ impl Service<Request<tonic::body::Body>> for Channel {
             parts.headers.insert(AUTHORIZATION, authorization.clone());
         }
         let path = parts.uri.path();
+        let detach_write = path == crate::realtime::SESSION_PATH;
         let confirm = (self.shared.transport_hook.is_some()
             && !path.ends_with("/SubscribeKvEvents")
             && !path.ends_with("/HealthCheck")
             && !path.starts_with("/grpc.health.v1.Health/")
             && !path.ends_with("/GetLoads")
-            && !path.ends_with("/Generate"))
-        .then(|| Arc::downgrade(&self.shared));
+            && !path.ends_with("/Generate")
+            && !detach_write)
+            .then(|| Arc::downgrade(&self.shared));
         let request = Request::from_parts(parts, ());
         let ended = body.is_end_stream();
         let shared = Arc::clone(&self.shared);
@@ -216,7 +237,16 @@ impl Service<Request<tonic::body::Body>> for Channel {
                 .requests
                 .send_request(request, ended)
                 .map_err(|e| connection.end.failure(e))?;
-            exchange(response, stream, body, connection.end, confirm, ended).await
+            exchange(
+                response,
+                stream,
+                body,
+                connection.end,
+                confirm,
+                ended,
+                detach_write,
+            )
+            .await
         })
     }
 }
@@ -940,6 +970,7 @@ async fn exchange(
     end: Arc<End>,
     confirm: Option<Weak<Shared>>,
     ended: bool,
+    detach_write: bool,
 ) -> Result<Response<RecvBody>, BoxError> {
     let mut response = pin!(response);
     let mut write = (!ended).then(|| BodyWrite::new(stream, body));
@@ -976,6 +1007,25 @@ async fn exchange(
     if redact_grpc_status(&mut parts.headers) || stream.is_end_stream() {
         write = None;
     }
+    let write = write.map(|mut pending| {
+        if detach_write {
+            // Bidirectional realtime sessions must keep flushing appends, cancels, and closes even
+            // while a slow reader pauses polling `RecvBody` (which withholds h2 receive credit).
+            let (error_tx, error) = oneshot::channel();
+            pending.body_error = Some(error_tx);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "aborted by AbortOnDrop when RecvBody drops; decouples bidi writes from receive polling"
+            )]
+            let handle = tokio::spawn(pending);
+            WriteDriver::Detached {
+                _guard: AbortOnDrop(handle.abort_handle()),
+                error,
+            }
+        } else {
+            WriteDriver::Inline(pending)
+        }
+    });
     let body = RecvBody {
         stream,
         write,
@@ -1011,6 +1061,8 @@ struct BodyWrite {
     next: Option<Option<Result<Frame<Bytes>, tonic::Status>>>,
     pending: Option<(Bytes, bool)>,
     started: bool,
+    /// Set for detached writers so body errors are published before `RST_STREAM(CANCEL)`.
+    body_error: Option<oneshot::Sender<BoxError>>,
 }
 
 impl BodyWrite {
@@ -1021,6 +1073,7 @@ impl BodyWrite {
             next: None,
             pending: None,
             started: false,
+            body_error: None,
         }
     }
 
@@ -1084,8 +1137,15 @@ impl Future for BodyWrite {
                 // The body failed, not the stream, so nothing of the peer's will end it and the
                 // call resets it.
                 Some(Err(e)) => {
+                    let error: BoxError = e.into();
+                    if let Some(tx) = this.body_error.take() {
+                        debug!(%error, "realtime session request body failed; stream reset");
+                        let _ = tx.send(error);
+                        this.stream.send_reset(Reason::CANCEL);
+                        return Poll::Ready(Err(Unwritten::Stream));
+                    }
                     this.stream.send_reset(Reason::CANCEL);
-                    return Poll::Ready(Err(Unwritten::Body(e.into())));
+                    return Poll::Ready(Err(Unwritten::Body(error)));
                 }
                 Some(Ok(frame)) => match frame.into_data() {
                     Ok(data) => {
@@ -1120,16 +1180,24 @@ impl http_body::Body for RecvBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = &mut *self;
-        if let Some(write) = &mut this.write {
-            let written = Pin::new(write).poll(cx);
-            match written {
+        match &mut this.write {
+            Some(WriteDriver::Inline(write)) => match Pin::new(write).poll(cx) {
                 Poll::Ready(Ok(()) | Err(Unwritten::Stream)) => this.write = None,
                 Poll::Ready(Err(Unwritten::Body(e))) => {
                     this.write = None;
                     return Poll::Ready(Some(Err(e)));
                 }
                 Poll::Pending => {}
-            }
+            },
+            Some(WriteDriver::Detached { error, .. }) => match Pin::new(error).poll(cx) {
+                Poll::Ready(Ok(e)) => {
+                    this.write = None;
+                    return Poll::Ready(Some(Err(e)));
+                }
+                Poll::Ready(Err(_)) => this.write = None,
+                Poll::Pending => {}
+            },
+            None => {}
         }
         if let Some(data) = ready!(this.stream.poll_data(cx)) {
             let data = data.map_err(|e| this.end.failure(e))?;

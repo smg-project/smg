@@ -99,6 +99,11 @@ def server_mod(monkeypatch):
                 add_TokenSpeedSchedulerServicer_to_server=Mock(),
                 TokenSpeedSchedulerStub=Mock(),
             ),
+            realtime_pb2=SimpleNamespace(GetCapabilitiesResponse=Mock()),
+            realtime_pb2_grpc=SimpleNamespace(
+                RealtimeServiceServicer=object,
+                add_RealtimeServiceServicer_to_server=Mock(),
+            ),
         ),
         "smg_grpc_proto.generated": _module(
             "smg_grpc_proto.generated",

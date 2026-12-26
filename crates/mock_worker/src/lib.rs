@@ -13,6 +13,7 @@ pub mod grpc;
 pub mod http;
 pub mod kv_zmq;
 pub mod overrides;
+pub mod realtime;
 pub mod replay;
 pub mod script;
 pub mod sse;

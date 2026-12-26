@@ -448,6 +448,22 @@ impl EngineConnection for BackendClient {
         Ok(BackendClient::get_server_info(self).await?.to_labels())
     }
 
+    async fn realtime_capabilities(
+        &self,
+    ) -> Result<Option<smg_worker::realtime::NativeRealtimeCapabilities>, tonic::Status> {
+        match self {
+            Self::Grpc(client) => {
+                smg_grpc_client::RealtimeClient::from_channel(
+                    client.channel().clone(),
+                    Arc::new(smg_grpc_client::NoopTraceInjector),
+                )
+                .probe_capabilities()
+                .await
+            }
+            Self::Zmq(_) => Ok(None),
+        }
+    }
+
     async fn subscribe_kv_events(
         &self,
         start_seq: u64,
@@ -790,6 +806,12 @@ impl EngineConnection for Fronted {
 
     async fn server_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
         self.front.server_labels().await
+    }
+
+    async fn realtime_capabilities(
+        &self,
+    ) -> Result<Option<smg_worker::realtime::NativeRealtimeCapabilities>, tonic::Status> {
+        self.front.realtime_capabilities().await
     }
 
     async fn kv_engine_id(&self) -> Result<Option<String>, tonic::Status> {

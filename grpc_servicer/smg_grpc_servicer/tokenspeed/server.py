@@ -288,6 +288,10 @@ async def serve_grpc(server_args: ServerArgs) -> None:
             health_servicer=health_servicer,
         )
         tokenspeed_scheduler_pb2_grpc.add_TokenSpeedSchedulerServicer_to_server(servicer, server)
+
+        from smg_grpc_servicer.realtime import register_unsupported_realtime
+
+        register_unsupported_realtime(server, "tokenspeed")
         primary_service = tokenspeed_scheduler_pb2.DESCRIPTOR.services_by_name[
             "TokenSpeedScheduler"
         ].full_name

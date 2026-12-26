@@ -840,6 +840,96 @@ async fn a_request_body_that_fails_ends_the_call_with_its_error() {
 }
 
 #[tokio::test]
+async fn a_detached_realtime_body_error_after_headers_surfaces_without_blocking_writes() {
+    use tokio::sync::oneshot;
+
+    struct DelayedFail {
+        trigger: oneshot::Receiver<tonic::Status>,
+    }
+    impl http_body::Body for DelayedFail {
+        type Data = Bytes;
+        type Error = tonic::Status;
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, tonic::Status>>> {
+            match Pin::new(&mut self.trigger).poll(cx) {
+                Poll::Ready(Ok(status)) => Poll::Ready(Some(Err(status))),
+                Poll::Ready(Err(_)) => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            }
+        }
+    }
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (reset_tx, reset_rx) = oneshot::channel();
+    let reset_tx = Arc::new(Mutex::new(Some(reset_tx)));
+    let peer_reset = Arc::clone(&reset_tx);
+    #[expect(clippy::disallowed_methods, reason = "test-only h2 peer")]
+    tokio::spawn(async move {
+        let mut conn = h2::server::handshake(server_io)
+            .await
+            .expect("h2 handshake");
+        while let Some(Ok((req, mut respond))) = conn.accept().await {
+            let reset_tx = Arc::clone(&peer_reset);
+            #[expect(clippy::disallowed_methods, reason = "test-only h2 peer stream")]
+            tokio::spawn(async move {
+                assert_eq!(req.uri().path(), crate::realtime::SESSION_PATH);
+                let response = http::Response::builder()
+                    .status(200)
+                    .header("content-type", "application/grpc")
+                    .body(())
+                    .expect("response");
+                let mut send = respond.send_response(response, false).expect("headers");
+                let reason = poll_fn(|cx| send.poll_reset(cx)).await.expect("reset");
+                if let Some(tx) = reset_tx.lock().expect("reset lock").take() {
+                    let _ = tx.send(reason);
+                }
+                drop(req);
+            });
+        }
+    });
+
+    let mut channel = channel_over(client_io, STREAM_WINDOW, CONNECTION_WINDOW).await;
+    let (fail_tx, fail_rx) = oneshot::channel();
+    let req = request(
+        crate::realtime::SESSION_PATH,
+        tonic::body::Body::new(DelayedFail { trigger: fail_rx }),
+    );
+    let mut recv = tokio::time::timeout(Duration::from_secs(5), call(&mut channel, req))
+        .await
+        .expect("headers arrive")
+        .expect("call ok")
+        .into_body();
+
+    // Fail the body before polling RecvBody: the detached writer still resets the stream.
+    fail_tx
+        .send(tonic::Status::resource_exhausted("detached body limit"))
+        .expect("send trigger");
+    let reason = tokio::time::timeout(Duration::from_secs(5), reset_rx)
+        .await
+        .expect("reset without polling recv")
+        .expect("reset reason");
+    assert_eq!(reason, h2::Reason::CANCEL);
+
+    // Polling RecvBody returns the original body error rather than a generic reset.
+    let err = tokio::time::timeout(
+        Duration::from_secs(5),
+        poll_fn(|cx| Pin::new(&mut recv).poll_frame(cx)),
+    )
+    .await
+    .expect("poll_frame completes")
+    .expect("some frame")
+    .expect_err("body error forwarded");
+    let status = tonic::Status::from_error(err);
+    assert_eq!(status.code(), tonic::Code::ResourceExhausted, "{status:?}");
+    assert!(
+        status.message().contains("detached body limit"),
+        "{status:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_dead_connection_is_redialled_once_under_the_next_calls() {
     let peer = OkPeer::start("127.0.0.1:0").await;
     let client = TokenSpeedSchedulerClient::connect(&peer.url)
