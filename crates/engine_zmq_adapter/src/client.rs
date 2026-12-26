@@ -426,11 +426,13 @@ impl ZmqEngineClient {
             ));
         }
         if let Some(input) = manifest {
-            req.tokenized
-                .as_mut()
-                .ok_or_else(|| tonic::Status::invalid_argument("missing managed tokenized input"))?
-                .input_ids
-                .clone_from(&input.unpadded_ids);
+            let tokenized = req.tokenized.as_mut().ok_or_else(|| {
+                tonic::Status::invalid_argument("missing managed tokenized input")
+            })?;
+            smg_grpc_client::sglang_managed::copy_unpadded_ids_into(
+                input,
+                &mut tokenized.input_ids,
+            );
         }
         if let Some(sp) = req.sampling_params.as_mut() {
             let support = self.structured_outputs_support();
@@ -2737,6 +2739,41 @@ mod tests {
         .await
         .expect("native terminal must reach the retained observer");
         assert!(stream.native_terminal_received());
+    }
+
+    #[tokio::test]
+    async fn managed_decode_unpacks_compact_unpadded_ids_le_onto_wire() {
+        use engine_zmq_client::{
+            codec::decode_msgpack,
+            protocol::sglang::request::{SglangRequestType, TokenizedGenerateReqInput},
+        };
+
+        let (client, mut engine, _directory, binding) = managed_decode_pair().await;
+        let expected_ids = vec![101u32, 151_655, 151_655, 202];
+        let compact_manifest = managed::PreparedDecodeInput {
+            version: 1,
+            binding: Some(binding.clone()),
+            unpadded_ids_le: expected_ids
+                .iter()
+                .flat_map(|id| id.to_le_bytes())
+                .collect(),
+            derive_padded_ids: true,
+            image_token_id: 151_655,
+            ..Default::default()
+        };
+        let mut req = managed_decode_request();
+        req.tokenized.as_mut().unwrap().input_ids = vec![999];
+        let _stream = client
+            .generate_sglang_managed(req, &binding, None, Some(&compact_manifest))
+            .await
+            .expect("compact decode submission succeeds");
+        let frame = engine.recv_request().await.unwrap();
+        assert_eq!(frame[0], SglangRequestType::Add.to_frame());
+        let wire: TokenizedGenerateReqInput = decode_msgpack(&frame[1]).unwrap();
+        assert_eq!(
+            wire.input_ids, expected_ids,
+            "compact unpadded_ids_le must overwrite placeholder tokenized.input_ids"
+        );
     }
 
     #[tokio::test]

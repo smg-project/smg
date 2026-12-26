@@ -466,6 +466,83 @@ pub fn validate_encode_plan(control: &proto::PrefillStart) -> Result<(), Status>
     Ok(())
 }
 
+/// Byte width of one compact M-RoPE affine run (`[len, t0, h0, w0, dt, dh, dw]` as LE `i64`).
+pub const MROPE_RUN_BYTES: usize = 7 * size_of::<i64>();
+
+/// Copy unpadded token IDs out of a validated [`proto::PreparedDecodeInput`] into `dst`.
+///
+/// Expects `manifest` to have passed [`validate_manifest`] (mutual exclusion between
+/// `unpadded_ids` and `unpadded_ids_le`, and 4-byte alignment of `unpadded_ids_le`).
+pub fn copy_unpadded_ids_into(manifest: &proto::PreparedDecodeInput, dst: &mut Vec<u32>) {
+    if manifest.unpadded_ids_le.is_empty() {
+        dst.clone_from(&manifest.unpadded_ids);
+    } else {
+        let (chunks, _) = manifest.unpadded_ids_le.as_chunks::<4>();
+        dst.clear();
+        dst.reserve(chunks.len());
+        dst.extend(chunks.iter().copied().map(u32::from_le_bytes));
+    }
+}
+
+#[inline]
+fn unpadded_id_at(manifest: &proto::PreparedDecodeInput, idx: usize) -> u32 {
+    if manifest.unpadded_ids_le.is_empty() {
+        manifest.unpadded_ids[idx]
+    } else {
+        let (chunks, _) = manifest.unpadded_ids_le.as_chunks::<4>();
+        u32::from_le_bytes(chunks[idx])
+    }
+}
+
+/// Validate compact affine M-RoPE runs (`[len, t0, h0, w0, dt, dh, dw]` LE `i64` tuples).
+fn validate_mrope_runs(raw: &[u8], expected_tokens: usize) -> Result<(), Status> {
+    let (runs, remainder) = raw.as_chunks::<MROPE_RUN_BYTES>();
+    if runs.is_empty() || !remainder.is_empty() {
+        return Err(Status::invalid_argument("invalid native M-RoPE run bytes"));
+    }
+    if runs.len() > expected_tokens {
+        return Err(Status::invalid_argument(
+            "native M-RoPE run count exceeds token bound",
+        ));
+    }
+    let mut total_tokens = 0usize;
+    for chunk in runs {
+        let (words, _) = chunk.as_chunks::<8>();
+        let read_i64 = |slot: usize| -> i64 { i64::from_le_bytes(words[slot]) };
+        let len_i64 = read_i64(0);
+        if len_i64 <= 0 {
+            return Err(Status::invalid_argument("non-positive native M-RoPE run"));
+        }
+        let Ok(run_len) = usize::try_from(len_i64) else {
+            return Err(Status::invalid_argument("invalid native M-RoPE run length"));
+        };
+        total_tokens = total_tokens
+            .checked_add(run_len)
+            .ok_or_else(|| Status::invalid_argument("native M-RoPE run length overflow"))?;
+        if total_tokens > expected_tokens {
+            return Err(Status::invalid_argument("invalid native position shape"));
+        }
+        let last_step = len_i64 - 1;
+        for axis in 0..3 {
+            let start = read_i64(1 + axis);
+            let step = read_i64(4 + axis);
+            if step
+                .checked_mul(last_step)
+                .and_then(|delta| start.checked_add(delta))
+                .is_none()
+            {
+                return Err(Status::invalid_argument(
+                    "native M-RoPE run position overflow",
+                ));
+            }
+        }
+    }
+    if total_tokens != expected_tokens {
+        return Err(Status::invalid_argument("invalid native position shape"));
+    }
+    Ok(())
+}
+
 /// Refuses a decode manifest that is over `limits`, malformed, or bound to other than `expected`.
 pub fn validate_manifest(
     manifest: &proto::PreparedDecodeInput,
@@ -483,10 +560,29 @@ pub fn validate_manifest(
             "managed manifest binding mismatch",
         ));
     }
-    let count = manifest.unpadded_ids.len();
+    if !manifest.unpadded_ids.is_empty() && !manifest.unpadded_ids_le.is_empty() {
+        return Err(Status::invalid_argument(
+            "ambiguous managed unpadded_ids encoding",
+        ));
+    }
+    let count = if manifest.unpadded_ids_le.is_empty() {
+        manifest.unpadded_ids.len()
+    } else {
+        if !manifest.unpadded_ids_le.len().is_multiple_of(4) {
+            return Err(Status::invalid_argument(
+                "invalid managed unpadded_ids_le byte length",
+            ));
+        }
+        manifest.unpadded_ids_le.len() / 4
+    };
+    if manifest.derive_padded_ids && !manifest.padded_ids.is_empty() {
+        return Err(Status::invalid_argument(
+            "ambiguous managed padded_ids encoding",
+        ));
+    }
     if count == 0
         || count > limits.tokens
-        || manifest.padded_ids.len() != count
+        || (!manifest.derive_padded_ids && manifest.padded_ids.len() != count)
         || manifest.images.is_empty()
         || manifest.images.len() > limits.images
         || (manifest.image_token_id == 0 && manifest.video_token_id == 0)
@@ -536,10 +632,9 @@ pub fn validate_manifest(
             if start > end || end >= count || last_end.is_some_and(|prev| start <= prev) {
                 return Err(Status::invalid_argument("invalid managed media offset"));
             }
-            if manifest.padded_ids[cursor..start]
-                .iter()
-                .zip(&manifest.unpadded_ids[cursor..start])
-                .any(|(&padded, &unpadded)| padded != i64::from(unpadded))
+            if !manifest.derive_padded_ids
+                && (cursor..start)
+                    .any(|idx| manifest.padded_ids[idx] != i64::from(unpadded_id_at(manifest, idx)))
             {
                 return Err(Status::invalid_argument(
                     "managed padded_ids diverged from unpadded_ids outside media spans",
@@ -549,10 +644,9 @@ pub fn validate_manifest(
             last_end = Some(end);
         }
     }
-    if manifest.padded_ids[cursor..count]
-        .iter()
-        .zip(&manifest.unpadded_ids[cursor..count])
-        .any(|(&padded, &unpadded)| padded != i64::from(unpadded))
+    if !manifest.derive_padded_ids
+        && (cursor..count)
+            .any(|idx| manifest.padded_ids[idx] != i64::from(unpadded_id_at(manifest, idx)))
     {
         return Err(Status::invalid_argument(
             "managed padded_ids diverged from unpadded_ids outside media spans",
@@ -565,8 +659,17 @@ pub fn validate_manifest(
             "missing placeholder token id for managed media modality",
         ));
     }
-    match (&manifest.mrope_positions, &manifest.mrope_delta) {
-        (Some(positions), Some(delta)) => {
+    if manifest.mrope_positions.is_some() && !manifest.mrope_runs_le.is_empty() {
+        return Err(Status::invalid_argument(
+            "ambiguous native M-RoPE positions",
+        ));
+    }
+    match (
+        &manifest.mrope_positions,
+        manifest.mrope_runs_le.is_empty(),
+        &manifest.mrope_delta,
+    ) {
+        (Some(positions), true, Some(delta)) => {
             validate_integer_array(positions, limits.tokens.saturating_mul(3))?;
             if positions.shape != [3, count as u32] {
                 return Err(Status::invalid_argument("invalid native position shape"));
@@ -576,7 +679,14 @@ pub fn validate_manifest(
                 return Err(Status::invalid_argument("invalid native position delta"));
             }
         }
-        (None, None) => {}
+        (None, false, Some(delta)) => {
+            validate_mrope_runs(&manifest.mrope_runs_le, count)?;
+            validate_integer_array(delta, 1)?;
+            if delta.values.len() != 1 {
+                return Err(Status::invalid_argument("invalid native position delta"));
+            }
+        }
+        (None, true, None) => {}
         _ => {
             return Err(Status::invalid_argument(
                 "incomplete native M-RoPE positions",
@@ -662,6 +772,7 @@ mod tests {
             image_start_id: 0,
             image_end_id: 0,
             video_token_id: 0,
+            ..Default::default()
         }
     }
 
@@ -1436,7 +1547,151 @@ mod tests {
             image_start_id: 0,
             image_end_id: 0,
             video_token_id: 0,
+            ..Default::default()
         };
         assert!(validate_manifest(&manifest, &binding, Limits::default()).is_ok());
+    }
+
+    #[test]
+    fn compact_manifest_encoding_validates_and_rejects_malformed_variants() {
+        let binding = sample_binding();
+        let limits = Limits::default();
+        let pack_u32_le =
+            |vals: &[u32]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let pack_runs_le = |runs: &[[i64; 7]]| -> Vec<u8> {
+            runs.iter()
+                .flat_map(|r| r.iter().flat_map(|v| v.to_le_bytes()))
+                .collect()
+        };
+
+        let mut compact = sample_manifest(&binding);
+        let expected_unpadded = compact.unpadded_ids.clone();
+        compact.unpadded_ids.clear();
+        compact.unpadded_ids_le = pack_u32_le(&expected_unpadded);
+        compact.padded_ids.clear();
+        compact.derive_padded_ids = true;
+        compact.mrope_positions = None;
+        compact.mrope_runs_le = pack_runs_le(&[[2, 0, 0, 0, 1, 1, 1], [2, 2, 2, 2, 0, 0, 1]]);
+        assert!(validate_manifest(&compact, &binding, limits).is_ok());
+
+        let mut copied = vec![999];
+        copy_unpadded_ids_into(&compact, &mut copied);
+        assert_eq!(copied, expected_unpadded);
+
+        // Hybrid compact unpadded_ids_le with explicit padded_ids still checks outside-media tokens.
+        let mut hybrid = compact.clone();
+        hybrid.derive_padded_ids = false;
+        hybrid.padded_ids = vec![1, 1_000_001, 1_000_001, 2];
+        assert!(validate_manifest(&hybrid, &binding, limits).is_ok());
+        hybrid.padded_ids[3] = 999;
+        assert_eq!(
+            validate_manifest(&hybrid, &binding, limits)
+                .unwrap_err()
+                .message(),
+            "managed padded_ids diverged from unpadded_ids outside media spans"
+        );
+
+        let mut both_ids = compact.clone();
+        both_ids.unpadded_ids = expected_unpadded;
+        assert_eq!(
+            validate_manifest(&both_ids, &binding, limits)
+                .unwrap_err()
+                .message(),
+            "ambiguous managed unpadded_ids encoding"
+        );
+
+        let mut bad_le_len = compact.clone();
+        bad_le_len.unpadded_ids_le.push(1);
+        assert_eq!(
+            validate_manifest(&bad_le_len, &binding, limits)
+                .unwrap_err()
+                .message(),
+            "invalid managed unpadded_ids_le byte length"
+        );
+
+        let mut both_padded = compact.clone();
+        both_padded.padded_ids = vec![1, 1_000_001, 1_000_001, 2];
+        assert_eq!(
+            validate_manifest(&both_padded, &binding, limits)
+                .unwrap_err()
+                .message(),
+            "ambiguous managed padded_ids encoding"
+        );
+
+        let mut both_mrope = compact.clone();
+        both_mrope.mrope_positions = Some(IntegerArray {
+            shape: vec![3, 4],
+            values: vec![0; 12],
+        });
+        assert_eq!(
+            validate_manifest(&both_mrope, &binding, limits)
+                .unwrap_err()
+                .message(),
+            "ambiguous native M-RoPE positions"
+        );
+
+        let mut bad_run_bytes = compact.clone();
+        bad_run_bytes.mrope_runs_le.push(0);
+        assert_eq!(
+            validate_manifest(&bad_run_bytes, &binding, limits)
+                .unwrap_err()
+                .message(),
+            "invalid native M-RoPE run bytes"
+        );
+
+        let mut too_many_runs = compact.clone();
+        too_many_runs.mrope_runs_le = pack_runs_le(&[[1, 0, 0, 0, 0, 0, 0]; 5]);
+        assert_eq!(
+            validate_manifest(&too_many_runs, &binding, limits)
+                .unwrap_err()
+                .message(),
+            "native M-RoPE run count exceeds token bound"
+        );
+
+        let mut non_positive_run = compact.clone();
+        non_positive_run.mrope_runs_le = pack_runs_le(&[[0, 0, 0, 0, 0, 0, 0]]);
+        assert_eq!(
+            validate_manifest(&non_positive_run, &binding, limits)
+                .unwrap_err()
+                .message(),
+            "non-positive native M-RoPE run"
+        );
+
+        let mut wrong_run_sum = compact.clone();
+        wrong_run_sum.mrope_runs_le = pack_runs_le(&[[3, 0, 0, 0, 1, 1, 1]]);
+        assert_eq!(
+            validate_manifest(&wrong_run_sum, &binding, limits)
+                .unwrap_err()
+                .message(),
+            "invalid native position shape"
+        );
+
+        let mut len_overflow_run = compact.clone();
+        len_overflow_run.mrope_runs_le =
+            pack_runs_le(&[[i64::MAX, 0, 0, 0, 0, 0, 0], [i64::MAX, 0, 0, 0, 0, 0, 0]]);
+        assert_eq!(
+            validate_manifest(&len_overflow_run, &binding, limits)
+                .unwrap_err()
+                .message(),
+            "invalid native position shape"
+        );
+
+        let mut overflow_run = compact.clone();
+        overflow_run.mrope_runs_le = pack_runs_le(&[[4, i64::MAX - 1, 0, 0, 2, 1, 1]]);
+        assert_eq!(
+            validate_manifest(&overflow_run, &binding, limits)
+                .unwrap_err()
+                .message(),
+            "native M-RoPE run position overflow"
+        );
+
+        let mut missing_delta = compact;
+        missing_delta.mrope_delta = None;
+        assert_eq!(
+            validate_manifest(&missing_delta, &binding, limits)
+                .unwrap_err()
+                .message(),
+            "incomplete native M-RoPE positions"
+        );
     }
 }

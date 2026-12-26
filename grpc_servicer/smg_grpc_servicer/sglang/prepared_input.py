@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import inspect
+import sys
+from array import array
 
 LAYOUT = "sglang_native_manifest_v1"
 MAX_MANIFEST_BYTES = 32 * 1024 * 1024
 MAX_TOKENS = 1_048_576
 MAX_IMAGES = 1024
+_MROPE_RUN_BYTES = 56  # 7 little-endian int64 fields: [len, t0, h0, w0, dt, dh, dw]
 _ITEM_FIELDS = {
     "hash",
     "pad_value",
@@ -194,36 +197,218 @@ def _flatten_floats(raw):
     raise ValueError("invalid managed video timing metadata")
 
 
+def _supports_compact_proto(pb) -> bool:
+    """Return True when the generated PreparedDecodeInput schema includes compact v1 fields."""
+    desc = getattr(pb.PreparedDecodeInput, "DESCRIPTOR", None)
+    fields = getattr(desc, "fields_by_name", None)
+    return (
+        fields is not None
+        and "unpadded_ids_le" in fields
+        and "derive_padded_ids" in fields
+        and "mrope_runs_le" in fields
+    )
+
+
+def _pack_u32_le(values) -> tuple[array, bytes]:
+    """Pack uint32 token IDs into a little-endian byte buffer using C array storage."""
+    arr = values if (isinstance(values, array) and values.typecode == "I") else array("I", values)
+    if arr.itemsize != 4:
+        raise ValueError("platform array('I') is not 4-byte uint32")
+    if sys.byteorder == "little":
+        return arr, arr.tobytes()
+    swapped = array("I", arr)
+    swapped.byteswap()
+    return arr, swapped.tobytes()
+
+
+def extract_unpadded_ids(manifest) -> list[int]:
+    """Extract unpadded token IDs from either compact ``unpadded_ids_le`` or legacy ``unpadded_ids``."""
+    raw_le = getattr(manifest, "unpadded_ids_le", b"")
+    if raw_le:
+        if getattr(manifest, "unpadded_ids", None):
+            raise ValueError("ambiguous managed unpadded_ids encoding")
+        if len(raw_le) % 4 != 0:
+            raise ValueError("invalid managed unpadded_ids_le byte length")
+        if len(raw_le) > MAX_TOKENS * 4:
+            raise ValueError("managed unpadded_ids_le exceeds token bound")
+        arr = array("I")
+        if arr.itemsize != 4:
+            raise ValueError("platform array('I') is not 4-byte uint32")
+        arr.frombytes(raw_le)
+        if sys.byteorder != "little":
+            arr.byteswap()
+        return arr.tolist()
+    return list(manifest.unpadded_ids)
+
+
+def _padding_sequence(pad_values: list[int], length: int) -> list[int]:
+    """Match SGLang ``MultimodalDataItem.padding_sequence`` deterministically."""
+    n_vals = len(pad_values)
+    if n_vals == 1:
+        return pad_values * length
+    repeats, remainder = divmod(length, n_vals)
+    return pad_values * repeats + pad_values[:remainder]
+
+
+def _derive_padded_ids_from_manifest(unpadded_ids: list[int], images) -> list[int]:
+    """Reconstruct ``padded_input_ids`` from ``unpadded_ids`` and per-item ``offsets`` / ``pad_values``."""
+    padded = list(unpadded_ids)
+    count = len(padded)
+    last_end = -1
+    for item in images:
+        vals = list(item.pad_values)
+        if not vals:
+            raise ValueError("managed D media item lacks pad_values")
+        for offset in item.offsets:
+            start, end = int(offset.start), int(offset.end)
+            if start > end or end >= count or start <= last_end:
+                raise ValueError("invalid managed media offset")
+            padded[start : end + 1] = _padding_sequence(vals, end - start + 1)
+            last_end = end
+    return padded
+
+
+def _matches_derived_padded_ids(arr_u32: array, raw_padded, item_spans) -> bool:
+    """Verify in C memory that ``raw_padded`` equals ``unpadded`` with ``item_spans`` substituted."""
+    expected = array("q", arr_u32)
+    count = len(expected)
+    last_end = -1
+    for offsets, pad_values in item_spans:
+        for start, end in offsets:
+            if start < 0 or start > end or end >= count or start <= last_end:
+                return False
+            expected[start : end + 1] = array("q", _padding_sequence(pad_values, end - start + 1))
+            last_end = end
+    if isinstance(raw_padded, array) and raw_padded.typecode == "q":
+        return raw_padded == expected
+    try:
+        return array("q", raw_padded) == expected
+    except (OverflowError, TypeError):
+        return False
+
+
+def _encode_mrope_runs(value, seq_len: int, *, force: bool = False) -> bytes | None:
+    """Compress a ``(3, seq_len)`` integer M-RoPE position tensor into piecewise-affine LE i64 runs."""
+    import torch
+
+    if not hasattr(torch, "repeat_interleave"):
+        return None
+    if not isinstance(value, torch.Tensor) or value.dtype not in (torch.int32, torch.int64):
+        raise ValueError("native position metadata must be an integer tensor")
+    if (
+        seq_len <= 0
+        or value.ndim != 2
+        or tuple(value.shape) != (3, seq_len)
+        or seq_len > MAX_TOKENS
+    ):
+        raise ValueError("native integer metadata exceeds its bound")
+    p = value.detach().cpu().to(dtype=torch.int64)
+    if seq_len == 1:
+        if not force:
+            return None
+        runs = torch.tensor(
+            [[1, int(p[0, 0]), int(p[1, 0]), int(p[2, 0]), 0, 0, 0]], dtype=torch.int64
+        )
+    else:
+        diffs = p[:, 1:] - p[:, :-1]
+        if seq_len == 2:
+            starts_idx = torch.zeros(1, dtype=torch.int64)
+        else:
+            changed = (diffs[:, 1:] != diffs[:, :-1]).any(dim=0)
+            breaks = torch.nonzero(changed, as_tuple=False).flatten() + 1
+            starts_idx = torch.cat((torch.zeros(1, dtype=torch.int64), breaks))
+        num_runs = int(starts_idx.numel())
+        if not force and num_runs * 7 >= seq_len * 3:
+            return None
+        ends_idx = torch.empty_like(starts_idx)
+        ends_idx[:-1] = starts_idx[1:]
+        ends_idx[-1] = seq_len
+        lengths = ends_idx - starts_idx
+        start_vals = p[:, starts_idx].T
+        clamped = starts_idx.clamp(max=seq_len - 2)
+        step_vals = diffs[:, clamped].T.clone()
+        step_vals[lengths == 1] = 0
+        runs = torch.cat((lengths.unsqueeze(1), start_vals, step_vals), dim=1).contiguous()
+    arr = array("q", runs.reshape(-1).tolist())
+    if arr.itemsize != 8:
+        raise ValueError("platform array('q') is not 8-byte int64")
+    if sys.byteorder != "little":
+        arr.byteswap()
+    return arr.tobytes()
+
+
+def _decode_mrope_runs(raw_le: bytes, seq_len: int):
+    """Expand piecewise-affine LE i64 M-RoPE runs back into an exact ``(3, seq_len)`` int64 tensor."""
+    import torch
+
+    if seq_len <= 0 or seq_len > MAX_TOKENS:
+        raise ValueError("invalid native position shape")
+    if not raw_le or len(raw_le) % _MROPE_RUN_BYTES != 0:
+        raise ValueError("invalid native M-RoPE run bytes")
+    num_runs = len(raw_le) // _MROPE_RUN_BYTES
+    if num_runs > seq_len:
+        raise ValueError("native M-RoPE run count exceeds prompt length")
+    arr = array("q")
+    if arr.itemsize != 8:
+        raise ValueError("platform array('q') is not 8-byte int64")
+    arr.frombytes(raw_le)
+    if sys.byteorder != "little":
+        arr.byteswap()
+    runs = torch.tensor(arr, dtype=torch.int64).reshape(num_runs, 7)
+    lengths = runs[:, 0]
+    if (
+        bool((lengths <= 0).any())
+        or bool((lengths > seq_len).any())
+        or int(lengths.sum().item()) != seq_len
+    ):
+        raise ValueError("invalid native position shape")
+    starts = runs[:, 1:4].T
+    steps = runs[:, 4:7].T
+    run_ids = torch.repeat_interleave(torch.arange(num_runs, dtype=torch.int64), lengths)
+    run_starts = lengths.cumsum(0) - lengths
+    offsets = torch.arange(seq_len, dtype=torch.int64) - run_starts[run_ids]
+    return (starts[:, run_ids] + steps[:, run_ids] * offsets.unsqueeze(0)).contiguous()
+
+
 def export_layout(req, binding, *, require_mrope=True):
     """Observe finalized P input before bootstrap; copy metadata, not embedding storage."""
     pb = _proto()
     mm = req.multimodal_inputs
     if req.to_finish is not None or mm is None or req.rid != binding.prefill_rid:
         raise ValueError("managed P has no successful final multimodal layout")
-    unpadded, padded = list(req.origin_input_ids_unpadded), list(req.origin_input_ids)
-    if not unpadded or len(unpadded) != len(padded):
+    raw_unpadded = req.origin_input_ids_unpadded
+    raw_padded = req.origin_input_ids
+    seq_len = len(raw_unpadded) if raw_unpadded is not None else 0
+    padded_len = len(raw_padded) if raw_padded is not None else 0
+    if not seq_len or seq_len != padded_len:
         raise ValueError(
-            f"managed P native prompt lengths are invalid: unpadded={len(unpadded)}, padded={len(padded)}"
+            f"managed P native prompt lengths are invalid: unpadded={seq_len}, padded={padded_len}"
         )
-    if len(padded) > MAX_TOKENS:
+    if padded_len > MAX_TOKENS:
         raise ValueError(
-            f"managed P native prompt length ({len(padded)}) exceeds limit ({MAX_TOKENS})"
+            f"managed P native prompt length ({padded_len}) exceeds limit ({MAX_TOKENS})"
         )
     if not 0 < len(mm.mm_items) <= MAX_IMAGES:
         raise ValueError("managed P media count exceeds capability")
+    compact = _supports_compact_proto(pb)
+    legacy_ids = (
+        {}
+        if compact
+        else {
+            "unpadded_ids": list(raw_unpadded),
+            "padded_ids": list(raw_padded),
+        }
+    )
     output = pb.PreparedDecodeInput(
         version=1,
         binding=binding,
-        unpadded_ids=unpadded,
-        padded_ids=padded,
         image_token_id=mm.im_token_id or 0,
         image_start_id=mm.im_start_id or 0,
         image_end_id=mm.im_end_id or 0,
         video_token_id=getattr(mm, "video_token_id", None) or 0,
+        **legacy_ids,
     )
-    if require_mrope or mm.mrope_positions is not None or mm.mrope_position_delta is not None:
-        output.mrope_positions.CopyFrom(_integers(mm.mrope_positions, MAX_TOKENS * 3))
-        output.mrope_delta.CopyFrom(_integers(mm.mrope_position_delta, 1))
+    item_spans = []
     for index, item in enumerate(mm.mm_items):
         if item.modality.name not in ("IMAGE", "VIDEO"):
             raise ValueError("managed EPD only supports image and video media")
@@ -246,12 +431,14 @@ def export_layout(req, binding, *, require_mrope=True):
             pad_values = [item.pad_value]
         else:
             raise ValueError("managed P media item lacks pad_value")
+        offsets = list(item.offsets)
+        item_spans.append((offsets, pad_values))
         output.images.add(
             occurrence=index,
             full_identity=full_identity,
             pad_values=pad_values,
             processor_fingerprint=getattr(item, "processor_fingerprint", None),
-            offsets=[pb.Offset(start=start, end=end) for start, end in item.offsets],
+            offsets=[pb.Offset(start=start, end=end) for start, end in offsets],
             native_format=item.format.value,
             grid_thw=grid_thw,
             routing_label=getattr(item, "routing_label", None),
@@ -261,6 +448,19 @@ def export_layout(req, binding, *, require_mrope=True):
                 data.get("second_per_grid_ts") if is_video else None
             ),
         )
+    if compact:
+        arr_u32, output.unpadded_ids_le = _pack_u32_le(raw_unpadded)
+        if _matches_derived_padded_ids(arr_u32, raw_padded, item_spans):
+            output.derive_padded_ids = True
+        else:
+            output.padded_ids.extend(raw_padded)
+    if require_mrope or mm.mrope_positions is not None or mm.mrope_position_delta is not None:
+        runs_le = _encode_mrope_runs(mm.mrope_positions, seq_len) if compact else None
+        if runs_le is not None:
+            output.mrope_runs_le = runs_le
+        else:
+            output.mrope_positions.CopyFrom(_integers(mm.mrope_positions, MAX_TOKENS * 3))
+        output.mrope_delta.CopyFrom(_integers(mm.mrope_position_delta, 1))
     token_types = getattr(mm, "token_type_ids", None)
     if token_types is None:
         token_types = getattr(req, "token_type_ids", None)
@@ -330,17 +530,33 @@ def decode_input(manifest, *, require_mrope=True):
         if "video_token_id" in MultimodalProcessorOutput.__struct_fields__
         else {}
     )
+    unpadded_ids = extract_unpadded_ids(manifest)
+    if getattr(manifest, "derive_padded_ids", False):
+        if getattr(manifest, "padded_ids", None):
+            raise ValueError("ambiguous managed padded_ids encoding")
+        padded_ids = _derive_padded_ids_from_manifest(unpadded_ids, manifest.images)
+    else:
+        padded_ids = list(manifest.padded_ids)
     output = MultimodalProcessorOutput(
         mm_items=items,
-        input_ids=list(manifest.unpadded_ids),
-        padded_input_ids=list(manifest.padded_ids),
+        input_ids=unpadded_ids,
+        padded_input_ids=padded_ids,
         im_token_id=manifest.image_token_id or None,
         im_start_id=manifest.image_start_id or None,
         im_end_id=manifest.image_end_id or None,
         **extra_output,
     )
-    if manifest.HasField("mrope_positions"):
+    raw_runs = getattr(manifest, "mrope_runs_le", b"")
+    has_positions = manifest.HasField("mrope_positions")
+    if has_positions and raw_runs:
+        raise ValueError("ambiguous native M-RoPE positions")
+    if has_positions:
         output.mrope_positions = tensor(manifest.mrope_positions)
+        output.mrope_position_delta = tensor(manifest.mrope_delta)
+    elif raw_runs:
+        if not manifest.HasField("mrope_delta"):
+            raise ValueError("incomplete native M-RoPE positions")
+        output.mrope_positions = _decode_mrope_runs(raw_runs, len(unpadded_ids))
         output.mrope_position_delta = tensor(manifest.mrope_delta)
     elif require_mrope:
         raise ValueError("managed model requires native M-RoPE positions")

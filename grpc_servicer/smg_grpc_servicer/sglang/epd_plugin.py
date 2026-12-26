@@ -298,10 +298,13 @@ def prepare_request(original, scheduler, recv_req, *args, **kwargs):
                 manifest,
                 require_mrope=getattr(scheduler.model_config, "model_is_mrope", True),
             )
+            unpadded_ids = getattr(recv_req.mm_inputs, "input_ids", None)
+            if unpadded_ids is None:
+                unpadded_ids = native.extract_unpadded_ids(manifest)
             if isinstance(recv_req.input_ids, array):
-                recv_req.input_ids = array(recv_req.input_ids.typecode, manifest.unpadded_ids)
+                recv_req.input_ids = array(recv_req.input_ids.typecode, unpadded_ids)
             else:
-                recv_req.input_ids = list(manifest.unpadded_ids)
+                recv_req.input_ids = list(unpadded_ids)
             recv_req.input_text = None
             logging.getLogger(__name__).info(
                 "managed D metadata bound rid=%s room=%s images=%s",
