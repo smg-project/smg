@@ -8046,6 +8046,18 @@ pub(crate) fn resize_bilinear_torch_aa_rgb_bytes(
     out_h: u32,
 ) -> Vec<u8> {
     let filter = PilResizeFilter::Bilinear;
+    resize_torch_aa_rgb_bytes(data, width, height, out_w, out_h, filter)
+}
+
+/// [`resize_bilinear_torch_aa_rgb_bytes`] with the kernel of `filter`.
+pub(super) fn resize_torch_aa_rgb_bytes(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    out_w: u32,
+    out_h: u32,
+    filter: PilResizeFilter,
+) -> Vec<u8> {
     resize_torch_uint8_rgb(data, width, height, out_w, out_h, filter, Buffers::Pooled)
 }
 
