@@ -2776,3 +2776,66 @@ fn a_session_affinity_decision_after_the_first_allocates_nothing() {
     );
     assert_eq!(allocations, 0, "a session-affinity decision allocated");
 }
+
+#[test]
+fn a_warmed_consistent_hash_pool_allocates_nothing_after_another_pool_joins_the_same_epoch() {
+    let engine = engine_of("consistent_hashing");
+    let make = |base_id: u64, n: u32| -> Vec<Candidate> {
+        let mut rows = fleet(n);
+        for (i, row) in rows.iter_mut().enumerate() {
+            let id = base_id + i as u64;
+            row.id = WorkerId(id);
+            row.key = id as u32;
+            row.health.healthy = true;
+        }
+        rows
+    };
+    let view_a = make(1_000, 64);
+    let view_b = make(2_000, 64);
+    let listed: Vec<u32> = (0..64).collect();
+    let ends: Vec<u32> = (1..=64).collect();
+    let mut pool_a = pool(64);
+    pool_a.membership_epoch = 1;
+    pool_a.engines = Engines::new(1, &listed, &ends);
+    let mut pool_b = pool(64);
+    pool_b.membership_epoch = 1;
+    pool_b.engines = Engines::new(2, &listed, &ends);
+    let cx = Constraints::default();
+    let mut scratch = Scratch::new();
+
+    let mut req_a = facts(1);
+    req_a.session_key = Identity::hashed(7);
+    let warmed = engine.decide(&req_a, &pool_a, &view_a, &cx, &mut scratch);
+    let pick = warmed.pick().expect("pool A warms up");
+    assert!(pick.trace.survivors.get().is_none(), "pool A's first pick");
+    let owner_before = pick.targets.first().expect("pool A target").id;
+    let (steady, steady_allocs) =
+        allocations_during(|| engine.decide(&req_a, &pool_a, &view_a, &cx, &mut scratch));
+    let pick = steady.pick().expect("warmed pool A picks");
+    assert!(pick.trace.survivors.get().is_none(), "warmed pool A's pick");
+    assert_eq!(steady_allocs, 0, "warmed pool A before B joined allocated");
+
+    let mut req_b = facts(2);
+    req_b.session_key = Identity::hashed(9);
+    let joined = engine.decide(&req_b, &pool_b, &view_b, &cx, &mut scratch);
+    let pick = joined.pick().expect("pool B picks");
+    assert!(pick.trace.survivors.get().is_none(), "pool B's pick");
+
+    let mut req_a2 = facts(3);
+    req_a2.session_key = Identity::hashed(7);
+    let (decision, allocations) =
+        allocations_during(|| engine.decide(&req_a2, &pool_a, &view_a, &cx, &mut scratch));
+    let pick = decision.pick().expect("pool A still walks after B joins");
+    assert!(
+        pick.trace.survivors.get().is_none(),
+        "pool A's pick after B joined"
+    );
+    assert_eq!(
+        pick.targets.first().expect("pool A target").id,
+        owner_before
+    );
+    assert_eq!(
+        allocations, 0,
+        "same-epoch A->B->A follow-up to already-warmed pool A allocated"
+    );
+}
