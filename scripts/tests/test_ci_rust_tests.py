@@ -1017,6 +1017,59 @@ class SetupRustParallelismTests(unittest.TestCase):
             "pre-set CARGO_BUILD_JOBS and test debuginfo overrides must not be overwritten",
         )
 
+    def _run_cold_step(self, *, extra_env: dict[str, str] | None = None) -> dict[str, str]:
+        action = yaml.safe_load(
+            (REPO / ".github" / "actions" / "setup-rust" / "action.yml").read_text()
+        )
+        step = next(
+            s for s in action["runs"]["steps"] if s.get("name") == "Incremental compilation off"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            gh_env = Path(tmp) / "github_env"
+            gh_env.write_text("")
+            env = {
+                "PATH": os.environ["PATH"],
+                "GITHUB_ENV": str(gh_env),
+                **(extra_env or {}),
+            }
+            done = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", step["run"]],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return dict(line.split("=", 1) for line in gh_env.read_text().splitlines())
+
+    def test_cold_cache_disabled_step_drops_dev_and_test_debuginfo(self):
+        out = self._run_cold_step()
+        self.assertEqual(
+            out,
+            {
+                "CARGO_INCREMENTAL": "0",
+                "CARGO_PROFILE_DEV_DEBUG": "0",
+                "CARGO_PROFILE_DEV_SPLIT_DEBUGINFO": "off",
+                "CARGO_PROFILE_TEST_DEBUG": "0",
+                "CARGO_PROFILE_TEST_SPLIT_DEBUGINFO": "off",
+            },
+            "cache=false jobs must disable incremental and dev/test debuginfo on all runners",
+        )
+
+    def test_cold_cache_disabled_step_preserves_caller_debuginfo_overrides(self):
+        out = self._run_cold_step(
+            extra_env={
+                "CARGO_PROFILE_DEV_DEBUG": "line-tables-only",
+                "CARGO_PROFILE_DEV_SPLIT_DEBUGINFO": "unpacked",
+                "CARGO_PROFILE_TEST_DEBUG": "line-tables-only",
+                "CARGO_PROFILE_TEST_SPLIT_DEBUGINFO": "unpacked",
+            }
+        )
+        self.assertEqual(
+            out,
+            {"CARGO_INCREMENTAL": "0"},
+            "pre-set dev/test debuginfo overrides must not be overwritten in cache=false jobs",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
