@@ -1,14 +1,17 @@
 """Tests for managed SGLang encoder ownership, zero-copy bridge, and launcher config."""
 
 import asyncio
+import ctypes
 import gc
 import json
+import math
 import os
 import struct
 import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from http import HTTPStatus
 from types import SimpleNamespace
 
@@ -1327,19 +1330,28 @@ async def test_mixed_cache_hit_keeps_its_cpu_charge_after_eviction(monkeypatch):
         get_feature_fn=lambda _: miss,
     )
     original_cat = torch.cat
+    original_copy = torch.Tensor.copy_
+    observed_hit_copy = []
 
-    def concatenate(tensors, *args, **kwargs):
-        assert cache.get(b"hit") is None
-        assert reservations[0][1]() is not None
-        return original_cat(tensors, *args, **kwargs)
+    def forbid_cat(*args, **kwargs):
+        raise AssertionError("direct slice assembly must not call torch.cat")
+
+    def track_copy(dst, src, *args, **kwargs):
+        if src.data_ptr() == hit.data_ptr():
+            assert cache.get(b"hit") is None
+            assert reservations[0][1]() is not None
+            observed_hit_copy.append(True)
+        return original_copy(dst, src, *args, **kwargs)
 
     async def fallback(*args, **kwargs):
         pytest.fail("the managed item-cache path should handle the request")
 
-    monkeypatch.setattr(torch, "cat", concatenate)
+    monkeypatch.setattr(torch, "cat", forbid_cat)
+    monkeypatch.setattr(torch.Tensor, "copy_", track_copy)
     output = await epd_encoder.cached_compute_direct_embedding(
         fallback, encoder, ctx, keep_on_gpu=True
     )
+    assert observed_hit_copy == [True]
     assert torch.equal(output, original_cat((hit, miss)))
     assert [nbytes for nbytes, _ in reservations] == [hit.nbytes, miss.nbytes]
     assert all(lease() is None for _, lease in reservations)
@@ -4555,3 +4567,535 @@ def test_deepseek_v41_real_sglang_config_and_mm_encoder_build_items():
     assert built_subset[0].model_specific_data == {"n_vit_h": 39, "n_vit_w": 39}
     if hasattr(built_subset[0], "processor_fingerprint"):
         assert built_subset[0].processor_fingerprint == fake_encoder.cache_namespace
+
+
+_FAKE_DTYPE_WIDTH = {"uint8": 1, "float16": 2, "bfloat16": 2, "float32": 4, "int64": 8}
+
+
+class _HitFakeDevice:
+    """Minimal device-agnostic stand-in for ``torch.device`` in torch-less CI."""
+
+    def __init__(self, spec, index=None):
+        if isinstance(spec, _HitFakeDevice):
+            self.type, self.index = spec.type, spec.index
+        elif ":" in str(spec):
+            kind, idx = str(spec).split(":", 1)
+            self.type, self.index = kind, int(idx)
+        else:
+            self.type, self.index = str(spec), index
+
+    def __eq__(self, other):
+        return (
+            isinstance(other, _HitFakeDevice)
+            and self.type == other.type
+            and self.index == other.index
+        )
+
+    def __repr__(self):
+        return f"device(type={self.type!r}, index={self.index!r})"
+
+
+class _HitFakeTensor:
+    """Byte-backed tensor stand-in supporting slices, pinning, and copy tracking."""
+
+    def __init__(self, buf, offset, shape, dtype, device, *, pinned=False, recorder=None):
+        self._buf, self._offset = buf, offset
+        self.shape, self.dtype = tuple(shape), dtype
+        self.device, self._pinned, self._recorder = _HitFakeDevice(device), bool(pinned), recorder
+        self._elem_size = _FAKE_DTYPE_WIDTH[dtype]
+        self.nbytes = math.prod(self.shape) * self._elem_size
+        self.ndim = len(self.shape)
+        self._base_addr = (
+            ctypes.addressof((ctypes.c_ubyte * len(buf)).from_buffer(buf)) if len(buf) else 0
+        )
+
+    def numel(self):
+        return math.prod(self.shape)
+
+    def element_size(self):
+        return self._elem_size
+
+    def data_ptr(self):
+        return self._base_addr + self._offset
+
+    def is_pinned(self):
+        return self._pinned
+
+    def is_contiguous(self):
+        return True
+
+    def contiguous(self):
+        return self
+
+    def detach(self):
+        return self
+
+    def cpu(self):
+        return self if self.device.type == "cpu" else self.to(device="cpu", copy=True)
+
+    def clone(self, memory_format=None):
+        del memory_format
+        if self._recorder is not None:
+            self._recorder["clones"].append(self.shape)
+        return _HitFakeTensor(
+            bytearray(self.raw_bytes()),
+            0,
+            self.shape,
+            self.dtype,
+            self.device,
+            recorder=self._recorder,
+        )
+
+    def to(self, device=None, copy=False, non_blocking=False, memory_format=None):
+        del memory_format
+        target = self.device if device is None else _HitFakeDevice(device)
+        if self._recorder is not None:
+            self._recorder["to_calls"].append((self.device, target, copy, non_blocking))
+        if not copy and target == self.device:
+            return self
+        return _HitFakeTensor(
+            bytearray(self.raw_bytes()), 0, self.shape, self.dtype, target, recorder=self._recorder
+        )
+
+    def __getitem__(self, slc):
+        assert isinstance(slc, slice)
+        start = 0 if slc.start is None else slc.start
+        stop = self.shape[0] if slc.stop is None else slc.stop
+        row_bytes = (math.prod(self.shape[1:]) if len(self.shape) > 1 else 1) * self._elem_size
+        return _HitFakeTensor(
+            self._buf,
+            self._offset + start * row_bytes,
+            (stop - start, *self.shape[1:]),
+            self.dtype,
+            self.device,
+            pinned=self._pinned,
+            recorder=self._recorder,
+        )
+
+    def view(self, dtype):
+        width = _FAKE_DTYPE_WIDTH[dtype]
+        assert self.nbytes % width == 0
+        return _HitFakeTensor(
+            self._buf,
+            self._offset,
+            (self.nbytes // width,),
+            dtype,
+            self.device,
+            pinned=self._pinned,
+            recorder=self._recorder,
+        )
+
+    def reshape(self, shape):
+        shape = tuple(shape)
+        assert math.prod(shape) * self._elem_size == self.nbytes
+        return _HitFakeTensor(
+            self._buf,
+            self._offset,
+            shape,
+            self.dtype,
+            self.device,
+            pinned=self._pinned,
+            recorder=self._recorder,
+        )
+
+    def copy_(self, src, non_blocking=False):
+        assert self.nbytes == src.nbytes
+        if self._recorder is not None:
+            self._recorder["copies"].append(
+                (self.device, src.device, src.is_pinned(), non_blocking, self.nbytes)
+            )
+        self._buf[self._offset : self._offset + self.nbytes] = src._buf[
+            src._offset : src._offset + src.nbytes
+        ]
+        return self
+
+    def raw_bytes(self):
+        return bytes(self._buf[self._offset : self._offset + self.nbytes])
+
+
+def _install_hit_fake_torch(monkeypatch, *, device_type="cuda", event_cls=None):
+    """Install a device-agnostic fake ``torch`` module forbidding ``torch.cat`` on the hit path."""
+    rec = {"copies": [], "to_calls": [], "clones": [], "empty_calls": [], "events_synced": 0}
+
+    class _SimpleEvent:
+        def record(self, _stream=None):
+            return None
+
+        def query(self):
+            return True
+
+        def synchronize(self):
+            rec["events_synced"] += 1
+
+    device_mod = SimpleNamespace(
+        Event=event_cls or _SimpleEvent,
+        current_stream=lambda _dev: SimpleNamespace(synchronize=lambda: None),
+        synchronize=lambda _dev=None: None,
+        current_device=lambda: 0,
+    )
+
+    def _empty(shape, dtype="float32", device="cpu"):
+        shape = (shape,) if isinstance(shape, int) else tuple(shape)
+        dev = _HitFakeDevice(device)
+        rec["empty_calls"].append((shape, dtype, dev))
+        return _HitFakeTensor(
+            bytearray(math.prod(shape) * _FAKE_DTYPE_WIDTH[dtype]),
+            0,
+            shape,
+            dtype,
+            dev,
+            recorder=rec,
+        )
+
+    def _split(tensor, sizes, dim=0):
+        assert dim == 0
+        out, off = [], 0
+        for sz in sizes:
+            out.append(tensor[off : off + sz])
+            off += sz
+        return tuple(out)
+
+    def _get_device_module(dev_type):
+        if dev_type == device_type and dev_type != "cpu":
+            return device_mod
+        raise RuntimeError(f"unsupported device module {dev_type}")
+
+    fake_torch = SimpleNamespace(
+        Tensor=_HitFakeTensor,
+        device=_HitFakeDevice,
+        uint8="uint8",
+        float32="float32",
+        contiguous_format="contiguous",
+        no_grad=nullcontext,
+        inference_mode=nullcontext,
+        empty=_empty,
+        split=_split,
+        cat=lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("hot path must not allocate via torch.cat")
+        ),
+        get_device_module=_get_device_module,
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    return fake_torch, rec
+
+
+def _make_hit_tensor(fill_byte, rows, cols, device, *, pinned=False, recorder=None):
+    """Build a deterministic byte-filled fake tensor of shape ``(rows, cols)``."""
+    return _HitFakeTensor(
+        bytearray([fill_byte]) * (rows * cols * 4),
+        0,
+        (rows, cols),
+        "float32",
+        device,
+        pinned=pinned,
+        recorder=recorder,
+    )
+
+
+def _make_hit_ctx(keys, token_counts, feature_map, *, device, recorder, items_per_req=None):
+    """Build a minimal EncodeContext stand-in for ``cached_compute_direct_embedding``."""
+
+    def _get_feature_fn(mm_items):
+        chunks = [feature_map[idx] for idx in mm_items]
+        buf = bytearray()
+        for c in chunks:
+            buf.extend(c.raw_bytes())
+        return _HitFakeTensor(
+            buf,
+            0,
+            (sum(c.shape[0] for c in chunks), chunks[0].shape[1]),
+            chunks[0].dtype,
+            device,
+            recorder=recorder,
+        )
+
+    ctx = SimpleNamespace(
+        is_health_check=False,
+        modality=SimpleNamespace(name="IMAGE"),
+        num_items=len(keys),
+        mm_feature=None,
+        preprocess_result=SimpleNamespace(
+            _smg_item_keys=list(keys), token_counts=list(token_counts)
+        ),
+        get_feature_fn=_get_feature_fn,
+    )
+    if items_per_req is not None:
+        ctx.items_per_req = list(items_per_req)
+    return ctx
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("device_spec", ["cuda:0", "npu:1", "xpu:0", "musa:0", "cpu"])
+async def test_item_cache_device_agnostic_single_multi_and_partial_hit_without_extra_copies(
+    monkeypatch, device_spec
+):
+    """All device backends assemble single/multi/partial hits into one buffer with zero torch.cat."""
+    is_cpu = device_spec == "cpu"
+    dev_type, dev_idx = (
+        ("cpu", None) if is_cpu else (device_spec.split(":")[0], int(device_spec.split(":")[1]))
+    )
+    _fake_torch, rec = _install_hit_fake_torch(monkeypatch, device_type=dev_type)
+    dev = _HitFakeDevice(dev_type, dev_idx)
+    cache = epd_encoder.PerItemEmbeddingCache(4096)
+    forward_indices = []
+    encoder = SimpleNamespace(
+        tp_size=1,
+        device=dev_type,
+        gpu_id=dev_idx,
+        _smg_item_cache_budget_bytes=cache.max_bytes,
+        _smg_item_cache=cache,
+        _build_model_mm_items=lambda _f, _p, idxs, _m: (
+            forward_indices.append(list(idxs)) or list(idxs)
+        ),
+    )
+    t0 = _make_hit_tensor(0x11, 2, 4, dev, recorder=rec)
+    t1 = _make_hit_tensor(0x22, 3, 4, dev, recorder=rec)
+    t2 = _make_hit_tensor(0x33, 1, 4, dev, recorder=rec)
+    k0, k1, k2 = b"k0" * 16, b"k1" * 16, b"k2" * 16
+
+    async def fallback(*_a, **_kw):
+        pytest.fail("item cache path must handle image requests")
+
+    # 1. Full miss returns miss_embedding directly with zero torch.cat or extra clones.
+    out_miss = await epd_encoder.cached_compute_direct_embedding(
+        fallback,
+        encoder,
+        _make_hit_ctx([k0, k1], [2, 3], {0: t0, 1: t1}, device=dev, recorder=rec),
+        keep_on_gpu=True,
+    )
+    assert forward_indices == [[0, 1]] and out_miss.device == dev
+    assert out_miss.raw_bytes() == t0.raw_bytes() + t1.raw_bytes()
+    assert rec["clones"] == []
+
+    # Replace k0 with a pinned host buffer on accelerators to verify non-blocking H2D + sync.
+    if not is_cpu:
+        cache.put(k0, _make_hit_tensor(0x11, 2, 4, "cpu", pinned=True, recorder=rec))
+
+    # 2. Consecutive single-item hits allocate distinct target buffers without clone/to/cat.
+    rec["copies"].clear()
+    rec["to_calls"].clear()
+    rec["empty_calls"].clear()
+    hit_a = await epd_encoder.cached_compute_direct_embedding(
+        fallback, encoder, _make_hit_ctx([k0], [2], {}, device=dev, recorder=rec), keep_on_gpu=True
+    )
+    hit_b = await epd_encoder.cached_compute_direct_embedding(
+        fallback, encoder, _make_hit_ctx([k0], [2], {}, device=dev, recorder=rec), keep_on_gpu=True
+    )
+    assert forward_indices == [[0, 1]]
+    assert hit_a.device == dev and hit_b.device == dev
+    assert hit_a.raw_bytes() == t0.raw_bytes() and hit_b.raw_bytes() == t0.raw_bytes()
+    assert hit_a.data_ptr() != hit_b.data_ptr(), "consecutive single hits must not alias"
+    assert rec["clones"] == [] and rec["to_calls"] == []
+    assert [nb for *_r, nb, _n in rec["copies"]] == [not is_cpu, not is_cpu]
+    if not is_cpu:
+        assert rec["events_synced"] >= 2, "pinned H2D must await device event off-loop"
+
+    # 3. Multi-item hit [k1 (pageable), k0 (pinned on accel)] uses one target buffer, no torch.cat.
+    rec["copies"].clear()
+    rec["empty_calls"].clear()
+    out_multi = await epd_encoder.cached_compute_direct_embedding(
+        fallback,
+        encoder,
+        _make_hit_ctx([k1, k0], [3, 2], {}, device=dev, recorder=rec),
+        keep_on_gpu=True,
+    )
+    assert out_multi.device == dev and out_multi.shape == (5, 4)
+    assert out_multi.raw_bytes() == t1.raw_bytes() + t0.raw_bytes()
+    assert len(rec["empty_calls"]) == 1, "multi-hit must allocate exactly one target buffer"
+    assert [nb for *_r, nb, _n in rec["copies"]] == [False, not is_cpu]
+
+    # 4. Partial-hit [k0 (hit), k2 (miss)] assembles into one target buffer with zero torch.cat.
+    rec["copies"].clear()
+    rec["empty_calls"].clear()
+    out_partial = await epd_encoder.cached_compute_direct_embedding(
+        fallback,
+        encoder,
+        _make_hit_ctx([k0, k2], [2, 1], {1: t2}, device=dev, recorder=rec),
+        keep_on_gpu=True,
+    )
+    assert forward_indices == [[0, 1], [1]]
+    assert out_partial.device == dev and out_partial.shape == (3, 4)
+    assert out_partial.raw_bytes() == t0.raw_bytes() + t2.raw_bytes()
+    assert len(rec["empty_calls"]) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("device_spec", ["cuda:0", "npu:0"])
+async def test_item_cache_direct_prestaged_mooncake_pool_avoids_second_device_copy(
+    monkeypatch, device_spec
+):
+    """Single-request cache hits stage straight into MooncakeStagingPool with zero GPU->GPU copy."""
+    dev_type, dev_idx = device_spec.split(":")[0], int(device_spec.split(":")[1])
+    _fake_torch, rec = _install_hit_fake_torch(monkeypatch, device_type=dev_type)
+    dev = _HitFakeDevice(dev_type, dev_idx)
+    registered, staged_batches = {}, []
+    engine = SimpleNamespace(
+        register=lambda ptr, n: registered.__setitem__(ptr, n),
+        deregister=lambda ptr: registered.pop(ptr, None),
+    )
+    cache = epd_encoder.PerItemEmbeddingCache(8192)
+    encoder = SimpleNamespace(
+        rank=0,
+        tp_size=1,
+        transfer_backend="mooncake",
+        device=dev_type,
+        gpu_id=dev_idx,
+        engine=engine,
+        _smg_item_cache_budget_bytes=cache.max_bytes,
+        _smg_item_cache=cache,
+        _register_shared_mr=lambda *_a: pytest.fail("pool must handle staging"),
+        _deregister_shared_mr=lambda *_a: None,
+        _stage_embedding_batch=lambda embs: staged_batches.extend(embs),
+        _build_model_mm_items=lambda _f, _p, idxs, _m: list(idxs),
+    )
+    monkeypatch.setattr(epd_encoder, "_mooncake_staging_pool_bytes", lambda _d, **_kw: 4096)
+    pool = epd_encoder._install_mooncake_staging_pool(encoder)
+    assert pool is not None
+
+    k0, k1, k2 = b"a" * 32, b"b" * 32, b"c" * 32
+    h0 = _make_hit_tensor(0x41, 2, 4, "cpu", pinned=True, recorder=rec)
+    h1 = _make_hit_tensor(0x42, 1, 4, "cpu", pinned=True, recorder=rec)
+    cache.put(k0, h0)
+    cache.put(k1, h1)
+
+    async def fallback(*_a, **_kw):
+        pytest.fail("item cache path must handle request")
+
+    try:
+        # 1. Single-request all-hit populates pool slot directly; register_shared_mr does zero copy.
+        rec["copies"].clear()
+        mm_emb = await epd_encoder.cached_compute_direct_embedding(
+            fallback,
+            encoder,
+            _make_hit_ctx([k0, k1], [2, 1], {}, device=dev, recorder=rec, items_per_req=[2]),
+            keep_on_gpu=True,
+        )
+        assert pool.hits == 1 and pool.direct_hits == 0 and pool.in_flight_slots == 1
+        assert pool.contains_ptr(mm_emb.data_ptr()) and len(rec["copies"]) == 2
+
+        rec["copies"].clear()
+        view_emb = mm_emb[0:3]
+        mm_data = SimpleNamespace(req_id="r-hit", embedding=view_emb, _mr_ptr=None)
+        encoder._register_shared_mr(mm_data, view_emb)
+        assert rec["copies"] == [] and pool.hits == 1 and pool.direct_hits == 1
+        assert mm_data._mr_ptr == view_emb.data_ptr()
+        assert mm_data.embedding.raw_bytes() == h0.raw_bytes() + h1.raw_bytes()
+        assert mm_emb._smg_prestaged_lease is None, "claim must transfer lease ownership off mm_emb"
+
+        encoder._stage_embedding_batch([mm_data])
+        del mm_emb, view_emb
+        gc.collect()
+        assert pool.in_flight_slots == 1, "mm_data lease must hold slot until deregister"
+        encoder._deregister_shared_mr(mm_data)
+        assert pool.in_flight_slots == 0
+
+        # 2. Single-request partial-hit also pre-stages directly into pool with zero second copy.
+        m2 = _make_hit_tensor(0x43, 1, 4, dev, recorder=rec)
+        mm_partial = await epd_encoder.cached_compute_direct_embedding(
+            fallback,
+            encoder,
+            _make_hit_ctx([k0, k2], [2, 1], {1: m2}, device=dev, recorder=rec, items_per_req=[2]),
+            keep_on_gpu=True,
+        )
+        rec["copies"].clear()
+        mm_data_p = SimpleNamespace(req_id="r-partial", embedding=mm_partial, _mr_ptr=None)
+        encoder._register_shared_mr(mm_data_p, mm_partial)
+        assert rec["copies"] == [] and pool.direct_hits == 2
+        assert mm_data_p.embedding.raw_bytes() == h0.raw_bytes() + m2.raw_bytes()
+        encoder._deregister_shared_mr(mm_data_p)
+        assert pool.in_flight_slots == 0
+
+        # 3. Unclaimed pre-staged tensor reclaims its slot cleanly on GC.
+        unclaimed = await epd_encoder.cached_compute_direct_embedding(
+            fallback,
+            encoder,
+            _make_hit_ctx([k0], [2], {}, device=dev, recorder=rec, items_per_req=[1]),
+            keep_on_gpu=True,
+        )
+        assert pool.in_flight_slots == 1
+        del unclaimed
+        gc.collect()
+        assert pool.in_flight_slots == 0
+
+        # 4. Fused multi-request batch skips pre-staging so per-request slices stage independently.
+        hits_before = pool.hits
+        fused = await epd_encoder.cached_compute_direct_embedding(
+            fallback,
+            encoder,
+            _make_hit_ctx([k0, k1], [2, 1], {}, device=dev, recorder=rec, items_per_req=[1, 1]),
+            keep_on_gpu=True,
+        )
+        assert pool.hits == hits_before and not pool.contains_ptr(fused.data_ptr())
+    finally:
+        pool.close()
+
+
+@pytest.mark.asyncio
+async def test_prestaged_assembly_rollback_handles_cancel_sync_error_and_executor_shutdown(
+    monkeypatch,
+):
+    """Pre-staged assembly releases slots on confirmed cancel/shutdown sync and quarantines on fault."""
+    dev = _HitFakeDevice("cuda", 0)
+    sync_gate = threading.Event()
+    fail_event_sync = [None]
+    sync_calls = []
+
+    class _ControlledEvent:
+        def record(self, _stream=None):
+            return None
+
+        def query(self):
+            return sync_gate.is_set()
+
+        def synchronize(self):
+            sync_calls.append(1)
+            assert sync_gate.wait(timeout=5.0)
+            if fail_event_sync[0] is not None:
+                raise fail_event_sync[0]
+
+    _fake_torch, rec = _install_hit_fake_torch(
+        monkeypatch, device_type="cuda", event_cls=_ControlledEvent
+    )
+    engine = SimpleNamespace(register=lambda _p, _n: None, deregister=lambda _p: None)
+    pool = epd_encoder.MooncakeStagingPool(device=dev, size_bytes=2048, engine=engine)
+    pinned_slice = _make_hit_tensor(0x99, 2, 4, "cpu", pinned=True, recorder=rec)
+    try:
+        # 1. Cancellation during async H2D finishes event.synchronize() and releases slot.
+        task = asyncio.create_task(
+            epd_encoder._assemble_embedding_slices([pinned_slice], dev, staging_pool=pool)
+        )
+        await asyncio.sleep(0.01)
+        assert pool.in_flight_slots == 1
+        task.cancel()
+        await asyncio.sleep(0.01)
+        assert not task.done(), "cancellation must wait for in-flight H2D sync before unwinding"
+        sync_gate.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=2.0)
+        assert pool.in_flight_slots == 0, "confirmed sync on cancel must release staging slot"
+
+        # 2. Device sync error quarantines slot without calling synchronize() twice.
+        sync_calls.clear()
+        fail_event_sync[0] = RuntimeError("device fault")
+        with pytest.raises(RuntimeError, match="device fault"):
+            await epd_encoder._assemble_embedding_slices([pinned_slice], dev, staging_pool=pool)
+        assert len(sync_calls) == 1 and pool.in_flight_slots == 1
+
+        # 3. Executor-shutdown RuntimeError before _run falls back to sync and releases slot.
+        sync_calls.clear()
+        fail_event_sync[0] = None
+
+        async def _executor_shutdown(*_a, **_kw):
+            raise RuntimeError("cannot schedule new futures after shutdown")
+
+        monkeypatch.setattr(epd_encoder, "run_uninterruptible", _executor_shutdown)
+        with pytest.raises(RuntimeError, match="cannot schedule"):
+            await epd_encoder._assemble_embedding_slices([pinned_slice], dev, staging_pool=pool)
+        assert len(sync_calls) == 1
+        assert pool.in_flight_slots == 1, (
+            "confirmed slot must release (only prior quarantined slot left)"
+        )
+    finally:
+        with epd_encoder._PINNED_FAILED_SLABS_LOCK:
+            epd_encoder._PINNED_FAILED_SLABS.clear()
+        pool.close()
