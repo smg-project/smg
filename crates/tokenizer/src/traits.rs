@@ -177,7 +177,8 @@ impl RendererCapabilities {
 #[derive(Debug)]
 pub enum PromptEncoding {
     FromText,
-    /// Run the job to preserve the renderer's token boundaries and replay text.
+    /// Run the job to preserve token boundaries. If the parser needs the replay
+    /// text, call [`PromptEncoding::take_replay`] first.
     Deferred(EncodeJob),
 }
 

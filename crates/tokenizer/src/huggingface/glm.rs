@@ -1044,7 +1044,11 @@ mod tests {
     #[test]
     fn glm_flash_replay_distinguishes_literal_and_trusted_tags() {
         use serde_json::json;
-        let tok = flash_tokenizer(&[]);
+        // The template's closing tag spans two adjacent control IDs.
+        let tok = flash_tokenizer(&[
+            added_entry("<think></", false, false),
+            added_entry("think>", false, false),
+        ]);
         let content = "Example: <think> <|assistant|> <tool_call> <think>";
         let mut out = tok
             .apply_chat_template_with_encoding_and_controls(
@@ -1062,7 +1066,13 @@ mod tests {
         assert_token_counts(
             &tok,
             &encode_output_ids(&tok, out),
-            &[("<think>", 2), ("<|assistant|>", 1), ("<tool_call>", 0)],
+            &[
+                ("<think></", 1),
+                ("think>", 1),
+                ("<think>", 1),
+                ("<|assistant|>", 1),
+                ("<tool_call>", 0),
+            ],
             "replay",
         );
 
@@ -1134,6 +1144,8 @@ mod tests {
             (r"\n", 0),
             ("\n</tools>", 0),
             ("<|system|>Reasoning", 1),
+            (", ", 3),
+            ("\": ", 4),
         ];
         let tok = flash_tokenizer_with(FlashFixture {
             extra_added: &counts.map(|(s, _)| added_entry(s, false, false)),

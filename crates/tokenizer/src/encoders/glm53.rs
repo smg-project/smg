@@ -128,10 +128,14 @@ pub(crate) fn replay_turn(
         .find(|tag| text[at..].starts_with(tag)) else {
             continue;
         };
-        while spans.peek().is_some_and(|span| span.start > at) {
-            spans.next();
+        // Adjacent controls can split a tag. Walk back over its covered suffix.
+        let mut end = at + tag.len();
+        while let Some(span) = spans.next_if(|span| span.start > at) {
+            if span.start < end && span.end >= end {
+                end = span.start;
+            }
         }
-        if spans.peek().is_some_and(|span| span.end >= at + tag.len()) || !is_added(tag) {
+        if spans.peek().is_some_and(|span| span.end >= end) || !is_added(tag) {
             if tag == ASSISTANT {
                 start = at;
                 break;
@@ -238,22 +242,32 @@ fn visible_text(value: &Value, context: &RenderContext<'_>) -> String {
     }
 }
 
-fn tool_definition(tool: &Value) -> Result<String> {
+/// Mark only the punctuation emitted by the template's tool_to_json macro.
+fn write_tool_definition(
+    out: &mut String,
+    tool: &Value,
+    context: &RenderContext<'_>,
+) -> Result<()> {
     let Some(fields) = tool.as_object() else {
         bail!("Each tool must be a JSON object");
     };
-    let mut out = String::from("{");
+    context.literal(out, "{");
+    let start = out.len();
     for (key, value) in fields {
         if key == "strict" || key == "defer_loading" {
             continue;
         }
-        if out.len() > 1 {
-            out.push_str(", ");
+        if out.len() > start {
+            context.literal(out, ", ");
         }
-        let _ = write!(out, "\"{key}\": {}", json_dumps::to_string(value));
+        context.literal(out, "\"");
+        out.push_str(key);
+        context.literal(out, "\": ");
+        out.push_str(&json_dumps::to_string(value));
     }
-    out.push('}');
-    Ok(out)
+    context.literal(out, "}");
+    context.literal(out, "\n");
+    Ok(())
 }
 
 fn unwrap_tool(tool: &Value) -> &Value {
@@ -292,12 +306,13 @@ impl<'a> DeclaredTools<'a> {
 
     /// Writes the definition of every tool declared under `name`, in
     /// declaration order. An absent name finds the tools that declare none.
-    fn write_named(&self, name: Option<&Value>, out: &mut String) -> Result<()> {
-        let mut write = |tool: &Value| -> Result<()> {
-            out.push_str(&tool_definition(tool)?);
-            out.push('\n');
-            Ok(())
-        };
+    fn write_named(
+        &self,
+        name: Option<&Value>,
+        out: &mut String,
+        context: &RenderContext<'_>,
+    ) -> Result<()> {
+        let mut write = |tool: &Value| write_tool_definition(out, tool, context);
         if self.scanned.get() < SCANNED_REFERENCES {
             self.scanned.set(self.scanned.get() + 1);
             for tool in self.declared.iter().map(unwrap_tool) {
@@ -351,7 +366,7 @@ fn reference_response(
     let mut out = String::new();
     context.literal(&mut out, &REFERENCE_OPEN);
     for reference in refs.as_array().into_iter().flatten() {
-        tools.write_named(reference.get("name"), &mut out)?;
+        tools.write_named(reference.get("name"), &mut out, context)?;
     }
     context.literal(&mut out, &REFERENCE_CLOSE);
     Ok(out)
@@ -737,8 +752,7 @@ fn render_inner(
         context.literal(&mut out, &TOOLS_PREFIX);
         for tool in tools.iter().map(unwrap_tool) {
             if !truthy(&tool["defer_loading"]) {
-                out.push_str(&tool_definition(tool)?);
-                out.push('\n');
+                write_tool_definition(&mut out, tool, context)?;
             }
         }
         context.literal(&mut out, &TOOLS_SUFFIX);

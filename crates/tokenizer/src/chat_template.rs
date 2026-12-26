@@ -7265,7 +7265,7 @@ impl ChatTemplateState {
         Ok(glm53::Template::detect(self.source_of(&template)) == Some(glm53::Template::Flash))
     }
 
-    /// Only an all-Flash checkpoint shares the same retained vocabulary across templates.
+    /// Share a retained vocabulary when both active templates match Flash.
     pub(crate) fn mark_glm_flash_outputs(
         &mut self,
         controls: &AddedTokens,
