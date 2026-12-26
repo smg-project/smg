@@ -865,16 +865,17 @@ pub(crate) fn init_metrics() {
     );
     describe_counter!(
         "smg_cache_aware_policy_branch_total",
-        "Cache-aware selection branch by selection policy: tree mode (tree_match, spill, \
+        "Cache-aware selection branch by selection policy: tree mode (tree_match, hint_match, spill, \
          expected_wait_fallback, first_healthy_fallback) and event mode (event_hit, event_miss, \
          event_spill, warmup_slice, warmup_divert)"
     );
     describe_counter!(
         "smg_selection_decisions_total",
         "Prefill and single-worker picks a cache-aware decision made in tree or event mode, by \
-         selection policy and outcome against the deepest prefix a worker the decision \
-         read holds, as the tree or KV index held it at the decision (blocks the selection's \
-         accounting only predicts are not held): miss (no such worker holds one), \
+         selection policy and outcome against the deepest prefix seen in the tree or KV \
+         index, or predicted by a recent mesh dispatch. A dispatch predicts placement \
+         without confirming KV residency. Load accounting alone confers no prefix credit. \
+         Outcomes: miss (no candidate prefix), \
          deepest_holder, shallower_holder, non_holder (holds none, the decision having read \
          every holder), not_deepest (not among the deepest holders the decision gathered, its \
          own prefix unread: shorter, none, or as deep where the gather drew a sample of many \

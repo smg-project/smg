@@ -21,6 +21,7 @@ use smg_worker::{
 use tokio::{sync::broadcast, time::Instant};
 use tracing::{debug, info, warn};
 
+use super::placement::Directory;
 use crate::routers::common::snapshot::WorkerRegistry;
 
 const PREFIX: &str = "worker:";
@@ -43,6 +44,7 @@ const RETIRED_ENDPOINTS_CAP: usize = 4096;
 pub struct WorkerSyncAdapter {
     workers: Arc<CrdtNamespace>,
     worker_registry: Arc<WorkerRegistry>,
+    hints: Option<Arc<Directory>>,
     node_name: String,
     cluster_state: ClusterState,
     down_since: Mutex<HashMap<String, Instant>>,
@@ -114,6 +116,16 @@ impl WorkerSyncAdapter {
         node_name: String,
         cluster_state: ClusterState,
     ) -> Arc<Self> {
+        Self::new_with_hints(workers, worker_registry, node_name, cluster_state, None)
+    }
+
+    pub(crate) fn new_with_hints(
+        workers: Arc<CrdtNamespace>,
+        worker_registry: Arc<WorkerRegistry>,
+        node_name: String,
+        cluster_state: ClusterState,
+        hints: Option<Arc<Directory>>,
+    ) -> Arc<Self> {
         assert_eq!(
             workers.prefix(),
             PREFIX,
@@ -126,6 +138,7 @@ impl WorkerSyncAdapter {
         Arc::new(Self {
             workers,
             worker_registry,
+            hints,
             node_name,
             cluster_state,
             down_since: Mutex::new(HashMap::new()),
@@ -239,6 +252,14 @@ impl WorkerSyncAdapter {
         });
     }
 
+    fn remove_remote(&self, id: &WorkerId) -> Option<Arc<dyn Worker>> {
+        let remove = || self.worker_registry.remove_remote(id);
+        match &self.hints {
+            Some(hints) => hints.remove_and_forget(remove),
+            None => remove(),
+        }
+    }
+
     /// Read the store because a queued snapshot could revive a removed worker or regress health.
     /// Without a following backfill, the caller should try `reimport_endpoint` on the returned URL.
     fn sync_key_from_store(&self, key: &str, worker_id: &str) -> Option<String> {
@@ -262,7 +283,7 @@ impl WorkerSyncAdapter {
                         return None;
                     }
                 }
-                match self.worker_registry.remove_remote(&id) {
+                match self.remove_remote(&id) {
                     Some(worker) => {
                         info!(worker_id, "removed worker on remote tombstone");
                         Some(worker.url().to_owned())
@@ -407,7 +428,7 @@ impl WorkerSyncAdapter {
     fn drop_dead_owner_import(&self, state: &WorkerState) {
         match self.import_of_key(state) {
             Some(id) => {
-                if self.worker_registry.remove_remote(&id).is_some() {
+                if self.remove_remote(&id).is_some() {
                     info!(
                         owner = %state.owner,
                         url = %Endpoint::redacted_str(&state.url),
@@ -426,7 +447,7 @@ impl WorkerSyncAdapter {
 
     fn drop_held_back_import(&self, state: &WorkerState) {
         if let Some(id) = self.import_of_key(state) {
-            if self.worker_registry.remove_remote(&id).is_some() {
+            if self.remove_remote(&id).is_some() {
                 info!(
                     url = %Endpoint::redacted_str(&state.url),
                     worker_id = %id.as_str(),
