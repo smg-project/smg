@@ -9514,6 +9514,7 @@ fn cased_ascii_lean_road_gates_and_handoff_at_512_bytes() {
     assert_eq!(ascii_units, 0, "empty input must emit no units");
     assert_eq!(general_units, 0, "empty input must emit no general units");
     assert_eq!(walks.units[Walks::CASED_BLOCKS], 0);
+    assert_eq!(walks.units[Walks::CASED_ASKED_AHEAD], 0);
 
     let base_ascii = "Hello, world! It's 123 and we're testing. ".repeat(16);
     let len_511 = &base_ascii[..block::MIN_BYTES - 1];
@@ -9523,21 +9524,62 @@ fn cased_ascii_lean_road_gates_and_handoff_at_512_bytes() {
     let (u511, g511, w511) = run("ascii_511", &cased_tok, &cased_nat, len_511);
     assert_eq!(u511, 1, "511-byte ASCII cased unit must take lean path");
     assert_eq!(g511, 0, "511-byte ASCII cased unit must not enter general");
-    assert_eq!(
-        w511.units[Walks::CASED_BLOCKS] + w511.units[Walks::CASED_ASKED_AHEAD],
-        0
-    );
+    assert_eq!(w511.units[Walks::CASED_BLOCKS], 0);
+    assert_eq!(w511.units[Walks::CASED_ASKED_AHEAD], 0);
 
     for (len, s) in [(512, len_512), (513, len_513)] {
         let (u, g, w) = run(&format!("ascii_{len}"), &cased_tok, &cased_nat, s);
         assert_eq!(u, 0, "{len}-byte ASCII cased unit must hand off to blocks");
         assert_eq!(g, 0, "{len}-byte ASCII cased unit must not enter general");
         assert_eq!(
-            w.units[Walks::CASED_BLOCKS] + w.units[Walks::CASED_ASKED_AHEAD],
+            w.units[Walks::CASED_BLOCKS],
             1,
-            "{len}-byte ASCII cased unit must run cased blocks"
+            "{len}-byte ASCII cased unit must run cased block road"
+        );
+        assert_eq!(
+            w.units[Walks::CASED_ASKED_AHEAD],
+            0,
+            "{len}-byte ASCII cased unit must not run asked-ahead road"
         );
     }
+
+    let non_ascii_stretched = format!("{}é", "a".repeat(block::MIN_BYTES));
+    let (u_str, g_str, w_str) = run(
+        "non_ascii_ge_512_with_stretch",
+        &cased_tok,
+        &cased_nat,
+        &non_ascii_stretched,
+    );
+    assert_eq!(
+        u_str, 0,
+        ">=512-byte stretched non-ASCII unit must never take cased ASCII lean path"
+    );
+    assert_eq!(
+        g_str, 0,
+        ">=512-byte stretched non-ASCII unit hands off to cased blocks"
+    );
+    assert_eq!(w_str.units[Walks::CASED_BLOCKS], 1);
+    assert_eq!(w_str.units[Walks::CASED_ASKED_AHEAD], 0);
+    assert_eq!(w_str.units[Walks::SINGLE_STAGE], 0);
+
+    let non_ascii_no_stretch = "aé".repeat(200);
+    let (u_ns, g_ns, w_ns) = run(
+        "non_ascii_ge_512_without_stretch",
+        &cased_tok,
+        &cased_nat,
+        &non_ascii_no_stretch,
+    );
+    assert_eq!(
+        u_ns, 0,
+        ">=512-byte unstretched non-ASCII unit must never take cased ASCII lean path"
+    );
+    assert_eq!(
+        g_ns, 1,
+        ">=512-byte unstretched non-ASCII unit must enter general cased matcher"
+    );
+    assert_eq!(w_ns.units[Walks::CASED_BLOCKS], 0);
+    assert_eq!(w_ns.units[Walks::CASED_ASKED_AHEAD], 0);
+    assert_eq!(w_ns.units[Walks::SINGLE_STAGE], 1);
 
     for non_ascii in ["\u{0080}", "é", "中"] {
         for sample in [
@@ -9662,6 +9704,20 @@ fn cased_ascii_lean_road_gates_and_handoff_at_512_bytes() {
             g, 0,
             "non-tiling ASCII sample must not enter general matcher"
         );
+    }
+    for (len, s) in [(511, len_511), (512, len_512), (513, len_513)] {
+        let (u, g, w) = run(&format!("non_blocks_ascii_{len}"), &nt_tok, &nt_nat, s);
+        assert_eq!(
+            u, 1,
+            "{len}-byte ASCII unit without blocks must stay on cased ASCII lean path"
+        );
+        assert_eq!(
+            g, 0,
+            "{len}-byte ASCII unit without blocks must not enter general matcher"
+        );
+        assert_eq!(w.units[Walks::CASED_BLOCKS], 0);
+        assert_eq!(w.units[Walks::CASED_ASKED_AHEAD], 0);
+        assert_eq!(w.units[Walks::SINGLE_STAGE], 1);
     }
 }
 

@@ -4628,12 +4628,72 @@ mod tests {
         assert!(!cl100k.has_cased_lean_scan());
         assert!(cl100k.has_lean_scan());
 
-        for (label, raw) in [
-            ("cased (minimax-m3, gpt-oss-20b, llama-4-scout)", CASED),
-            ("tekken (mistral-tekken)", TEKKEN),
-            ("kimi (kimi-k3)", KIMI),
-            ("cased_one_digit", CASED_ONE_DIGIT),
+        let shipped_cased: Vec<(String, String)> = PATTERNS
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &raw)| {
+                let parsed = Pattern::parse(raw).expect("PATTERNS entry parses");
+                parsed
+                    .has_cased_lean_scan()
+                    .then(|| (format!("PATTERNS[{idx}]"), raw.to_string()))
+            })
+            .collect();
+        assert_eq!(
+            shipped_cased.len(),
+            4,
+            "PATTERNS cased count changed: sweep any newly added cased pattern"
+        );
+        for (name, shipped) in [
+            ("KIMI_K2_PATTERN", crate::kimi_k2_tokenizer::KIMI_K2_PATTERN),
+            ("tekken::PATTERN", crate::tekken::PATTERN),
         ] {
+            assert!(
+                shipped_cased.iter().any(|(_, raw)| raw == shipped),
+                "{name} must appear in PATTERNS cased sweep"
+            );
+        }
+
+        let ascii_run = format!(r"\p{{S}}+|{CASED}");
+        let ascii_run_parsed = Pattern::parse(&ascii_run).expect("ascii_run parses");
+        let Matcher::Cased(ascii_run_scanner) = &ascii_run_parsed.matcher else {
+            panic!("synthetic_ascii_run must parse as Matcher::Cased");
+        };
+        assert_ne!(
+            ascii_run_scanner
+                .roles()
+                .ascii_members(cased::Role::Run.bit()),
+            0,
+            "synthetic_ascii_run must place ASCII symbols in Role::Run"
+        );
+
+        let overlap_case = CASED
+            .replace(r"[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]", "[A-Z_]")
+            .replace(r"[\p{Ll}\p{Lm}\p{Lo}\p{M}]", "[a-z_]");
+        let overlap_parsed = Pattern::parse(&overlap_case).expect("overlap_case parses");
+        let Matcher::Cased(overlap_scanner) = &overlap_parsed.matcher else {
+            panic!("synthetic_overlap_case must parse as Matcher::Cased");
+        };
+        assert_ne!(
+            overlap_scanner
+                .roles()
+                .ascii_members(cased::Role::Upper1.bit())
+                & overlap_scanner
+                    .roles()
+                    .ascii_members(cased::Role::Lower1.bit()),
+            0,
+            "synthetic_overlap_case must have ASCII overlap between Upper1 and Lower1"
+        );
+        assert_ne!(
+            overlap_scanner.roles().scan_of(cased::Role::Lower1.bit()),
+            WordScan::LOWER,
+            "synthetic_overlap_case must force run_end_ascii byte fallback on Lower1"
+        );
+
+        let mut cases = shipped_cased;
+        cases.push(("synthetic_ascii_run".to_string(), ascii_run));
+        cases.push(("synthetic_overlap_case".to_string(), overlap_case));
+
+        for (label, raw) in &cases {
             let parsed = Pattern::parse(raw).expect("cased pattern parses");
             assert!(parsed.has_cased_lean_scan(), "{label}");
             assert!(!parsed.has_lean_scan(), "{label}");
@@ -4728,6 +4788,8 @@ mod tests {
                 "     ",
                 "\t\t\t\t\t\t\t\t\tx",
                 "abcdefghijk ABCDEFGHIJK AbCdEfGhIjK",
+                "$$$ +++ <=> ^`|~ $a +123 ~  \n",
+                "A_1 A_'s AA_B_1 __1 _'s +A_1 +A_'re a_b_c_d_e_f_g_h A_B_C_D_E_F_G_H",
             ];
             for sample in targeted {
                 assert_eq!(
