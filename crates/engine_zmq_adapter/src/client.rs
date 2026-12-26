@@ -238,6 +238,7 @@ pub(crate) struct ZmqConnectionMeta {
     request_timeout: OnceLock<Duration>,
     per_image: PerImageItems,
     ranks_take_dispatch_notices: bool,
+    ranks_support_b64_envelope: bool,
     tokenspeed: TokenSpeedHandshakes,
     tokenspeed_session_cache: OnceLock<SessionCache>,
     stop_id_caps: StopIdCaps,
@@ -562,13 +563,7 @@ impl ZmqEngineClient {
                 native.encoder_urls = Some(ext.encoder_urls.clone());
             }
         }
-        let use_b64 = client.engines().iter().all(|engine| {
-            engine
-                .ready_response
-                .sglang_managed
-                .as_ref()
-                .is_some_and(|cap| cap.envelope.as_deref() == Some("b64"))
-        });
+        let use_b64 = self.meta.ranks_support_b64_envelope;
         let encode_envelope = |bytes: &[u8]| {
             if use_b64 {
                 b64_encode_prefixed(bytes)
@@ -696,6 +691,14 @@ impl ZmqEngineClient {
             .engines
             .iter()
             .all(|engine| takes_dispatch_notices(&engine.ready_response));
+        let ranks_support_b64_envelope = !transport.engines.is_empty()
+            && transport.engines.iter().all(|engine| {
+                engine
+                    .ready_response
+                    .sglang_managed
+                    .as_ref()
+                    .is_some_and(|cap| cap.envelope.as_deref() == Some("b64"))
+            });
         let tokenspeed = match dialect {
             ZmqDialect::TokenSpeed => {
                 let handshakes = TokenSpeedHandshakes::declared(&transport.engines);
@@ -755,6 +758,7 @@ impl ZmqEngineClient {
                 request_timeout: OnceLock::new(),
                 per_image,
                 ranks_take_dispatch_notices,
+                ranks_support_b64_envelope,
                 tokenspeed,
                 tokenspeed_session_cache: OnceLock::new(),
                 stop_id_caps,
@@ -3014,6 +3018,110 @@ mod tests {
             .find(|(k, _)| k.as_str() == Some("manifest"))
             .and_then(|(_, v)| v.as_str())
             .expect("manifest must be encoded as legacy hex");
+        assert_eq!(manifest_hex, hex_encode(&raw_wire));
+    }
+
+    #[tokio::test]
+    async fn managed_decode_falls_back_to_hex_when_any_rank_omits_b64_envelope() {
+        use engine_zmq_client::{
+            codec::{decode_msgpack, OpaqueValue},
+            mock_engine::connect_to_frontend,
+            protocol::{
+                handshake::ManagedSglangHandshake,
+                sglang::request::{SglangRequestType, TokenizedGenerateReqInput},
+            },
+            EngineId,
+        };
+        use prost::Message;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+        let (handshake, input, output) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+        let mut ready_b64 = engine_zmq_client::mock_engine::sglang_ready_response();
+        ready_b64.sglang_managed = Some(ManagedSglangHandshake {
+            version: 1,
+            role: "decode".into(),
+            layout: smg_grpc_client::sglang_managed::LAYOUT.into(),
+            envelope: Some("b64".into()),
+        });
+        let mut ready_legacy = ready_b64.clone();
+        ready_legacy.sglang_managed.as_mut().unwrap().envelope = None;
+
+        let (client, rank0, rank1) = tokio::join!(
+            ZmqEngineClient::connect(
+                &handshake,
+                &input,
+                &output,
+                2,
+                "m".to_string(),
+                crate::eos::EosTokenIds::default(),
+                RuntimeType::Sglang,
+                Duration::from_secs(10),
+            ),
+            connect_to_frontend(&handshake, EngineId::from_engine_index(0), ready_b64),
+            connect_to_frontend(&handshake, EngineId::from_engine_index(1), ready_legacy),
+        );
+        let client = client.unwrap();
+        let mut rank0 = rank0.unwrap();
+        let _rank1 = rank1.unwrap();
+        client.note_engine_ranks_are_replicas();
+
+        let binding = managed::InputBinding {
+            prefill_rid: "prefill-mixed".into(),
+            decode_rid: "managed-decode".into(),
+            bootstrap: Some(managed::Bootstrap {
+                host: "prefill".into(),
+                port: 8998,
+                room: 6, // 6 % 2 == 0 -> routes to rank 0, which advertised b64
+            }),
+            layout_contract: smg_grpc_client::sglang_managed::LAYOUT.into(),
+            processor_contract: "qwen3".into(),
+            model_revision: "weights".into(),
+        };
+        let ids = vec![10u32, 151_655, 20];
+        let manifest = managed::PreparedDecodeInput {
+            version: 1,
+            binding: Some(binding.clone()),
+            unpadded_ids: ids.clone(),
+            padded_ids: vec![10, 1_000_001, 20],
+            image_token_id: 151_655,
+            ..Default::default()
+        };
+        let raw_wire = manifest.encode_to_vec();
+
+        let _stream = client
+            .generate_sglang_managed(
+                managed_decode_request(),
+                &binding,
+                None,
+                Some(ManagedDecodeInput::new(ids, raw_wire.clone())),
+            )
+            .await
+            .expect("mixed-rank decode submission succeeds");
+
+        let frame = rank0.recv_request().await.unwrap();
+        assert_eq!(frame[0], SglangRequestType::Add.to_frame());
+        let wire: TokenizedGenerateReqInput = decode_msgpack(&frame[1]).unwrap();
+        let Some(OpaqueValue::Map(custom)) = wire.sampling_params.custom_params else {
+            panic!("expected custom_params map");
+        };
+        let Some((_, OpaqueValue::Map(envelope))) = custom
+            .iter()
+            .find(|(k, _)| k.as_str() == Some("__smg_managed_epd_v1"))
+        else {
+            panic!("expected __smg_managed_epd_v1 map");
+        };
+        let binding_hex = envelope
+            .iter()
+            .find(|(k, _)| k.as_str() == Some("binding"))
+            .and_then(|(_, v)| v.as_str())
+            .expect("binding must fall back to legacy hex on mixed ranks");
+        assert_eq!(binding_hex, hex_encode(&binding.encode_to_vec()));
+        let manifest_hex = envelope
+            .iter()
+            .find(|(k, _)| k.as_str() == Some("manifest"))
+            .and_then(|(_, v)| v.as_str())
+            .expect("manifest must fall back to legacy hex on mixed ranks");
         assert_eq!(manifest_hex, hex_encode(&raw_wire));
     }
 

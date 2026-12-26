@@ -1688,6 +1688,8 @@ def test_decode_envelope_bytes_accepts_b64_and_legacy_hex_with_bounds(monkeypatc
         "b64:\u00e9===",
         "b64:====",
         "b64: AA==",
+        "b64:AAAA    ",
+        "b64:AAAA!!!!",
         "b64:AA=A",
     ):
         with pytest.raises(ValueError, match="invalid base64"):
