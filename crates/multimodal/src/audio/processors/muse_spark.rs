@@ -629,7 +629,6 @@ mod tests {
             other => panic!("{ctx}: expected ShapeError({expected:?}), got {other:?}"),
         };
 
-        // NaN, +inf, -inf at first, middle, and last sample across resampled and native rates.
         for rate in [16_000_usize, 24_000, 48_000] {
             for (bad_label, bad_val) in [
                 ("nan", f32::NAN),
@@ -689,7 +688,6 @@ mod tests {
             "post-downmix stereo overflow",
         );
 
-        // Empty clip and zero sample rate (including doubly-faulty zero-rate + empty).
         assert_shape_eq(
             processor
                 .preprocess_decoded(&[DecodedAudio {
@@ -711,7 +709,6 @@ mod tests {
             "zero rate precedes empty",
         );
 
-        // Doubly-faulty: finiteness precedes both impractical kernel size and over-cap refusal.
         let mut bad_ratio_nan = decoded(1_610, 161);
         bad_ratio_nan.samples[1_609] = f32::NAN;
         assert_shape_eq(
@@ -733,7 +730,6 @@ mod tests {
             "audio clip at batch index 0 contains a non-finite sample",
             "non-finite precedes resampled cap",
         );
-        // Clean over-cap clip still refuses at resampled byte cap.
         let over_cap_clean = DecodedAudio {
             samples: vec![0.0_f32; 1_000_000],
             sample_rate: 1,
@@ -809,7 +805,134 @@ mod tests {
                 "right-padding tail must overwrite all poisoned elements"
             );
 
-            // Below SHELF_FLOOR (10 s -> 240,000 floats = 960 KiB < 1 MiB) must not touch shelf.
+            // Shorter warm poisoned lease (`0 < len < target_len`): grow path must overwrite
+            // every grown sample and right-padding tail without leaking poison.
+            let mut short_poisoned = Vec::with_capacity(720_000);
+            short_poisoned.resize(400_000, f32::from_bits(poison_bits));
+            let short_poison_ptr = short_poisoned.as_ptr() as usize;
+            give_f32_to_shelf(short_poisoned);
+            let _ = take_f32_shelf_counts();
+
+            let grown = processor
+                .preprocess_decoded(std::slice::from_ref(&clip_above_floor))
+                .unwrap();
+            assert_eq!(
+                take_f32_shelf_counts(),
+                (1, 0),
+                "shorter warm lease must be taken from shelf"
+            );
+            let grown_flat = grown.encoder_input.flat_f32();
+            assert_eq!(
+                grown_flat.as_ptr() as usize,
+                short_poison_ptr,
+                "grow path must reuse the exact shorter poisoned shelf lease"
+            );
+            assert_eq!(grown_flat.len(), 526_080);
+            assert!(
+                grown_flat[..525_000]
+                    .iter()
+                    .zip(&reference)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "shorter poisoned lease grow tail must match reference bit-for-bit"
+            );
+            assert!(
+                grown_flat[525_000..].iter().all(|v| v.to_bits() == 0),
+                "shorter poisoned lease right-padding tail must be zero"
+            );
+
+            // Two live shelf-taking requests must receive distinct poisoned leases without aliasing.
+            let clip_b = DecodedAudio {
+                samples: (0..350_000)
+                    .map(|i| ((i % 13) as f32 - 6.0) / 16.0)
+                    .collect(),
+                sample_rate: 16_000,
+            };
+            let ref_b = bandlimited_resample_exact(&clip_b.samples, 16_000, 24_000).unwrap();
+            let poison_a = vec![f32::from_bits(poison_bits); 720_000];
+            let poison_b = vec![f32::from_bits(0x7fc0_5678); 720_000];
+            let ptr_a = poison_a.as_ptr() as usize;
+            let ptr_b = poison_b.as_ptr() as usize;
+            give_f32_to_shelf(poison_a);
+            give_f32_to_shelf(poison_b);
+            let _ = take_f32_shelf_counts();
+
+            let live_a = processor
+                .preprocess_decoded(std::slice::from_ref(&clip_above_floor))
+                .unwrap();
+            let live_b = processor
+                .preprocess_decoded(std::slice::from_ref(&clip_b))
+                .unwrap();
+            assert_eq!(
+                take_f32_shelf_counts(),
+                (2, 0),
+                "two live requests must take two distinct shelf leases"
+            );
+            let flat_a = live_a.encoder_input.flat_f32();
+            let flat_b = live_b.encoder_input.flat_f32();
+            let got_ptr_a = flat_a.as_ptr() as usize;
+            let got_ptr_b = flat_b.as_ptr() as usize;
+            assert_ne!(
+                got_ptr_a, got_ptr_b,
+                "second live request must not alias first request's shelf lease"
+            );
+            assert!(
+                (got_ptr_a == ptr_a && got_ptr_b == ptr_b)
+                    || (got_ptr_a == ptr_b && got_ptr_b == ptr_a),
+                "both live requests must use the planted poisoned shelf allocations"
+            );
+            assert!(
+                flat_a[..525_000]
+                    .iter()
+                    .zip(&reference)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "first live lease output must remain intact after second request"
+            );
+            assert!(
+                flat_b[..525_000]
+                    .iter()
+                    .zip(&ref_b)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "second live lease output must match clip B without seeing clip A"
+            );
+
+            // Valid two-clip batch where clip 0 holds a poisoned shelf lease and clip 1 appends.
+            let clip_48k = decoded(7_680, 48_000);
+            let ref_48k = bandlimited_resample_exact(&clip_48k.samples, 48_000, 24_000).unwrap();
+            let batch_poison = vec![f32::from_bits(poison_bits); 720_000];
+            let batch_ptr = batch_poison.as_ptr() as usize;
+            give_f32_to_shelf(batch_poison);
+            let _ = take_f32_shelf_counts();
+
+            let two_clip = processor
+                .preprocess_decoded(&[clip_above_floor.clone(), clip_48k])
+                .unwrap();
+            assert_eq!(take_f32_shelf_counts(), (1, 0));
+            let two_flat = two_clip.encoder_input.flat_f32();
+            assert_eq!(
+                two_flat.as_ptr() as usize,
+                batch_ptr,
+                "two-clip batch must keep clip 0's poisoned shelf buffer"
+            );
+            assert_eq!(two_flat.len(), 526_080 + 3_840);
+            assert!(
+                two_flat[..525_000]
+                    .iter()
+                    .zip(&reference)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "two-clip batch clip 0 must match reference bit-for-bit"
+            );
+            assert!(
+                two_flat[525_000..526_080].iter().all(|v| v.to_bits() == 0),
+                "two-clip batch clip 0 padding tail must be zero"
+            );
+            assert!(
+                two_flat[526_080..]
+                    .iter()
+                    .zip(&ref_48k)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "two-clip batch clip 1 must match reference without seeing clip 0"
+            );
+
             let shelf_bait = vec![f32::from_bits(poison_bits); 262_144];
             let bait_ptr = shelf_bait.as_ptr() as usize;
             give_f32_to_shelf(shelf_bait);
@@ -831,7 +954,6 @@ mod tests {
             let _ = trim_shelf_if_quiet();
             let _ = trim_shelf_if_quiet();
 
-            // Early error on clip 1 must return clip 0's shelf lease back to the shelf.
             let lease_buf = vec![f32::from_bits(poison_bits); 720_000];
             let lease_bytes = lease_buf.capacity() * size_of::<f32>();
             give_f32_to_shelf(lease_buf);

@@ -1,5 +1,5 @@
 //! Runs in its own process so no concurrent `--lib` test can race the process-wide `F32_SHELF`,
-//! and declares the counting allocator for Nemotron shelf allocation pins.
+//! and declares the counting allocator for audio shelf allocation pins.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -586,10 +586,10 @@ fn muse_spark_shelf_direct_resample_reuses_poisoned_lease_and_bounds_memory() {
     let processor = MuseSparkAudioProcessor::default();
     // Output lengths are right-padded to whole `samples_per_token` (1,920) tokens:
     // 30 s -> 720,000 = 375 * 1,920; 15 s -> ceil(360,000 / 1,920) * 1,920 = 360,960.
-    for (rate, secs, expected_len) in [
-        (16_000_usize, 30_usize, 720_000_usize),
-        (44_100, 15, 360_960),
-        (48_000, 30, 720_000),
+    for (rate, secs, unpadded_len, expected_len) in [
+        (16_000_usize, 30_usize, 720_000_usize, 720_000_usize),
+        (44_100, 15, 360_000, 360_960),
+        (48_000, 30, 720_000, 720_000),
     ] {
         clear_shelf();
         let expected_bytes = expected_len * size_of::<f32>();
@@ -616,8 +616,6 @@ fn muse_spark_shelf_direct_resample_reuses_poisoned_lease_and_bounds_memory() {
         });
         assert_eq!(fresh_bits.len(), expected_len, "rate={rate}: len");
 
-        // Plant a poisoned 720,000-float lease on the global shelf and prove pointer reuse,
-        // bit-for-bit parity, and zero output-buffer allocation on the warm request.
         let dirty_ptr = plant_poisoned_on_shelf(expected_len);
         let (out, count) = std::thread::scope(|s| {
             s.spawn(|| {
@@ -645,8 +643,12 @@ fn muse_spark_shelf_direct_resample_reuses_poisoned_lease_and_bounds_memory() {
             "rate={rate}: poisoned lease output differs from fresh"
         );
         assert!(
+            slice[unpadded_len..].iter().all(|v| v.to_bits() == 0),
+            "rate={rate}: right-padding tail must overwrite poison with zero"
+        );
+        assert!(
             count.bytes < expected_bytes / 2,
-            "rate={rate}: warm 30 s request allocated {} B (must not allocate 2.88 MB output): {count:?}",
+            "rate={rate}: warm request allocated {} B (must not allocate output buffer): {count:?}",
             count.bytes
         );
 
@@ -665,13 +667,11 @@ fn muse_spark_shelf_direct_resample_reuses_poisoned_lease_and_bounds_memory() {
         assert_eq!(
             buffer_pool::trim_if_quiet(),
             expected_bytes,
-            "rate={rate}: exactly one 2.88 MB shelf buffer parked"
+            "rate={rate}: exactly one shelf buffer parked"
         );
         assert_eq!(buffer_pool::trim_if_quiet(), 0, "rate={rate}: drained");
     }
 
-    // Burst residency: 1, 4, and 16 requests in flight remain strictly within the existing
-    // shelf bound (256 MiB) and drain completely on two quiet trim ticks.
     let burst_secs = 15_usize;
     let burst_bytes = 360_960 * size_of::<f32>();
     let clip_16k = DecodedAudio {
