@@ -472,33 +472,6 @@ fn nemotron_transcribe_refused_shelf_slot_preserves_error_and_held_accounting() 
 }
 
 #[test]
-fn into_bytes_as_f32_reserve_refusal_returns_err_and_recycles_f32_storage() {
-    let _guard = SHELF_GUARD.lock().unwrap_or_else(PoisonError::into_inner);
-    clear_shelf();
-    let samples_bytes = 1_920_000;
-    let err = std::thread::spawn(move || {
-        let samples = vec![0.5_f32; 480_000];
-        let tensor = ArrayD::from_shape_vec(IxDyn(&[1, 480_000]), samples).unwrap();
-        let _refusal = refuse(2_097_152);
-        EncoderInput::F32(tensor)
-            .into_bytes_as(EncoderDtype::Float32)
-            .unwrap_err()
-    })
-    .join()
-    .unwrap();
-    assert!(
-        err.contains("failed to reserve 1920000 encoder input bytes"),
-        "expected reserve error, got {err}"
-    );
-    assert_eq!(
-        buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet(),
-        samples_bytes,
-        "refused direct copy must still return F32 storage to shelf"
-    );
-    clear_shelf();
-}
-
-#[test]
 #[ignore = "200-request release soak (~3s in --release): cargo test --release -p llm-multimodal --test audio_shelf_reuse -- --ignored"]
 fn nemotron_transcribe_non_native_single_clip_reuses_shelf_over_200_requests() {
     run_nemotron_non_native_shelf_reuse(200);

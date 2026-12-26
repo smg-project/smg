@@ -345,9 +345,14 @@ impl EncoderInput {
                     #[cfg(test)]
                     U8_COPY_CALLS.with(|c| c.set(c.get() + 1));
                     let start = offset.unwrap_or(0);
-                    let out = copy_into_pooled_empty(&bytes[start..start + len], len);
+                    let src = &bytes[start..start + len];
+                    let out = copy_into_pooled_empty(src, len).unwrap_or_else(|| {
+                        let mut out = buffer_pool::take(len);
+                        out.copy_from_slice(src);
+                        out
+                    });
                     buffer_pool::recycle(bytes);
-                    out
+                    Ok(out)
                 }
             }
             other => {
@@ -827,11 +832,9 @@ impl<'a> EncoderInputView<'a> {
     /// The input as little-endian bytes of `dtype`; an error for a wire in another dtype (only
     /// `float32` narrows to a half width) or a wire whose bytes do not fit its shape.
     pub fn try_write_as(&self, dtype: EncoderDtype) -> Result<Vec<u8>, String> {
-        let Some(expected) = self.len().checked_mul(dtype.element_size()) else {
-            return Err(format!("encoder input byte size overflows for {dtype}"));
-        };
-        if let Some(result) = self.try_copy_direct(dtype, expected) {
-            return result;
+        let expected = self.len() * dtype.element_size();
+        if let Some(out) = self.try_copy_direct(dtype, expected) {
+            return Ok(out);
         }
         // A pooled buffer: `write_into` covers it or writes nothing.
         let mut out = buffer_pool::take(expected);
@@ -842,34 +845,22 @@ impl<'a> EncoderInputView<'a> {
         Ok(out)
     }
 
-    fn try_copy_direct(
-        &self,
-        dtype: EncoderDtype,
-        expected: usize,
-    ) -> Option<Result<Vec<u8>, String>> {
+    fn try_copy_direct(&self, dtype: EncoderDtype, expected: usize) -> Option<Vec<u8>> {
         match self {
             Self::F32(array)
                 if dtype == EncoderDtype::Float32 && cfg!(target_endian = "little") =>
             {
                 let standard = array.as_standard_layout();
-                let src = standard.as_slice().unwrap_or(&[]);
-                Some(copy_into_pooled_empty(bytemuck::cast_slice(src), expected))
+                let src = standard.as_slice()?;
+                copy_into_pooled_empty(bytemuck::cast_slice(src), expected)
             }
             Self::Wire {
                 bytes, dtype: own, ..
-            } if *own == dtype => {
-                if bytes.len() != expected {
-                    return Some(Err(format!(
-                        "wire holds {} bytes, {expected} needed for its shape in {own}",
-                        bytes.len()
-                    )));
-                }
-                Some(copy_into_pooled_empty(bytes, expected))
-            }
+            } if *own == dtype => copy_into_pooled_empty(bytes, expected),
             Self::U8 { patches, .. } if dtype == EncoderDtype::Uint8 => {
                 let standard = patches.as_standard_layout();
-                let src = standard.as_slice().unwrap_or(&[]);
-                Some(copy_into_pooled_empty(src, expected))
+                let src = standard.as_slice()?;
+                copy_into_pooled_empty(src, expected)
             }
             _ => None,
         }
@@ -988,19 +979,17 @@ fn take_direct_copy_empty_calls() -> usize {
 }
 
 /// Copies `src` into an empty pooled buffer so pool misses reserve plain storage instead of zeroed
-/// pages that an allocator clears via `MADV_DONTNEED`.
-fn copy_into_pooled_empty(src: &[u8], expected: usize) -> Result<Vec<u8>, String> {
-    debug_assert_eq!(
-        src.len(),
-        expected,
-        "direct copy source length must match expected byte count"
-    );
+/// pages that an allocator clears via `MADV_DONTNEED`. Returns `None` on length mismatch or
+/// reservation refusal so the caller falls through to the general path.
+fn copy_into_pooled_empty(src: &[u8], expected: usize) -> Option<Vec<u8>> {
+    if src.len() != expected {
+        return None;
+    }
+    let mut out = buffer_pool::take_empty(expected).ok()?;
     #[cfg(test)]
     DIRECT_COPY_EMPTY_CALLS.with(|c| c.set(c.get() + 1));
-    let mut out = buffer_pool::take_empty(expected)
-        .map_err(|error| format!("failed to reserve {expected} encoder input bytes: {error}"))?;
     out.extend_from_slice(src);
-    Ok(out)
+    Some(out)
 }
 
 fn write_u8(
@@ -3352,7 +3341,7 @@ mod tests {
                     assert_eq!(out_two.len(), 1_920_000);
                     assert_eq!(out_two.capacity(), 2_097_152);
 
-                    // Fill the 256 MiB shared bound with 127 x 2 MiB buffers, then recycle two more.
+                    // Fill the shared bound, then recycle two in-flight buffers.
                     for _ in 0..127 {
                         buffer_pool::recycle(Vec::with_capacity(2_097_152));
                     }
@@ -3367,7 +3356,7 @@ mod tests {
                     assert_eq!(ISOLATED_POOL.held(), 0);
                     assert_eq!(ISOLATED_SHELF.held(), 0);
 
-                    // Exact 256 KiB floor (65,536 f32) pools; one float below (65,535 f32) does not.
+                    // Floor boundary: one float under stays unpooled; exact floor reuses.
                     let below =
                         ArrayD::from_shape_vec(IxDyn(&[65_535]), vec![1.5_f32; 65_535]).unwrap();
                     let below_bytes = EncoderInput::F32(below)
@@ -3383,8 +3372,12 @@ mod tests {
                     let floor_ptr = floor_buf.as_ptr();
                     buffer_pool::recycle(floor_buf);
                     assert_eq!(ISOLATED_POOL.held(), 262_144);
-                    let at_floor =
-                        ArrayD::from_shape_vec(IxDyn(&[65_536]), vec![-2.5_f32; 65_536]).unwrap();
+                    let floor_samples: Vec<f32> = (0..65_536)
+                        .map(|i| ((i % 251) as f32 - 125.0) * 0.031_25)
+                        .collect();
+                    let expected_floor: Vec<u8> =
+                        floor_samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    let at_floor = ArrayD::from_shape_vec(IxDyn(&[65_536]), floor_samples).unwrap();
                     let floor_bytes = EncoderInput::F32(at_floor)
                         .into_bytes_as(EncoderDtype::Float32)
                         .unwrap();
@@ -3392,7 +3385,7 @@ mod tests {
                     assert_eq!(floor_bytes.as_ptr(), floor_ptr);
                     assert_eq!(floor_bytes.len(), 262_144);
                     assert_eq!(floor_bytes.capacity(), 262_144);
-                    assert_eq!(floor_bytes[..4], (-2.5_f32).to_le_bytes());
+                    assert_eq!(floor_bytes, expected_floor);
                     assert_eq!(ISOLATED_POOL.held(), 0);
                 });
             });
@@ -3402,7 +3395,7 @@ mod tests {
     }
 
     #[test]
-    fn direct_copy_gates_cover_layouts_wire_errors_and_other_dtypes() {
+    fn direct_copy_gates_cover_pooled_arms_layouts_wire_errors_and_other_dtypes() {
         static ISOLATED_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
         let norm = PixelNorm {
             scale: 1.0,
@@ -3414,37 +3407,66 @@ mod tests {
         buffer_pool::with_pool(&ISOLATED_POOL, || {
             let _ = ISOLATED_POOL.trim_if_quiet() + ISOLATED_POOL.trim_if_quiet();
 
-            // Transposed F32 view still writes row-major little-endian bytes.
-            let raw: Vec<f32> = (0..12).map(|i| i as f32 * 0.5).collect();
-            let base = Array::from_shape_vec((3, 4), raw).unwrap().into_dyn();
+            // Transposed and strided F32 views take the direct road and match row-major bytes.
+            let raw: Vec<f32> = (0..24).map(|i| i as f32 * 0.5 - 3.0).collect();
+            let base = Array::from_shape_vec((4, 6), raw.clone())
+                .unwrap()
+                .into_dyn();
             let transposed = base.view().reversed_axes();
             assert!(transposed.as_slice().is_none());
+            let raw_slice = raw.as_slice();
+            let expected_t: Vec<u8> = (0..6)
+                .flat_map(|c| (0..4).map(move |r| raw_slice[r * 6 + c]))
+                .flat_map(f32::to_le_bytes)
+                .collect();
             let view = EncoderInputView::F32(transposed);
-            let mut ref_out = vec![0_u8; 48];
-            view.write_into(EncoderDtype::Float32, &mut ref_out)
-                .unwrap();
             take_direct_copy_empty_calls();
-            let direct = view.try_write_as(EncoderDtype::Float32).unwrap();
+            let direct_t = view.try_write_as(EncoderDtype::Float32).unwrap();
             assert_eq!(take_direct_copy_empty_calls(), f32_calls);
-            assert_eq!(direct, ref_out);
+            assert_eq!(direct_t, expected_t);
 
-            // Non-Float32 conversions bypass direct copy and leave the counter at 0.
+            let strided = base.slice(ndarray::s![..;2, ..;2]).into_dyn();
+            assert!(strided.as_slice().is_none());
+            let expected_s: Vec<u8> = [0_usize, 2]
+                .into_iter()
+                .flat_map(|r| {
+                    [0_usize, 2, 4]
+                        .into_iter()
+                        .map(move |c| raw_slice[r * 6 + c])
+                })
+                .flat_map(f32::to_le_bytes)
+                .collect();
+            let direct_s = EncoderInputView::F32(strided)
+                .try_write_as(EncoderDtype::Float32)
+                .unwrap();
+            assert_eq!(take_direct_copy_empty_calls(), f32_calls);
+            assert_eq!(direct_s, expected_s);
+
+            // Non-Float32 conversions fall through to the general path.
             let bf16 = view.try_write_as(EncoderDtype::BFloat16).unwrap();
             assert_eq!(take_direct_copy_empty_calls(), 0);
-            assert_eq!(bf16.len(), 24);
+            assert_eq!(bf16.len(), 48);
 
-            // Same-dtype Wire takes direct copy; mismatched Wire length fails without pooling.
-            let wire_bytes: Vec<u8> = (0..16_u8).collect();
+            // Same-dtype Wire at pooled size reuses a poisoned buffer.
+            let wire_bytes: Vec<u8> = (0..262_144).map(|i| ((i * 29 + 7) % 251) as u8).collect();
+            let poisoned_wire = vec![0xFF_u8; 262_144];
+            let wire_ptr = poisoned_wire.as_ptr();
+            buffer_pool::recycle(poisoned_wire);
+            assert_eq!(ISOLATED_POOL.held(), 262_144);
             let ok_wire = EncoderInputView::Wire {
                 bytes: &wire_bytes,
                 dtype: EncoderDtype::BFloat16,
-                shape: vec![2, 4],
+                shape: vec![256, 512],
                 norm,
             };
             let copied_wire = ok_wire.try_write_as(EncoderDtype::BFloat16).unwrap();
             assert_eq!(take_direct_copy_empty_calls(), 1);
+            assert_eq!(copied_wire.as_ptr(), wire_ptr);
+            assert_eq!(copied_wire.len(), 262_144);
             assert_eq!(copied_wire, wire_bytes);
+            assert_eq!(ISOLATED_POOL.held(), 0);
 
+            // Mismatched Wire falls through to write_wire and recycles its pool buffer.
             let bad_wire = EncoderInputView::Wire {
                 bytes: &wire_bytes[..10],
                 dtype: EncoderDtype::BFloat16,
@@ -3458,40 +3480,82 @@ mod tests {
                 "wire holds 10 bytes, 16 needed for its shape in bfloat16"
             );
 
-            // U8 -> Uint8 view and U8 prefix slice both take the empty-pool direct copy.
-            let u8_arr = Array::from_shape_vec((4, 4), (0..16_u8).collect())
+            buffer_pool::recycle(copied_wire);
+            assert_eq!(ISOLATED_POOL.held(), 262_144);
+            let bad_pooled_wire = EncoderInputView::Wire {
+                bytes: &wire_bytes[..262_140],
+                dtype: EncoderDtype::BFloat16,
+                shape: vec![256, 512],
+                norm,
+            };
+            let pooled_err = bad_pooled_wire
+                .try_write_as(EncoderDtype::BFloat16)
+                .unwrap_err();
+            assert_eq!(take_direct_copy_empty_calls(), 0);
+            assert_eq!(
+                pooled_err,
+                "wire holds 262140 bytes, 262144 needed for its shape in bfloat16"
+            );
+            assert_eq!(ISOLATED_POOL.held(), 262_144);
+
+            // Transposed U8 view at pooled size reuses a poisoned buffer.
+            let u8_raw: Vec<u8> = (0..262_144).map(|i| ((i * 19 + 5) % 251) as u8).collect();
+            let u8_arr = Array::from_shape_vec((256, 1024), u8_raw.clone())
                 .unwrap()
                 .into_dyn();
             let u8_t = u8_arr.view().reversed_axes();
+            assert!(u8_t.as_slice().is_none());
+            let u8_slice_ref = u8_raw.as_slice();
+            let expected_u8_t: Vec<u8> = (0..1024)
+                .flat_map(|c| (0..256).map(move |r| u8_slice_ref[r * 1024 + c]))
+                .collect();
             let u8_view = EncoderInputView::U8 {
                 patches: u8_t,
                 norm,
             };
-            let mut u8_ref = vec![0_u8; 16];
-            u8_view
-                .write_into(EncoderDtype::Uint8, &mut u8_ref)
-                .unwrap();
             let u8_direct = u8_view.try_write_as(EncoderDtype::Uint8).unwrap();
             assert_eq!(take_direct_copy_empty_calls(), 1);
-            assert_eq!(u8_direct, u8_ref);
+            assert_eq!(u8_direct.as_ptr(), wire_ptr);
+            assert_eq!(u8_direct.len(), 262_144);
+            assert_eq!(u8_direct, expected_u8_t);
+            assert_eq!(ISOLATED_POOL.held(), 0);
 
-            let sliced = u8_arr.slice_move(ndarray::s![1.., ..]).into_dyn();
+            // Sliced U8 at pooled size reuses a poisoned buffer and recycles its backing.
+            let poisoned_slice = vec![0xFF_u8; 262_144];
+            let slice_ptr = poisoned_slice.as_ptr();
+            buffer_pool::recycle(poisoned_slice);
+            assert_eq!(ISOLATED_POOL.held(), 262_144);
+            let mut backing = Vec::with_capacity(524_288);
+            backing.extend((0..262_160).map(|i| ((i * 37 + 11) % 251) as u8));
+            let expected_sliced = backing[16..].to_vec();
+            let backing_arr = Array::from_shape_vec((16_385, 16), backing)
+                .unwrap()
+                .into_dyn();
+            let sliced = backing_arr.slice_move(ndarray::s![1.., ..]).into_dyn();
+            take_u8_road_counts();
             let u8_slice = EncoderInput::U8 {
                 patches: sliced,
                 norm,
             }
             .into_bytes_as(EncoderDtype::Uint8)
             .unwrap();
+            assert_eq!(take_u8_road_counts(), (0, 1));
             assert_eq!(take_direct_copy_empty_calls(), 1);
-            assert_eq!(u8_slice, (4..16_u8).collect::<Vec<u8>>());
+            assert_eq!(u8_slice.as_ptr(), slice_ptr);
+            assert_eq!(u8_slice.len(), 262_144);
+            assert_eq!(u8_slice, expected_sliced);
+            assert_eq!(ISOLATED_POOL.held(), 524_288);
 
-            // Empty F32 tensor returns empty buffer with zero capacity.
+            // Empty F32 tensor returns an empty zero-capacity buffer.
             let empty = ArrayD::from_shape_vec(IxDyn(&[0, 4]), Vec::<f32>::new()).unwrap();
             let empty_out = EncoderInput::F32(empty)
                 .into_bytes_as(EncoderDtype::Float32)
                 .unwrap();
             assert_eq!(take_direct_copy_empty_calls(), f32_calls);
             assert_eq!((empty_out.len(), empty_out.capacity()), (0, 0));
+
+            let _ = ISOLATED_POOL.trim_if_quiet() + ISOLATED_POOL.trim_if_quiet();
+            assert_eq!(ISOLATED_POOL.held(), 0);
         });
     }
 
