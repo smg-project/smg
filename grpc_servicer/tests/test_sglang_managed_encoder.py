@@ -767,6 +767,7 @@ def test_launcher_pd_item_limits_and_high_token_windows(monkeypatch):
     assert cfg["max_images"] == 1024
     assert cfg["max_control_bytes"] == 256 * 1024**2
     assert cfg["mm_item_limits"] == "image=64,video=2"
+    assert cfg["partial_cache_hit"] is True
     assert cfg["processor_options"]["engine_item_limits"] == {"image": 64, "video": 2}
     assert cfg["processor_options"]["fetch_timeout_ms"] == 10_000
     assert cfg["processor_options"]["video_fetch_timeout_ms"] == 30_000
@@ -4930,7 +4931,8 @@ async def test_native_encoder_partial_cache_hit_pins_and_unlinks_shm_on_eviction
     art_sent = dispatched[0]
     assert art_sent["pinned_embeddings"] == [emb0, emb2]
     assert art_sent["inline_pixels"] == b"miss-pixels"
-    assert reserved and reserved[0] >= 32 + 64
+    # 12 tokens * 4 dims * 2 bytes * (tp_size=1 + 1) = 192 staging bytes + 32 + 64 pinned bytes.
+    assert reserved == [288]
 
     # 2. Race eviction of one hit key: returns cache_miss without running pipeline and unlinks SHM.
     missing_hex = "99" * 32
@@ -4964,31 +4966,65 @@ async def test_native_encoder_partial_cache_hit_pins_and_unlinks_shm_on_eviction
     assert unlinked == ["smg-epd-evicted-miss"]
 
     # 3. Non-image modality or malformed indices reject before entry registration and unlink SHM.
-    with pytest.raises(epd_encoder.Rejected) as exc_info:
-        await owner.execute(
-            {
-                "rid": "r-partial-video",
-                "prefill_host": "10.0.0.1",
-                "remaining_ms": 5000,
-                "embedding_tokens": 12,
-                "item_count": 2,
-                "modality": "video",
-                "artifact_v2": {
-                    "kind": "partial_cache_hit",
-                    "hit_indices": [0],
-                    "miss_indices": [1],
-                    "item_keys": [key0.hex()],
-                    "grid_thw": [[1, 2, 2]],
-                    "token_counts": [4],
-                    "shm_name": "smg-epd-bad-video",
-                    "shm_nbytes": 16,
-                    "batches": [{"grid_thw": [[1, 2, 2]]}],
+    bad_cases = [
+        (
+            "r-partial-video",
+            "video",
+            [0],
+            [1],
+            [key0.hex()],
+            [[1, 2, 2]],
+            [4],
+            "smg-epd-bad-video",
+        ),
+        (
+            "r-partial-overlap",
+            "image",
+            [0],
+            [0],
+            [key0.hex()],
+            [[1, 2, 2]],
+            [4],
+            "smg-epd-bad-overlap",
+        ),
+        (
+            "r-partial-key-mismatch",
+            "image",
+            [0],
+            [1],
+            [key0.hex(), key2.hex()],
+            [[1, 2, 2]],
+            [4],
+            "smg-epd-bad-keys",
+        ),
+    ]
+    for rid, modality, hit_idx, miss_idx, keys, grids, counts, shm_name in bad_cases:
+        with pytest.raises(epd_encoder.Rejected) as exc_info:
+            await owner.execute(
+                {
+                    "rid": rid,
+                    "prefill_host": "10.0.0.1",
+                    "remaining_ms": 5000,
+                    "embedding_tokens": 12,
+                    "item_count": 2,
+                    "modality": modality,
+                    "artifact_v2": {
+                        "kind": "partial_cache_hit",
+                        "hit_indices": hit_idx,
+                        "miss_indices": miss_idx,
+                        "item_keys": keys,
+                        "grid_thw": grids,
+                        "token_counts": counts,
+                        "shm_name": shm_name,
+                        "shm_nbytes": 16,
+                        "batches": [{"grid_thw": [[1, 2, 2]]}],
+                    },
                 },
-            },
-            b"",
-        )
-    assert exc_info.value.code == epd_encoder.grpc.StatusCode.INVALID_ARGUMENT
-    assert "smg-epd-bad-video" in unlinked
+                b"",
+            )
+        assert exc_info.value.code == epd_encoder.grpc.StatusCode.INVALID_ARGUMENT
+        assert rid not in owner.entries
+        assert shm_name in unlinked
 
 
 @pytest.mark.asyncio
@@ -5031,7 +5067,7 @@ async def test_partial_cache_hit_end_to_end_cached_direct_embedding(monkeypatch)
     enc = FakeEncoder()
     key0 = epd_encoder._derive_item_key_from_rust_hash(ns, "IMAGE", "11" * 32, [1, 2, 2])
     key2 = epd_encoder._derive_item_key_from_rust_hash(ns, "IMAGE", "33" * 32, [1, 2, 2])
-    emb0 = torch.full((1, 4), 10.0)
+    emb0 = torch.full((1, 4), 42.0)
     emb2 = torch.full((1, 4), 30.0)
     enc._smg_item_cache.put(key0, emb0)
     enc._smg_item_cache.put(key2, emb2)
@@ -5097,7 +5133,7 @@ async def test_partial_cache_hit_end_to_end_cached_direct_embedding(monkeypatch)
     )
     out = await epd_encoder.cached_compute_direct_embedding(fallback, enc, ctx, keep_on_gpu=False)
     assert forward_indices == [[0, 1]], "ViT must execute only on the two remapped miss items"
-    assert torch.equal(out[0:1], torch.full((1, 4), 10.0))
+    assert torch.equal(out[0:1], torch.full((1, 4), 42.0))
     assert torch.equal(out[1:2], torch.full((1, 4), 10.0))
     assert torch.equal(out[2:3], torch.full((1, 4), 30.0))
     assert torch.equal(out[3:4], torch.full((1, 4), 20.0))
