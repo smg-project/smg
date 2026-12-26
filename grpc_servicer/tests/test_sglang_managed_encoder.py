@@ -6125,13 +6125,13 @@ async def test_quarantined_id_cache_hit_retains_staging_reservation_and_reports_
         stream_sync=lambda: (_ for _ in ()).throw(RuntimeError("stream sync failed")),
         device_sync=lambda: (_ for _ in ()).throw(RuntimeError("device sync failed")),
     )
-    cache = epd_encoder.PerItemEmbeddingCache(64)
+    dev = _HitFakeDevice("cuda", 0)
+    cache = epd_encoder.PerItemEmbeddingCache(96)
     hit_key = b"z" * 32
     other_key = b"x" * 32
-    first_key = b"y" * 32
     hit_tensor = _make_hit_tensor(0x66, 2, 4, "cpu", pinned=True, recorder=rec)
     other_tensor = _make_hit_tensor(0x22, 2, 4, "cpu", pinned=True, recorder=rec)
-    first_tensor = _make_hit_tensor(0x99, 2, 4, "cpu", pinned=True, recorder=rec)
+    miss_tensor = _make_hit_tensor(0x99, 2, 4, dev, recorder=rec)
     evicted_ref = weakref.ref(hit_tensor)
     cache.put(hit_key, hit_tensor)
     cache.put(other_key, other_tensor)
@@ -6146,7 +6146,7 @@ async def test_quarantined_id_cache_hit_retains_staging_reservation_and_reports_
         transfer_backend="mooncake",
         device="cuda",
         gpu_id=0,
-        _smg_item_cache_budget_bytes=64,
+        _smg_item_cache_budget_bytes=96,
         _smg_item_cache=cache,
         _smg_reserve_cpu_bytes=lambda n: _Reservation(n),
         _build_model_mm_items=lambda _f, _p, idxs, _m: list(idxs),
@@ -6165,6 +6165,11 @@ async def test_quarantined_id_cache_hit_retains_staging_reservation_and_reports_
         def __len__(self):
             return len(self.rows)
 
+        def __getitem__(self, idx):
+            if isinstance(idx, list):
+                return _GridTensor([self.rows[i] for i in idx])
+            return self.rows[idx]
+
     class _FakePreprocessResult:
         def __init__(self, mm_inputs, grid_thw, token_counts):
             self.mm_inputs = mm_inputs
@@ -6174,6 +6179,7 @@ async def test_quarantined_id_cache_hit_retains_staging_reservation_and_reports_
     bridge = epd_encoder.RustPreprocessorBridge(
         SimpleNamespace(get_num_patches=lambda _r, _m: 4),
         max_artifact_bytes=1024,
+        stable_identity_ns=b"ns",
         tp_size=1,
         item_cache_enabled=True,
     )
@@ -6183,6 +6189,8 @@ async def test_quarantined_id_cache_hit_retains_staging_reservation_and_reports_
 
     cancel_gate = asyncio.Event()
     failed_done = asyncio.Event()
+    cancelled_after_fail = [False]
+    forward_calls = []
 
     async def _fake_execute_pipeline(enc, _submitter, native, **_kw):
         rid = native["req_id"]
@@ -6195,20 +6203,31 @@ async def test_quarantined_id_cache_hit_retains_staging_reservation_and_reports_
             # Unrelated overlapping request waits until failed batch completes, then cancels.
             cancel_gate.set()
             await asyncio.wait_for(failed_done.wait(), timeout=2.0)
+            cancelled_after_fail[0] = True
             raise asyncio.CancelledError
-        # Materialize a fused V2 batch through the real bridge using a single-pass iterator,
-        # placing the ID-cache-hit request second so _smg_batch_rids must carry its rid.
+        # Materialize a mixed V2 batch (compact miss + ID-cache hit) via a single-pass iterator,
+        # placing the ID-cache-hit request second so partial-hit assembly must use _smg_batch_rids.
         pinned = native["mm_items"][0][epd_encoder.ARTIFACT_V2_KEY]["pinned_embeddings"]
         req_first = {
             "req_id": "rid-fused-first",
             "mm_items": [
                 {
                     epd_encoder.ARTIFACT_V2_KEY: {
-                        "kind": "cache_hit",
-                        "item_keys": [first_key.hex()],
-                        "grid_thw": [[1, 2, 2]],
-                        "token_counts": [2],
-                        "pinned_embeddings": [first_tensor],
+                        "kind": "compact",
+                        "shm_name": None,
+                        "shm_nbytes": 0,
+                        "inline_pixels": bytes(16),
+                        "batches": [
+                            {
+                                "pixel_dtype": "float32",
+                                "pixel_shape": [4, 1],
+                                "pixel_offset": 0,
+                                "pixel_nbytes": 16,
+                                "grid_thw": [[1, 2, 2]],
+                                "placeholder_lengths": [2],
+                                "item_hashes": ["aa" * 32],
+                            }
+                        ],
                     }
                 }
             ],
@@ -6229,7 +6248,11 @@ async def test_quarantined_id_cache_hit_retains_staging_reservation_and_reports_
         }
         orig_cat = _fake_torch.cat
         _fake_torch.int64 = "int64"
+        _fake_torch.float16 = "float16"
         _fake_torch.bfloat16 = "bfloat16"
+        _fake_torch.frombuffer = lambda buf, dtype, count, offset=0: _HitFakeTensor(
+            bytearray(buf), offset, (count,), dtype, "cpu", recorder=rec
+        )
         _fake_torch.tensor = lambda rows, dtype=None: _GridTensor(rows)
         _fake_torch.cat = lambda seq, dim=0: _GridTensor([r for g in seq for r in g.rows])
         try:
@@ -6244,10 +6267,10 @@ async def test_quarantined_id_cache_hit_retains_staging_reservation_and_reports_
             is_health_check=False,
             modality=SimpleNamespace(name="IMAGE"),
             num_items=2,
-            mm_feature=None,
+            mm_feature=preproc.mm_inputs["pixel_values"],
             preprocess_result=preproc,
             items_per_req=items_per_req,
-            get_feature_fn=lambda *_a: pytest.fail("all-hit batch must not run ViT forward"),
+            get_feature_fn=lambda mm_items: forward_calls.append(list(mm_items)) or miss_tensor,
         )
         try:
             await epd_encoder.cached_compute_direct_embedding(_fallback, enc, ctx, keep_on_gpu=True)
@@ -6305,11 +6328,17 @@ async def test_quarantined_id_cache_hit_retains_staging_reservation_and_reports_
         cancel_receipt = await asyncio.wait_for(cancel_task, timeout=2.0)
         delivered_receipt = await native_encoder.execute(_cmd("rid-delivered", hit_key), b"")
 
+        assert forward_calls == [[0]], (
+            "mixed batch must execute the partial-hit ViT forward path for the compact miss"
+        )
         assert failed_receipt["released"] is False, (
             "non-first ID-cache hit in failed fused batch must report released=False"
         )
         assert "event sync failed" in failed_receipt["error"]
-        assert cancel_receipt["released"] is True, (
+        assert cancelled_after_fail[0] is True, (
+            "overlapping request must cancel after failed_done instead of timing out"
+        )
+        assert cancel_receipt["released"] is True and cancel_receipt["error"] == "CancelledError", (
             "overlapping cancelled hit outside the failed batch must still release cleanly"
         )
         assert delivered_receipt["released"] is True and delivered_receipt["error"] is None, (
@@ -6318,6 +6347,7 @@ async def test_quarantined_id_cache_hit_retains_staging_reservation_and_reports_
         # Evict hit_key from cache so only the quarantined copy retains it.
         cache.put(b"e" * 32, _make_hit_tensor(0x11, 2, 4, "cpu", recorder=rec))
         cache.put(b"f" * 32, _make_hit_tensor(0x12, 2, 4, "cpu", recorder=rec))
+        cache.put(b"g" * 32, _make_hit_tensor(0x13, 2, 4, "cpu", recorder=rec))
         await asyncio.sleep(0.05)
         gc.collect()
         assert evicted_ref() is not None, "evicted ID-cache hit must remain pinned"
