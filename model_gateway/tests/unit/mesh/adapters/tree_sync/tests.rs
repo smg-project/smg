@@ -1362,8 +1362,18 @@ fn targeted_request_preserves_legacy_prefix_and_bounds_the_extension() {
         Some((ask.clone(), vec![11, 12]))
     );
     assert!(decode_repair_request(&[bytes.slice(..split)]).is_none());
-    let over = encode_repair_request(&ask, &[1; MAX_PENDING_DELTAS + 1]).unwrap();
-    assert!(decode_repair_request(&[over]).is_none());
+    let hashes: Vec<_> = (1..=MAX_PENDING_DELTAS as u64).collect();
+    let full = encode_repair_request(&ask, &hashes).unwrap();
+    assert_eq!(decode_repair_request(&[full]), Some((ask.clone(), hashes)));
+    let over: Vec<_> = (1..=MAX_PENDING_DELTAS as u64 + 1).collect();
+    for invalid in [&over[..], &[1, 1], &[2, 1]] {
+        let encoded = encode_repair_request(&ask, invalid).unwrap();
+        assert!(decode_repair_request(&[encoded]).is_none());
+    }
+    let mut resumed = ask;
+    resumed.cursor = Some(vec![1]);
+    let filtered = encode_repair_request(&resumed, &[1]).unwrap();
+    assert!(decode_repair_request(&[filtered]).is_none());
 }
 
 #[tokio::test]
