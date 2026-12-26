@@ -8,6 +8,7 @@ use tokio::sync::watch;
 use tonic::Status;
 
 use super::zmq_client::ZmqEngineClient;
+use crate::middleware::request_start::clock_now;
 
 struct ZmqLoads {
     client: ZmqEngineClient,
@@ -21,6 +22,15 @@ struct ZmqLoads {
 
 fn closed() -> Status {
     Status::unavailable("ZMQ engine connection is closed")
+}
+
+fn age_ms_since(received_at: Instant, now: Instant) -> u32 {
+    u32::try_from(
+        now.saturating_duration_since(received_at)
+            .as_nanos()
+            .div_ceil(1_000_000),
+    )
+    .unwrap_or(u32::MAX)
 }
 
 pub(super) fn ensure_alive(client: &ZmqEngineClient) -> Result<(), Status> {
@@ -68,8 +78,7 @@ impl ZmqLoads {
                             u32::try_from(self.client.prefill_pending_tokens()).unwrap_or(u32::MAX),
                         ),
                         // Include time in the queue and round up to avoid dating the sample too late.
-                        age_ms: u32::try_from(received_at.elapsed().as_nanos().div_ceil(1_000_000))
-                            .unwrap_or(u32::MAX),
+                        age_ms: age_ms_since(received_at, clock_now()),
                         sample: self.sample,
                         load_only: true,
                         ..Default::default()
@@ -199,5 +208,93 @@ mod tests {
             assert_eq!(load.dp_rank_count, Some(2));
             assert_eq!(load.dp_rank_mask, Some(0b11));
         }
+    }
+
+    #[tokio::test]
+    async fn direct_zmq_load_age_ms_advances_with_paused_tokio_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+        let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+        let (client, engine) = tokio::join!(
+            ZmqEngineClient::connect(
+                &hs,
+                &inp,
+                &out,
+                1,
+                "test-model".into(),
+                EosTokenIds::default(),
+                RuntimeType::TokenSpeed,
+                Duration::from_secs(10),
+            ),
+            connect_to_frontend(
+                &hs,
+                EngineId::from_engine_index(0),
+                EngineCoreReadyResponse {
+                    data_parallel_size: 1,
+                    data_parallel_rank: 0,
+                    ..default_ready_response()
+                },
+            ),
+        );
+        let client = client.expect("connect");
+        let mut engine = engine.expect("mock engine");
+        let mut updates = client.load_updates();
+        updates.borrow_and_update();
+
+        tokio::time::pause();
+
+        let msg = BatchTokenIDOutSlim {
+            engine_index: 0,
+            kv_total_pages: 1,
+            ..Default::default()
+        };
+        engine
+            .send_output(vec![bytes::Bytes::from(encode_msgpack(&msg).unwrap())])
+            .await
+            .unwrap();
+        updates.changed().await.unwrap();
+
+        let (_, received_at) = client.engine_load_observation(0).expect("load observed");
+        assert_eq!(received_at, clock_now());
+
+        let mut stream = records(&client, None).expect("load stream");
+        tokio::time::advance(Duration::from_micros(250_100)).await;
+        let batch = stream.next().await.expect("stream item").expect("ok batch");
+        let load = batch.load.expect("EngineLoad");
+        assert_eq!(load.age_ms, 251);
+    }
+
+    #[test]
+    fn age_ms_since_rounds_up_and_saturates_on_reversed_instants() {
+        let base = clock_now();
+        assert_eq!(age_ms_since(base + Duration::from_millis(5), base), 0);
+        assert_eq!(age_ms_since(base, base), 0);
+        assert_eq!(age_ms_since(base, base + Duration::from_nanos(1)), 1);
+        assert_eq!(age_ms_since(base, base + Duration::from_nanos(999_999)), 1);
+        assert_eq!(age_ms_since(base, base + Duration::from_millis(1)), 1);
+        assert_eq!(
+            age_ms_since(base, base + Duration::from_nanos(1_000_001)),
+            2
+        );
+        assert_eq!(age_ms_since(base, base + Duration::from_millis(250)), 250);
+        assert_eq!(
+            age_ms_since(base, base + Duration::from_micros(250_100)),
+            251
+        );
+        assert_eq!(
+            age_ms_since(base, base + Duration::from_millis(u64::from(u32::MAX))),
+            u32::MAX
+        );
+        assert_eq!(
+            age_ms_since(
+                base,
+                base + Duration::from_millis(u64::from(u32::MAX)) + Duration::from_nanos(1),
+            ),
+            u32::MAX
+        );
+        assert_eq!(
+            age_ms_since(base, base + Duration::from_millis(u64::from(u32::MAX) + 1)),
+            u32::MAX
+        );
     }
 }
