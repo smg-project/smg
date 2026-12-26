@@ -482,6 +482,11 @@ impl KvCacheGroup {
         }
     }
 
+    fn window_blocks(&self, block_size: usize) -> usize {
+        let window = self.sliding_window.max(1) as usize;
+        (window - 1).div_ceil(block_size.max(1))
+    }
+
     fn retains(
         &self,
         index: usize,
@@ -491,8 +496,7 @@ impl KvCacheGroup {
     ) -> bool {
         match self.kind.as_str() {
             "sliding_window" | "sliding_window_mla" => {
-                let window = self.sliding_window.max(1) as usize;
-                let need = (window - 1).div_ceil(block_size.max(1)).max(1);
+                let need = self.window_blocks(block_size);
                 let in_tail =
                     |boundary: usize| index < boundary && index >= boundary.saturating_sub(need);
                 in_tail(resend_boundary) || in_tail(extension_boundary)
@@ -3527,13 +3531,6 @@ fn unrecorded_mask(groups: &[KvCacheGroup]) -> u8 {
         .map_or(0, |index| 1u8 << index)
 }
 
-fn single_main_group(groups: &[KvCacheGroup]) -> bool {
-    matches!(
-        groups,
-        [group] if KvCacheGroup::MAIN_KINDS.contains(&group.kind.as_str())
-    )
-}
-
 fn has_sparse_group(groups: &[KvCacheGroup]) -> bool {
     groups.iter().take(8).any(|group| !group.is_main())
 }
@@ -3549,26 +3546,21 @@ fn match_blocks_in_groups(
 ) -> (usize, bool) {
     let bs = block_size.max(1);
     let step = hit_step_blocks(bs, prefix_hit_step);
-    if single_main_group(groups) {
+    if !has_sparse_group(groups) {
         return (main.min(keys.len()), false);
     }
-    if step > 1 {
-        let keys = match prompt_len {
-            Some(0) => &keys[..0],
-            Some(len) => &keys[..keys.len().min(((len - 1) / bs) as usize)],
-            None => keys,
-        };
-        return (
-            hit_over_groups_step(main, keys, groups, bs as usize, step, mask_of),
-            true,
-        );
-    }
+    let keys = match prompt_len {
+        Some(0) => &keys[..0],
+        Some(len) => &keys[..keys.len().min(((len - 1) / bs) as usize)],
+        None => keys,
+    };
     (
-        hit_over_groups(main, keys, groups, bs as usize, mask_of),
-        false,
+        hit_over_groups_step(main, keys, groups, bs as usize, step, mask_of),
+        true,
     )
 }
 
+#[cfg(test)]
 fn hit_over_groups(
     main: usize,
     keys: &[u64],
@@ -3610,22 +3602,25 @@ fn hit_over_groups_step(
             let kept = |at: usize| mask_of(keys[at]) & bit != 0;
             let hit = match group.kind.as_str() {
                 "sliding_window" | "sliding_window_mla" => {
-                    let window = group.sliding_window.max(1) as usize;
-                    let need = (window - 1).div_ceil(block_size.max(1)).max(1);
-                    let mut run = 0usize;
-                    let mut found = None;
-                    for at in (0..cur).rev() {
-                        if kept(at) {
-                            run += 1;
-                            if run >= need {
-                                found = Some(at + run);
-                                break;
+                    let need = group.window_blocks(block_size);
+                    if need == 0 {
+                        0
+                    } else {
+                        let mut run = 0usize;
+                        let mut found = None;
+                        for at in (0..cur).rev() {
+                            if kept(at) {
+                                run += 1;
+                                if run >= need {
+                                    found = Some(at + run);
+                                    break;
+                                }
+                            } else {
+                                run = 0;
                             }
-                        } else {
-                            run = 0;
                         }
+                        found.unwrap_or(run)
                     }
-                    found.unwrap_or(run)
                 }
                 "mamba" => (0..cur).rev().find(|&at| kept(at)).map_or(0, |at| at + 1),
                 _ => cur,
@@ -7349,6 +7344,36 @@ mod tests {
     }
 
     #[test]
+    fn sparse_lookup_window_of_one_matches_nothing_directly() {
+        let keys: Vec<u64> = (0..8).collect();
+        for kind in ["sliding_window", "sliding_window_mla"] {
+            for (win, direct, s1, s8) in [(1, 0, 0, 0), (2, 8, 7, 6)] {
+                for groups in [
+                    vec![test_group(kind, win)],
+                    vec![KvCacheGroup::full_attention(), test_group(kind, win)],
+                ] {
+                    let tag = format!("{kind}:{win} g={}", groups.len());
+                    assert_eq!(
+                        hit_over_groups(8, &keys, &groups, 4, |_| 0b11),
+                        direct,
+                        "{tag}"
+                    );
+                    assert_eq!(
+                        match_blocks_in_groups(8, &keys, Some(32), &groups, 4, None, |_| 0b11),
+                        (s1, true),
+                        "{tag} step 1"
+                    );
+                    assert_eq!(
+                        match_blocks_in_groups(8, &keys, Some(32), &groups, 4, Some(8), |_| 0b11),
+                        (s8, true),
+                        "{tag} step 8"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_block_keys_of_one_repeated_id_spread_over_the_buckets() {
         let keys = prompt_blocks(&[42; 16 * 1024], 16).0;
         let buckets: BTreeSet<u64> = keys
@@ -8377,6 +8402,221 @@ mod tests {
         }
     }
 
+    fn bs4_groups(groups: Vec<KvCacheGroup>, prefix_hit_step: Option<u32>) -> EngineParams {
+        EngineParams {
+            block_size: 4,
+            prefix_hit_step,
+            kv_cache_groups: groups,
+            ..Default::default()
+        }
+    }
+
+    fn hybrid_pair(kind: &str, sliding_window: u32) -> Vec<KvCacheGroup> {
+        vec![
+            KvCacheGroup::full_attention(),
+            test_group(kind, sliding_window),
+        ]
+    }
+
+    struct SyncProbe {
+        p: EngineParams,
+        st: SchedulerState,
+        eng: Engine,
+    }
+
+    impl SyncProbe {
+        fn new(p: EngineParams) -> Self {
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let (kv_tx, _) = broadcast::channel(1);
+            let (publish_tx, _publish_rx) = mpsc::unbounded_channel();
+            let (deliver_tx, _deliver_rx) = mpsc::unbounded_channel();
+            let eng = Engine {
+                tx,
+                shared: Arc::new(EngineShared {
+                    snapshot: RwLock::new(PublishedLoad::idle(&p)),
+                    kv_tx,
+                    publish_tx,
+                    deliver_tx,
+                    kv_replay: Mutex::new(VecDeque::new()),
+                    kv_incarnation: AtomicU64::new(0),
+                    dp_rank: p.dp_rank,
+                    prefix_cache: p.prefix_cache,
+                    block_size: p.block_size,
+                    prefix_hit_step: p.prefix_hit_step,
+                    kv_cache_groups: p.kv_cache_groups.clone(),
+                    global_l3: p.prefix_cache && p.global_l3_blocks > 0,
+                    name: String::new(),
+                    cache_mirror: RwLock::new(KeyMap::default()),
+                    faults: Faults::default(),
+                    cut_streams: watch::channel(0).0,
+                    resume: Notify::new(),
+                    resumed: Notify::new(),
+                    output_clock: Instant::now(),
+                    last_output_ms: AtomicU64::new(0),
+                    in_flight: AtomicUsize::new(0),
+                }),
+            };
+            Self {
+                p,
+                st: SchedulerState::new(),
+                eng,
+            }
+        }
+
+        fn run(&mut self, id: &str, prompt: Vec<u32>, max_new: u32) -> (u32, u32, i32, Vec<Step>) {
+            let truth = self.eng.cached_tokens_for(&prompt).cached_tokens;
+            let (r, _rx) = req(id, prompt, max_new);
+            self.st.enqueue(r, &self.p);
+            let waiting = self.st.snapshot(&self.p).num_waiting_uncached_tokens;
+            let (mut admitted, mut steps) = (0u32, Vec::new());
+            while !self.st.is_idle() {
+                let step = self.st.step(&self.p);
+                if let Some(a) = step.admitted.first() {
+                    admitted = a.cached_tokens;
+                }
+                apply_mirror(
+                    &mut self.eng.shared.cache_mirror.write().unwrap(),
+                    step.cleared,
+                    &step.evicted,
+                    &step.inserted,
+                );
+                steps.push(step);
+            }
+            (truth, admitted, waiting, steps)
+        }
+
+        fn check(&mut self, id: &str, prompt: Vec<u32>, max_new: u32, want: u32, ctx: &str) {
+            let len = prompt.len() as u32;
+            let (truth, admitted, waiting, _) = self.run(id, prompt, max_new);
+            assert_eq!(truth, admitted, "{ctx}: cached_tokens_for vs admission");
+            assert_eq!(waiting, (len - admitted) as i32, "{ctx}: waiting uncached");
+            assert_eq!(admitted, want, "{ctx}: cached_tokens");
+        }
+
+        fn after(p: EngineParams, warms: &[u32], probe: Vec<u32>, want: u32, ctx: &str) {
+            let mut s = Self::new(p);
+            for (i, &len) in warms.iter().enumerate() {
+                s.run(&format!("w{i}"), (1..=len).collect(), 0);
+            }
+            s.check("probe", probe, 1, want, ctx);
+        }
+    }
+
+    #[test]
+    fn sparse_lookup_mamba_block_aligned_prefix_caps_before_match() {
+        let p = || bs4_groups(hybrid_pair("mamba", 0), None);
+        SyncProbe::after(p(), &[13], (1..=12).collect(), 0, "mamba prefix-12");
+        SyncProbe::after(p(), &[13], (1..=13).collect(), 12, "mamba resend-13");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sparse_lookup_mamba_spawned_engine_agrees_with_admission() {
+        let engine = Engine::spawn(bs4_groups(hybrid_pair("mamba", 0), None));
+        let mut published = engine.subscribe_published();
+        let done_cached = |mut rx: mpsc::UnboundedReceiver<GenEvent>| async move {
+            while let Some(ev) = tokio::time::timeout(Duration::from_secs(60), rx.recv())
+                .await
+                .expect("completes")
+            {
+                if let GenEvent::Done { cached_tokens, .. } = ev {
+                    return cached_tokens;
+                }
+            }
+            panic!("missing Done");
+        };
+        let (p12, p13): (Vec<u32>, Vec<u32>) = ((1..=12).collect(), (1..=13).collect());
+        let _ = done_cached(submit(&engine, "warm-13", p13.clone())).await;
+        let _ = tokio::time::timeout(Duration::from_secs(60), published.next())
+            .await
+            .expect("warm batch");
+        assert_eq!(engine.cached_tokens_for(&p12).cached_tokens, 0);
+        assert_eq!(engine.cached_tokens_for(&p13).cached_tokens, 12);
+        assert_eq!(done_cached(submit(&engine, "prefix-12", p12)).await, 0);
+        assert_eq!(done_cached(submit(&engine, "resend-13", p13)).await, 12);
+    }
+
+    #[test]
+    fn sparse_lookup_sliding_window_block_aligned_prefix_caps_before_match() {
+        for kind in ["sliding_window", "sliding_window_mla"] {
+            for groups in [vec![test_group(kind, 8)], hybrid_pair(kind, 8)] {
+                let p = bs4_groups(groups, None);
+                SyncProbe::after(p.clone(), &[17], (1..=16).collect(), 0, kind);
+                SyncProbe::after(p, &[17], (1..=17).collect(), 16, kind);
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_lookup_sliding_window_falls_back_to_earlier_valid_tail() {
+        for (win, a, b, cut, w_cut, w_b) in [(4, 5, 13, 12, 4, 12), (8, 13, 25, 24, 12, 24)] {
+            for groups in [
+                vec![test_group("sliding_window", win)],
+                hybrid_pair("sliding_window", win),
+            ] {
+                let p = bs4_groups(groups, None);
+                SyncProbe::after(p.clone(), &[a, b], (1..=cut).collect(), w_cut, "fallback");
+                SyncProbe::after(p, &[a, b], (1..=b).collect(), w_b, "resend");
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_lookup_unchanged_for_unaligned_extensions_and_hit_step() {
+        let (m, w) = (
+            || hybrid_pair("mamba", 0),
+            |n| hybrid_pair("sliding_window", n),
+        );
+        let s = |n: u32| (1..=n).collect::<Vec<_>>();
+        let e = |n: u32, k: u32| (1..=n).chain(99..99 + k).collect::<Vec<_>>();
+        let ck = |g, st, wm: &[u32], pr, want| {
+            SyncProbe::after(bs4_groups(g, st), wm, pr, want, "unchanged");
+        };
+        ck(m(), None, &[13], s(11), 0);
+        ck(m(), None, &[13], e(13, 2), 12);
+        ck(m(), None, &[12], s(11), 8);
+        ck(m(), None, &[12], e(12, 4), 12);
+        ck(w(8), None, &[16], s(15), 12);
+        ck(w(8), None, &[16], e(16, 3), 16);
+        ck(m(), Some(8), &[13], s(12), 0);
+        ck(m(), Some(8), &[13], s(13), 0);
+        ck(m(), Some(8), &[17], s(16), 0);
+        ck(m(), Some(8), &[17], s(17), 16);
+        ck(w(8), Some(8), &[17], s(16), 0);
+        ck(w(8), Some(8), &[17], s(17), 16);
+        ck(w(4), Some(8), &[9, 17], s(16), 8);
+        ck(w(4), Some(8), &[9, 17], s(17), 16);
+    }
+
+    #[test]
+    fn sparse_lookup_window_of_one_retains_nothing_while_window_of_two_keeps_tail() {
+        let (warm, ext): (Vec<u32>, Vec<u32>) = ((1..=12).collect(), (1..=13).collect());
+        let keys: Vec<i64> = Engine::block_keys(&warm, 4)
+            .into_iter()
+            .map(|k| k as i64)
+            .collect();
+        for kind in ["sliding_window", "sliding_window_mla"] {
+            for (win, want) in [(1u32, 0u32), (2, 12)] {
+                let mut wo = SyncProbe::new(bs4_groups(vec![test_group(kind, win)], None));
+                let (_, _, _, s_wo) = wo.run("warm", warm.clone(), 0);
+                wo.check("ext", ext.clone(), 1, want, kind);
+                let tail = (win == 2).then(|| (Some(0), None, keys[1..3].to_vec()));
+                assert_eq!(
+                    step_store_summary(&s_wo),
+                    tail.into_iter().collect::<Vec<_>>()
+                );
+
+                let mut hyb = SyncProbe::new(bs4_groups(hybrid_pair(kind, win), None));
+                let (_, _, _, s_hyb) = hyb.run("warm", warm.clone(), 0);
+                hyb.check("ext", ext.clone(), 1, want, kind);
+                let mut want_hyb = vec![(Some(0), None, keys.clone())];
+                if win == 2 {
+                    want_hyb.push((Some(1), None, keys[1..3].to_vec()));
+                }
+                assert_eq!(step_store_summary(&s_hyb), want_hyb);
+            }
+        }
+    }
+
     fn drain_req(
         st: &mut SchedulerState,
         p: &EngineParams,
@@ -8777,6 +9017,63 @@ mod tests {
                     .chain(&s4)
                     .all(|s| s.spans.is_empty()),
                 "{kind}: no spans"
+            );
+        }
+    }
+
+    #[test]
+    fn sparse_lookup_all_main_group_configurations_unchanged() {
+        let keys = [11u64, 22, 33];
+        let two_main = || {
+            vec![
+                KvCacheGroup::full_attention(),
+                test_group("mla_attention", 0),
+            ]
+        };
+        for groups in [
+            vec![KvCacheGroup::full_attention()],
+            vec![test_group("mla_attention", 0)],
+            vec![test_group("sink_full_attention", 0)],
+            two_main(),
+        ] {
+            assert_eq!(
+                match_blocks_in_groups(3, &keys, Some(12), &groups, 4, None, |_| 0b11),
+                (3, false),
+                "all-main groups defer last-block rule and L3 to caller"
+            );
+        }
+        let seq: Vec<(Vec<u32>, u32, u32, u32)> = vec![
+            ((1..=13).collect(), 0, 0, 0),
+            ((1..=12).collect(), 1, 8, 8),
+            ((1..=13).collect(), 1, 12, 8),
+            ((1..=11).collect(), 1, 8, 8),
+            ((1..=12).chain(50..=57).collect(), 0, 12, 8),
+            ((1..=12).chain(50..=57).collect(), 1, 16, 16),
+        ];
+        for step in [None, Some(8)] {
+            for (tag, groups) in [
+                ("one_main", vec![KvCacheGroup::full_attention()]),
+                ("two_main", two_main()),
+            ] {
+                let mut probe = SyncProbe::new(bs4_groups(groups, step));
+                for (i, (p, max_new, s1, s8)) in seq.iter().enumerate() {
+                    let want = if step.is_some() { *s8 } else { *s1 };
+                    probe.check(&format!("r{i}"), p.clone(), *max_new, want, tag);
+                }
+            }
+        }
+        let one = base_params(4, 20, 5, 4);
+        let two = EngineParams {
+            kv_cache_groups: two_main(),
+            ..one.clone()
+        };
+        for seed in 0..20u64 {
+            let (t1, _) = run_prop("one_main", seed, &one, (16, 8, 300));
+            let (t2, _) = run_prop("two_main", seed, &two, (16, 8, 300));
+            assert_eq!(
+                (t1.deliveries, t1.outcomes, t1.preemptions, t1.passes),
+                (t2.deliveries, t2.outcomes, t2.preemptions, t2.passes),
+                "seed={seed}"
             );
         }
     }
@@ -13843,6 +14140,22 @@ mod tests {
                 want,
                 "{name}: multi-group coverage {cov:#b} missing {want:#b}"
             );
+        }
+        for (name, groups, want_w1) in [
+            ("window_only_w1", vec![sw(1)], 0),
+            (
+                "hybrid_w1",
+                vec![sw(1), KvCacheGroup::full_attention()],
+                COV_REMOVED,
+            ),
+        ] {
+            let p = EngineParams {
+                kv_cache_groups: groups,
+                ..base_params(4, 20, 5, 4)
+            };
+            let cov = (0..200u64).fold(0u16, |c, s| c | run_prop(name, s, &p, (12, 8, 600)).1);
+            assert_eq!(cov & want_w1, want_w1, "{name}: coverage {cov:#b}");
+            assert_eq!(cov & COV_CACHED, 0, "{name}: window of one must not hit");
         }
     }
 
