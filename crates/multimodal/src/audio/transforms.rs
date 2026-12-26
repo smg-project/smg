@@ -981,9 +981,12 @@ fn prepare_fresh_exact_vec(target_len: usize) -> Result<Vec<f32>, TransformError
 
 fn prepare_shelf_exact_lease(
     target_len: usize,
-    min_capacity: impl FnOnce(usize) -> usize,
+    shelf_capacity: impl FnOnce(usize) -> Option<usize>,
 ) -> Result<F32ShelfLease, TransformError> {
-    let reserve_len = min_capacity(target_len).max(target_len);
+    let Some(min_cap) = shelf_capacity(target_len) else {
+        return prepare_fresh_exact_vec(target_len).map(F32ShelfLease::fresh);
+    };
+    let reserve_len = min_cap.max(target_len);
     let mut lease = try_take_f32_from_shelf_lease(reserve_len)
         .map_err(|error| reserve_refused("failed to allocate resampled audio", error))?;
     let buf = lease.as_mut();
@@ -1026,16 +1029,16 @@ pub(super) fn bandlimited_resample_exact_with_peak(
     )
 }
 
-/// Resamples `samples` into an `F32ShelfLease` whose capacity is at least
-/// `min_capacity(target_len)` (computed after cap/kernel checks). `peak` must equal
-/// `peak_abs_if_finite(samples)`; the lease returns at unpadded length `target_len` and any
-/// right-padding remains the caller's responsibility.
+/// Resamples `samples` into an `F32ShelfLease` whose capacity is at least `cap` when
+/// `shelf_capacity(target_len)` returns `Some(cap)` (computed after cap/kernel checks), or into a
+/// fresh exact-capacity `Vec<f32>` without consulting the shelf when it returns `None`. `peak`
+/// must equal `peak_abs_if_finite(samples)`; the buffer returns at unpadded length `target_len`.
 pub(super) fn bandlimited_resample_exact_into_shelf(
     samples: &[f32],
     src_sample_rate: usize,
     dst_sample_rate: usize,
     peak: f32,
-    min_capacity: impl FnOnce(usize) -> usize,
+    shelf_capacity: impl FnOnce(usize) -> Option<usize>,
 ) -> Result<F32ShelfLease, TransformError> {
     bandlimited_resample_exact_core(
         samples,
@@ -1043,7 +1046,7 @@ pub(super) fn bandlimited_resample_exact_into_shelf(
         dst_sample_rate,
         Some(peak),
         EXACT_RESAMPLE_STRIP_SAMPLES,
-        |target_len| prepare_shelf_exact_lease(target_len, min_capacity),
+        |target_len| prepare_shelf_exact_lease(target_len, shelf_capacity),
     )
 }
 
@@ -7791,7 +7794,7 @@ mod tests {
             16_000,
             24_000,
             1.0,
-            |n| n,
+            Some,
         );
     }
 }

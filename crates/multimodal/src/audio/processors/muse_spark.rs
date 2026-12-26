@@ -225,16 +225,13 @@ impl MuseSparkAudioProcessor {
                         "audio clip at batch index {clip_index} contains a non-finite sample"
                     )));
                 };
-                if start == 0 && u32::try_from(samples_per_token).is_ok() {
+                if start == 0 {
                     let lease = bandlimited_resample_exact_into_shelf(
                         &clip.samples,
                         clip.sample_rate,
                         self.params.sample_rate,
                         peak,
-                        |target_len| {
-                            self.shelf_capacity_for_first_clip(target_len)
-                                .unwrap_or(target_len)
-                        },
+                        |target_len| self.shelf_capacity_for_first_clip(target_len),
                     )?;
                     samples_lease = Some(lease);
                 } else {
@@ -244,14 +241,10 @@ impl MuseSparkAudioProcessor {
                         self.params.sample_rate,
                         peak,
                     )?;
-                    let buf = samples_lease
+                    samples_lease
                         .as_mut()
-                        .map_or(&mut samples, F32ShelfLease::as_mut);
-                    if buf.is_empty() {
-                        *buf = resampled_clip;
-                    } else {
-                        buf.extend_from_slice(&resampled_clip);
-                    }
+                        .map_or(&mut samples, F32ShelfLease::as_mut)
+                        .extend_from_slice(&resampled_clip);
                 }
             }
             let buf = samples_lease
@@ -723,42 +716,86 @@ mod tests {
             "audio clip at batch index 0 contains a non-finite sample",
             "non-finite precedes impractical kernel size",
         );
+    }
+
+    #[test]
+    fn over_cap_refusal_and_non_finite_precedence_hold_under_pinned_limit() {
+        use std::process::Command;
+
+        const CHILD: &str = "SMG_MUSE_SPARK_OVER_CAP_CHILD";
+        const PINNED_CAP_BYTES: usize = 1024 * 1024;
+        let Some(completed) = std::env::var_os(CHILD) else {
+            // Pin SMG_AUDIO_MAX_DECODED_BYTES in a child process so host env values cannot
+            // make the over-cap fixture admissible or hide its refusal.
+            let dir = tempfile::tempdir().expect("completion directory");
+            let completed = dir.path().join("completed");
+            let output = Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "audio::processors::muse_spark::tests::over_cap_refusal_and_non_finite_precedence_hold_under_pinned_limit",
+                    "--nocapture",
+                ])
+                .env(CHILD, &completed)
+                .env("SMG_AUDIO_MAX_DECODED_BYTES", PINNED_CAP_BYTES.to_string())
+                .output()
+                .expect("run muse_spark over-cap child");
+            assert!(
+                output.status.success(),
+                "muse_spark over-cap child failed ({}):\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            assert!(completed.is_file(), "muse_spark over-cap child did not run");
+            return;
+        };
+
+        let processor = MuseSparkAudioProcessor::default();
+        // 40,000 @ 1 kHz -> 960,000 f32s = 3,840,000 B (> 1 MiB pinned cap, fits u32).
         let mut over_cap_nan = DecodedAudio {
-            samples: vec![0.0_f32; 300_000],
-            sample_rate: 100,
+            samples: vec![0.0_f32; 40_000],
+            sample_rate: 1_000,
         };
         over_cap_nan.samples[0] = f32::INFINITY;
-        assert_shape_eq(
-            processor
-                .preprocess_decoded(std::slice::from_ref(&over_cap_nan))
-                .unwrap_err(),
-            "audio clip at batch index 0 contains a non-finite sample",
-            "non-finite precedes resampled cap",
-        );
-        // 300,000 @ 100 Hz -> 72,000,000 f32s = 288,000,000 B (> 256 MiB default cap, fits u32).
+        match processor
+            .preprocess_decoded(std::slice::from_ref(&over_cap_nan))
+            .unwrap_err()
+        {
+            TransformError::ShapeError(msg) => assert_eq!(
+                msg,
+                "audio clip at batch index 0 contains a non-finite sample"
+            ),
+            other => panic!("expected non-finite ShapeError before cap, got {other:?}"),
+        }
         let over_cap_clean = DecodedAudio {
-            samples: vec![0.0_f32; 300_000],
-            sample_rate: 100,
+            samples: vec![0.0_f32; 40_000],
+            sample_rate: 1_000,
         };
         match processor
             .preprocess_decoded(std::slice::from_ref(&over_cap_clean))
             .unwrap_err()
         {
             TransformError::DecodedTooLarge {
-                stage, bytes, knob, ..
+                stage,
+                bytes,
+                limit,
+                knob,
             } => {
                 assert_eq!(stage, "resampled");
-                assert_eq!(bytes, 288_000_000);
+                assert_eq!(bytes, 3_840_000);
+                assert_eq!(limit, PINNED_CAP_BYTES);
                 assert_eq!(knob, "SMG_AUDIO_MAX_DECODED_BYTES");
             }
             other => panic!("expected over-cap DecodedTooLarge, got {other:?}"),
         }
+        std::fs::write(completed, b"ok").expect("record child completion");
     }
 
     #[test]
     fn shelf_lease_reuses_poisoned_buffer_skips_below_floor_and_returns_on_error() {
         use crate::vision::scratch::{
-            give_f32_to_shelf, take_f32_shelf_counts, trim_shelf_if_quiet, with_f32_shelf, Shelf,
+            give_f32_to_shelf, take_f32_shelf_counts, take_f32_shelf_lease_attempts,
+            trim_shelf_if_quiet, with_f32_shelf, Shelf,
         };
 
         static ISOLATED_SHELF: Shelf<f32> = Shelf::new();
@@ -1010,12 +1047,15 @@ mod tests {
                 );
 
                 let admissible_30s = decoded(480_000, 16_000);
-                assert!(
-                    processor
-                        .preprocess_decoded(std::slice::from_ref(&admissible_30s))
-                        .is_ok(),
-                    "fixture clip must pass kernel and resample checks under default config"
-                );
+                let admissible_10s = decoded(160_000, 16_000);
+                for clip in [&admissible_30s, &admissible_10s] {
+                    assert!(
+                        processor
+                            .preprocess_decoded(std::slice::from_ref(clip))
+                            .is_ok(),
+                        "fixture clip must pass kernel and resample checks under default config"
+                    );
+                }
                 let _ = trim_shelf_if_quiet();
                 let _ = trim_shelf_if_quiet();
 
@@ -1029,24 +1069,35 @@ mod tests {
                 let bait_bytes = shelf_bait.capacity() * size_of::<f32>();
                 give_f32_to_shelf(shelf_bait);
                 let _ = take_f32_shelf_counts();
+                let _ = take_f32_shelf_lease_attempts();
 
-                // The fallback path is unchanged by this PR; accept either a panic or a
-                // non-allocation error, never Ok or a hostile shelf ReserveRefused.
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    overflow_cfg.preprocess_decoded(std::slice::from_ref(&admissible_30s))
-                }));
-                match outcome {
-                    Ok(Ok(_)) => panic!("hostile samples_per_token must not succeed"),
-                    Ok(Err(TransformError::ReserveRefused(msg))) => {
-                        panic!("hostile samples_per_token must not reach shelf reservation: {msg}")
+                // Both inside (720,000 f32s) and outside (240,000 f32s) the bait's fit window,
+                // hostile samples_per_token must bypass the shelf without attempting a lease.
+                for (label, clip) in [
+                    ("inside_bait_window", &admissible_30s),
+                    ("outside_bait_window", &admissible_10s),
+                ] {
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        overflow_cfg.preprocess_decoded(std::slice::from_ref(clip))
+                    }));
+                    match outcome {
+                        Ok(Ok(_)) => panic!("{label}: hostile samples_per_token must not succeed"),
+                        Ok(Err(TransformError::ReserveRefused(msg))) => {
+                            panic!("{label}: hostile config must not hit shelf reservation: {msg}")
+                        }
+                        Ok(Err(_)) | Err(_) => {}
                     }
-                    Ok(Err(_)) | Err(_) => {}
+                    assert_eq!(
+                        take_f32_shelf_lease_attempts(),
+                        0,
+                        "{label}: hostile samples_per_token must not attempt a shelf lease"
+                    );
+                    assert_eq!(
+                        take_f32_shelf_counts(),
+                        (0, 0),
+                        "{label}: hostile samples_per_token must not take or touch the shelf"
+                    );
                 }
-                assert_eq!(
-                    take_f32_shelf_counts(),
-                    (0, 0),
-                    "hostile samples_per_token must not take or touch the shelf"
-                );
                 assert_eq!(trim_shelf_if_quiet(), 0);
                 assert_eq!(
                     trim_shelf_if_quiet(),
