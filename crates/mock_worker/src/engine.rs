@@ -4668,7 +4668,7 @@ mod tests {
         let keys = Engine::block_keys(&full, 4);
 
         let mut st = SchedulerState::new();
-        let (r, _rx) = req("req-live-clear", prompt, 4);
+        let (r, _rx) = req("req-live-clear", prompt.clone(), 4);
         st.enqueue(r, &tight);
         assert!(st.step(&tight).batch.is_some());
         assert!(st.step(&tight).batch.is_none());
@@ -4701,6 +4701,26 @@ mod tests {
         let done = st.step(&tight);
         assert!(done.batch.is_none() && st.is_idle());
         verify_pool(&st, &tight, "live-clear-done");
+
+        let mut st = SchedulerState::new();
+        let (r, rx) = req("req-drop-clear", prompt, 4);
+        st.enqueue(r, &tight);
+        assert!(st.step(&tight).batch.is_some());
+        assert!(st.step(&tight).batch.is_none());
+        assert!(st.step(&tight).batch.is_none());
+        assert_eq!(st.running[0].pending, vec![14, 15, 901, 902]);
+        drop(rx);
+        st.reset();
+        let cleared = st.step(&tight);
+        let evs = &cleared.batch.as_ref().expect("cleared only").events;
+        assert_eq!(evs.len(), 1);
+        assert!(matches!(
+            evs[0].data,
+            Some(common::kv_cache_event::Data::Cleared(_))
+        ));
+        assert!(cleared.inserted.is_empty() && !st.pool.refs.contains_key(&keys[1]));
+        assert!(st.is_idle());
+        verify_pool(&st, &tight, "drop-clear-done");
     }
 
     #[test]
