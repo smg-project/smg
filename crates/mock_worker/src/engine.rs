@@ -1684,26 +1684,21 @@ async fn run(
     let mut state = SchedulerState::new();
     let mut schedule = PassSchedule::default();
     loop {
-        if state.is_idle() {
-            shared.publish(&state, state.snapshot(&params));
-            let msg = match rx.try_recv() {
-                Ok(msg) => msg,
-                Err(mpsc::error::TryRecvError::Empty) => {
-                    schedule.reset();
-                    match rx.recv().await {
-                        Some(msg) => msg,
-                        None => return, // all handles dropped
-                    }
-                }
-                Err(mpsc::error::TryRecvError::Disconnected) => return,
-            };
-            schedule.arm(tokio::time::Instant::now());
-            handle_msg(&mut state, &shared, &params, msg);
-        }
         while let Ok(msg) = rx.try_recv() {
             handle_msg(&mut state, &shared, &params, msg);
         }
-        while shared.faults.paused.load(Ordering::Relaxed) {
+        if state.is_idle() {
+            shared.publish(&state, state.snapshot(&params));
+            schedule.reset();
+            let msg = match rx.recv().await {
+                Some(msg) => msg,
+                None => return, // all handles dropped
+            };
+            schedule.arm(tokio::time::Instant::now());
+            handle_msg(&mut state, &shared, &params, msg);
+            continue;
+        }
+        if shared.faults.paused.load(Ordering::Relaxed) {
             schedule.reset();
             tokio::select! {
                 () = shared.resume.notified() => {}
@@ -1712,6 +1707,7 @@ async fn run(
                     None => return,
                 },
             }
+            continue;
         }
 
         while let Some(hold) =
@@ -10701,6 +10697,191 @@ mod tests {
         assert_eq!(engine.fault_status().cold_shape_ms, 0);
     }
 
+    type GenRx = mpsc::UnboundedReceiver<GenEvent>;
+
+    fn linear_engine(prefill_tps: f64, decode_base_ms: f64) -> Engine {
+        Engine::spawn(EngineParams {
+            timing: TimingModel::Linear {
+                prefill_tps,
+                decode_base_ms,
+                decode_per_req_ms: 0.0,
+            },
+            ..Default::default()
+        })
+    }
+
+    async fn recv_event(rx: &mut GenRx) -> GenEvent {
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("event within deadline")
+            .expect("stream open")
+    }
+
+    async fn drain_to_done(rx: &mut GenRx) -> (u32, &'static str) {
+        let mut tokens = 0u32;
+        loop {
+            match recv_event(rx).await {
+                GenEvent::Token { .. } => tokens += 1,
+                GenEvent::Done { finish_reason, .. } => return (tokens, finish_reason),
+            }
+        }
+    }
+
+    fn has_admitted(id: &str) -> bool {
+        records_since(0, usize::MAX)
+            .iter()
+            .any(|r| r.request_id == id)
+    }
+
+    fn submit_with(engine: &Engine, id: &str, prompt: Vec<u32>, max_new: u32) -> GenRx {
+        let (request, rx) = req(id, prompt, max_new);
+        engine.submit(request);
+        rx
+    }
+
+    async fn sleep_ms(ms: u64) {
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+    }
+
+    async fn warm_idle(
+        decode_ms: f64,
+        id: &str,
+        prompt: Vec<u32>,
+        max_new: u32,
+    ) -> (Engine, LoadSnapshot) {
+        let engine = linear_engine(1600.0, decode_ms);
+        let mut rx = submit_with(&engine, id, prompt, max_new);
+        assert_eq!(drain_to_done(&mut rx).await, (max_new, "length"));
+        sleep_ms(7).await;
+        let snap = engine.load();
+        assert!(
+            snap.gen_throughput > 0.0 && (snap.num_running_reqs, snap.num_waiting_reqs) == (0, 0)
+        );
+        (engine, snap)
+    }
+
+    fn assert_same_gen_tp(before: f64, after: f64) {
+        assert_eq!(after.to_bits(), before.to_bits(), "{before} -> {after}");
+    }
+
+    async fn expect_token_at(rx: &mut GenRx, since: Instant, at_ms: u64) {
+        let ev = recv_event(rx).await;
+        assert!(matches!(ev, GenEvent::Token { .. }), "got {ev:?}");
+        assert_eq!(since.elapsed(), Duration::from_millis(at_ms));
+    }
+
+    async fn expect_done_at(rx: &mut GenRx, since: Instant, tokens: u32, at_ms: u64) {
+        assert_eq!(drain_to_done(rx).await, (tokens, "length"));
+        assert_eq!(since.elapsed(), Duration::from_millis(at_ms));
+    }
+
+    async fn expect_abort(rx: &mut GenRx, prompt: u32) {
+        let ev = recv_event(rx).await;
+        let ok = matches!(
+            ev,
+            GenEvent::Done { finish_reason: "abort", prompt_tokens, completion_tokens: 0, cached_tokens: 0, ref scheduling }
+                if prompt_tokens == prompt && scheduling.is_empty()
+        );
+        assert!(ok, "expected abort without admission, got {ev:?}");
+    }
+
+    async fn no_batch(kv: &mut KvEventStream, ms: u64) {
+        assert!(next_batch(kv, Duration::from_millis(ms)).await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cold_shape_hold_abort_during_hold_still_computes_held_pass() {
+        let engine = linear_engine(1000.0, 13.0);
+        let mut kv = engine.subscribe_kv(0);
+        engine.fault_cold_shape_ms(130);
+        let t0 = Instant::now();
+        let mut rx = submit_with(&engine, "cold-pin-aborted", vec![5; 64], 3);
+        sleep_ms(45).await;
+        engine.abort("cold-pin-aborted".to_string());
+
+        let (_, finish_reason) = drain_to_done(&mut rx).await;
+        assert_eq!(finish_reason, "abort");
+        assert_eq!(t0.elapsed(), Duration::from_millis(194));
+        assert!(has_admitted("cold-pin-aborted"));
+        let batch = next_batch(&mut kv, Duration::from_secs(5))
+            .await
+            .expect("prompt blocks stored");
+        assert_eq!(batch.sequence_number, 1);
+        let stored_blocks: usize = batch
+            .events
+            .iter()
+            .filter_map(|e| match &e.data {
+                Some(common::kv_cache_event::Data::Stored(s)) => Some(s.blocks.len()),
+                _ => None,
+            })
+            .sum();
+        assert_eq!((stored_blocks, engine.cache_len()), (4, 4));
+        sleep_ms(9).await;
+        let snap = engine.load();
+        assert_eq!(
+            (
+                snap.num_running_reqs,
+                snap.num_waiting_reqs,
+                snap.num_used_tokens
+            ),
+            (0, 0, 0)
+        );
+        assert_eq!(engine.in_flight(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cold_shape_hold_arrival_during_hold_waits_for_next_pass() {
+        async fn run_pair(second_delay_ms: u64) -> (Duration, Duration) {
+            let engine = linear_engine(1000.0, 19.0);
+            engine.fault_cold_shape_ms(120);
+            let t0 = Instant::now();
+            let mut rx1 = submit_with(&engine, "cold-pin-first", vec![30; 48], 2);
+            if second_delay_ms > 0 {
+                sleep_ms(second_delay_ms).await;
+            }
+            let mut rx2 = submit_with(&engine, "cold-pin-second", vec![31; 48], 3);
+            assert!(matches!(recv_event(&mut rx1).await, GenEvent::Token { .. }));
+            let first_at = t0.elapsed();
+            assert!(matches!(recv_event(&mut rx2).await, GenEvent::Token { .. }));
+            let second_at = t0.elapsed();
+            assert_eq!(drain_to_done(&mut rx1).await, (1, "length"));
+            assert_eq!(drain_to_done(&mut rx2).await, (2, "length"));
+            (first_at, second_at)
+        }
+
+        let control = run_pair(0).await;
+        let during_hold = run_pair(37).await;
+        assert_eq!(
+            control,
+            (Duration::from_millis(216), Duration::from_millis(216))
+        );
+        assert_eq!(
+            during_hold,
+            (Duration::from_millis(168), Duration::from_millis(235))
+        );
+        assert!(during_hold.1 > control.1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cold_shape_hold_pause_during_hold_takes_effect_after_held_pass() {
+        let engine = linear_engine(1000.0, 16.0);
+        engine.fault_cold_shape_ms(125);
+        let t0 = Instant::now();
+        let mut rx = submit_with(&engine, "cold-pin-paused", vec![51; 32], 2);
+        sleep_ms(43).await;
+        engine.pause();
+
+        expect_token_at(&mut rx, t0, 157).await;
+        sleep_ms(310).await;
+        assert!(
+            rx.try_recv().is_err(),
+            "pause holds the next pass after the held pass"
+        );
+        let resumed = Instant::now();
+        engine.resume();
+        expect_done_at(&mut rx, resumed, 1, 16).await;
+    }
+
     #[test]
     fn pass_schedule_advances_deadlines_bounds_lag_and_restarts() {
         let t0 = Instant::now();
@@ -11098,6 +11279,188 @@ mod tests {
         tok(&mut rx_b).await;
         done(&mut rx_b).await;
         assert_eq!(t_cold.elapsed(), ms(65));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_stale_abort_runs_no_pass_and_keeps_throughput() {
+        let (engine, before) = warm_idle(13.0, "idle-stale-warm", vec![3; 32], 4).await;
+        let mut kv = engine.subscribe_kv(u64::MAX);
+
+        engine.abort("unknown-single".to_string());
+        sleep_ms(9).await;
+        let after = engine.load();
+        assert_same_gen_tp(before.gen_throughput, after.gen_throughput);
+        assert_eq!(after, before);
+        no_batch(&mut kv, 21).await;
+
+        for id in ["unknown-a", "unknown-b", "unknown-c"] {
+            engine.abort(id.to_string());
+            sleep_ms(6).await;
+        }
+        let after = engine.load();
+        assert_same_gen_tp(before.gen_throughput, after.gen_throughput);
+        assert_eq!((after, engine.in_flight()), (before, 0));
+        no_batch(&mut kv, 21).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn request_and_its_abort_queued_together_on_an_idle_engine_run_no_pass() {
+        let (engine, before) = warm_idle(13.0, "idle-pair-warm", vec![3; 32], 4).await;
+        let mut kv = engine.subscribe_kv(u64::MAX);
+        let mut rx = submit_with(&engine, "idle-pair-aborted", vec![4; 48], 3);
+        engine.abort("idle-pair-aborted".to_string());
+        expect_abort(&mut rx, 48).await;
+        sleep_ms(9).await;
+        let after = engine.load();
+        assert_same_gen_tp(before.gen_throughput, after.gen_throughput);
+        assert_eq!((after, engine.in_flight()), (before, 0));
+        assert!(!has_admitted("idle-pair-aborted"));
+        no_batch(&mut kv, 21).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unpaused_abort_of_only_running_request_runs_no_empty_pass() {
+        async fn run_cancel(cancel_after: Option<usize>) -> LoadSnapshot {
+            let (engine, _) = warm_idle(19.0, "cancel-warm", vec![6; 32], 4).await;
+            let max_new = cancel_after.map_or(3, |_| 7);
+            let mut rx = submit_with(&engine, "cancel-only", vec![7; 48], max_new);
+            let mut tokens = 0usize;
+            loop {
+                match recv_event(&mut rx).await {
+                    GenEvent::Token { .. } => {
+                        tokens += 1;
+                        if cancel_after == Some(tokens) {
+                            engine.abort("cancel-only".to_string());
+                        }
+                    }
+                    GenEvent::Done { finish_reason, .. } => {
+                        assert_eq!(
+                            finish_reason,
+                            if cancel_after.is_some() {
+                                "abort"
+                            } else {
+                                "length"
+                            }
+                        );
+                        break;
+                    }
+                }
+            }
+            sleep_ms(11).await;
+            let snap = engine.load();
+            assert_eq!(
+                (
+                    snap.num_running_reqs,
+                    snap.num_waiting_reqs,
+                    engine.in_flight()
+                ),
+                (0, 0, 0)
+            );
+            snap
+        }
+
+        let control = run_cancel(None).await;
+        let cancelled = run_cancel(Some(2)).await;
+        assert_same_gen_tp(control.gen_throughput, cancelled.gen_throughput);
+        assert_eq!(cancelled, control);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paused_abort_of_only_waiting_request_skips_pass_on_resume() {
+        let (engine, before) = warm_idle(14.0, "paused-abort-warm", vec![5; 32], 4).await;
+
+        engine.pause();
+        let mut rx_cancelled = submit_with(&engine, "paused-abort-only", vec![7; 48], 3);
+        sleep_ms(8).await;
+        assert_eq!(engine.in_flight(), 1);
+        engine.abort("paused-abort-only".to_string());
+        expect_abort(&mut rx_cancelled, 48).await;
+        assert_eq!(engine.in_flight(), 0);
+
+        engine.resume();
+        sleep_ms(11).await;
+        let after = engine.load();
+        assert_same_gen_tp(before.gen_throughput, after.gen_throughput);
+        assert_eq!((after, engine.output_silence()), (before, None));
+
+        let t_next = Instant::now();
+        let mut rx_next = submit_with(&engine, "paused-abort-after", vec![9; 64], 2);
+        expect_done_at(&mut rx_next, t_next, 2, 54).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_restart_publisher_answers_without_running_a_pass() {
+        let (engine, before) = warm_idle(15.0, "idle-restart-warm", vec![6; 32], 4).await;
+        let inc_before = engine.kv_incarnation();
+        assert_eq!(before.num_kv_batches, 1);
+
+        tokio::time::timeout(Duration::from_secs(5), engine.restart_publisher())
+            .await
+            .expect("restart_publisher answered");
+        sleep_ms(9).await;
+        let after = engine.load();
+        assert_same_gen_tp(before.gen_throughput, after.gen_throughput);
+        assert_eq!(
+            after.cache_hit_rate.to_bits(),
+            before.cache_hit_rate.to_bits()
+        );
+        assert_eq!(after.num_kv_batches, 0);
+        assert_eq!((after.num_running_reqs, after.num_waiting_reqs), (0, 0));
+        assert_ne!(engine.kv_incarnation(), inc_before);
+        assert_eq!(engine.fault_status().restarts, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_reset_runs_pass_clears_cache_and_publishes_cleared() {
+        let (engine, _) = warm_idle(18.0, "idle-reset-warm", vec![8; 48], 2).await;
+        let mut kv = engine.subscribe_kv(1);
+        assert_eq!(engine.cache_len(), 3);
+
+        engine.reset();
+        let cleared = next_batch(&mut kv, Duration::from_secs(5))
+            .await
+            .expect("cleared batch");
+        assert_eq!(cleared.sequence_number, 2);
+        assert!(cleared
+            .events
+            .iter()
+            .any(|e| matches!(e.data, Some(common::kv_cache_event::Data::Cleared(_)))));
+        sleep_ms(9).await;
+        assert_eq!(
+            (engine.cache_len(), engine.load().num_cached_blocks),
+            (0, 0)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn busy_stale_abort_matches_control_passes_tokens_and_times() {
+        async fn trace(send_stale: bool) -> (Vec<(Duration, u32)>, Duration, LoadSnapshot) {
+            let engine = linear_engine(1600.0, 17.0);
+            let t0 = Instant::now();
+            let mut rx = submit_with(&engine, "busy-req", vec![11; 32], 5);
+            let mut tokens = Vec::new();
+            let done_at = loop {
+                match recv_event(&mut rx).await {
+                    GenEvent::Token { token_id, .. } => {
+                        tokens.push((t0.elapsed(), token_id));
+                        if send_stale && matches!(tokens.len(), 1 | 3) {
+                            engine.abort(format!("busy-unknown-{}", tokens.len()));
+                        }
+                    }
+                    GenEvent::Done { finish_reason, .. } => {
+                        assert_eq!(finish_reason, "length");
+                        break t0.elapsed();
+                    }
+                }
+            };
+            sleep_ms(7).await;
+            (tokens, done_at, engine.load())
+        }
+
+        let (control, with_stale) = (trace(false).await, trace(true).await);
+        assert_eq!((with_stale.0, with_stale.1), (control.0, control.1));
+        assert_same_gen_tp(control.2.gen_throughput, with_stale.2.gen_throughput);
+        assert_eq!(with_stale.2, control.2);
     }
 
     #[tokio::test]
