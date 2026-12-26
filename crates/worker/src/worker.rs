@@ -2353,24 +2353,29 @@ impl WorkerLoadResponse {
         Some(self)
     }
 
-    /// Average token usage ratio across DP ranks. Returns 0.0 if empty.
-    pub fn effective_token_usage(&self) -> f64 {
-        if self.loads.is_empty() {
-            return 0.0;
+    fn measured_kv_mean(&self, value: impl Fn(&SchedulerLoadSnapshot) -> f64) -> f64 {
+        let (mut sum, mut count) = (0.0, 0usize);
+        for load in self.current_ranks().filter(|l| !l.is_placeholder) {
+            sum += value(load);
+            count += 1;
         }
-        self.loads.iter().map(|l| l.token_usage).sum::<f64>() / self.loads.len() as f64
+        if count == 0 {
+            0.0
+        } else {
+            sum / count as f64
+        }
     }
 
-    /// Average non-evictable KV pressure, with the legacy fallback per rank.
+    /// Mean token usage over the current ranks that measured it: placeholder and
+    /// verdict-excluded ranks are skipped, and `0.0` stands for no such rank.
+    pub fn effective_token_usage(&self) -> f64 {
+        self.measured_kv_mean(|l| l.token_usage)
+    }
+
+    /// Mean non-evictable KV pressure over the same measured ranks (skipping placeholder and
+    /// verdict-excluded ranks, `0.0` when none), with the legacy fallback per rank.
     pub fn effective_kv_pressure(&self) -> f64 {
-        if self.loads.is_empty() {
-            return 0.0;
-        }
-        self.loads
-            .iter()
-            .map(|load| load.active_token_usage.unwrap_or(load.token_usage))
-            .sum::<f64>()
-            / self.loads.len() as f64
+        self.measured_kv_mean(|load| load.active_token_usage.unwrap_or(load.token_usage))
     }
 
     /// Total used tokens summed across all DP ranks.

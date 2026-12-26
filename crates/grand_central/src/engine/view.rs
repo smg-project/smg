@@ -382,6 +382,8 @@ pub struct LoadRow {
     pub kv_usage_permille: u16,
     /// The share of the KV cache the running requests hold, in permille.
     pub active_kv_permille: u16,
+    /// No rank measured KV usage, so both KV ratios read zero (host-only).
+    pub(crate) kv_unmeasured: bool,
     /// Tokens per second the worker drains; `0` when unknown, and a known
     /// rate under one reads as `1`.
     pub live_rate: u32,
@@ -409,13 +411,6 @@ impl LoadRow {
     /// report merely happened to contain an idle rank.
     pub(crate) fn complete_queue_tokens(&self) -> Option<u32> {
         self.queue_complete.then_some(self.waiting_uncached_tokens)
-    }
-
-    pub(crate) fn queue_idle(&self) -> bool {
-        self.queue_complete
-            && self.running == 0
-            && self.queued == 0
-            && self.waiting_uncached_tokens == 0
     }
 
     /// KV-cache usage as a ratio, `0.0` to `1.0`.
@@ -633,8 +628,8 @@ pub struct AffinityRows<'a> {
     /// leaves `None`, which reads as the mean of the rows a stage is
     /// handed, and a debug build asserts that it did.
     pub mean_in_flight: Option<f32>,
-    /// Whether the same draw contained a verified idle peer before named rows joined.
-    pub(crate) drawn_idle_peer: bool,
+    /// Rows drawn before named rows joined (`0` when unset: all kept rows form the baseline).
+    pub(crate) drawn_count: u16,
     /// The match the holders were named from, where a tree or a placement
     /// map a host lends named them ([`TreeMatch`]): every holder holds
     /// that match. `None` from any other naming, whose holders say what

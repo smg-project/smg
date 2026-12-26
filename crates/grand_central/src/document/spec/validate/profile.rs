@@ -367,7 +367,9 @@ fn scorer_of(
             }
         }
         ScoreStage::KvPressure(_) => built_scorer(KvPressure),
-        ScoreStage::WarmupSlice(p) => built_scorer(WarmupSlice::new(p, gates)),
+        ScoreStage::WarmupSlice(p) => {
+            built_scorer(WarmupSlice::new(p, gates).with_backend_queue(backend_queue))
+        }
         ScoreStage::Bucket(p) => built_scorer(Bucket::new(p)),
         ScoreStage::ConsistentHash(p) => {
             let ring = ConsistentHash::new(p.bounded_load.as_ref());

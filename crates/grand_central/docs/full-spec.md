@@ -376,8 +376,8 @@ The other scorers and two pickers have the settings below, as on main.
 | `prefix-affinity` | `spill.rel` | `1.5` | The first spill bound: this multiple of the workers' mean of requests in flight. |
 | `prefix-affinity` | `spill.prefix_margin_tokens` | `0` | Raises a holder's margin to one request for every N tokens of its match; 0 does not count the match. |
 | `prefix-affinity` | `spill.uncached_credit` | `false` | Whether a request sent to a holder adds only the part of its prompt outside the match to the sent tokens. |
-| `kv-pressure` | `spread` | `1` | The KV-use spread above which load wins over affinity; 1 or above is off. |
-| `kv-pressure` | `ceiling` | `1` | The KV use of the hottest worker at which load wins over affinity; 1 or above is off. |
+| `kv-pressure` | `spread` | `1` | Active KV usage above the emptiest reporting worker past which that worker scores `0` under `prefix-affinity`; 1 or above is off. |
+| `kv-pressure` | `ceiling` | `1` | Active KV usage past which that worker scores `0` under `prefix-affinity`; 1 or above is off. |
 | `warmup-slice` | `secs` | `60` | How long after it joins a worker counts as young, in seconds; 0 is off. |
 | `warmup-slice` | `share` | `0.25` | The share of misses offered to young or thin workers. |
 | `warmup-slice` | `blocks` | `1024` | The index growth that ends a worker's youth, in blocks. |

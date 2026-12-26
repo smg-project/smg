@@ -5748,6 +5748,30 @@ fn fleet_loads_omits_verdict_excluded_ranks_across_json_round_trip() {
 }
 
 #[test]
+fn fleet_loads_omits_placeholder_ranks_across_json_round_trip() {
+    let registry = WorkerRegistry::new();
+    registry
+        .register(make_worker("http://w:1", 1, 1))
+        .expect("registered");
+    let mut report = load_report(&[(0, 1, 0, 0.6), (1, 0, 0, 0.0)]);
+    report.loads[1].is_placeholder = true;
+    let snapshot = LoadSnapshot::from_loads_for_test(vec![("http://w:1".to_string(), report)]);
+
+    let body = WorkerManager::fleet_loads(&registry, &snapshot, None, "smg-1.2.3");
+    assert_eq!(body.dp_rank_count, 2);
+    assert_eq!(body.loads.len(), 1);
+    assert_eq!(body.loads[0].dp_rank, 0);
+    let aggregate = body.aggregate.as_ref().expect("aggregate");
+    assert!((aggregate.avg_token_usage - 0.6).abs() < 1e-9);
+
+    let json = serde_json::to_string(&body).expect("serialize");
+    let decoded: WorkerLoadResponse = serde_json::from_str(&json).expect("deserialize");
+    assert_eq!(decoded.dp_rank_count, 2);
+    assert_eq!(decoded.loads.len(), 1);
+    assert!((decoded.effective_kv_pressure() - 0.6).abs() < 1e-9);
+}
+
+#[test]
 fn fleet_loads_rebases_prefill_work_to_now() {
     let registry = WorkerRegistry::new();
     registry.register(make_worker("http://w:1", 1, 1)).unwrap();

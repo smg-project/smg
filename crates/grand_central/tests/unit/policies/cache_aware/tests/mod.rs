@@ -242,9 +242,11 @@ fn under_the_fleet_kv_gate_affinity_yields_to_load() {
     let balanced = [reporting(0, 0, 8, 500), reporting(1, 0, 0, 450)];
     assert_eq!(scores(&gated, &facts(16), &balanced), vec![1.0, 0.5]);
     let spread = [reporting(0, 0, 8, 800), reporting(1, 0, 0, 300)];
-    assert_eq!(scores(&gated, &facts(16), &spread), vec![1.0, 1.0]);
+    assert_eq!(scores(&gated, &facts(16), &spread), vec![0.0, 0.5]);
     let ceiling = [reporting(0, 0, 8, 950), reporting(1, 0, 0, 900)];
-    assert_eq!(scores(&gated, &facts(16), &ceiling), vec![1.0, 1.0]);
+    assert_eq!(scores(&gated, &facts(16), &ceiling), vec![0.0, 0.5]);
+    let both_over = [reporting(0, 0, 8, 950), reporting(1, 0, 0, 920)];
+    assert_eq!(scores(&gated, &facts(16), &both_over), vec![0.0, 0.0]);
     let off = affinity(None);
     assert_eq!(scores(&off, &facts(16), &ceiling), vec![1.0, 0.5]);
     assert!(KvPressure.needs().loads);
@@ -506,7 +508,7 @@ fn named<'a>(holders: &'a [AffinityHolder], warming: &'a [u32], thin: bool) -> A
         warming,
         thin,
         mean_in_flight: None,
-        drawn_idle_peer: false,
+        drawn_count: 0,
         tree: None,
         cap: Cap::Unsaid,
     }
@@ -725,6 +727,60 @@ fn rows_a_host_named_score_as_the_column_they_were_derived_from() {
 }
 
 #[test]
+fn cache_miss_reported_load_parity_across_affinity_representations() {
+    let stage = affinity(None).with_backend_queue(true);
+    let req = facts(16);
+    let make = |position, in_flight, running| {
+        let (row, held) = candidate(position, in_flight, 0);
+        (
+            Candidate {
+                load: Some(LoadRow {
+                    running,
+                    queue_complete: true,
+                    live_rate: 1_000,
+                    ..LoadRow::default()
+                }),
+                ..row
+            },
+            held,
+        )
+    };
+    let miss = [make(0, 12, 12), make(1, 0, 40)];
+    let miss_rows = rows(&miss);
+    let by_zero_column = scores(&stage, &req, &miss);
+    assert_eq!(by_zero_column, vec![0.5, 0.0]);
+    assert_eq!(
+        scores_beside(&stage, &req, &miss_rows, &[]),
+        by_zero_column,
+        "empty affinity column"
+    );
+    assert_eq!(
+        scores_named(&stage, &req, &miss_rows, named(&[], &[], false)),
+        by_zero_column,
+        "empty named holder list"
+    );
+    let drawn_empty = AffinityRows {
+        mean_in_flight: Some(6.0),
+        drawn_count: 2,
+        ..named(&[], &[], false)
+    };
+    assert_eq!(
+        scores_named(&stage, &req, &miss_rows, drawn_empty),
+        by_zero_column,
+        "drawn empty named holder list"
+    );
+    let empty_tree = AffinityRows {
+        tree: Some(TreeMatch::new(0, 256)),
+        ..named(&[], &[], false)
+    };
+    assert_eq!(
+        scores_named(&stage, &req, &miss_rows, empty_tree),
+        by_zero_column,
+        "empty tree match"
+    );
+}
+
+#[test]
 fn kept_rows_out_of_order_score_alike_on_either_feed() {
     let pool = [
         candidate(0, 1, 8),
@@ -868,7 +924,7 @@ fn a_pass_under_the_kv_gate_takes_the_stages_word_back() {
     assert_eq!(pass(&calm), vec![1.0, 0.5, 0.5, 0.5]);
     assert!(held());
     assert_eq!(pass(&calm), vec![1.0, 0.5, 0.5, 0.5]);
-    assert_eq!(pass(&hot), vec![1.0; 4]);
+    assert_eq!(pass(&hot), vec![0.0, 0.5, 0.5, 0.5]);
     assert!(!held());
 }
 
@@ -920,7 +976,7 @@ fn a_front_pass_under_the_kv_gate_takes_the_stages_word_back() {
     assert!(!front(&calm).1);
     assert!(held());
     assert!(!front(&calm).1);
-    assert_eq!(front(&hot), (vec![1.0; 4], true));
+    assert_eq!(front(&hot), (vec![0.0, 0.5, 0.5, 0.5], false));
     assert!(!held());
 }
 
@@ -1068,23 +1124,24 @@ fn the_ranks_say_the_word_their_scores_read_as() {
         named: Some(named(&first, &[], false)),
         ..facts(16)
     };
-    for stage in &gated {
+    for (stage, want, want_named) in [
+        (
+            &gated[0],
+            ([0.0, 0.5], ScoreFront::At(0)),
+            ([0.0, 0.5], ScoreFront::At(0)),
+        ),
+        (
+            &gated[1],
+            ([1.0, 1.0], ScoreFront::Alike),
+            ([1.0, 1.0], ScoreFront::Unsaid),
+        ),
+    ] {
         let mut out = [0.0; 2];
         let (_, word) = stage.score_front(&pressed, &two, &kept(2), &kept(2), &mut out);
-        assert_eq!(
-            (out, word),
-            ([1.0, 1.0], ScoreFront::Alike),
-            "{}",
-            stage.name()
-        );
+        assert_eq!((out, word), want, "{}", stage.name());
         let mut out = [0.0; 2];
         let (_, word) = stage.score_front(&pressed_named, &two, &kept(2), &kept(2), &mut out);
-        assert_eq!(
-            (out, word),
-            ([1.0, 1.0], ScoreFront::Unsaid),
-            "{}, the rows named",
-            stage.name()
-        );
+        assert_eq!((out, word), want_named, "{}, the rows named", stage.name());
     }
 }
 

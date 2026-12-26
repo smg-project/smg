@@ -52,6 +52,7 @@ pub(crate) fn load_row_of(summary: &ScoredSummary, role: Role, source: SignalSou
         waiting_uncached_tokens: summary.waiting_uncached_tokens,
         kv_usage_permille: summary.kv_usage_permille,
         active_kv_permille: summary.active_kv_permille,
+        kv_unmeasured: summary.kv_unmeasured,
         live_rate: if role == Role::Prefill {
             summary.prefill_rate
         } else {
@@ -75,6 +76,7 @@ pub(crate) fn load_row_regular(summary: &ScoredSummary, report_age_ms: u32) -> L
         waiting_uncached_tokens: summary.waiting_uncached_tokens,
         kv_usage_permille: summary.kv_usage_permille,
         active_kv_permille: summary.active_kv_permille,
+        kv_unmeasured: summary.kv_unmeasured,
         live_rate: summary.gen_rate,
         resident_tokens: summary.resident_tokens,
         resident_counted: summary.resident_counted,

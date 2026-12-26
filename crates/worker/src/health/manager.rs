@@ -2931,7 +2931,7 @@ impl WorkerManager {
                 .unwrap_or(0)
                 .max(report.loads.len());
             for (i, rank) in report.loads.iter().enumerate() {
-                if rank.verdict_excluded {
+                if rank.verdict_excluded || rank.is_placeholder {
                     continue;
                 }
                 let mut row = SchedulerLoadSnapshot {

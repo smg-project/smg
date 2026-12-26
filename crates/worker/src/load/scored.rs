@@ -154,6 +154,7 @@ pub struct ScoredSummary {
     pub prefill_rate: u32,
     pub kv_usage_permille: u16,
     pub active_kv_permille: u16,
+    pub kv_unmeasured: bool,
     pub queue_complete: bool,
     pub resident_counted: bool,
     pub source: LoadReportSource,
@@ -169,6 +170,7 @@ impl ScoredSummary {
         let mut uncached: i64 = 0;
         let mut kv_usage = 0.0f64;
         let mut active_kv = 0.0f64;
+        let mut kv_ranks: usize = 0;
         let mut gen_rate = 0.0f64;
         let mut prefill_rate: Option<f64> = Some(0.0);
         let mut resident: Option<i128> = Some(0);
@@ -207,8 +209,11 @@ impl ScoredSummary {
             queued += i64::from(rank.num_waiting_reqs);
             uncached += i64::from(rank.num_waiting_uncached_tokens);
             window.push(rank.max_running_requests);
-            kv_usage += rank.token_usage;
-            active_kv += rank.active_token_usage.unwrap_or(rank.token_usage);
+            if !rank.is_placeholder {
+                kv_usage += rank.token_usage;
+                active_kv += rank.active_token_usage.unwrap_or(rank.token_usage);
+                kv_ranks += 1;
+            }
             prefill_rate = prefill_rate
                 .zip(
                     rank.prefill_throughput
@@ -244,7 +249,7 @@ impl ScoredSummary {
         } else {
             0
         };
-        let ranks = counted.max(1) as f64;
+        let ranks = kv_ranks.max(1) as f64;
         let summary = Self {
             running: narrow(running),
             queued: narrow(queued),
@@ -255,6 +260,7 @@ impl ScoredSummary {
             prefill_rate,
             kv_usage_permille: permille(kv_usage / ranks),
             active_kv_permille: permille(active_kv / ranks),
+            kv_unmeasured: kv_ranks == 0,
             queue_complete,
             // Counted when the report is complete and every rank it lists sends it.
             resident_counted: resident.is_some(),

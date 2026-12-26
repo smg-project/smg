@@ -179,7 +179,7 @@ fn the_holders_of_one_match_are_one_group_whatever_the_seed() {
     ];
     let mut seen = [0u32; 2];
     for seed in 0..512 {
-        assert_eq!(scores(&gated, &seeded(seed), &spread), vec![1.0; 3]);
+        assert_eq!(scores(&gated, &seeded(seed), &spread), vec![0.0, 1.0, 0.5]);
         let scored = scores(&gated, &seeded(seed), &balanced);
         seen[usize::from(scored == [0.5, 1.0, 0.5])] += 1;
         assert!(scored == [1.0, 0.5, 0.5] || scored == [0.5, 1.0, 0.5]);

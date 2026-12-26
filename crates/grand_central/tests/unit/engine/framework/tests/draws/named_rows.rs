@@ -185,7 +185,7 @@ fn the_join_hands_on_the_mean_of_the_drawn_rows_counts() {
         &mut |_: &Candidate| true,
         &mut kept,
     );
-    assert_eq!(mean, (4.0, false));
+    assert_eq!(mean, (4.0, 2));
 }
 
 #[test]

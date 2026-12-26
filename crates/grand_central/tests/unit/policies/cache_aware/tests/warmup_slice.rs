@@ -568,3 +568,233 @@ fn cache_aware_preset_skips_busy_thin_worker_for_idle_peers_and_warms_when_idle(
         );
     }
 }
+
+#[test]
+fn warmup_slice_skips_externally_saturated_or_kv_pressured_warming_workers() {
+    let kv = KvPressureParams {
+        ceiling: Some(0.82),
+        spread: Some(0.25),
+        ..KvPressureParams::default()
+    };
+    let params = WarmupSliceParams {
+        share: Some(1.0),
+        divert_every: Some(0),
+        blocks: Some(8),
+        ..WarmupSliceParams::default()
+    };
+    let slice =
+        WarmupSlice::new(&params, Gates::of(None, Some(&kv), Some(16))).with_backend_queue(true);
+
+    // Externally saturated thin worker (running=20, local=0) must not take misses over idle peer.
+    let mut saturated = [sized(0, 0, 0, 64), sized(1, 0, 0, 64), sized(2, 0, 0, 0)];
+    saturated[0].0.load = Some(LoadRow {
+        queue_complete: true,
+        active_kv_permille: 200,
+        ..LoadRow::default()
+    });
+    saturated[1].0.load = Some(LoadRow {
+        queue_complete: true,
+        active_kv_permille: 200,
+        ..LoadRow::default()
+    });
+    saturated[2].0.load = Some(LoadRow {
+        running: 20,
+        queue_complete: true,
+        active_kv_permille: 200,
+        ..LoadRow::default()
+    });
+    assert_eq!(scores(&slice, &facts(16), &saturated), vec![1.0, 1.0, 1.0]);
+
+    // A cool thin worker still warms when another non-warming worker crosses KV ceiling.
+    let mut hot_peer = [sized(0, 0, 0, 64), sized(1, 0, 0, 64), sized(2, 0, 0, 0)];
+    hot_peer[0].0.load = Some(LoadRow {
+        queue_complete: true,
+        active_kv_permille: 900,
+        ..LoadRow::default()
+    });
+    hot_peer[1].0.load = Some(LoadRow {
+        queue_complete: true,
+        active_kv_permille: 200,
+        ..LoadRow::default()
+    });
+    hot_peer[2].0.load = Some(LoadRow {
+        queue_complete: true,
+        active_kv_permille: 200,
+        ..LoadRow::default()
+    });
+    assert_eq!(scores(&slice, &facts(16), &hot_peer), vec![0.0, 0.0, 1.0]);
+}
+
+#[test]
+fn warmup_divert_ignores_kv_blocked_holder_for_best_and_holder_load() {
+    let kv = KvPressureParams {
+        ceiling: Some(0.82),
+        ..KvPressureParams::default()
+    };
+    let params = WarmupSliceParams {
+        share: Some(1.0),
+        divert_every: Some(1),
+        blocks: Some(8),
+        ..WarmupSliceParams::default()
+    };
+    let slice = WarmupSlice::new(&params, Gates::of(None, Some(&kv), Some(16)));
+    let mut now = facts(16);
+    now.now_micros = 1_000;
+    let with_kv = |mut held: Held, active_kv: u16| -> Held {
+        held.0.load = Some(LoadRow {
+            active_kv_permille: active_kv,
+            kv_usage_permille: active_kv,
+            ..LoadRow::default()
+        });
+        held
+    };
+
+    let hot_deep_holder = [
+        with_kv(sized(0, 10, 12, 64), 900),
+        with_kv(sized(1, 0, 10, 64), 200),
+        with_kv(sized(2, 5, 0, 0), 200),
+    ];
+    assert_eq!(scores(&slice, &now, &hot_deep_holder), vec![1.0, 1.0, 1.0]);
+
+    let hot_idle_same_depth = [
+        with_kv(sized(0, 0, 10, 64), 900),
+        with_kv(sized(1, 10, 10, 64), 200),
+        with_kv(sized(2, 5, 0, 0), 200),
+    ];
+    assert_eq!(
+        scores(&slice, &now, &hot_idle_same_depth),
+        vec![0.0, 0.0, 1.0]
+    );
+}
+
+#[test]
+fn standalone_warmup_slice_profile_uses_local_in_flight_counts() {
+    let standalone: PolicySpec = serde_yaml::from_str(
+        r#"
+apiVersion: smg.policy/v1
+profiles:
+  p:
+    filter: [healthy]
+    score:
+      - warmup-slice: { weight: 8, share: 1.0, divert_every: 0, blocks: 8 }
+      - least-load
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: p
+"#,
+    )
+    .expect("standalone warmup-slice spec");
+    let engine = standalone.validate().expect("standalone spec validates");
+    let mut pool = [sized(0, 1, 0, 64), sized(1, 1, 0, 64), sized(2, 0, 0, 0)];
+    pool[0].0.load = Some(LoadRow {
+        queue_complete: true,
+        live_rate: 1_000,
+        ..LoadRow::default()
+    });
+    pool[1].0.load = Some(LoadRow {
+        queue_complete: true,
+        live_rate: 1_000,
+        ..LoadRow::default()
+    });
+    pool[2].0.load = Some(LoadRow {
+        running: 20,
+        queue_complete: true,
+        live_rate: 1_000,
+        ..LoadRow::default()
+    });
+    let cands = rows(&pool);
+    let col = column(&pool);
+    let req = RequestFacts {
+        model: "m",
+        affinity: &col,
+        ..facts(16)
+    };
+    let mut scratch = Scratch::new();
+    let picked = engine
+        .decide(
+            &req,
+            &PoolFacts::default(),
+            &cands,
+            &Constraints::default(),
+            &mut scratch,
+        )
+        .pick()
+        .expect("a pick")
+        .targets
+        .first()
+        .expect("a target")
+        .position;
+    assert_eq!(picked, 2, "standalone warmup-slice reads local in_flight");
+
+    let sequence: PolicySpec = serde_yaml::from_str(
+        r#"
+apiVersion: smg.policy/v1
+profiles:
+  p:
+    filter: [healthy]
+    score:
+      - warmup-slice: { weight: 8, share: 1.0, divert_every: 0, blocks: 8 }
+      - prefix-affinity: { weight: 4 }
+      - kv-pressure
+      - least-load
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: p
+"#,
+    )
+    .expect("cache-aware sequence spec");
+    let seq_engine = sequence.validate().expect("sequence spec validates");
+    let seq_picked = seq_engine
+        .decide(
+            &req,
+            &PoolFacts::default(),
+            &cands,
+            &Constraints::default(),
+            &mut scratch,
+        )
+        .pick()
+        .expect("a pick")
+        .targets
+        .first()
+        .expect("a target")
+        .position;
+    assert_ne!(
+        seq_picked, 2,
+        "cache-aware sequence warmup-slice skips externally busy thin worker"
+    );
+}
+
+#[test]
+fn warmup_slice_skips_load_reads_when_kv_and_backend_queue_are_off() {
+    let params = WarmupSliceParams {
+        share: Some(1.0),
+        divert_every: Some(1),
+        blocks: Some(8),
+        ..WarmupSliceParams::default()
+    };
+    let stage = WarmupSlice::new(&params, Gates::of(None, None, Some(16)));
+    let miss_pool = [sized(0, 0, 0, 64), sized(1, 0, 0, 64), sized(2, 0, 0, 0)];
+    let (miss_rows, miss_col) = (rows(&miss_pool), column(&miss_pool));
+    let miss_req = RequestFacts {
+        affinity: &miss_col,
+        ..facts(16)
+    };
+    LOAD_READS.set(0);
+    let mut out = [0.0; 3];
+    stage.score(&miss_req, &miss_rows, &[0, 1, 2], &mut out);
+    assert_eq!(out, [0.0, 0.0, 1.0]);
+    assert_eq!(LOAD_READS.get(), 0, "a miss reads no load with both off");
+
+    let hit_pool = [sized(0, 4, 12, 64), sized(1, 4, 0, 64), sized(2, 0, 0, 0)];
+    let (hit_rows, hit_col) = (rows(&hit_pool), column(&hit_pool));
+    let hit_req = RequestFacts {
+        affinity: &hit_col,
+        now_micros: 1_000,
+        ..facts(16)
+    };
+    stage.score(&hit_req, &hit_rows, &[0, 1, 2], &mut out);
+    assert_eq!(out, [0.0, 0.0, 1.0]);
+    assert_eq!(LOAD_READS.get(), 0, "a divert reads no load with both off");
+}
