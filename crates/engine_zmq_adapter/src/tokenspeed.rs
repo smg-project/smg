@@ -1029,13 +1029,23 @@ pub fn wire_tensor_tokenspeed(tensor: tokenspeed_proto::TensorData) -> Result<Wi
         }
         None => return Err("multimodal tensor carried no payload".to_string()),
     };
-    let shape: Vec<usize> = tensor.shape.iter().map(|&d| d as usize).collect();
+    let shape: Vec<usize> = tensor
+        .shape
+        .iter()
+        .map(|&d| {
+            usize::try_from(d)
+                .map_err(|_| "multimodal tensor shape dimension is out of range".to_string())
+        })
+        .collect::<Result<_, _>>()?;
     // The engine silently drops a malformed frame with no terminal frame back, so a byte-count
     // mismatch must fail here, where the client still gets an error.
     if let Some(width) = tensor_dtype_width(&tensor.dtype) {
         let numel =
             checked_numel(&shape).ok_or_else(|| "multimodal tensor shape overflows".to_string())?;
-        if numel * width != bytes.len() {
+        let expected = numel
+            .checked_mul(width)
+            .ok_or_else(|| "multimodal tensor byte size overflows".to_string())?;
+        if expected != bytes.len() {
             return Err(format!(
                 "multimodal tensor byte length {} does not match dtype {:?} shape {:?}",
                 bytes.len(),
@@ -3344,5 +3354,33 @@ pub(crate) mod tests {
                 words
             );
         }
+    }
+
+    #[test]
+    fn wire_tensor_rejects_byte_size_overflow() {
+        let tensor = tokenspeed_proto::TensorData {
+            shape: vec![u32::MAX, u32::MAX],
+            dtype: "int64".to_string(),
+            payload: Some(tokenspeed_proto::tensor_data::Payload::Inline(
+                vec![].into(),
+            )),
+        };
+
+        assert!(wire_tensor_tokenspeed(tensor).is_err());
+    }
+
+    #[test]
+    fn wire_tensor_accepts_a_valid_inline_tensor() {
+        let tensor = tokenspeed_proto::TensorData {
+            shape: vec![1],
+            dtype: "int64".to_string(),
+            payload: Some(tokenspeed_proto::tensor_data::Payload::Inline(
+                vec![0; 8].into(),
+            )),
+        };
+
+        let wire = wire_tensor_tokenspeed(tensor).expect("valid tensor");
+        assert_eq!(wire.shape, vec![1]);
+        assert_eq!(wire.data.as_raw_view().expect("inline data").len(), 8);
     }
 }
