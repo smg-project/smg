@@ -4256,6 +4256,129 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn grpc_multi_turn_pair_omits_last_token_block_and_streams_ruled_kv_events() {
+        let out = vec![201_u32, 202, 203, 204, 205, 206];
+        let (service, _stop) = MockScheduler::for_tests(
+            Config {
+                realistic: true,
+                engine: engine::EngineParams {
+                    block_size: 4,
+                    output_prefix: out.clone(),
+                    timing: engine::TimingModel::linear(),
+                    pass_time_scale: 0.001,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            65_144,
+        );
+        let mut kv_stream = service
+            .subscribe_kv_events(Request::new(common::SubscribeKvEventsRequest {
+                start_sequence_number: 0,
+                load_records_before_first_batch: false,
+                loads_only: false,
+                content_hashes_only: false,
+                publisher_incarnation: 0,
+            }))
+            .await
+            .expect("kv events")
+            .into_inner();
+
+        let run = |id: &'static str, ids: Vec<u32>, max_new: u32| {
+            let service = &service;
+            async move {
+                tokio::time::timeout(Duration::from_secs(20), async move {
+                    let mut req = generate_request(id, None, max_new);
+                    req.tokenized = Some(ts::TokenizedInput {
+                        input_ids: ids,
+                        ..Default::default()
+                    });
+                    let mut stream = service
+                        .generate(Request::new(req))
+                        .await
+                        .expect("accepted")
+                        .into_inner();
+                    let mut streamed = Vec::new();
+                    while let Some(frame) = stream.next().await {
+                        match frame.expect("frame").response {
+                            Some(ts::generate_response::Response::Chunk(chunk)) => {
+                                streamed.extend(chunk.token_ids);
+                            }
+                            Some(ts::generate_response::Response::Complete(complete)) => {
+                                assert_eq!(complete.output_ids, streamed);
+                                return (complete.cached_tokens, complete.output_ids);
+                            }
+                            _ => {}
+                        }
+                    }
+                    panic!("{id}: missing Complete");
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{id}: timed out after 20s"))
+            }
+        };
+
+        let p_bound: Vec<u32> = (10..16).collect();
+        let (c1, o1) = run("turn-1-bound", p_bound.clone(), 6).await;
+        assert_eq!((c1, o1.as_slice()), (0, out.as_slice()));
+        let t2_bound: Vec<u32> = p_bound
+            .iter()
+            .copied()
+            .chain(o1.iter().copied())
+            .chain([301, 302])
+            .collect();
+        let keys_bound = Engine::block_keys(&t2_bound, 4);
+        let (c2, _) = run("turn-2-bound", t2_bound, 1).await;
+        assert_eq!(c2, 8, "turn 2 misses turn 1's last-token block");
+
+        let p_short: Vec<u32> = (40..46).collect();
+        let (c1s, o1s) = run("turn-1-short", p_short.clone(), 5).await;
+        assert_eq!((c1s, o1s.as_slice()), (0, &out[..5]));
+        let t2_short: Vec<u32> = p_short
+            .iter()
+            .copied()
+            .chain(o1s.iter().copied())
+            .chain([501, 502])
+            .collect();
+        let keys_short = Engine::block_keys(&t2_short, 4);
+        let (c2s, _) = run("turn-2-short", t2_short, 1).await;
+        assert_eq!(c2s, 8, "one token short of boundary loses nothing");
+
+        let mut stores = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while stores.len() < 6 {
+            let batch = tokio::time::timeout_at(deadline, kv_stream.next())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "timed out waiting for 6 Stored events (got {})",
+                        stores.len()
+                    )
+                })
+                .expect("open")
+                .expect("ok");
+            for ev in batch.events {
+                if let Some(common::kv_cache_event::Data::Stored(s)) = ev.data {
+                    let hashes: Vec<u64> = s.blocks.iter().map(|b| b.block_hash as u64).collect();
+                    stores.push((s.parent_block_hash.map(|h| h as u64), hashes));
+                }
+            }
+        }
+        assert_eq!(
+            stores,
+            [
+                (None, vec![keys_bound[0]]),
+                (Some(keys_bound[0]), vec![keys_bound[1]]),
+                (Some(keys_bound[1]), vec![keys_bound[2]]),
+                (None, vec![keys_short[0]]),
+                (Some(keys_short[0]), vec![keys_short[1]]),
+                (Some(keys_short[1]), vec![keys_short[2]]),
+            ],
+            "both multi-turn chains emit their ruled Stored events and parents"
+        );
+    }
+
+    #[tokio::test]
     async fn one_subscription_carries_every_ranks_batches_with_their_ranks_records() {
         let (service, _stop) = scheduler_with_ranks(3, 65_104);
         let mut events = service
