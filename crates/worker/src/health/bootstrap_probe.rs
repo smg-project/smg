@@ -216,7 +216,7 @@ pub fn spawn_bootstrap_port_probe(worker: &dyn Worker) {
     if matches!(worker.worker_type(), WorkerType::Encode) {
         let handoff = encode_handoff(worker.metadata().spec.runtime_type);
         if handoff != Some(EncodeHandoff::Rendezvous) {
-            if let Some(port) = worker.bootstrap_port() {
+            if let Some(port) = worker.metadata().operator_bootstrap_port() {
                 info!(
                     worker = %worker.redacted_url(),
                     bootstrap_port = port,
@@ -233,6 +233,8 @@ pub fn spawn_bootstrap_port_probe(worker: &dyn Worker) {
                     .map_or("", |cap| cap.receive_endpoint.as_str());
                 let redacted = if raw.trim().is_empty() {
                     "<empty>".to_string()
+                } else if Endpoint::parse_unranked(raw).is_ok_and(|ep| ep.is_ipc()) {
+                    "<ipc address>".to_string()
                 } else {
                     Endpoint::redacted_str_unranked(raw)
                 };
@@ -565,6 +567,78 @@ mod tests {
         ));
         assert!(logs_contain("receive_endpoint has no port"));
         assert!(!logs_contain("s3cret-token"));
+
+        let broken_ipc = sglang_prepared_encode_worker(
+            "grpc://10.0.0.2:30010",
+            "encoder",
+            "ipc:///tmp/encoder.sock?token=ipc-s3cret",
+            None,
+        );
+        spawn_bootstrap_port_probe(&broken_ipc);
+        assert!(logs_contain("<ipc address>"));
+        assert!(logs_contain("receive_endpoint scheme is not http or https"));
+        assert!(!logs_contain("ipc-s3cret"));
+        assert!(!logs_contain("/tmp/encoder.sock"));
+    }
+
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn registration_probe_stays_quiet_when_encode_bootstrap_port_is_discovered_only() {
+        use std::collections::HashMap;
+
+        use crate::identity::metadata::DISAGGREGATION_BOOTSTRAP_PORT_LABEL;
+
+        let discovered_only = BasicWorkerBuilder::new("grpc://10.0.0.3:30010")
+            .worker_type(WorkerType::Encode)
+            .runtime_type(RuntimeType::Sglang)
+            .label(DISAGGREGATION_BOOTSTRAP_PORT_LABEL, "8998")
+            .discovered_labels(HashMap::from([(
+                DISAGGREGATION_BOOTSTRAP_PORT_LABEL.to_string(),
+                "8998".to_string(),
+            )]))
+            .build();
+        assert_eq!(discovered_only.bootstrap_port(), Some(8998));
+        assert_eq!(discovered_only.metadata().operator_bootstrap_port(), None);
+        spawn_bootstrap_port_probe(&discovered_only);
+        assert!(!logs_contain(
+            "Bootstrap port registered on a non-rendezvous encode worker is not used"
+        ));
+    }
+
+    #[tokio::test]
+    async fn registration_probe_dials_advertised_receive_endpoint_and_ignores_bootstrap_port() {
+        use tokio::net::TcpListener as AsyncTcpListener;
+
+        let receiver = AsyncTcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind receiver");
+        let receiver_port = receiver.local_addr().expect("receiver addr").port();
+        let unused_bootstrap = AsyncTcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind bootstrap");
+        let bootstrap_port = unused_bootstrap
+            .local_addr()
+            .expect("bootstrap addr")
+            .port();
+
+        let worker = sglang_prepared_encode_worker(
+            "grpc://127.0.0.1:30010",
+            "encoder",
+            &format!("http://127.0.0.1:{receiver_port}"),
+            Some(bootstrap_port),
+        );
+        spawn_bootstrap_port_probe(&worker);
+
+        let accepted = tokio::time::timeout(PROBE_TIMEOUT, receiver.accept())
+            .await
+            .expect("registration probe dials advertised receive_endpoint in time");
+        assert!(accepted.is_ok(), "receiver accepts probe connection");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), unused_bootstrap.accept())
+                .await
+                .is_err(),
+            "unused registered bootstrap_port must not be dialed"
+        );
     }
 
     #[tokio::test]
