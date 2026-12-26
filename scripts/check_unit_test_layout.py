@@ -4,11 +4,12 @@ In every package, each `.rs` file under `tests` is loaded by a target of the
 package: the library, a binary, a test program, a bench or an example, as the
 manifest names it or as cargo finds it by itself where the manifest leaves that
 on (see `targets_of`). A file that no target loads is built by nobody, and its
-cases run nowhere. A never-true cfg (`cfg(any())`, `cfg(false)`, or `not(test)`
-on a test-gated item) on a `mod` line or an `include!` that loads a test file,
-or at a test file's head, is a fault. Any other cfg loads its file, and a `mod`
-line each file that a `cfg_attr` names under a cfg that can hold, so a test
-file under a cfg that no CI job builds stays out of this check's reach. No macro
+cases run nowhere. A never-true cfg (`cfg(any())`, `cfg(false)`, a direct
+contradiction like `all(unix, not(unix))`, or `not(test)` on a test-gated item)
+on a `mod` line or an `include!` that loads a test file, or at a test file's
+head, is a fault. Any other cfg loads its file, and a `mod` line each file that
+a `cfg_attr` names under a cfg that can hold, so a test file under a cfg that no
+CI job builds stays out of this check's reach. No macro
 is expanded: a line that only an expansion writes is not read, and a line in a
 macro's input is, unless `macro_rules!` or `stringify!` quotes it. A file under
 `tests/unit` of a package that the unit rule binds is that rule's alone. The
@@ -37,8 +38,9 @@ folder, and no other package. In such a package:
   run nowhere.
 
 A gate is a test gate only where it cannot hold without `test`: the plain
-`cfg(test)`, or an `all` with such a member. An `any` with another member, or a
-`not`, gates product code too.
+`cfg(test)`, an `all` with such a member, or an equivalent predicate such as
+`any(false, test)` or `not(not(test))`. An `any` with a member that holds
+without `test`, or a `not` of `test`, gates product code too.
 
 A package in mid-move says so by a file `tests/unit/MOVING.md`. There the first
 rule is not asked: a test module that has not moved yet may stand under `src`,
@@ -55,6 +57,7 @@ standard output, and the exit code is 1 where there is one, or where a manifest
 does not parse.
 """
 
+import itertools
 import posixpath
 import re
 import sys
@@ -88,6 +91,13 @@ QUOTING = re.compile(r"\b(?:macro_rules\s*!\s*" + IDENT + r"|stringify\s*!)\s*[(
 PATH_ITEM = re.compile(rf'\s*{RAW_PREFIX}path\s*=\s*(?=r#*"|")')
 CFG_ATTR = re.compile(rf"\s*{RAW_PREFIX}cfg_attr\s*\(")
 CFG_ITEM = re.compile(rf"\s*{RAW_PREFIX}cfg\s*\(")
+CFG_CALL = re.compile(rf"({IDENT})\s*\(")
+CFG_KV = re.compile(rf'({IDENT})\s*=\s*(?=r#*"|")')
+CFG_IDENT = re.compile(rf"({IDENT})\Z")
+CONST_TRUE = ("const", True)
+CONST_FALSE = ("const", False)
+TEST_ATOM = ("test", None)
+_OPAQUE_COUNTER = itertools.count()
 # No leading `\b`, so a search scans for the word fast; `Source` checks where it starts.
 INCLUDE = re.compile(r'include\s*!\s*[({\[]\s*(?=r#*"|")')
 # The word of a `mod` line or an `include!`, as a text holds it even where a
@@ -124,8 +134,8 @@ ESCAPE = re.compile(r"\\(?:u\{([0-9A-Fa-f_]+)\}|x([0-9A-Fa-f]{2})|\n\s*|(.))", r
 ESCAPED = {"n": "\n", "r": "\r", "t": "\t", "0": "\0"}
 
 
-def string_at(text, at):
-    """The value of the string literal that begins at `at`, as the compiler
+def string_span(text, at):
+    """`(value, end)` of the string literal that begins at `at`, as the compiler
     reads it, or None where none begins and closes there. A raw string is read
     as written; in another, each escape stands for its character, and a
     backslash at a line's end drops the line feed and the white space after it."""
@@ -133,8 +143,9 @@ def string_at(text, at):
     if not found:
         return None
     if found.group(1) is not None:
-        stop = text.find('"' + found.group(1), found.end())
-        return None if stop < 0 else text[found.end() : stop]
+        close = '"' + found.group(1)
+        stop = text.find(close, found.end())
+        return None if stop < 0 else (text[found.end() : stop], stop + len(close))
     close = STRING_END.match(text, found.end())
     if not close:
         return None
@@ -145,7 +156,16 @@ def string_at(text, at):
             return chr(int((code or byte).replace("_", ""), 16))
         return "" if plain is None else ESCAPED.get(plain, plain)
 
-    return ESCAPE.sub(character, close.group()[:-1])
+    try:
+        return ESCAPE.sub(character, close.group()[:-1]), close.end()
+    except (ValueError, OverflowError):
+        return None
+
+
+def string_at(text, at):
+    """The value of the string literal that begins at `at`, or None."""
+    span = string_span(text, at)
+    return None if span is None else span[0]
 
 
 def blanked(text):
@@ -240,29 +260,127 @@ def members(code, start, end):
     return [(begin, stop) for begin, stop in out if code[begin:stop].strip()]
 
 
-def only_in_tests(predicate):
-    """Whether a cfg predicate cannot hold without `test`."""
-    if predicate == "test":
-        return True
-    for name in ("all", "any"):
-        if predicate.startswith(name + "(") and predicate.endswith(")"):
-            spans = members(predicate, len(name) + 1, len(predicate) - 1)
-            parts = [predicate[start:end] for start, end in spans]
-            if name == "all":
-                return any(only_in_tests(part) for part in parts)
-            return bool(parts) and all(only_in_tests(part) for part in parts)
+def parse_cfg(text, code):
+    """Parse one Rust cfg predicate from `(text, code)` (raw and blanked) into
+    a Boolean AST, normalizing `r#` on identifiers and operators while keeping
+    `r#true`/`r#false` as cfg atoms distinct from boolean literals."""
+    start = len(code) - len(code.lstrip())
+    end = len(code.rstrip())
+    if start >= end:
+        return ("var", ("?", next(_OPAQUE_COUNTER)))
+    raw_text, clean = text[start:end], code[start:end]
+    head = CFG_CALL.match(clean)
+    if head and clean.endswith(")") and closing(clean, head.end() - 1) == len(clean):
+        name = raw(head.group(1))
+        spans = members(clean, head.end(), len(clean) - 1)
+        if name == "not" and len(spans) == 1:
+            begin, stop = spans[0]
+            return ("not", parse_cfg(raw_text[begin:stop], clean[begin:stop]))
+        if name in ("all", "any"):
+            return (
+                name,
+                tuple(parse_cfg(raw_text[begin:stop], clean[begin:stop]) for begin, stop in spans),
+            )
+        return ("var", ("?", next(_OPAQUE_COUNTER)))
+    kv = CFG_KV.match(clean)
+    if kv:
+        ident = kv.group(1)
+        if ident not in ("true", "false"):
+            span = string_span(raw_text, kv.end())
+            if span is not None and not clean[span[1] :].strip():
+                return ("var", (raw(ident), span[0]))
+        return ("var", ("?", next(_OPAQUE_COUNTER)))
+    ident = CFG_IDENT.fullmatch(clean)
+    if ident:
+        word = ident.group(1)
+        if word in ("true", "false"):
+            return CONST_TRUE if word == "true" else CONST_FALSE
+        return ("var", (raw(word), None))
+    return ("var", ("?", next(_OPAQUE_COUNTER)))
+
+
+def simplify(expr, env=None):
+    """Fold constants, `env` bindings, double negations, nested `all`/`any`
+    lists, absorption, and direct `x` / `not(x)` pairs."""
+    kind, payload = expr
+    if kind == "const":
+        return expr
+    if kind == "var":
+        if env and payload in env:
+            return CONST_TRUE if env[payload] else CONST_FALSE
+        return expr
+    if kind == "not":
+        inner = simplify(payload, env)
+        if inner[0] == "const":
+            return CONST_FALSE if inner[1] else CONST_TRUE
+        return inner[1] if inner[0] == "not" else ("not", inner)
+    stop, keep = (CONST_FALSE, CONST_TRUE) if kind == "all" else (CONST_TRUE, CONST_FALSE)
+    parts, seen = [], set()
+    for item in payload:
+        part = simplify(item, env)
+        if part == stop:
+            return stop
+        if part == keep:
+            continue
+        for entry in part[1] if part[0] == kind else (part,):
+            neg = entry[1] if entry[0] == "not" else ("not", entry)
+            if neg in seen:
+                return stop
+            if entry not in seen:
+                seen.add(entry)
+                parts.append(entry)
+    if any(
+        part[0] == "not" and part[1][0] == kind and all(sub in seen for sub in part[1][1])
+        for part in parts
+    ):
+        return stop
+    other = "any" if kind == "all" else "all"
+    parts = [part for part in parts if not (part[0] == other and any(s in seen for s in part[1]))]
+    if not parts:
+        return keep
+    if len(parts) == 1:
+        return parts[0]
+    return (kind, tuple(sorted(parts, key=repr)))
+
+
+def attribute_body(attribute):
+    """`(text, code)` inside an attribute's `[...]` brackets."""
+    code = blanked(attribute)
+    start = code.index("[") + 1
+    return attribute[start:-1], code[start:-1]
+
+
+def only_in_tests(expr):
+    """Whether a parsed cfg predicate cannot hold without `test`."""
+    kind, payload = expr
+    if kind == "var":
+        return payload == TEST_ATOM
+    if kind == "not":
+        return payload[0] == "not" and only_in_tests(payload[1])
+    if kind == "all":
+        return any(only_in_tests(part) for part in payload)
+    if kind == "any":
+        return bool(payload) and all(only_in_tests(part) for part in payload)
     return False
 
 
 def gates_to_tests(attribute):
     """Whether an attribute (`#[...]` or `#![...]`) holds its item to test builds alone."""
-    code = blanked(attribute)
-    inner = code[code.index("[") + 1 : -1]
-    items = call_items(CFG_ITEM, inner)
+    inner_text, inner_code = attribute_body(attribute)
+    if "test" not in inner_code:
+        return False
+    items = call_items(CFG_ITEM, inner_code)
     if not items or len(items) != 1:
         return False
     start, stop = items[0]
-    return only_in_tests("".join(inner[start:stop].split()))
+    expr = parse_cfg(inner_text[start:stop], inner_code[start:stop])
+    if only_in_tests(expr):
+        return True
+    folded = simplify(expr)
+    return only_in_tests(folded) or (
+        simplify(folded, {TEST_ATOM: False}) == CONST_FALSE
+        and simplify(folded, {TEST_ATOM: True}) != CONST_FALSE
+    )
 
 
 def call_items(pattern, code):
@@ -272,58 +390,42 @@ def call_items(pattern, code):
     if not head:
         return None
     end = closing(code, head.end() - 1)
-    return None if code[end:].strip() else members(code, head.end(), end - 1)
-
-
-def cfg_value(predicate, in_test=False):
-    """The truth value of a cfg predicate that holds or fails in every build
-    (or in every `cfg(test)` build where `in_test` is true), or None where a
-    build decides it."""
-    if predicate == "false":
-        return False
-    if predicate == "true" or (in_test and predicate == "test"):
-        return True
-    if not (predicate.endswith(")") and closing(predicate, 3) == len(predicate)):
+    if end <= head.end() or code[end - 1] != ")" or code[end:].strip():
         return None
-    if predicate.startswith("not("):
-        spans = members(predicate, 4, len(predicate) - 1)
-        if len(spans) != 1:
-            return None
-        inner = cfg_value(predicate[spans[0][0] : spans[0][1]], in_test)
-        return None if inner is None else not inner
-    for name, stop, keep in (("all", False, True), ("any", True, False)):
-        if predicate.startswith(name + "("):
-            values = [
-                cfg_value(predicate[start:end], in_test)
-                for start, end in members(predicate, 4, len(predicate) - 1)
-            ]
-            if any(value is stop for value in values):
-                return stop
-            return keep if all(value is keep for value in values) else None
-    return None
+    return members(code, head.end(), end - 1)
 
 
-def never_holds_code(code, in_test=False):
-    """Whether an attribute's blanked content carries a cfg that can never hold."""
+def cfg_value(text, code, in_test=False):
+    """The truth value of a cfg predicate that folds to a constant in every
+    build (or in every `cfg(test)` build where `in_test` is true), or None."""
+    env = {TEST_ATOM: True} if in_test else None
+    folded = simplify(parse_cfg(text, code), env)
+    return folded[1] if folded[0] == "const" else None
+
+
+def never_holds_code(text, code, in_test=False):
+    """Whether an attribute's content carries a cfg that can never hold."""
     items = call_items(CFG_ITEM, code)
     if items is not None:
         if len(items) != 1:
             return False
         start, stop = items[0]
-        return cfg_value("".join(code[start:stop].split()), in_test) is False
+        return cfg_value(text[start:stop], code[start:stop], in_test) is False
     items = call_items(CFG_ATTR, code)
     if not items or len(items) < 2:
         return False
     start, stop = items[0]
-    if cfg_value("".join(code[start:stop].split()), in_test) is not True:
+    if cfg_value(text[start:stop], code[start:stop], in_test) is not True:
         return False
-    return any(never_holds_code(code[begin:finish], in_test) for begin, finish in items[1:])
+    return any(
+        never_holds_code(text[begin:finish], code[begin:finish], in_test)
+        for begin, finish in items[1:]
+    )
 
 
 def never_holds(attribute, in_test=False):
     """Whether an attribute (`#[...]` or `#![...]`) holds a cfg that can never hold."""
-    code = blanked(attribute)
-    return never_holds_code(code[code.index("[") + 1 : -1], in_test)
+    return never_holds_code(*attribute_body(attribute), in_test)
 
 
 def item_head(code, at):
@@ -383,11 +485,12 @@ def attribute_paths(text, code, in_test=False):
     if not items or len(items) < 2:
         return []
     start, stop = items[0]
-    value = cfg_value("".join(code[start:stop].split()), in_test)
+    value = cfg_value(text[start:stop], code[start:stop], in_test)
     if value is False:
         return []
     if value is None and any(
-        never_holds_code(code[begin:finish], in_test) for begin, finish in items[1:]
+        never_holds_code(text[begin:finish], code[begin:finish], in_test)
+        for begin, finish in items[1:]
     ):
         return []
     return [
@@ -403,7 +506,7 @@ def module_paths(attributes, in_test=False):
     return [
         found
         for attribute in attributes
-        for found in attribute_paths(attribute[2:-1], blanked(attribute)[2:-1], in_test)
+        for found in attribute_paths(*attribute_body(attribute), in_test)
     ]
 
 
