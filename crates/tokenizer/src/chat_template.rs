@@ -5500,13 +5500,33 @@ fn tag_final_message(message: &mut JsonValue, marker: &str) -> Result<()> {
 /// template trimmed the marker's trailing space. The text must end right
 /// there (whitespace aside), so the cut belongs to the final message;
 /// transformers only checks that the text appears somewhere in the prompt.
-fn cut_at_final_message(mut rendered: String, text: &str, marker: &str) -> Result<String> {
+fn cut_at_final_message(
+    mut rendered: String,
+    text: &str,
+    marker: &str,
+    marked: bool,
+) -> Result<String> {
     let tag_at = rendered
         .rfind(marker.trim_end())
         .filter(|&at| {
-            rendered[..at]
-                .trim_end_matches(python_isspace)
-                .ends_with(text.trim_matches(python_isspace))
+            let prefix = &rendered[..at];
+            if !marked {
+                let text = text.trim_matches(python_isspace);
+                return prefix.trim_end_matches(python_isspace).ends_with(text);
+            }
+            // A template or validated control span may bracket part of the final text
+            // with control marks. Compare visible characters while keeping marks intact.
+            let mut visible_prefix = prefix
+                .chars()
+                .rev()
+                .filter(|c| !matches!(*c, marks::START | marks::END))
+                .skip_while(|c| python_isspace(*c));
+            let visible_text = marks::strip(text);
+            visible_text
+                .trim_matches(python_isspace)
+                .chars()
+                .rev()
+                .all(|c| visible_prefix.next() == Some(c))
         })
         .ok_or_else(|| anyhow!("the final message does not appear in the rendered chat"))?;
     let cut = if rendered[tag_at..].starts_with(marker) {
@@ -5515,6 +5535,11 @@ fn cut_at_final_message(mut rendered: String, text: &str, marker: &str) -> Resul
         rendered[..tag_at].trim_end_matches(python_isspace).len()
     };
     rendered.truncate(cut);
+    if marked && !marks::are_balanced(&rendered) {
+        return Err(anyhow!(
+            "marked continuation produced unbalanced control marks"
+        ));
+    }
     Ok(rendered)
 }
 
@@ -5538,10 +5563,18 @@ fn render_continuing_final_message(
     messages: &[JsonValue],
     params: ChatTemplateParams,
     output_len: &RenderedLength,
+    marked: bool,
+    force_fallback: bool,
 ) -> Result<(String, bool)> {
-    continue_final_message(messages, params, |messages, params| {
-        render_messages(env, messages.iter(), params, output_len).map(|(text, _)| text)
-    })
+    continue_final_message(
+        messages,
+        params,
+        marked,
+        force_fallback,
+        |messages, params| {
+            render_messages(env, messages.iter(), params, output_len).map(|(text, _)| text)
+        },
+    )
 }
 
 /// Continue a message with the same marker, cut and fallback rules for both
@@ -5549,6 +5582,8 @@ fn render_continuing_final_message(
 pub(crate) fn continue_final_message(
     messages: &[JsonValue],
     params: ChatTemplateParams,
+    marked: bool,
+    force_fallback: bool,
     render: impl Fn(&[JsonValue], ChatTemplateParams) -> Result<String>,
 ) -> Result<(String, bool)> {
     if params.add_generation_prompt {
@@ -5559,24 +5594,28 @@ pub(crate) fn continue_final_message(
     let Some((last, head)) = messages.split_last() else {
         return Err(anyhow!("no final message to continue"));
     };
-    let marker = continuation_marker(messages, &params);
-    let continued = (|| {
-        let text =
-            final_text(last).ok_or_else(|| anyhow!("the final message has no text to continue"))?;
-        let mut tagged = last.clone();
-        tag_final_message(&mut tagged, &marker)?;
-        let params = ChatTemplateParams {
-            continue_final_message: false,
-            ..params
-        };
-        let mut tagged_messages = head.to_vec();
-        tagged_messages.push(tagged);
-        let rendered = render(&tagged_messages, params)?;
-        cut_at_final_message(rendered, text, &marker)
-    })();
-    let reason = match continued {
-        Ok(prompt) => return Ok((prompt, true)),
-        Err(reason) => reason,
+    let reason = if force_fallback {
+        anyhow!("final message requires continuation fallback")
+    } else {
+        let marker = continuation_marker(messages, &params);
+        let continued = (|| {
+            let text = final_text(last)
+                .ok_or_else(|| anyhow!("the final message has no text to continue"))?;
+            let mut tagged = last.clone();
+            tag_final_message(&mut tagged, &marker)?;
+            let params = ChatTemplateParams {
+                continue_final_message: false,
+                ..params
+            };
+            let mut tagged_messages = head.to_vec();
+            tagged_messages.push(tagged);
+            let rendered = render(&tagged_messages, params)?;
+            cut_at_final_message(rendered, text, &marker, marked)
+        })();
+        match continued {
+            Ok(prompt) => return Ok((prompt, true)),
+            Err(reason) => reason,
+        }
     };
     if last
         .get("reasoning_content")
@@ -5620,10 +5659,19 @@ fn render_chat_template(
     messages: Cow<'_, [serde_json::Value]>,
     params: ChatTemplateParams,
     output_len: &RenderedLength,
+    marked: bool,
     wide: WideOwnedMessage,
+    force_continuation_fallback: bool,
 ) -> Result<(String, bool)> {
     if params.continue_final_message {
-        return render_continuing_final_message(env, &messages, params, output_len);
+        return render_continuing_final_message(
+            env,
+            &messages,
+            params,
+            output_len,
+            marked,
+            force_continuation_fallback,
+        );
     }
     match messages {
         Cow::Borrowed(messages) => render_messages(env, messages.iter(), params, output_len),
@@ -6346,7 +6394,9 @@ impl ChatTemplateProcessor {
             Cow::Borrowed(messages),
             params,
             &self.output_len,
+            false,
             WideOwnedMessage::Lazy,
+            false,
         )
         .map(|(prompt, _)| prompt)
     }
@@ -6578,6 +6628,8 @@ pub struct ChatTemplateState {
     /// The templates are compiled with their control spellings marked (see
     /// [`Self::mark_controls`]).
     marked: bool,
+    /// This template uses the Flash output literals and legacy reasoning split.
+    glm_flash_marked: bool,
     /// Every name the default template reads (see [`Self::reads`]); `None`
     /// where the template did not parse, the names being unknown.
     names_read: Option<HashSet<String>>,
@@ -6646,6 +6698,7 @@ impl ChatTemplateState {
             output_len: RenderedLength::default(),
             processor: None,
             marked: false,
+            glm_flash_marked: false,
             names_read,
             writes_built_constants,
             original_source,
@@ -6864,6 +6917,7 @@ impl ChatTemplateState {
             output_len: RenderedLength::default(),
             processor: None,
             marked: false,
+            glm_flash_marked: false,
             names_read: None,
             writes_built_constants: false,
             original_source: None,
@@ -6924,9 +6978,26 @@ impl ChatTemplateState {
         params: ChatTemplateParams,
         wide: WideOwnedMessage,
     ) -> Result<(String, bool)> {
+        self.apply_messages_with_continuation_fallback(messages, params, wide, false)
+    }
+
+    /// [`Self::apply_messages`] with `force_continuation_fallback` skipping the
+    /// tentative continuation cut when the caller already rejected it as lossy.
+    pub(crate) fn apply_messages_with_continuation_fallback(
+        &self,
+        messages: Cow<'_, [serde_json::Value]>,
+        params: ChatTemplateParams,
+        wide: WideOwnedMessage,
+        force_continuation_fallback: bool,
+    ) -> Result<(String, bool)> {
         let switch = self.kwargs_switch(params.template_kwargs);
-        self.template_for(&params)
-            .render_with_continuation(messages, params, switch, wide)
+        self.template_for(&params).render_with_continuation(
+            messages,
+            params,
+            switch,
+            wide,
+            force_continuation_fallback,
+        )
     }
 
     /// The template a request renders through (see
@@ -6996,6 +7067,7 @@ impl ChatTemplateState {
         params: ChatTemplateParams,
         switch: Option<bool>,
         mut wide: WideOwnedMessage,
+        force_continuation_fallback: bool,
     ) -> Result<(String, bool)> {
         // A render call carries no template of its own, so the words name
         // what holds for every caller: the model has none, and only its
@@ -7106,11 +7178,27 @@ impl ChatTemplateState {
                     thinking: None,
                     ..params
                 };
-                return render_chat_template(env, messages, params, &self.output_len, wide);
+                return render_chat_template(
+                    env,
+                    messages,
+                    params,
+                    &self.output_len,
+                    self.marked,
+                    wide,
+                    force_continuation_fallback,
+                );
             }
         }
 
-        render_chat_template(env, messages, params, &self.output_len, wide)
+        render_chat_template(
+            env,
+            messages,
+            params,
+            &self.output_len,
+            self.marked,
+            wide,
+            force_continuation_fallback,
+        )
     }
 
     /// Returns the unlowered source when `emit_split` rewrote `env`, so every post-load analysis
@@ -7131,7 +7219,18 @@ impl ChatTemplateState {
     /// than in its output would compare against the marked spelling; the
     /// templates of such a family write their spellings only.
     pub(crate) fn mark_controls(&mut self, controls: &AddedTokens) -> Result<()> {
-        if let Some(env) = &self.env {
+        self.mark_structural_controls(controls, false)
+    }
+
+    /// Mixed checkpoints may select Flash for just one of the two tool modes.
+    pub(crate) fn mark_structural_controls(
+        &mut self,
+        controls: &AddedTokens,
+        flash: bool,
+    ) -> Result<()> {
+        if flash && self.is_glm_flash()? {
+            self.mark_flash_literals(controls, &mut Vec::new())?;
+        } else if let Some(env) = &self.env {
             let tmpl = env.get_template("chat")?;
             let source = self.source_of(&tmpl).to_owned();
             if let Cow::Owned(marked) = marks::mark_controls(&source, controls) {
@@ -7144,8 +7243,121 @@ impl ChatTemplateState {
             .into_iter()
             .flatten()
         {
-            nested.mark_controls(controls)?;
+            nested.mark_structural_controls(controls, flash)?;
         }
+        Ok(())
+    }
+
+    /// Whether the selected template needs the Flash continuation rules.
+    pub(crate) fn glm_flash_marked(&self, params: &ChatTemplateParams) -> bool {
+        self.template_for(params).glm_flash_marked
+    }
+
+    /// Match the original template before compiling the marked copy.
+    fn is_glm_flash(&self) -> Result<bool> {
+        use crate::encoders::glm53;
+        let Some(env) = &self.env else {
+            return Ok(false);
+        };
+        let template = env.get_template("chat")?;
+        Ok(glm53::Template::detect(self.source_of(&template)) == Some(glm53::Template::Flash))
+    }
+
+    /// Only an all-Flash checkpoint shares the same retained vocabulary across templates.
+    pub(crate) fn mark_glm_flash_outputs(
+        &mut self,
+        controls: &AddedTokens,
+        special_tokens: &SpecialTokens,
+    ) -> Result<Option<Vec<String>>> {
+        use crate::encoders::glm53;
+        for state in [
+            Some(&*self),
+            self.tool_use.as_deref(),
+            self.processor.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !state.is_glm_flash()? {
+                return Ok(None);
+            }
+        }
+        let mut written = Vec::new();
+        self.mark_flash_literals(controls, &mut written)?;
+        for secondary in [&mut self.tool_use, &mut self.processor]
+            .into_iter()
+            .flatten()
+        {
+            secondary.mark_flash_literals(controls, &mut written)?;
+        }
+        let named = [
+            &special_tokens.bos_token,
+            &special_tokens.eos_token,
+            &special_tokens.unk_token,
+            &special_tokens.pad_token,
+        ];
+        for spelling in glm53::FLASH_CONTROL_SPELLINGS
+            .iter()
+            .copied()
+            .chain(named.into_iter().flatten().map(String::as_str))
+            .filter(|spelling| !spelling.is_empty())
+        {
+            if !written.iter().any(|s| s == spelling) {
+                written.push(spelling.to_owned());
+            }
+        }
+        Ok(Some(written))
+    }
+
+    /// Flash compares unmarked delimiters in statements. Mark only output data
+    /// and the decoded strings in print expressions, then quote those strings again.
+    fn mark_flash_literals(
+        &mut self,
+        controls: &AddedTokens,
+        written: &mut Vec<String>,
+    ) -> Result<()> {
+        if let Some(env) = &self.env {
+            let template = env.get_template("chat")?;
+            let source = self.source_of(&template);
+            let mut marked = String::with_capacity(source.len());
+            let mut cursor = 0;
+            let mut printing = false;
+            for item in tokenize(source, false, SyntaxConfig, WhitespaceConfig::default()) {
+                let (token, span) = item?;
+                match token {
+                    Token::VariableStart => printing = true,
+                    Token::VariableEnd => printing = false,
+                    _ => {}
+                }
+                let slice = match &token {
+                    Token::TemplateData(data) => *data,
+                    Token::Str(s) if printing => *s,
+                    Token::String(s) if printing => s.as_ref(),
+                    _ => continue,
+                };
+                let Cow::Owned(literal) = marks::mark_controls(slice, controls) else {
+                    continue;
+                };
+                for range in controls.ranges(slice) {
+                    let spelling = &slice[range];
+                    if !written.iter().any(|s| s == spelling) {
+                        written.push(spelling.to_owned());
+                    }
+                }
+                marked.push_str(&source[cursor..span.start_offset as usize]);
+                if printing {
+                    marked.push_str(&serde_json::to_string(&literal)?);
+                } else {
+                    marked.push_str(&literal);
+                }
+                cursor = span.end_offset as usize;
+            }
+            marked.push_str(&source[cursor..]);
+            self.env = Some(build_environment(marked)?);
+            self.original_source = None;
+        }
+        self.marked = true;
+        self.glm_flash_marked = true;
         Ok(())
     }
 
@@ -7318,6 +7530,7 @@ impl ChatTemplateState {
             output_len: RenderedLength::default(),
             processor: None,
             marked: false,
+            glm_flash_marked: false,
             names_read: None,
             writes_built_constants: false,
             original_source: None,
@@ -7699,6 +7912,7 @@ impl ChatTemplateState {
         self.tool_use = None;
         self.processor = None;
         self.marked = false;
+        self.glm_flash_marked = false;
         self.settle_by_behaviour(boolean_toggle);
         Ok(())
     }

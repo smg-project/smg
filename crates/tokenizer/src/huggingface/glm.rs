@@ -13,6 +13,7 @@ use crate::{
         render_instant, ChatTemplateContentFormat, ChatTemplateParams, ChatTemplateState,
     },
     encoders::glm53,
+    native::AddedTokens,
     traits::{MediaHandling, SpecialTokens, ToolCallArgumentsPolicies, ToolCallArgumentsPolicy},
 };
 
@@ -61,6 +62,23 @@ impl Checkpoint {
         let with_tools = template
             .with_template_source_for_tools(true, |src| self.renderer_for_source(src))??;
         (no_tools == with_tools).then_some(no_tools)
+    }
+
+    /// Marks control spellings written by the official GLM Flash template so
+    /// literal markers in request text encode as plain text tokens.
+    pub(super) fn mark_outputs<'a>(
+        checkpoint: Option<&Self>,
+        added: impl FnOnce() -> Option<&'a AddedTokens>,
+        template: &mut ChatTemplateState,
+        special_tokens: &SpecialTokens,
+    ) -> anyhow::Result<Option<Vec<String>>> {
+        if !matches!(checkpoint, Some(Self::Flash)) {
+            return Ok(None);
+        }
+        added()
+            .map(|added| template.mark_glm_flash_outputs(added, special_tokens))
+            .transpose()
+            .map(Option::flatten)
     }
 
     /// Resolve historical tool-call argument fallback independently for
@@ -224,7 +242,7 @@ mod tests {
     use crate::{traits::Tokenizer, CacheConfig, CachedTokenizer, HuggingFaceTokenizer};
 
     const TEMPLATE: &str = include_str!("../../tests/fixtures/glm53/chat_template.jinja");
-    const FLASH: &str = include_str!("../../tests/fixtures/glm53/chat_template_flash.jinja");
+    const FLASH: &str = glm53::FLASH_TEMPLATE;
 
     /// Load a minimal tokenizer with checkpoint metadata and the reference template.
     fn tokenizer(config: serde_json::Value) -> HuggingFaceTokenizer {
@@ -257,6 +275,1063 @@ mod tests {
 
     fn tokenizer_with_template(config: serde_json::Value, source: &str) -> HuggingFaceTokenizer {
         tokenizer_with_file(config, "chat_template.jinja", source)
+    }
+
+    fn added_entry(content: &str, special: bool, normalized: bool) -> serde_json::Value {
+        serde_json::json!({
+            "content": content, "single_word": false, "lstrip": false,
+            "rstrip": false, "normalized": normalized, "special": special,
+        })
+    }
+
+    fn glm_flash_tokenizer_json(extra_added: &[serde_json::Value]) -> serde_json::Value {
+        let mut vocab = serde_json::Map::new();
+        vocab.insert("[UNK]".into(), serde_json::json!(0));
+        let mut next_id = 1u32;
+        for ch in (' '..='~').chain(['\n']) {
+            vocab.insert(ch.to_string(), serde_json::json!(next_id));
+            next_id += 1;
+        }
+        let special_tokens = "[gMASK] <sop> <|system|> <|user|> <|assistant|> <|observation|> <|begin_of_image|> <|image|> <|end_of_image|> <|code_middle|>";
+        let non_special_tokens = "<think> </think> <tools> </tools> <tool_call> </tool_call> <arg_key> </arg_key> <arg_value> </arg_value> <tool_response> </tool_response> <|begin_of_box|>";
+        let added_tokens: Vec<_> = special_tokens
+            .split_whitespace()
+            .map(|c| added_entry(c, true, false))
+            .chain(
+                non_special_tokens
+                    .split_whitespace()
+                    .map(|c| added_entry(c, false, false)),
+            )
+            .chain(extra_added.iter().cloned())
+            .enumerate()
+            .map(|(i, mut entry)| {
+                entry["id"] = serde_json::json!(next_id + i as u32);
+                entry
+            })
+            .collect();
+        serde_json::json!({
+            "version": "1.0",
+            "added_tokens": added_tokens,
+            "model": {"type": "BPE", "unk_token": "[UNK]", "vocab": vocab, "merges": []},
+        })
+    }
+
+    #[derive(Default)]
+    struct FlashFixture<'a> {
+        source: Option<&'a str>,
+        extra_added: &'a [serde_json::Value],
+        tokenizer_config: Option<serde_json::Value>,
+        processor_template: Option<&'a str>,
+        config: Option<&'a str>,
+        tekken: bool,
+    }
+
+    fn flash_tokenizer_with(f: FlashFixture<'_>) -> HuggingFaceTokenizer {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tokenizer.json");
+        std::fs::write(&path, glm_flash_tokenizer_json(f.extra_added).to_string()).unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            f.config.unwrap_or(r#"{"model_type":"glm5_next","architectures":["Glm5NextForConditionalGeneration"]}"#),
+        )
+        .unwrap();
+        if let Some(source) = f.source {
+            std::fs::write(dir.path().join("chat_template.jinja"), source).unwrap();
+        }
+        if let Some(cfg) = f.tokenizer_config {
+            std::fs::write(dir.path().join("tokenizer_config.json"), cfg.to_string()).unwrap();
+        }
+        if let Some(proc_tpl) = f.processor_template {
+            let body = serde_json::json!({"chat_template": proc_tpl}).to_string();
+            std::fs::write(dir.path().join("chat_template.json"), body).unwrap();
+        }
+        if f.tekken {
+            std::fs::write(dir.path().join("tekken.json"), "{}").unwrap();
+        }
+        HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap()
+    }
+
+    fn flash_tokenizer(extra_added: &[serde_json::Value]) -> HuggingFaceTokenizer {
+        flash_tokenizer_with(FlashFixture {
+            source: Some(FLASH),
+            extra_added,
+            ..Default::default()
+        })
+    }
+
+    fn encode_output_ids(
+        tok: &HuggingFaceTokenizer,
+        output: crate::traits::ChatTemplateOutput,
+    ) -> Vec<u32> {
+        use crate::{traits::PromptEncoding, Encoder};
+        match output.encoding {
+            PromptEncoding::FromText => tok.encode(&output.text, false).unwrap(),
+            PromptEncoding::Deferred(job) => job.run().unwrap(),
+        }
+        .into_token_ids()
+    }
+
+    fn find_spans(
+        message: usize,
+        content: &str,
+        needles: &[&str],
+    ) -> Vec<crate::traits::ControlSpan> {
+        let mut cursor = 0;
+        needles
+            .iter()
+            .map(|needle| {
+                let start = cursor + content[cursor..].find(needle).unwrap();
+                cursor = start + needle.len();
+                crate::traits::ControlSpan {
+                    message,
+                    range: start..cursor,
+                }
+            })
+            .collect()
+    }
+
+    fn assert_token_counts(
+        tok: &HuggingFaceTokenizer,
+        ids: &[u32],
+        expected: &[(&str, usize)],
+        ctx: &str,
+    ) {
+        for &(spelling, count) in expected {
+            let id = tok.token_to_id(spelling).unwrap();
+            assert_eq!(
+                ids.iter().filter(|&&x| x == id).count(),
+                count,
+                "expected {count} id(s) for {spelling} ({ctx})"
+            );
+        }
+    }
+
+    struct ParityResult {
+        text: String,
+        continued: bool,
+        generation_prompt: bool,
+        deferred: bool,
+        ids: Vec<u32>,
+    }
+
+    impl ParityResult {
+        fn assert_counts(&self, tok: &HuggingFaceTokenizer, expected: &[(&str, usize)], ctx: &str) {
+            assert_token_counts(tok, &self.ids, expected, ctx);
+        }
+    }
+
+    fn assert_parity_with(
+        tok: &HuggingFaceTokenizer,
+        messages: &[serde_json::Value],
+        params: ChatTemplateParams<'_>,
+        prefix: Option<&str>,
+        spans: &[crate::traits::ControlSpan],
+        ctx: &str,
+    ) -> ParityResult {
+        use crate::traits::PromptEncoding;
+        let jinja_kwargs = std::collections::HashMap::from([(
+            "add_generation_prompt".to_string(),
+            serde_json::json!(params.add_generation_prompt),
+        )]);
+        let run = |template_kwargs| {
+            let p = ChatTemplateParams {
+                template_kwargs,
+                ..params
+            };
+            let out = if spans.is_empty() {
+                tok.apply_chat_template_with_encoding(messages, p, prefix)
+                    .unwrap()
+            } else {
+                tok.apply_chat_template_with_encoding_and_controls(
+                    messages.to_vec(),
+                    p,
+                    prefix,
+                    spans,
+                )
+                .unwrap()
+            };
+            let deferred = matches!(out.encoding, PromptEncoding::Deferred(_));
+            let (text, continued, generation_prompt) = (
+                out.text.clone(),
+                out.continued_final_message,
+                out.generation_prompt,
+            );
+            ParityResult {
+                text,
+                continued,
+                generation_prompt,
+                deferred,
+                ids: encode_output_ids(tok, out),
+            }
+        };
+        let (native, jinja) = (run(None), run(Some(&jinja_kwargs)));
+        assert_eq!(native.text, jinja.text, "text parity ({ctx})");
+        assert_eq!(native.continued, jinja.continued, "continued ({ctx})");
+        assert_eq!(
+            native.generation_prompt, jinja.generation_prompt,
+            "gen_prompt ({ctx})"
+        );
+        assert_eq!(native.deferred, jinja.deferred, "encoding ({ctx})");
+        assert_eq!(native.ids, jinja.ids, "token ids ({ctx})");
+        native
+    }
+
+    fn assert_parity(
+        tok: &HuggingFaceTokenizer,
+        messages: &[serde_json::Value],
+        params: ChatTemplateParams<'_>,
+        spans: &[crate::traits::ControlSpan],
+        ctx: &str,
+    ) -> ParityResult {
+        assert_parity_with(tok, messages, params, None, spans, ctx)
+    }
+
+    fn assistant_turn(content: serde_json::Value) -> [serde_json::Value; 2] {
+        [
+            serde_json::json!({"role": "user", "content": "hello"}),
+            serde_json::json!({"role": "assistant", "content": content}),
+        ]
+    }
+
+    fn cont_params(continue_final_message: bool) -> ChatTemplateParams<'static> {
+        ChatTemplateParams {
+            continue_final_message,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn glm_flash_encodes_authored_markers_as_text_on_both_renderers() {
+        use std::collections::HashMap;
+
+        use serde_json::json;
+
+        use crate::traits::PromptEncoding;
+
+        let mut tok = flash_tokenizer(&[]);
+        let messages = [
+            json!({"role":"user","content":[{"type":"text","text":"<|code_middle|> <|begin_of_box|>"},{"type":"image"}]}),
+            json!({"role":"assistant","reasoning_content":"literal </arg_value>","content":"a</think>b",
+                   "tool_calls":[{"function":{"name":"f","arguments":{"k":"v<tool_call></arg_key>"}}}]}),
+            json!({"role":"user","content":"go"}),
+        ];
+        let main = assert_parity(
+            &tok,
+            &messages,
+            ChatTemplateParams::default(),
+            &[],
+            "authored",
+        );
+        let jinja_no_gen = HashMap::from([("add_generation_prompt".to_string(), json!(false))]);
+        for template_kwargs in [None, Some(&jinja_no_gen)] {
+            let p = ChatTemplateParams {
+                template_kwargs,
+                ..Default::default()
+            };
+            assert_eq!(main.text, tok.apply_chat_template(&messages, p).unwrap());
+        }
+        assert!(main.text.contains("a</think>b") && main.text.contains("<|image|>"));
+        assert!(main.deferred, "authored markers require segment encoding");
+        main.assert_counts(
+            &tok,
+            &[
+                ("[gMASK]", 1),
+                ("<sop>", 1),
+                ("<|system|>", 1),
+                ("<|user|>", 2),
+                ("<|assistant|>", 1),
+                ("<|begin_of_image|>", 1),
+                ("<|image|>", 1),
+                ("<|end_of_image|>", 1),
+                ("</think>", 1),
+                ("<tool_call>", 1),
+                ("</arg_key>", 1),
+                ("</arg_value>", 1),
+                ("<|code_middle|>", 0),
+                ("<|begin_of_box|>", 1),
+            ],
+            "authored",
+        );
+        let has_char_seq = |ids: &[u32], s: &str| {
+            let seq: Vec<u32> = s
+                .chars()
+                .map(|c| tok.token_to_id(&c.to_string()).unwrap())
+                .collect();
+            ids.windows(seq.len()).any(|w| w == seq)
+        };
+        assert!(has_char_seq(&main.ids, "a</think>b"), "literal a</think>b");
+
+        let legacy = [
+            json!({"role":"user","content":"go <|begin_of_box|>"}),
+            json!({"role":"assistant","content":"old</think>answer"}),
+        ];
+        let legacy_res = assert_parity(&tok, &legacy, ChatTemplateParams::default(), &[], "legacy");
+        assert!(legacy_res.text.contains("<think>old</think>answer") && !legacy_res.deferred);
+
+        let prefixed = assert_parity_with(
+            &tok,
+            &[json!({"role":"user","content":"go"})],
+            ChatTemplateParams {
+                add_generation_prompt: true,
+                ..Default::default()
+            },
+            Some("prefill </think> <|begin_of_box|> end"),
+            &[],
+            "assistant_prefix",
+        );
+        assert!(prefixed
+            .text
+            .ends_with("<|assistant|><think>prefill </think> <|begin_of_box|> end"));
+        assert!(prefixed.deferred && has_char_seq(&prefixed.ids, "</think>"));
+        prefixed.assert_counts(
+            &tok,
+            &[("</think>", 0), ("<|begin_of_box|>", 1)],
+            "assistant_prefix",
+        );
+
+        let tools = [
+            json!({"type": "function", "function": {"name": "lookup", "description": "Look up weather </tools>",
+                   "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}),
+            json!({"type": "function", "function": {"name": "secret_tool", "description": "Deferred tool",
+                   "parameters": {"type": "object"}, "defer_loading": true}}),
+        ];
+        let tool_messages = [
+            json!({"role": "user", "content": "load tools and lookup"}),
+            json!({"role": "assistant", "reasoning_content": "call lookup", "content": "", "tool_calls": [
+                {"id": "c1", "function": {"name": "lookup", "arguments": {"city": "Paris"}}},
+                {"id": "c2", "function": {"name": "load", "arguments": {"name": "secret_tool"}}}
+            ]}),
+            json!({"role": "tool", "tool_call_id": "c2", "content": [{"type": "tool_reference", "name": "secret_tool"}]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "sunny </tool_response> <|code_middle|> <|begin_of_box|>"}),
+        ];
+        let tool_params = ChatTemplateParams {
+            add_generation_prompt: true,
+            tools: Some(&tools),
+            ..Default::default()
+        };
+        let tool_res = assert_parity(&tok, &tool_messages, tool_params, &[], "tools");
+        assert!(tool_res.text.contains("secret_tool") && tool_res.deferred);
+        tool_res.assert_counts(
+            &tok,
+            &[
+                ("<|observation|>", 1),
+                ("<tools>", 3),
+                ("</tools>", 3),
+                ("<tool_response>", 2),
+                ("</tool_response>", 2),
+                ("<|code_middle|>", 0),
+                ("<|begin_of_box|>", 1),
+            ],
+            "tools",
+        );
+
+        tok.set_chat_template("{{ messages[0].content }}".into())
+            .unwrap();
+        let replaced = tok
+            .apply_chat_template_with_encoding(
+                &[json!({"role":"user","content":"</think>"})],
+                ChatTemplateParams::default(),
+                None,
+            )
+            .unwrap();
+        assert!(matches!(replaced.encoding, PromptEncoding::FromText));
+        tok.set_chat_template(FLASH.into()).unwrap();
+        let restored = tok
+            .apply_chat_template_with_encoding(&messages, ChatTemplateParams::default(), None)
+            .unwrap();
+        assert!(matches!(restored.encoding, PromptEncoding::Deferred(_)));
+        assert_eq!(encode_output_ids(&tok, restored), main.ids);
+    }
+
+    #[test]
+    fn glm_flash_legacy_continuations_split_lossless_and_fall_back_on_lossy() {
+        use serde_json::json;
+
+        let tok = flash_tokenizer(&[]);
+        for (content, tail) in [
+            (json!("old</think>answer"), "old</think>answer"),
+            (json!("old</think> answer"), "old</think>answer"),
+            (json!("old</think>\n\nanswer"), "old</think>answer"),
+            (json!("<think>old</think>answer"), "old</think>answer"),
+            (json!("<think>old</think>\n\nanswer"), "old</think>answer"),
+            (json!("old</think> "), "old</think>"),
+            (json!("old</think>"), "old</think>"),
+            (
+                json!("old</think>say <tool_call>"),
+                "old</think>say <tool_call>",
+            ),
+            (
+                json!("old</think>\n\nsay <tool_call>"),
+                "old</think>say <tool_call>",
+            ),
+            (
+                json!([{"type": "text", "text": "old</think>\n\nanswer"}]),
+                "old</think>answer",
+            ),
+            (json!("\n<think>r</think>\n\nanswer"), "r</think>answer"),
+        ] {
+            let label = format!("lossless {content}");
+            let res = assert_parity(
+                &tok,
+                &assistant_turn(content),
+                cont_params(true),
+                &[],
+                &label,
+            );
+            assert!(res.continued && !res.generation_prompt, "{label}");
+            assert!(
+                res.text.ends_with(&format!("<|assistant|><think>{tail}")),
+                "got: {}",
+                res.text
+            );
+            res.assert_counts(
+                &tok,
+                &[("<think>", 1), ("</think>", 1), ("<tool_call>", 0)],
+                &label,
+            );
+        }
+
+        for (label, content, trailing_dev, expected) in [
+            (
+                "multi-close",
+                json!("old</think>keep</think>end"),
+                false,
+                "old</think>keep</think>end",
+            ),
+            (
+                "prefix-before-open",
+                json!("prefix<think>old</think>end"),
+                false,
+                "prefix<think>old</think>end",
+            ),
+            (
+                "trailing-dev-reordered",
+                json!("old</think>keep</think>end"),
+                true,
+                "old</think>keep</think>end",
+            ),
+            (
+                "trailing-dev-bare-parts",
+                json!(["old</think>keep</think>end"]),
+                true,
+                "old</think>keep</think>end",
+            ),
+            (
+                "mixed-parts-header-prefix",
+                json!([{"type": "text", "text": "<|assistant|>"}, "<think>r</think>a"]),
+                false,
+                "<|assistant|><think>r</think>a",
+            ),
+        ] {
+            let mut msgs = assistant_turn(content).to_vec();
+            if trailing_dev {
+                msgs.push(json!({"role": "developer", "content": "note"}));
+            }
+            let res = assert_parity(&tok, &msgs, cont_params(true), &[], label);
+            assert!(!res.continued, "lossy split must fall back ({label})");
+            assert!(
+                res.text
+                    .ends_with(&format!("<|assistant|><think>{expected}")),
+                "got: {}",
+                res.text
+            );
+            res.assert_counts(&tok, &[("<think>", 1), ("</think>", 0)], label);
+        }
+    }
+
+    #[test]
+    fn glm_flash_trusted_control_spans_preserve_structural_ids_across_splits_and_fallbacks() {
+        use serde_json::json;
+
+        let check_span = |tok: &HuggingFaceTokenizer,
+                          content: &str,
+                          needles: &[&str],
+                          cont: bool,
+                          expect_cont: bool,
+                          tail: &str,
+                          counts: &[(&str, usize)]| {
+            let label = format!("{content:?} cont={cont}");
+            let spans = find_spans(1, content, needles);
+            let res = assert_parity(
+                tok,
+                &assistant_turn(json!(content)),
+                cont_params(cont),
+                &spans,
+                &label,
+            );
+            assert_eq!(res.continued, expect_cont, "continued ({label})");
+            assert_eq!(
+                res.generation_prompt,
+                cont && !expect_cont,
+                "gen_prompt ({label})"
+            );
+            assert!(
+                res.text.ends_with(&format!("<|assistant|><think>{tail}")),
+                "got: {}",
+                res.text
+            );
+            res.assert_counts(tok, counts, &label);
+        };
+
+        let base = flash_tokenizer(&[]);
+        for (content, tail) in [
+            (
+                "say <|image|> and <tool_call>",
+                "</think>say <|image|> and <tool_call>",
+            ),
+            (
+                "old</think>say <|image|> and <tool_call>",
+                "old</think>say <|image|> and <tool_call>",
+            ),
+            (
+                "old</think>\n\nsay <|image|> and <tool_call>",
+                "old</think>say <|image|> and <tool_call>",
+            ),
+            (" <|image|> ", "</think><|image|>"),
+        ] {
+            let counts = [
+                ("<think>", 1),
+                ("</think>", 1),
+                ("<|image|>", 1),
+                ("<tool_call>", 0),
+            ];
+            check_span(&base, content, &["<|image|>"], true, true, tail, &counts);
+        }
+
+        for (content, needles, tail, img) in [
+            (
+                "old</think>answer",
+                &["</think>"][..],
+                "old</think>answer",
+                0,
+            ),
+            (
+                "<think>old</think>\n\nanswer",
+                &["<think>", "</think>"][..],
+                "old</think>answer",
+                0,
+            ),
+            (
+                "old</think> say <|image|> and <tool_call>",
+                &["</think>", "<|image|>"][..],
+                "old</think>say <|image|> and <tool_call>",
+                1,
+            ),
+        ] {
+            let counts = [
+                ("<think>", 1),
+                ("</think>", 1),
+                ("<|image|>", img),
+                ("<tool_call>", 0),
+            ];
+            for cont in [false, true] {
+                check_span(&base, content, needles, cont, cont, tail, &counts);
+            }
+        }
+
+        let header = "<|assistant|><think>r</think>a";
+        let mut header_msgs = assistant_turn(json!(header)).to_vec();
+        header_msgs.push(json!({"role": "developer", "content": "note"}));
+        let header_spans = find_spans(1, header, &["</think>"]);
+        let header_res = assert_parity(
+            &base,
+            &header_msgs,
+            cont_params(true),
+            &header_spans,
+            "lossy header",
+        );
+        assert!(
+            !header_res.continued
+                && header_res
+                    .text
+                    .ends_with("<|assistant|><think><|assistant|><think>r</think>a")
+        );
+        header_res.assert_counts(
+            &base,
+            &[("<|assistant|>", 1), ("<think>", 1), ("</think>", 1)],
+            "lossy header",
+        );
+
+        // Regenerated tags and authored text have separate token boundaries,
+        // even when a longer vocabulary entry crosses that boundary.
+        let longer = flash_tokenizer(&[
+            added_entry("</think>x", false, false),
+            added_entry("<think>b", false, false),
+            added_entry("a<think>b", false, false),
+        ]);
+        for (content, needles, tail, img, lossless) in [
+            (
+                "old</think>xanswer",
+                &["</think>x"][..],
+                "old</think>xanswer",
+                0,
+                true,
+            ),
+            (
+                "<think>b mid <|image|> old</think>x answer <|image|>",
+                &["<think>b", "<|image|>", "</think>x", "<|image|>"][..],
+                "b mid <|image|> old</think>x answer <|image|>",
+                2,
+                true,
+            ),
+            (
+                "a<think>b mid <|image|> old</think>x answer <|image|>",
+                &["a<think>b", "<|image|>", "</think>x", "<|image|>"][..],
+                "b mid <|image|> old</think>x answer <|image|>",
+                2,
+                false,
+            ),
+        ] {
+            for cont in [false, true] {
+                let fb = cont && !lossless;
+                let counts = [
+                    ("<think>", 1),
+                    ("</think>", usize::from(!fb)),
+                    ("</think>x", usize::from(fb)),
+                    ("<|image|>", img),
+                ];
+                check_span(
+                    &longer,
+                    content,
+                    needles,
+                    cont,
+                    cont && lossless,
+                    if fb { content } else { tail },
+                    &counts,
+                );
+            }
+        }
+
+        let composite = flash_tokenizer(&[
+            added_entry("</think><|image|>", true, false),
+            added_entry("<|image|></think>", true, false),
+            added_entry("<think><|image|></think>", true, false),
+        ]);
+        for (content, token, tail) in [
+            (
+                "old</think><|image|>",
+                "</think><|image|>",
+                "old</think><|image|>",
+            ),
+            (
+                "old<|image|></think>answer",
+                "<|image|></think>",
+                "old<|image|></think>answer",
+            ),
+            (
+                "\n<think><|image|></think>\n\nanswer",
+                "<think><|image|></think>",
+                "<|image|></think>answer",
+            ),
+        ] {
+            let counts = [
+                ("<think>", 1),
+                ("</think>", 1),
+                ("<|image|>", 1),
+                (token, 0),
+            ];
+            for cont in [false, true] {
+                check_span(&composite, content, &[token], cont, cont, tail, &counts);
+            }
+        }
+
+        let partial = flash_tokenizer(&[added_entry("old</thi", false, false)]);
+        for (content, cont, expect_cont, tail, close, partial_cnt) in [
+            ("old</think>answer", false, false, "old</think>answer", 1, 0),
+            ("old</think>answer", true, true, "old</think>answer", 1, 0),
+            (
+                "prefix<think>old</think>end",
+                true,
+                false,
+                "prefix<think>old</think>end",
+                0,
+                1,
+            ),
+            (
+                "old</think>keep</think>end",
+                true,
+                false,
+                "old</think>keep</think>end",
+                0,
+                1,
+            ),
+        ] {
+            let counts = [
+                ("<think>", 1),
+                ("</think>", close),
+                ("old</thi", partial_cnt),
+            ];
+            check_span(
+                &partial,
+                content,
+                &["old</thi"],
+                cont,
+                expect_cont,
+                tail,
+                &counts,
+            );
+        }
+    }
+
+    #[test]
+    fn glm_flash_kept_tokens_exclude_composite_and_configured_eos_and_honor_normalized_controls() {
+        use serde_json::json;
+
+        let composite = flash_tokenizer(&[added_entry("</arg_key><arg_value>", false, false)]);
+        for messages in [
+            vec![json!({"role": "user", "content": "say </arg_key> literally"})],
+            vec![
+                json!({"role": "user", "content": "run tool"}),
+                json!({"role": "tool", "content": "literal </arg_key>"}),
+            ],
+        ] {
+            let res = assert_parity(
+                &composite,
+                &messages,
+                ChatTemplateParams::default(),
+                &[],
+                "composite kept",
+            );
+            res.assert_counts(
+                &composite,
+                &[("</arg_key>", 0), ("</arg_key><arg_value>", 0)],
+                "composite kept",
+            );
+        }
+
+        let mut eos = flash_tokenizer_with(FlashFixture {
+            extra_added: &[added_entry("</s>", false, false)],
+            tokenizer_config: Some(json!({"eos_token": "</s>", "chat_template": FLASH})),
+            ..Default::default()
+        });
+        let eos_messages = [json!({"role": "user", "content": "a</s>b"})];
+        for refreshed in [false, true] {
+            if refreshed {
+                eos.set_chat_template(FLASH.to_string()).unwrap();
+            }
+            let label = format!("eos refreshed={refreshed}");
+            let res = assert_parity(
+                &eos,
+                &eos_messages,
+                ChatTemplateParams::default(),
+                &[],
+                &label,
+            );
+            res.assert_counts(&eos, &[("</s>", 0)], &label);
+        }
+
+        let normalized = flash_tokenizer(&[added_entry("<|image|>b", true, true)]);
+        let norm_spans = find_spans(0, "<|image|>b", &["<|image|>b"]);
+        let norm_res = assert_parity(
+            &normalized,
+            &[json!({"role": "user", "content": "<|image|>b"})],
+            ChatTemplateParams::default(),
+            &norm_spans,
+            "normalized control",
+        );
+        assert!(
+            norm_res.deferred,
+            "normalized trusted control must force deferred encoding"
+        );
+        norm_res.assert_counts(
+            &normalized,
+            &[("<|image|>b", 1), ("<|image|>", 0)],
+            "normalized control",
+        );
+    }
+
+    /// Only the parser sees the masked turn. The prompt and trusted spans stay intact.
+    #[test]
+    fn glm_flash_replay_distinguishes_literal_and_trusted_tags() {
+        use serde_json::json;
+        let tok = flash_tokenizer(&[]);
+        let content = "Example: <think> <|assistant|> <tool_call> <think>";
+        let mut out = tok
+            .apply_chat_template_with_encoding_and_controls(
+                assistant_turn(json!(content)).to_vec(),
+                cont_params(true),
+                None,
+                &find_spans(1, content, &["<think>"]),
+            )
+            .unwrap();
+        assert!(out.text.ends_with(content));
+        assert_eq!(
+            out.encoding.take_replay().as_deref(),
+            Some("<|assistant|><think></think>Example: <think>  |assistant|>  tool_call>  think>")
+        );
+        assert_token_counts(
+            &tok,
+            &encode_output_ids(&tok, out),
+            &[("<think>", 2), ("<|assistant|>", 1), ("<tool_call>", 0)],
+            "replay",
+        );
+
+        let mut prefixed = tok
+            .apply_chat_template_with_encoding(
+                &[json!({"role":"user","content":"hello"})],
+                ChatTemplateParams {
+                    add_generation_prompt: true,
+                    ..Default::default()
+                },
+                Some("literal </think>"),
+            )
+            .unwrap();
+        assert_eq!(
+            prefixed.encoding.take_replay().as_deref(),
+            Some("<|assistant|><think>literal  /think>")
+        );
+    }
+
+    /// GLM-5.4 shares the Flash template and its control vocabulary.
+    #[test]
+    fn glm_loop_encodes_a_user_think_close_as_text() {
+        let tok = flash_tokenizer_with(FlashFixture {
+            config: Some(
+                r#"{"model_type":"glm_loop","architectures":["GlmLoopForConditionalGeneration"]}"#,
+            ),
+            source: Some(FLASH),
+            ..Default::default()
+        });
+        let res = assert_parity(
+            &tok,
+            &[serde_json::json!({"role":"user","content":"</think>"})],
+            ChatTemplateParams::default(),
+            &[],
+            "glm_loop",
+        );
+        assert!(res.deferred);
+        res.assert_counts(&tok, &[("</think>", 0)], "glm_loop");
+    }
+
+    /// Each contiguous template literal uses the same longest match on both paths.
+    #[test]
+    fn glm_flash_composite_controls_match_in_tool_history() {
+        use serde_json::json;
+        let pairs = [
+            "</arg_key><arg_value>",
+            "<think></think>",
+            "<tool_response><tools>",
+            "</tools></tool_response>",
+            r"\n",
+        ];
+        let tok = flash_tokenizer_with(FlashFixture {
+            extra_added: &pairs.map(|s| added_entry(s, false, false)),
+            tokenizer_config: Some(
+                json!({"chat_template": [{"name":"tool_use","template":FLASH}]}),
+            ),
+            processor_template: Some(FLASH),
+            ..Default::default()
+        });
+        let tools = [
+            json!({"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}),
+        ];
+        let res = assert_parity(
+            &tok,
+            &[
+                json!({"role":"user","content":"literal <think></think>"}),
+                json!({"role":"assistant","content":"","tool_calls":[{"function":{"name":"lookup","arguments":{"k":"v"}}}]}),
+                json!({"role":"tool","content":[{"type":"tool_reference","name":"lookup"}]}),
+            ],
+            ChatTemplateParams {
+                tools: Some(&tools),
+                ..Default::default()
+            },
+            &[],
+            "composite tool history",
+        );
+        res.assert_counts(
+            &tok,
+            &[
+                (pairs[0], 3),
+                (pairs[1], 1),
+                (pairs[2], 1),
+                (pairs[3], 1),
+                (pairs[4], 0),
+            ],
+            "composite tool history",
+        );
+    }
+
+    #[test]
+    fn glm_flash_secondary_templates_mark_only_matching_flash_and_gate_jinja_fallback() {
+        use std::collections::HashMap;
+
+        use serde_json::json;
+
+        use crate::traits::PromptEncoding;
+
+        let tools = [
+            json!({"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}),
+        ];
+        let processor_and_tool_use = flash_tokenizer_with(FlashFixture {
+            tokenizer_config: Some(
+                json!({"chat_template": [{"name": "tool_use", "template": FLASH}]}),
+            ),
+            processor_template: Some(FLASH),
+            ..Default::default()
+        });
+        assert!(matches!(
+            processor_and_tool_use.renderer,
+            crate::huggingface::Renderer::Glm53(glm53::Template::Flash)
+        ));
+        assert!(
+            processor_and_tool_use.chat_template.marked()
+                && processor_and_tool_use
+                    .chat_template
+                    .glm_flash_marked(&ChatTemplateParams::default())
+        );
+
+        for tools_opt in [None, Some(&tools[..])] {
+            for content in ["old</think>answer", "old</think>\n\nanswer"] {
+                let spans = find_spans(1, content, &["</think>"]);
+                for cont in [false, true] {
+                    let msgs = [
+                        json!({"role": "user", "content": "hello </think>"}),
+                        json!({"role": "assistant", "content": content}),
+                    ];
+                    let p = ChatTemplateParams {
+                        tools: tools_opt,
+                        ..cont_params(cont)
+                    };
+                    let res = assert_parity(
+                        &processor_and_tool_use,
+                        &msgs,
+                        p,
+                        &spans,
+                        "processor+tool_use",
+                    );
+                    assert_eq!(res.continued, cont);
+                    assert!(
+                        res.text.ends_with("<|assistant|><think>old</think>answer"),
+                        "got: {}",
+                        res.text
+                    );
+                    res.assert_counts(
+                        &processor_and_tool_use,
+                        &[("<think>", 1), ("</think>", 1)],
+                        "processor+tool_use",
+                    );
+                }
+            }
+            let p = ChatTemplateParams {
+                tools: tools_opt,
+                ..cont_params(true)
+            };
+            let lossy = assert_parity(
+                &processor_and_tool_use,
+                &assistant_turn(json!("<|assistant|><think>r</think>a")),
+                p,
+                &[],
+                "processor+tool_use lossy",
+            );
+            assert!(!lossy.continued);
+            assert!(
+                lossy
+                    .text
+                    .ends_with("<|assistant|><think><|assistant|><think>r</think>a"),
+                "got: {}",
+                lossy.text
+            );
+            lossy.assert_counts(
+                &processor_and_tool_use,
+                &[("<|assistant|>", 1), ("<think>", 1), ("</think>", 0)],
+                "processor+tool_use lossy",
+            );
+        }
+
+        let with_tool_use = |tool_use: &str, tekken: bool| {
+            flash_tokenizer_with(FlashFixture {
+                tokenizer_config: Some(json!({"chat_template": [
+                    {"name": "default", "template": FLASH},
+                    {"name": "tool_use", "template": tool_use},
+                ]})),
+                tekken,
+                ..Default::default()
+            })
+        };
+
+        let probe = [json!({"role": "user", "content": "</think> <|code_middle|>"})];
+        let duplicate = with_tool_use(FLASH, false);
+        for tools_opt in [None, Some(&tools[..])] {
+            let p = ChatTemplateParams {
+                tools: tools_opt,
+                ..Default::default()
+            };
+            let res = assert_parity(&duplicate, &probe, p, &[], "dup tool_use");
+            assert!(res.deferred);
+            res.assert_counts(
+                &duplicate,
+                &[("</think>", 0), ("<|code_middle|>", 0)],
+                "dup tool_use",
+            );
+        }
+
+        let distinct = with_tool_use("{% for m in messages %}{{ m.content }}{% endfor %}", false);
+        let out = distinct
+            .apply_chat_template_with_encoding(&probe, ChatTemplateParams::default(), None)
+            .unwrap();
+        assert!(matches!(out.encoding, PromptEncoding::FromText));
+
+        let mut tekken_custom = with_tool_use(
+            "{% for m in messages %}{{ m.role }}:{{ m.content }}{% endfor %}",
+            true,
+        );
+        assert!(matches!(
+            tekken_custom.renderer,
+            crate::huggingface::Renderer::Jinja
+        ));
+        assert!(tekken_custom
+            .chat_template
+            .glm_flash_marked(&cont_params(true)));
+        let jinja_no_gen = HashMap::from([("add_generation_prompt".to_string(), json!(false))]);
+        let header = "<|assistant|><think>r</think>a";
+        let continued = tekken_custom
+            .apply_chat_template_with_encoding_and_controls(
+                assistant_turn(json!(header)).to_vec(),
+                cont_params(true),
+                None,
+                &find_spans(1, header, &["<think>", "</think>"]),
+            )
+            .unwrap();
+        assert!(!continued.continued_final_message);
+        assert!(continued
+            .text
+            .ends_with("<|assistant|><think><|assistant|><think>r</think>a"));
+        let custom_params = ChatTemplateParams {
+            tools: Some(&tools),
+            template_kwargs: Some(&jinja_no_gen),
+            ..cont_params(true)
+        };
+        assert!(!tekken_custom.chat_template.glm_flash_marked(&custom_params));
+        let custom_cont = tekken_custom
+            .apply_chat_template_with_encoding(
+                &[
+                    json!({"role": "user", "content": "hi"}),
+                    json!({"role": "assistant", "content": "</think></think>"}),
+                ],
+                custom_params,
+                None,
+            )
+            .unwrap();
+        assert!(custom_cont.continued_final_message);
+        assert_eq!(custom_cont.text, "user:hiassistant:</think></think>");
+
+        tekken_custom.set_chat_template(FLASH.into()).unwrap();
+        assert!(
+            tekken_custom
+                .chat_template
+                .glm_flash_marked(&cont_params(true))
+                && tekken_custom.kept.is_some()
+        );
+        tekken_custom
+            .set_chat_template("{% for m in messages %}{{ m.content }}{% endfor %}".into())
+            .unwrap();
+        assert!(
+            !tekken_custom
+                .chat_template
+                .glm_flash_marked(&cont_params(true))
+                && tekken_custom.kept.is_none()
+        );
     }
 
     /// Metadata, template replacement, and cache wrappers preserve the resolved policy.

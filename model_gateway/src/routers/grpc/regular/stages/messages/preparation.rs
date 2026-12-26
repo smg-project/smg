@@ -195,7 +195,10 @@ impl MessagePreparationStage {
                     == Some(false)
             },
             request.is_stream(),
-            &processed_messages.text,
+            ctx.state
+                .replay_turn
+                .as_deref()
+                .unwrap_or(&processed_messages.text),
             !matches!(tool_call_constraint, Ok(symphony::Prepared::None)),
             &stop_decoder,
         );

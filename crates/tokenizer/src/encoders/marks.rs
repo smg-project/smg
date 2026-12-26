@@ -424,6 +424,11 @@ fn pieces<'a>(marked: &'a str, mut piece: impl FnMut(bool, &'a str)) -> Result<(
     state.finish(marked, &mut piece)
 }
 
+/// Whether `marked` holds only properly paired, non-empty, non-nested marks.
+pub(crate) fn are_balanced(marked: &str) -> bool {
+    pieces(marked, |_, _| {}).is_ok()
+}
+
 /// The segments of a marked prompt, in order: each marked control token as a
 /// control segment, the text between as a plain segment (never empty). An
 /// error when the marks do not pair up, which a renderer never produces.
@@ -687,20 +692,30 @@ pub(crate) fn with_kept(
 /// text (stripped of marks before the render) stay text. Borrowed when the
 /// template writes none.
 pub(crate) fn mark_controls<'a>(source: &'a str, controls: &AddedTokens) -> Cow<'a, str> {
-    let mut out = String::new();
+    let mut ranges = controls.ranges(source).peekable();
+    if ranges.peek().is_none() {
+        return Cow::Borrowed(source);
+    }
+    let mut out = String::with_capacity(source.len());
+    write_control_ranges(&mut out, source, ranges);
+    Cow::Owned(out)
+}
+
+/// Appends `text` to `out`, bracketing each control spelling in `controls` with marks.
+pub(crate) fn write_controls(out: &mut String, text: &str, controls: &AddedTokens) {
+    write_control_ranges(out, text, controls.ranges(text));
+}
+
+fn write_control_ranges(out: &mut String, text: &str, ranges: impl Iterator<Item = Range<usize>>) {
     let mut cursor = 0;
-    for range in controls.ranges(source) {
-        out.push_str(&source[cursor..range.start]);
+    for range in ranges {
+        out.push_str(&text[cursor..range.start]);
         out.push(START);
-        out.push_str(&source[range.clone()]);
+        out.push_str(&text[range.clone()]);
         out.push(END);
         cursor = range.end;
     }
-    if out.is_empty() {
-        return Cow::Borrowed(source);
-    }
-    out.push_str(&source[cursor..]);
-    Cow::Owned(out)
+    out.push_str(&text[cursor..]);
 }
 
 /// The special tokens a marked template reads (`bos_token`, `eos_token` and

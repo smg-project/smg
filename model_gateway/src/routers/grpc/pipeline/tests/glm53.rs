@@ -37,14 +37,20 @@ async fn glm53_checkpoint_components(
     for id in 0..=100 {
         vocab.insert(format!("token{id}"), serde_json::json!(id));
     }
-    std::fs::write(
-        &path,
-        serde_json::json!({
-            "version": "1.0", "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "token0"}
-        })
-        .to_string(),
-    )
-    .unwrap();
+    let mut tokenizer = serde_json::json!({
+        "version": "1.0", "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "token0"}
+    });
+    if config["model_type"] == "glm5_next" {
+        tokenizer["added_tokens"] = serde_json::json!(["<|assistant|>", "<think>", "</think>"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, content)| serde_json::json!({
+                "id":101+i, "content":content, "single_word":false, "lstrip":false,
+                "rstrip":false, "normalized":false, "special":true
+            }))
+            .collect::<Vec<_>>());
+    }
+    std::fs::write(&path, tokenizer.to_string()).unwrap();
     std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
     std::fs::write(dir.path().join("chat_template.jinja"), template).unwrap();
     let tokenizer = HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap();
@@ -430,6 +436,47 @@ async fn glm53_medium_effort_is_rendered_as_high() {
     };
     let prompt = &processed_messages.text;
     assert!(prompt.contains("Reasoning Effort: High"), "{prompt}");
+}
+
+/// A literal opener in the assistant prefill must leave the next delta in content.
+#[tokio::test]
+async fn glm53_flash_continues_an_answer_after_a_literal_think_opener() {
+    use serde_json::json;
+
+    let port = spawn_stub(GatedScheduler::default()).await;
+    let registry = Arc::new(WorkerRegistry::new());
+    register_worker_with_labels(&registry, port, WorkerType::Regular, LANGUAGE_MODEL_ONLY);
+    let deps = PipelineDeps::new(
+        registry.clone(),
+        Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+        None,
+        None,
+        Duration::from_secs(60),
+    );
+    let pipeline = RequestPipeline::build(Endpoint::Chat, Mode::Regular, &deps).unwrap();
+    let mut components = glm53_checkpoint_components(
+        registry.clone(),
+        json!({"model_type":"glm5_next","architectures":["Glm5NextForConditionalGeneration"]}),
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../crates/tokenizer/tests/fixtures/glm53/chat_template_flash.jinja"
+        )),
+    )
+    .await;
+    Arc::get_mut(&mut components).unwrap().parser_resolver =
+        utils::ParserResolver::new(registry, Some("glm".into()), None);
+    let response = chat_response(&pipeline, components, json!({
+        "model":MODEL, "continue_final_message":true, "add_generation_prompt":false,
+        "messages":[{"role":"user","content":"example"},{"role":"assistant","content":"Example: <think>"}]
+    })).await;
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        body["choices"][0]["message"]["content"], "token100",
+        "{body}"
+    );
 }
 
 #[tokio::test]

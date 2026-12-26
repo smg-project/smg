@@ -6,6 +6,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::{
+    borrow::Cow,
     cell::{Cell, OnceCell},
     collections::{HashMap, HashSet},
     fmt::Write as _,
@@ -18,13 +19,16 @@ use serde_json::Value;
 use super::truthy;
 use crate::{
     chat_template::{self, ChatTemplateParams},
+    encoders::marks,
     json_dumps,
+    native::AddedTokens,
 };
 
 /// The current official templates identify the supported renderer revision.
 /// Other templates retain MiniJinja; checkpoint metadata alone cannot identify 5.3.
 const TEXT_TEMPLATE: &str = include_str!("../../tests/fixtures/glm53/chat_template.jinja");
-const FLASH_TEMPLATE: &str = include_str!("../../tests/fixtures/glm53/chat_template_flash.jinja");
+pub(crate) const FLASH_TEMPLATE: &str =
+    include_str!("../../tests/fixtures/glm53/chat_template_flash.jinja");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Template {
@@ -72,6 +76,80 @@ const ARG_VALUE_CLOSE: &str = "</arg_value>";
 const TOOL_RESPONSE_OPEN: &str = "<tool_response>";
 const TOOL_RESPONSE_CLOSE: &str = "</tool_response>";
 
+/// Individual control spellings emitted by the official GLM Flash renderer.
+pub(crate) const FLASH_CONTROL_SPELLINGS: &[&str] = &[
+    "[gMASK]",
+    "<sop>",
+    SYSTEM,
+    "<|user|>",
+    ASSISTANT,
+    OBSERVATION,
+    THINK_OPEN,
+    THINK_CLOSE,
+    TOOLS_OPEN,
+    TOOLS_CLOSE,
+    TOOL_CALL_OPEN,
+    TOOL_CALL_CLOSE,
+    ARG_KEY_OPEN,
+    ARG_KEY_CLOSE,
+    ARG_VALUE_OPEN,
+    ARG_VALUE_CLOSE,
+    TOOL_RESPONSE_OPEN,
+    TOOL_RESPONSE_CLOSE,
+    "<|begin_of_image|>",
+    "<|image|>",
+    "<|end_of_image|>",
+    "<|begin_of_video|>",
+    "<|video|>",
+    "<|end_of_video|>",
+    "<|begin_of_audio|>",
+    "<|end_of_audio|>",
+];
+
+/// Hide literal GLM terminals from the text parser, stopping at the last
+/// structural assistant header. A single control can cover several tags.
+pub(crate) fn replay_turn(
+    text: &str,
+    controls: &[std::ops::Range<usize>],
+    is_added: impl Fn(&str) -> bool,
+) -> Option<Box<str>> {
+    let mut spans = controls.iter().rev().peekable();
+    let mut start = 0;
+    let mut literals = Vec::new();
+    for (at, _) in text.rmatch_indices('<') {
+        let Some(tag) = [
+            ASSISTANT,
+            THINK_OPEN,
+            THINK_CLOSE,
+            TOOL_CALL_OPEN,
+            TOOL_CALL_CLOSE,
+        ]
+        .into_iter()
+        .find(|tag| text[at..].starts_with(tag)) else {
+            continue;
+        };
+        while spans.peek().is_some_and(|span| span.start > at) {
+            spans.next();
+        }
+        if spans.peek().is_some_and(|span| span.end >= at + tag.len()) || !is_added(tag) {
+            if tag == ASSISTANT {
+                start = at;
+                break;
+            }
+        } else {
+            literals.push(at);
+        }
+    }
+    if literals.is_empty() {
+        return None;
+    }
+    let mut replay = text[start..].to_owned();
+    for at in literals {
+        replay.replace_range(at - start..at - start + 1, " ");
+    }
+    Some(replay.into_boxed_str())
+}
+
 /// The tool instruction text around the tool definitions, built once from the
 /// tags at first use.
 static TOOLS_PREFIX: LazyLock<String> = LazyLock::new(|| {
@@ -84,6 +162,16 @@ static TOOLS_SUFFIX: LazyLock<String> = LazyLock::new(|| {
         "{TOOLS_CLOSE}\n\nFor each function call, output the function name and arguments within the following XML format:\n{TOOL_CALL_OPEN}{{function-name}}{ARG_KEY_OPEN}{{arg-key-1}}{ARG_KEY_CLOSE}{ARG_VALUE_OPEN}{{arg-value-1}}{ARG_VALUE_CLOSE}{ARG_KEY_OPEN}{{arg-key-2}}{ARG_KEY_CLOSE}{ARG_VALUE_OPEN}{{arg-value-2}}{ARG_VALUE_CLOSE}...{TOOL_CALL_CLOSE}"
     )
 });
+
+// Keep the same literal boundaries as the Flash template so a vocabulary
+// entry spanning adjacent tags wins the same longest match on both paths.
+static REFERENCE_OPEN: LazyLock<String> =
+    LazyLock::new(|| format!("{TOOL_RESPONSE_OPEN}{TOOLS_OPEN}\n"));
+static REFERENCE_CLOSE: LazyLock<String> =
+    LazyLock::new(|| format!("{TOOLS_CLOSE}{TOOL_RESPONSE_CLOSE}"));
+static ARG_SEPARATOR: LazyLock<String> =
+    LazyLock::new(|| format!("{ARG_KEY_CLOSE}{ARG_VALUE_OPEN}"));
+static EMPTY_THOUGHT: LazyLock<String> = LazyLock::new(|| format!("{THINK_OPEN}{THINK_CLOSE}"));
 
 fn text(value: &Value) -> String {
     match value {
@@ -99,11 +187,22 @@ fn text(value: &Value) -> String {
 }
 
 #[derive(Default)]
-struct MediaContext {
-    enabled: bool,
+struct RenderContext<'a> {
+    media_enabled: bool,
+    controls: Option<&'a AddedTokens>,
 }
 
-fn visible_text(value: &Value, media: &mut MediaContext) -> String {
+impl RenderContext<'_> {
+    /// Only strings written by the template go through this method.
+    fn literal(&self, out: &mut String, text: &str) {
+        match self.controls {
+            Some(controls) => marks::write_controls(out, text, controls),
+            None => out.push_str(text),
+        }
+    }
+}
+
+fn visible_text(value: &Value, context: &RenderContext<'_>) -> String {
     match value {
         Value::Null => String::new(),
         Value::String(value) => value.clone(),
@@ -119,12 +218,13 @@ fn visible_text(value: &Value, media: &mut MediaContext) -> String {
                     kind @ ("image" | "image_url" | "video" | "video_url" | "audio"
                     | "audio_url" | "input_audio") => {
                         let kind = kind.replace("_url", "").replace("input_", "");
-                        if media.enabled {
-                            let _ = write!(out, "<|begin_of_{kind}|>");
-                            if kind != "audio" {
-                                let _ = write!(out, "<|{kind}|>");
-                            }
-                            let _ = write!(out, "<|end_of_{kind}|>");
+                        if context.media_enabled {
+                            let markers = match kind.as_str() {
+                                "image" => "<|begin_of_image|><|image|><|end_of_image|>",
+                                "video" => "<|begin_of_video|><|video|><|end_of_video|>",
+                                _ => "<|begin_of_audio|><|end_of_audio|>",
+                            };
+                            context.literal(&mut out, markers);
                         } else {
                             let _ = write!(out, "<reminder>You are unable to process this {kind} because you don't have multi-modal input ability. Try different methods.</reminder>");
                         }
@@ -240,27 +340,36 @@ fn count_tool_read() {
     TOOLS_READ.with(|count| count.set(count.get() + 1));
 }
 
-fn reference_response(refs: &Value, tools: &DeclaredTools<'_>) -> Result<String> {
+fn reference_response(
+    refs: &Value,
+    tools: &DeclaredTools<'_>,
+    context: &RenderContext<'_>,
+) -> Result<String> {
     if tools.declared.is_empty() {
         bail!("Rendering a tool_reference requires tools");
     }
-    let mut out = format!("{TOOL_RESPONSE_OPEN}{TOOLS_OPEN}\n");
+    let mut out = String::new();
+    context.literal(&mut out, &REFERENCE_OPEN);
     for reference in refs.as_array().into_iter().flatten() {
         tools.write_named(reference.get("name"), &mut out)?;
     }
-    out.push_str(TOOLS_CLOSE);
-    out.push_str(TOOL_RESPONSE_CLOSE);
+    context.literal(&mut out, &REFERENCE_CLOSE);
     Ok(out)
 }
 
-fn response(value: &Value, tools: &DeclaredTools<'_>, media: &mut MediaContext) -> Result<String> {
+fn response(
+    value: &Value,
+    tools: &DeclaredTools<'_>,
+    context: &RenderContext<'_>,
+) -> Result<String> {
     if tool_references(value) {
-        reference_response(value, tools)
+        reference_response(value, tools, context)
     } else {
-        Ok(format!(
-            "{TOOL_RESPONSE_OPEN}{}{TOOL_RESPONSE_CLOSE}",
-            visible_text(value, media)
-        ))
+        let mut out = String::new();
+        context.literal(&mut out, TOOL_RESPONSE_OPEN);
+        out.push_str(&visible_text(value, context));
+        context.literal(&mut out, TOOL_RESPONSE_CLOSE);
+        Ok(out)
     }
 }
 
@@ -279,20 +388,20 @@ fn bundled_outputs(value: &Value) -> Result<bool> {
 fn tool_response(
     message: &Value,
     tools: &DeclaredTools<'_>,
-    media: &mut MediaContext,
+    context: &RenderContext<'_>,
 ) -> Result<String> {
     let value = &message["content"];
     if tool_references(value) {
-        return reference_response(value, tools);
+        return reference_response(value, tools, context);
     }
     if bundled_outputs(value)? {
         let mut out = String::new();
         for part in value.as_array().into_iter().flatten() {
-            out.push_str(&response(&part["output"], tools, media)?);
+            out.push_str(&response(&part["output"], tools, context)?);
         }
         Ok(out)
     } else {
-        response(value, tools, media)
+        response(value, tools, context)
     }
 }
 
@@ -309,7 +418,7 @@ fn ordered_tool_block(
     block: &[Value],
     assistant: Option<&Value>,
     tools: &DeclaredTools<'_>,
-    media: &mut MediaContext,
+    context: &RenderContext<'_>,
 ) -> Result<String> {
     let calls = assistant
         .filter(|message| message["role"] == "assistant")
@@ -344,18 +453,18 @@ fn ordered_tool_block(
             return call_ids
                 .iter()
                 .filter_map(|key| responses.get(key))
-                .map(|value| response(value, tools, media))
+                .map(|value| response(value, tools, context))
                 .collect();
         }
     }
     let mut out = String::new();
     for message in block {
-        out.push_str(&tool_response(message, tools, media)?);
+        out.push_str(&tool_response(message, tools, context)?);
     }
     Ok(out)
 }
 
-fn tool_call(out: &mut String, call: &Value) -> Result<()> {
+fn tool_call(out: &mut String, call: &Value, context: &RenderContext<'_>) -> Result<()> {
     let call = call
         .get("function")
         .filter(|value| truthy(value))
@@ -367,17 +476,20 @@ fn tool_call(out: &mut String, call: &Value) -> Result<()> {
     let Some(arguments) = arguments.as_object() else {
         bail!("tool_call arguments must be a JSON object");
     };
-    let _ = write!(out, "{TOOL_CALL_OPEN}{name}");
+    context.literal(out, TOOL_CALL_OPEN);
+    out.push_str(name);
     for (key, value) in arguments {
-        let _ = write!(out, "{ARG_KEY_OPEN}{key}{ARG_KEY_CLOSE}{ARG_VALUE_OPEN}");
+        context.literal(out, ARG_KEY_OPEN);
+        out.push_str(key);
+        context.literal(out, &ARG_SEPARATOR);
         if let Some(value) = value.as_str() {
             out.push_str(value);
         } else {
             out.push_str(&json_dumps::to_string(value));
         }
-        out.push_str(ARG_VALUE_CLOSE);
+        context.literal(out, ARG_VALUE_CLOSE);
     }
-    out.push_str(TOOL_CALL_CLOSE);
+    context.literal(out, TOOL_CALL_CLOSE);
     Ok(())
 }
 
@@ -396,6 +508,179 @@ pub(crate) fn render(
     params: ChatTemplateParams,
     template: Template,
 ) -> Result<(String, bool)> {
+    render_with_controls(messages, params, template, None, false)
+}
+
+/// Splits legacy assistant `content` containing `</think>` into explicit
+/// `reasoning_content` and `content` before marked GLM Flash rendering.
+/// Returns `force_fallback = true` when a lossy continued final message
+/// should skip the tentative cut and append its unsplit text after the header.
+pub(crate) fn prepare_marked_messages<'a>(
+    messages: Cow<'a, [Value]>,
+    continue_final_message: bool,
+    controls: Option<&AddedTokens>,
+) -> (Cow<'a, [Value]>, bool) {
+    let mut out = messages;
+    let mut force_fallback = false;
+    let final_idx = continue_final_message
+        .then(|| {
+            let roles: Vec<&str> = out
+                .iter()
+                .map(|msg| msg.get("role").and_then(Value::as_str).unwrap_or_default())
+                .collect();
+            chat_template::rendered_message_order(&roles, SYSTEM_REWRITES, true)
+                .and_then(|order| order.last().copied())
+                .or_else(|| out.len().checked_sub(1))
+        })
+        .flatten();
+    for idx in 0..out.len() {
+        let require_lossless = final_idx == Some(idx);
+        let update = {
+            let msg = &out[idx];
+            if msg.get("role").and_then(Value::as_str) != Some("assistant")
+                || msg
+                    .get("reasoning_content")
+                    .and_then(Value::as_str)
+                    .is_some()
+            {
+                None
+            } else if let Some(text) = msg.get("content").and_then(legacy_text_with_think_close) {
+                if !require_lossless || is_lossless_legacy_split(&text) {
+                    split_legacy_reasoning(&text, controls)
+                        .map(|(reasoning, answer)| (Some(reasoning), answer))
+                } else {
+                    force_fallback = true;
+                    msg.get("content")
+                        .and_then(Value::as_array)
+                        .map(|_| (None, text.into_owned()))
+                }
+            } else {
+                None
+            }
+        };
+        let Some((reasoning, answer)) = update else {
+            continue;
+        };
+        if let Some(obj) = out.to_mut()[idx].as_object_mut() {
+            if let Some(reasoning) = reasoning {
+                obj.insert("reasoning_content".into(), Value::String(reasoning));
+            }
+            obj.insert("content".into(), Value::String(answer));
+        }
+    }
+    (out, force_fallback)
+}
+
+fn legacy_text_with_think_close(content: &Value) -> Option<Cow<'_, str>> {
+    match content {
+        Value::String(text) => marks::strip(text)
+            .contains(THINK_CLOSE)
+            .then_some(Cow::Borrowed(text.as_str())),
+        Value::Array(parts) => {
+            let mut joined = String::new();
+            for part in parts {
+                if let Some(text) = part.as_str() {
+                    joined.push_str(text);
+                } else if part.get("type").and_then(Value::as_str) == Some("text") {
+                    joined.push_str(part.get("text").and_then(Value::as_str)?);
+                } else {
+                    return None;
+                }
+            }
+            marks::strip(&joined)
+                .contains(THINK_CLOSE)
+                .then_some(Cow::Owned(joined))
+        }
+        _ => None,
+    }
+}
+
+fn is_lossless_legacy_split(text: &str) -> bool {
+    let visible = marks::strip(text);
+    let Some(first_close) = visible.find(THINK_CLOSE) else {
+        return false;
+    };
+    let Some(last_close) = visible.rfind(THINK_CLOSE) else {
+        return false;
+    };
+    first_close == last_close
+        && visible[..first_close]
+            .rfind(THINK_OPEN)
+            .is_none_or(|open| visible[..open].chars().all(chat_template::python_isspace))
+}
+
+fn legacy_think_ranges(visible: &str) -> Option<(std::ops::Range<usize>, std::ops::Range<usize>)> {
+    let first_close = visible.find(THINK_CLOSE)?;
+    let last_close = visible.rfind(THINK_CLOSE)?;
+    let reasoning_start = visible[..first_close]
+        .rfind(THINK_OPEN)
+        .map_or(0, |open| open + THINK_OPEN.len());
+    Some((
+        reasoning_start..first_close,
+        last_close + THINK_CLOSE.len()..visible.len(),
+    ))
+}
+
+fn split_legacy_reasoning(text: &str, controls: Option<&AddedTokens>) -> Option<(String, String)> {
+    if !marks::has_marks(text) {
+        let (reasoning, answer) = legacy_think_ranges(text)?;
+        return Some((text[reasoning].to_owned(), text[answer].to_owned()));
+    }
+    let (visible, trusted_spans) = marks::flatten(text).ok()?;
+    let (reasoning, answer) = legacy_think_ranges(&visible)?;
+    Some((
+        reconstruct_marked_slice(&visible, reasoning, &trusted_spans, controls),
+        reconstruct_marked_slice(&visible, answer, &trusted_spans, controls),
+    ))
+}
+
+fn reconstruct_marked_slice(
+    visible: &str,
+    range: std::ops::Range<usize>,
+    trusted_spans: &[std::ops::Range<usize>],
+    controls: Option<&AddedTokens>,
+) -> String {
+    let mut out = String::with_capacity(range.len());
+    let mut cursor = range.start;
+    for span in trusted_spans {
+        if span.end <= range.start {
+            continue;
+        }
+        if span.start >= range.end {
+            break;
+        }
+        let overlap_start = span.start.max(range.start);
+        let overlap_end = span.end.min(range.end);
+        if cursor < overlap_start {
+            out.push_str(&visible[cursor..overlap_start]);
+        }
+        if span.start >= range.start && span.end <= range.end {
+            out.push(marks::START);
+            out.push_str(&visible[span.start..span.end]);
+            out.push(marks::END);
+        } else if let Some(controls) = controls {
+            marks::write_controls(&mut out, &visible[overlap_start..overlap_end], controls);
+        } else {
+            out.push_str(&visible[overlap_start..overlap_end]);
+        }
+        cursor = overlap_end;
+    }
+    if cursor < range.end {
+        out.push_str(&visible[cursor..range.end]);
+    }
+    out
+}
+
+/// Renders through the native GLM-5.3 path, bracketing template-emitted controls when given.
+/// With `controls: Some(_)`, callers run [`prepare_marked_messages`] first because any legacy
+/// `</think>` left in marked content is split raw as the Jinja template splits it.
+pub(crate) fn render_with_controls(
+    messages: &[Value],
+    params: ChatTemplateParams,
+    template: Template,
+    controls: Option<&AddedTokens>,
+    force_continuation_fallback: bool,
+) -> Result<(String, bool)> {
     let wrapped = chat_template::string_content_as_text_parts(messages);
     let messages = wrapped.as_deref().unwrap_or(messages);
     let root = chat_template::root_messages_as_system(messages);
@@ -407,13 +692,20 @@ pub(crate) fn render(
             messages,
             params.tools.unwrap_or_default(),
             &params,
-            &mut MediaContext {
-                enabled: template == Template::Flash,
+            &RenderContext {
+                media_enabled: template == Template::Flash,
+                controls,
             },
         )
     };
     if params.continue_final_message {
-        chat_template::continue_final_message(messages, params, render)
+        chat_template::continue_final_message(
+            messages,
+            params,
+            controls.is_some(),
+            force_continuation_fallback,
+            render,
+        )
     } else {
         render(messages, params).map(|text| (text, false))
     }
@@ -423,7 +715,7 @@ fn render_inner(
     messages: &[Value],
     tools: &[Value],
     params: &ChatTemplateParams,
-    media: &mut MediaContext,
+    context: &RenderContext<'_>,
 ) -> Result<String> {
     let kwargs = params.template_kwargs;
     let effort = match kwargs
@@ -437,16 +729,19 @@ fn render_inner(
     let clear_thinking = kwargs
         .and_then(|k| k.get("clear_thinking"))
         .is_some_and(truthy);
-    let mut out = format!("{BOS}{SYSTEM}Reasoning Effort: {effort}");
+    let mut out = String::new();
+    context.literal(&mut out, BOS);
+    context.literal(&mut out, SYSTEM);
+    let _ = write!(out, "Reasoning Effort: {effort}");
     if !tools.is_empty() {
-        out.push_str(&TOOLS_PREFIX);
+        context.literal(&mut out, &TOOLS_PREFIX);
         for tool in tools.iter().map(unwrap_tool) {
             if !truthy(&tool["defer_loading"]) {
                 out.push_str(&tool_definition(tool)?);
                 out.push('\n');
             }
         }
-        out.push_str(&TOOLS_SUFFIX);
+        context.literal(&mut out, &TOOLS_SUFFIX);
     }
     let declared = DeclaredTools::new(tools);
     let last_user = messages
@@ -457,17 +752,17 @@ fn render_inner(
         let message = &messages[index];
         match message["role"].as_str().unwrap_or_default() {
             "user" | "system" => {
-                let _ = write!(
-                    out,
-                    "<|{}|>{}",
-                    message["role"].as_str().unwrap_or_default(),
-                    visible_text(&message["content"], media)
-                );
+                let role = if message["role"] == "user" {
+                    "<|user|>"
+                } else {
+                    SYSTEM
+                };
+                context.literal(&mut out, role);
+                out.push_str(&visible_text(&message["content"], context));
             }
             "assistant" => {
-                out.push_str(ASSISTANT);
-                out.push_str(THINK_OPEN);
-                let mut content = visible_text(&message["content"], media);
+                context.literal(&mut out, ASSISTANT);
+                let mut content = visible_text(&message["content"], context);
                 let mut reasoning = message["reasoning_content"].as_str().map(str::to_owned);
                 if reasoning.is_none() && content.contains(THINK_CLOSE) {
                     reasoning = Some(
@@ -486,17 +781,20 @@ fn render_inner(
                         .unwrap_or_default()
                         .to_owned();
                 }
-                if !clear_thinking || last_user.is_none_or(|last| index > last) {
-                    if let Some(reasoning) = reasoning {
-                        out.push_str(&reasoning);
-                    }
+                if let Some(reasoning) = reasoning
+                    .filter(|_| !clear_thinking || last_user.is_none_or(|last| index > last))
+                {
+                    context.literal(&mut out, THINK_OPEN);
+                    out.push_str(&reasoning);
+                    context.literal(&mut out, THINK_CLOSE);
+                } else {
+                    context.literal(&mut out, &EMPTY_THOUGHT);
                 }
-                out.push_str(THINK_CLOSE);
                 // Match MiniJinja pycompat's str.strip (Rust whitespace); the
                 // shared continuation cut separately follows Python whitespace.
                 out.push_str(content.trim());
                 for call in message["tool_calls"].as_array().into_iter().flatten() {
-                    tool_call(&mut out, call)?;
+                    tool_call(&mut out, call, context)?;
                 }
             }
             "tool" => {
@@ -504,12 +802,12 @@ fn render_inner(
                 while index + 1 < messages.len() && messages[index + 1]["role"] == "tool" {
                     index += 1;
                 }
-                out.push_str(OBSERVATION);
+                context.literal(&mut out, OBSERVATION);
                 out.push_str(&ordered_tool_block(
                     &messages[start..=index],
                     start.checked_sub(1).map(|i| &messages[i]),
                     &declared,
-                    media,
+                    context,
                 )?);
             }
             _ => {}
@@ -517,8 +815,8 @@ fn render_inner(
         index += 1;
     }
     if params.add_generation_prompt {
-        out.push_str(ASSISTANT);
-        out.push_str(THINK_OPEN);
+        context.literal(&mut out, ASSISTANT);
+        context.literal(&mut out, THINK_OPEN);
     }
     Ok(out)
 }
