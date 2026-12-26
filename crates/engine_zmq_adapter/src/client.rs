@@ -12,6 +12,7 @@ use std::{
     time::Duration,
 };
 
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use engine_zmq_client::{
     check_engine_layouts,
     codec::{add_request_capacity, tensor::encode_with_aux_frames, OpaqueValue},
@@ -362,14 +363,44 @@ pub struct ZmqEngineClient {
     meta: Arc<ZmqConnectionMeta>,
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
+/// Encode raw protobuf bytes with a `b64:` prefix so SGLang's `SamplingParams.custom_params`
+/// stays within its JSON-scalar `msgspec` schema (`bool | int | float | str | null`) while
+/// shrinking the wire payload from 2x hex to 1.33x base64.
+fn b64_encode_prefixed(bytes: &[u8]) -> String {
+    let encoded_len = bytes.len().div_ceil(3).saturating_mul(4);
+    let mut out = String::with_capacity(encoded_len.saturating_add(4));
+    out.push_str("b64:");
+    STANDARD.encode_string(bytes, &mut out);
     out
+}
+
+/// Validated decode layout forwarded to the native SGLang scheduler without re-encoding protobuf.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedDecodeInput {
+    /// Unpadded prompt token ids moved onto the engine's tokenized request.
+    pub unpadded_ids: Vec<u32>,
+    /// Validated wire-encoded [`managed::PreparedDecodeInput`] bytes forwarded verbatim.
+    pub manifest_bytes: Vec<u8>,
+}
+
+impl ManagedDecodeInput {
+    /// Construct a decode input from already-validated token ids and wire-encoded manifest bytes.
+    pub fn new(unpadded_ids: Vec<u32>, manifest_bytes: Vec<u8>) -> Self {
+        Self {
+            unpadded_ids,
+            manifest_bytes,
+        }
+    }
+
+    /// Encode a [`managed::PreparedDecodeInput`] into wire bytes for callers that only hold the
+    /// decoded struct.
+    pub fn from_manifest(manifest: &managed::PreparedDecodeInput) -> Self {
+        use prost::Message;
+        Self {
+            unpadded_ids: manifest.unpadded_ids.clone(),
+            manifest_bytes: manifest.encode_to_vec(),
+        }
+    }
 }
 
 /// The counts index `encoder_urls` as SGLang's `num_items_assigned` indexes its `encoder_urls`.
@@ -403,7 +434,7 @@ impl ZmqEngineClient {
         mut req: sglang_proto::GenerateRequest,
         binding: &managed::InputBinding,
         external: Option<&ManagedExternalEncode>,
-        manifest: Option<&managed::PreparedDecodeInput>,
+        manifest: Option<ManagedDecodeInput>,
     ) -> Result<SglangGenerateStream, tonic::Status> {
         use prost::Message;
         let client = self.sglang_client("managed Generate")?;
@@ -425,13 +456,20 @@ impl ZmqEngineClient {
                 "native scheduler lacks matching managed plugin capability",
             ));
         }
-        if let Some(input) = manifest {
+        let manifest_bytes = if let Some(input) = manifest {
+            if input.manifest_bytes.is_empty() {
+                return Err(tonic::Status::invalid_argument(
+                    "empty managed decode manifest",
+                ));
+            }
             req.tokenized
                 .as_mut()
                 .ok_or_else(|| tonic::Status::invalid_argument("missing managed tokenized input"))?
-                .input_ids
-                .clone_from(&input.unpadded_ids);
-        }
+                .input_ids = input.unpadded_ids;
+            Some(input.manifest_bytes)
+        } else {
+            None
+        };
         if let Some(sp) = req.sampling_params.as_mut() {
             let support = self.structured_outputs_support();
             sglang_send_answer_tag_as_schema(sp, support);
@@ -526,17 +564,17 @@ impl ZmqEngineClient {
             (OpaqueValue::from("role"), OpaqueValue::from(role)),
             (
                 OpaqueValue::from("binding"),
-                OpaqueValue::from(hex_encode(&binding.encode_to_vec())),
+                OpaqueValue::from(b64_encode_prefixed(&binding.encode_to_vec())),
             ),
             (
                 OpaqueValue::from("text_only"),
                 OpaqueValue::from(external.is_some_and(|ext| !ext.has_media())),
             ),
         ];
-        if let Some(manifest) = manifest {
+        if let Some(manifest_bytes) = manifest_bytes {
             envelope.push((
                 OpaqueValue::from("manifest"),
-                OpaqueValue::from(hex_encode(&manifest.encode_to_vec())),
+                OpaqueValue::from(b64_encode_prefixed(&manifest_bytes)),
             ));
         }
         let mut custom = match native.sampling_params.custom_params.take() {
@@ -2737,6 +2775,151 @@ mod tests {
         .await
         .expect("native terminal must reach the retained observer");
         assert!(stream.native_terminal_received());
+    }
+
+    #[tokio::test]
+    async fn managed_decode_forwards_raw_manifest_bytes_and_b64_envelope_without_reencoding() {
+        use engine_zmq_client::{
+            codec::{decode_msgpack, OpaqueValue},
+            protocol::sglang::request::{SglangRequestType, TokenizedGenerateReqInput},
+        };
+        use prost::Message;
+
+        let (client, mut engine, _directory, binding) = managed_decode_pair().await;
+        let expected_binding_wire = binding.encode_to_vec();
+        let mut seen_remainders = [false; 3];
+        let mut streams = Vec::new();
+
+        for (idx, extra_token_count) in [0usize, 1, 2, 3, 4].into_iter().enumerate() {
+            let mut ids = vec![101u32, 151_655, 202];
+            ids.extend((0..extra_token_count).map(|n| 1_000 + n as u32));
+            let manifest = managed::PreparedDecodeInput {
+                version: 1,
+                binding: Some(binding.clone()),
+                unpadded_ids: ids.clone(),
+                padded_ids: ids.iter().map(|&id| i64::from(id)).collect(),
+                image_token_id: 151_655,
+                ..Default::default()
+            };
+            // Verify `from_manifest` matches direct protobuf encoding.
+            let from_struct = ManagedDecodeInput::from_manifest(&manifest);
+            assert_eq!(from_struct.unpadded_ids, ids);
+            assert_eq!(from_struct.manifest_bytes, manifest.encode_to_vec());
+
+            // Append a valid proto3 unknown varint field (field 120, wire type 0) so the raw
+            // wire bytes differ from `manifest.encode_to_vec()`, proving zero re-encode.
+            let mut raw_wire = manifest.encode_to_vec();
+            raw_wire.extend_from_slice(&[0xc0, 0x07, (idx as u8) + 1]);
+            assert_ne!(
+                raw_wire,
+                manifest.encode_to_vec(),
+                "raw wire bytes must differ from canonical re-encoding"
+            );
+            seen_remainders[raw_wire.len() % 3] = true;
+
+            let rid = format!("managed-decode-b64-{idx}");
+            let mut req = managed_decode_request();
+            req.request_id = rid;
+            let stream = client
+                .generate_sglang_managed(
+                    req,
+                    &binding,
+                    None,
+                    Some(ManagedDecodeInput::new(ids.clone(), raw_wire.clone())),
+                )
+                .await
+                .expect("managed decode submission succeeds");
+            streams.push(stream);
+
+            let frame = engine.recv_request().await.unwrap();
+            assert_eq!(frame[0], SglangRequestType::Add.to_frame());
+            let wire: TokenizedGenerateReqInput = decode_msgpack(&frame[1]).unwrap();
+            assert_eq!(
+                wire.input_ids, ids,
+                "unpadded_ids must replace placeholder tokenized.input_ids"
+            );
+
+            let Some(OpaqueValue::Map(custom)) = wire.sampling_params.custom_params else {
+                panic!("expected custom_params map");
+            };
+            let Some((_, OpaqueValue::Map(envelope))) = custom
+                .iter()
+                .find(|(k, _)| k.as_str() == Some("__smg_managed_epd_v1"))
+            else {
+                panic!("expected __smg_managed_epd_v1 map");
+            };
+
+            let binding_encoded = envelope
+                .iter()
+                .find(|(k, _)| k.as_str() == Some("binding"))
+                .and_then(|(_, v)| v.as_str())
+                .expect("binding must be encoded as a b64: string");
+            let binding_body = binding_encoded
+                .strip_prefix("b64:")
+                .expect("binding must carry b64: prefix");
+            assert_eq!(
+                STANDARD.decode(binding_body).expect("valid binding base64"),
+                expected_binding_wire,
+                "binding base64 payload must round-trip"
+            );
+
+            let manifest_encoded = envelope
+                .iter()
+                .find(|(k, _)| k.as_str() == Some("manifest"))
+                .and_then(|(_, v)| v.as_str())
+                .expect("manifest must be encoded as a b64: string");
+            let manifest_body = manifest_encoded
+                .strip_prefix("b64:")
+                .expect("manifest must carry b64: prefix");
+            match raw_wire.len() % 3 {
+                0 => assert!(!manifest_body.ends_with('=')),
+                1 => assert!(manifest_body.ends_with("==")),
+                _ => assert!(manifest_body.ends_with('=') && !manifest_body.ends_with("==")),
+            }
+            let decoded_manifest_bytes = STANDARD
+                .decode(manifest_body)
+                .expect("valid manifest base64");
+            assert_eq!(
+                decoded_manifest_bytes, raw_wire,
+                "manifest bytes must be forwarded verbatim without protobuf re-encoding"
+            );
+            assert_eq!(
+                managed::PreparedDecodeInput::decode(decoded_manifest_bytes.as_slice())
+                    .expect("forwarded manifest bytes decode to PreparedDecodeInput"),
+                manifest
+            );
+        }
+        assert_eq!(
+            seen_remainders,
+            [true, true, true],
+            "test must cover all len % 3 == 0, 1, 2 Base64 padding branches"
+        );
+    }
+
+    #[tokio::test]
+    async fn managed_decode_rejects_empty_manifest_bytes() {
+        let (client, mut engine, _directory, binding) = managed_decode_pair().await;
+        let err = client
+            .generate_sglang_managed(
+                managed_decode_request(),
+                &binding,
+                None,
+                Some(ManagedDecodeInput::new(vec![1, 2], Vec::new())),
+            )
+            .await
+            .err()
+            .expect("empty manifest bytes must be refused");
+        assert_eq!(err.code(), Code::InvalidArgument);
+        assert!(
+            err.message().contains("empty managed decode manifest"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), engine.recv_request())
+                .await
+                .is_err(),
+            "refused decode request must not reach the engine"
+        );
     }
 
     #[tokio::test]

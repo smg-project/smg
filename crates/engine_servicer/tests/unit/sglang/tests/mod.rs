@@ -5078,6 +5078,164 @@ async fn prepared_prefill_abort_before_layout_and_decode_generate_roundtrip() {
 }
 
 #[tokio::test]
+async fn prepared_decode_forwards_validated_manifest_bytes_verbatim_as_b64() {
+    use engine_zmq_client::codec::OpaqueValue;
+    use prost::Message;
+    use smg_grpc_client::sglang_managed::{proto, VERSION};
+
+    fn decode_b64_prefixed(encoded: &str) -> Vec<u8> {
+        let body = encoded
+            .strip_prefix("b64:")
+            .expect("managed envelope field must carry b64: prefix");
+        assert_eq!(body.len() % 4, 0, "standard base64 must be 4-char aligned");
+        let val = |c: u8| -> u32 {
+            match c {
+                b'A'..=b'Z' => u32::from(c - b'A'),
+                b'a'..=b'z' => u32::from(c - b'a' + 26),
+                b'0'..=b'9' => u32::from(c - b'0' + 52),
+                b'+' => 62,
+                b'/' => 63,
+                other => panic!("unexpected base64 byte {other:#x}"),
+            }
+        };
+        let mut out = Vec::with_capacity(body.len() / 4 * 3);
+        let (chunks, rem) = body.as_bytes().as_chunks::<4>();
+        assert!(rem.is_empty(), "standard base64 must be 4-char aligned");
+        for &[c0, c1, c2, c3] in chunks {
+            let a = val(c0);
+            let b = val(c1);
+            match (c2, c3) {
+                (b'=', b'=') => out.push(((a << 2) | (b >> 4)) as u8),
+                (c2, b'=') => {
+                    let c = val(c2);
+                    out.push(((a << 2) | (b >> 4)) as u8);
+                    out.push((((b & 0x0f) << 4) | (c >> 2)) as u8);
+                }
+                (c2, c3) => {
+                    let c = val(c2);
+                    let d = val(c3);
+                    let n = (a << 18) | (b << 12) | (c << 6) | d;
+                    out.push(((n >> 16) & 0xff) as u8);
+                    out.push(((n >> 8) & 0xff) as u8);
+                    out.push((n & 0xff) as u8);
+                }
+            }
+        }
+        out
+    }
+
+    let Harness {
+        server,
+        mut engine_in,
+        mut engine_out,
+        mut client,
+        _dir,
+        ..
+    } = managed_harness("decode").await;
+    let binding = prepared_binding("prefill-verbatim", "decode-verbatim");
+    let manifest = proto::PreparedDecodeInput {
+        version: VERSION,
+        binding: Some(binding.clone()),
+        unpadded_ids: vec![1, 151_655, 2],
+        padded_ids: vec![1, 1_000_001, 2],
+        images: vec![proto::ImageMetadata {
+            occurrence: 0,
+            full_identity: vec![7; 32],
+            pad_values: vec![1_000_001],
+            offsets: vec![proto::Offset { start: 1, end: 1 }],
+            native_format: 1,
+            grid_thw: vec![1, 1, 1],
+            native_hash: 1,
+            ..Default::default()
+        }],
+        mrope_positions: Some(proto::IntegerArray {
+            shape: vec![3, 3],
+            values: vec![0; 9],
+        }),
+        mrope_delta: Some(proto::IntegerArray {
+            shape: vec![1],
+            values: vec![0],
+        }),
+        image_token_id: 151_655,
+        ..Default::default()
+    };
+    // Append a valid proto3 unknown varint field (field 120, wire type 0, value 42) so raw
+    // input bytes differ from `manifest.encode_to_vec()`, proving `native::generate` forwards
+    // the validated buffer without re-encoding protobuf.
+    let mut raw_manifest = manifest.encode_to_vec();
+    raw_manifest.extend_from_slice(&[0xc0, 0x07, 0x2a]);
+    assert_ne!(raw_manifest, manifest.encode_to_vec());
+    assert_eq!(
+        proto::PreparedDecodeInput::decode(raw_manifest.as_slice()).unwrap(),
+        manifest
+    );
+
+    let mut decode_req = generate_request("decode-verbatim", false, Vec::new());
+    decode_req.tokenized.as_mut().unwrap().input_ids = vec![999];
+    decode_req.prepared_control = PrefillStart {
+        version: VERSION,
+        timeout_ms: 30_000,
+        binding: Some(binding.clone()),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    decode_req.prepared_input = raw_manifest.clone();
+
+    let mut stream = client.generate(decode_req).await.unwrap().into_inner();
+    let add = recv_add(&mut engine_in).bounded().await;
+    assert_eq!(add.rid, "decode-verbatim");
+    assert_eq!(
+        add.input_ids, manifest.unpadded_ids,
+        "decode request must move unpadded_ids onto the engine wire"
+    );
+    let Some(OpaqueValue::Map(custom)) = add.sampling_params.custom_params else {
+        panic!("expected managed custom_params map on decode wire");
+    };
+    let Some((_, OpaqueValue::Map(envelope))) = custom
+        .iter()
+        .find(|(key, _)| key.as_str() == Some("__smg_managed_epd_v1"))
+    else {
+        panic!("expected __smg_managed_epd_v1 map");
+    };
+    let binding_b64 = envelope
+        .iter()
+        .find(|(key, _)| key.as_str() == Some("binding"))
+        .and_then(|(_, value)| value.as_str())
+        .expect("binding must be encoded as a b64: string");
+    assert_eq!(
+        decode_b64_prefixed(binding_b64),
+        binding.encode_to_vec(),
+        "binding bytes must round-trip cleanly"
+    );
+    let manifest_b64 = envelope
+        .iter()
+        .find(|(key, _)| key.as_str() == Some("manifest"))
+        .and_then(|(_, value)| value.as_str())
+        .expect("manifest must be encoded as a b64: string");
+    assert_eq!(
+        decode_b64_prefixed(manifest_b64),
+        raw_manifest,
+        "manifest bytes must be forwarded verbatim without protobuf re-encoding"
+    );
+
+    send(
+        &mut engine_out,
+        &batch("decode-verbatim", vec![42], 1, Some("stop"), None),
+    )
+    .await;
+    assert_eq!(
+        chunk(stream.message().bounded().await.unwrap().unwrap()).token_ids,
+        vec![42]
+    );
+    assert_eq!(
+        complete(stream.message().bounded().await.unwrap().unwrap()).output_ids,
+        vec![42]
+    );
+    wait_until(|| server.state.shared.registry.active() == 0).await;
+    server.stop(Duration::from_secs(5)).unwrap();
+}
+
+#[tokio::test]
 async fn prepared_publish_layout_ignores_mismatched_binding_and_cancels_matching_invalid() {
     use prost::Message;
     use smg_grpc_client::sglang_managed::{proto, VERSION};

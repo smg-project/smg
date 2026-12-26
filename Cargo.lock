@@ -2117,6 +2117,7 @@ dependencies = [
 name = "engine-zmq-adapter"
 version = "0.6.0"
 dependencies = [
+ "base64 0.23.1",
  "bytes",
  "engine-zmq-client",
  "futures",
