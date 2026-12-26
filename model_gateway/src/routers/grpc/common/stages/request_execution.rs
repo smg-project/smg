@@ -979,6 +979,8 @@ async fn execute_fanout_pd(
     })
 }
 
+/// Dispatch one EPD attempt: launch the encode handoff alongside PD dispatch and disarm push
+/// cleanups on success.
 #[expect(clippy::too_many_arguments)]
 pub(super) async fn execute_epd_dispatch(
     mut proto_request: ProtoGenerateRequest,
@@ -1049,6 +1051,10 @@ pub(super) async fn execute_epd_dispatch(
                     cleanup.disarm();
                 }
             }
+        } else if non_retryable_encode {
+            // Prepared-input attempts are never replayed; drop the watch now so an in-flight
+            // encode RPC cancels immediately rather than racing until `dctx` drops.
+            *encode_watch = None;
         }
         result
     }
@@ -1212,6 +1218,8 @@ pub(super) fn launch_encode_dispatch(
     Some(EncodeWatch::new(failed_rx, encoders))
 }
 
+/// Spawn the background supervisor that owns a prepared-input encode dispatch until either the
+/// send completes or every `EncodeWatch` clone for the request is dropped.
 #[expect(
     clippy::disallowed_methods,
     reason = "the request watches own the encoder RPC"
@@ -1223,6 +1231,7 @@ fn launch_prepared_encode(
     let (failed, watch) = watch::channel(None);
     tokio::spawn(async move {
         tokio::select! {
+            biased;
             () = failed.closed() => {},
             () = supervise_encode_sends(Box::pin(futures::stream::once(send)), failed.clone()) => {},
         }
@@ -1230,11 +1239,14 @@ fn launch_prepared_encode(
     EncodeWatch::new(watch, encoders)
 }
 
+/// Drain background encode dispatch outcomes and publish the first failure on `failed` while
+/// any `EncodeWatch` clone remains live.
 async fn supervise_encode_sends(
     mut outcomes: impl Stream<Item = Result<(), EncodeDispatchFailure>> + Unpin,
     failed: watch::Sender<Option<EncodeDispatchFailure>>,
 ) {
     while let Some(outcome) = tokio::select! {
+        biased;
         () = failed.closed() => None,
         outcome = outcomes.next() => outcome,
     } {
@@ -4898,6 +4910,78 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .is_err());
+    }
+
+    #[test]
+    fn prepared_encode_cancellation_when_watch_drops_leaves_encoder_uncharged() {
+        use smg_worker::health::circuit_breaker::CircuitState;
+
+        use crate::routers::grpc::backend_client::tests::{
+            encode_cb, send_encode, spawn_scripted_sglang_encoder, with_encode_metrics_rt,
+            ScriptedEncodeReply,
+        };
+
+        let rendered = with_encode_metrics_rt(|_| async {
+            let (arrived_tx, arrived_rx) = oneshot::channel();
+            let (_release_tx, release_rx) = oneshot::channel();
+            let (dropped_tx, dropped_rx) = oneshot::channel();
+            let (worker, server) = spawn_scripted_sglang_encoder(
+                vec![ScriptedEncodeReply::Delayed {
+                    arrived: arrived_tx,
+                    release: release_rx,
+                    dropped: Some(dropped_tx),
+                }],
+                encode_cb(1, Duration::from_secs(60)),
+            )
+            .await;
+
+            let rpc_worker = Arc::clone(&worker);
+            let watch = launch_prepared_encode(Arc::from([Arc::clone(&worker)]), async move {
+                send_encode(rpc_worker.as_ref(), "cancel-in-flight").await
+            });
+            tokio::time::timeout(Duration::from_secs(2), arrived_rx)
+                .await
+                .expect("encode RPC reached the server")
+                .expect("arrival signal");
+
+            drop(watch);
+            tokio::time::timeout(Duration::from_secs(2), dropped_rx)
+                .await
+                .expect("dropping the watch must cancel the in-flight encode RPC")
+                .expect("drop signal");
+
+            assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
+            assert!(worker.is_available());
+            server.abort();
+        });
+        assert!(
+            !rendered.lines().any(|line| {
+                line.starts_with("smg_worker_errors_total{")
+                    && line.contains(r#"worker_type="encode""#)
+            }),
+            "cancelling an in-flight encode RPC must not count worker errors:\n{rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn prepared_encode_dropped_watch_skips_polling_a_failing_send() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let polled = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&polled);
+        let watch = launch_prepared_encode(Arc::from([]), async move {
+            flag.store(true, Ordering::SeqCst);
+            Err(EncodeDispatchFailure::Status(Box::new(
+                tonic::Status::unavailable("must not run after watch drop"),
+            )))
+        });
+        // Drop before yielding so `failed.closed()` is already ready when the spawned task polls.
+        drop(watch);
+        tokio::task::yield_now().await;
+        assert!(
+            !polled.load(Ordering::SeqCst),
+            "biased select must drop send without polling when the watch is already closed"
+        );
     }
 
     #[test]
