@@ -4535,6 +4535,7 @@ async fn managed_harness(role: &str) -> Harness {
         version: 1,
         role: managed.capabilities.role.clone(),
         layout: LAYOUT.into(),
+        envelope: Some("b64".into()),
     });
     let server =
         SglangServicerServer::start_managed(config(dir.path(), &handshake, model_info()), managed)
@@ -5079,6 +5080,7 @@ async fn prepared_prefill_abort_before_layout_and_decode_generate_roundtrip() {
 
 #[tokio::test]
 async fn prepared_decode_forwards_validated_manifest_bytes_verbatim_as_b64() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
     use engine_zmq_client::codec::OpaqueValue;
     use prost::Message;
     use smg_grpc_client::sglang_managed::{proto, VERSION};
@@ -5087,41 +5089,7 @@ async fn prepared_decode_forwards_validated_manifest_bytes_verbatim_as_b64() {
         let body = encoded
             .strip_prefix("b64:")
             .expect("managed envelope field must carry b64: prefix");
-        assert_eq!(body.len() % 4, 0, "standard base64 must be 4-char aligned");
-        let val = |c: u8| -> u32 {
-            match c {
-                b'A'..=b'Z' => u32::from(c - b'A'),
-                b'a'..=b'z' => u32::from(c - b'a' + 26),
-                b'0'..=b'9' => u32::from(c - b'0' + 52),
-                b'+' => 62,
-                b'/' => 63,
-                other => panic!("unexpected base64 byte {other:#x}"),
-            }
-        };
-        let mut out = Vec::with_capacity(body.len() / 4 * 3);
-        let (chunks, rem) = body.as_bytes().as_chunks::<4>();
-        assert!(rem.is_empty(), "standard base64 must be 4-char aligned");
-        for &[c0, c1, c2, c3] in chunks {
-            let a = val(c0);
-            let b = val(c1);
-            match (c2, c3) {
-                (b'=', b'=') => out.push(((a << 2) | (b >> 4)) as u8),
-                (c2, b'=') => {
-                    let c = val(c2);
-                    out.push(((a << 2) | (b >> 4)) as u8);
-                    out.push((((b & 0x0f) << 4) | (c >> 2)) as u8);
-                }
-                (c2, c3) => {
-                    let c = val(c2);
-                    let d = val(c3);
-                    let n = (a << 18) | (b << 12) | (c << 6) | d;
-                    out.push(((n >> 16) & 0xff) as u8);
-                    out.push(((n >> 8) & 0xff) as u8);
-                    out.push((n & 0xff) as u8);
-                }
-            }
-        }
-        out
+        STANDARD.decode(body).expect("valid standard base64")
     }
 
     let Harness {
@@ -6043,6 +6011,7 @@ async fn managed_pd_admits_stand_in_bootstrap_warmup_while_holding_readiness() {
             version: 1,
             role: managed.capabilities.role.clone(),
             layout: LAYOUT.into(),
+            envelope: Some("b64".into()),
         });
         let mut model = model_info();
         model.server_args_json = format!(r#"{{"disaggregation_mode": "{role}"}}"#);

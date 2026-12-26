@@ -515,6 +515,7 @@ def test_handshake_sglang_managed_defaults_none_and_survives_epd_advertise(monke
         "version": 1,
         "role": "prefill",
         "layout": epd_plugin.native.LAYOUT,
+        "envelope": "b64",
     }
     decoded = msgspec.msgpack.decode(wire.encode(advertised))
     assert decoded["sglang_managed"] == advertised.sglang_managed

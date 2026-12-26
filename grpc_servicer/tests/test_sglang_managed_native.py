@@ -1000,7 +1000,12 @@ def test_advertise_preserves_ready_response_struct_and_wire_payload(monkeypatch,
     assert advertised.data_parallel_size == 4
     assert advertised.data_parallel_rank == 2
     assert advertised.max_model_len == 8192
-    expected_managed = {"version": 1, "role": role, "layout": plugin.native.LAYOUT}
+    expected_managed = {
+        "version": 1,
+        "role": role,
+        "layout": plugin.native.LAYOUT,
+        "envelope": "b64",
+    }
     assert advertised.sglang_managed == expected_managed
 
     decoded = msgspec.msgpack.decode(wire.encode(advertised))
@@ -1099,6 +1104,7 @@ def test_advertise_ready_response_completes_zmq_msgpack_handshake(monkeypatch, r
                 "version": 1,
                 "role": role,
                 "layout": plugin.native.LAYOUT,
+                "envelope": "b64",
             }
 
             thread.join(timeout=10)
@@ -1639,25 +1645,17 @@ def test_deepseek_v41_export_and_decode_omit_grid_and_mrope_and_reject_invalid_m
         )
 
 
-def test_decode_envelope_bytes_accepts_b64_raw_bytes_and_legacy_hex_with_bounds(monkeypatch):
-    """Envelope decoder accepts b64:, raw binary buffers, and legacy hex under strict byte bounds."""
+def test_decode_envelope_bytes_accepts_b64_and_legacy_hex_with_bounds(monkeypatch):
+    """Envelope decoder accepts b64: and legacy hex strings under strict byte bounds."""
     import base64
-    from array import array
 
     for payload in (b"", b"\x00", b"\x01\x02", b"\x01\x02\x03", b"\x00\xff\xfe\x80\x7f"):
         b64_value = "b64:" + base64.b64encode(payload).decode("ascii")
         assert plugin._decode_envelope_bytes(b64_value, "manifest") == payload
-        assert plugin._decode_envelope_bytes(payload, "manifest") is payload
-        assert plugin._decode_envelope_bytes(bytearray(payload), "manifest") == payload
-        assert plugin._decode_envelope_bytes(memoryview(payload), "manifest") == payload
         assert plugin._decode_envelope_bytes(payload.hex(), "manifest") == payload
-
-    u32_buf = array("I", [1, 2])
-    assert plugin._decode_envelope_bytes(memoryview(u32_buf), "manifest") == u32_buf.tobytes()
 
     monkeypatch.setattr(plugin.native, "MAX_MANIFEST_BYTES", 5)
 
-    assert plugin._decode_envelope_bytes(b"12345", "manifest") == b"12345"
     assert (
         plugin._decode_envelope_bytes(
             "b64:" + base64.b64encode(b"12345").decode("ascii"), "manifest"
@@ -1665,11 +1663,6 @@ def test_decode_envelope_bytes_accepts_b64_raw_bytes_and_legacy_hex_with_bounds(
         == b"12345"
     )
     assert plugin._decode_envelope_bytes(b"12345".hex(), "manifest") == b"12345"
-
-    # Raw binary buffers exceeding MAX_MANIFEST_BYTES (including multi-byte memoryview.nbytes).
-    for oversized in (b"123456", bytearray(b"123456"), memoryview(b"123456"), memoryview(u32_buf)):
-        with pytest.raises(ValueError, match="exceeds byte bound"):
-            plugin._decode_envelope_bytes(oversized, "manifest")
 
     # Base64 string exceeding pre-decode char cap (max_b64_len = 4 + 8 = 12 for 5 bytes).
     with pytest.raises(ValueError, match="exceeds byte bound"):
@@ -1685,26 +1678,35 @@ def test_decode_envelope_bytes_accepts_b64_raw_bytes_and_legacy_hex_with_bounds(
     with pytest.raises(ValueError, match="exceeds byte bound"):
         plugin._decode_envelope_bytes(b"123456".hex(), "manifest")
 
-    # Invalid base64 syntax, bad padding, whitespace, non-ASCII, and unsupported value types.
-    for bad_b64 in ("b64:not!", "b64:abc", "b64:\u00e9===", "b64:====", "b64: AA==", "b64:AA=A"):
+    # Invalid base64 syntax, misaligned length, excess/leading/discontinuous padding, whitespace,
+    # non-ASCII, and unsupported non-string value types.
+    for bad_b64 in (
+        "b64:not!",
+        "b64:abc",
+        "b64:TWFu=",
+        "b64:TWFu====",
+        "b64:\u00e9===",
+        "b64:====",
+        "b64: AA==",
+        "b64:AA=A",
+    ):
         with pytest.raises(ValueError, match="invalid base64"):
             plugin._decode_envelope_bytes(bad_b64, "binding")
 
-    # Exercise Python 3.10 fallback path when binascii.a2b_base64 lacks strict_mode.
-    real_a2b = plugin.binascii.a2b_base64
+    # Exercise Python 3.10 decoder selection without mutating the shared stdlib binascii module.
+    real_b64decode = base64.b64decode
     fallback_calls = []
 
     def _legacy_a2b_base64(_data, **_kwargs):
         raise TypeError("a2b_base64() got an unexpected keyword argument 'strict_mode'")
 
-    monkeypatch.setattr(plugin.binascii, "a2b_base64", _legacy_a2b_base64)
-    monkeypatch.setattr(
-        plugin.base64,
-        "b64decode",
-        lambda s, validate=False: (
-            fallback_calls.append(validate) or real_a2b(s, strict_mode=validate)
-        ),
-    )
+    def _recording_b64decode(payload, validate=False):
+        fallback_calls.append(validate)
+        return real_b64decode(payload, validate=validate)
+
+    monkeypatch.setattr(plugin, "binascii", SimpleNamespace(a2b_base64=_legacy_a2b_base64))
+    monkeypatch.setattr(plugin, "base64", SimpleNamespace(b64decode=_recording_b64decode))
+    monkeypatch.setattr(plugin, "_B64_DECODE_STRICT", plugin._select_b64_decoder())
     assert (
         plugin._decode_envelope_bytes(
             "b64:" + base64.b64encode(b"12345").decode("ascii"), "manifest"
@@ -1714,14 +1716,15 @@ def test_decode_envelope_bytes_accepts_b64_raw_bytes_and_legacy_hex_with_bounds(
     assert fallback_calls == [True]
     with pytest.raises(ValueError, match="invalid base64"):
         plugin._decode_envelope_bytes("b64:not!", "binding")
-    for bad_type in (None, 123, ["aa"], {"a": 1}):
-        with pytest.raises(ValueError, match="must be bytes or str"):
+
+    for bad_type in (None, 123, b"12345", bytearray(b"12345"), memoryview(b"12345"), ["aa"]):
+        with pytest.raises(ValueError, match="must be str"):
             plugin._decode_envelope_bytes(bad_type, "binding")
 
 
-@pytest.mark.parametrize("encoding", ["b64", "bytes", "bytearray", "memoryview", "hex"])
-def test_prepare_request_roundtrips_b64_raw_bytes_and_legacy_hex_envelopes(monkeypatch, encoding):
-    """Decode prepare_request decodes binding and manifest across b64:, binary, and legacy hex."""
+@pytest.mark.parametrize("encoding", ["b64", "hex"])
+def test_prepare_request_roundtrips_b64_and_legacy_hex_envelopes(monkeypatch, encoding):
+    """Decode prepare_request decodes binding and manifest across b64: and legacy hex."""
     import base64
 
     binding_raw = b"\x08\x01\x12\x07binding"
@@ -1730,12 +1733,6 @@ def test_prepare_request_roundtrips_b64_raw_bytes_and_legacy_hex_envelopes(monke
     def _encode(data: bytes):
         if encoding == "b64":
             return "b64:" + base64.b64encode(data).decode("ascii")
-        if encoding == "bytes":
-            return data
-        if encoding == "bytearray":
-            return bytearray(data)
-        if encoding == "memoryview":
-            return memoryview(data)
         return data.hex()
 
     seen_binding = []

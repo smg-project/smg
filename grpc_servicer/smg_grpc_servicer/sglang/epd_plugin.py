@@ -225,6 +225,7 @@ def advertise(result, scheduler):
             "version": 1,
             "role": os.environ[ROLE_ENV],
             "layout": native.LAYOUT,
+            "envelope": "b64",
         },
     )
 
@@ -252,32 +253,31 @@ def initialized(result, scheduler, *args, **kwargs):
     return None
 
 
-def _b64decode_strict(payload: str) -> bytes:
-    """Decode strict standard base64 in C (Python 3.11+), falling back on Python 3.10."""
+def _select_b64_decoder():
+    """Choose C ``binascii.a2b_base64(strict_mode=True)`` on Python 3.11+, else ``base64.b64decode``."""
     try:
-        return binascii.a2b_base64(payload, strict_mode=True)
+        binascii.a2b_base64("", strict_mode=True)
     except TypeError:
-        return base64.b64decode(payload, validate=True)
+        return lambda payload: base64.b64decode(payload, validate=True)
+    return lambda payload: binascii.a2b_base64(payload, strict_mode=True)
+
+
+_B64_DECODE_STRICT = _select_b64_decoder()
 
 
 def _decode_envelope_bytes(raw, label):
-    """Decode a bounded raw-bytes, b64-prefixed, or legacy hex protobuf payload."""
-    if isinstance(raw, memoryview):
-        if raw.nbytes > native.MAX_MANIFEST_BYTES:
-            raise ValueError(f"managed {label} exceeds byte bound")
-        return raw.tobytes()
-    if isinstance(raw, (bytes, bytearray)):
-        if len(raw) > native.MAX_MANIFEST_BYTES:
-            raise ValueError(f"managed {label} exceeds byte bound")
-        return raw if isinstance(raw, bytes) else bytes(raw)
+    """Decode a bounded b64-prefixed or legacy hex protobuf payload."""
     if not isinstance(raw, str):
-        raise ValueError(f"managed {label} must be bytes or str, got {type(raw).__name__}")
+        raise ValueError(f"managed {label} must be str, got {type(raw).__name__}")
     if raw.startswith("b64:"):
         max_b64_len = 4 + ((native.MAX_MANIFEST_BYTES + 2) // 3) * 4
         if len(raw) > max_b64_len:
             raise ValueError(f"managed {label} exceeds byte bound")
+        payload = raw[4:]
+        if len(payload) % 4 != 0 or payload.endswith("==="):
+            raise ValueError(f"invalid base64 managed {label}")
         try:
-            decoded = _b64decode_strict(raw[4:])
+            decoded = _B64_DECODE_STRICT(payload)
         except ValueError as exc:
             raise ValueError(f"invalid base64 managed {label}") from exc
         if len(decoded) > native.MAX_MANIFEST_BYTES:

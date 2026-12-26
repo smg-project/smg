@@ -363,6 +363,18 @@ pub struct ZmqEngineClient {
     meta: Arc<ZmqConnectionMeta>,
 }
 
+/// Hex-encode raw protobuf bytes for older managed plugins that do not advertise `"b64"`
+/// envelope support in their handshake.
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
 /// Encode raw protobuf bytes with a `b64:` prefix so SGLang's `SamplingParams.custom_params`
 /// stays within its JSON-scalar `msgspec` schema (`bool | int | float | str | null`) while
 /// shrinking the wire payload from 2x hex to 1.33x base64.
@@ -389,16 +401,6 @@ impl ManagedDecodeInput {
         Self {
             unpadded_ids,
             manifest_bytes,
-        }
-    }
-
-    /// Encode a [`managed::PreparedDecodeInput`] into wire bytes for callers that only hold the
-    /// decoded struct.
-    pub fn from_manifest(manifest: &managed::PreparedDecodeInput) -> Self {
-        use prost::Message;
-        Self {
-            unpadded_ids: manifest.unpadded_ids.clone(),
-            manifest_bytes: manifest.encode_to_vec(),
         }
     }
 }
@@ -560,11 +562,25 @@ impl ZmqEngineClient {
                 native.encoder_urls = Some(ext.encoder_urls.clone());
             }
         }
+        let use_b64 = client.engines().iter().all(|engine| {
+            engine
+                .ready_response
+                .sglang_managed
+                .as_ref()
+                .is_some_and(|cap| cap.envelope.as_deref() == Some("b64"))
+        });
+        let encode_envelope = |bytes: &[u8]| {
+            if use_b64 {
+                b64_encode_prefixed(bytes)
+            } else {
+                hex_encode(bytes)
+            }
+        };
         let mut envelope = vec![
             (OpaqueValue::from("role"), OpaqueValue::from(role)),
             (
                 OpaqueValue::from("binding"),
-                OpaqueValue::from(b64_encode_prefixed(&binding.encode_to_vec())),
+                OpaqueValue::from(encode_envelope(&binding.encode_to_vec())),
             ),
             (
                 OpaqueValue::from("text_only"),
@@ -574,7 +590,7 @@ impl ZmqEngineClient {
         if let Some(manifest_bytes) = manifest_bytes {
             envelope.push((
                 OpaqueValue::from("manifest"),
-                OpaqueValue::from(b64_encode_prefixed(&manifest_bytes)),
+                OpaqueValue::from(encode_envelope(&manifest_bytes)),
             ));
         }
         let mut custom = match native.sampling_params.custom_params.take() {
@@ -2683,6 +2699,7 @@ mod tests {
             version: 1,
             role: "decode".into(),
             layout: smg_grpc_client::sglang_managed::LAYOUT.into(),
+            envelope: Some("b64".into()),
         });
         let (client, engine, directory) =
             crate::test_support::connected_pair_declaring(RuntimeType::Sglang, ready).await;
@@ -2801,10 +2818,6 @@ mod tests {
                 image_token_id: 151_655,
                 ..Default::default()
             };
-            // Verify `from_manifest` matches direct protobuf encoding.
-            let from_struct = ManagedDecodeInput::from_manifest(&manifest);
-            assert_eq!(from_struct.unpadded_ids, ids);
-            assert_eq!(from_struct.manifest_bytes, manifest.encode_to_vec());
 
             // Append a valid proto3 unknown varint field (field 120, wire type 0) so the raw
             // wire bytes differ from `manifest.encode_to_vec()`, proving zero re-encode.
@@ -2923,6 +2936,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn managed_decode_falls_back_to_hex_when_engine_omits_b64_envelope() {
+        use engine_zmq_client::{
+            codec::{decode_msgpack, OpaqueValue},
+            protocol::{
+                handshake::ManagedSglangHandshake,
+                sglang::request::{SglangRequestType, TokenizedGenerateReqInput},
+            },
+        };
+        use prost::Message;
+
+        let mut ready = default_ready_response();
+        ready.sglang_managed = Some(ManagedSglangHandshake {
+            version: 1,
+            role: "decode".into(),
+            layout: smg_grpc_client::sglang_managed::LAYOUT.into(),
+            envelope: None,
+        });
+        let (client, mut engine, _directory) =
+            crate::test_support::connected_pair_declaring(RuntimeType::Sglang, ready).await;
+        let binding = managed::InputBinding {
+            prefill_rid: "prefill-legacy".into(),
+            decode_rid: "managed-decode".into(),
+            bootstrap: Some(managed::Bootstrap {
+                host: "prefill".into(),
+                port: 8998,
+                room: 5,
+            }),
+            layout_contract: smg_grpc_client::sglang_managed::LAYOUT.into(),
+            processor_contract: "qwen3".into(),
+            model_revision: "weights".into(),
+        };
+        let ids = vec![10u32, 151_655, 20];
+        let manifest = managed::PreparedDecodeInput {
+            version: 1,
+            binding: Some(binding.clone()),
+            unpadded_ids: ids.clone(),
+            padded_ids: vec![10, 1_000_001, 20],
+            image_token_id: 151_655,
+            ..Default::default()
+        };
+        let mut raw_wire = manifest.encode_to_vec();
+        raw_wire.extend_from_slice(&[0xc0, 0x07, 0x09]);
+
+        let _stream = client
+            .generate_sglang_managed(
+                managed_decode_request(),
+                &binding,
+                None,
+                Some(ManagedDecodeInput::new(ids.clone(), raw_wire.clone())),
+            )
+            .await
+            .expect("legacy-plugin decode submission succeeds");
+
+        let frame = engine.recv_request().await.unwrap();
+        assert_eq!(frame[0], SglangRequestType::Add.to_frame());
+        let wire: TokenizedGenerateReqInput = decode_msgpack(&frame[1]).unwrap();
+        assert_eq!(wire.input_ids, ids);
+
+        let Some(OpaqueValue::Map(custom)) = wire.sampling_params.custom_params else {
+            panic!("expected custom_params map");
+        };
+        let Some((_, OpaqueValue::Map(envelope))) = custom
+            .iter()
+            .find(|(k, _)| k.as_str() == Some("__smg_managed_epd_v1"))
+        else {
+            panic!("expected __smg_managed_epd_v1 map");
+        };
+        let binding_hex = envelope
+            .iter()
+            .find(|(k, _)| k.as_str() == Some("binding"))
+            .and_then(|(_, v)| v.as_str())
+            .expect("binding must be encoded as legacy hex");
+        assert_eq!(binding_hex, hex_encode(&binding.encode_to_vec()));
+        let manifest_hex = envelope
+            .iter()
+            .find(|(k, _)| k.as_str() == Some("manifest"))
+            .and_then(|(_, v)| v.as_str())
+            .expect("manifest must be encoded as legacy hex");
+        assert_eq!(manifest_hex, hex_encode(&raw_wire));
+    }
+
+    #[tokio::test]
     async fn managed_prefill_stamps_num_items_assigned_for_images_and_videos() {
         use engine_zmq_client::{
             codec::decode_msgpack,
@@ -2937,6 +3032,7 @@ mod tests {
             version: 1,
             role: "prefill".into(),
             layout: smg_grpc_client::sglang_managed::LAYOUT.into(),
+            envelope: Some("b64".into()),
         });
         let (client, mut engine, _directory) =
             crate::test_support::connected_pair_declaring(RuntimeType::Sglang, ready).await;
@@ -3031,6 +3127,7 @@ mod tests {
             version: 1,
             role: "prefill".into(),
             layout: smg_grpc_client::sglang_managed::LAYOUT.into(),
+            envelope: Some("b64".into()),
         });
         let (client, rank0, rank1) = tokio::join!(
             ZmqEngineClient::connect(
