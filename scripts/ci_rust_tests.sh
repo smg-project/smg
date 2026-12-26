@@ -44,7 +44,9 @@ symphony     rust-symphony   nextest                20
 agentic      rust-agentic    postgres,wasm-fixtures 20
 protocols    rust-protocols  -                      20
 engine       rust-engine     nextest                20
-kv           rust-kv         policy-guest,policy-import,nextest 20
+kv           rust-kv         nextest                20
+grand-central rust-grand-central policy-guest,nextest 20
+grand-central-example rust-grand-central-example policy-import 20
 '
 
 shard_table() {
@@ -71,7 +73,9 @@ packages_of() {
         agentic)    echo data-connector smg-mcp smg-wasm wfaas ;;
         protocols)  echo openai-protocol smg-worker smg-external-router smg-service-discovery smg-gateway-api smg-auth smg-rl smg-client openapi-gen ;;
         engine)     echo smg-grpc-client engine-zmq-client engine-zmq-adapter engine-servicer mock-worker gateway-perf grand-central-perf gateway-e2e ;;
-        kv)         echo kv-index smg-mesh smg-mm-rdma smg-grand-central grand-central-example ;;
+        kv)         echo kv-index smg-mesh smg-mm-rdma ;;
+        grand-central) echo smg-grand-central ;;
+        grand-central-example) echo grand-central-example ;;
         *) shard_row "$1" >/dev/null ;;
     esac
 }
@@ -148,28 +152,30 @@ commands_of() {
             # and `in_process_servicer`: no package of the shard asks for them, so nothing else would turn them on.
             echo "-p smg-grpc-client -p engine-zmq-client -p engine-zmq-adapter -p engine-servicer -p mock-worker -p gateway-perf -p grand-central-perf -p gateway-e2e --features engine-zmq-client/mock-engine,smg-grpc-client/engine-port,smg-grpc-client/test-util,engine-servicer/test-util" ;;
         kv)
-            # The example controller rides the Grand Central crate's invocation: it asks for the crate's
-            # `controller` feature, which this line turns on already, so nothing is built twice.
-            # `controller` is on by name for the crate's test targets that require it.
-            # `worker-host` is on for the cases of the crate's worker objects and for the test targets that
-            # run the stock binary, which require it.
-            echo "-p kv-index -p smg-mesh -p smg-mm-rdma -p smg-grand-central -p grand-central-example --features smg-grand-central/follower,smg-grand-central/controller,smg-grand-central/kubernetes,smg-grand-central/worker-host"
-            # The Grand Central crate's library once more, under `discovery`: no package of the shard asks for
-            # that feature, so nothing else would run the cases behind it. The line above stays as it
-            # is: it runs the case of a build without the feature.
-            echo "-p smg-grand-central --lib --features smg-grand-central/discovery,smg-grand-central/follower"
+            echo "-p kv-index -p smg-mesh -p smg-mm-rdma" ;;
+        grand-central)
+            # Every controller feature together (including `discovery`, matching the stock
+            # controller image): runs all unit tests, integration targets (including
+            # `faults::join_leave`), and doctests once under nextest.
+            echo "-p smg-grand-central --features smg-grand-central/follower,smg-grand-central/controller,smg-grand-central/discovery,smg-grand-central/kubernetes,smg-grand-central/worker-host"
+            # The Grand Central crate's library without `discovery`, under `controller`:
+            # verifies the `not(feature = "discovery")` paths compile and runs the refusal
+            # case without re-running the whole library test suite.
+            echo "-p smg-grand-central --lib --features smg-grand-central/controller :: --exact service::controller::run::tests::a_build_without_discovery_refuses_its_flags"
             # The Grand Central crate's case for a host that builds the `operator` feature alone. The shard's
             # first line turns the controller on, so that case would never run as such a host builds it.
             echo "-p smg-grand-central --no-default-features --features operator --test operator_door"
             # The Grand Central crate's library as a host in process builds it: `worker-host` without the
             # controller. The shard's first line turns the controller on, so that build would never be made.
             echo "-p smg-grand-central --lib --no-default-features --features worker-host" ;;
+        grand-central-example)
+            echo "-p grand-central-example" ;;
         *) shard_row "$shard" >/dev/null ;;
     esac
 }
 
 # nextest can overlap binaries. The gateway selects its library and all
-# integration tests together. KV's explicit selectors each run one binary.
+# integration tests together. Grand Central's explicit selectors each run one binary.
 multiple_targets() {
     case " $2 " in
         *" --doc "*) return 1 ;;

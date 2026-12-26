@@ -1034,10 +1034,11 @@ jobs:
               - 'examples/grand-central/**'
             # --- The Rust test shards (scripts/ci_rust_tests.sh) ---
             # A shard of rust-tests runs on a pull request that touches a crate
-            # of its dependency closure (the directories below: every
-            # dependency kind, transitively) or the build infrastructure; a
-            # non-PR run tests every shard. scripts/tests/test_ci_rust_tests.py
-            # checks these lists against the manifests' path dependencies.
+            # of its dependency closure (the directories below: each tested
+            # package's own dev-dependencies and all transitive normal/build
+            # dependencies) or the build infrastructure; a non-PR run tests
+            # every shard. scripts/tests/test_ci_rust_tests.py checks these
+            # lists against the manifests' path dependencies.
             rust-infra: &rust-infra
               - 'Cargo.toml'
               - 'Cargo.lock'
@@ -1148,22 +1149,39 @@ jobs:
               - 'crates/kv_index/**'
               - 'crates/mesh/**'
               - 'crates/mm_rdma/**'
+            rust-grand-central:
+              - *rust-infra
+              - '.config/nextest.toml'
               - 'crates/grand_central/**'
+              - 'crates/kv_index/**'
               # The controller runs worker discovery behind its `discovery` feature.
               - 'crates/service_discovery/**'
-              # The controller binary's allocator settings are held to the
-              # gateway's constant, which the crate's test reads from this file.
+              # The controller binary's allocator settings are held to the gateway's
+              # constant and the example controller's copy, which binary.rs reads.
               - 'model_gateway/src/observability/metrics.rs'
+              - 'examples/grand-central/src/main.rs'
               # The crate's page test holds its benchmarks page's table of
               # gates to the gate files, which it reads from this folder.
               - '.github/bench-gates/**'
-              - 'examples/grand-central/**'
               - 'examples/wasm/wasm-guest-policy/**'
               - 'scripts/ci_install_wasm_tools.sh'
               - 'crates/grpc_client/**'
               - 'crates/engine_zmq_client/**'
               - 'crates/engine_zmq_adapter/**'
-              - 'crates/engine_servicer/**'
+              - 'crates/mock_worker/**'
+              - 'crates/protocols/**'
+              - 'crates/worker/**'
+              - 'crates/workflow/**'
+              - 'crates/tokenizer/**'
+            rust-grand-central-example:
+              - *rust-infra
+              - 'examples/grand-central/**'
+              - 'crates/grand_central/**'
+              - 'crates/kv_index/**'
+              - 'crates/service_discovery/**'
+              - 'crates/grpc_client/**'
+              - 'crates/engine_zmq_client/**'
+              - 'crates/engine_zmq_adapter/**'
               - 'crates/mock_worker/**'
               - 'crates/protocols/**'
               - 'crates/worker/**'
