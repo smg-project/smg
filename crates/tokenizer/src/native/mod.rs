@@ -3717,10 +3717,12 @@ impl NativeEncoder {
     }
 
     #[inline(never)]
+    #[expect(clippy::too_many_arguments)]
     fn encode_single_stage_cased_ascii(
         &self,
         model: Option<&ModelWrapper>,
         stage: &Stage,
+        lean: pattern::CasedAscii<'_>,
         text: &str,
         mapped: &mut String,
         ids: &mut Vec<u32>,
@@ -3731,7 +3733,7 @@ impl NativeEncoder {
         let gaps = matches!(stage.pieces.walk(), Walk::Apart { gaps: true, .. });
         let mut cursor = 0;
         let mut fallback = None;
-        stage.pattern.for_each_cased_ascii_match(
+        lean.for_each_match(
             text,
             #[inline(always)]
             |start, end| {
@@ -3778,9 +3780,9 @@ impl NativeEncoder {
             if let Some(blocks) = stage.pattern.by_cased_blocks(text) {
                 return self.encode_unit_by_blocks(model, blocks, text, words, mapped, ids, cache);
             }
-            if stage.pattern.has_cased_lean_scan() {
+            if let Some(lean) = stage.pattern.cased_ascii() {
                 return self
-                    .encode_single_stage_cased_ascii(model, stage, text, mapped, ids, cache);
+                    .encode_single_stage_cased_ascii(model, stage, lean, text, mapped, ids, cache);
             }
             return self
                 .encode_single_stage::<false>(model, stage, text, words, mapped, ids, cache);

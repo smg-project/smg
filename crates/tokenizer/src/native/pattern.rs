@@ -497,6 +497,25 @@ enum Matcher {
 }
 
 #[derive(Clone, Copy)]
+pub(super) struct CasedAscii<'p> {
+    classes: &'p [Class],
+    scanner: &'p cased::Scanner,
+}
+
+impl CasedAscii<'_> {
+    /// `text` must be pure ASCII (`text.is_ascii()`).
+    #[inline(always)]
+    pub(super) fn for_each_match<F: FnMut(usize, usize)>(self, text: &str, mut f: F) {
+        debug_assert!(
+            text.is_ascii(),
+            "the cased ASCII lean scan reads no byte beyond ASCII"
+        );
+        self.scanner
+            .for_each_ascii_match(self.classes, text, &mut f);
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct ByBlocks<'p, const CASED: bool>(&'p Pattern);
 
 impl<const CASED: bool> ByBlocks<'_, CASED> {
@@ -825,19 +844,14 @@ impl Pattern {
         matches!(self.matcher, Matcher::Template(_))
     }
 
-    pub(super) fn has_cased_lean_scan(&self) -> bool {
-        matches!(self.matcher, Matcher::Cased(_))
-    }
-
-    /// `text` must be pure ASCII (`text.is_ascii()`).
-    #[inline(always)]
-    pub(super) fn for_each_cased_ascii_match<F: FnMut(usize, usize)>(&self, text: &str, mut f: F) {
-        debug_assert!(
-            text.is_ascii(),
-            "the cased ASCII lean scan reads no byte beyond ASCII"
-        );
-        if let Matcher::Cased(scanner) = &self.matcher {
-            scanner.for_each_ascii_match(&self.classes, text, &mut f);
+    #[inline]
+    pub(super) fn cased_ascii(&self) -> Option<CasedAscii<'_>> {
+        match &self.matcher {
+            Matcher::Cased(scanner) => Some(CasedAscii {
+                classes: &self.classes,
+                scanner,
+            }),
+            _ => None,
         }
     }
 
@@ -4620,12 +4634,15 @@ mod tests {
         };
         let lean_cuts = |parsed: &Pattern, text: &str| -> Vec<(usize, usize)> {
             let mut out = Vec::new();
-            parsed.for_each_cased_ascii_match(text, |s, e| out.push((s, e)));
+            let lean = parsed
+                .cased_ascii()
+                .expect("cased pattern yields CasedAscii handle");
+            lean.for_each_match(text, |s, e| out.push((s, e)));
             out
         };
 
         let cl100k = Pattern::parse(CL100K).expect("CL100K parses");
-        assert!(!cl100k.has_cased_lean_scan());
+        assert!(cl100k.cased_ascii().is_none());
         assert!(cl100k.has_lean_scan());
 
         let shipped_cased: Vec<(String, String)> = PATTERNS
@@ -4634,8 +4651,8 @@ mod tests {
             .filter_map(|(idx, &raw)| {
                 let parsed = Pattern::parse(raw).expect("PATTERNS entry parses");
                 parsed
-                    .has_cased_lean_scan()
-                    .then(|| (format!("PATTERNS[{idx}]"), raw.to_string()))
+                    .cased_ascii()
+                    .map(|_| (format!("PATTERNS[{idx}]"), raw.to_string()))
             })
             .collect();
         assert_eq!(
@@ -4695,7 +4712,7 @@ mod tests {
 
         for (label, raw) in &cases {
             let parsed = Pattern::parse(raw).expect("cased pattern parses");
-            assert!(parsed.has_cased_lean_scan(), "{label}");
+            assert!(parsed.cased_ascii().is_some(), "{label}");
             assert!(!parsed.has_lean_scan(), "{label}");
 
             assert_eq!(
@@ -4807,6 +4824,16 @@ mod tests {
                         "{label} spaces={spaces} tail={tail:?}"
                     );
                 }
+            }
+            let bound_text =
+                "Don't stop! A_1 12345  $$$   a/b\r\nWe're testing 512B bounds. ".repeat(10);
+            for len in (0..=16).chain(62..=66).chain(126..=130).chain(509..=515) {
+                let slice = &bound_text[..len];
+                assert_eq!(
+                    lean_cuts(&parsed, slice),
+                    general_cuts(&parsed, slice),
+                    "{label} boundary len={len}"
+                );
             }
         }
     }
