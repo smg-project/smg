@@ -41,7 +41,7 @@ impl StopRest {
         let stops = decoder.preserved_string_stops(&[open, close])?;
         if stops
             .iter()
-            .any(|stop| stop.contains(open) || stop.contains(close))
+            .any(|stop| stop.contains(open) || format.holds_a_thought_end(stop))
         {
             return None;
         }

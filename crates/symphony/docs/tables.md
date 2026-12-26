@@ -144,9 +144,9 @@ What this table says beyond the Qwen ones:
   decides. So it does for a request held to a grammar, which may end the thought or a call at a
   tag's text; where the engine starts the grammar after the thought instead, a closing tag quoted
   there still cuts the thought short. The spelling also decides where a streamed request's stop
-  sequences apply: they rest in a thought, a closing tag quoted there ends that rest, and an
-  opening tag quoted in the answer starts one. A parameter's own tags always go by their spelling:
-  the attributed assembler reads them, not the scanner.
+  sequences apply: they rest in a thought, a closing tag or the block's opener quoted there ends
+  that rest, and an opening tag quoted in the answer starts one. A parameter's own tags always go
+  by their spelling: the attributed assembler reads them, not the scanner.
 
 ## DeepSeek V4 (`deepseek_v4`)
 

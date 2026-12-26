@@ -4,8 +4,8 @@ use serde_json::json;
 
 use super::origin_decoder;
 use crate::{
-    HuggingFaceTokenizer, SequenceDecoderOutput, SequenceDecoderStep, StopSequenceConfig,
-    StopSequenceDecoder,
+    stop::StopContext, HuggingFaceTokenizer, SequenceDecoderOutput, SequenceDecoderStep,
+    StopSequenceConfig, StopSequenceDecoder,
 };
 
 fn resting(config: StopSequenceConfig, inside: bool, min_tokens: u32) -> StopSequenceDecoder {
@@ -127,6 +127,29 @@ fn a_possible_close_releases_its_bytes_on_their_own_steps() {
         assert_eq!(fed(&mut decoder, &[5000]), (None, " <|close|>".into()));
         assert_eq!(decoder.finish().expect("end"), SequenceDecoderOutput::Held);
     }
+}
+
+/// A parser whose thought ends at `Hi`, as another format's may end at a tool call.
+struct EndsAtHi;
+
+impl StopContext for EndsAtHi {
+    fn advance(&mut self, text: &str) -> anyhow::Result<Option<bool>> {
+        Ok(text.contains("Hi").then_some(false))
+    }
+
+    fn reset(&mut self) {}
+}
+
+#[test]
+fn text_after_a_thought_that_its_parser_ended_leaves_once_and_can_stop() {
+    let config = StopSequenceConfig::default().with_stop_sequence("Hello");
+    let mut decoder = origin_decoder(config);
+    let (open, close) = ("<|open|>".into(), "<|close|>".into());
+    decoder.rest_string_stops_in(open, close, true, 0, Some(Box::new(EndsAtHi)));
+    assert_eq!(
+        fed(&mut decoder, &[1, 5009, 2, 1]),
+        (Some(3), "Hello Hi< world ".into())
+    );
 }
 
 #[test]

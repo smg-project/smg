@@ -617,9 +617,13 @@ impl StopSequenceDecoder {
                 _ => rest.inside,
             };
             if rest.inside {
-                // Even an incomplete close belongs to the thought. Give its
-                // bytes to the reader on their own token for correct counts.
-                let through = if found.is_some() { end } else { text.len() };
+                // While the thought lasts, even an incomplete close belongs to it.
+                // Give its bytes to the reader on their own token for correct counts.
+                let through = if found.is_some() || !inside_after {
+                    end
+                } else {
+                    text.len()
+                };
                 out.push_str(&text[sent..through]);
                 sent = 0;
             } else {

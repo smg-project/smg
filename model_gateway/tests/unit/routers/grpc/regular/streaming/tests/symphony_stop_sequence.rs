@@ -23,7 +23,7 @@ use smg_grpc_client::{
     vllm_engine::proto::{self, generate_complete::MatchedStop},
 };
 use symphony::{
-    formats::{glm4, minimax_m3, minimax_m3::SEPARATOR, muse_spark, qwen3},
+    formats::{deepseek_v4_1, glm4, minimax_m3, minimax_m3::SEPARATOR, muse_spark, qwen3},
     CallSyntax, Format,
 };
 use tokio::task::JoinHandle;
@@ -716,6 +716,50 @@ fn the_string_stops_rest_in_the_thought_where_both_markers_are_one_token() {
     assert_eq!(first_stop(OPENED, false, true, None, &tokenizer), None);
     let decoder = utils::create_stop_decoder(&tokenizer, Some(&stop), None, false, false, false);
     assert!(StopRest::prepare(None, None, || false, true, OPENED, false, &decoder).is_none());
+
+    // The marker of a call that may end the thought stays a stop of the engine.
+    let reading = Reading(Arc::new(deepseek_v4_1()), false);
+    for (stop, rests) in [
+        (STOP, true),
+        ("<｜DSML｜ calls>", false),
+        ("<｜DSML｜ invoke name=\"", true),
+    ] {
+        let stop = StringOrArray::String(stop.to_string());
+        let decoder =
+            utils::create_stop_decoder(&tokenizer, Some(&stop), None, false, false, false);
+        let rest = StopRest::prepare(
+            Some(&reading),
+            None,
+            || false,
+            true,
+            OPENED,
+            false,
+            &decoder,
+        );
+        assert_eq!(rest.is_some(), rests, "{stop:?}");
+    }
+}
+
+/// DeepSeek V4.1 may go from the thought straight to a call, with no close.
+#[tokio::test]
+async fn a_stop_rests_in_a_thought_that_a_call_ends_and_applies_after_it() {
+    const CALL: &str = concat!(
+        "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"lookup\">\n",
+        "<｜DSML｜ parameter name=\"q\" string=\"true\">x</｜DSML｜ parameter>\n",
+        "</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+    );
+    let mut spec = assigned(chat_spec(true), deepseek_v4_1(), "<think>");
+    spec.stop = Some(StringOrArray::String(STOP.to_string()));
+    spec.stop_rest = Some(span_for(&spec.symphony, STOP));
+    let output = marked_ids(&format!("{THOUGHT}{CALL}Hello {STOP} and more"));
+
+    let events = marked_chat(spec, &output, 4).await;
+    assert_eq!(chat_text(&events, 0, "reasoning_content"), THOUGHT);
+    assert_eq!(chat_text(&events, 0, "content"), "Hello ");
+    let named = events
+        .iter()
+        .any(|event| event["choices"][0]["delta"]["tool_calls"][0]["function"]["name"] == "lookup");
+    assert!(named, "{events:#?}");
 }
 
 async fn marked_chat(mut spec: ChatResponseSpec, output: &[u32], split: usize) -> Vec<Value> {
