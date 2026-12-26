@@ -97,10 +97,13 @@ fn make_extra_seated(requests_msg: &'static str, stop_msg: &'static str) -> Extr
 
     let open = Open {
         stub: stub(Endpoint::from_static(NOWHERE)),
+        extra_stub: None,
         reports,
         unread: None,
-        requests,
-        credit: 0,
+        lanes: vec![DecideLane {
+            requests,
+            credit: 0,
+        }],
         pending: FxHashMap::default(),
         _stop: stop,
         retired: Marks::default(),

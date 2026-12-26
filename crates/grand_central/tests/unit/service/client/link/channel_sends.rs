@@ -425,10 +425,11 @@ fn read_decide_closed_receiver_and_waker_completion_preserve_lease_bookkeeping()
             let session = link.session().expect("session stands");
             {
                 let mut state = link.shared.state();
-                let until = Instant::now() + Duration::from_secs(60);
+                let now = Instant::now();
+                let until = now + Duration::from_secs(60);
                 let bound = u64::try_from(TURNS).expect("TURNS fits in u64");
                 for i in 0..bound {
-                    state.unfiled.push_back((1_000 + i, until));
+                    state.answered(1_000 + i, until, now);
                 }
                 assert!(state.unfiled_until.is_none());
             }
@@ -454,8 +455,8 @@ fn read_decide_closed_receiver_and_waker_completion_preserve_lease_bookkeeping()
                     state.unfiled_until.is_none(),
                     "closed receiver must not advance unfiled_until via answered"
                 );
-                assert_eq!(state.unfiled.len(), TURNS);
-                assert!(!state.unfiled.iter().any(|(id, _)| *id == 89));
+                assert_eq!(state.unfiled_ids.len(), TURNS);
+                assert!(!state.unfiled_ids.contains_key(&89));
             }
             drop(pending_ticket);
             let released_ticket = within(peer.reports.next())

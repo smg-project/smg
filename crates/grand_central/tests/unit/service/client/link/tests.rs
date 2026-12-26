@@ -333,7 +333,7 @@ impl Peer {
         assert!(matches!(first.frame, Some(gateway_frame::Frame::Hello(_))));
     }
 
-    async fn readers_end(readers: [JoinHandle<()>; 2]) {
+    async fn readers_end(readers: impl IntoIterator<Item = JoinHandle<()>>) {
         for reader in readers {
             within(reader).await.expect("the reader ends cleanly");
         }

@@ -1,6 +1,7 @@
 use std::{
     any::Any,
     collections::{hash_map::Entry, BTreeSet, VecDeque},
+    future::{poll_fn, Future},
     iter::once,
     mem,
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
@@ -8,6 +9,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
+    task::Poll,
     thread::panicking,
     time::Duration,
 };
@@ -60,7 +62,7 @@ const LINE: usize = FRAME_QUEUE / 2;
 
 type Queued = (gateway_frame::Frame, Option<Instant>);
 
-const UNANSWERED: usize = 4_096;
+const UNANSWERED: usize = 16_384;
 
 const ID_KEPT: usize = 48;
 
@@ -89,12 +91,60 @@ const TURNS: usize = 1_024;
 /// long as its controller can hold it, two dispatch deadlines and the passes that end them.
 const TICKET_KEPT: Duration = Duration::from_secs(3 * DISPATCH_TTL.as_secs());
 
+/// Longest wait a wire `Queue` can name (`u32::MAX` us) plus [`TICKET_KEPT`]: bounds how long
+/// an unanswered ask's lost ticket can still turn after its session closed.
+const LOST_TICKET_KEPT: Duration =
+    Duration::from_micros((1u64 << 32) - 1).saturating_add(TICKET_KEPT);
+
 const KEYS_LEFT: usize = 4_096;
+
+const DECIDE_STREAMS: u32 = 4;
 
 const SESSION_ENDED: &str = "the session ended";
 const DECIDE_ENDED: &str = "the decide stream ended";
 
-/// A host's session and decide stream, shared by its requests through clones.
+fn decide_streams(welcome: &Welcome) -> usize {
+    usize::try_from(welcome.max_decide_streams.clamp(1, DECIDE_STREAMS)).unwrap_or(1)
+}
+
+fn lane_of(print: u64, count: usize) -> usize {
+    let rem = u64::try_from(count).ok().and_then(|n| print.checked_rem(n));
+    rem.and_then(|r| usize::try_from(r).ok()).unwrap_or(0)
+}
+
+async fn open_decides<T, Fut: Future<Output = Result<T, Error>>>(
+    count: usize,
+    wait: Duration,
+    mut open: impl FnMut() -> Fut,
+) -> Result<Vec<T>, Error> {
+    let what = "the decide stream's open";
+    if wait.is_zero() {
+        return Err(Error::NoAnswer { what, wait });
+    }
+    let mut pending: Vec<_> = (0..count).map(|_| Box::pin(open())).collect();
+    let mut opened = Vec::with_capacity(count);
+    let step = poll_fn(|cx| {
+        let mut i = 0;
+        while i < pending.len() {
+            match pending[i].as_mut().poll(cx) {
+                Poll::Pending => i += 1,
+                Poll::Ready(Ok(s)) => {
+                    pending.remove(i);
+                    opened.push(s);
+                }
+                Poll::Ready(Err(Error::Status(s))) if s.code() == Code::ResourceExhausted => {
+                    pending.remove(i);
+                }
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+            }
+        }
+        let done = pending.is_empty().then(|| Ok(mem::take(&mut opened)));
+        done.map_or(Poll::Pending, Poll::Ready)
+    });
+    super::answered(what, wait, step).await?
+}
+
+/// A host's session and decide streams, shared by its requests through clones.
 #[derive(Clone, Debug)]
 pub struct Link {
     shared: Arc<Shared>,
@@ -194,12 +244,19 @@ impl Link {
         if mtls {
             super::require_mtls(&welcome, gateway_id)?;
         }
-        // Kept now: a decide stream that fails to open starts no session.
+        // Kept now: a first decide stream that fails to open starts no session.
         shared.welcomed(session, term, gateways, &welcome.hashing);
+        let (extra, controller_id) = (decide_streams(&welcome) - 1, welcome.controller_id.clone());
         let requests = shared.decide_requests(session, requests);
         let decisions = Decide::opened(&mut stub, requests, ANSWER_WAIT).await?;
         match shared.start(session, welcome, term, controller, decisions) {
-            Some(_) => Ok(()),
+            Some(_) => {
+                if extra > 0 {
+                    let target = (endpoint, told.map(str::to_owned), controller_id, term);
+                    shared.expand_decides(session, extra, target);
+                }
+                Ok(())
+            }
             None => Err(shared.unstarted(session)),
         }
     }
@@ -215,7 +272,7 @@ impl Link {
         later && self.shared.reads_demands()
     }
 
-    /// Whether a session and its decide stream are open.
+    /// Whether a session and its decide streams are open.
     pub fn stands(&self) -> bool {
         self.shared.stands()
     }
@@ -540,6 +597,22 @@ impl Provisional {
     }
 }
 
+fn push_cap<T>(list: &mut VecDeque<(usize, T)>, count: usize, meta: T) {
+    if count == 0 {
+        return;
+    }
+    list.push_back((count.min(UNANSWERED), meta));
+    let mut sum = list.iter().fold(0usize, |s, &(n, _)| s.saturating_add(n));
+    while list.len() > 1 && sum.saturating_sub(list[0].0) >= UNANSWERED {
+        sum -= list.pop_front().map_or(0, |x| x.0);
+    }
+    if list.len() > UNANSWERED / TURNS {
+        if let (Some((old, _)), Some((next, _))) = (list.pop_front(), list.front_mut()) {
+            *next = next.saturating_add(old).min(UNANSWERED);
+        }
+    }
+}
+
 #[derive(Debug)]
 struct State {
     floor: u64,
@@ -569,13 +642,19 @@ struct State {
     paged: bool,
     unpaged: bool,
     tickets: FxHashMap<u64, Filed>,
-    unfiled: VecDeque<(u64, Instant)>,
-    unfiled_until: Option<Instant>,
+    unfiled: VecDeque<(u64, u64, Instant)>,
+    unfiled_ids: FxHashMap<u64, u64>,
+    unfiled_seq: u64,
+    unfiled_until: Option<(usize, Instant)>,
     turned: FxHashMap<u64, Instant>,
     gone: VecDeque<(u64, u64)>,
     gone_ids: FxHashMap<u64, u64>,
     gone_seq: u64,
     roomless: BTreeSet<u64>,
+    // `(limit, Some((accept_until, drain_until)))`; `None` while negotiating so slow dials keep room.
+    prev_windows: VecDeque<(usize, Option<(Instant, Instant)>)>,
+    lost_tickets: VecDeque<(usize, Instant)>,
+    hello_clears_tickets: bool,
 }
 
 /// Waiters marked under `Shared::state`, notified on drop or [`Self::flush`]: made before the
@@ -744,12 +823,79 @@ impl State {
             .store(if on { self.session } else { 0 }, Ordering::Release);
     }
 
+    fn open_window(&self) -> usize {
+        let lanes = self.open.as_ref().map_or(1, |open| open.lanes.len()).max(1);
+        let window = usize::try_from(self.welcome.decide_window).unwrap_or(usize::MAX);
+        lanes.saturating_mul(window.max(TURNS)).min(UNANSWERED)
+    }
+
+    fn carry_limit(&self, now: Instant) -> usize {
+        let live = |x: &&(_, Option<(Instant, Instant)>)| x.1.is_none_or(|d| d.1 > now);
+        let p = self.prev_windows.iter().filter(live).map(|x| x.0);
+        let l = self.lost_tickets.iter().filter(|x| x.1 > now).map(|x| x.0);
+        p.chain(l)
+            .fold(0usize, usize::saturating_add)
+            .min(UNANSWERED)
+    }
+
+    fn window_limit(&self, now: Instant) -> usize {
+        self.open_window().max(self.carry_limit(now))
+    }
+
+    fn turn_limit(&self, now: Instant) -> usize {
+        let ev = self.unfiled_until.filter(|x| x.1 > now).map_or(0, |x| x.0);
+        let base = self.open_window().saturating_add(self.carry_limit(now));
+        let u = self.unfiled_ids.len().saturating_add(ev);
+        base.saturating_add(u).min(UNANSWERED)
+    }
+
+    fn prune_prev(&mut self, now: Instant) {
+        self.prev_windows.retain(|x| x.1.is_none_or(|d| d.1 > now));
+        self.lost_tickets.retain(|x| x.1 > now);
+    }
+
+    fn prune_unfiled(&mut self, now: Instant) {
+        while let Some(&(seq, id, end)) = self.unfiled.front() {
+            let live = self.unfiled_ids.get(&id) == Some(&seq);
+            if live && end > now {
+                break;
+            }
+            self.unfiled.pop_front();
+            if live {
+                self.unfiled_ids.remove(&id);
+            }
+        }
+    }
+
+    fn drop_unfiled(&mut self, id: u64) {
+        if self.unfiled_ids.remove(&id).is_some() && self.unfiled_ids.is_empty() {
+            self.unfiled.clear();
+        }
+    }
+
     fn prune_turned(&mut self, now: Instant) {
+        self.prune_prev(now);
+        self.unfiled_until = self.unfiled_until.filter(|&(_, end)| end > now);
+        self.prune_unfiled(now);
         self.turned
             .retain(|_, came| now.saturating_duration_since(*came) < DISPATCH_TTL);
     }
 
-    /// Returns `false` where [`TURNS`] are kept already: the reader then ends the session.
+    fn retire_obsolete_turns(&mut self, now: Instant) {
+        if mem::take(&mut self.hello_clears_tickets) && self.welcome.protocol >= PAGED_FROM {
+            self.lost_tickets.clear();
+        }
+        self.prune_turned(now);
+        for (_, dl) in &mut self.prev_windows {
+            dl.get_or_insert((now + DISPATCH_TTL, now + DISPATCH_TTL));
+        }
+        if self.unfiled_until.is_none() && !self.turned.is_empty() {
+            self.turned
+                .retain(|id, _| self.unfiled_ids.contains_key(id));
+        }
+    }
+
+    /// Returns `false` once the early-turn cap is full: the reader then ends the session.
     fn turn(&mut self, id: u64, now: Instant, pruned: &mut bool, wakes: &mut Wakes) -> bool {
         if let Some(filed) = self.tickets.get_mut(&id) {
             filed.turned |= !wakes.mark(&filed.waiter);
@@ -764,20 +910,26 @@ impl State {
         }
         if let Some(came) = self.turned.get_mut(&id) {
             *came = now;
-            return true;
+        } else {
+            if self.turned.len() >= self.turn_limit(now) {
+                return false;
+            }
+            self.turned.insert(id, now);
         }
-        if self.turned.len() >= TURNS {
-            return false;
+        for (_, deadlines) in &mut self.prev_windows {
+            if let Some((_, drain)) = deadlines.as_mut().filter(|(a, _)| now < *a) {
+                *drain = (*drain).max(now + DISPATCH_TTL);
+            }
         }
-        self.turned.insert(id, now);
         true
     }
 
     fn remember_gone(&mut self, id: u64) {
+        let limit = self.window_limit(Instant::now());
         self.gone_seq += 1;
         let seq = self.gone_seq;
         self.gone_ids.insert(id, seq);
-        while self.gone_ids.len() > TURNS {
+        while self.gone_ids.len() > limit {
             let Some((old_seq, oldest)) = self.gone.pop_front() else {
                 break;
             };
@@ -785,7 +937,7 @@ impl State {
                 self.gone_ids.remove(&oldest);
             }
         }
-        if self.gone.len() >= 2 * TURNS {
+        if self.gone.len() >= 2 * limit {
             self.gone
                 .retain(|(old_seq, old_id)| self.gone_ids.get(old_id) == Some(old_seq));
         }
@@ -813,7 +965,7 @@ impl State {
     }
 
     fn has_room(&mut self, wakes: &mut Wakes) {
-        let mut room = self.open.as_ref().map_or(0, |open| open.credit);
+        let mut room = self.open.as_ref().map_or(0, Open::total_credit);
         while room > 0 {
             let Some(id) = self.roomless.pop_first() else {
                 return;
@@ -826,33 +978,59 @@ impl State {
     /// An asker was handed a queue under the ticket `id`: until `until`, a filed waiter or its
     /// letting go, no hello says it states all, which would have the controller drop the ticket.
     fn answered(&mut self, id: u64, until: Instant, now: Instant) {
-        while self.unfiled.front().is_some_and(|(_, end)| *end <= now) {
-            self.unfiled.pop_front();
-        }
+        self.prune_unfiled(now);
         if self.tickets.contains_key(&id) {
             return;
         }
-        if self.unfiled.len() == TURNS {
-            let oldest = self.unfiled.pop_front().map(|(_, end)| end);
-            self.unfiled_until = self.unfiled_until.max(oldest);
+        self.unfiled_ids.remove(&id);
+        let limit = self.window_limit(now);
+        if self.unfiled_ids.len() >= limit {
+            let act = self.unfiled_until.filter(|&(_, e)| e > now);
+            let (mut ev, mut end) = act.map_or((0, None), |(n, e)| (n, Some(e)));
+            while self.unfiled_ids.len() >= limit {
+                let Some((seq, old, at)) = self.unfiled.pop_front() else {
+                    break;
+                };
+                if self.unfiled_ids.get(&old) == Some(&seq) {
+                    self.unfiled_ids.remove(&old);
+                    if at > now {
+                        ev = ev.saturating_add(1).min(UNANSWERED);
+                        end = end.max(Some(at));
+                    }
+                }
+            }
+            self.unfiled_until = end.filter(|&e| e > now && ev > 0).map(|e| (ev, e));
         }
-        self.unfiled.push_back((id, until));
+        self.unfiled_seq += 1;
+        self.unfiled_ids.insert(id, self.unfiled_seq);
+        self.unfiled.push_back((self.unfiled_seq, id, until));
+        if self.unfiled.len() > 2 * self.unfiled_ids.len() {
+            self.unfiled
+                .retain(|(s, k, _)| self.unfiled_ids.get(k) == Some(s));
+        }
     }
 
     /// Takes the open session's queues and waiters for the caller to drop outside the lock.
     fn close(&mut self, why: Error) -> Option<Open> {
+        let prev = self.open.as_ref().map(|_| self.open_window())?;
         let mut open = self.open.take()?;
         self.sync_current();
         #[cfg(test)]
         tests::run_at_the_close();
+        let now = Instant::now();
+        self.prune_prev(now);
         self.hand_back(open.unread.as_mut(), &mut open.retired);
         self.refused(&why);
         self.ended = Some(Arc::new(why));
+        let mut lost = 0usize;
         for (id, waiting) in &open.pending {
             if !waiting.answered {
                 self.unanswered.keep(id);
+                lost += 1;
             }
         }
+        push_cap(&mut self.lost_tickets, lost, now + LOST_TICKET_KEPT);
+        push_cap(&mut self.prev_windows, prev.saturating_sub(lost), None);
         self.reconcile_provisional(None, &mut open.retired);
         Some(open)
     }
@@ -1095,9 +1273,15 @@ impl State {
             }
             keep
         });
-        self.unfiled.retain(|(_, end)| *end > now);
-        self.unfiled_until = self.unfiled_until.filter(|end| *end > now);
-        let none_unfiled = self.unfiled.is_empty() && self.unfiled_until.is_none();
+        self.unfiled.retain(|(seq, id, end)| {
+            let live = self.unfiled_ids.get(id) == Some(seq);
+            if live && *end <= now {
+                self.unfiled_ids.remove(id);
+            }
+            live && *end > now
+        });
+        self.unfiled_until = self.unfiled_until.filter(|&(_, end)| end > now);
+        let none_unfiled = self.unfiled_ids.is_empty() && self.unfiled_until.is_none();
         let no_ticket = self.tickets.is_empty() && none_unfiled;
         let own = &self.leases;
         let listed = |(&lease, decode): (&u64, &Decode)| {
@@ -1121,27 +1305,48 @@ impl State {
             pins = self.pins.listed(now);
         }
         self.paged = !(leases.is_empty() && pins.is_empty());
+        self.hello_clears_tickets = whole && no_ticket && !self.paged;
         (leases, pins, whole && no_ticket)
     }
 }
 
 #[derive(Debug)]
+struct DecideLane {
+    // Every queued request has spent credit, so the queue needs no bound of its own.
+    requests: mpsc::UnboundedSender<DecideRequest>,
+    credit: u32,
+}
+
+#[derive(Debug)]
 struct Open {
     stub: Stub,
+    extra_stub: Option<Stub>,
     reports: mpsc::Sender<Queued>,
     // `None` until the stream is made and after it is dropped; declared after `reports` so dropping
     // an `Open` closes the queue first, waking the stream to end.
     unread: Option<mpsc::Receiver<Queued>>,
-    // Every queued request has spent credit, so the queue needs no bound of its own.
-    requests: mpsc::UnboundedSender<DecideRequest>,
-    credit: u32,
+    lanes: Vec<DecideLane>,
     pending: FxHashMap<Id, Waiting>,
-    // Dropped with the queues to wake both stream readers.
+    // Dropped with the queues to wake all stream readers.
     _stop: watch::Sender<()>,
     retired: Marks,
 }
 
 impl Open {
+    fn total_credit(&self) -> u32 {
+        self.lanes
+            .iter()
+            .map(|l| l.credit)
+            .fold(0, u32::saturating_add)
+    }
+
+    fn pick_lane(&self, print: u64) -> Option<usize> {
+        let (n, h) = (self.lanes.len(), lane_of(print, self.lanes.len()));
+        (0..n)
+            .map(|o| (h + o) % n)
+            .find(|&i| self.lanes[i].credit > 0)
+    }
+
     /// Drops each waking handle under its own catch, containing secondary or unwinding panics and
     /// resuming the first. A waker panic still stops Tokio from waking later slots on the same
     /// `watch`, so containment prevents an abort rather than waking every waiter.
@@ -1157,18 +1362,21 @@ impl Open {
     pub(super) fn drop_into(self, first: &mut Option<Box<dyn Any + Send>>) {
         let Self {
             stub,
+            extra_stub,
             reports,
             unread,
-            requests,
-            credit: _,
+            lanes,
             pending,
             _stop: stop,
             mut retired,
         } = self;
         catching(first, move || drop(stub));
+        catching(first, move || drop(extra_stub));
         catching(first, move || drop(reports));
         catching(first, move || drop(unread));
-        catching(first, move || drop(requests));
+        lanes
+            .into_iter()
+            .for_each(|l| catching(first, move || drop(l)));
         for (_, waiting) in pending {
             catching(first, move || drop(waiting));
         }

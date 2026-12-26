@@ -42,7 +42,7 @@ use crate::{
             overlap::{ModelBlockSizes, ToldBlockSizes},
             DigestInForce, Waiter,
         },
-        view::WorkerId,
+        view::{fingerprint, WorkerId},
     },
     service::{
         client::{
@@ -233,12 +233,17 @@ impl Shared {
                 unpaged: false,
                 tickets: FxHashMap::default(),
                 unfiled: VecDeque::new(),
+                unfiled_ids: FxHashMap::default(),
+                unfiled_seq: 0,
                 unfiled_until: None,
                 turned: FxHashMap::default(),
                 gone: VecDeque::new(),
                 gone_ids: FxHashMap::default(),
                 gone_seq: 0,
                 roomless: BTreeSet::new(),
+                prev_windows: VecDeque::new(),
+                lost_tickets: VecDeque::new(),
+                hello_clears_tickets: false,
             }),
             current_session,
             dialing: AsyncMutex::new(()),
@@ -423,12 +428,17 @@ impl Shared {
         state.floor = state.floor.max(floor);
         state.session += 1;
         state.stopped = stopped;
-        state.seated = Some(Open {
-            stub,
-            reports,
-            unread: None,
+        state.hello_clears_tickets = false;
+        let lane = super::DecideLane {
             requests,
             credit: 0,
+        };
+        state.seated = Some(Open {
+            stub,
+            extra_stub: None,
+            reports,
+            unread: None,
+            lanes: vec![lane],
             pending: FxHashMap::default(),
             _stop: stop,
             retired: Marks::default(),
@@ -553,7 +563,7 @@ impl Shared {
             }
             if term >= state.floor {
                 state.floor = term;
-                open.credit = welcome.decide_window;
+                open.lanes[0].credit = welcome.decide_window;
             }
             let welcome = Arc::new(welcome);
             state.unpaged = false;
@@ -561,6 +571,7 @@ impl Shared {
             state.open = Some(open);
             state.sync_current();
             state.ended = None;
+            state.retire_obsolete_turns(Instant::now());
             state.asks_again(&mut wakes);
             (state.stopped.clone(), line, welcome)
         };
@@ -597,6 +608,113 @@ impl Shared {
                 None,
             ),
         ])
+    }
+
+    pub(super) fn attach_lanes<S: Stream<Item = Result<DecideAnswer, Status>> + Send + 'static>(
+        self: &Arc<Self>,
+        session: u64,
+        extra_stub: Option<Stub>,
+        decides: Vec<(mpsc::UnboundedSender<DecideRequest>, S)>,
+    ) -> Vec<JoinHandle<()>> {
+        let (senders, decisions): (Vec<_>, Vec<_>) = decides.into_iter().unzip();
+        let mut wakes = Wakes::default();
+        let attached = {
+            let mut s = self.state.lock();
+            let (ok, credit) = (s.session == session, s.welcome.decide_window);
+            match s.open.as_mut().filter(|_| ok) {
+                Some(open) => {
+                    let base = open.lanes.len();
+                    open.extra_stub = extra_stub;
+                    let lane = |requests| super::DecideLane { requests, credit };
+                    open.lanes.extend(senders.into_iter().map(lane));
+                    s.has_room(&mut wakes);
+                    Ok((base, s.stopped.clone()))
+                }
+                None => Err((extra_stub, senders)),
+            }
+        };
+        let Ok((base, stopped)) = attached else {
+            return Vec::new();
+        };
+        if let Some(panic) = wakes.flush() {
+            Arc::clone(self).fail_on_panic(session, None, panic);
+        }
+        let spawn = |(i, st)| {
+            let read = move |sh: &Self, ses, f| sh.read_decide_lane(ses, base + i, f);
+            self.reader(session, stopped.clone(), st, read, DECIDE_ENDED, None)
+        };
+        decisions.into_iter().enumerate().map(spawn).collect()
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a dropped link or closed session wakes stopped, and the task holds only a weak link"
+    )]
+    pub(super) fn expand_decides(
+        self: &Arc<Self>,
+        session: u64,
+        extra: usize,
+        (ep, gw, cid, term): (tonic::transport::Endpoint, Option<String>, String, u64),
+    ) {
+        use crate::service::client;
+        let (weak, mut stopped) = (Arc::downgrade(self), self.stopped());
+        let current = Arc::clone(&self.current_session);
+        let work = async move {
+            let deadline = Instant::now() + client::ANSWER_WAIT;
+            let left = || deadline.saturating_duration_since(Instant::now());
+            let dial = async {
+                let p = gw.as_deref().map(client::Principal::of).transpose()?;
+                let p = p.unwrap_or(client::Principal(None));
+                let ch = ep.connect().await.map_err(Error::Connect)?;
+                let mut stub = client::GrandCentralClient::with_interceptor(ch, p);
+                let l = client::ask_leader(&mut stub, left()).await?;
+                if l.term > term {
+                    if let Some(sh) = weak.upgrade() {
+                        let mut s = sh.state.lock();
+                        s.floor = s.floor.max(l.term);
+                        Self::end(s, session, Error::NotLeader(l.address));
+                    }
+                    return Ok(None);
+                }
+                let same = cid.is_empty() || (l.is_leader && l.controller_id == cid);
+                if l.term != term || !same {
+                    return Err(Error::NotLeader(l.address));
+                }
+                Ok::<_, Error>(Some(stub))
+            };
+            let res = client::answered("the decide stream's open", left(), dial).await;
+            let stub = match res.and_then(|r| r) {
+                Ok(Some(stub)) => stub,
+                Ok(None) => return,
+                Err(why) => {
+                    warn!(%why, "keeping one decide stream; extra decide connection failed");
+                    return;
+                }
+            };
+            let open = || {
+                let (mut s, (req, q)) = (stub.clone(), mpsc::unbounded_channel());
+                let cur = Arc::clone(&current);
+                let ok = move |r| Self::session_is_current(&cur, session).then_some(r);
+                let reqs = UnboundedReceiverStream::new(q).map_while(ok);
+                async move { Ok((req, s.decide(reqs).await?.into_inner())) }
+            };
+            match super::open_decides(extra, left(), open).await {
+                Ok(lanes) if !lanes.is_empty() => {
+                    if let Some(sh) = weak.upgrade() {
+                        drop(sh.attach_lanes(session, Some(stub), lanes));
+                    }
+                }
+                Ok(_) => warn!("keeping one decide stream; controller capped extra decide streams"),
+                Err(why) => warn!(%why, "keeping one decide stream; extra decide streams failed"),
+            }
+        };
+        drop(tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = stopped.changed() => {}
+                () = work => {}
+            }
+        }));
     }
 
     pub(super) fn welcome(&self) -> Arc<Welcome> {
@@ -988,6 +1106,7 @@ impl Shared {
         deadline: Option<Instant>,
         mut cut: usize,
     ) -> Result<(u64, Id, oneshot::Receiver<Delivered>), DecisionUnavailable> {
+        let print = fingerprint(&request.request_id);
         let mut state = self.state.lock();
         let state = &mut *state;
         let protocol = state.welcome.protocol;
@@ -1009,9 +1128,9 @@ impl Shared {
         if open.pending.contains_key(request.request_id.as_slice()) {
             return Err(DecisionUnavailable::InFlight);
         }
-        if open.credit == 0 {
+        let Some(lane) = open.pick_lane(print) else {
             return Err(DecisionUnavailable::NoCredit);
-        }
+        };
         let id = Id::of(request.request_id.as_slice());
         let again = state.unanswered.contains(&id);
         if again && !request.again {
@@ -1021,7 +1140,7 @@ impl Shared {
             cut += fit(&mut request).map_err(DecisionUnavailable::Unsent)?;
         }
         let back = request.decode_of.filter(|_| request.again);
-        if open.requests.send(request).is_err() {
+        if open.lanes[lane].requests.send(request).is_err() {
             return Err(DecisionUnavailable::Ended);
         }
         if again {
@@ -1030,7 +1149,7 @@ impl Shared {
         if let Some(decode) = back.and_then(|lease| state.decodes.get_mut(&lease)) {
             decode.taken_back();
         }
-        open.credit -= 1;
+        open.lanes[lane].credit -= 1;
         // A reader takes this same lock before it can deliver an answer.
         let (sender, answer) = oneshot::channel();
         open.pending.insert(
@@ -1047,19 +1166,20 @@ impl Shared {
 
     #[expect(
         clippy::disallowed_methods,
-        reason = "a dropped link wakes both readers, and the one that waits on holds no link"
+        reason = "a dropped link wakes all readers, and the one that waits on holds no link"
     )]
-    fn reader<T>(
+    fn reader<T, F>(
         self: &Arc<Self>,
         session: u64,
         mut stopped: watch::Receiver<()>,
         frames: impl Stream<Item = Result<T, Status>> + Send + 'static,
-        read: fn(&Self, u64, T),
+        read: F,
         clean_end: &'static str,
         welcome: Option<Arc<Welcome>>,
     ) -> JoinHandle<()>
     where
         T: Send + 'static,
+        F: Fn(&Self, u64, T) + Send + 'static,
     {
         let shared = Arc::downgrade(self);
         tokio::spawn(async move {
@@ -1204,6 +1324,10 @@ impl Shared {
     }
 
     pub(super) fn read_decide(&self, session: u64, frame: DecideAnswer) {
+        self.read_decide_lane(session, 0, frame);
+    }
+
+    fn read_decide_lane(&self, session: u64, lane: usize, frame: DecideAnswer) {
         let mut wakes = Wakes::default();
         let mut retired = Marks::default();
         let mut state = self.state.lock();
@@ -1217,7 +1341,9 @@ impl Shared {
         };
         let answer = match frame.answer {
             Some(decide_answer::Answer::Credit(credit)) => {
-                open.credit = open.credit.saturating_add(credit.window);
+                if let Some(stream) = open.lanes.get_mut(lane) {
+                    stream.credit = stream.credit.saturating_add(credit.window);
+                }
                 state.has_room(&mut wakes);
                 return;
             }
@@ -1339,7 +1465,7 @@ impl Shared {
 
     pub(super) fn file_waiter(&self, id: u64, waiter: &Arc<Waiter>) {
         let mut state = self.state.lock();
-        state.unfiled.retain(|(read, _)| *read != id);
+        state.drop_unfiled(id);
         let turned = state.files(id, waiter);
         state.roomless.remove(&id);
         drop(state);
@@ -1349,7 +1475,7 @@ impl Shared {
     pub(super) fn file_waiter_for_credit(&self, id: u64, waiter: &Arc<Waiter>) {
         let mut state = self.state.lock();
         let mut turned = state.files(id, waiter);
-        if state.open.as_ref().is_some_and(|open| open.credit > 0) {
+        if state.open.as_ref().is_some_and(|o| o.total_credit() > 0) {
             state.roomless.remove(&id);
             turned = turned || waiter.mark_turned();
         } else {
@@ -1378,7 +1504,7 @@ impl Shared {
         let mut retired = Marks::default();
         let mut state = self.state.lock();
         state.tickets.remove(&id);
-        state.unfiled.retain(|(read, _)| *read != id);
+        state.drop_unfiled(id);
         state.turned.remove(&id);
         state.remember_gone(id);
         if let Some(frame) = frame {

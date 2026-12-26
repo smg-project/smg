@@ -928,7 +928,7 @@ It builds the protocol and the clients, and no part of the controller.
 
 **Concurrent requests.**
 
-- Clone a `service::client::Link`: it shares one session and one decide stream.
+- Clone a `service::client::Link`: it shares one session and up to four decide streams (clamped to `Welcome.max_decide_streams`, at least one).
 
 - An ask takes one credit and waits for its own answer inside its budget.
   With no credit left an ask does not wait for one: it is refused at once.
