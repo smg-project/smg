@@ -11,27 +11,10 @@ pub(super) const MAX_FAST_FIRST_BYTES: usize = 3;
 const MIN_FAST_TOKEN_BYTES: usize = 2;
 /// Consecutive failed candidates before handing the remaining slice to the automaton.
 pub(super) const HANDOVER_MISS_LIMIT: u8 = 16;
-/// Failed speculative hash or compare bytes per input byte before handover (`K = 3` total).
-pub(super) const HANDOVER_WORK_FACTOR: usize = 2;
-
-/// Shared masked-hash linear-probe lookup for flat byte-span tables (`FlatTokenTable`, `ExactControls`).
-#[inline(always)]
-pub(super) fn probe_flat_table<T>(
-    bytes: &[u8],
-    bucket_count: usize,
-    key: &[u8],
-    mut at_slot: impl FnMut(usize) -> Option<(Range<usize>, T)>,
-) -> Option<T> {
-    let mask = bucket_count - 1;
-    let mut slot = FxBuildHasher.hash_one(key) as usize & mask;
-    while let Some((span, value)) = at_slot(slot) {
-        if &bytes[span] == key {
-            return Some(value);
-        }
-        slot = (slot + 1) & mask;
-    }
-    None
-}
+/// Failed-candidate work budget divisor (`text.len() / 2` bytes of failed speculative hashing and
+/// probe-chain comparisons before handover; with non-overlapping matched bytes hashed and compared
+/// once each, a scan touches at most `3 * text.len()` bytes in all).
+pub(super) const HANDOVER_WORK_DIVISOR: usize = 2;
 
 /// Flat open-addressed table mapping exact token bytes to their first index in `AddedTokens::ids`.
 pub(super) struct FlatTokenTable {
@@ -78,18 +61,45 @@ impl FlatTokenTable {
     }
 
     #[inline(always)]
-    fn get(&self, key: &[u8]) -> Option<usize> {
-        probe_flat_table(&self.bytes, self.buckets.len(), key, |slot| {
+    fn get_bounded(
+        &self,
+        key: &[u8],
+        start: usize,
+        budget: usize,
+        state: &mut FastState,
+    ) -> Option<usize> {
+        let len = key.len();
+        if !state.begin_work(len, start, budget) {
+            return None;
+        }
+        let mask = self.buckets.len() - 1;
+        let mut slot = FxBuildHasher.hash_one(key) as usize & mask;
+        let mut failed = state.failed_work_bytes.saturating_add(len);
+        loop {
             let bucket = self.buckets[slot];
             if bucket == Self::EMPTY {
+                state.failed_work_bytes = failed;
                 return None;
             }
-            let (start, len, index) = self.entries[usize::from(bucket)];
-            Some((
-                start as usize..start as usize + usize::from(len),
-                usize::from(index),
-            ))
-        })
+            let (entry_start, entry_len, index) = self.entries[usize::from(bucket)];
+            let same_len = usize::from(entry_len) == len;
+            let step = if same_len { len } else { 1 };
+            if failed > len && failed.saturating_add(step) > budget {
+                state.failed_work_bytes = failed;
+                state.at = start;
+                state.handed_over = true;
+                return None;
+            }
+            if same_len {
+                let entry_start = entry_start as usize;
+                if &self.bytes[entry_start..entry_start + len] == key {
+                    state.failed_work_bytes = failed.saturating_sub(len);
+                    return Some(usize::from(index));
+                }
+            }
+            failed = failed.saturating_add(step);
+            slot = (slot + 1) & mask;
+        }
     }
 }
 
@@ -122,7 +132,7 @@ pub(super) struct FastState {
 impl FastState {
     #[inline(always)]
     fn begin_work(&mut self, len: usize, start: usize, budget: usize) -> bool {
-        if self.failed_work_bytes.saturating_add(len) > budget {
+        if self.failed_work_bytes > 0 && self.failed_work_bytes.saturating_add(len) > budget {
             self.at = start;
             self.handed_over = true;
             return false;
@@ -208,7 +218,7 @@ impl FastAdded {
         state: &mut FastState,
     ) -> Option<(Range<usize>, usize)> {
         let bytes = text.as_bytes();
-        let work_budget = bytes.len().saturating_mul(HANDOVER_WORK_FACTOR);
+        let work_budget = bytes.len() / HANDOVER_WORK_DIVISOR;
         let [first_a, first_b, first_c] = self.firsts;
         loop {
             let rest = bytes.get(state.at..)?;
@@ -256,17 +266,14 @@ impl FastAdded {
                         let close_pos = state.close_pos[bucket_index];
                         (close_pos != usize::MAX && close_pos - start < *max_len)
                             .then(|| {
-                                let len = close_pos + 1 - start;
-                                if !state.begin_work(len, start, work_budget) {
-                                    return None;
-                                }
                                 table
-                                    .get(&bytes[start..=close_pos])
+                                    .get_bounded(
+                                        &bytes[start..=close_pos],
+                                        start,
+                                        work_budget,
+                                        state,
+                                    )
                                     .map(|index| (start..close_pos + 1, index))
-                                    .or_else(|| {
-                                        state.failed_work_bytes += len;
-                                        None
-                                    })
                             })
                             .flatten()
                     }
