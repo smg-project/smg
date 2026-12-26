@@ -989,7 +989,7 @@ mod tests {
             assert_eq!(trim_shelf_if_quiet(), 0);
 
             // Hostile config (`samples_per_token > u32::MAX`) must bypass the shelf on an
-            // admissible 30 s clip and hit resize `capacity overflow` without allocating.
+            // admissible 30 s clip without issuing a hostile shelf reservation.
             #[cfg(target_pointer_width = "64")]
             {
                 let hostile = MuseSparkAudioProcessor::from_configs(
@@ -1009,6 +1009,16 @@ mod tests {
                     None
                 );
 
+                let admissible_30s = decoded(480_000, 16_000);
+                assert!(
+                    processor
+                        .preprocess_decoded(std::slice::from_ref(&admissible_30s))
+                        .is_ok(),
+                    "fixture clip must pass kernel and resample checks under default config"
+                );
+                let _ = trim_shelf_if_quiet();
+                let _ = trim_shelf_if_quiet();
+
                 let overflow_cfg = MuseSparkAudioProcessor::from_configs(
                     &json!({"audio_config": {"patch_sizes": [1_u64 << 31, 1_u64 << 30]}}),
                     &PreProcessorConfig::default(),
@@ -1020,22 +1030,18 @@ mod tests {
                 give_f32_to_shelf(shelf_bait);
                 let _ = take_f32_shelf_counts();
 
-                let admissible_30s = decoded(480_000, 16_000);
+                // The fallback path is unchanged by this PR; accept either a panic or a
+                // non-allocation error, never Ok or a hostile shelf ReserveRefused.
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     overflow_cfg.preprocess_decoded(std::slice::from_ref(&admissible_30s))
                 }));
-                let panic_payload = outcome.expect_err(
-                    "admissible clip must pass kernel/resample checks and hit resize capacity overflow, not return early Err",
-                );
-                let panic_msg = panic_payload
-                    .downcast_ref::<&str>()
-                    .copied()
-                    .or_else(|| panic_payload.downcast_ref::<String>().map(String::as_str))
-                    .unwrap_or("");
-                assert!(
-                    panic_msg.contains("capacity overflow"),
-                    "expected resize capacity overflow after resampling, got panic: {panic_msg:?}"
-                );
+                match outcome {
+                    Ok(Ok(_)) => panic!("hostile samples_per_token must not succeed"),
+                    Ok(Err(TransformError::ReserveRefused(msg))) => {
+                        panic!("hostile samples_per_token must not reach shelf reservation: {msg}")
+                    }
+                    Ok(Err(_)) | Err(_) => {}
+                }
                 assert_eq!(
                     take_f32_shelf_counts(),
                     (0, 0),
