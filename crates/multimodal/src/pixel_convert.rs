@@ -7784,6 +7784,15 @@ pub(crate) mod tests {
                 ("centered_all_sides", (3, 2), 18, (31, 21), (11, 7)),
                 ("partial_last_row", (2, 2), 19, (38, 25), (0, 6)),
                 ("all_border", (2, 2), 16, (0, 0), (0, 0)),
+                ("tiles_left_and_right", (5, 1), 16, (16, 16), (32, 0)),
+                ("tiles_above_and_below", (1, 5), 16, (16, 16), (0, 32)),
+                (
+                    "corner_tiles_all_four_clamps",
+                    (4, 4),
+                    16,
+                    (16, 16),
+                    (32, 32),
+                ),
             ];
 
             let scalar_placed_ref = |rgb: &[u8],
@@ -7862,6 +7871,20 @@ pub(crate) mod tests {
                         &want,
                         &format!("{norm_name}/{label} write_placed"),
                     );
+                    if matches!(label, "tiles_left_and_right" | "tiles_above_and_below") {
+                        let ch_bytes = patch * patch * 2;
+                        let tile_bytes = 3 * ch_bytes;
+                        for tile_idx in [0usize, 1, 3, 4] {
+                            let tile = &got[tile_idx * tile_bytes..(tile_idx + 1) * tile_bytes];
+                            for (ch, pad_ch) in bf16_tables.iter().enumerate() {
+                                let plane = &tile[ch * ch_bytes..(ch + 1) * ch_bytes];
+                                assert!(
+                                plane.as_chunks::<2>().0.iter().all(|px| px == &pad_ch[0]),
+                                "{norm_name}/{label}: outside tile {tile_idx} ch {ch} must equal pad byte"
+                            );
+                            }
+                        }
+                    }
 
                     let recip = norm.divisor.map(|d| 1.0 / d);
                     if formula.formula.uses_affine() {

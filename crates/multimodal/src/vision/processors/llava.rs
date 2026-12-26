@@ -7214,12 +7214,13 @@ mod tests {
         buffer_pool::with_pool(&PLACED_POOL, || {
             for &(norm_label, mean, std) in norm_configs {
                 let proc = LlavaNextProcessor::from_configs(
-                    &serde_json::json!({}),
+                    &serde_json::json!({
+                        "image_grid_pinpoints": [[336, 672], [672, 336], [672, 672], [1008, 336], [336, 1008]]
+                    }),
                     &PreProcessorConfig::from_json(&format!(
                         r#"{{
                             "crop_size": {{"height": 336, "width": 336}},
                             "size": {{"shortest_edge": 336}},
-                            "image_grid_pinpoints": [[336,672],[672,336],[672,672],[1008,336],[336,1008]],
                             "image_mean": [{},{},{}],
                             "image_std": [{},{},{}],
                             "resample": 3
@@ -7337,8 +7338,19 @@ mod tests {
                 ),
             ];
             let refs: Vec<&DynamicImage> = color_imgs.iter().map(|(_, i)| i).collect();
+            let _ = PLACED_POOL.trim_if_quiet() + PLACED_POOL.trim_if_quiet();
             poison_pool_bytes(&[512 << 10, 1 << 20, 2 << 20, 4 << 20]);
-            assert!(PLACED_POOL.held() >= (512 << 10) + (1 << 20) + (2 << 20) + (4 << 20));
+            // All four mixed-batch images select the 672x672 grid (5 patches each):
+            // 4 * 5 * 3 * 336 * 336 * 2 = 13,547,520 B, pooled in the 16 MiB class.
+            let expected_wire_bytes = 4 * 5 * 3 * 336 * 336 * 2;
+            let mut dirty_wire = PLACED_POOL.take(expected_wire_bytes);
+            dirty_wire.fill(0xA5);
+            let dirty_wire_ptr = dirty_wire.as_ptr();
+            PLACED_POOL.recycle(dirty_wire);
+            assert!(
+                PLACED_POOL.held() >= (16 << 20) + (4 << 20) + (2 << 20) + (1 << 20) + (512 << 10),
+                "pool must hold poisoned intermediate classes and the 16 MiB wire buffer"
+            );
             let _ = take_wire_road_counts();
             let batch_got = on_caller(|| {
                 proc.preprocess_wire(&refs, EncoderDtype::BFloat16)
@@ -7349,6 +7361,12 @@ mod tests {
                     .unwrap()
             });
             let batch_counts = take_wire_road_counts();
+            assert_eq!(batch_got.len(), expected_wire_bytes);
+            assert_eq!(
+                batch_got.as_ptr(),
+                dirty_wire_ptr,
+                "mixed batch bf16 wire must reuse the poisoned 16 MiB buffer"
+            );
             let batch_want = proc
                 .preprocess(&refs)
                 .unwrap()
@@ -7469,12 +7487,23 @@ mod tests {
             );
 
             let bilinear_proc = LlavaNextProcessor::from_configs(
-                &serde_json::json!({}),
+                &serde_json::json!({
+                    "image_grid_pinpoints": [[336, 672], [672, 336], [672, 672]]
+                }),
                 &PreProcessorConfig::from_json(
-                    r#"{"crop_size":{"height":336,"width":336},"size":{"shortest_edge":336},"image_grid_pinpoints":[[336,672],[672,336],[672,672]],"resample":2}"#,
+                    r#"{"crop_size":{"height":336,"width":336},"size":{"shortest_edge":336},"resample":2}"#,
                 )
                 .unwrap(),
             );
+            assert_eq!(
+                bilinear_proc.image_grid_pinpoints,
+                vec![(672, 336), (336, 672), (672, 672)]
+            );
+            assert_eq!(
+                bilinear_proc.select_best_resolution((1024, 768)),
+                (672, 672)
+            );
+            assert_eq!(bilinear_proc.select_best_resolution((500, 500)), (672, 672));
             let cases: &[(&str, &LlavaNextProcessor, (u32, u32), &str)] = &[
                 (
                     "letterbox_bicubic",
@@ -7589,12 +7618,17 @@ mod tests {
         }
 
         let mut proc = LlavaNextProcessor::from_configs(
-            &serde_json::json!({}),
+            &serde_json::json!({
+                "image_grid_pinpoints": [[336, 672], [672, 672]]
+            }),
             &PreProcessorConfig::from_json(&format!(
-                r#"{{"crop_size":{{"height":336,"width":336}},"size":{{"shortest_edge":336}},"image_grid_pinpoints":[[336,672],[672,672]],"image_mean":[0.5,0.5,0.5],"image_std":[{std_val},{std_val},{std_val}],"resample":3}}"#
+                r#"{{"crop_size":{{"height":336,"width":336}},"size":{{"shortest_edge":336}},"image_mean":[0.5,0.5,0.5],"image_std":[{std_val},{std_val},{std_val}],"resample":3}}"#
             ))
             .unwrap(),
         );
+        assert_eq!(proc.image_grid_pinpoints, vec![(672, 336), (672, 672)]);
+        assert_eq!(proc.select_best_resolution((256, 256)), (672, 336));
+        assert_eq!(proc.select_best_resolution((640, 480)), (672, 672));
         // Install the exact FMA-only table (`table[0][128] == 0x3f00_007f`) on the processor.
         let fma_norm = PixelNorm {
             scale: 1.0 / 255.0,
