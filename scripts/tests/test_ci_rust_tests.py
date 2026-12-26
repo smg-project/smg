@@ -176,6 +176,125 @@ def feature_closure(manifest: dict, seeds: list[str]) -> set[str]:
     return on
 
 
+_RUST_NON_CODE = re.compile(
+    r"//[^\n]*"
+    r"|/\*(?:[^*]|\*(?!/))*\*/"
+    r'|b?r(?P<h>#*)"[\s\S]*?"(?P=h)'
+    r'|b?"(?:\\.|[^"\\])*"'
+    r"|b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\\n])'"
+)
+_RUST_ITEM = re.compile(
+    r"((?:#\[[^\]]*\]\s*)*)(pub(?:\([^)]*\))?\s+)?(?:(?:async|unsafe|const)\s+)*"
+    r"(?:fn\s+(\w+)|(impl)(?:<[^>]*>)?\s+(?:[A-Za-z0-9_:<>,\s]+\s+for\s+)?(\w+)|mod\s+(\w+))"
+)
+
+
+def grand_central_skip_tests() -> list[str]:
+    """Gateway integration binaries listed in GRAND_CENTRAL_SKIP_TESTS."""
+    m = re.search(r"GRAND_CENTRAL_SKIP_TESTS='\n(.*?)\n'", SCRIPT.read_text(), re.S)
+    assert m is not None, "ci_rust_tests.sh must define GRAND_CENTRAL_SKIP_TESTS"
+    return [line.strip() for line in m.group(1).splitlines() if line.strip()]
+
+
+def harness_gc_items() -> tuple[set[tuple[str, str]], list[tuple[str, str, list[str]]]]:
+    """Fixed-point of smg-test-harness items reaching grand_central_forced, plus any test hits."""
+    file_tokens: dict[str, set[str]] = {}
+    lib_items: list[tuple[str, str, bool, set[str]]] = []
+    test_items: list[tuple[str, str, set[str]]] = []
+    harness_src = REPO / "model_gateway/test_harness/src"
+    lib_clean = _RUST_NON_CODE.sub(" ", (harness_src / "lib.rs").read_text())
+    lib_reexports = " ".join(re.findall(r"pub\s+use\s+[^;]+;", lib_clean))
+    cfg_test_mods = set(re.findall(r"#\[cfg\(test\)\]\s*mod\s+(\w+)\s*;", lib_clean))
+    for path in sorted(harness_src.rglob("*.rs")):
+        clean = _RUST_NON_CODE.sub(" ", path.read_text())
+        mod_name = path.stem if path.name != "mod.rs" else path.parent.name
+        file_tokens.setdefault(mod_name, set()).update(re.findall(r"\b[A-Za-z_]\w*\b", clean))
+        i, n, depth = 0, len(clean), 0
+        while i < n:
+            if depth == 0 and (m := _RUST_ITEM.match(clean, i)):
+                is_pub = bool(m.group(2) or m.group(4))
+                name = m.group(3) or m.group(5) or m.group(6)
+                is_test = bool(re.search(r"#\[(?:cfg\(test\)|(?:tokio::)?test\b)", m.group(1)))
+                j = m.end()
+                while j < n and clean[j] not in "{;":
+                    j += 1
+                if j < n and clean[j] == "{":
+                    start, d, j = j, 1, j + 1
+                    while j < n and d > 0:
+                        d += (clean[j] == "{") - (clean[j] == "}")
+                        j += 1
+                    toks = set(re.findall(r"(?<!\.)\b[A-Za-z_]\w*\b", clean[start:j]))
+                    if is_test or mod_name in cfg_test_mods:
+                        test_items.append((mod_name, name, toks))
+                    else:
+                        lib_items.append((mod_name, name, is_pub, toks))
+                    i = j
+                    continue
+            depth = max(0, depth + (clean[i] == "{") - (clean[i] == "}"))
+            i += 1
+
+    gc_items: dict[tuple[str, str], bool] = {
+        ("lib", "GRAND_CENTRAL_ENV"): True,
+        ("lib", "grand_central_forced"): True,
+    }
+
+    def calls(caller_mod: str, body_toks: set[str], target: tuple[str, str], pub: bool) -> bool:
+        t_mod, t_name = target
+        return t_name in body_toks and (
+            t_mod == caller_mod or (pub and (t_mod == "lib" or t_mod in file_tokens[caller_mod]))
+        )
+
+    changed = True
+    while changed:
+        changed = False
+        for mod_name, name, is_pub, toks in lib_items:
+            if (mod_name, name) not in gc_items and any(
+                calls(mod_name, toks, target, pub) for target, pub in gc_items.items()
+            ):
+                gc_items[(mod_name, name)] = is_pub
+                changed = True
+
+    pub_gc = {target for target, pub in gc_items.items() if pub}
+    for mod_name, item in list(pub_gc):
+        if mod_name != "lib" and re.search(rf"\b{mod_name}::(?:\*|[^;]*\b{item}\b)", lib_reexports):
+            pub_gc.add(("lib", item))
+    test_hits = [
+        (mod, name, sorted(f"{t[0]}::{t[1]}" for t in gc_items if calls(mod, toks, t, gc_items[t])))
+        for mod, name, toks in test_items
+        if any(calls(mod, toks, t, gc_items[t]) for t in gc_items)
+    ]
+    return pub_gc, test_hits
+
+
+def integration_binary_files(root_file: Path) -> set[Path]:
+    """Transitive Rust source files included by one gateway integration binary."""
+    seen: set[Path] = set()
+    stack = [root_file.resolve()]
+    while stack:
+        f = stack.pop()
+        if f in seen or not f.is_file():
+            continue
+        seen.add(f)
+        txt = re.sub(r"//[^\n]*|/\*(?:[^*]|\*(?!/))*\*/", "", f.read_text())
+        dirs = [f.parent] + ([f.parent / f.stem] if f.name != "mod.rs" else [])
+        for rel in re.findall(
+            r'#\[path\s*=\s*"([^"]+)"\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*;'
+            r'|include!\s*\(\s*"([^"]+)"\s*\)',
+            txt,
+        ):
+            for base in dirs:
+                if (cand := (base / (rel[0] or rel[1])).resolve()).is_file():
+                    stack.append(cand)
+                    break
+        for name in re.findall(r"(?:^|\n)\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;", txt):
+            for base in dirs:
+                for cand in (base / f"{name}.rs", base / name / "mod.rs"):
+                    if cand.is_file():
+                        stack.append(cand)
+                        break
+    return seen
+
+
 class ShardTableTests(unittest.TestCase):
     def test_every_package_is_tested_by_exactly_one_shard(self):
         members = workspace()
@@ -643,6 +762,66 @@ class ShardTableTests(unittest.TestCase):
         # SMG_REQUIRE_* checks on the plain run alone.
         self.assertEqual(gateway[1]["needs"], "nextest")
 
+    def test_grand_central_skip_list_excludes_only_gc_independent_targets(self):
+        # Only smg-test-harness reads SMG_TEST_GRAND_CENTRAL; production gateway
+        # code and workspace crates never inspect it.
+        env_var = "SMG_TEST_GRAND_CENTRAL"
+        for root in (REPO / "model_gateway/src", REPO / "crates"):
+            for path in sorted(root.rglob("*.rs")):
+                self.assertNotIn(env_var, path.read_text(), str(path.relative_to(REPO)))
+
+        # Skipping -p smg-test-harness --lib on the second pass preserves Cargo's
+        # unified feature set only while smg-test-harness adds no default feature
+        # or dev-dependencies beyond what smg-gateway-tests already enables.
+        harness_manifest = tomllib.loads(
+            (REPO / "model_gateway/test_harness/Cargo.toml").read_text()
+        )
+        self.assertNotIn("default", harness_manifest.get("features", {}))
+        self.assertFalse(
+            harness_manifest.get("dev-dependencies")
+            or any(t.get("dev-dependencies") for t in harness_manifest.get("target", {}).values())
+        )
+
+        pub_gc, harness_test_hits = harness_gc_items()
+        self.assertEqual(
+            harness_test_hits,
+            [],
+            f"smg-test-harness unit tests reach grand_central_forced and cannot be skipped: {harness_test_hits}",
+        )
+
+        tests_dir = REPO / "model_gateway/integration/tests"
+        all_bins = {p.stem for p in tests_dir.glob("*.rs")}
+        skipped = grand_central_skip_tests()
+        self.assertEqual(
+            skipped, sorted(set(skipped)), "GRAND_CENTRAL_SKIP_TESTS must be sorted and unique"
+        )
+        self.assertTrue(
+            set(skipped) <= all_bins, f"unknown skip entries: {sorted(set(skipped) - all_bins)}"
+        )
+        self.assertTrue(
+            all_bins - set(skipped), "at least one gateway binary must run with Grand Central on"
+        )
+
+        for name in skipped:
+            tokens: set[str] = set()
+            for path in integration_binary_files(tests_dir / f"{name}.rs"):
+                tokens.update(
+                    re.findall(
+                        r"(?<!\.)\b[A-Za-z_]\w*\b", _RUST_NON_CODE.sub(" ", path.read_text())
+                    )
+                )
+            hits = sorted(
+                f"{mod}::{item}"
+                for mod, item in pub_gc
+                if item in tokens and (mod == "lib" or mod in tokens)
+            )
+            self.assertEqual(
+                hits,
+                [],
+                f"skipped gateway binary {name} reaches SMG_TEST_GRAND_CENTRAL via {hits}; "
+                "remove it from GRAND_CENTRAL_SKIP_TESTS",
+            )
+
     def test_matrix_maps_matched_filters_to_shards(self):
         rows = shard_table()
         every = json.loads(script("matrix", "[]", "true"))
@@ -792,6 +971,11 @@ class RunModeTests(unittest.TestCase):
             base_env.pop("SMG_TEST_GRAND_CENTRAL", None)
             base_env.pop("SMG_CI_NEXTEST", None)
             targets, docs = script("commands", "gateway-integration").splitlines()
+            skipped = set(grand_central_skip_tests())
+            gc_selectors = " ".join(
+                f"--test {t}" for t in re.findall(r"--test (\S+)", targets) if t not in skipped
+            )
+            gc_targets = f"-p smg-gateway-tests {gc_selectors}"
             for runner, command in (
                 ({}, "test --no-fail-fast"),
                 ({"SMG_CI_NEXTEST": "1"}, "nextest run --no-fail-fast --test-threads=4"),
@@ -810,9 +994,10 @@ class RunModeTests(unittest.TestCase):
                             env=env,
                         )
                         self.assertEqual(done.returncode, 0, done.stderr)
-                        expected = [f"{command} {targets}"]
-                        if mode != "on":
-                            expected.append(f"test --no-fail-fast {docs}")
+                        if mode == "on":
+                            expected = [f"{command} {gc_targets}"]
+                        else:
+                            expected = [f"{command} {targets}", f"test --no-fail-fast {docs}"]
                         self.assertEqual(calls.read_text().splitlines(), expected)
 
 

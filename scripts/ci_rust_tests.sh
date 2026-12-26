@@ -47,6 +47,45 @@ engine       rust-engine     nextest                20
 kv           rust-kv         policy-guest,policy-import,nextest 20
 '
 
+# Gateway integration binaries that cannot observe SMG_TEST_GRAND_CENTRAL
+# (verified against smg-test-harness by scripts/tests/test_ci_rust_tests.py).
+# New binaries are included in the Grand Central pass by default unless listed here.
+GRAND_CENTRAL_SKIP_TESTS='
+allocator_absent_test
+allocator_metrics_test
+bellwether_render_parity
+catalogue_tests
+departed_worker_bytes
+edge_layer_allocation_pins
+heap_profile_test
+json_answer_allocation_pins
+metrics_eager_registration_test
+metrics_histogram_cells_test
+otel_failed_startup_flush_test
+otel_shutdown_bound_test
+otel_tracing_test
+policy_text_question_test
+pushed_load_allocation_pins
+rate_limit_allocation_pins
+routing_key_load_allocation_pins
+runtime_worker_threads_startup_test
+spec_test
+startup_tests
+stream_logprobs_delta_allocation_pins
+tree_sync_allocation_pins
+'
+
+grand_central_skip_tests() {
+    printf '%s\n' "$GRAND_CENTRAL_SKIP_TESTS" | sed '/^[[:space:]]*$/d'
+}
+
+grand_central_gateway_args() {
+    local selectors
+    selectors=$(test_targets smg-gateway-tests | grep -vxFf <(grand_central_skip_tests) | sed 's/^/ --test /' | tr -d '\n')
+    [ -n "$selectors" ] || { echo "no Grand Central gateway integration test targets" >&2; exit 2; }
+    printf '%s\n' "-p smg-gateway-tests$selectors"
+}
+
 shard_table() {
     printf '%s\n' "$SHARDS" | sed '/^[[:space:]]*$/d'
 }
@@ -193,10 +232,18 @@ run_commands() {
             case " $cargo_args " in *" --doc "*) continue ;; esac
             # shellcheck disable=SC2086
             (set -x; cargo test $cargo_args --no-run)
-        # The Grand Central rerun changes only the contexts `smg-test-harness`
-        # builds; doctests build none, so skip them on that pass.
-        elif [ "${SMG_TEST_GRAND_CENTRAL:-}" = "on" ] && [[ " $cargo_args " == *" --doc "* ]]; then
             continue
+        fi
+        # The Grand Central rerun changes only the contexts `smg-test-harness`
+        # builds; skip doctests, the harness's own unit tests, and binaries that
+        # cannot observe SMG_TEST_GRAND_CENTRAL.
+        if [ "${SMG_TEST_GRAND_CENTRAL:-}" = "on" ] && [ "$shard" = gateway-integration ]; then
+            case " $cargo_args " in
+                *" --doc "*) continue ;;
+                *" -p smg-gateway-tests -p smg-test-harness --lib "*)
+                    cargo_args=$(grand_central_gateway_args) ;;
+            esac
+        fi
         # A shard names several binaries per invocation and may run several
         # invocations: without --no-fail-fast cargo stops at the first binary that
         # fails, and under the script's errexit a failed invocation would end this
@@ -204,7 +251,7 @@ run_commands() {
         # results after it. Every binary of every invocation runs; the status of a
         # failed one is kept and returned at the end, so the shard still fails
         # when any binary did.
-        elif [ -n "$test_args" ]; then
+        if [ -n "$test_args" ]; then
             # shellcheck disable=SC2086
             (set -x; cargo test --no-fail-fast $cargo_args -- $test_args) || status=$?
         elif [[ ${SMG_CI_NEXTEST:-} == 1 && ,$needs, == *,nextest,* ]] &&
@@ -306,6 +353,7 @@ check() {
         smg_tests=$(test_targets smg | tr '\n' ' ')
         echo "members $members"
         echo "gateway-targets $gateway"
+        echo "gc-skip $(grand_central_skip_tests | tr '\n' ' ')"
         echo "smg-targets $smg_tests"
         for shard in $(shard_table | awk '{print $1}'); do
             echo "packages $shard $(packages_of "$shard")"
@@ -314,11 +362,12 @@ check() {
     } | python3 -c '
 import sys
 from collections import Counter
-members = set(); gateway = []; smg_targets = []; packages = {}; commands = {}
+members = set(); gateway = []; gc_skip = []; smg_targets = []; packages = {}; commands = {}
 for line in sys.stdin:
     kind, rest = line.rstrip("\n").split(" ", 1)
     if kind == "members": members = set(rest.split())
     elif kind == "gateway-targets": gateway = rest.split()
+    elif kind == "gc-skip": gc_skip = rest.split()
     elif kind == "smg-targets": smg_targets = rest.split()
     elif kind == "packages":
         shard, _, pkgs = rest.partition(" "); packages[shard] = pkgs.split()
@@ -348,6 +397,10 @@ for shard, cmds in commands.items():
 dealt = Counter(t for c in commands.get("gateway-integration", []) for t in re.findall(r"--test (\S+)", c))
 if dealt != Counter(gateway): problems.append(f"gateway test binaries dealt {sorted(dealt.elements())} != {sorted(gateway)}")
 if any(n != 1 for n in dealt.values()): problems.append("a gateway test binary is dealt twice")
+stale_skip = sorted(set(gc_skip) - set(gateway))
+if stale_skip: problems.append(f"GRAND_CENTRAL_SKIP_TESTS names unknown targets {stale_skip}")
+if len(gc_skip) != len(set(gc_skip)): problems.append("GRAND_CENTRAL_SKIP_TESTS has duplicate entries")
+if not (set(gateway) - set(gc_skip)): problems.append("GRAND_CENTRAL_SKIP_TESTS excludes every gateway binary")
 for p in problems: print("ci_rust_tests.sh check:", p)
 print(f"ci_rust_tests.sh check: {len(members)} packages, {len(gateway)} gateway integration test binaries: " + ("OK" if not problems else "FAILED"))
 sys.exit(1 if problems else 0)
