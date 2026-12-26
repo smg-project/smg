@@ -817,9 +817,23 @@ class RunModeTests(unittest.TestCase):
 
 
 class LintModeTests(unittest.TestCase):
-    """`lint default-build` checks `smg-grand-central` under the gateway's feature set."""
+    """`lint` checks every rust-lint matrix row under unoptimized cold-lint settings."""
 
-    def _run_lint_default_build(self) -> list[str]:
+    LINT_CFG_FLAGS = (
+        '--config profile.dev.package."*".opt-level=0 '
+        "--config profile.dev.build-override.opt-level=0"
+    )
+
+    def _strip_lint_cfg(self, call: str) -> str:
+        # --config must follow the subcommand (e.g. `cargo clippy --config ...`),
+        # because `cargo --config ... clippy` drops flags before external `cargo-clippy`.
+        subcmd, _, rest = call.partition(" ")
+        self.assertIn(subcmd, {"check", "clippy", "doc"}, call)
+        prefix = f"{self.LINT_CFG_FLAGS} "
+        self.assertTrue(rest.startswith(prefix), f"lint {subcmd} missing opt-level=0 flags: {call}")
+        return f"{subcmd} {rest.removeprefix(prefix)}"
+
+    def _run_lint(self, leg: str) -> list[str]:
         with tempfile.TemporaryDirectory() as tmp:
             stubs = Path(tmp) / "bin"
             stubs.mkdir()
@@ -831,7 +845,7 @@ class LintModeTests(unittest.TestCase):
             )
             stub.chmod(0o755)
             done = subprocess.run(
-                ["bash", str(SCRIPT), "lint", "default-build"],
+                ["bash", str(SCRIPT), "lint", leg],
                 capture_output=True,
                 text=True,
                 cwd=REPO,
@@ -842,6 +856,41 @@ class LintModeTests(unittest.TestCase):
             )
             self.assertEqual(done.returncode, 0, done.stderr)
             return calls.read_text().splitlines()
+
+    def test_every_rust_lint_matrix_row_disables_dep_optimization(self):
+        workflow = yaml.safe_load(WORKFLOW.read_text())
+        rust_lint = workflow["jobs"]["rust-lint"]
+        legs = [row["leg"] for row in rust_lint["strategy"]["matrix"]["include"]]
+        self.assertEqual(legs, ["all-features", "provider-subsets", "default-build"])
+        for leg in legs:
+            calls = self._run_lint(leg)
+            self.assertTrue(calls, leg)
+            for call in calls:
+                self._strip_lint_cfg(call)
+
+        # provider-subsets runs both self-hosted and anthropic-only passes in one job.
+        subset_calls = [self._strip_lint_cfg(call) for call in self._run_lint("provider-subsets")]
+        self.assertEqual(
+            subset_calls,
+            [
+                "clippy -p smg -p smg-gateway-tests -p smg-external-router --no-default-features "
+                "--features smg/grpc-client,smg/jemalloc-stats,smg-gateway-tests/grpc-client,"
+                "smg-gateway-tests/jemalloc-stats --all-targets -- -D warnings",
+                "clippy -p smg -p smg-gateway-tests -p smg-external-router --no-default-features "
+                "--features smg/grpc-client,smg/jemalloc-stats,smg/provider-anthropic,"
+                "smg-gateway-tests/grpc-client,smg-gateway-tests/jemalloc-stats,"
+                "smg-gateway-tests/provider-anthropic --all-targets -- -D warnings",
+            ],
+        )
+
+        # Run fmt installs nightly + rustfmt in a single minimal call without a hardcoded triple.
+        fmt_step = next(s for s in rust_lint["steps"] if s.get("name") == "Run fmt")
+        self.assertIn(
+            "bash scripts/ci_retry.sh 5 10 timeout 180 "
+            "rustup toolchain install nightly --profile minimal --component rustfmt",
+            fmt_step["run"],
+        )
+        self.assertNotIn("rustup component add", fmt_step["run"])
 
     def test_default_build_lints_grand_central_under_the_gateways_feature_set(self):
         root = tomllib.loads((REPO / "Cargo.toml").read_text())
@@ -863,7 +912,7 @@ class LintModeTests(unittest.TestCase):
         gw_closure = feature_closure(gc_manifest, gw_seeds)
         self.assertNotIn("controller", gw_closure)
 
-        calls = self._run_lint_default_build()
+        calls = [self._strip_lint_cfg(call) for call in self._run_lint("default-build")]
         operator_call = (
             "clippy -p smg-grand-central --no-default-features"
             " --features operator --all-targets -- -D warnings"
@@ -885,7 +934,7 @@ class LintModeTests(unittest.TestCase):
         )
 
     def test_default_build_lints_engine_servicer_without_test_util(self):
-        calls = self._run_lint_default_build()
+        calls = [self._strip_lint_cfg(call) for call in self._run_lint("default-build")]
         self.assertIn(
             "clippy -p engine-servicer --all-targets -- -D warnings",
             calls,

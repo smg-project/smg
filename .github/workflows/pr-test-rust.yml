@@ -400,12 +400,11 @@ jobs:
           - leg: all-features
             opencv: true
             fmt: true
-          # The self-hosted-only build (no provider routers) and a
-          # single-provider build. Meaningful only because `smg-gateway-tests`
-          # and `smg-test-harness` disable `smg`'s default features; see
-          # model_gateway/integration/Cargo.toml.
-          - leg: self-hosted
-          - leg: anthropic-only
+          # The self-hosted-only build (no provider routers) followed by a
+          # single-provider build in the same target directory. Meaningful only
+          # because `smg-gateway-tests` and `smg-test-harness` disable `smg`'s
+          # default features; see model_gateway/integration/Cargo.toml.
+          - leg: provider-subsets
           # The default feature set compiles without OpenCV: this leg never
           # installs the libraries.
           - leg: default-build
@@ -430,8 +429,7 @@ jobs:
         if: matrix.fmt
         run: |
           source "$HOME/.cargo/env"
-          bash scripts/ci_retry.sh 5 10 timeout 180 rustup component add --toolchain nightly-x86_64-unknown-linux-gnu rustfmt
-          bash scripts/ci_retry.sh 5 10 timeout 180 rustup toolchain install nightly --profile minimal
+          bash scripts/ci_retry.sh 5 10 timeout 180 rustup toolchain install nightly --profile minimal --component rustfmt
           cargo +nightly fmt -- --check
           # The Symphony fuzz crate is a workspace of its own; the root's fmt does not reach it.
           cargo +nightly fmt --manifest-path crates/symphony/fuzz/Cargo.toml --all -- --check
