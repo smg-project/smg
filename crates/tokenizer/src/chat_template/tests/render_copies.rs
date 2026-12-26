@@ -1681,13 +1681,35 @@ fn owned_message_inline_converts_fields_lazily() {
         "{% for m in messages %}{{ m.role }}:{% endfor %}".to_owned(),
     ))
     .unwrap();
+    let inline4_msg = OwnedMessage::value(
+        json!({ "role": "assistant", "content": "x", "name": "a", "never_read": { "nested": [1, 2, 3] } }),
+        WideOwnedMessage::Lazy,
+    );
+    let inline4 = inline4_msg
+        .downcast_object_ref::<OwnedMessage<[OnceLock<Value>; OWNED_MESSAGE_INLINE_MAX]>>()
+        .expect("four-field message uses inline OwnedMessage");
+    let (out, _) = render_values(
+        role_only.env.as_ref().unwrap(),
+        vec![inline4_msg.clone()],
+        ChatTemplateParams::default(),
+        &role_only.output_len,
+    )
+    .unwrap();
+    assert_eq!(out, "assistant:");
+    assert_eq!(
+        inline4.values.iter().filter(|c| c.get().is_some()).count(),
+        1,
+        "only the read role field of a 4-field inline OwnedMessage converts"
+    );
+    assert!(inline4.values[3].get().is_none());
+
     let boxed_msg = OwnedMessage::value(
-        json!({ "role": "assistant", "content": "x", "never_read": { "nested": [1, 2, 3] } }),
+        json!({ "role": "assistant", "content": "x", "name": "a", "id": "1", "never_read": { "nested": [1, 2, 3] } }),
         WideOwnedMessage::Lazy,
     );
     let boxed = boxed_msg
         .downcast_object_ref::<OwnedMessage>()
-        .expect("three-field message uses boxed OwnedMessage");
+        .expect("five-field message uses boxed OwnedMessage");
     let (out, _) = render_values(
         role_only.env.as_ref().unwrap(),
         vec![boxed_msg.clone()],
@@ -1703,13 +1725,13 @@ fn owned_message_inline_converts_fields_lazily() {
             .filter(|cell| cell.get().is_some())
             .count(),
         1,
-        "only the read role field of a 3-field OwnedMessage converts"
+        "only the read role field of a 5-field boxed OwnedMessage converts"
     );
     assert!(
-        boxed.values[2].get().is_none(),
-        "unread third field must remain unconverted"
+        boxed.values[4].get().is_none(),
+        "unread fifth field must remain unconverted"
     );
-    let too_many: serde_json::Map<String, serde_json::Value> = (0..3)
+    let too_many: serde_json::Map<String, serde_json::Value> = (0..=OWNED_MESSAGE_INLINE_MAX)
         .map(|i| (format!("k{i}"), serde_json::json!(i)))
         .collect();
     assert!(
@@ -1722,6 +1744,192 @@ fn owned_message_inline_converts_fields_lazily() {
         .is_err(),
         "OwnedMessage::new must reject slot storage shorter than fields"
     );
+}
+
+#[test]
+fn owned_move_bounds_static_pairs_and_engine_observables() {
+    use serde_json::json;
+
+    // 1. Sequence bounds: 0 (singleton), 1, 2 -> SmallSeq; 3 -> Vec<Value>.
+    let s0_a = json_to_value(&json!([]));
+    let s0_b = json_to_value(&json!([]));
+    assert!(std::ptr::eq(
+        s0_a.downcast_object_ref::<SmallSeq>().unwrap(),
+        s0_b.downcast_object_ref::<SmallSeq>().unwrap(),
+    ));
+    assert!(json_to_value(&json!([1]))
+        .downcast_object_ref::<SmallSeq>()
+        .is_some());
+    assert!(json_to_value(&json!([1, 2]))
+        .downcast_object_ref::<SmallSeq>()
+        .is_some());
+    let s3 = json_to_value(&json!([1, 2, 3]));
+    assert!(s3.downcast_object_ref::<SmallSeq>().is_none());
+    assert!(s3.downcast_object_ref::<Vec<Value>>().is_some());
+
+    // 2. Map bounds: 0 (singleton), 1..=2 inline OwnedMap, 3 boxed OwnedMap, 17 hashed.
+    let m0_a = json_to_value(&json!({}));
+    let m0_b = json_to_value(&json!({}));
+    assert!(m0_a.downcast_object_ref::<OwnedMap>().unwrap().is_inline());
+    assert!(std::ptr::eq(
+        m0_a.downcast_object_ref::<OwnedMap>().unwrap(),
+        m0_b.downcast_object_ref::<OwnedMap>().unwrap(),
+    ));
+    for n in 1..=OWNED_MAP_INLINE_MAX {
+        let map: serde_json::Map<String, JsonValue> =
+            (0..n).map(|i| (format!("k{i}"), json!(i))).collect();
+        let v = json_to_value(&JsonValue::Object(map));
+        assert!(
+            v.downcast_object_ref::<OwnedMap>()
+                .expect("inline OwnedMap")
+                .is_inline(),
+            "map len={n} must be inline"
+        );
+    }
+    let mut non_static_pair = serde_json::Map::new();
+    non_static_pair.insert("zeta".into(), json!(1));
+    non_static_pair.insert("alpha".into(), json!(2));
+    let expected_order: Vec<String> = non_static_pair.keys().cloned().collect();
+    let v_non_static = json_to_value(&JsonValue::Object(non_static_pair));
+    assert!(v_non_static
+        .downcast_object_ref::<OwnedMap>()
+        .is_some_and(OwnedMap::is_inline));
+    let actual_order: Vec<String> = v_non_static
+        .try_iter()
+        .unwrap()
+        .map(|k| k.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(actual_order, expected_order);
+    let map_over: serde_json::Map<String, JsonValue> = (0..=OWNED_MAP_INLINE_MAX)
+        .map(|i| (format!("k{i}"), json!(i)))
+        .collect();
+    let m_over = json_to_value(&JsonValue::Object(map_over));
+    assert!(!m_over
+        .downcast_object_ref::<OwnedMap>()
+        .expect("boxed OwnedMap above inline bound")
+        .is_inline());
+
+    // 3. Two-key fast-path messages: all 3 pairs in both orders, and 3rd key exits fast path.
+    for (k0, k1) in [
+        ("role", "content"),
+        ("content", "role"),
+        ("type", "text"),
+        ("text", "type"),
+        ("name", "arguments"),
+        ("arguments", "name"),
+    ] {
+        let mut pair = serde_json::Map::new();
+        pair.insert(k0.into(), json!("first_v"));
+        pair.insert(k1.into(), json!("second_v_past_twenty_two_bytes"));
+        let v_map = json_to_value(&JsonValue::Object(pair.clone()));
+        assert!(
+            v_map
+                .downcast_object_ref::<OwnedMap>()
+                .is_some_and(OwnedMap::is_static_pair),
+            "({k0}, {k1}) must use static pair OwnedMap"
+        );
+        let keys: Vec<String> = v_map
+            .try_iter()
+            .unwrap()
+            .map(|k| k.as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(keys, vec![k0, k1], "({k0}, {k1}) key order");
+        assert_eq!(v_map.get_attr(k0).unwrap().as_str(), Some("first_v"));
+        assert_eq!(
+            v_map.get_attr(k1).unwrap().as_str(),
+            Some("second_v_past_twenty_two_bytes")
+        );
+        let v_msg = OwnedMessage::value(JsonValue::Object(pair.clone()), WideOwnedMessage::Lazy);
+        assert!(v_msg
+            .downcast_object_ref::<OwnedMap>()
+            .is_some_and(OwnedMap::is_static_pair));
+
+        pair.insert("extra".into(), json!(true));
+        let v3_map = json_to_value(&JsonValue::Object(pair.clone()));
+        assert!(!v3_map
+            .downcast_object_ref::<OwnedMap>()
+            .unwrap()
+            .is_static_pair());
+        assert!(!v3_map
+            .downcast_object_ref::<OwnedMap>()
+            .unwrap()
+            .is_inline());
+        let v3_msg = OwnedMessage::value(JsonValue::Object(pair), WideOwnedMessage::Lazy);
+        assert!(v3_msg.downcast_object_ref::<OwnedMap>().is_none());
+        assert!(v3_msg
+            .downcast_object_ref::<OwnedMessage<[OnceLock<Value>; OWNED_MESSAGE_INLINE_MAX]>>()
+            .is_some());
+    }
+
+    // 4. All 10 engine observables compared against Value::from_serialize.
+    let s22 = "a".repeat(22);
+    let s23 = "b".repeat(23);
+    let probe_tpl = "\
+K={{ v is mapping }}/{{ v is sequence }}/{{ v is string }}/{{ v is number }}/{{ v is boolean }}/{{ v is none }}|\
+L={{ v|length if (v is mapping or v is sequence or v is string) else -1 }}|\
+E={{ v == ref_v }}/{{ v != ref_v }}|\
+J={{ v|tojson }}/{{ v|tojson(sort_keys=true) }}|\
+{% if v is mapping %}\
+O={% for k in v %}{{ k }}={{ v[k] }},{% endfor %}|\
+R={% for k in v|reverse %}{{ k }},{% endfor %}|\
+I={% for k, x in v.items() %}{{ k }}:{{ x }},{% endfor %}|\
+A={{ v.role is defined }}/{{ v['role'] is defined }}/{{ v.missing is undefined }}/{{ v['missing'] is undefined }}|\
+G={{ v.get('missing') is none }}/{{ v.get('missing', 'd') }}/{{ 'role' in v }}/{{ 'missing' in v }}\
+{% elif v is sequence %}\
+O={% for x in v %}{{ x }},{% endfor %}|\
+R={% for x in v|reverse %}{{ x }},{% endfor %}|\
+X={{ v[0] if v|length > 0 else '' }}/{{ v[-1] if v|length > 0 else '' }}/{{ v[1:]|tojson }}/{{ 1 in v }}\
+{% endif %}";
+    let mut env = Environment::new();
+    env.add_filter("tojson", tojson_filter);
+    env.set_unknown_method_callback(python_method_callback);
+    env.add_template("obs", probe_tpl).unwrap();
+    let tmpl = env.get_template("obs").unwrap();
+
+    let mut rev_pair = serde_json::Map::new();
+    rev_pair.insert("content".into(), json!([{"text": s23, "type": "text"}]));
+    rev_pair.insert("role".into(), json!("user"));
+    let mut four_ord = serde_json::Map::new();
+    four_ord.insert("z".into(), json!(null));
+    four_ord.insert("a".into(), json!(i64::MIN));
+    four_ord.insert("m".into(), json!(u64::MAX));
+    four_ord.insert("b".into(), json!(s22));
+    let mut five_ord = four_ord.clone();
+    five_ord.insert("u".into(), json!("日本語\u{1f600}"));
+
+    let cases = [
+        json!([]),
+        json!([1]),
+        json!([1, "two"]),
+        json!([1, 2, 3, 4, 5]),
+        json!({}),
+        json!({"only": ""}),
+        json!({"role": "user", "content": [{"type": "text", "text": s22}]}),
+        JsonValue::Object(rev_pair),
+        json!({"name": "fn_x", "arguments": {"p": 1.5, "n": -1, "ok": false}}),
+        JsonValue::Object(four_ord),
+        JsonValue::Object(five_ord),
+    ];
+    for (idx, raw) in cases.into_iter().enumerate() {
+        let ref_v = Value::from_serialize(&raw);
+        for (label, got_v) in [
+            ("borrowed", json_to_value(&raw)),
+            ("msg", OwnedMessage::value(raw, WideOwnedMessage::Lazy)),
+        ] {
+            let got = tmpl
+                .render(minijinja::context!(v => got_v.clone(), ref_v => ref_v.clone()))
+                .unwrap();
+            let want = tmpl
+                .render(minijinja::context!(v => ref_v.clone(), ref_v => ref_v.clone()))
+                .unwrap();
+            assert_eq!(got, want, "case {idx} ({label}) observable mismatch");
+            assert_eq!(
+                format!("{got_v:?}"),
+                format!("{ref_v:?}"),
+                "case {idx} ({label}) Debug mismatch"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1958,7 +2166,7 @@ fn prepared_tools_and_wide_owned_messages_match_across_thresholds() {
                 )
                 .unwrap()
                 .0;
-            if !over_cap && width > 2 {
+            if !over_cap && width > OWNED_MESSAGE_INLINE_MAX {
                 assert_eq!(
                     TOJSON_HIT_CALLS.with(std::cell::Cell::get) - bor_hits_before,
                     2,

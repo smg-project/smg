@@ -87,14 +87,18 @@ fn owned_map_and_message_call_method_matches_pycompat_over_10k_calls_each() {
 
     let one_key = json!({"role": "assistant"});
     let two_key = json!({"role": "assistant", "extra": null});
+    let two_static = json!({"role": "assistant", "content": "hi"});
     let three_key = json!({"role": "assistant", "content": "hi", "extra": null});
+    let five_key = make_n_key_json(OWNED_MESSAGE_INLINE_MAX + 1);
     let map_16 = make_n_key_json(OWNED_MAP_LINEAR_MAX);
     let map_17 = make_n_key_json(OWNED_MAP_LINEAR_MAX + 1);
 
     let msg_0 = OwnedMessage::value(json!({}), WideOwnedMessage::Lazy);
     let msg_1 = OwnedMessage::value(one_key.clone(), WideOwnedMessage::Lazy);
     let msg_2 = OwnedMessage::value(two_key.clone(), WideOwnedMessage::Lazy);
+    let msg_pair = OwnedMessage::value(two_static.clone(), WideOwnedMessage::Lazy);
     let msg_3 = OwnedMessage::value(three_key.clone(), WideOwnedMessage::Lazy);
+    let msg_5 = OwnedMessage::value(five_key.clone(), WideOwnedMessage::Lazy);
     let msg_17_hashed = OwnedMessage::value(map_17.clone(), WideOwnedMessage::Hashed);
     let owned_map_0 = json_to_value(&json!({}));
     let owned_map_3 = json_to_value(&three_key);
@@ -113,7 +117,13 @@ fn owned_map_and_message_call_method_matches_pycompat_over_10k_calls_each() {
     assert!(msg_2
         .downcast_object_ref::<OwnedMessage<[OnceLock<Value>; OWNED_MESSAGE_INLINE_MAX]>>()
         .is_some());
+    assert!(msg_pair
+        .downcast_object_ref::<OwnedMap>()
+        .is_some_and(OwnedMap::is_static_pair));
     assert!(msg_3
+        .downcast_object_ref::<OwnedMessage<[OnceLock<Value>; OWNED_MESSAGE_INLINE_MAX]>>()
+        .is_some());
+    assert!(msg_5
         .downcast_object_ref::<OwnedMessage<Box<[OnceLock<Value>]>>>()
         .is_some());
     assert!(msg_17_hashed
@@ -124,11 +134,13 @@ fn owned_map_and_message_call_method_matches_pycompat_over_10k_calls_each() {
     assert!(prep_map.downcast_object_ref::<PreparedMap>().is_some());
 
     // (label, value, direct_get, direct_items, direct_keys_values)
-    let carriers: [(&str, Value, bool, bool, bool); 10] = [
+    let carriers: [(&str, Value, bool, bool, bool); 12] = [
         ("InlineMsg0", msg_0, true, false, false),
         ("InlineMsg1", msg_1, true, false, false),
         ("InlineMsg2", msg_2, true, false, false),
-        ("BoxedMsg3", msg_3, true, false, false),
+        ("StaticPairMsg", msg_pair, true, true, false),
+        ("InlineMsg3", msg_3, true, false, false),
+        ("BoxedMsg5", msg_5, true, false, false),
         ("HashedMsg17", msg_17_hashed, false, false, false),
         ("OwnedMap0", owned_map_0, true, true, false),
         ("OwnedMap3", owned_map_3, true, true, false),
