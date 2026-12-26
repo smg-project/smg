@@ -33,6 +33,12 @@ pub type AbortOnDropStream =
 /// `GenerateResponse.prepared_input` and can exceed tonic's 4 MiB default limit.
 const GENERATE_MAX_DECODING_MESSAGE_SIZE: usize = 36 * 1024 * 1024;
 
+/// Number of independent HTTP/2 sibling connections pooled lazily per SGLang encode endpoint.
+///
+/// Mirrors `tokenspeed_encoder`'s 4-connection pool so concurrent multi-megabyte `Encode`
+/// payloads do not head-of-line block each other or control-plane RPCs on the primary channel.
+const ENCODE_CONNS_PER_ENDPOINT: usize = 4;
+
 /// gRPC client for SGLang scheduler.
 #[derive(Clone)]
 pub struct SglangSchedulerClient {
@@ -79,8 +85,13 @@ impl SglangSchedulerClient {
 
     crate::impl_embed!(proto);
 
-    /// Sends an SGLang `Encode` request over this client's channel, failing with `DeadlineExceeded`
-    /// once `timeout` passes.
+    /// Selects the next lazy sibling HTTP/2 channel for `Encode` RPCs.
+    fn encode_channel(&self) -> Channel {
+        self.channel.next_sibling(ENCODE_CONNS_PER_ENDPOINT)
+    }
+
+    /// Sends an SGLang `Encode` request over a pooled sibling HTTP/2 channel, failing with
+    /// `DeadlineExceeded` once `timeout` passes.
     pub async fn encode_native(
         &self,
         request: crate::sglang_encoder_proto::EncodeRequest,
@@ -89,7 +100,7 @@ impl SglangSchedulerClient {
         let mut request = Request::new(request);
         request.set_timeout(timeout);
         let mut client =
-            SglangEncoderClient::new(self.channel.clone()).max_encoding_message_size(usize::MAX);
+            SglangEncoderClient::new(self.encode_channel()).max_encoding_message_size(usize::MAX);
         tokio::time::timeout(timeout, client.encode(request))
             .await
             .map_err(|_| tonic::Status::deadline_exceeded("encoder deadline expired"))??;
@@ -1318,5 +1329,158 @@ mod tests {
         let verified_converted = openai_protocol::worker::WorkerLoadResponse::from(verified);
         assert!(!verified_converted.dp_rank_count_unverified);
         assert_eq!(verified_converted.verified_dp_rank_count(), Some(1));
+    }
+
+    #[tokio::test]
+    async fn encode_native_lazily_pools_four_sibling_connections_while_keeping_control_plane_on_primary(
+    ) {
+        use std::{
+            collections::HashMap,
+            sync::{
+                atomic::{AtomicUsize, Ordering},
+                Arc, Mutex,
+            },
+            time::Duration,
+        };
+
+        use smg_worker::worker::EngineDial;
+        use tokio::net::TcpListener;
+        use tonic::codegen::{http, Bytes};
+
+        use crate::NoopTraceInjector;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let addr = listener.local_addr().expect("listener address");
+        let next_conn = Arc::new(AtomicUsize::new(0));
+        let paths_by_conn: Arc<Mutex<HashMap<usize, Vec<String>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let conn_tasks = Arc::new(Mutex::new(Vec::new()));
+
+        let server = {
+            let next_conn = Arc::clone(&next_conn);
+            let paths_by_conn = Arc::clone(&paths_by_conn);
+            let conn_tasks = Arc::clone(&conn_tasks);
+            #[expect(clippy::disallowed_methods, reason = "test-only peer, aborted on exit")]
+            tokio::spawn(async move {
+                loop {
+                    let (stream, _) = listener.accept().await.expect("accept");
+                    let conn_id = next_conn.fetch_add(1, Ordering::SeqCst);
+                    let paths = Arc::clone(&paths_by_conn);
+                    #[expect(clippy::disallowed_methods, reason = "test-only peer connection")]
+                    let task = tokio::spawn(async move {
+                        let mut conn = h2::server::handshake(stream).await.expect("h2 handshake");
+                        while let Some(Ok((req, mut respond))) = conn.accept().await {
+                            paths
+                                .lock()
+                                .expect("paths lock")
+                                .entry(conn_id)
+                                .or_default()
+                                .push(req.uri().path().to_owned());
+                            let response = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/grpc")
+                                .body(())
+                                .expect("response");
+                            let mut send = respond.send_response(response, false).expect("headers");
+                            send.send_data(Bytes::from_static(&[0, 0, 0, 0, 0]), false)
+                                .expect("body");
+                            let mut trailers = http::HeaderMap::new();
+                            trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                            send.send_trailers(trailers).expect("trailers");
+                        }
+                    });
+                    conn_tasks.lock().expect("conn_tasks lock").push(task);
+                }
+            })
+        };
+
+        let client = SglangSchedulerClient::connect_with(
+            &format!("grpc://{addr}"),
+            Arc::new(NoopTraceInjector),
+            &EngineDial::default(),
+        )
+        .await
+        .expect("connect primary channel");
+
+        // Pre-init clone must share the same lazy sibling pool as the original handle.
+        let pre_init_clone = client.clone();
+
+        // Control-plane calls alone (P/D/Regular workers) never allocate sibling sockets.
+        client.health_check().await.expect("health_check #1");
+        pre_init_clone
+            .health_check()
+            .await
+            .expect("health_check #2");
+        assert!(
+            !client.channel().sibling_pool_initialized(),
+            "control-plane calls must not initialize sibling pool"
+        );
+        assert_eq!(next_conn.load(Ordering::SeqCst), 1);
+
+        // Eight encode_native calls across both clones spread evenly over 4 new sibling sockets.
+        let timeout = Duration::from_secs(5);
+        for idx in 0..(ENCODE_CONNS_PER_ENDPOINT * 2) {
+            let target = if idx % 2 == 0 {
+                &client
+            } else {
+                &pre_init_clone
+            };
+            let req = crate::sglang_encoder_proto::EncodeRequest {
+                mm_items: vec![format!("https://example.com/img-{idx}.png")],
+                req_id: format!("req-{idx}"),
+                num_parts: 1,
+                part_idx: 0,
+                prefill_host: "127.0.0.1".to_string(),
+                modality: "image".to_string(),
+                ..Default::default()
+            };
+            target.encode_native(req, timeout).await.expect("encode");
+        }
+        assert!(client.channel().sibling_pool_initialized());
+        assert!(pre_init_clone.channel().sibling_pool_initialized());
+
+        // Subsequent control-plane RPC stays on the primary connection (conn 0).
+        client.health_check().await.expect("health_check #3");
+
+        assert_eq!(
+            next_conn.load(Ordering::SeqCst),
+            1 + ENCODE_CONNS_PER_ENDPOINT,
+            "1 primary connection + 4 lazy sibling connections"
+        );
+        let recorded = paths_by_conn.lock().expect("paths lock").clone();
+        assert_eq!(recorded.len(), 1 + ENCODE_CONNS_PER_ENDPOINT);
+        assert_eq!(
+            recorded.get(&0).map(Vec::len),
+            Some(3),
+            "primary connection handles all three health checks: {recorded:?}"
+        );
+        assert!(
+            recorded[&0].iter().all(|p| p.ends_with("/HealthCheck")),
+            "primary connection must not carry Encode RPCs: {recorded:?}"
+        );
+        for sibling_id in 1..=ENCODE_CONNS_PER_ENDPOINT {
+            let sibling_paths = recorded
+                .get(&sibling_id)
+                .unwrap_or_else(|| panic!("missing sibling connection {sibling_id}: {recorded:?}"));
+            assert_eq!(
+                sibling_paths.len(),
+                2,
+                "sibling {sibling_id} should receive 2 round-robin encodes: {recorded:?}"
+            );
+            assert!(
+                sibling_paths.iter().all(|p| p.ends_with("/Encode")),
+                "sibling {sibling_id} should only carry Encode RPCs: {recorded:?}"
+            );
+        }
+
+        server.abort();
+        let _ = server.await;
+        let tasks = std::mem::take(&mut *conn_tasks.lock().expect("conn_tasks lock"));
+        for task in tasks {
+            task.abort();
+            let _ = task.await;
+        }
     }
 }

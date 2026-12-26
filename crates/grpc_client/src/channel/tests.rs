@@ -3474,3 +3474,328 @@ async fn channel_dial_shares_one_deadline_across_connector_and_handshake() {
         "{status:?}"
     );
 }
+
+#[tokio::test]
+async fn sibling_pool_is_lazy_round_robin_shared_across_clones_and_drops_cleanly() {
+    let peer = OkPeer::start("127.0.0.1:0").await;
+    let url = peer.url.replacen("http://", "grpc://", 1);
+    let primary = super::connect_channel(&url).await.expect("connect primary");
+    let before = primary.clone();
+
+    assert!(!primary.sibling_pool_initialized());
+
+    // Primary RPCs do not allocate or dial any sibling connections.
+    call(
+        &mut primary.clone(),
+        request("/service/HealthCheck", tonic::body::Body::empty()),
+    )
+    .await
+    .expect("primary rpc");
+    assert!(!primary.sibling_pool_initialized());
+    assert_eq!(peer.connections(), 1);
+
+    // Alternating calls across `primary` and its pre-init clone share one 4-slot pool.
+    let mut picked = Vec::new();
+    for idx in 0..8 {
+        let mut sibling = if idx % 2 == 0 {
+            primary.next_sibling(4)
+        } else {
+            before.next_sibling(4)
+        };
+        call(
+            &mut sibling,
+            request("/service/Encode", tonic::body::Body::empty()),
+        )
+        .await
+        .expect("sibling rpc");
+        picked.push(sibling);
+    }
+
+    assert!(primary.sibling_pool_initialized());
+    assert!(before.sibling_pool_initialized());
+    assert_eq!(peer.connections(), 5, "1 primary + 4 sibling connections");
+    assert_eq!(peer.requests.load(Ordering::SeqCst), 9);
+
+    // First 4 siblings are distinct; picks 4..8 wrap back to 0..4 in exact order.
+    for i in 0..4 {
+        assert!(!Arc::ptr_eq(&primary.shared, &picked[i].shared));
+        for j in (i + 1)..4 {
+            assert!(!Arc::ptr_eq(&picked[i].shared, &picked[j].shared));
+        }
+        assert!(Arc::ptr_eq(&picked[i].shared, &picked[i + 4].shared));
+    }
+
+    // Dropping primary, clones, and sibling handles releases every sibling (no cycles).
+    let weak_siblings: Vec<_> = picked[..4]
+        .iter()
+        .map(|ch| Arc::downgrade(&ch.shared))
+        .collect();
+    drop(picked);
+    drop(before);
+    drop(primary);
+    for weak in weak_siblings {
+        assert_eq!(weak.strong_count(), 0, "sibling leaked after parent drop");
+    }
+
+    peer.stop().await;
+}
+
+#[tokio::test]
+async fn sibling_channels_inherit_auth_policy_tls_and_isolate_transport_hook() {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+    use rustls::{
+        crypto::{ring, CryptoProvider},
+        pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+        ServerConfig,
+    };
+    use smg_worker::worker::GrpcSendPolicy;
+    use tokio_rustls::TlsAcceptor;
+
+    struct TogglePolicy(Arc<AtomicBool>);
+
+    impl GrpcSendPolicy for TogglePolicy {
+        fn check(&self) -> Result<(), &'static str> {
+            if self.0.load(Ordering::Acquire) {
+                Ok(())
+            } else {
+                Err("policy revoked")
+            }
+        }
+    }
+
+    // 1. Authorization header (wire + sensitivity) and GrpcSendPolicy inheritance.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let seen_auth = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let conn_tasks = Arc::new(Mutex::new(Vec::new()));
+    let auth_server = {
+        let seen_auth = Arc::clone(&seen_auth);
+        let conn_tasks = Arc::clone(&conn_tasks);
+        #[expect(clippy::disallowed_methods, reason = "test-only peer, aborted on exit")]
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.expect("accept");
+                let seen_auth = Arc::clone(&seen_auth);
+                #[expect(clippy::disallowed_methods, reason = "test-only peer connection")]
+                let task = tokio::spawn(serve_grpc_ok(stream, move |req| {
+                    let header = req
+                        .headers()
+                        .get(http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    seen_auth.lock().expect("seen_auth").push(header);
+                }));
+                conn_tasks.lock().expect("conn_tasks").push(task);
+            }
+        })
+    };
+
+    let policy_allowed = Arc::new(AtomicBool::new(true));
+    let dial = EngineDial::for_key(Some("secret-token"))
+        .with_policy_guard(Some(TogglePolicy(Arc::clone(&policy_allowed))));
+    let primary =
+        super::connect_channel_with(&format!("grpc://{addr}"), DEFAULT_CONNECT_TIMEOUT, &dial)
+            .await
+            .expect("connect with auth and policy");
+
+    let mut sibling = primary.next_sibling(2);
+    let auth_val = sibling
+        .shared
+        .authorization
+        .as_ref()
+        .expect("sibling inherits authorization");
+    assert!(auth_val.is_sensitive(), "authorization remains sensitive");
+    assert_eq!(auth_val, "Bearer secret-token");
+
+    call(
+        &mut sibling,
+        request("/service/Encode", tonic::body::Body::empty()),
+    )
+    .await
+    .expect("authorized sibling rpc");
+    assert_eq!(
+        *seen_auth.lock().expect("seen_auth"),
+        vec![Some("Bearer secret-token".to_string())]
+    );
+
+    // Revoking policy blocks subsequent sibling sends before writing to the wire.
+    policy_allowed.store(false, Ordering::Release);
+    let err = call(
+        &mut sibling,
+        request("/service/Encode", tonic::body::Body::empty()),
+    )
+    .await
+    .expect_err("revoked policy rejects sibling rpc");
+    let status = tonic::Status::from_error(err);
+    assert_eq!(status.code(), tonic::Code::Unavailable);
+    assert_eq!(super::policy_refusal(&status), Some("policy revoked"));
+    assert_eq!(seen_auth.lock().expect("seen_auth").len(), 1);
+
+    auth_server.abort();
+    let _ = auth_server.await;
+    let tasks = std::mem::take(&mut *conn_tasks.lock().expect("conn_tasks"));
+    for task in tasks {
+        task.abort();
+        let _ = task.await;
+    }
+
+    // 2. Sibling dial failures never invoke the primary channel's TransportStateHook.
+    let refused = testing::refused_endpoint();
+    let hook_events = Arc::new(Mutex::new(Vec::<TransportState>::new()));
+    let hook_dial = EngineDial::default().with_transport_hook(Some({
+        let hook_events = Arc::clone(&hook_events);
+        Arc::new(move |state| hook_events.lock().expect("events").push(state))
+    }));
+    let hooked = Channel::unconnected_with(&refused.url, DEFAULT_CONNECT_TIMEOUT, &hook_dial)
+        .expect("unconnected hooked channel");
+    let mut hooked_sibling = hooked.next_sibling(2);
+    assert!(
+        call(
+            &mut hooked_sibling,
+            request("/service/Encode", tonic::body::Body::empty()),
+        )
+        .await
+        .is_err(),
+        "dial to refused endpoint must fail"
+    );
+    assert!(
+        hook_events.lock().expect("events").is_empty(),
+        "sibling dial failure must not notify primary transport hook"
+    );
+
+    // 3. TLS configuration (including SNI override) is inherited by siblings.
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_key = KeyPair::generate().expect("ca key");
+    let ca_cert = ca_params.self_signed(&ca_key).expect("ca cert");
+    let ca_pem = ca_cert.pem().into_bytes();
+    let issuer = Issuer::new(ca_params, ca_key);
+
+    let srv_params = CertificateParams::new(vec!["encoder.internal".to_string()]).expect("srv");
+    let srv_key = KeyPair::generate().expect("srv key");
+    let srv_cert = srv_params.signed_by(&srv_key, &issuer).expect("srv cert");
+
+    let provider = CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(ring::default_provider()));
+    let mut srv_cfg = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("tls versions")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(srv_cert.der().to_vec())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(srv_key.serialize_der())),
+        )
+        .expect("server cert");
+    srv_cfg.alpn_protocols = vec![b"h2".to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(srv_cfg));
+
+    let tls_listener = TcpListener::bind("127.0.0.1:0").await.expect("tls bind");
+    let tls_addr = tls_listener.local_addr().expect("tls addr");
+    let tls_conns = Arc::new(AtomicUsize::new(0));
+    let tls_tasks = Arc::new(Mutex::new(Vec::new()));
+    let tls_server = {
+        let tls_conns = Arc::clone(&tls_conns);
+        let tls_tasks = Arc::clone(&tls_tasks);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test-only TLS peer, aborted on exit"
+        )]
+        tokio::spawn(async move {
+            loop {
+                let (tcp, _) = tls_listener.accept().await.expect("tls accept");
+                let acceptor = acceptor.clone();
+                let tls_conns = Arc::clone(&tls_conns);
+                #[expect(clippy::disallowed_methods, reason = "test-only TLS connection")]
+                let task = tokio::spawn(async move {
+                    let tls_stream = acceptor.accept(tcp).await.expect("tls handshake");
+                    tls_conns.fetch_add(1, Ordering::SeqCst);
+                    serve_grpc_ok(tls_stream, |_| {}).await;
+                });
+                tls_tasks.lock().expect("tls_tasks").push(task);
+            }
+        })
+    };
+
+    let tls_cfg = super::GrpcTlsConfig::from_pem(&[ca_pem], None)
+        .expect("client tls")
+        .with_sni_hostname("encoder.internal")
+        .expect("sni override");
+    let tls_primary = super::connect_channel_with_tls(
+        &format!("grpcs://{tls_addr}"),
+        DEFAULT_CONNECT_TIMEOUT,
+        &EngineDial::default(),
+        Some(tls_cfg),
+    )
+    .await
+    .expect("connect primary over grpcs");
+
+    for _ in 0..2 {
+        let mut tls_sibling = tls_primary.next_sibling(2);
+        call(
+            &mut tls_sibling,
+            request("/service/Encode", tonic::body::Body::empty()),
+        )
+        .await
+        .expect("sibling over grpcs");
+    }
+    assert_eq!(
+        tls_conns.load(Ordering::SeqCst),
+        3,
+        "1 primary + 2 TLS sibling connections"
+    );
+
+    tls_server.abort();
+    let _ = tls_server.await;
+    let tasks = std::mem::take(&mut *tls_tasks.lock().expect("tls_tasks"));
+    for task in tasks {
+        task.abort();
+        let _ = task.await;
+    }
+}
+
+#[tokio::test]
+async fn next_sibling_falls_back_to_primary_for_zero_pinned_and_single_stream_channels() {
+    let peer = OkPeer::start("127.0.0.1:0").await;
+    let url = peer.url.replacen("http://", "grpc://", 1);
+    let primary = super::connect_channel(&url).await.expect("connect primary");
+
+    // count == 0 returns primary without initializing the pool.
+    let zero = primary.next_sibling(0);
+    assert!(Arc::ptr_eq(&primary.shared, &zero.shared));
+    assert!(!primary.sibling_pool_initialized());
+
+    // Pinned channels fall back to themselves without initializing a pool.
+    let live = primary.shared.live().expect("primary live connection");
+    let pinned = Channel {
+        shared: primary.shared.new_pinned(live),
+        policy: None,
+    };
+    let pinned_pick = pinned.next_sibling(4);
+    assert!(Arc::ptr_eq(&pinned.shared, &pinned_pick.shared));
+    assert!(!pinned.sibling_pool_initialized());
+
+    // Single-stream in-memory channels (`connect_io`) cannot dial siblings and reuse primary.
+    #[cfg(feature = "test-util")]
+    {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        #[expect(clippy::disallowed_methods, reason = "test-only duplex peer")]
+        let duplex_peer = tokio::spawn(serve_grpc_ok(server_io, |_| {}));
+        let io_channel = Channel::connect_io(client_io).await.expect("connect_io");
+        for _ in 0..3 {
+            let mut pick = io_channel.next_sibling(4);
+            assert!(Arc::ptr_eq(&io_channel.shared, &pick.shared));
+            assert!(!io_channel.sibling_pool_initialized());
+            call(
+                &mut pick,
+                request("/service/Encode", tonic::body::Body::empty()),
+            )
+            .await
+            .expect("connect_io rpc succeeds on primary");
+        }
+        duplex_peer.abort();
+        let _ = duplex_peer.await;
+    }
+
+    peer.stop().await;
+}

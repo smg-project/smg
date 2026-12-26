@@ -37,8 +37,8 @@ use std::{
     future::{poll_fn, Future},
     pin::{pin, Pin},
     sync::{
-        atomic::{fence, AtomicU64, Ordering},
-        Arc, Mutex, PoisonError, Weak,
+        atomic::{fence, AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock, PoisonError, Weak,
     },
     task::{ready, Context, Poll, Waker},
     time::Duration,
@@ -474,6 +474,13 @@ type CustomDial = Arc<
         + Sync,
 >;
 
+/// Lazy pool of independent sibling connections to the same origin, shared
+/// across every [`Channel`] clone derived from one `Shared`.
+struct SiblingPool {
+    slots: Box<[Arc<Shared>]>,
+    next: AtomicUsize,
+}
+
 pub(crate) struct Shared {
     /// The `http://` or `https://` origin: the scheme and authority of every call's URI.
     origin: Uri,
@@ -499,14 +506,32 @@ pub(crate) struct Shared {
     notify_lock: Mutex<()>,
     /// A pinned channel sends on this one connection and never dials.
     pinned: Option<Connection>,
+    /// Lazy pool of sibling connections to the same origin; initialized on
+    /// first call to `Channel::next_sibling` and left empty on the siblings
+    /// themselves so parent drop releases every sibling cleanly.
+    siblings: OnceLock<SiblingPool>,
     #[cfg(feature = "test-util")]
     custom_dial: Option<CustomDial>,
+    #[cfg(feature = "test-util")]
+    /// Single-stream in-memory channels (`Channel::connect_io`) cannot dial
+    /// sibling connections, so `Channel::next_sibling` falls back to primary.
+    single_stream: bool,
 }
 
 impl Channel {
     /// Build an unconnected channel that dials and re-dials through `connector`.
     #[cfg(feature = "test-util")]
     pub fn from_connector<F, Fut, IO>(connector: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = IoResult<IO>> + Send + 'static,
+        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::from_connector_inner(connector, false)
+    }
+
+    #[cfg(feature = "test-util")]
+    fn from_connector_inner<F, Fut, IO>(connector: F, single_stream: bool) -> Self
     where
         F: Fn() -> Fut + Send + Sync + 'static,
         Fut: Future<Output = IoResult<IO>> + Send + 'static,
@@ -533,7 +558,9 @@ impl Channel {
             transport_hook: None,
             notify_lock: Mutex::new(()),
             pinned: None,
+            siblings: OnceLock::new(),
             custom_dial: Some(custom_dial),
+            single_stream,
         });
         Self {
             shared,
@@ -561,12 +588,16 @@ impl Channel {
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let slot = Mutex::new(Some(io));
-        Self::connect_with_connector(move || {
-            let io = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
-            let closed = || IoError::new(ErrorKind::NotConnected, "in-memory transport closed");
-            std::future::ready(io.ok_or_else(closed))
-        })
-        .await
+        let channel = Self::from_connector_inner(
+            move || {
+                let io = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+                let closed = || IoError::new(ErrorKind::NotConnected, "in-memory transport closed");
+                std::future::ready(io.ok_or_else(closed))
+            },
+            true,
+        );
+        channel.shared.dial().await?;
+        Ok(channel)
     }
 
     /// A channel to `endpoint` that dials on its first call.
@@ -607,6 +638,40 @@ impl Channel {
 
     pub(crate) fn peer(&self) -> String {
         peer_of(&self.shared.origin)
+    }
+
+    /// Pick the next sibling connection in this channel's lazy `count`-connection
+    /// pool, round-robin, inheriting this handle's send policy.
+    ///
+    /// The pool is allocated once on the first call with `count > 0` and shared
+    /// across all clones of this [`Channel`], including clones taken before that
+    /// first call; subsequent calls reuse the initial pool size. Each sibling
+    /// dials lazily on its first RPC with the same origin, credentials, connect
+    /// timeout, and TLS configuration, without attaching the primary channel's
+    /// transport state hook. Pinned channels, single-stream in-memory channels,
+    /// and `count == 0` fall back to `self.clone()`.
+    pub(crate) fn next_sibling(&self, count: usize) -> Self {
+        if count == 0 || !self.shared.can_spawn_siblings() {
+            return self.clone();
+        }
+        let pool = self.shared.siblings.get_or_init(|| SiblingPool {
+            slots: (0..count)
+                .map(|_| self.shared.new_sibling())
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            next: AtomicUsize::new(0),
+        });
+        let index = pool.next.fetch_add(1, Ordering::Relaxed) % pool.slots.len();
+        Self {
+            shared: Arc::clone(&pool.slots[index]),
+            policy: self.policy.clone(),
+        }
+    }
+
+    /// Whether this channel's sibling connection pool has been initialized.
+    #[cfg(test)]
+    pub(crate) fn sibling_pool_initialized(&self) -> bool {
+        self.shared.siblings.get().is_some()
     }
 
     /// The remote socket address of the live connection; `None` without one, or off TCP.
@@ -803,8 +868,11 @@ impl Shared {
             transport_hook,
             notify_lock: Mutex::new(()),
             pinned: None,
+            siblings: OnceLock::new(),
             #[cfg(feature = "test-util")]
             custom_dial: None,
+            #[cfg(feature = "test-util")]
+            single_stream: false,
         }))
     }
 
@@ -843,8 +911,48 @@ impl Shared {
             transport_hook: None,
             notify_lock: Mutex::new(()),
             pinned: Some(conn),
+            siblings: OnceLock::new(),
             #[cfg(feature = "test-util")]
             custom_dial: None,
+            #[cfg(feature = "test-util")]
+            single_stream: false,
+        })
+    }
+
+    /// Whether this channel's transport can dial independent sibling connections.
+    fn can_spawn_siblings(&self) -> bool {
+        #[cfg(feature = "test-util")]
+        if self.single_stream {
+            return false;
+        }
+        self.pinned.is_none()
+    }
+
+    /// Build an independent unconnected sibling targeting the same origin,
+    /// credentials, connect timeout, TLS config, and test connector as `self`.
+    ///
+    /// Siblings omit `transport_hook` because `Shared::notify` tracks one live
+    /// connection per hook, and leave `siblings` empty to prevent reference cycles.
+    fn new_sibling(&self) -> Arc<Self> {
+        Arc::new(Self {
+            origin: self.origin.clone(),
+            authorization: self.authorization.clone(),
+            connect_timeout: self.connect_timeout,
+            tls: self
+                .tls
+                .as_ref()
+                .map(|TlsDial(connector, sni)| TlsDial(connector.clone(), sni.clone())),
+            live: Mutex::new(None),
+            dial: tokio::sync::Mutex::new(None),
+            dials: AtomicU64::new(0),
+            transport_hook: None,
+            notify_lock: Mutex::new(()),
+            pinned: None,
+            siblings: OnceLock::new(),
+            #[cfg(feature = "test-util")]
+            custom_dial: self.custom_dial.clone(),
+            #[cfg(feature = "test-util")]
+            single_stream: false,
         })
     }
 
