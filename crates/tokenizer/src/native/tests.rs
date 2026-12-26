@@ -3202,6 +3202,195 @@ fn fast_added_matches_automaton_and_naive_oracle_across_adversarial_texts() {
 }
 
 #[test]
+fn fast_added_two_set_preserves_raw_before_normalized_order_and_independent_handover() {
+    // Deterministic 256-token ByteLevel BPE where every raw byte maps to its exact byte value
+    // (0..=255), so added tokens start at 256 and expected token IDs are fixed literals verified
+    // directly against `main` (`3951c51d3`).
+    let mut base_bytes: Vec<u32> = (33..=126).chain(161..=172).chain(174..=255).collect();
+    let mut base_chars = base_bytes.clone();
+    let mut next_cp = 0u32;
+    for byte in 0..256u32 {
+        if !base_bytes.contains(&byte) {
+            base_bytes.push(byte);
+            base_chars.push(256 + next_cp);
+            next_cp += 1;
+        }
+    }
+    let mut pairs: Vec<(u32, u32)> = base_bytes.into_iter().zip(base_chars).collect();
+    pairs.sort_by_key(|p| p.0);
+    let vocab_entries: String = pairs
+        .into_iter()
+        .enumerate()
+        .map(|(id, (_, cp))| {
+            let key = serde_json::to_string(&char::from_u32(cp).unwrap().to_string()).unwrap();
+            format!("{key}:{id}")
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let build_two_set = |normalizer_json: &str,
+                         raw_tokens: &[&str],
+                         norm_tokens: &[&str]|
+     -> (HfTokenizer, NativeEncoder) {
+        let mut added = Vec::new();
+        let mut id = 256u32;
+        for &content in raw_tokens {
+            let esc = serde_json::to_string(content).unwrap();
+            added.push(format!(
+                r#"{{"id":{id},"content":{esc},"single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}}"#
+            ));
+            id += 1;
+        }
+        for &content in norm_tokens {
+            let esc = serde_json::to_string(content).unwrap();
+            added.push(format!(
+                r#"{{"id":{id},"content":{esc},"single_word":false,"lstrip":false,"rstrip":false,"normalized":true,"special":false}}"#
+            ));
+            id += 1;
+        }
+        let json = format!(
+            r#"{{"version":"1.0","truncation":null,"padding":null,"added_tokens":[{}],"normalizer":{normalizer_json},"pre_tokenizer":{{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true}},"post_processor":null,"decoder":{{"type":"ByteLevel","add_prefix_space":true,"trim_offsets":true,"use_regex":true}},"model":{{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false,"byte_fallback":false,"ignore_merges":false,"vocab":{{{vocab_entries}}},"merges":[]}}}}"#,
+            added.join(",")
+        );
+        let hf = HfTokenizer::from_bytes(json.as_bytes()).expect("hf tokenizer");
+        let native = NativeEncoder::from_tokenizer(&hf).expect("native encoder");
+        (hf, native)
+    };
+
+    // 1. Both Fast, Normalizer::None: raw `<a]` (256) is a prefix of normalized `<a]x:` (258).
+    // Consulting raw first yields [256, b'x', b':', 259, 257]; reversed order would emit 258.
+    let (hf_ff, enc_ff) = build_two_set("null", &["<a]", "<r]"], &["<a]x:", "<n>"]);
+    assert!(matches!(enc_ff.raw_added, AddedSlot::Fast(_)));
+    assert!(matches!(enc_ff.normalized_added, AddedSlot::Fast(_)));
+    assert_eq!(
+        enc_ff
+            .encode(Some(hf_ff.get_model()), "<a]x:<n><r]", false)
+            .unwrap(),
+        vec![256, 120, 58, 259, 257],
+    );
+
+    // 2. Both Fast, Normalizer::Nfc: raw `<\u{00E9}>` (256) and NFC-normalized `<e\u{0301}>` (258)
+    // share `<\u{00E9}>`; raw `<p]` (257) prefixes `<p]q:` (259). Composed input hits raw
+    // (256, 257); decomposed input misses raw and matches normalized (258) after NFC.
+    let (hf_nfc, enc_nfc) = build_two_set(
+        r#"{"type":"NFC"}"#,
+        &["<\u{00E9}>", "<p]"],
+        &["<e\u{0301}>", "<p]q:"],
+    );
+    assert!(matches!(enc_nfc.raw_added, AddedSlot::Fast(_)));
+    assert!(matches!(enc_nfc.normalized_added, AddedSlot::Fast(_)));
+    assert_eq!(
+        enc_nfc
+            .encode(Some(hf_nfc.get_model()), "<\u{00E9}><p]q:", false)
+            .unwrap(),
+        vec![256, 257, 113, 58],
+    );
+    assert_eq!(
+        enc_nfc
+            .encode(Some(hf_nfc.get_model()), "<e\u{0301}>", false)
+            .unwrap(),
+        vec![258],
+    );
+
+    // 3. (Fast, Automaton): raw qualifies; normalized has internal closer `]` so uses Automaton.
+    let (hf_fa, enc_fa) = build_two_set("null", &["<a]"], &["<a]x]", "<b]"]);
+    assert!(matches!(enc_fa.raw_added, AddedSlot::Fast(_)));
+    assert!(matches!(enc_fa.normalized_added, AddedSlot::Automaton(_)));
+    assert_eq!(
+        enc_fa
+            .encode(Some(hf_fa.get_model()), "<a]x]<b]", false)
+            .unwrap(),
+        vec![256, 120, 93, 258],
+    );
+
+    // 4. (Automaton, Fast): raw has 4 distinct lead bytes so uses Automaton; normalized is Fast.
+    let (hf_af, enc_af) = build_two_set("null", &["<a]", "[b]", "/c", "{d}"], &["<a]x:", "<n>"]);
+    assert!(matches!(enc_af.raw_added, AddedSlot::Automaton(_)));
+    assert!(matches!(enc_af.normalized_added, AddedSlot::Fast(_)));
+    assert_eq!(
+        enc_af
+            .encode(Some(hf_af.get_model()), "<a]x:<n>", false)
+            .unwrap(),
+        vec![256, 120, 58, 261],
+    );
+
+    // 5. (Automaton, Automaton): both sets use Automaton; raw still wins at position 0.
+    let (hf_aa, enc_aa) = build_two_set("null", &["<a]", "[b]", "/c", "{d}"], &["<a]x]", "<b]"]);
+    assert!(matches!(enc_aa.raw_added, AddedSlot::Automaton(_)));
+    assert!(matches!(enc_aa.normalized_added, AddedSlot::Automaton(_)));
+    assert_eq!(
+        enc_aa
+            .encode(Some(hf_aa.get_model()), "<a]x]<b]", false)
+            .unwrap(),
+        vec![256, 120, 93, 261],
+    );
+
+    // 6. Independent per-set handover: 16 raw misses hand raw over to automaton while still
+    // matching raw `<a]` (256) before normalized; 15 raw misses + 15 normalized misses leave
+    // neither set handed over when probed independently.
+    let p16 = "<x".repeat(16);
+    let handover_text = format!("{p16}<a]x:<n>");
+    let mut expected_handover = Vec::new();
+    for _ in 0..16 {
+        expected_handover.extend_from_slice(&[60, 120]);
+    }
+    expected_handover.extend_from_slice(&[256, 120, 58, 259]);
+    assert_eq!(
+        enc_ff
+            .encode(Some(hf_ff.get_model()), &handover_text, false)
+            .unwrap(),
+        expected_handover,
+    );
+
+    let (hf_ind, enc_ind) = build_two_set("null", &["<a]"], &["[n>"]);
+    let raw_15 = "<x".repeat(15);
+    let norm_15 = "[x".repeat(15);
+    let ind_text = format!("{raw_15}<a]{norm_15}[n>");
+    let mut expected_ind = Vec::new();
+    for _ in 0..15 {
+        expected_ind.extend_from_slice(&[60, 120]);
+    }
+    expected_ind.push(256);
+    for _ in 0..15 {
+        expected_ind.extend_from_slice(&[91, 120]);
+    }
+    expected_ind.push(257);
+    assert_eq!(
+        enc_ind
+            .encode(Some(hf_ind.get_model()), &ind_text, false)
+            .unwrap(),
+        expected_ind,
+    );
+    let AddedSlot::Fast(raw_toks) = &enc_ind.raw_added else {
+        panic!("expected fast raw slot");
+    };
+    let AddedSlot::Fast(norm_toks) = &enc_ind.normalized_added else {
+        panic!("expected fast normalized slot");
+    };
+    let mut raw_state = FastState::default();
+    while raw_toks
+        .fast
+        .as_ref()
+        .unwrap()
+        .next_match(&ind_text, &mut raw_state)
+        .is_some()
+    {}
+    let mut norm_state = FastState::default();
+    while norm_toks
+        .fast
+        .as_ref()
+        .unwrap()
+        .next_match(&norm_15, &mut norm_state)
+        .is_some()
+    {}
+    assert!(!raw_state.handed_over, "15 raw misses must not hand over");
+    assert!(
+        !norm_state.handed_over,
+        "15 normalized misses must not hand over"
+    );
+}
+
+#[test]
 fn ranges_equal_verifies_controls_gaps_prefixes_and_invalid_spans() {
     let tokens = deepseek_shaped_added(&[
         "<｜DSML｜",
