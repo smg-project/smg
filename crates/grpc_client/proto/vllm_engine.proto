@@ -54,6 +54,9 @@ service VllmEngine {
 
 // Sampling parameters for text generation
 message SamplingParams {
+  // Per-request reasoning token limit. Presence distinguishes zero from the engine default.
+  optional uint32 thinking_token_budget = 29;
+
   optional float temperature = 1;
   float top_p = 2;
   uint32 top_k = 3;
@@ -574,6 +577,9 @@ message GetServerInfoResponse {
   // for every other processor and for the Python servicer. Flattened into the
   // `mm_item_detail` worker label.
   bool mm_item_detail = 33;
+
+  // This servicer and its running engine can enforce a per-request reasoning budget.
+  bool supports_thinking_token_budget = 34;
 }
 
 // =====================
