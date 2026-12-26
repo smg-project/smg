@@ -34,6 +34,76 @@ fn branching_paths() -> (Vec<TokenId>, Vec<TokenId>, Vec<TokenId>) {
 }
 
 #[test]
+fn repair_does_not_make_old_token_paths_hot() {
+    let tree = TokenTree::new();
+    let old = make_tokens(1, 1);
+    let hot = make_tokens(100, 1);
+    let old_hash = crate::hash_token_path(&old);
+    let hot_hash = crate::hash_token_path(&hot);
+    tree.insert_tokens_with_hash(&old, "w", old_hash);
+    tree.insert_tokens_with_hash(&hot, "w", hot_hash);
+    tree.insert_tokens_with_hash_unless_named(&old, "w", old_hash);
+    tree.evict_tenant_by_size(PAGE_SIZE);
+    assert!(!tree.insert_tenant_by_hash(old_hash, "w"));
+    assert!(tree.insert_tenant_by_hash(hot_hash, "w"));
+}
+
+#[test]
+fn shared_prefix_keeps_local_owner() {
+    let tree = TokenTree::new();
+    let xy = make_tokens(1, 2);
+    let x = &xy[..PAGE_SIZE];
+    let xy_hash = crate::hash_token_path(&xy);
+    tree.insert_tokens_with_hash(&xy, "A", xy_hash);
+    tree.insert_tokens_with_hash_unless_named(x, "B", crate::hash_token_path(x));
+    tree.insert_tokens_with_hash_unless_named(&xy, "B", xy_hash);
+    assert_eq!(tree.total_token_size(), 4 * PAGE_SIZE);
+
+    tree.evict_tenant_by_size(PAGE_SIZE);
+    let counts = tree.get_tenant_token_counts();
+    assert_eq!((counts["A"], counts["B"]), (PAGE_SIZE, 0));
+}
+
+#[test]
+fn token_repair_attaches_cold_without_changing_ancestor_age_or_lfu() {
+    let tree = TokenTree::with_policy(EvictionPolicy::Lfu);
+    let (a, b, _) = branching_paths();
+    tree.insert_tokens_with_hash(&a, "local", 1);
+    let age = |node: &NodeRef, tenant: &str| node.tenant_last_access_time.get(tenant).unwrap();
+    let leaf = path_nodes(&tree, &a).pop().unwrap();
+    let old = age(&leaf, "local");
+    let hits = leaf.hit_count.load(Ordering::Relaxed);
+    let last_tenant = leaf.last_tenant.read().clone();
+
+    // Repair splits a local edge and attaches a different tenant at its prefix.
+    tree.insert_tokens_with_hash_unless_named(&b, "remote", 2);
+    let nodes = path_nodes(&tree, &a);
+    assert_eq!(nodes.len(), 2);
+    assert_eq!(hit_counts(&nodes), [hits, hits]);
+    tree.insert_tokens_with_hash_unless_named(&a, "local", 3);
+    tree.insert_tokens_with_hash_unless_named(&a, "remote", 3);
+    tree.insert_tokens_with_hash_unless_named(&a, "remote", 3);
+    for node in &nodes {
+        assert_eq!(age(node, "local"), old);
+        assert_eq!(age(node, "remote"), 0);
+        assert_eq!(*node.last_tenant.read(), last_tenant);
+    }
+    assert_eq!(hit_counts(&nodes), [hits, hits]);
+    assert_eq!(tree.total_token_size(), 5 * PAGE_SIZE);
+    let branch = path_nodes(&tree, &b).pop().unwrap();
+    assert_eq!(age(&branch, "remote"), 0);
+    assert_eq!(branch.hit_count.load(Ordering::Relaxed), 0);
+
+    // Real traffic still refreshes every traversed node and credits one LFU hit.
+    tree.insert_tokens(&a, "remote");
+    for node in &nodes {
+        assert!(age(node, "remote") > old);
+    }
+    assert_eq!(hit_counts(&nodes), [hits + 1, hits + 1]);
+    assert_eq!(tree.total_token_size(), 5 * PAGE_SIZE);
+}
+
+#[test]
 fn test_basic_insert_match() {
     let tree = TokenTree::new();
 

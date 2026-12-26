@@ -247,8 +247,8 @@ impl Clone for NodeText {
 /// - Smaller memory footprint (u64 vs u128)
 /// - Perfectly monotonic (no clock skew issues)
 ///
-/// For LRU eviction, relative ordering is all that matters.
-static EPOCH_COUNTER: AtomicU64 = AtomicU64::new(0);
+/// Zero denotes a membership without a local access.
+static EPOCH_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Get the next epoch value for LRU timestamp ordering.
 /// Uses fetch_add for lock-free, monotonically increasing values.
@@ -711,8 +711,12 @@ impl Tree {
             path_hash: AtomicU64::new(0),
         });
         self.add_tenant_chars(t, text.chars().count() + NODE_WEIGHT);
+        let epoch = match naming {
+            Naming::UnlessNamed(_) => 0,
+            _ => get_epoch(),
+        };
         leaf.tenant_last_access_time
-            .insert(TenantKey::clone(t), get_epoch());
+            .insert(TenantKey::clone(t), epoch);
         self.record(&leaf, naming);
         leaf
     }
@@ -936,12 +940,13 @@ impl Tree {
             }
         }
 
-        // Loop exited normally (remaining empty) - prev is the leaf node
-        // Update its timestamp for LRU ordering
         hook!(on_leaf_touch);
-        let epoch = get_epoch();
-        if let Some(mut entry) = prev.tenant_last_access_time.get_mut(&tenant_id) {
-            *entry = epoch;
+        // The traversal already attached the tenant. A snapshot is not a local hit.
+        if !matches!(naming, Naming::UnlessNamed(_)) {
+            let epoch = get_epoch();
+            if let Some(mut entry) = prev.tenant_last_access_time.get_mut(&tenant_id) {
+                *entry = epoch;
+            }
         }
         self.record_if_live(&prev, naming);
     }
