@@ -135,14 +135,17 @@ fn get_post_and_delete_round_trip_with_content_length_and_chunked_bodies() {
 
 #[test]
 fn a_closed_port_is_an_error_not_a_hang() {
+    // Hold the port on a connected non-listening socket so nothing else can bind it.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
+    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let peer = listener.accept().unwrap();
+    let port = client.local_addr().unwrap().port();
     let err = get(
         &format!("http://127.0.0.1:{port}/x"),
         Duration::from_millis(500),
     )
     .unwrap_err();
+    drop((client, peer, listener));
     assert!(err.to_string().contains("connecting"), "{err:#}");
 }
 
