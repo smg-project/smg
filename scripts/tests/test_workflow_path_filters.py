@@ -9,6 +9,7 @@ that does not exist on the tree is a stale entry.
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -94,3 +95,47 @@ def test_discovery_runs_when_the_worker_workflow_steps_change():
 def test_discovery_runs_when_the_worker_workflow_root_changes():
     workflow = ROOT / ".github" / "workflows" / "e2e-discovery.yml"
     assert ("pull_request", "paths", "crates/worker/src/workflow.rs") in filter_entries(workflow)
+
+
+@pytest.mark.parametrize(
+    "changed_path",
+    [
+        "e2e_test/discovery/file/test_file_discovery.py",
+        "e2e_test/discovery/kind/test_k8s_discovery.py",
+    ],
+)
+def test_discovery_e2e_tests_skip_pr_test_gpu_lanes(tmp_path, monkeypatch, changed_path):
+    """Changes under e2e_test/discovery/** are covered by e2e-discovery.yml and must not
+    fall through to the catch-all e2e_test/** FULL tier in pr-test-rust.yml."""
+    workflow = ROOT / ".github" / "workflows" / "pr-test-rust.yml"
+    doc = yaml.safe_load(workflow.read_text())
+    lanes_step = next(s for s in doc["jobs"]["detect-changes"]["steps"] if s.get("id") == "lanes")
+    outputs_file = tmp_path / "lanes-outputs"
+    for key, value in {
+        "PULL_REQUEST": "true",
+        "FORCE_FULL": "false",
+        "CHANGED_FILES": json.dumps([changed_path]),
+        "DOCS": "false",
+        "NON_DOCS": "true",
+        "TESTS": "true",
+        "CARD_TIER_FROM": "",
+        "COMMENT_ONLY": "false",
+        "GITHUB_OUTPUT": str(outputs_file),
+    }.items():
+        monkeypatch.setenv(key, value)
+    lanes_script = lanes_step["run"].split("python3 - <<'EOF'\n", 1)[1].rsplit("\nEOF", 1)[0]
+    exec(compile(lanes_script, str(workflow), "exec"), {})
+    decisions = dict(line.split("=", 1) for line in outputs_file.read_text().splitlines())
+    skip_keys = {k: v for k, v in decisions.items() if k.startswith("skip-")}
+    assert skip_keys and all(v == "true" for v in skip_keys.values()), skip_keys
+
+
+def test_e2e_discovery_does_not_share_build_wheel_rust_cache():
+    """e2e-discovery.yml builds the dev profile without vendored OpenSSL and must not
+    share setup-rust's default rust-cache key with build-wheel's ci-profile build."""
+    workflow = ROOT / ".github" / "workflows" / "e2e-discovery.yml"
+    doc = yaml.safe_load(workflow.read_text())
+    setup_rust = next(
+        step for step in doc["jobs"]["build"]["steps"] if step.get("name") == "Setup Rust"
+    )
+    assert setup_rust.get("with", {}).get("cache") == "false"
