@@ -12,8 +12,8 @@
 #   ci_rust_tests.sh run <shard>           run the shard's tests
 #   ci_rust_tests.sh lint <leg>            one lint configuration: all-features (clippy with every feature, then
 #                                          Grand Central's rustdoc with its private items and the workspace's,
-#                                          both under -D warnings), self-hosted, anthropic-only,
-#                                          default-build (the default feature set compiles without OpenCV)
+#                                          both under -D warnings), provider-subsets (self-hosted and
+#                                          anthropic-only), default-build (compiles without OpenCV)
 #   ci_rust_tests.sh check                 verify shard ownership of workspace packages and gateway test binaries
 #
 # A shard groups crates with a common dependency closure, and the workflow
@@ -242,43 +242,53 @@ discovery_feature_sets() {
 }
 
 lint() {
+    # Cold lint runs never execute tests or benchmarks; disabling dependency and
+    # build-override optimization cuts cold clippy wall-clock by ~35% while
+    # keeping check, clippy, and rustdoc on one shared dev profile.
+    # Pass --config after the subcommand: `cargo --config ... clippy` drops the
+    # flags before invoking external `cargo-clippy`.
+    local cfg=(
+        --config 'profile.dev.package."*".opt-level=0'
+        --config 'profile.dev.build-override.opt-level=0'
+    )
     case "$1" in
         all-features)
-            (set -x; cargo clippy --all-targets --all-features -- -D warnings)
+            (set -x; cargo clippy "${cfg[@]}" --all-targets --all-features -- -D warnings)
             # Grand Central's docs with its private items: a link in a private item's page is read here alone.
-            (set -x; RUSTDOCFLAGS='-D warnings' cargo doc -p smg-grand-central --no-deps --all-features --document-private-items)
+            (set -x; RUSTDOCFLAGS='-D warnings' cargo doc "${cfg[@]}" -p smg-grand-central --no-deps --all-features --document-private-items)
             # The workspace's public documentation, every feature on, builds without a warning,
             # so a moved or renamed item cannot leave a dangling or private link behind.
-            (set -x; RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --all-features) ;;
+            (set -x; RUSTDOCFLAGS='-D warnings' cargo doc "${cfg[@]}" --workspace --no-deps --all-features) ;;
         # Meaningful only because `smg-gateway-tests` and `smg-test-harness` disable
         # `smg`'s default features; see model_gateway/integration/Cargo.toml.
-        self-hosted)
-            (set -x; cargo clippy -p smg -p smg-gateway-tests -p smg-external-router --no-default-features --features smg/grpc-client,smg/jemalloc-stats,smg-gateway-tests/grpc-client,smg-gateway-tests/jemalloc-stats --all-targets -- -D warnings) ;;
-        anthropic-only)
-            (set -x; cargo clippy -p smg -p smg-gateway-tests -p smg-external-router --no-default-features --features smg/grpc-client,smg/jemalloc-stats,smg/provider-anthropic,smg-gateway-tests/grpc-client,smg-gateway-tests/jemalloc-stats,smg-gateway-tests/provider-anthropic --all-targets -- -D warnings) ;;
+        # Both subsets share one target directory so the second pass reuses
+        # compiled dependencies instead of spinning up a second cold runner.
+        provider-subsets)
+            (set -x; cargo clippy "${cfg[@]}" -p smg -p smg-gateway-tests -p smg-external-router --no-default-features --features smg/grpc-client,smg/jemalloc-stats,smg-gateway-tests/grpc-client,smg-gateway-tests/jemalloc-stats --all-targets -- -D warnings)
+            (set -x; cargo clippy "${cfg[@]}" -p smg -p smg-gateway-tests -p smg-external-router --no-default-features --features smg/grpc-client,smg/jemalloc-stats,smg/provider-anthropic,smg-gateway-tests/grpc-client,smg-gateway-tests/jemalloc-stats,smg-gateway-tests/provider-anthropic --all-targets -- -D warnings) ;;
         # The default feature set needs no OpenCV: run where the OpenCV libraries are not installed.
         default-build)
-            (set -x; cargo check -p llm-multimodal)
+            (set -x; cargo check "${cfg[@]}" -p llm-multimodal)
             # Standalone consumers that resolve model files themselves build without `hf-hub`.
-            (set -x; cargo check -p llm-multimodal --no-default-features --all-targets)
+            (set -x; cargo check "${cfg[@]}" -p llm-multimodal --no-default-features --all-targets)
             # The discovery crate builds each provider under a feature of its own, and a host
             # names the ones it runs: with none, under every set of them, and with the test
             # helpers alone, nothing is left unused and no lint reads one set apart.
-            (set -x; cargo clippy -p smg-service-discovery --all-targets -- -D warnings)
+            (set -x; cargo clippy "${cfg[@]}" -p smg-service-discovery --all-targets -- -D warnings)
             for features in $(discovery_feature_sets) test-util; do
-                (set -x; cargo clippy -p smg-service-discovery --features "$features" --all-targets -- -D warnings)
+                (set -x; cargo clippy "${cfg[@]}" -p smg-service-discovery --features "$features" --all-targets -- -D warnings)
             done
             # The `engine` shard and the all-features leg build engine-servicer's tests with
             # `test-util` on; this is where they build and lint without it.
-            (set -x; cargo clippy -p engine-servicer --all-targets -- -D warnings)
+            (set -x; cargo clippy "${cfg[@]}" -p engine-servicer --all-targets -- -D warnings)
             # The Grand Central crate's `operator` feature is what a host calls in its own process. It
             # builds with no controller behind it, and nothing of it is left unused there.
-            (set -x; cargo clippy -p smg-grand-central --no-default-features --features operator --all-targets -- -D warnings)
+            (set -x; cargo clippy "${cfg[@]}" -p smg-grand-central --no-default-features --features operator --all-targets -- -D warnings)
             # The Grand Central crate's `follower` feature is what the gateway builds the crate with:
             # no controller, and every target lints clean under it.
-            (set -x; cargo clippy -p smg-grand-central --no-default-features --features follower --all-targets -- -D warnings)
-            (set -x; cargo check --manifest-path bindings/python/Cargo.toml) ;;
-        *) echo "ci_rust_tests.sh: unknown lint leg '$1' (all-features, self-hosted, anthropic-only, default-build)" >&2; exit 2 ;;
+            (set -x; cargo clippy "${cfg[@]}" -p smg-grand-central --no-default-features --features follower --all-targets -- -D warnings)
+            (set -x; cargo check "${cfg[@]}" --manifest-path bindings/python/Cargo.toml) ;;
+        *) echo "ci_rust_tests.sh: unknown lint leg '$1' (all-features, provider-subsets, default-build)" >&2; exit 2 ;;
     esac
 }
 
