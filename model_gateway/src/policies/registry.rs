@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     sync::{
         atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
-        Arc, OnceLock, Weak,
+        Arc, LazyLock, OnceLock, Weak,
     },
     time::Duration,
 };
@@ -257,8 +257,6 @@ pub struct PolicyRegistry {
 
     encode_policy: Arc<OnceLock<Arc<dyn LoadBalancingPolicy>>>,
 
-    default_encode_policy: Arc<OnceLock<Arc<dyn LoadBalancingPolicy>>>,
-
     kv_event_monitor: Arc<RwLock<Option<Arc<KvEventMonitor>>>>,
 
     load_rx: Arc<RwLock<Option<LoadReceiver>>>,
@@ -450,7 +448,6 @@ impl PolicyRegistry {
             prefill_policy: Arc::new(OnceLock::new()),
             decode_policy: Arc::new(OnceLock::new()),
             encode_policy: Arc::new(OnceLock::new()),
-            default_encode_policy: Arc::new(OnceLock::new()),
             kv_event_monitor: Arc::new(RwLock::new(None)),
             load_rx: Arc::new(RwLock::new(None)),
             mesh_tree_sync: Arc::new(RwLock::new(None)),
@@ -1358,15 +1355,16 @@ impl PolicyRegistry {
             .unwrap_or_else(|| self.get_default_policy())
     }
 
-    /// Falls back to a lazily cached `consistent_hashing` policy so repeated multimodal items keep
-    /// stable affinity without per-request allocation even when the main policy is load-oriented
-    /// or random.
+    /// Falls back to a shared `consistent_hashing` policy so repeated multimodal items keep stable
+    /// affinity without per-call allocation even when the main policy is load-oriented or random.
     pub fn get_encode_policy(&self) -> Arc<dyn LoadBalancingPolicy> {
-        self.encode_policy.get().map(Arc::clone).unwrap_or_else(|| {
-            Arc::clone(self.default_encode_policy.get_or_init(|| {
-                PolicyFactory::create_from_config(&PolicyConfig::ConsistentHashing)
-            }))
-        })
+        static DEFAULT_ENCODE_POLICY: LazyLock<Arc<dyn LoadBalancingPolicy>> =
+            LazyLock::new(|| PolicyFactory::create_from_config(&PolicyConfig::ConsistentHashing));
+
+        self.encode_policy
+            .get()
+            .map(Arc::clone)
+            .unwrap_or_else(|| Arc::clone(&DEFAULT_ENCODE_POLICY))
     }
 
     /// Content-blind dispatch must stay buffered when this holds: the model inside the unread body
@@ -5151,11 +5149,12 @@ mod tests {
     #[test]
     fn default_encode_policy_is_cached_across_calls_and_clones() {
         let registry = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        let early_clone = registry.clone();
         assert_eq!(registry.classic_made_or_asked(), 1);
 
         let first = registry.get_encode_policy();
         let second = registry.get_encode_policy();
-        let cloned = registry.clone().get_encode_policy();
+        let cloned = early_clone.get_encode_policy();
         assert_eq!(first.name(), "consistent_hashing");
         assert!(
             Arc::ptr_eq(&first, &second),
@@ -5163,7 +5162,12 @@ mod tests {
         );
         assert!(
             Arc::ptr_eq(&first, &cloned),
-            "cloned registries must share the cached default encode policy"
+            "registries cloned before lookup must share the cached default encode policy"
+        );
+        assert_eq!(
+            registry.classic_made_or_asked(),
+            1,
+            "the cached fallback must not increment classic_made_or_asked"
         );
 
         let explicit = PolicyFactory::create_from_config(&PolicyConfig::RoundRobin);
