@@ -250,6 +250,7 @@ def complete(args, role):
             max_control_bytes=256 * 1024**2,
             max_images=1024,
             mm_item_limits=mm_item_limits,
+            partial_cache_hit=True,
             max_http_connections=max_active * (max_receivers + 1) + 16,
             processor_options={
                 "model_id": args.model_path,

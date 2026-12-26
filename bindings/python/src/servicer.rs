@@ -2323,6 +2323,20 @@ fn encoder_items_to_worker_items(
         .collect()
 }
 
+/// Apply the worker media pipeline's effective image item limit onto `EncoderConfig`,
+/// tightening any pre-configured bound without relaxing it.
+fn apply_effective_image_limit(config: &mut EncoderConfig, limit: Option<(usize, String)>) {
+    if let Some((limit, source)) = limit {
+        if config
+            .max_image_items
+            .is_none_or(|configured| limit <= configured)
+        {
+            config.max_image_items = Some(limit);
+            config.max_image_items_source = Some(source);
+        }
+    }
+}
+
 /// Keeps a native CPU buffer charged until its Python owners drop the reservation.
 #[pyclass(name = "EncoderCpuMemory")]
 struct PyEncoderMemory {
@@ -2434,6 +2448,10 @@ impl PyManagedEncoderServer {
                         )
                     })?;
             }
+            apply_effective_image_limit(
+                &mut config,
+                pipeline.effective_item_limit(Modality::Image),
+            );
             let tp_size = config.capabilities.tp_size as usize;
             let process: EncoderProcessor = Arc::new(
                 move |modality: EncoderModality,
@@ -2767,5 +2785,53 @@ mod managed_encoder_tests {
         )
         .unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    }
+
+    /// Applying the pipeline's effective image limit tightens `EncoderConfig` without relaxing it.
+    #[test]
+    fn apply_effective_image_limit_populates_and_tightens_config() {
+        let mut config: EncoderConfig = serde_json::from_str(
+            r#"{
+                "max_active": 4,
+                "max_cpu": 2,
+                "execution_capacity": 1,
+                "max_images": 1024,
+                "max_control_bytes": 1024,
+                "role": "encoder",
+                "model_revision": "rev1",
+                "processor_contract": "smg-image-grid-v1",
+                "embedding_dtype": "bfloat16",
+                "kv_backend": "mooncake",
+                "embedding_backend": "mooncake",
+                "topology_contract": "single-host-tp1",
+                "receive_endpoint": "http://127.0.0.1:9000",
+                "tp_size": 1
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(config.max_image_items, None);
+        assert!(!config.partial_cache_hit);
+
+        apply_effective_image_limit(&mut config, Some((4, "the model spec".into())));
+        assert_eq!(config.max_image_items, Some(4));
+        assert_eq!(
+            config.max_image_items_source.as_deref(),
+            Some("the model spec")
+        );
+
+        apply_effective_image_limit(&mut config, Some((1, "SMG_IMAGE_MAX_COUNT".into())));
+        assert_eq!(config.max_image_items, Some(1));
+        assert_eq!(
+            config.max_image_items_source.as_deref(),
+            Some("SMG_IMAGE_MAX_COUNT")
+        );
+
+        // A looser limit must not relax a stricter configured bound.
+        apply_effective_image_limit(&mut config, Some((8, "the model spec".into())));
+        assert_eq!(config.max_image_items, Some(1));
+        assert_eq!(
+            config.max_image_items_source.as_deref(),
+            Some("SMG_IMAGE_MAX_COUNT")
+        );
     }
 }

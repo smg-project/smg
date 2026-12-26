@@ -2356,7 +2356,7 @@ pub(crate) mod tests {
                 .runtime_type(RuntimeType::Sglang)
                 .connection_mode(ConnectionMode::Grpc)
                 .http_client_policy_guard(PoolTlsPolicyGuard::plaintext(registry, pool))
-                .circuit_breaker_config(one_fault)
+                .circuit_breaker_config(one_fault.clone())
                 .health_config(no_health_check())
                 .build();
             let refused_by_policy = send_encode(&policy_worker, "policy-1").await;

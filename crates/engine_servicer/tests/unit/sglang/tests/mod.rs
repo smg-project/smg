@@ -4535,6 +4535,7 @@ async fn managed_harness(role: &str) -> Harness {
         version: 1,
         role: managed.capabilities.role.clone(),
         layout: LAYOUT.into(),
+        envelope: Some("b64".into()),
     });
     let server =
         SglangServicerServer::start_managed(config(dir.path(), &handshake, model_info()), managed)
@@ -5063,6 +5064,131 @@ async fn prepared_prefill_abort_before_layout_and_decode_generate_roundtrip() {
     send(
         &mut engine_out,
         &batch("decode-rid", vec![42], 1, Some("stop"), None),
+    )
+    .await;
+    assert_eq!(
+        chunk(stream.message().bounded().await.unwrap().unwrap()).token_ids,
+        vec![42]
+    );
+    assert_eq!(
+        complete(stream.message().bounded().await.unwrap().unwrap()).output_ids,
+        vec![42]
+    );
+    wait_until(|| server.state.shared.registry.active() == 0).await;
+    server.stop(Duration::from_secs(5)).unwrap();
+}
+
+#[tokio::test]
+async fn prepared_decode_forwards_validated_manifest_bytes_verbatim_as_b64() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use engine_zmq_client::codec::OpaqueValue;
+    use prost::Message;
+    use smg_grpc_client::sglang_managed::{proto, VERSION};
+
+    fn decode_b64_prefixed(encoded: &str) -> Vec<u8> {
+        let body = encoded
+            .strip_prefix("b64:")
+            .expect("managed envelope field must carry b64: prefix");
+        STANDARD.decode(body).expect("valid standard base64")
+    }
+
+    let Harness {
+        server,
+        mut engine_in,
+        mut engine_out,
+        mut client,
+        _dir,
+        ..
+    } = managed_harness("decode").await;
+    let binding = prepared_binding("prefill-verbatim", "decode-verbatim");
+    let manifest = proto::PreparedDecodeInput {
+        version: VERSION,
+        binding: Some(binding.clone()),
+        unpadded_ids: vec![1, 151_655, 2],
+        padded_ids: vec![1, 1_000_001, 2],
+        images: vec![proto::ImageMetadata {
+            occurrence: 0,
+            full_identity: vec![7; 32],
+            pad_values: vec![1_000_001],
+            offsets: vec![proto::Offset { start: 1, end: 1 }],
+            native_format: 1,
+            grid_thw: vec![1, 1, 1],
+            native_hash: 1,
+            ..Default::default()
+        }],
+        mrope_positions: Some(proto::IntegerArray {
+            shape: vec![3, 3],
+            values: vec![0; 9],
+        }),
+        mrope_delta: Some(proto::IntegerArray {
+            shape: vec![1],
+            values: vec![0],
+        }),
+        image_token_id: 151_655,
+        ..Default::default()
+    };
+    // Append a valid proto3 unknown varint field (field 120, wire type 0, value 42) so raw
+    // input bytes differ from `manifest.encode_to_vec()`, proving `native::generate` forwards
+    // the validated buffer without re-encoding protobuf.
+    let mut raw_manifest = manifest.encode_to_vec();
+    raw_manifest.extend_from_slice(&[0xc0, 0x07, 0x2a]);
+    assert_ne!(raw_manifest, manifest.encode_to_vec());
+    assert_eq!(
+        proto::PreparedDecodeInput::decode(raw_manifest.as_slice()).unwrap(),
+        manifest
+    );
+
+    let mut decode_req = generate_request("decode-verbatim", false, Vec::new());
+    decode_req.tokenized.as_mut().unwrap().input_ids = vec![999];
+    decode_req.prepared_control = PrefillStart {
+        version: VERSION,
+        timeout_ms: 30_000,
+        binding: Some(binding.clone()),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    decode_req.prepared_input = raw_manifest.clone();
+
+    let mut stream = client.generate(decode_req).await.unwrap().into_inner();
+    let add = recv_add(&mut engine_in).bounded().await;
+    assert_eq!(add.rid, "decode-verbatim");
+    assert_eq!(
+        add.input_ids, manifest.unpadded_ids,
+        "decode request must move unpadded_ids onto the engine wire"
+    );
+    let Some(OpaqueValue::Map(custom)) = add.sampling_params.custom_params else {
+        panic!("expected managed custom_params map on decode wire");
+    };
+    let Some((_, OpaqueValue::Map(envelope))) = custom
+        .iter()
+        .find(|(key, _)| key.as_str() == Some("__smg_managed_epd_v1"))
+    else {
+        panic!("expected __smg_managed_epd_v1 map");
+    };
+    let binding_b64 = envelope
+        .iter()
+        .find(|(key, _)| key.as_str() == Some("binding"))
+        .and_then(|(_, value)| value.as_str())
+        .expect("binding must be encoded as a b64: string");
+    assert_eq!(
+        decode_b64_prefixed(binding_b64),
+        binding.encode_to_vec(),
+        "binding bytes must round-trip cleanly"
+    );
+    let manifest_b64 = envelope
+        .iter()
+        .find(|(key, _)| key.as_str() == Some("manifest"))
+        .and_then(|(_, value)| value.as_str())
+        .expect("manifest must be encoded as a b64: string");
+    assert_eq!(
+        decode_b64_prefixed(manifest_b64),
+        raw_manifest,
+        "manifest bytes must be forwarded verbatim without protobuf re-encoding"
+    );
+
+    send(
+        &mut engine_out,
+        &batch("decode-verbatim", vec![42], 1, Some("stop"), None),
     )
     .await;
     assert_eq!(
@@ -5885,6 +6011,7 @@ async fn managed_pd_admits_stand_in_bootstrap_warmup_while_holding_readiness() {
             version: 1,
             role: managed.capabilities.role.clone(),
             layout: LAYOUT.into(),
+            envelope: Some("b64".into()),
         });
         let mut model = model_info();
         model.server_args_json = format!(r#"{{"disaggregation_mode": "{role}"}}"#);
