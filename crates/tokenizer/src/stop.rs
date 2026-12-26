@@ -273,6 +273,27 @@ impl StopSequenceDecoder {
         self.sequence.token_to_id(text)
     }
 
+    /// The id of the vocabulary token `text` where that text is released with it: the token
+    /// decodes to `text` alone, and no stop sequence contains it, which could hold it back.
+    pub fn id_released_with(&self, text: &str) -> Option<TokenIdType> {
+        let mut stops = self.rules.matcher.iter().flat_map(|m| m.patterns.iter());
+        if stops.any(|pattern| pattern.contains(text)) {
+            return None;
+        }
+        let id = self.token_to_id(text)?;
+        match self.sequence.decode_token(id) {
+            Ok(own) => (own == text).then_some(id),
+            Err(error) => {
+                tracing::warn!(
+                    token_id = id,
+                    %error,
+                    "Could not decode a tag's token. Tags are read by their text."
+                );
+                None
+            }
+        }
+    }
+
     /// How many decode steps of this stream found the decoder had rewritten
     /// text already emitted and streamed a best-effort remainder instead.
     pub fn prefix_mismatches(&self) -> u32 {
@@ -872,6 +893,33 @@ mod tests {
     }
 
     mod rest;
+
+    #[test]
+    fn a_text_is_released_with_its_token_unless_a_stop_or_the_decoder_changes_it() {
+        let id = |config, text| origin_decoder(config).id_released_with(text);
+        let stops = StopSequenceConfig::default;
+        assert_eq!(id(stops(), "<|close|>"), Some(5000));
+        assert_eq!(
+            id(stops().with_stop_sequence("<|open|>"), "<|close|>"),
+            Some(5000)
+        );
+        assert_eq!(
+            id(stops().with_stop_sequence("a<|close|>"), "<|close|>"),
+            None
+        );
+        let visible = stops().with_visible_stop_sequence("<|close|>b");
+        assert_eq!(id(visible, "<|close|>"), None);
+        assert_eq!(id(stops(), "no such token"), None);
+        for (hides_special_tokens, expected) in [(false, true), (true, false)] {
+            let tokenizer = Arc::new(MockTokenizer::new());
+            let decoder = StopSequenceDecoder::new(tokenizer, stops(), hides_special_tokens);
+            assert_eq!(decoder.id_released_with("<eos>").is_some(), expected);
+        }
+        let adds_a_newline = MockTokenizer::new().with_tokens(&[("<tag>", 7), ("<tag>\n", 7)]);
+        let decoder = StopSequenceDecoder::new(Arc::new(adds_a_newline), stops(), false);
+        assert_eq!(decoder.token_to_id("<tag>"), Some(7));
+        assert_eq!(decoder.id_released_with("<tag>"), None);
+    }
 
     #[test]
     fn a_structural_origin_is_retained_before_stop_jail_release() {

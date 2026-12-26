@@ -1,7 +1,14 @@
 //! A marker can arrive split across chunks, so [`Scanner`] holds back text that ends in the
 //! beginning of a marker and releases everything else as soon as it is certain.
 
-use std::{borrow::Cow, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::VecDeque,
+    ops::{Range, RangeInclusive},
+    sync::Arc,
+};
+
+use crate::input::TokenSpan;
 
 /// What a piece of the model's text turned out to be.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,9 +27,43 @@ impl Piece<'_> {
     }
 }
 
+/// The vocabulary tokens that make a marker, and where the model wrote them.
+#[derive(Clone, Debug)]
+pub(crate) struct Written {
+    /// By marker: its token's id, and where the token's text stands in it.
+    markers: Vec<Option<(u32, Range<usize>)>>,
+    /// From the lowest of those ids to the highest: few of an output's tokens are in it.
+    ids: RangeInclusive<u32>,
+    /// The tokens in that range not yet passed, at their bytes in the output.
+    tokens: VecDeque<TokenSpan>,
+    received: usize,
+}
+
+impl Written {
+    /// Whether the marker found `left` bytes before the output's end so far has its token.
+    fn wrote(&mut self, marker: usize, left: usize) -> bool {
+        let Some((id, text)) = &self.markers[marker] else {
+            return true;
+        };
+        let at = self.received - left;
+        let (id, start, end) = (*id, at + text.start, at + text.end);
+        self.pass(start);
+        // A span may begin with text held back from earlier tokens; its own token's comes last.
+        self.tokens
+            .front()
+            .is_some_and(|token| token.token_id == id && token.start <= start && token.end <= end)
+    }
+
+    fn pass(&mut self, at: usize) {
+        while self.tokens.pop_front_if(|token| token.end <= at).is_some() {}
+    }
+}
+
 /// Splits a growing text into content and markers, holding back only what may still be a marker.
 #[derive(Clone, Debug)]
 pub struct Scanner {
+    /// `None` where every marker goes by its spelling.
+    pub(crate) written: Option<Box<Written>>,
     markers: Arc<[String]>,
     held: String,
     /// Only the first byte of a multi-byte character can be among them, so a scan never cuts one.
@@ -158,6 +199,7 @@ impl Scanner {
         }
         let longest = markers.iter().map(String::len).max().unwrap_or(0);
         Self {
+            written: None,
             markers,
             held: String::new(),
             starts,
@@ -170,6 +212,58 @@ impl Scanner {
     #[cfg(test)]
     pub fn marker(&self, index: usize) -> &str {
         &self.markers[index]
+    }
+
+    /// A marker that holds one of these tokens counts only where the model wrote that token.
+    pub(crate) fn read_by_token(&mut self, tokens: &[(&str, u32)]) {
+        let ids = || tokens.iter().map(|(_, id)| *id);
+        self.written = ids().min().zip(ids().max()).map(|(low, high)| {
+            let own = |marker: &String| {
+                let mut tokens = tokens.iter();
+                tokens.find_map(|(token, id)| {
+                    let at = marker.find(token)?;
+                    Some((*id, at..at + token.len()))
+                })
+            };
+            Box::new(Written {
+                markers: self.markers.iter().map(own).collect(),
+                ids: low..=high,
+                tokens: VecDeque::new(),
+                received: self.held.len(),
+            })
+        });
+    }
+
+    /// Takes note of a delta before it is fed; `spans` is `None` once a delta came without them.
+    #[inline]
+    pub(crate) fn note(&mut self, text: &str, spans: Option<&[TokenSpan]>) {
+        if self.written.is_some() {
+            self.note_written(text, spans);
+        }
+    }
+
+    /// Kept out of the way of the tables that read every marker by its spelling.
+    #[inline(never)]
+    fn note_written(&mut self, text: &str, spans: Option<&[TokenSpan]>) {
+        let Some(written) = &mut self.written else {
+            return;
+        };
+        let Some(spans) = spans else {
+            self.written = None;
+            return;
+        };
+        let at = written.received;
+        written.received += text.len();
+        for span in spans {
+            if span.start < span.end && written.ids.contains(&span.token_id) {
+                written.pass(at - self.held.len());
+                written.tokens.push_back(TokenSpan {
+                    start: at + span.start,
+                    end: at + span.end,
+                    ..*span
+                });
+            }
+        }
     }
 
     /// The bytes held back because they may still become a marker.
@@ -270,7 +364,12 @@ impl Scanner {
                 self.held.push_str(rest);
                 return;
             }
-            if let Some(index) = self.longest_marker_at(rest) {
+            let found = self.longest_marker_at(rest).filter(|&index| {
+                self.written
+                    .as_mut()
+                    .is_none_or(|written| written.wrote(index, rest.len()))
+            });
+            if let Some(index) = found {
                 Self::release(spans, released, at);
                 spans.push(Span::Marker(index));
                 at += self.markers[index].len();
@@ -431,6 +530,30 @@ mod tests {
         let pieces = scanned.pieces().map(Piece::into_owned).collect();
         scanner.reclaim(scanned);
         pieces
+    }
+
+    #[test]
+    fn a_token_whose_text_is_read_is_not_kept() {
+        const SENTINEL: &str = "｜DSML｜";
+        let mut scanner = Scanner::new(["<｜DSML｜ calls>"]);
+        scanner.read_by_token(&[(SENTINEL, 1)]);
+        let span = |start, end| TokenSpan {
+            token_id: 1,
+            start,
+            end,
+            continued: false,
+        };
+        let kept = |scanner: &Scanner| scanner.written.as_ref().map(|written| written.tokens.len());
+        for _ in 0..1000 {
+            scanner.note(SENTINEL, Some(&[span(0, SENTINEL.len())]));
+        }
+        assert!(kept(&scanner).is_some_and(|kept| kept <= 1));
+        scanner.note("<", Some(&[]));
+        fed(&mut scanner, "<");
+        for _ in 0..1000 {
+            scanner.note("", Some(&[span(0, 0)]));
+        }
+        assert!(kept(&scanner).is_some_and(|kept| kept <= 1));
     }
 
     fn finished(scanner: &mut Scanner) -> Vec<Piece<'static>> {

@@ -393,15 +393,19 @@ pub(crate) fn decide(
         None => symphony::reading(&names, model, &ctx.components.templates)
             .map_err(|why| error::bad_request("invalid_parser_configuration", why))?,
     };
-    let assignment = symphony::assign_for(read, asks, untabled, processed_text, provider, || {
-        together(ctx, model, |labels| labels.grammar_start)
-    });
+    let mut assignment =
+        symphony::assign_for(read, asks, untabled, processed_text, provider, || {
+            together(ctx, model, |labels| labels.grammar_start)
+        });
     let marked_by_the_model = !assignment.format.engine_stops().is_empty()
         && symphony::marked_by_the_model(&names, model);
     let tool_constraints = tabled.or_else(|| {
         asks.untabled_answer_schema(declared)
             .map(|schema| ToolConstraint::JsonSchema(schema.to_string()).to_tuple())
     });
+    if tool_constraints.is_some() || asks.sets_a_format() {
+        assignment.format = symphony::by_spelling(assignment.format);
+    }
     Ok(Decided {
         table_tag: decided.table_tag,
         tool_constraints,
@@ -551,6 +555,47 @@ mod tests {
             None,
             "a request that declares no tools reads without the table's calls"
         );
+    }
+
+    #[test]
+    fn a_request_held_to_a_grammar_has_deepseek_v4_1s_tags_read_by_their_spelling() {
+        const V4_1: &str = "deepseek-ai/DeepSeek-V4.1-Flash";
+        let by_token = |fields: serde_json::Value, prepared: symphony::Prepared| {
+            let mut body = json!({"model": V4_1, "messages": []});
+            let body_fields = body.as_object_mut().expect("an object");
+            body_fields.extend(fields.as_object().expect("an object").clone());
+            let chat: Arc<ChatCompletionRequest> =
+                Arc::new(serde_json::from_value(body).expect("chat request"));
+            let mut ctx =
+                RequestContext::for_chat(Arc::clone(&chat), None, V4_1.into(), components());
+            let asks = Asks::Chat(&chat);
+            let decided = decide(&mut ctx, asks, &[], "<think>", Ok(prepared), |_| {
+                panic!("the policy is requested: no auto tag")
+            })
+            .map_err(|response| response.status())
+            .expect("nothing refused");
+            !decided.assignment.format.markers_by_token().is_empty()
+        };
+        let none = || symphony::Prepared::None;
+        assert!(by_token(json!({}), none()));
+        assert!(by_token(
+            json!({"response_format": {"type": "text"}}),
+            none()
+        ));
+        for held in [
+            json!({"response_format": {"type": "json_object"}}),
+            json!({"response_format": {"type": "structural_tag", "format": {"type": "any_text"}}}),
+            json!({"regex": "a+"}),
+            json!({"ebnf": "root ::= \"a\""}),
+        ] {
+            assert!(!by_token(held.clone(), none()), "{held}");
+        }
+        let forced = symphony::Prepared::Constraint {
+            constraint: ToolConstraint::StructuralTag("{}".to_string()),
+            first_token: false,
+            table: true,
+        };
+        assert!(!by_token(json!({}), forced));
     }
 
     #[test]
