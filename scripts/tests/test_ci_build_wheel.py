@@ -41,3 +41,10 @@ def test_build_wheel_needs_no_job_and_uploads_the_wheel() -> None:
         if str(step.get("uses", "")).startswith("actions/upload-artifact")
     ]
     assert "smg-wheel" in wheel_uploads
+
+
+def test_build_wheel_runs_openapi_gen_with_the_ci_profile() -> None:
+    """`build-wheel` runs `openapi-gen` with `--profile ci` to keep rust-cache single-profile."""
+    build_wheel = yaml.safe_load(WORKFLOW.read_text())["jobs"]["build-wheel"]
+    step = next(s for s in build_wheel["steps"] if s.get("name") == "Generate Python client types")
+    assert "cargo run --profile ci -p openapi-gen" in step["run"]
