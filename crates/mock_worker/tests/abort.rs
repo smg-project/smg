@@ -260,6 +260,188 @@ async fn start_realistic_http() -> anyhow::Result<(String, String, String)> {
     Ok((base, worker, format!("http://127.0.0.1:{port}/admin")))
 }
 
+const LONG_PROMPT: &str = "w0 w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15 w16 w17 w18 w19";
+
+struct RealisticHttp {
+    http: reqwest::Client,
+    base: String,
+    ops: String,
+    fault: String,
+    loads: String,
+}
+
+impl RealisticHttp {
+    async fn start(max_running: usize, decode_base_ms: f64) -> anyhow::Result<Self> {
+        let engine = EngineParams {
+            max_running,
+            timing: TimingModel::Linear {
+                prefill_tps: 8000.0,
+                decode_base_ms,
+                decode_per_req_ms: 0.0,
+            },
+            ..EngineParams::default()
+        };
+        let (base, worker) = start_http(Config {
+            realistic: true,
+            engine,
+            ..Config::default()
+        })
+        .await?;
+        let admin = format!(
+            "http://127.0.0.1:{}/admin",
+            start_admin(Config::default()).await?
+        );
+        Ok(Self {
+            http: common::http_client(),
+            ops: format!("{admin}/ops/{worker}"),
+            fault: format!("{admin}/fault/{worker}"),
+            loads: format!("{base}/v1/loads"),
+            base,
+        })
+    }
+
+    async fn fault_post(&self, tail: &str) -> anyhow::Result<()> {
+        self.http
+            .post(format!("{}/{tail}", self.fault))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    async fn pause_and_fence(&self) -> anyhow::Result<()> {
+        self.fault_post("pause").await?;
+        // Waiting on restart-publisher ensures the current pass ended and the loop parked in pause.
+        self.fault_post("restart-publisher").await
+    }
+
+    async fn post_json(&self, path: &str, body: &Value) -> anyhow::Result<reqwest::Response> {
+        Ok(self
+            .http
+            .post(format!("{}{path}", self.base))
+            .json(body)
+            .send()
+            .await?
+            .error_for_status()?)
+    }
+
+    async fn post_raw(&self, path: &str, body: &Value) -> anyhow::Result<TcpStream> {
+        let payload = body.to_string();
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+            payload.len()
+        );
+        let mut socket = TcpStream::connect(self.base.trim_start_matches("http://")).await?;
+        socket.write_all(req.as_bytes()).await?;
+        Ok(socket)
+    }
+
+    async fn abort_count(&self) -> anyhow::Result<u64> {
+        get_json(&self.http, &self.ops).await?["aborts"]["count"]
+            .as_u64()
+            .context("abort count")
+    }
+
+    async fn wait_running(&self, ctx: &str) -> anyhow::Result<Value> {
+        wait_for_status(
+            &self.http,
+            &self.loads,
+            |s| matches!(http_load_triple(s), Some((1, 0, used)) if used > 0),
+        )
+        .await
+        .with_context(|| ctx.to_string())
+    }
+
+    async fn wait_load(&self, triple: (u64, u64, u64), ctx: &str) -> anyhow::Result<Value> {
+        wait_for_status(&self.http, &self.loads, |s| {
+            http_load_triple(s) == Some(triple)
+        })
+        .await
+        .with_context(|| ctx.to_string())
+    }
+
+    async fn assert_ops(
+        &self,
+        in_flight: u64,
+        aborts: u64,
+        last_rid: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let s = get_json(&self.http, &self.ops).await?;
+        assert_eq!(s["in_flight"], in_flight, "{s}");
+        assert_eq!(s["aborts"]["count"], aborts, "{s}");
+        if let Some(rid) = last_rid {
+            assert_eq!(
+                s["aborts"]["request_ids"].as_array().context("ids")?.last(),
+                Some(&json!(rid)),
+                "{s}"
+            );
+        }
+        Ok(())
+    }
+}
+
+fn http_load_triple(status: &Value) -> Option<(u64, u64, u64)> {
+    let row = &status["loads"][0];
+    Some((
+        row["num_running_reqs"].as_u64()?,
+        row["num_waiting_reqs"].as_u64()?,
+        row["num_used_tokens"].as_u64()?,
+    ))
+}
+
+async fn assert_paused_drop_releases(stream: bool, tag: &str) -> anyhow::Result<()> {
+    let w = RealisticHttp::start(4, 10.0).await?;
+    let msg = json!([{"role": "user", "content": LONG_PROMPT}]);
+    let routes = [
+        (
+            "/v1/chat/completions",
+            "chat",
+            json!({"messages": msg, "max_tokens": 4096, "stream": stream}),
+        ),
+        (
+            "/v1/completions",
+            "completions",
+            json!({"prompt": LONG_PROMPT, "max_tokens": 4096, "stream": stream}),
+        ),
+        (
+            "/generate",
+            "generate",
+            json!({"text": LONG_PROMPT, "sampling_params": {"max_new_tokens": 4096}, "stream": stream}),
+        ),
+        (
+            "/v1/messages",
+            "messages",
+            json!({"messages": msg, "max_tokens": 4096, "stream": stream}),
+        ),
+    ];
+    for (path, suffix, mut body) in routes {
+        let rid = format!("{tag}-{suffix}");
+        body["rid"] = json!(rid);
+        let before = w.abort_count().await?;
+        let held: Box<dyn std::any::Any> = if stream {
+            let mut resp = w.post_json(path, &body).await?;
+            assert!(resp.chunk().await?.is_some(), "{path}: first chunk");
+            Box::new(resp)
+        } else {
+            Box::new(w.post_raw(path, &body).await?)
+        };
+        w.wait_running(&format!("{path}: running before pause"))
+            .await?;
+        w.pause_and_fence().await?;
+        let paused = get_json(&w.http, &w.loads).await?;
+        assert!(
+            matches!(http_load_triple(&paused), Some((1, 0, used)) if used > 0),
+            "{path}: paused load {paused}"
+        );
+        drop(held);
+        w.wait_load((0, 0, 0), &format!("{path}: released while still paused"))
+            .await?;
+        w.assert_ops(0, before + 1, Some(&rid)).await?;
+        w.fault_post("resume").await?;
+    }
+    Ok(())
+}
+
 // A reused port can still name an older engine earlier in the fleet.
 fn fault_count(status: &Value, key: &str) -> Option<u64> {
     status["workers"].as_array()?.last()?[key].as_u64()
@@ -435,6 +617,293 @@ async fn http_counts_streams_closed_by_the_client_once_each() -> anyhow::Result<
     assert_eq!(finished["in_flight"], 0);
     assert_eq!(finished["peak_in_flight"], 2);
     assert_eq!(finished["aborts"], stopped["aborts"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn dropped_http_stream_releases_paused_engine_on_every_route() -> anyhow::Result<()> {
+    assert_paused_drop_releases(true, "stream-drop").await
+}
+
+#[tokio::test]
+async fn dropped_non_streamed_http_request_releases_paused_engine() -> anyhow::Result<()> {
+    assert_paused_drop_releases(false, "plain-drop").await
+}
+
+async fn assert_worker_cut_releases(stream: bool, max_tokens: u32) -> anyhow::Result<()> {
+    let w = RealisticHttp::start(4, 400.0).await?;
+    let before = get_json(&w.http, &w.ops).await?;
+    w.fault_post("fail?after_tokens=1&status=503&count=1")
+        .await?;
+
+    if stream {
+        let resp = w
+            .post_json(
+                "/v1/chat/completions",
+                &json!({"rid": "cut-stream", "messages": [{"role": "user", "content": LONG_PROMPT}], "max_tokens": max_tokens, "stream": true}),
+            )
+            .await?;
+        w.wait_running("streamed cut running").await?;
+        w.fault_post("pause").await?;
+        let cut = timeout(Duration::from_secs(5), resp.bytes())
+            .await
+            .context("timed out waiting for streamed worker cut")?;
+        assert!(cut.is_err(), "streamed answer was cut");
+    } else {
+        let send = async {
+            let resp = w
+                .http
+                .post(format!("{}/v1/completions", w.base))
+                .json(&json!({"rid": "cut-plain", "prompt": LONG_PROMPT, "max_tokens": max_tokens, "stream": false}))
+                .send()
+                .await?;
+            anyhow::Ok(resp.status())
+        };
+        let pause_running = async {
+            w.wait_running("non-streamed cut running").await?;
+            w.fault_post("pause").await
+        };
+        let (status, ()) = timeout(Duration::from_secs(5), async {
+            tokio::try_join!(send, pause_running)
+        })
+        .await
+        .context("timed out waiting for non-streamed worker cut")??;
+        assert_eq!(status, 503);
+    }
+
+    let label = if stream { "streamed" } else { "non-streamed" };
+    w.wait_load(
+        (0, 0, 0),
+        &format!("{label} cut (max_tokens={max_tokens}) released while paused"),
+    )
+    .await?;
+    assert_eq!(
+        fault_count(&get_json(&w.http, &w.fault).await?, "cut_total"),
+        Some(1)
+    );
+    let after = get_json(&w.http, &w.ops).await?;
+    assert_eq!(after["in_flight"], 0);
+    assert_eq!(after["aborts"], before["aborts"]);
+    w.fault_post("resume").await
+}
+
+#[tokio::test]
+async fn worker_cut_releases_paused_engine_without_a_client_abort() -> anyhow::Result<()> {
+    tokio::try_join!(
+        assert_worker_cut_releases(true, 4096),
+        assert_worker_cut_releases(false, 4096),
+        assert_worker_cut_releases(true, 3),
+        assert_worker_cut_releases(false, 3),
+    )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn dropping_a_waiting_http_request_clears_the_queue_while_paused() -> anyhow::Result<()> {
+    let w = RealisticHttp::start(1, 10.0).await?;
+    let before = w.abort_count().await?;
+    let msg = json!([{"role": "user", "content": LONG_PROMPT}]);
+
+    let mut holder = w
+        .post_json(
+            "/v1/chat/completions",
+            &json!({"rid": "holder", "messages": msg, "max_tokens": 4096, "stream": true}),
+        )
+        .await?;
+    assert!(holder.chunk().await?.is_some());
+    w.wait_running("holder running").await?;
+
+    let waiter = w
+        .post_json(
+            "/v1/messages",
+            &json!({"rid": "waiter", "messages": msg, "max_tokens": 4096, "stream": true}),
+        )
+        .await?;
+    wait_for_status(&w.http, &w.loads, |s| {
+        s["loads"][0]["num_running_reqs"] == 1
+            && s["loads"][0]["num_waiting_reqs"] == 1
+            && s["loads"][0]["num_waiting_uncached_tokens"]
+                .as_u64()
+                .is_some_and(|n| n > 0)
+    })
+    .await?;
+
+    w.pause_and_fence().await?;
+    drop(waiter);
+    wait_for_status(&w.http, &w.loads, |s| {
+        s["loads"][0]["num_running_reqs"] == 1
+            && s["loads"][0]["num_waiting_reqs"] == 0
+            && s["loads"][0]["num_waiting_uncached_tokens"] == 0
+    })
+    .await
+    .context("waiting request cleared while paused")?;
+    w.assert_ops(1, before + 1, Some("waiter")).await?;
+
+    drop(holder);
+    w.wait_load((0, 0, 0), "running request cleared while paused")
+        .await?;
+    w.assert_ops(0, before + 2, Some("holder")).await?;
+    w.fault_post("resume").await
+}
+
+#[tokio::test]
+async fn dropping_the_running_http_stream_frees_its_slot_while_paused() -> anyhow::Result<()> {
+    let w = RealisticHttp::start(1, 10.0).await?;
+    let before = w.abort_count().await?;
+    let msg = json!([{"role": "user", "content": LONG_PROMPT}]);
+
+    let mut blocker = w
+        .post_json(
+            "/v1/chat/completions",
+            &json!({"rid": "blocker", "messages": msg, "max_tokens": 4096, "stream": true}),
+        )
+        .await?;
+    assert!(blocker.chunk().await?.is_some());
+    w.wait_running("blocker running").await?;
+
+    let waiter = w
+        .post_json(
+            "/v1/chat/completions",
+            &json!({"rid": "admitted-waiter", "messages": msg, "max_tokens": 4, "stream": true}),
+        )
+        .await?;
+    wait_for_status(&w.http, &w.loads, |s| {
+        s["loads"][0]["num_running_reqs"] == 1 && s["loads"][0]["num_waiting_reqs"] == 1
+    })
+    .await?;
+
+    w.pause_and_fence().await?;
+    drop(blocker);
+    w.wait_load(
+        (0, 1, 0),
+        "blocker freed before resume while waiter stays queued",
+    )
+    .await?;
+
+    w.fault_post("resume").await?;
+    let body = waiter.text().await?;
+    assert!(body.contains("\"finish_reason\":\"length\""), "{body}");
+    assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
+
+    w.wait_load((0, 0, 0), "settled after waiter").await?;
+    w.assert_ops(0, before + 1, Some("blocker")).await
+}
+
+#[tokio::test]
+async fn a_worker_cut_on_the_last_token_sends_no_stale_engine_abort() -> anyhow::Result<()> {
+    for stream in [false, true] {
+        let w = RealisticHttp::start(4, 10.0).await?;
+        let before = w.abort_count().await?;
+        w.fault_post("fail?after_tokens=1&status=503&count=1")
+            .await?;
+        let req = json!({
+            "rid": "last-token-cut",
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_tokens": 2,
+            "stream": stream,
+        });
+        let resp = w
+            .http
+            .post(format!("{}/v1/chat/completions", w.base))
+            .json(&req)
+            .send()
+            .await?;
+        if stream {
+            assert_eq!(resp.status(), 200);
+            assert!(resp.bytes().await.is_err(), "streamed last-token cut");
+        } else {
+            assert_eq!(resp.status(), 503);
+        }
+
+        wait_for_status(&w.http, &w.loads, |s| {
+            s["loads"][0]["num_running_reqs"] == 0
+                && s["loads"][0]["gen_throughput"]
+                    .as_f64()
+                    .is_some_and(|tp| tp > 0.0)
+        })
+        .await?;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        let tp = get_json(&w.http, &w.loads).await?["loads"][0]["gen_throughput"]
+            .as_f64()
+            .context("gen_throughput")?;
+        assert!(
+            (tp - 30.0).abs() < 1e-6,
+            "stream={stream}: expected untouched gen_throughput 30.0, got {tp}"
+        );
+        assert_eq!(
+            fault_count(&get_json(&w.http, &w.fault).await?, "cut_total"),
+            Some(1)
+        );
+        w.assert_ops(0, before, None).await?;
+    }
+
+    // A client drop before that final token must still abort the running engine request.
+    let w = RealisticHttp::start(4, 10.0).await?;
+    let before = w.abort_count().await?;
+    w.fault_post("fail?after_tokens=4095&status=503&count=1")
+        .await?;
+    let mut resp = w
+        .post_json(
+            "/v1/chat/completions",
+            &json!({"rid": "drop-before-last-cut", "messages": [{"role": "user", "content": LONG_PROMPT}], "max_tokens": 4096, "stream": true}),
+        )
+        .await?;
+    assert!(resp.chunk().await?.is_some());
+    w.wait_running("running before early drop").await?;
+    w.pause_and_fence().await?;
+    drop(resp);
+    w.wait_load((0, 0, 0), "early client drop aborts even with cut_at_end")
+        .await?;
+    w.assert_ops(0, before + 1, Some("drop-before-last-cut"))
+        .await?;
+    w.fault_post("resume").await
+}
+
+#[tokio::test]
+async fn a_normally_completed_http_request_sends_no_engine_abort() -> anyhow::Result<()> {
+    for stream in [false, true] {
+        let w = RealisticHttp::start(4, 10.0).await?;
+        let before = w.abort_count().await?;
+        let body = w
+            .post_json(
+                "/v1/chat/completions",
+                &json!({"rid": "clean-end", "messages": [{"role": "user", "content": "hello"}], "max_tokens": 2, "stream": stream}),
+            )
+            .await?
+            .text()
+            .await?;
+        if stream {
+            assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
+        } else {
+            assert_eq!(
+                serde_json::from_str::<Value>(&body)?["choices"][0]["finish_reason"],
+                "length"
+            );
+        }
+
+        wait_for_status(&w.http, &w.loads, |s| {
+            s["loads"][0]["num_running_reqs"] == 0
+                && s["loads"][0]["gen_throughput"]
+                    .as_f64()
+                    .is_some_and(|tp| tp > 0.0)
+        })
+        .await?;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        // A 2-token linear decode (10 ms) leaves EWMA throughput at 0.3 * 100 = 30.0.
+        // A stray Engine::abort after completion wakes the idle loop for an empty pass (21.0).
+        let tp = get_json(&w.http, &w.loads).await?["loads"][0]["gen_throughput"]
+            .as_f64()
+            .context("gen_throughput")?;
+        assert!(
+            (tp - 30.0).abs() < 1e-6,
+            "stream={stream}: expected untouched gen_throughput 30.0, got {tp}"
+        );
+        w.assert_ops(0, before, None).await?;
+    }
     Ok(())
 }
 
