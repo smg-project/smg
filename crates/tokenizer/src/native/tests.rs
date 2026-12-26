@@ -3023,10 +3023,10 @@ fn fast_added_closed_table_rejects_hash_bucket_collision_differing_only_in_close
 
 #[test]
 fn fast_added_bounds_speculative_work_on_interleaved_long_candidates() {
-    use super::fast_added::{FastState, HANDOVER_WORK_FACTOR};
+    use super::fast_added::FastState;
 
     // 1. Interleaved Closed long-token false starts reset consecutive misses on `ab`, but
-    // cumulative failed work triggers handover with total hashed bytes <= (1 + K) * len.
+    // cumulative failed work triggers handover with total hashed bytes <= 3 * len (K = 3).
     let long_closed = format!("<{}>", "q".repeat(60_000));
     let closed_tokens = vec![
         Added::plain("<a>".into(), 1),
@@ -3042,9 +3042,9 @@ fn fast_added_bounds_speculative_work_on_interleaved_long_candidates() {
         matched_bytes += range.len();
     }
     assert!(state.handed_over);
-    assert!(state.failed_work_bytes <= HANDOVER_WORK_FACTOR * closed_input.len());
+    assert!(state.failed_work_bytes <= 2 * closed_input.len());
     assert!(
-        state.failed_work_bytes + matched_bytes <= (1 + HANDOVER_WORK_FACTOR) * closed_input.len(),
+        state.failed_work_bytes + matched_bytes <= 3 * closed_input.len(),
         "hashed {} bytes for {} input bytes",
         state.failed_work_bytes + matched_bytes,
         closed_input.len()
@@ -3072,10 +3072,9 @@ fn fast_added_bounds_speculative_work_on_interleaved_long_candidates() {
         single_matched_bytes += range.len();
     }
     assert!(single_state.handed_over);
-    assert!(single_state.failed_work_bytes <= HANDOVER_WORK_FACTOR * single_input.len());
+    assert!(single_state.failed_work_bytes <= 2 * single_input.len());
     assert!(
-        single_state.failed_work_bytes + single_matched_bytes
-            <= (1 + HANDOVER_WORK_FACTOR) * single_input.len(),
+        single_state.failed_work_bytes + single_matched_bytes <= 3 * single_input.len(),
         "compared {} bytes for {} input bytes",
         single_state.failed_work_bytes + single_matched_bytes,
         single_input.len()
