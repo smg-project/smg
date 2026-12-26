@@ -914,3 +914,52 @@ fn admit_records_unrecovered_gaps_restarts_and_stale_batches_on_runtime() {
         );
     });
 }
+
+#[test]
+fn in_place_take_resync_records_member_joined_metric_and_runtime_total() {
+    let series = Series::new();
+    metrics::with_local_recorder(&series.recorder, || {
+        let f = ranks::Ranked::new();
+        let worker = f
+            .host
+            .objects
+            .registry()
+            .get_by_url(URL)
+            .expect("rank 0 worker");
+        let rt = worker.runtime_state().expect("runtime");
+        rt.init_kv_event_stats(true);
+
+        let snapshot_facts = |sequence| BatchFacts {
+            snapshot: Some(SnapshotChunk::default()),
+            ..facts(sequence)
+        };
+        assert_eq!(
+            f.sink.admit(f.lower, 0, snapshot_facts(1), &wide(1, 16)),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            f.sink.admit(f.lower, 1, snapshot_facts(1), &wide(2, 16)),
+            BatchOutcome::Skipped
+        );
+        let _upper = f.upper();
+
+        let watch = f.sink.take_resync(f.lower).expect("resync watch");
+        assert!(watch.resynced);
+        assert_eq!(
+            series.read("smg_kv_event_resyncs_total", &["reason=\"member_joined\""],),
+            Some(1.0)
+        );
+        assert_eq!(series.read("smg_kv_index_blocks", &[]), Some(1.0));
+        assert_eq!(
+            rt.kv_event_totals().map(|t| t.member_joined_resyncs),
+            Some(1)
+        );
+
+        let second = f.sink.take_resync(f.lower).expect("resync watch");
+        assert!(!second.resynced);
+        assert_eq!(
+            series.read("smg_kv_event_resyncs_total", &["reason=\"member_joined\""],),
+            Some(1.0)
+        );
+    });
+}

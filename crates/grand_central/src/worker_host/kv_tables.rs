@@ -9,7 +9,7 @@ use std::{
     hash::BuildHasher,
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
-        Arc,
+        Arc, Weak,
     },
 };
 
@@ -18,7 +18,8 @@ pub(super) use kv_index::{ApplyError, ChainBlockMap, SequenceHash, StoredBlock, 
 use kv_index::{ChainIndex, GroupViews};
 use parking_lot::{Mutex, MutexGuard};
 use rustc_hash::{FxBuildHasher, FxHashMap};
-use smg_worker::kv_events::port::{BatchFacts, BatchOutcome, KvCursor, ResyncReason};
+use smg_worker::kv_events::port::{BatchFacts, BatchOutcome, KvCursor, ResyncReason, ResyncWatch};
+use tokio::sync::watch;
 
 use super::kv_cursor::{BatchAdmission, RankCursor};
 use crate::{engine::view::WorkerId, store::workers::WorkerRow};
@@ -354,11 +355,117 @@ pub(crate) fn indexed_under(row: &WorkerRow) -> Option<&String> {
     facts.models.first().filter(|_| facts.signals.events)
 }
 
+/// Bit 0 of `seen_low`: the connection served a snapshot. Bits 1..64: the upper ranks below 64 it
+/// has seen.
+pub(super) const SNAPSHOT_BIT: u64 = 1;
+
+pub(super) struct StreamResync {
+    tx: watch::Sender<u64>,
+    applied: u64,
+    seen_low: Arc<AtomicU64>,
+    seen_high: rustc_hash::FxHashSet<u16>,
+}
+
+impl StreamResync {
+    fn watch(&self, resynced: bool) -> ResyncWatch {
+        ResyncWatch {
+            changes: self.tx.subscribe(),
+            applied: self.applied,
+            resynced,
+        }
+    }
+
+    fn forget(&mut self, keep: u64) {
+        self.seen_low.fetch_and(keep, Ordering::Release);
+        self.seen_high.clear();
+    }
+
+    /// Whether the connection served a snapshot and has seen `rank`, which this forgets.
+    fn takes_seen(&mut self, rank: u16) -> bool {
+        if self.seen_low.load(Ordering::Acquire) & SNAPSHOT_BIT == 0 {
+            return false;
+        }
+        if rank < 64 {
+            let bit = 1u64 << rank;
+            self.seen_low.fetch_and(!bit, Ordering::AcqRel) & bit != 0
+        } else {
+            self.seen_high.remove(&rank)
+        }
+    }
+}
+
+pub(super) type PendingResyncs = Vec<watch::Sender<u64>>;
+
+pub(super) fn notify_resyncs(pending: PendingResyncs) {
+    for tx in pending {
+        tx.send_modify(|rev| *rev = rev.wrapping_add(1));
+    }
+}
+
+/// Leaf-locked per-stream resync watches for late upper-rank registrations.
+#[derive(Default)]
+pub(super) struct ResyncBook {
+    pub(super) streams: Mutex<FxHashMap<WorkerId, StreamResync>>,
+}
+
+impl ResyncBook {
+    pub(super) fn open(&self, id: WorkerId) -> Arc<AtomicU64> {
+        let mut streams = self.streams.lock();
+        let entry = streams.entry(id).or_insert_with(|| StreamResync {
+            tx: watch::channel(0).0,
+            applied: 0,
+            seen_low: Arc::default(),
+            seen_high: rustc_hash::FxHashSet::default(),
+        });
+        Arc::clone(&entry.seen_low)
+    }
+
+    pub(super) fn record_seen_rank(&self, id: WorkerId, rank: u16) -> bool {
+        let mut streams = self.streams.lock();
+        let Some(e) = streams.get_mut(&id) else {
+            return false;
+        };
+        if rank < 64 {
+            let bit = 1u64 << rank;
+            (e.seen_low.fetch_or(bit, Ordering::AcqRel) & bit) == 0
+        } else {
+            e.seen_high.insert(rank)
+        }
+    }
+
+    /// Forgets the ranks the stream has seen; a `keep` of 0 forgets its snapshot too.
+    pub(super) fn clear_seen(&self, id: WorkerId, keep: u64) {
+        if let Some(e) = self.streams.lock().get_mut(&id) {
+            e.forget(keep);
+        }
+    }
+
+    pub(super) fn take(&self, id: WorkerId, clear: impl FnOnce()) -> Option<(ResyncWatch, bool)> {
+        let target = {
+            let mut streams = self.streams.lock();
+            let e = streams.get_mut(&id)?;
+            let req = *e.tx.borrow();
+            if req == e.applied {
+                return Some((e.watch(false), false));
+            }
+            e.forget(SNAPSHOT_BIT);
+            req
+        };
+        clear();
+        let mut streams = self.streams.lock();
+        let e = streams.get_mut(&id)?;
+        let fresh = e.applied != target;
+        e.applied = target;
+        Some((e.watch(true), fresh))
+    }
+}
+
 /// The worker host's KV tables: the lanes, the indexes they write and the block sizes of record.
 #[derive(Default)]
 pub struct KvTables {
     table: Mutex<Table>,
     resyncs: [AtomicU64; REASONS],
+    pub(super) resync_books: Mutex<Vec<Weak<ResyncBook>>>,
     /// Bumped inside `table` lock on every `block_sizes` change so [`super::kv::KvAdapter`] skips
     /// `learn()` and [`Self::block_sizes`] reads `(epoch, sizes)` atomically.
     block_sizes_epoch: AtomicU32,
@@ -469,6 +576,40 @@ impl KvTables {
             .then(|| Arc::clone(&entry.lane))
     }
 
+    pub(super) fn has_lane(&self, id: WorkerId, rank: u16) -> bool {
+        self.lane(id, Some(rank)).is_some()
+    }
+
+    pub(super) fn attach_resync(&self, book: &Arc<ResyncBook>) {
+        let mut books = self.resync_books.lock();
+        books.retain(|weak| weak.strong_count() > 0);
+        books.push(Arc::downgrade(book));
+    }
+
+    /// The watches of the streams in `ids` that served a snapshot and have seen `rank`. A stream
+    /// that served none may replay nothing, so it is left as it is.
+    pub(super) fn plan_rank(&self, ids: &[WorkerId], rank: u16) -> PendingResyncs {
+        if ids.is_empty() || rank == 0 {
+            return Vec::new();
+        }
+        let mut live = Vec::new();
+        self.resync_books
+            .lock()
+            .retain(|w| w.upgrade().map(|b| live.push(b)).is_some());
+        let mut pending = Vec::new();
+        for book in live {
+            let mut streams = book.streams.lock();
+            for id in ids {
+                if let Some(e) = streams.get_mut(id) {
+                    if e.takes_seen(rank) {
+                        pending.push(e.tx.clone());
+                    }
+                }
+            }
+        }
+        pending
+    }
+
     #[cfg(feature = "controller")]
     pub(super) fn lend(self: &Arc<Self>, model: &str) -> Option<LentIndex> {
         let table = self.table.lock();
@@ -572,29 +713,36 @@ impl KvTables {
         }
     }
 
+    fn reset_lane(&self, id: WorkerId, rank: Option<u16>, clear_blocks: bool) -> u64 {
+        let Some(lane) = self.lane(id, rank) else {
+            return 0;
+        };
+        let mut lane = lane.lock();
+        let pending = lane.cursor.pending_gap();
+        if clear_blocks {
+            lane.cursor.reset();
+            if let Some(held) = &mut lane.held {
+                held.cleared();
+            }
+        } else {
+            lane.cursor.reset_sequence();
+        }
+        lane.degraded.store(false, Ordering::Relaxed);
+        pending
+    }
+
     /// A snapshot its stream did not finish is the one reason that keeps the blocks. A `rank` that
     /// is not the row's resets nothing; `None` asks no check.
     pub(super) fn resync(&self, id: WorkerId, rank: Option<u16>, reason: ResyncReason) -> u64 {
-        let pending = if let Some(lane) = self.lane(id, rank) {
-            let mut lane = lane.lock();
-            let pending = lane.cursor.pending_gap();
-            if reason == ResyncReason::SnapshotAbandoned {
-                lane.cursor.reset_sequence();
-            } else {
-                lane.cursor.reset();
-            }
-            lane.degraded.store(false, Ordering::Relaxed);
-            if reason != ResyncReason::SnapshotAbandoned {
-                if let Some(held) = &mut lane.held {
-                    held.cleared();
-                }
-            }
-            pending
-        } else {
-            0
-        };
+        let pending = self.reset_lane(id, rank, reason != ResyncReason::SnapshotAbandoned);
         self.note(reason);
         pending
+    }
+
+    /// Resets the cursor for a stream that starts over from zero. The blocks stay until its
+    /// snapshot replaces them, as after a snapshot its stream did not finish.
+    pub(super) fn resync_in_place(&self, id: WorkerId) -> u64 {
+        self.reset_lane(id, None, false)
     }
 
     /// The cursor of the row `id` at `rank`, once the rank has been heard from; `None` for a row

@@ -60,7 +60,7 @@ use super::reach::{ListReach, Reach};
 use super::sent_trees::SentTrees;
 use super::{
     found::{as_built, engine_of, untold_engine_id},
-    kv_tables::KvTables,
+    kv_tables::{notify_resyncs, KvTables, PendingResyncs},
     membership_writer::RowRevision,
     object::{
         answers_http2, builder, dial_address, dials_http, external, takes_default, thresholds,
@@ -225,12 +225,35 @@ struct Held {
 }
 
 impl Held {
-    fn state(&mut self, row: &WorkerRow) {
+    fn state(&mut self, row: &WorkerRow) -> PendingResyncs {
+        let engine = dial_address(&row.facts);
+        let same = self.objects.get(&row.id).is_some_and(|(_, l)| {
+            engine_of(l.object.as_ref()) == engine && l.remainder.dp_rank == row.facts.dp_rank
+        });
         self.unrank(row.id);
         self.rank(row.id, &row.facts);
-        if let Some(tables) = &self.tables {
-            tables.member(row);
+        let new_lane = self.tables.as_ref().and_then(|t| t.member(row)).is_some();
+        if new_lane || !same {
+            return self.notify_rank(engine, row.id, row.facts.dp_rank, !new_lane);
         }
+        Vec::new()
+    }
+
+    fn notify_rank(&self, eng: &str, row: WorkerId, rank: u16, check_lane: bool) -> PendingResyncs {
+        let (Some(tables), Some(rows)) = (&self.tables, self.ranks.get(eng)) else {
+            return Vec::new();
+        };
+        let active = rank > 0
+            && (!check_lane || tables.has_lane(row, rank))
+            && rows.iter().find(|&&(r, _)| r == rank).map(|&(_, id)| id) == Some(row);
+        if !active {
+            return Vec::new();
+        }
+        let rank0s: Vec<_> = rows
+            .iter()
+            .filter_map(|&(r, id)| (r == 0).then_some(id))
+            .collect();
+        tables.plan_rank(&rank0s, rank)
     }
 
     fn rank(&mut self, row: WorkerId, facts: &WorkerFacts) {
@@ -1289,7 +1312,7 @@ impl<G: Generation> Objects<G> {
 
     fn restate(&self, row: &WorkerRow) {
         let dialed = self.dials_row(row.facts.reachable_from);
-        let held = &mut *self.held.write();
+        let mut held = self.held.write();
         let standing = held.objects.get(&row.id);
         let Some((id, standing)) = standing.map(|(id, laid)| (id.clone(), laid.clone())) else {
             return;
@@ -1300,9 +1323,9 @@ impl<G: Generation> Objects<G> {
             ..standing
         };
         held.replace(row.id, Some((id, laid)));
-        if dialed {
-            held.state(row);
-        }
+        let notify = if dialed { held.state(row) } else { Vec::new() };
+        drop(held);
+        notify_resyncs(notify);
     }
 
     fn build_again(&self, row: &WorkerRow) -> Arc<dyn Worker> {
@@ -1450,10 +1473,11 @@ impl<G: Generation> Objects<G> {
         } else {
             self.registry.get(&id).map(|w| self.host_count(&id, &w))
         };
+        let notify;
         let (standing, laid) = {
             let mut entries = self.held.write();
             // The ranks first: a row laid again leaves the rank its standing object dials.
-            entries.state(row);
+            notify = entries.state(row);
             // The object the registry's write replaces is the one that
             // stands under the id: its count answers until that write.
             let old_count = entries.rows.get(&id).map(|standing| &standing.count);
@@ -1491,6 +1515,7 @@ impl<G: Generation> Objects<G> {
             };
             (entries.replace(row.id, Some((id.clone(), first))), laid)
         };
+        notify_resyncs(notify);
         let told_draining = object.status() == ObjectStatus::Draining;
         let clear_drain = handed && !told_draining;
         let follows = self.follows_published_overload();

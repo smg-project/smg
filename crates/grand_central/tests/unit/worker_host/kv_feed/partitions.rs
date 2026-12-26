@@ -57,7 +57,7 @@ const RECONNECT_FLOOR: Duration = Duration::from_millis(50);
 const RECONNECT_CAP: Duration = Duration::from_secs(5);
 const WAIT_BOUND: Duration = Duration::from_secs(120);
 
-type BatchTx = mpsc::UnboundedSender<Result<KvEventBatch, Status>>;
+pub(super) type BatchTx = mpsc::UnboundedSender<Result<KvEventBatch, Status>>;
 type BatchStream = UnboundedReceiverStream<Result<KvEventBatch, Status>>;
 
 #[derive(Clone, Copy, Debug)]
@@ -71,14 +71,14 @@ enum EngineResponse {
     Refuse(Status),
 }
 
-struct PendingSubscribe {
-    start_seq: u64,
+pub(super) struct PendingSubscribe {
+    pub(super) start_seq: u64,
     publisher_incarnation: u64,
     reply: oneshot::Sender<EngineResponse>,
 }
 
 impl PendingSubscribe {
-    fn open_stream(self) -> BatchTx {
+    pub(super) fn open_stream(self) -> BatchTx {
         let (tx, rx) = mpsc::unbounded_channel();
         let _ = self
             .reply
@@ -92,12 +92,12 @@ impl PendingSubscribe {
 }
 
 #[derive(Clone, Debug)]
-struct FakeEngine {
+pub(super) struct FakeEngine {
     subscribes: mpsc::UnboundedSender<PendingSubscribe>,
 }
 
 impl FakeEngine {
-    fn channel() -> (Self, mpsc::UnboundedReceiver<PendingSubscribe>) {
+    pub(super) fn channel() -> (Self, mpsc::UnboundedReceiver<PendingSubscribe>) {
         let (tx, rx) = mpsc::unbounded_channel();
         (Self { subscribes: tx }, rx)
     }

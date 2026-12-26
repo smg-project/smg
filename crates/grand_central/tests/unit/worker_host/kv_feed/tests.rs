@@ -24,6 +24,7 @@ use crate::{
     worker_host::{kv_tables::KvSummary, KvHost, KvTables, Objects},
 };
 
+mod late_ranks;
 mod partitions;
 mod stream_recovery;
 
