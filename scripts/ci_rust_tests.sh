@@ -80,8 +80,18 @@ grand_central_skip_tests() {
 }
 
 grand_central_gateway_args() {
-    local selectors
-    selectors=$(test_targets smg-gateway-tests | grep -vxFf <(grand_central_skip_tests) | sed 's/^/ --test /' | tr -d '\n')
+    local targets skip_list filtered selectors rc=0
+    targets=$(test_targets smg-gateway-tests)
+    skip_list=$(grand_central_skip_tests)
+    if [ -n "$skip_list" ]; then
+        filtered=$(printf '%s\n' "$targets" | grep -vxFf <(printf '%s\n' "$skip_list")) || rc=$?
+        if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then
+            return "$rc"
+        fi
+    else
+        filtered=$targets
+    fi
+    selectors=$(printf '%s\n' "$filtered" | sed '/^$/d; s/^/ --test /' | tr -d '\n')
     [ -n "$selectors" ] || { echo "no Grand Central gateway integration test targets" >&2; exit 2; }
     printf '%s\n' "-p smg-gateway-tests$selectors"
 }

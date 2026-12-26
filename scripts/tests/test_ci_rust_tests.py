@@ -181,12 +181,47 @@ _RUST_NON_CODE = re.compile(
     r"|/\*(?:[^*]|\*(?!/))*\*/"
     r'|b?r(?P<h>#*)"[\s\S]*?"(?P=h)'
     r'|b?"(?:\\.|[^"\\])*"'
-    r"|b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\\n])'"
+    r"|b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|[^\n])|[^'\\\n])'",
+    re.DOTALL,
 )
 _RUST_ITEM = re.compile(
     r"((?:#\[[^\]]*\]\s*)*)(pub(?:\([^)]*\))?\s+)?(?:(?:async|unsafe|const)\s+)*"
     r"(?:fn\s+(\w+)|(impl)(?:<[^>]*>)?\s+(?:[A-Za-z0-9_:<>,\s]+\s+for\s+)?(\w+)|mod\s+(\w+))"
 )
+
+
+def strip_rust_comments(src: str) -> str:
+    """Strip Rust line and block comments while keeping string and char literals intact."""
+    return _RUST_NON_CODE.sub(
+        lambda m: " " if m.group(0).startswith(("//", "/*")) else m.group(0), src
+    )
+
+
+def gc_hits_in_sources(
+    sources: dict[str, str],
+    pub_gc: set[tuple[str, str]],
+    *,
+    allow_env_decl_in: str | None = None,
+) -> list[str]:
+    """Return any SMG_TEST_GRAND_CENTRAL literal or pub_gc symbol references in Rust sources."""
+    hits: set[str] = set()
+    tokens: set[str] = set()
+    for name, src in sources.items():
+        env_check = strip_rust_comments(src)
+        if name == allow_env_decl_in:
+            env_check = re.sub(
+                r'pub\s+const\s+GRAND_CENTRAL_ENV\s*:\s*&str\s*=\s*"SMG_TEST_GRAND_CENTRAL"\s*;',
+                "",
+                env_check,
+                count=1,
+            )
+        if "SMG_TEST_GRAND_CENTRAL" in env_check:
+            hits.add(f"SMG_TEST_GRAND_CENTRAL ({name})")
+        tokens.update(re.findall(r"(?<!\.)\b[A-Za-z_]\w*\b", _RUST_NON_CODE.sub(" ", src)))
+    for mod, item in pub_gc:
+        if item in tokens and (mod == "lib" or mod in tokens):
+            hits.add(f"{mod}::{item}")
+    return sorted(hits)
 
 
 def grand_central_skip_tests() -> list[str]:
@@ -196,12 +231,13 @@ def grand_central_skip_tests() -> list[str]:
     return [line.strip() for line in m.group(1).splitlines() if line.strip()]
 
 
-def harness_gc_items() -> tuple[set[tuple[str, str]], list[tuple[str, str, list[str]]]]:
+def harness_gc_items(
+    harness_src: Path = REPO / "model_gateway/test_harness/src",
+) -> tuple[set[tuple[str, str]], list[tuple[str, str, list[str]]]]:
     """Fixed-point of smg-test-harness items reaching grand_central_forced, plus any test hits."""
     file_tokens: dict[str, set[str]] = {}
     lib_items: list[tuple[str, str, bool, set[str]]] = []
     test_items: list[tuple[str, str, set[str]]] = []
-    harness_src = REPO / "model_gateway/test_harness/src"
     lib_clean = _RUST_NON_CODE.sub(" ", (harness_src / "lib.rs").read_text())
     lib_reexports = " ".join(re.findall(r"pub\s+use\s+[^;]+;", lib_clean))
     cfg_test_mods = set(re.findall(r"#\[cfg\(test\)\]\s*mod\s+(\w+)\s*;", lib_clean))
@@ -215,8 +251,9 @@ def harness_gc_items() -> tuple[set[tuple[str, str]], list[tuple[str, str, list[
                 is_pub = bool(m.group(2) or m.group(4))
                 name = m.group(3) or m.group(5) or m.group(6)
                 is_test = bool(re.search(r"#\[(?:cfg\(test\)|(?:tokio::)?test\b)", m.group(1)))
-                j = m.end()
-                while j < n and clean[j] not in "{;":
+                j, nest = m.end(), 0
+                while j < n and not (nest == 0 and clean[j] in "{;"):
+                    nest = max(0, nest + (clean[j] in "([") - (clean[j] in ")]"))
                     j += 1
                 if j < n and clean[j] == "{":
                     start, d, j = j, 1, j + 1
@@ -275,7 +312,7 @@ def integration_binary_files(root_file: Path) -> set[Path]:
         if f in seen or not f.is_file():
             continue
         seen.add(f)
-        txt = re.sub(r"//[^\n]*|/\*(?:[^*]|\*(?!/))*\*/", "", f.read_text())
+        txt = strip_rust_comments(f.read_text())
         dirs = [f.parent] + ([f.parent / f.stem] if f.name != "mod.rs" else [])
         for rel in re.findall(
             r'#\[path\s*=\s*"([^"]+)"\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*;'
@@ -763,12 +800,41 @@ class ShardTableTests(unittest.TestCase):
         self.assertEqual(gateway[1]["needs"], "nextest")
 
     def test_grand_central_skip_list_excludes_only_gc_independent_targets(self):
-        # Only smg-test-harness reads SMG_TEST_GRAND_CENTRAL; production gateway
-        # code and workspace crates never inspect it.
+        # Only smg-test-harness's canonical GRAND_CENTRAL_ENV declaration reads
+        # SMG_TEST_GRAND_CENTRAL; no other Rust source outside
+        # model_gateway/test_harness/ and non-skipped gateway integration tests
+        # mentions it.
         env_var = "SMG_TEST_GRAND_CENTRAL"
-        for root in (REPO / "model_gateway/src", REPO / "crates"):
-            for path in sorted(root.rglob("*.rs")):
-                self.assertNotIn(env_var, path.read_text(), str(path.relative_to(REPO)))
+        harness_root = (REPO / "model_gateway/test_harness").resolve()
+        integration_root = (REPO / "model_gateway/integration").resolve()
+        top_roots = sorted({REPO / Path(info["dir"]).parts[0] for info in workspace().values()})
+        for root in top_roots:
+            for dirpath, dirnames, filenames in os.walk(root):
+                dirnames[:] = sorted(d for d in dirnames if d != "target")
+                cur = Path(dirpath).resolve()
+                if cur in (harness_root, integration_root):
+                    dirnames.clear()
+                    continue
+                for filename in sorted(filenames):
+                    if filename.endswith(".rs"):
+                        path = cur / filename
+                        self.assertNotIn(env_var, path.read_text(), str(path.relative_to(REPO)))
+        harness_sources = {}
+        for dirpath, dirnames, filenames in os.walk(harness_root):
+            dirnames[:] = sorted(d for d in dirnames if d != "target")
+            for filename in sorted(filenames):
+                if filename.endswith(".rs"):
+                    path = Path(dirpath) / filename
+                    harness_sources[str(path.relative_to(REPO))] = path.read_text()
+        self.assertEqual(
+            gc_hits_in_sources(
+                harness_sources,
+                set(),
+                allow_env_decl_in="model_gateway/test_harness/src/lib.rs",
+            ),
+            [],
+            "SMG_TEST_GRAND_CENTRAL may appear only in GRAND_CENTRAL_ENV in test_harness/src/lib.rs",
+        )
 
         # Skipping -p smg-test-harness --lib on the second pass preserves Cargo's
         # unified feature set only while smg-test-harness adds no default feature
@@ -803,24 +869,84 @@ class ShardTableTests(unittest.TestCase):
         )
 
         for name in skipped:
-            tokens: set[str] = set()
-            for path in integration_binary_files(tests_dir / f"{name}.rs"):
-                tokens.update(
-                    re.findall(
-                        r"(?<!\.)\b[A-Za-z_]\w*\b", _RUST_NON_CODE.sub(" ", path.read_text())
-                    )
-                )
-            hits = sorted(
-                f"{mod}::{item}"
-                for mod, item in pub_gc
-                if item in tokens and (mod == "lib" or mod in tokens)
-            )
+            sources = {
+                str(path.relative_to(REPO)): path.read_text()
+                for path in sorted(integration_binary_files(tests_dir / f"{name}.rs"))
+            }
+            hits = gc_hits_in_sources(sources, pub_gc)
             self.assertEqual(
                 hits,
                 [],
                 f"skipped gateway binary {name} reaches SMG_TEST_GRAND_CENTRAL via {hits}; "
                 "remove it from GRAND_CENTRAL_SKIP_TESTS",
             )
+
+    def test_grand_central_scanner_catches_continued_strings_and_direct_env_reads(self):
+        pub_gc, _ = harness_gc_items()
+        # A backslash-newline string continuation with `/*` must not swallow the
+        # following Rust code as a fake block comment.
+        continued = (
+            'const GLOB: &str = "render/*";\n'
+            'const NOTE: &str = "line one \\\n'
+            '    line two /* still inside string";\n'
+            "fn probe() { let _ = smg_test_harness::grand_central_forced(); }\n"
+            'const END: &str = "*/";\n'
+        )
+        self.assertIn(
+            "lib::grand_central_forced", gc_hits_in_sources({"probe.rs": continued}, pub_gc)
+        )
+        # Direct env reads of SMG_TEST_GRAND_CENTRAL in a skipped test must fail
+        # even when no smg_test_harness helper is called.
+        direct_env = 'fn probe() { let _ = std::env::var("SMG_TEST_GRAND_CENTRAL"); }\n'
+        self.assertEqual(
+            gc_hits_in_sources({"startup_tests.rs": direct_env}, pub_gc),
+            ["SMG_TEST_GRAND_CENTRAL (startup_tests.rs)"],
+        )
+        # The module walker must keep string literals intact when stripping
+        # comments so `#[path]`, `include!`, and `mod` edges after a continued
+        # string containing `/*` are still discovered.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "probe_bin.rs"
+            via_path = Path(tmp) / "via_path.rs"
+            via_include = Path(tmp) / "via_include.rs"
+            via_mod = Path(tmp) / "via_mod.rs"
+            via_path.write_text(
+                "pub fn hit() { let _ = smg_test_harness::grand_central_forced(); }\n"
+            )
+            via_include.write_text("const INCLUDED: usize = 1;\n")
+            via_mod.write_text("pub fn noop() {}\n")
+            root.write_text(
+                'const GLOB: &str = "granite/render/*";\n'
+                'const NOTE: &str = "line one \\\n'
+                '    line two /* still inside string";\n'
+                '#[path = "via_path.rs"]\n'
+                "mod via_path;\n"
+                'include!("via_include.rs");\n'
+                "mod via_mod;\n"
+                'const END: &str = "*/render/common-0";\n'
+            )
+            discovered = integration_binary_files(root)
+            self.assertEqual(
+                discovered,
+                {root.resolve(), via_path.resolve(), via_include.resolve(), via_mod.resolve()},
+            )
+            sources = {p.name: p.read_text() for p in sorted(discovered)}
+            self.assertIn("lib::grand_central_forced", gc_hits_in_sources(sources, pub_gc))
+
+        # A harness helper with an array-typed parameter or return value (`[T; N]`)
+        # must not terminate header scanning at the `;` inside brackets.
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_harness = Path(tmp)
+            (fake_harness / "lib.rs").write_text(
+                'pub const GRAND_CENTRAL_ENV: &str = "SMG_TEST_GRAND_CENTRAL";\n'
+                "pub fn grand_central_forced() -> bool { false }\n"
+                "pub fn with_array(prompts: [&str; 4]) -> [bool; 1] {\n"
+                "    [grand_central_forced()]\n"
+                "}\n"
+            )
+            synth_pub_gc, synth_test_hits = harness_gc_items(fake_harness)
+            self.assertEqual(synth_test_hits, [])
+            self.assertIn(("lib", "with_array"), synth_pub_gc)
 
     def test_matrix_maps_matched_filters_to_shards(self):
         rows = shard_table()
@@ -999,6 +1125,43 @@ class RunModeTests(unittest.TestCase):
                         else:
                             expected = [f"{command} {targets}", f"test --no-fail-fast {docs}"]
                         self.assertEqual(calls.read_text().splitlines(), expected)
+
+    def test_grand_central_rerun_reports_diagnostic_when_every_target_is_skipped(self):
+        fake_metadata = json.dumps(
+            {
+                "packages": [
+                    {
+                        "name": "smg-gateway-tests",
+                        "targets": [{"name": "startup_tests", "kind": ["test"]}],
+                    }
+                ]
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            stubs = Path(tmp) / "bin"
+            stubs.mkdir()
+            meta = Path(tmp) / "metadata.json"
+            meta.write_text(fake_metadata)
+            stub = stubs / "cargo"
+            stub.write_text(
+                "#!/usr/bin/env bash\n"
+                'if [ "${1:-}" = "metadata" ]; then cat "$FAKE_METADATA"; exit 0; fi\n'
+                "exit 0\n"
+            )
+            stub.chmod(0o755)
+            done = subprocess.run(
+                ["bash", str(SCRIPT), "run", "gateway-integration"],
+                capture_output=True,
+                text=True,
+                cwd=REPO,
+                env={
+                    "PATH": f"{stubs}:/usr/bin:/bin",
+                    "FAKE_METADATA": str(meta),
+                    "SMG_TEST_GRAND_CENTRAL": "on",
+                },
+            )
+            self.assertEqual(done.returncode, 2, done.stderr)
+            self.assertIn("no Grand Central gateway integration test targets", done.stderr)
 
 
 class LintModeTests(unittest.TestCase):
