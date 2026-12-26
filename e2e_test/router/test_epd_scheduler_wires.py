@@ -1,4 +1,4 @@
-"""The encode-prefill-decode gRPC path on the vLLM and the TokenSpeed wires of the mock, on the CPU row.
+"""The encode-prefill-decode gRPC path on each scheduler wire the mock serves, on the CPU row.
 
 The gateway's vLLM form of encode-prefill-decode sends a request's media to
 one encode worker first (the encode stage's push arm): the encoder answers a token-less
@@ -16,6 +16,14 @@ out of band. The mock worker serves the encode role on this wire too: its
 ``Encode`` accepts the media and the rooms, its prefill side checks that each
 media item has a room, and nothing moves.
 
+The SGLang form runs managed prepared-input EPD under ``--backend sglang``:
+each role advertises a matching ``sglang_prepared`` capability contract (plus
+``mm_processor=smg`` on the encode worker and a shared ``sglang_prepared_key``
+across prefill and decode), the encode worker serves ``SglangEncoder.Encode``
+(returning an empty acknowledgement while staging embeddings), and the prefill
+side's ``Generate`` emits ``PreparedDecodeInput`` that the gateway relays to
+the decode side.
+
 Each class starts one encode, one prefill and one decode mock worker on its
 wire, each running the mock's engine (so the admin pause has an engine to
 hold), and drives three turns through the gateway: a text turn (prefill and
@@ -29,6 +37,7 @@ Usage:
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import time
@@ -283,3 +292,48 @@ class TestTokenSpeedWireEncodePrefillDecode(_EncodePrefillDecodeTurns):
         assert labels["encode"].get("disaggregation_bootstrap_port"), labels["encode"]
         assert "ec_role" not in labels["encode"], labels["encode"]
         assert "ec_role" not in labels["prefill"], labels["prefill"]
+
+
+@pytest.mark.engine("mock")
+@pytest.mark.gpu(3)
+@pytest.mark.e2e
+@pytest.mark.model(_MODEL)
+@pytest.mark.workers(extra_engine_args=["--grpc-wire", "sglang", "--engine", "realistic"])
+@pytest.mark.gateway(
+    log_level="debug",
+    log_dir=str(_LOG_DIR / "sglang"),
+    extra_args=[*_GATEWAY_ARGS, "--backend", "sglang"],
+)
+@pytest.mark.parametrize(
+    "setup_backend", [pytest.param(("epd_grpc", (1, 1, 1)), id="1e1p1d")], indirect=True
+)
+class TestSglangWireEncodePrefillDecode(_EncodePrefillDecodeTurns):
+    """The three roles on the SGLang wire of the mock, through the gateway:
+    under ``--backend sglang``, the gateway runs managed prepared-input EPD,
+    calling ``SglangEncoder.Encode`` on the encode worker and relaying the
+    prefill side's ``PreparedDecodeInput`` to the decode worker."""
+
+    def test_the_three_roles_register_under_this_wire(self, setup_backend):
+        """The encode, the prefill and the decode worker register under the
+        SGLang runtime, each with its role and matching ``sglang_prepared``
+        capability contract; the encode worker advertises ``mm_processor=smg``
+        and the prefill and decode workers share ``sglang_prepared_key``."""
+        _backend, _model, _client, gateway = setup_backend
+        by_role = _healthy_roles(gateway, "sglang")
+        labels = {role: worker.get("labels") or {} for role, worker in by_role.items()}
+        expected_roles = {"encode": "encoder", "prefill": "prefill", "decode": "decode"}
+        for role, capability_role in expected_roles.items():
+            raw = labels[role].get("sglang_prepared")
+            assert raw, f"{role} worker missing sglang_prepared label: {labels[role]}"
+            capability = json.loads(raw)
+            assert capability["role"] == capability_role, capability
+            assert capability["layout_contract"] == "sglang_native_manifest_v1", capability
+            assert capability["ready"] is True, capability
+            if role == "encode":
+                assert capability.get("receive_endpoint"), capability
+            assert "ec_role" not in labels[role], labels[role]
+        assert labels["encode"].get("mm_processor") == "smg", labels["encode"]
+        assert labels["prefill"].get("sglang_prepared_key"), labels["prefill"]
+        assert labels["prefill"].get("sglang_prepared_key") == labels["decode"].get(
+            "sglang_prepared_key"
+        ), (labels["prefill"], labels["decode"])
