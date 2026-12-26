@@ -43,6 +43,7 @@ Every scorer has a `weight`: a number above zero, 1 by default.
 | `consistent-hash` | The owner of the request's key on a hash ring, then the next workers on the ring. | `prefix_tokens`, `bounded_load.factor`, `bounded_load.abs_margin`, `session_key_keeps_overloaded_owner` |
 | `resident-work` | The least resident work: the context tokens of a worker's running requests, plus `request_tokens` for each of its requests. | `request_tokens`, required |
 | `least-cost` | The workers within `margin` of the lowest weighted sum of the fields that `terms` names. | `terms`, `margin`, `unreported` |
+| `latency-feedback` | Workers near the fleet's fast EWMA latency baseline without recent transport or 5xx failures. | `alpha`, `failure_penalty_ms`, `decay_ms` |
 <!-- scorers: end -->
 
 [The stages page](stages.md#scorers) has each setting's default and bounds.

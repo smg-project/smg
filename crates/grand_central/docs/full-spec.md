@@ -310,7 +310,7 @@ That binding names the profile that picks the request's worker, and it may name 
 | Stage kind | Names |
 |---|---|
 | Filter | `healthy`, `has-capacity`, `not-tried`, or a plugin's name |
-| Scorer | `least-load`, `least-requests`, `fewest-sessions`, `session-affinity`, `prefix-affinity`, `kv-pressure`, `warmup-slice`, `bucket`, `consistent-hash`, `resident-work`, `least-cost`, or a plugin's name |
+| Scorer | `least-load`, `least-requests`, `fewest-sessions`, `session-affinity`, `prefix-affinity`, `kv-pressure`, `warmup-slice`, `bucket`, `consistent-hash`, `resident-work`, `least-cost`, `latency-feedback`, or a plugin's name |
 | Picker | `best`, `round-robin`, `random`, `power-of-two`, `count-first`, `power-of-two-count-first`, `passthrough`, `manual`, `best-with-temperature`, or a plugin's name |
 
 [Stages](stages.md) says what each stage of main does.
@@ -395,6 +395,9 @@ The other scorers and two pickers have the settings below, as on main.
 | `least-cost` | `terms` | Required | The value names whose weighted sum is a worker's cost. |
 | `least-cost` | `margin` | `0` | How far above the least cost a worker still ties for the top score: a number, or a map of `absolute` and `relative`. |
 | `least-cost` | `unreported` | Unset | What a worker costs when a value is missing: `missing-as-zero`, or `over-least` with `request_cost`. A term that reads a report or a signal requires it. |
+| `latency-feedback` | `alpha` | `0.25` | EWMA smoothing weight for each completed request's normalized latency; above 0 and at most 1. |
+| `latency-feedback` | `failure_penalty_ms` | `3000` | Window over which a transport or 5xx failure penalizes a worker, in milliseconds; 0 is off. |
+| `latency-feedback` | `decay_ms` | `30000` | Idle window over which a worker's latency penalty decays toward neutral, in milliseconds; 0 is off. |
 | `best`, a picker | `sample` | Required when the map is written | How many workers the picker scores as a random sample; 1 to 64. |
 | `best-with-temperature`, a picker | `temperature` | Required | The temperature of the random pick by score; 0 picks as `best` does. |
 

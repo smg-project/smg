@@ -628,6 +628,23 @@ fn a_generate_request_has_its_n_samples_per_prompt() {
         "model": "m", "n": 3, "messages": [{"role": "user", "content": "hi"}],
     }));
     assert_eq!(chat.samples_per_prompt(), 1);
+    assert_eq!(chat.requested_sequences(), 3);
+
+    let comp_n: CompletionRequest = request(json!({"model": "m", "n": 3, "prompt": "hi"}));
+    assert_eq!(comp_n.samples_per_prompt(), 1);
+    assert_eq!(comp_n.requested_sequences(), 3);
+
+    let comp_batch: CompletionRequest =
+        request(json!({"model": "m", "prompt": ["hi", "there"], "best_of": 2}));
+    assert_eq!(comp_batch.requested_sequences(), 4);
+
+    let gen_batch: GenerateRequest = request(json!({
+        "model": "m",
+        "input_ids": [[1, 2], [3, 4]],
+        "sampling_params": {"n": 3},
+    }));
+    assert_eq!(gen_batch.samples_per_prompt(), 3);
+    assert_eq!(gen_batch.requested_sequences(), 6);
 }
 
 #[test]

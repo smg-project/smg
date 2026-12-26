@@ -35,7 +35,10 @@ pub(crate) use crate::document::applied::AppliedSpec;
 use crate::{
     document::spec::routing_key::BindingSources,
     engine::view::{Phase, MAX_LOAD_REPORT_AGE_MS},
-    stages::{registry::StageRegistry, scorers::LeastCost},
+    stages::{
+        registry::StageRegistry,
+        scorers::{LatencyFeedback, LeastCost},
+    },
 };
 
 mod digest;
@@ -55,9 +58,9 @@ pub use self::{
     stages::{
         AffinitySource, BestParams, BestWithTemperatureParams, BoundedLoadParams, BucketParams,
         Capacity, ConsistentHashParams, CostMargin, FilterSpec, FilterStage, HasCapacityParams,
-        HasRoomParams, KvPressureParams, LeastCostParams, LeastLoadParams, PickSpec, PickStage,
-        PrefixAffinityParams, ResidentWorkParams, ScoreSpec, ScoreStage, SpillParams, Unreported,
-        WarmupSliceParams, Weight,
+        HasRoomParams, KvPressureParams, LatencyFeedbackParams, LeastCostParams, LeastLoadParams,
+        PickSpec, PickStage, PrefixAffinityParams, ResidentWorkParams, ScoreSpec, ScoreStage,
+        SpillParams, Unreported, WarmupSliceParams, Weight,
     },
     view_lists::{ViewListPositions, ViewLists},
 };
@@ -166,6 +169,7 @@ pub const SCORERS: &[&str] = &[
     "consistent-hash",
     "resident-work",
     LeastCost::NAME,
+    LatencyFeedback::NAME,
 ];
 
 /// The pickers of v1; `count-first` and `power-of-two-count-first` compare

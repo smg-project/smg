@@ -231,3 +231,114 @@ async fn stalled_none_disables_watchdog() {
         .await
         .expect_err("a disabled watchdog must never fire");
 }
+
+#[tokio::test(start_paused = true)]
+async fn client_wait_accumulates_pending_duration_and_gates_material_waits() {
+    let progress = Arc::new(StreamProgress::new());
+    let mut ready = CappedBodyStream::new(
+        scripted([chunk_step(b"abc"), Poll::Ready(None)]),
+        usize::MAX,
+        Arc::clone(&progress),
+    );
+    assert!(matches!(poll_once(&mut ready), Poll::Ready(Some(Ok(_)))));
+    assert!(matches!(poll_once(&mut ready), Poll::Ready(None)));
+    assert_eq!(progress.client_wait(), Duration::ZERO);
+    assert!(!progress.upload_wait_material());
+
+    let progress = Arc::new(StreamProgress::new());
+    let mut fast_chunks = CappedBodyStream::new(
+        scripted([
+            Poll::Pending,
+            chunk_step(b"a"),
+            Poll::Pending,
+            chunk_step(b"b"),
+            Poll::Pending,
+            chunk_step(b"c"),
+            Poll::Pending,
+            chunk_step(b"d"),
+            Poll::Ready(None),
+        ]),
+        usize::MAX,
+        Arc::clone(&progress),
+    );
+    for _ in 0..4 {
+        assert!(poll_once(&mut fast_chunks).is_pending());
+        advance(Duration::from_micros(200)).await;
+        assert!(matches!(
+            poll_once(&mut fast_chunks),
+            Poll::Ready(Some(Ok(_)))
+        ));
+    }
+    assert!(matches!(poll_once(&mut fast_chunks), Poll::Ready(None)));
+    advance(Duration::from_millis(30)).await;
+    assert_eq!(progress.client_wait(), Duration::from_micros(800));
+    assert!(!progress.upload_wait_material());
+
+    let progress = Arc::new(StreamProgress::new());
+    let mut small_share = CappedBodyStream::new(
+        scripted([Poll::Pending, chunk_step(b"abc"), Poll::Ready(None)]),
+        usize::MAX,
+        Arc::clone(&progress),
+    );
+    assert!(poll_once(&mut small_share).is_pending());
+    advance(Duration::from_millis(10)).await;
+    assert!(matches!(
+        poll_once(&mut small_share),
+        Poll::Ready(Some(Ok(_)))
+    ));
+    assert!(matches!(poll_once(&mut small_share), Poll::Ready(None)));
+    advance(Duration::from_millis(100)).await;
+    assert_eq!(progress.client_wait(), Duration::from_millis(10));
+    assert!(!progress.upload_wait_material());
+
+    let progress = Arc::new(StreamProgress::new());
+    let mut slow = CappedBodyStream::new(
+        scripted([Poll::Pending, chunk_step(b"abc"), Poll::Ready(None)]),
+        usize::MAX,
+        Arc::clone(&progress),
+    );
+    assert!(poll_once(&mut slow).is_pending());
+    advance(Duration::from_millis(300)).await;
+    assert_eq!(progress.client_wait(), Duration::from_millis(300));
+    assert!(progress.upload_wait_material());
+    assert!(matches!(poll_once(&mut slow), Poll::Ready(Some(Ok(_)))));
+    assert!(matches!(poll_once(&mut slow), Poll::Ready(None)));
+    advance(Duration::from_millis(60)).await;
+    assert_eq!(progress.client_wait(), Duration::from_millis(300));
+    assert!(progress.upload_wait_material());
+}
+
+#[tokio::test(start_paused = true)]
+async fn sub_5ms_upload_wait_over_twenty_percent_is_still_material() {
+    let progress = Arc::new(StreamProgress::new());
+    let mut stream = CappedBodyStream::new(
+        scripted([Poll::Pending, chunk_step(b"abc"), Poll::Ready(None)]),
+        usize::MAX,
+        Arc::clone(&progress),
+    );
+    assert!(poll_once(&mut stream).is_pending());
+    advance(Duration::from_millis(4)).await;
+    assert!(matches!(poll_once(&mut stream), Poll::Ready(Some(Ok(_)))));
+    assert!(matches!(poll_once(&mut stream), Poll::Ready(None)));
+    // 4 ms client wait + 8 ms worker processing = 12 ms total (1.5x inflation > 1.25x bound).
+    advance(Duration::from_millis(8)).await;
+    assert_eq!(progress.client_wait(), Duration::from_millis(4));
+    assert!(
+        progress.upload_wait_material(),
+        "4 ms wait over 12 ms total (33% wait, 1.5x inflation) must skip sampling"
+    );
+
+    // 4 ms wait + 16 ms worker = 20 ms total (exact 20% / 1.25x boundary).
+    advance(Duration::from_millis(8)).await;
+    assert!(
+        progress.upload_wait_material(),
+        "4 ms wait at 20% of 20 ms elapsed must skip sampling"
+    );
+
+    // 4 ms wait + 17 ms worker = 21 ms total (< 20% / < 1.25x inflation).
+    advance(Duration::from_millis(1)).await;
+    assert!(
+        !progress.upload_wait_material(),
+        "4 ms wait below 20% of 21 ms elapsed must be sampled"
+    );
+}
