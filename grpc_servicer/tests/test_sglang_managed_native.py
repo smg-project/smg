@@ -1001,7 +1001,18 @@ def test_advertise_preserves_ready_response_struct_and_wire_payload(monkeypatch,
     assert advertised.data_parallel_rank == 2
     assert advertised.max_model_len == 8192
     expected_managed = {"version": 1, "role": role, "layout": plugin.native.LAYOUT}
+    if plugin.native.supports_compact_layout():
+        expected_managed["layouts"] = [plugin.native.LAYOUT, plugin.native.LAYOUT_COMPACT]
     assert advertised.sglang_managed == expected_managed
+
+    # When smg-grpc-proto predates compact v2 fields, advertise() omits layouts cleanly.
+    monkeypatch.setattr(plugin.native, "supports_compact_layout", lambda: False)
+    legacy_adv = plugin.advertise(original, scheduler)
+    assert legacy_adv.sglang_managed == {
+        "version": 1,
+        "role": role,
+        "layout": plugin.native.LAYOUT,
+    }
 
     decoded = msgspec.msgpack.decode(wire.encode(advertised))
     assert decoded["sglang_managed"] == expected_managed
@@ -1095,11 +1106,14 @@ def test_advertise_ready_response_completes_zmq_msgpack_handshake(monkeypatch, r
             assert reg_identity == identity
             assert registration["max_model_len"] == 4096
             assert registration["data_parallel_size"] == 4
-            assert registration["sglang_managed"] == {
+            expected_reg = {
                 "version": 1,
                 "role": role,
                 "layout": plugin.native.LAYOUT,
             }
+            if plugin.native.supports_compact_layout():
+                expected_reg["layouts"] = [plugin.native.LAYOUT, plugin.native.LAYOUT_COMPACT]
+            assert registration["sglang_managed"] == expected_reg
 
             thread.join(timeout=10)
             assert not thread.is_alive(), "connect_msgpack_engine thread hung"
@@ -1661,6 +1675,8 @@ def test_compact_prepared_input_ids_and_derived_padding_without_torch(monkeypatc
         native.extract_unpadded_ids(
             SimpleNamespace(unpadded_ids=sample_ids, unpadded_ids_le=valid_le)
         )
+    with pytest.raises(ValueError, match="carries no unpadded ids"):
+        native.extract_unpadded_ids(SimpleNamespace(unpadded_ids=[]))
     with pytest.raises(ValueError, match="invalid managed unpadded_ids_le byte length"):
         native.extract_unpadded_ids(
             SimpleNamespace(unpadded_ids=[], unpadded_ids_le=valid_le + b"\x00")
@@ -1668,6 +1684,8 @@ def test_compact_prepared_input_ids_and_derived_padding_without_torch(monkeypatc
     monkeypatch.setattr(native, "MAX_TOKENS", 4)
     with pytest.raises(ValueError, match="exceeds token bound"):
         native.extract_unpadded_ids(SimpleNamespace(unpadded_ids=[], unpadded_ids_le=valid_le))
+    with pytest.raises(ValueError, match="exceeds token bound"):
+        native.extract_unpadded_ids(SimpleNamespace(unpadded_ids=sample_ids))
     monkeypatch.setattr(native, "MAX_TOKENS", 1_048_576)
 
     # _padding_sequence, _derive_padded_ids_from_manifest, and _matches_derived_padded_ids.
@@ -1733,6 +1751,14 @@ def test_compact_prepared_input_ids_and_derived_padding_without_torch(monkeypatc
             kw.setdefault("images", _Repeated(_ProtoMsg))
             super().__init__(**kw)
 
+        def ByteSize(self):
+            return (
+                len(self.unpadded_ids) * 4
+                + len(self.padded_ids) * 4
+                + len(self.unpadded_ids_le)
+                + len(self.mrope_runs_le)
+            )
+
     class _LegacyManifest(_CompactManifest):
         DESCRIPTOR = SimpleNamespace(fields_by_name={"unpadded_ids", "padded_ids"})
 
@@ -1762,12 +1788,17 @@ def test_compact_prepared_input_ids_and_derived_padding_without_torch(monkeypatc
     assert native._supports_compact_proto(pb_legacy) is False
     assert native._supports_compact_proto(SimpleNamespace(PreparedDecodeInput=object)) is False
 
-    binding = SimpleNamespace(prefill_rid="p-compact")
+    binding_v2 = SimpleNamespace(prefill_rid="p-compact", layout_contract=native.LAYOUT_COMPACT)
+    binding_v1 = SimpleNamespace(prefill_rid="p-compact", layout_contract=native.LAYOUT)
+    # Multi-offset video item with two odd-length spans and cycling pad_values=[700, 701].
+    multi_unpadded = [1, 151655, 151655, 151655, 9, 151655, 151655, 151655, 2]
+    multi_padded = [1, 700, 701, 700, 9, 700, 701, 700, 2]
+    _, multi_le = native._pack_u32_le(multi_unpadded)
     item = SimpleNamespace(
-        modality=_FakeModality.IMAGE,
+        modality=_FakeModality.VIDEO,
         identity=b"\x02" * 32,
         pad_values=[700, 701],
-        offsets=[(1, 3)],
+        offsets=[(1, 3), (5, 7)],
         format=SimpleNamespace(value=1),
         hash=77,
         model_specific_data={},
@@ -1777,7 +1808,7 @@ def test_compact_prepared_input_ids_and_derived_padding_without_torch(monkeypatc
         im_token_id=151655,
         im_start_id=None,
         im_end_id=None,
-        video_token_id=None,
+        video_token_id=151656,
         mrope_positions=None,
         mrope_position_delta=None,
         token_type_ids=None,
@@ -1785,44 +1816,79 @@ def test_compact_prepared_input_ids_and_derived_padding_without_torch(monkeypatc
     req = SimpleNamespace(
         rid="p-compact",
         to_finish=None,
-        origin_input_ids_unpadded=sample_ids,
-        origin_input_ids=[1, 700, 701, 700, 2],
+        origin_input_ids_unpadded=multi_unpadded,
+        origin_input_ids=multi_padded,
         multimodal_inputs=mm,
     )
 
     monkeypatch.setattr(native, "_proto", lambda: pb_compact)
-    compact = native.export_layout(req, binding, require_mrope=False)
+    # Negotiated v2 emits compact fields and reconstructs multi-offset cycling pad_values exactly.
+    compact = native.export_layout(req, binding_v2, require_mrope=False)
     assert compact.unpadded_ids == []
     assert compact.padded_ids == []
     assert compact.derive_padded_ids is True
-    assert compact.unpadded_ids_le == valid_le
+    assert compact.unpadded_ids_le == multi_le
     restored = native.decode_input(compact, require_mrope=False)
-    assert restored.input_ids == sample_ids
-    assert restored.padded_input_ids == [1, 700, 701, 700, 2]
+    assert restored.input_ids == multi_unpadded
+    assert restored.padded_input_ids == multi_padded
 
-    # Non-derivable padded_ids falls back to explicit padded_ids even under compact schema.
-    req_custom_pad = SimpleNamespace(**{**req.__dict__, "origin_input_ids": [9, 700, 701, 700, 2]})
-    fallback = native.export_layout(req_custom_pad, binding, require_mrope=False)
+    # An in-span pad mismatch triggers explicit padded_ids fallback under v2 and decodes identically.
+    in_span_custom = [1, 700, 999, 700, 9, 700, 701, 700, 2]
+    req_in_span = SimpleNamespace(**{**req.__dict__, "origin_input_ids": in_span_custom})
+    fallback = native.export_layout(req_in_span, binding_v2, require_mrope=False)
     assert fallback.derive_padded_ids is False
-    assert fallback.padded_ids == [9, 700, 701, 700, 2]
-    assert native.decode_input(fallback, require_mrope=False).padded_input_ids == [
-        9,
-        700,
-        701,
-        700,
-        2,
-    ]
+    assert fallback.padded_ids == in_span_custom
+    assert native.decode_input(fallback, require_mrope=False).padded_input_ids == in_span_custom
 
-    # Legacy schema emits repeated unpadded_ids and padded_ids.
+    # Mixed-version pair (v1 binding on compact-capable worker) emits legacy-only fields.
+    v1_out = native.export_layout(req, binding_v1, require_mrope=False)
+    assert v1_out.unpadded_ids == multi_unpadded
+    assert v1_out.padded_ids == multi_padded
+    assert v1_out.unpadded_ids_le == b""
+    assert v1_out.derive_padded_ids is False
+    assert native.decode_input(v1_out, require_mrope=False).padded_input_ids == multi_padded
+
+    # v2 binding fails closed if local smg-grpc-proto lacks compact fields.
     monkeypatch.setattr(native, "_proto", lambda: pb_legacy)
-    legacy = native.export_layout(req, binding, require_mrope=False)
-    assert legacy.unpadded_ids == sample_ids
-    assert legacy.padded_ids == [1, 700, 701, 700, 2]
-    assert legacy.unpadded_ids_le == b""
-    assert legacy.derive_padded_ids is False
+    with pytest.raises(ValueError, match="requires updated smg-grpc-proto"):
+        native.export_layout(req, binding_v2, require_mrope=False)
+    # v1 binding continues to work on legacy smg-grpc-proto.
+    legacy = native.export_layout(req, binding_v1, require_mrope=False)
+    assert legacy.unpadded_ids == multi_unpadded
+    assert legacy.padded_ids == multi_padded
 
-    # decode_input rejects ambiguous padded_ids, ambiguous M-RoPE, and missing mrope_delta.
-    ambig_pad = _CompactManifest(**{**compact.__dict__, "padded_ids": [1, 700, 701, 700, 2]})
+    # Over-limit ByteSize fails fast inside export_layout instead of timing out at P.
+    monkeypatch.setattr(native, "_proto", lambda: pb_compact)
+    monkeypatch.setattr(native, "MAX_MANIFEST_BYTES", 8)
+    with pytest.raises(ValueError, match="exceeds byte limit"):
+        native.export_layout(req, binding_v2, require_mrope=False)
+    monkeypatch.setattr(native, "MAX_MANIFEST_BYTES", 32 * 1024 * 1024)
+
+    # decode_input refuses compact fields under a v1 binding, empty/stale-schema manifests,
+    # ambiguous padded_ids, ambiguous M-RoPE, and missing mrope_delta.
+    compact_on_v1 = _CompactManifest(**{**compact.__dict__, "binding": binding_v1})
+    with pytest.raises(ValueError, match="require layout contract v2"):
+        native.decode_input(compact_on_v1, require_mrope=False)
+
+    stale_empty = SimpleNamespace(
+        binding=binding_v2,
+        unpadded_ids=[],
+        padded_ids=[],
+        images=[],
+        image_token_id=151655,
+        image_start_id=0,
+        image_end_id=0,
+        video_token_id=0,
+        HasField=lambda _name: False,
+    )
+    with pytest.raises(ValueError, match="carries no unpadded ids"):
+        native.decode_input(stale_empty, require_mrope=False)
+
+    missing_padded = _CompactManifest(**{**compact.__dict__, "derive_padded_ids": False})
+    with pytest.raises(ValueError, match="incomplete managed media layout"):
+        native.decode_input(missing_padded, require_mrope=False)
+
+    ambig_pad = _CompactManifest(**{**compact.__dict__, "padded_ids": multi_padded})
     with pytest.raises(ValueError, match="ambiguous managed padded_ids"):
         native.decode_input(ambig_pad, require_mrope=False)
 
@@ -1895,33 +1961,174 @@ def test_prepare_request_reads_compact_unpadded_ids_le(monkeypatch):
     assert list(req_arr.input_ids) == expected_ids
 
 
-def test_compact_mrope_rle_roundtrip_threshold_and_validation():
-    """Piecewise-affine M-RoPE runs round-trip exactly and enforce shape/overflow bounds."""
+def test_compact_mrope_rle_roundtrip_threshold_and_validation(monkeypatch):
+    """Piecewise-affine M-RoPE runs fold singletons, compare exact dense bytes, and enforce bounds."""
     from array import array
 
     torch = pytest.importorskip("torch")
     from smg_grpc_servicer.sglang import prepared_input as native
 
-    # Text (16 tokens) + 2x4 image grid (8 tokens) + text (16 tokens) = 40 tokens.
+    # Small 40-token prompt: dense varints are 120 B < 4 folded runs (224 B), so gate picks dense,
+    # while force=True proves transition singletons fold into 4 runs ([16, 4, 4, 16]) instead of 6.
     text1 = torch.arange(16, dtype=torch.int64).unsqueeze(0).expand(3, 16)
     img_t = torch.full((1, 8), 16, dtype=torch.int64)
     img_h = torch.tensor([[16, 16, 16, 16, 17, 17, 17, 17]], dtype=torch.int64)
     img_w = torch.tensor([[16, 17, 18, 19, 16, 17, 18, 19]], dtype=torch.int64)
     img = torch.cat((img_t, img_h, img_w), dim=0)
     text2 = (torch.arange(16, dtype=torch.int64) + 20).unsqueeze(0).expand(3, 16)
-    positions = torch.cat((text1, img, text2), dim=1).contiguous()
+    small_positions = torch.cat((text1, img, text2), dim=1).contiguous()
+    assert native._encode_mrope_runs(small_positions, 40) is None
+    folded_small = native._encode_mrope_runs(small_positions, 40, force=True)
+    assert folded_small is not None
+    assert len(folded_small) == 4 * native._MROPE_RUN_BYTES
+    assert torch.equal(native._decode_mrope_runs(folded_small, 40), small_positions)
 
-    runs_le = native._encode_mrope_runs(positions, 40)
+    # Larger prompt (128 text + 2x4 image + 128 text = 264 tokens): 4 folded runs (224 B) << dense.
+    long1 = torch.arange(128, dtype=torch.int64).unsqueeze(0).expand(3, 128)
+    long_img = torch.cat(
+        (
+            torch.full((1, 8), 128, dtype=torch.int64),
+            torch.tensor([[128, 128, 128, 128, 129, 129, 129, 129]], dtype=torch.int64),
+            torch.tensor([[128, 129, 130, 131, 128, 129, 130, 131]], dtype=torch.int64),
+        ),
+        dim=0,
+    )
+    long2 = (torch.arange(128, dtype=torch.int64) + 132).unsqueeze(0).expand(3, 128)
+    positions = torch.cat((long1, long_img, long2), dim=1).contiguous()
+
+    runs_le = native._encode_mrope_runs(positions, 264)
     assert runs_le is not None
-    assert len(runs_le) % native._MROPE_RUN_BYTES == 0
-    assert (len(runs_le) // native._MROPE_RUN_BYTES) * 7 < 40 * 3
-    restored = native._decode_mrope_runs(runs_le, 40)
+    assert len(runs_le) == 4 * native._MROPE_RUN_BYTES
+    restored = native._decode_mrope_runs(runs_le, 264)
     assert restored.dtype == torch.int64
     assert torch.equal(restored, positions)
 
+    # Narrow 5-column grid (64x5 = 320 tokens, 64 runs = 3584 B > dense varint ~1920 B) picks dense.
+    rows_5 = []
+    for row in range(64):
+        rows_5.append(
+            torch.tensor(
+                [
+                    [10] * 5,
+                    [row] * 5,
+                    [0, 1, 2, 3, 4],
+                ],
+                dtype=torch.int64,
+            )
+        )
+    narrow_grid = torch.cat(rows_5, dim=1).contiguous()
+    assert native._encode_mrope_runs(narrow_grid, 320) is None
+
+    # End-to-end export_layout emits mrope_runs_le (not mrope_positions) under v2 for long prompt.
+    class _ProtoMsg:
+        def __init__(self, **kw):
+            for k, v in kw.items():
+                setattr(self, k, v)
+
+        def CopyFrom(self, other):
+            for k, v in other.__dict__.items():
+                setattr(self, k, v)
+
+        def HasField(self, name):
+            return getattr(self, name, None) is not None
+
+    class _Repeated(list):
+        def add(self, **kw):
+            item = _ProtoMsg(**kw)
+            self.append(item)
+            return item
+
+    class _TorchManifest(_ProtoMsg):
+        DESCRIPTOR = SimpleNamespace(
+            fields_by_name={"unpadded_ids_le", "derive_padded_ids", "mrope_runs_le"}
+        )
+
+        def __init__(self, **kw):
+            kw.setdefault("unpadded_ids", [])
+            kw.setdefault("padded_ids", [])
+            kw.setdefault("unpadded_ids_le", b"")
+            kw.setdefault("derive_padded_ids", False)
+            kw.setdefault("mrope_runs_le", b"")
+            kw.setdefault("mrope_positions", None)
+            kw.setdefault("mrope_delta", _ProtoMsg())
+            kw.setdefault("token_types", None)
+            kw.setdefault("images", _Repeated())
+            super().__init__(**kw)
+
+        def ByteSize(self):
+            dense = (
+                len(self.mrope_positions.values)
+                if getattr(self.mrope_positions, "values", None)
+                else 0
+            )
+            return len(self.unpadded_ids_le) + len(self.mrope_runs_le) + dense
+
+    monkeypatch.setattr(
+        native,
+        "_proto",
+        lambda: SimpleNamespace(
+            PreparedDecodeInput=_TorchManifest, IntegerArray=_ProtoMsg, Offset=_ProtoMsg
+        ),
+    )
+    unpadded_264 = [1] * 128 + [151655] * 8 + [2] * 128
+    padded_264 = [1] * 128 + [700] * 8 + [2] * 128
+    req_264 = SimpleNamespace(
+        rid="p-rle",
+        to_finish=None,
+        origin_input_ids_unpadded=unpadded_264,
+        origin_input_ids=padded_264,
+        multimodal_inputs=SimpleNamespace(
+            mm_items=[
+                SimpleNamespace(
+                    modality=SimpleNamespace(name="IMAGE"),
+                    identity=b"\x03" * 32,
+                    pad_values=[700],
+                    offsets=[(128, 135)],
+                    format=SimpleNamespace(value=1),
+                    hash=88,
+                    model_specific_data={},
+                )
+            ],
+            im_token_id=151655,
+            im_start_id=None,
+            im_end_id=None,
+            video_token_id=None,
+            mrope_positions=positions,
+            mrope_position_delta=torch.tensor([-4], dtype=torch.int64),
+            token_type_ids=None,
+        ),
+    )
+    exported = native.export_layout(
+        req_264,
+        SimpleNamespace(prefill_rid="p-rle", layout_contract=native.LAYOUT_COMPACT),
+        require_mrope=True,
+    )
+    assert exported.mrope_runs_le == runs_le
+    assert not exported.HasField("mrope_positions")
+
+    # If RLE ever pushes ByteSize() past MAX_MANIFEST_BYTES while dense fits, export retries dense.
+    monkeypatch.setattr(native, "_encode_mrope_runs", lambda *_a, **_kw: b"\x00" * 4096)
+    monkeypatch.setattr(native, "MAX_MANIFEST_BYTES", 2048)
+    _TorchManifest_orig = _TorchManifest.__init__
+
+    def _init_with_pos(self, **kw):
+        _TorchManifest_orig(self, **kw)
+        self.mrope_positions = _ProtoMsg()
+
+    monkeypatch.setattr(_TorchManifest, "__init__", _init_with_pos)
+    retried = native.export_layout(
+        req_264,
+        SimpleNamespace(prefill_rid="p-rle", layout_contract=native.LAYOUT_COMPACT),
+        require_mrope=True,
+    )
+    assert retried.mrope_runs_le == b""
+    assert len(retried.mrope_positions.values) == 3 * 264
+    monkeypatch.setattr(native, "MAX_MANIFEST_BYTES", 32 * 1024 * 1024)
+    monkeypatch.undo()
+
     # Short 1- and 2-token sequences fall back unless forced, and round-trip when forced.
     for seq_len in (1, 2):
-        small = positions[:, :seq_len].contiguous()
+        small = small_positions[:, :seq_len].contiguous()
         assert native._encode_mrope_runs(small, seq_len) is None
         forced = native._encode_mrope_runs(small, seq_len, force=True)
         assert forced is not None
@@ -1938,7 +2145,7 @@ def test_compact_mrope_rle_roundtrip_threshold_and_validation():
     )
     assert native._encode_mrope_runs(noisy, 8) is None
 
-    # Invalid run bytes, run counts, non-positive lengths, and int64 wraparound lengths fail closed.
+    # Invalid run bytes, run counts, non-positive lengths, int64 wraparound lengths, and endpoint overflow fail closed.
     with pytest.raises(ValueError, match="invalid native M-RoPE run bytes"):
         native._decode_mrope_runs(b"\x00" * 55, 4)
 
@@ -1954,7 +2161,8 @@ def test_compact_mrope_rle_roundtrip_threshold_and_validation():
         native._decode_mrope_runs(_pack_runs([0, 0, 0, 0, 0, 0, 0]), 4)
     with pytest.raises(ValueError, match="invalid native position shape"):
         native._decode_mrope_runs(_pack_runs([3, 0, 0, 0, 1, 1, 1]), 4)
-    # Guard against signed int64 wraparound sum == seq_len.
     wrap = 1 << 62
     with pytest.raises(ValueError, match="invalid native position shape"):
         native._decode_mrope_runs(_pack_runs([wrap, 0, 0, 0, 0, 0, 0], [wrap, 0, 0, 0, 0, 0, 0]), 4)
+    with pytest.raises(ValueError, match="position overflow"):
+        native._decode_mrope_runs(_pack_runs([4, (1 << 63) - 2, 0, 0, 2, 0, 0]), 4)

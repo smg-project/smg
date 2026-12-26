@@ -743,11 +743,27 @@ fn prepared(role: Option<Role>, req: &sg::GenerateRequest) -> Result<Prepared, S
                 .unwrap_or_default();
             let media = usize::try_from(control.image_count.saturating_add(control.video_count))
                 .unwrap_or(usize::MAX);
-            let layout = epd::PreparedDecodeInput {
-                version: control.version,
-                binding: control.binding,
-                unpadded_ids,
-                ..Default::default()
+            let compact = control.binding.as_ref().is_some_and(|binding| {
+                binding.layout_contract == smg_grpc_client::sglang_managed::LAYOUT_COMPACT
+            });
+            let layout = if compact {
+                epd::PreparedDecodeInput {
+                    version: control.version,
+                    binding: control.binding,
+                    unpadded_ids_le: unpadded_ids
+                        .iter()
+                        .flat_map(|id| id.to_le_bytes())
+                        .collect(),
+                    derive_padded_ids: true,
+                    ..Default::default()
+                }
+            } else {
+                epd::PreparedDecodeInput {
+                    version: control.version,
+                    binding: control.binding,
+                    unpadded_ids,
+                    ..Default::default()
+                }
             };
             Ok(Prepared::Export(layout.encode_to_vec(), media))
         }
@@ -779,6 +795,18 @@ fn prepared(role: Option<Role>, req: &sg::GenerateRequest) -> Result<Prepared, S
                 return Err(Status::invalid_argument(
                     "mock-worker: the prepared layout carries another version or binding than \
                      its control",
+                ));
+            }
+            let allow_compact = control.binding.as_ref().is_some_and(|binding| {
+                binding.layout_contract == smg_grpc_client::sglang_managed::LAYOUT_COMPACT
+            });
+            if !allow_compact
+                && (!layout.unpadded_ids_le.is_empty()
+                    || layout.derive_padded_ids
+                    || !layout.mrope_runs_le.is_empty())
+            {
+                return Err(Status::invalid_argument(
+                    "mock-worker: compact prepared layout requires layout contract v2",
                 ));
             }
             if !layout.unpadded_ids.is_empty() && !layout.unpadded_ids_le.is_empty() {
@@ -2912,7 +2940,7 @@ mod tests {
                     port: 8998,
                     room: 1,
                 }),
-                layout_contract: "sglang_native_manifest_v1".into(),
+                layout_contract: smg_grpc_client::sglang_managed::LAYOUT_COMPACT.into(),
                 processor_contract: "smg-image-grid-v1".into(),
                 model_revision: "rev".into(),
             }),
@@ -2920,9 +2948,9 @@ mod tests {
         };
         let ids = [11u32, 151_655, 22];
         let compact_bytes: Vec<u8> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
-        let make_req = |layout: epd::PreparedDecodeInput| {
+        let make_req = |control: &epd::PrefillStart, layout: epd::PreparedDecodeInput| {
             let mut req = disaggregated(request("compact-d", &[], false), 8996);
-            req.prepared_control = start.encode_to_vec();
+            req.prepared_control = control.encode_to_vec();
             req.prepared_input = layout.encode_to_vec();
             req
         };
@@ -2934,7 +2962,20 @@ mod tests {
             derive_padded_ids: true,
             ..Default::default()
         };
-        assert_eq!(recorded_prompt(make_req(compact)), ids);
+        assert_eq!(recorded_prompt(make_req(&start, compact.clone())), ids);
+
+        // Legacy v1 control rejects compact fields cleanly.
+        let mut legacy_start = start.clone();
+        legacy_start.binding.as_mut().unwrap().layout_contract = LAYOUT.into();
+        let mut compact_on_v1 = compact;
+        compact_on_v1.binding = legacy_start.binding.clone();
+        assert_eq!(
+            prepared(Some(Role::Decode), &make_req(&legacy_start, compact_on_v1))
+                .err()
+                .expect("v1 control must reject compact layout")
+                .code(),
+            Code::InvalidArgument
+        );
 
         let ambiguous = epd::PreparedDecodeInput {
             version: VERSION,
@@ -2944,7 +2985,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            prepared(Some(Role::Decode), &make_req(ambiguous))
+            prepared(Some(Role::Decode), &make_req(&start, ambiguous))
                 .err()
                 .expect("ambiguous layout must fail")
                 .code(),
@@ -2960,7 +3001,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            prepared(Some(Role::Decode), &make_req(unaligned))
+            prepared(Some(Role::Decode), &make_req(&start, unaligned))
                 .err()
                 .expect("unaligned unpadded_ids_le must fail")
                 .code(),

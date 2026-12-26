@@ -4535,6 +4535,7 @@ async fn managed_harness(role: &str) -> Harness {
         version: 1,
         role: managed.capabilities.role.clone(),
         layout: LAYOUT.into(),
+        layouts: Vec::new(),
     });
     let server =
         SglangServicerServer::start_managed(config(dir.path(), &handshake, model_info()), managed)
@@ -4602,6 +4603,57 @@ fn prepared_native_labels_follow_the_engine_capability() {
                 .message()
                 .contains("does not support media routing labels"));
         }
+    }
+}
+
+#[tokio::test]
+async fn prepared_server_info_advertises_compact_layouts_only_when_engine_declares_v2() {
+    use engine_zmq_client::protocol::handshake::ManagedSglangHandshake;
+    use smg_grpc_client::sglang_managed::{proto, LAYOUT, LAYOUT_COMPACT};
+
+    for advertise_v2 in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let handshake = handshake_address(dir.path());
+        let managed = managed_test_config("decode");
+        let mut ready = sglang_ready_response();
+        ready.sglang_managed = Some(ManagedSglangHandshake {
+            version: 1,
+            role: "decode".into(),
+            layout: LAYOUT.into(),
+            layouts: if advertise_v2 {
+                vec![LAYOUT.into(), LAYOUT_COMPACT.into()]
+            } else {
+                Vec::new()
+            },
+        });
+        let server = SglangServicerServer::start_managed(
+            config(dir.path(), &handshake, model_info()),
+            managed,
+        )
+        .unwrap();
+        let _engine = connect_to_frontend(&handshake, EngineId::from_engine_index(0), ready)
+            .await
+            .unwrap();
+        wait_until(|| server.engine_ready()).await;
+        let mut client = SglangSchedulerClient::new(grpc_channel(server.address()).await);
+        let info = client
+            .get_server_info(sg::GetServerInfoRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        let fields = info.server_args.unwrap().fields;
+        let raw_cap = match fields.get("sglang_prepared").and_then(|v| v.kind.as_ref()) {
+            Some(Kind::StringValue(s)) => s.as_str(),
+            other => panic!("expected sglang_prepared string label, got {other:?}"),
+        };
+        let cap: proto::Capabilities = serde_json::from_str(raw_cap).unwrap();
+        assert_eq!(cap.layout_contract, LAYOUT);
+        let expected_layouts: Vec<String> = if advertise_v2 {
+            vec![LAYOUT.into(), LAYOUT_COMPACT.into()]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(cap.supported_layouts, expected_layouts);
     }
 }
 
@@ -5885,6 +5937,7 @@ async fn managed_pd_admits_stand_in_bootstrap_warmup_while_holding_readiness() {
             version: 1,
             role: managed.capabilities.role.clone(),
             layout: LAYOUT.into(),
+            layouts: Vec::new(),
         });
         let mut model = model_info();
         model.server_args_json = format!(r#"{{"disaggregation_mode": "{role}"}}"#);

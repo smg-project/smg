@@ -17,6 +17,7 @@ message Capabilities {
   string receive_endpoint = 12;
   uint32 tp_size = 13;
   bool ready = 14;
+  repeated string supported_layouts = 15;
 }
 
 message Bootstrap {

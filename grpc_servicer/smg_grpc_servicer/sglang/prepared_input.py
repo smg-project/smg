@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import inspect
+import logging
 import sys
 from array import array
 
 LAYOUT = "sglang_native_manifest_v1"
+LAYOUT_COMPACT = "sglang_native_manifest_v2"
+SUPPORTED_LAYOUTS = (LAYOUT, LAYOUT_COMPACT)
 MAX_MANIFEST_BYTES = 32 * 1024 * 1024
 MAX_TOKENS = 1_048_576
 MAX_IMAGES = 1024
@@ -198,7 +201,7 @@ def _flatten_floats(raw):
 
 
 def _supports_compact_proto(pb) -> bool:
-    """Return True when the generated PreparedDecodeInput schema includes compact v1 fields."""
+    """Return True when the generated PreparedDecodeInput schema includes compact v2 fields."""
     desc = getattr(pb.PreparedDecodeInput, "DESCRIPTOR", None)
     fields = getattr(desc, "fields_by_name", None)
     return (
@@ -207,6 +210,14 @@ def _supports_compact_proto(pb) -> bool:
         and "derive_padded_ids" in fields
         and "mrope_runs_le" in fields
     )
+
+
+def supports_compact_layout() -> bool:
+    """Return True when installed ``smg-grpc-proto`` stubs support compact v2 manifests."""
+    try:
+        return _supports_compact_proto(_proto())
+    except Exception:
+        return False
 
 
 def _pack_u32_le(values) -> tuple[array, bytes]:
@@ -238,7 +249,12 @@ def extract_unpadded_ids(manifest) -> list[int]:
         if sys.byteorder != "little":
             arr.byteswap()
         return arr.tolist()
-    return list(manifest.unpadded_ids)
+    ids = list(manifest.unpadded_ids)
+    if not ids:
+        raise ValueError("managed manifest carries no unpadded ids")
+    if len(ids) > MAX_TOKENS:
+        raise ValueError("managed unpadded_ids exceeds token bound")
+    return ids
 
 
 def _padding_sequence(pad_values: list[int], length: int) -> list[int]:
@@ -287,6 +303,18 @@ def _matches_derived_padded_ids(arr_u32: array, raw_padded, item_spans) -> bool:
         return False
 
 
+def _dense_sint64_bytes(p, seq_len: int, lo: int, hi: int) -> int:
+    """Exact encoded payload byte length of ``p`` as packed protobuf ZigZag ``sint64`` values."""
+    # ZigZag z(x) = 2*x (x >= 0) or -2*x - 1 (x < 0); z(x) >= 2^(7k) iff x >= 2^(7k-1) or x < -2^(7k-1).
+    total = 3 * seq_len
+    for shift in (6, 13, 20, 27, 34, 41, 48, 55, 62):
+        bound = 1 << shift
+        if hi < bound and lo >= -bound:
+            break
+        total += int(((p >= bound) | (p < -bound)).sum().item())
+    return total
+
+
 def _encode_mrope_runs(value, seq_len: int, *, force: bool = False) -> bytes | None:
     """Compress a ``(3, seq_len)`` integer M-RoPE position tensor into piecewise-affine LE i64 runs."""
     import torch
@@ -295,14 +323,15 @@ def _encode_mrope_runs(value, seq_len: int, *, force: bool = False) -> bytes | N
         return None
     if not isinstance(value, torch.Tensor) or value.dtype not in (torch.int32, torch.int64):
         raise ValueError("native position metadata must be an integer tensor")
-    if (
-        seq_len <= 0
-        or value.ndim != 2
-        or tuple(value.shape) != (3, seq_len)
-        or seq_len > MAX_TOKENS
-    ):
+    if seq_len <= 0 or seq_len > MAX_TOKENS:
         raise ValueError("native integer metadata exceeds its bound")
+    if value.ndim != 2 or tuple(value.shape) != (3, seq_len):
+        if force:
+            raise ValueError("native position metadata shape must be (3, seq_len)")
+        return None
     p = value.detach().cpu().to(dtype=torch.int64)
+    lo = int(p.min().item())
+    hi = int(p.max().item())
     if seq_len == 1:
         if not force:
             return None
@@ -310,6 +339,11 @@ def _encode_mrope_runs(value, seq_len: int, *, force: bool = False) -> bytes | N
             [[1, int(p[0, 0]), int(p[1, 0]), int(p[2, 0]), 0, 0, 0]], dtype=torch.int64
         )
     else:
+        # Guard signed int64 subtraction overflow on extreme values by falling back to dense.
+        if lo < -(1 << 62) or hi >= (1 << 62):
+            if not force:
+                return None
+            raise ValueError("native M-RoPE position value exceeds affine diff range")
         diffs = p[:, 1:] - p[:, :-1]
         if seq_len == 2:
             starts_idx = torch.zeros(1, dtype=torch.int64)
@@ -317,13 +351,26 @@ def _encode_mrope_runs(value, seq_len: int, *, force: bool = False) -> bytes | N
             changed = (diffs[:, 1:] != diffs[:, :-1]).any(dim=0)
             breaks = torch.nonzero(changed, as_tuple=False).flatten() + 1
             starts_idx = torch.cat((torch.zeros(1, dtype=torch.int64), breaks))
-        num_runs = int(starts_idx.numel())
-        if not force and num_runs * 7 >= seq_len * 3:
-            return None
         ends_idx = torch.empty_like(starts_idx)
         ends_idx[:-1] = starts_idx[1:]
         ends_idx[-1] = seq_len
         lengths = ends_idx - starts_idx
+        # A break at k means diffs[k] != diffs[k-1], so token k still lies on the preceding run's
+        # affine line when that run has length >= 2; fold singleton transition runs into it.
+        if int(starts_idx.numel()) > 1:
+            fold = (lengths[1:] == 1) & (lengths[:-1] >= 2)
+            if bool(fold.any()):
+                keep = torch.ones(int(starts_idx.numel()), dtype=torch.bool)
+                keep[1:] = ~fold
+                starts_idx = starts_idx[keep]
+                ends_idx = torch.empty_like(starts_idx)
+                ends_idx[:-1] = starts_idx[1:]
+                ends_idx[-1] = seq_len
+                lengths = ends_idx - starts_idx
+        runs_bytes = int(starts_idx.numel()) * _MROPE_RUN_BYTES
+        if not force and runs_bytes >= 3 * seq_len:
+            if runs_bytes >= _dense_sint64_bytes(p, seq_len, lo, hi):
+                return None
         start_vals = p[:, starts_idx].T
         clamped = starts_idx.clamp(max=seq_len - 2)
         step_vals = diffs[:, clamped].T.clone()
@@ -354,13 +401,20 @@ def _decode_mrope_runs(raw_le: bytes, seq_len: int):
     arr.frombytes(raw_le)
     if sys.byteorder != "little":
         arr.byteswap()
+    min_i64 = -(1 << 63)
+    max_i64 = (1 << 63) - 1
+    for base in range(0, len(arr), 7):
+        run_len = arr[base]
+        if run_len <= 0 or run_len > seq_len:
+            raise ValueError("invalid native position shape")
+        last_step = run_len - 1
+        for axis in range(3):
+            end_pos = arr[base + 1 + axis] + arr[base + 4 + axis] * last_step
+            if end_pos < min_i64 or end_pos > max_i64:
+                raise ValueError("native M-RoPE run position overflow")
     runs = torch.tensor(arr, dtype=torch.int64).reshape(num_runs, 7)
     lengths = runs[:, 0]
-    if (
-        bool((lengths <= 0).any())
-        or bool((lengths > seq_len).any())
-        or int(lengths.sum().item()) != seq_len
-    ):
+    if int(lengths.sum().item()) != seq_len:
         raise ValueError("invalid native position shape")
     starts = runs[:, 1:4].T
     steps = runs[:, 4:7].T
@@ -390,7 +444,12 @@ def export_layout(req, binding, *, require_mrope=True):
         )
     if not 0 < len(mm.mm_items) <= MAX_IMAGES:
         raise ValueError("managed P media count exceeds capability")
-    compact = _supports_compact_proto(pb)
+    layout_contract = getattr(binding, "layout_contract", "")
+    if layout_contract and layout_contract not in SUPPORTED_LAYOUTS:
+        raise ValueError(f"unsupported managed layout contract: {layout_contract!r}")
+    compact = layout_contract == LAYOUT_COMPACT
+    if compact and not _supports_compact_proto(pb):
+        raise ValueError("compact managed layout requires updated smg-grpc-proto")
     legacy_ids = (
         {}
         if compact
@@ -453,8 +512,15 @@ def export_layout(req, binding, *, require_mrope=True):
         if _matches_derived_padded_ids(arr_u32, raw_padded, item_spans):
             output.derive_padded_ids = True
         else:
+            logging.getLogger(__name__).debug(
+                "managed P derived padded_ids mismatch rid=%s; falling back to explicit padded_ids",
+                req.rid,
+            )
             output.padded_ids.extend(raw_padded)
-    if require_mrope or mm.mrope_positions is not None or mm.mrope_position_delta is not None:
+    has_mrope = (
+        require_mrope or mm.mrope_positions is not None or mm.mrope_position_delta is not None
+    )
+    if has_mrope:
         runs_le = _encode_mrope_runs(mm.mrope_positions, seq_len) if compact else None
         if runs_le is not None:
             output.mrope_runs_le = runs_le
@@ -466,6 +532,13 @@ def export_layout(req, binding, *, require_mrope=True):
         token_types = getattr(req, "token_type_ids", None)
     if token_types is not None:
         output.token_types.CopyFrom(_integers(token_types, MAX_TOKENS))
+    byte_size_fn = getattr(output, "ByteSize", None)
+    if callable(byte_size_fn) and byte_size_fn() > MAX_MANIFEST_BYTES:
+        if has_mrope and getattr(output, "mrope_runs_le", b""):
+            output.mrope_runs_le = b""
+            output.mrope_positions.CopyFrom(_integers(mm.mrope_positions, MAX_TOKENS * 3))
+        if byte_size_fn() > MAX_MANIFEST_BYTES:
+            raise ValueError("managed P manifest exceeds byte limit")
     return output
 
 
@@ -530,6 +603,17 @@ def decode_input(manifest, *, require_mrope=True):
         if "video_token_id" in MultimodalProcessorOutput.__struct_fields__
         else {}
     )
+    binding = getattr(manifest, "binding", None)
+    layout_contract = getattr(binding, "layout_contract", "") if binding is not None else ""
+    if layout_contract:
+        if layout_contract not in SUPPORTED_LAYOUTS:
+            raise ValueError(f"unsupported managed layout contract: {layout_contract!r}")
+        if layout_contract == LAYOUT and (
+            getattr(manifest, "unpadded_ids_le", b"")
+            or getattr(manifest, "derive_padded_ids", False)
+            or getattr(manifest, "mrope_runs_le", b"")
+        ):
+            raise ValueError("compact managed manifest fields require layout contract v2")
     unpadded_ids = extract_unpadded_ids(manifest)
     if getattr(manifest, "derive_padded_ids", False):
         if getattr(manifest, "padded_ids", None):
@@ -537,6 +621,8 @@ def decode_input(manifest, *, require_mrope=True):
         padded_ids = _derive_padded_ids_from_manifest(unpadded_ids, manifest.images)
     else:
         padded_ids = list(manifest.padded_ids)
+        if len(padded_ids) != len(unpadded_ids):
+            raise ValueError("incomplete managed media layout")
     output = MultimodalProcessorOutput(
         mm_items=items,
         input_ids=unpadded_ids,

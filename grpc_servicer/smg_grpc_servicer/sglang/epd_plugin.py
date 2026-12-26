@@ -217,14 +217,14 @@ def advertise(result, scheduler):
     import msgspec
 
     native.verify_contract(scheduler)
-    return msgspec.structs.replace(
-        result,
-        sglang_managed={
-            "version": 1,
-            "role": os.environ[ROLE_ENV],
-            "layout": native.LAYOUT,
-        },
-    )
+    managed = {
+        "version": 1,
+        "role": os.environ[ROLE_ENV],
+        "layout": native.LAYOUT,
+    }
+    if native.supports_compact_layout():
+        managed["layouts"] = [native.LAYOUT, native.LAYOUT_COMPACT]
+    return msgspec.structs.replace(result, sglang_managed=managed)
 
 
 def initialized(result, scheduler, *args, **kwargs):

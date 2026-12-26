@@ -25,6 +25,13 @@ pub mod proto {
 pub const VERSION: u32 = prepared_input::VERSION;
 /// Layout contract identifier that managed encode, prefill and decode workers exchange.
 pub const LAYOUT: &str = prepared_input::LAYOUT;
+/// Compact layout contract identifier negotiated between prefill and decode workers.
+pub const LAYOUT_COMPACT: &str = prepared_input::LAYOUT_COMPACT;
+
+/// Whether `layout` names a supported managed SGLang EPD layout contract.
+pub fn is_supported_layout(layout: &str) -> bool {
+    prepared_input::is_supported_layout(layout)
+}
 
 /// Limits apply before allocation/submission and never enable new modalities.
 #[derive(Debug, Clone, Copy)]
@@ -216,11 +223,22 @@ fn partition_counts(num_items: usize, num_chunks: usize) -> Vec<usize> {
 impl PreparedAttempt<'_> {
     /// Image parts in encoder order, then video parts, each named
     /// `<prefill_rid>_local_part_<index>` with the part count: the order the receiver puts the
-    /// items back in.
+    /// items back in. Uses the default v1 [`LAYOUT`] contract.
     pub fn lay_on(
         self,
         generation: &mut GenerateRequest,
         media: impl IntoIterator<Item = PreparedMedia>,
+    ) -> Vec<PreparedPart> {
+        self.lay_on_with_layout(generation, media, LAYOUT)
+    }
+
+    /// Like [`Self::lay_on`], stamping `layout_contract` onto the generated [`proto::InputBinding`]
+    /// so prefill and decode negotiate compact layouts only when both sides advertise support.
+    pub fn lay_on_with_layout(
+        self,
+        generation: &mut GenerateRequest,
+        media: impl IntoIterator<Item = PreparedMedia>,
+        layout_contract: &str,
     ) -> Vec<PreparedPart> {
         let (mut image_urls, mut image_details, mut video_urls, mut video_details) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -362,7 +380,7 @@ impl PreparedAttempt<'_> {
                 }),
                 model_revision: self.model_revision,
                 processor_contract: self.processor_contract,
-                layout_contract: LAYOUT.into(),
+                layout_contract: layout_contract.to_owned(),
             }),
             encoder_receive_endpoint,
             image_count: total_images as u32,
@@ -389,7 +407,7 @@ pub fn validate_binding(binding: &proto::InputBinding) -> Result<(), Status> {
         || binding.prefill_rid.len() > 256
         || binding.decode_rid.is_empty()
         || binding.decode_rid.len() > 256
-        || binding.layout_contract != LAYOUT
+        || !is_supported_layout(&binding.layout_contract)
         || binding.processor_contract.is_empty()
         || binding.model_revision.is_empty()
         || bootstrap.host.is_empty()
@@ -558,6 +576,16 @@ pub fn validate_manifest(
     if manifest.version != VERSION || manifest.binding.as_ref() != Some(expected) {
         return Err(Status::invalid_argument(
             "managed manifest binding mismatch",
+        ));
+    }
+    let allow_compact = expected.layout_contract == LAYOUT_COMPACT;
+    if !allow_compact
+        && (!manifest.unpadded_ids_le.is_empty()
+            || manifest.derive_padded_ids
+            || !manifest.mrope_runs_le.is_empty())
+    {
+        return Err(Status::invalid_argument(
+            "compact managed manifest fields require layout contract v2",
         ));
     }
     if !manifest.unpadded_ids.is_empty() && !manifest.unpadded_ids_le.is_empty() {
@@ -794,6 +822,7 @@ mod tests {
             receive_endpoint,
             tp_size,
             ready,
+            supported_layouts,
         } = cap;
         *version == typed.version
             && *role == typed.role
@@ -809,6 +838,7 @@ mod tests {
             && *receive_endpoint == typed.receive_endpoint
             && *tp_size == typed.tp_size
             && *ready == typed.ready
+            && *supported_layouts == typed.supported_layouts
     }
 
     fn pair_rule(encoder: &Capabilities, worker: &Capabilities, role: &str) -> bool {
@@ -1554,7 +1584,8 @@ mod tests {
 
     #[test]
     fn compact_manifest_encoding_validates_and_rejects_malformed_variants() {
-        let binding = sample_binding();
+        let mut binding = sample_binding();
+        binding.layout_contract = LAYOUT_COMPACT.into();
         let limits = Limits::default();
         let pack_u32_le =
             |vals: &[u32]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
@@ -1573,6 +1604,22 @@ mod tests {
         compact.mrope_positions = None;
         compact.mrope_runs_le = pack_runs_le(&[[2, 0, 0, 0, 1, 1, 1], [2, 2, 2, 2, 0, 0, 1]]);
         assert!(validate_manifest(&compact, &binding, limits).is_ok());
+
+        // Legacy v1 binding refuses any compact field, preventing silent downgrade bugs.
+        let legacy_binding = sample_binding();
+        let mut compact_on_v1 = compact.clone();
+        compact_on_v1.binding = Some(legacy_binding.clone());
+        assert_eq!(
+            validate_manifest(&compact_on_v1, &legacy_binding, limits)
+                .unwrap_err()
+                .message(),
+            "compact managed manifest fields require layout contract v2"
+        );
+        // Legacy v1 manifest stays valid under both v1 and v2 bindings.
+        assert!(
+            validate_manifest(&sample_manifest(&legacy_binding), &legacy_binding, limits).is_ok()
+        );
+        assert!(validate_manifest(&sample_manifest(&binding), &binding, limits).is_ok());
 
         let mut copied = vec![999];
         copy_unpadded_ids_into(&compact, &mut copied);

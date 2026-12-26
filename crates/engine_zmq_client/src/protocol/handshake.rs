@@ -137,6 +137,15 @@ pub struct ManagedSglangHandshake {
     pub version: u32,
     pub role: String,
     pub layout: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layouts: Vec<String>,
+}
+
+impl ManagedSglangHandshake {
+    /// Whether this scheduler rank advertises support for `layout`.
+    pub fn supports_layout(&self, layout: &str) -> bool {
+        self.layout == layout || self.layouts.iter().any(|item| item == layout)
+    }
 }
 
 /// The request type an engine lists for the generate path (`add`).
@@ -420,5 +429,40 @@ mod tests {
                 decode_msgpack(&rmp_serde::to_vec_named(&value).unwrap()).unwrap();
             assert_eq!(decoded.multimodal_encoder_dtype.as_deref(), Some(dtype));
         }
+    }
+
+    #[test]
+    fn ready_response_defaults_missing_managed_layouts_and_preserves_compact() {
+        let legacy_json = serde_json::json!({
+            "max_model_len": 4096u64,
+            "num_gpu_blocks": 1000u64,
+            "block_size": 16u64,
+            "dp_stats_address": serde_json::Value::Null,
+            "dtype": "bfloat16",
+            "vllm_version": "sglang-0.5.23",
+            "world_size": 1u64,
+            "data_parallel_size": 1u64,
+            "sglang_managed": {
+                "version": 1u32,
+                "role": "decode",
+                "layout": "sglang_native_manifest_v1",
+            },
+        });
+        let legacy: EngineCoreReadyResponse =
+            decode_msgpack(&rmp_serde::to_vec_named(&legacy_json).unwrap()).unwrap();
+        let legacy_cap = legacy.sglang_managed.unwrap();
+        assert!(legacy_cap.layouts.is_empty());
+        assert!(legacy_cap.supports_layout("sglang_native_manifest_v1"));
+        assert!(!legacy_cap.supports_layout("sglang_native_manifest_v2"));
+
+        let mut compact_json = legacy_json;
+        compact_json["sglang_managed"]["layouts"] =
+            serde_json::json!(["sglang_native_manifest_v1", "sglang_native_manifest_v2"]);
+        let compact: EngineCoreReadyResponse =
+            decode_msgpack(&rmp_serde::to_vec_named(&compact_json).unwrap()).unwrap();
+        let compact_cap = compact.sglang_managed.unwrap();
+        assert!(compact_cap.supports_layout("sglang_native_manifest_v1"));
+        assert!(compact_cap.supports_layout("sglang_native_manifest_v2"));
+        assert!(!compact_cap.supports_layout("sglang_native_manifest_v99"));
     }
 }

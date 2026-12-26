@@ -237,6 +237,7 @@ pub(crate) struct ZmqConnectionMeta {
     request_timeout: OnceLock<Duration>,
     per_image: PerImageItems,
     ranks_take_dispatch_notices: bool,
+    ranks_support_compact_managed_layout: bool,
     tokenspeed: TokenSpeedHandshakes,
     tokenspeed_session_cache: OnceLock<SessionCache>,
     stop_id_caps: StopIdCaps,
@@ -418,7 +419,9 @@ impl ZmqEngineClient {
                 .sglang_managed
                 .as_ref()
                 .is_none_or(|cap| {
-                    cap.version != 1 || cap.role != role || cap.layout != binding.layout_contract
+                    cap.version != 1
+                        || cap.role != role
+                        || !cap.supports_layout(&binding.layout_contract)
                 })
         }) {
             return Err(tonic::Status::failed_precondition(
@@ -644,6 +647,16 @@ impl ZmqEngineClient {
             .engines
             .iter()
             .all(|engine| takes_dispatch_notices(&engine.ready_response));
+        let ranks_support_compact_managed_layout = !transport.engines.is_empty()
+            && transport.engines.iter().all(|engine| {
+                engine
+                    .ready_response
+                    .sglang_managed
+                    .as_ref()
+                    .is_some_and(|cap| {
+                        cap.supports_layout(smg_grpc_client::sglang_managed::LAYOUT_COMPACT)
+                    })
+            });
         let tokenspeed = match dialect {
             ZmqDialect::TokenSpeed => {
                 let handshakes = TokenSpeedHandshakes::declared(&transport.engines);
@@ -703,6 +716,7 @@ impl ZmqEngineClient {
                 request_timeout: OnceLock::new(),
                 per_image,
                 ranks_take_dispatch_notices,
+                ranks_support_compact_managed_layout,
                 tokenspeed,
                 tokenspeed_session_cache: OnceLock::new(),
                 stop_id_caps,
@@ -755,6 +769,11 @@ impl ZmqEngineClient {
     /// Set once: a later call changes nothing.
     pub fn set_request_timeout(&self, timeout: Duration) {
         let _ = self.meta.request_timeout.set(timeout);
+    }
+
+    /// Whether every connected scheduler rank advertised the compact v2 managed EPD layout.
+    pub fn ranks_support_compact_managed_layout(&self) -> bool {
+        self.meta.ranks_support_compact_managed_layout
     }
 
     pub fn note_engine_truncates_long_prompts(&self) {
@@ -2647,6 +2666,10 @@ mod tests {
             version: 1,
             role: "decode".into(),
             layout: smg_grpc_client::sglang_managed::LAYOUT.into(),
+            layouts: vec![
+                smg_grpc_client::sglang_managed::LAYOUT.into(),
+                smg_grpc_client::sglang_managed::LAYOUT_COMPACT.into(),
+            ],
         });
         let (client, engine, directory) =
             crate::test_support::connected_pair_declaring(RuntimeType::Sglang, ready).await;
@@ -2745,10 +2768,15 @@ mod tests {
     async fn managed_decode_unpacks_compact_unpadded_ids_le_onto_wire() {
         use engine_zmq_client::{
             codec::decode_msgpack,
-            protocol::sglang::request::{SglangRequestType, TokenizedGenerateReqInput},
+            protocol::{
+                handshake::ManagedSglangHandshake,
+                sglang::request::{SglangRequestType, TokenizedGenerateReqInput},
+            },
         };
 
-        let (client, mut engine, _directory, binding) = managed_decode_pair().await;
+        let (client, mut engine, _directory, mut binding) = managed_decode_pair().await;
+        assert!(client.ranks_support_compact_managed_layout());
+        binding.layout_contract = smg_grpc_client::sglang_managed::LAYOUT_COMPACT.into();
         let expected_ids = vec![101u32, 151_655, 151_655, 202];
         let compact_manifest = managed::PreparedDecodeInput {
             version: 1,
@@ -2774,6 +2802,32 @@ mod tests {
             wire.input_ids, expected_ids,
             "compact unpadded_ids_le must overwrite placeholder tokenized.input_ids"
         );
+
+        // Legacy plugin omitting layouts refuses v2 binding cleanly while accepting v1.
+        let mut legacy_ready = default_ready_response();
+        legacy_ready.sglang_managed = Some(ManagedSglangHandshake {
+            version: 1,
+            role: "decode".into(),
+            layout: smg_grpc_client::sglang_managed::LAYOUT.into(),
+            layouts: Vec::new(),
+        });
+        let (legacy_client, _legacy_engine, _legacy_dir) =
+            crate::test_support::connected_pair_declaring(RuntimeType::Sglang, legacy_ready).await;
+        assert!(!legacy_client.ranks_support_compact_managed_layout());
+        assert_eq!(
+            legacy_client
+                .generate_sglang_managed(
+                    managed_decode_request(),
+                    &binding,
+                    None,
+                    Some(&compact_manifest)
+                )
+                .await
+                .err()
+                .expect("legacy engine must reject v2 binding")
+                .code(),
+            Code::FailedPrecondition
+        );
     }
 
     #[tokio::test]
@@ -2791,6 +2845,7 @@ mod tests {
             version: 1,
             role: "prefill".into(),
             layout: smg_grpc_client::sglang_managed::LAYOUT.into(),
+            layouts: Vec::new(),
         });
         let (client, mut engine, _directory) =
             crate::test_support::connected_pair_declaring(RuntimeType::Sglang, ready).await;
@@ -2885,6 +2940,7 @@ mod tests {
             version: 1,
             role: "prefill".into(),
             layout: smg_grpc_client::sglang_managed::LAYOUT.into(),
+            layouts: Vec::new(),
         });
         let (client, rank0, rank1) = tokio::join!(
             ZmqEngineClient::connect(

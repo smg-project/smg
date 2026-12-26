@@ -141,7 +141,17 @@ pub(super) fn server_info(state: &State) -> sg::GetServerInfoResponse {
     let mut server_args = struct_from_json(&model.server_args_json);
     if let Some(config) = &state.managed_config {
         let managed_ready = state.prepared.get().is_some_and(|runtime| runtime.ready());
-        let capability = config.capabilities(managed_ready);
+        let mut capability = config.capabilities(managed_ready);
+        if state
+            .shared
+            .engine()
+            .is_ok_and(|client| client.ranks_support_compact_managed_layout())
+        {
+            capability.supported_layouts = vec![
+                smg_grpc_client::sglang_managed::LAYOUT.into(),
+                smg_grpc_client::sglang_managed::LAYOUT_COMPACT.into(),
+            ];
+        }
         for (key, value) in [
             (
                 "sglang_prepared",

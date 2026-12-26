@@ -1159,6 +1159,53 @@ mod prepared_input_plan {
     }
 
     #[test]
+    fn prepared_job_negotiates_compact_layout_only_when_both_prefill_and_decode_support_it() {
+        use prost::Message;
+        use smg_grpc_client::sglang_managed::{proto as epd, LAYOUT, LAYOUT_COMPACT};
+
+        for (p_compact, d_compact, expected_layout) in [
+            (false, false, LAYOUT),
+            (true, false, LAYOUT),
+            (false, true, LAYOUT),
+            (true, true, LAYOUT_COMPACT),
+        ] {
+            let registry = WorkerRegistry::new();
+            let ready = |role: &str, compact: bool| {
+                let worker = worker_with_contract(role, RuntimeType::Sglang, |cap| {
+                    cap.receive_endpoint = "10.0.0.9:5000".into();
+                    if compact {
+                        cap.supported_layouts = vec![LAYOUT.into(), LAYOUT_COMPACT.into()];
+                    }
+                });
+                let id = registry.register(Arc::clone(&worker)).unwrap();
+                registry.transition_status(&id, WorkerStatus::Ready);
+                worker
+            };
+            let enc = ready("encoder", false);
+            let workers = WorkerSelection::Disaggregated {
+                encode_assignments: Some(vec![EncodeWorkerAssignment {
+                    item_index: 0,
+                    worker: enc,
+                }]),
+                prefill: ready("prefill", p_compact),
+                decode: ready("decode", d_compact).into(),
+                runtime_type: RuntimeType::Sglang,
+            };
+
+            let mut request = base_gen_request();
+            prepared_over(&[(IMAGE, "https://example.test/img.png", None)])
+                .job(&mut request, &workers)
+                .expect("mixed and matched compact layouts must both negotiate cleanly");
+            let control = epd::PrefillStart::decode(request.prepared_control.as_slice()).unwrap();
+            assert_eq!(
+                control.binding.unwrap().layout_contract,
+                expected_layout,
+                "p_compact={p_compact}, d_compact={d_compact}"
+            );
+        }
+    }
+
+    #[test]
     fn build_writes_the_control_and_the_encode_parts_to_the_byte() {
         const A: &str = "https://example.test/a.png";
         const C: &str = "https://example.test/c.png";
