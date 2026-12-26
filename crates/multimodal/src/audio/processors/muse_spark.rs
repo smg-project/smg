@@ -988,8 +988,8 @@ mod tests {
             );
             assert_eq!(trim_shelf_if_quiet(), 0);
 
-            // Hostile config (`patch_sizes: [65536, 65536]` -> padded = 2^32 > u32::MAX on 64-bit)
-            // must not ask the shelf for an unrepresentable padded length.
+            // Hostile config (`samples_per_token > u32::MAX`) must bypass the shelf on an
+            // admissible 30 s clip and hit resize `capacity overflow` without allocating.
             #[cfg(target_pointer_width = "64")]
             {
                 let hostile = MuseSparkAudioProcessor::from_configs(
@@ -1008,20 +1008,46 @@ mod tests {
                     half.shelf_capacity_for_first_clip((1_usize << 31) + 1),
                     None
                 );
+
+                let overflow_cfg = MuseSparkAudioProcessor::from_configs(
+                    &json!({"audio_config": {"patch_sizes": [1_u64 << 31, 1_u64 << 30]}}),
+                    &PreProcessorConfig::default(),
+                )
+                .unwrap();
+                assert_eq!(overflow_cfg.shelf_capacity_for_first_clip(1), None);
                 let shelf_bait = vec![f32::from_bits(poison_bits); 720_000];
+                let bait_bytes = shelf_bait.capacity() * size_of::<f32>();
                 give_f32_to_shelf(shelf_bait);
                 let _ = take_f32_shelf_counts();
-                let bad_ratio = decoded(1_610, 161);
-                assert!(hostile
-                    .preprocess_decoded(std::slice::from_ref(&bad_ratio))
-                    .is_err());
+
+                let admissible_30s = decoded(480_000, 16_000);
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    overflow_cfg.preprocess_decoded(std::slice::from_ref(&admissible_30s))
+                }));
+                let panic_payload = outcome.expect_err(
+                    "admissible clip must pass kernel/resample checks and hit resize capacity overflow, not return early Err",
+                );
+                let panic_msg = panic_payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| panic_payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("");
+                assert!(
+                    panic_msg.contains("capacity overflow"),
+                    "expected resize capacity overflow after resampling, got panic: {panic_msg:?}"
+                );
                 assert_eq!(
                     take_f32_shelf_counts(),
                     (0, 0),
-                    "hostile samples_per_token must not touch shelf"
+                    "hostile samples_per_token must not take or touch the shelf"
                 );
-                let _ = trim_shelf_if_quiet();
-                let _ = trim_shelf_if_quiet();
+                assert_eq!(trim_shelf_if_quiet(), 0);
+                assert_eq!(
+                    trim_shelf_if_quiet(),
+                    bait_bytes,
+                    "planted shelf bait must remain untouched on the shelf"
+                );
+                assert_eq!(trim_shelf_if_quiet(), 0);
             }
         });
     }

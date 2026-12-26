@@ -7769,4 +7769,29 @@ mod tests {
         // orig_freq=3, strand=2 < 3, max_shift+width=8 <= 8; only len (23 == 24) fails.
         let _ = super::assert_strand_bounds((&strands, 8, 3), 10, (2, 1), 4);
     }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "caller peak must match samples")]
+    fn bandlimited_resample_exact_with_peak_panics_on_wrong_peak_in_debug() {
+        let _ = super::bandlimited_resample_exact_with_peak(
+            &[0.25, -0.5, 0.125, 0.0],
+            16_000,
+            24_000,
+            1.0,
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "caller peak must match samples")]
+    fn bandlimited_resample_exact_into_shelf_panics_on_wrong_peak_in_debug() {
+        let _ = super::bandlimited_resample_exact_into_shelf(
+            &[0.25, -0.5, 0.125, 0.0],
+            16_000,
+            24_000,
+            1.0,
+            |n| n,
+        );
+    }
 }
