@@ -50,6 +50,7 @@ pub(super) mod load_panics;
 pub(super) mod look;
 mod measure;
 mod own_ceiling;
+mod pub_latch;
 mod ranks;
 mod restate_panics;
 mod shared;
