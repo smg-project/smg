@@ -529,3 +529,26 @@ async fn stalled_page_subscriber_has_one_wait_budget_per_batch() {
     assert_eq!(sub.receiver.len(), 32);
     assert_eq!(deltas.receiver.try_recv().unwrap().0, "td:0");
 }
+
+#[tokio::test(start_paused = true)]
+async fn stalled_page_subscriber_cannot_block_each_frame_or_a_live_reader() {
+    let (kv, pages) = receiver_with_pages();
+    let mut stalled = pages.subscribe("");
+    deliver_batches(&kv, "r1", burst("tree:page:", 32)).await;
+    let mut live = pages.subscribe_with_sender("");
+    let start = tokio::time::Instant::now();
+    deliver_batches(&kv, "r1", burst("tree:page:", 15)).await;
+    assert!(start.elapsed() < STREAM_HEARTBEAT_INTERVAL * 2);
+    for i in 0..15 {
+        let (peer, key, _) = live.receiver.try_recv().unwrap();
+        assert_eq!(peer.as_deref(), Some("r1"));
+        assert_eq!(key, format!("tree:page:{i}"));
+    }
+
+    stalled.receiver.try_recv().unwrap();
+    deliver_batches(&kv, "r1", burst("tree:page:", 1)).await;
+    assert_eq!(stalled.receiver.len(), 32);
+    let start = tokio::time::Instant::now();
+    deliver_batches(&kv, "r1", burst("tree:page:", 1)).await;
+    assert!(start.elapsed() >= STREAM_HEARTBEAT_INTERVAL);
+}

@@ -4,13 +4,14 @@
 use std::{
     collections::{HashSet, VecDeque},
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
 };
 
 use bytes::Bytes;
 use dashmap::{mapref::entry::Entry as DashMapEntry, DashMap};
+use futures::FutureExt;
 use parking_lot::RwLock;
 use tokio::sync::mpsc;
 
@@ -67,7 +68,6 @@ type SubscriptionEvent = (String, Option<Vec<Bytes>>);
 /// A [`Subscription`] event prefixed with the optional sender name from [`PeerSubscription`].
 pub type PeerSubscriptionEvent = (Option<Arc<str>>, String, Option<Vec<Bytes>>);
 
-#[derive(Clone)]
 enum SubscriberTx {
     Plain(mpsc::Sender<SubscriptionEvent>),
     WithPeer(mpsc::Sender<PeerSubscriptionEvent>),
@@ -82,8 +82,13 @@ impl SubscriberTx {
     }
 }
 
+struct Subscriber {
+    tx: SubscriberTx,
+    page_stalled: AtomicBool,
+}
+
 struct SubscriberRegistry {
-    subscribers: DashMap<String, Vec<SubscriberTx>>,
+    subscribers: DashMap<String, Vec<Arc<Subscriber>>>,
 }
 
 impl SubscriberRegistry {
@@ -95,25 +100,28 @@ impl SubscriberRegistry {
 
     fn prune_closed(&self) {
         self.subscribers.retain(|_, senders| {
-            senders.retain(|tx| !tx.is_closed());
+            senders.retain(|s| !s.tx.is_closed());
             !senders.is_empty()
         });
     }
 
     fn register(&self, prefix: &str, tx: mpsc::Sender<SubscriptionEvent>) {
-        self.prune_closed();
-        self.subscribers
-            .entry(prefix.to_string())
-            .or_default()
-            .push(SubscriberTx::Plain(tx));
+        self.add(prefix, SubscriberTx::Plain(tx));
     }
 
     fn register_with_peer(&self, prefix: &str, tx: mpsc::Sender<PeerSubscriptionEvent>) {
+        self.add(prefix, SubscriberTx::WithPeer(tx));
+    }
+
+    fn add(&self, prefix: &str, tx: SubscriberTx) {
         self.prune_closed();
         self.subscribers
             .entry(prefix.to_string())
             .or_default()
-            .push(SubscriberTx::WithPeer(tx));
+            .push(Arc::new(Subscriber {
+                tx,
+                page_stalled: AtomicBool::new(false),
+            }));
     }
 
     fn notify(&self, key: &str, value: Option<Vec<Bytes>>) {
@@ -126,7 +134,8 @@ impl SubscriberRegistry {
             let prefix = entry.key();
             if key.starts_with(prefix.as_str()) {
                 let mut saw_closed = false;
-                for tx in entry.value() {
+                for subscriber in entry.value() {
+                    let tx = &subscriber.tx;
                     if tx.is_closed() {
                         saw_closed = true;
                         continue;
@@ -156,7 +165,7 @@ impl SubscriberRegistry {
         }
         for prefix in stale_prefixes {
             if let Some(mut entry) = self.subscribers.get_mut(&prefix) {
-                entry.retain(|tx| !tx.is_closed());
+                entry.retain(|s| !s.tx.is_closed());
             }
             self.subscribers
                 .remove_if(&prefix, |_, senders| senders.is_empty());
@@ -473,9 +482,9 @@ impl MeshKV {
             }
         }
         let mut saw_closed = false;
-        for tx in senders {
+        for subscriber in senders {
             let send = async {
-                match tx {
+                match &subscriber.tx {
                     SubscriberTx::Plain(tx) => tx
                         .reserve()
                         .await
@@ -489,10 +498,21 @@ impl MeshKV {
                     }),
                 }
             };
-            match tokio::time::timeout_at(deadline, send).await {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => saw_closed = true,
-                Err(_) => tracing::warn!("repair page subscriber timed out, dropping page"),
+            // A stalled subscriber must drain before it can delay another frame.
+            let result = if subscriber.page_stalled.load(Ordering::Relaxed) {
+                send.now_or_never()
+            } else {
+                tokio::time::timeout_at(deadline, send).await.ok()
+            };
+            match result {
+                Some(Ok(())) => subscriber.page_stalled.store(false, Ordering::Relaxed),
+                Some(Err(_)) => saw_closed = true,
+                None if !subscriber.page_stalled.swap(true, Ordering::Relaxed) => {
+                    tracing::warn!(
+                        "repair page subscriber timed out, dropping pages until it drains"
+                    );
+                }
+                None => {}
             }
         }
         if saw_closed {
