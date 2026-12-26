@@ -7872,9 +7872,9 @@ pub(crate) mod tests {
                             for (ch, pad_ch) in bf16_tables.iter().enumerate() {
                                 let plane = &tile[ch * ch_bytes..(ch + 1) * ch_bytes];
                                 assert!(
-                                plane.as_chunks::<2>().0.iter().all(|px| px == &pad_ch[0]),
-                                "{norm_name}/{label}: outside tile {tile_idx} ch {ch} must equal pad byte"
-                            );
+                                    plane.as_chunks::<2>().0.iter().all(|px| px == &pad_ch[0]),
+                                    "{norm_name}/{label}: tile {tile_idx} ch {ch} is not pad"
+                                );
                             }
                         }
                     }
