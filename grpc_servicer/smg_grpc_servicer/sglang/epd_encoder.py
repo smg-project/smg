@@ -606,6 +606,7 @@ class RustPreprocessorBridge:
         v41_token_counts = []
         pinned_embs = []
         pixel_item_indices = []
+        batch_rids = []
         has_cache_hit = False
         has_second_per_grid = None
         has_video_timestamps = None
@@ -614,6 +615,10 @@ class RustPreprocessorBridge:
         sg = None
 
         for request in requests:
+            if isinstance(request, dict):
+                batch_req_id = request.get("req_id")
+                if isinstance(batch_req_id, str) and batch_req_id:
+                    batch_rids.append(batch_req_id)
             art_v2 = _extract_artifact_v2(request)
             if art_v2 is not None:
                 kind = art_v2.get("kind")
@@ -883,13 +888,8 @@ class RustPreprocessorBridge:
         if v41_items and not has_cache_hit:
             mm_inputs = self._v41_output_cls(mm_inputs, mm_items=v41_items)
         result = EncoderPreprocessResult(mm_inputs=mm_inputs, grid_thw=grid, token_counts=counts)
-        batch_rids = tuple(
-            req["req_id"]
-            for req in requests
-            if isinstance(req, dict) and isinstance(req.get("req_id"), str) and req["req_id"]
-        )
         if batch_rids:
-            result._smg_batch_rids = batch_rids
+            result._smg_batch_rids = tuple(batch_rids)
         if all_keys_valid and len(all_keys) == len(counts):
             result._smg_item_keys = all_keys
         if has_cache_hit:
