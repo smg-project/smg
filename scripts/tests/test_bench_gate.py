@@ -447,6 +447,134 @@ def test_build_falls_back_to_the_checkout_sources_when_the_named_ones_do_not_bui
     )
 
 
+def test_build_restores_cargo_lock_after_sources_from_mutates_it(mod, repo, tmp_path, monkeypatch):
+    repo_dir, head, _, gate_file = repo
+    base = git(repo_dir, "rev-parse", "HEAD")
+    # Put Cargo.lock at different versions on base and head, matching a version-bump PR.
+    (repo_dir / "Cargo.lock").write_text("lock v1\n")
+    git(repo_dir, "add", "Cargo.lock")
+    git(repo_dir, "commit", "-q", "-m", "add base Cargo.lock")
+    base_with_lock = git(repo_dir, "rev-parse", "HEAD")
+
+    git(repo_dir, "checkout", "-q", "-b", "head-with-lock", head)
+    (repo_dir / "Cargo.lock").write_text("lock v2\n")
+    git(repo_dir, "add", "Cargo.lock")
+    git(repo_dir, "commit", "-q", "-m", "bump Cargo.lock")
+    head_with_lock = git(repo_dir, "rev-parse", "HEAD")
+
+    git(repo_dir, "checkout", "-q", "-b", "failing-with-lock", head_with_lock)
+    (repo_dir / "benches" / "a.rs").write_text("v2 FAIL\n")
+    git(repo_dir, "commit", "-q", "-am", "failing bench source")
+    failing_with_lock = git(repo_dir, "rev-parse", "HEAD")
+
+    git(repo_dir, "checkout", "-q", base_with_lock)
+
+    mutating_cargo = tmp_path / "mutating_cargo.py"
+    mutating_cargo.write_text(
+        """#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+lock = Path("Cargo.lock")
+log = Path("seen_locks.json")
+seen = json.loads(log.read_text()) if log.exists() else []
+seen.append(lock.read_text() if lock.exists() else None)
+log.write_text(json.dumps(seen))
+lock.write_text("lock rewritten by cargo\\n")
+a = Path("benches/a.rs")
+if a.exists() and "FAIL" in a.read_text():
+    sys.exit(1)
+Path("built").write_text("bin")
+message = {"reason": "compiler-artifact", "target": {"kind": ["bench"], "name": "t"}}
+message["executable"] = str(Path("built").resolve())
+print(json.dumps(message))
+"""
+    )
+    mutating_cargo.chmod(mutating_cargo.stat().st_mode | stat.S_IXUSR)
+
+    out = tmp_path / "bin" / "base"
+    # 1. Build succeeds after mutating Cargo.lock: restored cleanly so git checkout works.
+    rc = mod.main(
+        [
+            "build",
+            "--gates",
+            str(gate_file),
+            "--sources-from",
+            head_with_lock,
+            "--out",
+            str(out),
+            "--",
+            str(mutating_cargo),
+        ]
+    )
+    assert rc == 0
+    assert (repo_dir / "Cargo.lock").read_text() == "lock v1\n"
+    record = json.loads(mod.sources_record_path(out).read_text())
+    assert "Cargo.lock" not in record["files"]
+    git(repo_dir, "checkout", "-q", head_with_lock)
+    git(repo_dir, "checkout", "-q", base_with_lock)
+
+    # 2. Build with --sources-from fails after mutating Cargo.lock: restored before fallback.
+    (repo_dir / "seen_locks.json").unlink()
+    rc = mod.main(
+        [
+            "build",
+            "--gates",
+            str(gate_file),
+            "--sources-from",
+            failing_with_lock,
+            "--out",
+            str(out),
+            "--",
+            str(mutating_cargo),
+        ]
+    )
+    assert rc == 0
+    assert json.loads((repo_dir / "seen_locks.json").read_text()) == ["lock v1\n", "lock v1\n"]
+    assert (repo_dir / "Cargo.lock").read_text() == "lock v1\n"
+
+    # 3. Build raises an exception after mutating Cargo.lock: finally still restores it.
+    def crash_cargo(_cargo):
+        (repo_dir / "Cargo.lock").write_text("lock mutated before crash\n")
+        raise RuntimeError("boom")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(mod, "run_cargo", crash_cargo)
+        rc = mod.main(
+            [
+                "build",
+                "--gates",
+                str(gate_file),
+                "--sources-from",
+                head_with_lock,
+                "--out",
+                str(out),
+                "--",
+                str(mutating_cargo),
+            ]
+        )
+    assert rc == 2
+    assert (repo_dir / "Cargo.lock").read_text() == "lock v1\n"
+
+    # 4. Cargo.lock absent before build and created during build: removed on restore.
+    git(repo_dir, "checkout", "-q", base)
+    assert not (repo_dir / "Cargo.lock").exists()
+    rc = mod.main(
+        [
+            "build",
+            "--gates",
+            str(gate_file),
+            "--sources-from",
+            head,
+            "--out",
+            str(out),
+            "--",
+            str(mutating_cargo),
+        ]
+    )
+    assert rc == 0
+    assert not (repo_dir / "Cargo.lock").exists()
+
+
 # ---------------------------------------------------------------- run loop
 
 
