@@ -1,4 +1,5 @@
 mod bounds;
+mod omitted;
 mod shapes;
 
 use serde_json::{json, Value};
@@ -296,7 +297,12 @@ fn non_main_groups_are_forwarded_on_their_own_lane_and_remembered() {
     let counts = normalizer.counts();
     assert_eq!((counts.group_stores, counts.group_removals), (3, 1));
     assert_eq!((counts.forwarded_stored, counts.forwarded_removed), (6, 3));
-    assert_eq!(counts.dropped, [0; 9], "{:?}", counts.dropped);
+    assert_eq!(
+        counts.dropped,
+        [0; DropReason::COUNT],
+        "{:?}",
+        counts.dropped
+    );
 }
 
 #[test]
@@ -492,7 +498,7 @@ fn stores_and_removals_are_forwarded_one_for_one() {
         counts.duplicate_stores, 1,
         "only the exact resend; a re-store after removal is new"
     );
-    assert_eq!(counts.dropped, [0; 9]);
+    assert_eq!(counts.dropped, [0; DropReason::COUNT]);
 }
 
 #[test]
@@ -1010,7 +1016,12 @@ fn two_groups_with_identical_hashes_keep_their_lanes_apart() {
         ),
         (1, 0, 0)
     );
-    assert_eq!(counts.dropped, [0; 9], "{:?}", counts.dropped);
+    assert_eq!(
+        counts.dropped,
+        [0; DropReason::COUNT],
+        "{:?}",
+        counts.dropped
+    );
 }
 
 #[test]
@@ -1087,7 +1098,12 @@ fn a_window_only_rank_is_forwarded_until_a_main_group_appears() {
         (2, 1)
     );
     assert_eq!((counts.group_stores, counts.group_removals), (1, 3));
-    assert_eq!(counts.dropped, [0; 9], "{:?}", counts.dropped);
+    assert_eq!(
+        counts.dropped,
+        [0; DropReason::COUNT],
+        "{:?}",
+        counts.dropped
+    );
 }
 
 #[test]
@@ -2372,7 +2388,7 @@ fn advertised_window_eviction_preserves_live_main_namespace() {
     assert_eq!(state.copies(Some(0), KvCacheTier::Device, 1), 1);
     assert_eq!(state.copies(Some(0), KvCacheTier::Device, 2), 1);
     assert_eq!(state.entries(), 3);
-    assert_eq!(normalizer.counts().dropped, [0; 9]);
+    assert_eq!(normalizer.counts().dropped, [0; DropReason::COUNT]);
 }
 
 #[test]
@@ -2531,7 +2547,7 @@ fn backfilled_window_advertisement_routes_fallback_removal_to_main_lane() {
     assert_eq!(state.entries(), 2);
     assert_eq!(state.blocks(), 2);
     assert_eq!(snapshot_hashes(&state), vec![2, 3]);
-    assert_eq!(normalizer.counts().dropped, [0; 9]);
+    assert_eq!(normalizer.counts().dropped, [0; DropReason::COUNT]);
 
     let (hybrid, hybrid_norm) = normalize_all(vec![
         one(vec![
@@ -2554,7 +2570,7 @@ fn backfilled_window_advertisement_routes_fallback_removal_to_main_lane() {
     assert_eq!(hybrid_state.copies(Some(0), KvCacheTier::Device, 1), 0);
     assert_eq!(hybrid_state.copies(Some(0), KvCacheTier::Device, 100), 1);
     assert_eq!(snapshot_hashes(&hybrid_state), vec![2, 3, 100]);
-    assert_eq!(hybrid_norm.counts().dropped, [0; 9]);
+    assert_eq!(hybrid_norm.counts().dropped, [0; DropReason::COUNT]);
 
     let (mixed, _) = normalize_all(vec![
         one(vec![kindless_g2(&[1], &[1, 2, 3, 4])]),
@@ -3122,7 +3138,7 @@ fn counts_dropped_fixed_array_and_self_ref_scratch_reuse() {
         tail_aligned_stores: 29,
         group_stores: 30,
         group_removals: 31,
-        dropped: [0; 9],
+        dropped: [0; DropReason::COUNT],
     };
     let mut b = Counts {
         forwarded_stored: 3,
@@ -3137,19 +3153,9 @@ fn counts_dropped_fixed_array_and_self_ref_scratch_reuse() {
         tail_aligned_stores: 12,
         group_stores: 13,
         group_removals: 14,
-        dropped: [0; 9],
+        dropped: [0; DropReason::COUNT],
     };
-    let all = [
-        DropReason::UnknownType,
-        DropReason::UnsupportedOwnership,
-        DropReason::NonLocalLocality,
-        DropReason::UnknownMedium,
-        DropReason::NonMainAttentionGroup,
-        DropReason::UnalignedBlocks,
-        DropReason::SelfReferencingHashes,
-        DropReason::Placeholder,
-        DropReason::Malformed,
-    ];
+    let all = DropReason::ALL;
     for (idx, reason) in all.into_iter().enumerate() {
         a.dropped[reason as usize] = idx as u64 + 1;
         b.dropped[reason as usize] = 10;

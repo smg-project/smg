@@ -57,6 +57,8 @@ engine-zmq-client = { workspace = true, features = ["mock-engine"] }
 criterion = { version = "0.8", features = ["html_reports"] }
 # The normalized KV-event streams' round trip into the gateway's reference index.
 kv-index.workspace = true
+# End-to-end relay -> worker apply -> ChainIndex tests.
+smg-worker = { workspace = true, features = ["runtime"] }
 # The engines' KV-event wire shapes, built in code for the normalizer tests.
 rmpv.workspace = true
 portpicker = "0.1"

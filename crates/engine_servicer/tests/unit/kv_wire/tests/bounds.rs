@@ -368,7 +368,7 @@ fn counts_debug_formats_nonzero_drop_reasons_by_name() {
             "dropped: {\"unknown_type\": 1, \"unsupported_ownership\": 2, \
              \"non_local_locality\": 3, \"unknown_medium\": 4, \"non_main_attention_group\": 5, \
              \"unaligned_blocks\": 6, \"self_referencing_hashes\": 7, \"placeholder\": 8, \
-             \"malformed\": 9} }"
+             \"malformed\": 9, \"dropped_parent\": 10, \"suppressed_copy\": 11} }"
         ),
         "{rendered_all}"
     );
