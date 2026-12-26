@@ -318,10 +318,29 @@ impl RealisticHttp {
         Ok(())
     }
 
+    async fn fence_engine(&self) -> anyhow::Result<()> {
+        let before = fault_count(&get_json(&self.http, &self.fault).await?, "restarts")
+            .context("restarts before fence")?;
+        let body: Value = self
+            .http
+            .post(format!("{}/restart-publisher", self.fault))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let after = fault_count(&body, "restarts").context("restarts after fence")?;
+        assert!(
+            after > before,
+            "restart-publisher fence did not advance restarts: {before} -> {after} ({body})"
+        );
+        Ok(())
+    }
+
     async fn pause_and_fence(&self) -> anyhow::Result<()> {
         self.fault_post("pause").await?;
         // Waiting on restart-publisher ensures the current pass ended and the loop parked in pause.
-        self.fault_post("restart-publisher").await
+        self.fence_engine().await
     }
 
     async fn post_json(&self, path: &str, body: &Value) -> anyhow::Result<reqwest::Response> {
@@ -813,7 +832,7 @@ async fn assert_idle_throughput(
     .await
     .with_context(|| ctx.to_string())?;
     if fence {
-        timeout(Duration::from_secs(5), w.fault_post("restart-publisher"))
+        timeout(Duration::from_secs(5), w.fence_engine())
             .await
             .context("timed out fencing engine")??;
     } else {

@@ -11304,6 +11304,68 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn request_and_its_abort_queued_together_on_an_idle_engine_run_no_pass() {
+        let (engine, before) = warm_idle(13.0, "idle-pair-warm", vec![3; 32], 4).await;
+        let mut kv = engine.subscribe_kv(u64::MAX);
+        let mut rx = submit_with(&engine, "idle-pair-aborted", vec![4; 48], 3);
+        engine.abort("idle-pair-aborted".to_string());
+        expect_abort(&mut rx, 48).await;
+        sleep_ms(9).await;
+        let after = engine.load();
+        assert_same_gen_tp(before.gen_throughput, after.gen_throughput);
+        assert_eq!((after, engine.in_flight()), (before, 0));
+        assert!(!has_admitted("idle-pair-aborted"));
+        no_batch(&mut kv, 21).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unpaused_abort_of_only_running_request_runs_no_empty_pass() {
+        async fn run_cancel(cancel_after: Option<usize>) -> LoadSnapshot {
+            let (engine, _) = warm_idle(19.0, "cancel-warm", vec![6; 32], 4).await;
+            let max_new = cancel_after.map_or(3, |_| 7);
+            let mut rx = submit_with(&engine, "cancel-only", vec![7; 48], max_new);
+            let mut tokens = 0usize;
+            loop {
+                match recv_event(&mut rx).await {
+                    GenEvent::Token { .. } => {
+                        tokens += 1;
+                        if cancel_after == Some(tokens) {
+                            engine.abort("cancel-only".to_string());
+                        }
+                    }
+                    GenEvent::Done { finish_reason, .. } => {
+                        assert_eq!(
+                            finish_reason,
+                            if cancel_after.is_some() {
+                                "abort"
+                            } else {
+                                "length"
+                            }
+                        );
+                        break;
+                    }
+                }
+            }
+            sleep_ms(11).await;
+            let snap = engine.load();
+            assert_eq!(
+                (
+                    snap.num_running_reqs,
+                    snap.num_waiting_reqs,
+                    engine.in_flight()
+                ),
+                (0, 0, 0)
+            );
+            snap
+        }
+
+        let control = run_cancel(None).await;
+        let cancelled = run_cancel(Some(2)).await;
+        assert_same_gen_tp(control.gen_throughput, cancelled.gen_throughput);
+        assert_eq!(cancelled, control);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn paused_abort_of_only_waiting_request_skips_pass_on_resume() {
         let (engine, before) = warm_idle(14.0, "paused-abort-warm", vec![5; 32], 4).await;
 
