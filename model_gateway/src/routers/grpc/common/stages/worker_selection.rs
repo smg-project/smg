@@ -516,6 +516,34 @@ struct SelectionInputs<'a> {
     wire: Option<WireConstraint>,
     model_id: &'a str,
     paid_admission: Option<Arc<str>>,
+    one_decode_room: bool,
+}
+
+fn one_decode_room(one_prompt: bool, sampling_n: u32) -> bool {
+    one_prompt && sampling_n <= 1
+}
+
+fn first_one_decode_room(request_type: &RequestType, prep: &PreparationOutput) -> bool {
+    let one_prompt = match prep {
+        PreparationOutput::Chat { .. }
+        | PreparationOutput::Messages { .. }
+        | PreparationOutput::Transcription { .. }
+        | PreparationOutput::Generate { .. } => true,
+        PreparationOutput::Completion { items, .. } => items.len() == 1,
+        PreparationOutput::Decisions { .. } | PreparationOutput::Embedding { .. } => false,
+    };
+    one_decode_room(one_prompt, request_type.sampling_n())
+}
+
+fn plan_one_decode_room(plan: &ExecutionPlan) -> bool {
+    match plan {
+        ExecutionPlan::PrefillDecode(req) | ExecutionPlan::EncodePrefillDecode { request: req } => {
+            one_decode_room(true, req.sampling_n())
+        }
+        ExecutionPlan::Single(_)
+        | ExecutionPlan::Batch { .. }
+        | ExecutionPlan::EmbedBatch { .. } => one_decode_room(false, 0),
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -619,6 +647,7 @@ impl<'a> SelectionInputs<'a> {
             .tenant_request_meta
             .as_ref()
             .and_then(take_paid_admission);
+        let one_decode_room = first_one_decode_room(&input.request_type, prep);
         Self {
             intermediate,
             media_refs,
@@ -638,6 +667,7 @@ impl<'a> SelectionInputs<'a> {
             wire,
             model_id,
             paid_admission,
+            one_decode_room,
         }
     }
 
@@ -693,6 +723,7 @@ impl<'a> SelectionInputs<'a> {
             missed: None,
             paid_admission: self.paid_admission.as_ref(),
             paid_admission_kept: None,
+            one_decode_room: self.one_decode_room,
         }
     }
 }
@@ -1275,6 +1306,7 @@ impl WorkerSelectionStage {
                     None
                 };
                 let pinned = |worker: &dyn Worker| media.accepts_refs(worker) && admits(worker);
+                let one_decode_room = plan_one_decode_room(plan);
                 let inputs = PlacementInputs {
                     text,
                     tokens,
@@ -1288,6 +1320,7 @@ impl WorkerSelectionStage {
                     hold: None,
                     asked_again: false,
                     missed: None,
+                    one_decode_room,
                     ..Default::default()
                 };
                 let pd_stated = ctx.pd_stated;
@@ -3045,6 +3078,7 @@ impl WorkerSelectionStage {
                 missed: None,
                 paid_admission,
                 paid_admission_kept: None,
+                one_decode_room: false,
             },
             stated,
             answer,
@@ -5431,12 +5465,13 @@ mod tests {
     mod under_controller {
         use smg_grand_central::{
             document::{DecodePick, PolicySpec, ProfileNames},
-            engine::{Role, WireModes, WorkerId},
+            engine::{fingerprint, Role, WireModes, WorkerId},
             service::{
                 client::KEEPALIVE,
                 controller::{Controller, Scope, State},
             },
-            store::{HealthPolicy, MemoryStore, Registrant, WorkerFacts},
+            store::{GatewayId, HealthPolicy, LeaseState, MemoryStore, Registrant, WorkerFacts},
+            tracking::ReleaseReason,
             worker_host::{Members, Objects},
         };
         use tokio::sync::oneshot;
@@ -5453,7 +5488,10 @@ mod tests {
                 AppContext,
             },
             middleware::TenantRequestMeta,
-            routers::grpc::context::LoadGuards,
+            routers::{
+                common::pd_admission::{self, Tried},
+                grpc::context::LoadGuards,
+            },
             tenant::TenantKey,
         };
 
@@ -6130,7 +6168,13 @@ mod tests {
         }
 
         async fn controller_with_a_pair_spec() -> (Controller, tempfile::NamedTempFile) {
-            let written = serde_json::to_vec(&pair_spec());
+            controller_with_pair_spec(&pair_spec()).await
+        }
+
+        async fn controller_with_pair_spec(
+            spec: &PolicySpec,
+        ) -> (Controller, tempfile::NamedTempFile) {
+            let written = serde_json::to_vec(spec);
             let file = tempfile::NamedTempFile::new().expect("a spec file");
             std::fs::write(file.path(), written.expect("the spec's text"))
                 .expect("the spec is written");
@@ -6193,8 +6237,11 @@ mod tests {
         }
 
         async fn pair_spec_in_force(app: &AppContext) {
-            let pushed = pair_spec().digest();
-            let pushed = pushed.expect("the presets' digest");
+            pair_spec_in_force_for(app, &pair_spec()).await;
+        }
+
+        async fn pair_spec_in_force_for(app: &AppContext, spec: &PolicySpec) {
+            let pushed = spec.digest().expect("the presets' digest");
             let engine = app.policy_registry.engine().expect("the engine runs");
             let held = || engine.spec().digest() == Some(pushed);
             until("the controller's pair spec in force", held).await;
@@ -7453,6 +7500,1623 @@ mod tests {
             };
             let (served, ()) = tokio::join!(served, gateway);
             served.expect("the controller stops clean");
+        }
+
+        fn tell_decode_window(
+            holder: &Objects<Members>,
+            store: &Arc<MemoryStore>,
+            url: &str,
+            window: &str,
+        ) {
+            tell_labelled(
+                holder,
+                store,
+                url,
+                Role::Decode,
+                ("sglang", 0),
+                Some(("max_running_requests", window)),
+            );
+        }
+
+        fn gateway_id(app: &AppContext) -> GatewayId {
+            let name = app.stated_name.as_deref().expect("stated gateway name");
+            GatewayId(fingerprint(name.as_bytes()))
+        }
+
+        const TEST_ANSWER_WAIT: Duration = Duration::from_secs(5);
+
+        async fn execute_recorded(
+            stage: &WorkerSelectionStage,
+            ctx: &mut RequestContext,
+        ) -> Result<(u64, u64), Response> {
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let turn = placement::controller_answers_within(TEST_ANSWER_WAIT, stage.execute(ctx));
+            let mut turn = std::pin::pin!(turn);
+            let outcome = std::future::poll_fn(|cx| {
+                metrics::with_local_recorder(&recorder, || Future::poll(turn.as_mut(), cx))
+            })
+            .await;
+            outcome.map(|()| selections_counted(&recorder))
+        }
+
+        async fn reselect_recorded(
+            stage: &WorkerSelectionStage,
+            ctx: &mut DispatchContext,
+            plan: &ExecutionPlan,
+        ) -> Result<(u64, u64), Response> {
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let turn =
+                placement::controller_answers_within(TEST_ANSWER_WAIT, stage.reselect(ctx, plan));
+            let mut turn = std::pin::pin!(turn);
+            let outcome = std::future::poll_fn(|cx| {
+                metrics::with_local_recorder(&recorder, || Future::poll(turn.as_mut(), cx))
+            })
+            .await;
+            outcome.map(|()| selections_counted(&recorder))
+        }
+
+        async fn poll_pending<F: Future>(future: &mut std::pin::Pin<&mut F>) -> bool {
+            use std::task::Poll;
+            std::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx).is_pending())).await
+        }
+
+        const DISPATCH_TTL: Duration = Duration::from_secs(5);
+
+        async fn released_before_ttl(
+            what: &str,
+            store: &MemoryStore,
+            gw: GatewayId,
+            issued_at: Instant,
+        ) {
+            const BEFORE_TTL: Duration = Duration::from_secs(2);
+            tokio::time::timeout(BEFORE_TTL, until(what, || store.live(gw) == 0))
+                .await
+                .unwrap_or_else(|_| panic!("{what}: did not release within {BEFORE_TTL:?}"));
+            assert!(
+                issued_at.elapsed() < DISPATCH_TTL,
+                "{what}: elapsed {:?} reached DISPATCH_TTL",
+                issued_at.elapsed()
+            );
+        }
+
+        #[test]
+        fn a_grpc_pair_keeps_its_controller_decision_when_local_decode_window_is_full() {
+            counted_alone(|counted| async move {
+                const PAIR: [&str; 2] = ["grpc://127.0.0.1:8441", "grpc://127.0.0.1:8442"];
+                let _on = pd_admission::disable_for_thread(false);
+                let _wait = pd_admission::wait_for_thread(Duration::from_secs(30));
+                let (controller, _spec) = controller_with_a_pair_spec().await;
+                let address = controller
+                    .addresses()
+                    .of(Scope::Gateway)
+                    .expect("the gateway scope is mounted");
+                let mut readiness = controller.readiness();
+                let (store, holder) = (controller.store(), controller.workers());
+                let (stop, stopped) = oneshot::channel::<()>();
+                let served = controller.serve(controller_shutdown(stopped));
+
+                let gateway = async {
+                    assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                    tell_side(&holder, &store, PAIR[0], Role::Prefill, "sglang");
+                    tell_decode_window(&holder, &store, PAIR[1], "1");
+                    let app = gateway_following_a_pair(address, PAIR).await;
+                    pair_spec_in_force(&app).await;
+                    let stage = pair_stage_of(&app);
+                    let decode_worker = app.worker_registry.get_by_url(PAIR[1]).expect("decode");
+                    assert_eq!(
+                        pd_admission::admission_window(decode_worker.as_ref()),
+                        Some(1)
+                    );
+
+                    let warmup = || async {
+                        let mut ctx = generate_ctx(&app);
+                        stage.execute(&mut ctx).await.expect("warm pair");
+                        ctx
+                    };
+                    drop(first_controller_pick(&counted, &warmup).await);
+                    let gw = gateway_id(&app);
+                    until("warmup lease released", || store.live(gw) == 0).await;
+                    let before_any = placed_without_controller(&app, &[]);
+
+                    let Tried::Claimed(occupying) =
+                        pd_admission::try_admit_decode(&decode_worker, 1)
+                    else {
+                        panic!("occupying decode slot");
+                    };
+                    assert!(!pd_admission::has_free_room(decode_worker.as_ref()));
+
+                    let mut ctx = generate_ctx(&app);
+                    let (asked, own) = execute_recorded(&stage, &mut ctx)
+                        .await
+                        .expect("pair kept while decode window full");
+                    assert!(
+                        asked > 0 && own == 0,
+                        "kept controller pick: ({asked}, {own})"
+                    );
+                    assert_eq!(
+                        placed_without_controller(&app, &["reason=\"no-target-held\""]),
+                        0
+                    );
+                    assert_eq!(placed_without_controller(&app, &[]), before_any);
+                    assert_eq!(store.live(gw), 1);
+
+                    let ahead = ctx.state.pd_prefill_guard.take().expect("prefill guard");
+                    let (prefill, decode) = selected_pair(ctx.state.workers.take());
+                    assert_eq!([prefill.as_str(), decode.url()], PAIR);
+                    assert!(decode.tells_end());
+
+                    let claim = {
+                        let mut wait = std::pin::pin!(pd_admission::admit_decode(
+                            decode.worker(),
+                            || None,
+                            MODEL,
+                            1
+                        ));
+                        assert!(poll_pending(&mut wait).await);
+                        assert_eq!(decode.worker().pd_waiting_rooms(), 1);
+                        assert_eq!(store.live(gw), 1);
+
+                        drop(occupying);
+                        tokio::time::timeout(Duration::from_secs(5), wait)
+                            .await
+                            .expect("wakes when decode slot frees")
+                            .expect("admitted")
+                            .expect("claim")
+                    };
+                    assert_eq!(decode.worker().pd_admitted(), 1);
+                    assert_eq!(decode.worker().pd_waiting_rooms(), 0);
+
+                    let (prefill_guard, count) = ahead.sent();
+                    count.count();
+                    let decode_guard = decode.guard(None);
+                    drop((prefill_guard, decode_guard, claim, decode));
+                    until("controller lease released after completion", || {
+                        store.live(gw) == 0
+                    })
+                    .await;
+                    assert_eq!(decode_worker.pd_admitted(), 0);
+                    assert_eq!(
+                        placed_without_controller(&app, &["reason=\"no-target-held\""]),
+                        0
+                    );
+
+                    stop.send(()).expect("the controller still serves");
+                };
+                let (served, ()) = tokio::join!(served, gateway);
+                served.expect("the controller stops clean");
+            });
+        }
+
+        #[test]
+        fn a_cancelled_or_timed_out_pd_admission_wait_releases_the_controller_lease() {
+            counted_alone(|counted| async move {
+                const PAIR: [&str; 2] = ["grpc://127.0.0.1:8443", "grpc://127.0.0.1:8444"];
+                let _on = pd_admission::disable_for_thread(false);
+                let _wait = pd_admission::wait_for_thread(Duration::from_secs(30));
+                let (controller, _spec) = controller_with_a_pair_spec().await;
+                let address = controller
+                    .addresses()
+                    .of(Scope::Gateway)
+                    .expect("the gateway scope is mounted");
+                let mut readiness = controller.readiness();
+                let (store, holder) = (controller.store(), controller.workers());
+                let (stop, stopped) = oneshot::channel::<()>();
+                let served = controller.serve(controller_shutdown(stopped));
+
+                let gateway = async {
+                    assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                    tell_side(&holder, &store, PAIR[0], Role::Prefill, "sglang");
+                    tell_decode_window(&holder, &store, PAIR[1], "1");
+                    let app = gateway_following_a_pair(address, PAIR).await;
+                    pair_spec_in_force(&app).await;
+                    let stage = pair_stage_of(&app);
+                    let decode_worker = app.worker_registry.get_by_url(PAIR[1]).expect("decode");
+
+                    let warmup = || async {
+                        let mut ctx = generate_ctx(&app);
+                        stage.execute(&mut ctx).await.expect("warm pair");
+                        ctx
+                    };
+                    drop(first_controller_pick(&counted, &warmup).await);
+                    let gw = gateway_id(&app);
+                    until("warmup lease released", || store.live(gw) == 0).await;
+
+                    let Tried::Claimed(_occupying) =
+                        pd_admission::try_admit_decode(&decode_worker, 1)
+                    else {
+                        panic!("occupying decode slot");
+                    };
+
+                    let cancel_issued = Instant::now();
+                    {
+                        let mut ctx = generate_ctx(&app);
+                        let (asked, own) =
+                            execute_recorded(&stage, &mut ctx).await.expect("pair kept");
+                        assert!(asked > 0 && own == 0);
+                        assert_eq!(store.live(gw), 1);
+
+                        let decode = Arc::clone(
+                            ctx.state
+                                .workers
+                                .as_ref()
+                                .and_then(WorkerSelection::decode_worker)
+                                .expect("decode worker"),
+                        );
+                        let mut wait =
+                            std::pin::pin!(pd_admission::admit_decode(&decode, || None, MODEL, 1));
+                        assert!(poll_pending(&mut wait).await);
+                        assert_eq!(decode.pd_waiting_rooms(), 1);
+                    }
+                    assert_eq!(decode_worker.pd_waiting_rooms(), 0);
+                    released_before_ttl("cancelled wait releases lease", &store, gw, cancel_issued)
+                        .await;
+
+                    let timeout_issued = Instant::now();
+                    {
+                        let _short_wait = pd_admission::wait_for_thread(Duration::from_millis(25));
+                        let mut ctx = generate_ctx(&app);
+                        let (asked, own) =
+                            execute_recorded(&stage, &mut ctx).await.expect("pair kept");
+                        assert!(asked > 0 && own == 0);
+                        assert_eq!(store.live(gw), 1);
+
+                        let decode = Arc::clone(
+                            ctx.state
+                                .workers
+                                .as_ref()
+                                .and_then(WorkerSelection::decode_worker)
+                                .expect("decode worker"),
+                        );
+                        let err = pd_admission::admit_decode(&decode, || None, MODEL, 1)
+                            .await
+                            .expect_err("timed out");
+                        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+                        assert_eq!(decode.pd_waiting_rooms(), 0);
+                    }
+                    released_before_ttl(
+                        "timed-out wait releases lease",
+                        &store,
+                        gw,
+                        timeout_issued,
+                    )
+                    .await;
+                    assert_eq!(
+                        placed_without_controller(&app, &["reason=\"no-target-held\""]),
+                        0
+                    );
+
+                    stop.send(()).expect("the controller still serves");
+                };
+                let (served, ()) = tokio::join!(served, gateway);
+                served.expect("the controller stops clean");
+            });
+        }
+
+        #[test]
+        fn a_tripped_or_removed_full_decode_still_rejects_under_controller() {
+            counted_alone(|counted| async move {
+                const PREFILL: &str = "grpc://127.0.0.1:8445";
+                const FIRST: &str = "grpc://127.0.0.1:8446";
+                const SECOND: &str = "grpc://127.0.0.1:8447";
+                let _on = pd_admission::disable_for_thread(false);
+                let _wait = pd_admission::wait_for_thread(Duration::from_secs(30));
+                let (controller, _spec) = controller_with_a_pair_spec().await;
+                let address = controller
+                    .addresses()
+                    .of(Scope::Gateway)
+                    .expect("the gateway scope is mounted");
+                let mut readiness = controller.readiness();
+                let (store, holder) = (controller.store(), controller.workers());
+                let (stop, stopped) = oneshot::channel::<()>();
+                let served = controller.serve(controller_shutdown(stopped));
+
+                let gateway = async {
+                    assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                    tell_side(&holder, &store, PREFILL, Role::Prefill, "sglang");
+                    tell_decode_window(&holder, &store, FIRST, "1");
+                    let app = gateway_following_a_pair(address, [PREFILL, FIRST]).await;
+                    tell_decode_window(&holder, &store, SECOND, "1");
+                    until("all three workers followed", || {
+                        let workers = app.worker_registry.get_all();
+                        workers.len() == 3 && workers.iter().all(|w| w.is_healthy())
+                    })
+                    .await;
+                    pair_spec_in_force(&app).await;
+                    let stage = pair_stage_of(&app);
+
+                    let warmup = || async {
+                        let mut ctx = generate_ctx(&app);
+                        stage.execute(&mut ctx).await.expect("warm pair");
+                        ctx
+                    };
+                    drop(first_controller_pick(&counted, &warmup).await);
+                    let gw = gateway_id(&app);
+                    until("warmup lease released", || store.live(gw) == 0).await;
+
+                    let first = app.worker_registry.get_by_url(FIRST).expect("first");
+                    let second = app.worker_registry.get_by_url(SECOND).expect("second");
+                    let Tried::Claimed(_first_slot) = pd_admission::try_admit_decode(&first, 1)
+                    else {
+                        panic!("occupying first slot");
+                    };
+                    let Tried::Claimed(_second_slot) = pd_admission::try_admit_decode(&second, 1)
+                    else {
+                        panic!("occupying second slot");
+                    };
+
+                    let trip_local = |worker: &Arc<dyn Worker>| {
+                        let mut failures = 0;
+                        while worker.circuit_breaker_can_execute() {
+                            assert!(failures < 64, "the breaker opens");
+                            worker.record_circuit_breaker_outcome(false);
+                            failures += 1;
+                        }
+                    };
+                    trip_local(&first);
+
+                    for _ in 0..4 {
+                        let mut ctx = generate_ctx(&app);
+                        let (asked, own) = execute_recorded(&stage, &mut ctx)
+                            .await
+                            .expect("healthy full alternate kept");
+                        assert!(asked > 0 && own == 0);
+                        let (prefill, decode) = selected_pair(ctx.state.workers.take());
+                        assert_eq!(prefill, PREFILL);
+                        assert_eq!(decode.url(), SECOND);
+                        drop((ctx, decode));
+                    }
+                    until("all leases released", || store.live(gw) == 0).await;
+
+                    trip_local(&second);
+                    let tripped_at = Instant::now();
+                    let mut ctx = generate_ctx(&app);
+                    assert!(placement::controller_answers_within(
+                        TEST_ANSWER_WAIT,
+                        stage.execute(&mut ctx)
+                    )
+                    .await
+                    .is_err());
+                    drop(ctx);
+                    released_before_ttl("tripped decode lease released", &store, gw, tripped_at)
+                        .await;
+
+                    second.reset_circuit_breaker();
+                    let _ = app.worker_registry.remove_by_url(SECOND);
+                    let removed_at = Instant::now();
+                    let mut ctx = generate_ctx(&app);
+                    assert!(placement::controller_answers_within(
+                        TEST_ANSWER_WAIT,
+                        stage.execute(&mut ctx)
+                    )
+                    .await
+                    .is_err());
+                    drop(ctx);
+                    released_before_ttl("removed decode lease released", &store, gw, removed_at)
+                        .await;
+
+                    stop.send(()).expect("the controller still serves");
+                };
+                let (served, ()) = tokio::join!(served, gateway);
+                served.expect("the controller stops clean");
+            });
+        }
+
+        fn decode_first_recovers_past_dispatch_ttl(
+            pair: [&'static str; 2],
+            decode: DecodePick,
+            filed: LeaseState,
+        ) {
+            counted_alone(|counted| async move {
+                let _on = pd_admission::disable_for_thread(false);
+                let _wait = pd_admission::wait_for_thread(Duration::from_secs(30));
+                let mut spec = pair_spec();
+                spec.plans.pd_pair.decode = decode;
+                let (controller, _spec) = controller_with_pair_spec(&spec).await;
+                let address = controller
+                    .addresses()
+                    .of(Scope::Gateway)
+                    .expect("the gateway scope is mounted");
+                let mut readiness = controller.readiness();
+                let (store, holder) = (controller.store(), controller.workers());
+                let (stop, stopped) = oneshot::channel::<()>();
+                let served = controller.serve(controller_shutdown(stopped));
+
+                let gateway = async {
+                    assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                    tell_side(&holder, &store, pair[0], Role::Prefill, "sglang");
+                    tell_decode_window(&holder, &store, pair[1], "1");
+                    let app = gateway_following_a_pair(address, pair).await;
+                    pair_spec_in_force_for(&app, &spec).await;
+                    let stage = pair_stage_of(&app);
+                    let decode_worker = app.worker_registry.get_by_url(pair[1]).expect("decode");
+
+                    let warmup = || async {
+                        let mut ctx = generate_ctx(&app);
+                        stage.execute(&mut ctx).await.expect("warm pair");
+                        ctx
+                    };
+                    drop(first_controller_pick(&counted, &warmup).await);
+                    let gw = gateway_id(&app);
+                    until("warmup lease released", || store.live(gw) == 0).await;
+
+                    let Tried::Claimed(occupying) =
+                        pd_admission::try_admit_decode(&decode_worker, 1)
+                    else {
+                        panic!("occupying decode slot");
+                    };
+
+                    let mut ctx = generate_ctx(&app);
+                    let (asked, own) = execute_recorded(&stage, &mut ctx)
+                        .await
+                        .expect("pair kept while decode window full");
+                    assert!(asked > 0 && own == 0);
+                    assert_eq!(store.live(gw), 1);
+
+                    let ahead = ctx.state.pd_prefill_guard.take().expect("prefill guard");
+                    let (_, decode) = selected_pair(ctx.state.workers.take());
+
+                    let (claim, lease_id) = {
+                        let mut wait = std::pin::pin!(pd_admission::admit_decode(
+                            decode.worker(),
+                            || None,
+                            MODEL,
+                            1
+                        ));
+                        assert!(poll_pending(&mut wait).await);
+                        assert_eq!(decode.worker().pd_waiting_rooms(), 1);
+
+                        let t_expire = Instant::now() + DISPATCH_TTL + Duration::from_secs(1);
+                        let mut expired = Vec::new();
+                        until("unsent pair expires at DISPATCH_TTL", || {
+                            expired = store.expire(t_expire);
+                            !expired.is_empty()
+                        })
+                        .await;
+                        assert_eq!(expired.len(), 1);
+                        assert_eq!(expired[0].decode.map(|d| d.state), Some(filed));
+                        let lease_id = expired[0].record.lease.id;
+                        assert_eq!(store.live(gw), 0);
+
+                        drop(occupying);
+                        let claim = tokio::time::timeout(Duration::from_secs(5), wait)
+                            .await
+                            .expect("wakes when decode slot frees")
+                            .expect("admitted")
+                            .expect("claim");
+                        (claim, lease_id)
+                    };
+
+                    // Production parallel PD reports decode dispatch before prefill.
+                    let decode_guard = decode.guard(None);
+                    let (prefill_guard, count) = ahead.sent();
+                    count.count();
+
+                    until("prefill dispatch reached controller", || {
+                        store.sides(gw, lease_id).is_some_and(|s| {
+                            matches!(s.record.state, LeaseState::Dispatched { .. })
+                        })
+                    })
+                    .await;
+                    let sides = store
+                        .sides(gw, lease_id)
+                        .expect("pair re-filed on controller");
+                    assert!(matches!(
+                        sides.decode.map(|d| d.state),
+                        Some(LeaseState::Dispatched { .. })
+                    ));
+
+                    drop(prefill_guard);
+                    until("prefill completion reached controller", || {
+                        store
+                            .sides(gw, lease_id)
+                            .is_some_and(|s| s.record.state == LeaseState::Completed)
+                    })
+                    .await;
+                    let sweep1 = Instant::now() + DISPATCH_TTL + Duration::from_secs(2);
+                    let sweep2 = sweep1 + DISPATCH_TTL + Duration::from_secs(2);
+                    assert!(store.expire(sweep1).is_empty());
+                    assert!(store.expire(sweep2).is_empty());
+                    assert_eq!(store.live(gw), 1);
+
+                    drop((decode_guard, claim, decode));
+                    until("controller lease released after decode completes", || {
+                        store.live(gw) == 0
+                    })
+                    .await;
+                    assert_eq!(decode_worker.pd_admitted(), 0);
+
+                    stop.send(()).expect("the controller still serves");
+                };
+                let (served, ()) = tokio::join!(served, gateway);
+                served.expect("the controller stops clean");
+            });
+        }
+
+        #[test]
+        fn a_grpc_pair_waiting_past_dispatch_ttl_recovers_in_parallel_decode_first_order() {
+            decode_first_recovers_past_dispatch_ttl(
+                ["grpc://127.0.0.1:8448", "grpc://127.0.0.1:8449"],
+                DecodePick::WithPrefill,
+                LeaseState::Released(ReleaseReason::Abandoned),
+            );
+        }
+
+        #[test]
+        fn a_grpc_after_prefill_pair_waiting_past_dispatch_ttl_recovers_in_parallel_decode_first_order(
+        ) {
+            decode_first_recovers_past_dispatch_ttl(
+                ["grpc://127.0.0.1:8468", "grpc://127.0.0.1:8469"],
+                DecodePick::AfterPrefill,
+                LeaseState::Chosen,
+            );
+        }
+
+        #[test]
+        fn a_zero_wait_grpc_pair_gives_up_full_controller_targets_and_spills_to_open_decode() {
+            counted_alone(|counted| async move {
+                const PREFILL: &str = "grpc://127.0.0.1:8480";
+                const DECODES: [&str; 5] = [
+                    "grpc://127.0.0.1:8481",
+                    "grpc://127.0.0.1:8482",
+                    "grpc://127.0.0.1:8483",
+                    "grpc://127.0.0.1:8484",
+                    "grpc://127.0.0.1:8485",
+                ];
+                let _on = pd_admission::disable_for_thread(false);
+                let _wait = pd_admission::wait_for_thread(Duration::ZERO);
+                let (controller, _spec) = controller_with_a_pair_spec().await;
+                let address = controller
+                    .addresses()
+                    .of(Scope::Gateway)
+                    .expect("the gateway scope is mounted");
+                let mut readiness = controller.readiness();
+                let (store, holder) = (controller.store(), controller.workers());
+                let (stop, stopped) = oneshot::channel::<()>();
+                let served = controller.serve(controller_shutdown(stopped));
+
+                let gateway = async {
+                    assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                    tell_side(&holder, &store, PREFILL, Role::Prefill, "sglang");
+                    tell_decode_window(&holder, &store, DECODES[0], "1");
+                    let app = gateway_following_a_pair(address, [PREFILL, DECODES[0]]).await;
+                    for url in &DECODES[1..] {
+                        tell_decode_window(&holder, &store, url, "1");
+                    }
+                    until("all six workers followed", || {
+                        let workers = app.worker_registry.get_all();
+                        workers.len() == 6 && workers.iter().all(|w| w.is_healthy())
+                    })
+                    .await;
+                    pair_spec_in_force(&app).await;
+                    let stage = pair_stage_of(&app);
+
+                    let warmup = || async {
+                        let mut ctx = generate_ctx(&app);
+                        stage.execute(&mut ctx).await.expect("warm pair");
+                        ctx
+                    };
+                    drop(first_controller_pick(&counted, &warmup).await);
+                    let gw = gateway_id(&app);
+                    until("warmup lease released", || store.live(gw) == 0).await;
+
+                    let _occupied: Vec<_> = DECODES[..4]
+                        .iter()
+                        .map(|url| {
+                            let worker = app.worker_registry.get_by_url(url).expect("decode");
+                            let Tried::Claimed(claim) = pd_admission::try_admit_decode(&worker, 1)
+                            else {
+                                panic!("occupying {url}");
+                            };
+                            claim
+                        })
+                        .collect();
+
+                    let before_no_target =
+                        placed_without_controller(&app, &["reason=\"no-target-held\""]);
+                    let mut no_target_fallbacks = 0usize;
+                    let started = Instant::now();
+                    for turn in 0..DECODES.len() {
+                        let turn_no_target =
+                            placed_without_controller(&app, &["reason=\"no-target-held\""]);
+                        let mut ctx = generate_ctx(&app);
+                        let (_, own) = execute_recorded(&stage, &mut ctx)
+                            .await
+                            .expect("placed on open decode");
+                        let ahead = ctx.state.pd_prefill_guard.take().expect("prefill guard");
+                        let (prefill, decode) = selected_pair(ctx.state.workers.take());
+                        assert_eq!(prefill, PREFILL);
+                        assert_eq!(
+                            decode.url(),
+                            DECODES[4],
+                            "turn {turn}: zero-wait must land on the open decode"
+                        );
+                        let claim = pd_admission::admit_decode(decode.worker(), || None, MODEL, 1)
+                            .await
+                            .expect("immediate claim succeeds on open decode")
+                            .expect("claim");
+                        let decode_guard = decode.guard(None);
+                        let (prefill_guard, count) = ahead.sent();
+                        count.count();
+                        if placed_without_controller(&app, &["reason=\"no-target-held\""])
+                            > turn_no_target
+                        {
+                            assert!(
+                                own > 0,
+                                "turn {turn}: no-target-held must fall back locally"
+                            );
+                            no_target_fallbacks += 1;
+                        }
+                        drop((prefill_guard, decode_guard, ctx, decode, claim));
+                    }
+                    assert_eq!(no_target_fallbacks, 1);
+                    assert_eq!(
+                        placed_without_controller(&app, &["reason=\"no-target-held\""])
+                            - before_no_target,
+                        1
+                    );
+                    released_before_ttl("zero-wait leases released", &store, gw, started).await;
+
+                    stop.send(()).expect("the controller still serves");
+                };
+                let (served, ()) = tokio::join!(served, gateway);
+                served.expect("the controller stops clean");
+            });
+        }
+
+        #[test]
+        fn a_multi_sample_grpc_pair_gives_up_full_one_slot_targets_and_spills_to_wider_decode() {
+            counted_alone(|counted| async move {
+                const PREFILL: &str = "grpc://127.0.0.1:8490";
+                const DECODES: [&str; 5] = [
+                    "grpc://127.0.0.1:8491",
+                    "grpc://127.0.0.1:8492",
+                    "grpc://127.0.0.1:8493",
+                    "grpc://127.0.0.1:8494",
+                    "grpc://127.0.0.1:8495",
+                ];
+                let _on = pd_admission::disable_for_thread(false);
+                let _wait = pd_admission::wait_for_thread(Duration::from_secs(30));
+                let (controller, _spec) = controller_with_a_pair_spec().await;
+                let address = controller
+                    .addresses()
+                    .of(Scope::Gateway)
+                    .expect("the gateway scope is mounted");
+                let mut readiness = controller.readiness();
+                let (store, holder) = (controller.store(), controller.workers());
+                let (stop, stopped) = oneshot::channel::<()>();
+                let served = controller.serve(controller_shutdown(stopped));
+
+                let gateway = async {
+                    assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                    tell_side(&holder, &store, PREFILL, Role::Prefill, "sglang");
+                    tell_decode_window(&holder, &store, DECODES[0], "1");
+                    let app = gateway_following_a_pair(address, [PREFILL, DECODES[0]]).await;
+                    for url in &DECODES[1..4] {
+                        tell_decode_window(&holder, &store, url, "1");
+                    }
+                    tell_decode_window(&holder, &store, DECODES[4], "2");
+                    until("all six workers followed", || {
+                        let workers = app.worker_registry.get_all();
+                        workers.len() == 6 && workers.iter().all(|w| w.is_healthy())
+                    })
+                    .await;
+                    pair_spec_in_force(&app).await;
+                    let stage = pair_stage_of(&app);
+
+                    let warmup = || async {
+                        let mut ctx = generate_ctx(&app);
+                        stage.execute(&mut ctx).await.expect("warm pair");
+                        ctx
+                    };
+                    drop(first_controller_pick(&counted, &warmup).await);
+                    let gw = gateway_id(&app);
+                    until("warmup lease released", || store.live(gw) == 0).await;
+
+                    let _occupied: Vec<_> = DECODES[..4]
+                        .iter()
+                        .map(|url| {
+                            let worker = app.worker_registry.get_by_url(url).expect("decode");
+                            let Tried::Claimed(claim) = pd_admission::try_admit_decode(&worker, 1)
+                            else {
+                                panic!("occupying {url}");
+                            };
+                            claim
+                        })
+                        .collect();
+
+                    let before_no_target =
+                        placed_without_controller(&app, &["reason=\"no-target-held\""]);
+                    let mut no_target_fallbacks = 0usize;
+                    let started = Instant::now();
+                    for turn in 0..DECODES.len() {
+                        let turn_no_target =
+                            placed_without_controller(&app, &["reason=\"no-target-held\""]);
+                        let body = serde_json::json!({
+                            "model": MODEL,
+                            "text": "Hello",
+                            "sampling_params": { "n": 2 }
+                        });
+                        let mut ctx = ctx_of(&app, body);
+                        assert_eq!(ctx.input.request_type.sampling_n(), 2);
+                        let (_, own) = execute_recorded(&stage, &mut ctx)
+                            .await
+                            .expect("placed on wider decode");
+                        let ahead = ctx.state.pd_prefill_guard.take().expect("prefill guard");
+                        let (prefill, decode) = selected_pair(ctx.state.workers.take());
+                        assert_eq!(prefill, PREFILL);
+                        let admitted =
+                            pd_admission::admit_decode(decode.worker(), || None, MODEL, 2).await;
+                        assert!(
+                            admitted.is_ok(),
+                            "turn {turn}: 2-room admission on {} failed with status {:?}",
+                            decode.url(),
+                            admitted.as_ref().err().map(Response::status)
+                        );
+                        let claim = admitted.expect("admitted").expect("claim");
+                        assert_eq!(
+                            decode.url(),
+                            DECODES[4],
+                            "turn {turn}: multi-sample must spill to the 2-slot decode"
+                        );
+                        let decode_guard = decode.guard(None);
+                        let (prefill_guard, count) = ahead.sent();
+                        count.count();
+                        if placed_without_controller(&app, &["reason=\"no-target-held\""])
+                            > turn_no_target
+                        {
+                            assert!(
+                                own > 0,
+                                "turn {turn}: no-target-held must fall back locally"
+                            );
+                            no_target_fallbacks += 1;
+                        }
+                        drop((prefill_guard, decode_guard, ctx, decode, claim));
+                    }
+                    assert_eq!(no_target_fallbacks, 1);
+                    assert_eq!(
+                        placed_without_controller(&app, &["reason=\"no-target-held\""])
+                            - before_no_target,
+                        1
+                    );
+                    released_before_ttl("multi-sample leases released", &store, gw, started).await;
+
+                    stop.send(()).expect("the controller still serves");
+                };
+                let (served, ()) = tokio::join!(served, gateway);
+                served.expect("the controller stops clean");
+            });
+        }
+
+        #[test]
+        fn a_sequential_pd_pair_with_two_samples_gives_up_full_target_on_first_attempt_and_retry() {
+            counted_alone(|counted| async move {
+                const PAIR: [&str; 2] = ["grpc://127.0.0.1:8496", "grpc://127.0.0.1:8497"];
+                let _on = pd_admission::disable_for_thread(false);
+                let _wait = pd_admission::wait_for_thread(Duration::from_secs(30));
+                let (controller, _spec) = controller_with_a_pair_spec().await;
+                let address = controller
+                    .addresses()
+                    .of(Scope::Gateway)
+                    .expect("the gateway scope is mounted");
+                let mut readiness = controller.readiness();
+                let (store, holder) = (controller.store(), controller.workers());
+                let (stop, stopped) = oneshot::channel::<()>();
+                let served = controller.serve(controller_shutdown(stopped));
+
+                let gateway = async {
+                    assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                    tell_side(&holder, &store, PAIR[0], Role::Prefill, "vllm");
+                    tell_labelled(
+                        &holder,
+                        &store,
+                        PAIR[1],
+                        Role::Decode,
+                        ("vllm", 0),
+                        Some(("max_running_requests", "1")),
+                    );
+                    let app = gateway_following_a_pair(address, PAIR).await;
+                    pair_spec_in_force(&app).await;
+                    let stage = pair_stage_of(&app);
+                    let decode_worker = app.worker_registry.get_by_url(PAIR[1]).expect("decode");
+                    assert_eq!(
+                        decode_worker.metadata().spec.runtime_type,
+                        RuntimeType::Vllm
+                    );
+                    assert_eq!(
+                        pd_admission::admission_window(decode_worker.as_ref()),
+                        Some(1)
+                    );
+
+                    let warmup = || async {
+                        let mut ctx = generate_ctx(&app);
+                        stage.execute(&mut ctx).await.expect("warm pair");
+                        ctx
+                    };
+                    drop(first_controller_pick(&counted, &warmup).await);
+                    let gw = gateway_id(&app);
+                    until("warmup lease released", || store.live(gw) == 0).await;
+
+                    let Tried::Claimed(_occupying) =
+                        pd_admission::try_admit_decode(&decode_worker, 1)
+                    else {
+                        panic!("occupying decode slot");
+                    };
+
+                    let one_retry_started = Instant::now();
+                    {
+                        let plan = ExecutionPlan::PrefillDecode(ProtoGenerateRequest::Vllm(
+                            Box::new(vllm::GenerateRequest {
+                                sampling_params: Some(vllm::SamplingParams {
+                                    n: 1,
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            }),
+                        ));
+                        let mut retry_ctx = dispatch_ctx(MODEL, grpc_wire(RuntimeType::Vllm));
+                        let (asked, own) = reselect_recorded(&stage, &mut retry_ctx, &plan)
+                            .await
+                            .expect("vllm n=1 retry kept on full decode");
+                        assert!(
+                            asked > 0 && own == 0,
+                            "n=1 retry kept controller pick: ({asked}, {own})"
+                        );
+                        assert_eq!(store.live(gw), 1);
+                    }
+                    released_before_ttl("n=1 retry lease released", &store, gw, one_retry_started)
+                        .await;
+                    let before_no_target =
+                        placed_without_controller(&app, &["reason=\"no-target-held\""]);
+
+                    let first_started = Instant::now();
+                    {
+                        let body = serde_json::json!({
+                            "model": MODEL,
+                            "text": "Hello",
+                            "sampling_params": { "n": 2 }
+                        });
+                        let mut ctx = ctx_of(&app, body);
+                        assert_eq!(ctx.input.request_type.sampling_n(), 2);
+                        let (asked, own) = execute_recorded(&stage, &mut ctx)
+                            .await
+                            .expect("local fallback places vllm n=2");
+                        assert!(
+                            asked == 0 && own > 0,
+                            "vllm n=2 first attempt must give up full target: ({asked}, {own})"
+                        );
+                        let ahead = ctx.state.pd_prefill_guard.take().expect("prefill guard");
+                        let (prefill_guard, count) = ahead.sent();
+                        count.count();
+                        drop(prefill_guard);
+                    }
+                    released_before_ttl("first attempt lease released", &store, gw, first_started)
+                        .await;
+                    assert_eq!(
+                        placed_without_controller(&app, &["reason=\"no-target-held\""])
+                            - before_no_target,
+                        1
+                    );
+
+                    let retry_started = Instant::now();
+                    {
+                        let plan = ExecutionPlan::PrefillDecode(ProtoGenerateRequest::Vllm(
+                            Box::new(vllm::GenerateRequest {
+                                sampling_params: Some(vllm::SamplingParams {
+                                    n: 2,
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            }),
+                        ));
+                        let mut retry_ctx = dispatch_ctx(MODEL, grpc_wire(RuntimeType::Vllm));
+                        let (asked, own) = reselect_recorded(&stage, &mut retry_ctx, &plan)
+                            .await
+                            .expect("local fallback places vllm n=2 retry");
+                        assert!(
+                            asked == 0 && own > 0,
+                            "vllm n=2 retry must give up full target: ({asked}, {own})"
+                        );
+                        let ahead = retry_ctx.pd_prefill_guard.take().expect("prefill guard");
+                        let (prefill_guard, count) = ahead.sent();
+                        count.count();
+                        drop(prefill_guard);
+                    }
+                    released_before_ttl("retry lease released", &store, gw, retry_started).await;
+                    assert_eq!(
+                        placed_without_controller(&app, &["reason=\"no-target-held\""])
+                            - before_no_target,
+                        2
+                    );
+
+                    stop.send(()).expect("the controller still serves");
+                };
+                let (served, ()) = tokio::join!(served, gateway);
+                served.expect("the controller stops clean");
+            });
+        }
+
+        #[test]
+        fn a_vllm_push_epd_request_with_two_samples_gives_up_full_target() {
+            use smg_grand_central::store::EncodeHandoff as StoreHandoff;
+
+            counted_alone(|counted| async move {
+                const ENCODE: &str = "grpc://127.0.0.1:8501";
+                const PREFILL: &str = "grpc://127.0.0.1:8502";
+                const DECODE: &str = "grpc://127.0.0.1:8503";
+                let _on = pd_admission::disable_for_thread(false);
+                let _wait = pd_admission::wait_for_thread(Duration::from_secs(30));
+                let spec = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin")
+                    .expect("epd spec");
+                let (controller, _spec) = controller_with_pair_spec(&spec).await;
+                let address = controller
+                    .addresses()
+                    .of(Scope::Gateway)
+                    .expect("the gateway scope is mounted");
+                let mut readiness = controller.readiness();
+                let (store, holder) = (controller.store(), controller.workers());
+                let (stop, stopped) = oneshot::channel::<()>();
+                let served = controller.serve(controller_shutdown(stopped));
+
+                let tell_push = |url: &str, role: Role, labels: &[(&str, &str)]| {
+                    let mut stated = WorkerFacts {
+                        key: url.to_owned(),
+                        engine: url.to_owned(),
+                        incarnation: 1,
+                        role,
+                        models: vec![MODEL.to_owned()],
+                        dp_size: 1,
+                        wire_modes: WireModes::GRPC,
+                        engine_kind: "vllm".to_owned(),
+                        vision: true,
+                        labels: labels
+                            .iter()
+                            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                            .collect(),
+                        health: HealthPolicy {
+                            probes: false,
+                            ..HealthPolicy::default()
+                        },
+                        ..WorkerFacts::default()
+                    };
+                    if role != Role::Decode {
+                        stated.encode.handoff = StoreHandoff::Push;
+                        stated.encode.producer = role == Role::Encode;
+                        stated.encode.consumer = role == Role::Prefill;
+                        stated.encode.connector = Some("ECCPUConnector".to_owned());
+                    }
+                    let id = holder
+                        .upsert(&store, stated, Registrant::Control)
+                        .expect("store takes row")
+                        .id();
+                    let revision = holder.read_row(id).expect("row stands").revision;
+                    holder.connect_row(&store, id, revision);
+                };
+
+                let gateway = async {
+                    assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                    tell_push(
+                        PREFILL,
+                        Role::Prefill,
+                        &[
+                            ("supports_ec_transfer", "true"),
+                            ("ec_connector", "ECCPUConnector"),
+                            ("ec_role", "ec_consumer"),
+                        ],
+                    );
+                    tell_push(DECODE, Role::Decode, &[("max_running_requests", "1")]);
+                    let app = gateway_following_a_pair(address, [PREFILL, DECODE]).await;
+                    tell_push(
+                        ENCODE,
+                        Role::Encode,
+                        &[
+                            ("supports_ec_transfer", "true"),
+                            ("ec_connector", "ECCPUConnector"),
+                            ("ec_role", "ec_producer"),
+                        ],
+                    );
+                    until("all three epd workers followed", || {
+                        let workers = app.worker_registry.get_all();
+                        workers.len() == 3 && workers.iter().all(|w| w.is_healthy())
+                    })
+                    .await;
+                    pair_spec_in_force_for(&app, &spec).await;
+                    let stage = WorkerSelectionStage::new(
+                        Arc::clone(&app.worker_registry),
+                        Arc::clone(&app.policy_registry),
+                        WorkerSelectionMode::EncodePrefillDecode,
+                        None,
+                    );
+                    let decode_worker = app.worker_registry.get_by_url(DECODE).expect("decode");
+
+                    let warmup = || async {
+                        let mut ctx = generate_ctx(&app);
+                        ctx.state.multimodal_intermediate = Some(image_intermediate(None));
+                        stage.execute(&mut ctx).await.expect("warm epd");
+                        ctx
+                    };
+                    drop(first_controller_pick(&counted, &warmup).await);
+                    let gw = gateway_id(&app);
+                    until("warmup lease released", || store.live(gw) == 0).await;
+
+                    let Tried::Claimed(_occupying) =
+                        pd_admission::try_admit_decode(&decode_worker, 1)
+                    else {
+                        panic!("occupying decode slot");
+                    };
+                    let before_no_target =
+                        placed_without_controller(&app, &["reason=\"no-target-held\""]);
+
+                    let one_started = Instant::now();
+                    {
+                        let mut ctx = generate_ctx(&app);
+                        ctx.state.multimodal_intermediate = Some(image_intermediate(None));
+                        let (asked, own) = execute_recorded(&stage, &mut ctx)
+                            .await
+                            .expect("n=1 push epd kept");
+                        assert_eq!(
+                            asked, 2,
+                            "vllm push epd n=1 kept controller pick: ({asked}, {own})"
+                        );
+                        assert_eq!(store.live(gw), 1);
+                    }
+                    released_before_ttl("n=1 epd lease released", &store, gw, one_started).await;
+                    assert_eq!(
+                        placed_without_controller(&app, &["reason=\"no-target-held\""]),
+                        before_no_target
+                    );
+
+                    let two_started = Instant::now();
+                    {
+                        let body = serde_json::json!({
+                            "model": MODEL,
+                            "text": "Hello",
+                            "sampling_params": { "n": 2 }
+                        });
+                        let mut ctx = ctx_of(&app, body);
+                        ctx.state.multimodal_intermediate = Some(image_intermediate(None));
+                        let (asked, own) = execute_recorded(&stage, &mut ctx)
+                            .await
+                            .expect("local fallback places vllm push epd n=2");
+                        assert!(
+                            asked == 0 && own > 0,
+                            "vllm push epd n=2 must give up full target: ({asked}, {own})"
+                        );
+                        let ahead = ctx.state.pd_prefill_guard.take().expect("prefill guard");
+                        let (prefill_guard, count) = ahead.sent();
+                        count.count();
+                        drop(prefill_guard);
+                    }
+                    released_before_ttl("n=2 epd lease released", &store, gw, two_started).await;
+                    assert_eq!(
+                        placed_without_controller(&app, &["reason=\"no-target-held\""])
+                            - before_no_target,
+                        1
+                    );
+
+                    stop.send(()).expect("the controller still serves");
+                };
+                let (served, ()) = tokio::join!(served, gateway);
+                served.expect("the controller stops clean");
+            });
+        }
+
+        #[test]
+        fn a_tokenspeed_multimodal_pair_with_two_samples_gives_up_full_target_on_first_attempt_and_retry(
+        ) {
+            use smg_grpc_client::tokenspeed_proto as ts;
+
+            counted_alone(|counted| async move {
+                const PAIR: [&str; 2] = ["grpc://127.0.0.1:8504", "grpc://127.0.0.1:8505"];
+                let _on = pd_admission::disable_for_thread(false);
+                let _wait = pd_admission::wait_for_thread(Duration::from_secs(30));
+                let (controller, _spec) = controller_with_a_pair_spec().await;
+                let address = controller
+                    .addresses()
+                    .of(Scope::Gateway)
+                    .expect("the gateway scope is mounted");
+                let mut readiness = controller.readiness();
+                let (store, holder) = (controller.store(), controller.workers());
+                let (stop, stopped) = oneshot::channel::<()>();
+                let served = controller.serve(controller_shutdown(stopped));
+
+                let tell_ts = |url: &str, role: Role, window: Option<&str>| {
+                    let mut stated = WorkerFacts {
+                        key: url.to_owned(),
+                        engine: url.to_owned(),
+                        incarnation: 1,
+                        role,
+                        models: vec![MODEL.to_owned()],
+                        dp_size: 1,
+                        wire_modes: WireModes::GRPC,
+                        engine_kind: "tokenspeed".to_owned(),
+                        vision: true,
+                        labels: window
+                            .into_iter()
+                            .map(|w| ("max_running_requests".to_owned(), w.to_owned()))
+                            .collect(),
+                        health: HealthPolicy {
+                            probes: false,
+                            ..HealthPolicy::default()
+                        },
+                        ..WorkerFacts::default()
+                    };
+                    stated.demand_facts.runtime = 0;
+                    let id = holder
+                        .upsert(&store, stated, Registrant::Control)
+                        .expect("store takes row")
+                        .id();
+                    let revision = holder.read_row(id).expect("row stands").revision;
+                    holder.connect_row(&store, id, revision);
+                };
+
+                let gateway = async {
+                    assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                    tell_ts(PAIR[0], Role::Prefill, None);
+                    tell_ts(PAIR[1], Role::Decode, Some("1"));
+                    let app = gateway_following_a_pair(address, PAIR).await;
+                    pair_spec_in_force(&app).await;
+                    let stage = pair_stage_of(&app);
+                    let decode_worker = app.worker_registry.get_by_url(PAIR[1]).expect("decode");
+                    assert_eq!(
+                        decode_worker.metadata().spec.runtime_type,
+                        RuntimeType::TokenSpeed
+                    );
+
+                    let warmup = || async {
+                        let mut ctx = generate_ctx(&app);
+                        stage.execute(&mut ctx).await.expect("warm pair");
+                        ctx
+                    };
+                    drop(first_controller_pick(&counted, &warmup).await);
+                    let gw = gateway_id(&app);
+                    until("warmup lease released", || store.live(gw) == 0).await;
+
+                    let Tried::Claimed(_occupying) =
+                        pd_admission::try_admit_decode(&decode_worker, 1)
+                    else {
+                        panic!("occupying decode slot");
+                    };
+                    let before_no_target =
+                        placed_without_controller(&app, &["reason=\"no-target-held\""]);
+
+                    let first_started = Instant::now();
+                    {
+                        let body = serde_json::json!({
+                            "model": MODEL,
+                            "text": "Hello",
+                            "sampling_params": { "n": 2 }
+                        });
+                        let mut ctx = ctx_of(&app, body);
+                        ctx.state.multimodal_intermediate = Some(image_intermediate(None));
+                        let (asked, own) = execute_recorded(&stage, &mut ctx)
+                            .await
+                            .expect("local fallback places tokenspeed multimodal n=2");
+                        assert!(
+                            asked == 0 && own > 0,
+                            "tokenspeed multimodal n=2 first attempt must give up full target: ({asked}, {own})"
+                        );
+                        let ahead = ctx.state.pd_prefill_guard.take().expect("prefill guard");
+                        let (prefill_guard, count) = ahead.sent();
+                        count.count();
+                        drop(prefill_guard);
+                    }
+                    released_before_ttl("first attempt lease released", &store, gw, first_started)
+                        .await;
+                    assert_eq!(
+                        placed_without_controller(&app, &["reason=\"no-target-held\""])
+                            - before_no_target,
+                        1
+                    );
+
+                    let retry_started = Instant::now();
+                    {
+                        let plan = ExecutionPlan::PrefillDecode(ProtoGenerateRequest::TokenSpeed(
+                            Box::new(ts::GenerateRequest {
+                                sampling_params: Some(ts::SamplingParams {
+                                    n: 2,
+                                    ..Default::default()
+                                }),
+                                mm_inputs: Some(ts::MultimodalInputs::default()),
+                                ..Default::default()
+                            }),
+                        ));
+                        let mut retry_ctx = dispatch_ctx(MODEL, grpc_wire(RuntimeType::TokenSpeed));
+                        let (asked, own) = reselect_recorded(&stage, &mut retry_ctx, &plan)
+                            .await
+                            .expect("local fallback places tokenspeed multimodal n=2 retry");
+                        assert!(
+                            asked == 0 && own > 0,
+                            "tokenspeed multimodal n=2 retry must give up full target: ({asked}, {own})"
+                        );
+                        let ahead = retry_ctx.pd_prefill_guard.take().expect("prefill guard");
+                        let (prefill_guard, count) = ahead.sent();
+                        count.count();
+                        drop(prefill_guard);
+                    }
+                    released_before_ttl("retry lease released", &store, gw, retry_started).await;
+                    assert_eq!(
+                        placed_without_controller(&app, &["reason=\"no-target-held\""])
+                            - before_no_target,
+                        2
+                    );
+
+                    stop.send(()).expect("the controller still serves");
+                };
+                let (served, ()) = tokio::join!(served, gateway);
+                served.expect("the controller stops clean");
+            });
+        }
+
+        #[test]
+        fn a_runtime_without_pd_protocol_gives_up_full_target() {
+            counted_alone(|counted| async move {
+                const PAIR: [&str; 2] = ["grpc://127.0.0.1:8506", "grpc://127.0.0.1:8507"];
+                let _on = pd_admission::disable_for_thread(false);
+                let _wait = pd_admission::wait_for_thread(Duration::from_secs(30));
+                let (controller, _spec) = controller_with_a_pair_spec().await;
+                let address = controller
+                    .addresses()
+                    .of(Scope::Gateway)
+                    .expect("the gateway scope is mounted");
+                let mut readiness = controller.readiness();
+                let (store, holder) = (controller.store(), controller.workers());
+                let (stop, stopped) = oneshot::channel::<()>();
+                let served = controller.serve(controller_shutdown(stopped));
+
+                let gateway = async {
+                    assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                    tell_side(&holder, &store, PAIR[0], Role::Prefill, "trtllm");
+                    tell_labelled(
+                        &holder,
+                        &store,
+                        PAIR[1],
+                        Role::Decode,
+                        ("trtllm", 0),
+                        Some(("max_running_requests", "1")),
+                    );
+                    let app = gateway_following_a_pair(address, PAIR).await;
+                    pair_spec_in_force(&app).await;
+                    let stage = pair_stage_of(&app);
+                    let decode_worker = app.worker_registry.get_by_url(PAIR[1]).expect("decode");
+                    assert_eq!(
+                        decode_worker.metadata().spec.runtime_type,
+                        RuntimeType::Trtllm
+                    );
+                    assert!(PdProtocol::for_runtime(RuntimeType::Trtllm).is_none());
+
+                    let warmup = || async {
+                        let mut ctx = generate_ctx(&app);
+                        stage.execute(&mut ctx).await.expect("warm pair");
+                        ctx
+                    };
+                    drop(first_controller_pick(&counted, &warmup).await);
+                    let gw = gateway_id(&app);
+                    until("warmup lease released", || store.live(gw) == 0).await;
+
+                    let Tried::Claimed(_occupying) =
+                        pd_admission::try_admit_decode(&decode_worker, 1)
+                    else {
+                        panic!("occupying decode slot");
+                    };
+                    let before_no_target =
+                        placed_without_controller(&app, &["reason=\"no-target-held\""]);
+
+                    let started = Instant::now();
+                    {
+                        let mut ctx = generate_ctx(&app);
+                        let (asked, own) = execute_recorded(&stage, &mut ctx)
+                            .await
+                            .expect("local fallback places unsupported pd runtime");
+                        assert!(
+                            asked == 0 && own > 0,
+                            "runtime without PD protocol must give up full target: ({asked}, {own})"
+                        );
+                        let ahead = ctx.state.pd_prefill_guard.take().expect("prefill guard");
+                        let (prefill_guard, count) = ahead.sent();
+                        count.count();
+                        drop(prefill_guard);
+                    }
+                    released_before_ttl("trtllm lease released", &store, gw, started).await;
+                    assert_eq!(
+                        placed_without_controller(&app, &["reason=\"no-target-held\""])
+                            - before_no_target,
+                        1
+                    );
+
+                    stop.send(()).expect("the controller still serves");
+                };
+                let (served, ()) = tokio::join!(served, gateway);
+                served.expect("the controller stops clean");
+            });
+        }
+
+        #[test]
+        fn a_parallel_pd_pair_retry_with_two_samples_gives_up_full_one_slot_target() {
+            use smg_grpc_client::sglang_proto as sglang;
+
+            counted_alone(|counted| async move {
+                const PAIR: [&str; 2] = ["grpc://127.0.0.1:8498", "grpc://127.0.0.1:8499"];
+                let _on = pd_admission::disable_for_thread(false);
+                let _wait = pd_admission::wait_for_thread(Duration::from_secs(30));
+                let (controller, _spec) = controller_with_a_pair_spec().await;
+                let address = controller
+                    .addresses()
+                    .of(Scope::Gateway)
+                    .expect("the gateway scope is mounted");
+                let mut readiness = controller.readiness();
+                let (store, holder) = (controller.store(), controller.workers());
+                let (stop, stopped) = oneshot::channel::<()>();
+                let served = controller.serve(controller_shutdown(stopped));
+
+                let gateway = async {
+                    assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                    tell_side(&holder, &store, PAIR[0], Role::Prefill, "sglang");
+                    tell_decode_window(&holder, &store, PAIR[1], "1");
+                    let app = gateway_following_a_pair(address, PAIR).await;
+                    pair_spec_in_force(&app).await;
+                    let stage = pair_stage_of(&app);
+                    let decode_worker = app.worker_registry.get_by_url(PAIR[1]).expect("decode");
+
+                    let warmup = || async {
+                        let mut ctx = generate_ctx(&app);
+                        stage.execute(&mut ctx).await.expect("warm pair");
+                        ctx
+                    };
+                    drop(first_controller_pick(&counted, &warmup).await);
+                    let gw = gateway_id(&app);
+                    until("warmup lease released", || store.live(gw) == 0).await;
+
+                    let Tried::Claimed(_occupying) =
+                        pd_admission::try_admit_decode(&decode_worker, 1)
+                    else {
+                        panic!("occupying decode slot");
+                    };
+
+                    let before_no_target =
+                        placed_without_controller(&app, &["reason=\"no-target-held\""]);
+                    let retry_started = Instant::now();
+                    {
+                        let plan = ExecutionPlan::PrefillDecode(ProtoGenerateRequest::Sglang(
+                            Box::new(sglang::GenerateRequest {
+                                sampling_params: Some(sglang::SamplingParams {
+                                    n: 2,
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            }),
+                        ));
+                        let mut retry_ctx = dispatch_ctx(MODEL, grpc_wire(RuntimeType::Sglang));
+                        let (asked, own) = reselect_recorded(&stage, &mut retry_ctx, &plan)
+                            .await
+                            .expect("local fallback places retry");
+                        assert!(
+                            asked == 0 && own > 0,
+                            "parallel n=2 retry must fall back locally: ({asked}, {own})"
+                        );
+                        let ahead = retry_ctx.pd_prefill_guard.take().expect("prefill guard");
+                        let (prefill_guard, count) = ahead.sent();
+                        count.count();
+                        drop(prefill_guard);
+                    }
+                    assert_eq!(
+                        placed_without_controller(&app, &["reason=\"no-target-held\""])
+                            - before_no_target,
+                        1
+                    );
+                    released_before_ttl("retry lease released", &store, gw, retry_started).await;
+
+                    stop.send(()).expect("the controller still serves");
+                };
+                let (served, ()) = tokio::join!(served, gateway);
+                served.expect("the controller stops clean");
+            });
+        }
+
+        #[test]
+        fn first_placement_and_retry_agree_on_one_decode_room() {
+            use openai_protocol::completion::CompletionRequest;
+            use smg_grpc_client::{sglang_proto as sglang, tokenspeed_proto as ts};
+
+            use crate::routers::grpc::{
+                context::{CompletionItem, EmbeddingInput, ExecutionPlanKind},
+                proto_wrapper::ProtoRequest,
+            };
+
+            let gen_req = |n: u32| -> RequestType {
+                let req: GenerateRequest = serde_json::from_value(serde_json::json!({
+                    "model": MODEL,
+                    "text": "Hi",
+                    "sampling_params": { "n": n }
+                }))
+                .unwrap();
+                RequestType::Generate(Arc::new(req))
+            };
+            let gen_prep = PreparationOutput::Generate {
+                original_text: Some("Hi".to_owned()),
+                token_ids: vec![1],
+            };
+            let vllm_proto = |n: u32, mm: bool| {
+                ProtoGenerateRequest::Vllm(Box::new(vllm::GenerateRequest {
+                    sampling_params: Some(vllm::SamplingParams {
+                        n,
+                        ..Default::default()
+                    }),
+                    mm_inputs: mm.then(vllm::MultimodalInputs::default),
+                    ..Default::default()
+                }))
+            };
+            let sglang_proto = |n: u32, mm: bool| {
+                ProtoGenerateRequest::Sglang(Box::new(sglang::GenerateRequest {
+                    sampling_params: Some(sglang::SamplingParams {
+                        n,
+                        ..Default::default()
+                    }),
+                    mm_inputs: mm.then(Box::default),
+                    ..Default::default()
+                }))
+            };
+            let ts_proto = |n: u32, mm: bool| {
+                ProtoGenerateRequest::TokenSpeed(Box::new(ts::GenerateRequest {
+                    sampling_params: Some(ts::SamplingParams {
+                        n,
+                        ..Default::default()
+                    }),
+                    mm_inputs: mm.then(ts::MultimodalInputs::default),
+                    ..Default::default()
+                }))
+            };
+
+            let cases = [
+                (
+                    "pd n=1 vllm",
+                    1,
+                    ExecutionPlan::PrefillDecode(vllm_proto(1, false)),
+                    true,
+                ),
+                (
+                    "pd n=1 sglang",
+                    1,
+                    ExecutionPlan::PrefillDecode(sglang_proto(1, false)),
+                    true,
+                ),
+                (
+                    "pd n=1 tokenspeed mm",
+                    1,
+                    ExecutionPlan::PrefillDecode(ts_proto(1, true)),
+                    true,
+                ),
+                (
+                    "pd n=2 vllm text",
+                    2,
+                    ExecutionPlan::PrefillDecode(vllm_proto(2, false)),
+                    false,
+                ),
+                (
+                    "pd n=2 vllm mm",
+                    2,
+                    ExecutionPlan::PrefillDecode(vllm_proto(2, true)),
+                    false,
+                ),
+                (
+                    "pd n=2 sglang text",
+                    2,
+                    ExecutionPlan::PrefillDecode(sglang_proto(2, false)),
+                    false,
+                ),
+                (
+                    "pd n=2 sglang mm",
+                    2,
+                    ExecutionPlan::PrefillDecode(sglang_proto(2, true)),
+                    false,
+                ),
+                (
+                    "pd n=2 tokenspeed text",
+                    2,
+                    ExecutionPlan::PrefillDecode(ts_proto(2, false)),
+                    false,
+                ),
+                (
+                    "pd n=2 tokenspeed mm",
+                    2,
+                    ExecutionPlan::PrefillDecode(ts_proto(2, true)),
+                    false,
+                ),
+                (
+                    "epd n=1 vllm push mm",
+                    1,
+                    ExecutionPlan::EncodePrefillDecode {
+                        request: vllm_proto(1, true),
+                    },
+                    true,
+                ),
+                (
+                    "epd n=2 vllm push mm",
+                    2,
+                    ExecutionPlan::EncodePrefillDecode {
+                        request: vllm_proto(2, true),
+                    },
+                    false,
+                ),
+                (
+                    "epd n=2 sglang prepared",
+                    2,
+                    ExecutionPlan::EncodePrefillDecode {
+                        request: sglang_proto(2, false),
+                    },
+                    false,
+                ),
+                (
+                    "epd n=2 tokenspeed mm",
+                    2,
+                    ExecutionPlan::EncodePrefillDecode {
+                        request: ts_proto(2, true),
+                    },
+                    false,
+                ),
+                (
+                    "single n=1",
+                    1,
+                    ExecutionPlan::Single(ProtoRequest::Generate(vllm_proto(1, false))),
+                    false,
+                ),
+            ];
+            for (name, n, plan, expected) in cases {
+                let plan_one = plan_one_decode_room(&plan);
+                assert_eq!(plan_one, expected, "{name}: plan_one_decode_room");
+                if !matches!(plan, ExecutionPlan::Single(_)) {
+                    let first_one = first_one_decode_room(&gen_req(n), &gen_prep);
+                    assert_eq!(first_one, expected, "{name}: first_one_decode_room");
+                    assert_eq!(first_one, plan_one, "{name}: first/retry parity");
+                }
+            }
+
+            let cmpl_one: CompletionRequest =
+                serde_json::from_value(serde_json::json!({"model": MODEL, "prompt": "Hi"}))
+                    .unwrap();
+            let item = || CompletionItem {
+                text: "Hi".to_owned(),
+                token_ids: vec![1],
+            };
+            let single_cmpl = PreparationOutput::Completion {
+                items: vec![item()],
+                joined_routing_text: None,
+            };
+            let batch_cmpl = PreparationOutput::Completion {
+                items: vec![item(), item()],
+                joined_routing_text: None,
+            };
+            let empty_cmpl = PreparationOutput::Completion {
+                items: Vec::new(),
+                joined_routing_text: None,
+            };
+            let batch_plan = ExecutionPlan::Batch {
+                kind: ExecutionPlanKind::PrefillDecode,
+                shared_request_id: "batch".to_owned(),
+                requests: vec![vllm_proto(1, false), vllm_proto(1, false)],
+            };
+            assert!(first_one_decode_room(
+                &RequestType::Completion(Arc::new(cmpl_one.clone())),
+                &single_cmpl
+            ));
+            assert!(!first_one_decode_room(
+                &RequestType::Completion(Arc::new(cmpl_one.clone())),
+                &batch_cmpl
+            ));
+            assert!(!plan_one_decode_room(&batch_plan));
+            assert!(!first_one_decode_room(
+                &RequestType::Completion(Arc::new(cmpl_one.clone())),
+                &empty_cmpl
+            ));
+            let embed = PreparationOutput::Embedding {
+                inputs: vec![EmbeddingInput {
+                    text: Some("Hi".to_owned()),
+                    token_ids: vec![1],
+                }],
+            };
+            assert!(!first_one_decode_room(
+                &RequestType::Completion(Arc::new(cmpl_one)),
+                &embed
+            ));
         }
     }
 

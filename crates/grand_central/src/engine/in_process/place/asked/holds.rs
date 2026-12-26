@@ -13,14 +13,19 @@ use smg_worker::{
     registry::Generation,
 };
 
-use super::opens;
+use super::opens_without_room;
 use crate::{
     engine::{
-        decision::{Decision, Pick},
+        decision::{Decision, Pick, MAX_TARGETS},
         framework::{EncodeItems, EncodePlaced},
         in_process::{
-            encode::EncodeLists, lists::LentList, made::ready_by, pair::PairLists, place::admitted,
-            request::PlaceRequest, WorkerLists,
+            encode::EncodeLists,
+            lists::LentList,
+            made::ready_by,
+            pair::PairLists,
+            place::{admitted, sendable},
+            request::PlaceRequest,
+            WorkerLists,
         },
         view::WorkerId,
         Role,
@@ -262,13 +267,49 @@ pub(super) fn pair_holds<G: Generation>(
         list,
     };
     let (prefills, decodes) = (found(lists.prefill.workers), found(lists.decode.workers));
-    pick.targets.iter().enumerate().find_map(|(index, target)| {
+    let mut full = [false; MAX_TARGETS];
+    let open = pick.targets.iter().enumerate().find_map(|(index, target)| {
         let (prefill, at) = object_in(objects, lists.prefill, target.id)?;
         let decode_row = target.pair?.decode_id;
         let (decode, decode_at) = current_object_in(objects, lists.decode, decode_row)?;
-        let both = opens(lists, at, decode_at, false)
-            && sends(prefills, request, target.id, prefill.as_ref())
+        if !opens_without_room(lists, at, decode_at, false) {
+            return None;
+        }
+        if !lists.admission.has_room(decode_at) {
+            if let Some(slot) = full.get_mut(index) {
+                *slot = true;
+            }
+            return None;
+        }
+        let both = sends(prefills, request, target.id, prefill.as_ref())
             && sends(decodes, request, decode_row, decode.as_ref())
+            && on_held_runtime(request, Role::Prefill, at)
+            && on_held_runtime(request, Role::Decode, decode_at);
+        both.then_some(((index, prefill, Some(decode)), at))
+    });
+    open.or_else(|| pair_holds_full(objects, request, lists, pick, full))
+}
+
+#[cold]
+fn pair_holds_full<G: Generation>(
+    objects: &Objects<G>,
+    request: &PlaceRequest<'_>,
+    lists: &PairLists<'_>,
+    pick: &Pick,
+    full: [bool; MAX_TARGETS],
+) -> Option<(Taken, usize)> {
+    pick.targets.iter().enumerate().find_map(|(index, target)| {
+        if !full.get(index).copied().unwrap_or(false) {
+            return None;
+        }
+        let decode_row = target.pair?.decode_id;
+        let (decode, decode_at) = current_object_in(objects, lists.decode, decode_row)?;
+        if !lists.admission.waits_for_room(decode_at) {
+            return None;
+        }
+        let (prefill, at) = object_in(objects, lists.prefill, target.id)?;
+        let both = sendable(request, prefill.as_ref())
+            && sendable(request, decode.as_ref())
             && on_held_runtime(request, Role::Prefill, at)
             && on_held_runtime(request, Role::Decode, decode_at);
         both.then_some(((index, prefill, Some(decode)), at))

@@ -677,7 +677,7 @@ fn tried_rows<'l, G: Generation>(
     rows
 }
 
-fn opens(lists: &PairLists<'_>, prefill: usize, decode: usize, behind: bool) -> bool {
+fn opens_without_room(lists: &PairLists<'_>, prefill: usize, decode: usize, behind: bool) -> bool {
     let prefill_open =
         || taken(lists.prefill_places, prefill) && !among(lists.prefill_stalled, prefill);
     (behind || prefill_open())
@@ -685,7 +685,10 @@ fn opens(lists: &PairLists<'_>, prefill: usize, decode: usize, behind: bool) -> 
         && !among(lists.decode_stalled, decode)
         && lists.classes.pairs(prefill, decode)
         && (behind || lists.admission.has_capacity(prefill))
-        && lists.admission.has_room(decode)
+}
+
+fn opens(lists: &PairLists<'_>, prefill: usize, decode: usize, behind: bool) -> bool {
+    opens_without_room(lists, prefill, decode, behind) && lists.admission.has_room(decode)
 }
 
 impl<G: Generation> Asked<'_, G> {

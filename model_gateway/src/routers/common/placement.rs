@@ -88,7 +88,10 @@ use crate::{
             },
         },
         error,
-        grpc::utils::{error_reason_for_response, error_type_for_response},
+        grpc::{
+            common::stages::pd_protocol::PdProtocol,
+            utils::{error_reason_for_response, error_type_for_response},
+        },
     },
 };
 
@@ -155,6 +158,7 @@ pub(crate) struct PlacementInputs<'a> {
     pub missed: Option<&'a OnceLock<ByHost>>,
     pub paid_admission: Option<&'a Arc<str>>,
     pub paid_admission_kept: Option<&'a OnceLock<Arc<str>>>,
+    pub one_decode_room: bool,
 }
 
 #[derive(Default)]
@@ -3398,6 +3402,7 @@ struct PairGates<'a> {
     prefills: &'a [Arc<dyn Worker>],
     decodes: &'a [Arc<dyn Worker>],
     capacity: Option<&'a PrefillSelectionContext<'a>>,
+    one_decode_room: bool,
 }
 
 impl fmt::Debug for PairGates<'_> {
@@ -3431,6 +3436,16 @@ impl PairAdmission for PairGates<'_> {
     fn open_sides(&self) -> (bool, bool) {
         (self.capacity.is_none(), pd_admission::is_disabled())
     }
+
+    fn waits_for_room(&self, decode: usize) -> bool {
+        self.one_decode_room
+            && !pd_admission::admission_wait().is_zero()
+            && self.decodes.get(decode).is_some_and(|worker| {
+                PdProtocol::for_runtime(worker.metadata().spec.runtime_type).is_some()
+                    && pd_admission::admission_window(worker.as_ref())
+                        .is_some_and(|window| window >= 1)
+            })
+    }
 }
 
 struct ClaimedGates<'a> {
@@ -3462,6 +3477,10 @@ impl PairAdmission for ClaimedGates<'_> {
 
     fn open_sides(&self) -> (bool, bool) {
         self.gates.open_sides()
+    }
+
+    fn waits_for_room(&self, decode: usize) -> bool {
+        self.gates.waits_for_room(decode)
     }
 }
 
@@ -3510,6 +3529,7 @@ fn with_pair_request<'e, R>(
         prefills: prefill.workers,
         decodes: decode.workers,
         capacity: prefill_capacity,
+        one_decode_room: inputs.one_decode_room,
     };
     let claimed = claimed.map(|claimed| ClaimedGates {
         gates: &gates,

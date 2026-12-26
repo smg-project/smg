@@ -1112,3 +1112,46 @@ async fn a_side_its_call_gave_up_holds_its_prefills_end_to_its_send_alone() {
     assert_eq!(end.side, i32::from(proto::Side::Prefill));
     assert!(silent(&mut peer));
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_decode_call_still_refuses_a_decode_with_no_room() {
+    #[derive(Debug)]
+    struct WaitingFullDecode;
+
+    impl PairAdmission for WaitingFullDecode {
+        fn has_capacity(&self, _: usize) -> bool {
+            true
+        }
+
+        fn has_room(&self, decode: usize) -> bool {
+            decode != 1
+        }
+
+        fn waits_for_room(&self, _: usize) -> bool {
+            true
+        }
+    }
+
+    let mut peer = Peer::speaking(2, 2);
+    peer.read_hello().await;
+    let pair = PairHost::of(later(), 2, 0, &peer).paired_with_all();
+    let host = &pair.host;
+    let initial = again(&pair);
+    let mut placement = chosen(&pair, &mut peer, &initial).await;
+
+    let request = PlaceRequest {
+        decode_again: true,
+        ..PairHost::request(ID, pair.lists(&WaitingFullDecode))
+    };
+    let ask = placement.decode_asked(&host.objects, &request, WAIT);
+    let told = pairs_under(&[(pair.rows(0).0, pair.rows(1).1)], &[proto::Side::Decode]);
+    let (_, asked) = host.answered(&mut peer, ask, told, None).await;
+    let (untaken, word) = placement.decode_placed_saying(asked, &request);
+    assert_eq!(untaken.err(), Some(Unplaced::NoWorkers));
+    assert_eq!(word, Some(GivenUp::NoTargetHeld));
+    assert_eq!(
+        report(&mut peer).await,
+        released_decode(Reason::CommitFailed)
+    );
+    assert!(silent(&mut peer));
+}
