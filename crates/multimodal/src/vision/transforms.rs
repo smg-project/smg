@@ -18268,10 +18268,10 @@ mod tests {
         );
 
         let gate_cases: [(usize, usize, usize, usize, usize); 12] = [
-            (1024, 16, 360, 8, 0),  // between gates: 12 taps, width at gate -> untiled
+            (1024, 16, 360, 8, 0),  // between gates: 12 taps, 1 col below gate -> untiled
             (1920, 16, 1344, 8, 0), // between gates: wide enough, 6 taps < 9 -> untiled
             (1920, 16, 1000, 8, 0), // just under tap gate (max_taps == 8) -> untiled
-            (1025, 16, 480, 8, 24), // 1 col above width gate, at tap gate (9 taps): 2 * 12 = 24
+            (1025, 16, 480, 8, 24), // at width gate and at tap gate (9 taps): 2 * 12 = 24
             (1920, 16, 672, 8, 48), // 1080p width (12 taps): 2 bands * (672 / 28) = 48 tiles
             (1920, 9, 673, 5, 50),  // partial band + 1-col partial last tile: 2 * 25 = 50 tiles
             (1920, 8, 7, 4, 0),     // out_w < SUMS_PACK_MIN_WIDTH: untiled
@@ -18279,7 +18279,7 @@ mod tests {
             (1920, 8, 100, 4, 0),   // max_taps > TORCH_AA_HORIZ_MIRROR: untiled
             (1, 8, 4, 4, 0),        // 1-column frame: untiled
             (640, 16, 672, 8, 0),   // 360p width & 4 taps below both gates: untiled
-            (1024, 16, 672, 8, 0),  // at width gate and 6 taps: untiled
+            (1024, 16, 672, 8, 0),  // 1 col below width gate and 7 taps: untiled
         ];
         for (idx, (iw, ih, ow, oh, literal_tiles)) in gate_cases.into_iter().enumerate() {
             let img = make_img(iw, ih, idx + 1);
