@@ -594,7 +594,6 @@ mod tests {
     }
 
     #[test]
-    #[should_panic]
     fn seam_offsets_panics_on_out_of_range_index() {
         let broken = PromptSegment {
             text: SegmentText(Cow::Borrowed("broken")),
@@ -602,6 +601,16 @@ mod tests {
             seams: (k3_tags::STATIC_SEAM_TABLES.len() + 1) as u8,
         };
         assert!(broken.has_seams());
-        let _ = broken.seam_offsets();
+        let err = std::panic::catch_unwind(|| broken.seam_offsets())
+            .expect_err("out-of-range seam index must panic in seam_offsets");
+        let msg = err
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| err.downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        assert!(
+            msg.contains("index out of bounds"),
+            "unexpected panic payload: {msg:?}"
+        );
     }
 }

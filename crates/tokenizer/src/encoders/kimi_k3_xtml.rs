@@ -439,18 +439,23 @@ pub(crate) const SYSTEM_REWRITES: SystemRewrites = SystemRewrites {
 /// memory (`1,024 * size_of::<PromptSegment>() = 32 KiB` on 64-bit).
 const MAX_INITIAL_SEGMENTS: usize = 1024;
 
-/// Extra segments per `tool` message beyond the 10 shared with user/system turns.
-const TOOL_MESSAGE_SEGMENTS: usize = 10;
-/// Extra segments per paired tool call with empty arguments (call + result = 33 vs 20 base).
-const PAIRED_EMPTY_CALL_SEGMENTS: usize = 14;
-/// Extra segments per paired tool call with non-empty arguments (call + args + result).
-const PAIRED_TOOL_SEGMENTS: usize = 36;
+/// Extra segments per `tool` message beyond the 10 shared with user/system turns
+/// (9 when content is empty, +1 when non-empty).
+const TOOL_MESSAGE_SEGMENTS: usize = 9;
+/// Segments for one calling assistant turn's `<tools>...</tools>` wrapper.
+const TOOLS_WRAPPER_SEGMENTS: usize = 6;
+/// Segments per tool call with no argument block (`<call>...</call>`).
+const EMPTY_CALL_SEGMENTS: usize = 14;
+/// Segments per structured object argument (`<argument>...</argument>`).
+const OBJECT_ARG_SEGMENTS: usize = 15;
+/// Segments per tool call with a non-empty string argument (raw JSON block or 1-arg JSON).
+const NONEMPTY_STR_CALL_SEGMENTS: usize = 30;
 
 /// Expected `render_xtml_cow` segment count before power-of-two rounding: 8
 /// per internal system directive, 6 for the generation opener, 1 for a prefill,
-/// 10 per user/system turn, 16/23 per assistant turn (chat/thinking),
-/// `10 + TOOL_MESSAGE_SEGMENTS` per tool turn, plus `PAIRED_EMPTY_CALL_SEGMENTS`
-/// or `PAIRED_TOOL_SEGMENTS` per paired tool call.
+/// 10 per user/system turn, 16/23 per assistant turn (chat/thinking), plus
+/// `tool_bonus` (`19`/`20` per tool turn, `6` per calling turn wrapper, and
+/// `14` / `14 + 15*n` / `30` per tool call).
 fn raw_segment_estimate(
     messages: &[Value],
     directives: usize,
@@ -1838,53 +1843,73 @@ fn assistant_tool_calls(msg: &Value) -> Option<&[Value]> {
 struct DirtyToolRun<'a> {
     start: usize,
     index: ToolCallIndex<'a>,
-    calls: &'a [Value],
-    preceding_results: usize,
 }
 
-fn call_has_empty_args(tool_call: &Value) -> bool {
-    let fnobj = function_or_self(tool_call);
-    match fnobj
+fn is_empty_json_object_str(s: &str) -> bool {
+    let is_ws = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r');
+    s.trim_matches(is_ws)
+        .strip_prefix('{')
+        .and_then(|rest| rest.strip_suffix('}'))
+        .is_some_and(|inner| inner.trim_matches(is_ws).is_empty())
+}
+
+fn call_arg_object_len(tool_call: &Value) -> Option<usize> {
+    match function_or_self(tool_call)
         .as_object()
         .and_then(|o| small_map::get(o, "arguments", SMALL_OBJECT_MAX))
     {
-        None | Some(Value::Null) => true,
-        Some(Value::Object(m)) => m.is_empty(),
-        Some(Value::String(s)) => matches!(s.trim(), "" | "{}"),
-        _ => false,
+        Some(Value::Object(m)) => Some(m.len()),
+        Some(Value::String(s)) if s.is_empty() || is_empty_json_object_str(s) => Some(0),
+        Some(Value::String(_)) => None,
+        _ => Some(0),
     }
 }
 
-fn paired_run_bonus(calls: &[Value], base: usize, run_len: usize) -> usize {
-    let end = calls.len().min(base.saturating_add(run_len));
-    let mut bonus = 0usize;
-    for call in calls.get(base..end).unwrap_or(&[]) {
-        bonus = bonus.saturating_add(if call_has_empty_args(call) {
-            PAIRED_EMPTY_CALL_SEGMENTS
-        } else {
-            PAIRED_TOOL_SEGMENTS
-        });
+fn tool_calls_bonus(calls: &[Value]) -> usize {
+    let mut bonus = TOOLS_WRAPPER_SEGMENTS;
+    for call in calls {
+        let segs = match call_arg_object_len(call) {
+            Some(0) => EMPTY_CALL_SEGMENTS,
+            Some(n) => EMPTY_CALL_SEGMENTS.saturating_add(n.saturating_mul(OBJECT_ARG_SEGMENTS)),
+            None => NONEMPTY_STR_CALL_SEGMENTS,
+        };
+        bonus = bonus.saturating_add(segs);
     }
     bonus
 }
 
-/// Counts assistant turns, returns the tool segment bonus (`TOOL_MESSAGE_SEGMENTS`
-/// per `tool` message plus per-paired-call bonus before any dirty run), and locates
-/// the first `tool` run needing normalization with its [`ToolCallIndex`].
+fn tool_content_segments(msg: &Value) -> usize {
+    match msg
+        .as_object()
+        .and_then(|o| small_map::get(o, "content", SMALL_OBJECT_MAX))
+    {
+        Some(Value::String(s)) => usize::from(!s.is_empty()),
+        _ => 0,
+    }
+}
+
+/// Counts assistant turns, returns the tool segment bonus (per `tool` message
+/// plus calling-turn `<tools>` wrapper and per-call segments before any dirty
+/// run), and locates the first `tool` run needing normalization with its [`ToolCallIndex`].
 fn scan_tool_runs<'a>(messages: &'a [Value]) -> (usize, usize, Option<DirtyToolRun<'a>>) {
     let mut assistant_turns = 0usize;
     let mut tool_turns = 0usize;
+    let mut tool_bonus = 0usize;
     for m in messages {
         match role_of(m) {
             Some("assistant") => assistant_turns += 1,
-            Some("tool") => tool_turns += 1,
+            Some("tool") => {
+                tool_turns += 1;
+                tool_bonus = tool_bonus
+                    .saturating_add(TOOL_MESSAGE_SEGMENTS)
+                    .saturating_add(tool_content_segments(m));
+            }
             _ => {}
         }
     }
     if tool_turns == 0 {
         return (assistant_turns, 0, None);
     }
-    let mut tool_bonus = tool_turns.saturating_mul(TOOL_MESSAGE_SEGMENTS);
     let mut current_tool_calls: Option<&'a [Value]> = None;
     let mut current_index: Option<ToolCallIndex<'a>> = None;
     let mut tool_index = 0usize;
@@ -1893,6 +1918,9 @@ fn scan_tool_runs<'a>(messages: &'a [Value]) -> (usize, usize, Option<DirtyToolR
         let role = role_of(&messages[i]);
         if role == Some("assistant") {
             current_tool_calls = assistant_tool_calls(&messages[i]);
+            if let Some(calls) = current_tool_calls {
+                tool_bonus = tool_bonus.saturating_add(tool_calls_bonus(calls));
+            }
             current_index = None;
             tool_index = 0;
             i += 1;
@@ -1936,15 +1964,9 @@ fn scan_tool_runs<'a>(messages: &'a [Value]) -> (usize, usize, Option<DirtyToolR
             return (
                 assistant_turns,
                 tool_bonus,
-                current_index.map(|index| DirtyToolRun {
-                    start,
-                    index,
-                    calls,
-                    preceding_results: base,
-                }),
+                current_index.map(|index| DirtyToolRun { start, index }),
             );
         }
-        tool_bonus = tool_bonus.saturating_add(paired_run_bonus(calls, base, run_len));
     }
     (assistant_turns, tool_bonus, None)
 }
@@ -1962,8 +1984,6 @@ fn normalize_from<'a>(messages: &'a [Value], at: DirtyToolRun<'a>) -> (Vec<Value
     let DirtyToolRun {
         start: mut i,
         index: mut current_index,
-        calls: mut current_calls,
-        preceding_results: mut tool_index,
     } = at;
     output.extend_from_slice(&messages[..i]);
     let mut tail_tool_bonus = 0usize;
@@ -1975,9 +1995,10 @@ fn normalize_from<'a>(messages: &'a [Value], at: DirtyToolRun<'a>) -> (Vec<Value
 
         if role == Some("assistant") {
             let calls = assistant_tool_calls(message);
-            current_calls = calls.unwrap_or(&[]);
+            if let Some(calls) = calls {
+                tail_tool_bonus = tail_tool_bonus.saturating_add(tool_calls_bonus(calls));
+            }
             current_index = calls.map_or(ToolCallIndex::Scan(&[]), ToolCallIndex::from_slice);
-            tool_index = 0;
             output.push(message.clone());
             i += 1;
             continue;
@@ -2008,10 +2029,6 @@ fn normalize_from<'a>(messages: &'a [Value], at: DirtyToolRun<'a>) -> (Vec<Value
             offset += 1;
             i += 1;
         }
-        let base = tool_index;
-        tool_index += offset;
-        tail_tool_bonus =
-            tail_tool_bonus.saturating_add(paired_run_bonus(current_calls, base, offset));
 
         if unresolved {
             for item in &run {
@@ -2372,19 +2389,16 @@ pub(crate) mod tests {
         scan_tool_runs(messages).2.map(|d| (d.start, d.index))
     }
 
-    fn count_paired_tool_turns(messages: &[Value]) -> usize {
-        let tool_msgs = messages
-            .iter()
-            .filter(|m| role_of(m) == Some("tool"))
-            .count();
+    fn call_has_empty_args(tool_call: &Value) -> bool {
+        call_arg_object_len(tool_call) == Some(0)
+    }
+
+    fn total_tool_bonus(messages: &[Value]) -> usize {
         let (_, prefix_bonus, dirty) = scan_tool_runs(messages);
-        let total_bonus = match dirty {
+        match dirty {
             Some(at) => prefix_bonus.saturating_add(normalize_from(messages, at).1),
             None => prefix_bonus,
-        };
-        let extra = total_bonus - tool_msgs * TOOL_MESSAGE_SEGMENTS;
-        assert_eq!(extra % PAIRED_EMPTY_CALL_SEGMENTS, 0);
-        extra / PAIRED_EMPTY_CALL_SEGMENTS
+        }
     }
 
     fn needs_tool_result_normalization(messages: &[Value]) -> bool {
@@ -2397,8 +2411,6 @@ pub(crate) mod tests {
             DirtyToolRun {
                 start: 0,
                 index: ToolCallIndex::Scan(&[]),
-                calls: &[],
-                preceding_results: 0,
             },
         )
         .0
@@ -5386,7 +5398,7 @@ pub(crate) mod tests {
                 small_map::count_lookups(|| apply_kimi_k3_xtml(&shaped, &p_think).unwrap());
             assert_eq!(got, small_out, "len={len}");
             if expect_wide {
-                assert_eq!((lin, hash), (0, 38), "len={len}");
+                assert_eq!((lin, hash), (0, 40), "len={len}");
             } else {
                 assert!(lin > 0 && hash == 0, "len={len} lin={lin} hash={hash}");
             }
@@ -5410,7 +5422,7 @@ pub(crate) mod tests {
                 if expect_wide {
                     assert_eq!(
                         (owned_lin, owned_hash),
-                        (0, 38),
+                        (0, 40),
                         "owned len={len} think={think}"
                     );
                 } else {
@@ -6088,10 +6100,10 @@ pub(crate) mod tests {
                     small_map::count_lookups(|| apply_kimi_k3_xtml(&wide, &p).unwrap());
                 assert_eq!(got, expected, "unread={unread} prefix_first={prefix_first}");
                 // Instrumented lookups only: the inner 2-key tool_call/function maps scan (8),
-                // while outer wide messages hash 12 times (`role_of`, `assistant_tool_calls`, and tool checks).
+                // while outer wide messages hash 13 times (`role_of`, `assistant_tool_calls`, and tool checks).
                 assert_eq!(
                     (lin, hash),
-                    (8, 12),
+                    (8, 13),
                     "unread={unread} prefix_first={prefix_first}"
                 );
             }
@@ -7022,6 +7034,22 @@ pub(crate) mod tests {
             .collect();
         let mut conv_par_7_with_args =
             vec![json!({"role": "assistant", "content": "", "tool_calls": par_7_arg_calls})];
+        let par_7_blank_calls: Vec<Value> = (0..7)
+            .map(|c| json!({"id": format!("p{c}"), "function": {"name": "f", "arguments": " \n "}}))
+            .collect();
+        let mut conv_par_7_blank =
+            vec![json!({"role": "assistant", "content": "", "tool_calls": par_7_blank_calls})];
+        let par_7_non_obj_calls: Vec<Value> = [json!(3), json!(true), json!([1])]
+            .into_iter()
+            .cycle()
+            .take(7)
+            .enumerate()
+            .map(|(c, arg)| {
+                json!({"id": format!("p{c}"), "function": {"name": "f", "arguments": arg}})
+            })
+            .collect();
+        let mut conv_par_7_non_obj =
+            vec![json!({"role": "assistant", "content": "", "tool_calls": par_7_non_obj_calls})];
         for c in 0..7 {
             let tool_msg = json!({
                 "role": "tool",
@@ -7030,8 +7058,24 @@ pub(crate) mod tests {
                 "content": ""
             });
             conv_par_7_zero_arg.push(tool_msg.clone());
-            conv_par_7_with_args.push(tool_msg);
+            conv_par_7_with_args.push(tool_msg.clone());
+            conv_par_7_blank.push(tool_msg.clone());
+            conv_par_7_non_obj.push(tool_msg);
         }
+        let conv_one_empty_call = vec![
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "c0", "function": {"name": "f", "arguments": {}}}]
+            }),
+            json!({"role": "tool", "tool_call_id": "c0", "name": "f", "content": "ok"}),
+        ];
+        let p_tools_chat_gen = ChatTemplateParams {
+            add_generation_prompt: true,
+            thinking: Some(false),
+            tools: Some(&tools),
+            ..Default::default()
+        };
         let p_chat_nogen = ChatTemplateParams {
             add_generation_prompt: false,
             thinking: Some(false),
@@ -7098,6 +7142,30 @@ pub(crate) mod tests {
                 355,
                 512,
             ),
+            (
+                "par_7_blank_str_calls",
+                &conv_par_7_blank,
+                &p_chat_nogen,
+                None,
+                327,
+                512,
+            ),
+            (
+                "par_7_non_object_calls",
+                &conv_par_7_non_obj,
+                &p_chat_nogen,
+                None,
+                250,
+                256,
+            ),
+            (
+                "single_empty_call_declared_tools",
+                &conv_one_empty_call,
+                &p_tools_chat_gen,
+                None,
+                67,
+                128,
+            ),
         ] {
             INITIAL_SEGMENT_CAP.with(|c| c.set(usize::MAX));
             let rendered =
@@ -7131,8 +7199,13 @@ pub(crate) mod tests {
                 }
                 "c_chat" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 260),
                 "c" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 331),
-                "par_7_zero_arg_calls" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 254),
-                "par_7_with_arg_calls" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 408),
+                "par_7_zero_arg_calls" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 253),
+                "par_7_with_arg_calls" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 358),
+                "par_7_blank_str_calls" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 365),
+                "par_7_non_object_calls" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 253),
+                "single_empty_call_declared_tools" => {
+                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 70);
+                }
                 _ => {}
             }
         }
@@ -7352,7 +7425,7 @@ pub(crate) mod tests {
             }));
         }
         assert!(find_dirty_tool_run(&dirty_10).is_some());
-        assert_eq!(count_paired_tool_turns(&dirty_10), 1);
+        assert_eq!(total_tool_bonus(&dirty_10), 110);
         INITIAL_SEGMENT_CAP.with(|c| c.set(usize::MAX));
         let r_dirty_10 = render_kimi_k3_xtml_prompt_cow(
             KimiXtml::K3,
@@ -7361,7 +7434,7 @@ pub(crate) mod tests {
             None,
         )
         .expect("dirty 10");
-        assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 230);
+        assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 226);
         assert_eq!(INITIAL_SEGMENT_CAP.with(Cell::get), 256);
         assert_eq!(r_dirty_10.segments.capacity(), 256);
 
@@ -7828,7 +7901,7 @@ pub(crate) mod tests {
                 }
             }
         }
-        for extra_res in [7usize, 10, 12] {
+        for (extra_res, want_bonus) in [(7usize, 83usize), (10, 110), (12, 128)] {
             let mut msgs = vec![json!({
                 "role": "assistant",
                 "content": "",
@@ -7848,9 +7921,9 @@ pub(crate) mod tests {
                 ..Default::default()
             };
             assert_eq!(
-                count_paired_tool_turns(&msgs),
-                1,
-                "1 call with {extra_res} results must pair only 1"
+                total_tool_bonus(&msgs),
+                want_bonus,
+                "1 call with {extra_res} results must budget only 1 call + {extra_res} results"
             );
             check_case(
                 &format!("unpaired_1call_{extra_res}res"),
@@ -7868,9 +7941,9 @@ pub(crate) mod tests {
             json!({"role": "tool", "tool_call_id": "m0", "name": "f", "content": ""}),
         ];
         assert_eq!(
-            count_paired_tool_turns(&mirror_12c_1r),
-            1,
-            "12 calls with 1 result must pair only 1"
+            total_tool_bonus(&mirror_12c_1r),
+            183,
+            "12 calls with 1 result must budget all 12 emitted calls"
         );
         check_case(
             "unpaired_12calls_1res",
@@ -8341,5 +8414,239 @@ pub(crate) mod tests {
             PromptSegment::from_static_tag(k3_tags::THINK).seam_offsets(),
             &[] as &[u8]
         );
+    }
+
+    #[test]
+    fn call_has_empty_args_agrees_with_resolve_tool_arguments() {
+        let arg_cases: [(&str, Option<Value>); 30] = [
+            ("missing", None),
+            ("null", Some(Value::Null)),
+            ("bool_false", Some(json!(false))),
+            ("bool_true", Some(json!(true))),
+            ("int_zero", Some(json!(0))),
+            ("int_pos", Some(json!(3))),
+            ("float", Some(json!(-1.5))),
+            ("arr_empty", Some(json!([]))),
+            ("arr_nonempty", Some(json!([1, "a"]))),
+            ("obj_empty", Some(json!({}))),
+            ("obj_one", Some(json!({"k": "v"}))),
+            ("obj_three", Some(json!({"a": 1, "b": true, "c": "x"}))),
+            ("str_empty", Some(json!(""))),
+            ("str_space", Some(json!(" "))),
+            ("str_blank_nl", Some(json!(" \n\t\r "))),
+            ("str_braces", Some(json!("{}"))),
+            ("str_braces_pad", Some(json!(" {} "))),
+            ("str_braces_inner_sp", Some(json!("{ }"))),
+            ("str_braces_inner_ws", Some(json!(" { \n\t\r } "))),
+            ("str_nbsp_braces", Some(json!("\u{00a0}{}"))),
+            ("str_inner_nbsp", Some(json!("{\u{00a0}}"))),
+            ("str_formfeed_braces", Some(json!("{\x0c}"))),
+            ("str_json_null", Some(json!("null"))),
+            ("str_json_bool", Some(json!("true"))),
+            ("str_json_num", Some(json!("42"))),
+            ("str_json_arr", Some(json!("[1]"))),
+            ("str_json_str", Some(json!("\"hi\""))),
+            ("str_json_obj_one", Some(json!("{\"k\":\"v\"}"))),
+            ("str_invalid_open", Some(json!("{bad"))),
+            ("str_two_objs", Some(json!("{}{}"))),
+        ];
+        for (label, arg) in &arg_cases {
+            let mut nested_fn = Map::new();
+            nested_fn.insert("name".to_string(), json!("f"));
+            let mut flat = Map::new();
+            flat.insert("id".to_string(), json!("c0"));
+            flat.insert("name".to_string(), json!("f"));
+            let mut non_obj_fn = flat.clone();
+            non_obj_fn.insert("function".to_string(), json!(3));
+            if let Some(v) = arg {
+                nested_fn.insert("arguments".to_string(), v.clone());
+                flat.insert("arguments".to_string(), v.clone());
+                non_obj_fn.insert("arguments".to_string(), v.clone());
+            }
+            let nested = json!({"id": "c0", "function": Value::Object(nested_fn)});
+            for (shape, call) in [
+                ("nested", nested),
+                ("flat", Value::Object(flat)),
+                ("non_obj_function", Value::Object(non_obj_fn)),
+            ] {
+                let emitter_empty = match resolve_tool_arguments(arg.as_ref()) {
+                    NormalizedArgs::Empty => true,
+                    NormalizedArgs::Args(m) => m.is_empty(),
+                    NormalizedArgs::JsonBlock(_) => false,
+                };
+                let mut segs = Vec::new();
+                push_assistant_tool_calls(&mut segs, std::slice::from_ref(&call))
+                    .unwrap_or_else(|e| panic!("{label}/{shape}: {e}"));
+                assert_eq!(
+                    segs.len() == 20,
+                    emitter_empty,
+                    "{label}/{shape}: rendered {} segments vs resolver empty={emitter_empty}",
+                    segs.len()
+                );
+                assert_eq!(
+                    call_has_empty_args(&call),
+                    emitter_empty,
+                    "{label}/{shape}: call_has_empty_args disagreed with emitter"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tool_call_segment_estimate_holds_across_generated_conversations() {
+        // Excluded shapes (1 extra Vec doubling, +0 B net): conversations with zero `role: "tool"`
+        // messages (unpaired calls only, skipped to keep text-only chats free of `tool_calls`
+        // lookups) and multi-key JSON-encoded argument strings (uncountable without JSON parsing).
+        let arg_pool: [Option<Value>; 22] = [
+            None,
+            Some(Value::Null),
+            Some(json!(false)),
+            Some(json!(true)),
+            Some(json!(3)),
+            Some(json!([])),
+            Some(json!([1, 2])),
+            Some(json!({})),
+            Some(json!({"k": "v"})),
+            Some(json!({"a": 1, "b": "two", "c": true})),
+            Some(json!("")),
+            Some(json!(" ")),
+            Some(json!(" \n\t ")),
+            Some(json!("{}")),
+            Some(json!("{ }")),
+            Some(json!(" { \n\t } ")),
+            Some(json!("\u{00a0}{}")),
+            Some(json!("null")),
+            Some(json!("[]")),
+            Some(json!("true")),
+            Some(json!("{bad")),
+            Some(json!("{\"k\":\"v\"}")),
+        ];
+        let tools = [json!({
+            "type": "function",
+            "function": {"name": "f", "description": "d", "parameters": {"type": "object"}}
+        })];
+        let mut seed = 0x5eed_cafe_1234_5678u64;
+        let mut next = || -> usize {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize
+        };
+        let mut checked_within_cap = 0usize;
+        let mut checked_above_cap = 0usize;
+        for case_idx in 0..512usize {
+            let turns = 1 + (case_idx % 4);
+            let thinking = (case_idx & 4) != 0;
+            let declare_tools = (case_idx & 8) != 0;
+            let add_gen = (case_idx & 16) != 0;
+            let mut msgs: Vec<Value> = Vec::new();
+            if next() % 2 == 0 {
+                msgs.push(json!({"role": "user", "content": "hi"}));
+            }
+            let mut total_results = 0usize;
+            for t in 0..turns {
+                let n_calls = 1 + (next() % 8);
+                let mut calls = Vec::with_capacity(n_calls);
+                for c in 0..n_calls {
+                    let arg = &arg_pool[next() % arg_pool.len()];
+                    let call_id = format!("t{t}c{c}");
+                    let flat_shape = next() % 3 == 0;
+                    let mut obj = Map::new();
+                    obj.insert("id".to_string(), json!(call_id));
+                    if flat_shape {
+                        obj.insert("name".to_string(), json!("f"));
+                        if let Some(v) = arg {
+                            obj.insert("arguments".to_string(), v.clone());
+                        }
+                    } else {
+                        let mut f = Map::new();
+                        f.insert("name".to_string(), json!("f"));
+                        if let Some(v) = arg {
+                            f.insert("arguments".to_string(), v.clone());
+                        }
+                        obj.insert("function".to_string(), Value::Object(f));
+                    }
+                    calls.push(Value::Object(obj));
+                }
+                let mut asst = Map::new();
+                asst.insert("role".to_string(), json!("assistant"));
+                asst.insert(
+                    "content".to_string(),
+                    json!(if next() % 2 == 0 { "" } else { "step" }),
+                );
+                if next() % 3 == 0 {
+                    asst.insert("name".to_string(), json!("bot"));
+                }
+                if thinking && next() % 2 == 0 {
+                    asst.insert("reasoning_content".to_string(), json!("plan"));
+                }
+                asst.insert("tool_calls".to_string(), Value::Array(calls));
+                msgs.push(Value::Object(asst));
+
+                let mode = next() % 4;
+                let mut n_res = match mode {
+                    0 => n_calls,
+                    1 => 1 + (next() % n_calls),
+                    2 => 0,
+                    _ => n_calls,
+                };
+                if t + 1 == turns && total_results + n_res == 0 {
+                    n_res = 1;
+                }
+                let dirty_order = mode == 3 && n_res > 1;
+                for r in 0..n_res {
+                    let id_idx = if dirty_order { n_res - 1 - r } else { r };
+                    msgs.push(json!({
+                        "role": "tool",
+                        "tool_call_id": format!("t{t}c{id_idx}"),
+                        "name": if dirty_order { "stale" } else { "f" },
+                        "content": if next() % 2 == 0 { "" } else { "ok" }
+                    }));
+                }
+                total_results += n_res;
+            }
+            let p = ChatTemplateParams {
+                add_generation_prompt: add_gen,
+                thinking: Some(thinking),
+                tools: declare_tools.then_some(&tools[..]),
+                ..Default::default()
+            };
+            RAW_SEGMENT_ESTIMATE.with(|c| c.set(usize::MAX));
+            INITIAL_SEGMENT_CAP.with(|c| c.set(usize::MAX));
+            let rendered = render_xtml(KimiXtml::K3, &msgs, &p, None)
+                .unwrap_or_else(|e| panic!("case {case_idx}: {e}"));
+            let len = rendered.segments.len();
+            let raw = RAW_SEGMENT_ESTIMATE.with(Cell::get);
+            let start_cap = INITIAL_SEGMENT_CAP.with(Cell::get);
+            let end_cap = rendered.segments.capacity();
+            if len <= MAX_INITIAL_SEGMENTS {
+                checked_within_cap += 1;
+                assert!(
+                    len <= start_cap,
+                    "case {case_idx}: len={len} exceeded start_cap={start_cap} (raw={raw})"
+                );
+                assert_eq!(
+                    end_cap, start_cap,
+                    "case {case_idx}: reallocated start_cap={start_cap} -> end_cap={end_cap} for len={len} (raw={raw})"
+                );
+                assert!(
+                    raw * 2 <= len * 3,
+                    "case {case_idx}: raw={raw} exceeded 1.5*len for len={len}"
+                );
+                let upper = (len * 2).next_power_of_two();
+                assert!(
+                    start_cap <= upper,
+                    "case {case_idx}: start_cap={start_cap} exceeded (2*len).next_power_of_two()={upper} (len={len}, raw={raw})"
+                );
+            } else {
+                checked_above_cap += 1;
+                assert_eq!(
+                    start_cap, MAX_INITIAL_SEGMENTS,
+                    "case {case_idx}: len={len} > {MAX_INITIAL_SEGMENTS} must clamp start_cap"
+                );
+            }
+        }
+        assert!(checked_within_cap >= 300, "within_cap={checked_within_cap}");
+        assert!(checked_above_cap > 0, "above_cap={checked_above_cap}");
     }
 }
