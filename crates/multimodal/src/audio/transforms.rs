@@ -7,7 +7,11 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
-use crate::{audio::reserve_refused, error::TransformError};
+use crate::{
+    audio::reserve_refused,
+    error::TransformError,
+    vision::scratch::{try_take_f32_from_shelf_lease, F32ShelfLease},
+};
 
 pub(super) fn hann_window(window_size: usize) -> Vec<f32> {
     (0..window_size)
@@ -950,10 +954,61 @@ const EXACT_ROLLOFF: f64 = 0.99;
 /// Quantized strip target size in `i64` samples (256 KiB), keeping each strip L2-resident.
 const EXACT_RESAMPLE_STRIP_SAMPLES: usize = 32_768;
 
-/// [`bandlimited_resample`]'s Hann-windowed sinc filter (width 6, rolloff 0.99)
-/// evaluated on fixed-point `i64` grids in exact `i128` arithmetic, rounding
-/// each output to `f32` once. Streaming in L2 strips computes the exact same
-/// rational per output as whole-clip quantization regardless of strip layout.
+trait ExactOutputBuf {
+    fn as_mut_slice(&mut self) -> &mut [f32];
+}
+
+impl ExactOutputBuf for Vec<f32> {
+    fn as_mut_slice(&mut self) -> &mut [f32] {
+        self
+    }
+}
+
+impl ExactOutputBuf for F32ShelfLease {
+    fn as_mut_slice(&mut self) -> &mut [f32] {
+        self.as_mut()
+    }
+}
+
+fn prepare_fresh_exact_vec(target_len: usize) -> Result<Vec<f32>, TransformError> {
+    let mut fresh = Vec::new();
+    fresh
+        .try_reserve_exact(target_len)
+        .map_err(|error| reserve_refused("failed to allocate resampled audio", error))?;
+    fresh.resize(target_len, 0.0);
+    Ok(fresh)
+}
+
+fn prepare_shelf_exact_lease(
+    target_len: usize,
+    samples_per_token: usize,
+    fill_value: f32,
+) -> Result<F32ShelfLease, TransformError> {
+    let reserve_len = if samples_per_token > 0 {
+        target_len
+            .div_ceil(samples_per_token)
+            .saturating_mul(samples_per_token)
+    } else {
+        target_len
+    };
+    let mut lease = try_take_f32_from_shelf_lease(reserve_len)
+        .map_err(|error| reserve_refused("failed to allocate resampled audio", error))?;
+    let buf = lease.as_mut();
+    // Every element in `0..target_len` is overwritten by the strip loop below, so a warm
+    // shelf lease whose length is already `>= target_len` only needs truncation.
+    if buf.len() < target_len {
+        buf.try_reserve_exact(target_len - buf.len())
+            .map_err(|error| reserve_refused("failed to allocate resampled audio", error))?;
+        buf.resize(target_len, fill_value);
+    } else {
+        buf.truncate(target_len);
+    }
+    Ok(lease)
+}
+
+/// Resamples `samples` into an exact-capacity `Vec<f32>` using the exact integer polyphase kernel.
+/// Streaming in L2 strips computes the exact same rational per output as whole-clip quantization.
+#[cfg(test)]
 pub(super) fn bandlimited_resample_exact(
     samples: &[f32],
     src_sample_rate: usize,
@@ -967,19 +1022,77 @@ pub(super) fn bandlimited_resample_exact(
     )
 }
 
+/// Resamples `samples` into a fresh exact-capacity `Vec<f32>` reusing a caller-verified `peak`.
+pub(super) fn bandlimited_resample_exact_with_peak(
+    samples: &[f32],
+    src_sample_rate: usize,
+    dst_sample_rate: usize,
+    peak: f32,
+) -> Result<Vec<f32>, TransformError> {
+    bandlimited_resample_exact_core(
+        samples,
+        src_sample_rate,
+        dst_sample_rate,
+        Some(peak),
+        EXACT_RESAMPLE_STRIP_SAMPLES,
+        prepare_fresh_exact_vec,
+    )
+}
+
+/// Resamples `samples` straight into an `F32ShelfLease` sized for `padded_len` (rounded up to a
+/// multiple of `samples_per_token`) without zero-filling already-initialized lease elements.
+pub(super) fn bandlimited_resample_exact_into_shelf(
+    samples: &[f32],
+    src_sample_rate: usize,
+    dst_sample_rate: usize,
+    peak: f32,
+    samples_per_token: usize,
+    fill_value: f32,
+) -> Result<F32ShelfLease, TransformError> {
+    bandlimited_resample_exact_core(
+        samples,
+        src_sample_rate,
+        dst_sample_rate,
+        Some(peak),
+        EXACT_RESAMPLE_STRIP_SAMPLES,
+        |target_len| prepare_shelf_exact_lease(target_len, samples_per_token, fill_value),
+    )
+}
+
+#[cfg(test)]
 fn bandlimited_resample_exact_with_strip(
     samples: &[f32],
     src_sample_rate: usize,
     dst_sample_rate: usize,
     strip_target_samples: usize,
 ) -> Result<Vec<f32>, TransformError> {
+    bandlimited_resample_exact_core(
+        samples,
+        src_sample_rate,
+        dst_sample_rate,
+        None,
+        strip_target_samples,
+        prepare_fresh_exact_vec,
+    )
+}
+
+fn bandlimited_resample_exact_core<B: ExactOutputBuf>(
+    samples: &[f32],
+    src_sample_rate: usize,
+    dst_sample_rate: usize,
+    verified_peak: Option<f32>,
+    strip_target_samples: usize,
+    prepare_output: impl FnOnce(usize) -> Result<B, TransformError>,
+) -> Result<B, TransformError> {
     if src_sample_rate == 0 || dst_sample_rate == 0 {
         return Err(TransformError::ShapeError(
             "audio resampling rates must be positive".to_string(),
         ));
     }
     if samples.is_empty() || src_sample_rate == dst_sample_rate {
-        return Ok(samples.to_vec());
+        let mut output = prepare_output(samples.len())?;
+        output.as_mut_slice().copy_from_slice(samples);
+        return Ok(output);
     }
     let target_len = ensure_resampled_within_cap(samples.len(), src_sample_rate, dst_sample_rate)?;
 
@@ -1022,10 +1135,16 @@ fn bandlimited_resample_exact_with_strip(
     })?;
 
     // Samples sit on the 2^-40 grid of the peak bound 2^peak_exponent.
-    let Some(peak) = peak_abs_if_finite(samples) else {
-        return Err(TransformError::ShapeError(
-            "audio samples must be finite".to_string(),
-        ));
+    let peak = match verified_peak {
+        Some(peak) if peak.is_finite() => peak,
+        _ => {
+            let Some(peak) = peak_abs_if_finite(samples) else {
+                return Err(TransformError::ShapeError(
+                    "audio samples must be finite".to_string(),
+                ));
+            };
+            peak
+        }
     };
     let peak_exponent = frexp_exponent(peak);
     let sample_scale = 2f64.powi(EXACT_RESAMPLE_SAMPLE_BITS - peak_exponent);
@@ -1047,11 +1166,8 @@ fn bandlimited_resample_exact_with_strip(
         .map_err(|error| reserve_refused("failed to allocate resample input", error))?;
     quantized.resize(strip_samples + deint_len, 0);
 
-    let mut output = Vec::new();
-    output
-        .try_reserve_exact(target_len)
-        .map_err(|error| reserve_refused("failed to allocate resampled audio", error))?;
-    output.resize(target_len, 0.0);
+    let mut output = prepare_output(target_len)?;
+    let out_slice = output.as_mut_slice();
 
     let mut block0 = 0_usize;
     while block0 < total_blocks {
@@ -1103,7 +1219,7 @@ fn bandlimited_resample_exact_with_strip(
             new_freq,
             count,
             output_scale,
-            &mut output[out_off..out_end],
+            &mut out_slice[out_off..out_end],
             q_deint,
         );
         block0 += count;
@@ -1116,7 +1232,7 @@ fn bandlimited_resample_exact_with_strip(
     target_arch = "x86_64",
     multiversion::multiversion(targets("x86_64+avx2"))
 )]
-fn peak_abs_if_finite(samples: &[f32]) -> Option<f32> {
+pub(super) fn peak_abs_if_finite(samples: &[f32]) -> Option<f32> {
     let mut peak = 0.0_f32;
     let mut all_finite = true;
     for &sample in samples {
