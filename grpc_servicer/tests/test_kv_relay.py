@@ -2233,6 +2233,314 @@ def test_late_lora_name_promotes_next_distinct_extra_key_as_salt():
         assert child.cache_salt == "tenant-a"
 
 
+def _normalizer_snapshot(normalizer: kv_relay.Normalizer) -> tuple[dict, tuple]:
+    ranks = {
+        rank: (
+            {tier: dict(blocks) for tier, blocks in state.tiers.items()},
+            dict(state.groups),
+            {
+                key: [[era[0], era[1], {g: list(c) for g, c in era[2].items()}] for era in eras]
+                for key, eras in state.kindless_copies.items()
+            },
+            {tier: dict(ns) for tier, ns in state.nameless_namespaces.items()},
+            {tier: dict(digests) for tier, digests in state.nameless_digests.items()},
+        )
+        for rank, state in normalizer.ranks.items()
+    }
+    counts = (
+        normalizer.counts.forwarded_stored,
+        normalizer.counts.forwarded_removed,
+        normalizer.counts.forwarded_cleared,
+        normalizer.counts.duplicate_stores,
+        normalizer.counts.bigram_stores,
+        normalizer.counts.hash_checked,
+        normalizer.counts.hash_mismatch,
+        normalizer.counts.hash_unverifiable,
+        dict(normalizer.counts.dropped),
+    )
+    return ranks, counts
+
+
+def test_out_of_range_dp_rank_decodes_none_and_keeps_stream_alive():
+    normalizer = kv_relay.Normalizer()
+    for bad_rank in (2**31, -(2**31) - 1, True):
+        wire = kv_relay.decode_batch(
+            msgspec.msgpack.encode([1.0, [_store([10], [1, 2, 3, 4])], bad_rank])
+        )
+        proto = normalizer.normalize_batch(wire, 1)
+        assert wire.dp_rank is None
+        assert not proto.HasField("dp_rank")
+        assert len(proto.events) == 1
+
+    for edge_rank in (2**31 - 1, -(2**31)):
+        wire = kv_relay.decode_batch(
+            msgspec.msgpack.encode([1.0, [_store([11], [5, 6, 7, 8])], edge_rank])
+        )
+        proto = normalizer.normalize_batch(wire, 2)
+        assert wire.dp_rank == edge_rank
+        assert proto.dp_rank == edge_rank
+
+    fresh = kv_relay.Normalizer()
+    malformed = kv_relay.parse_event(
+        _store(
+            [12],
+            [1, 2, 3, 4],
+            block_size=2**63,
+            group_idx=2,
+            kv_cache_spec_kind="sliding_window",
+        )
+    )
+    before = _normalizer_snapshot(fresh)
+    with pytest.raises(ValueError):
+        fresh.normalize_batch(kv_relay.WireBatch(1.0, [malformed], 2**31), 1)
+    assert _normalizer_snapshot(fresh) == before
+    ok = fresh.normalize_batch(kv_relay.decode_batch(_batch([_store([13], [1, 2, 3, 4])])), 2, 0)
+    assert [e.stored.blocks[0].block_hash for e in ok.events] == [13]
+
+
+def test_out_of_range_lora_id_marks_vllm_hash_check_unverifiable():
+    normalizer = kv_relay.Normalizer(hash_check="vllm-sha256-cbor")
+    overflow_wire = kv_relay.decode_batch(_batch([_store([10], [1, 2, 3, 4], lora_id=2**63)]))
+    out = normalizer.normalize_batch(overflow_wire, 1, 0)
+    assert not out.events[0].stored.blocks[0].HasField("lora_id")
+
+    underflow_ev = kv_relay.parse_event(_store([11], [5, 6, 7, 8], lora_id=-(2**63) - 1))
+    normalizer.normalize_batch(kv_relay.WireBatch(1.0, [underflow_ev], 0), 2, 0)
+
+    # Child of an overflow-LoRA parent must also stay unverifiable (no cached base digest).
+    normalizer.normalize_batch(
+        kv_relay.decode_batch(_batch([_store([12], [9, 10, 11, 12], parent_block_hash=10)])),
+        3,
+        0,
+    )
+    assert (
+        normalizer.counts.hash_checked,
+        normalizer.counts.hash_mismatch,
+        normalizer.counts.hash_unverifiable,
+    ) == (0, 0, 3)
+    assert overflow_wire.events[0].lora_id is None
+    assert overflow_wire.events[0].lora_id_overflow is True
+    assert underflow_ev.lora_id is None
+    assert underflow_ev.lora_id_overflow is True
+
+    # Bool lora_id is not an integer overflow; exact int64 bounds pass intact.
+    bool_ev = kv_relay.parse_event(_store([13], [1, 2, 3, 4], lora_id=True))
+    assert bool_ev.lora_id is None and bool_ev.lora_id_overflow is False
+    for edge in (2**63 - 1, -(2**63)):
+        edge_wire = kv_relay.decode_batch(_batch([_store([14], [1, 2, 3, 4], lora_id=edge)]))
+        assert edge_wire.events[0].lora_id == edge
+        assert edge_wire.events[0].lora_id_overflow is False
+
+    # A subsequent valid base-model store on the same stream is still verified and forwarded.
+    chain = kv_relay.vllm_chain([1, 2, 3, 4], 4)
+    base_hash = chain[0][1]
+    base_out = normalizer.normalize_batch(
+        kv_relay.decode_batch(_batch([_store([base_hash], [1, 2, 3, 4])])),
+        4,
+        0,
+    )
+    assert [e.stored.blocks[0].block_hash for e in base_out.events] == [base_hash]
+    assert (normalizer.counts.hash_checked, normalizer.counts.hash_mismatch) == (1, 0)
+
+
+def test_rejected_grouped_events_leave_normalizer_state_unchanged():
+    rejected_events = [
+        _store([], [], group_idx=1, kv_cache_spec_kind="full_attention"),
+        _store(
+            [10],
+            [1, 2, 3, 4],
+            block_size=2**31,
+            group_idx=1,
+            kv_cache_spec_kind="full_attention",
+        ),
+        _store([10], [1, 2, 3, 4], block_size=0, group_idx=1, kv_cache_spec_kind="full_attention"),
+        _store([10, 10], list(range(8)), group_idx=1, kv_cache_spec_kind="full_attention"),
+        _store([10], [1, 2, 3, 4], block_size=2**63, group_idx=1),
+        _store([10], [1, 2, 3, 4], group_idx=2**32 - 1),
+        {
+            "type": "BlockRemoved",
+            "block_hashes": [10],
+            "medium": "GPU",
+            "group_idx": 1,
+            "kv_cache_spec_kind": "sliding_window",
+        },
+    ]
+    for raw_event in rejected_events:
+        normalizer = kv_relay.Normalizer()
+        out = normalizer.normalize_batch(kv_relay.decode_batch(_batch([raw_event])), 1, 0)
+        assert list(out.events) == []
+        assert normalizer.ranks == {}
+        ok = normalizer.normalize_batch(
+            kv_relay.decode_batch(_batch([_store([99], [1, 2, 3, 4], group_idx=0)])),
+            2,
+            0,
+        )
+        assert [e.stored.blocks[0].block_hash for e in ok.events] == [99]
+
+    populated = kv_relay.Normalizer()
+    populated.normalize_batch(
+        kv_relay.decode_batch(_batch([_store([50], [1, 2, 3, 4], group_idx=0)])),
+        1,
+        0,
+    )
+    before_ranks, _ = _normalizer_snapshot(populated)
+    for seq, raw_event in enumerate(rejected_events, start=2):
+        out = populated.normalize_batch(kv_relay.decode_batch(_batch([raw_event])), seq, 0)
+        assert list(out.events) == []
+        assert _normalizer_snapshot(populated)[0] == before_ranks
+    after = populated.normalize_batch(
+        kv_relay.decode_batch(_batch([_store([51], [5, 6, 7, 8], group_idx=0)])),
+        len(rejected_events) + 2,
+        0,
+    )
+    assert [e.stored.blocks[0].block_hash for e in after.events] == [51]
+
+
+def test_failed_proto_construction_leaves_stored_state_unchanged():
+    fresh = kv_relay.Normalizer(hash_check="sglang")
+    before_fresh = _normalizer_snapshot(fresh)
+    bad_stores = [
+        kv_relay.WireEvent(
+            "BlockStored",
+            block_hashes=[10],
+            token_ids=[1, 2, 3, 4],
+            block_size=4,
+            lora_id=2**63,
+            group_idx=1,
+            kv_cache_spec_kind="full_attention",
+            bigrams=True,
+            bigram_words=[1, 2, 2, 3, 3, 4, 4, 5],
+        ),
+        kv_relay.WireEvent(
+            "BlockStored",
+            block_hashes=[10],
+            token_ids=[2**32, 2, 3, 4],
+            block_size=4,
+        ),
+        kv_relay.WireEvent(
+            "BlockStored",
+            block_hashes=[10],
+            token_ids=[1, 2, 3, 4],
+            block_size=4,
+            kv_cache_spec_sliding_window=2**32,
+        ),
+        kv_relay.WireEvent(
+            "BlockStored",
+            block_hashes=[10],
+            token_ids=[1, 2, 3, 4],
+            block_size=4,
+            extra_keys=[[("number", 2**63)]],
+        ),
+    ]
+    for bad in bad_stores:
+        with pytest.raises(ValueError):
+            fresh.normalize_batch(kv_relay.WireBatch(1.0, [bad], 0), 1, 0)
+        assert _normalizer_snapshot(fresh) == before_fresh
+
+    # Populated rank: failed grouped full_attention duplicate must not confirm group or mutate state.
+    populated = kv_relay.Normalizer(hash_check="sglang")
+    populated.normalize_batch(
+        kv_relay.decode_batch(_batch([_store([42], [1, 2, 3, 4], group_idx=1)])),
+        1,
+        0,
+    )
+    before_pop = _normalizer_snapshot(populated)
+    bad_dup = kv_relay.WireEvent(
+        "BlockStored",
+        block_hashes=[42],
+        token_ids=[1, 2, 3, 4],
+        block_size=4,
+        lora_id=2**63,
+        group_idx=1,
+        kv_cache_spec_kind="full_attention",
+        bigrams=True,
+        bigram_words=[1, 2, 2, 3, 3, 4, 4, 5],
+    )
+    with pytest.raises(ValueError):
+        populated.normalize_batch(kv_relay.WireBatch(1.0, [bad_dup], 0), 2, 0)
+    assert _normalizer_snapshot(populated) == before_pop
+    with pytest.raises(ValueError):
+        populated.normalize(kv_relay.parse_event(_store([43], [5, 6, 7, 8])), 0, -1)
+    assert _normalizer_snapshot(populated) == before_pop
+    ok = populated.normalize_batch(
+        kv_relay.decode_batch(_batch([_store([43], [5, 6, 7, 8], group_idx=1)])),
+        3,
+        0,
+    )
+    assert [e.stored.blocks[0].block_hash for e in ok.events] == [43]
+
+
+def test_failed_proto_construction_leaves_removed_and_cleared_state_unchanged():
+    # Main removal failing protobuf construction leaves tiers and kindless_copies untouched.
+    normalizer = kv_relay.Normalizer()
+    normalizer.normalize_batch(
+        kv_relay.decode_batch(
+            _batch(
+                [
+                    _store([42], [1, 2, 3, 4], group_idx=0, kv_cache_spec_kind="full_attention"),
+                    _store([42], [1, 2, 3, 4], group_idx=2),
+                ]
+            )
+        ),
+        1,
+        0,
+    )
+    before_main_rem = _normalizer_snapshot(normalizer)
+    bad_rem = kv_relay.WireEvent(
+        "BlockRemoved", block_hashes=[42, 2**63], medium="GPU", group_idx=0
+    )
+    with pytest.raises(ValueError):
+        normalizer.normalize_batch(kv_relay.WireBatch(1.0, [bad_rem], 0), 2, 0)
+    assert _normalizer_snapshot(normalizer) == before_main_rem
+
+    # Learned non-main kindless removal failing protobuf leaves staged kindless credit untouched.
+    normalizer.normalize_batch(
+        kv_relay.decode_batch(
+            _batch([_store([99], [1, 2, 3, 4], group_idx=2, kv_cache_spec_kind="sliding_window")])
+        ),
+        3,
+        0,
+    )
+    before_kindless_rem = _normalizer_snapshot(normalizer)
+    kindless_rem = kv_relay.WireEvent(
+        "BlockRemoved", block_hashes=[42, 42], medium="GPU", group_idx=2
+    )
+    with pytest.raises(ValueError):
+        normalizer.normalize(kindless_rem, 0, -1)
+    assert _normalizer_snapshot(normalizer) == before_kindless_rem
+
+    # AllBlocksCleared failing protobuf construction leaves rank state and counter untouched.
+    with pytest.raises(ValueError):
+        normalizer.normalize(kv_relay.WireEvent("AllBlocksCleared"), 0, -1)
+    assert _normalizer_snapshot(normalizer) == before_kindless_rem
+
+    # Subsequent valid kindless removal (only 1 credit for [42, 42]) and clear still forward cleanly.
+    rem_out = normalizer.normalize_batch(
+        kv_relay.decode_batch(
+            _batch(
+                [
+                    {
+                        "type": "BlockRemoved",
+                        "block_hashes": [42, 42],
+                        "medium": "GPU",
+                        "group_idx": 2,
+                    }
+                ]
+            )
+        ),
+        4,
+        0,
+    )
+    assert list(rem_out.events[0].removed.block_hashes) == [42]
+    clr_out = normalizer.normalize_batch(
+        kv_relay.decode_batch(_batch([{"type": "AllBlocksCleared"}])),
+        5,
+        0,
+    )
+    assert clr_out.events[0].WhichOneof("data") == "cleared"
+    assert normalizer.ranks == {}
+
+
 # ---------------------------------------------------------------------------
 # Streaming: ranks, cursors, replay
 # ---------------------------------------------------------------------------
