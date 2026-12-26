@@ -8,8 +8,13 @@ use std::{
 
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
-use super::{ConnectionMode, Generation, RuntimeType, Worker, WorkerType};
+use super::{
+    dispatch::{DispatchProjection, HttpDispatchColumn},
+    ConnectionMode, Generation, Publication, PublishedModelAlias, Routed, RoutedGeneration,
+    RuntimeType, Worker, WorkerType,
+};
 use crate::{
+    http_dispatch::{HttpDispatch, MissingHttpDispatch},
     identity::running_window::{DecodeWindowBound, DecodeWindowBucket, WindowSource},
     inference_pool::{is_inference_pool_spec, InferencePoolKey, INFERENCE_POOL_LABEL},
     pd::pairing::{PdPairing, PdPairingMode},
@@ -485,6 +490,7 @@ pub struct RoutingSnapshot {
     pools: [Workers; RoutingPool::COUNT],
     pool_summaries: [Option<Arc<PoolRoutingSummary>>; RoutingPool::COUNT],
     pool_member_indexes: [Option<Arc<PoolMemberIndex>>; RoutingPool::COUNT],
+    pub(super) http_dispatch: Option<HttpDispatchColumn>,
     grpc_decode_windows: [Arc<GrpcDecodeWindows>; PdPairingMode::COUNT],
     http_pd_paired: [bool; PdPairingMode::COUNT],
     on_wire: FxHashMap<(RoutingPool, Wire), WirePool>,
@@ -512,6 +518,10 @@ impl fmt::Debug for RoutingSnapshot {
 }
 
 impl Generation for RoutingSnapshot {
+    fn publication() -> impl Publication<Self> {
+        Routed
+    }
+
     fn of(members: Workers) -> Self {
         let mut pools: [Vec<_>; RoutingPool::COUNT] = Default::default();
         let mut parts = FxHashMap::<(RoutingPool, Wire), Vec<_>>::default();
@@ -629,6 +639,7 @@ impl Generation for RoutingSnapshot {
             pools,
             pool_summaries,
             pool_member_indexes,
+            http_dispatch: None,
             grpc_decode_windows,
             http_pd_paired,
             on_wire,
@@ -641,8 +652,16 @@ impl Generation for RoutingSnapshot {
         }
     }
 
-    fn of_fleet(m: &Workers, _: impl FnOnce() -> Vec<super::PublishedModelAlias>) -> Option<Self> {
+    fn of_fleet(m: &Workers, _: impl FnOnce() -> Vec<PublishedModelAlias>) -> Option<Self> {
         Some(Self::of_fleet(Arc::clone(m)))
+    }
+
+    fn again(&self) -> Self {
+        if self.provider_index.is_some() {
+            self.refreshed_fleet()
+        } else {
+            self.refreshed_model()
+        }
     }
 
     fn members(&self) -> &Workers {
@@ -650,7 +669,60 @@ impl Generation for RoutingSnapshot {
     }
 }
 
+impl RoutedGeneration for RoutingSnapshot {
+    fn routing(&self) -> &RoutingSnapshot {
+        self
+    }
+
+    fn from_model(_: &str, routing: RoutingSnapshot) -> Self {
+        routing
+    }
+
+    fn from_fleet(routing: RoutingSnapshot, _: impl FnOnce() -> Vec<PublishedModelAlias>) -> Self {
+        routing
+    }
+}
+
 impl RoutingSnapshot {
+    pub(super) fn refreshed_model(&self) -> Self {
+        self.rebuild_with(Self::of)
+    }
+
+    pub(super) fn refreshed_fleet(&self) -> Self {
+        self.rebuild_with(Self::of_fleet)
+    }
+
+    fn rebuild_with(&self, build: impl FnOnce(Workers) -> Self) -> Self {
+        let mut next = build(Arc::clone(&self.members));
+        // A refresh keeps registration order. Never carry bindings into a pool of a different size.
+        if next.pool(RoutingPool::HttpRegular).len() == self.pool(RoutingPool::HttpRegular).len() {
+            next.http_dispatch.clone_from(&self.http_dispatch);
+        }
+        next
+    }
+
+    pub(super) fn with_dispatch(mut self, projection: &mut DispatchProjection) -> Self {
+        self.http_dispatch =
+            projection.finish_http_regular(self.pool(RoutingPool::HttpRegular).len());
+        self
+    }
+
+    /// Borrow the binding at a position in this generation's regular HTTP pool.
+    /// An unpublished or incomplete column never grants an exemption.
+    pub fn http_dispatch_at(&self, position: usize) -> Result<&HttpDispatch, MissingHttpDispatch> {
+        match &self.http_dispatch {
+            Some(HttpDispatchColumn::Slots(slots)) => {
+                slots.get(position).ok_or(MissingHttpDispatch)
+            }
+            Some(HttpDispatchColumn::AllExempt)
+                if position < self.pool(RoutingPool::HttpRegular).len() =>
+            {
+                Ok(&HttpDispatch::Exempt)
+            }
+            _ => Err(MissingHttpDispatch),
+        }
+    }
+
     /// Fleet snapshot with the model/provider eligibility index populated.
     pub fn of_fleet(members: Workers) -> Self {
         let mut snap = Self::of(members);
@@ -872,6 +944,8 @@ mod tests {
         model_card::ModelCard, registry::WorkerRegistry, test_support::BasicWorkerBuilder,
         UNKNOWN_MODEL_ID,
     };
+
+    mod dispatch;
 
     #[test]
     fn a_removal_cannot_publish_ahead_of_a_join_already_in_the_map() {

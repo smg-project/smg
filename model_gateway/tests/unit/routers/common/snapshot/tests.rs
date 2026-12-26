@@ -7,7 +7,8 @@ use openai_protocol::{model_card::ModelCard, worker::WorkerStatus};
 use smg_grand_central::engine::FixedFacts;
 use smg_worker::{
     identity::basic::{BasicWorker, ConnectionMode, RuntimeType, WorkerType},
-    test_support::{no_health_check, worker_with_model_aliases},
+    test_support::{no_health_check, tracked_http_gate, worker_with_model_aliases},
+    worker::ProviderType,
 };
 
 use super::*;
@@ -790,6 +791,140 @@ fn routing_pools_filter_regular_workers_by_transport() {
         urls(RoutingPool::HttpDecode),
         HashSet::from(["http://decode".to_string()])
     );
+}
+
+fn indexed_urls<'a>(snapshot: &'a ModelWorkerSnapshot, model: &str) -> Option<HashSet<&'a str>> {
+    snapshot
+        .routing()
+        .eligible_for_model(
+            model,
+            (None, None, None),
+            None::<fn(Option<&ProviderType>) -> bool>,
+        )
+        .map(|workers| workers.map(|worker| worker.url()).collect())
+}
+
+#[test]
+fn issue_9777_fleet_and_model_keep_the_same_dispatch_gate_across_policy_and_card_refreshes() {
+    let registry = WorkerRegistry::new();
+    let worker = worker_with_model_aliases(
+        "http://worker:8080",
+        "model",
+        &["alias"],
+        WorkerType::Regular,
+    );
+    registry.register(Arc::clone(&worker)).unwrap();
+    let original = registry.global_generation();
+    let gate = tracked_http_gate(original.routing(), &worker);
+    let check = || {
+        let fleet = registry.global_generation();
+        assert!(Arc::ptr_eq(
+            gate,
+            tracked_http_gate(fleet.routing(), &worker)
+        ));
+        for name in ["model", "alias"] {
+            assert_eq!(
+                indexed_urls(&fleet, name),
+                Some(HashSet::from([worker.url()]))
+            );
+            let model = registry.get_routing_snapshot(name);
+            assert!(indexed_urls(&model, name).is_none());
+            assert!(Arc::ptr_eq(
+                gate,
+                tracked_http_gate(model.routing(), &worker)
+            ));
+        }
+    };
+    check();
+    let served = registry.served_models();
+    let original_model = registry.get_routing_snapshot("model");
+    original_model.fill_hash_ring(None);
+    original.fill_hash_ring(None);
+    let check_policy_refresh = |fleet: &ModelWorkerSnapshot| {
+        assert!(Arc::ptr_eq(&original.routing, &fleet.routing));
+        assert!(Arc::ptr_eq(&served, fleet.served_models.as_ref().unwrap()));
+        assert!(!fleet.hash_ring_is_filled());
+    };
+    check_policy_refresh(&original.again());
+    check_policy_refresh(
+        &original
+            .again_fleet(|| panic!("unexpected alias collection"))
+            .unwrap(),
+    );
+    registry.publish_again();
+    check_policy_refresh(&registry.global_generation());
+    let model = registry.get_routing_snapshot("model");
+    assert!(Arc::ptr_eq(&original_model.routing, &model.routing));
+    assert!(!model.hash_ring_is_filled());
+    check();
+    assert!(registry.refresh_models(
+        &worker,
+        vec![ModelCard::new("model").with_aliases(["alias", "new-alias"])]
+    ));
+    check();
+    assert!(!Arc::ptr_eq(&served, &registry.served_models()));
+    assert_eq!(
+        indexed_urls(&registry.global_generation(), "new-alias"),
+        Some(HashSet::from([worker.url()]))
+    );
+    assert_eq!(indexed_urls(&original, "new-alias"), Some(HashSet::new()));
+}
+
+#[test]
+fn issue_9777_batched_membership_keeps_fleet_eligibility_and_dispatch_aligned_with_model_pools() {
+    let registry = WorkerRegistry::new();
+    let http = |url| worker_with_model_aliases(url, "model", &[], WorkerType::Regular);
+    let first = http("http://first:8080");
+    let second = http("http://second:8080");
+    let third = http("http://third:8080");
+    let first_id = registry.register(Arc::clone(&first)).unwrap();
+    let original = registry.global_generation();
+    let first_gate = tracked_http_gate(original.routing(), &first);
+    let grpc = worker_with_a_window("grpc://other:8081", "other", 8192);
+    registry.batch_membership(2, || {
+        registry.register(Arc::clone(&second)).unwrap();
+        registry.register(grpc).unwrap();
+    });
+
+    let check = |workers: [&Arc<dyn Worker>; 2]| {
+        let fleet = registry.global_generation();
+        let model = registry.get_routing_snapshot("model");
+        assert_eq!(
+            indexed_urls(&fleet, "model"),
+            Some(HashSet::from(workers.map(|w| w.url())))
+        );
+        assert!(indexed_urls(&model, "model").is_none());
+        assert_eq!(model.len(), workers.len());
+        for worker in workers {
+            assert!(Arc::ptr_eq(
+                tracked_http_gate(fleet.routing(), worker),
+                tracked_http_gate(model.routing(), worker)
+            ));
+        }
+        assert!(!Arc::ptr_eq(
+            tracked_http_gate(fleet.routing(), workers[0]),
+            tracked_http_gate(fleet.routing(), workers[1])
+        ));
+        fleet
+    };
+    let before = check([&first, &second]);
+    assert!(Arc::ptr_eq(
+        first_gate,
+        tracked_http_gate(before.routing(), &first)
+    ));
+    registry.batch_membership_atomic(2, || {
+        registry.remove(&first_id).unwrap();
+        registry.register(Arc::clone(&third)).unwrap();
+    });
+    let after = check([&second, &third]);
+    assert!(Arc::ptr_eq(
+        tracked_http_gate(before.routing(), &second),
+        tracked_http_gate(after.routing(), &second)
+    ));
+    assert!(!Arc::ptr_eq(
+        first_gate,
+        tracked_http_gate(after.routing(), &third)
+    ));
 }
 
 #[test]

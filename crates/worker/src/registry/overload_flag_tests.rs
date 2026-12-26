@@ -177,24 +177,34 @@ fn a_leave_lowers_the_flag_and_writes_the_entry_under_one_hold() {
         let worker = ready_worker(&url, "old");
         let id = registry.register(Arc::clone(&worker)).expect("registers");
         let replacement = ready_worker(&url, "new");
-        let entering = replaced.then(|| Arc::clone(&replacement));
         assert!(registry.set_worker_overloaded(&worker, true));
 
         let mut seen_in_prepare = None;
-        let (left, update) = registry.leave_with_flag_lowered(&id, Some(&worker), entering, || {
+        let prepare = || {
             seen_in_prepare = Some((
                 registry.overload_transitions.try_lock().is_none(),
                 worker.is_overloaded(),
             ));
-        });
-        drop(update);
-
+        };
         let row = format!("replaced: {replaced}");
+        if replaced {
+            let old = registry
+                .registration(&id)
+                .expect("the original registration");
+            assert!(Arc::ptr_eq(&old.worker, &worker), "{row}");
+            let (installed, update) =
+                registry.replace_with_flag_lowered(&id, &old, &replacement, prepare);
+            drop(update);
+            assert!(Arc::ptr_eq(&installed.worker, &replacement), "{row}");
+        } else {
+            let (removed, update) = registry.remove_with_flag_lowered(&id, Some(&worker), prepare);
+            drop(update);
+            assert!(
+                removed.is_some_and(|left| Arc::ptr_eq(&left, &worker)),
+                "{row}"
+            );
+        }
         assert_eq!(seen_in_prepare, Some((true, false)), "{row}");
-        assert!(
-            left.is_some_and(|left| Arc::ptr_eq(&left, &worker)),
-            "{row}"
-        );
         assert!(!registry.is_current_handle(&worker), "{row}");
         assert_eq!(registry.is_current_handle(&replacement), replaced, "{row}");
         assert_eq!(registry.overloaded_worker_count("old"), 0, "{row}");

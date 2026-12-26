@@ -1490,6 +1490,89 @@ fn apply_connect_signal_reschedules_a_promoted_worker() {
     );
 }
 
+#[tokio::test]
+async fn http_dispatch_restarting_admission_on_the_same_handle_invalidates_only_earlier_probes() {
+    use crate::{
+        registry::{RoutingSnapshot, WorkerRegistry as RoutingRegistry},
+        test_support::tracked_http_gate,
+    };
+
+    let registry = Arc::new(RoutingRegistry::<RoutingSnapshot>::new());
+    let worker = make_worker("http://restart-admission:8000", 1, 1);
+    worker.set_status(WorkerStatus::Pending);
+    let id = registry.register(worker.clone()).unwrap();
+    let before = registry.global_generation();
+    let gate = tracked_http_gate(&before, &worker);
+    let pending_probe = || ProbeCompletion {
+        launched_status: WorkerStatus::Pending,
+        ..passing_probe(id.clone(), &worker)
+    };
+    let stale = pending_probe();
+    let revision = stale.expected_revision;
+
+    assert_eq!(
+        registry.register_or_replace_starting_anew(worker.clone(), false),
+        id
+    );
+    let after = registry.global_generation();
+    assert!(Arc::ptr_eq(gate, tracked_http_gate(&after, &worker)));
+    assert_eq!(worker.revision(), revision + 1);
+    assert_eq!(
+        apply_probe_completion(&registry, &*registry, stale, None, None).await,
+        ProbeAnswer::Stale
+    );
+    assert_eq!(worker.status(), WorkerStatus::Pending);
+
+    // An ordinary refresh, unlike a restart, keeps a probe launched in this admission valid.
+    let current = pending_probe();
+    assert_eq!(registry.register_or_replace(worker.clone()), id);
+    assert_eq!(worker.revision(), current.expected_revision);
+    assert_eq!(
+        apply_probe_completion(&registry, &*registry, current, None, None).await,
+        ProbeAnswer::Moved {
+            old: WorkerStatus::Pending,
+            new: WorkerStatus::Ready,
+        }
+    );
+    assert_eq!(worker.status(), WorkerStatus::Ready);
+}
+
+#[tokio::test]
+async fn http_dispatch_a_late_passing_probe_or_contact_cannot_readmit_a_closed_worker() {
+    use crate::{
+        registry::{RoutingSnapshot, WorkerRegistry as RoutingRegistry},
+        test_support::tracked_http_gate,
+    };
+
+    for draining in [true, false] {
+        let registry = Arc::new(RoutingRegistry::<RoutingSnapshot>::new());
+        let worker = make_worker("http://late-probe:8000", 1, 1);
+        worker.set_status(WorkerStatus::NotReady);
+        let id = registry.register(worker.clone()).unwrap();
+        let selected = registry.global_generation();
+        let gate = tracked_http_gate(&selected, &worker);
+        let completion = passing_probe(id.clone(), &worker);
+        let revision = worker.revision();
+        let expected = if draining {
+            registry
+                .transition_status(&id, WorkerStatus::Draining)
+                .unwrap();
+            WorkerStatus::Draining
+        } else {
+            // Even a promotion from NotReady must check the gate, not just the status.
+            registry.fence_registration_for_test(&id);
+            WorkerStatus::NotReady
+        };
+        assert_eq!(
+            apply_probe_completion(&registry, &*registry, completion, None, None).await,
+            ProbeAnswer::Stood(expected)
+        );
+        assert!(registry.connected(&id, revision).is_none());
+        assert_eq!(worker.status(), expected);
+        assert!(Arc::clone(gate).try_reserve().is_none());
+    }
+}
+
 #[test]
 fn a_worker_activated_over_a_draining_registration_is_probed_at_once() {
     let registry = Arc::new(WorkerRegistry::new());

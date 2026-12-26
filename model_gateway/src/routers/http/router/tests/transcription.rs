@@ -5,7 +5,7 @@ use std::{collections::BTreeSet, sync::Mutex};
 use axum::http::{header::RETRY_AFTER, Uri};
 use openai_protocol::{model_card::ModelCard, worker::WorkerStatus};
 use smg_grand_central::document::AppliedSpec;
-use smg_worker::test_support::no_health_check;
+use smg_worker::test_support::{no_health_check, tracked_http_gate};
 
 use super::super::*;
 use crate::{
@@ -145,7 +145,7 @@ impl Bed {
         Self { router, workers }
     }
 
-    fn select(&self, tried: &[String]) -> Result<placement::Placed, Response> {
+    fn select(&self, tried: &[String]) -> Result<HttpSelection<placement::Placed>, Response> {
         let own = super::own_placer(&self.router);
         let inputs = PlacementInputs {
             tried,
@@ -163,7 +163,7 @@ impl Bed {
                     let at = self
                         .workers
                         .iter()
-                        .position(|w| w.url() == worker.url())
+                        .position(|w| w.url() == worker.target.url())
                         .expect("a worker of the pool");
                     places.insert(at);
                 }
@@ -185,6 +185,32 @@ async fn expect(members: &[Member], shed: bool, expected: &Answer) {
     for placer in PLACERS {
         let answer = Bed::of(members, shed, placer).await.answer();
         assert_eq!(&answer, expected, "{placer:?}, shedding {shed}");
+    }
+}
+
+#[tokio::test]
+async fn issue_9777_selection_multipart_retry_binds_each_attempt_to_its_winner() {
+    for placer in PLACERS {
+        let bed = Bed::of(&[plain(0), plain(1)], false, placer).await;
+        let registry = &bed.router.worker_registry;
+        let snapshot = registry.get_routing_snapshot(MODEL);
+        let first = bed.select(&[]).unwrap();
+        let tried = [first.target.base_url().to_owned()];
+        let next = bed.select(&tried).unwrap();
+        assert_ne!(
+            first.target.base_url(),
+            next.target.base_url(),
+            "{placer:?}"
+        );
+        for selected in [&first, &next] {
+            assert!(Arc::ptr_eq(
+                selection::gate(selected),
+                tracked_http_gate(snapshot.routing(), selected.target.worker()),
+            ));
+        }
+        registry.remove_by_url(first.target.url()).unwrap();
+        assert!(Arc::clone(selection::gate(&first)).try_reserve().is_none());
+        assert!(Arc::clone(selection::gate(&next)).try_reserve().is_some());
     }
 }
 
@@ -399,9 +425,9 @@ fn kinds_spread(bed: &Bed) -> (usize, usize) {
     let (mut chats, mut forms) = (BTreeSet::new(), BTreeSet::new());
     for _ in 0..4 {
         let placed = super::select_for(&bed.router, MODEL, None);
-        chats.insert(at(placed.expect("a free pool places").url()));
+        chats.insert(at(placed.expect("a free pool places").target.url()));
         let placed = bed.select(&[]);
-        forms.insert(at(placed.expect("a free pool places").url()));
+        forms.insert(at(placed.expect("a free pool places").target.url()));
     }
     (chats.len(), forms.len())
 }
