@@ -1,11 +1,14 @@
 use async_trait::async_trait;
 use axum::{
-    body::Body,
+    body::{to_bytes, Body},
     extract::Request,
     http::{header::CONTENT_TYPE, StatusCode},
     response::Response,
 };
-use openai_protocol::{model_card::ModelCard, worker::WorkerSpec};
+use openai_protocol::{
+    model_card::ModelCard,
+    worker::{WorkerModels, WorkerSpec},
+};
 use smg_worker::{
     identity::basic::{ConnectionMode, RuntimeType, WorkerType},
     realtime::{
@@ -39,11 +42,14 @@ impl RouterTrait for NamedStub {
         self.0
     }
 
-    async fn route_realtime_webrtc(&self, _req: Request<Body>, _model: &str) -> Response {
+    async fn route_realtime_webrtc(&self, req: Request<Body>, _model: &str) -> Response {
+        let body = to_bytes(req.into_body(), WEBRTC_REQUEST_BODY_LIMIT)
+            .await
+            .expect("valid stub body");
         Response::builder()
             .status(StatusCode::ACCEPTED)
             .header("x-router", self.0)
-            .body(Body::empty())
+            .body(Body::from(body))
             .expect("valid stub response")
     }
 }
@@ -430,10 +436,28 @@ fn named_http_relay_miss_reaches_http_regular_for_external_refresh() {
 
 #[tokio::test]
 async fn multipart_webrtc_ignores_query_model_while_sdp_keeps_filtering() {
-    let webrtc_req = |content_type: &str| {
+    const OFFER: &str = concat!(
+        "v=0\r\no=- 1 0 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\n",
+        "a=fingerprint:sha-256 ",
+        "00:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:",
+        "10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F\r\n",
+    );
+    let multipart_body = |boundary: &str, session_json: &str| {
+        format!(
+            "--{boundary}\r\n\
+             Content-Disposition: form-data; name=\"sdp\"\r\n\r\n\
+             {OFFER}\r\n\
+             --{boundary}\r\n\
+             Content-Disposition: form-data; name=\"session\"\r\n\
+             Content-Type: application/json\r\n\r\n\
+             {session_json}\r\n\
+             --{boundary}--\r\n"
+        )
+    };
+    let webrtc_req = |content_type: &str, body: Vec<u8>| {
         Request::builder()
             .header(CONTENT_TYPE, content_type)
-            .body(Body::empty())
+            .body(Body::from(body))
             .expect("valid request")
     };
 
@@ -446,29 +470,114 @@ async fn multipart_webrtc_ignores_query_model_while_sdp_keeps_filtering() {
             .model(ModelCard::new("asr"))
             .label("realtime", "true"),
     );
+    let ext_spec: WorkerSpec = serde_json::from_value(serde_json::json!({
+        "url": "https://api.openai.com/v1",
+        "runtime_type": "external",
+        "provider": "openai",
+        "models": [{"id": "gpt-realtime"}],
+    }))
+    .expect("external spec");
+    register_worker(&registry, BasicWorkerBuilder::from_spec(ext_spec));
     let gw = igw_gateway(registry);
 
-    for ct in [
-        "multipart/form-data; boundary=---abc",
-        "MULTIPART/FORM-DATA ; boundary=xyz",
+    for (ct, boundary) in [
+        ("multipart/form-data; boundary=---abc", "---abc"),
+        ("MULTIPART/FORM-DATA; boundary=xyz", "xyz"),
     ] {
-        let resp = gw.route_realtime_webrtc(webrtc_req(ct), "unused").await;
+        let payload = multipart_body(boundary, r#"{"model":"asr"}"#).into_bytes();
+        let resp = gw
+            .route_realtime_webrtc(webrtc_req(ct, payload.clone()), "unused")
+            .await;
         assert_eq!(resp.status(), StatusCode::ACCEPTED, "{ct}");
         assert_eq!(
             resp.headers().get("x-router").and_then(|v| v.to_str().ok()),
             Some("http")
         );
+        let forwarded = to_bytes(resp.into_body(), WEBRTC_REQUEST_BODY_LIMIT)
+            .await
+            .expect("forwarded body");
+        assert_eq!(forwarded.as_ref(), payload.as_slice());
     }
 
-    let sdp_miss = gw
-        .route_realtime_webrtc(webrtc_req("application/sdp"), "unused")
-        .await;
-    assert_eq!(sdp_miss.status(), StatusCode::NOT_FOUND);
+    // In a mixed fleet, multipart session.model naming an external model selects openai, not http.
+    for query in ["gpt-realtime", "unused"] {
+        let payload = multipart_body("extb", r#"{"model":"gpt-realtime"}"#).into_bytes();
+        let resp = gw
+            .route_realtime_webrtc(
+                webrtc_req("multipart/form-data; boundary=extb", payload.clone()),
+                query,
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::ACCEPTED, "query={query}");
+        assert_eq!(
+            resp.headers().get("x-router").and_then(|v| v.to_str().ok()),
+            Some("openai"),
+            "query={query}"
+        );
+        let forwarded = to_bytes(resp.into_body(), WEBRTC_REQUEST_BODY_LIMIT)
+            .await
+            .expect("forwarded body");
+        assert_eq!(forwarded.as_ref(), payload.as_slice());
+    }
+
+    // Omitted session.model fails with 400; oversized body fails with 413.
+    let missing_model = multipart_body("mb", "{}").into_bytes();
+    assert_eq!(
+        gw.route_realtime_webrtc(
+            webrtc_req("multipart/form-data; boundary=mb", missing_model),
+            "asr",
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let oversized = vec![b'x'; WEBRTC_REQUEST_BODY_LIMIT + 1];
+    assert_eq!(
+        gw.route_realtime_webrtc(
+            webrtc_req("multipart/form-data; boundary=big", oversized),
+            "asr",
+        )
+        .await
+        .status(),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
 
     let sdp_hit = gw
-        .route_realtime_webrtc(webrtc_req("application/sdp"), "asr")
+        .route_realtime_webrtc(webrtc_req("application/sdp", b"v=0\r\n".to_vec()), "asr")
         .await;
     assert_eq!(sdp_hit.status(), StatusCode::ACCEPTED);
+    let sdp_ext = gw
+        .route_realtime_webrtc(
+            webrtc_req("application/sdp", b"v=0\r\n".to_vec()),
+            "gpt-realtime",
+        )
+        .await;
+    assert_eq!(sdp_ext.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        sdp_ext
+            .headers()
+            .get("x-router")
+            .and_then(|v| v.to_str().ok()),
+        Some("openai")
+    );
+
+    let local_only = Arc::new(WorkerRegistry::new());
+    register_worker(
+        &local_only,
+        BasicWorkerBuilder::new("http://relay:8001")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .model(ModelCard::new("asr"))
+            .label("realtime", "true"),
+    );
+    let gw_local = igw_gateway(local_only);
+    assert_eq!(
+        gw_local
+            .route_realtime_webrtc(webrtc_req("application/sdp", b"v=0\r\n".to_vec()), "unused")
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
 
     let native_only = Arc::new(WorkerRegistry::new());
     register_worker(
@@ -477,15 +586,19 @@ async fn multipart_webrtc_ignores_query_model_while_sdp_keeps_filtering() {
             .worker_type(WorkerType::Regular)
             .connection_mode(ConnectionMode::Grpc)
             .runtime_type(RuntimeType::Vllm)
-            .model(ModelCard::new("asr"))
+            .model(ModelCard::new("native-only"))
             .label(
                 REALTIME_NATIVE_CAPABILITIES_LABEL,
-                native_caps("asr", 1, vec![0]),
+                native_caps("native-only", 1, vec![0]),
             ),
     );
     let gw_native = igw_gateway(native_only);
+    let payload = multipart_body("nb", r#"{"model":"native-only"}"#).into_bytes();
     let resp = gw_native
-        .route_realtime_webrtc(webrtc_req("multipart/form-data; boundary=---abc"), "unused")
+        .route_realtime_webrtc(
+            webrtc_req("multipart/form-data; boundary=nb", payload),
+            "unused",
+        )
         .await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }
@@ -545,5 +658,58 @@ async fn wildcard_http_relay_serves_named_requests_without_stealing_native_only(
     assert_eq!(
         gw.route_realtime_webrtc(sdp, "native-only").await.status(),
         StatusCode::NOT_FOUND
+    );
+}
+
+#[test]
+fn multi_card_native_worker_does_not_suppress_wildcard_http_relay_for_other_card() {
+    let registry = Arc::new(WorkerRegistry::new());
+    register_worker(
+        &registry,
+        BasicWorkerBuilder::new("grpc://multi:50051")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .models(WorkerModels::Multi(vec![
+                ModelCard::new("model-a").with_alias("alias-a"),
+                ModelCard::new("model-b"),
+            ]))
+            .label(
+                REALTIME_NATIVE_CAPABILITIES_LABEL,
+                native_caps("model-a", 1, vec![0]),
+            ),
+    );
+    register_worker(
+        &registry,
+        BasicWorkerBuilder::new("http://wildcard:8000")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .label("realtime", "true"),
+    );
+
+    let gw = igw_gateway(registry);
+    let http = RealtimeRouteFilter::http_relay();
+    let native = RealtimeRouteFilter::native_grpc(RealtimeOperation::Transcription);
+    for name in ["model-a", "alias-a"] {
+        assert_eq!(
+            gw.select_realtime_router(Some(name), &native)
+                .map(|r| r.router_type()),
+            Some("grpc"),
+            "{name}"
+        );
+        assert!(gw.select_realtime_router(Some(name), &http).is_none());
+    }
+    assert!(gw
+        .select_realtime_router(Some("model-b"), &native)
+        .is_none());
+    assert_eq!(
+        gw.select_realtime_router(Some("model-b"), &http)
+            .map(|r| r.router_type()),
+        Some("http")
+    );
+    assert_eq!(
+        gw.select_realtime_ws_router("model-b")
+            .map(|r| r.router_type()),
+        Some("http")
     );
 }

@@ -73,8 +73,8 @@ use super::{
 use crate::{
     document::spec::Pairing,
     engine::{
-        demands::{DpRankSupport, RouteSupport},
-        DemandFacts, EncodeClasses, EncodeMember, FixedFacts, LentList, PartnerClasses, Role,
+        demands::RouteSupport, DemandFacts, EncodeClasses, EncodeMember, FixedFacts, LentList,
+        PartnerClasses, Role,
     },
     store::{
         encoding::EncodeOffer,
@@ -1654,6 +1654,20 @@ impl Objects<Members> {
         generation.reach(role, |members| self.fixed_facts(members))
     }
 
+    /// Ascending `Role::Single` positions of native realtime workers supporting exact DP `rank`.
+    #[cfg(feature = "controller")]
+    pub(crate) fn native_realtime_rank_places<'a>(
+        &self,
+        generation: &'a Members,
+        role: Role,
+        rank: u16,
+    ) -> &'a [u32] {
+        if role != Role::Single {
+            return &[];
+        }
+        generation.native_realtime_rank_places(rank, |members| self.fixed_facts(members))
+    }
+
     #[cfg_attr(
         not(any(test, feature = "controller")),
         expect(dead_code, reason = "a controller's deciding thread asks it")
@@ -1880,28 +1894,7 @@ impl<G: Generation> Objects<G> {
                 media_detail: labels::worker_takes_item_detail(worker),
                 native_realtime: worker.is_native_realtime_capable()
                     && *worker.connection_mode() == smg_worker::worker::ConnectionMode::Grpc,
-                dp_rank: Self::native_realtime_dp_rank(worker),
             },
-        }
-    }
-
-    fn native_realtime_dp_rank(worker: &dyn Worker) -> DpRankSupport {
-        if !worker.is_native_realtime_capable()
-            || *worker.connection_mode() != smg_worker::worker::ConnectionMode::Grpc
-        {
-            return DpRankSupport::None;
-        }
-        if let Some(rank) = worker.dp_rank() {
-            return u16::try_from(rank).map_or(DpRankSupport::None, DpRankSupport::Rank);
-        }
-        match worker
-            .native_realtime_capabilities()
-            .map(|caps| caps.available_dp_ranks.as_slice())
-        {
-            Some([only]) => u16::try_from(*only).map_or(DpRankSupport::None, DpRankSupport::Rank),
-            Some([]) => DpRankSupport::Rank(0),
-            Some(_) => DpRankSupport::Any,
-            None => DpRankSupport::None,
         }
     }
 

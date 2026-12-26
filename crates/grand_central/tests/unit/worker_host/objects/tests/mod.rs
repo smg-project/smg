@@ -406,9 +406,7 @@ fn a_stored_workers_object_says_whether_it_takes_a_native_realtime_session() {
 
     use crate::{
         document::spec::{AppliedSpec, PolicySpec},
-        engine::{
-            demands::DpRankSupport, view::WireModes, Decision, Demands, InProcess, Role, ShedReason,
-        },
+        engine::{view::WireModes, Decision, Demands, InProcess, Role, ShedReason},
         store::{GatewayId, Reachability},
     };
 
@@ -488,27 +486,21 @@ fn a_stored_workers_object_says_whether_it_takes_a_native_realtime_session() {
     let registry = replica.objects.registry();
     let mixed = registry.model_generation("m").expect("mixed generation");
     let lent = replica.objects.lent(&mixed, Role::Single);
-    let mut stated: Vec<(Option<WorkerId>, bool, DpRankSupport)> = lent
+    let mut stated: Vec<(Option<WorkerId>, bool)> = lent
         .facts
         .expect("holder lends facts")
         .iter()
-        .map(|f| {
-            (
-                f.id,
-                f.demands.support.native_realtime,
-                f.demands.support.dp_rank,
-            )
-        })
+        .map(|f| (f.id, f.demands.support.native_realtime))
         .collect();
-    stated.sort_by_key(|(id, _, _)| id.map_or(0, |w| w.0));
+    stated.sort_by_key(|(id, _)| id.map_or(0, |w| w.0));
     let mut expected = vec![
-        (Some(native_grpc), true, DpRankSupport::Rank(0)),
-        (Some(plain_grpc), false, DpRankSupport::None),
-        (Some(http_legacy), false, DpRankSupport::None),
-        (Some(http_native_label), false, DpRankSupport::None),
-        (Some(zmq_native_label), false, DpRankSupport::None),
+        (Some(native_grpc), true),
+        (Some(plain_grpc), false),
+        (Some(http_legacy), false),
+        (Some(http_native_label), false),
+        (Some(zmq_native_label), false),
     ];
-    expected.sort_by_key(|(id, _, _)| id.map_or(0, |w| w.0));
+    expected.sort_by_key(|(id, _)| id.map_or(0, |w| w.0));
     assert_eq!(stated, expected);
 
     let mut document = PolicySpec::preset("random").expect("stock preset");
@@ -940,5 +932,182 @@ fn warm_all_collect_deduplicates_distinct_rings_sharing_a_non_fleet_subset() {
     assert_eq!(
         total_entries, 3,
         "fleet, shared subset, and other subset each occupy one carry entry"
+    );
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn native_realtime_rank_index_is_exact_and_keeps_single_kind_slice() {
+    use smg_worker::realtime::{
+        NativeRealtimeCapabilities, RealtimeAudioEncoding, RealtimeAudioFormat, RealtimeOperation,
+        RealtimeSessionLimits, RealtimeTurnDetection, REALTIME_NATIVE_CAPABILITIES_LABEL,
+        REALTIME_PROTOCOL_VERSION,
+    };
+
+    use crate::{
+        document::spec::{AppliedSpec, PolicySpec},
+        engine::{
+            records::{DecisionClock, HeldPlaces, PoolRecords},
+            view::WireModes,
+            Demands, Role,
+        },
+        store::HealthPolicy,
+    };
+
+    let encode = |dp_size: u32, ranks: Vec<u32>| {
+        let pcm = RealtimeAudioFormat {
+            encoding: RealtimeAudioEncoding::PcmS16le,
+            sample_rate_hz: 16_000,
+            channels: 1,
+        };
+        NativeRealtimeCapabilities {
+            protocol_version: REALTIME_PROTOCOL_VERSION,
+            min_protocol_version: REALTIME_PROTOCOL_VERSION,
+            max_protocol_version: REALTIME_PROTOCOL_VERSION,
+            engine: "vllm".to_owned(),
+            model_id: "m".to_owned(),
+            model_revision: String::new(),
+            operations: vec![RealtimeOperation::Transcription],
+            supported_input_formats: vec![pcm],
+            native_input_format: pcm,
+            supported_turn_detection: vec![RealtimeTurnDetection::Manual],
+            max_sessions: 4,
+            data_parallel_size: dp_size,
+            available_dp_ranks: ranks,
+            limits: RealtimeSessionLimits::default(),
+            emits_provisional_partials: false,
+            supports_language_hint: false,
+            supports_prompt_hint: false,
+            emits_pre_commit_partials: false,
+            segment_duration_ms: None,
+        }
+        .encode_label()
+        .expect("valid native capabilities")
+    };
+
+    let replica = Replica::new();
+    let add = |key: &str, engine: &str, dp_rank: u16, dp_size: u16, label: Option<String>| {
+        let mut stated = WorkerFacts {
+            key: key.to_owned(),
+            engine: engine.to_owned(),
+            incarnation: 1,
+            role: Role::Single,
+            wire_modes: WireModes::GRPC,
+            engine_kind: "vllm".to_owned(),
+            models: vec!["m".to_owned()],
+            dp_rank,
+            dp_size,
+            health: HealthPolicy {
+                probes: false,
+                ..HealthPolicy::default()
+            },
+            ..facts(key, 1)
+        };
+        if let Some(label) = label {
+            stated
+                .labels
+                .insert(REALTIME_NATIVE_CAPABILITIES_LABEL.to_owned(), label);
+        }
+        let id = replica.write(stated);
+        let row = replica.objects.read_row(id).expect("row");
+        replica
+            .objects
+            .connect_row(&replica.store, id, row.revision);
+        id
+    };
+
+    let gap = add(
+        "grpc://gap:50051",
+        "grpc://gap:50051",
+        0,
+        3,
+        Some(encode(3, vec![0, 2])),
+    );
+    let empty = add(
+        "grpc://empty:50052",
+        "grpc://empty:50052",
+        0,
+        1,
+        Some(encode(1, vec![])),
+    );
+    let r0 = add(
+        "grpc://dp:50053@0",
+        "grpc://dp:50053",
+        0,
+        2,
+        Some(encode(2, vec![0, 1])),
+    );
+    let r1 = add(
+        "grpc://dp:50053@1",
+        "grpc://dp:50053",
+        1,
+        2,
+        Some(encode(2, vec![0, 1])),
+    );
+    let _plain = add("grpc://plain:50054", "grpc://plain:50054", 0, 1, None);
+
+    let generation = replica
+        .objects
+        .registry()
+        .model_generation("m")
+        .expect("generation");
+    let lent = replica.objects.lent(&generation, Role::Single);
+    let facts_slice = lent.facts.expect("facts");
+    let pos_of = |id| {
+        u32::try_from(
+            facts_slice
+                .iter()
+                .position(|f| f.id == Some(id))
+                .expect("present"),
+        )
+        .expect("fits u32")
+    };
+    let (p_gap, p_empty, p_r0, p_r1) = (pos_of(gap), pos_of(empty), pos_of(r0), pos_of(r1));
+    let mut want0 = vec![p_gap, p_empty, p_r0];
+    want0.sort_unstable();
+    assert_eq!(
+        replica
+            .objects
+            .native_realtime_rank_places(&generation, Role::Single, 0),
+        want0.as_slice()
+    );
+    // Unranked `[0, 2]` must NOT match rank 1; only ranked `@1` matches.
+    assert_eq!(
+        replica
+            .objects
+            .native_realtime_rank_places(&generation, Role::Single, 1),
+        &[p_r1]
+    );
+    assert_eq!(
+        replica
+            .objects
+            .native_realtime_rank_places(&generation, Role::Single, 2),
+        &[p_gap]
+    );
+    assert!(replica
+        .objects
+        .native_realtime_rank_places(&generation, Role::Single, 3)
+        .is_empty());
+
+    // All 4 native realtime workers share one Kind alongside 1 plain Kind (2 total, not split).
+    let mut doc = PolicySpec::preset("random").expect("preset");
+    doc.generation = 1;
+    let applied = AppliedSpec::validate(&doc).expect("valid spec");
+    let clock = DecisionClock::new();
+    let mut next = 0usize;
+    let records = PoolRecords::with_fixed_facts(lent.workers, &applied, &clock, |_| {
+        let f = facts_slice[next];
+        next += 1;
+        f
+    });
+    assert_eq!(records.kind_count(), 2);
+    let (unmet, places) = records.held_to(Demands {
+        native_realtime: true,
+        ..Demands::default()
+    });
+    assert!(unmet.is_some());
+    assert!(
+        matches!(places, Some(HeldPlaces::Lent(slice)) if slice.len() == 4),
+        "unpinned native realtime demand must borrow one single-kind slice: {places:?}"
     );
 }

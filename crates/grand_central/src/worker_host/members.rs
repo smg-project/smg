@@ -335,6 +335,45 @@ pub(super) struct Stated {
     pub(super) reach: Reach,
 }
 
+/// Exact ascending list positions per DP rank for `Role::Single` native realtime workers.
+#[cfg(feature = "controller")]
+#[derive(Debug)]
+struct NativeRealtimeRanks {
+    by_rank: FxHashMap<u16, Box<[u32]>>,
+}
+
+#[cfg(feature = "controller")]
+fn record_native_realtime_ranks(
+    worker: &dyn Worker,
+    position: u32,
+    by_rank: &mut FxHashMap<u16, Vec<u32>>,
+) {
+    let Some(caps) = worker.native_realtime_capabilities() else {
+        return;
+    };
+    let mut push = |rank: u16| {
+        let list = by_rank.entry(rank).or_default();
+        if list.last() != Some(&position) {
+            list.push(position);
+        }
+    };
+    if let Some(rank) = worker.dp_rank() {
+        if let (Ok(r32), Ok(r16)) = (u32::try_from(rank), u16::try_from(rank)) {
+            if caps.supports_dp_rank(r32) {
+                push(r16);
+            }
+        }
+    } else if caps.available_dp_ranks.is_empty() {
+        push(0);
+    } else {
+        for &r32 in &caps.available_dp_ranks {
+            if let Ok(r16) = u16::try_from(r32) {
+                push(r16);
+            }
+        }
+    }
+}
+
 /// Workers, facts and reach must align at each position within a role.
 #[cfg(feature = "in-process")]
 #[derive(Debug)]
@@ -343,6 +382,8 @@ pub(super) struct Cut {
     facts: [Box<[FixedFacts]>; 4],
     reach: Arc<[ListReach; 4]>,
     decode_members: DecodeMembers,
+    #[cfg(feature = "controller")]
+    native_realtime_ranks: Option<Box<NativeRealtimeRanks>>,
     /// Indirection keeps the cell at two words while weak references retain the allocation.
     ring: OnceLock<Arc<MembersRing>>,
     pairs: pairs::PairSets,
@@ -355,6 +396,8 @@ struct CutParts {
     facts: [Vec<FixedFacts>; 4],
     reach: [Vec<Reach>; 4],
     decode_members: DecodeMembers,
+    #[cfg(feature = "controller")]
+    native_realtime_ranks: Option<Box<NativeRealtimeRanks>>,
 }
 
 #[cfg(feature = "in-process")]
@@ -365,6 +408,8 @@ impl CutParts {
             facts: self.facts.map(Into::into),
             reach: reach_of(self.reach),
             decode_members: self.decode_members,
+            #[cfg(feature = "controller")]
+            native_realtime_ranks: self.native_realtime_ranks,
             ring: OnceLock::new(),
             pairs: pairs::PairSets::default(),
             encode: OnceLock::new(),
@@ -636,6 +681,20 @@ impl Members {
         &self.cut_or_init(state).reach[place(role)]
     }
 
+    /// Ascending `Role::Single` positions of native realtime workers supporting exact DP `rank`.
+    #[cfg(feature = "controller")]
+    pub(super) fn native_realtime_rank_places(
+        &self,
+        rank: u16,
+        state: impl FnOnce(&[Arc<dyn Worker>]) -> Box<[Option<Stated>]>,
+    ) -> &[u32] {
+        self.cut_or_init(state)
+            .native_realtime_ranks
+            .as_deref()
+            .and_then(|index| index.by_rank.get(&rank))
+            .map_or(&[], Box::as_ref)
+    }
+
     fn init_staged(&self, model: Option<&str>) {
         if let Some(stated) = staged_for(&self.members) {
             let cut = self
@@ -718,6 +777,8 @@ impl Members {
         let mut facts: [Vec<FixedFacts>; 4] = Default::default();
         let mut reach: [Vec<Reach>; 4] = Default::default();
         let mut decode_members = DecodeMembers::default();
+        #[cfg(feature = "controller")]
+        let mut native_ranks: Option<FxHashMap<u16, Vec<u32>>> = None;
         for (member, stated) in self.members.iter().zip(stated) {
             let Some(stated) = stated else {
                 continue;
@@ -725,6 +786,16 @@ impl Members {
             let at = place(Role::from(*member.worker_type()));
             if at == place(Role::Decode) {
                 decode_members.add_worker(member.as_ref());
+            }
+            #[cfg(feature = "controller")]
+            if at == place(Role::Single) && stated.facts.demands.support.native_realtime {
+                if let Ok(position) = u32::try_from(workers[at].len()) {
+                    record_native_realtime_ranks(
+                        member.as_ref(),
+                        position,
+                        native_ranks.get_or_insert_default(),
+                    );
+                }
             }
             workers[at].push(Arc::clone(member));
             facts[at].push(stated.facts);
@@ -735,6 +806,12 @@ impl Members {
             facts,
             reach,
             decode_members,
+            #[cfg(feature = "controller")]
+            native_realtime_ranks: native_ranks.map(|map| {
+                Box::new(NativeRealtimeRanks {
+                    by_rank: map.into_iter().map(|(k, v)| (k, v.into())).collect(),
+                })
+            }),
         }
     }
 }

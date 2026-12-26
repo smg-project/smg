@@ -453,6 +453,21 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         }
     }
 
+    /// Whether this worker's native gRPC Realtime capability serves `model_id` (directly matching
+    /// `caps.model_id` or sharing a single model card naming both, including aliases).
+    fn supports_native_realtime_model(&self, model_id: &str) -> bool {
+        let Some(caps) = self.native_realtime_capabilities() else {
+            return false;
+        };
+        if model_id == crate::UNKNOWN_MODEL_ID || caps.model_id == model_id {
+            return true;
+        }
+        self.any_model(&mut |card| {
+            let names = |name: &str| card.id == name || card.aliases.iter().any(|a| a == name);
+            names(&caps.model_id) && names(model_id)
+        })
+    }
+
     /// Whether this worker serves Realtime as an HTTP relay or natively over gRPC.
     fn realtime_transport_kind(&self) -> Option<crate::realtime::RealtimeTransportKind> {
         match self.connection_mode() {

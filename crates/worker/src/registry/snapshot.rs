@@ -495,7 +495,7 @@ pub struct RealtimePoolSummary {
 /// Allocated only when a snapshot generation contains at least one native Realtime gRPC worker.
 #[derive(Clone, Debug, Default)]
 struct NativeRealtimeIndex {
-    workers: usize,
+    workers: Vec<Arc<dyn Worker>>,
     operations_mask: u32,
     version_mask: u64,
     high_version_ranges: Vec<(u32, u32)>,
@@ -511,11 +511,11 @@ const fn realtime_operation_bit(op: RealtimeOperation) -> u32 {
 }
 
 impl NativeRealtimeIndex {
-    fn record(&mut self, worker: &dyn Worker) {
+    fn record(&mut self, worker: &Arc<dyn Worker>) {
         let Some(caps) = worker.native_realtime_capabilities() else {
             return;
         };
-        self.workers += 1;
+        self.workers.push(Arc::clone(worker));
         for &op in &caps.operations {
             self.operations_mask |= realtime_operation_bit(op);
         }
@@ -630,6 +630,30 @@ impl fmt::Debug for RoutingSnapshot {
 
 impl Generation for RoutingSnapshot {
     fn of(members: Workers) -> Self {
+        Self::build(None, members)
+    }
+
+    fn of_model(model_id: &str, members: &Workers) -> Option<Self> {
+        Some(Self::of_model(model_id, Arc::clone(members)))
+    }
+
+    fn of_fleet(m: &Workers, _: impl FnOnce() -> Vec<super::PublishedModelAlias>) -> Option<Self> {
+        Some(Self::of_fleet(Arc::clone(m)))
+    }
+
+    fn members(&self) -> &Workers {
+        &self.members
+    }
+}
+
+impl RoutingSnapshot {
+    /// Per-model snapshot whose native Realtime index includes only workers serving `model_id`.
+    #[must_use]
+    pub fn of_model(model_id: &str, members: Workers) -> Self {
+        Self::build(Some(model_id), members)
+    }
+
+    fn build(model_id: Option<&str>, members: Workers) -> Self {
         let mut pools: [Vec<_>; RoutingPool::COUNT] = Default::default();
         let mut parts = FxHashMap::<(RoutingPool, Wire), Vec<_>>::default();
         let mut ranks: [FxHashMap<&str, Vec<_>>; RoutingPool::COUNT] = Default::default();
@@ -653,11 +677,12 @@ impl Generation for RoutingSnapshot {
             } else if pool == Some(RoutingPool::GrpcPipelineRegular)
                 && wire.1 == ConnectionMode::Grpc
                 && worker.is_native_realtime_capable()
+                && model_id.is_none_or(|model| worker.supports_native_realtime_model(model))
             {
                 realtime.has_native_realtime = true;
                 native_realtime
                     .get_or_insert_with(Default::default)
-                    .record(worker.as_ref());
+                    .record(worker);
             }
             for pool in pool
                 .into_iter()
@@ -778,16 +803,6 @@ impl Generation for RoutingSnapshot {
         }
     }
 
-    fn of_fleet(m: &Workers, _: impl FnOnce() -> Vec<super::PublishedModelAlias>) -> Option<Self> {
-        Some(Self::of_fleet(Arc::clone(m)))
-    }
-
-    fn members(&self) -> &Workers {
-        &self.members
-    }
-}
-
-impl RoutingSnapshot {
     /// Fleet snapshot with the model/provider eligibility index populated.
     pub fn of_fleet(members: Workers) -> Self {
         let mut snap = Self::of(members);
@@ -994,12 +1009,18 @@ impl RoutingSnapshot {
             .is_some_and(|index| index.matches(operation, protocol_version, dp_rank))
     }
 
+    /// Indexed regular gRPC workers eligible for native Realtime in this generation (O(1)).
+    #[must_use]
+    pub fn native_realtime_workers(&self) -> &[Arc<dyn Worker>] {
+        self.native_realtime
+            .as_deref()
+            .map_or(&[], |index| index.workers.as_slice())
+    }
+
     /// Count of distinct native gRPC Realtime worker entries in this generation (O(1)).
     #[must_use]
     pub fn native_realtime_worker_count(&self) -> usize {
-        self.native_realtime
-            .as_deref()
-            .map_or(0, |index| index.workers)
+        self.native_realtime_workers().len()
     }
 
     /// Count of distinct listener `base_url`s serving native gRPC Realtime in this generation.
@@ -3403,5 +3424,81 @@ mod tests {
         assert!(fleet.has_native_realtime_matching(op, REALTIME_PROTOCOL_VERSION, Some(70)));
         assert!(!fleet.has_native_realtime_matching(op, REALTIME_PROTOCOL_VERSION, Some(2)));
         assert!(!fleet.has_native_realtime_matching(op, REALTIME_PROTOCOL_VERSION + 1, None));
+        assert_eq!(fleet.native_realtime_workers().len(), 3);
+    }
+
+    #[test]
+    fn of_model_filters_native_realtime_by_caps_model_id_and_same_card_alias() {
+        use crate::{
+            model_card::ModelCard,
+            realtime::{
+                NativeRealtimeCapabilities, RealtimeAudioEncoding, RealtimeAudioFormat,
+                RealtimeOperation, RealtimeSessionLimits, RealtimeTurnDetection,
+                REALTIME_NATIVE_CAPABILITIES_LABEL, REALTIME_PROTOCOL_VERSION,
+            },
+            worker::WorkerModels,
+        };
+
+        let pcm = RealtimeAudioFormat {
+            encoding: RealtimeAudioEncoding::PcmS16le,
+            sample_rate_hz: 16_000,
+            channels: 1,
+        };
+        let encoded = NativeRealtimeCapabilities {
+            protocol_version: REALTIME_PROTOCOL_VERSION,
+            min_protocol_version: REALTIME_PROTOCOL_VERSION,
+            max_protocol_version: REALTIME_PROTOCOL_VERSION,
+            engine: "vllm".to_owned(),
+            model_id: "model-a".to_owned(),
+            model_revision: String::new(),
+            operations: vec![RealtimeOperation::Transcription],
+            supported_input_formats: vec![pcm],
+            native_input_format: pcm,
+            supported_turn_detection: vec![RealtimeTurnDetection::Manual],
+            max_sessions: 4,
+            data_parallel_size: 1,
+            available_dp_ranks: vec![0],
+            limits: RealtimeSessionLimits::default(),
+            emits_provisional_partials: false,
+            supports_language_hint: false,
+            supports_prompt_hint: false,
+            emits_pre_commit_partials: false,
+            segment_duration_ms: None,
+        }
+        .encode_label()
+        .expect("valid caps");
+
+        let multi: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://multi-card:50051")
+                .connection_mode(ConnectionMode::Grpc)
+                .models(WorkerModels::Multi(vec![
+                    ModelCard::new("model-a").with_alias("alias-a"),
+                    ModelCard::new("model-b"),
+                ]))
+                .label(REALTIME_NATIVE_CAPABILITIES_LABEL, encoded)
+                .build(),
+        );
+        let members: Workers = Arc::from([multi]);
+        let op = Some(RealtimeOperation::Transcription);
+
+        for name in ["model-a", "alias-a"] {
+            let snap = RoutingSnapshot::of_model(name, Arc::clone(&members));
+            assert!(snap.realtime_summary().has_native_realtime, "{name}");
+            assert!(
+                snap.has_native_realtime_matching(op, REALTIME_PROTOCOL_VERSION, None),
+                "{name}"
+            );
+            assert_eq!(snap.native_realtime_workers().len(), 1, "{name}");
+        }
+
+        let snap_b = RoutingSnapshot::of_model("model-b", Arc::clone(&members));
+        assert!(!snap_b.realtime_summary().has_native_realtime);
+        assert!(snap_b.native_realtime.is_none());
+        assert!(snap_b.native_realtime_workers().is_empty());
+        assert!(!snap_b.has_native_realtime_matching(op, REALTIME_PROTOCOL_VERSION, None));
+
+        let fleet = RoutingSnapshot::of_fleet(members);
+        assert!(fleet.realtime_summary().has_native_realtime);
+        assert_eq!(fleet.native_realtime_workers().len(), 1);
     }
 }

@@ -349,8 +349,6 @@ fn drawn(state: &mut u64) -> u64 {
 }
 
 fn stated_of(word: u64) -> Stated {
-    use crate::engine::demands::DpRankSupport;
-
     let bit = |at: u32| (word >> at) & 1 == 1;
     let facts = DemandFacts {
         runtime: [0, 7, 8][(word >> 4) as usize % 3],
@@ -366,12 +364,6 @@ fn stated_of(word: u64) -> Stated {
             media_hints: bit(27),
             media_detail: bit(28),
             native_realtime: bit(29),
-            dp_rank: match (word >> 18) & 0b11 {
-                1 => DpRankSupport::Any,
-                2 => DpRankSupport::Rank(0),
-                3 => DpRankSupport::Rank(1),
-                _ => DpRankSupport::None,
-            },
         },
     };
     (bit(0), facts)
@@ -400,12 +392,6 @@ fn demands_of(word: u64) -> Demands {
         media_hints: bit(28),
         media_detail: bit(29),
         native_realtime: bit(30),
-        dp_rank: match (word >> 22) & 0b11 {
-            1 => Some(0),
-            2 => Some(1),
-            3 => Some(2),
-            _ => None,
-        },
     }
 }
 

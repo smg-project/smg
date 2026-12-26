@@ -4,6 +4,7 @@
 
 use std::{
     collections::HashMap,
+    error::Error as _,
     future::Future,
     sync::{Arc, Mutex, PoisonError},
 };
@@ -13,8 +14,8 @@ use async_trait::async_trait;
 use axum::{
     body::Body,
     extract::Request,
-    http::{header::CONTENT_TYPE, HeaderMap, HeaderValue},
-    response::Response,
+    http::{header::CONTENT_TYPE, HeaderMap, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
 };
 use openai_protocol::{
     chat::ChatCompletionRequest,
@@ -37,7 +38,7 @@ use openai_protocol::{
     UNKNOWN_MODEL_ID,
 };
 use smg_data_connector::MemoryConfig;
-use smg_external_router::spec_for_provider;
+use smg_external_router::{realtime::webrtc, spec_for_provider};
 use smg_grand_central::engine::{LentList, Phase};
 use smg_worker::{
     identity::basic::ConnectionMode,
@@ -63,6 +64,7 @@ use crate::{
         error as route_error,
         factory::{router_ids, RouterId},
         grpc::regular::stages::decisions::supports_worker as supports_decisions_worker,
+        http::router::WEBRTC_REQUEST_BODY_LIMIT,
         inference_pool::{
             backend_tls_unsupported, pool_route_unsupported, pool_unavailable, scope_of_extensions,
             scope_of_meta, InferencePoolScope,
@@ -1715,8 +1717,38 @@ impl RouterTrait for Gateway {
             .and_then(|v| v.to_str().ok())
             .map(|ct| ct.split_once(';').map_or(ct, |(media, _)| media).trim())
             .is_some_and(|media| media.eq_ignore_ascii_case("multipart/form-data"));
-        let route_model = (!is_multipart).then_some(model);
-        let router = self.select_realtime_router(route_model, &RealtimeRouteFilter::http_relay());
+        let (req, parsed_model) = if is_multipart && self.enable_igw {
+            use axum::body::to_bytes;
+            let (parts, body) = req.into_parts();
+            let body = match to_bytes(body, WEBRTC_REQUEST_BODY_LIMIT).await {
+                Ok(b) => b,
+                Err(e) => {
+                    if e.source()
+                        .and_then(|s| s.downcast_ref::<http_body_util::LengthLimitError>())
+                        .is_some()
+                    {
+                        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+                    }
+                    return route_error::bad_request(
+                        "invalid_body",
+                        format!("Failed to read body: {e}"),
+                    );
+                }
+            };
+            let parsed = match webrtc::parse_webrtc_request(&parts, &body, model).await {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+            (
+                Request::from_parts(parts, Body::from(body)),
+                Some(parsed.model),
+            )
+        } else {
+            (req, None)
+        };
+        let route_model = parsed_model.as_deref().unwrap_or(model);
+        let router =
+            self.select_realtime_router(Some(route_model), &RealtimeRouteFilter::http_relay());
         Self::dispatch_to(router, miss, |router| async move {
             router.route_realtime_webrtc(req, model).await
         })

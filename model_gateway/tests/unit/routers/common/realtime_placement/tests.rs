@@ -20,6 +20,7 @@ use mock_worker::{
 use openai_protocol::{
     model_card::ModelCard,
     worker::{WorkerModels, WorkerStatus},
+    UNKNOWN_MODEL_ID,
 };
 use smg_grand_central::document::PolicySpec;
 use smg_grpc_client::{NoopTraceInjector, RealtimeOpenOutcome};
@@ -1387,4 +1388,170 @@ async fn embedded_retry_after_full_listener_does_not_double_charge_rpm() {
         .await
         .expect_err("RPM=1 exhausted");
     assert!(matches!(second, RealtimePlacementError::PolicyRefused(_)));
+}
+
+#[tokio::test]
+async fn embedded_pre_open_retry_with_exclude_workers_is_not_double_charged_under_rpm() {
+    let (workers, policies, placer) = make_placer();
+    let a = register(&workers, native_worker(A, 2));
+    let b = register(&workers, native_worker(B, 2));
+    let base: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "profiles":{"p":{"filter":["healthy","not-overloaded","not-tried"],"score":["least-requests"],"pick":"best"}},
+        "bindings":[{"match":{"model":"*"},"profile":"p"}]}"#,
+    )
+    .expect("valid base spec");
+    let spec = placement::hold::limited_spec(
+        base,
+        serde_json::json!([{ "by": "admission", "requests_per_minute": 1, "mode": "enforce" }]),
+    );
+    let config = RouterConfig::default();
+    let applied = config
+        .hosted_policy(&spec, &config.stage_table(None))
+        .expect("valid limited spec");
+    engine_on(&policies, applied);
+
+    // First attempt spends the single RPM token on A, then drops as a pre-open refusal.
+    let _busy_b = WorkerLoadGuard::with_key(Arc::clone(&b), None);
+    let first = placer
+        .place(&native_req(MODEL, Duration::ZERO))
+        .await
+        .expect("first attempt succeeds");
+    assert_eq!(first.worker.url(), a.url());
+    drop(first);
+
+    // Fresh pre-open retry excluding A must reuse the retry flag and land on B without 429.
+    let excluded = [a.url().to_owned()];
+    let retry = placer
+        .place(&RealtimePlacementRequest {
+            exclude_workers: &excluded,
+            setup_timeout: Duration::ZERO,
+            ..RealtimePlacementRequest::native_grpc(MODEL, RealtimeOperation::Transcription)
+        })
+        .await
+        .expect("pre-open retry must not be double-charged");
+    assert_eq!(retry.worker.url(), b.url());
+    drop(retry);
+
+    // A brand-new attempt with no exclusions is still refused by RPM=1.
+    let fresh = placer
+        .place(&native_req(MODEL, Duration::ZERO))
+        .await
+        .expect_err("RPM=1 exhausted for new arrival");
+    assert!(matches!(fresh, RealtimePlacementError::PolicyRefused(_)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn cross_model_waiter_wakes_when_replaced_listener_releases_prior_model_slot() {
+    let (workers, _, placer) = make_placer();
+    let placer = Arc::new(placer);
+
+    let _la = register(
+        &workers,
+        native_worker(A, 1).model(ModelCard::new("model-a")).label(
+            REALTIME_NATIVE_CAPABILITIES_LABEL,
+            caps("model-a", 1, 1, vec![0]),
+        ),
+    );
+    let _lc = register(
+        &workers,
+        native_worker(B, 1).model(ModelCard::new("model-c")).label(
+            REALTIME_NATIVE_CAPABILITIES_LABEL,
+            caps("model-c", 1, 1, vec![0]),
+        ),
+    );
+    let mut held_a = placer
+        .place(&native_req("model-a", Duration::ZERO))
+        .await
+        .expect("hold A for model-a");
+    held_a.lease.mark_live(0).expect("live model-a");
+    let _held_c = placer
+        .place(&native_req("model-c", Duration::ZERO))
+        .await
+        .expect("hold B for model-c");
+
+    // Re-register the same listener base URL for model-b while model-a still holds the slot.
+    let _lb = register(
+        &workers,
+        native_worker(A, 1).model(ModelCard::new("model-b")).label(
+            REALTIME_NATIVE_CAPABILITIES_LABEL,
+            caps("model-b", 1, 1, vec![0]),
+        ),
+    );
+
+    let waiter_b = tokio::spawn({
+        let placer = Arc::clone(&placer);
+        async move {
+            placer
+                .place(&native_req("model-b", Duration::from_secs(5)))
+                .await
+        }
+    });
+    let wake_c_handle = placer.tracker.register_model_waiter("model-c");
+    let mut wake_c = Box::pin(wake_c_handle.entry.notify.notified());
+    wake_c.as_mut().enable();
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+
+    // Releasing model-a's reservation wakes model-b immediately without waking model-c.
+    drop(held_a);
+    let placed_b = tokio::time::timeout(Duration::from_millis(50), waiter_b)
+        .await
+        .expect("model-b waiter must wake across model replacement")
+        .expect("join")
+        .expect("placed on A for model-b");
+    assert_eq!(placed_b.worker.url(), A);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut wake_c)
+            .await
+            .is_err(),
+        "unrelated model-c must not wake"
+    );
+
+    drop(wake_c);
+    drop(wake_c_handle);
+    drop(placed_b);
+    drop(_held_c);
+    assert_eq!(placer.tracker.entries.len(), 0);
+    assert_eq!(placer.tracker.model_waiters.len(), 0);
+}
+
+#[test]
+fn classify_native_pool_uses_indexed_native_subset_and_short_circuits() {
+    let (workers, _, placer) = make_placer();
+    for i in 0..8 {
+        register(
+            &workers,
+            BasicWorkerBuilder::new(format!("grpc://plain-{i}:50050"))
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new(MODEL))
+                .health_config(no_health_check()),
+        );
+    }
+    let free = register(&workers, native_worker(A, 1));
+    let full = register(&workers, native_worker(B, 1));
+    let _held = placer
+        .tracker
+        .try_reserve_pending(full.as_ref(), 1, MODEL)
+        .expect("occupy B");
+
+    let snap = workers.get_routing_snapshot(MODEL);
+    assert_eq!(snap.pool(RoutingPool::GrpcPipelineRegular).len(), 10);
+    let indexed = snap.routing().native_realtime_workers();
+    assert_eq!(indexed.len(), 2);
+
+    let filter = RealtimeRouteFilter::native_grpc(RealtimeOperation::Transcription);
+    assert!(
+        classify_native_pool(
+            &[Arc::clone(&free), full],
+            MODEL,
+            &filter,
+            &[],
+            &[],
+            &placer.tracker
+        )
+        .is_none(),
+        "first ready worker with room short-circuits to None (Proceed)"
+    );
 }

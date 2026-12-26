@@ -202,13 +202,6 @@ impl Of {
         }
     }
 
-    fn remote_target_dp_rank(&self) -> Option<u16> {
-        match self {
-            Self::Whole(placement) => placement.remote_target_dp_rank(),
-            Self::Shared(_) => None,
-        }
-    }
-
     fn ended(&mut self, side: Side, end: End) {
         match self {
             Self::Whole(placement) => say(placement, side, end),
@@ -414,16 +407,6 @@ impl PlacementSide {
         match &self.kept {
             Kept::Own(of) => of.dispatch_deadline(),
             Kept::Told(told) => told.lock().of.dispatch_deadline(),
-        }
-    }
-
-    pub(super) fn remote_target_dp_rank(&self) -> Option<u16> {
-        if self.side != Side::Single {
-            return None;
-        }
-        match &self.kept {
-            Kept::Own(of) => of.remote_target_dp_rank(),
-            Kept::Told(told) => told.lock().of.remote_target_dp_rank(),
         }
     }
 

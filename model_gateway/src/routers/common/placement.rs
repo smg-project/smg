@@ -836,10 +836,7 @@ fn with_single_request<R>(
     match realtime {
         RealtimeAsk::None => {}
         RealtimeAsk::HttpRelay => request.demands.realtime = true,
-        RealtimeAsk::NativeGrpc { dp_rank } => {
-            request.demands.native_realtime = true;
-            request.demands.dp_rank = dp_rank;
-        }
+        RealtimeAsk::NativeGrpc { .. } => request.demands.native_realtime = true,
     }
     request.ring = ring;
     request.refusal_amount_kept = Some(&lacking);
@@ -1128,6 +1125,52 @@ impl OwnPlacer {
         ))
     }
 
+    /// File an unanswered remote ask into `inputs.hold` without executing any local fallback.
+    ///
+    /// Returns `Some(Ok(true))` when held, `Some(Ok(false))` when no hold applied, and
+    /// `Some(Err(miss))` when the hold band itself shed the request.
+    pub(crate) fn hold_asked(
+        self,
+        registry: &WorkerRegistry,
+        model_id: &str,
+        pool: RoutingPool,
+        inputs: &PlacementInputs<'_>,
+        stated: impl FnOnce() -> Stated,
+        asked: AskedSingle<'_>,
+    ) -> Option<Result<bool, SingleMiss>> {
+        let engine = self.0?;
+        let snapshot = registry.get_routing_snapshot(model_id);
+        let stated = stated();
+        let asked_had = asked.1;
+        let held = *asked.0;
+        let wait = ask_wait(Some(&held));
+        let outcome = with_single_request(
+            engine,
+            model_id,
+            &snapshot,
+            pool,
+            None,
+            None,
+            inputs,
+            stated,
+            RealtimeAsk::None,
+            |request| {
+                let Some(miss) = held.hold_without_fallback(request) else {
+                    return Ok(false);
+                };
+                if let Unplaced::Held(ticket) = miss {
+                    let block = request.refusal_block();
+                    RequestHold::keep(inputs.hold, engine, ticket, block, (wait, asked_had));
+                    return Ok(true);
+                }
+                let details = keep_miss(request, inputs.hold, engine, &miss, (wait, asked_had));
+                Err(SingleMiss::from_held_call(&miss, details, false))
+            },
+            no_id,
+        );
+        Some(outcome)
+    }
+
     #[inline(always)]
     #[expect(
         clippy::too_many_arguments,
@@ -1227,9 +1270,6 @@ fn apply_demands(request: &mut PlaceRequest<'_>, mut demands: Demands) {
     demands.runtime = request.demands.runtime;
     demands.realtime = request.demands.realtime;
     demands.native_realtime |= request.demands.native_realtime;
-    if request.demands.dp_rank.is_some() {
-        demands.dp_rank = request.demands.dp_rank;
-    }
     if request.demands.references != References::None {
         demands.references = request.demands.references;
     }
@@ -1354,6 +1394,10 @@ impl AskedSingle<'_> {
     pub(crate) fn session(&self) -> Option<u64> {
         self.0.session()
     }
+
+    pub(crate) fn has_kept(&self) -> bool {
+        self.0.has_kept()
+    }
 }
 
 #[expect(
@@ -1378,12 +1422,16 @@ fn single_ask<'k>(
     // model's first requests are lent: the ask reads places and no worker.
     let ring: Option<&dyn LentRing> = if keyed { Some(&Unfilled) } else { None };
     let since = Instant::now();
+    let dp_rank = match realtime {
+        RealtimeAsk::NativeGrpc { dp_rank } => dp_rank,
+        RealtimeAsk::None | RealtimeAsk::HttpRelay => None,
+    };
     let asks = |request: &mut PlaceRequest<'_>| {
         if request.asked_again {
             request.attempt = request.attempt.max(1);
         }
         apply_demands(request, asking.demands);
-        engine.place_asked_with_cancel(
+        engine.place_asked_with_dp_rank(
             &under.link,
             &under.objects,
             request,
@@ -1392,6 +1440,7 @@ fn single_ask<'k>(
             Some((since, |start| {
                 Metrics::record_controller_ask("single", false, start.elapsed());
             })),
+            dp_rank,
         )
     };
     let ask_inputs = PlacementInputs {

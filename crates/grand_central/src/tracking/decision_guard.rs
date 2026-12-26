@@ -626,22 +626,6 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         None
     }
 
-    #[cfg(feature = "in-process")]
-    #[cfg_attr(
-        not(feature = "follower"),
-        expect(
-            clippy::unused_self,
-            reason = "only a remote controller's lease carries a remote target rank"
-        )
-    )]
-    pub(super) fn remote_target_dp_rank(&self) -> Option<u16> {
-        #[cfg(feature = "follower")]
-        if matches!(self.arm, Arm::Link(_)) {
-            return Some(self.target.dp_rank);
-        }
-        None
-    }
-
     /// A dispatch said after the deadline ended the lease books it again only while the
     /// controller's file remembers that end (`REMEMBERED_FOR`, among its last `REMEMBERED` ends).
     pub fn dispatched(&mut self, now: Instant) {

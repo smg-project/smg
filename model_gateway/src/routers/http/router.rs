@@ -144,7 +144,7 @@ use crate::{
     wasm::module::{MiddlewareAttachPoint, WasmModuleAttachPoint},
 };
 
-const WEBRTC_REQUEST_BODY_LIMIT: usize = 10 * 1024 * 1024;
+pub(crate) const WEBRTC_REQUEST_BODY_LIMIT: usize = 10 * 1024 * 1024;
 
 /// Abort codes the client caused carry no worker verdict: recording a breaker sample for one would
 /// let slow or oversized uploaders open a healthy worker's breaker.

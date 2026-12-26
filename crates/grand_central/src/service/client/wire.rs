@@ -139,7 +139,6 @@ fn stated_demands(demands: Demands) -> Option<proto::Demands> {
         media_hints,
         media_detail,
         native_realtime,
-        dp_rank,
     } = demands;
     let wire = |references| match references {
         References::None => proto::demands::References::None,
@@ -162,7 +161,7 @@ fn stated_demands(demands: Demands) -> Option<proto::Demands> {
         media_hints,
         media_detail,
         native_realtime,
-        dp_rank: dp_rank.map(u32::from),
+        dp_rank: None,
     })
 }
 

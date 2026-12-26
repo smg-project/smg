@@ -128,7 +128,7 @@ pub(crate) fn canary_ring_positions(places: &[u64]) -> Result<(), Refusal> {
 
 #[cold]
 #[inline(never)]
-pub(crate) fn stated_demands(stated: &proto::Demands) -> Result<Demands, Refusal> {
+pub(crate) fn stated_demands(stated: &proto::Demands) -> Result<(Demands, Option<u16>), Refusal> {
     // Destructure exhaustively so adding a demand forces a read here.
     let proto::Demands {
         runtime,
@@ -165,21 +165,23 @@ pub(crate) fn stated_demands(stated: &proto::Demands) -> Result<Demands, Refusal
     let dp_rank = dp_rank
         .map(|rank| u16::try_from(rank).map_err(|_| Refusal::OutOfRange("demands.dp_rank")))
         .transpose()?;
-    Ok(Demands {
-        runtime,
-        vision,
-        references,
-        input_window,
-        output_window,
-        decoding,
-        realtime,
-        cache_salt,
-        extra_key,
-        prefill_vision,
-        references_unless_stripped,
-        media_hints,
-        media_detail,
-        native_realtime,
+    Ok((
+        Demands {
+            runtime,
+            vision,
+            references,
+            input_window,
+            output_window,
+            decoding,
+            realtime,
+            cache_salt,
+            extra_key,
+            prefill_vision,
+            references_unless_stripped,
+            media_hints,
+            media_detail,
+            native_realtime,
+        },
         dp_rank,
-    })
+    ))
 }

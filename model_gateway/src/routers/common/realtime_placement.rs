@@ -7,8 +7,8 @@ use std::{
     fmt,
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        Arc,
+        atomic::{fence, AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        Arc, Weak,
     },
     time::{Duration, Instant},
 };
@@ -19,7 +19,7 @@ use axum::{
     response::Response,
 };
 use dashmap::DashMap;
-use openai_protocol::{model_card::ModelCard, UNKNOWN_MODEL_ID};
+use parking_lot::Mutex as SyncMutex;
 use smg_external_router::worker::ExternalWorker;
 use smg_grpc_client::{BoxedTraceInjector, RealtimeClient};
 use smg_worker::{
@@ -496,14 +496,8 @@ pub fn resolve_native_realtime_eligibility<'a>(
             return None;
         }
     }
-    if !worker.supports_model(canonical_model) {
-        return None;
-    }
-    if canonical_model != UNKNOWN_MODEL_ID
-        && caps.model_id != canonical_model
-        && !worker.any_model(&mut |card| {
-            card_names(card, &caps.model_id) && card_names(card, canonical_model)
-        })
+    if !worker.supports_model(canonical_model)
+        || !worker.supports_native_realtime_model(canonical_model)
     {
         return None;
     }
@@ -569,11 +563,6 @@ pub async fn connect_realtime_client(
 }
 
 #[inline]
-fn card_names(card: &ModelCard, name: &str) -> bool {
-    card.id == name || card.aliases.iter().any(|alias| alias == name)
-}
-
-#[inline]
 fn unpack_slots(word: u64) -> (u32, u32) {
     ((word & u64::from(u32::MAX)) as u32, (word >> 32) as u32)
 }
@@ -589,6 +578,8 @@ struct WorkerSlotEntry {
     /// Low 32 bits = `pending`, high 32 bits = `live`, updated atomically together.
     slots: AtomicU64,
     processing: AtomicUsize,
+    has_waiter_models: AtomicBool,
+    waiter_models: SyncMutex<Vec<Weak<ModelWaiterEntry>>>,
 }
 
 impl WorkerSlotEntry {
@@ -597,7 +588,31 @@ impl WorkerSlotEntry {
             base_url,
             slots: AtomicU64::new(0),
             processing: AtomicUsize::new(0),
+            has_waiter_models: AtomicBool::new(false),
+            waiter_models: SyncMutex::new(Vec::new()),
         }
+    }
+
+    fn attach_waiter_model(&self, model: &Arc<ModelWaiterEntry>) -> bool {
+        let weak = Arc::downgrade(model);
+        let mut list = self.waiter_models.lock();
+        let mut already = false;
+        list.retain(|existing| {
+            if existing.strong_count() == 0 {
+                return false;
+            }
+            if Weak::ptr_eq(existing, &weak) {
+                already = true;
+            }
+            true
+        });
+        if !already {
+            list.push(weak);
+            self.has_waiter_models.store(true, Ordering::Release);
+            drop(list);
+            fence(Ordering::SeqCst);
+        }
+        !already
     }
 
     fn counts(&self) -> RealtimeWorkerSlotCounts {
@@ -808,6 +823,70 @@ impl RealtimeAdmissionTracker {
         }
     }
 
+    fn attach_listener_waiters(
+        &self,
+        native_workers: &[Arc<dyn Worker>],
+        model_id: &str,
+        filter: &RealtimeRouteFilter,
+        caller_excluded: &[String],
+        handle: &ModelWaiterHandle,
+    ) -> bool {
+        let mut recheck = false;
+        let mut last_base: Option<&str> = None;
+        for worker in native_workers {
+            let url = worker.url();
+            if !worker.is_available()
+                || caller_excluded.iter().any(|entry| entry == url)
+                || resolve_native_realtime_eligibility(worker.as_ref(), model_id, filter).is_none()
+            {
+                continue;
+            }
+            let base = worker.base_url();
+            if last_base == Some(base) {
+                continue;
+            }
+            last_base = Some(base);
+            let entry = self.entries.get(base).map(|e| Arc::clone(e.value()));
+            match entry {
+                Some(entry) => {
+                    if entry.attach_waiter_model(&handle.entry) {
+                        recheck = true;
+                    }
+                }
+                None => recheck = true,
+            }
+        }
+        recheck
+    }
+
+    fn notify_release(&self, entry: &WorkerSlotEntry, canonical_model: &str) {
+        self.notify_model(canonical_model);
+        fence(Ordering::SeqCst);
+        if !entry.has_waiter_models.load(Ordering::Acquire) {
+            return;
+        }
+        let extras: Vec<Arc<ModelWaiterEntry>> = {
+            let mut list = entry.waiter_models.lock();
+            let mut live = Vec::new();
+            list.retain(|weak| {
+                let Some(arc) = weak.upgrade() else {
+                    return false;
+                };
+                if arc.model.as_ref() != canonical_model {
+                    live.push(arc);
+                }
+                true
+            });
+            if list.is_empty() {
+                entry.has_waiter_models.store(false, Ordering::SeqCst);
+            }
+            live
+        };
+        for target in extras {
+            target.notify.notify_waiters();
+        }
+    }
+
     fn try_acquire_wait_permit(&self) -> Option<OwnedSemaphorePermit> {
         Arc::clone(&self.waiters).try_acquire_owned().ok()
     }
@@ -852,14 +931,14 @@ impl SlotReservation {
                 if self.entry.release_pending() {
                     self.tracker.total_pending.fetch_sub(1, Ordering::AcqRel);
                     self.tracker.prune_if_empty(&self.entry);
-                    self.tracker.notify_model(&self.model);
+                    self.tracker.notify_release(&self.entry, &self.model);
                 }
             }
             SlotState::Live => {
                 if self.entry.release_live() {
                     self.tracker.total_live.fetch_sub(1, Ordering::AcqRel);
                     self.tracker.prune_if_empty(&self.entry);
-                    self.tracker.notify_model(&self.model);
+                    self.tracker.notify_release(&self.entry, &self.model);
                 }
             }
             SlotState::Released => {}
@@ -1489,7 +1568,7 @@ impl GatewayRealtimePlacer {
                 self.place_native_classic(
                     model_id,
                     &filter,
-                    snapshot.pool(RoutingPool::GrpcPipelineRegular),
+                    routing.native_realtime_workers(),
                     request.exclude_workers,
                     &local_excluded_listeners,
                 )
@@ -1584,6 +1663,9 @@ impl GatewayRealtimePlacer {
                 if self.subscribe_before_wait(
                     request.model,
                     model_id,
+                    &filter,
+                    routing.native_realtime_workers(),
+                    request.exclude_workers,
                     deadline,
                     &mut wait_permit,
                     &mut registry_events,
@@ -1639,21 +1721,23 @@ impl GatewayRealtimePlacer {
         caller_excluded: &[String],
         local_excluded_listeners: &[String],
     ) -> Result<PoolAction, RealtimePlacementError> {
-        let pool_workers = snapshot.pool(RoutingPool::GrpcPipelineRegular);
-        let stats = classify_native_pool(
-            pool_workers,
+        let native_workers = snapshot.routing().native_realtime_workers();
+        let Some(stats) = classify_native_pool(
+            native_workers,
             model_id,
             filter,
             caller_excluded,
             local_excluded_listeners,
             &self.tracker,
-        );
+        ) else {
+            return Ok(PoolAction::Proceed);
+        };
         if stats.eligible_total == 0 {
             return Err(self.missing_native_worker_error(requested_model, model_id, snapshot));
         }
         if stats.eligible_available == 0 {
             if self.worker_registry.overload_shed_enabled() {
-                let eligible: Vec<Arc<dyn Worker>> = pool_workers
+                let eligible: Vec<Arc<dyn Worker>> = native_workers
                     .iter()
                     .filter(|w| is_native_realtime_eligible(w.as_ref(), model_id, filter))
                     .cloned()
@@ -1675,10 +1759,8 @@ impl GatewayRealtimePlacer {
         }
         if stats.eligible_unexcluded_with_room == 0 {
             Ok(PoolAction::WaitForSlot)
-        } else if stats.eligible_with_room == 0 {
-            Ok(PoolAction::ClearAndContinue)
         } else {
-            Ok(PoolAction::Proceed)
+            Ok(PoolAction::ClearAndContinue)
         }
     }
 
@@ -1699,19 +1781,28 @@ impl GatewayRealtimePlacer {
         Ok(())
     }
 
-    /// Subscribe to registry events and per-model slot notifications so the caller rechecks once.
+    /// Subscribe to registry events and listener/model slot notifications so the caller rechecks.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "coordinates permit, registry subscription, and listener-scoped waiter attachment"
+    )]
     fn subscribe_before_wait(
         &self,
         model: &str,
         canonical_model: &str,
+        filter: &RealtimeRouteFilter,
+        native_workers: &[Arc<dyn Worker>],
+        caller_excluded: &[String],
         deadline: Option<TokioInstant>,
         wait_permit: &mut Option<OwnedSemaphorePermit>,
         registry_events: &mut Option<broadcast::Receiver<WorkerEvent>>,
         model_waiter: &mut Option<ModelWaiterHandle>,
     ) -> Result<bool, RealtimePlacementError> {
-        if (registry_events.is_none() || model_waiter.is_none())
-            && deadline.is_some_and(|d| TokioInstant::now() < d)
-        {
+        if !deadline.is_some_and(|d| TokioInstant::now() < d) {
+            return Ok(false);
+        }
+        let mut recheck = false;
+        if registry_events.is_none() || model_waiter.is_none() {
             self.ensure_wait_permit(model, wait_permit)?;
             if registry_events.is_none() {
                 *registry_events = Some(self.worker_registry.subscribe_events());
@@ -1719,9 +1810,20 @@ impl GatewayRealtimePlacer {
             if model_waiter.is_none() {
                 *model_waiter = Some(self.tracker.register_model_waiter(canonical_model));
             }
-            return Ok(true);
+            recheck = true;
         }
-        Ok(false)
+        if let Some(handle) = model_waiter.as_ref() {
+            if self.tracker.attach_listener_waiters(
+                native_workers,
+                canonical_model,
+                filter,
+                caller_excluded,
+                handle,
+            ) {
+                recheck = true;
+            }
+        }
+        Ok(recheck)
     }
 
     async fn wait_for_retry(
@@ -1947,7 +2049,7 @@ impl GatewayRealtimePlacer {
             candidate_filter: Some(&candidate_filter),
             tried: local_excluded_listeners,
             hold: Some(hold),
-            asked_again,
+            asked_again: asked_again || !request.exclude_workers.is_empty(),
             ..PlacementInputs::default()
         };
         let callers = self.policy_registry.callers();
@@ -2052,9 +2154,11 @@ impl GatewayRealtimePlacer {
         };
         let ask_wait = compute_native_ask_wait(configured_wait, remaining);
 
+        // Runs only over the controller's bounded (`MAX_TARGETS`) returned targets inside `holds`.
         let candidate_filter = |worker: &dyn Worker| {
             !is_excluded(worker, request.exclude_workers, local_excluded_listeners)
-                && is_native_realtime_eligible(worker, model_id, filter)
+                && resolve_native_realtime_eligibility(worker, model_id, filter)
+                    .is_some_and(|(caps, _)| self.tracker.has_room(worker, caps.max_sessions))
         };
         let inputs = PlacementInputs {
             headers: request.headers,
@@ -2119,27 +2223,30 @@ impl GatewayRealtimePlacer {
                 }
                 _ => TRANSIENT_CONTROLLER_RETRY_DELAY,
             };
-            if has_ticket
+            if (has_ticket
                 && matches!(
                     by_host,
                     ByHost::NoSession | ByHost::Busy | ByHost::Late | ByHost::NoCredit
-                )
+                ))
+                || (asked.has_kept() && deadline.is_some())
             {
-                let _ = asking.placer().select_single_uncounted_saying(
+                match asking.placer().hold_asked(
                     &self.worker_registry,
-                    &self.policy_registry,
                     model_id,
                     pool,
-                    inputs,
+                    &inputs,
                     stated,
-                    Some(asked),
-                );
-                if hold.waits() {
-                    let current = std::mem::take(hold);
-                    *hold = self
-                        .wait_for_turn(request.model, deadline, wait_permit, current)
-                        .await?;
-                    return Ok(NativeStep::Continue);
+                    asked,
+                ) {
+                    Some(Ok(true)) if hold.waits() => {
+                        let current = std::mem::take(hold);
+                        *hold = self
+                            .wait_for_turn(request.model, deadline, wait_permit, current)
+                            .await?;
+                        return Ok(NativeStep::Continue);
+                    }
+                    Some(Err(miss)) => return Ok(NativeStep::CheckMiss(miss)),
+                    _ => {}
                 }
                 return Err(RealtimePlacementError::ControllerUnavailable {
                     model: request.model.to_owned(),
@@ -2233,11 +2340,7 @@ impl GatewayRealtimePlacer {
                 reason: "selected worker failed local native realtime eligibility check".to_owned(),
             });
         };
-        let controller_rank = placed
-            .target_dp_rank()
-            .map(u32::from)
-            .filter(|&rank| caps.supports_dp_rank(rank));
-        let dp_rank = resolved_rank.or(controller_rank);
+        let dp_rank = resolved_rank;
         let caps = caps.clone();
         let Some(slot) =
             self.tracker
@@ -2432,7 +2535,6 @@ struct NativePoolStats {
     eligible_available: usize,
     eligible_caller_unexcluded: usize,
     eligible_unexcluded_with_room: usize,
-    eligible_with_room: usize,
 }
 
 fn setup_deadline(setup_timeout: Duration) -> Option<TokioInstant> {
@@ -2456,24 +2558,25 @@ fn compute_native_ask_wait(configured: Duration, remaining: Option<Duration>) ->
     }
 }
 
+/// Returns `None` immediately upon finding a ready, unexcluded worker with room.
 #[cold]
 #[inline(never)]
 fn classify_native_pool(
-    pool_workers: &[Arc<dyn Worker>],
+    native_workers: &[Arc<dyn Worker>],
     model_id: &str,
     filter: &RealtimeRouteFilter,
     caller_excluded: &[String],
     local_excluded_listeners: &[String],
     tracker: &RealtimeAdmissionTracker,
-) -> NativePoolStats {
+) -> Option<NativePoolStats> {
     let mut stats = NativePoolStats {
         eligible_total: 0,
         eligible_available: 0,
         eligible_caller_unexcluded: 0,
         eligible_unexcluded_with_room: 0,
-        eligible_with_room: 0,
     };
-    for worker in pool_workers {
+    let mut last_full_base: Option<&str> = None;
+    for worker in native_workers {
         let Some((caps, _)) =
             resolve_native_realtime_eligibility(worker.as_ref(), model_id, filter)
         else {
@@ -2489,15 +2592,20 @@ fn classify_native_pool(
             continue;
         }
         stats.eligible_caller_unexcluded += 1;
+        let base = worker.base_url();
+        if last_full_base == Some(base) {
+            continue;
+        }
         if tracker.has_room(worker.as_ref(), caps.max_sessions) {
-            stats.eligible_unexcluded_with_room += 1;
-            let base = worker.base_url();
             if !local_excluded_listeners.iter().any(|entry| entry == base) {
-                stats.eligible_with_room += 1;
+                return None;
             }
+            stats.eligible_unexcluded_with_room += 1;
+        } else {
+            last_full_base = Some(base);
         }
     }
-    stats
+    Some(stats)
 }
 
 fn is_excluded(

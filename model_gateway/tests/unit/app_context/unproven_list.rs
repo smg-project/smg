@@ -1487,11 +1487,26 @@ pub(crate) mod scripted {
             dp_rank: u32,
             lease_id: u64,
         ) {
-            let mut target = proto::Target::default();
-            target.id = worker_id;
-            target.dp_rank = dp_rank;
+            self.send_pick_targets(req, term, &[(worker_id, dp_rank)], lease_id);
+        }
+
+        pub(crate) fn send_pick_targets(
+            &self,
+            req: &proto::DecideRequest,
+            term: u64,
+            targets: &[(u64, u32)],
+            lease_id: u64,
+        ) {
             let mut pick = proto::Pick::default();
-            pick.targets = vec![target];
+            pick.targets = targets
+                .iter()
+                .map(|&(id, dp_rank)| {
+                    let mut target = proto::Target::default();
+                    target.id = id;
+                    target.dp_rank = dp_rank;
+                    target
+                })
+                .collect();
             let mut lease = proto::Lease::default();
             lease.id = lease_id;
             lease.kind = proto::LeaseKind::Reservation.into();

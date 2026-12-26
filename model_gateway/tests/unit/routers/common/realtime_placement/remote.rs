@@ -981,56 +981,160 @@ fn scripted_native_row(id: u64, url: &str, dp_size: u32, ranks: Vec<u32>) -> pro
 }
 
 #[tokio::test]
-async fn remote_preserves_controller_dp_rank_on_unranked_multi_rank_worker() {
-    let row = scripted_native_row(42, "grpc://multi:50051", 2, vec![0, 1]);
+async fn remote_unranked_multi_rank_leaves_dp_rank_unset_and_enforces_exact_pins() {
+    let make_worker = |served: &Served,
+                       key: &str,
+                       engine: &str,
+                       dp_rank: u16,
+                       dp_size: u16,
+                       max_sessions: u32,
+                       ranks: Vec<u32>| {
+        let mut facts = WorkerFacts {
+            key: key.to_owned(),
+            engine: engine.to_owned(),
+            incarnation: 1,
+            role: Role::Single,
+            wire_modes: WireModes::GRPC,
+            engine_kind: "vllm".to_owned(),
+            models: vec![MODEL.to_owned()],
+            dp_rank,
+            dp_size,
+            health: HealthPolicy {
+                probes: false,
+                ..HealthPolicy::default()
+            },
+            ..WorkerFacts::default()
+        };
+        facts.labels.insert(
+            REALTIME_NATIVE_CAPABILITIES_LABEL.to_owned(),
+            native_label(max_sessions, u32::from(dp_size), ranks),
+        );
+        upsert_and_connect(served, facts)
+    };
 
-    let mut ctrl =
-        ScriptedController::start_with_workers(8, Some(ROUND_ROBIN_JSON), vec![row]).await;
-    let app = gateway(ctrl.address, 30_110, 1).await;
-    let pushed = serde_json::from_str::<PolicySpec>(ROUND_ROBIN_JSON)
-        .expect("policy spec")
-        .digest()
-        .expect("digest");
-    let engine = app.policy_registry.engine().expect("engine runs");
-    until("scripted spec applied", || {
-        engine.spec().digest() == Some(pushed)
-    })
-    .await;
-    let followed = app
-        .worker_registry
-        .get_by_url("grpc://multi:50051")
-        .expect("followed unranked worker");
-    assert_eq!(followed.dp_rank(), None, "worker row must be unranked");
+    // Unranked `[0, 1]` worker: unpinned leaves dp_rank = None; pin 1 succeeds despite target 0.
+    Box::pin(under_controller(ROUND_ROBIN, |served| async move {
+        let row = make_worker(
+            &served,
+            "grpc://multi:50051",
+            "grpc://multi:50051",
+            0,
+            2,
+            4,
+            vec![0, 1],
+        );
+        let app = gateway(served.address, 30_110, 1).await;
+        let followed = app
+            .worker_registry
+            .get_by_url("grpc://multi:50051")
+            .expect("followed unranked worker");
+        assert_eq!(followed.dp_rank(), None, "worker row must be unranked");
 
-    // Verify immediate remote pick succeeds with max_waiting = 0 and records rank 1 pre-open.
-    let placer = Arc::new(
-        GatewayRealtimePlacer::new(
-            Arc::clone(&app.worker_registry),
-            Arc::clone(&app.policy_registry),
-        )
-        .with_max_waiting(0),
-    );
-    let placing = tokio::spawn({
-        let placer = Arc::clone(&placer);
-        async move {
-            placement::controller_answers_within(
-                Duration::from_secs(1),
-                placer.place(&RealtimePlacementRequest {
-                    setup_timeout: Duration::from_secs(5),
-                    ..RealtimePlacementRequest::native_grpc(MODEL, RealtimeOperation::Transcription)
-                }),
-            )
+        let unpinned = app
+            .realtime_placer
+            .place(&RealtimePlacementRequest {
+                setup_timeout: Duration::ZERO,
+                ..RealtimePlacementRequest::native_grpc(MODEL, RealtimeOperation::Transcription)
+            })
             .await
+            .expect("unpinned placed");
+        assert_eq!(unpinned.worker.url(), "grpc://multi:50051");
+        assert_eq!(unpinned.dp_rank, None);
+        assert_eq!(unpinned.lease.dp_rank(), None);
+        drop(unpinned);
+
+        let pinned = app
+            .realtime_placer
+            .place(&RealtimePlacementRequest {
+                dp_rank: Some(1),
+                setup_timeout: Duration::ZERO,
+                ..RealtimePlacementRequest::native_grpc(MODEL, RealtimeOperation::Transcription)
+            })
+            .await
+            .expect("pin 1 accepted on unranked [0, 1]");
+        assert_eq!(pinned.dp_rank, Some(1));
+        assert_eq!(pinned.lease.dp_rank(), Some(1));
+        drop(pinned);
+        until("lease cleared", || booked(&served, row) == 0).await;
+    }))
+    .await;
+
+    // Four less-loaded unranked `[0, 2]` workers + ranked `@0` must not hide ranked `@1` for pin 1.
+    Box::pin(under_controller(LEAST_REQUESTS, |served| async move {
+        let mut rows = Vec::new();
+        for i in 0..4 {
+            let url = format!("grpc://gap-{i}:50051");
+            rows.push(make_worker(&served, &url, &url, 0, 3, 4, vec![0, 2]));
         }
-    });
-    let ask = ctrl.next_request().await;
-    ctrl.send_pick(&ask, 1, 42, 1, 7);
-    let placed = placing.await.expect("join").expect("placed on rank 1");
-    assert_eq!(placed.worker.url(), "grpc://multi:50051");
-    assert_eq!(placed.lease.phase(), RealtimeLeasePhase::Pending);
-    assert_eq!(placed.dp_rank, Some(1));
-    assert_eq!(placed.lease.dp_rank(), Some(1));
-    drop(placed);
+        let base = "grpc://dp:50052";
+        rows.push(make_worker(
+            &served,
+            &format!("{base}@0"),
+            base,
+            0,
+            2,
+            4,
+            vec![0, 1],
+        ));
+        let r1 = make_worker(&served, &format!("{base}@1"), base, 1, 2, 4, vec![0, 1]);
+        rows.push(r1);
+        let app = gateway(served.address, 30_115, 6).await;
+
+        let pin1 = RealtimePlacementRequest {
+            dp_rank: Some(1),
+            setup_timeout: Duration::ZERO,
+            ..RealtimePlacementRequest::native_grpc(MODEL, RealtimeOperation::Transcription)
+        };
+        let mut held = app.realtime_placer.place(&pin1).await.expect("first pin 1");
+        assert_eq!(held.worker.url(), format!("{base}@1"));
+        held.lease.mark_live(1).expect("live rank 1");
+        until("rank 1 load recorded", || booked(&served, r1) == 1).await;
+
+        let second = app
+            .realtime_placer
+            .place(&pin1)
+            .await
+            .expect("second pin 1 skips [0, 2] and @0 before ranking");
+        assert_eq!(second.worker.url(), format!("{base}@1"));
+        assert_eq!(second.dp_rank, Some(1));
+        drop(second);
+        drop(held);
+        until("all cleared", || {
+            rows.iter().all(|&r| booked(&served, r) == 0)
+        })
+        .await;
+    }))
+    .await;
+
+    // Only unranked `[0, 2]` and ranked `@0` present -> pin 1 rejected cleanly.
+    Box::pin(under_controller(ROUND_ROBIN, |served| async move {
+        make_worker(
+            &served,
+            "grpc://gap-only:50051",
+            "grpc://gap-only:50051",
+            0,
+            3,
+            4,
+            vec![0, 2],
+        );
+        let base = "grpc://r0-only:50052";
+        make_worker(&served, &format!("{base}@0"), base, 0, 2, 4, vec![0, 1]);
+        let app = gateway(served.address, 30_116, 2).await;
+        let err = app
+            .realtime_placer
+            .place(&RealtimePlacementRequest {
+                dp_rank: Some(1),
+                setup_timeout: Duration::ZERO,
+                ..RealtimePlacementRequest::native_grpc(MODEL, RealtimeOperation::Transcription)
+            })
+            .await
+            .expect_err("pin 1 rejected when only [0, 2] and @0 exist");
+        assert!(matches!(
+            err,
+            RealtimePlacementError::NoEligibleWorker { .. }
+        ));
+    }))
+    .await;
 }
 
 #[tokio::test]
@@ -1268,4 +1372,128 @@ async fn remote_ask_wait_respects_configured_cap() {
         "{err:?}"
     );
     assert!(started.elapsed() < Duration::from_millis(250));
+}
+
+#[tokio::test]
+async fn remote_first_ask_late_resumes_kept_ask_without_duplicate_frame() {
+    let holding_spec = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "tenants":{"*":{"max_priority":100}},
+        "profiles":{"default":{"filter":["healthy"],"pick":"round-robin"}},
+        "admissions":{"batch":{
+            "load_limits":{"single":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
+            "scheduler":{"retry_after_s":{"min":1,"max":1},
+                "queues":[{"priority":0,"size":4,"timeout_ms":1000}]}}},
+        "bindings":[{"match":{"model":"*"},"profile":"default","admission":"batch"}]}"#;
+    let row = scripted_native_row(42, "grpc://kept:50051", 1, vec![0]);
+    let mut ctrl = ScriptedController::start_with_workers(8, Some(holding_spec), vec![row]).await;
+    let config = RouterConfig {
+        port: 30_117,
+        grand_central: true,
+        grand_central_address: Some(ctrl.address.to_string()),
+        grand_central_answer_wait_ms: 20,
+        ..RouterConfig::default()
+    };
+    let app = Arc::new(
+        AppContext::from_config(config, 60, None, None)
+            .await
+            .expect("gateway starts"),
+    );
+    until("followed worker ready", || {
+        app.worker_registry.get_all().len() == 1
+    })
+    .await;
+    until("controller link stands", || link(&app).stands()).await;
+    let pushed = serde_json::from_str::<PolicySpec>(holding_spec)
+        .expect("holding spec")
+        .digest()
+        .expect("digest");
+    let engine = app.policy_registry.engine().expect("engine runs");
+    until("holding spec applied", || {
+        engine.spec().digest() == Some(pushed)
+    })
+    .await;
+
+    let placing = tokio::spawn({
+        let placer = Arc::clone(&app.realtime_placer);
+        async move {
+            placer
+                .place(&RealtimePlacementRequest {
+                    setup_timeout: Duration::from_secs(5),
+                    ..RealtimePlacementRequest::native_grpc(MODEL, RealtimeOperation::Transcription)
+                })
+                .await
+        }
+    });
+    let first = ctrl.next_request().await;
+    // Wait well past the 20 ms ask wait: the retained ask must not send a second frame.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(120), ctrl.next_request())
+            .await
+            .is_err(),
+        "late first ask in a holding band must resume its KeptAsk without resending"
+    );
+    ctrl.send_pick(&first, 1, 42, 0, 9);
+    let placed = tokio::time::timeout(Duration::from_secs(2), placing)
+        .await
+        .expect("join timeout")
+        .expect("join")
+        .expect("resumed kept ask succeeds");
+    assert_eq!(placed.worker.url(), "grpc://kept:50051");
+}
+
+#[tokio::test]
+async fn remote_full_primary_uses_available_alternate_without_reask() {
+    let mut row_a = scripted_native_row(42, "grpc://primary:50051", 1, vec![0]);
+    row_a.labels.insert(
+        REALTIME_NATIVE_CAPABILITIES_LABEL.to_owned(),
+        native_label(1, 1, vec![0]),
+    );
+    let mut row_b = scripted_native_row(43, "grpc://alternate:50052", 1, vec![0]);
+    row_b.labels.insert(
+        REALTIME_NATIVE_CAPABILITIES_LABEL.to_owned(),
+        native_label(1, 1, vec![0]),
+    );
+    let mut ctrl =
+        ScriptedController::start_with_workers(8, Some(ROUND_ROBIN_JSON), vec![row_a, row_b]).await;
+    let app = gateway(ctrl.address, 30_118, 2).await;
+    let pushed = serde_json::from_str::<PolicySpec>(ROUND_ROBIN_JSON)
+        .expect("policy spec")
+        .digest()
+        .expect("digest");
+    let engine = app.policy_registry.engine().expect("engine runs");
+    until("scripted spec applied", || {
+        engine.spec().digest() == Some(pushed)
+    })
+    .await;
+
+    let primary = app
+        .worker_registry
+        .get_by_url("grpc://primary:50051")
+        .expect("primary");
+    let _held = app
+        .realtime_placer
+        .tracker
+        .try_reserve_pending(primary.as_ref(), 1, MODEL)
+        .expect("occupy primary");
+
+    let placing = tokio::spawn({
+        let placer = Arc::clone(&app.realtime_placer);
+        async move {
+            placement::controller_answers_within(
+                Duration::from_secs(1),
+                placer.place(&RealtimePlacementRequest {
+                    setup_timeout: Duration::ZERO,
+                    ..RealtimePlacementRequest::native_grpc(MODEL, RealtimeOperation::Transcription)
+                }),
+            )
+            .await
+        }
+    });
+    let ask = ctrl.next_request().await;
+    ctrl.send_pick_targets(&ask, 1, &[(42, 0), (43, 0)], 11);
+    let placed = placing
+        .await
+        .expect("join")
+        .expect("must select alternate when primary is full");
+    assert_eq!(placed.worker.url(), "grpc://alternate:50052");
 }

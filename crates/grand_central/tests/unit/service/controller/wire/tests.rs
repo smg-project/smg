@@ -600,7 +600,7 @@ fn demanded() -> (proto::Demands, Demands) {
         media_hints: true,
         media_detail: true,
         native_realtime: true,
-        dp_rank: Some(2),
+        dp_rank: None,
     };
     let read = Demands {
         runtime: 7,
@@ -617,7 +617,6 @@ fn demanded() -> (proto::Demands, Demands) {
         media_hints: true,
         media_detail: true,
         native_realtime: true,
-        dp_rank: Some(2),
     };
     (stated, read)
 }
@@ -698,6 +697,16 @@ fn a_frame_states_its_demands_and_its_request_carries_them() {
             ..proto::Demands::default()
         };
         assert_eq!(read(Some(stated)).references, place, "{told:?}");
+    }
+    for pin in [None, Some(0), Some(2), Some(u16::MAX)] {
+        let mut frame = with(|facts| facts.phase = proto::Phase::Single.into());
+        frame.demands = Some(proto::Demands {
+            native_realtime: true,
+            dp_rank: pin.map(u32::from),
+            ..proto::Demands::default()
+        });
+        let checked = Checked::new(frame).expect("valid dp_rank");
+        assert_eq!(checked.dp_rank(), pin);
     }
 }
 
