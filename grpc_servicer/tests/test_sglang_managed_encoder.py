@@ -4714,7 +4714,13 @@ class _HitFakeTensor:
 
 
 def _install_hit_fake_torch(
-    monkeypatch, *, device_type="cuda", event_cls=None, device_mod=None, stream_sync=None
+    monkeypatch,
+    *,
+    device_type="cuda",
+    event_cls=None,
+    device_mod=None,
+    stream_sync=None,
+    device_sync=None,
 ):
     """Install a device-agnostic fake ``torch`` module forbidding ``torch.cat`` on the hit path."""
     rec = {
@@ -4724,6 +4730,7 @@ def _install_hit_fake_torch(
         "empty_calls": [],
         "events_synced": 0,
         "stream_syncs": 0,
+        "device_syncs": 0,
     }
 
     class _SimpleEvent:
@@ -4741,13 +4748,18 @@ def _install_hit_fake_torch(
         if stream_sync is not None:
             stream_sync()
 
+    def _default_device_sync(_dev=None):
+        rec["device_syncs"] += 1
+        if device_sync is not None:
+            device_sync()
+
     resolved_device_mod = (
         device_mod
         if device_mod is not None
         else SimpleNamespace(
             Event=event_cls or _SimpleEvent,
             current_stream=lambda _dev: SimpleNamespace(synchronize=_default_stream_sync),
-            synchronize=lambda _dev=None: None,
+            synchronize=_default_device_sync,
             current_device=lambda: 0,
         )
     )
@@ -5066,7 +5078,9 @@ async def test_item_cache_direct_prestaged_mooncake_pool_avoids_second_device_co
 
 @pytest.mark.asyncio
 async def test_prestaged_view_ownership_allocation_identity_and_stage_abort_cleanup(monkeypatch):
-    """Request-owned pre-staged leases survive dropping ``out`` and reject stale-slot claims."""
+    """Request-owned pre-staged leases survive dropping ``out`` and reject unmatched slab views."""
+    import inspect
+
     _fake_torch, rec = _install_hit_fake_torch(monkeypatch, device_type="cuda")
     dev = _HitFakeDevice("cuda", 0)
     registered = {}
@@ -5101,6 +5115,7 @@ async def test_prestaged_view_ownership_allocation_identity_and_stage_abort_clea
     monkeypatch.setattr(epd_encoder, "_mooncake_staging_pool_bytes", lambda _d, **_kw: 256)
     pool = epd_encoder._install_mooncake_staging_pool(encoder)
     assert pool is not None
+    assert inspect.iscoroutinefunction(encoder._stage_embeddings)
 
     k0, k1 = b"v" * 32, b"w" * 32
     h0 = _make_hit_tensor(0x55, 2, 4, "cpu", pinned=True, recorder=rec)
@@ -5134,14 +5149,28 @@ async def test_prestaged_view_ownership_allocation_identity_and_stage_abort_clea
         assert not pool.contains_ptr(out2.data_ptr())
         assert view1.raw_bytes() == h0.raw_bytes(), "second hit must not overwrite live view1"
 
-        mm_data1 = SimpleNamespace(req_id="req-1", embedding=view1, _mr_ptr=None)
-        encoder._register_shared_mr(mm_data1, view1)
+        # Same-size reshaped view for req-1 claims the verified lease and retains it past staging.
+        reshaped1 = view1.reshape((4, 2))
+        mm_data1 = SimpleNamespace(req_id="req-1", embedding=reshaped1, _mr_ptr=None)
+        encoder._register_shared_mr(mm_data1, reshaped1)
         assert pool.direct_hits == 1 and mm_data1.embedding.raw_bytes() == h0.raw_bytes()
         assert ctx1.preprocess_result._smg_prestaged_lease.lease is None
+        await encoder._stage_embeddings(ctx1, [{"req_id": "req-1"}], reshaped1)
+        assert pool.in_flight_slots == 1, "verified lease must survive _stage_embeddings exit"
+        out_other = await epd_encoder.cached_compute_direct_embedding(
+            fallback,
+            encoder,
+            _make_hit_ctx(
+                [k1], [2], {}, device=dev, recorder=rec, items_per_req=[1], req_id="req-2b"
+            ),
+            keep_on_gpu=True,
+        )
+        assert not pool.contains_ptr(out_other.data_ptr())
+        assert mm_data1.embedding.raw_bytes() == h0.raw_bytes()
         encoder._deregister_shared_mr(mm_data1)
         assert pool.in_flight_slots == 0
 
-        # 2. Aborted request's stale view cannot claim a later request's slot at the same ptr/size.
+        # 2. Aborted request's stale view and mismatched sub-slices are rejected before orig_register.
         ctx3 = _make_hit_ctx(
             [k0], [2], {}, device=dev, recorder=rec, items_per_req=[1], req_id="req-aborted"
         )
@@ -5162,11 +5191,13 @@ async def test_prestaged_view_ownership_allocation_identity_and_stage_abort_clea
         )
         assert out4.data_ptr() == stale_ptr and out4.nbytes == stale_view.nbytes
 
-        # Stale req-aborted registration must not steal req-live-4's pre-staged slot.
         mm_stale = SimpleNamespace(req_id="req-aborted", embedding=stale_view, _mr_ptr=None)
-        encoder._register_shared_mr(mm_stale, stale_view)
-        assert pool.direct_hits == 1 and fallback_regs == [("req-aborted", stale_ptr)]
-        assert getattr(mm_stale, "_smg_pool_lease", None) is None
+        with pytest.raises(ValueError, match="unmatched Mooncake staging slab view"):
+            encoder._register_shared_mr(mm_stale, stale_view)
+        mm_sub = SimpleNamespace(req_id="req-live-4", embedding=out4[0:1], _mr_ptr=None)
+        with pytest.raises(ValueError, match="unmatched Mooncake staging slab view"):
+            encoder._register_shared_mr(mm_sub, out4[0:1])
+        assert fallback_regs == [] and pool.direct_hits == 1
         mm_data4 = SimpleNamespace(req_id="req-live-4", embedding=out4, _mr_ptr=None)
         encoder._register_shared_mr(mm_data4, out4)
         assert pool.direct_hits == 2 and mm_data4.embedding.raw_bytes() == h1.raw_bytes()
@@ -5192,15 +5223,142 @@ async def test_prestaged_view_ownership_allocation_identity_and_stage_abort_clea
 
 
 @pytest.mark.asyncio
+async def test_stage_embeddings_wrapper_preserves_sync_sglang_0_5_23_batch_encode(monkeypatch):
+    """Sync MMEncoder._stage_embeddings (SGLang 0.5.23) stays sync when called by batch_encode."""
+    import inspect
+
+    _fake_torch, rec = _install_hit_fake_torch(monkeypatch, device_type="cuda")
+    dev = _HitFakeDevice("cuda", 0)
+    engine = SimpleNamespace(register=lambda _p, _n: None, deregister=lambda _p: None)
+    cache = epd_encoder.PerItemEmbeddingCache(8192)
+    staged_items = []
+    stage_fail = [False]
+
+    class _SyncStagingEncoder:
+        rank = 0
+        tp_size = 1
+        transfer_backend = "mooncake"
+        device = "cuda"
+        gpu_id = 0
+
+        def __init__(self):
+            self.engine = engine
+            self._smg_item_cache_budget_bytes = cache.max_bytes
+            self._smg_item_cache = cache
+
+        def _build_model_mm_items(self, _f, _p, idxs, _m):
+            return list(idxs)
+
+        def _register_shared_mr(self, _mm, _emb):
+            pytest.fail("pool must handle staging")
+
+        def _deregister_shared_mr(self, _mm):
+            return None
+
+        def _stage_embedding_batch(self, embs):
+            staged_items.extend(embs)
+
+        def _stage_embeddings(self, ctx, requests, mm_embedding, *, keep_on_gpu=False):
+            if stage_fail[0]:
+                raise RuntimeError("sync staging aborted")
+            mm_data = SimpleNamespace(
+                req_id=requests[0]["req_id"], embedding=mm_embedding, _mr_ptr=None
+            )
+            if keep_on_gpu:
+                self._register_shared_mr(mm_data, mm_embedding[0 : mm_embedding.shape[0]])
+            self._stage_embedding_batch([mm_data])
+            return [(mm_embedding.nbytes, mm_embedding.shape[0], mm_embedding.shape[1], None, None)]
+
+        async def batch_encode(self, ctx, requests):
+            async def fallback(*_a, **_kw):
+                pytest.fail("item cache path must handle request")
+
+            mm_emb = await epd_encoder.cached_compute_direct_embedding(
+                fallback, self, ctx, keep_on_gpu=True
+            )
+            # Mirrors SGLang 0.5.23 server.py: returns sync _stage_embeddings without awaiting.
+            return self._stage_embeddings(ctx, requests, mm_emb, keep_on_gpu=True)
+
+    enc = _SyncStagingEncoder()
+    monkeypatch.setattr(epd_encoder, "_mooncake_staging_pool_bytes", lambda _d, **_kw: 4096)
+    pool = epd_encoder._install_mooncake_staging_pool(enc)
+    assert pool is not None
+    assert not inspect.iscoroutinefunction(enc._stage_embeddings)
+
+    k0 = b"s" * 32
+    h0 = _make_hit_tensor(0x3C, 2, 4, "cpu", pinned=True, recorder=rec)
+    cache.put(k0, h0)
+    try:
+        ctx_ok = _make_hit_ctx(
+            [k0], [2], {}, device=dev, recorder=rec, items_per_req=[1], req_id="sync-1"
+        )
+        results = await enc.batch_encode(ctx_ok, [{"req_id": "sync-1"}])
+        assert isinstance(results, list) and not inspect.isawaitable(results)
+        assert len(results) == 1 and results[0][0] == h0.nbytes
+        assert len(staged_items) == 1 and pool.direct_hits == 1
+        assert staged_items[0].embedding.raw_bytes() == h0.raw_bytes()
+        enc._deregister_shared_mr(staged_items[0])
+        assert pool.in_flight_slots == 0
+
+        stage_fail[0] = True
+        ctx_abort = _make_hit_ctx(
+            [k0], [2], {}, device=dev, recorder=rec, items_per_req=[1], req_id="sync-abort"
+        )
+        with pytest.raises(RuntimeError, match="sync staging aborted"):
+            await enc.batch_encode(ctx_abort, [{"req_id": "sync-abort"}])
+        assert pool.in_flight_slots == 0, "sync stage abort must discard unclaimed slot"
+    finally:
+        pool.close()
+
+
+@pytest.mark.asyncio
 async def test_missing_device_sync_api_forbids_async_copy_and_prestaging(monkeypatch):
-    """Non-CPU backends without Event or synchronize must stay synchronous and skip pre-staging."""
+    """Non-CPU backends without Event or synchronize stay synchronous and bypass pooled staging."""
     _fake_torch, rec = _install_hit_fake_torch(
         monkeypatch, device_type="npu", device_mod=SimpleNamespace()
     )
     dev = _HitFakeDevice("npu", 0)
+    orig_copy = _HitFakeTensor.copy_
+    deferred_async_writes = []
+
+    def _delayed_nonblocking_copy(self, src, non_blocking=False):
+        if non_blocking and self.device.type != "cpu":
+            rec["copies"].append(
+                (self.device, src.device, src.is_pinned(), non_blocking, self.nbytes)
+            )
+            payload = src.raw_bytes()
+            dst_buf, dst_off, dst_len = self._buf, self._offset, self.nbytes
+            deferred_async_writes.append(
+                lambda: dst_buf.__setitem__(slice(dst_off, dst_off + dst_len), payload)
+            )
+            return self
+        return orig_copy(self, src, non_blocking=non_blocking)
+
+    monkeypatch.setattr(_HitFakeTensor, "copy_", _delayed_nonblocking_copy)
+
+    fallback_registered = {}
+    fallback_deregistered = []
     engine = SimpleNamespace(register=lambda _p, _n: None, deregister=lambda _p: None)
-    pool = epd_encoder.MooncakeStagingPool(device=dev, size_bytes=2048, engine=engine)
-    pinned_hit = _make_hit_tensor(0x12, 2, 4, "cpu", pinned=True, recorder=rec)
+    encoder = SimpleNamespace(
+        rank=0,
+        tp_size=1,
+        transfer_backend="mooncake",
+        device="npu",
+        gpu_id=0,
+        engine=engine,
+        _register_shared_mr=lambda mm, emb: (
+            fallback_registered.__setitem__(mm.req_id, emb.raw_bytes()),
+            setattr(mm, "_mr_ptr", emb.data_ptr()),
+        ),
+        _deregister_shared_mr=lambda mm: (
+            fallback_deregistered.append(mm._mr_ptr),
+            setattr(mm, "_mr_ptr", None),
+        ),
+    )
+    monkeypatch.setattr(epd_encoder, "_mooncake_staging_pool_bytes", lambda _d, **_kw: 2048)
+    pool = epd_encoder._install_mooncake_staging_pool(encoder)
+    assert pool is not None
+    pinned_hit = _make_hit_tensor(0x55, 2, 4, "cpu", pinned=True, recorder=rec)
     dev_miss = _make_hit_tensor(0x34, 1, 4, dev, recorder=rec)
     try:
         confirmed = [False]
@@ -5220,7 +5378,19 @@ async def test_missing_device_sync_api_forbids_async_copy_and_prestaging(monkeyp
         assert [nb for *_r, nb, _n in rec["copies"]] == [False, False], (
             "must not submit non_blocking copies without a usable completion fence"
         )
-        assert out.raw_bytes() == pinned_hit.raw_bytes() + dev_miss.raw_bytes()
+        expected = pinned_hit.raw_bytes() + dev_miss.raw_bytes()
+        assert out.raw_bytes() == expected
+
+        # _register_shared_mr must also bypass pooled async copy without a completion fence.
+        mm_data = SimpleNamespace(req_id="req-no-sync", embedding=out, _mr_ptr=None)
+        encoder._register_shared_mr(mm_data, out)
+        assert deferred_async_writes == [], "no unfenced non_blocking copy may be submitted"
+        assert pool.hits == 0 and pool.fallbacks == 1 and pool.in_flight_slots == 0
+        assert fallback_registered == {"req-no-sync": expected}
+        assert mm_data._mr_ptr == out.data_ptr()
+
+        encoder._deregister_shared_mr(mm_data)
+        assert fallback_deregistered == [out.data_ptr()] and mm_data._mr_ptr is None
     finally:
         pool.close()
 
@@ -5229,13 +5399,14 @@ async def test_missing_device_sync_api_forbids_async_copy_and_prestaging(monkeyp
 async def test_unpooled_assembly_failure_drains_stream_while_retaining_source_ownership(
     monkeypatch,
 ):
-    """Post-submission failure on an unpooled hit drains the stream before dropping evicted sources."""
+    """Unpooled post-submission failure drains via backup fences or pins sources when all fail."""
     import weakref
 
     dev = _HitFakeDevice("cuda", 0)
     evicted_ref = [None]
     active_reservations = [0]
     drain_observations = []
+    mode = {"fail_record": True, "fail_event_sync": False, "fail_stream": False, "fail_dev": False}
 
     class _Reservation:
         def __init__(self, nbytes):
@@ -5245,59 +5416,118 @@ async def test_unpooled_assembly_failure_drains_stream_while_retaining_source_ow
         def __del__(self):
             active_reservations[0] -= self.nbytes
 
-    class _FailingRecordEvent:
+    class _FaultEvent:
         def record(self, _stream=None):
-            raise RuntimeError("event.record failed")
+            if mode["fail_record"]:
+                raise RuntimeError("event.record failed")
 
         def query(self):
             return False
 
         def synchronize(self):
-            pytest.fail("unrecorded event must not synchronize")
+            if mode["fail_record"]:
+                pytest.fail("unrecorded event must not synchronize")
+            if mode["fail_event_sync"]:
+                raise RuntimeError("event.synchronize failed")
 
     def _on_stream_sync():
-        drain_observations.append((evicted_ref[0]() is not None, active_reservations[0]))
+        drain_observations.append(("stream", evicted_ref[0]() is not None, active_reservations[0]))
+        if mode["fail_stream"]:
+            raise RuntimeError("stream.synchronize failed")
+
+    def _on_device_sync():
+        drain_observations.append(("device", evicted_ref[0]() is not None, active_reservations[0]))
+        if mode["fail_dev"]:
+            raise RuntimeError("device.synchronize failed")
 
     _fake_torch, rec = _install_hit_fake_torch(
         monkeypatch,
         device_type="cuda",
-        event_cls=_FailingRecordEvent,
+        event_cls=_FaultEvent,
         stream_sync=_on_stream_sync,
+        device_sync=_on_device_sync,
     )
-    # Budget holds exactly one 2x4 float32 tensor (32 bytes), so miss insertion evicts the hit.
-    cache = epd_encoder.PerItemEmbeddingCache(32)
-    encoder = SimpleNamespace(
-        tp_size=1,
-        device="cuda",
-        gpu_id=0,
-        _smg_item_cache_budget_bytes=32,
-        _smg_item_cache=cache,
-        _smg_reserve_cpu_bytes=lambda n: _Reservation(n),
-        _build_model_mm_items=lambda _f, _p, idxs, _m: list(idxs),
-    )
-    k0, k1 = b"u" * 32, b"v" * 32
-    hit_tensor = _make_hit_tensor(0x77, 2, 4, "cpu", pinned=True, recorder=rec)
-    evicted_ref[0] = weakref.ref(hit_tensor)
-    cache.put(k0, hit_tensor)
-    del hit_tensor
-    miss_tensor = _make_hit_tensor(0x88, 2, 4, dev, recorder=rec)
 
     async def fallback(*_a, **_kw):
         pytest.fail("item cache path must handle request")
 
-    # Fused partial hit (items_per_req=[1, 1]) is unpooled and submits both async H2D + D2D.
-    ctx = _make_hit_ctx(
-        [k0, k1], [2, 2], {1: miss_tensor}, device=dev, recorder=rec, items_per_req=[1, 1]
-    )
-    with pytest.raises(RuntimeError, match="event.record failed"):
-        await epd_encoder.cached_compute_direct_embedding(fallback, encoder, ctx, keep_on_gpu=True)
+    def _make_setup():
+        cache = epd_encoder.PerItemEmbeddingCache(32)
+        enc = SimpleNamespace(
+            tp_size=1,
+            device="cuda",
+            gpu_id=0,
+            _smg_item_cache_budget_bytes=32,
+            _smg_item_cache=cache,
+            _smg_reserve_cpu_bytes=lambda n: _Reservation(n),
+            _build_model_mm_items=lambda _f, _p, idxs, _m: list(idxs),
+        )
+        hit = _make_hit_tensor(0x77, 2, 4, "cpu", pinned=True, recorder=rec)
+        evicted_ref[0] = weakref.ref(hit)
+        cache.put(b"u" * 32, hit)
+        del hit
+        miss = _make_hit_tensor(0x88, 2, 4, dev, recorder=rec)
+        ctx = _make_hit_ctx(
+            [b"u" * 32, b"v" * 32],
+            [2, 2],
+            {1: miss},
+            device=dev,
+            recorder=rec,
+            items_per_req=[1, 1],
+        )
+        return enc, ctx
 
-    assert len(drain_observations) == 1, "unpooled failure must drain the issuing stream"
-    hit_alive, reserved_during_drain = drain_observations[0]
-    assert hit_alive, "evicted host tensor must stay alive until stream drain completes"
-    assert reserved_during_drain >= 32, "CPU reservation must remain held through stream drain"
-    gc.collect()
-    assert active_reservations[0] == 0
+    async def _flush_gc_until_zero():
+        for _ in range(50):
+            gc.collect()
+            if active_reservations[0] == 0:
+                return
+            await asyncio.sleep(0.01)
+
+    try:
+        # 1. event.record() failure drains via stream.synchronize() while sources stay alive.
+        enc1, ctx1 = _make_setup()
+        with pytest.raises(RuntimeError, match="event.record failed"):
+            await epd_encoder.cached_compute_direct_embedding(
+                fallback, enc1, ctx1, keep_on_gpu=True
+            )
+        assert drain_observations == [("stream", True, 32)]
+        del enc1, ctx1
+        await _flush_gc_until_zero()
+        assert active_reservations[0] == 0
+
+        # 2. event.synchronize() failure falls back to backup stream/device fence cleanly.
+        drain_observations.clear()
+        mode.update(fail_record=False, fail_event_sync=True, fail_stream=True, fail_dev=False)
+        enc2, ctx2 = _make_setup()
+        with pytest.raises(RuntimeError, match="event.synchronize failed"):
+            await epd_encoder.cached_compute_direct_embedding(
+                fallback, enc2, ctx2, keep_on_gpu=True
+            )
+        assert drain_observations == [("stream", True, 32), ("device", True, 32)]
+        del enc2, ctx2
+        await _flush_gc_until_zero()
+        assert active_reservations[0] == 0
+
+        # 3. When event, stream, and device sync ALL fail, evicted tensor + reservation stay pinned.
+        drain_observations.clear()
+        mode.update(fail_record=False, fail_event_sync=True, fail_stream=True, fail_dev=True)
+        enc3, ctx3 = _make_setup()
+        with pytest.raises(RuntimeError, match="event.synchronize failed"):
+            await epd_encoder.cached_compute_direct_embedding(
+                fallback, enc3, ctx3, keep_on_gpu=True
+            )
+        assert drain_observations == [("stream", True, 32), ("device", True, 32)]
+        del enc3, ctx3
+        await asyncio.sleep(0.05)
+        gc.collect()
+        assert evicted_ref[0]() is not None, "unconfirmed evicted host tensor must stay pinned"
+        assert active_reservations[0] >= 32, "unconfirmed CPU reservation must stay pinned"
+    finally:
+        with epd_encoder._PINNED_UNCONFIRMED_COPY_REFS_LOCK:
+            epd_encoder._PINNED_UNCONFIRMED_COPY_REFS.clear()
+        await _flush_gc_until_zero()
+        assert active_reservations[0] == 0
 
 
 @pytest.mark.asyncio
@@ -5309,11 +5539,12 @@ async def test_prestaged_pending_device_event_handoff_and_sync_failure_quarantin
 
     class _DelayedEvent:
         def __init__(self):
-            self.recorded = False
+            self._captured = []
             self.synced = False
 
         def record(self, _stream=None):
-            self.recorded = True
+            self._captured.extend(pending_writes)
+            pending_writes.clear()
 
         def query(self):
             return self.synced
@@ -5321,9 +5552,8 @@ async def test_prestaged_pending_device_event_handoff_and_sync_failure_quarantin
         def synchronize(self):
             if fail_sync[0]:
                 raise RuntimeError("fence sync failed")
-            while pending_writes:
-                fn = pending_writes.pop(0)
-                fn()
+            while self._captured:
+                self._captured.pop(0)()
             self.synced = True
 
     _fake_torch, rec = _install_hit_fake_torch(
@@ -5381,7 +5611,7 @@ async def test_prestaged_pending_device_event_handoff_and_sync_failure_quarantin
     dev_miss = _make_hit_tensor(0x65, 1, 4, dev, recorder=rec)
     expected = pageable_hit.raw_bytes() + dev_miss.raw_bytes()
 
-    # 1. With _stage_embedding_batch: register hands off pending event; batch staging fences it.
+    # 1. With _stage_embedding_batch: record() captures write; batch staging fences before publish.
     enc_b, pool_b, cache_b, published_b = _make_encoder(with_stage_batch=True)
     cache_b.put(k0, pageable_hit)
     try:
@@ -5397,20 +5627,20 @@ async def test_prestaged_pending_device_event_handoff_and_sync_failure_quarantin
         out_b = await epd_encoder.cached_compute_direct_embedding(
             fallback, enc_b, ctx_b, keep_on_gpu=True
         )
-        assert pending_writes, "delayed D2D copy must still be pending after assembly"
+        assert not pending_writes, "assembly must record its event to capture pending D2D writes"
+        assert out_b.raw_bytes() != expected, "delayed D2D copy must not be committed before sync"
         mm_b = SimpleNamespace(req_id="rb", embedding=out_b, _mr_ptr=None)
         enc_b._register_shared_mr(mm_b, out_b)
         assert pool_b.direct_hits == 1 and mm_b._smg_staging_event is not None
-        assert pending_writes, "with stage_batch, register_shared_mr defers fence to batch staging"
+        assert mm_b.embedding.raw_bytes() != expected
         enc_b._stage_embedding_batch([mm_b])
-        assert mm_b._smg_staging_event is None and not pending_writes
-        assert published_b == [("rb", expected)]
+        assert mm_b._smg_staging_event is None and published_b == [("rb", expected)]
         enc_b._deregister_shared_mr(mm_b)
         assert pool_b.in_flight_slots == 0
     finally:
         pool_b.close()
 
-    # 2. Without _stage_embedding_batch: register fences pending event, or quarantines on failure.
+    # 2. Without _stage_embedding_batch: register fences recorded event, or quarantines on failure.
     enc_s, pool_s, cache_s, _ = _make_encoder(with_stage_batch=False)
     cache_s.put(k0, pageable_hit)
     try:
@@ -5426,20 +5656,21 @@ async def test_prestaged_pending_device_event_handoff_and_sync_failure_quarantin
         out_ok = await epd_encoder.cached_compute_direct_embedding(
             fallback, enc_s, ctx_ok, keep_on_gpu=True
         )
-        assert pending_writes
+        assert not pending_writes and out_ok.raw_bytes() != expected
         mm_ok = SimpleNamespace(req_id="rs-ok", embedding=out_ok, _mr_ptr=None)
         enc_s._register_shared_mr(mm_ok, out_ok)
-        assert mm_ok._smg_staging_event is None and not pending_writes
-        assert mm_ok.embedding.raw_bytes() == expected
+        assert mm_ok._smg_staging_event is None and mm_ok.embedding.raw_bytes() == expected
         enc_s._deregister_shared_mr(mm_ok)
         assert pool_s.in_flight_slots == 0
 
         # Sync failure in register_shared_mr must disarm lease and quarantine the slot.
         k2 = b"r" * 32
+        dev_miss_err = _make_hit_tensor(0x7A, 1, 4, dev, recorder=rec)
+        expected_err = pageable_hit.raw_bytes() + dev_miss_err.raw_bytes()
         ctx_err = _make_hit_ctx(
             [k0, k2],
             [2, 1],
-            {1: dev_miss},
+            {1: dev_miss_err},
             device=dev,
             recorder=rec,
             items_per_req=[2],
@@ -5448,7 +5679,7 @@ async def test_prestaged_pending_device_event_handoff_and_sync_failure_quarantin
         out_err = await epd_encoder.cached_compute_direct_embedding(
             fallback, enc_s, ctx_err, keep_on_gpu=True
         )
-        assert pending_writes
+        assert not pending_writes and out_err.raw_bytes() != expected_err
         fail_sync[0] = True
         mm_err = SimpleNamespace(req_id="rs-err", embedding=out_err, _mr_ptr=None)
         with pytest.raises(RuntimeError, match="fence sync failed"):
@@ -5471,6 +5702,7 @@ async def test_prestaged_assembly_rollback_handles_cancel_sync_error_and_executo
     dev = _HitFakeDevice("cuda", 0)
     sync_gate = threading.Event()
     fail_event_sync = [None]
+    fail_backup_sync = [False]
     sync_calls = []
 
     class _ControlledEvent:
@@ -5486,8 +5718,16 @@ async def test_prestaged_assembly_rollback_handles_cancel_sync_error_and_executo
             if fail_event_sync[0] is not None:
                 raise fail_event_sync[0]
 
+    def _maybe_fail_backup():
+        if fail_backup_sync[0]:
+            raise RuntimeError("backup sync failed")
+
     _fake_torch, rec = _install_hit_fake_torch(
-        monkeypatch, device_type="cuda", event_cls=_ControlledEvent
+        monkeypatch,
+        device_type="cuda",
+        event_cls=_ControlledEvent,
+        stream_sync=_maybe_fail_backup,
+        device_sync=_maybe_fail_backup,
     )
     engine = SimpleNamespace(register=lambda _p, _n: None, deregister=lambda _p: None)
     pool = epd_encoder.MooncakeStagingPool(device=dev, size_bytes=2048, engine=engine)
@@ -5509,9 +5749,10 @@ async def test_prestaged_assembly_rollback_handles_cancel_sync_error_and_executo
             await asyncio.wait_for(task, timeout=2.0)
         assert pool.in_flight_slots == 0, "confirmed sync on cancel must release staging slot"
 
-        # 2. Device sync error quarantines slot without calling synchronize() twice.
+        # 2. Unrecoverable device sync error quarantines slot without calling event.synchronize twice.
         sync_calls.clear()
         fail_event_sync[0] = RuntimeError("device fault")
+        fail_backup_sync[0] = True
         with pytest.raises(RuntimeError, match="device fault"):
             await epd_encoder._assemble_embedding_slices(
                 [pinned_slice], dev, staging_pool=pool, req_id="r-fault", owner=SimpleNamespace()
@@ -5521,6 +5762,7 @@ async def test_prestaged_assembly_rollback_handles_cancel_sync_error_and_executo
         # 3. Executor-shutdown RuntimeError before _run falls back to sync and releases slot.
         sync_calls.clear()
         fail_event_sync[0] = None
+        fail_backup_sync[0] = False
 
         async def _executor_shutdown(*_a, **_kw):
             raise RuntimeError("cannot schedule new futures after shutdown")
@@ -5537,4 +5779,6 @@ async def test_prestaged_assembly_rollback_handles_cancel_sync_error_and_executo
     finally:
         with epd_encoder._PINNED_FAILED_SLABS_LOCK:
             epd_encoder._PINNED_FAILED_SLABS.clear()
+        with epd_encoder._PINNED_UNCONFIRMED_COPY_REFS_LOCK:
+            epd_encoder._PINNED_UNCONFIRMED_COPY_REFS.clear()
         pool.close()
