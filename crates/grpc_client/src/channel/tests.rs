@@ -3484,7 +3484,6 @@ async fn sibling_pool_is_lazy_round_robin_shared_across_clones_and_drops_cleanly
 
     assert!(!primary.sibling_pool_initialized());
 
-    // Primary RPCs do not allocate or dial any sibling connections.
     call(
         &mut primary.clone(),
         request("/service/HealthCheck", tonic::body::Body::empty()),
@@ -3494,7 +3493,6 @@ async fn sibling_pool_is_lazy_round_robin_shared_across_clones_and_drops_cleanly
     assert!(!primary.sibling_pool_initialized());
     assert_eq!(peer.connections(), 1);
 
-    // Alternating calls across `primary` and its pre-init clone share one 4-slot pool.
     let mut picked = Vec::new();
     for idx in 0..8 {
         let mut sibling = if idx % 2 == 0 {
@@ -3516,7 +3514,6 @@ async fn sibling_pool_is_lazy_round_robin_shared_across_clones_and_drops_cleanly
     assert_eq!(peer.connections(), 5, "1 primary + 4 sibling connections");
     assert_eq!(peer.requests.load(Ordering::SeqCst), 9);
 
-    // First 4 siblings are distinct; picks 4..8 wrap back to 0..4 in exact order.
     for i in 0..4 {
         assert!(!Arc::ptr_eq(&primary.shared, &picked[i].shared));
         for j in (i + 1)..4 {
@@ -3525,7 +3522,6 @@ async fn sibling_pool_is_lazy_round_robin_shared_across_clones_and_drops_cleanly
         assert!(Arc::ptr_eq(&picked[i].shared, &picked[i + 4].shared));
     }
 
-    // Dropping primary, clones, and sibling handles releases every sibling (no cycles).
     let weak_siblings: Vec<_> = picked[..4]
         .iter()
         .map(|ch| Arc::downgrade(&ch.shared))
@@ -3538,6 +3534,86 @@ async fn sibling_pool_is_lazy_round_robin_shared_across_clones_and_drops_cleanly
     }
 
     peer.stop().await;
+}
+
+#[tokio::test]
+async fn sibling_pool_pins_to_primary_peer_across_dns_cutover_and_retires_on_peer_change() {
+    use std::net::SocketAddr;
+
+    use super::connection::test_hosts::HostOverride;
+
+    let peer_a = OkPeer::start("127.0.0.1:0").await;
+    let peer_b = OkPeer::start("127.0.0.1:0").await;
+    let addr_a: SocketAddr = peer_a
+        .url
+        .trim_start_matches("http://")
+        .parse()
+        .expect("peer_a addr");
+    let addr_b: SocketAddr = peer_b
+        .url
+        .trim_start_matches("http://")
+        .parse()
+        .expect("peer_b addr");
+    let dns = HostOverride::bind("sibling-pin.test", vec![addr_a]);
+
+    let primary = super::connect_channel("grpc://sibling-pin.test:80")
+        .await
+        .expect("connect primary to peer_a");
+    assert_eq!(primary.peer_addr(), Some(addr_a));
+
+    dns.set(vec![addr_b]);
+    let mut old_siblings = Vec::new();
+    for _ in 0..4 {
+        let mut sibling = primary.next_sibling(4);
+        call(
+            &mut sibling,
+            request("/service/Encode", tonic::body::Body::empty()),
+        )
+        .await
+        .expect("pinned sibling stays on peer_a");
+        assert_eq!(sibling.peer_addr(), Some(addr_a));
+        old_siblings.push(Arc::downgrade(&sibling.shared));
+    }
+    assert_eq!(peer_a.connections(), 5);
+    assert_eq!(peer_b.connections(), 0);
+
+    peer_a.stop().await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !primary.shared.primary_tcp_closed() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("primary observes peer_a shutdown");
+
+    let mut redial = primary.next_sibling(4);
+    assert!(Arc::ptr_eq(&primary.shared, &redial.shared));
+    assert!(!primary.sibling_pool_initialized());
+    for weak in old_siblings {
+        assert_eq!(weak.strong_count(), 0);
+    }
+
+    call(
+        &mut redial,
+        request("/service/Encode", tonic::body::Body::empty()),
+    )
+    .await
+    .expect("primary redials peer_b");
+    assert_eq!(primary.peer_addr(), Some(addr_b));
+
+    for _ in 0..4 {
+        let mut sibling = primary.next_sibling(4);
+        call(
+            &mut sibling,
+            request("/service/Encode", tonic::body::Body::empty()),
+        )
+        .await
+        .expect("new sibling pool connects to peer_b");
+        assert_eq!(sibling.peer_addr(), Some(addr_b));
+    }
+    assert_eq!(peer_b.connections(), 5);
+
+    peer_b.stop().await;
 }
 
 #[tokio::test]
@@ -3563,7 +3639,6 @@ async fn sibling_channels_inherit_auth_policy_tls_and_isolate_transport_hook() {
         }
     }
 
-    // 1. Authorization header (wire + sensitivity) and GrpcSendPolicy inheritance.
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     let seen_auth = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
@@ -3618,7 +3693,6 @@ async fn sibling_channels_inherit_auth_policy_tls_and_isolate_transport_hook() {
         vec![Some("Bearer secret-token".to_string())]
     );
 
-    // Revoking policy blocks subsequent sibling sends before writing to the wire.
     policy_allowed.store(false, Ordering::Release);
     let err = call(
         &mut sibling,
@@ -3639,7 +3713,6 @@ async fn sibling_channels_inherit_auth_policy_tls_and_isolate_transport_hook() {
         let _ = task.await;
     }
 
-    // 2. Sibling dial failures never invoke the primary channel's TransportStateHook.
     let refused = testing::refused_endpoint();
     let hook_events = Arc::new(Mutex::new(Vec::<TransportState>::new()));
     let hook_dial = EngineDial::default().with_transport_hook(Some({
@@ -3663,7 +3736,34 @@ async fn sibling_channels_inherit_auth_policy_tls_and_isolate_transport_hook() {
         "sibling dial failure must not notify primary transport hook"
     );
 
-    // 3. TLS configuration (including SNI override) is inherited by siblings.
+    let ok_peer = OkPeer::start("127.0.0.1:0").await;
+    let ok_hooked = Channel::unconnected_with(
+        &ok_peer.url.replacen("http://", "grpc://", 1),
+        DEFAULT_CONNECT_TIMEOUT,
+        &hook_dial,
+    )
+    .expect("unconnected hooked channel to live peer");
+    let mut ok_sibling = ok_hooked.next_sibling(2);
+    let response = call(
+        &mut ok_sibling,
+        request("/service/Encode", tonic::body::Body::empty()),
+    )
+    .await
+    .expect("live sibling rpc");
+    {
+        use http_body_util::BodyExt as _;
+        let _ = response
+            .into_body()
+            .collect()
+            .await
+            .expect("collect sibling body");
+    }
+    assert!(
+        hook_events.lock().expect("events").is_empty(),
+        "sibling reply must not emit Connected on primary transport hook"
+    );
+    ok_peer.stop().await;
+
     let mut ca_params = CertificateParams::default();
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let ca_key = KeyPair::generate().expect("ca key");
@@ -3760,12 +3860,10 @@ async fn next_sibling_falls_back_to_primary_for_zero_pinned_and_single_stream_ch
     let url = peer.url.replacen("http://", "grpc://", 1);
     let primary = super::connect_channel(&url).await.expect("connect primary");
 
-    // count == 0 returns primary without initializing the pool.
     let zero = primary.next_sibling(0);
     assert!(Arc::ptr_eq(&primary.shared, &zero.shared));
     assert!(!primary.sibling_pool_initialized());
 
-    // Pinned channels fall back to themselves without initializing a pool.
     let live = primary.shared.live().expect("primary live connection");
     let pinned = Channel {
         shared: primary.shared.new_pinned(live),
@@ -3775,7 +3873,11 @@ async fn next_sibling_falls_back_to_primary_for_zero_pinned_and_single_stream_ch
     assert!(Arc::ptr_eq(&pinned.shared, &pinned_pick.shared));
     assert!(!pinned.sibling_pool_initialized());
 
-    // Single-stream in-memory channels (`connect_io`) cannot dial siblings and reuse primary.
+    let sibling = primary.next_sibling(4);
+    let nested = sibling.next_sibling(4);
+    assert!(Arc::ptr_eq(&sibling.shared, &nested.shared));
+    assert!(!sibling.sibling_pool_initialized());
+
     #[cfg(feature = "test-util")]
     {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);

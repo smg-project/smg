@@ -1681,6 +1681,22 @@ mod prepared_input_plan {
             "unselected enc_b must stay zero:\n{after_single}"
         );
 
+        let stale_window = Duration::from_millis(25);
+        let rt_a = enc_a.runtime_state().expect("enc_a runtime state");
+        rt_a.note_load_record();
+        liveness::on_contact_failed(&enc_a, "primary transport");
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        prepared_over(&[(IMAGE, "https://example.test/sibling-fresh.png", None)])
+            .job(&mut base_gen_request(), &selection_for(&[&enc_a]))
+            .expect("sibling-freshness job")
+            .dispatch(CountAtSend::default())
+            .await
+            .expect("sibling encode succeeds");
+        assert!(rt_a.latest_contact_age() < stale_window);
+        assert!(rt_a.contact_age() >= stale_window);
+        assert!(rt_a.transport_failure_pending());
+        liveness::on_contact(&enc_a);
+
         // enc_a receives 1 image part + 1 video part (2 RPCs); enc_b receives 1 image part.
         prepared_over(&[
             (IMAGE, "https://example.test/1.png", None),
@@ -1734,8 +1750,8 @@ mod prepared_input_plan {
 
         assert_eq!(
             worker_requests_total(&rendered, enc_a.url(), MODEL),
-            3,
-            "enc_a must count 1 single-E + 2 sharded RPCs:\n{rendered}"
+            4,
+            "enc_a must count 2 single-E + 2 sharded RPCs:\n{rendered}"
         );
         assert_eq!(
             worker_requests_total(&rendered, enc_b.url(), MODEL),
