@@ -689,17 +689,21 @@ fn refused_join(refused: TryReserveError) -> TransformError {
 
 fn concat_byte_slices(slices: &[&[u8]], len: usize) -> AnyhowResult<Vec<u8>> {
     let tasks = execution::task_count(len, slices.len(), 1);
-    if tasks == 1 {
+    let taken = if tasks == 1 {
         // Pooled like the banded join below: a buffer of the exact length is
         // no class of the pool, so every request would allocate it anew.
-        let mut bytes = buffer_pool::take_empty(len).map_err(refused_join)?;
+        buffer_pool::take_empty(len)
+    } else {
+        buffer_pool::try_take(len)
+    };
+    let mut bytes = taken.map_err(refused_join)?;
+    if tasks == 1 {
         for slice in slices {
             bytes.extend_from_slice(slice);
         }
         return Ok(bytes);
     }
 
-    let mut bytes = buffer_pool::try_take(len).map_err(refused_join)?;
     let mut remaining = bytes.as_mut_slice();
     execution::scope(|spawner| {
         for group in slices.chunks(slices.len().div_ceil(tasks)) {
