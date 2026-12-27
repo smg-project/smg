@@ -2,6 +2,7 @@ use axum::{body::to_bytes, http::StatusCode, response::IntoResponse, Json};
 use serde_json::json;
 
 use super::*;
+use crate::middleware::edge_body::{attach_worker_drain, read_buffered_at_edge};
 
 fn request(input: Value, questions: Value) -> DecisionsRequest {
     let mut fields = Map::new();
@@ -228,11 +229,19 @@ async fn a_converted_answer_keeps_the_marks_of_the_workers_answer() {
     ] {
         let mut answer = answer;
         mark_upstream_answer(&mut answer);
+        let gate = attach_worker_drain(&mut answer);
         let adapter =
             SglangDecisionAdapter::new(&request(json!("Evidence"), all_questions())).unwrap();
         let converted = adapter.convert_response(answer, 100_000).await;
         assert_eq!(converted.status(), status);
         assert!(converted.extensions().get::<UpstreamAnswer>().is_some());
+        let bytes = read_buffered_at_edge(converted, &gate);
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        if status == StatusCode::OK {
+            assert_eq!(value["answers"][0]["probability"], 0.8);
+        } else {
+            assert_eq!(value["error"]["code"], "invalid_decisions_response");
+        }
     }
 }
 
@@ -299,10 +308,13 @@ async fn malformed_successes_fail_as_bad_gateway() {
 #[tokio::test]
 async fn conversion_enforces_the_response_buffer_limit() {
     let adapter = SglangDecisionAdapter::new(&request(json!("x"), all_questions())).unwrap();
-    let response = adapter
-        .convert_response(Json(upstream()).into_response(), 10)
-        .await;
+    let mut answer = Json(upstream()).into_response();
+    let gate = attach_worker_drain(&mut answer);
+    let response = adapter.convert_response(answer, 10).await;
     assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let bytes = read_buffered_at_edge(response, &gate);
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value["error"]["code"], "invalid_decisions_response");
 }
 
 #[tokio::test]

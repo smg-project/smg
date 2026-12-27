@@ -31,16 +31,21 @@ use crate::{
 };
 
 // Isolate the response owner: no outstanding upload, live registration or transport.
-pub(crate) fn attach_worker_drain(response: &mut Response) -> Arc<HttpDispatchGate> {
+pub(crate) fn fenced_response_permit() -> (Arc<HttpDispatchGate>, HttpDispatchPermit) {
     let registry = WorkerRegistry::new();
     let worker = ready_worker("http://127.0.0.1:9000", "m");
     registry.register(Arc::clone(&worker)).unwrap();
     let snapshot = registry.get_routing_snapshot("m");
     let gate = Arc::clone(tracked_http_gate(snapshot.routing(), &worker));
     let permit = Arc::clone(&gate).try_reserve().unwrap().first_polled();
-    BodyDuties::hand(response, |duties| duties.http_drain = Some(permit));
     registry.remove_by_url(worker.url()).unwrap();
     assert_eq!(gate.state(), Stopped);
+    (gate, permit)
+}
+
+pub(crate) fn attach_worker_drain(response: &mut Response) -> Arc<HttpDispatchGate> {
+    let (gate, permit) = fenced_response_permit();
+    BodyDuties::hand(response, |duties| duties.http_drain = Some(permit));
     gate
 }
 
@@ -80,32 +85,36 @@ impl Drop for TestPermit {
     }
 }
 
-fn app(body: Body, permit: TestPermit, tracker: Arc<InFlightRequestTracker>) -> Router {
-    let slot = Arc::new(Mutex::new(Some((body, permit))));
-    Router::new()
+fn app(
+    body: Body,
+    permit: TestPermit,
+    tracker: Arc<InFlightRequestTracker>,
+) -> (Router, Arc<HttpDispatchGate>) {
+    let mut response = Response::builder()
+        .header(CONTENT_TYPE, "text/event-stream")
+        .body(body)
+        .expect("response");
+    BodyDuties::hand(&mut response, |duties| {
+        duties.permit = Some(Box::new(permit))
+    });
+    let gate = attach_worker_drain(&mut response);
+    let slot = Arc::new(Mutex::new(Some(response)));
+    let app = Router::new()
         .route(
             "/v1/chat/completions",
             get(move || {
-                let (body, permit) = slot
+                let response = slot
                     .lock()
                     .expect("slot")
                     .take()
                     .expect("handler called once");
-                async move {
-                    let mut response = Response::builder()
-                        .header(CONTENT_TYPE, "text/event-stream")
-                        .body(body)
-                        .expect("response");
-                    BodyDuties::hand(&mut response, |duties| {
-                        duties.permit = Some(Box::new(permit));
-                    });
-                    response
-                }
+                async move { response }
             }),
         )
         .route_layer(SseKeepAlive::every_secs(15).layer())
         .layer(create_logging_layer(AccessLogFields::NONE))
-        .layer(HttpMetricsLayer::new(tracker))
+        .layer(HttpMetricsLayer::new(tracker));
+    (app, gate)
 }
 
 fn request() -> Request<Body> {
@@ -133,18 +142,17 @@ async fn every_duty_ends_with_the_body() {
     let tracker = InFlightRequestTracker::new();
     let released = Arc::new(Mutex::new(false));
     let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(4);
-    let response = app(
+    let (app, gate) = app(
         Body::from_stream(ReceiverStream::new(rx)),
         permit(&released, true),
         tracker.clone(),
-    )
-    .oneshot(request())
-    .await
-    .expect("response");
+    );
+    let response = app.oneshot(request()).await.expect("response");
     assert_eq!(response.status(), StatusCode::OK);
     let mut body = response.into_body();
 
     assert_eq!(tracker.len(), 1);
+    assert_eq!(gate.state(), Stopped);
     assert!(!*released.lock().expect("released"));
     tx.send(Ok(Bytes::from_static(b"data: x\n\n")))
         .await
@@ -155,6 +163,7 @@ async fn every_duty_ends_with_the_body() {
         Some(&b"data: x\n\n"[..])
     );
     assert_eq!(tracker.len(), 1);
+    assert_eq!(gate.state(), Stopped);
     assert!(!*released.lock().expect("released"));
 
     let next = tokio::time::timeout(Duration::from_secs(16), body.frame())
@@ -166,9 +175,11 @@ async fn every_duty_ends_with_the_body() {
         next.data_ref().map(|data| &data[..]),
         Some(&b": ping\n\n"[..])
     );
+    assert_eq!(gate.state(), Stopped);
 
     drop(tx);
     assert!(body.frame().await.is_none());
+    assert_eq!(gate.state(), Drained);
     assert_eq!(tracker.len(), 0);
     assert!(*released.lock().expect("released"));
     assert_eq!(
@@ -184,20 +195,20 @@ async fn a_body_the_client_dropped_mid_stream_releases_every_duty_and_logs_the_c
     let tracker = InFlightRequestTracker::new();
     let released = Arc::new(Mutex::new(false));
     let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(4);
-    let response = app(
+    let (app, gate) = app(
         Body::from_stream(ReceiverStream::new(rx)),
         permit(&released, true),
         tracker.clone(),
-    )
-    .oneshot(request())
-    .await
-    .expect("response");
+    );
+    let response = app.oneshot(request()).await.expect("response");
     tx.send(Ok(Bytes::from_static(b"data: x\n\n")))
         .await
         .expect("send");
     let mut body = response.into_body();
     body.frame().await.expect("a frame").expect("frame ok");
+    assert_eq!(gate.state(), Stopped);
     drop(body);
+    assert_eq!(gate.state(), Drained);
     assert_eq!(tracker.len(), 0);
     assert!(*released.lock().expect("released"));
     assert_eq!(
@@ -216,20 +227,20 @@ async fn a_body_the_client_dropped_mid_stream_releases_every_duty_and_logs_the_c
 async fn a_permit_that_refuses_the_first_frame_ends_the_body_without_it() {
     let tracker = InFlightRequestTracker::new();
     let released = Arc::new(Mutex::new(false));
-    let response = app(
+    let (app, gate) = app(
         Body::from("data: never\n\n"),
         permit(&released, false),
         tracker.clone(),
-    )
-    .oneshot(request())
-    .await
-    .expect("response");
+    );
+    let response = app.oneshot(request()).await.expect("response");
     let mut body = response.into_body();
     assert!(!body.is_end_stream());
+    assert_eq!(gate.state(), Stopped);
     assert!(
         body.frame().await.is_none(),
         "the refused frame is not sent"
     );
+    assert_eq!(gate.state(), Drained);
     assert!(body.is_end_stream(), "the body stays ended");
     assert!(body.frame().await.is_none());
     assert_eq!(tracker.len(), 0);
@@ -240,13 +251,39 @@ async fn a_permit_that_refuses_the_first_frame_ends_the_body_without_it() {
 async fn an_already_complete_body_is_finished_at_the_edge() {
     let tracker = InFlightRequestTracker::new();
     let released = Arc::new(Mutex::new(false));
-    let response = app(Body::empty(), permit(&released, true), tracker.clone())
-        .oneshot(request())
-        .await
-        .expect("response");
+    let (app, gate) = app(Body::empty(), permit(&released, true), tracker.clone());
+    let response = app.oneshot(request()).await.expect("response");
+    assert_eq!(gate.state(), Drained);
     assert_eq!(tracker.len(), 0);
     assert!(*released.lock().expect("released"));
     drop(response);
+}
+
+#[tokio::test]
+async fn issue_9777_edge_unpolled_drop_and_declared_length() {
+    let (_tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(1);
+    let mut response = Response::new(Body::from_stream(ReceiverStream::new(rx)));
+    let gate = attach_worker_drain(&mut response);
+    let body = at_the_edge(response).into_body();
+    assert_eq!(gate.state(), Stopped);
+    drop(body);
+    assert_eq!(gate.state(), Drained);
+
+    let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(1);
+    let mut response = Response::builder()
+        .header(http::header::CONTENT_LENGTH, 3)
+        .body(Body::from_stream(ReceiverStream::new(rx)))
+        .unwrap();
+    let gate = attach_worker_drain(&mut response);
+    let mut body = at_the_edge(response).into_body();
+    for (bytes, state) in [("a", Stopped), ("bc", Drained)] {
+        tx.try_send(Ok(Bytes::from_static(bytes.as_bytes())))
+            .unwrap();
+        let frame = body.frame().now_or_never().unwrap().unwrap().unwrap();
+        assert_eq!(frame.into_data().unwrap(), bytes);
+        assert!(!body.is_end_stream());
+        assert_eq!(gate.state(), state);
+    }
 }
 
 #[tokio::test]
@@ -335,6 +372,38 @@ async fn duties_nobody_took_keep_the_access_log_quiet() {
         vec![line(Level::INFO, "finished processing request")]
     );
     drop(body);
+}
+
+#[tokio::test]
+async fn issue_9777_replacement_moves_only_the_worker_duty() {
+    let mut old = Response::new(Body::from("original"));
+    let released = Arc::new(Mutex::new(false));
+    BodyDuties::hand(&mut old, |duties| {
+        duties.permit = Some(Box::new(permit(&released, false)));
+    });
+    let failure = BodyFailure::default();
+    failure.carry(&mut old);
+    let gate = attach_worker_drain(&mut old);
+    failure.tell();
+
+    let replacement =
+        BodyDuties::transfer_http_drain(old.extensions(), Response::new(Body::from("replacement")));
+    let duties = BodyDuties::take(&mut old);
+    assert!(duties.failure.as_ref().is_some_and(BodyFailure::told));
+    assert!(duties.permit.is_some());
+    assert!(duties.http_drain.is_none());
+    assert_eq!(read_buffered_at_edge(replacement, &gate), "replacement");
+    assert!(!*released.lock().unwrap());
+    drop(duties);
+    assert!(*released.lock().unwrap());
+
+    let mut independent =
+        BodyDuties::transfer_http_drain(old.extensions(), Response::new(Body::from("independent")));
+    assert!(BodyDuties::take(&mut independent).http_drain.is_none());
+    let body = axum::body::to_bytes(independent.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(body, "independent");
 }
 
 #[test]

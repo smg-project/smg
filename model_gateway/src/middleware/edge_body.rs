@@ -369,7 +369,7 @@ pub(crate) fn at_the_edge(mut response: Response) -> Response {
 }
 
 #[cfg(test)]
-pub(crate) use tests::{attach_worker_drain, read_buffered_at_edge};
+pub(crate) use tests::{attach_worker_drain, fenced_response_permit, read_buffered_at_edge};
 
 #[cfg(test)]
 #[path = "../../tests/unit/middleware/edge_body/tests.rs"]

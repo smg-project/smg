@@ -4235,6 +4235,7 @@ mod tests {
     use crate::{
         app_context::testing::create_test_app_context,
         config::types::{PolicyConfig, RoutingKeyOverrideConfig},
+        middleware::edge_body::{at_the_edge, attach_worker_drain, read_buffered_at_edge},
         observability::logging::test_support::{test_subscriber, RefusalLineCounter},
         policies::as_cache_aware,
         routers::{
@@ -5904,12 +5905,23 @@ mod tests {
         assert_eq!(rerank.results[0].document, None);
     }
 
+    fn assert_delivered_error(
+        response: Response,
+        gate: &smg_worker::http_dispatch::HttpDispatchGate,
+        code: &str,
+    ) {
+        let bytes = read_buffered_at_edge(response, gate);
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["error"]["code"], code);
+    }
+
     #[tokio::test]
     async fn build_rerank_response_caps_oversized_body_with_502() {
         let req = rerank_request();
         let body = rerank_worker_body();
         let limit = body.len() - 1;
-        let upstream = Response::new(Body::from(body));
+        let mut upstream = Response::new(Body::from(body));
+        let gate = attach_worker_drain(&mut upstream);
 
         let response =
             Router::build_rerank_response(RerankResponseSpec::from(&req), None, upstream, limit)
@@ -5920,6 +5932,7 @@ mod tests {
             extract_error_code_from_response(&response),
             "upstream_response_too_large"
         );
+        assert_delivered_error(response, &gate, "upstream_response_too_large");
     }
 
     #[tokio::test]
@@ -5930,6 +5943,7 @@ mod tests {
             Err(std::io::Error::other("connection cut")),
         ])));
         header_utils::insert_routed_worker_id(upstream.headers_mut(), "http://worker");
+        let gate = attach_worker_drain(&mut upstream);
         let response = Router::build_rerank_response(
             RerankResponseSpec::from(&req),
             None,
@@ -5946,6 +5960,7 @@ mod tests {
             extract_error_code_from_response(&response),
             "read_response_body_failed"
         );
+        assert_delivered_error(response, &gate, "read_response_body_failed");
     }
 
     #[tokio::test]
@@ -7016,7 +7031,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         assert!(response.headers().get("x-smg-routed-worker-id").is_some());
         router.worker_registry.remove_by_url(&url).unwrap();
-        let body = crate::middleware::edge_body::read_buffered_at_edge(response, gate);
+        let body = read_buffered_at_edge(response, gate);
         assert_eq!(body.as_ref(), br#"{"text":"ok"}"#);
 
         let (headers, body) = captured.lock().await.take().unwrap();
@@ -8695,6 +8710,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_upstream_cut_on_a_messages_stream_ends_it_with_the_api_s_error_event() {
+        use smg_worker::http_dispatch::HttpDrainState::{Drained, Stopped};
+
         let url = spawn_cut_stub(
             "/v1/messages",
             "text/event-stream",
@@ -8703,6 +8720,9 @@ mod tests {
         )
         .await;
         let router = streaming_router(least_load_policy(), 1024 * 1024, vec![fragile_worker(&url)]);
+        let selected = router.select_first_worker(None).unwrap();
+        let gate = selection::gate(&selected);
+        let worker = Arc::clone(selected.target());
         let request: CreateMessageRequest = serde_json::from_value(json!({
             "model": "m",
             "max_tokens": 16,
@@ -8716,9 +8736,13 @@ mod tests {
             .await;
 
         assert_eq!(response.status(), StatusCode::OK);
-        let body = to_bytes(response.into_body(), usize::MAX)
+        router.worker_registry.remove_by_url(&url).unwrap();
+        let body = at_the_edge(response).into_body();
+        assert_eq!(gate.state(), Stopped);
+        let body = to_bytes(body, usize::MAX)
             .await
             .expect("the body ends cleanly after the error event");
+        assert_eq!(gate.state(), Drained);
         let body = std::str::from_utf8(&body).unwrap();
         let events = sse_events(body);
         assert_eq!(events.len(), 3, "{body}");
@@ -8735,7 +8759,6 @@ mod tests {
             "{body}"
         );
         assert!(!body.contains("[DONE]"), "{body}");
-        let worker = &router.worker_registry.get_all()[0];
         assert!(!worker.circuit_breaker_can_execute());
     }
 
@@ -9907,6 +9930,8 @@ mod tests {
             .build();
         let mut router = streaming_router(PolicyConfig::RoundRobin, REFUSED_OVER, vec![worker]);
         router.retry_config = fast_retry_config(1);
+        let selected = router.select_first_worker(None).unwrap();
+        let gate = selection::gate(&selected);
         let heard = hearing_engine_on(&router.policy_registry);
         let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
         let request: DecisionsRequest = serde_json::from_value(json!({
@@ -9925,6 +9950,8 @@ mod tests {
             heard_of(&heard),
             ["issued", "dispatched Single", "completed ServerError 502"]
         );
+        router.worker_registry.remove_by_url(&url).unwrap();
+        assert_delivered_error(response, gate, "upstream_response_too_large");
     }
 
     #[tokio::test]

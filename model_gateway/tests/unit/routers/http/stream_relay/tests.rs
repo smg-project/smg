@@ -17,6 +17,7 @@ use futures_util::{stream, Stream, StreamExt};
 use http_body_util::BodyExt;
 use smg_worker::{
     health::circuit_breaker::{CircuitBreakerConfig, CircuitState},
+    http_dispatch::HttpDrainState::{Drained, Stopped},
     identity::basic::{Worker, WorkerLoadGuard},
     test_support::RefusedAddress,
 };
@@ -28,6 +29,7 @@ use super::{
 };
 use crate::{
     config::types::PolicyConfig,
+    middleware::edge_body::{at_the_edge, fenced_response_permit, BodyDuties},
     observability::metrics::test_support::render_with_recorder,
     policies::PolicyRegistry,
     routers::{
@@ -36,6 +38,7 @@ use crate::{
             placement::tests::{heard_request, Heard},
             sse::SSE_CHANNEL_BUFFER,
             sse_rechunk::{FlushTiming, RechunkPolicy, SseRechunker},
+            stream::GuardedStream,
         },
         grpc::{backend_client::BasicWorkerBuilder, wire::Wire},
         http::{
@@ -87,25 +90,49 @@ async fn an_empty_upstream_chunk_is_no_frame_toward_the_client() {
         ]
     );
 
-    let hook = Box::new(|bytes: Bytes| ChunkStep {
+    let hooked = frames_through(chunks, stop_at_done()).await;
+    assert_eq!(hooked, plain);
+}
+
+fn stop_at_done() -> ChunkMode {
+    ChunkMode::Hook(Box::new(|bytes: Bytes| ChunkStep {
         last: bytes.as_ref() == b"data: [DONE]\n\n",
         rest: Vec::new(),
         bytes,
-    });
-    let hooked = frames_through(chunks, ChunkMode::Hook(hook)).await;
-    assert_eq!(hooked, plain);
+    }))
+}
+
+#[tokio::test]
+async fn issue_9777_relay_hook_releases_reader_before_queued_tail() {
+    let (gate, permit) = fenced_response_permit();
+    let (sender, rx) = mpsc::channel(2);
+    let expected = [
+        Bytes::from_static(b"data: a\n\n"),
+        Bytes::from_static(b"data: [DONE]\n\n"),
+    ];
+    for frame in &expected {
+        sender.try_send(Ok(frame.clone())).unwrap();
+    }
+    let upstream = GuardedStream::new(ReceiverStream::new(rx), permit.fork());
+    let mut answer = relay_of(upstream, stop_at_done());
+    BodyDuties::hand(&mut answer, |duties| duties.http_drain = Some(permit));
+    let body = at_the_edge(answer).into_body();
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        sender.closed().await;
+        assert_eq!(gate.state(), Stopped);
+        assert_eq!(frames_of(body).await, expected);
+        assert_eq!(gate.state(), Drained);
+    })
+    .await
+    .expect("hook must stop the open upstream and deliver the queued tail");
 }
 
 #[tokio::test]
 async fn the_hooks_last_chunk_ends_the_relay() {
-    let hook = Box::new(|bytes: Bytes| ChunkStep {
-        last: bytes.as_ref() == b"data: [DONE]\n\n",
-        rest: Vec::new(),
-        bytes,
-    });
     let frames = frames_through(
         vec![b"data: a\n\n", b"data: [DONE]\n\n", b"data: after\n\n"],
-        ChunkMode::Hook(hook),
+        stop_at_done(),
     )
     .await;
     assert_eq!(

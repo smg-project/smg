@@ -71,6 +71,60 @@ async fn issue_9777_quota_resolution_keeps_the_worker_on_success_and_read_error(
     }
 }
 
+#[tokio::test]
+async fn issue_9777_streaming_quota_drop_releases_the_worker() {
+    use std::{convert::Infallible, time::Duration};
+
+    use bytes::Bytes;
+    use http_body_util::BodyExt;
+    use smg_worker::http_dispatch::HttpDrainState::{Drained, Stopped};
+    use tokio::sync::mpsc;
+    use tokio_stream::wrappers::ReceiverStream;
+
+    use crate::{
+        middleware::edge_body::{at_the_edge, attach_worker_drain},
+        rate_limit::test_support::RecordingBackend,
+        routers::common::rate_limit_cell::RateLimitOutcome,
+    };
+
+    let (handle, backend) = RecordingBackend::reservation();
+    let reservation = TenantReservation {
+        cell: RateLimitCell::new(),
+        samples_per_prompt: 1,
+    };
+    reservation
+        .cell
+        .set_for_test(RateLimitOutcome::Admitted(handle));
+    let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(1);
+    tx.try_send(Ok(Bytes::from_static(b"data: a\n\n"))).unwrap();
+    let mut response = Response::new(Body::from_stream(ReceiverStream::new(rx)));
+    let gate = attach_worker_drain(&mut response);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let answer = resolve(
+            Some(&reservation),
+            "/v1/chat/completions",
+            true,
+            response,
+            1024,
+        )
+        .await;
+        let mut body = at_the_edge(answer).into_body();
+        let frame = body.frame().await.unwrap().unwrap();
+        assert_eq!(frame.into_data().unwrap(), "data: a\n\n");
+        assert_eq!(gate.state(), Stopped);
+        assert_eq!(backend.closes(), 0);
+        drop(body);
+        assert_eq!(gate.state(), Drained);
+        while backend.closes() == 0 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(backend.closes(), 1);
+        assert!(backend.settlements().is_empty());
+    })
+    .await
+    .expect("dropping the stream abandons its reservation");
+}
+
 #[test]
 fn each_routes_usage_shape_is_read() {
     let openai = json!({"usage": {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}});

@@ -16,9 +16,10 @@ use smg_worker::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::oneshot,
+    sync::{mpsc, oneshot},
     time::timeout,
 };
+use tokio_stream::wrappers::ReceiverStream;
 
 use super::{
     super::{
@@ -27,12 +28,14 @@ use super::{
         is_pre_response_transport_error,
         selection::gate,
         tests::{plain_worker, streaming_router},
-        AudioFile, PlacementInputs, Router, TranscriptionRequest, UNKNOWN_MODEL_ID,
+        AttemptLedger, AudioFile, Instant, PlacementInputs, Router, TranscriptionRequest,
+        UNKNOWN_MODEL_ID,
     },
     *,
 };
 use crate::{
     config::PolicyConfig,
+    middleware::edge_body::at_the_edge,
     routers::{common::attach_sized_body, http::request_stream::StreamProgress},
     server::http_client_builder,
 };
@@ -618,6 +621,111 @@ impl AsRef<[u8]> for Witness {
 impl Drop for Witness {
     fn drop(&mut self) {
         let _ = self.seen.take().unwrap().send(self.gate.state());
+    }
+}
+
+async fn streaming_transcription(
+    upstream: RegularUpstream,
+    router: &Router,
+    placed: &placement::Placed,
+    guard: WorkerLoadGuard,
+) -> Response {
+    let body = TranscriptionRequest {
+        model: "m".into(),
+        stream: Some(true),
+        ..Default::default()
+    };
+    let route = "/v1/audio/transcriptions";
+    let attempt = TranscriptionAttempt {
+        headers: None,
+        caller: None,
+        body: &body,
+        route,
+        model_id: UNKNOWN_MODEL_ID,
+        canonical_model: None,
+        routing: &router.routing_derivatives(None, &body),
+        is_stream: true,
+        outcome: &router.begin_route(route, UNKNOWN_MODEL_ID, true),
+        start: Instant::now(),
+        ledger: &AttemptLedger::default(),
+        tried: &parking_lot::Mutex::new(Vec::new()),
+        scope: None,
+    };
+    upstream
+        .transcription(&attempt, placed, guard, router.max_payload_size)
+        .await
+}
+
+#[test]
+fn issue_9777_relay_abort_releases_only_the_reader() {
+    for transcription in [false, true] {
+        for drop_edge_first in [false, true] {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let (sender, mut seen, body, gate) = runtime.block_on(async {
+                let (router, _, gate) = selected(LOCAL);
+                let winner = typed_selection(&router);
+                let (sender, rx) = mpsc::channel::<Result<Bytes, io::Error>>(1);
+                let (witness, seen) = Witness::new(&gate);
+                let source = GuardedStream::new(ReceiverStream::new(rx), witness);
+                let head = http::Response::builder()
+                    .header(CONTENT_TYPE, "text/event-stream")
+                    .body(reqwest::Body::wrap_stream(source))
+                    .unwrap();
+                let upstream = poll_regular(
+                    std::future::ready(Ok(reqwest::Response::from(head))),
+                    winner.reserve().unwrap(),
+                    || {},
+                )
+                .await
+                .unwrap();
+                let guard = winner.target().guard_keeping_end(None);
+                let answer = if transcription {
+                    streaming_transcription(upstream, &router, winner.target(), guard).await
+                } else {
+                    let mode = StreamRelayMode {
+                        is_stream: true,
+                        chat_wire: None,
+                        usage: None,
+                        samples: None,
+                        keeps_frame: false,
+                    };
+                    let source = winner.relay_source(UNKNOWN_MODEL_ID, "/generate");
+                    upstream.forward(&router, mode, source, guard).await
+                };
+                let mut body = at_the_edge(answer).into_body();
+                router.worker_registry.remove_by_url(LOCAL).unwrap();
+                sender
+                    .try_send(Ok(Bytes::from_static(b"data: a\n\n")))
+                    .unwrap();
+                let frame = timeout(LIMIT, body.frame())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(frame.into_data().unwrap(), "data: a\n\n");
+                assert_eq!(gate.state(), Stopped);
+                assert!(!sender.is_closed());
+                (sender, seen, body, gate)
+            });
+
+            // No task can observe the downstream close outside block_on on this runtime.
+            let mut edge = Some(body);
+            if drop_edge_first {
+                drop(edge.take());
+                assert_eq!(gate.state(), Stopped);
+            }
+            drop(runtime);
+            assert_eq!(seen.try_recv().unwrap(), Stopped);
+            assert!(sender.is_closed());
+            if !drop_edge_first {
+                assert_eq!(gate.state(), Stopped);
+                drop(edge);
+            }
+            assert_eq!(gate.state(), Drained);
+        }
     }
 }
 

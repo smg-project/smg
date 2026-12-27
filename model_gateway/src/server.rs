@@ -4062,6 +4062,10 @@ mod body_clock_tests;
 mod flush_cache_tests;
 
 #[cfg(test)]
+#[path = "../tests/unit/server/responses_ws_drain.rs"]
+mod responses_ws_drain;
+
+#[cfg(test)]
 mod tests {
     mod connector;
     mod load_source;
