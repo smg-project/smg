@@ -262,6 +262,42 @@ fn deepseek_reads_a_developer_message_as_a_system_message_as_its_api_does() {
     }
 }
 
+/// Behind a model alias, the rule runs once the gateway resolves the alias to
+/// a DeepSeek worker. A `tools` declaration stays on the message there, as it
+/// does on a system message.
+#[test]
+fn deepseek_reads_a_developer_message_as_a_system_message_behind_an_alias() {
+    let tool = json!({"type": "function", "function": {"name": "f", "parameters": {}}});
+    for (alias, message, as_system) in [
+        (
+            "prod-chat",
+            json!({"role": "developer", "content": "Answer in one word.", "name": "ops"}),
+            json!({"role": "system", "content": "Answer in one word.", "name": "ops"}),
+        ),
+        (
+            "kimi-k3",
+            json!({"role": "developer", "content": "", "tools": [tool]}),
+            json!({"role": "system", "content": "", "tools": [tool]}),
+        ),
+    ] {
+        for target in [
+            "deepseek-ai/DeepSeek-V4-Pro",
+            "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        ] {
+            let user = json!({"role": "user", "content": "Colour of the sky?"});
+            let mut req = request(json!({"model": alias, "messages": [message, user]}));
+            let resolved = ProviderProfile::for_resolved_model(alias, Some(target))
+                .prepare_resolved_chat(&mut req, alias, Some(target));
+            assert!(resolved.is_ok(), "{alias} -> {target}: {resolved:?}");
+            assert_eq!(
+                serde_json::to_value(&req).unwrap()["messages"],
+                json!([as_system, user]),
+                "{alias} -> {target}"
+            );
+        }
+    }
+}
+
 /// `allowed_tools` in `required` mode is a forced choice too, and validates in
 /// either thinking mode like the others.
 #[test]

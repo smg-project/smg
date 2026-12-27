@@ -483,7 +483,7 @@ impl ProviderProfile {
     /// sampling. DeepSeek projects thinking; Kimi and MiniMax default to streaming usage.
     /// K3 checks sampling, `n`, thinking and strict tools. GLM checks thinking and fills
     /// defaults; GLM-5.3/5.4 map efforts and Flash/GLM-5.4 apply `do_sample`, zero `top_p`,
-    /// and tool-reference rules. Stripped message extensions cannot be recovered.
+    /// and tool-reference rules. Stripped extensions and developer roles cannot be recovered.
     pub fn prepare_resolved_chat(
         self,
         req: &mut ChatCompletionRequest,
@@ -511,6 +511,7 @@ impl ProviderProfile {
         }
         match self {
             Self::DeepSeek if routed => {
+                deepseek::developer_as_system(req);
                 deepseek::normalize_thinking(req);
                 validate_deepseek_chat(req)
             }

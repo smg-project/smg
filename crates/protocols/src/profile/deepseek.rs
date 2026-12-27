@@ -2,10 +2,6 @@
 //! smg-project/deepseek-provider-verifier against deepseek-flash and deepseek-v4-pro.
 //! See <https://api-docs.deepseek.com/api/create-chat-completion/>.
 //!
-//! The profile rewrites a request's messages as the vendor's API reads them,
-//! before the prompt is rendered; each rule and its evidence are in
-//! `normalize_chat`.
-//!
 //! Older V3/R1 models and opaque aliases retain the baseline. This profile
 //! does not claim the vendor's context window, sampling behavior or JSON
 //! constraints for a self-hosted worker, nor enforce documented history and
@@ -47,6 +43,7 @@ use serde_json::Value;
 use crate::{
     chat::{ChatCompletionRequest, ChatMessage, ThinkingType},
     common::{invalid, Tool, ToolChoice, ToolChoiceValue},
+    ext::kimi::KimiSystemExt,
 };
 
 const V41_MODELS: [&str; 3] = [
@@ -152,30 +149,21 @@ pub(super) fn normalize_thinking(req: &mut ChatCompletionRequest) {
         .insert("thinking".into(), Value::Bool(enabled));
 }
 
-/// The vendor's API reads a `developer` message as a `system` message, on
-/// both versions. Its own request conversion parses the role as the system
-/// message's (deepseek-recipe 0.2.3), and a reference render built on that
-/// conversion gives the API's prompt count on each of the 33,981 grid
-/// requests with a developer message that the API served per version,
-/// measured 2026-12-15/16. The checkpoints' encoders render a developer turn
-/// as a user turn instead, and refuse an empty one. In thinking mode without
-/// tools they drop one that comes before the last user turn, where they keep
-/// a system message. So each developer message becomes a system message in
-/// its place, with its content and its name. The system message's extension
-/// is empty: the developer message's is Kimi's, which
-/// `ProviderProfile::normalize_chat` has already cleared under this profile.
-fn developer_as_system(req: &mut ChatCompletionRequest) {
+/// The vendor's API reads a `developer` message as a `system` message in its
+/// place: its own request conversion parses the role that way (deepseek-recipe
+/// 0.2.3). The checkpoints' encoders write a developer turn as a user turn,
+/// refuse an empty one, and leave one before the last user turn out of a
+/// thinking prompt without tools.
+pub(super) fn developer_as_system(req: &mut ChatCompletionRequest) {
     for message in &mut req.messages {
-        if let ChatMessage::Developer {
-            content,
-            name,
-            ext: _,
-        } = message
-        {
+        if let ChatMessage::Developer { content, name, ext } = message {
             *message = ChatMessage::System {
                 content: mem::take(content),
                 name: name.take(),
-                ext: Default::default(),
+                // Only the role changes: a `tools` declaration moves along.
+                ext: KimiSystemExt {
+                    tools: ext.tools.take(),
+                },
             };
         }
     }
