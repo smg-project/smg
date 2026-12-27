@@ -1386,8 +1386,8 @@ Keys are the field names in
 - `return_logprob`, `logprob_start_len`, `top_logprobs_num` and
   `token_ids_logprob`.
 - `has_custom_params`, `has_mm_inputs`, `has_encode_bootstrap_info`,
-  `has_kv_bootstrap_info` and `has_data_parallel_rank`: those fields are
-  recorded only as present or absent.
+  `has_kv_bootstrap_info`, `has_data_parallel_rank` and
+  `has_peer_prefix_hint`: those fields are recorded only as present or absent.
 
 Each line is in the file before the worker sends the first frame of its
 response, so killing the worker loses no line. A capture path that cannot be
