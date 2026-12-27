@@ -279,7 +279,7 @@ impl PoolRecords {
         cx: &Constraints<'_>,
         buffers: &mut Buffers,
     ) -> Decision {
-        let (rows, pool_facts, scratch) = if cx.has_hard_exclusions() {
+        let (rows, pool_facts, scratch) = if cx.has_hard_exclusions() && !engine.opens_any_scope() {
             buffers.write_admitted(self, workers, live, cx)
         } else {
             match cx.places {
@@ -463,16 +463,15 @@ fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
             engine.drawn_for(facts, &unsaid, pool.len())
         };
         if AGAIN
-            && !(!cx.is_restricted() && drawn.is_some_and(|drawn| !drawn.claims()))
+            && !(cx.places.is_none() && drawn.is_some_and(|drawn| !drawn.claims()))
             && facts.named.is_some_and(|named| named.asks_again())
         {
             scratch.forget_draw();
             return Decision::again();
         }
         if let Some(drawn) = drawn.filter(|drawn| !drawn.claims()) {
-            // A request held to places is asked no draw; `Engine::decide_drawn_with` asks no such
-            // test of its own.
-            if !cx.is_restricted() {
+            // A request held to places is asked no draw; hard exclusions are enforced per probe.
+            if cx.places.is_none() {
                 return pool.draw::<AGAIN>(
                     engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,
                 );
@@ -489,7 +488,7 @@ fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
                 return decision;
             }
         }
-        let (rows, pool_facts, scratch) = if cx.has_hard_exclusions() {
+        let (rows, pool_facts, scratch) = if cx.has_hard_exclusions() && !engine.opens_any_scope() {
             buffers.write_admitted(pool, workers, live, cx)
         } else {
             buffers.write_whole(pool, workers, live)
@@ -553,7 +552,7 @@ fn by_canary_as<const VETOED: bool>(
                     facts
                 };
                 if !drawn.claims() {
-                    if !cx.is_restricted() {
+                    if cx.places.is_none() {
                         let (rows, written, mark, scratch) = buffers.stamped(pool.len());
                         let singly = Singly::new(pool, workers, live);
                         let singly_ref = &singly;
@@ -604,7 +603,7 @@ fn by_canary_as<const VETOED: bool>(
                 }
             }
         }
-        let (rows, pool_facts, scratch) = if cx.has_hard_exclusions() {
+        let (rows, pool_facts, scratch) = if cx.has_hard_exclusions() && !engine.opens_any_scope() {
             buffers.write_admitted(pool, workers, live, cx)
         } else {
             buffers.write_whole(pool, workers, live)

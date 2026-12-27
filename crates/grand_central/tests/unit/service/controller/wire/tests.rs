@@ -1342,13 +1342,6 @@ fn tried_engines_respects_the_vetoes_bound() {
             tried_engines: vec![1],
             ..proto::DecideRequest::default()
         },
-        proto::DecideRequest {
-            request_id: vec![1],
-            demands: native_demands,
-            named_worker: Some(0),
-            tried_engines: vec![1],
-            ..proto::DecideRequest::default()
-        },
     ];
     for req in rejected {
         assert_eq!(
@@ -1356,6 +1349,19 @@ fn tried_engines_respects_the_vetoes_bound() {
             Some(Refusal::OutOfRange("tried_engines"))
         );
     }
+    let named_native = proto::DecideRequest {
+        request_id: vec![1],
+        demands: native_demands,
+        named_worker: Some(0),
+        tried_engines: vec![1],
+        ..proto::DecideRequest::default()
+    };
+    assert_eq!(
+        Checked::new(named_native)
+            .expect("named native request keeps tried_engines")
+            .tried_engines(),
+        &[1]
+    );
     let empty_non_native = proto::DecideRequest {
         request_id: vec![1],
         named_worker: Some(0),

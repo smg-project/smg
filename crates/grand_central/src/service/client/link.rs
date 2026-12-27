@@ -515,7 +515,6 @@ fn in_range(request: &DecideRequest) -> Result<(), Error> {
             effective_phase,
             native_realtime,
             request.decode_later && decode_of == 0,
-            request.named_worker.is_some(),
         )
     });
     match checked {

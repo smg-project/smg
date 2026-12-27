@@ -4489,12 +4489,19 @@ fn run_drawn(
     let mut draw_by = |ask: &mut dyn FnMut(&Candidate) -> bool| {
         buf.draw_first(&*profile.picker, facts, pool, candidates, ask, &mut draw)
     };
+    let hard = cx.has_hard_exclusions();
     let drew = match rows {
-        _ if places::stated(cx) => false,
-        Some(tests) if tests.masked(cx) => {
-            draw_by(&mut |c| tests.keeps(facts, c, cx) && !cx.masks(c.position))
-        }
+        _ if cx.places.is_some() => false,
+        Some(tests) if tests.masked(cx) || hard => draw_by(&mut |c| {
+            cx.admits_place(c.position, c.engine)
+                && tests.keeps(facts, c, cx)
+                && !(tests.masked(cx) && cx.masks(c.position))
+        }),
         Some(tests) => draw_by(&mut |c| tests.keeps(facts, c, cx)),
+        None if hard => draw_by(&mut |c| {
+            cx.admits_place(c.position, c.engine)
+                && profile.filters.iter().all(|f| f.keep(facts, c, cx))
+        }),
         None => draw_by(&mut |c| profile.filters.iter().all(|f| f.keep(facts, c, cx))),
     };
     debug_assert!(
@@ -4523,7 +4530,10 @@ fn run_drawn(
         let mut targets = Targets::new();
         match after.named {
             Some(named) if profile.picker.joined_by_named() => {
-                let mut keep = |c: &Candidate| profile.filters.iter().all(|f| f.keep(facts, c, cx));
+                let mut keep = |c: &Candidate| {
+                    cx.admits_place(c.position, c.engine)
+                        && profile.filters.iter().all(|f| f.keep(facts, c, cx))
+                };
                 order_joined::<false>(
                     engine.planned_at(index),
                     after,
@@ -4654,6 +4664,13 @@ impl Engine {
     #[inline(always)]
     pub(crate) fn turns_a_set(&self) -> bool {
         self.turns_a_set
+    }
+
+    /// Whether any profile opens a [`DecisionScope`] over the full candidate slice.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn opens_any_scope(&self) -> bool {
+        self.profiles.iter().any(|profile| profile.scoped())
     }
 }
 
@@ -4972,9 +4989,12 @@ fn run_drawn_written<const AGAIN: bool, const IMPLICIT_HEALTHY: bool>(
     });
     debug_assert_eq!(fixed.len(), rows.len(), "one buffer row a fixed row");
     debug_assert_named(facts, fixed);
-    if !IMPLICIT_HEALTHY && draws_four_alike(engine, at, profile, facts, fixed.len()) {
+    if !IMPLICIT_HEALTHY
+        && !places::stated(cx)
+        && draws_four_alike(engine, at, profile, facts, fixed.len())
+    {
         debug_assert!(
-            !places::stated(cx),
+            cx.places.is_none(),
             "a request held to places is asked no draw over rows written when asked"
         );
         return run_drawn_written_four_alike(index, profile, facts, pool, fixed, rows, write, buf);
@@ -4999,8 +5019,9 @@ fn run_drawn_written<const AGAIN: bool, const IMPLICIT_HEALTHY: bool>(
     }
     let mut draw = Draw::new(facts.seed);
     let masked = tests.is_some_and(|tests| tests.masked(cx));
+    let hard = cx.has_hard_exclusions();
     debug_assert!(
-        !places::stated(cx),
+        cx.places.is_none(),
         "a request held to places is asked no draw over rows written when asked"
     );
     let drew = if let Some(left) = left {
@@ -5011,7 +5032,7 @@ fn run_drawn_written<const AGAIN: bool, const IMPLICIT_HEALTHY: bool>(
         let picker = &*profile.picker;
         let asked = tests.map(|tests| tests.asked(facts, cx));
         match asked {
-            Some(asked) if asked == RowTests::none() && !masked && fixed.len() >= 2 => {
+            Some(asked) if asked == RowTests::none() && !masked && !hard && fixed.len() >= 2 => {
                 let rows_ref = &mut *rows;
                 let write_ref = &mut *write;
                 let mut ask = move |fixed: &Candidate| {
@@ -5023,7 +5044,7 @@ fn run_drawn_written<const AGAIN: bool, const IMPLICIT_HEALTHY: bool>(
                 };
                 picker.draw_first(facts, pool, fixed, &mut ask, kept, &mut draw)
             }
-            Some(asked) if !masked && !asked.tests_tried() => {
+            Some(asked) if !masked && !hard && !asked.tests_tried() => {
                 let rows_ref = &mut *rows;
                 let write_ref = &mut *write;
                 let written_ref = &mut *written;
@@ -5061,6 +5082,9 @@ fn run_drawn_written<const AGAIN: bool, const IMPLICIT_HEALTHY: bool>(
                 let mut last_kept = u32::MAX;
                 let mut ask = move |fixed: &Candidate| {
                     let pos = fixed.position;
+                    if hard && !cx.admits_place(pos, fixed.engine) {
+                        return false;
+                    }
                     let Some(row) = rows_ref.get_mut(pos as usize) else {
                         return false;
                     };
@@ -5117,7 +5141,10 @@ fn run_drawn_written<const AGAIN: bool, const IMPLICIT_HEALTHY: bool>(
                 } else {
                     write_named_plain(named, fixed, rows, write, buf);
                 }
-                let mut keep = |c: &Candidate| profile.filters.iter().all(|f| f.keep(facts, c, cx));
+                let mut keep = |c: &Candidate| {
+                    cx.admits_place(c.position, c.engine)
+                        && profile.filters.iter().all(|f| f.keep(facts, c, cx))
+                };
                 order_joined::<AGAIN>(
                     engine.planned_at(index),
                     after,
@@ -5161,6 +5188,9 @@ fn run_drawn_written<const AGAIN: bool, const IMPLICIT_HEALTHY: bool>(
                 let (Some(fixed), Some(row)) = (fixed.get(at), rows.get_mut(at)) else {
                     return false;
                 };
+                if hard && !cx.admits_place(place, fixed.engine) {
+                    return false;
+                }
                 if mark_row_fresh(written, place) {
                     write(fixed, row);
                 }

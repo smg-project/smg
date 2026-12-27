@@ -596,6 +596,70 @@ fn a_pick_of_two_writes_the_records_of_the_two_workers_it_draws() {
     assert_eq!(decision.pick().expect("a pick").targets.len(), 2);
     assert_eq!(written.get(), 2, "two records of 512");
 
+    // Hard exclusions keep bounded power-of-two probes on a warm 512-worker pool.
+    use crate::engine::view::HardExclusions;
+    let first_pos = decision
+        .pick()
+        .expect("a pick")
+        .targets
+        .first()
+        .expect("t")
+        .position;
+    let first_engine = pool.fixed()[first_pos as usize].engine;
+    let excl_places = [first_pos];
+    let excl_engines = [first_engine];
+    for hard in [
+        HardExclusions {
+            places: &excl_places,
+            engines: &[],
+        },
+        HardExclusions {
+            places: &[],
+            engines: &excl_engines,
+        },
+    ] {
+        let excluded_cx = Constraints {
+            hard_excluded: Some(&hard),
+            ..Constraints::default()
+        };
+        // Warm thread-local buffer once.
+        let mut warm_facts = single();
+        warm_facts.now_micros = live.now_micros();
+        let _ = decide(
+            spec.engine(),
+            &pool,
+            &workers,
+            &live,
+            &mut warm_facts,
+            &Constraints::default(),
+        );
+        for seed in 0_u64..16 {
+            let mut retry_facts = single();
+            retry_facts.seed = seed;
+            retry_facts.now_micros = live.now_micros();
+            RECORDS_WRITTEN.with(|w| w.set(0));
+            let picked = decide(
+                spec.engine(),
+                &pool,
+                &workers,
+                &live,
+                &mut retry_facts,
+                &excluded_cx,
+            );
+            let reads = RECORDS_WRITTEN.with(Cell::get);
+            assert_eq!(
+                reads, 2,
+                "bounded probe with hard exclusion read {reads} of 512"
+            );
+            let chosen = picked.pick().expect("a pick");
+            assert_eq!(chosen.targets.len(), 2);
+            assert!(
+                chosen.targets.iter().all(|t| t.position != first_pos),
+                "excluded worker must never be returned"
+            );
+        }
+    }
+
     let few = fleet(DRAW_FROM - 1);
     let pool = PoolRecords::new(&few, &spec, &clock);
     let unsaid = pool.facts(&live, false);
@@ -1812,4 +1876,111 @@ fn plain_draw_through_pool_records_writes_an_overlapping_holder_and_warming_row_
             }
         }
     }
+}
+
+#[test]
+fn scoped_plugin_sees_fresh_excluded_row_on_consecutive_decision() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use crate::{
+        document::spec::Needs,
+        engine::{
+            framework::{Binding, DecisionScope, Filter, Plan, Profile},
+            view::HardExclusions,
+        },
+        stages::{lifecycle::Lifecycle, pickers::Best},
+    };
+
+    #[derive(Debug)]
+    struct Observed(Arc<AtomicU32>);
+
+    impl Lifecycle for Observed {}
+
+    impl DecisionScope for Observed {
+        fn open(&self, _: &RequestFacts<'_>, candidates: &[Candidate], _: &PoolFacts<'_>) {
+            self.0.store(candidates[0].in_flight, Ordering::SeqCst);
+        }
+
+        fn close(&self) {}
+    }
+
+    impl Filter for Observed {
+        fn name(&self) -> &'static str {
+            "observed"
+        }
+
+        fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+            true
+        }
+
+        fn scope(&self) -> Option<&dyn DecisionScope> {
+            Some(self)
+        }
+    }
+
+    let seen = Arc::new(AtomicU32::new(u32::MAX));
+    let engine = Engine::new(
+        vec![Profile {
+            name: "p".to_owned(),
+            filters: vec![Box::new(Observed(Arc::clone(&seen)))],
+            scorers: Vec::new(),
+            picker: Box::new(Best),
+        }],
+        vec![Binding {
+            model: "*".into(),
+            plan: Plan::Single,
+            profile: 0,
+            decode_profile: None,
+            shadow: None,
+            decode_shadow: None,
+            sessions: None,
+        }],
+        1,
+        Needs::default(),
+    );
+    let (spec, clock) = (applied("least_load"), DecisionClock::new());
+    let workers = fleet(4);
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    for _ in 0..5 {
+        workers[0].increment_load();
+    }
+    let live = Live::at(&engine, &clock, Instant::now(), None, None);
+    let mut facts = single();
+    facts.now_micros = live.now_micros();
+    let _ = decide(
+        &engine,
+        &pool,
+        &workers,
+        &live,
+        &mut facts,
+        &Constraints::default(),
+    );
+    assert_eq!(seen.load(Ordering::SeqCst), 5);
+
+    for _ in 0..5 {
+        workers[0].decrement_load();
+    }
+    let hard = HardExclusions {
+        places: &[0],
+        engines: &[],
+    };
+    let cx = Constraints {
+        hard_excluded: Some(&hard),
+        ..Constraints::default()
+    };
+    let picked = decide(&engine, &pool, &workers, &live, &mut facts, &cx);
+    assert_eq!(
+        seen.load(Ordering::SeqCst),
+        0,
+        "scoped plugin must not observe stale in_flight on excluded row"
+    );
+    assert!(
+        picked
+            .pick()
+            .expect("a pick")
+            .targets
+            .iter()
+            .all(|t| t.position != 0),
+        "excluded worker 0 must not be picked"
+    );
 }

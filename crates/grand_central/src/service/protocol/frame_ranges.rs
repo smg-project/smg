@@ -135,7 +135,6 @@ pub(crate) fn tried_engines(
     phase: Phase,
     native_realtime: bool,
     decode_later: bool,
-    has_named_worker: bool,
 ) -> Result<(), Refusal> {
     if engines.is_empty() {
         return Ok(());
@@ -144,7 +143,6 @@ pub(crate) fn tried_engines(
         || phase != Phase::Single
         || !native_realtime
         || decode_later
-        || has_named_worker
     {
         return Err(Refusal::OutOfRange("tried_engines"));
     }

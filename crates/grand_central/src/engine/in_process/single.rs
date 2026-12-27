@@ -993,12 +993,9 @@ fn looked_up<A: overlap::Again>(
     late: Option<&Made<'_, '_>>,
     now: Instant,
     (rows, by_request): (u16, bool),
-    mut decide: impl FnMut(&mut RequestFacts<'_>, bool) -> Decision,
+    decide: impl FnMut(&mut RequestFacts<'_>, bool) -> Decision,
     lent: Option<Lent<'_>>,
 ) -> Decision {
-    if cx.has_hard_exclusions() {
-        return decide(facts, false);
-    }
     let spec = &own.document.spec;
     let (engine, workers) = (spec.engine(), members.workers());
     let (room, kept) = match lent {
@@ -1007,14 +1004,26 @@ fn looked_up<A: overlap::Again>(
     };
     let hand = Lending::new(
         |facts, holders, head| {
+            if cx.has_hard_exclusions()
+                && holders.iter().all(|holder| {
+                    records
+                        .fixed()
+                        .get(holder.row as usize)
+                        .is_some_and(|row| !cx.admits_place(holder.row, row.engine))
+                })
+            {
+                return Some(None);
+            }
             let test = engine.keeps_for(by_request, facts.model, facts.phase, facts, cx)?;
             let read = |place: u32| records.read(workers, live, place);
-            let keeps = |at: u32| read(at).is_some_and(|row| test.keeps(&row));
+            let keeps = |at: u32| {
+                read(at).is_some_and(|row| cx.admits_place(at, row.engine) && test.keeps(&row))
+            };
             let first = holders.iter().position(|holder| keeps(holder.row));
             if first.is_some() || !head {
                 return Some(first);
             }
-            let stands = refused(&test, holders, cx.places, records, workers, live);
+            let stands = refused(&test, holders, cx, records, workers, live);
             stands.map(|kept| kept.then_some(0))
         },
         room,
@@ -1045,19 +1054,23 @@ fn looked_up<A: overlap::Again>(
 fn refused(
     test: &RowTest<'_>,
     holders: &[AffinityHolder],
-    places: Option<&[u32]>,
+    cx: &Constraints<'_>,
     records: &PoolRecords,
     workers: &[Arc<dyn Worker>],
     live: &records::Live<'_>,
 ) -> Option<bool> {
     let read = |place: u32| records.read(workers, live, place);
-    let hard = |at: u32| read(at).is_some_and(|row| test.keeps_hard(&row));
+    let hard = |at: u32| {
+        read(at).is_some_and(|row| cx.admits_place(at, row.engine) && test.keeps_hard(&row))
+    };
     if !holders.iter().any(|holder| hard(holder.row)) {
         return Some(false);
     }
     let other = |place: u32| holders.iter().all(|holder| holder.row != place);
-    let passes = |at: u32| other(at) && read(at).is_some_and(|row| test.keeps(&row));
-    let elsewhere = match places {
+    let passes = |at: u32| {
+        other(at) && read(at).is_some_and(|row| cx.admits_place(at, row.engine) && test.keeps(&row))
+    };
+    let elsewhere = match cx.places {
         Some(places) => places.iter().any(|&place| passes(place)),
         None => (0..workers.len() as u32).any(passes),
     };

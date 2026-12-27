@@ -130,7 +130,6 @@ impl Checked {
             phase,
             demands.native_realtime,
             later,
-            request.named_worker.is_some(),
         )?;
         let tried_engines = request.tried_engines.into_boxed_slice();
         let rare = (u8::from(text) * TEXT)

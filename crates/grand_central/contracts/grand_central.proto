@@ -987,9 +987,8 @@ message DecideRequest {
   // so multi-rank listeners take one `fixed64` instead of one per rank. At most
   // 4,096 entries; the 64 KiB DecideRequest frame limit still governs total
   // encoded size. Valid only on SINGLE-phase requests with
-  // `demands.native_realtime` set and without `decode_later`, `decode_of`,
-  // `encode`, or `named_worker`. Sent only when `Welcome.supports_tried_engines`
-  // is true.
+  // `demands.native_realtime` set and without `decode_later`, `decode_of`, or
+  // `encode`. Sent only when `Welcome.supports_tried_engines` is true.
   repeated fixed64 tried_engines = 15 [packed = true];
 }
 
