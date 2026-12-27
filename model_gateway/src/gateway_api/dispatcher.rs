@@ -1027,12 +1027,17 @@ impl GatewayApiDispatcher {
                 // A model server aborts the generation when the connection closes, so the reply is
                 // read to its end.
                 let mut body = resp.into_body();
-                while let Some(Ok(_)) = body.frame().await {}
-                status
+                while let Some(frame) = body.frame().await {
+                    frame?;
+                }
+                Ok::<_, axum::Error>(status)
             };
             match timeout(lifetime, Box::pin(mirrored)).await {
-                Ok(status) => {
+                Ok(Ok(status)) => {
                     debug!(%status, "completed async RequestMirror dispatch");
+                }
+                Ok(Err(error)) => {
+                    debug!(%error, "async RequestMirror reply ended early");
                 }
                 Err(_) => {
                     debug!(
