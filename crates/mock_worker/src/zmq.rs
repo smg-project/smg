@@ -6477,6 +6477,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_cut_carries_the_swallowed_tokens_scheduling_events_on_its_terminal() {
+        let ids: Vec<u32> = (1..=16).collect();
+        let want = [EngineCoreEventType::Queued, EngineCoreEventType::Scheduled];
+        let (mut rank, engine) = start_rank(linear_cfg(false, 0.0), 4_517, None).await;
+
+        let ok = run_req(&mut rank, "ev-ok", &ids, 2).await;
+        assert_eq!(ok.len(), 3);
+        assert_events(&ok[0].outputs[0], &want, "no-fault first");
+
+        arm_fault(&engine, 0, 0, Some(0), true, 1);
+        let cut0 = run_req(&mut rank, "ev-cut-0", &ids, 4).await;
+        assert_eq!(cut0.len(), 1);
+        assert_error_terminal(&cut0[0], "ev-cut-0", false, "K=0");
+        assert_events(&cut0[0].outputs[0], &want, "K=0 terminal");
+
+        arm_fault(&engine, 503, 0, Some(2), false, 1);
+        let cut2 = run_req(&mut rank, "ev-cut-2", &ids, 8).await;
+        assert_eq!(cut2.len(), 3);
+        assert_events(&cut2[0].outputs[0], &want, "K=2 first");
+        assert!(cut2[1].outputs[0].events.is_none(), "K=2 second");
+        assert_error_terminal(&cut2[2], "ev-cut-2", false, "K=2 terminal");
+        assert!(cut2[2].outputs[0].events.is_none(), "K=2 terminal");
+    }
+
+    #[tokio::test]
     async fn a_cut_releases_the_running_slot_for_a_waiter_without_preemption() {
         let mut cfg = linear_cfg(false, 20.0);
         cfg.engine.max_running = 1;
