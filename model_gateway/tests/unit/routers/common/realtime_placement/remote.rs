@@ -1772,8 +1772,6 @@ async fn remote_all_twenty_five_full_listeners_wait_instead_of_returning_503() {
     });
     let first = ctrl.next_request().await;
     ctrl.send_pick_targets(&first, 1, &[(60, 0), (61, 0), (62, 0), (63, 0)], 31);
-    let second = ctrl.next_request().await;
-    ctrl.send_pick_targets(&second, 1, &[(64, 0), (65, 0), (66, 0), (67, 0)], 32);
 
     assert!(
         tokio::time::timeout(Duration::from_millis(50), ctrl.next_request())
@@ -1809,7 +1807,7 @@ async fn remote_twenty_five_full_plus_overloaded_spare_waits_instead_of_returnin
         );
         rows.push(row);
     }
-    // Stub sends no Credit frames; 32 covers 2x6 retry asks plus the post-wake ask.
+    // Stub sends no Credit frames; 32 covers both retry sequences plus the post-wake ask.
     let mut ctrl = ScriptedController::start_with_workers(32, Some(ROUND_ROBIN_JSON), rows).await;
     let app = gateway(ctrl.address, 30_125, 26).await;
     let pushed = serde_json::from_str::<PolicySpec>(ROUND_ROBIN_JSON)
@@ -1863,17 +1861,24 @@ async fn remote_twenty_five_full_plus_overloaded_spare_waits_instead_of_returnin
             40 + round,
         );
     }
-    // Waiter subscribes on first WaitForSlot and performs one re-check cycle of 6 asks, then parks.
-    for round in 0..6_u64 {
-        let req = ctrl.next_request().await;
-        let base = 60 + round * 4;
-        ctrl.send_pick_targets(
-            &req,
-            1,
-            &[(base, 0), (base + 1, 0), (base + 2, 0), (base + 3, 0)],
-            50 + round,
-        );
+    let seventh = ctrl.next_request().await;
+    ctrl.send_pick_targets(&seventh, 1, &[(84, 0)], 46);
+
+    // Explicit overload veto with all 25 full listeners excluded triggers WaitForSlot.
+    let eighth = ctrl.next_request().await;
+    let tried8 = &eighth.facts.as_ref().expect("eighth facts").tried;
+    assert_eq!(tried8.len(), 25);
+    for id in 60..85_u64 {
+        assert!(tried8.contains(&id), "missing {id} in {tried8:?}");
     }
+    ctrl.send_saturated(&eighth, 1);
+
+    // Post-subscribe recheck preserves exclusions so only one saturated re-ask precedes parking.
+    let ninth = ctrl.next_request().await;
+    let tried9 = &ninth.facts.as_ref().expect("ninth facts").tried;
+    assert_eq!(tried9.len(), 25);
+    ctrl.send_saturated(&ninth, 1);
+
     assert!(
         tokio::time::timeout(Duration::from_millis(50), ctrl.next_request())
             .await
@@ -1886,9 +1891,46 @@ async fn remote_twenty_five_full_plus_overloaded_spare_waits_instead_of_returnin
     let woke = tokio::time::timeout(Duration::from_millis(500), ctrl.next_request())
         .await
         .expect("release must wake parked waiter");
+    assert!(woke.facts.as_ref().expect("woke facts").tried.is_empty());
     ctrl.send_pick(&woke, 1, 60, 0, 99);
     let placed = placing.await.expect("join").expect("placed after release");
     assert_eq!(placed.worker.url(), "grpc://satov-60:50051");
+
+    // Without an overload veto, retries advance past 24 full listeners and reach spare 85.
+    let placing_spare = tokio::spawn({
+        let placer = Arc::clone(&app.realtime_placer);
+        async move {
+            placement::controller_answers_within(
+                Duration::from_secs(1),
+                placer.place(&RealtimePlacementRequest {
+                    setup_timeout: Duration::from_secs(5),
+                    ..RealtimePlacementRequest::native_grpc(MODEL, RealtimeOperation::Transcription)
+                }),
+            )
+            .await
+        }
+    });
+    for round in 0..6_u64 {
+        let req = ctrl.next_request().await;
+        let base = 60 + round * 4;
+        ctrl.send_pick_targets(
+            &req,
+            1,
+            &[(base, 0), (base + 1, 0), (base + 2, 0), (base + 3, 0)],
+            60 + round,
+        );
+    }
+    let seventh_spare = ctrl.next_request().await;
+    ctrl.send_pick_targets(&seventh_spare, 1, &[(84, 0)], 66);
+    let reach_spare = ctrl.next_request().await;
+    assert_eq!(reach_spare.facts.as_ref().expect("facts").tried.len(), 25);
+    ctrl.send_pick(&reach_spare, 1, 85, 0, 67);
+    let spare = placing_spare
+        .await
+        .expect("join")
+        .expect("healthy-only policy reaches overloaded spare 85");
+    assert_eq!(spare.worker.url(), "grpc://satov-85:50051");
+    drop(spare);
     drop(placed);
     drop(held);
 }

@@ -31,6 +31,7 @@ use smg_worker::{
         RealtimeAudioEncoding, RealtimeAudioFormat, RealtimeOperation, RealtimeSessionLimits,
         RealtimeTurnDetection, REALTIME_NATIVE_CAPABILITIES_LABEL, REALTIME_PROTOCOL_VERSION,
     },
+    runtime::StallReason,
     test_support::no_health_check,
 };
 use tokio::sync::{oneshot, watch};
@@ -1565,14 +1566,16 @@ fn classify_native_pool_uses_indexed_native_subset_and_short_circuits() {
     assert_eq!(indexed.len(), 2);
 
     let filter = RealtimeRouteFilter::native_grpc(RealtimeOperation::Transcription);
+    let ordered = RoutingSnapshot::of_model(MODEL, Arc::from([Arc::clone(&free), full]));
+    let empty_local = LocalExclusions::default();
     assert!(
         classify_native_pool_slow(
-            &[Arc::clone(&free), full],
+            ordered.native_realtime_view(MODEL).expect("view"),
             MODEL,
-            filter,
+            Some(filter),
+            false,
             &[],
-            &[],
-            &[],
+            &empty_local,
             &placer.tracker
         )
         .is_none(),
@@ -1601,13 +1604,14 @@ async fn excluded_healthy_plus_unavailable_sibling_returns_retryable_unavailable
         ),
         Err(RealtimePlacementError::WorkersUnavailable { .. })
     ));
+    let empty_local = LocalExclusions::default();
     let stats = classify_native_pool_slow(
-        snap.routing().native_realtime_workers(),
+        snap.routing().native_realtime_view(MODEL).expect("view"),
         MODEL,
-        filter,
+        Some(filter),
+        false,
         &excluded,
-        &[],
-        &[],
+        &empty_local,
         &placer.tracker,
     )
     .expect("no ready unexcluded worker");
@@ -2223,4 +2227,142 @@ fn unavailable_to_overloaded_transition_wakes_available_waker() {
         2,
         "Overloaded -> Available must wake waiters"
     );
+}
+
+#[test]
+fn stale_caller_exclusion_aggregate_race_and_stalled_pool_classification() {
+    let spec: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "profiles":{"p":{"filter":["healthy","not-tried"],"score":["least-requests"],"pick":"best"}},
+        "bindings":[{"match":{"model":"*"},"profile":"p"}]}"#,
+    )
+    .expect("valid spec");
+    let filter = RealtimeRouteFilter::native_grpc(RealtimeOperation::Transcription);
+
+    // Stale caller exclusion on a sole full overloaded listener proceeds when `local` is empty.
+    let (workers, policies, placer) = make_placer();
+    let config = RouterConfig::default();
+    engine_on(
+        &policies,
+        config
+            .hosted_policy(&spec, &config.stage_table(None))
+            .expect("policy"),
+    );
+    let solo = register(&workers, native_worker(A, 1));
+    solo.set_overloaded(true);
+    let held_solo = placer
+        .tracker
+        .try_reserve_pending(solo.as_ref(), 1)
+        .expect("occupy solo");
+    let snap = workers.get_routing_snapshot(MODEL);
+    let mut empty_local = LocalExclusions::default();
+    let stale = ["grpc://departed:50051".to_owned()];
+    assert!(matches!(
+        placer.classify_native_pool_outcome(
+            MODEL,
+            &snap,
+            MODEL,
+            filter,
+            &stale,
+            &mut empty_local,
+            false,
+        ),
+        Ok(PoolAction::Proceed)
+    ));
+    let exact = [A.to_owned()];
+    assert!(matches!(
+        placer.classify_native_pool_outcome(
+            MODEL,
+            &snap,
+            MODEL,
+            filter,
+            &exact,
+            &mut empty_local,
+            false,
+        ),
+        Err(RealtimePlacementError::AllEligibleExcluded { .. })
+    ));
+    drop(held_solo);
+
+    // Exhausting all 4 fast-path retries on an overload-only pool preserves overload eligibility.
+    let spare = register(&workers, native_worker(B, 1));
+    spare.set_overloaded(true);
+    let churner = register(&workers, native_worker("grpc://churn:50051", 1));
+    churner.set_overloaded(true);
+    let snap2 = workers.get_routing_snapshot(MODEL);
+    let held_a = placer
+        .tracker
+        .try_reserve_pending(solo.as_ref(), 1)
+        .expect("occupy A");
+    let held_churn = placer
+        .tracker
+        .try_reserve_pending(churner.as_ref(), 1)
+        .expect("occupy churner");
+    let tracker_for_hook = Arc::clone(&placer.tracker);
+    let churn_worker = Arc::clone(&churner);
+    let churn_slot = RefCell::new(Some(held_churn));
+    let hook_calls = Arc::new(AtomicUsize::new(0));
+    let hook_calls_ref = Arc::clone(&hook_calls);
+    CLASSIFY_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            hook_calls_ref.fetch_add(1, Ordering::SeqCst);
+            let _ = churn_slot.borrow_mut().take();
+            *churn_slot.borrow_mut() =
+                tracker_for_hook.try_reserve_pending(churn_worker.as_ref(), 1);
+        }));
+    });
+    let mut local_a = LocalExclusions::from_slices(&[A.to_owned()], &[]);
+    assert!(matches!(
+        placer.classify_native_pool_outcome(MODEL, &snap2, MODEL, filter, &[], &mut local_a, false),
+        Ok(PoolAction::Proceed)
+    ));
+    assert_eq!(hook_calls.load(Ordering::SeqCst), 4);
+    let held_b = placer
+        .tracker
+        .try_reserve_pending(spare.as_ref(), 1)
+        .expect("occupy B");
+    drop(held_a);
+    assert!(matches!(
+        placer.classify_native_pool_outcome(MODEL, &snap2, MODEL, filter, &[], &mut local_a, false),
+        Ok(PoolAction::ClearAndContinue)
+    ));
+    CLASSIFY_HOOK.with(|slot| *slot.borrow_mut() = None);
+    drop(held_b);
+
+    // Stalled (unreachable/wedged) sibling stays on the O(1) fast path without scanning ranks.
+    let (s_workers, _, s_placer) = make_placer();
+    let live = register(&s_workers, native_worker(A, 1));
+    let stalled = register(&s_workers, native_worker(B, 1));
+    assert!(stalled.set_stall(Some(StallReason::Unreachable)));
+    let held_live = s_placer
+        .tracker
+        .try_reserve_pending(live.as_ref(), 1)
+        .expect("occupy live");
+    let s_snap = s_workers.get_routing_snapshot(MODEL);
+    let summary_snap = s_snap
+        .routing()
+        .native_realtime_view(MODEL)
+        .and_then(NativeRealtimeView::summary)
+        .and_then(PoolRoutingSummary::try_snapshot)
+        .expect("summary snapshot");
+    assert_eq!(summary_snap.count(PublishedRouting::Other), 1);
+    assert!(!summary_snap.has_indeterminate());
+    let mut s_local = LocalExclusions::default();
+    assert!(matches!(
+        s_placer.classify_native_pool_outcome(
+            MODEL,
+            &s_snap,
+            MODEL,
+            filter,
+            &[],
+            &mut s_local,
+            false,
+        ),
+        Ok(PoolAction::WaitForSlot)
+    ));
+    assert!(
+        s_local.checked_state.is_some(),
+        "stalled sibling must stay on the indexed fast path"
+    );
+    drop(held_live);
 }

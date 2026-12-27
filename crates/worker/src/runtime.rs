@@ -357,6 +357,14 @@ impl PoolRoutingSnapshot {
         self.count(PublishedRouting::Available) > 0
     }
 
+    /// Whether any member is in an indeterminate state (stale or open circuit breaker without a
+    /// known-unavailable bucket) needing a live check; stalled members return `false`.
+    #[inline]
+    #[must_use]
+    pub const fn has_indeterminate(self) -> bool {
+        self.counts[SUMMARY_BUCKETS - 1] != 0
+    }
+
     /// Definite O(1) availability verdict, or `None` when an open-breaker or stale member needs a live check.
     #[inline]
     pub const fn has_available(self) -> Option<bool> {
@@ -5819,6 +5827,30 @@ pub(crate) mod tests {
                 _ => PublishedRouting::Other,
             };
             assert_eq!(classify_published_state(code), expected, "code={code:#x}");
+        }
+    }
+
+    #[test]
+    fn has_indeterminate_excludes_stalled_buckets() {
+        for code in [
+            AVAILABLE_CODE,
+            OVERLOADED_CODE,
+            PENDING_CODE,
+            DRAINING_CODE,
+            OVERLOADED_CODE | BREAKER_OPEN_BIT,
+            UNREACHABLE_CODE,
+            WEDGED_CODE,
+        ] {
+            let mut counts = [0; SUMMARY_BUCKETS];
+            counts[classify_summary_bucket(code) as usize] = 1;
+            let snap = PoolRoutingSnapshot { len: 1, counts };
+            assert!(!snap.has_indeterminate(), "code={code:#x}");
+        }
+        for code in [CIRCUIT_OPEN_CODE, AVAILABLE_CODE | STALE_BIT] {
+            let mut counts = [0; SUMMARY_BUCKETS];
+            counts[classify_summary_bucket(code) as usize] = 1;
+            let snap = PoolRoutingSnapshot { len: 1, counts };
+            assert!(snap.has_indeterminate(), "code={code:#x}");
         }
     }
 

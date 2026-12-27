@@ -3,6 +3,7 @@
 
 use std::{
     borrow::Cow,
+    collections::HashSet,
     sync::{
         atomic::{AtomicU8, Ordering},
         Arc,
@@ -204,12 +205,22 @@ pub(crate) fn tried_ids(
     ids: &mut TriedIds,
 ) {
     ids.clear();
-    for (at, engine) in tried.iter().enumerate() {
-        if tried[..at].contains(engine) {
-            continue;
+    if tried.len() <= 8 {
+        for (at, engine) in tried.iter().enumerate() {
+            if tried[..at].contains(engine) {
+                continue;
+            }
+            let ranks = snapshot.ranks_at(pool, engine).iter();
+            ids.extend(ranks.map(|worker| worker_id(worker.as_ref())));
         }
-        let ranks = snapshot.ranks_at(pool, engine).iter();
-        ids.extend(ranks.map(|worker| worker_id(worker.as_ref())));
+        return;
+    }
+    let mut seen: HashSet<&str> = HashSet::with_capacity(tried.len());
+    for engine in tried {
+        if seen.insert(engine.as_str()) {
+            let ranks = snapshot.ranks_at(pool, engine).iter();
+            ids.extend(ranks.map(|worker| worker_id(worker.as_ref())));
+        }
     }
 }
 
@@ -220,18 +231,33 @@ pub(crate) fn extend_tried_urls(
     tried_urls: &[String],
     ids: &mut TriedIds,
 ) {
+    if tried_urls.is_empty() {
+        return;
+    }
     let Some(index) = snapshot.pool_member_index(pool) else {
         return;
     };
     let workers = snapshot.pool(pool);
+    let mut seen_urls: Option<HashSet<&str>> =
+        (tried_urls.len() > 8).then(|| HashSet::with_capacity(tried_urls.len()));
+    let mut seen_ids: Option<HashSet<WorkerId>> =
+        (tried_urls.len() > 8 || ids.len() > 8).then(|| ids.iter().copied().collect());
     for (at, url) in tried_urls.iter().enumerate() {
-        if tried_urls[..at].contains(url) {
+        let duplicate = match seen_urls.as_mut() {
+            Some(seen) => !seen.insert(url.as_str()),
+            None => tried_urls[..at].contains(url),
+        };
+        if duplicate {
             continue;
         }
         if let Some(worker) = index.worker_by_url_fingerprint(workers, url_fingerprint(url)) {
             if worker.url() == url {
                 let id = worker_id(worker.as_ref());
-                if !ids.contains(&id) {
+                let fresh = match seen_ids.as_mut() {
+                    Some(seen) => seen.insert(id),
+                    None => !ids.contains(&id),
+                };
+                if fresh {
                     ids.push(id);
                 }
             }
@@ -941,6 +967,18 @@ mod tests {
         let gone = ["http://gone:1".to_owned()];
         tried_ids(&snapshot, RoutingPool::HttpRegular, &gone, &mut ids);
         assert!(ids.is_empty());
+        let mut many: Vec<String> = (0..10).map(|i| format!("http://gone-{i}:1")).collect();
+        many.push("http://b:1".to_owned());
+        many.push("http://b:1".to_owned());
+        tried_ids(&snapshot, RoutingPool::HttpRegular, &many, &mut ids);
+        assert_eq!(ids, [id(0), id(1)], "hash path deduplicates > 8 entries");
+        let many_urls: Vec<String> = (0..10)
+            .map(|i| format!("http://gone-{i}:1"))
+            .chain(std::iter::repeat_n(ranks[0].url().to_owned(), 2))
+            .collect();
+        ids.clear();
+        extend_tried_urls(&snapshot, RoutingPool::HttpRegular, &many_urls, &mut ids);
+        assert_eq!(ids, [id(0)], "url hash path deduplicates > 8 entries");
         assert_eq!(reads.load(Ordering::Relaxed), 0, "unrelated workers read");
     }
 

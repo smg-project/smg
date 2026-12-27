@@ -1440,9 +1440,23 @@ pub(crate) mod scripted {
         }
 
         pub(crate) fn send_shed(&self, req: &proto::DecideRequest, term: u64) {
+            self.send_shed_with(req, term, proto::ShedReason::NoEndpoints, "healthy");
+        }
+
+        pub(crate) fn send_saturated(&self, req: &proto::DecideRequest, term: u64) {
+            self.send_shed_with(req, term, proto::ShedReason::Saturated, "not-overloaded");
+        }
+
+        fn send_shed_with(
+            &self,
+            req: &proto::DecideRequest,
+            term: u64,
+            reason: proto::ShedReason,
+            emptied_by: &str,
+        ) {
             let mut shed = proto::Shed::default();
-            shed.reason = proto::ShedReason::NoEndpoints.into();
-            shed.emptied_by = "healthy".to_owned();
+            shed.reason = reason.into();
+            shed.emptied_by = emptied_by.to_owned();
             let mut decision = proto::Decision::default();
             decision.outcome = Some(proto::decision::Outcome::Shed(shed));
             let mut answer = proto::DecideAnswer::default();
