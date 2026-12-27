@@ -46,7 +46,9 @@ Two modes:
   empty `choices` and `usage` before `[DONE]` (matching the
   non-streaming counts, including `prompt_tokens_details.cached_tokens` in
   realistic mode), and realistic responses carry the per-request `id` recorded
-  by `GET /admin/requests` and state the engine's `finish_reason` (`length` on
+  by `GET /admin/requests`, carry one `x` per output token in non-streamed text
+  (matching their streams and `/generate`; canned answers keep `mock`), and
+  state the engine's `finish_reason` (`length` on
   the token limit, matching `/v1/messages`'s `max_tokens`; canned answers state
   `stop`); realistic and scripted answers read the request's token limit from
   the first of `max_completion_tokens`, `max_tokens`, `max_new_tokens` and
