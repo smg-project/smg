@@ -435,10 +435,24 @@ impl ZmqEngineClient {
     /// Submit one managed SGLang request through the native plugin.
     pub async fn generate_sglang_managed(
         &self,
+        req: sglang_proto::GenerateRequest,
+        binding: &managed::InputBinding,
+        external: Option<&ManagedExternalEncode>,
+        manifest: Option<ManagedDecodeInput>,
+    ) -> Result<SglangGenerateStream, tonic::Status> {
+        self.generate_sglang_managed_with_trace(req, binding, external, manifest, None)
+            .await
+    }
+
+    /// [`Self::generate_sglang_managed`] with the caller's W3C trace context carried in the
+    /// request's trailing ZMQ metadata frame.
+    pub async fn generate_sglang_managed_with_trace(
+        &self,
         mut req: sglang_proto::GenerateRequest,
         binding: &managed::InputBinding,
         external: Option<&ManagedExternalEncode>,
         manifest: Option<ManagedDecodeInput>,
+        trace_headers: Option<BTreeMap<String, String>>,
     ) -> Result<SglangGenerateStream, tonic::Status> {
         use prost::Message;
         let client = self.sglang_client("managed Generate")?;
@@ -519,6 +533,7 @@ impl ZmqEngineClient {
         };
         let mut native =
             translate_request_sglang(req, &connection).map_err(tonic::Status::invalid_argument)?;
+        native.trace_headers = trace_headers.filter(|headers| !headers.is_empty());
         native.bootstrap_host = Some(bootstrap.host.clone());
         native.bootstrap_port = Some(bootstrap_port);
         native.bootstrap_room = Some(bootstrap.room);
@@ -3414,6 +3429,109 @@ mod tests {
         let wire: TokenizedGenerateReqInput = decode_msgpack(&frame[1]).unwrap();
         assert_eq!(wire.routed_dp_rank, Some(1));
         assert_eq!(wire.disagg_prefill_dp_rank, Some(1));
+    }
+
+    #[tokio::test]
+    async fn managed_generate_forwards_trace_headers_in_metadata_frame_and_omits_when_empty() {
+        use engine_zmq_client::{
+            codec::decode_msgpack,
+            mock_engine::{connect_to_frontend, sglang_ready_response},
+            protocol::{
+                handshake::ManagedSglangHandshake,
+                sglang::request::{RequestMeta, SglangRequestType},
+            },
+            EngineId,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+        let (handshake, input, output) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+        let mut ready = sglang_ready_response();
+        ready.sglang_managed = Some(ManagedSglangHandshake {
+            version: 1,
+            role: "prefill".into(),
+            layout: smg_grpc_client::sglang_managed::LAYOUT.into(),
+            layouts: Vec::new(),
+            envelope: Some("b64".into()),
+        });
+        let (client, engine) = tokio::join!(
+            ZmqEngineClient::connect(
+                &handshake,
+                &input,
+                &output,
+                1,
+                "model".to_string(),
+                crate::eos::EosTokenIds::default(),
+                RuntimeType::Sglang,
+                Duration::from_secs(10),
+            ),
+            connect_to_frontend(&handshake, EngineId::from_engine_index(0), ready),
+        );
+        let client = client.unwrap();
+        let mut engine = engine.unwrap();
+
+        let binding = managed::InputBinding {
+            prefill_rid: "prefill-trace".into(),
+            decode_rid: "decode-trace".into(),
+            bootstrap: Some(managed::Bootstrap {
+                host: "prefill".into(),
+                port: 8998,
+                room: 11,
+            }),
+            layout_contract: smg_grpc_client::sglang_managed::LAYOUT.into(),
+            processor_contract: "qwen3".into(),
+            model_revision: "weights".into(),
+        };
+        let ext = ManagedExternalEncode::single("http://enc:30000", 1, 0);
+        let headers = BTreeMap::from([
+            (
+                "traceparent".to_string(),
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_string(),
+            ),
+            ("tracestate".to_string(), "vendor=a".to_string()),
+        ]);
+
+        let mut req = managed_decode_request();
+        req.request_id = "prefill-trace".into();
+        req.tokenized.as_mut().unwrap().original_text = "media prompt".into();
+        let _stream = client
+            .generate_sglang_managed_with_trace(
+                req.clone(),
+                &binding,
+                Some(&ext),
+                None,
+                Some(headers.clone()),
+            )
+            .await
+            .unwrap();
+        let frame = engine.recv_request().await.unwrap();
+        assert_eq!(frame[0], SglangRequestType::Add.to_frame());
+        assert_eq!(
+            frame.len(),
+            3,
+            "trace headers ride in trailing metadata frame"
+        );
+        let meta: RequestMeta = decode_msgpack(&frame[2]).unwrap();
+        assert_eq!(meta.trace_headers, Some(headers));
+
+        for (rid, trace) in [
+            ("prefill-empty-trace", Some(BTreeMap::new())),
+            ("prefill-no-trace", None),
+        ] {
+            let mut empty_req = req.clone();
+            empty_req.request_id = rid.into();
+            let _stream = client
+                .generate_sglang_managed_with_trace(empty_req, &binding, Some(&ext), None, trace)
+                .await
+                .unwrap();
+            let frame = engine.recv_request().await.unwrap();
+            assert_eq!(frame[0], SglangRequestType::Add.to_frame());
+            assert_eq!(
+                frame.len(),
+                2,
+                "absent or empty trace headers must omit metadata frame"
+            );
+        }
     }
 
     #[test]

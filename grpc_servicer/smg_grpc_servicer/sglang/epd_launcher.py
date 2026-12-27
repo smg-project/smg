@@ -386,6 +386,47 @@ async def wait_encoder_shutdown(server, stopped):
             pass
 
 
+def _init_encoder_tracing(args=None) -> bool:
+    """Initialize SGLang's tracer in the managed encoder process when --enable-trace is on."""
+    requested = bool(getattr(args, "enable_trace", False))
+    try:
+        from sglang.srt.runtime_context import get_observability
+    except ImportError as exc:
+        if requested:
+            logger.warning("Encoder request tracing unavailable in this SGLang: %s", exc)
+        return False
+    try:
+        observability = get_observability()
+    except (RuntimeError, ValueError) as exc:
+        if requested:
+            logger.warning("Encoder request tracing not started: %s", exc)
+        return False
+    if not getattr(observability, "enable_trace", False):
+        return False
+    try:
+        from sglang.srt.observability.trace import (
+            get_global_tracing_enabled,
+            process_tracing_init,
+            trace_set_thread_info,
+        )
+    except ImportError as exc:
+        logger.warning("Encoder request tracing unavailable in this SGLang: %s", exc)
+        return False
+    if get_global_tracing_enabled():
+        return True
+    try:
+        process_tracing_init(
+            observability.otlp_traces_endpoint,
+            observability.otlp_service_name,
+            trace_modules=observability.trace_modules,
+        )
+    except RuntimeError as exc:
+        logger.warning("Encoder request tracing not started: %s", exc)
+        return False
+    trace_set_thread_info("Encoder")
+    return True
+
+
 async def serve(config, args):
     """Rust owns the E gRPC control plane; Python runs TP/GPU work and the P->E HTTP facade."""
     from smg.smg_rs import ManagedEncoderServer
@@ -404,6 +445,8 @@ async def serve(config, args):
     previous = {}
     loop = asyncio.get_running_loop()
     try:
+        if _init_encoder_tracing(args):
+            logger.info("Encoder request tracing enabled: encoder spans join the Router's trace")
         if not hasattr(backend.encoder.preprocessor, "max_artifact_bytes"):
             raise RuntimeError("native rank zero did not install the managed Rust bridge")
 

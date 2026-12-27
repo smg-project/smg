@@ -1671,6 +1671,394 @@ fn encoder_rank_record_stamps_single_rank_mask() {
     server.stop(Duration::from_secs(2)).unwrap();
 }
 
+#[tokio::test]
+async fn encoder_service_forwards_trace_headers_across_paths_and_drops_oversized() {
+    use smg_grpc_client::sglang_encoder_proto::sglang_encoder_client::SglangEncoderClient;
+
+    const TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    let expected_json = json!({
+        "traceparent": TRACEPARENT,
+        "tracestate": "vendor=a",
+    });
+
+    // 1. gRPC EncoderService::encode -> ZMQ execute command carries extracted trace_headers,
+    //    omits them when absent, and drops oversized trace metadata without failing the RPC.
+    let dir = tempfile::tempdir().unwrap();
+    let commands = format!("ipc://{}/commands.sock", dir.path().display());
+    let events = format!("ipc://{}/events.sock", dir.path().display());
+    let cfg = EncoderConfig {
+        control_listen: "127.0.0.1:0".into(),
+        native_commands: commands.clone(),
+        native_events: events.clone(),
+        max_control_bytes: 1024,
+        ..test_config()
+    };
+    let server = EncoderServer::start(
+        cfg,
+        counting_compact_processor(Arc::new(AtomicUsize::new(0))),
+    )
+    .unwrap();
+    let mut pull = PullSocket::new();
+    pull.connect(&commands).await.unwrap();
+    let mut push = PushSocket::new();
+    push.connect(&events).await.unwrap();
+    push.send(ZmqMessage::from(Bytes::from(
+        serde_json::to_vec(&json!({"ready": true})).unwrap(),
+    )))
+    .await
+    .unwrap();
+    let ready_deadline = Instant::now() + Duration::from_secs(2);
+    while !server.runtime.ready() {
+        assert!(
+            Instant::now() < ready_deadline,
+            "encoder did not become ready"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let client = SglangEncoderClient::new(
+        crate::testing::grpc_channel(server.thread.address().to_string()).await,
+    );
+
+    // Cold traced request
+    let mut req = Request::new(encode_request("grpc-traced"));
+    req.set_timeout(Duration::from_secs(5));
+    req.metadata_mut()
+        .insert("traceparent", TRACEPARENT.parse().unwrap());
+    req.metadata_mut()
+        .insert("tracestate", "vendor=a".parse().unwrap());
+    let rpc = tokio::spawn({
+        let mut c = client.clone();
+        async move { c.encode(req).await }
+    });
+    let cmd = recv_cmd(&mut pull).await;
+    assert_eq!(cmd["rid"], "grpc-traced");
+    assert_eq!(cmd["trace_headers"], expected_json);
+    push.send(ZmqMessage::from(Bytes::from(
+        serde_json::to_vec(&json!({
+            "sequence": cmd["sequence"],
+            "result": {"released": true}
+        }))
+        .unwrap(),
+    )))
+    .await
+    .unwrap();
+    rpc.await.unwrap().unwrap();
+
+    // Plain request without trace metadata omits `trace_headers`
+    let mut plain_req = Request::new(encode_request("grpc-plain"));
+    plain_req.set_timeout(Duration::from_secs(5));
+    let plain_rpc = tokio::spawn({
+        let mut c = client.clone();
+        async move { c.encode(plain_req).await }
+    });
+    let plain_cmd = recv_cmd(&mut pull).await;
+    assert_eq!(plain_cmd["rid"], "grpc-plain");
+    assert!(plain_cmd.get("trace_headers").is_none());
+    push.send(ZmqMessage::from(Bytes::from(
+        serde_json::to_vec(&json!({
+            "sequence": plain_cmd["sequence"],
+            "result": {"released": true}
+        }))
+        .unwrap(),
+    )))
+    .await
+    .unwrap();
+    plain_rpc.await.unwrap().unwrap();
+
+    // Oversized tracestate exceeding max_control_bytes trims tracestate first so traceparent survives
+    let huge_state = format!("vendor={}", "x".repeat(900));
+    let mut huge_req = Request::new(encode_request("grpc-huge-trace"));
+    huge_req.set_timeout(Duration::from_secs(5));
+    huge_req
+        .metadata_mut()
+        .insert("traceparent", TRACEPARENT.parse().unwrap());
+    huge_req
+        .metadata_mut()
+        .insert("tracestate", huge_state.parse().unwrap());
+    let huge_rpc = tokio::spawn({
+        let mut c = client.clone();
+        async move { c.encode(huge_req).await }
+    });
+    let huge_cmd = recv_cmd(&mut pull).await;
+    assert_eq!(huge_cmd["rid"], "grpc-huge-trace");
+    assert_eq!(
+        huge_cmd["trace_headers"],
+        json!({ "traceparent": TRACEPARENT }),
+        "oversized tracestate must be trimmed first while preserving traceparent"
+    );
+    push.send(ZmqMessage::from(Bytes::from(
+        serde_json::to_vec(&json!({
+            "sequence": huge_cmd["sequence"],
+            "result": {"released": true}
+        }))
+        .unwrap(),
+    )))
+    .await
+    .unwrap();
+    huge_rpc.await.unwrap().unwrap();
+    server.stop(Duration::from_secs(2)).unwrap();
+
+    // 2. Tight queued control budget accounts for retained trace_headers and trims/drops
+    //    without rejecting valid requests; when command budget cannot fit traceparent,
+    //    trace_headers is dropped completely without failing the RPC.
+    let sample_req = encode_request("budget-probe");
+    let req_bytes = sample_req.encoded_len();
+    let traceparent_bytes = "traceparent".len() + TRACEPARENT.len();
+
+    let mut tight_cfg = test_config();
+    tight_cfg.max_control_bytes = 4096;
+    tight_cfg.execution_capacity = 1;
+    tight_cfg.max_active = 2;
+    // Allow an active request plus a queued request + traceparent, but not + tracestate.
+    tight_cfg.max_queued_control_bytes = req_bytes + traceparent_bytes + 8;
+    let mut tight_h = EncoderHarness::start_with_config(
+        tight_cfg,
+        true,
+        CANCEL_RECEIPT_GRACE,
+        Some(counting_compact_processor(Arc::new(AtomicUsize::new(0)))),
+    )
+    .await;
+    tight_h.mark_ready().await;
+
+    // Hold the lone execution slot so the second request waits queued after admission.
+    let blocker_req = encode_request("budget-blocker");
+    let blocker_task = tokio::spawn({
+        let rt = tight_h.runtime.clone();
+        async move { rt.encode(blocker_req, Duration::from_secs(5)).await }
+    });
+    let blocker_cmd = recv_cmd(tight_h.pull.as_mut().unwrap()).await;
+    // Blocker has finished preprocessing and released its queued control bytes.
+    assert_eq!(
+        tight_h.runtime.owners.lock().unwrap().queued_control_bytes,
+        0
+    );
+
+    let trim_headers = BTreeMap::from([
+        ("traceparent".to_string(), TRACEPARENT.to_string()),
+        (
+            "tracestate".to_string(),
+            "vendor=oversized-for-queue".to_string(),
+        ),
+    ]);
+    let trim_req = encode_request("budget-probe");
+    let trim_task = tokio::spawn({
+        let rt = tight_h.runtime.clone();
+        async move {
+            rt.encode_with_trace(trim_req, Duration::from_secs(5), Some(trim_headers))
+                .await
+        }
+    });
+    let wait_deadline = Instant::now() + Duration::from_secs(2);
+    while tight_h.runtime.loads() != (1, 1) {
+        assert!(
+            Instant::now() < wait_deadline,
+            "second request did not enter queued state"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        tight_h.runtime.owners.lock().unwrap().queued_control_bytes,
+        req_bytes + traceparent_bytes,
+        "admitted queued request must charge retained traceparent bytes while waiting"
+    );
+
+    tight_h
+        .send_reply(json!({"sequence": blocker_cmd["sequence"], "result": {"released": true}}))
+        .await;
+    blocker_task.await.unwrap().unwrap();
+
+    let trim_cmd = recv_cmd(tight_h.pull.as_mut().unwrap()).await;
+    assert_eq!(
+        trim_cmd["trace_headers"],
+        json!({ "traceparent": TRACEPARENT }),
+        "admission must trim tracestate when queued control headroom fits only traceparent"
+    );
+    tight_h
+        .send_reply(json!({"sequence": trim_cmd["sequence"], "result": {"released": true}}))
+        .await;
+    trim_task.await.unwrap().unwrap();
+    assert_eq!(
+        tight_h.runtime.owners.lock().unwrap().queued_control_bytes,
+        0,
+        "retained trace_headers bytes must be reclaimed after completion"
+    );
+
+    // Zero headroom above the request body drops trace_headers at admission rather than rejecting.
+    let mut zero_headroom_cfg = test_config();
+    zero_headroom_cfg.max_control_bytes = 4096;
+    zero_headroom_cfg.max_queued_control_bytes = req_bytes;
+    let mut zero_h = EncoderHarness::start_with_config(
+        zero_headroom_cfg,
+        true,
+        CANCEL_RECEIPT_GRACE,
+        Some(counting_compact_processor(Arc::new(AtomicUsize::new(0)))),
+    )
+    .await;
+    zero_h.mark_ready().await;
+
+    let drop_headers = BTreeMap::from([("traceparent".to_string(), TRACEPARENT.to_string())]);
+    let drop_req = encode_request("budget-probe");
+    let drop_task = tokio::spawn({
+        let rt = zero_h.runtime.clone();
+        async move {
+            rt.encode_with_trace(drop_req, Duration::from_secs(5), Some(drop_headers))
+                .await
+        }
+    });
+    let drop_cmd = recv_cmd(zero_h.pull.as_mut().unwrap()).await;
+    assert!(
+        drop_cmd.get("trace_headers").is_none(),
+        "zero queue headroom must drop trace_headers at admission without rejecting the request"
+    );
+    zero_h
+        .send_reply(json!({"sequence": drop_cmd["sequence"], "result": {"released": true}}))
+        .await;
+    drop_task.await.unwrap().unwrap();
+    assert_eq!(
+        zero_h.runtime.owners.lock().unwrap().queued_control_bytes,
+        0
+    );
+
+    // Ample queue headroom with a tight command budget keeps trace_headers through admit(),
+    // then exercises send_and_await_execute's full-drop fallback when even traceparent cannot fit.
+    let mut untraced_cmd = plain_cmd.clone();
+    untraced_cmd.as_object_mut().unwrap().remove("sequence");
+    let untraced_cmd_len = serde_json::to_vec(&untraced_cmd).unwrap().len();
+    let mut tight_cmd_cfg = test_config();
+    tight_cmd_cfg.max_control_bytes = untraced_cmd_len + 32 + 24;
+    tight_cmd_cfg.max_queued_control_bytes = 8192;
+    let mut tight_cmd_h = EncoderHarness::start_with_config(
+        tight_cmd_cfg.clone(),
+        true,
+        CANCEL_RECEIPT_GRACE,
+        Some(counting_compact_processor(Arc::new(AtomicUsize::new(0)))),
+    )
+    .await;
+    tight_cmd_h.mark_ready().await;
+
+    let cmd_drop_headers = BTreeMap::from([
+        ("traceparent".to_string(), TRACEPARENT.to_string()),
+        ("tracestate".to_string(), "vendor=a".to_string()),
+    ]);
+    assert!(
+        trace_headers_retained_bytes(&cmd_drop_headers) <= tight_cmd_cfg.max_control_bytes,
+        "trace_headers must fit admission budget so send_and_await_execute performs the full drop"
+    );
+    let cmd_drop_req = encode_request("cmd-budget");
+    let cmd_drop_task = tokio::spawn({
+        let rt = tight_cmd_h.runtime.clone();
+        async move {
+            rt.encode_with_trace(cmd_drop_req, Duration::from_secs(5), Some(cmd_drop_headers))
+                .await
+        }
+    });
+    let cmd_drop_cmd = recv_cmd(tight_cmd_h.pull.as_mut().unwrap()).await;
+    assert_eq!(cmd_drop_cmd["rid"], "cmd-budget");
+    assert!(
+        cmd_drop_cmd.get("trace_headers").is_none(),
+        "send_and_await_execute must drop trace_headers completely when even traceparent overflows max_control_bytes"
+    );
+    tight_cmd_h
+        .send_reply(json!({"sequence": cmd_drop_cmd["sequence"], "result": {"released": true}}))
+        .await;
+    cmd_drop_task.await.unwrap().unwrap();
+    assert_eq!(
+        tight_cmd_h
+            .runtime
+            .owners
+            .lock()
+            .unwrap()
+            .queued_control_bytes,
+        0
+    );
+
+    // 3. All-hit, partial-hit, and race-eviction fallback preserve trace_headers.
+    let mut cfg = test_config();
+    cfg.max_control_bytes = 4096;
+    let mut h = EncoderHarness::start_with_config(
+        cfg,
+        true,
+        CANCEL_RECEIPT_GRACE,
+        Some(counting_compact_processor(Arc::new(AtomicUsize::new(0)))),
+    )
+    .await;
+    h.mark_ready().await;
+
+    let headers = BTreeMap::from([
+        ("traceparent".to_string(), TRACEPARENT.to_string()),
+        ("tracestate".to_string(), "vendor=a".to_string()),
+    ]);
+    let img_a = "data:image/png;base64,AA==";
+    let img_b = "data:image/png;base64,BB==";
+
+    // Seed cache entry for img_a
+    let mut seed_req = encode_request("seed-trace");
+    seed_req.mm_items = vec![img_a.into()];
+    let seed = tokio::spawn({
+        let rt = h.runtime.clone();
+        let headers = headers.clone();
+        async move {
+            rt.encode_with_trace(seed_req, Duration::from_secs(5), Some(headers))
+                .await
+        }
+    });
+    let seed_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    let key_a = seed_cmd["artifact_v2"]["batches"][0]["item_hashes"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    h.send_reply(json!({
+        "sequence": seed_cmd["sequence"],
+        "result": {"released": true, "cache_resident": [key_a]}
+    }))
+    .await;
+    seed.await.unwrap().unwrap();
+
+    // All-hit carries trace_headers
+    let mut hit_req = encode_request("hit-trace");
+    hit_req.mm_items = vec![img_a.into()];
+    let hit = tokio::spawn({
+        let rt = h.runtime.clone();
+        let headers = headers.clone();
+        async move {
+            rt.encode_with_trace(hit_req, Duration::from_secs(5), Some(headers))
+                .await
+        }
+    });
+    let hit_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(hit_cmd["artifact_v2"]["kind"], "cache_hit");
+    assert_eq!(hit_cmd["trace_headers"], expected_json);
+    h.send_reply(json!({"sequence": hit_cmd["sequence"], "result": {"released": true}}))
+        .await;
+    hit.await.unwrap().unwrap();
+
+    // Partial-hit carries trace_headers, and race-eviction fallback to cold compact preserves them
+    let mut partial_req = encode_request("partial-trace");
+    partial_req.mm_items = vec![img_a.into(), img_b.into()];
+    let partial = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move {
+            rt.encode_with_trace(partial_req, Duration::from_secs(5), Some(headers))
+                .await
+        }
+    });
+    let partial_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(partial_cmd["artifact_v2"]["kind"], "partial_cache_hit");
+    assert_eq!(partial_cmd["trace_headers"], expected_json);
+    h.send_reply(json!({
+        "sequence": partial_cmd["sequence"],
+        "result": {"released": true, "cache_miss": true}
+    }))
+    .await;
+    let fallback_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(fallback_cmd["artifact_v2"]["kind"], "compact");
+    assert_eq!(fallback_cmd["trace_headers"], expected_json);
+    h.send_reply(json!({"sequence": fallback_cmd["sequence"], "result": {"released": true}}))
+        .await;
+    partial.await.unwrap().unwrap();
+}
+
 #[test]
 fn compact_artifact_serializes_video_timestamps_and_omits_when_absent() {
     let with_timestamps = NativeBatchMeta {

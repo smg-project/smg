@@ -1211,7 +1211,9 @@ pub(super) fn launch_encode_dispatch(
         .into_iter()
         .zip(counts)
         .map(|(job, count)| {
-            AbortOnDropHandle::new(tokio::spawn(async move { job.dispatch(count).await }))
+            AbortOnDropHandle::new(tokio::spawn(
+                async move { job.dispatch(count).await }.in_current_span(),
+            ))
         })
         .collect();
 
@@ -1232,7 +1234,7 @@ pub(super) fn launch_encode_dispatch(
         }
     });
     let (failed_tx, failed_rx) = watch::channel(None);
-    tokio::spawn(supervise_encode_sends(outcomes, failed_tx));
+    tokio::spawn(supervise_encode_sends(outcomes, failed_tx).in_current_span());
     Some(EncodeWatch::new(failed_rx, encoders))
 }
 
@@ -1247,13 +1249,16 @@ fn launch_prepared_encode(
     send: impl Future<Output = Result<(), EncodeDispatchFailure>> + Send + 'static,
 ) -> EncodeWatch {
     let (failed, watch) = watch::channel(None);
-    tokio::spawn(async move {
-        tokio::select! {
-            biased;
-            () = failed.closed() => {},
-            () = supervise_encode_sends(Box::pin(futures::stream::once(send)), failed.clone()) => {},
+    tokio::spawn(
+        async move {
+            tokio::select! {
+                biased;
+                () = failed.closed() => {},
+                () = supervise_encode_sends(Box::pin(futures::stream::once(send)), failed.clone()) => {},
+            }
         }
-    });
+        .in_current_span(),
+    );
     EncodeWatch::new(watch, encoders)
 }
 
@@ -5017,6 +5022,127 @@ pub(crate) mod tests {
             !polled.load(Ordering::SeqCst),
             "biased select must drop send without polling when the watch is already closed"
         );
+    }
+
+    #[tokio::test]
+    async fn prepared_encode_preserves_request_span_for_trace_injection() {
+        use smg_grpc_client::{
+            sglang_encoder_proto::{
+                self as sglang_encoder,
+                sglang_encoder_server::{SglangEncoder, SglangEncoderServer},
+            },
+            SglangSchedulerClient, TraceInjector,
+        };
+        use smg_worker::worker::EngineDial;
+
+        use crate::{
+            observability::logging::test_support::TestSubscriber,
+            routers::grpc::test_engine::serve_on_loopback,
+        };
+
+        const TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+
+        struct TraceCaptureEncoder {
+            seen: parking_lot::Mutex<Option<oneshot::Sender<Option<String>>>>,
+        }
+
+        #[tonic::async_trait]
+        impl SglangEncoder for TraceCaptureEncoder {
+            async fn encode(
+                &self,
+                request: tonic::Request<sglang_encoder::EncodeRequest>,
+            ) -> Result<tonic::Response<sglang_encoder::EncodeResponse>, tonic::Status>
+            {
+                let traceparent = request
+                    .metadata()
+                    .get("traceparent")
+                    .and_then(|value| value.to_str().ok())
+                    .map(ToOwned::to_owned);
+                if let Some(tx) = self.seen.lock().take() {
+                    let _ = tx.send(traceparent);
+                }
+                Ok(tonic::Response::new(
+                    sglang_encoder::EncodeResponse::default(),
+                ))
+            }
+
+            async fn send(
+                &self,
+                _request: tonic::Request<sglang_encoder::SendRequest>,
+            ) -> Result<tonic::Response<sglang_encoder::SendResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused in unit test"))
+            }
+
+            async fn scheduler_receive_url(
+                &self,
+                _request: tonic::Request<sglang_encoder::SchedulerReceiveUrlRequest>,
+            ) -> Result<tonic::Response<sglang_encoder::SchedulerReceiveUrlResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused in unit test"))
+            }
+        }
+
+        struct SpanReadingTraceInjector {
+            expected_span: tracing::span::Id,
+        }
+
+        impl TraceInjector for SpanReadingTraceInjector {
+            fn inject(
+                &self,
+                metadata: &mut tonic::metadata::MetadataMap,
+            ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+                if tracing::Span::current().id() == Some(self.expected_span.clone()) {
+                    metadata.insert("traceparent", TRACEPARENT.parse()?);
+                }
+                Ok(())
+            }
+        }
+
+        let _subscriber = TestSubscriber::install(tracing_subscriber::registry());
+        let span = tracing::info_span!("grpc_execute");
+        let expected_span = span.id().expect("registry assigns span id");
+
+        let (seen_tx, seen_rx) = oneshot::channel();
+        let router = tonic::transport::Server::builder().add_service(SglangEncoderServer::new(
+            TraceCaptureEncoder {
+                seen: parking_lot::Mutex::new(Some(seen_tx)),
+            },
+        ));
+        let (addr, server) = serve_on_loopback(router).await;
+        let client = SglangSchedulerClient::connect_with(
+            &format!("grpc://{addr}"),
+            Arc::new(SpanReadingTraceInjector { expected_span }),
+            &EngineDial::default(),
+        )
+        .await
+        .expect("connect mock encoder");
+
+        let _watch = span.in_scope(|| {
+            launch_prepared_encode(Arc::from([]), async move {
+                client
+                    .encode_native(
+                        sglang_encoder::EncodeRequest {
+                            req_id: "span-propagated".to_string(),
+                            mm_items: vec!["https://example.test/image.png".to_string()],
+                            num_parts: 1,
+                            part_idx: 0,
+                            modality: "image".to_string(),
+                            prefill_host: "127.0.0.1".to_string(),
+                            ..Default::default()
+                        },
+                        Duration::from_secs(5),
+                    )
+                    .await
+                    .map_err(|status| EncodeDispatchFailure::Status(Box::new(status)))
+            })
+        });
+
+        let observed = tokio::time::timeout(Duration::from_secs(2), seen_rx)
+            .await
+            .expect("encode RPC reached mock server")
+            .expect("captured traceparent");
+        assert_eq!(observed.as_deref(), Some(TRACEPARENT));
+        server.abort();
     }
 
     #[test]
