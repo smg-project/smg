@@ -1304,17 +1304,20 @@ fn render_prepared<S: PromptSink>(
 }
 
 /// Charges user-turn overhead per message plus thinking-prefix bounds to cover
-/// plain chat and thinking history without role scans; tool schemas and blocks
-/// grow on demand.
+/// plain chat and thinking history without role scans, and the header of an opening
+/// assistant message and the closing one; tool schemas and blocks grow on demand.
 fn base_span_capacity(
     messages: &[Value],
     thinking_mode: ThinkingMode,
     params: EncodeParams,
     prefix_reserve: usize,
+    closing_header: bool,
 ) -> (usize, usize) {
     const WRAP: usize = marks::START.len_utf8() + marks::END.len_utf8();
     const TURN_CONTROLS: usize = 3;
-    const TURN_BYTES: usize = USER.len() + ASSISTANT.len() - 2 * WRAP + THINKING_END_TOKEN.len();
+    const HEADER_CONTROLS: usize = 2;
+    const HEADER_BYTES: usize = ASSISTANT.len() - WRAP + THINKING_END_TOKEN.len();
+    const TURN_BYTES: usize = USER.len() - WRAP + HEADER_BYTES;
     const SYSTEM_BYTES: usize = SYSTEM.len() - WRAP;
     let effort_prefix =
         usize::from(!messages.is_empty() && thinking_mode == ThinkingMode::Thinking);
@@ -1323,12 +1326,18 @@ fn base_span_capacity(
             .saturating_add(TURN_BYTES)
     });
     let add_bos = usize::from(params.add_default_bos_token);
+    let opens_on_assistant = messages
+        .first()
+        .is_some_and(|m| text(m, "role") == "assistant");
+    let headers = usize::from(opens_on_assistant) + usize::from(closing_header);
     let bytes = prefix_reserve
         .saturating_add(add_bos * BOS_TOKEN.len())
+        .saturating_add(headers * HEADER_BYTES)
         .saturating_add(effort_prefix * (SYSTEM_BYTES + REASONING_EFFORT_TEMPLATE.len()))
         .saturating_add(content_bytes);
     let controls = add_bos
         .saturating_add(effort_prefix)
+        .saturating_add(headers * HEADER_CONTROLS)
         .saturating_add(messages.len().saturating_mul(TURN_CONTROLS));
     (bytes, controls)
 }
@@ -1423,6 +1432,7 @@ pub(crate) fn render_v41_with_prepared(
         thinking_mode,
         params,
         prefix_reserve,
+        prepared.closing_header,
     );
     let mut spans = SpanPrompt::with_capacity(bytes, controls);
     render_prepared(prepared, prepared_tools, thinking_mode, params, &mut spans)?;
@@ -1930,10 +1940,10 @@ pub(crate) mod tests {
             "prefix push grew capacity"
         );
         assert_eq!(
-            base_span_capacity(&msgs, ThinkingMode::Chat, p_def, usize::MAX - 1).0,
+            base_span_capacity(&msgs, ThinkingMode::Chat, p_def, usize::MAX - 1, false).0,
             usize::MAX
         );
-        let (think_b, think_c) = base_span_capacity(&msgs, ThinkingMode::Thinking, p_def, 0);
+        let (think_b, think_c) = base_span_capacity(&msgs, ThinkingMode::Thinking, p_def, 0, false);
         let expected_think_b = BOS_TOKEN.len()
             + marks::unmark(SYSTEM).len()
             + REASONING_EFFORT_TEMPLATE.len()

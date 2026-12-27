@@ -103,6 +103,32 @@ fn deepseek_v41_chat_direct_spans_and_prefix_take_two_allocations() {
             wo_calls, 2,
             "borrowed V4.1 wo_eos continuation allocated {wo_calls} (expected 2 without cloning messages)"
         );
+        // The headers beyond a user turn's own: the closing one after a final
+        // assistant message, and an opening assistant message's.
+        let opening_msgs: Vec<_> = cont_msgs.iter().rev().cloned().collect();
+        for (shape, messages) in [("closed", &cont_msgs), ("opening", &opening_msgs)] {
+            for thinking in [false, true] {
+                let headed = || ChatTemplateParams {
+                    add_generation_prompt: true,
+                    thinking: Some(thinking),
+                    ..ChatTemplateParams::default()
+                };
+                let _ = tok
+                    .apply_chat_template_with_encoding(messages, headed(), None)
+                    .expect("warm headed");
+                let (out, headed_calls) = allocations_during(|| {
+                    tok.apply_chat_template_with_encoding(messages, headed(), None)
+                        .expect("headed")
+                });
+                assert!(out.generation_prompt);
+                assert_eq!(out.text.matches("<\u{ff5c}Assistant\u{ff5c}>").count(), 2);
+                assert_eq!(
+                    headed_calls, 2,
+                    "V4.1 {shape} assistant message, thinking {thinking}: allocated {headed_calls} \
+                     (expected 2)"
+                );
+            }
+        }
 
         let thinking_default = || ChatTemplateParams {
             add_generation_prompt: true,
