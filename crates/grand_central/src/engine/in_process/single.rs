@@ -1028,6 +1028,10 @@ fn looked_up<A: overlap::Again>(
         },
         room,
     );
+    let column_filter = (
+        overlap::Eligible::from_places(cx.places, records),
+        cx.hard_excluded.map(|hard| (hard, records.fixed())),
+    );
     let decision = overlap::decide_hashed_lent::<A>(
         &own.affinity,
         members.affinity().of_rows(rows, spec),
@@ -1036,6 +1040,7 @@ fn looked_up<A: overlap::Again>(
         records.ids(),
         facts,
         cx.places,
+        column_filter,
         |page| maker.token_key(page),
         || maker.text_key(),
         |target, _| maker.sends_to(target),

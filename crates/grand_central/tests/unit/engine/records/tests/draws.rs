@@ -2100,20 +2100,30 @@ fn power_of_two_hard_exclusion_exhaustion_reads_sole_survivor_once() {
         );
     }
 
-    // Even when a scoped plugin forces refreshing excluded rows, the survivor is not reread.
+    // A drawable power-of-two primary with a scoped shadow enters fallback refreshing excluded rows
+    // for the shadow scope without rereading the sole survivor.
+    use crate::stages::pickers::Best;
     let scoped = Engine::new(
-        vec![Profile {
-            name: "p".to_owned(),
-            filters: vec![Box::new(NoopScope)],
-            scorers: Vec::new(),
-            picker: Box::new(PowerOfTwo),
-        }],
+        vec![
+            Profile {
+                name: "p".to_owned(),
+                filters: Vec::new(),
+                scorers: Vec::new(),
+                picker: Box::new(PowerOfTwo),
+            },
+            Profile {
+                name: "shadow".to_owned(),
+                filters: vec![Box::new(NoopScope)],
+                scorers: Vec::new(),
+                picker: Box::new(Best),
+            },
+        ],
         vec![Binding {
             model: "*".into(),
             plan: Plan::Single,
             profile: 0,
             decode_profile: None,
-            shadow: None,
+            shadow: Some(1),
             decode_shadow: None,
             sessions: None,
         }],
@@ -2124,114 +2134,151 @@ fn power_of_two_hard_exclusion_exhaustion_reads_sole_survivor_once() {
     let mut facts = single();
     facts.seed = 0;
     facts.now_micros = scoped_live.now_micros();
+    assert!(
+        scoped.reads_for(facts.model, facts.phase).1,
+        "scoped shadow must mark the primary model scoped"
+    );
     let unsaid = pool.facts(&scoped_live, false);
-    if let Some(drawn) = scoped.drawn_for(&facts, &unsaid, pool.len()) {
-        let reads = Cell::new(0_usize);
-        let mut write = |fixed: &Candidate, row: &mut Candidate| {
-            reads.set(reads.get() + 1);
-            *row = *fixed;
-            scoped_live.write::<false>(&workers[fixed.position as usize], row);
-        };
-        let mut rows = vec![Candidate::default(); pool.len()];
-        let picked = scoped.decide_drawn::<false>(
-            drawn,
-            &facts,
-            &unsaid,
-            pool.fixed(),
-            &mut rows,
-            &mut write,
-            &cx,
-            &mut Scratch::default(),
-        );
-        assert_eq!(
-            picked
-                .pick()
-                .expect("a pick")
-                .targets
-                .first()
-                .expect("t")
-                .position,
-            15
-        );
-        assert_eq!(reads.get(), 16, "each worker written at most once");
-    }
+    let drawn = scoped
+        .drawn_for(&facts, &unsaid, pool.len())
+        .expect("power-of-two primary draws with a scoped shadow");
+    let reads = Cell::new(0_usize);
+    let mut write = |fixed: &Candidate, row: &mut Candidate| {
+        reads.set(reads.get() + 1);
+        *row = *fixed;
+        scoped_live.write::<false>(&workers[fixed.position as usize], row);
+    };
+    let mut rows = vec![Candidate::default(); pool.len()];
+    let picked = scoped.decide_drawn::<false>(
+        drawn,
+        &facts,
+        &unsaid,
+        pool.fixed(),
+        &mut rows,
+        &mut write,
+        &cx,
+        &mut Scratch::default(),
+    );
+    assert_eq!(
+        picked
+            .pick()
+            .expect("a pick")
+            .targets
+            .first()
+            .expect("t")
+            .position,
+        15
+    );
+    assert_eq!(reads.get(), 16, "each worker written at most once");
 }
 
 #[test]
-fn round_robin_hard_exclusion_at_attempt_zero_preserves_pool_turn() {
-    use crate::engine::view::HardExclusions;
+fn round_robin_hard_exclusion_preserves_pool_turn_and_bounds_reads() {
+    use crate::engine::{decision::MAX_TARGETS, view::HardExclusions};
 
-    for size in [4, 16, 64] {
-        for by_engine in [false, true] {
-            let (spec, clock) = (applied("round_robin"), DecisionClock::new());
-            let workers = fleet(size);
-            let pool = PoolRecords::new(&workers, &spec, &clock);
-            let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
-            let engine_id = [pool.fixed()[0].engine];
-            let hard = if by_engine {
-                HardExclusions {
-                    places: &[],
-                    engines: &engine_id,
-                }
-            } else {
-                HardExclusions {
-                    places: &[0],
-                    engines: &[],
-                }
-            };
-            let excl_cx = Constraints {
-                hard_excluded: Some(&hard),
-                ..Constraints::default()
-            };
-            let mut firsts = Vec::with_capacity(size);
-            let mut retries = Vec::with_capacity(size);
-            for i in 0..size {
-                let mut plain = single();
-                plain.attempt = 0;
-                plain.now_micros = live.now_micros();
-                let pick = decide(
-                    spec.engine(),
-                    &pool,
-                    &workers,
-                    &live,
-                    &mut plain,
-                    &Constraints::default(),
-                );
-                firsts.push(
-                    pick.pick()
-                        .expect("a pick")
-                        .targets
-                        .first()
-                        .expect("t")
-                        .position as usize,
-                );
+    for canary in [false, true] {
+        for size in [4, DRAW_FROM, 64] {
+            for by_engine in [false, true] {
+                for attempt in [0, 1] {
+                    let spec = if canary {
+                        let doc = PolicySpec::preset("round_robin").expect("a built-in preset");
+                        let own = doc
+                            .profiles
+                            .get("round_robin")
+                            .expect("preset profile")
+                            .clone();
+                        applied_of(with_second(doc, own, Some(100)))
+                    } else {
+                        applied("round_robin")
+                    };
+                    let clock = DecisionClock::new();
+                    let workers = fleet(size);
+                    let pool = PoolRecords::new(&workers, &spec, &clock);
+                    let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
+                    let engine_id = [pool.fixed()[0].engine];
+                    let hard = if by_engine {
+                        HardExclusions {
+                            places: &[],
+                            engines: &engine_id,
+                        }
+                    } else {
+                        HardExclusions {
+                            places: &[0],
+                            engines: &[],
+                        }
+                    };
+                    let excl_cx = Constraints {
+                        hard_excluded: Some(&hard),
+                        ..Constraints::default()
+                    };
+                    let run = |facts: &mut RequestFacts<'_>, cx: &Constraints<'_>| {
+                        if canary {
+                            decide_by_canary(spec.engine(), &pool, &workers, &live, facts, cx)
+                        } else {
+                            decide(spec.engine(), &pool, &workers, &live, facts, cx)
+                        }
+                    };
+                    let iters = size - 1;
+                    let mut firsts = Vec::with_capacity(iters);
+                    let mut counts = vec![0_usize; size];
+                    for i in 0..iters {
+                        let mut plain = single();
+                        plain.attempt = 0;
+                        plain.seed = i as u64 + 1;
+                        plain.now_micros = live.now_micros();
+                        let pick = run(&mut plain, &Constraints::default());
+                        firsts.push(
+                            pick.pick()
+                                .expect("a pick")
+                                .targets
+                                .first()
+                                .expect("t")
+                                .position as usize,
+                        );
 
-                let mut retry = single();
-                retry.attempt = 0;
-                retry.now_micros = live.now_micros();
-                let rpick = decide(spec.engine(), &pool, &workers, &live, &mut retry, &excl_cx);
-                let pos = rpick
-                    .pick()
-                    .expect("a pick")
-                    .targets
-                    .first()
-                    .expect("t")
-                    .position as usize;
-                assert_ne!(pos, 0, "size={size} by_engine={by_engine} iter={i}");
-                retries.push(pos);
-            }
-            for w in firsts.windows(2) {
-                assert_eq!(
-                    w[1],
-                    (w[0] + 1) % size,
-                    "size={size} by_engine={by_engine}: hard-excluded attempt-0 moved pool turn"
-                );
-            }
-            for w in retries.windows(2) {
-                assert_ne!(
-                    w[0], w[1],
-                    "size={size} by_engine={by_engine}: retries must rotate among survivors"
-                );
+                        let mut retry = single();
+                        retry.attempt = attempt;
+                        retry.seed = i as u64 + 1;
+                        retry.now_micros = live.now_micros();
+                        RECORDS_WRITTEN.with(|w| w.set(0));
+                        let rpick = run(&mut retry, &excl_cx);
+                        let written = RECORDS_WRITTEN.with(Cell::get);
+                        let label = format!(
+                            "canary={canary} size={size} by_engine={by_engine} attempt={attempt} iter={i}"
+                        );
+                        if size >= DRAW_FROM {
+                            assert!(
+                                rpick.trace().drew_first(),
+                                "{label}: must stay on draw path"
+                            );
+                            assert!(
+                                written as usize <= MAX_TARGETS,
+                                "{label}: read {written} workers, expected <= {MAX_TARGETS}"
+                            );
+                        }
+                        let pos = rpick
+                            .pick()
+                            .expect("a pick")
+                            .targets
+                            .first()
+                            .expect("t")
+                            .position as usize;
+                        assert_ne!(pos, 0, "{label}: excluded worker 0 picked");
+                        counts[pos] += 1;
+                    }
+                    for w in firsts.windows(2) {
+                        assert_eq!(
+                            w[1],
+                            (w[0] + 1) % size,
+                            "canary={canary} size={size} by_engine={by_engine} attempt={attempt}: retry moved pool turn"
+                        );
+                    }
+                    assert_eq!(counts[0], 0);
+                    assert!(
+                        counts[1..].iter().all(|&c| c == 1),
+                        "canary={canary} size={size} by_engine={by_engine} attempt={attempt}: retries must rotate evenly: {counts:?}"
+                    );
+                }
             }
         }
     }

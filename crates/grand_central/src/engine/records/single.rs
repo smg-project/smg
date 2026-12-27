@@ -463,25 +463,21 @@ fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
         } else {
             engine.drawn_for(facts, &unsaid, pool.len())
         };
-        let can_draw = |drawn: Drawn| {
-            cx.places.is_none() && !(cx.has_hard_exclusions() && engine.drawn_takes_turns(drawn))
-        };
         if AGAIN
-            && !drawn.is_some_and(|drawn| !drawn.claims() && can_draw(drawn))
+            && !(cx.places.is_none() && drawn.is_some_and(|drawn| !drawn.claims()))
             && facts.named.is_some_and(|named| named.asks_again())
         {
             scratch.forget_draw();
             return Decision::again();
         }
         if let Some(drawn) = drawn.filter(|drawn| !drawn.claims()) {
-            // Skip drawing for stated places or hard-excluded turn-taking pickers so the shared
-            // pool cursor stays untouched; other hard exclusions filter per probe.
-            if can_draw(drawn) {
+            // A request held to places is asked no draw; hard exclusions are enforced per probe.
+            if cx.places.is_none() {
                 return pool.draw::<AGAIN>(
                     engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,
                 );
             }
-            if cx.places.is_some() && engine.folds(drawn) {
+            if engine.folds(drawn) {
                 return pool.held::<ASKED>(engine, workers, live, facts, cx, buffers);
             }
         } else if !cx.is_restricted() {
@@ -546,7 +542,9 @@ fn by_canary_as<const VETOED: bool>(
         let (rows, scratch) = buffers.ready::<false>(live);
         if !VETOED && pool.len() >= DRAW_FROM {
             let unsaid = pool.facts(live, false);
-            if let Some((drawn, unnamed)) = engine.drawn_for_canary(facts, &unsaid, pool.len()) {
+            if let Some((drawn, unnamed)) =
+                engine.drawn_for_canary_with(facts, &unsaid, pool.len(), cx.has_hard_exclusions())
+            {
                 let stripped;
                 let facts = if unnamed {
                     stripped = RequestFacts {
@@ -558,9 +556,7 @@ fn by_canary_as<const VETOED: bool>(
                     facts
                 };
                 if !drawn.claims() {
-                    if cx.places.is_none()
-                        && !(cx.has_hard_exclusions() && engine.drawn_takes_turns(drawn))
-                    {
+                    if cx.places.is_none() {
                         let (rows, written, mark, scratch) = buffers.stamped(pool.len());
                         let singly = Singly::new(pool, workers, live);
                         let singly_ref = &singly;

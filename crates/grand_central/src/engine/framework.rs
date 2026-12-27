@@ -33,8 +33,8 @@ use crate::{
         masks::AscendingMask,
         sticky_sessions::{self, Claim, SessionPins, SessionRule, SessionTable, SessionVerdict},
         view::{
-            mean_in_flight, AffinityRows, Candidate, Constraints, Phase, PoolFacts, RequestFacts,
-            Session, WorkerId,
+            mean_in_flight, AffinityRows, Candidate, Constraints, HardExclusions, ModelFingerprint,
+            Phase, PoolFacts, RequestFacts, Session, WorkerId,
         },
         warm_up::WarmUpRule,
     },
@@ -4467,6 +4467,88 @@ fn run_drawn_written_four_alike(
 
 /// The seed's stream is continued, never restarted: a pass that read the refused draws' values
 /// again would skew the picker's law.
+/// Domain-separated turn key for hard-excluded turn-taking pickers so retries never consume
+/// [`RoundRobin`]'s shared pool turn or collide with its survivor-set keys.
+fn hard_retry_turn_key(
+    facts: &RequestFacts<'_>,
+    pool: &PoolFacts<'_>,
+    rows: usize,
+    hard: &HardExclusions<'_>,
+) -> u64 {
+    use std::hash::Hasher;
+
+    use rustc_hash::FxHasher;
+
+    let mut key = FxHasher::default();
+    key.write_u64(0x6861_7264_7265_7472);
+    if facts.model_fingerprint == ModelFingerprint::NONE {
+        key.write(facts.model.as_bytes());
+    } else {
+        key.write_u64(facts.model_fingerprint.get());
+    }
+    key.write_u8(facts.phase as u8);
+    key.write_u64(pool.membership_epoch);
+    key.write_u64(pool.reach);
+    key.write_usize(rows);
+    key.write_usize(hard.places.len());
+    for &place in hard.places {
+        key.write_u32(place);
+    }
+    key.write_usize(hard.engines.len());
+    for &engine in hard.engines {
+        key.write_u32(engine);
+    }
+    key.finish()
+}
+
+/// Bounded draw for hard-excluded turn-taking pickers, advancing an isolated retry rotation and
+/// skipping excluded slots before probing live worker state.
+fn draw_turns_hard(
+    picker: &dyn Picker,
+    facts: &RequestFacts<'_>,
+    pool: &PoolFacts<'_>,
+    candidates: &[Candidate],
+    hard: &HardExclusions<'_>,
+    keep: &mut dyn FnMut(&Candidate) -> bool,
+    kept: &mut Vec<u32>,
+) -> bool {
+    let rows = candidates.len();
+    if rows == 0 || !facts.tried.is_empty() {
+        return false;
+    }
+    let retry_key = hard_retry_turn_key(facts, pool, rows, hard);
+    let probes = (DRAW_BOUND as usize).min(rows.saturating_sub(1));
+    let mut pick = None;
+    for _ in 0..=probes {
+        let at = picker.pick_among(retry_key, rows);
+        let row = &candidates[at];
+        if hard.admits(row.position, row.engine) {
+            pick = Some(at);
+            break;
+        }
+    }
+    let Some(pick) = pick else {
+        return false;
+    };
+    if !keep(&candidates[pick]) {
+        return false;
+    }
+    kept.push(pick as u32);
+    let mut refused = 0;
+    for step in 1..rows {
+        if kept.len() == MAX_TARGETS || refused == DRAW_BOUND {
+            break;
+        }
+        let row = (pick + step) % rows;
+        if keep(&candidates[row]) {
+            kept.push(row as u32);
+        } else {
+            refused += 1;
+        }
+    }
+    true
+}
+
 #[inline(never)]
 fn run_drawn(
     engine: &Engine,
@@ -4486,12 +4568,21 @@ fn run_drawn(
     buf.reserve_empty(candidates.len());
     buf.reserve_exclusions(rows, facts.tried, cx.excluded);
     let mut draw = Draw::new(facts.seed);
-    let mut draw_by = |ask: &mut dyn FnMut(&Candidate) -> bool| {
-        buf.draw_first(&*profile.picker, facts, pool, candidates, ask, &mut draw)
+    let mut draw_by = |ask: &mut dyn FnMut(&Candidate) -> bool| match cx.hard_excluded {
+        Some(hard) if profile.picker.takes_turns() => draw_turns_hard(
+            &*profile.picker,
+            facts,
+            pool,
+            candidates,
+            hard,
+            ask,
+            &mut buf.kept,
+        ),
+        _ => buf.draw_first(&*profile.picker, facts, pool, candidates, ask, &mut draw),
     };
     let hard = cx.has_hard_exclusions();
     let drew = match rows {
-        _ if cx.places.is_some() || (hard && profile.picker.takes_turns()) => false,
+        _ if cx.places.is_some() => false,
         Some(tests) if tests.masked(cx) || hard => draw_by(&mut |c| {
             cx.admits_place(c.position, c.engine)
                 && tests.keeps(facts, c, cx)
@@ -4664,12 +4755,6 @@ impl Engine {
     #[inline(always)]
     pub(crate) fn turns_a_set(&self) -> bool {
         self.turns_a_set
-    }
-
-    #[cfg(feature = "in-process")]
-    #[inline]
-    pub(crate) fn drawn_takes_turns(&self, drawn: Drawn) -> bool {
-        self.takes_turns.get(usize::from(drawn.index)) == Some(&true)
     }
 }
 
@@ -5032,8 +5117,6 @@ fn run_drawn_written<const AGAIN: bool, const IMPLICIT_HEALTHY: bool>(
     let drew = if let Some(left) = left {
         draw = Draw::new(left.state);
         left.drew
-    } else if hard && engine.takes_turns[at] {
-        false
     } else {
         let (written, kept) = (&mut buf.before_soft, &mut buf.kept);
         let picker = &*profile.picker;
@@ -5124,7 +5207,12 @@ fn run_drawn_written<const AGAIN: bool, const IMPLICIT_HEALTHY: bool>(
                         false
                     }
                 };
-                picker.draw_first(facts, pool, fixed, &mut ask, kept, &mut draw)
+                match cx.hard_excluded {
+                    Some(hard) if engine.takes_turns[at] => {
+                        draw_turns_hard(picker, facts, pool, fixed, hard, &mut ask, kept)
+                    }
+                    _ => picker.draw_first(facts, pool, fixed, &mut ask, kept, &mut draw),
+                }
             }
         }
     };
@@ -9761,6 +9849,7 @@ impl Engine {
         pool: &PoolFacts<'_>,
         rows: usize,
         unnamed: bool,
+        hard: bool,
     ) -> bool {
         let at = usize::from(index);
         if rows < self.written_from.get(at).copied().unwrap_or(usize::MAX) {
@@ -9769,7 +9858,7 @@ impl Engine {
         let marks = self.marks[at];
         if !marks.asks_nothing_first()
             || (marks.first() & (Marks::ENGINES | Marks::OWNS) != 0 && !pool.engines.is_empty())
-            || ((facts.attempt != 0 || !facts.tried.is_empty())
+            || (((facts.attempt != 0 && !hard) || !facts.tried.is_empty())
                 && (marks.turns() || self.set_turns[at]))
         {
             return false;
@@ -9805,8 +9894,8 @@ impl Engine {
         let b = &entry.binding;
         if (b.sessions.is_some() && !facts.session_key.is_none())
             || matches!((b.plan, facts.phase), (Plan::Epd { .. }, Phase::Encode))
-            || !self.profile_draws(live_index, facts, pool, rows, false)
-            || !self.profile_draws(shadow_index, facts, pool, rows, unnamed)
+            || !self.profile_draws(live_index, facts, pool, rows, false, false)
+            || !self.profile_draws(shadow_index, facts, pool, rows, unnamed, false)
         {
             return None;
         }

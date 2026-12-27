@@ -314,7 +314,14 @@ fn a_sides_column_tracks_deepest_overlap_within_eligible_places() {
         |bed: &Bed, list: &Asked<'_>, facts: &RequestFacts<'_>, eligible: Eligible<'_>, rows| {
             bed.pool.with_table(list, |table| {
                 let (mut buffers, mut col) = (Buffers::new(), Column::default());
-                table.fill(facts, None, (true, eligible), &mut buffers, &mut col, rows);
+                table.fill(
+                    facts,
+                    None,
+                    (true, eligible, None),
+                    &mut buffers,
+                    &mut col,
+                    rows,
+                );
                 (col.deepest(), held(col.rows()))
             })
         };

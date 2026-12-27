@@ -1004,6 +1004,7 @@ fn a_lent_trees_walk_writes_its_decision_into_the_room_it_is_lent() {
             &bed.ids,
             &mut { *facts },
             None,
+            (Eligible::All, None),
             |_| key,
             || None,
             |_, _| true,
@@ -1498,7 +1499,56 @@ fn deepest_ignores_hard_excluded_holders_in_named_and_column_feeds() {
             assert_eq!(deepest(col, places, excl, 512).blocks, 64);
             assert_eq!(deepest(tree, places, excl, 512), Overlap::NONE);
         }
+
+        // `Column::note` filters while populating, ignoring zero and excluded entries.
+        let mut noted = Column::default();
+        noted.note(0, 256, None, excl);
+        noted.note(1, 0, None, excl);
+        noted.note(1, 64, None, excl);
+        noted.note(2, 32, None, excl);
+        assert_eq!(noted.deepest(), 64);
+        let mask = [0b01_u64];
+        let mut masked = Column::default();
+        masked.note(0, 256, Some(&mask), excl);
+        masked.note(1, 64, Some(&mask), excl);
+        assert_eq!(masked.deepest(), 0);
+
+        // `with_column_deepest` serves the precomputed value without reading `column` or `fixed`.
+        let from_noted = with_column_deepest(&column, noted.deepest(), || {
+            deepest(col, None, Some((&hard, &[])), 512)
+        });
+        assert_eq!(from_noted.blocks, 64);
     }
+
+    // Direct `Feed::Column` skips `fixed` lookups for zero-overlap rows.
+    let mut sparse = vec![AffinityFacts::default(); 512];
+    sparse[0].overlap_blocks = 256;
+    sparse[1].overlap_blocks = 64;
+    let hard = HardExclusions {
+        places: &[],
+        engines: &[10],
+    };
+    assert_eq!(
+        deepest(
+            Feed::Column(&sparse),
+            None,
+            Some((&hard, fixed.as_slice())),
+            512
+        )
+        .blocks,
+        64
+    );
+    // Unsorted `places` slice still yields the deepest admitted entry without binary-searching it.
+    assert_eq!(
+        deepest(
+            Feed::Column(&sparse),
+            Some(&[1, 0]),
+            Some((&hard, fixed.as_slice())),
+            512
+        )
+        .blocks,
+        64
+    );
 }
 
 impl Affinity {
