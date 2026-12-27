@@ -1177,16 +1177,92 @@ async def test_fused_lifecycle_gc_metrics_error_and_stage_rollback(monkeypatch, 
                     rcpt_after["released"] is False
                     and tok_after in epd_encoder._PINNED_UNCONFIRMED_COPY_REFS
                 )
+
+                # Fallback helper itself latches _smg_unconfirmed_all if comparison/lookup fails.
+                class _BadEqTuple(tuple):
+                    def __ne__(self, _other):
+                        raise MemoryError("fallback compare OOM")
+
+                enc_9d_err = SimpleNamespace(
+                    _smg_unconfirmed_fallback_rids=_BadEqTuple(("prev",)),
+                    _smg_unconfirmed_all=False,
+                )
+                epd_encoder._record_unconfirmed_fallback(enc_9d_err, ("next",))
+                assert enc_9d_err._smg_unconfirmed_all is True
+
+                # Pin-list OOM across two batch rollbacks with working set bookkeeping must NOT
+                # consume the fallback slot or latch _smg_unconfirmed_all for unrelated requests.
+                enc_pin2, st_pin2 = _make_encoder(monkeypatch, device_type="cuda", pool_bytes=2048)
+                pinned_slabs_pin2 = len(epd_encoder._PINNED_FAILED_SLABS)
+                try:
+                    for b_idx, b_rids in enumerate((("p2-a0", "p2-a1"), ("p2-b0", "p2-b1"))):
+                        m_a = _make_tensor(0x61 + b_idx * 2, 2, 4, dev, rec=rec)
+                        m_b = _make_tensor(0x62 + b_idx * 2, 2, 4, dev, rec=rec)
+                        ctx_p2, reqs_p2 = _make_fused_ctx(
+                            [
+                                f"p2a{b_idx}".encode().ljust(32, b"0"),
+                                f"p2b{b_idx}".encode().ljust(32, b"1"),
+                            ],
+                            [2, 2],
+                            [1, 1],
+                            b_rids,
+                            miss_map={0: m_a, 1: m_b},
+                            device=dev,
+                            rec=rec,
+                        )
+                        mode["fail_event_sync"] = True
+                        batch_p2 = await epd_encoder.cached_compute_direct_embedding(
+                            _fallback, enc_pin2, ctx_p2, keep_on_gpu=True
+                        )
+                        mp.setattr(
+                            epd_encoder,
+                            "_pin_unconfirmed_copy_refs",
+                            lambda *_a, **_kw: (_ for _ in ()).throw(MemoryError("pin-only OOM")),
+                        )
+                        with _isolate_epd_logger():
+                            caplog.clear()
+                            with pytest.raises(
+                                RuntimeError, match="injected event.synchronize failure"
+                            ):
+                                enc_pin2._stage_embeddings(
+                                    ctx_p2, reqs_p2, batch_p2, keep_on_gpu=True
+                                )
+                            caplog.clear()
+                        mode.clear()
+                    mp.setattr(epd_encoder, "_pin_unconfirmed_copy_refs", orig_pin_fn)
+                    assert enc_pin2._smg_unconfirmed_rids == {"p2-a0", "p2-a1", "p2-b0", "p2-b1"}
+                    assert enc_pin2._smg_unconfirmed_fallback_rids is None
+                    assert enc_pin2._smg_unconfirmed_all is False
+                    owner_p2 = epd_encoder.NativeEncoder(
+                        {}, SimpleNamespace(encoder=enc_pin2, scheduler=SimpleNamespace())
+                    )
+                    unrel_entry = SimpleNamespace(
+                        rid="p2-unrelated",
+                        active=0,
+                        shm_name=None,
+                        sends={},
+                        staging_memory=object(),
+                        closing=SimpleNamespace(cancel=lambda: None),
+                    )
+                    owner_p2.entries["p2-unrelated"] = unrel_entry
+                    rcpt_unrel = await owner_p2._finish(unrel_entry, None)
+                    assert rcpt_unrel["released"] is True
+                finally:
+                    mode.clear()
+                    mp.setattr(epd_encoder, "_pin_unconfirmed_copy_refs", orig_pin_fn)
+                    del epd_encoder._PINNED_FAILED_SLABS[pinned_slabs_pin2:]
+                    st_pin2.pool.close()
         finally:
             del epd_encoder._PINNED_UNCONFIRMED_COPY_REFS[pinned_9d:]
 
-        # 9e. Install-time attribute OOM never leaves a registered Mooncake slab leaked.
+        # 9e. Install-time attribute/dict/rollback OOM never leaves a registered slab leaked.
         for fail_attr in (
             "_smg_quarantine_head",
             "_smg_unconfirmed_rids",
             "_smg_unconfirmed_all",
             "_smg_unconfirmed_fallback_rids",
             "_smg_fused_prestaging_enabled",
+            "__dict__",
             "_smg_mooncake_staging_pool",
             "_stage_embeddings",
         ):
@@ -1215,6 +1291,11 @@ async def test_fused_lifecycle_gc_metrics_error_and_stage_rollback(monkeypatch, 
                     object.__setattr__(self, "_stage_embedding_batch", lambda *_a: None)
                     object.__setattr__(self, "_stage_embeddings", orig_stage_9e)
 
+                def __getattribute__(self, name):
+                    if name == "__dict__" and fail_attr == "__dict__":
+                        raise MemoryError("injected __dict__ OOM")
+                    return object.__getattribute__(self, name)
+
                 def __setattr__(self, name, value):
                     if name == fail_attr:
                         raise MemoryError(f"injected {fail_attr} OOM")
@@ -1223,11 +1304,21 @@ async def test_fused_lifecycle_gc_metrics_error_and_stage_rollback(monkeypatch, 
             enc_9e = _FailInstallEncoder()
             monkeypatch.setattr(epd_encoder, "_mooncake_staging_pool_bytes", lambda _d, **_k: 256)
             monkeypatch.setattr(epd_encoder, "_resolve_encoder_device", lambda _e: dev)
-            with pytest.raises(MemoryError, match=f"injected {fail_attr} OOM"):
-                epd_encoder._install_mooncake_staging_pool(enc_9e)
+            with monkeypatch.context() as mp_9e:
+                if fail_attr == "_smg_mooncake_staging_pool":
+                    mp_9e.setattr(
+                        epd_encoder,
+                        "range",
+                        lambda *_a: (_ for _ in ()).throw(MemoryError("range OOM")),
+                        raising=False,
+                    )
+                with pytest.raises(MemoryError, match=f"injected {fail_attr} OOM"):
+                    epd_encoder._install_mooncake_staging_pool(enc_9e)
             assert reg_9e == {}, f"slab registration leaked after {fail_attr} OOM"
-            if fail_attr.startswith("_smg_") and fail_attr != "_smg_mooncake_staging_pool":
-                assert reg_calls_9e == [], f"{fail_attr} must reserve before pool construction"
+            if fail_attr == "__dict__" or (
+                fail_attr.startswith("_smg_") and fail_attr != "_smg_mooncake_staging_pool"
+            ):
+                assert reg_calls_9e == [], f"{fail_attr} must run before pool construction"
             assert enc_9e._stage_embeddings is orig_stage_9e
 
         # 10. Failure storing _smg_staging_event or _smg_pool_lease never recycles an incomplete

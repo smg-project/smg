@@ -101,40 +101,53 @@ def _encoder_trace_span(rid, modality, trace_headers):
             del exc_info, span_cm
 
 
+_UNCONFIRMED_RID_TYPES = (str, tuple)
+
+
 def _record_unconfirmed_fallback(encoder, rids):
     """Record affected request IDs without allocation when set bookkeeping fails."""
     if not rids:
         return
     try:
         cur = getattr(encoder, "_smg_unconfirmed_fallback_rids", None)
-        if cur is None and isinstance(rids, (str, tuple)):
+        if cur is None and isinstance(rids, _UNCONFIRMED_RID_TYPES):
             encoder._smg_unconfirmed_fallback_rids = rids
-        elif cur != rids:
+        elif cur is not rids and cur != rids:
             encoder._smg_unconfirmed_all = True
     except Exception:
-        pass
+        try:
+            encoder._smg_unconfirmed_all = True
+        except Exception:
+            pass
+
+
+def _mark_unconfirmed_rids(encoder, rids):
+    """Record affected request IDs, using zero-alloc fallback if set updates fail."""
+    if encoder is None or not rids:
+        return None
+    try:
+        unconfirmed_rids = getattr(encoder, "_smg_unconfirmed_rids", None)
+        if not isinstance(unconfirmed_rids, set):
+            unconfirmed_rids = set()
+            encoder._smg_unconfirmed_rids = unconfirmed_rids
+        for rid in rids:
+            if isinstance(rid, str) and rid:
+                unconfirmed_rids.add(rid)
+        return None
+    except BaseException as err:
+        _record_unconfirmed_fallback(encoder, rids)
+        return err
 
 
 def _pin_unconfirmed_copy_refs(refs, *, encoder=None, batch_rids=(), reason="device sync failure"):
     """Retain buffers/reservations whose device copy or MR release could not be confirmed."""
-    pin_err = id_err = None
+    pin_err = None
     try:
         with _PINNED_UNCONFIRMED_COPY_REFS_LOCK:
             _PINNED_UNCONFIRMED_COPY_REFS.append(refs)
     except BaseException as err:
         pin_err = err
-    if encoder is not None and batch_rids:
-        try:
-            unconfirmed_rids = getattr(encoder, "_smg_unconfirmed_rids", None)
-            if not isinstance(unconfirmed_rids, set):
-                unconfirmed_rids = set()
-                encoder._smg_unconfirmed_rids = unconfirmed_rids
-            for rid in batch_rids:
-                if isinstance(rid, str) and rid:
-                    unconfirmed_rids.add(rid)
-        except BaseException as err:
-            id_err = err
-            _record_unconfirmed_fallback(encoder, batch_rids)
+    id_err = _mark_unconfirmed_rids(encoder, batch_rids)
     if pin_err is not None:
         raise pin_err
     if id_err is not None:
@@ -3216,16 +3229,8 @@ def _install_mooncake_staging_pool(encoder):
         encoder._smg_unconfirmed_rids = set()
     if not hasattr(encoder, "_smg_fused_prestaging_enabled"):
         encoder._smg_fused_prestaging_enabled = False
-    try:
-        pool = MooncakeStagingPool(device=device, size_bytes=pool_bytes, engine=engine)
-    except Exception:
-        logger.warning(
-            "Failed to initialize Mooncake encoder staging pool (%d MiB); "
-            "falling back to per-request MR registration",
-            pool_bytes // (1024 * 1024),
-            exc_info=True,
-        )
-        return None
+    enc_dict = getattr(encoder, "__dict__", None)
+    pool = None
 
     import torch
 
@@ -3516,12 +3521,10 @@ def _install_mooncake_staging_pool(encoder):
                     idx -= 1
                 if pinned_slots:
                     slab = getattr(pool, "_buffer", None)
+                    _mark_unconfirmed_rids(encoder, batch.rids)
                     try:
-                        _pin_unconfirmed_copy_refs(
-                            (batch.slots, slab), encoder=encoder, batch_rids=batch.rids
-                        )
+                        _pin_unconfirmed_copy_refs((batch.slots, slab))
                     except Exception:
-                        _record_unconfirmed_fallback(encoder, batch.rids)
                         quarantine_chain[n_reqs] = batch.slots
                         if slab is not None:
                             quarantine_chain[-2] = slab
@@ -3606,38 +3609,52 @@ def _install_mooncake_staging_pool(encoder):
                 finally:
                     _discard_batch_prestaged(ctx, args, kwargs)
 
-    enc_dict = getattr(encoder, "__dict__", None)
-    prior = ()
+    pool_sentinel = object()
+    updates = [
+        ("_register_shared_mr", register_shared_mr),
+        ("_deregister_shared_mr", deregister_shared_mr),
+        ("_smg_mooncake_staging_pool", pool_sentinel),
+        ("_smg_fused_prestaging_enabled", fused_prestaging_enabled),
+    ]
+    if stage_embedding_batch is not None:
+        updates.insert(0, ("_stage_embedding_batch", stage_embedding_batch))
+    if stage_embeddings is not None:
+        updates.insert(0, ("_stage_embeddings", stage_embeddings))
+    prior = [
+        (attr, enc_dict is not None and attr in enc_dict, getattr(encoder, attr, None))
+        for attr, _ in updates
+    ]
+    n_updates = len(updates)
+    try:
+        pool = MooncakeStagingPool(device=device, size_bytes=pool_bytes, engine=engine)
+    except Exception:
+        logger.warning(
+            "Failed to initialize Mooncake encoder staging pool (%d MiB); "
+            "falling back to per-request MR registration",
+            pool_bytes // (1024 * 1024),
+            exc_info=True,
+        )
+        return None
     applied = 0
     try:
-        updates = [
-            ("_register_shared_mr", register_shared_mr),
-            ("_deregister_shared_mr", deregister_shared_mr),
-            ("_smg_mooncake_staging_pool", pool),
-            ("_smg_fused_prestaging_enabled", fused_prestaging_enabled),
-        ]
-        if stage_embedding_batch is not None:
-            updates.insert(0, ("_stage_embedding_batch", stage_embedding_batch))
-        if stage_embeddings is not None:
-            updates.insert(0, ("_stage_embeddings", stage_embeddings))
-        prior = [
-            (attr, enc_dict is not None and attr in enc_dict, getattr(encoder, attr, None))
-            for attr, _ in updates
-        ]
-        for attr, val in updates:
-            setattr(encoder, attr, val)
+        while applied < n_updates:
+            attr, val = updates[applied]
+            setattr(encoder, attr, pool if val is pool_sentinel else val)
             applied += 1
     except BaseException:
-        for idx in range(applied - 1, -1, -1):
-            attr, had_local, old_val = prior[idx]
-            try:
-                if had_local:
-                    setattr(encoder, attr, old_val)
-                elif enc_dict is not None and attr in enc_dict:
-                    delattr(encoder, attr)
-            except Exception:
-                pass
-        pool.close()
+        try:
+            while applied > 0:
+                applied -= 1
+                attr, had_local, old_val = prior[applied]
+                try:
+                    if had_local:
+                        setattr(encoder, attr, old_val)
+                    elif enc_dict is not None and attr in enc_dict:
+                        delattr(encoder, attr)
+                except Exception:
+                    pass
+        finally:
+            pool.close()
         raise
     return pool
 
