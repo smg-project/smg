@@ -256,12 +256,13 @@ mod tests {
 
     #[test]
     fn starts_that_do_not_split_the_rows_are_an_error() {
-        // The last message keeps the three rows and has no output to give them to.
+        // The last two, a batch and a wave-complete message, have three rows and no output.
         let no_outputs = format!("9a0090{}", &INLINE[84..]).replace("93000202", "90");
+        let wave_complete = no_outputs.replace("91a57265712d31c0", "c001");
         let messages = ["920002", "93010202", "93000201", "93000204"]
             .map(|starts| INLINE.replace("93000202", starts))
             .into_iter()
-            .chain([no_outputs]);
+            .chain([no_outputs, wave_complete]);
         for message in messages {
             assert_ne!(message, INLINE);
             let error = decode_packed_engine_core_outputs(&frames(&message)).unwrap_err();
