@@ -653,7 +653,7 @@ fn count_key_source(read: KeyRead) {
 enum RealtimeAsk {
     None,
     HttpRelay,
-    NativeGrpc { dp_rank: Option<u16> },
+    NativeGrpc,
 }
 
 #[inline(always)]
@@ -836,7 +836,7 @@ fn with_single_request<R>(
     match realtime {
         RealtimeAsk::None => {}
         RealtimeAsk::HttpRelay => request.demands.realtime = true,
-        RealtimeAsk::NativeGrpc { .. } => request.demands.native_realtime = true,
+        RealtimeAsk::NativeGrpc => request.demands.native_realtime = true,
     }
     request.ring = ring;
     request.refusal_amount_kept = Some(&lacking);
@@ -1097,6 +1097,7 @@ impl OwnPlacer {
         clippy::too_many_arguments,
         reason = "the placement's own arguments, behind the placer"
     )]
+    /// Apply a controller answer without running any local fallback when given up.
     pub(crate) fn select_single_uncounted_saying(
         self,
         registry: &WorkerRegistry,
@@ -1105,24 +1106,57 @@ impl OwnPlacer {
         pool: RoutingPool,
         inputs: PlacementInputs<'_>,
         stated: impl FnOnce() -> Stated,
-        answer: Option<AskedSingle<'_>>,
-    ) -> Option<(Result<Placed, SingleMiss>, Option<GivenUp>)> {
+        answer: AskedSingle<'_>,
+    ) -> Option<Result<Result<Placed, SingleMiss>, GivenUp>> {
         let engine = self.0?;
         let snapshot = registry.get_routing_snapshot(model_id);
         let stated = stated();
-        let ring = ModelRing::of(engine, policies, model_id, &snapshot, &[Phase::Single]);
-        Some(placed_by_engine_saying::<false>(
+        let asked_had = answer.1;
+        let held = *answer.0;
+        let wait = ask_wait(Some(&held));
+        let evidence = Some(AskEvidence::of(&held, asked_had));
+        let outcome = with_single_request(
             engine,
-            policies,
             model_id,
             &snapshot,
             pool,
-            ring.lent(),
+            None,
             None,
             &inputs,
             stated,
-            answer,
-        ))
+            RealtimeAsk::None,
+            |request| {
+                request.issued_session = None;
+                let request = &*request;
+                let seen = cache_trace::observe(snapshot.pool(pool));
+                let given_up = std::cell::Cell::new(None);
+                let result = consenting(engine, || {
+                    let (answer, gone) = held.place_saying_without_fallback(request);
+                    given_up.set(gone);
+                    answer
+                });
+                if let Some(gone) = given_up.get() {
+                    return Err(gone);
+                }
+                Ok(placed_of::<false>(policies, model_id, seen, result, |miss| {
+                    let empty = drawn_list(&snapshot, pool, None).is_empty();
+                    let details = keep_miss(
+                        request,
+                        inputs.hold,
+                        engine,
+                        miss,
+                        (wait, asked_had || !empty),
+                    );
+                    let lost = empty
+                        && matches!(miss, Unplaced::Shed { reason: r, .. } if *r == ShedReason::NoEndpoints)
+                        && lost_pool_after_wait(inputs.hold, evidence, controller_session(policies));
+                    SingleMiss::from_held_call(miss, details, lost)
+                })
+                .inspect(|_| count_fallback(request.lifted_veto())))
+            },
+            |outcome, issued| outcome.map(|res| res.map(|placed| placed.issuing(issued))),
+        );
+        Some(outcome)
     }
 
     /// File an unanswered remote ask into `inputs.hold` without executing any local fallback.
@@ -1326,7 +1360,6 @@ impl Asking {
         registry: &WorkerRegistry,
         model_id: &str,
         pool: RoutingPool,
-        dp_rank: Option<u16>,
         inputs: &PlacementInputs<'_>,
         stated: Stated,
     ) -> Ask<'_> {
@@ -1339,7 +1372,7 @@ impl Asking {
             None,
             inputs,
             stated,
-            RealtimeAsk::NativeGrpc { dp_rank },
+            RealtimeAsk::NativeGrpc,
         )
     }
 
@@ -1422,16 +1455,12 @@ fn single_ask<'k>(
     // model's first requests are lent: the ask reads places and no worker.
     let ring: Option<&dyn LentRing> = if keyed { Some(&Unfilled) } else { None };
     let since = Instant::now();
-    let dp_rank = match realtime {
-        RealtimeAsk::NativeGrpc { dp_rank } => dp_rank,
-        RealtimeAsk::None | RealtimeAsk::HttpRelay => None,
-    };
     let asks = |request: &mut PlaceRequest<'_>| {
         if request.asked_again {
             request.attempt = request.attempt.max(1);
         }
         apply_demands(request, asking.demands);
-        engine.place_asked_with_dp_rank(
+        engine.place_asked_with_cancel(
             &under.link,
             &under.objects,
             request,
@@ -1440,7 +1469,6 @@ fn single_ask<'k>(
             Some((since, |start| {
                 Metrics::record_controller_ask("single", false, start.elapsed());
             })),
-            dp_rank,
         )
     };
     let ask_inputs = PlacementInputs {

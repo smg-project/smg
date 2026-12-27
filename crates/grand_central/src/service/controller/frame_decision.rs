@@ -5,7 +5,6 @@ pub(super) mod filing;
 
 use std::{
     cell::Cell,
-    cmp::Ordering as CmpOrdering,
     mem,
     sync::{
         atomic::{fence, Ordering},
@@ -30,7 +29,6 @@ use crate::{
             PROFILE_OVERRIDE, TARGET_WORKER,
         },
         decision_engine::DecisionRefused,
-        demands::UnmetDemand,
         explain::shadow::Shadowed,
         framework::{EncodeItems, EncodePlaced, NumberHolds},
         in_process::{
@@ -96,7 +94,6 @@ struct PlacementBuffers {
     joins: Joins,
     placed: EncodePlaced,
     index_models: IndexModels,
-    dp_rank_places: Vec<u32>,
 }
 
 type Deciding<'w> = (Loaded<'w, 'w>, &'w AppliedSpec, Option<u32>, bool);
@@ -359,7 +356,6 @@ fn decide_at(
         places,
         joins,
         index_models,
-        dp_rank_places,
         ..
     } = placement;
     let over_none = || FrameRequest::new(frame, &read, left, WorkerLists::None);
@@ -378,94 +374,68 @@ fn decide_at(
             let asking = Asking::of(gateway, frame);
             let list = (reach, records);
             let decided = match taken_of(places, joins, leaving, list, asking, vetoes) {
-                Taken::Held(mut held) => {
-                    let narrowed_empty = if let Some(rank) = frame.dp_rank() {
-                        let ranked = objects.native_realtime_rank_places(generation, role, rank);
-                        let next = match held.places {
-                            None => ranked,
-                            Some(existing) => {
-                                intersect_sorted_u32(existing, ranked, dp_rank_places)
-                            }
-                        };
-                        held.places = Some(next);
-                        next.is_empty()
+                Taken::Held(held) => {
+                    let list = WorkerLists::Single(lent);
+                    let maker = FrameRequest::new(frame, &read, left, list);
+                    let maker = maker.held_to(held.places, held.stalled, held.held);
+                    let ring = lent_ring(
+                        world,
+                        (frame, &read),
+                        objects,
+                        generation,
+                        spec,
+                        (phase, already_estimated.unwrap_or(0)),
+                    );
+                    let has_canary = !frame.canary_ring_places().is_empty()
+                        && spec.engine().canary_places_apart();
+                    let canary_ring =
+                        has_canary.then(|| objects.ring(generation, model) as &dyn LentRing);
+                    let maker = maker.lending(ring).lending_canary(canary_ring);
+                    let maker = if hands_reports(spec) {
+                        maker.reading(loads)
                     } else {
-                        false
+                        maker
                     };
-                    if narrowed_empty {
-                        let (seed, generation) = (frame.seed(), spec.generation());
-                        Ok((
-                            shed(
-                                ShedReason::NoEndpoints,
-                                UnmetDemand::Realtime.stage(),
-                                seed,
-                                generation,
-                            ),
-                            None,
-                        ))
-                    } else {
-                        let list = WorkerLists::Single(lent);
-                        let maker = FrameRequest::new(frame, &read, left, list);
-                        let maker = maker.held_to(held.places, held.stalled, held.held);
-                        let ring = lent_ring(
-                            world,
-                            (frame, &read),
-                            objects,
-                            generation,
-                            spec,
-                            (phase, already_estimated.unwrap_or(0)),
-                        );
-                        let has_canary = !frame.canary_ring_places().is_empty()
-                            && spec.engine().canary_places_apart();
-                        let canary_ring =
-                            has_canary.then(|| objects.ring(generation, model) as &dyn LentRing);
-                        let maker = maker.lending(ring).lending_canary(canary_ring);
-                        let maker = if hands_reports(spec) {
-                            maker.reading(loads)
-                        } else {
-                            maker
-                        };
-                        let asker = taken.asker();
-                        let front = front
-                            .for_ticket(asker.ticket, asker.gateway)
-                            .for_list_revision(list_rev);
-                        let stated = frame.named_worker();
-                        match stated.filter(|_| held_alone(spec, frame, &read, phase)) {
-                            None => {
-                                let maker = maker.naming_entry(depth, spec.block_size());
-                                if spec.engine().decides_apart() {
-                                    let asked = (frame, &read, depth);
-                                    decide_apart(
-                                        front,
-                                        members,
-                                        asked,
-                                        maker,
-                                        &asker,
-                                        now,
-                                        already_estimated,
-                                    )
-                                } else {
-                                    front.decide_without_lease_asked(&maker, &asker, now)
-                                }
+                    let asker = taken.asker();
+                    let front = front
+                        .for_ticket(asker.ticket, asker.gateway)
+                        .for_list_revision(list_rev);
+                    let stated = frame.named_worker();
+                    match stated.filter(|_| held_alone(spec, frame, &read, phase)) {
+                        None => {
+                            let maker = maker.naming_entry(depth, spec.block_size());
+                            if spec.engine().decides_apart() {
+                                let asked = (frame, &read, depth);
+                                decide_apart(
+                                    front,
+                                    members,
+                                    asked,
+                                    maker,
+                                    &asker,
+                                    now,
+                                    already_estimated,
+                                )
+                            } else {
+                                front.decide_without_lease_asked(&maker, &asker, now)
                             }
-                            Some(number) => {
-                                let named = Named {
-                                    number,
-                                    phase,
-                                    workers: &lent.workers[..],
-                                    records,
-                                    held,
-                                    read: &read,
-                                    asker,
-                                };
-                                let decided = if spec.engine().puts_out() {
-                                    decide_named_apart(front, spec, frame, maker, named, now)
-                                } else {
-                                    decide_named(front, spec, frame, maker, named, now)
-                                };
-                                count_undialed(places, own);
-                                return decided;
-                            }
+                        }
+                        Some(number) => {
+                            let named = Named {
+                                number,
+                                phase,
+                                workers: &lent.workers[..],
+                                records,
+                                held,
+                                read: &read,
+                                asker,
+                            };
+                            let decided = if spec.engine().puts_out() {
+                                decide_named_apart(front, spec, frame, maker, named, now)
+                            } else {
+                                decide_named(front, spec, frame, maker, named, now)
+                            };
+                            count_undialed(places, own);
+                            return decided;
                         }
                     }
                 }
@@ -755,25 +725,6 @@ fn taken_of<'a>(
     }
 }
 
-#[cold]
-#[inline(never)]
-fn intersect_sorted_u32<'a>(a: &[u32], b: &[u32], out: &'a mut Vec<u32>) -> &'a [u32] {
-    out.clear();
-    let (mut i, mut j) = (0, 0);
-    while i < a.len() && j < b.len() {
-        match a[i].cmp(&b[j]) {
-            CmpOrdering::Less => i += 1,
-            CmpOrdering::Greater => j += 1,
-            CmpOrdering::Equal => {
-                out.push(a[i]);
-                i += 1;
-                j += 1;
-            }
-        }
-    }
-    out.as_slice()
-}
-
 /// The order holds: the holder counts the write, the store publishes, the object ends, the count is
 /// let go; a decider loads its world, then reads in [`leaving_then_generation`]'s order.
 #[cold]
@@ -989,7 +940,6 @@ fn decide_sides(
         joins,
         placed,
         index_models,
-        dp_rank_places: _,
     } = placement;
     let over_none = || FrameRequest::new(frame, &read, left, WorkerLists::None);
     let (leaving, generation, list_rev) =

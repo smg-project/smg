@@ -519,7 +519,6 @@ fn a_requests_demands_cross_the_wire_part_by_part() {
         media_hints: true,
         media_detail: true,
         native_realtime: true,
-        dp_rank: None,
     };
     assert_eq!(read(whole), (Some(stated), whole));
     let none = Demands::default();

@@ -74,7 +74,6 @@ pub(crate) struct Checked {
     no_ticket: bool,
     named: Option<u32>,
     demands: Demands,
-    dp_rank: Option<u16>,
     body_tokens: u32,
     decode_of: u64,
     ticket: u64,
@@ -112,8 +111,8 @@ impl Checked {
             };
             Box::new(Items { stated, placed })
         });
-        let (demands, dp_rank) = match &request.demands {
-            None => (Demands::default(), None),
+        let demands = match &request.demands {
+            None => Demands::default(),
             Some(stated) => stated_demands(stated)?,
         };
         let phase = if items.is_some() {
@@ -143,7 +142,6 @@ impl Checked {
             no_ticket: !holds,
             named: request.named_worker,
             demands,
-            dp_rank,
             body_tokens: request.body_tokens,
             decode_of,
             ticket,
@@ -221,10 +219,6 @@ impl Checked {
 
     pub(crate) const fn demands(&self) -> Demands {
         self.demands
-    }
-
-    pub(crate) const fn dp_rank(&self) -> Option<u16> {
-        self.dp_rank
     }
 
     pub(crate) const fn body_tokens(&self) -> u32 {

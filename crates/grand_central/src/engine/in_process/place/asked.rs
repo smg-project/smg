@@ -166,41 +166,6 @@ impl InProcess {
         wait: Duration,
         cancelled: Option<(Instant, fn(Instant))>,
     ) -> impl Future<Output = Asked<'k, G>> + Send + use<'k, G> {
-        self.place_asked_inner(link, objects, request, profile, wait, cancelled, None)
-    }
-
-    /// Like [`Self::place_asked_with_cancel`], attaching optional `Demands.dp_rank` on the wire.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "extends place_asked_with_cancel without widening hot-path PlaceRequest or Demands"
-    )]
-    pub fn place_asked_with_dp_rank<'k, G: Generation>(
-        &'static self,
-        link: &'k Link,
-        objects: &'k Objects<G>,
-        request: &PlaceRequest<'_>,
-        profile: &[u8],
-        wait: Duration,
-        cancelled: Option<(Instant, fn(Instant))>,
-        dp_rank: Option<u16>,
-    ) -> impl Future<Output = Asked<'k, G>> + Send + use<'k, G> {
-        self.place_asked_inner(link, objects, request, profile, wait, cancelled, dp_rank)
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "shared remote ask path carrying optional wire-only dp_rank"
-    )]
-    fn place_asked_inner<'k, G: Generation>(
-        &'static self,
-        link: &'k Link,
-        objects: &'k Objects<G>,
-        request: &PlaceRequest<'_>,
-        profile: &[u8],
-        wait: Duration,
-        cancelled: Option<(Instant, fn(Instant))>,
-        dp_rank: Option<u16>,
-    ) -> impl Future<Output = Asked<'k, G>> + Send + use<'k, G> {
         let names = Names::Stated(profile);
         let mut apart = None;
         let waits = match request.ticket {
@@ -211,18 +176,14 @@ impl InProcess {
                 left.map_or(wait, |left| left.max(wait))
             }
             None if !wait.is_zero() && self.holds_own() => {
-                apart = keeping(
-                    self, link, objects, request, wait, names, cancelled, dp_rank,
-                );
+                apart = keeping(self, link, objects, request, wait, names, cancelled);
                 wait
             }
             _ => wait,
         };
         let ask = match apart {
             Some(apart) => apart.map(Ask::Apart),
-            None => {
-                frame(self, link, objects, request, waits, None, names, dp_rank).map(Ask::Frame)
-            }
+            None => frame(self, link, objects, request, waits, None, names).map(Ask::Frame),
         };
         let named = Box::<[u8]>::from(profile);
         let asks = !wait.is_zero();
@@ -259,10 +220,6 @@ impl InProcess {
 /// The frame states the band's longest wait so its ticket can take a later answer.
 #[cold]
 #[inline(never)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "forwards wire-only dp_rank to frame when keeping a first ask in a holding band"
-)]
 fn keeping<'k, G: Generation>(
     engine: &'static InProcess,
     link: &'k Link,
@@ -271,11 +228,10 @@ fn keeping<'k, G: Generation>(
     wait: Duration,
     names: Names<'_>,
     cancelled: Option<(Instant, fn(Instant))>,
-    dp_rank: Option<u16>,
 ) -> Option<Result<Apart<'k>, Option<DecisionUnavailable>>> {
     let keep = engine.asked_first_wait(request);
     let keep = keep.filter(|keep| *keep > wait)?;
-    let asked = frame(engine, link, objects, request, keep, None, names, dp_rank);
+    let asked = frame(engine, link, objects, request, keep, None, names);
     Some(asked.map(|frame| -> Apart<'k> {
         Box::pin(Wait::new(cancelled).keeping(link, frame, (wait, keep)))
     }))
@@ -380,6 +336,16 @@ fn decided_counted<'a, G: Generation>(
     }
 }
 
+#[cold]
+const fn unplaced_given_up() -> Unplaced {
+    Unplaced::Shed {
+        reason: ShedReason::NoEndpoints,
+        emptied_by: "",
+        retry_after_secs: 0,
+        side: None,
+    }
+}
+
 #[inline(always)]
 fn decided_behind<'a, G: Generation>(
     engine: &'static InProcess,
@@ -410,10 +376,6 @@ fn decided_behind<'a, G: Generation>(
 
 /// `Err(None)` means the host skipped the ask by rule, even if the link was unavailable.
 #[inline(always)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "builds a DecideRequest frame including optional wire-only dp_rank"
-)]
 fn frame<G: Generation>(
     engine: &'static InProcess,
     link: &Link,
@@ -422,7 +384,6 @@ fn frame<G: Generation>(
     wait: Duration,
     decode_of: Option<LeaseId>,
     profile: Names<'_>,
-    dp_rank: Option<u16>,
 ) -> Result<Frame, Option<DecisionUnavailable>> {
     let lists = match &request.lists {
         WorkerLists::Single(list) => [Some(*list), None, None],
@@ -541,9 +502,6 @@ fn frame<G: Generation>(
         let named = names_profile.then_some(name);
         asked.canary_ring_positions =
             canary_places(engine, &document, request, &made, &stated.facts, named);
-    }
-    if let Some(rank) = dp_rank {
-        asked.demands.get_or_insert_default().dp_rank = Some(u32::from(rank));
     }
     if let (HeldRows::Number(number), Some(demands)) = (read_by, asked.demands.as_mut()) {
         demands.runtime = number;
@@ -820,7 +778,7 @@ impl<G: Generation> Asked<'_, G> {
 
     /// Places `request` by the controller's answer, restated against the current lists.
     pub fn place<'a>(self, request: &PlaceRequest<'a>) -> Result<Placement<'a>, Unplaced> {
-        self.placed(request, &mut None)
+        self.placed::<true>(request, &mut None)
     }
 
     /// [`Self::place`], also saying why the controller's pick was given up when it was.
@@ -829,11 +787,21 @@ impl<G: Generation> Asked<'_, G> {
         request: &PlaceRequest<'a>,
     ) -> (Result<Placement<'a>, Unplaced>, Option<GivenUp>) {
         let mut gave_up = None;
-        let placed = self.placed(request, &mut gave_up);
+        let placed = self.placed::<true>(request, &mut gave_up);
         (placed, gave_up)
     }
 
-    fn placed<'a>(
+    /// Like [`Self::place_saying`], returning without running any local fallback when given up.
+    pub fn place_saying_without_fallback<'a>(
+        self,
+        request: &PlaceRequest<'a>,
+    ) -> (Result<Placement<'a>, Unplaced>, Option<GivenUp>) {
+        let mut gave_up = None;
+        let placed = self.placed::<false>(request, &mut gave_up);
+        (placed, gave_up)
+    }
+
+    fn placed<'a, const FALLBACK: bool>(
         self,
         request: &PlaceRequest<'a>,
         gave_up: &mut Option<GivenUp>,
@@ -851,6 +819,10 @@ impl<G: Generation> Asked<'_, G> {
         let (mut held, beside) = match answer {
             Ok(answered) => answered,
             Err((cause, first)) => {
+                if !FALLBACK {
+                    *gave_up = Some(GivenUp::NoTargetHeld);
+                    return Err(unplaced_given_up());
+                }
                 let engines = |stated: Ticket| tickets::engines(stated.id);
                 // The host may ask a controller without ever reading its specs.
                 engine.asks_a_controller();
@@ -901,7 +873,11 @@ impl<G: Generation> Asked<'_, G> {
         let read = held.lease().map(|leased| (leased.due, Instant::now()));
         if let Some((_, now)) = read.filter(|(due, now)| due <= now) {
             held.released(ReleaseReason::Abandoned, now);
-            let late = (true, ByHost::from(*gave_up.insert(GivenUp::PastDeadline)));
+            let why = *gave_up.insert(GivenUp::PastDeadline);
+            if !FALLBACK {
+                return Err(unplaced_given_up());
+            }
+            let late = (true, ByHost::from(why));
             return decided_behind(engine, link, objects, request, &named, counted, late);
         }
         let no_item = |taken| (taken, Encoders::default());
@@ -964,13 +940,21 @@ impl<G: Generation> Asked<'_, G> {
                 engine.asked_declined(link, request.ticket, queue);
             }
             *gave_up = picks.then_some(GivenUp::NoTargetHeld);
+            if !FALLBACK {
+                *gave_up = Some(GivenUp::NoTargetHeld);
+                return Err(unplaced_given_up());
+            }
             let unheld = (picks, ByHost::NoTargetHeld);
             return decided_behind(engine, link, objects, request, &named, counted, unheld);
         };
         held.hosted_by(engine);
         let lifted = held.decision().trace().lifted;
         let Some(mut placement) = Placement::linked(held, index, worker, decode) else {
-            let unheld = (true, ByHost::from(*gave_up.insert(GivenUp::NoTargetHeld)));
+            let why = *gave_up.insert(GivenUp::NoTargetHeld);
+            if !FALLBACK {
+                return Err(unplaced_given_up());
+            }
+            let unheld = (true, ByHost::from(why));
             return decided_behind(engine, link, objects, request, &named, counted, unheld);
         };
         request.note_lifted(lifted);
@@ -1071,17 +1055,7 @@ impl<'k, G: Generation> DecodeAsked<'k, G> {
             Err(refused) => return Self::refused(objects, Some(refused)),
         };
         let names = Names::Kept(named);
-        let ask = frame(
-            engine,
-            &link,
-            objects,
-            request,
-            wait,
-            Some(lease),
-            names,
-            None,
-        )
-        .ok();
+        let ask = frame(engine, &link, objects, request, wait, Some(lease), names).ok();
         let answer = ask.is_none().then_some(DecodeAnswer::NotSent);
         Self {
             objects,

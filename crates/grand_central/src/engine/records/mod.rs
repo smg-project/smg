@@ -1075,11 +1075,6 @@ impl PoolRecords {
         self.demand_facts.as_deref().unwrap_or_default()
     }
 
-    #[cfg(all(test, feature = "controller"))]
-    pub(crate) fn kind_count(&self) -> usize {
-        self.kinds.as_ref().map_or(0, Kinds::count)
-    }
-
     /// Writes into `kept` the places whose worker meets `demands`, of every place or of `among`
     /// alone, in order; `None` where every worker judged meets them, else the demand that failed.
     pub fn meeting(

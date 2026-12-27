@@ -773,7 +773,6 @@ fn the_demands_fields_are_pinned() {
         ("media_hints", 12, Type::Bool),
         ("media_detail", 13, Type::Bool),
         ("native_realtime", 14, Type::Bool),
-        ("dp_rank", 15, Type::Uint32),
     ];
     let parts: Vec<(String, i32, Type)> = parts
         .iter()

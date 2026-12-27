@@ -1654,20 +1654,6 @@ impl Objects<Members> {
         generation.reach(role, |members| self.fixed_facts(members))
     }
 
-    /// Ascending `Role::Single` positions of native realtime workers supporting exact DP `rank`.
-    #[cfg(feature = "controller")]
-    pub(crate) fn native_realtime_rank_places<'a>(
-        &self,
-        generation: &'a Members,
-        role: Role,
-        rank: u16,
-    ) -> &'a [u32] {
-        if role != Role::Single {
-            return &[];
-        }
-        generation.native_realtime_rank_places(rank, |members| self.fixed_facts(members))
-    }
-
     #[cfg_attr(
         not(any(test, feature = "controller")),
         expect(dead_code, reason = "a controller's deciding thread asks it")

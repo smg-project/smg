@@ -1369,7 +1369,6 @@ mod linked {
                     media_hints: true,
                     media_detail: true,
                     native_realtime: true,
-                    dp_rank: None,
                 }),
                 "{phase:?} {named:?}"
             );
@@ -1438,7 +1437,6 @@ mod linked {
                 media_hints: false,
                 media_detail: false,
                 native_realtime: false,
-                dp_rank: None,
             })
         );
     }

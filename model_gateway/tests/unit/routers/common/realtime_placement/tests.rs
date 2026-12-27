@@ -696,8 +696,6 @@ async fn dp_rank_matching_and_partial_engine_exclusion() {
     let routing = snapshot.routing();
     assert_eq!(routing.native_realtime_worker_count(), 2);
     assert_eq!(routing.native_realtime_listener_count(), 1);
-    assert_eq!(routing.native_realtime_rank_count("grpc://dp:50051"), 2);
-    assert_eq!(routing.native_realtime_rank_count("grpc://other:50051"), 0);
 
     let mut req = native_req(MODEL, Duration::ZERO);
     let excluded = [r0.url().to_owned()];
@@ -711,6 +709,14 @@ async fn dp_rank_matching_and_partial_engine_exclusion() {
     let placed0 = placer.place(&pin0).await.expect("rank 0");
     assert_eq!(placed0.worker.url(), r0.url());
     assert_eq!(placed0.dp_rank, Some(0));
+
+    let all_excluded = [r0.url().to_owned(), r1.url().to_owned()];
+    let mut all_req = native_req(MODEL, Duration::ZERO);
+    all_req.exclude_workers = &all_excluded;
+    assert!(matches!(
+        placer.place(&all_req).await,
+        Err(RealtimePlacementError::AllEligibleExcluded { .. })
+    ));
 
     // Unranked multi-rank worker leaves dp_rank unset so the worker chooses; empty ranks -> [0].
     let (workers2, _, placer2) = make_placer();
@@ -773,6 +779,16 @@ fn error_helpers_and_display_cover_all_variants() {
             placement::NO_AVAILABLE_WORKERS_CODE,
             Some(2),
             true,
+        ),
+        (
+            RealtimePlacementError::AllEligibleExcluded {
+                model: MODEL.to_owned(),
+                retry_after_secs: 1,
+            },
+            StatusCode::SERVICE_UNAVAILABLE,
+            placement::NO_AVAILABLE_WORKERS_CODE,
+            Some(1),
+            false,
         ),
         (
             RealtimePlacementError::CapacityExhausted {
@@ -862,9 +878,7 @@ fn try_reserve_pending_never_reserves_in_pruned_entry() {
     let worker: Arc<dyn Worker> = Arc::new(native_worker(A, 1).build());
 
     // Failing with max_sessions = 0 must not deadlock and must prune the empty entry.
-    assert!(tracker
-        .try_reserve_pending(worker.as_ref(), 0, MODEL)
-        .is_none());
+    assert!(tracker.try_reserve_pending(worker.as_ref(), 0).is_none());
     assert_eq!(tracker.entries.len(), 0);
 
     let active = AtomicUsize::new(0);
@@ -877,7 +891,7 @@ fn try_reserve_pending_never_reserves_in_pruned_entry() {
             let max_active = &max_active;
             scope.spawn(move || {
                 for _ in 0..2_000 {
-                    if let Some(slot) = tracker.try_reserve_pending(worker.as_ref(), 1, MODEL) {
+                    if let Some(slot) = tracker.try_reserve_pending(worker.as_ref(), 1) {
                         let now = active.fetch_add(1, Ordering::SeqCst) + 1;
                         max_active.fetch_max(now, Ordering::SeqCst);
                         assert_eq!(
@@ -1123,30 +1137,20 @@ async fn per_model_notify_does_not_wake_unrelated_model_and_prunes() {
     assert!(placer.has_native_realtime_worker());
 
     let tracker = Arc::clone(&placer.tracker);
-    let slot_a = tracker
-        .try_reserve_pending(wa.as_ref(), 1, "model-a")
-        .expect("slot a");
-    let slot_b = tracker
-        .try_reserve_pending(wb.as_ref(), 1, "model-b")
-        .expect("slot b");
-    let handle_a = tracker.register_model_waiter("model-a");
-    assert_eq!(tracker.model_waiters.len(), 1);
-    let mut wake_a = Box::pin(handle_a.entry.notify.notified());
-    wake_a.as_mut().enable();
+    let slot_a = tracker.try_reserve_pending(wa.as_ref(), 1).expect("slot a");
+    let slot_b = tracker.try_reserve_pending(wb.as_ref(), 1).expect("slot b");
+    let gen0 = tracker.release_gen();
+    let mut wake = Box::pin(tracker.slot_released.notified());
+    wake.as_mut().enable();
 
     drop(slot_b);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(20), &mut wake_a)
-            .await
-            .is_err(),
-        "releasing model-b must not wake model-a waiter"
-    );
-    drop(slot_a);
-    tokio::time::timeout(Duration::from_millis(50), wake_a)
+    tokio::time::timeout(Duration::from_millis(50), &mut wake)
         .await
-        .expect("releasing model-a wakes model-a waiter");
-    drop(handle_a);
-    assert_eq!(tracker.model_waiters.len(), 0);
+        .expect("release notifies waiters");
+    assert_eq!(tracker.release_gen(), gen0 + 1);
+    drop(slot_a);
+    assert_eq!(tracker.release_gen(), gen0 + 2);
+    assert_eq!(tracker.entries.len(), 0);
 }
 
 #[tokio::test]
@@ -1371,7 +1375,7 @@ async fn embedded_retry_after_full_listener_does_not_double_charge_rpm() {
     let _busy_b = WorkerLoadGuard::with_key(Arc::clone(&b), None);
     let _held_a = placer
         .tracker
-        .try_reserve_pending(a.as_ref(), 1, MODEL)
+        .try_reserve_pending(a.as_ref(), 1)
         .expect("occupy a");
 
     // Probe either A -> retry B (must share one RPM charge) or B directly.
@@ -1487,13 +1491,10 @@ async fn cross_model_waiter_wakes_when_replaced_listener_releases_prior_model_sl
                 .await
         }
     });
-    let wake_c_handle = placer.tracker.register_model_waiter("model-c");
-    let mut wake_c = Box::pin(wake_c_handle.entry.notify.notified());
-    wake_c.as_mut().enable();
     tokio::task::yield_now().await;
     tokio::task::yield_now().await;
 
-    // Releasing model-a's reservation wakes model-b immediately without waking model-c.
+    // Releasing model-a's reservation wakes model-b across the shared listener base URL.
     drop(held_a);
     let placed_b = tokio::time::timeout(Duration::from_millis(50), waiter_b)
         .await
@@ -1501,19 +1502,10 @@ async fn cross_model_waiter_wakes_when_replaced_listener_releases_prior_model_sl
         .expect("join")
         .expect("placed on A for model-b");
     assert_eq!(placed_b.worker.url(), A);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(20), &mut wake_c)
-            .await
-            .is_err(),
-        "unrelated model-c must not wake"
-    );
 
-    drop(wake_c);
-    drop(wake_c_handle);
     drop(placed_b);
     drop(_held_c);
     assert_eq!(placer.tracker.entries.len(), 0);
-    assert_eq!(placer.tracker.model_waiters.len(), 0);
 }
 
 #[test]
@@ -1533,7 +1525,7 @@ fn classify_native_pool_uses_indexed_native_subset_and_short_circuits() {
     let full = register(&workers, native_worker(B, 1));
     let _held = placer
         .tracker
-        .try_reserve_pending(full.as_ref(), 1, MODEL)
+        .try_reserve_pending(full.as_ref(), 1)
         .expect("occupy B");
 
     let snap = workers.get_routing_snapshot(MODEL);
@@ -1547,6 +1539,7 @@ fn classify_native_pool_uses_indexed_native_subset_and_short_circuits() {
             &[Arc::clone(&free), full],
             MODEL,
             &filter,
+            &[],
             &[],
             &[],
             &placer.tracker

@@ -1031,15 +1031,6 @@ impl RoutingSnapshot {
             .map_or(0, |index| index.ranks_by_base_url.len())
     }
 
-    /// Number of native gRPC Realtime rank entries sharing `base_url` in this generation (O(1)).
-    #[must_use]
-    pub fn native_realtime_rank_count(&self, base_url: &str) -> usize {
-        self.native_realtime
-            .as_deref()
-            .and_then(|index| index.ranks_by_base_url.get(base_url).copied())
-            .unwrap_or(0)
-    }
-
     /// Workers for `model_id` (card/alias or wildcard) matching `(wt, cm, rt)`, or `None` on a
     /// per-model snapshot built without [`Self::of_fleet`]. The router filter applies only when
     /// the filtered workers' default providers differ or a worker with a default has a card for
@@ -3415,9 +3406,6 @@ mod tests {
         );
         assert_eq!(fleet.native_realtime_worker_count(), 3);
         assert_eq!(fleet.native_realtime_listener_count(), 2);
-        assert_eq!(fleet.native_realtime_rank_count("grpc://dp:50051"), 2);
-        assert_eq!(fleet.native_realtime_rank_count("grpc://high:50052"), 1);
-        assert_eq!(fleet.native_realtime_rank_count("grpc://absent:50053"), 0);
         let op = Some(RealtimeOperation::Transcription);
         assert!(fleet.has_native_realtime_matching(op, REALTIME_PROTOCOL_VERSION, Some(0)));
         assert!(fleet.has_native_realtime_matching(op, REALTIME_PROTOCOL_VERSION, Some(1)));

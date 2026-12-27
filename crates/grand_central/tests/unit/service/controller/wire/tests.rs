@@ -600,7 +600,6 @@ fn demanded() -> (proto::Demands, Demands) {
         media_hints: true,
         media_detail: true,
         native_realtime: true,
-        dp_rank: None,
     };
     let read = Demands {
         runtime: 7,
@@ -698,16 +697,6 @@ fn a_frame_states_its_demands_and_its_request_carries_them() {
         };
         assert_eq!(read(Some(stated)).references, place, "{told:?}");
     }
-    for pin in [None, Some(0), Some(2), Some(u16::MAX)] {
-        let mut frame = with(|facts| facts.phase = proto::Phase::Single.into());
-        frame.demands = Some(proto::Demands {
-            native_realtime: true,
-            dp_rank: pin.map(u32::from),
-            ..proto::Demands::default()
-        });
-        let checked = Checked::new(frame).expect("valid dp_rank");
-        assert_eq!(checked.dp_rank(), pin);
-    }
 }
 
 #[test]
@@ -737,16 +726,6 @@ fn a_part_of_a_demand_out_of_its_range_is_refused_by_its_name() {
         assert_eq!(
             ranged(|demands| demands.references = 4),
             Some(Refusal::OutOfRange("demands.references")),
-            "{phase:?}"
-        );
-        assert_eq!(
-            ranged(|demands| demands.dp_rank = Some(u32::from(u16::MAX))),
-            None,
-            "{phase:?}"
-        );
-        assert_eq!(
-            ranged(|demands| demands.dp_rank = Some(u32::from(u16::MAX) + 1)),
-            Some(Refusal::OutOfRange("demands.dp_rank")),
             "{phase:?}"
         );
     }

@@ -1473,7 +1473,7 @@ async fn remote_full_primary_uses_available_alternate_without_reask() {
     let _held = app
         .realtime_placer
         .tracker
-        .try_reserve_pending(primary.as_ref(), 1, MODEL)
+        .try_reserve_pending(primary.as_ref(), 1)
         .expect("occupy primary");
 
     let placing = tokio::spawn({
@@ -1496,4 +1496,125 @@ async fn remote_full_primary_uses_available_alternate_without_reask() {
         .expect("join")
         .expect("must select alternate when primary is full");
     assert_eq!(placed.worker.url(), "grpc://alternate:50052");
+}
+
+#[tokio::test]
+async fn remote_full_targets_excluded_on_reask_to_reach_spare() {
+    let mut rows = Vec::new();
+    for id in 50..55_u64 {
+        let mut row = scripted_native_row(id, &format!("grpc://pool-{id}:50051"), 1, vec![0]);
+        row.labels.insert(
+            REALTIME_NATIVE_CAPABILITIES_LABEL.to_owned(),
+            native_label(1, 1, vec![0]),
+        );
+        rows.push(row);
+    }
+    let mut ctrl = ScriptedController::start_with_workers(8, Some(ROUND_ROBIN_JSON), rows).await;
+    let app = gateway(ctrl.address, 30_119, 5).await;
+    let pushed = serde_json::from_str::<PolicySpec>(ROUND_ROBIN_JSON)
+        .expect("policy spec")
+        .digest()
+        .expect("digest");
+    let engine = app.policy_registry.engine().expect("engine runs");
+    until("scripted spec applied", || {
+        engine.spec().digest() == Some(pushed)
+    })
+    .await;
+
+    let mut held = Vec::new();
+    for id in 50..54_u64 {
+        let w = app
+            .worker_registry
+            .get_by_url(&format!("grpc://pool-{id}:50051"))
+            .expect("worker");
+        held.push(
+            app.realtime_placer
+                .tracker
+                .try_reserve_pending(w.as_ref(), 1)
+                .expect("occupy full listener"),
+        );
+    }
+
+    let placing = tokio::spawn({
+        let placer = Arc::clone(&app.realtime_placer);
+        async move {
+            placement::controller_answers_within(
+                Duration::from_secs(1),
+                placer.place(&RealtimePlacementRequest {
+                    setup_timeout: Duration::ZERO,
+                    ..RealtimePlacementRequest::native_grpc(MODEL, RealtimeOperation::Transcription)
+                }),
+            )
+            .await
+        }
+    });
+    let first = ctrl.next_request().await;
+    ctrl.send_pick_targets(&first, 1, &[(50, 0), (51, 0), (52, 0), (53, 0)], 21);
+
+    let second = ctrl.next_request().await;
+    let tried = &second.facts.as_ref().expect("second facts").tried;
+    for id in 50..54_u64 {
+        assert!(
+            tried.contains(&id),
+            "re-ask must exclude full worker {id}, got {tried:?}"
+        );
+    }
+    ctrl.send_pick(&second, 1, 54, 0, 22);
+    let placed = placing
+        .await
+        .expect("join")
+        .expect("spare listener picked on re-ask");
+    assert_eq!(placed.worker.url(), "grpc://pool-54:50051");
+    drop(held);
+}
+
+#[tokio::test]
+async fn remote_http_relay_ask_respects_setup_timeout() {
+    let ctrl = ScriptedController::start(8, Some(ROUND_ROBIN_JSON)).await;
+    let config = RouterConfig {
+        port: 30_120,
+        grand_central: true,
+        grand_central_address: Some(ctrl.address.to_string()),
+        grand_central_answer_wait_ms: 50,
+        ..RouterConfig::default()
+    };
+    let app = Arc::new(
+        AppContext::from_config(config, 60, None, None)
+            .await
+            .expect("gateway starts"),
+    );
+    until("controller link stands", || link(&app).stands()).await;
+    let pushed = serde_json::from_str::<PolicySpec>(ROUND_ROBIN_JSON)
+        .expect("policy spec")
+        .digest()
+        .expect("digest");
+    let engine = app.policy_registry.engine().expect("engine runs");
+    until("scripted spec applied", || {
+        engine.spec().digest() == Some(pushed)
+    })
+    .await;
+    let relay: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://relay-silent:8000")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .model(ModelCard::new(MODEL))
+            .health_config(no_health_check())
+            .label("realtime", "true")
+            .build(),
+    );
+    relay.set_status(WorkerStatus::Ready);
+    app.worker_registry.register_or_replace(relay);
+
+    let err = app
+        .realtime_placer
+        .place(&RealtimePlacementRequest {
+            setup_timeout: Duration::from_millis(10),
+            ..RealtimePlacementRequest::http_relay(MODEL)
+        })
+        .await
+        .expect_err("silent controller must honor setup_timeout");
+    assert!(
+        matches!(err, RealtimePlacementError::SetupTimeout { .. }),
+        "{err:?}"
+    );
 }

@@ -161,7 +161,6 @@ fn stated_demands(demands: Demands) -> Option<proto::Demands> {
         media_hints,
         media_detail,
         native_realtime,
-        dp_rank: None,
     })
 }
 

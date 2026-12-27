@@ -128,7 +128,7 @@ pub(crate) fn canary_ring_positions(places: &[u64]) -> Result<(), Refusal> {
 
 #[cold]
 #[inline(never)]
-pub(crate) fn stated_demands(stated: &proto::Demands) -> Result<(Demands, Option<u16>), Refusal> {
+pub(crate) fn stated_demands(stated: &proto::Demands) -> Result<Demands, Refusal> {
     // Destructure exhaustively so adding a demand forces a read here.
     let proto::Demands {
         runtime,
@@ -145,7 +145,6 @@ pub(crate) fn stated_demands(stated: &proto::Demands) -> Result<(Demands, Option
         media_hints,
         media_detail,
         native_realtime,
-        dp_rank,
     } = *stated;
     let read = |value: i32, path| match proto::demands::References::try_from(value) {
         Ok(proto::demands::References::None) => Ok(References::None),
@@ -162,26 +161,20 @@ pub(crate) fn stated_demands(stated: &proto::Demands) -> Result<(Demands, Option
     let Ok(decoding) = u8::try_from(decoding) else {
         return Err(Refusal::OutOfRange("demands.decoding"));
     };
-    let dp_rank = dp_rank
-        .map(|rank| u16::try_from(rank).map_err(|_| Refusal::OutOfRange("demands.dp_rank")))
-        .transpose()?;
-    Ok((
-        Demands {
-            runtime,
-            vision,
-            references,
-            input_window,
-            output_window,
-            decoding,
-            realtime,
-            cache_salt,
-            extra_key,
-            prefill_vision,
-            references_unless_stripped,
-            media_hints,
-            media_detail,
-            native_realtime,
-        },
-        dp_rank,
-    ))
+    Ok(Demands {
+        runtime,
+        vision,
+        references,
+        input_window,
+        output_window,
+        decoding,
+        realtime,
+        cache_salt,
+        extra_key,
+        prefill_vision,
+        references_unless_stripped,
+        media_hints,
+        media_detail,
+        native_realtime,
+    })
 }
