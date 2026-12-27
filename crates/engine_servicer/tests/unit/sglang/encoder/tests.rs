@@ -3163,3 +3163,175 @@ async fn encoder_server_exposes_standard_grpc_health_service() {
 
     server.stop(Duration::from_secs(2)).unwrap();
 }
+
+#[tokio::test]
+async fn frame_execute_command_enforces_exact_wire_limit_and_embeds_sequence() {
+    let base_cmd = || {
+        json!({
+            "operation": "execute",
+            "rid": "exact-wire",
+            "prefill_host": "127.0.0.1",
+            "remaining_ms": 5000,
+            "image_count": 1,
+        })
+    };
+    let mut expected_obj = base_cmd();
+    expected_obj
+        .as_object_mut()
+        .unwrap()
+        .insert("sequence".into(), json!(7u64));
+    let exact_bytes = serde_json::to_vec(&expected_obj).unwrap();
+
+    let mut cfg = test_config();
+    cfg.max_control_bytes = exact_bytes.len();
+    let h = EncoderHarness::start_with_config(cfg, true, CANCEL_RECEIPT_GRACE, None).await;
+
+    let framed = h
+        .runtime
+        .frame_execute_command("exact-wire", base_cmd(), 7, None)
+        .expect("exact max_control_bytes boundary must succeed without fudge headroom");
+    assert_eq!(framed.as_ref(), exact_bytes.as_slice());
+
+    let traced_only = BTreeMap::from([(
+        "traceparent".to_string(),
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_string(),
+    )]);
+    let mut with_traceparent = expected_obj.clone();
+    with_traceparent
+        .as_object_mut()
+        .unwrap()
+        .insert("trace_headers".into(), json!(&traced_only));
+    let with_traceparent_len = serde_json::to_vec(&with_traceparent).unwrap().len();
+
+    let mut trim_cfg = test_config();
+    trim_cfg.max_control_bytes = with_traceparent_len;
+    let trim_h =
+        EncoderHarness::start_with_config(trim_cfg, true, CANCEL_RECEIPT_GRACE, None).await;
+    let both_headers = BTreeMap::from([
+        (
+            "traceparent".to_string(),
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_string(),
+        ),
+        ("tracestate".to_string(), "vendor=overflow".to_string()),
+    ]);
+    let trimmed = trim_h
+        .runtime
+        .frame_execute_command("exact-wire", base_cmd(), 7, Some(&both_headers))
+        .expect("tracestate must trim to exact traceparent wire budget");
+    let trimmed_val: Value = serde_json::from_slice(&trimmed).unwrap();
+    assert_eq!(trimmed_val["sequence"], 7);
+    assert_eq!(trimmed_val["trace_headers"], json!(&traced_only));
+
+    let dropped = h
+        .runtime
+        .frame_execute_command("exact-wire", base_cmd(), 7, Some(&both_headers))
+        .expect("trace_headers must drop completely when even traceparent exceeds budget");
+    assert_eq!(dropped.as_ref(), exact_bytes.as_slice());
+
+    let expect_not_sent = |err: NativeCallError| match err {
+        NativeCallError::NotSent(status) => status,
+        NativeCallError::Ambiguous(status) => {
+            panic!("framing failure must be NotSent so encoder is not quarantined: {status}")
+        }
+    };
+
+    let mut tight_cfg = test_config();
+    tight_cfg.max_control_bytes = exact_bytes.len() - 1;
+    let tight_h =
+        EncoderHarness::start_with_config(tight_cfg, true, CANCEL_RECEIPT_GRACE, None).await;
+    let oversize_err = expect_not_sent(
+        tight_h
+            .runtime
+            .frame_execute_command("exact-wire", base_cmd(), 7, None)
+            .unwrap_err(),
+    );
+    assert_eq!(oversize_err.code(), tonic::Code::InvalidArgument);
+    assert!(oversize_err.message().contains("max_control_bytes"));
+
+    let tracestate_only = BTreeMap::from([("tracestate".to_string(), "vendor=a".to_string())]);
+    let oversize_trace_err = expect_not_sent(
+        tight_h
+            .runtime
+            .frame_execute_command("exact-wire", base_cmd(), 7, Some(&tracestate_only))
+            .unwrap_err(),
+    );
+    assert_eq!(oversize_trace_err.code(), tonic::Code::InvalidArgument);
+
+    let non_obj_err = expect_not_sent(
+        h.runtime
+            .frame_execute_command("exact-wire", json!([]), 7, None)
+            .unwrap_err(),
+    );
+    assert_eq!(non_obj_err.code(), tonic::Code::Internal);
+}
+
+#[tokio::test]
+async fn encoder_server_advertises_tuned_http2_windows_and_frame_size() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config();
+    cfg.control_listen = "127.0.0.1:0".into();
+    cfg.native_commands = format!("ipc://{}", dir.path().join("cmd.ipc").display());
+    cfg.native_events = format!("ipc://{}", dir.path().join("evt.ipc").display());
+    cfg.max_control_bytes = 64 * 1024;
+    let processor = counting_compact_processor(Arc::new(AtomicUsize::new(0)));
+    let server = EncoderServer::start(cfg, processor).unwrap();
+
+    let mut stream = tokio::net::TcpStream::connect(server.thread.address())
+        .await
+        .unwrap();
+    // HTTP/2 client connection preface followed by an empty client SETTINGS frame.
+    let mut preface = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    preface.extend_from_slice(&[0, 0, 0, 0x04, 0x00, 0, 0, 0, 0]);
+    stream.write_all(&preface).await.unwrap();
+
+    let mut initial_stream_window = None;
+    let mut max_frame_size = None;
+    let mut conn_window_increment = None;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while initial_stream_window.is_none()
+            || max_frame_size.is_none()
+            || conn_window_increment.is_none()
+        {
+            let mut header = [0u8; 9];
+            stream.read_exact(&mut header).await.unwrap();
+            let len =
+                ((header[0] as usize) << 16) | ((header[1] as usize) << 8) | header[2] as usize;
+            let frame_type = header[3];
+            let flags = header[4];
+            let stream_id =
+                u32::from_be_bytes([header[5], header[6], header[7], header[8]]) & 0x7fff_ffff;
+            let mut payload = vec![0u8; len];
+            stream.read_exact(&mut payload).await.unwrap();
+            match (frame_type, flags, stream_id) {
+                (0x04, 0x00, 0) => {
+                    for chunk in payload.as_chunks::<6>().0 {
+                        let id = u16::from_be_bytes([chunk[0], chunk[1]]);
+                        let val = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
+                        match id {
+                            0x0004 => initial_stream_window = Some(val),
+                            0x0005 => max_frame_size = Some(val),
+                            _ => {}
+                        }
+                    }
+                }
+                (0x08, _, 0) if payload.len() == 4 => {
+                    conn_window_increment = Some(u32::from_be_bytes([
+                        payload[0], payload[1], payload[2], payload[3],
+                    ]));
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("encoder server must advertise tuned HTTP/2 SETTINGS and connection WINDOW_UPDATE");
+
+    assert_eq!(initial_stream_window, Some(16 * 1024 * 1024));
+    assert_eq!(max_frame_size, Some(1024 * 1024));
+    assert_eq!(conn_window_increment, Some(64 * 1024 * 1024 - 65_535));
+
+    drop(stream);
+    server.stop(Duration::from_secs(2)).unwrap();
+}
