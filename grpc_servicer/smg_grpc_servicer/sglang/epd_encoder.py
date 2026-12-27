@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import logging
 import math
@@ -43,6 +44,23 @@ _STAGING_POOL_QUERY_RETRY_WINDOW_SECONDS = 0.05
 MOONCAKE_POOL_MB_ENV = "SMG_SGLANG_ENCODER_MOONCAKE_POOL_MB"
 _PINNED_FAILED_SLABS_LOCK = threading.RLock()
 _PINNED_FAILED_SLABS = []
+_PINNED_UNCONFIRMED_COPY_REFS_LOCK = threading.RLock()
+_PINNED_UNCONFIRMED_COPY_REFS = []
+
+
+def _pin_unconfirmed_copy_refs(refs, *, encoder=None, batch_rids=()):
+    """Retain buffers/reservations whose in-flight device copy could not be confirmed."""
+    with _PINNED_UNCONFIRMED_COPY_REFS_LOCK:
+        _PINNED_UNCONFIRMED_COPY_REFS.append(refs)
+    if encoder is not None and batch_rids:
+        unconfirmed_rids = getattr(encoder, "_smg_unconfirmed_rids", None)
+        if not isinstance(unconfirmed_rids, set):
+            unconfirmed_rids = set()
+            encoder._smg_unconfirmed_rids = unconfirmed_rids
+        unconfirmed_rids.update(r for r in batch_rids if isinstance(r, str) and r)
+    logger.warning("Pinned unconfirmed encoder copy buffers/reservations after device sync failure")
+
+
 _ROUTES = {
     "scheduler_receive_meta_data": "metadata",
     "scheduler_receive_url": "register",
@@ -653,6 +671,7 @@ class RustPreprocessorBridge:
         v41_token_counts = []
         pinned_embs = []
         pixel_item_indices = []
+        batch_rids = []
         has_cache_hit = False
         has_second_per_grid = None
         has_video_timestamps = None
@@ -661,6 +680,10 @@ class RustPreprocessorBridge:
         sg = None
 
         for request in requests:
+            if isinstance(request, dict):
+                batch_req_id = request.get("req_id")
+                if isinstance(batch_req_id, str) and batch_req_id:
+                    batch_rids.append(batch_req_id)
             art_v2 = _extract_artifact_v2(request)
             if art_v2 is not None:
                 kind = art_v2.get("kind")
@@ -1014,6 +1037,8 @@ class RustPreprocessorBridge:
         if v41_items and not has_cache_hit:
             mm_inputs = self._v41_output_cls(mm_inputs, mm_items=v41_items)
         result = EncoderPreprocessResult(mm_inputs=mm_inputs, grid_thw=grid, token_counts=counts)
+        if batch_rids:
+            result._smg_batch_rids = tuple(batch_rids)
         if all_keys_valid and len(all_keys) == len(counts):
             result._smg_item_keys = all_keys
         if has_cache_hit:
@@ -1185,7 +1210,7 @@ def _compute_image_item_keys(encoder, ctx):
     if len(grid_rows) != ctx.num_items:
         return None
     pixel_cpu = pixel_values.detach()
-    if pixel_cpu.is_cuda:
+    if pixel_cpu.device.type != "cpu":
         pixel_cpu = pixel_cpu.cpu()
     ns = hashlib.sha256(
         (getattr(encoder, "cache_namespace", "") or "").encode("utf-8", errors="replace")
@@ -1228,6 +1253,217 @@ def _resolve_encoder_tp_size(encoder) -> int:
         if isinstance(candidate, int) and not isinstance(candidate, bool) and candidate >= 1:
             return candidate
     return 1
+
+
+def _tensor_is_pinned(tensor):
+    """Return whether ``tensor`` is backed by page-locked host memory."""
+    is_pinned = getattr(tensor, "is_pinned", None)
+    try:
+        return bool(is_pinned()) if callable(is_pinned) else False
+    except Exception:
+        return False
+
+
+def _drain_device_copy(*, event=None, stream=None, device_sync=None):
+    """Synchronize an in-flight device copy, falling back across available fences."""
+    fences = []
+    for target in (event, stream):
+        if target is not None:
+            try:
+                fn = getattr(target, "synchronize", None)
+            except Exception as lookup_err:
+                logger.warning(
+                    "Encoder device fence lookup failed during rollback: %s", str(lookup_err)
+                )
+                continue
+            if callable(fn):
+                fences.append(fn)
+    if callable(device_sync):
+        fences.append(device_sync)
+    for fence in fences:
+        try:
+            fence()
+            return True
+        except Exception as sync_err:
+            logger.warning("Encoder device copy sync failed during rollback: %s", str(sync_err))
+    return False
+
+
+def _rollback_staging_slot(pool, slot_id, *, safe, event=None, stream=None, device_sync=None):
+    """Release ``slot_id`` if copy completion is confirmed; otherwise quarantine it."""
+    if not safe:
+        safe = _drain_device_copy(event=event, stream=stream, device_sync=device_sync)
+    if safe:
+        pool.release(slot_id)
+    else:
+        pool.pin_unconfirmed(slot_id)
+        logger.warning(
+            "Mooncake staging slot %d quarantined after unconfirmed device copy", slot_id
+        )
+    return safe
+
+
+async def _sync_and_confirm(event, device_sync, confirmed_box=None, attempted_box=None):
+    """Await device sync off-loop, updating ``confirmed_box[0]`` on completion even when re-raising."""
+    event_sync = getattr(event, "synchronize", None) if event is not None else None
+    sync_fn = (
+        event_sync if callable(event_sync) else (device_sync if callable(device_sync) else None)
+    )
+    if sync_fn is None:
+        return False, False
+    ran, done = [False], [False]
+
+    def _run():
+        ran[0] = True
+        if attempted_box is not None:
+            attempted_box[0] = True
+        sync_fn()
+        done[0] = True
+        if confirmed_box is not None:
+            confirmed_box[0] = True
+
+    try:
+        await run_uninterruptible(None, _run)
+    except asyncio.CancelledError:
+        return done[0], True
+    except RuntimeError:
+        if not ran[0]:
+            _run()
+        raise
+    return done[0], False
+
+
+async def _assemble_embedding_slices(
+    slices,
+    target_device,
+    *,
+    staging_pool=None,
+    req_id=None,
+    owner=None,
+    keepalive=None,
+    encoder=None,
+    batch_rids=(),
+):
+    """Assemble ``[t_i, ...]`` slices into one contiguous buffer (or staging pool slot) on ``target_device``."""
+    import torch
+
+    first = slices[0]
+    total_tokens = sum(int(t.shape[0]) for t in slices)
+    total_shape = (total_tokens, *first.shape[1:])
+    dtype = first.dtype
+    total_nbytes = total_tokens * math.prod(first.shape[1:]) * int(first.element_size())
+    event = stream = device_sync = None
+    if target_device.type != "cpu":
+        event, stream, device_sync = _prepare_device_sync(target_device)
+    has_fence = target_device.type == "cpu" or event is not None or device_sync is not None
+    can_prestage = (
+        staging_pool is not None
+        and total_nbytes > 0
+        and staging_pool.device == target_device
+        and has_fence
+        and isinstance(req_id, str)
+        and bool(req_id)
+        and owner is not None
+        and hasattr(owner, "__dict__")
+    )
+    alloc = staging_pool.try_alloc(total_nbytes) if can_prestage else None
+    copy_started = event_recorded = has_async_h2d = has_async_d2d = False
+    confirmed_box = [target_device.type == "cpu"]
+    attempted_box = [False]
+    retained = []
+    out = None
+    lease = None
+    try:
+        out = (
+            alloc[0].view(dtype).reshape(total_shape)
+            if alloc is not None
+            else torch.empty(total_shape, dtype=dtype, device=target_device)
+        )
+        copy_started = True
+        offset, single = 0, len(slices) == 1
+        with torch.no_grad():
+            for t in slices:
+                rows = int(t.shape[0])
+                src = t if t.is_contiguous() else t.contiguous()
+                is_same = src.device == target_device
+                nb = (
+                    target_device.type != "cpu"
+                    and has_fence
+                    and (is_same or (src.device.type == "cpu" and _tensor_is_pinned(src)))
+                )
+                if nb:
+                    if src is not t:
+                        retained.append(src)
+                    has_async_d2d |= is_same
+                    has_async_h2d |= not is_same
+                (out if single else out[offset : offset + rows]).copy_(src, non_blocking=nb)
+                offset += rows
+        # Wait off-loop after async H2D so pinned host slices stay alive through DMA,
+        # and after async D2D on non-CUDA accelerators (epd_plugin only syncs CUDA).
+        need_wait = target_device.type != "cpu" and (
+            has_async_h2d
+            or (alloc is None and has_async_d2d and target_device.type != "cuda")
+            or (alloc is not None and event is None and device_sync is not None)
+        )
+        if event is not None and (alloc is not None or need_wait):
+            event.record(stream)
+            event_recorded = True
+        if need_wait:
+            done_ok, cancelled = await _sync_and_confirm(
+                event, device_sync, confirmed_box, attempted_box
+            )
+            if cancelled:
+                raise asyncio.CancelledError
+            if not done_ok:
+                raise RuntimeError("device synchronization did not confirm completion")
+            event = None
+        if alloc is not None:
+            lease = staging_pool.acquire_lease(alloc[2], event=event)
+            staging_pool.register_prestaged(
+                out,
+                alloc[1],
+                total_nbytes,
+                alloc[2],
+                lease,
+                req_id=req_id,
+                owner=owner,
+                event=event,
+            )
+        retained.clear()
+        return out
+    except BaseException:
+        sync_attempted = attempted_box[0]
+        if lease is not None:
+            lease.disarm()
+        rollback_event = None if sync_attempted or not event_recorded else event
+        if alloc is not None:
+            safe = _rollback_staging_slot(
+                staging_pool,
+                alloc[2],
+                safe=not copy_started or confirmed_box[0],
+                event=rollback_event,
+                stream=stream,
+                device_sync=device_sync,
+            )
+            if not safe and (has_async_h2d or has_async_d2d):
+                _pin_unconfirmed_copy_refs(
+                    (slices, retained, keepalive),
+                    encoder=encoder,
+                    batch_rids=batch_rids,
+                )
+        elif copy_started and not confirmed_box[0] and (has_async_h2d or has_async_d2d):
+            drained = _drain_device_copy(
+                event=rollback_event,
+                stream=stream,
+                device_sync=device_sync,
+            )
+            if not drained:
+                _pin_unconfirmed_copy_refs(
+                    (out, slices, retained, keepalive),
+                    encoder=encoder,
+                    batch_rids=batch_rids,
+                )
+        raise
 
 
 async def cached_compute_direct_embedding(original, encoder, ctx, *, keep_on_gpu=False):
@@ -1283,20 +1519,49 @@ async def cached_compute_direct_embedding(original, encoder, ctx, *, keep_on_gpu
     hit_tokens = sum(token_counts[i] for i, cached in enumerate(cached_items) if cached is not None)
     total_tokens = sum(token_counts)
 
+    staging_pool = getattr(encoder, "_smg_mooncake_staging_pool", None)
+    items_per_req = getattr(ctx, "items_per_req", None)
+    req_id = getattr(ctx, "req_id", None)
+    raw_batch_rids = getattr(preproc, "_smg_batch_rids", None)
+    if raw_batch_rids:
+        batch_rids = tuple(r for r in raw_batch_rids if isinstance(r, str) and r)
+    elif isinstance(req_id, str) and req_id:
+        batch_rids = (req_id,)
+    else:
+        batch_rids = ()
+    active_pool = (
+        staging_pool
+        if (
+            keep_on_gpu
+            and staging_pool is not None
+            and not getattr(ctx, "use_global_cache", False)
+            and items_per_req is not None
+            and len(items_per_req) == 1
+            and isinstance(req_id, str)
+            and bool(req_id)
+            and not staging_pool.has_prestaged(req_id)
+        )
+        else None
+    )
+
     if not miss_indices:
-        if keep_on_gpu:
-            model_dev = (
-                next((p.device for p in encoder.model.parameters()), torch.device("cuda"))
-                if hasattr(encoder, "model")
-                else torch.device("cuda")
-            )
-            out_slices = [
-                t if t.is_cuda else t.to(device=model_dev, non_blocking=False) for t in cached_items
-            ]
-        else:
-            out_slices = [t.cpu() if t.is_cuda else t for t in cached_items]
-        _record_item_cache_metrics(ctx, cache, hit_count, hit_tokens, total_tokens)
-        return out_slices[0].clone() if len(out_slices) == 1 else torch.cat(out_slices, dim=0)
+        target_device = _resolve_encoder_device(encoder) if keep_on_gpu else torch.device("cpu")
+        result = await _assemble_embedding_slices(
+            cached_items,
+            target_device,
+            staging_pool=active_pool,
+            req_id=req_id,
+            owner=preproc,
+            encoder=encoder,
+            batch_rids=batch_rids,
+        )
+        try:
+            _record_item_cache_metrics(ctx, cache, hit_count, hit_tokens, total_tokens)
+        except BaseException:
+            if active_pool is not None:
+                active_pool.discard_prestaged(req_id)
+            raise
+        return result
 
     pixel_item_indices = getattr(preproc, "_smg_pixel_item_indices", None)
     if pixel_item_indices is not None:
@@ -1354,6 +1619,7 @@ async def cached_compute_direct_embedding(original, encoder, ctx, *, keep_on_gpu
     evictions = 0
     reserve_cpu = getattr(encoder, "_smg_reserve_cpu_bytes", None)
     cache_for_insert = cache
+    _cache_hits_memory = None
     if reserve_cpu is not None and cache is not None and hit_count:
         # ID hits pinned by NativeEntry already have an owner reservation.
         pinned_ids = {id(t) for t in pinned_embs or ()}
@@ -1384,12 +1650,18 @@ async def cached_compute_direct_embedding(original, encoder, ctx, *, keep_on_gpu
 
     _record_item_cache_metrics(ctx, cache, hit_count, hit_tokens, total_tokens, evictions=evictions)
 
-    assembled = [
-        t if t.device == target_device else t.to(device=target_device) for t in cached_items
-    ]
-    if len(assembled) == 1:
-        return assembled[0] if 0 in miss_indices else assembled[0].clone()
-    return torch.cat(assembled, dim=0)
+    if not hit_count:
+        return miss_embedding if miss_embedding.is_contiguous() else miss_embedding.contiguous()
+    return await _assemble_embedding_slices(
+        cached_items,
+        target_device,
+        staging_pool=active_pool,
+        req_id=req_id,
+        owner=preproc,
+        keepalive=_cache_hits_memory,
+        encoder=encoder,
+        batch_rids=batch_rids,
+    )
 
 
 def _tensor_from_buffer(source_buf, dtype_name, shape, *, offset=0, nbytes=None, copy=True):
@@ -1487,16 +1759,21 @@ def _mooncake_staging_pool_bytes(device, *, explicit_mb=None):
     return default_bytes
 
 
-def _prepare_device_sync(device):
-    """Prepare ``(event, stream, device_sync)`` before an async copy on ``device``."""
+def _get_device_module(device):
+    """Return the PyTorch accelerator module for ``device``, or ``None`` for CPU."""
     import torch
 
     if device.type == "cpu":
-        return None, None, None
+        return None
     try:
-        device_mod = torch.get_device_module(device.type)
+        return torch.get_device_module(device.type)
     except (AttributeError, RuntimeError):
-        device_mod = getattr(torch, device.type, None)
+        return getattr(torch, device.type, None)
+
+
+def _prepare_device_sync(device):
+    """Prepare ``(event, stream, device_sync)`` before an async copy on ``device``."""
+    device_mod = _get_device_module(device)
     if device_mod is None:
         return None, None, None
     synchronize = getattr(device_mod, "synchronize", None)
@@ -1504,7 +1781,13 @@ def _prepare_device_sync(device):
     event_cls = getattr(device_mod, "Event", None)
     current_stream = getattr(device_mod, "current_stream", None)
     if callable(event_cls) and callable(current_stream):
-        return event_cls(), current_stream(device), device_sync
+        event = event_cls()
+        stream = current_stream(device)
+        if callable(getattr(event, "record", None)) and callable(
+            getattr(event, "synchronize", None)
+        ):
+            return event, stream, device_sync
+        return None, stream, device_sync
     return None, None, device_sync
 
 
@@ -1541,11 +1824,33 @@ class _StagingSlotLease:
         """Clear the pending device event reference once the slot's copy has synchronized."""
         self._event_box[0] = None
 
+    def disarm(self):
+        """Detach GC reclamation without releasing the slot (used before quarantining)."""
+        self._event_box[0] = None
+        self._finalizer.detach()
+
     def release_now(self):
         """Release the slot synchronously once copy completion is confirmed (idempotent)."""
         self._event_box[0] = None
         self._finalizer.detach()
         self._pool.release(self._slot_id)
+
+    def release_or_defer(self):
+        """Release synchronously if copy is confirmed, otherwise defer on the pending event."""
+        if self._event_box[0] is None:
+            self.release_now()
+        else:
+            self._finalizer()
+
+
+class _PrestagedLeaseHolder:
+    """Weakref-able lease holder shared by an encode request and its pre-staged tensor."""
+
+    __slots__ = ("lease", "__weakref__")
+
+    def __init__(self, lease):
+        """Retain ``lease`` until claimed, discarded, or collected with its owners."""
+        self.lease = lease
 
 
 class MooncakeStagingPool:
@@ -1577,6 +1882,8 @@ class MooncakeStagingPool:
             raise
         self._segments_free = [(0, size_bytes)]
         self._inflight = {}
+        self._prestaged = {}
+        self._prestaged_by_slot = {}
         self._deferred_releases = deque()
         self._pending_event_releases = []
         self._pinned_failed_slots = set()
@@ -1590,6 +1897,7 @@ class MooncakeStagingPool:
         self._lock = threading.Lock()
         self._last_fallback_warn = -math.inf
         self.hits = 0
+        self.direct_hits = 0
         self.fallbacks = 0
         logger.info(
             "Mooncake encoder staging pool allocated: device=%s, size=%.1f MiB, base=0x%x",
@@ -1688,6 +1996,96 @@ class MooncakeStagingPool:
         """Create an at-most-once lease for ``slot_id``, gating GC reclamation on ``event`` until ``mark_ready()``."""
         return _StagingSlotLease(self, slot_id, event=event)
 
+    def has_prestaged(self, req_id):
+        """Return whether ``req_id`` currently owns an unclaimed pre-staged slot."""
+        if not isinstance(req_id, str) or not req_id:
+            return False
+        with self._lock:
+            entry = self._prestaged.get(req_id)
+            if entry is None:
+                return False
+            slot_id = entry[0]
+            lease_ref = entry[3]
+            if slot_id in self._inflight and lease_ref() is not None:
+                return True
+            self._prestaged.pop(req_id, None)
+            self._prestaged_by_slot.pop(slot_id, None)
+            return False
+
+    def register_prestaged(self, tensor, ptr, nbytes, slot_id, lease, *, req_id, owner, event=None):
+        """Bind a pre-staged slot to ``req_id`` and ``owner`` until registration or abort."""
+        holder = _PrestagedLeaseHolder(lease)
+        owner._smg_prestaged_lease = holder
+        tensor._smg_prestaged_lease = holder
+        tensor._smg_prestaged_slot_id = slot_id
+        with self._lock:
+            if slot_id in self._inflight:
+                self._prestaged[req_id] = (
+                    slot_id,
+                    ptr,
+                    nbytes,
+                    weakref.ref(lease),
+                    weakref.ref(holder),
+                    event,
+                )
+                self._prestaged_by_slot[slot_id] = req_id
+
+    def claim_prestaged(self, ptr, nbytes, *, req_id, tensor=None):
+        """Claim ``req_id``'s pre-staged slot after validating allocation identity, or return ``None``."""
+        if not isinstance(req_id, str) or not req_id:
+            return None
+        holder = None
+        with self._lock:
+            entry = self._prestaged.get(req_id)
+            if entry is None:
+                return None
+            slot_id, expected_ptr, expected_nbytes, lease_ref, holder_ref, event = entry
+            seg = self._inflight.get(slot_id)
+            tensor_slot = (
+                getattr(tensor, "_smg_prestaged_slot_id", None) if tensor is not None else None
+            )
+            if (
+                seg is None
+                or expected_ptr != ptr
+                or self.base + seg[0] != ptr
+                or expected_nbytes != nbytes
+                or (tensor_slot is not None and tensor_slot != slot_id)
+            ):
+                return None
+            lease = lease_ref()
+            if lease is None:
+                self._prestaged.pop(req_id, None)
+                self._prestaged_by_slot.pop(slot_id, None)
+                return None
+            del self._prestaged[req_id]
+            self._prestaged_by_slot.pop(slot_id, None)
+            self.direct_hits += 1
+            holder = holder_ref()
+        if holder is not None and holder.lease is lease:
+            holder.lease = None
+        return slot_id, lease, event
+
+    def discard_prestaged(self, req_id):
+        """Release any unclaimed pre-staged slot held for ``req_id``."""
+        if not isinstance(req_id, str) or not req_id:
+            return
+        holder = None
+        lease = None
+        with self._lock:
+            entry = self._prestaged.pop(req_id, None)
+            if entry is None:
+                return
+            slot_id = entry[0]
+            lease_ref = entry[3]
+            holder_ref = entry[4]
+            self._prestaged_by_slot.pop(slot_id, None)
+            lease = lease_ref()
+            holder = holder_ref()
+        if holder is not None and holder.lease is lease:
+            holder.lease = None
+        if lease is not None:
+            lease.release_or_defer()
+
     def _coalesce_free_locked(self, off, length):
         """Insert ``(off, length)`` into the sorted free list and merge adjacent segments."""
         self._segments_free.append((off, length))
@@ -1708,6 +2106,11 @@ class MooncakeStagingPool:
             return
         self._pinned_failed_slots.discard(slot_id)
         off, aligned = seg
+        req_id = self._prestaged_by_slot.pop(slot_id, None)
+        if req_id is not None:
+            prestaged = self._prestaged.get(req_id)
+            if prestaged is not None and prestaged[0] == slot_id:
+                del self._prestaged[req_id]
         self._total_inflight -= aligned
         self._coalesce_free_locked(off, aligned)
 
@@ -2124,20 +2527,50 @@ def _install_mooncake_staging_pool(encoder):
 
     def register_shared_mr(mm_data, embedding):
         if embedding is not None and embedding.nbytes > 0 and embedding.device == pool.device:
-            alloc = pool.try_alloc(embedding.nbytes)
+            data_ptr_fn = getattr(embedding, "data_ptr", None)
+            ptr = int(data_ptr_fn()) if callable(data_ptr_fn) else None
+            if ptr is not None and embedding.is_contiguous():
+                claimed = pool.claim_prestaged(
+                    ptr,
+                    embedding.nbytes,
+                    req_id=getattr(mm_data, "req_id", None),
+                    tensor=embedding,
+                )
+                if claimed is not None:
+                    slot_id, lease, event = claimed
+                    if event is not None and not has_stage_batch:
+                        try:
+                            event.synchronize()
+                            event = None
+                            lease.mark_ready()
+                        except BaseException:
+                            lease.disarm()
+                            pool.pin_unconfirmed(slot_id)
+                            raise
+                    mm_data.embedding, mm_data._mr_ptr = embedding, ptr
+                    mm_data._smg_pool_lease, mm_data._smg_staging_event = lease, event
+                    return
+            if ptr is not None and pool.contains_ptr(ptr):
+                raise ValueError(
+                    "unmatched Mooncake staging slab view cannot register without a verified lease"
+                )
+            event = None
+            stream = None
+            device_sync = None
+            if pool.device.type != "cpu":
+                event, stream, device_sync = _prepare_device_sync(pool.device)
+            has_fence = pool.device.type == "cpu" or event is not None or device_sync is not None
+            alloc = pool.try_alloc(embedding.nbytes) if has_fence else None
             if alloc is not None:
                 raw_view, ptr, slot_id = alloc
-                event = None
-                stream = None
-                device_sync = None
                 copy_started = False
                 event_recorded = False
                 copy_confirmed = pool.device.type == "cpu"
-                sync_attempted = False
+                event_sync_attempted = False
+                device_sync_attempted = False
                 try:
                     src = embedding if embedding.is_contiguous() else embedding.contiguous()
                     staged = raw_view.view(embedding.dtype).reshape(embedding.shape)
-                    event, stream, device_sync = _prepare_device_sync(pool.device)
                     with torch.no_grad():
                         copy_started = True
                         staged.copy_(src, non_blocking=True)
@@ -2145,45 +2578,26 @@ def _install_mooncake_staging_pool(encoder):
                         event.record(stream)
                         event_recorded = True
                         if not has_stage_batch:
-                            sync_attempted = True
+                            event_sync_attempted = True
                             event.synchronize()
                             event = None
                             copy_confirmed = True
                     elif device_sync is not None:
-                        sync_attempted = True
+                        device_sync_attempted = True
                         device_sync()
                         copy_confirmed = True
                     lease = pool.acquire_lease(slot_id, event=event)
                 except BaseException:
-                    safe_to_release = not copy_started or copy_confirmed
-                    if not safe_to_release and not sync_attempted:
-                        # Confirm the issuing stream finished before returning the slot;
-                        # quarantine the slot if device completion cannot be proved.
-                        try:
-                            if event is not None and event_recorded:
-                                event.synchronize()
-                                safe_to_release = True
-                            elif callable(getattr(stream, "synchronize", None)):
-                                stream.synchronize()
-                                safe_to_release = True
-                            elif device_sync is not None:
-                                device_sync()
-                                safe_to_release = True
-                        except Exception as sync_err:
-                            logger.warning(
-                                "Mooncake staging copy sync failed during rollback; "
-                                "quarantining slot %d: %s",
-                                slot_id,
-                                sync_err,
-                            )
-                    if safe_to_release:
-                        pool.release(slot_id)
-                    else:
-                        pool.pin_unconfirmed(slot_id)
-                        logger.warning(
-                            "Mooncake staging slot %d quarantined after unconfirmed device copy",
-                            slot_id,
-                        )
+                    _rollback_staging_slot(
+                        pool,
+                        slot_id,
+                        safe=not copy_started or copy_confirmed,
+                        event=None if event_sync_attempted or not event_recorded else event,
+                        stream=None if event_sync_attempted else stream,
+                        device_sync=(
+                            None if event_sync_attempted or device_sync_attempted else device_sync
+                        ),
+                    )
                     raise
                 mm_data.embedding = staged
                 mm_data._mr_ptr = ptr
@@ -2228,6 +2642,26 @@ def _install_mooncake_staging_pool(encoder):
             return orig_stage_batch(embeddings)
 
         encoder._stage_embedding_batch = stage_embedding_batch
+
+    orig_stage_embeddings = getattr(encoder, "_stage_embeddings", None)
+    if callable(orig_stage_embeddings):
+        if inspect.iscoroutinefunction(orig_stage_embeddings):
+
+            async def stage_embeddings(ctx, *args, **kwargs):
+                try:
+                    return await orig_stage_embeddings(ctx, *args, **kwargs)
+                finally:
+                    pool.discard_prestaged(getattr(ctx, "req_id", None))
+
+        else:
+
+            def stage_embeddings(ctx, *args, **kwargs):
+                try:
+                    return orig_stage_embeddings(ctx, *args, **kwargs)
+                finally:
+                    pool.discard_prestaged(getattr(ctx, "req_id", None))
+
+        encoder._stage_embeddings = stage_embeddings
 
     encoder._register_shared_mr = register_shared_mr
     encoder._deregister_shared_mr = deregister_shared_mr
@@ -2454,6 +2888,9 @@ async def _release_rank0_request(
                 raise AttributeError("encoder missing release_request hook")
         else:
             await release(rid)
+        staging_pool = getattr(encoder, "_smg_mooncake_staging_pool", None)
+        if staging_pool is not None:
+            staging_pool.discard_prestaged(rid)
         if not clear_abandoned_on_error:
             clear_abandoned = getattr(encoder, "clear_abandoned_request", None)
             if not callable(clear_abandoned):
@@ -3215,7 +3652,20 @@ class NativeEncoder:
             if entry.shm_name is not None:
                 _unlink_shm_best_effort(entry.shm_name)
                 entry.shm_name = None
-        cache = getattr(self.backend.encoder, "_smg_item_cache", None)
+        encoder = self.backend.encoder
+        unconfirmed_rids = getattr(encoder, "_smg_unconfirmed_rids", None)
+        if isinstance(unconfirmed_rids, set) and rid in unconfirmed_rids:
+            unconfirmed_rids.discard(rid)
+            if entry.staging_memory is not None:
+                _pin_unconfirmed_copy_refs(entry.staging_memory)
+            entry.sends.clear()
+            entry.staging_memory = None
+            del self.entries[rid]
+            return {
+                "released": False,
+                "error": error or "unconfirmed device copy during embedding assembly",
+            }
+        cache = getattr(encoder, "_smg_item_cache", None)
         if cache is not None:
             cache_evicted = cache.drain_evictions() or None
             if error is None and req_identities and cache.max_bytes > 0:
