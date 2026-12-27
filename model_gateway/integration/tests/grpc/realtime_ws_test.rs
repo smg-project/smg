@@ -49,9 +49,10 @@ use smg_grpc_client::{
         client_frame::Payload as ClientPayload,
         realtime_service_server::{RealtimeService, RealtimeServiceServer},
         server_frame::Payload as ServerPayload,
-        AudioEncoding, AudioFormat as ProtoAudioFormat, ClientFrame, ErrorCode,
+        AudioEncoding, AudioFormat as ProtoAudioFormat, ClientFrame, CloseReason, ErrorCode,
         GetCapabilitiesRequest, GetCapabilitiesResponse, OpenAck, PartialKind, ServerFrame,
-        SessionLimits as ProtoSessionLimits, TranscriptFinal, UtteranceCommitted,
+        SessionClosed, SessionLimits as ProtoSessionLimits, TranscriptFinal, TranscriptUsage,
+        UtteranceCommitted,
     },
 };
 use smg_worker::{
@@ -623,6 +624,7 @@ struct LeaseTracker {
     processing_started: AtomicUsize,
     processing_active: AtomicUsize,
     outcomes: Mutex<Vec<RealtimeLeaseOutcome>>,
+    usage: Mutex<Vec<(u32, u32, u32)>>,
 }
 
 impl LeaseTracker {
@@ -634,6 +636,7 @@ impl LeaseTracker {
             processing_started: AtomicUsize::new(0),
             processing_active: AtomicUsize::new(0),
             outcomes: Mutex::new(Vec::new()),
+            usage: Mutex::new(Vec::new()),
         })
     }
 }
@@ -711,6 +714,12 @@ impl NativeRealtimeLease for ScriptedLease {
             .processing_active
             .fetch_add(1, Ordering::SeqCst);
         Some(Box::new(ProcessingGuard(Arc::clone(&self.tracker))))
+    }
+    fn record_usage(&self, input_tokens: u32, output_tokens: u32, cached_tokens: u32) {
+        self.tracker
+            .usage
+            .lock()
+            .push((input_tokens, output_tokens, cached_tokens));
     }
     fn finish(self: Box<Self>, outcome: RealtimeLeaseOutcome) {
         self.release(outcome);
@@ -1599,6 +1608,10 @@ enum StubMode {
         allow_ack: Arc<Notify>,
         post_open_frames: Arc<AtomicUsize>,
     },
+    EmitUsage {
+        counts: Vec<(u32, u32, u32)>,
+    },
+    CloseDrainingOnAppend,
 }
 
 #[derive(Clone)]
@@ -1742,6 +1755,69 @@ impl RealtimeService for ScriptedGrpcStub {
                             )
                         ) {
                             post_open_frames.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                }
+                StubMode::EmitUsage { counts } => {
+                    let mut seq = 2_u64;
+                    let mut idx = 0_usize;
+                    while let Ok(Some(frame)) = inbound.message().await {
+                        if let Some(ClientPayload::Commit(commit)) = frame.payload {
+                            let (input_tokens, output_tokens, cached_tokens) =
+                                counts.get(idx).copied().unwrap_or((0, 0, 0));
+                            idx += 1;
+                            let _ = tx
+                                .send(Ok(ServerFrame {
+                                    seq,
+                                    payload: Some(ServerPayload::Committed(UtteranceCommitted {
+                                        utterance_generation: commit.utterance_generation,
+                                        item_id: commit.item_id.clone(),
+                                        total_samples: commit.total_samples,
+                                        audio_duration_ms: 10,
+                                    })),
+                                }))
+                                .await;
+                            seq += 1;
+                            let _ = tx
+                                .send(Ok(ServerFrame {
+                                    seq,
+                                    payload: Some(ServerPayload::Final(TranscriptFinal {
+                                        utterance_generation: commit.utterance_generation,
+                                        item_id: commit.item_id,
+                                        text: format!("turn-{idx}"),
+                                        engine_request_id: format!("u-{idx}"),
+                                        submission_ordinal: 1,
+                                        usage: Some(TranscriptUsage {
+                                            input_audio_ms: 10,
+                                            input_tokens,
+                                            output_tokens,
+                                            total_tokens: input_tokens + output_tokens,
+                                            cached_tokens,
+                                            reencoded_audio_ms: 10,
+                                            audio_tokens: 0,
+                                        }),
+                                        detected_language: None,
+                                    })),
+                                }))
+                                .await;
+                            seq += 1;
+                        }
+                    }
+                }
+                StubMode::CloseDrainingOnAppend => {
+                    while let Ok(Some(frame)) = inbound.message().await {
+                        if matches!(frame.payload, Some(ClientPayload::Append(_))) {
+                            let _ = tx
+                                .send(Ok(ServerFrame {
+                                    seq: 2,
+                                    payload: Some(ServerPayload::Closed(SessionClosed {
+                                        reason: CloseReason::Draining as i32,
+                                        message: "draining".to_string(),
+                                        last_completed_generation: None,
+                                    })),
+                                }))
+                                .await;
+                            break;
                         }
                     }
                 }
@@ -2631,6 +2707,528 @@ async fn reopen_invokes_lease_hooks_and_retryable_mark_opening_keeps_worker() {
         &[RealtimeLeaseOutcome::Completed]
     );
     h2.abort();
+}
+
+#[tokio::test]
+async fn session_records_accumulated_transcript_usage_on_lease() {
+    let caps = MockRealtimeService::default_capabilities("vllm", MODEL, 4);
+    let stub = spawn_stub_realtime(
+        StubMode::EmitUsage {
+            counts: vec![(100, 25, 40), (50, 10, 5)],
+        },
+        caps.limits,
+        None,
+    )
+    .await;
+    let client = RealtimeClient::connect(&format!("grpc://127.0.0.1:{}", stub.port))
+        .await
+        .unwrap();
+    let tracker = LeaseTracker::new();
+    let placer = Arc::new(MockPlacer {
+        targets: vec![(
+            format!("grpc://127.0.0.1:{}", stub.port),
+            caps,
+            client,
+            Arc::clone(&tracker),
+        )],
+        deferred: true,
+    });
+    let cfg = grpc_router_config().regular_mode(vec![]).build_unchecked();
+    let ctx = create_test_app_context_with_config(&cfg).await;
+    let router = Arc::new(
+        GrpcRouter::new_regular(&ctx)
+            .unwrap()
+            .with_native_realtime_placer(placer, NativeRealtimeLimits::default()),
+    );
+    let (port, handle) = spawn_gateway_app(router, ctx).await;
+
+    let mut ws = connect_ws(
+        &format!("ws://127.0.0.1:{port}/v1/realtime?model={MODEL}"),
+        &[],
+    )
+    .await;
+    assert_eq!(recv_json(&mut ws).await["type"], "session.created");
+    for expected in ["turn-1", "turn-2"] {
+        send_json(
+            &mut ws,
+            json!({"type": "input_audio_buffer.append", "audio": STANDARD.encode(sine_pcm16(480, 24_000.0))}),
+        )
+        .await;
+        send_json(&mut ws, json!({"type": "input_audio_buffer.commit"})).await;
+        assert_eq!(
+            recv_json(&mut ws).await["type"],
+            "input_audio_buffer.committed"
+        );
+        assert_eq!(recv_json(&mut ws).await["transcript"], expected);
+    }
+    let _ = ws.close(None).await;
+    wait_tracker_releases(&tracker, 1).await;
+    assert_eq!(
+        tracker.usage.lock().as_slice(),
+        &[(100, 25, 40), (50, 10, 5)]
+    );
+    assert_eq!(
+        tracker.outcomes.lock().as_slice(),
+        &[RealtimeLeaseOutcome::Completed]
+    );
+    handle.abort();
+}
+
+#[tokio::test]
+async fn production_placer_sole_unreachable_worker_returns_503_not_429() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let caps = MockRealtimeService::default_capabilities("vllm", MODEL, 2);
+    let worker = native_worker(dead_port, ModelCard::new(MODEL), &caps);
+    let (gw, ctx) = build_single_grpc_gateway(vec![worker], None, vec![], vec![]).await;
+    let (port, handle) = spawn_gateway_app(gw, ctx).await;
+
+    let (status, retry_after) = expect_http_reject(
+        &format!("ws://127.0.0.1:{port}/v1/realtime?model={MODEL}"),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(retry_after.is_some());
+    handle.abort();
+}
+
+#[tokio::test]
+async fn deferred_valid_model_under_full_capacity_closes_1013() {
+    let caps = MockRealtimeService::default_capabilities("vllm", MODEL, 1);
+    let mock = spawn_realtime_mock(MockRealtimeService::supported(caps.clone()), MODEL).await;
+    let worker = native_worker(mock.port, ModelCard::new(MODEL), &caps);
+    let (gw, ctx) = build_single_grpc_gateway(vec![worker], None, vec![], vec![]).await;
+    let (port, handle) = spawn_gateway_app(gw, Arc::clone(&ctx)).await;
+
+    let mut held = connect_ws(
+        &format!("ws://127.0.0.1:{port}/v1/realtime?model={MODEL}"),
+        &[],
+    )
+    .await;
+    assert_eq!(recv_json(&mut held).await["type"], "session.created");
+
+    let shared_placer = Arc::new(GatewayNativeRealtimePlacer::new(
+        ctx.realtime_placer.clone(),
+        ctx.worker_registry.clone(),
+    ));
+    let short_limits = NativeRealtimeLimits {
+        setup_timeout: Duration::from_millis(200),
+        ..NativeRealtimeLimits::default()
+    };
+    let cap_router = Arc::new(
+        GrpcRouter::new_regular(&ctx)
+            .unwrap()
+            .with_native_realtime_placer(shared_placer, short_limits),
+    );
+    let (cap_port, cap_handle) = spawn_gateway_app(cap_router, ctx).await;
+
+    let mut ws = connect_ws(
+        &format!("ws://127.0.0.1:{cap_port}/v1/realtime?intent=transcription"),
+        &[],
+    )
+    .await;
+    assert_eq!(recv_json(&mut ws).await["type"], "session.created");
+    send_json(
+        &mut ws,
+        json!({"type": "session.update", "session": {"type": "transcription", "audio": {"input": {"transcription": {"model": MODEL}}}}}),
+    )
+    .await;
+    let err = recv_json(&mut ws).await;
+    assert_eq!(err["type"], "error");
+    assert_eq!(err["error"]["type"], "rate_limit_error");
+    assert_eq!(err["error"]["code"], "policy_hold_timeout");
+    assert_eq!(recv_close(&mut ws).await, Some(1013));
+
+    cap_handle.abort();
+    let _ = held.close(None).await;
+    wait_active_sessions(&mock.service, 0).await;
+    handle.abort();
+}
+
+#[tokio::test]
+async fn policy_refused_response_preserved_on_eager_and_translated_on_deferred() {
+    use axum::{body::Body, response::Response};
+
+    const BODY: &str = r#"{"error":{"code":"rate_limit_exceeded","message":"tenant cap hit"}}"#;
+
+    #[derive(Debug)]
+    struct PolicyRefusedPlacer;
+
+    #[async_trait]
+    impl NativeRealtimePlacer for PolicyRefusedPlacer {
+        fn supports_deferred_transcription(&self) -> bool {
+            true
+        }
+        async fn place(
+            &self,
+            _req: &NativeRealtimePlaceRequest<'_>,
+        ) -> Result<Box<dyn NativeRealtimeLease>, NativeRealtimePlaceError> {
+            let resp = Response::builder()
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .header("content-type", "application/json")
+                .header(RETRY_AFTER, "7")
+                .header("x-smg-preempted", "1")
+                .header("x-refusal-detail", "tenant-cap")
+                .body(Body::from(BODY))
+                .unwrap();
+            Err(NativeRealtimePlaceError::rate_limited(
+                "rate_limit_exceeded",
+                "Realtime placement refused (429 rate_limit_exceeded)",
+                Some(7_000),
+            )
+            .with_raw_response(resp))
+        }
+    }
+
+    let cfg = grpc_router_config().regular_mode(vec![]).build_unchecked();
+    let ctx = create_test_app_context_with_config(&cfg).await;
+    let router = Arc::new(
+        GrpcRouter::new_regular(&ctx)
+            .unwrap()
+            .with_native_realtime_placer(
+                Arc::new(PolicyRefusedPlacer),
+                NativeRealtimeLimits::default(),
+            ),
+    );
+    let (port, handle) = spawn_gateway_app(router, ctx).await;
+
+    let req = format!("ws://127.0.0.1:{port}/v1/realtime?model={MODEL}")
+        .into_client_request()
+        .unwrap();
+    let err = timeout(TEST_TIMEOUT, connect_async(req))
+        .await
+        .unwrap()
+        .unwrap_err();
+    match err {
+        WsError::Http(resp) => {
+            assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(resp.headers()["x-smg-preempted"], "1");
+            assert_eq!(resp.headers()["x-refusal-detail"], "tenant-cap");
+            assert_eq!(resp.headers()[RETRY_AFTER], "7");
+            assert_eq!(resp.body().as_deref(), Some(BODY.as_bytes()));
+        }
+        other => panic!("expected WsError::Http, got {other:?}"),
+    }
+
+    let mut ws = connect_ws(
+        &format!("ws://127.0.0.1:{port}/v1/realtime?intent=transcription"),
+        &[],
+    )
+    .await;
+    assert_eq!(recv_json(&mut ws).await["type"], "session.created");
+    send_json(
+        &mut ws,
+        json!({"type": "session.update", "session": {"type": "transcription", "audio": {"input": {"transcription": {"model": MODEL}}}}}),
+    )
+    .await;
+    let ws_err = recv_json(&mut ws).await;
+    assert_eq!(ws_err["type"], "error");
+    assert_eq!(ws_err["error"]["code"], "rate_limit_exceeded");
+    assert_eq!(recv_close(&mut ws).await, Some(1013));
+    handle.abort();
+}
+
+#[tokio::test]
+async fn worker_advertised_alias_model_id_sent_on_open_and_reopen() {
+    let caps = MockRealtimeService::default_capabilities("vllm", "worker-alias", 4);
+    let mock =
+        spawn_realtime_mock(MockRealtimeService::supported(caps.clone()), "worker-alias").await;
+    let card = ModelCard::new("canonical-asr").with_alias("worker-alias");
+    let worker = native_worker(mock.port, card, &caps);
+    let (gw, ctx) = build_single_grpc_gateway(vec![worker], None, vec![], vec![]).await;
+    let (port, handle) = spawn_gateway_app(gw, ctx).await;
+
+    let mut ws = connect_ws(
+        &format!("ws://127.0.0.1:{port}/v1/realtime?model=canonical-asr"),
+        &[],
+    )
+    .await;
+    assert_eq!(recv_json(&mut ws).await["type"], "session.created");
+    send_json(
+        &mut ws,
+        json!({"type": "session.update", "session": {"type": "transcription", "audio": {"input": {"transcription": {"language": "fr"}}}}}),
+    )
+    .await;
+    assert_eq!(recv_json(&mut ws).await["type"], "session.updated");
+
+    let opens: Vec<(String, Option<String>)> = mock
+        .service
+        .recorded_frames()
+        .into_iter()
+        .filter_map(|f| match f.payload {
+            Some(ClientPayload::Open(o)) => Some((o.model_id, o.language)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        opens,
+        vec![
+            ("worker-alias".to_string(), None),
+            ("worker-alias".to_string(), Some("fr".to_string())),
+        ]
+    );
+    let _ = ws.close(None).await;
+    wait_active_sessions(&mock.service, 0).await;
+    handle.abort();
+}
+
+#[tokio::test]
+async fn pipelined_valid_events_during_slow_bind_do_not_trip_error_limit() {
+    let caps = MockRealtimeService::default_capabilities("vllm", MODEL, 4);
+    let open_seen = Arc::new(Notify::new());
+    let allow_ack = Arc::new(Notify::new());
+    let post_open_frames = Arc::new(AtomicUsize::new(0));
+    let stub = spawn_stub_realtime(
+        StubMode::DelayedOpen {
+            open_seen: Arc::clone(&open_seen),
+            allow_ack: Arc::clone(&allow_ack),
+            post_open_frames: Arc::clone(&post_open_frames),
+        },
+        caps.limits,
+        None,
+    )
+    .await;
+    let client = RealtimeClient::connect(&format!("grpc://127.0.0.1:{}", stub.port))
+        .await
+        .unwrap();
+    let t1 = LeaseTracker::new();
+    let t2 = LeaseTracker::new();
+    let placer = Arc::new(SequencePlacer {
+        targets: vec![
+            (
+                format!("grpc://127.0.0.1:{}", stub.port),
+                caps.clone(),
+                client.clone(),
+                Arc::clone(&t1),
+            ),
+            (
+                format!("grpc://127.0.0.1:{}", stub.port),
+                caps,
+                client,
+                Arc::clone(&t2),
+            ),
+        ],
+        cursor: AtomicUsize::new(0),
+    });
+    let cfg = grpc_router_config().regular_mode(vec![]).build_unchecked();
+    let ctx = create_test_app_context_with_config(&cfg).await;
+    let limits = NativeRealtimeLimits {
+        max_consecutive_client_errors: 4,
+        ..NativeRealtimeLimits::default()
+    };
+    let router = Arc::new(
+        GrpcRouter::new_regular(&ctx)
+            .unwrap()
+            .with_native_realtime_placer(placer, limits),
+    );
+    let (port, handle) = spawn_gateway_app(router, ctx).await;
+    let url = format!("ws://127.0.0.1:{port}/v1/realtime?intent=transcription");
+
+    let mut ws1 = connect_ws(&url, &[]).await;
+    assert_eq!(recv_json(&mut ws1).await["type"], "session.created");
+    send_json(
+        &mut ws1,
+        json!({"type": "session.update", "session": {"type": "transcription", "audio": {"input": {"transcription": {"model": MODEL}}}}}),
+    )
+    .await;
+    timeout(TEST_TIMEOUT, open_seen.notified()).await.unwrap();
+    for i in 0..20 {
+        send_json(
+            &mut ws1,
+            json!({"type": "input_audio_buffer.append", "event_id": format!("p_{i}"), "audio": STANDARD.encode([0_u8; 64])}),
+        )
+        .await;
+        let err = recv_json(&mut ws1).await;
+        assert_eq!(err["error"]["code"], "session_not_configured");
+    }
+    allow_ack.notify_one();
+    assert_eq!(recv_json(&mut ws1).await["type"], "session.updated");
+    assert_eq!(post_open_frames.load(Ordering::SeqCst), 0);
+    let _ = ws1.close(None).await;
+    wait_tracker_releases(&t1, 1).await;
+
+    let mut ws2 = connect_ws(&url, &[]).await;
+    assert_eq!(recv_json(&mut ws2).await["type"], "session.created");
+    send_json(
+        &mut ws2,
+        json!({"type": "session.update", "session": {"type": "transcription", "audio": {"input": {"transcription": {"model": MODEL}}}}}),
+    )
+    .await;
+    timeout(TEST_TIMEOUT, open_seen.notified()).await.unwrap();
+    for _ in 0..4 {
+        ws2.send(WsMsg::Text("{not-json".into())).await.unwrap();
+        let err = recv_json(&mut ws2).await;
+        assert_eq!(err["type"], "error");
+    }
+    assert_eq!(recv_close(&mut ws2).await, Some(1008));
+    wait_tracker_releases(&t2, 1).await;
+    allow_ack.notify_waiters();
+    handle.abort();
+}
+
+#[tokio::test]
+async fn draining_close_during_write_preserves_1012_and_cancels_lease() {
+    let caps = MockRealtimeService::default_capabilities("vllm", MODEL, 4);
+    let stub = spawn_stub_realtime(StubMode::CloseDrainingOnAppend, caps.limits, None).await;
+    let client = RealtimeClient::connect(&format!("grpc://127.0.0.1:{}", stub.port))
+        .await
+        .unwrap();
+    let tracker = LeaseTracker::new();
+    let placer = Arc::new(MockPlacer {
+        targets: vec![(
+            format!("grpc://127.0.0.1:{}", stub.port),
+            caps,
+            client,
+            Arc::clone(&tracker),
+        )],
+        deferred: true,
+    });
+    let cfg = grpc_router_config().regular_mode(vec![]).build_unchecked();
+    let ctx = create_test_app_context_with_config(&cfg).await;
+    let router = Arc::new(
+        GrpcRouter::new_regular(&ctx)
+            .unwrap()
+            .with_native_realtime_placer(placer, NativeRealtimeLimits::default()),
+    );
+    let (port, handle) = spawn_gateway_app(router, ctx).await;
+
+    let mut ws = connect_ws(
+        &format!("ws://127.0.0.1:{port}/v1/realtime?model={MODEL}"),
+        &[],
+    )
+    .await;
+    assert_eq!(recv_json(&mut ws).await["type"], "session.created");
+    let frame = json!({"type": "input_audio_buffer.append", "audio": STANDARD.encode(sine_pcm16(480, 24_000.0))}).to_string();
+    for _ in 0..8 {
+        if ws.send(WsMsg::Text(frame.clone().into())).await.is_err() {
+            break;
+        }
+    }
+    let mut saw_draining = false;
+    let close_code = loop {
+        match timeout(TEST_TIMEOUT, ws.next()).await.unwrap() {
+            Some(Ok(WsMsg::Text(text))) => {
+                let v: Value = serde_json::from_str(&text).unwrap();
+                if v["error"]["code"] == "server_shutting_down" {
+                    saw_draining = true;
+                }
+            }
+            Some(Ok(WsMsg::Close(f))) => break f.map(|c| u16::from(c.code)),
+            Some(Ok(WsMsg::Ping(b))) => {
+                let _ = ws.send(WsMsg::Pong(b)).await;
+            }
+            Some(Ok(_)) => {}
+            Some(Err(_)) | None => break None,
+        }
+    };
+    assert!(saw_draining, "expected server_shutting_down error event");
+    assert_eq!(close_code, Some(1012));
+    wait_tracker_releases(&tracker, 1).await;
+    assert_eq!(
+        tracker.outcomes.lock().as_slice(),
+        &[RealtimeLeaseOutcome::Cancelled]
+    );
+    handle.abort();
+}
+
+#[tokio::test]
+async fn open_ack_timeout_cancels_when_shortened_and_fails_504_when_full() {
+    struct DelayedPlacer {
+        delay: Duration,
+        target: PlacerTarget,
+    }
+    impl std::fmt::Debug for DelayedPlacer {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("DelayedPlacer").finish()
+        }
+    }
+    #[async_trait]
+    impl NativeRealtimePlacer for DelayedPlacer {
+        fn supports_deferred_transcription(&self) -> bool {
+            true
+        }
+        async fn place(
+            &self,
+            _req: &NativeRealtimePlaceRequest<'_>,
+        ) -> Result<Box<dyn NativeRealtimeLease>, NativeRealtimePlaceError> {
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
+            let (id, caps, client, tracker) = &self.target;
+            Ok(Box::new(ScriptedLease {
+                id: id.clone(),
+                caps: caps.clone(),
+                client: client.clone(),
+                tracker: Arc::clone(tracker),
+                released: AtomicBool::new(false),
+            }))
+        }
+    }
+
+    let caps = MockRealtimeService::default_capabilities("vllm", MODEL, 4);
+    let stub = spawn_stub_realtime(
+        StubMode::DelayedOpen {
+            open_seen: Arc::new(Notify::new()),
+            allow_ack: Arc::new(Notify::new()),
+            post_open_frames: Arc::new(AtomicUsize::new(0)),
+        },
+        caps.limits,
+        None,
+    )
+    .await;
+    let client = RealtimeClient::connect(&format!("grpc://127.0.0.1:{}", stub.port))
+        .await
+        .unwrap();
+    let cfg = grpc_router_config().regular_mode(vec![]).build_unchecked();
+
+    for (delay, setup_timeout, open_timeout, expected) in [
+        (
+            Duration::from_millis(100),
+            Duration::from_millis(180),
+            Duration::from_millis(600),
+            RealtimeLeaseOutcome::Cancelled,
+        ),
+        (
+            Duration::ZERO,
+            Duration::from_secs(2),
+            Duration::from_millis(120),
+            RealtimeLeaseOutcome::Failed { status_code: 504 },
+        ),
+    ] {
+        let tracker = LeaseTracker::new();
+        let placer = Arc::new(DelayedPlacer {
+            delay,
+            target: (
+                format!("grpc://127.0.0.1:{}", stub.port),
+                caps.clone(),
+                client.clone(),
+                Arc::clone(&tracker),
+            ),
+        });
+        let ctx = create_test_app_context_with_config(&cfg).await;
+        let limits = NativeRealtimeLimits {
+            setup_timeout,
+            open_timeout,
+            ..NativeRealtimeLimits::default()
+        };
+        let router = Arc::new(
+            GrpcRouter::new_regular(&ctx)
+                .unwrap()
+                .with_native_realtime_placer(placer, limits),
+        );
+        let (port, handle) = spawn_gateway_app(router, ctx).await;
+        let (status, _) = expect_http_reject(
+            &format!("ws://127.0.0.1:{port}/v1/realtime?model={MODEL}"),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+        wait_tracker_releases(&tracker, 1).await;
+        assert_eq!(tracker.outcomes.lock().as_slice(), &[expected]);
+        handle.abort();
+    }
 }
 
 #[tokio::test]

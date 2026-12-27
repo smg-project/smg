@@ -766,6 +766,7 @@ pub fn place_error_from_session_error(err: &SessionError) -> NativeRealtimePlace
         retry_after_ms: err.retry_after_ms.or(mapped.default_retry_after_ms),
         retryable: err.retryable,
         failed_worker_id: None,
+        raw_response: None,
     }
 }
 

@@ -674,20 +674,6 @@ async fn run_pending_bind(
                         return None;
                     }
                     () = writer_cancel.cancelled() => return None,
-                    () = tokio::time::sleep_until(setup_deadline) => {
-                        let _ = send_text(
-                            ws_out_tx,
-                            error_event_json(
-                                "invalid_request_error",
-                                "session_setup_timeout",
-                                "Timed out binding transcription worker",
-                                None,
-                                event_id,
-                            ),
-                        ).await;
-                        send_close(ws_out_tx, 1008, "Session setup timed out").await;
-                        return None;
-                    }
                     () = reject_frames_while_binding(
                         ws_rx,
                         ws_out_tx,
@@ -803,38 +789,51 @@ async fn reject_frames_while_binding(
                 return;
             }
         };
-        let payload = match parse_client_event(&text) {
-            Err(err) => client_error_json(err),
+        let (payload, count_as_invalid) = match parse_client_event(&text) {
+            Err(err) => (client_error_json(err), true),
             Ok(
                 ParsedClientEvent::AudioAppend { event_id, .. }
                 | ParsedClientEvent::AudioClear { event_id }
                 | ParsedClientEvent::AudioCommit { event_id },
-            ) => error_event_json(
-                "invalid_request_error",
-                "session_not_configured",
-                "Session is still binding; wait for session.updated before sending audio events",
-                None,
-                event_id,
+            ) => (
+                error_event_json(
+                    "invalid_request_error",
+                    "session_not_configured",
+                    "Session is still binding; wait for session.updated before sending audio events",
+                    None,
+                    event_id,
+                ),
+                false,
             ),
-            Ok(ParsedClientEvent::SessionUpdate { event_id, .. }) => error_event_json(
-                "invalid_request_error",
-                "session_not_configured",
-                "Session update already in progress; wait for session.updated",
-                None,
-                event_id,
+            Ok(ParsedClientEvent::SessionUpdate { event_id, .. }) => (
+                error_event_json(
+                    "invalid_request_error",
+                    "session_not_configured",
+                    "Session update already in progress; wait for session.updated",
+                    None,
+                    event_id,
+                ),
+                false,
             ),
             Ok(ParsedClientEvent::Unsupported {
                 event_id,
                 event_type,
-            }) => error_event_json(
-                "invalid_request_error",
-                "unsupported_event",
-                format!("Unsupported event type '{event_type}'"),
-                Some("type"),
-                event_id,
+            }) => (
+                error_event_json(
+                    "invalid_request_error",
+                    "unsupported_event",
+                    format!("Unsupported event type '{event_type}'"),
+                    Some("type"),
+                    event_id,
+                ),
+                true,
             ),
         };
-        if !record_client_error(ws_out_tx, consecutive_errors, max_errors, payload).await {
+        if count_as_invalid {
+            if !record_client_error(ws_out_tx, consecutive_errors, max_errors, payload).await {
+                return;
+            }
+        } else if !send_text(ws_out_tx, payload).await {
             return;
         }
     }
@@ -945,7 +944,7 @@ async fn run_bound_session(
                 let open_req = OpenSession {
                     session_id: worker_session_id,
                     protocol_version: PROTOCOL_VERSION,
-                    model_id: bound.lease.canonical_model_id().to_string(),
+                    model_id: super::worker_model_id(bound.lease.as_ref()).to_string(),
                     operation: ProtoOperation::Transcription as i32,
                     input_format: Some(proto_format(
                         bound.lease.capabilities().native_input_format,
@@ -1342,6 +1341,62 @@ fn finish_grpc_write_failure(
     }
 }
 
+const MAX_DRAIN_SERVER_FRAMES: usize = 64;
+
+async fn drain_ready_server_frames(
+    grpc_rx: &mut RealtimeSessionReceiver,
+    state: &mut SessionState,
+    bound: &mut BoundContext,
+    ws_out_tx: &mpsc::Sender<WsOut>,
+    session_id: &str,
+) -> Option<RealtimeLeaseOutcome> {
+    for _ in 0..MAX_DRAIN_SERVER_FRAMES {
+        let ready = tokio::select! {
+            biased;
+            frame = grpc_rx.next_frame() => frame,
+            () = std::future::ready(()) => break,
+        };
+        match ready {
+            Ok(Some(frame)) => {
+                if let Some(outcome) =
+                    handle_server_frame(frame, state, bound, ws_out_tx, session_id)
+                {
+                    return Some(outcome);
+                }
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    None
+}
+
+async fn handle_grpc_write_failure(
+    grpc_rx: &mut RealtimeSessionReceiver,
+    state: &mut SessionState,
+    bound: &mut BoundContext,
+    ws_out_tx: &mpsc::Sender<WsOut>,
+    session_id: &str,
+    failure: GrpcWriteFailure,
+) -> EpochExit {
+    if failure == GrpcWriteFailure::Closed {
+        if let Some(outcome) =
+            drain_ready_server_frames(grpc_rx, state, bound, ws_out_tx, session_id).await
+        {
+            return EpochExit::Done {
+                outcome,
+                flush_close: false,
+            };
+        }
+    }
+    finish_grpc_write_failure(
+        state,
+        ws_out_tx,
+        session_id,
+        bound.lease.redacted_worker_url(),
+        failure,
+    )
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "single-owner select loop coordinates WS, gRPC, deadlines, and cancellation"
@@ -1377,13 +1432,15 @@ async fn run_bound_epoch(
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {
                     let failure = take_grpc_write_failure(&mut grpc_writer.fail_rx);
-                    return finish_grpc_write_failure(
+                    return handle_grpc_write_failure(
+                        grpc_rx,
                         &mut state,
+                        bound,
                         ws_out_tx,
                         &env.session_id,
-                        bound.lease.redacted_worker_url(),
                         failure,
-                    );
+                    )
+                    .await;
                 }
             }
         }
@@ -1443,16 +1500,6 @@ async fn run_bound_epoch(
                     flush_close: false,
                 };
             }
-            fail = &mut grpc_writer.fail_rx => {
-                let failure = fail.unwrap_or(GrpcWriteFailure::Closed);
-                return finish_grpc_write_failure(
-                    &mut state,
-                    ws_out_tx,
-                    &env.session_id,
-                    bound.lease.redacted_worker_url(),
-                    failure,
-                );
-            }
             () = tokio::time::sleep_until(stall_deadline), if grpc_stall_since.is_some() => {
                 return finish_grpc_write_failure(
                     &mut state,
@@ -1495,13 +1542,15 @@ async fn run_bound_epoch(
                     }
                     Err(_) => {
                         let failure = take_grpc_write_failure(&mut grpc_writer.fail_rx);
-                        return finish_grpc_write_failure(
+                        return handle_grpc_write_failure(
+                            grpc_rx,
                             &mut state,
+                            bound,
                             ws_out_tx,
                             &env.session_id,
-                            bound.lease.redacted_worker_url(),
                             failure,
-                        );
+                        )
+                        .await;
                     }
                 }
             }
@@ -1586,6 +1635,18 @@ async fn run_bound_epoch(
                         };
                     }
                 }
+            }
+            fail = &mut grpc_writer.fail_rx => {
+                let failure = fail.unwrap_or(GrpcWriteFailure::Closed);
+                return handle_grpc_write_failure(
+                    grpc_rx,
+                    &mut state,
+                    bound,
+                    ws_out_tx,
+                    &env.session_id,
+                    failure,
+                )
+                .await;
             }
             _ = heartbeat.tick() => {
                 let _ = ws_out_tx.try_send(WsOut::Ping(Bytes::new()));
@@ -2201,6 +2262,13 @@ fn handle_server_frame(
                 state.in_flight_commit = None;
                 state.processing_guard = None;
             }
+            if let Some(proto_usage) = final_msg.usage.as_ref() {
+                bound.lease.record_usage(
+                    proto_usage.input_tokens,
+                    proto_usage.output_tokens,
+                    proto_usage.cached_tokens,
+                );
+            }
             let usage = usage_from_proto(final_msg.usage.as_ref(), rec.fallback_duration_ms);
             let languages = languages_from_proto(final_msg.detected_language);
             let _ = ws_out_tx.try_send(WsOut::Text(serialize_server_event(
@@ -2285,7 +2353,13 @@ fn handle_server_frame(
                 reason: mapped.code.into(),
             })));
             let status_code = mapped.status.as_u16();
-            Some(if mapped.status.is_server_error() {
+            let is_graceful_cancel = matches!(
+                ErrorCode::try_from(err.code),
+                Ok(ErrorCode::Draining | ErrorCode::Cancelled)
+            );
+            Some(if is_graceful_cancel {
+                RealtimeLeaseOutcome::Cancelled
+            } else if mapped.status.is_server_error() {
                 RealtimeLeaseOutcome::Failed { status_code }
             } else {
                 RealtimeLeaseOutcome::Completed
@@ -2296,11 +2370,18 @@ fn handle_server_frame(
                 return Some(RealtimeLeaseOutcome::Completed);
             }
             let (close_code, code, msg) = map_close_reason(closed.reason);
+            let reason = CloseReason::try_from(closed.reason).ok();
             let is_clean = matches!(
-                CloseReason::try_from(closed.reason),
-                Ok(CloseReason::ClientRequested
-                    | CloseReason::ClientHalfClose
-                    | CloseReason::IdleTimeout)
+                reason,
+                Some(
+                    CloseReason::ClientRequested
+                        | CloseReason::ClientHalfClose
+                        | CloseReason::IdleTimeout
+                )
+            );
+            let is_graceful_cancel = matches!(
+                reason,
+                Some(CloseReason::Draining | CloseReason::ServerShutdown | CloseReason::Cancelled)
             );
             if !is_clean {
                 warn!(
@@ -2325,6 +2406,8 @@ fn handle_server_frame(
             })));
             Some(if is_clean {
                 RealtimeLeaseOutcome::Completed
+            } else if is_graceful_cancel {
+                RealtimeLeaseOutcome::Cancelled
             } else {
                 RealtimeLeaseOutcome::Failed { status_code: 502 }
             })

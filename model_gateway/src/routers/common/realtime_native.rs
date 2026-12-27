@@ -31,7 +31,8 @@ use crate::{
         common::{
             realtime_placement::{
                 connect_realtime_client, GatewayRealtimePlacer, RealtimeLeaseGuard,
-                RealtimePlacementError, RealtimePlacementRequest, RealtimePlacer as _,
+                RealtimeLeasePhase, RealtimePlacementError, RealtimePlacementRequest,
+                RealtimePlacer as _,
             },
             snapshot::WorkerRegistry,
         },
@@ -99,7 +100,6 @@ pub enum RealtimeLeaseOutcome {
 }
 
 /// Typed placement failure convertible to either a pre-upgrade HTTP reply or a WS error event.
-#[derive(Debug, Clone)]
 pub struct NativeRealtimePlaceError {
     pub status: StatusCode,
     pub code: Cow<'static, str>,
@@ -107,62 +107,90 @@ pub struct NativeRealtimePlaceError {
     pub retry_after_ms: Option<u32>,
     pub retryable: bool,
     pub failed_worker_id: Option<String>,
+    pub(crate) raw_response: Option<Box<Response>>,
+}
+
+impl fmt::Debug for NativeRealtimePlaceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NativeRealtimePlaceError")
+            .field("status", &self.status)
+            .field("code", &self.code)
+            .field("message", &self.message)
+            .field("retry_after_ms", &self.retry_after_ms)
+            .field("retryable", &self.retryable)
+            .field("failed_worker_id", &self.failed_worker_id)
+            .field("has_raw_response", &self.raw_response.is_some())
+            .finish()
+    }
 }
 
 impl NativeRealtimePlaceError {
-    pub fn model_not_found(model: &str) -> Self {
+    fn new(
+        status: StatusCode,
+        code: Cow<'static, str>,
+        message: String,
+        retry_after_ms: Option<u32>,
+        retryable: bool,
+    ) -> Self {
         Self {
-            status: StatusCode::NOT_FOUND,
-            code: Cow::Borrowed("model_not_found"),
-            message: format!("No worker available for model '{model}'"),
-            retry_after_ms: None,
-            retryable: false,
+            status,
+            code,
+            message,
+            retry_after_ms,
+            retryable,
             failed_worker_id: None,
+            raw_response: None,
         }
+    }
+
+    pub fn model_not_found(model: &str) -> Self {
+        Self::new(
+            StatusCode::NOT_FOUND,
+            Cow::Borrowed("model_not_found"),
+            format!("No worker available for model '{model}'"),
+            None,
+            false,
+        )
     }
 
     pub fn unsupported(code: impl Into<Cow<'static, str>>, message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::NOT_IMPLEMENTED,
-            code: code.into(),
-            message: message.into(),
-            retry_after_ms: None,
-            retryable: false,
-            failed_worker_id: None,
-        }
+        Self::new(
+            StatusCode::NOT_IMPLEMENTED,
+            code.into(),
+            message.into(),
+            None,
+            false,
+        )
     }
 
     pub fn bad_request(code: impl Into<Cow<'static, str>>, message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::BAD_REQUEST,
-            code: code.into(),
-            message: message.into(),
-            retry_after_ms: None,
-            retryable: false,
-            failed_worker_id: None,
-        }
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            code.into(),
+            message.into(),
+            None,
+            false,
+        )
     }
 
     pub fn no_available_workers(message: impl Into<String>, retry_after_ms: Option<u32>) -> Self {
-        Self {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            code: Cow::Borrowed("no_available_workers"),
-            message: message.into(),
-            retry_after_ms: retry_after_ms.or(Some(1_000)),
-            retryable: true,
-            failed_worker_id: None,
-        }
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            Cow::Borrowed("no_available_workers"),
+            message.into(),
+            retry_after_ms.or(Some(1_000)),
+            true,
+        )
     }
 
     pub fn capacity_exhausted(message: impl Into<String>, retry_after_ms: Option<u32>) -> Self {
-        Self {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            code: Cow::Borrowed("capacity_exhausted"),
-            message: message.into(),
-            retry_after_ms: retry_after_ms.or(Some(1_000)),
-            retryable: true,
-            failed_worker_id: None,
-        }
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            Cow::Borrowed("capacity_exhausted"),
+            message.into(),
+            retry_after_ms.or(Some(1_000)),
+            true,
+        )
     }
 
     pub fn rate_limited(
@@ -170,14 +198,13 @@ impl NativeRealtimePlaceError {
         message: impl Into<String>,
         retry_after_ms: Option<u32>,
     ) -> Self {
-        Self {
-            status: StatusCode::TOO_MANY_REQUESTS,
-            code: code.into(),
-            message: message.into(),
-            retry_after_ms: retry_after_ms.or(Some(1_000)),
-            retryable: true,
-            failed_worker_id: None,
-        }
+        Self::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            code.into(),
+            message.into(),
+            retry_after_ms.or(Some(1_000)),
+            true,
+        )
     }
 
     pub fn unavailable(
@@ -186,52 +213,55 @@ impl NativeRealtimePlaceError {
         retry_after_ms: Option<u32>,
         retryable: bool,
     ) -> Self {
-        Self {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            code: code.into(),
-            message: message.into(),
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            code.into(),
+            message.into(),
             retry_after_ms,
             retryable,
-            failed_worker_id: None,
-        }
+        )
     }
 
     pub fn bad_gateway(code: impl Into<Cow<'static, str>>, message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::BAD_GATEWAY,
-            code: code.into(),
-            message: message.into(),
-            retry_after_ms: None,
-            retryable: false,
-            failed_worker_id: None,
-        }
+        Self::new(
+            StatusCode::BAD_GATEWAY,
+            code.into(),
+            message.into(),
+            None,
+            false,
+        )
     }
 
     pub fn gateway_timeout(code: impl Into<Cow<'static, str>>, message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::GATEWAY_TIMEOUT,
-            code: code.into(),
-            message: message.into(),
-            retry_after_ms: None,
-            retryable: false,
-            failed_worker_id: None,
-        }
+        Self::new(
+            StatusCode::GATEWAY_TIMEOUT,
+            code.into(),
+            message.into(),
+            None,
+            false,
+        )
     }
 
     pub fn internal(code: impl Into<Cow<'static, str>>, message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            code: code.into(),
-            message: message.into(),
-            retry_after_ms: None,
-            retryable: false,
-            failed_worker_id: None,
-        }
+        Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            code.into(),
+            message.into(),
+            None,
+            false,
+        )
     }
 
     #[must_use]
     pub fn with_failed_worker_id(mut self, worker_id: impl Into<String>) -> Self {
         self.failed_worker_id = Some(worker_id.into());
+        self
+    }
+
+    /// Attach a verbatim HTTP refusal response returned unchanged before WebSocket upgrade.
+    #[must_use]
+    pub fn with_raw_response(mut self, response: Response) -> Self {
+        self.raw_response = Some(Box::new(response));
         self
     }
 
@@ -241,6 +271,9 @@ impl NativeRealtimePlaceError {
     }
 
     pub fn into_http_response(self) -> Response {
+        if let Some(response) = self.raw_response {
+            return *response;
+        }
         let retry_after = self.retry_after_secs();
         let mut response = error::create_error(self.status, self.code, self.message);
         if let Some(secs) = retry_after {
@@ -309,6 +342,7 @@ pub trait NativeRealtimeLease: Send + Sync + fmt::Debug + 'static {
     fn begin_processing(&self) -> Option<Box<dyn Send + Sync>> {
         None
     }
+    fn record_usage(&self, _input_tokens: u32, _output_tokens: u32, _cached_tokens: u32) {}
     fn finish(self: Box<Self>, outcome: RealtimeLeaseOutcome);
 }
 
@@ -428,7 +462,7 @@ impl NativeRealtimePlacer for GatewayNativeRealtimePlacer {
     }
 }
 
-fn map_placement_error(err: RealtimePlacementError) -> NativeRealtimePlaceError {
+pub(crate) fn map_placement_error(err: RealtimePlacementError) -> NativeRealtimePlaceError {
     let code = err.error_code().to_owned();
     let retry_after_ms = err
         .retry_after_secs()
@@ -447,6 +481,16 @@ fn map_placement_error(err: RealtimePlacementError) -> NativeRealtimePlaceError 
             NativeRealtimePlaceError::no_available_workers(
                 format!("All eligible native Realtime workers for model '{model}' are unavailable"),
                 retry_after_ms,
+            )
+        }
+        RealtimePlacementError::AllEligibleExcluded { model, .. } => {
+            NativeRealtimePlaceError::unavailable(
+                code,
+                format!(
+                    "All eligible native Realtime workers for model '{model}' were already tried"
+                ),
+                retry_after_ms,
+                false,
             )
         }
         RealtimePlacementError::CapacityExhausted { model, .. } => {
@@ -491,6 +535,7 @@ fn map_placement_error(err: RealtimePlacementError) -> NativeRealtimePlaceError 
                 retry_after_ms,
                 retryable,
                 failed_worker_id: None,
+                raw_response: Some(response),
             }
         }
         RealtimePlacementError::ConnectFailed { worker_url, reason } => {
@@ -530,13 +575,22 @@ impl GatewayNativeRealtimeLease {
             return;
         }
         let lease = self.lease.lock().take();
-        match outcome {
-            RealtimeLeaseOutcome::Completed => self.worker.record_outcome(200),
-            RealtimeLeaseOutcome::Failed { status_code } => self.worker.record_outcome(status_code),
-            RealtimeLeaseOutcome::Cancelled | RealtimeLeaseOutcome::PreOpenRefused { .. } => {}
-        }
+        let gc_outcome = match outcome {
+            RealtimeLeaseOutcome::Completed => {
+                self.worker.record_outcome(200);
+                Some((200, true))
+            }
+            RealtimeLeaseOutcome::Failed { status_code } => {
+                self.worker.record_outcome(status_code);
+                let answered = lease
+                    .as_ref()
+                    .is_some_and(|l| l.phase() == RealtimeLeasePhase::Live);
+                Some((status_code, answered))
+            }
+            RealtimeLeaseOutcome::Cancelled | RealtimeLeaseOutcome::PreOpenRefused { .. } => None,
+        };
         if let Some(lease) = lease {
-            lease.release();
+            lease.finish_with(gc_outcome);
         }
     }
 }
@@ -609,6 +663,12 @@ impl NativeRealtimeLease for GatewayNativeRealtimeLease {
         guard
             .as_ref()
             .map(|lease| Box::new(lease.begin_processing()) as Box<dyn Send + Sync>)
+    }
+
+    fn record_usage(&self, input_tokens: u32, output_tokens: u32, cached_tokens: u32) {
+        if let Some(lease) = self.lease.lock().as_ref() {
+            lease.add_tokens(input_tokens, output_tokens, cached_tokens);
+        }
     }
 
     fn finish(self: Box<Self>, outcome: RealtimeLeaseOutcome) {

@@ -420,6 +420,17 @@ pub(super) struct OpenedRealtime {
     pub(super) worker_limits: RealtimeSessionLimits,
 }
 
+const PLACE_TIMEOUT_SLACK: Duration = Duration::from_millis(50);
+
+pub(super) fn worker_model_id(lease: &dyn NativeRealtimeLease) -> &str {
+    let advertised = lease.capabilities().model_id.as_str();
+    if advertised.is_empty() {
+        lease.canonical_model_id()
+    } else {
+        advertised
+    }
+}
+
 pub(super) async fn open_with_retry(
     placer: &Arc<dyn NativeRealtimePlacer>,
     limits: &NativeRealtimeLimits,
@@ -450,7 +461,8 @@ pub(super) async fn open_with_retry(
             session_id: params.session_id,
             setup_timeout: remaining,
         };
-        let mut lease = match tokio::time::timeout(remaining, placer.place(&place_req)).await {
+        let place_timeout = remaining.saturating_add(PLACE_TIMEOUT_SLACK);
+        let mut lease = match tokio::time::timeout(place_timeout, placer.place(&place_req)).await {
             Ok(Ok(lease)) => lease,
             Ok(Err(mut err)) => {
                 if err.retryable {
@@ -476,10 +488,12 @@ pub(super) async fn open_with_retry(
                 return Err(err);
             }
             Err(_) => {
-                return Err(NativeRealtimePlaceError::gateway_timeout(
-                    "upstream_timeout",
-                    "Timed out waiting for native Realtime worker placement",
-                ));
+                return Err(last_retryable.unwrap_or_else(|| {
+                    NativeRealtimePlaceError::gateway_timeout(
+                        "upstream_timeout",
+                        "Timed out waiting for native Realtime worker placement",
+                    )
+                }));
             }
         };
 
@@ -497,7 +511,7 @@ pub(super) async fn open_with_retry(
         let open_req = OpenSession {
             session_id: params.session_id.to_string(),
             protocol_version: PROTOCOL_VERSION,
-            model_id: lease.canonical_model_id().to_string(),
+            model_id: worker_model_id(lease.as_ref()).to_string(),
             operation: ProtoOperation::Transcription as i32,
             input_format: Some(proto_format(lease.capabilities().native_input_format)),
             turn_detection: TurnDetectionMode::Manual as i32,
@@ -507,12 +521,18 @@ pub(super) async fn open_with_retry(
             include_provisional_partials: false,
         };
         let worker_id = lease.worker_id().to_string();
-        let attempt_timeout = limits.open_timeout.min(
-            params
-                .deadline
-                .saturating_duration_since(Instant::now())
-                .max(Duration::from_millis(1)),
-        );
+        let left = params.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            lease.finish(RealtimeLeaseOutcome::Cancelled);
+            return Err(last_retryable.unwrap_or_else(|| {
+                NativeRealtimePlaceError::gateway_timeout(
+                    "upstream_timeout",
+                    "Timed out waiting to open native Realtime session",
+                )
+            }));
+        }
+        let shortened = left < limits.open_timeout;
+        let attempt_timeout = limits.open_timeout.min(left);
 
         if let Err(mut err) = lease.mark_opening() {
             warn!(
@@ -678,13 +698,24 @@ pub(super) async fn open_with_retry(
                 warn!(
                     session_id = params.session_id,
                     worker = %lease.redacted_worker_url(),
+                    shortened,
                     "Timed out waiting for worker OpenAck"
                 );
-                lease.finish(RealtimeLeaseOutcome::Failed { status_code: 504 });
-                return Err(NativeRealtimePlaceError::gateway_timeout(
+                let outcome = if shortened {
+                    RealtimeLeaseOutcome::Cancelled
+                } else {
+                    RealtimeLeaseOutcome::Failed { status_code: 504 }
+                };
+                lease.finish(outcome);
+                let timeout_err = NativeRealtimePlaceError::gateway_timeout(
                     "upstream_timeout",
                     "Timed out waiting for worker OpenAck",
-                ));
+                );
+                return Err(if shortened {
+                    last_retryable.unwrap_or(timeout_err)
+                } else {
+                    timeout_err
+                });
             }
         }
     }
@@ -711,7 +742,10 @@ fn merge_retry_after(
     } else if next.retryable {
         next
     } else {
-        prev
+        NativeRealtimePlaceError {
+            retry_after_ms: prev.retry_after_ms.or(next.retry_after_ms),
+            ..prev
+        }
     }
 }
 
