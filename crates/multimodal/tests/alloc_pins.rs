@@ -1510,9 +1510,8 @@ fn gemma4_retried_malformed_clip_evicts_no_kept_kernels() {
     }
 }
 
-/// The Inkling processor's rescaled path walks the resized image where the resize left it:
-/// it allocates what the resize and the plain preprocess of the resized image allocate,
-/// less the one copy the plain path takes of an RGB8 image, three bytes a pixel.
+/// The Inkling processor's rescaled path walks the resized image where the resize left it,
+/// matching the resize plus the plain zero-copy borrow of the 640x480 RGB8 image.
 #[test]
 fn an_inkling_rescale_copies_no_resized_image() {
     use llm_multimodal::vision::processors::InklingImageProcessor;
@@ -1530,18 +1529,20 @@ fn an_inkling_rescale_copies_no_resized_image() {
         image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
     }));
     let resized = resize_lanczos_pil(&small, 640, 480);
-    drop(rescaled.preprocess(&[&small]).expect("warm"));
-    drop(plain.preprocess(&[&resized]).expect("warm"));
-    let whole = counted(|| rescaled.preprocess(&[&small]).expect("preprocess")).1;
+    sent(rescaled.preprocess(&[&small]).expect("warm"));
+    let (whole_out, whole) = counted(|| rescaled.preprocess(&[&small]).expect("preprocess"));
+    sent(whole_out);
     let resize = counted(|| resize_lanczos_pil(&small, 640, 480)).1;
-    let walk = counted(|| plain.preprocess(&[&resized]).expect("preprocess")).1;
+    let (walk_out, walk) = counted(|| plain.preprocess(&[&resized]).expect("preprocess"));
+    sent(walk_out);
     assert_eq!(
-        (
-            resize.calls + walk.calls - whole.calls,
-            resize.bytes + walk.bytes - whole.bytes
-        ),
-        (1, 3 * 640 * 480),
-        "the rescaled preprocess allocates no copy of the resized image"
+        walk.large, 0,
+        "plain 640x480 RGB8 walk must borrow without large allocation: {walk:?}"
+    );
+    assert_eq!(
+        (whole.calls, whole.bytes),
+        (resize.calls + walk.calls, resize.bytes + walk.bytes),
+        "neither the rescaled nor the plain path allocates a copy of the resized RGB8 image"
     );
 }
 
