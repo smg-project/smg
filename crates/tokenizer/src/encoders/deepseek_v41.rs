@@ -1118,7 +1118,7 @@ struct PreparedMessages<'a> {
     request_tools: Option<&'a [Value]>,
     carrier_rank: usize,
     last_user_idx: Option<usize>,
-    /// The request continues the final message, which an assistant one alone reads.
+    /// The request's `continue_final_message`; only an assistant turn reads it.
     suppress_eos: bool,
     continued_final_message: bool,
     /// The generation header follows the last turn.

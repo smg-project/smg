@@ -1198,8 +1198,8 @@ DEFAULT_REASONING_EFFORT = "high""#;
 
     /// V4.1 continues a trailing assistant message when `continue_final_message`
     /// asks: no trailing EOS, no generation header. `add_generation_prompt:
-    /// false` alone is not read, and the message is closed with EOS as the
-    /// renderer's reference closes it.
+    /// false` alone continues nothing: the message is closed with EOS, as the
+    /// renderer's reference closes it, with no header after it.
     #[test]
     fn v41_continues_the_final_assistant_message_only_when_asked() {
         let (_tmp, tok) = write_dir(Some(&["DeepseekV41ForCausalLM"]));
