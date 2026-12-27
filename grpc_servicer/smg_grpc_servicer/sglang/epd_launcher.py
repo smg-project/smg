@@ -6,6 +6,7 @@ import logging
 import os
 import signal
 import tempfile
+from contextlib import suppress
 from pathlib import Path
 
 from smg_grpc_servicer.hostport import host_port
@@ -374,14 +375,33 @@ def run_server(args):
         raise SystemExit(asyncio.run(launcher(config).serve(args)))
 
 
-async def wait_encoder_shutdown(server, stopped):
-    """Poll Rust ``ManagedEncoderServer`` health until ``stopped`` is signaled or an error occurs."""
+def _dead_tp_follower(tp_processes):
+    """Return ``(rank, detail)`` for the first TP follower that exited or failed liveness."""
+    for rank, process in enumerate(tp_processes or (), start=1):
+        try:
+            alive = process.is_alive()
+            exitcode = getattr(process, "exitcode", None)
+        except Exception as exc:
+            return rank, f"liveness check failed ({exc})"
+        if not alive:
+            return rank, exitcode
+    return None
+
+
+async def wait_encoder_shutdown(server, stopped, tp_processes=(), poll_interval=1.0):
+    """Poll Rust ``ManagedEncoderServer`` and TP follower health until stopped or failed."""
     while not stopped.is_set():
         error = server.last_error()
         if error or not server.running():
             raise RuntimeError(f"Rust encoder control server stopped: {error or 'server exited'}")
+        dead = _dead_tp_follower(tp_processes)
+        if dead is not None:
+            rank, detail = dead
+            raise RuntimeError(
+                f"Managed encoder TP follower rank {rank} exited unexpectedly (exitcode={detail})"
+            )
         try:
-            await asyncio.wait_for(stopped.wait(), 1)
+            await asyncio.wait_for(stopped.wait(), poll_interval)
         except asyncio.TimeoutError:  # noqa: UP041 - Python 3.10
             pass
 
@@ -514,7 +534,11 @@ async def serve(config, args):
                     )
                     for sig in (signal.SIGTERM, signal.SIGINT)
                 }
-                stop_task = asyncio.create_task(wait_encoder_shutdown(server, stopped))
+                stop_task = asyncio.create_task(
+                    wait_encoder_shutdown(
+                        server, stopped, getattr(backend, "tp_processes", None) or ()
+                    )
+                )
                 if warmup_setting.enabled:
                     warmup_task = asyncio.create_task(
                         warmup_encoder(backend, server, warmup_setting, pending_warmup)
@@ -543,12 +567,27 @@ async def serve(config, args):
                 if stop_task is not None:
                     stop_task.cancel()
                     await asyncio.gather(stop_task, return_exceptions=True)
+                fatal = server.last_error()
+                if fatal:
+                    # Even at active == 0, bypass server.stop()/backend.stop() and native
+                    # atexit handlers that can block after a fatal Rust encoder error.
+                    with suppress(Exception):
+                        server.drain()
+                    logger.error(
+                        "Managed encoder fatal server error; exiting immediately: %s", fatal
+                    )
+                    try:
+                        await stop_followers(backend)
+                    finally:
+                        os._exit(1)
                 server.drain()
                 shutdown_deadline = loop.time() + config["shutdown_timeout_seconds"]
                 while server.active():
                     if loop.time() >= shutdown_deadline:
-                        await stop_followers(backend)
-                        os._exit(1)
+                        try:
+                            await stop_followers(backend)
+                        finally:
+                            os._exit(1)
                     await asyncio.sleep(0.05)
                 await asyncio.to_thread(
                     server.stop, max(0.5, min(5.0, shutdown_deadline - loop.time()))
@@ -580,22 +619,35 @@ async def serve(config, args):
                 if still_pending:
                     raise asyncio.TimeoutError  # noqa: UP041 - Python 3.10
         except asyncio.TimeoutError:  # noqa: UP041 - Python 3.10
-            await stop_followers(backend)
-            os._exit(1)
+            try:
+                await stop_followers(backend)
+            finally:
+                os._exit(1)
         finally:
             await stop_followers(backend)
 
 
 async def stop_followers(backend):
-    """Terminate and reap spawned encoder TP follower processes."""
-    for process in backend.tp_processes:
-        if process.is_alive():
-            process.terminate()
-    for process in backend.tp_processes:
-        await asyncio.to_thread(process.join, 1)
-        if process.is_alive():
-            process.kill()
-            await asyncio.to_thread(process.join, 1)
+    """Signal every TP follower before waiting, then kill and reap any survivors."""
+    tp_processes = tuple(getattr(backend, "tp_processes", ()) or ())
+    if not tp_processes:
+        return
+    for force in (False, True):
+        joins = []
+        for process in tp_processes:
+            # Keep child API failures local to one rank and still join a child that
+            # exited between the liveness check and the signal.
+            with suppress(Exception):
+                alive = process.is_alive()
+                if force and not alive:
+                    continue
+                if force:
+                    process.kill()
+                elif alive:
+                    process.terminate()
+            joins.append(asyncio.to_thread(process.join, 1))
+        if joins:
+            await asyncio.gather(*joins, return_exceptions=True)
 
 
 def encoder_main(args):
@@ -615,4 +667,8 @@ def encoder_main(args):
         raise ValueError("managed E requires native --encoder-only")
     if args.encoder_transfer_backend not in ("mooncake", "zmq_to_scheduler"):
         raise ValueError("managed E supports only Mooncake or scheduler ZMQ transfers")
+    # Standalone managed E bypasses rust_lifecycle.py, so initialize Rust tracing here.
+    from smg.servicer import init_servicer_tracing
+
+    init_servicer_tracing()
     asyncio.run(serve(config, args))
