@@ -336,9 +336,10 @@ async def test_metrics_errors_map_to_503_and_500_without_breaking_receiver(monke
     assert any("Failed to render encoder metrics" in r.getMessage() for r in caplog.records)
 
     # StopIteration inside the worker must return 500 and release permits instead of hanging.
-    _install_fake_prometheus(
-        monkeypatch, generate_fn=lambda _reg: (_ for _ in ()).throw(StopIteration("done"))
-    )
+    def _raise_stop_iteration(_reg):
+        raise StopIteration("done")
+
+    _install_fake_prometheus(monkeypatch, generate_fn=_raise_stop_iteration)
     caplog.clear()
     with caplog.at_level(logging.WARNING):
         for _ in range(epd_encoder._MAX_CONCURRENT_METRICS_SCRAPES):
