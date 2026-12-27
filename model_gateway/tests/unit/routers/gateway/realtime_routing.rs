@@ -169,37 +169,23 @@ fn select_realtime_router_isolates_transports_for_the_same_model() {
     let native_filter = RealtimeRouteFilter::native_grpc(RealtimeOperation::Transcription);
     for _ in 0..16 {
         assert_eq!(
-            gw.select_realtime_router(Some("asr-live"), &http_filter)
+            gw.select_realtime_router(Some("asr-live"), http_filter)
                 .map(|r| r.router_type()),
             Some("http")
         );
         assert_eq!(
-            gw.select_realtime_router(Some("asr-live"), &native_filter)
+            gw.select_realtime_router(Some("asr-live"), native_filter)
                 .map(|r| r.router_type()),
             Some("grpc")
         );
     }
 
-    let rank0 = RealtimeRouteFilter {
-        dp_rank: Some(0),
-        ..native_filter
-    };
-    let rank1 = RealtimeRouteFilter {
-        dp_rank: Some(1),
-        ..native_filter
-    };
     let bad_version = RealtimeRouteFilter {
         protocol_version: REALTIME_PROTOCOL_VERSION + 1,
         ..native_filter
     };
-    assert!(gw.select_realtime_router(Some(MODEL), &rank0).is_none());
-    assert_eq!(
-        gw.select_realtime_router(Some(MODEL), &rank1)
-            .map(|r| r.router_type()),
-        Some("grpc")
-    );
     assert!(gw
-        .select_realtime_router(Some(MODEL), &bad_version)
+        .select_realtime_router(Some(MODEL), bad_version)
         .is_none());
 }
 
@@ -234,12 +220,12 @@ fn zmq_and_plain_workers_are_never_selected_for_realtime() {
 
     let gw = igw_gateway(registry);
     assert!(gw
-        .select_realtime_router(Some(MODEL), &RealtimeRouteFilter::http_relay())
+        .select_realtime_router(Some(MODEL), RealtimeRouteFilter::http_relay())
         .is_none());
     assert!(gw
         .select_realtime_router(
             Some(MODEL),
-            &RealtimeRouteFilter::native_grpc(RealtimeOperation::Transcription),
+            RealtimeRouteFilter::native_grpc(RealtimeOperation::Transcription),
         )
         .is_none());
 }
@@ -270,14 +256,14 @@ fn external_provider_stays_on_http_relay_and_never_blocks_native_grpc() {
 
     let gw = igw_gateway(registry);
     assert_eq!(
-        gw.select_realtime_router(Some(MODEL), &RealtimeRouteFilter::http_relay())
+        gw.select_realtime_router(Some(MODEL), RealtimeRouteFilter::http_relay())
             .map(|r| r.router_type()),
         Some("openai")
     );
     assert_eq!(
         gw.select_realtime_router(
             Some(MODEL),
-            &RealtimeRouteFilter::native_grpc(RealtimeOperation::Transcription),
+            RealtimeRouteFilter::native_grpc(RealtimeOperation::Transcription),
         )
         .map(|r| r.router_type()),
         Some("grpc")
@@ -374,7 +360,7 @@ fn named_http_relay_miss_reaches_http_regular_for_external_refresh() {
     let http = RealtimeRouteFilter::http_relay();
     let native = RealtimeRouteFilter::native_grpc(RealtimeOperation::Transcription);
     assert_eq!(
-        gw.select_realtime_router(Some("new-model"), &http)
+        gw.select_realtime_router(Some("new-model"), http)
             .map(|r| r.router_type()),
         Some("http")
     );
@@ -384,10 +370,10 @@ fn named_http_relay_miss_reaches_http_regular_for_external_refresh() {
         Some("http")
     );
     assert!(gw
-        .select_realtime_router(Some("new-model"), &native)
+        .select_realtime_router(Some("new-model"), native)
         .is_none());
     assert!(gw
-        .select_realtime_router(Some("native-only"), &http)
+        .select_realtime_router(Some("native-only"), http)
         .is_none());
     assert_eq!(
         gw.select_realtime_ws_router("native-only")
@@ -416,7 +402,7 @@ fn named_http_relay_miss_reaches_http_regular_for_external_refresh() {
     gw_no_provider.enable_igw = true;
     gw_no_provider.register_router(router_ids::HTTP_REGULAR, Arc::new(NamedStub("http")));
     assert!(gw_no_provider
-        .select_realtime_router(Some("gpt-realtime"), &http)
+        .select_realtime_router(Some("gpt-realtime"), http)
         .is_none());
 
     let no_external = Arc::new(WorkerRegistry::new());
@@ -430,7 +416,7 @@ fn named_http_relay_miss_reaches_http_regular_for_external_refresh() {
     );
     let gw_local = igw_gateway(no_external);
     assert!(gw_local
-        .select_realtime_router(Some("new-model"), &http)
+        .select_realtime_router(Some("new-model"), http)
         .is_none());
 }
 
@@ -628,7 +614,7 @@ async fn wildcard_http_relay_serves_named_requests_without_stealing_native_only(
     let gw = igw_gateway(registry);
     let http = RealtimeRouteFilter::http_relay();
     assert_eq!(
-        gw.select_realtime_router(Some("unlisted-model"), &http)
+        gw.select_realtime_router(Some("unlisted-model"), http)
             .map(|r| r.router_type()),
         Some("http")
     );
@@ -692,18 +678,16 @@ fn multi_card_native_worker_does_not_suppress_wildcard_http_relay_for_other_card
     let native = RealtimeRouteFilter::native_grpc(RealtimeOperation::Transcription);
     for name in ["model-a", "alias-a"] {
         assert_eq!(
-            gw.select_realtime_router(Some(name), &native)
+            gw.select_realtime_router(Some(name), native)
                 .map(|r| r.router_type()),
             Some("grpc"),
             "{name}"
         );
-        assert!(gw.select_realtime_router(Some(name), &http).is_none());
+        assert!(gw.select_realtime_router(Some(name), http).is_none());
     }
-    assert!(gw
-        .select_realtime_router(Some("model-b"), &native)
-        .is_none());
+    assert!(gw.select_realtime_router(Some("model-b"), native).is_none());
     assert_eq!(
-        gw.select_realtime_router(Some("model-b"), &http)
+        gw.select_realtime_router(Some("model-b"), http)
             .map(|r| r.router_type()),
         Some("http")
     );

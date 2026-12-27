@@ -156,7 +156,7 @@ fn eligibility_filters_transport_version_caps_and_wildcard_model() {
     let filter = RealtimeRouteFilter::native_grpc(RealtimeOperation::Transcription);
     let valid = native_worker(A, 2).build();
     let (resolved, rank) =
-        resolve_native_realtime_eligibility(&valid, MODEL, &filter).expect("eligible");
+        resolve_native_realtime_eligibility(&valid, MODEL, filter).expect("eligible");
     assert_eq!(resolved.max_sessions, 2);
     assert_eq!(rank, Some(0));
     assert!(!is_http_realtime_eligible(&valid));
@@ -169,7 +169,7 @@ fn eligibility_filters_transport_version_caps_and_wildcard_model() {
         .health_config(no_health_check())
         .build();
     assert!(is_http_realtime_eligible(&http_relay));
-    assert!(!is_native_realtime_eligible(&http_relay, MODEL, &filter));
+    assert!(!is_native_realtime_eligible(&http_relay, MODEL, filter));
 
     let grpc_relay_only = BasicWorkerBuilder::new("grpc://r:50051")
         .worker_type(WorkerType::Regular)
@@ -181,7 +181,7 @@ fn eligibility_filters_transport_version_caps_and_wildcard_model() {
     assert!(!is_native_realtime_eligible(
         &grpc_relay_only,
         MODEL,
-        &filter
+        filter
     ));
 
     let zmq = BasicWorkerBuilder::new("ipc://zmq")
@@ -194,7 +194,7 @@ fn eligibility_filters_transport_version_caps_and_wildcard_model() {
         )
         .health_config(no_health_check())
         .build();
-    assert!(!is_native_realtime_eligible(&zmq, MODEL, &filter));
+    assert!(!is_native_realtime_eligible(&zmq, MODEL, filter));
 
     let raw_zero =
         caps(MODEL, 1, 1, vec![0]).replacen("\"max_sessions\":1", "\"max_sessions\":0", 1);
@@ -207,13 +207,13 @@ fn eligibility_filters_transport_version_caps_and_wildcard_model() {
         .health_config(no_health_check())
         .label(REALTIME_NATIVE_CAPABILITIES_LABEL, raw_zero)
         .build();
-    assert!(!is_native_realtime_eligible(&zero_cap, MODEL, &filter));
+    assert!(!is_native_realtime_eligible(&zero_cap, MODEL, filter));
 
     let wrong_version = RealtimeRouteFilter {
         protocol_version: REALTIME_PROTOCOL_VERSION + 1,
         ..filter
     };
-    assert!(!is_native_realtime_eligible(&valid, MODEL, &wrong_version));
+    assert!(!is_native_realtime_eligible(&valid, MODEL, wrong_version));
 
     let wildcard = BasicWorkerBuilder::new("grpc://w:50051")
         .worker_type(WorkerType::Regular)
@@ -224,16 +224,16 @@ fn eligibility_filters_transport_version_caps_and_wildcard_model() {
             caps(MODEL, 1, 1, vec![0]),
         )
         .build();
-    assert!(is_native_realtime_eligible(&wildcard, MODEL, &filter));
+    assert!(is_native_realtime_eligible(&wildcard, MODEL, filter));
     assert!(is_native_realtime_eligible(
         &wildcard,
         UNKNOWN_MODEL_ID,
-        &filter
+        filter
     ));
     assert!(!is_native_realtime_eligible(
         &wildcard,
         "other-model",
-        &filter
+        filter
     ));
 }
 
@@ -704,9 +704,10 @@ async fn dp_rank_matching_and_partial_engine_exclusion() {
     assert_eq!(placed.worker.url(), r1.url());
     assert_eq!(placed.dp_rank, Some(1));
 
-    let mut pin0 = native_req(MODEL, Duration::ZERO);
-    pin0.dp_rank = Some(0);
-    let placed0 = placer.place(&pin0).await.expect("rank 0");
+    let excluded1 = [r1.url().to_owned()];
+    let mut req0 = native_req(MODEL, Duration::ZERO);
+    req0.exclude_workers = &excluded1;
+    let placed0 = placer.place(&req0).await.expect("rank 0");
     assert_eq!(placed0.worker.url(), r0.url());
     assert_eq!(placed0.dp_rank, Some(0));
 
@@ -874,7 +875,7 @@ fn error_helpers_and_display_cover_all_variants() {
 
 #[test]
 fn try_reserve_pending_never_reserves_in_pruned_entry() {
-    let tracker = Arc::new(RealtimeAdmissionTracker::new(4));
+    let tracker = Arc::new(RealtimeAdmissionTracker::new(4, Weak::new()));
     let worker: Arc<dyn Worker> = Arc::new(native_worker(A, 1).build());
 
     // Failing with max_sessions = 0 must not deadlock and must prune the empty entry.
@@ -1035,9 +1036,10 @@ async fn dp_sibling_ranks_share_single_listener_slot_budget() {
         ),
     );
 
+    let excluded_r1 = [r1.url().to_owned()];
     let mut first = placer
         .place(&RealtimePlacementRequest {
-            dp_rank: Some(0),
+            exclude_workers: &excluded_r1,
             setup_timeout: Duration::ZERO,
             ..RealtimePlacementRequest::native_grpc(MODEL, RealtimeOperation::Transcription)
         })
@@ -1066,10 +1068,11 @@ async fn dp_sibling_ranks_share_single_listener_slot_budget() {
 
     let waiter = tokio::spawn({
         let placer = Arc::clone(&placer);
+        let excluded_r0 = vec![r0.url().to_owned()];
         async move {
             placer
                 .place(&RealtimePlacementRequest {
-                    dp_rank: Some(1),
+                    exclude_workers: &excluded_r0,
                     setup_timeout: Duration::from_secs(5),
                     ..RealtimePlacementRequest::native_grpc(MODEL, RealtimeOperation::Transcription)
                 })
@@ -1139,17 +1142,45 @@ async fn per_model_notify_does_not_wake_unrelated_model_and_prunes() {
     let tracker = Arc::clone(&placer.tracker);
     let slot_a = tracker.try_reserve_pending(wa.as_ref(), 1).expect("slot a");
     let slot_b = tracker.try_reserve_pending(wb.as_ref(), 1).expect("slot b");
-    let gen0 = tracker.release_gen();
-    let mut wake = Box::pin(tracker.slot_released.notified());
-    wake.as_mut().enable();
+    let sig_a = tracker.acquire_model_signal("model-a");
+    let sig_b = tracker.acquire_model_signal("model-b");
+    let sig_c = tracker.acquire_model_signal("model-c");
+    let gen_a0 = sig_a.release_gen();
+    let gen_b0 = sig_b.release_gen();
+    let gen_c0 = sig_c.release_gen();
+    let mut wake_a = Box::pin(sig_a.signal.notify.notified());
+    wake_a.as_mut().enable();
+    let mut wake_b = Box::pin(sig_b.signal.notify.notified());
+    wake_b.as_mut().enable();
 
     drop(slot_b);
-    tokio::time::timeout(Duration::from_millis(50), &mut wake)
+    tokio::time::timeout(Duration::from_millis(50), &mut wake_b)
         .await
-        .expect("release notifies waiters");
-    assert_eq!(tracker.release_gen(), gen0 + 1);
+        .expect("release notifies model-b waiter");
+    assert_eq!(sig_b.release_gen(), gen_b0 + 1);
+    assert_eq!(sig_a.release_gen(), gen_a0);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), &mut wake_a)
+            .await
+            .is_err(),
+        "model-b release must not wake model-a waiter"
+    );
+
+    // Replacing listener A with model-c notifies both the original model-a and new model-c.
+    let _wc = register(
+        &workers,
+        native_worker(A, 1).model(ModelCard::new("model-c")).label(
+            REALTIME_NATIVE_CAPABILITIES_LABEL,
+            caps("model-c", 1, 1, vec![0]),
+        ),
+    );
     drop(slot_a);
-    assert_eq!(tracker.release_gen(), gen0 + 2);
+    assert_eq!(sig_a.release_gen(), gen_a0 + 1);
+    assert_eq!(sig_c.release_gen(), gen_c0 + 1);
+    assert_eq!(sig_b.release_gen(), gen_b0 + 1);
+    drop((wake_a, wake_b));
+    drop((sig_a, sig_b, sig_c));
+    assert!(tracker.model_signals.is_empty());
     assert_eq!(tracker.entries.len(), 0);
 }
 
@@ -1172,17 +1203,17 @@ async fn explicit_model_cards_still_enforce_caps_model_id_and_aliases() {
     assert!(is_native_realtime_eligible(
         worker.as_ref(),
         "model-a",
-        &filter
+        filter
     ));
     assert!(is_native_realtime_eligible(
         worker.as_ref(),
         "alias-a",
-        &filter
+        filter
     ));
     assert!(!is_native_realtime_eligible(
         worker.as_ref(),
         "model-b",
-        &filter
+        filter
     ));
     assert!(placer
         .place(&native_req("model-a", Duration::ZERO))
@@ -1535,10 +1566,10 @@ fn classify_native_pool_uses_indexed_native_subset_and_short_circuits() {
 
     let filter = RealtimeRouteFilter::native_grpc(RealtimeOperation::Transcription);
     assert!(
-        classify_native_pool(
+        classify_native_pool_slow(
             &[Arc::clone(&free), full],
             MODEL,
-            &filter,
+            filter,
             &[],
             &[],
             &[],
@@ -1546,5 +1577,39 @@ fn classify_native_pool_uses_indexed_native_subset_and_short_circuits() {
         )
         .is_none(),
         "first ready worker with room short-circuits to None (Proceed)"
+    );
+}
+
+#[tokio::test]
+async fn excluded_healthy_plus_unavailable_sibling_returns_retryable_unavailable() {
+    let (workers, _, placer) = make_placer();
+    let a = register(&workers, native_worker(A, 1));
+    let b = register(&workers, native_worker(B, 1));
+    b.set_status(WorkerStatus::NotReady);
+    let excluded = [a.url().to_owned()];
+    let filter = RealtimeRouteFilter::native_grpc(RealtimeOperation::Transcription);
+    let snap = workers.get_routing_snapshot(MODEL);
+    assert!(matches!(
+        placer.classify_native_pool_outcome(MODEL, &snap, MODEL, filter, &excluded, &[], &[]),
+        Err(RealtimePlacementError::WorkersUnavailable { .. })
+    ));
+    let stats = classify_native_pool_slow(
+        snap.routing().native_realtime_workers(),
+        MODEL,
+        filter,
+        &excluded,
+        &[],
+        &[],
+        &placer.tracker,
+    )
+    .expect("no ready unexcluded worker");
+    assert_eq!(
+        (
+            stats.eligible_total,
+            stats.eligible_caller_unexcluded,
+            stats.eligible_available,
+            stats.eligible_available_unexcluded,
+        ),
+        (2, 1, 1, 0)
     );
 }

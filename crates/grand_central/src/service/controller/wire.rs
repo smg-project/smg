@@ -329,6 +329,16 @@ impl Checked {
     }
 
     #[inline]
+    pub(crate) const fn native_realtime(&self) -> bool {
+        self.demands.native_realtime
+    }
+
+    #[inline]
+    pub(crate) fn tried(&self) -> &[u64] {
+        &self.facts.tried
+    }
+
+    #[inline]
     pub(crate) fn media(&self) -> MediaCounts {
         let stated = self.facts.media.as_ref();
         stated

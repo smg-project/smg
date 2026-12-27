@@ -373,7 +373,12 @@ fn decide_at(
             let vetoes = (world.gateway_vetoes(gateway), generation, now);
             let asking = Asking::of(gateway, frame);
             let list = (reach, records);
-            let decided = match taken_of(places, joins, leaving, list, asking, vetoes) {
+            let initial = if frame.native_realtime() && !frame.tried().is_empty() {
+                taken_excluding_tried(places, leaving, list, asking, vetoes, frame.tried())
+            } else {
+                taken_of(places, joins, leaving, list, asking, vetoes)
+            };
+            let decided = match initial {
                 Taken::Held(held) => {
                     let list = WorkerLists::Single(lent);
                     let maker = FrameRequest::new(frame, &read, left, list);
@@ -721,6 +726,34 @@ fn taken_of<'a>(
         Some(leaving) => {
             let vetoes = vetoes.standing_among(ids, now);
             taken_of_members(places, leaving, (reach, records), asking, vetoes)
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn taken_excluding_tried<'a>(
+    places: &'a mut GatewayPlaces,
+    leaving: Option<Leaving<'_>>,
+    (reach, records): (&'a ListReach, &PoolRecords),
+    asking: Asking,
+    (vetoes, _, now): (GatewayVetoes<'_>, &Arc<Members>, Instant),
+    tried: &[u64],
+) -> Taken<'a> {
+    let ids = records.by_id();
+    let vetoes = vetoes.standing_among(ids, now);
+    let tried_vetoes = tried.iter().filter_map(|&id| {
+        records
+            .place_of(WorkerId(id))
+            .map(|place| StandingVeto { place, held: true })
+    });
+    match leaving {
+        None => places.taken(reach, asking, vetoes.chain(tried_vetoes)),
+        Some((store, world)) => {
+            let member = |id| world.lists(id) || store.lists(id);
+            let left = (0_u32..).zip(records.ids()).filter(|&(_, &id)| !member(id));
+            let hold = left.map(|(place, _)| StandingVeto { place, held: true });
+            places.taken(reach, asking, vetoes.chain(hold).chain(tried_vetoes))
         }
     }
 }

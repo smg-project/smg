@@ -457,7 +457,7 @@ impl Gateway {
     pub fn select_realtime_router(
         &self,
         model: Option<&str>,
-        filter: &RealtimeRouteFilter,
+        filter: RealtimeRouteFilter,
     ) -> Option<Arc<dyn RouterTrait>> {
         if !self.enable_igw {
             return self.select_router_for_request(model);
@@ -474,11 +474,7 @@ impl Gateway {
         let routers = self.routers.load();
         match filter.transport {
             RealtimeTransportKind::NativeGrpc => routing
-                .has_native_realtime_matching(
-                    filter.operation,
-                    filter.protocol_version,
-                    filter.dp_rank,
-                )
+                .has_native_realtime_matching(filter.operation, filter.protocol_version)
                 .then(|| routers.get(&router_ids::GRPC_REGULAR).cloned())
                 .flatten(),
             RealtimeTransportKind::HttpRelay => {
@@ -522,11 +518,11 @@ impl Gateway {
     /// Selects a WebSocket Realtime router in IGW mode, keeping HTTP relay ahead of native gRPC
     /// until the native WebSocket handler lands.
     fn select_realtime_ws_router(&self, model: &str) -> Option<Arc<dyn RouterTrait>> {
-        self.select_realtime_router(Some(model), &RealtimeRouteFilter::http_relay())
+        self.select_realtime_router(Some(model), RealtimeRouteFilter::http_relay())
             .or_else(|| {
                 self.select_realtime_router(
                     Some(model),
-                    &RealtimeRouteFilter::native_grpc(RealtimeOperation::Transcription),
+                    RealtimeRouteFilter::native_grpc(RealtimeOperation::Transcription),
                 )
             })
     }
@@ -1619,7 +1615,7 @@ impl RouterTrait for Gateway {
             )
         };
         let model = body.model.as_deref();
-        let router = self.select_realtime_router(model, &RealtimeRouteFilter::http_relay());
+        let router = self.select_realtime_router(model, RealtimeRouteFilter::http_relay());
         Self::dispatch_to(router, miss, |router| async move {
             router.route_realtime_session(headers, caller, body).await
         })
@@ -1644,7 +1640,7 @@ impl RouterTrait for Gateway {
             )
         };
         let model = body.session.model.as_deref();
-        let router = self.select_realtime_router(model, &RealtimeRouteFilter::http_relay());
+        let router = self.select_realtime_router(model, RealtimeRouteFilter::http_relay());
         Self::dispatch_to(router, miss, |router| async move {
             router
                 .route_realtime_client_secret(headers, caller, body)
@@ -1671,7 +1667,7 @@ impl RouterTrait for Gateway {
             )
         };
         let model = body.model.as_deref();
-        let router = self.select_realtime_router(model, &RealtimeRouteFilter::http_relay());
+        let router = self.select_realtime_router(model, RealtimeRouteFilter::http_relay());
         Self::dispatch_to(router, miss, |router| async move {
             router
                 .route_realtime_transcription_session(headers, caller, body)
@@ -1748,7 +1744,7 @@ impl RouterTrait for Gateway {
         };
         let route_model = parsed_model.as_deref().unwrap_or(model);
         let router =
-            self.select_realtime_router(Some(route_model), &RealtimeRouteFilter::http_relay());
+            self.select_realtime_router(Some(route_model), RealtimeRouteFilter::http_relay());
         Self::dispatch_to(router, miss, |router| async move {
             router.route_realtime_webrtc(req, model).await
         })

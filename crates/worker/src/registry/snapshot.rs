@@ -496,12 +496,13 @@ pub struct RealtimePoolSummary {
 #[derive(Clone, Debug, Default)]
 struct NativeRealtimeIndex {
     workers: Vec<Arc<dyn Worker>>,
+    summary: Option<Arc<PoolRoutingSummary>>,
     operations_mask: u32,
     version_mask: u64,
     high_version_ranges: Vec<(u32, u32)>,
-    dp_rank_mask: u64,
-    high_dp_ranks: Option<FxHashSet<u32>>,
     ranks_by_base_url: FxHashMap<Box<str>, usize>,
+    max_sessions_by_base_url: FxHashMap<Box<str>, u32>,
+    models_by_base_url: FxHashMap<Box<str>, Vec<Arc<str>>>,
 }
 
 const fn realtime_operation_bit(op: RealtimeOperation) -> u32 {
@@ -511,7 +512,7 @@ const fn realtime_operation_bit(op: RealtimeOperation) -> u32 {
 }
 
 impl NativeRealtimeIndex {
-    fn record(&mut self, worker: &Arc<dyn Worker>) {
+    fn record(&mut self, worker: &Arc<dyn Worker>, record_models: bool) {
         let Some(caps) = worker.native_realtime_capabilities() else {
             return;
         };
@@ -529,67 +530,44 @@ impl NativeRealtimeIndex {
         if high >= 64 {
             self.high_version_ranges.push((low.max(64), high));
         }
-        let mut add_rank = |rank: u32| {
-            if rank < 64 {
-                self.dp_rank_mask |= 1u64 << rank;
-            } else {
-                self.high_dp_ranks
-                    .get_or_insert_with(FxHashSet::default)
-                    .insert(rank);
-            }
-        };
-        if let Some(rank) = worker.dp_rank() {
-            if let Ok(rank) = u32::try_from(rank) {
-                add_rank(rank);
-            }
-        } else if caps.available_dp_ranks.is_empty() {
-            add_rank(0);
-        } else {
-            for &rank in &caps.available_dp_ranks {
-                add_rank(rank);
-            }
-        }
         if let Some(count) = self.ranks_by_base_url.get_mut(worker.base_url()) {
             *count += 1;
+            if let Some(existing) = self.max_sessions_by_base_url.get_mut(worker.base_url()) {
+                *existing = (*existing).min(caps.max_sessions);
+            }
         } else {
-            self.ranks_by_base_url.insert(worker.base_url().into(), 1);
+            let base: Box<str> = worker.base_url().into();
+            self.ranks_by_base_url.insert(base.clone(), 1);
+            self.max_sessions_by_base_url
+                .insert(base, caps.max_sessions);
+        }
+        if record_models {
+            let models = if let Some(models) = self.models_by_base_url.get_mut(worker.base_url()) {
+                models
+            } else {
+                self.models_by_base_url
+                    .entry(worker.base_url().into())
+                    .or_default()
+            };
+            if !models.iter().any(|m| m.as_ref() == caps.model_id.as_str()) {
+                models.push(Arc::from(caps.model_id.as_str()));
+            }
         }
     }
 
-    fn matches(
-        &self,
-        operation: Option<RealtimeOperation>,
-        protocol_version: u32,
-        dp_rank: Option<u32>,
-    ) -> bool {
+    fn matches(&self, operation: Option<RealtimeOperation>, protocol_version: u32) -> bool {
         if let Some(op) = operation {
             if self.operations_mask & realtime_operation_bit(op) == 0 {
                 return false;
             }
         }
-        let version_ok = if protocol_version < 64 {
+        if protocol_version < 64 {
             self.version_mask & (1u64 << protocol_version) != 0
         } else {
             self.high_version_ranges
                 .iter()
                 .any(|&(low, high)| (low..=high).contains(&protocol_version))
-        };
-        if !version_ok {
-            return false;
         }
-        if let Some(rank) = dp_rank {
-            let rank_ok = if rank < 64 {
-                self.dp_rank_mask & (1u64 << rank) != 0
-            } else {
-                self.high_dp_ranks
-                    .as_ref()
-                    .is_some_and(|ranks| ranks.contains(&rank))
-            };
-            if !rank_ok {
-                return false;
-            }
-        }
-        true
     }
 }
 
@@ -677,12 +655,14 @@ impl RoutingSnapshot {
             } else if pool == Some(RoutingPool::GrpcPipelineRegular)
                 && wire.1 == ConnectionMode::Grpc
                 && worker.is_native_realtime_capable()
-                && model_id.is_none_or(|model| worker.supports_native_realtime_model(model))
+                && worker.native_realtime_capabilities().is_some_and(|caps| {
+                    worker.supports_native_realtime_model(model_id.unwrap_or(&caps.model_id))
+                })
             {
                 realtime.has_native_realtime = true;
                 native_realtime
                     .get_or_insert_with(Default::default)
-                    .record(worker);
+                    .record(worker, model_id.is_none());
             }
             for pool in pool
                 .into_iter()
@@ -745,6 +725,20 @@ impl RoutingSnapshot {
                 pool_summaries[i] = PoolRoutingSummary::from_workers(&pools[i]);
                 pool_member_indexes[i] = Some(PoolMemberIndex::from_workers(&pools[i]));
             }
+        }
+        if let Some(index) = native_realtime.as_deref_mut() {
+            let grpc_idx = RoutingPool::GrpcPipelineRegular.index();
+            let grpc_pool = &pools[grpc_idx];
+            index.summary = if grpc_pool.len() == index.workers.len()
+                && grpc_pool
+                    .iter()
+                    .zip(&index.workers)
+                    .all(|(a, b)| Arc::ptr_eq(a, b))
+            {
+                pool_summaries[grpc_idx].clone()
+            } else {
+                PoolRoutingSummary::from_workers(&index.workers)
+            };
         }
         let grpc_decode_windows = build_grpc_decode_windows(
             &pools[RoutingPool::GrpcPrefill.index()],
@@ -1002,11 +996,18 @@ impl RoutingSnapshot {
         &self,
         operation: Option<RealtimeOperation>,
         protocol_version: u32,
-        dp_rank: Option<u32>,
     ) -> bool {
         self.native_realtime
             .as_deref()
-            .is_some_and(|index| index.matches(operation, protocol_version, dp_rank))
+            .is_some_and(|index| index.matches(operation, protocol_version))
+    }
+
+    /// Coherent O(1) routing-state summary over native gRPC Realtime workers in this generation.
+    #[must_use]
+    pub fn native_realtime_summary(&self) -> Option<&PoolRoutingSummary> {
+        self.native_realtime
+            .as_deref()
+            .and_then(|index| index.summary.as_deref())
     }
 
     /// Indexed regular gRPC workers eligible for native Realtime in this generation (O(1)).
@@ -1029,6 +1030,23 @@ impl RoutingSnapshot {
         self.native_realtime
             .as_deref()
             .map_or(0, |index| index.ranks_by_base_url.len())
+    }
+
+    /// Advertised `max_sessions` for a native gRPC Realtime listener `base_url` (O(1)).
+    #[must_use]
+    pub fn native_realtime_listener_max_sessions(&self, base_url: &str) -> Option<u32> {
+        self.native_realtime
+            .as_deref()
+            .and_then(|index| index.max_sessions_by_base_url.get(base_url).copied())
+    }
+
+    /// Canonical native Realtime model IDs currently served by `base_url` on a fleet snapshot.
+    #[must_use]
+    pub fn native_realtime_models_for_listener(&self, base_url: &str) -> &[Arc<str>] {
+        self.native_realtime
+            .as_deref()
+            .and_then(|index| index.models_by_base_url.get(base_url).map(Vec::as_slice))
+            .unwrap_or(&[])
     }
 
     /// Workers for `model_id` (card/alias or wildcard) matching `(wt, cm, rt)`, or `None` on a
@@ -3407,12 +3425,10 @@ mod tests {
         assert_eq!(fleet.native_realtime_worker_count(), 3);
         assert_eq!(fleet.native_realtime_listener_count(), 2);
         let op = Some(RealtimeOperation::Transcription);
-        assert!(fleet.has_native_realtime_matching(op, REALTIME_PROTOCOL_VERSION, Some(0)));
-        assert!(fleet.has_native_realtime_matching(op, REALTIME_PROTOCOL_VERSION, Some(1)));
-        assert!(fleet.has_native_realtime_matching(op, REALTIME_PROTOCOL_VERSION, Some(70)));
-        assert!(!fleet.has_native_realtime_matching(op, REALTIME_PROTOCOL_VERSION, Some(2)));
-        assert!(!fleet.has_native_realtime_matching(op, REALTIME_PROTOCOL_VERSION + 1, None));
+        assert!(fleet.has_native_realtime_matching(op, REALTIME_PROTOCOL_VERSION));
+        assert!(!fleet.has_native_realtime_matching(op, REALTIME_PROTOCOL_VERSION + 1));
         assert_eq!(fleet.native_realtime_workers().len(), 3);
+        assert!(fleet.native_realtime_summary().is_some());
     }
 
     #[test]
@@ -3473,7 +3489,7 @@ mod tests {
             let snap = RoutingSnapshot::of_model(name, Arc::clone(&members));
             assert!(snap.realtime_summary().has_native_realtime, "{name}");
             assert!(
-                snap.has_native_realtime_matching(op, REALTIME_PROTOCOL_VERSION, None),
+                snap.has_native_realtime_matching(op, REALTIME_PROTOCOL_VERSION),
                 "{name}"
             );
             assert_eq!(snap.native_realtime_workers().len(), 1, "{name}");
@@ -3483,10 +3499,18 @@ mod tests {
         assert!(!snap_b.realtime_summary().has_native_realtime);
         assert!(snap_b.native_realtime.is_none());
         assert!(snap_b.native_realtime_workers().is_empty());
-        assert!(!snap_b.has_native_realtime_matching(op, REALTIME_PROTOCOL_VERSION, None));
+        assert!(!snap_b.has_native_realtime_matching(op, REALTIME_PROTOCOL_VERSION));
 
         let fleet = RoutingSnapshot::of_fleet(members);
         assert!(fleet.realtime_summary().has_native_realtime);
         assert_eq!(fleet.native_realtime_workers().len(), 1);
+        assert_eq!(
+            fleet
+                .native_realtime_models_for_listener("grpc://multi-card:50051")
+                .iter()
+                .map(Arc::as_ref)
+                .collect::<Vec<_>>(),
+            vec!["model-a"]
+        );
     }
 }

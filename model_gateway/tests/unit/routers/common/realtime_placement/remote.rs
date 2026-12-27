@@ -1030,7 +1030,7 @@ async fn remote_unranked_multi_rank_leaves_dp_rank_unset_and_enforces_exact_pins
             .expect("followed unranked worker");
         assert_eq!(followed.dp_rank(), None, "worker row must be unranked");
 
-        let unpinned = app
+        let mut unpinned = app
             .realtime_placer
             .place(&RealtimePlacementRequest {
                 setup_timeout: Duration::ZERO,
@@ -1041,98 +1041,10 @@ async fn remote_unranked_multi_rank_leaves_dp_rank_unset_and_enforces_exact_pins
         assert_eq!(unpinned.worker.url(), "grpc://multi:50051");
         assert_eq!(unpinned.dp_rank, None);
         assert_eq!(unpinned.lease.dp_rank(), None);
+        unpinned.lease.mark_live(1).expect("live rank 1 locked");
+        assert_eq!(unpinned.lease.dp_rank(), Some(1));
         drop(unpinned);
-
-        let pinned = app
-            .realtime_placer
-            .place(&RealtimePlacementRequest {
-                dp_rank: Some(1),
-                setup_timeout: Duration::ZERO,
-                ..RealtimePlacementRequest::native_grpc(MODEL, RealtimeOperation::Transcription)
-            })
-            .await
-            .expect("pin 1 accepted on unranked [0, 1]");
-        assert_eq!(pinned.dp_rank, Some(1));
-        assert_eq!(pinned.lease.dp_rank(), Some(1));
-        drop(pinned);
         until("lease cleared", || booked(&served, row) == 0).await;
-    }))
-    .await;
-
-    // Four less-loaded unranked `[0, 2]` workers + ranked `@0` must not hide ranked `@1` for pin 1.
-    Box::pin(under_controller(LEAST_REQUESTS, |served| async move {
-        let mut rows = Vec::new();
-        for i in 0..4 {
-            let url = format!("grpc://gap-{i}:50051");
-            rows.push(make_worker(&served, &url, &url, 0, 3, 4, vec![0, 2]));
-        }
-        let base = "grpc://dp:50052";
-        rows.push(make_worker(
-            &served,
-            &format!("{base}@0"),
-            base,
-            0,
-            2,
-            4,
-            vec![0, 1],
-        ));
-        let r1 = make_worker(&served, &format!("{base}@1"), base, 1, 2, 4, vec![0, 1]);
-        rows.push(r1);
-        let app = gateway(served.address, 30_115, 6).await;
-
-        let pin1 = RealtimePlacementRequest {
-            dp_rank: Some(1),
-            setup_timeout: Duration::ZERO,
-            ..RealtimePlacementRequest::native_grpc(MODEL, RealtimeOperation::Transcription)
-        };
-        let mut held = app.realtime_placer.place(&pin1).await.expect("first pin 1");
-        assert_eq!(held.worker.url(), format!("{base}@1"));
-        held.lease.mark_live(1).expect("live rank 1");
-        until("rank 1 load recorded", || booked(&served, r1) == 1).await;
-
-        let second = app
-            .realtime_placer
-            .place(&pin1)
-            .await
-            .expect("second pin 1 skips [0, 2] and @0 before ranking");
-        assert_eq!(second.worker.url(), format!("{base}@1"));
-        assert_eq!(second.dp_rank, Some(1));
-        drop(second);
-        drop(held);
-        until("all cleared", || {
-            rows.iter().all(|&r| booked(&served, r) == 0)
-        })
-        .await;
-    }))
-    .await;
-
-    // Only unranked `[0, 2]` and ranked `@0` present -> pin 1 rejected cleanly.
-    Box::pin(under_controller(ROUND_ROBIN, |served| async move {
-        make_worker(
-            &served,
-            "grpc://gap-only:50051",
-            "grpc://gap-only:50051",
-            0,
-            3,
-            4,
-            vec![0, 2],
-        );
-        let base = "grpc://r0-only:50052";
-        make_worker(&served, &format!("{base}@0"), base, 0, 2, 4, vec![0, 1]);
-        let app = gateway(served.address, 30_116, 2).await;
-        let err = app
-            .realtime_placer
-            .place(&RealtimePlacementRequest {
-                dp_rank: Some(1),
-                setup_timeout: Duration::ZERO,
-                ..RealtimePlacementRequest::native_grpc(MODEL, RealtimeOperation::Transcription)
-            })
-            .await
-            .expect_err("pin 1 rejected when only [0, 2] and @0 exist");
-        assert!(matches!(
-            err,
-            RealtimePlacementError::NoEligibleWorker { .. }
-        ));
     }))
     .await;
 }
@@ -1265,36 +1177,26 @@ async fn remote_five_rank_pin_and_partial_exclusion_filter_before_ranking() {
         let app = gateway(served.address, 30_113, 5).await;
 
         // Place one session on rank 4 so ranks 0..=3 have strictly lower load than rank 4.
-        let pin4 = RealtimePlacementRequest {
-            dp_rank: Some(4),
+        let excluded: Vec<String> = (0..4).map(|r| format!("{base}@{r}")).collect();
+        let req4 = RealtimePlacementRequest {
+            exclude_workers: &excluded,
             setup_timeout: Duration::ZERO,
             ..RealtimePlacementRequest::native_grpc(MODEL, RealtimeOperation::Transcription)
         };
-        let mut held = app.realtime_placer.place(&pin4).await.expect("first pin 4");
+        let mut held = app
+            .realtime_placer
+            .place(&req4)
+            .await
+            .expect("first rank 4");
         assert_eq!(held.worker.url(), format!("{base}@4"));
         assert_eq!(held.dp_rank, Some(4));
         held.lease.mark_live(4).expect("live rank 4");
         until("rank 4 load recorded", || booked(&served, rows[4]) == 1).await;
 
-        // Explicit dp_rank = 4 still selects rank 4 despite 4 less-loaded siblings.
-        let pinned_again = app
-            .realtime_placer
-            .place(&pin4)
-            .await
-            .expect("second pin 4");
-        assert_eq!(pinned_again.worker.url(), format!("{base}@4"));
-        assert_eq!(pinned_again.dp_rank, Some(4));
-        drop(pinned_again);
-
-        // Excluding ranks 0..=3 leaves rank 4 eligible without widening across sibling ranks.
-        let excluded: Vec<String> = (0..4).map(|r| format!("{base}@{r}")).collect();
+        // Excluding ranks 0..=3 still selects rank 4 despite 4 less-loaded siblings.
         let partial = app
             .realtime_placer
-            .place(&RealtimePlacementRequest {
-                exclude_workers: &excluded,
-                setup_timeout: Duration::ZERO,
-                ..RealtimePlacementRequest::native_grpc(MODEL, RealtimeOperation::Transcription)
-            })
+            .place(&req4)
             .await
             .expect("partial exclusion selects rank 4");
         assert_eq!(partial.worker.url(), format!("{base}@4"));
@@ -1617,4 +1519,206 @@ async fn remote_http_relay_ask_respects_setup_timeout() {
         matches!(err, RealtimePlacementError::SetupTimeout { .. }),
         "{err:?}"
     );
+}
+
+#[tokio::test]
+async fn remote_policy_without_not_tried_skips_full_listener_on_retry() {
+    const NO_NOT_TRIED: &str = r#"apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy, not-overloaded]
+    score: [least-requests]
+    pick: best
+bindings:
+- match: {model: "*"}
+  profile: default
+"#;
+    under_controller(NO_NOT_TRIED, |served| async move {
+        let mut full_rows = Vec::new();
+        for i in 0..4 {
+            full_rows.push(tell_native(
+                &served,
+                &format!("grpc://nnt-full-{i}:50051"),
+                1,
+            ));
+        }
+        let spare_row = tell_native(&served, "grpc://nnt-spare:50051", 2);
+        let app = gateway(served.address, 30_121, 5).await;
+
+        // Occupy 1 slot on spare first so the controller scores all 4 full listeners ahead of it.
+        let skip_full: Vec<String> = (0..4)
+            .map(|i| format!("grpc://nnt-full-{i}:50051"))
+            .collect();
+        let spare_held = app
+            .realtime_placer
+            .place(&RealtimePlacementRequest {
+                exclude_workers: &skip_full,
+                setup_timeout: Duration::ZERO,
+                ..RealtimePlacementRequest::native_grpc(MODEL, RealtimeOperation::Transcription)
+            })
+            .await
+            .expect("spare placed via exclusion without not-tried");
+        assert_eq!(spare_held.worker.url(), "grpc://nnt-spare:50051");
+        until("spare booked", || booked(&served, spare_row) == 1).await;
+
+        let mut local_full = Vec::new();
+        for url in &skip_full {
+            let w = app.worker_registry.get_by_url(url).expect("full worker");
+            local_full.push(
+                app.realtime_placer
+                    .tracker
+                    .try_reserve_pending(w.as_ref(), 1)
+                    .expect("fill listener"),
+            );
+        }
+
+        let picked = app
+            .realtime_placer
+            .place(&RealtimePlacementRequest {
+                setup_timeout: Duration::ZERO,
+                ..RealtimePlacementRequest::native_grpc(MODEL, RealtimeOperation::Transcription)
+            })
+            .await
+            .expect("retry skips full listeners without not-tried");
+        assert_eq!(picked.worker.url(), "grpc://nnt-spare:50051");
+        drop((picked, spare_held, local_full));
+        until("all cleared", || {
+            booked(&served, spare_row) == 0 && full_rows.iter().all(|&r| booked(&served, r) == 0)
+        })
+        .await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn remote_model_alias_requires_canonical_capability_model_id() {
+    let label_for = |caps_model: &str| {
+        let pcm16k = RealtimeAudioFormat {
+            encoding: RealtimeAudioEncoding::PcmS16le,
+            sample_rate_hz: 16_000,
+            channels: 1,
+        };
+        NativeRealtimeCapabilities {
+            protocol_version: REALTIME_PROTOCOL_VERSION,
+            min_protocol_version: REALTIME_PROTOCOL_VERSION,
+            max_protocol_version: REALTIME_PROTOCOL_VERSION,
+            engine: "vllm".to_owned(),
+            model_id: caps_model.to_owned(),
+            model_revision: String::new(),
+            operations: vec![RealtimeOperation::Transcription],
+            supported_input_formats: vec![pcm16k],
+            native_input_format: pcm16k,
+            supported_turn_detection: vec![RealtimeTurnDetection::Manual],
+            max_sessions: 2,
+            data_parallel_size: 1,
+            available_dp_ranks: vec![0],
+            limits: RealtimeSessionLimits::default(),
+            emits_provisional_partials: false,
+            supports_language_hint: false,
+            supports_prompt_hint: false,
+            emits_pre_commit_partials: false,
+            segment_duration_ms: None,
+        }
+        .encode_label()
+        .expect("encode label")
+    };
+    let gateway_with_alias = |address: SocketAddr, port: u16| async move {
+        let config = RouterConfig {
+            port,
+            grand_central: true,
+            grand_central_address: Some(address.to_string()),
+            model_aliases: std::collections::HashMap::from([(
+                "public".to_owned(),
+                "canonical".to_owned(),
+            )]),
+            ..RouterConfig::default()
+        };
+        let app = Arc::new(
+            AppContext::from_config(config, 60, None, None)
+                .await
+                .expect("gateway starts"),
+        );
+        until("followed worker ready", || {
+            let workers = app.worker_registry.get_all();
+            workers.len() == 1 && workers.iter().all(|w| w.is_healthy())
+        })
+        .await;
+        until("controller link stands", || link(&app).stands()).await;
+        app
+    };
+
+    // Matching canonical capability works when requested through gateway-only `--model-alias`.
+    under_controller(ROUND_ROBIN, |served| async move {
+        let mut facts = WorkerFacts {
+            key: "grpc://alias-ok:50051".to_owned(),
+            engine: "grpc://alias-ok:50051".to_owned(),
+            incarnation: 1,
+            role: Role::Single,
+            wire_modes: WireModes::GRPC,
+            engine_kind: "vllm".to_owned(),
+            models: vec!["canonical".to_owned()],
+            dp_size: 1,
+            health: HealthPolicy {
+                probes: false,
+                ..HealthPolicy::default()
+            },
+            ..WorkerFacts::default()
+        };
+        facts.labels.insert(
+            REALTIME_NATIVE_CAPABILITIES_LABEL.to_owned(),
+            label_for("canonical"),
+        );
+        upsert_and_connect(&served, facts);
+        let app = gateway_with_alias(served.address, 30_122).await;
+        let placed = app
+            .realtime_placer
+            .place(&RealtimePlacementRequest {
+                setup_timeout: Duration::ZERO,
+                ..RealtimePlacementRequest::native_grpc("public", RealtimeOperation::Transcription)
+            })
+            .await
+            .expect("alias routes to canonical capability");
+        assert_eq!(placed.canonical_model, "canonical");
+    })
+    .await;
+
+    // Capability naming the gateway-only alias `public` is rejected consistently on both sides.
+    under_controller(ROUND_ROBIN, |served| async move {
+        let mut facts = WorkerFacts {
+            key: "grpc://alias-bad:50051".to_owned(),
+            engine: "grpc://alias-bad:50051".to_owned(),
+            incarnation: 1,
+            role: Role::Single,
+            wire_modes: WireModes::GRPC,
+            engine_kind: "vllm".to_owned(),
+            models: vec!["canonical".to_owned()],
+            dp_size: 1,
+            health: HealthPolicy {
+                probes: false,
+                ..HealthPolicy::default()
+            },
+            ..WorkerFacts::default()
+        };
+        facts.labels.insert(
+            REALTIME_NATIVE_CAPABILITIES_LABEL.to_owned(),
+            label_for("public"),
+        );
+        upsert_and_connect(&served, facts);
+        let app = gateway_with_alias(served.address, 30_123).await;
+        for name in ["public", "canonical"] {
+            let err = app
+                .realtime_placer
+                .place(&RealtimePlacementRequest {
+                    setup_timeout: Duration::ZERO,
+                    ..RealtimePlacementRequest::native_grpc(name, RealtimeOperation::Transcription)
+                })
+                .await
+                .expect_err("non-canonical capability model rejected");
+            assert!(
+                matches!(err, RealtimePlacementError::NoEligibleWorker { .. }),
+                "{name}: {err:?}"
+            );
+        }
+    })
+    .await;
 }

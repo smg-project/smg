@@ -453,19 +453,29 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         }
     }
 
-    /// Whether this worker's native gRPC Realtime capability serves `model_id` (directly matching
-    /// `caps.model_id` or sharing a single model card naming both, including aliases).
+    /// Whether this worker's native gRPC Realtime capability serves `model_id`.
+    ///
+    /// When the worker declares model cards, `caps.model_id` must match the card's canonical `id`
+    /// (not a gateway-local `--model-alias`) so gateway and controller projections agree;
+    /// `model_id` itself may still match an alias on that same card.
     fn supports_native_realtime_model(&self, model_id: &str) -> bool {
         let Some(caps) = self.native_realtime_capabilities() else {
             return false;
         };
-        if model_id == crate::UNKNOWN_MODEL_ID || caps.model_id == model_id {
+        if model_id == crate::UNKNOWN_MODEL_ID {
             return true;
         }
-        self.any_model(&mut |card| {
-            let names = |name: &str| card.id == name || card.aliases.iter().any(|a| a == name);
-            names(&caps.model_id) && names(model_id)
-        })
+        let mut has_cards = false;
+        let matched = self.any_model(&mut |card| {
+            has_cards = true;
+            card.id == caps.model_id
+                && (card.id == model_id || card.aliases.iter().any(|a| a == model_id))
+        });
+        if has_cards {
+            matched
+        } else {
+            caps.model_id == model_id
+        }
     }
 
     /// Whether this worker serves Realtime as an HTTP relay or natively over gRPC.

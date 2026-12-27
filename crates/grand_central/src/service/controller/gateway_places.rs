@@ -112,7 +112,9 @@ impl GatewayPlaces {
         });
         // The vetoes come by worker id, the positions go by place.
         self.stalled.sort_unstable();
+        self.stalled.dedup();
         self.held.sort_unstable();
+        self.held.dedup();
         Taken::Held(Held {
             places,
             stalled: &self.stalled,
