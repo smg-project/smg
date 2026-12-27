@@ -1627,10 +1627,7 @@ async fn remote_model_alias_requires_canonical_capability_model_id() {
             port,
             grand_central: true,
             grand_central_address: Some(address.to_string()),
-            model_aliases: std::collections::HashMap::from([(
-                "public".to_owned(),
-                "canonical".to_owned(),
-            )]),
+            model_aliases: HashMap::from([("public".to_owned(), "canonical".to_owned())]),
             ..RouterConfig::default()
         };
         let app = Arc::new(
@@ -1721,4 +1718,82 @@ async fn remote_model_alias_requires_canonical_capability_model_id() {
         }
     })
     .await;
+}
+
+#[tokio::test]
+async fn remote_all_twenty_five_full_listeners_wait_instead_of_returning_503() {
+    let mut rows = Vec::new();
+    for id in 60..85_u64 {
+        let mut row = scripted_native_row(id, &format!("grpc://sat-{id}:50051"), 1, vec![0]);
+        row.labels.insert(
+            REALTIME_NATIVE_CAPABILITIES_LABEL.to_owned(),
+            native_label(1, 1, vec![0]),
+        );
+        rows.push(row);
+    }
+    let mut ctrl = ScriptedController::start_with_workers(8, Some(ROUND_ROBIN_JSON), rows).await;
+    let app = gateway(ctrl.address, 30_124, 25).await;
+    let pushed = serde_json::from_str::<PolicySpec>(ROUND_ROBIN_JSON)
+        .expect("policy spec")
+        .digest()
+        .expect("digest");
+    let engine = app.policy_registry.engine().expect("engine runs");
+    until("scripted spec applied", || {
+        engine.spec().digest() == Some(pushed)
+    })
+    .await;
+
+    let mut held = Vec::new();
+    for id in 60..85_u64 {
+        let w = app
+            .worker_registry
+            .get_by_url(&format!("grpc://sat-{id}:50051"))
+            .expect("worker");
+        held.push(
+            app.realtime_placer
+                .tracker
+                .try_reserve_pending(w.as_ref(), 1)
+                .expect("occupy listener"),
+        );
+    }
+
+    let placing = tokio::spawn({
+        let placer = Arc::clone(&app.realtime_placer);
+        async move {
+            placement::controller_answers_within(
+                Duration::from_secs(1),
+                placer.place(&RealtimePlacementRequest {
+                    setup_timeout: Duration::from_secs(5),
+                    ..RealtimePlacementRequest::native_grpc(MODEL, RealtimeOperation::Transcription)
+                }),
+            )
+            .await
+        }
+    });
+    let first = ctrl.next_request().await;
+    ctrl.send_pick_targets(&first, 1, &[(60, 0), (61, 0), (62, 0), (63, 0)], 31);
+    let second = ctrl.next_request().await;
+    ctrl.send_pick_targets(&second, 1, &[(64, 0), (65, 0), (66, 0), (67, 0)], 32);
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), ctrl.next_request())
+            .await
+            .is_err(),
+        "saturated 25-listener pool must park in WaitForSlot instead of exhausting retries"
+    );
+    assert!(!placing.is_finished(), "waiter must stay parked");
+
+    drop(held.remove(0));
+    let third = tokio::time::timeout(Duration::from_millis(500), ctrl.next_request())
+        .await
+        .expect("release must wake parked waiter");
+    ctrl.send_pick(&third, 1, 60, 0, 33);
+    let placed = placing
+        .await
+        .expect("join")
+        .expect("placed after slot release");
+    assert_eq!(placed.worker.url(), "grpc://sat-60:50051");
+    drop(placed);
+    drop(held);
+    assert_eq!(app.realtime_placer.tracker.entries.len(), 0);
 }

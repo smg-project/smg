@@ -252,6 +252,10 @@ impl ModelWorkerSnapshot {
         &self.routing
     }
 
+    pub(crate) fn routing_arc(&self) -> &Arc<RoutingSnapshot> {
+        &self.routing
+    }
+
     pub(crate) fn pool(&self, pool: RoutingPool) -> &WorkerSnapshot {
         self.routing.pool(pool)
     }

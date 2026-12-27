@@ -374,7 +374,7 @@ fn decide_at(
             let asking = Asking::of(gateway, frame);
             let list = (reach, records);
             let initial = if frame.native_realtime() && !frame.tried().is_empty() {
-                taken_excluding_tried(places, leaving, list, asking, vetoes, frame.tried())
+                taken_excluding_tried(places, joins, leaving, list, asking, vetoes, frame.tried())
             } else {
                 taken_of(places, joins, leaving, list, asking, vetoes)
             };
@@ -734,25 +734,33 @@ fn taken_of<'a>(
 #[inline(never)]
 fn taken_excluding_tried<'a>(
     places: &'a mut GatewayPlaces,
+    joins: &mut Joins,
     leaving: Option<Leaving<'_>>,
     (reach, records): (&'a ListReach, &PoolRecords),
     asking: Asking,
-    (vetoes, _, now): (GatewayVetoes<'_>, &Arc<Members>, Instant),
+    (vetoes, of, now): (GatewayVetoes<'_>, &Arc<Members>, Instant),
     tried: &[u64],
 ) -> Taken<'a> {
     let ids = records.by_id();
-    let vetoes = vetoes.standing_among(ids, now);
-    let tried_vetoes = tried.iter().filter_map(|&id| {
-        records
-            .place_of(WorkerId(id))
-            .map(|place| StandingVeto { place, held: true })
-    });
+    let tried_places = tried
+        .iter()
+        .filter_map(|&id| records.place_of(WorkerId(id)));
     match leaving {
-        None => places.taken(reach, asking, vetoes.chain(tried_vetoes)),
+        None => places.taken_under_with_held(
+            joins,
+            reach,
+            asking,
+            vetoes,
+            Listed { of, ids },
+            now,
+            tried_places,
+        ),
         Some((store, world)) => {
+            let vetoes = vetoes.standing_among(ids, now);
             let member = |id| world.lists(id) || store.lists(id);
             let left = (0_u32..).zip(records.ids()).filter(|&(_, &id)| !member(id));
             let hold = left.map(|(place, _)| StandingVeto { place, held: true });
+            let tried_vetoes = tried_places.map(|place| StandingVeto { place, held: true });
             places.taken(reach, asking, vetoes.chain(hold).chain(tried_vetoes))
         }
     }

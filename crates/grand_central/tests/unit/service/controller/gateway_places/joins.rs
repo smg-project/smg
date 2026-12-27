@@ -689,3 +689,50 @@ fn held_debug_assert_catches_mismatched_join_places() {
         list.listed(),
     );
 }
+
+#[test]
+fn taken_under_with_held_reuses_cached_join_with_unrelated_vetoes() {
+    let (store, ids) = fleet(1_064);
+    let t0 = Instant::now();
+    let until = Some(t0 + Duration::from_secs(60));
+    assert_eq!(
+        store.gateway_veto_noted(ASKER, ids[10], until, None, false, t0),
+        VetoWrite::Written
+    );
+    for &id in &ids[1_000..] {
+        assert_eq!(
+            store.gateway_veto_noted(ASKER, id, until, None, false, t0),
+            VetoWrite::Written
+        );
+    }
+    let list = List::of(&ids[..1_000]);
+    let world = store.snapshot();
+    let vetoes = world.gateway_vetoes(ASKER);
+    let mut table = Joins::default();
+    let mut buffers = GatewayPlaces::default();
+
+    let first = Answer::from(buffers.taken_under_with_held(
+        &mut table,
+        &list.reach,
+        plain(ASKER),
+        vetoes,
+        list.listed(),
+        t0,
+        [25, 10, 5].into_iter(),
+    ));
+    assert_eq!(first, held(None, &[5, 10, 25], &[5, 10, 25]));
+    assert_eq!(table.made, 1);
+
+    let second = Answer::from(buffers.taken_under_with_held(
+        &mut table,
+        &list.reach,
+        plain(ASKER),
+        vetoes,
+        list.listed(),
+        t0,
+        [30, 5].into_iter(),
+    ));
+    assert_eq!(second, held(None, &[5, 10, 30], &[5, 30]));
+    assert_eq!(table.made, 1);
+    counts_hold(&table);
+}

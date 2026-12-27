@@ -1613,3 +1613,174 @@ async fn excluded_healthy_plus_unavailable_sibling_returns_retryable_unavailable
         (2, 1, 1, 0)
     );
 }
+
+use std::cell::RefCell;
+
+thread_local! {
+    static CLASSIFY_HOOK: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+}
+
+pub(super) fn after_classify_snapshot() {
+    CLASSIFY_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook();
+        }
+    });
+}
+
+#[tokio::test]
+async fn wildcard_waiter_wakes_when_cardless_listener_releases_slot() {
+    let (workers, _, placer) = make_placer();
+    let placer = Arc::new(placer);
+    let cardless = || {
+        BasicWorkerBuilder::new(A)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .health_config(no_health_check())
+            .label(
+                REALTIME_NATIVE_CAPABILITIES_LABEL,
+                caps(MODEL, 1, 1, vec![0]),
+            )
+    };
+    register(&workers, cardless());
+    let held = placer
+        .place(&native_req(UNKNOWN_MODEL_ID, Duration::ZERO))
+        .await
+        .expect("reserve cardless worker");
+    let waiter = tokio::spawn({
+        let placer = Arc::clone(&placer);
+        async move {
+            placer
+                .place(&native_req(UNKNOWN_MODEL_ID, Duration::from_secs(5)))
+                .await
+        }
+    });
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    drop(held);
+    let placed = tokio::time::timeout(Duration::from_millis(200), waiter)
+        .await
+        .expect("wildcard waiter must wake on cardless release")
+        .expect("join")
+        .expect("placed on cardless worker");
+    assert_eq!(placed.worker.url(), A);
+    drop(placed);
+
+    // Carded reservation replaced by a cardless listener still wakes wildcard via fleet index.
+    register(&workers, native_worker(A, 1));
+    let held_carded = placer
+        .place(&native_req(MODEL, Duration::ZERO))
+        .await
+        .expect("reserve carded worker");
+    register(&workers, cardless());
+    let waiter2 = tokio::spawn({
+        let placer = Arc::clone(&placer);
+        async move {
+            placer
+                .place(&native_req(UNKNOWN_MODEL_ID, Duration::from_secs(5)))
+                .await
+        }
+    });
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    drop(held_carded);
+    let placed2 = tokio::time::timeout(Duration::from_millis(200), waiter2)
+        .await
+        .expect("wildcard waiter must wake after carded-to-cardless replacement")
+        .expect("join")
+        .expect("placed on replaced cardless worker");
+    assert_eq!(placed2.worker.url(), A);
+}
+
+#[test]
+fn classify_retries_when_excluded_worker_recovers_after_snapshot() {
+    struct ResetHook;
+    impl Drop for ResetHook {
+        fn drop(&mut self) {
+            CLASSIFY_HOOK.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    let (workers, _, placer) = make_placer();
+    let a = register(&workers, native_worker(A, 1));
+    let _b = register(&workers, native_worker(B, 1));
+    a.set_status(WorkerStatus::NotReady);
+    let snap = workers.get_routing_snapshot(MODEL);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let _reset = ResetHook;
+    CLASSIFY_HOOK.with(|slot| {
+        let a = Arc::clone(&a);
+        let calls = Arc::clone(&calls);
+        *slot.borrow_mut() = Some(Box::new(move || {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                a.set_status(WorkerStatus::Ready);
+            }
+        }));
+    });
+    let excluded = [A.to_owned(), "grpc://removed:50051".to_owned()];
+    let filter = RealtimeRouteFilter::native_grpc(RealtimeOperation::Transcription);
+    assert!(matches!(
+        placer.classify_native_pool_outcome(MODEL, &snap, MODEL, filter, &excluded, &[], &[]),
+        Ok(PoolAction::Proceed)
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn classify_full_dp_listener_tracks_availability_and_capacity_transitions() {
+    let (workers, _, placer) = make_placer();
+    let all_ranks: Vec<u32> = (0..8).collect();
+    let mut dp = Vec::new();
+    for rank in 0..8 {
+        dp.push(register(
+            &workers,
+            native_worker(A, 1).dp_config(rank, 8).label(
+                REALTIME_NATIVE_CAPABILITIES_LABEL,
+                caps(MODEL, 1, 8, all_ranks.clone()),
+            ),
+        ));
+    }
+    let spare = register(&workers, native_worker(B, 1));
+    let snap = workers.get_routing_snapshot(MODEL);
+    let filter = RealtimeRouteFilter::native_grpc(RealtimeOperation::Transcription);
+    let hold_a = placer
+        .tracker
+        .try_reserve_pending(dp[0].as_ref(), 1)
+        .expect("occupy DP listener");
+    let hold_b = placer
+        .tracker
+        .try_reserve_pending(spare.as_ref(), 1)
+        .expect("occupy spare");
+    assert!(matches!(
+        placer.classify_native_pool_outcome(MODEL, &snap, MODEL, filter, &[], &[], &[]),
+        Ok(PoolAction::WaitForSlot)
+    ));
+    drop(hold_b);
+    let excl_a0 = [dp[0].url().to_owned()];
+    assert!(matches!(
+        placer.classify_native_pool_outcome(MODEL, &snap, MODEL, filter, &excl_a0, &[], &[]),
+        Ok(PoolAction::Proceed)
+    ));
+    let excl_b = [spare.url().to_owned()];
+    assert!(matches!(
+        placer.classify_native_pool_outcome(MODEL, &snap, MODEL, filter, &excl_b, &[], &[]),
+        Ok(PoolAction::WaitForSlot)
+    ));
+    for w in &dp {
+        w.set_status(WorkerStatus::NotReady);
+    }
+    assert!(matches!(
+        placer.classify_native_pool_outcome(MODEL, &snap, MODEL, filter, &excl_b, &[], &[]),
+        Err(RealtimePlacementError::WorkersUnavailable { .. })
+    ));
+    dp[0].set_status(WorkerStatus::Ready);
+    drop(hold_a);
+    let local_a = [A.to_owned()];
+    assert!(matches!(
+        placer.classify_native_pool_outcome(MODEL, &snap, MODEL, filter, &[], &local_a, &[]),
+        Ok(PoolAction::ClearAndContinue)
+    ));
+}

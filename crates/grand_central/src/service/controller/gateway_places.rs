@@ -141,6 +141,32 @@ impl GatewayPlaces {
         self.remembered(joins, reach, asking, vetoes, list, now)
     }
 
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "cold-path cached veto projection merging caller-supplied tried worker positions"
+    )]
+    pub(crate) fn taken_under_with_held<'a>(
+        &'a mut self,
+        joins: &mut Joins,
+        reach: &'a ListReach,
+        asking: Asking,
+        vetoes: GatewayVetoes<'_>,
+        list: Listed<'_>,
+        now: Instant,
+        extra_held: impl Iterator<Item = u32>,
+    ) -> Taken<'a> {
+        if vetoes.is_none() || list.ids.is_empty() {
+            return self.taken(
+                reach,
+                asking,
+                extra_held.map(|place| StandingVeto { place, held: true }),
+            );
+        }
+        self.remembered_with_held(joins, reach, asking, vetoes, list, now, extra_held)
+    }
+
     /// Empty ids all read one address, which names no join: two lists would share a name and each
     /// ask would make its join again.
     #[cold]
@@ -159,36 +185,75 @@ impl GatewayPlaces {
         list: Listed<'_>,
         now: Instant,
     ) -> Taken<'a> {
-        self.stalled.clear();
-        self.held.clear();
-        let places = match project_places(&mut self.cached, &mut self.undialed, reach, asking) {
+        let places = match fill_remembered(
+            &mut self.cached,
+            &mut self.undialed,
+            &mut self.stalled,
+            &mut self.held,
+            joins,
+            reach,
+            asking,
+            vetoes,
+            list,
+            now,
+        ) {
+            Ok(places) => places,
+            Err(early) => return early,
+        };
+        Taken::Held(Held {
+            places,
+            stalled: &self.stalled,
+            held: &self.held,
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "cold-path helper reusing cached join projection before appending held positions"
+    )]
+    fn remembered_with_held<'a>(
+        &'a mut self,
+        joins: &mut Joins,
+        reach: &'a ListReach,
+        asking: Asking,
+        vetoes: GatewayVetoes<'_>,
+        list: Listed<'_>,
+        now: Instant,
+        extra_held: impl Iterator<Item = u32>,
+    ) -> Taken<'a> {
+        let places = match fill_remembered(
+            &mut self.cached,
+            &mut self.undialed,
+            &mut self.stalled,
+            &mut self.held,
+            joins,
+            reach,
+            asking,
+            vetoes,
+            list,
+            now,
+        ) {
             Ok(places) => places,
             Err(early) => return early,
         };
         let narrowed = places.is_some();
-        let tag = usize::from(narrowed) * asking.wires.map_or(0, |w| usize::from(w.bits()));
-        debug_assert_eq!(list.ids.as_ptr().addr() & (usize::from(WIRE_SETS) - 1), 0);
-        debug_assert!(!narrowed || asking.wires != Some(WireModes::NONE));
-        let made;
-        let kept = match joins.held(asking.gateway, tag, places, vetoes, list) {
-            Some(kept) => kept,
-            None => match joins.keep(asking.gateway, tag, vetoes, list, |p| {
-                !narrowed || reach.takes(p, asking.gateway, asking.wires)
-            }) {
-                Ok(kept) => kept,
-                Err(kept) => {
-                    made = kept;
-                    &made
-                }
-            },
-        };
-        for StandingVeto { place, held } in kept.standing(now) {
-            self.stalled.push(place);
-            if held {
-                self.held.push(place);
+        let before = self.held.len();
+        for place in extra_held {
+            debug_assert!((place as usize) < reach.worker_count(), "of the list");
+            if narrowed && !reach.takes(place, asking.gateway, asking.wires) {
+                continue;
             }
+            self.stalled.push(place);
+            self.held.push(place);
         }
-        debug_assert!(self.stalled.is_sorted() && self.held.is_sorted());
+        if self.held.len() != before {
+            self.stalled.sort_unstable();
+            self.stalled.dedup();
+            self.held.sort_unstable();
+            self.held.dedup();
+        }
         Taken::Held(Held {
             places,
             stalled: &self.stalled,
@@ -199,6 +264,53 @@ impl GatewayPlaces {
     pub(crate) fn undialed(&self) -> u64 {
         self.undialed
     }
+}
+
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "splits GatewayPlaces borrows so callers can append held positions while holding places"
+)]
+fn fill_remembered<'a>(
+    cached: &'a mut Option<Arc<[u32]>>,
+    undialed: &mut u64,
+    stalled: &mut Vec<u32>,
+    held_out: &mut Vec<u32>,
+    joins: &mut Joins,
+    reach: &'a ListReach,
+    asking: Asking,
+    vetoes: GatewayVetoes<'_>,
+    list: Listed<'_>,
+    now: Instant,
+) -> Result<Option<&'a [u32]>, Taken<'a>> {
+    stalled.clear();
+    held_out.clear();
+    let places = project_places(cached, undialed, reach, asking)?;
+    let narrowed = places.is_some();
+    let tag = usize::from(narrowed) * asking.wires.map_or(0, |w| usize::from(w.bits()));
+    debug_assert_eq!(list.ids.as_ptr().addr() & (usize::from(WIRE_SETS) - 1), 0);
+    debug_assert!(!narrowed || asking.wires != Some(WireModes::NONE));
+    let made;
+    let kept = match joins.held(asking.gateway, tag, places, vetoes, list) {
+        Some(kept) => kept,
+        None => match joins.keep(asking.gateway, tag, vetoes, list, |p| {
+            !narrowed || reach.takes(p, asking.gateway, asking.wires)
+        }) {
+            Ok(kept) => kept,
+            Err(kept) => {
+                made = kept;
+                &made
+            }
+        },
+    };
+    for StandingVeto { place, held } in kept.standing(now) {
+        stalled.push(place);
+        if held {
+            held_out.push(place);
+        }
+    }
+    debug_assert!(stalled.is_sorted() && held_out.is_sorted());
+    Ok(places)
 }
 
 #[derive(Clone, Copy, Debug)]

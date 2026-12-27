@@ -446,6 +446,87 @@ impl DecodeMembers {
     }
 }
 
+/// Coherent aggregate of [`PublishedRouting::Available`] counts across a dynamic subset of gated
+/// [`PoolRoutingSummary`] instances, guarded by a sequence stamp for lock-free O(1) reads.
+#[derive(Debug, Default)]
+pub struct AvailableAggregate {
+    available: AtomicUsize,
+    pending: AtomicUsize,
+    seq: AtomicU64,
+}
+
+impl AvailableAggregate {
+    #[inline]
+    fn begin_write(&self) {
+        self.seq.fetch_add(EPOCH_STEP + 1, Ordering::Relaxed);
+        fence(Ordering::Release);
+    }
+
+    #[inline]
+    fn end_write(&self) {
+        self.seq.fetch_sub(1, Ordering::Release);
+    }
+
+    #[inline]
+    fn apply_delta(&self, delta: isize) {
+        if delta == 0 {
+            return;
+        }
+        self.begin_write();
+        if delta > 0 {
+            self.available
+                .fetch_add(delta.unsigned_abs(), Ordering::Relaxed);
+        } else {
+            self.available
+                .fetch_sub(delta.unsigned_abs(), Ordering::Relaxed);
+        }
+        self.end_write();
+    }
+
+    #[inline]
+    fn finish_pending(&self) {
+        self.begin_write();
+        self.pending.fetch_sub(1, Ordering::Relaxed);
+        self.end_write();
+    }
+
+    /// Read the aggregate count paired with its quiescent sequence stamp, or `None` while any
+    /// gated summary is still attaching or a writer is in flight.
+    #[inline]
+    #[must_use]
+    pub fn try_read_with_sequence(&self) -> Option<(usize, u64)> {
+        let seq = self.seq.load(Ordering::Acquire);
+        if seq & IN_FLIGHT_MASK != 0 || self.pending.load(Ordering::Relaxed) != 0 {
+            return None;
+        }
+        let available = self.available.load(Ordering::Relaxed);
+        fence(Ordering::Acquire);
+        (self.seq.load(Ordering::Relaxed) == seq).then_some((available, seq))
+    }
+
+    /// Whether `seq` still matches with no update started or completed since the read.
+    #[inline]
+    #[must_use]
+    pub fn sequence_unchanged(&self, seq: u64) -> bool {
+        fence(Ordering::Acquire);
+        self.seq.load(Ordering::Relaxed) == seq
+    }
+}
+
+#[derive(Debug)]
+struct GateEntry {
+    agg: Weak<AvailableAggregate>,
+    counted_pending: bool,
+}
+
+#[derive(Debug)]
+struct SummaryGates {
+    ready: bool,
+    // Signed while pre-`finish_initial` notifications can briefly decrement before initial credit.
+    avail: isize,
+    entries: Vec<GateEntry>,
+}
+
 /// Writers run three passes, each over every live summary attached to the runtime: add
 /// `EPOCH_STEP + 1` to `seq` (then one fence(Release) and the store of `published_state`);
 /// decrement `counts[before]` before incrementing `counts[after]`; decrement `seq`.
@@ -458,16 +539,24 @@ pub struct PoolRoutingSummary {
     seq: AtomicU64,
     pending_init: AtomicUsize,
     decode_members: DecodeMembers,
+    gates: Option<Box<Mutex<SummaryGates>>>,
 }
 
 impl PoolRoutingSummary {
-    fn new_empty(len: usize, decode_members: DecodeMembers) -> Arc<Self> {
+    fn new_empty(len: usize, decode_members: DecodeMembers, gated: bool) -> Arc<Self> {
         Arc::new(Self {
             len,
             counts: std::array::from_fn(|_| AtomicUsize::new(0)),
             seq: AtomicU64::new(if len == 0 { 0 } else { EPOCH_STEP + 1 }),
             pending_init: AtomicUsize::new(usize::from(len != 0)),
             decode_members,
+            gates: gated.then(|| {
+                Box::new(Mutex::new(SummaryGates {
+                    ready: len == 0,
+                    avail: 0,
+                    entries: Vec::new(),
+                }))
+            }),
         })
     }
 
@@ -478,8 +567,39 @@ impl PoolRoutingSummary {
         self.decode_members
     }
 
+    #[cold]
+    #[inline(never)]
+    fn adjust_gated_available(&self, delta: isize) {
+        let Some(gates) = &self.gates else {
+            return;
+        };
+        let mut gates = gates.lock();
+        gates.avail += delta;
+        gates.entries.retain(|entry| {
+            let Some(agg) = entry.agg.upgrade() else {
+                return false;
+            };
+            agg.apply_delta(delta);
+            true
+        });
+    }
+
     fn complete_init_step(&self) {
         if self.pending_init.fetch_sub(1, Ordering::AcqRel) == 1 {
+            if let Some(gates) = &self.gates {
+                let mut gates = gates.lock();
+                gates.ready = true;
+                gates.entries.retain_mut(|entry| {
+                    let Some(agg) = entry.agg.upgrade() else {
+                        return false;
+                    };
+                    if entry.counted_pending {
+                        entry.counted_pending = false;
+                        agg.finish_pending();
+                    }
+                    true
+                });
+            }
             self.seq.fetch_sub(1, Ordering::Release);
         }
     }
@@ -491,13 +611,18 @@ impl PoolRoutingSummary {
         for (bucket, count) in initial.into_iter().enumerate().filter(|&(_, c)| c != 0) {
             self.counts[bucket].fetch_add(count, Ordering::AcqRel);
         }
+        if self.gates.is_some() && initial[AVAILABLE_BUCKET] != 0 {
+            if let Ok(delta) = isize::try_from(initial[AVAILABLE_BUCKET]) {
+                self.adjust_gated_available(delta);
+            }
+        }
         self.complete_init_step();
     }
 
     /// A runtime whose summaries lock is held attaches when the holder unlocks; until then
     /// [`Self::try_snapshot`] returns `None`.
     pub fn from_runtimes(runtimes: &[Arc<WorkerRuntime>]) -> Arc<Self> {
-        let summary = Self::new_empty(runtimes.len(), DecodeMembers::default());
+        let summary = Self::new_empty(runtimes.len(), DecodeMembers::default(), false);
         let mut initial = [0usize; SUMMARY_BUCKETS];
         for rt in runtimes {
             if let Some(state) = rt.attach_routing_summary(&summary) {
@@ -511,6 +636,16 @@ impl PoolRoutingSummary {
     /// Returns `None` for empty lists or lists containing a custom or superseded `Worker`; while a
     /// runtime's summaries lock is held, `try_snapshot` returns `None` until the holder unlocks.
     pub fn from_workers(workers: &[Arc<dyn Worker>]) -> Option<Arc<Self>> {
+        Self::from_workers_inner(workers, false)
+    }
+
+    /// Like [`Self::from_workers`], enabling [`Self::set_available_gate`] forwarding into
+    /// [`AvailableAggregate`] observers.
+    pub fn from_workers_gated(workers: &[Arc<dyn Worker>]) -> Option<Arc<Self>> {
+        Self::from_workers_inner(workers, true)
+    }
+
+    fn from_workers_inner(workers: &[Arc<dyn Worker>], gated: bool) -> Option<Arc<Self>> {
         fn basic_of(worker: &Arc<dyn Worker>) -> Option<&BasicWorker> {
             let object: &dyn Any = &**worker;
             object
@@ -520,7 +655,7 @@ impl PoolRoutingSummary {
         if workers.is_empty() || !workers.iter().all(|w| basic_of(w).is_some()) {
             return None;
         }
-        let summary = Self::new_empty(workers.len(), DecodeMembers::from_workers(workers));
+        let summary = Self::new_empty(workers.len(), DecodeMembers::from_workers(workers), gated);
         let mut initial = [0usize; SUMMARY_BUCKETS];
         for worker in workers {
             let runtime = basic_of(worker)?.runtime.load();
@@ -533,6 +668,66 @@ impl PoolRoutingSummary {
         }
         summary.finish_initial(initial);
         Some(summary)
+    }
+
+    /// Include (`active = true`) or exclude (`active = false`) this summary's live `Available`
+    /// count in `aggregate`. Returns `false` if this summary was not built with
+    /// [`Self::from_workers_gated`].
+    pub fn set_available_gate(&self, aggregate: &Arc<AvailableAggregate>, active: bool) -> bool {
+        let Some(gates) = &self.gates else {
+            return false;
+        };
+        let target = Arc::as_ptr(aggregate);
+        let mut gates = gates.lock();
+        gates.entries.retain(|entry| entry.agg.strong_count() > 0);
+        let existing = gates
+            .entries
+            .iter()
+            .position(|entry| std::ptr::eq(entry.agg.as_ptr(), target));
+        let avail = usize::try_from(gates.avail).unwrap_or(0);
+        match (existing, active) {
+            (None, true) => {
+                let counted_pending = !gates.ready;
+                aggregate.begin_write();
+                if counted_pending {
+                    aggregate.pending.fetch_add(1, Ordering::Relaxed);
+                }
+                if avail != 0 {
+                    aggregate.available.fetch_add(avail, Ordering::Relaxed);
+                }
+                gates.entries.push(GateEntry {
+                    agg: Arc::downgrade(aggregate),
+                    counted_pending,
+                });
+                aggregate.end_write();
+            }
+            (Some(idx), false) => {
+                aggregate.begin_write();
+                let removed = gates.entries.swap_remove(idx);
+                if removed.counted_pending {
+                    aggregate.pending.fetch_sub(1, Ordering::Relaxed);
+                }
+                if avail != 0 {
+                    aggregate.available.fetch_sub(avail, Ordering::Relaxed);
+                }
+                aggregate.end_write();
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Whether this summary currently contributes its `Available` count to `aggregate`.
+    #[must_use]
+    pub fn is_gated_by(&self, aggregate: &AvailableAggregate) -> bool {
+        let target = std::ptr::from_ref(aggregate);
+        self.gates.as_ref().is_some_and(|gates| {
+            gates
+                .lock()
+                .entries
+                .iter()
+                .any(|entry| std::ptr::eq(entry.agg.as_ptr(), target))
+        })
     }
 
     /// [`Self::from_workers`] of each of the `N` parts that `part_of` puts a worker's type in. A
@@ -620,6 +815,32 @@ impl PoolRoutingSummary {
     #[inline]
     pub fn try_snapshot(&self) -> Option<PoolRoutingSnapshot> {
         Self::read_coherent([self]).map(|[s]| s)
+    }
+
+    /// Non-blocking snapshot paired with its quiescent sequence stamp so callers can validate
+    /// subsequent member reads against [`Self::sequence_unchanged`].
+    #[inline]
+    #[must_use]
+    pub fn try_snapshot_with_sequence(&self) -> Option<(PoolRoutingSnapshot, u64)> {
+        let seq = self.seq.load(Ordering::Acquire);
+        if seq & IN_FLIGHT_MASK != 0 {
+            return None;
+        }
+        let snap = PoolRoutingSnapshot {
+            len: self.len,
+            counts: self.counts.each_ref().map(|c| c.load(Ordering::Relaxed)),
+        };
+        fence(Ordering::Acquire);
+        (self.seq.load(Ordering::Relaxed) == seq).then_some((snap, seq))
+    }
+
+    /// Whether `seq` (from [`Self::try_snapshot_with_sequence`]) still matches with no writer
+    /// having started, completed, or invalidated the summary since the snapshot was taken.
+    #[inline]
+    #[must_use]
+    pub fn sequence_unchanged(&self, seq: u64) -> bool {
+        fence(Ordering::Acquire);
+        self.seq.load(Ordering::Relaxed) == seq
     }
 
     /// Counts of two pools read at one instant, without blocking; `None` if initialization or a
@@ -776,6 +997,20 @@ impl RoutingSummaries {
             summary_hook(10);
             s.counts[after as usize].fetch_add(*w, Ordering::Release);
             summary_hook(11);
+        }
+        if (before as usize == AVAILABLE_BUCKET) != (after as usize == AVAILABLE_BUCKET) {
+            let sign: isize = if after as usize == AVAILABLE_BUCKET {
+                1
+            } else {
+                -1
+            };
+            for (s, w) in live() {
+                if s.gates.is_some() {
+                    if let Ok(weight) = isize::try_from(*w) {
+                        s.adjust_gated_available(sign * weight);
+                    }
+                }
+            }
         }
         for (s, _) in live() {
             s.seq.fetch_sub(1, Ordering::Release);
@@ -1934,6 +2169,9 @@ impl WorkerRuntime {
             if let Some(summary) = node.observer.upgrade() {
                 let _ = summaries.push(&summary);
                 summary.counts[state as usize].fetch_add(1, Ordering::AcqRel);
+                if summary.gates.is_some() && state as usize == AVAILABLE_BUCKET {
+                    summary.adjust_gated_available(1);
+                }
                 summary.complete_init_step();
             }
             let Some(next) = node.next.as_ref().cloned() else {

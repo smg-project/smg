@@ -492,17 +492,38 @@ pub struct RealtimePoolSummary {
     pub has_wildcard_http_realtime: bool,
 }
 
-/// Allocated only when a snapshot generation contains at least one native Realtime gRPC worker.
-#[derive(Clone, Debug, Default)]
-struct NativeRealtimeIndex {
-    workers: Vec<Arc<dyn Worker>>,
+#[derive(Clone, Debug)]
+struct NativeListenerMeta {
+    max_sessions: u32,
     summary: Option<Arc<PoolRoutingSummary>>,
+}
+
+/// Allocated only when a snapshot generation contains at least one native Realtime gRPC worker.
+#[derive(Clone, Debug)]
+struct NativeRealtimeIndex {
+    workers: Workers,
+    summary: Option<Arc<PoolRoutingSummary>>,
+    member_index: Option<Arc<PoolMemberIndex>>,
     operations_mask: u32,
     version_mask: u64,
     high_version_ranges: Vec<(u32, u32)>,
-    ranks_by_base_url: FxHashMap<Box<str>, usize>,
-    max_sessions_by_base_url: FxHashMap<Box<str>, u32>,
+    listeners: FxHashMap<Box<str>, NativeListenerMeta>,
     models_by_base_url: FxHashMap<Box<str>, Vec<Arc<str>>>,
+}
+
+impl Default for NativeRealtimeIndex {
+    fn default() -> Self {
+        Self {
+            workers: Arc::from([]),
+            summary: None,
+            member_index: None,
+            operations_mask: 0,
+            version_mask: 0,
+            high_version_ranges: Vec::new(),
+            listeners: FxHashMap::default(),
+            models_by_base_url: FxHashMap::default(),
+        }
+    }
 }
 
 const fn realtime_operation_bit(op: RealtimeOperation) -> u32 {
@@ -516,7 +537,6 @@ impl NativeRealtimeIndex {
         let Some(caps) = worker.native_realtime_capabilities() else {
             return;
         };
-        self.workers.push(Arc::clone(worker));
         for &op in &caps.operations {
             self.operations_mask |= realtime_operation_bit(op);
         }
@@ -530,16 +550,16 @@ impl NativeRealtimeIndex {
         if high >= 64 {
             self.high_version_ranges.push((low.max(64), high));
         }
-        if let Some(count) = self.ranks_by_base_url.get_mut(worker.base_url()) {
-            *count += 1;
-            if let Some(existing) = self.max_sessions_by_base_url.get_mut(worker.base_url()) {
-                *existing = (*existing).min(caps.max_sessions);
-            }
+        if let Some(meta) = self.listeners.get_mut(worker.base_url()) {
+            meta.max_sessions = meta.max_sessions.min(caps.max_sessions);
         } else {
-            let base: Box<str> = worker.base_url().into();
-            self.ranks_by_base_url.insert(base.clone(), 1);
-            self.max_sessions_by_base_url
-                .insert(base, caps.max_sessions);
+            self.listeners.insert(
+                worker.base_url().into(),
+                NativeListenerMeta {
+                    max_sessions: caps.max_sessions,
+                    summary: None,
+                },
+            );
         }
         if record_models {
             let models = if let Some(models) = self.models_by_base_url.get_mut(worker.base_url()) {
@@ -551,6 +571,11 @@ impl NativeRealtimeIndex {
             };
             if !models.iter().any(|m| m.as_ref() == caps.model_id.as_str()) {
                 models.push(Arc::from(caps.model_id.as_str()));
+            }
+            if worker.supports_model(UNKNOWN_MODEL_ID)
+                && !models.iter().any(|m| m.as_ref() == UNKNOWN_MODEL_ID)
+            {
+                models.push(Arc::from(UNKNOWN_MODEL_ID));
             }
         }
     }
@@ -639,6 +664,8 @@ impl RoutingSnapshot {
         let mut scoped = FxHashMap::<&str, InferencePoolCounts>::default();
         let mut realtime = RealtimePoolSummary::default();
         let mut native_realtime: Option<Box<NativeRealtimeIndex>> = None;
+        let mut native_workers: Vec<&Arc<dyn Worker>> = Vec::new();
+        let mut native_by_base: FxHashMap<&str, Vec<Arc<dyn Worker>>> = FxHashMap::default();
         for worker in members.iter() {
             let spec = &worker.metadata().spec;
             let pool = RoutingPool::of(worker.as_ref(), spec.runtime_type);
@@ -655,11 +682,19 @@ impl RoutingSnapshot {
             } else if pool == Some(RoutingPool::GrpcPipelineRegular)
                 && wire.1 == ConnectionMode::Grpc
                 && worker.is_native_realtime_capable()
+                && model_id.is_none_or(|id| worker.supports_model(id))
                 && worker.native_realtime_capabilities().is_some_and(|caps| {
                     worker.supports_native_realtime_model(model_id.unwrap_or(&caps.model_id))
                 })
             {
                 realtime.has_native_realtime = true;
+                native_workers.push(worker);
+                if model_id.is_some() {
+                    native_by_base
+                        .entry(worker.base_url())
+                        .or_default()
+                        .push(Arc::clone(worker));
+                }
                 native_realtime
                     .get_or_insert_with(Default::default)
                     .record(worker, model_id.is_none());
@@ -729,16 +764,42 @@ impl RoutingSnapshot {
         if let Some(index) = native_realtime.as_deref_mut() {
             let grpc_idx = RoutingPool::GrpcPipelineRegular.index();
             let grpc_pool = &pools[grpc_idx];
-            index.summary = if grpc_pool.len() == index.workers.len()
-                && grpc_pool
-                    .iter()
-                    .zip(&index.workers)
-                    .all(|(a, b)| Arc::ptr_eq(a, b))
-            {
-                pool_summaries[grpc_idx].clone()
+            index.workers = part_of(native_workers, grpc_pool);
+            let same_as_grpc = Arc::ptr_eq(grpc_pool, &index.workers)
+                || (grpc_pool.len() == index.workers.len()
+                    && grpc_pool
+                        .iter()
+                        .zip(index.workers.iter())
+                        .all(|(a, b)| Arc::ptr_eq(a, b)));
+            if model_id.is_some() {
+                index.member_index = if same_as_grpc {
+                    pool_member_indexes[grpc_idx].clone()
+                } else {
+                    Some(PoolMemberIndex::from_workers(&index.workers))
+                };
+                for (base, listener_workers) in native_by_base {
+                    if let Some(meta) = index.listeners.get_mut(base) {
+                        meta.summary = PoolRoutingSummary::from_workers_gated(&listener_workers);
+                    }
+                }
+                if index.listeners.len() == 1 {
+                    index.summary = index
+                        .listeners
+                        .values()
+                        .next()
+                        .and_then(|meta| meta.summary.clone());
+                } else if same_as_grpc {
+                    index.summary.clone_from(&pool_summaries[grpc_idx]);
+                } else {
+                    index.summary = PoolRoutingSummary::from_workers(&index.workers);
+                }
             } else {
-                PoolRoutingSummary::from_workers(&index.workers)
-            };
+                index.summary = if same_as_grpc {
+                    pool_summaries[grpc_idx].clone()
+                } else {
+                    PoolRoutingSummary::from_workers(&index.workers)
+                };
+            }
         }
         let grpc_decode_windows = build_grpc_decode_windows(
             &pools[RoutingPool::GrpcPrefill.index()],
@@ -1015,7 +1076,15 @@ impl RoutingSnapshot {
     pub fn native_realtime_workers(&self) -> &[Arc<dyn Worker>] {
         self.native_realtime
             .as_deref()
-            .map_or(&[], |index| index.workers.as_slice())
+            .map_or(&[], |index| index.workers.as_ref())
+    }
+
+    /// URL-fingerprint member index covering [`Self::native_realtime_workers`] on per-model snapshots.
+    #[must_use]
+    pub fn native_realtime_member_index(&self) -> Option<&PoolMemberIndex> {
+        self.native_realtime
+            .as_deref()
+            .and_then(|index| index.member_index.as_deref())
     }
 
     /// Count of distinct native gRPC Realtime worker entries in this generation (O(1)).
@@ -1029,7 +1098,7 @@ impl RoutingSnapshot {
     pub fn native_realtime_listener_count(&self) -> usize {
         self.native_realtime
             .as_deref()
-            .map_or(0, |index| index.ranks_by_base_url.len())
+            .map_or(0, |index| index.listeners.len())
     }
 
     /// Advertised `max_sessions` for a native gRPC Realtime listener `base_url` (O(1)).
@@ -1037,10 +1106,28 @@ impl RoutingSnapshot {
     pub fn native_realtime_listener_max_sessions(&self, base_url: &str) -> Option<u32> {
         self.native_realtime
             .as_deref()
-            .and_then(|index| index.max_sessions_by_base_url.get(base_url).copied())
+            .and_then(|index| index.listeners.get(base_url).map(|meta| meta.max_sessions))
     }
 
-    /// Canonical native Realtime model IDs currently served by `base_url` on a fleet snapshot.
+    /// Gated O(1) routing-state summary over the native Realtime ranks at `base_url` (per-model).
+    #[must_use]
+    pub fn native_realtime_listener_summary(&self, base_url: &str) -> Option<&PoolRoutingSummary> {
+        self.native_realtime
+            .as_deref()
+            .and_then(|index| index.listeners.get(base_url))
+            .and_then(|meta| meta.summary.as_deref())
+    }
+
+    /// Distinct native Realtime listener `base_url`s indexed in this generation.
+    pub fn native_realtime_listener_base_urls(&self) -> impl Iterator<Item = &str> {
+        self.native_realtime
+            .as_deref()
+            .into_iter()
+            .flat_map(|index| index.listeners.keys().map(Box::as_ref))
+    }
+
+    /// Canonical native Realtime model IDs (plus `unknown` for wildcard listeners) currently
+    /// served by `base_url` on a fleet snapshot.
     #[must_use]
     pub fn native_realtime_models_for_listener(&self, base_url: &str) -> &[Arc<str>] {
         self.native_realtime
@@ -3440,7 +3527,8 @@ mod tests {
                 RealtimeOperation, RealtimeSessionLimits, RealtimeTurnDetection,
                 REALTIME_NATIVE_CAPABILITIES_LABEL, REALTIME_PROTOCOL_VERSION,
             },
-            worker::WorkerModels,
+            runtime::AvailableAggregate,
+            worker::{WorkerModels, WorkerStatus},
         };
 
         let pcm = RealtimeAudioFormat {
@@ -3512,5 +3600,65 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["model-a"]
         );
+
+        let wildcard_caps = NativeRealtimeCapabilities {
+            protocol_version: REALTIME_PROTOCOL_VERSION,
+            min_protocol_version: REALTIME_PROTOCOL_VERSION,
+            max_protocol_version: REALTIME_PROTOCOL_VERSION,
+            engine: "vllm".to_owned(),
+            model_id: "model-w".to_owned(),
+            model_revision: String::new(),
+            operations: vec![RealtimeOperation::Transcription],
+            supported_input_formats: vec![pcm],
+            native_input_format: pcm,
+            supported_turn_detection: vec![RealtimeTurnDetection::Manual],
+            max_sessions: 1,
+            data_parallel_size: 2,
+            available_dp_ranks: vec![0, 1],
+            limits: RealtimeSessionLimits::default(),
+            emits_provisional_partials: false,
+            supports_language_hint: false,
+            supports_prompt_hint: false,
+            emits_pre_commit_partials: false,
+            segment_duration_ms: None,
+        }
+        .encode_label()
+        .expect("valid caps");
+        let w0: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://wild-dp:50051")
+                .connection_mode(ConnectionMode::Grpc)
+                .dp_config(0, 2)
+                .label(REALTIME_NATIVE_CAPABILITIES_LABEL, wildcard_caps.clone())
+                .build(),
+        );
+        let w1: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://wild-dp:50051")
+                .connection_mode(ConnectionMode::Grpc)
+                .dp_config(1, 2)
+                .label(REALTIME_NATIVE_CAPABILITIES_LABEL, wildcard_caps)
+                .build(),
+        );
+        w0.set_status(WorkerStatus::Ready);
+        let wild_members: Workers = Arc::from([w0, w1]);
+        let wild_fleet = RoutingSnapshot::of_fleet(Arc::clone(&wild_members));
+        assert_eq!(
+            wild_fleet
+                .native_realtime_models_for_listener("grpc://wild-dp:50051")
+                .iter()
+                .map(Arc::as_ref)
+                .collect::<Vec<_>>(),
+            vec!["model-w", UNKNOWN_MODEL_ID]
+        );
+        let wild_model = RoutingSnapshot::of_model(UNKNOWN_MODEL_ID, wild_members);
+        assert!(wild_model.native_realtime_member_index().is_some());
+        let lsum = wild_model
+            .native_realtime_listener_summary("grpc://wild-dp:50051")
+            .expect("gated listener summary");
+        let agg = Arc::new(AvailableAggregate::default());
+        assert!(lsum.set_available_gate(&agg, true));
+        assert_eq!(agg.try_read_with_sequence().map(|(n, _)| n), Some(1));
+        assert!(lsum.is_gated_by(&agg));
+        assert!(lsum.set_available_gate(&agg, false));
+        assert_eq!(agg.try_read_with_sequence().map(|(n, _)| n), Some(0));
     }
 }
