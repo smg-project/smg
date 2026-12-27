@@ -270,7 +270,10 @@ opt-level = 3
 [profile.ci]
 inherits = "release"
 opt-level = 2       # Lighter optimization (still fast runtime, much faster compile)
-lto = "thin"        # Thin LTO - good balance
+# No cross-crate LTO (`false` keeps thin-local LTO inside each crate): its
+# bitcode bloats every rlib in the rust-cache and its pass slows PR builds.
+# Release builds keep [profile.release]'s fat LTO.
+lto = false
 codegen-units = 16  # More parallelization for faster builds
 strip = true
 
