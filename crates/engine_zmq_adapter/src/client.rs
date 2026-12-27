@@ -1115,12 +1115,22 @@ impl ZmqEngineClient {
         });
         let mut ranks = numbered.collect::<Option<Vec<_>>>()?;
         ranks.sort_unstable_by_key(|&(rank, _)| rank);
-        let identity = ranks.first()?.1.peer_prefix_identity.as_ref()?;
+        let identity = ranks
+            .first()?
+            .1
+            .peer_prefix_identity
+            .as_ref()
+            .filter(|id| !id.is_empty())?;
         let endpoints = ranks
             .iter()
             .map(|(_, ready)| {
-                (ready.peer_prefix_identity.as_ref() == Some(identity))
-                    .then(|| ready.peer_prefix_endpoint.clone())?
+                (ready.peer_prefix_identity.as_ref() == Some(identity)).then(|| {
+                    ready
+                        .peer_prefix_endpoint
+                        .as_ref()
+                        .filter(|ep| !ep.is_empty())
+                        .cloned()
+                })?
             })
             .collect::<Option<_>>()?;
         Some((endpoints, identity.clone()))
@@ -4949,13 +4959,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_client_names_its_ranks_peer_endpoints_only_where_all_share_an_identity() {
-        let stated = |said: [(u32, &'static str, &'static str); 2]| async move {
+        let stated = |said: [(u32, Option<&'static str>, Option<&'static str>); 2]| async move {
             let dir = tempfile::tempdir().unwrap();
-            let given = |text: &str| (!text.is_empty()).then(|| text.to_string());
             let ready = said.map(|(rank, endpoint, identity)| EngineCoreReadyResponse {
                 data_parallel_rank: rank,
-                peer_prefix_endpoint: given(endpoint),
-                peer_prefix_identity: given(identity),
+                peer_prefix_endpoint: endpoint.map(str::to_string),
+                peer_prefix_identity: identity.map(str::to_string),
                 ..default_ready_response()
             });
             let client = tokenspeed_ranks(dir.path(), ready.to_vec()).await;
@@ -4965,15 +4974,33 @@ mod tests {
             let endpoints = endpoints.map(str::to_string).to_vec();
             Some((endpoints, "aa".to_string()))
         };
-        let in_order = stated([(0, "a:1", "aa"), (1, "a:1/1", "aa")]).await;
+        let in_order = stated([(0, Some("a:1"), Some("aa")), (1, Some("a:1/1"), Some("aa"))]).await;
         assert_eq!(in_order, shared(["a:1", "a:1/1"]));
-        let swapped = stated([(1, "a:1/1", "aa"), (0, "a:1", "aa")]).await;
+        let swapped = stated([(1, Some("a:1/1"), Some("aa")), (0, Some("a:1"), Some("aa"))]).await;
         assert_eq!(swapped, shared(["a:1", "a:1/1"]));
-        let unusable_ranks = stated([(2, "a:1", "aa"), (1, "a:2", "aa")]).await;
+        let unusable_ranks =
+            stated([(2, Some("a:1"), Some("aa")), (1, Some("a:2"), Some("aa"))]).await;
         assert_eq!(unusable_ranks, shared(["a:1", "a:2"]), "engine order");
-        assert_eq!(stated([(0, "a:1", "aa"), (1, "a:2", "bb")]).await, None);
-        assert_eq!(stated([(0, "a:1", "aa"), (1, "", "aa")]).await, None);
-        assert_eq!(stated([(0, "a:1", ""), (1, "a:2", "")]).await, None);
+        assert_eq!(
+            stated([(0, Some("a:1"), Some("aa")), (1, Some("a:2"), Some("bb"))]).await,
+            None
+        );
+        assert_eq!(
+            stated([(0, Some("a:1"), Some("aa")), (1, None, Some("aa"))]).await,
+            None
+        );
+        assert_eq!(
+            stated([(0, Some("a:1"), Some("aa")), (1, Some(""), Some("aa"))]).await,
+            None
+        );
+        assert_eq!(
+            stated([(0, Some("a:1"), None), (1, Some("a:2"), None)]).await,
+            None
+        );
+        assert_eq!(
+            stated([(0, Some("a:1"), Some("")), (1, Some("a:2"), Some(""))]).await,
+            None
+        );
     }
 
     fn vllm_request(

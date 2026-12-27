@@ -1858,9 +1858,25 @@ async fn apply_connect_signal_and_refresh<G: Generation>(
             }
         }
     }
-    let Some((worker_id, worker)) =
-        apply_connect_signal(registry, sink, connected, next_check, config)
-    else {
+    let (url, revision) = (connected.url.clone(), connected.revision);
+    let target =
+        apply_connect_signal(registry, sink, connected, next_check, config).or_else(|| {
+            let worker_id = registry.get_id_by_url(&url)?;
+            let worker = registry.get(&worker_id)?;
+            let slot = ProbeSlot::of_worker(
+                registry,
+                &worker_id,
+                worker.as_ref(),
+                worker.status(),
+                config,
+            );
+            (slot != ProbeSlot::Removal
+                && *worker.connection_mode() == ConnectionMode::Zmq
+                && worker.revision() == revision
+                && worker.status() == WorkerStatus::Ready)
+                .then_some((worker_id, worker))
+        });
+    let Some((worker_id, worker)) = target else {
         return;
     };
     if let Some(jq) = job_queue {

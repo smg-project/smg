@@ -1611,6 +1611,44 @@ async fn a_connect_signal_promotion_submits_a_label_refresh() {
     );
 }
 
+#[tokio::test]
+async fn a_ready_zmq_reconnect_submits_a_label_refresh() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let job_queue = Arc::new(RecordedQueue::default());
+    let worker = make_zmq_worker("ipc:///tmp/fast-reconnect.ipc");
+    worker.set_status(WorkerStatus::Ready);
+    let revision = worker.revision();
+    registry.register(worker.clone()).unwrap();
+    let mut next_check = DeadlineSchedule::new();
+    apply_connect_signal_and_refresh(
+        &registry,
+        &*registry,
+        WorkerConnected {
+            url: worker.url().to_string(),
+            revision: revision + 1,
+        },
+        &mut next_check,
+        &test_config(),
+        Some(&*job_queue),
+    )
+    .await;
+    assert!(job_queue.get_status(worker.url()).is_none());
+
+    apply_connect_signal_and_refresh(
+        &registry,
+        &*registry,
+        WorkerConnected {
+            url: worker.url().to_string(),
+            revision,
+        },
+        &mut next_check,
+        &test_config(),
+        Some(&*job_queue),
+    )
+    .await;
+    assert!(job_queue.get_status(worker.url()).is_some());
+}
+
 /// A connect signal during the registration job keeps its label refresh behind that job and runs it
 /// afterwards; on ZMQ it gives the worker its window and no later transition retries it.
 #[tokio::test]
