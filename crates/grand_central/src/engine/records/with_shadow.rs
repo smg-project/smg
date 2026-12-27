@@ -85,7 +85,7 @@ fn decide_as<const APART: bool, const FOUND: bool>(
         if !APART
             && !FOUND
             && pool.len() >= DRAW_FROM
-            && cx.places.is_none()
+            && !cx.is_restricted()
             && matches!(reads, ShadowRows::Same | ShadowRows::Unnamed)
             && budget_left(facts) >= SHADOW_FLOOR
         {

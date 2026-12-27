@@ -1003,6 +1003,12 @@ impl Shared {
         if !reads_demands(protocol) && request.decode_of.is_some() {
             return Err(DecisionUnavailable::Unsent(Error::OutOfRange("decode_of")));
         }
+        // Never drop whole-engine exclusions silently after a reconnect to an older controller.
+        if !state.welcome.supports_tried_engines && !request.tried_engines.is_empty() {
+            return Err(DecisionUnavailable::Unsent(Error::OutOfRange(
+                "tried_engines",
+            )));
+        }
         if !reads_names(protocol) {
             request.named_profile.clear();
         }

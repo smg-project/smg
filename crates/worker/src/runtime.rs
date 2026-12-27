@@ -474,8 +474,8 @@ pub struct GatedCounts {
     pub seq: u64,
 }
 
-/// Weak observer woken whenever a gated [`PoolRoutingSummary`] member enters `Available` or moves
-/// into a more-preferred routable state (`Overloaded` or liftable `stalled`).
+/// Weak observer woken whenever a gated [`PoolRoutingSummary`] member enters `Available`, becomes
+/// routable via `Overloaded` or liftable `stalled`, or switches between `Overloaded` and `stalled`.
 pub trait AvailableWaker: fmt::Debug + Send + Sync + 'static {
     fn wake_available(&self);
 }
@@ -1135,8 +1135,11 @@ impl RoutingSummaries {
                 |b: usize| matches!(b, AVAILABLE_BUCKET | OVERLOADED_BUCKET | STALLED_BUCKET);
             let was_routable = is_bucket_routable(before as usize);
             let is_routable = is_bucket_routable(after as usize);
-            let promoted = before as usize == STALLED_BUCKET && after as usize == OVERLOADED_BUCKET;
-            let wake = avail_sign > 0 || (!was_routable && is_routable) || promoted;
+            let veto_changed = matches!(
+                (before as usize, after as usize),
+                (STALLED_BUCKET, OVERLOADED_BUCKET) | (OVERLOADED_BUCKET, STALLED_BUCKET)
+            );
+            let wake = avail_sign > 0 || (!was_routable && is_routable) || veto_changed;
             for (s, w) in live() {
                 if s.gates.is_some() {
                     if let Ok(weight) = isize::try_from(*w) {
@@ -5897,6 +5900,46 @@ pub(crate) mod tests {
             assert!(snap.has_indeterminate(), "code={code:#x}");
             assert_eq!(snap.stalled(), 0, "code={code:#x}");
         }
+    }
+
+    #[test]
+    fn overloaded_and_stalled_transitions_wake_available_waker() {
+        #[derive(Debug, Default)]
+        struct Counter(AtomicUsize);
+        impl AvailableWaker for Counter {
+            fn wake_available(&self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let runtime = WorkerRuntime::new("grpc://w:30003", WorkerStatus::Ready);
+        runtime.update_published_state_raw(|_| Some(UNREACHABLE_CODE), Some(false));
+        let summary = PoolRoutingSummary::new_empty(1, DecodeMembers::from_workers(&[]), true);
+        let mut initial = [0usize; SUMMARY_BUCKETS];
+        if let Some(state) = runtime.attach_routing_summary(&summary) {
+            initial[state as usize] += 1;
+            summary.finish_initial(initial);
+        }
+        let counter = Arc::new(Counter::default());
+        let waker: Arc<dyn AvailableWaker> = Arc::<Counter>::clone(&counter);
+        assert!(summary.add_available_waker(&waker));
+
+        // Stalled -> Overloaded wakes waiters.
+        runtime.update_published_state_raw(|_| Some(OVERLOADED_CODE), Some(false));
+        assert_eq!(counter.0.load(Ordering::SeqCst), 1);
+
+        // Overloaded -> Stalled wakes waiters so policies lifting liveness vetoes can re-check.
+        runtime.update_published_state_raw(|_| Some(UNREACHABLE_CODE), Some(false));
+        assert_eq!(counter.0.load(Ordering::SeqCst), 2);
+        let snap = summary.try_snapshot().expect("snapshot ready");
+        assert_eq!(snap.stalled(), 1);
+        assert_eq!(snap.count(PublishedRouting::Overloaded), 0);
+
+        // Available -> Overloaded does not wake.
+        runtime.update_published_state_raw(|_| Some(AVAILABLE_CODE), Some(true));
+        assert_eq!(counter.0.load(Ordering::SeqCst), 3);
+        runtime.update_published_state_raw(|_| Some(OVERLOADED_CODE), Some(false));
+        assert_eq!(counter.0.load(Ordering::SeqCst), 3);
     }
 
     #[tokio::test(start_paused = true)]

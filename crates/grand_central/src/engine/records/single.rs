@@ -221,7 +221,7 @@ impl PoolRecords {
         scratch: &mut Scratch,
     ) -> Option<Decision> {
         if self.places.is_empty()
-            || cx.places.is_some()
+            || cx.is_restricted()
             || facts.attempt != 0
             || !facts.tried.is_empty()
         {
@@ -279,9 +279,13 @@ impl PoolRecords {
         cx: &Constraints<'_>,
         buffers: &mut Buffers,
     ) -> Decision {
-        let (rows, pool_facts, scratch) = match cx.places {
-            Some(places) => buffers.write_held(self, workers, live, places),
-            None => buffers.write_whole(self, workers, live),
+        let (rows, pool_facts, scratch) = if cx.has_hard_exclusions() {
+            buffers.write_admitted(self, workers, live, cx)
+        } else {
+            match cx.places {
+                Some(places) => buffers.write_held(self, workers, live, places),
+                None => buffers.write_whole(self, workers, live),
+            }
         };
         self.pass::<ASKED>(engine, facts, &pool_facts, rows, cx, scratch)
     }
@@ -316,7 +320,7 @@ impl PoolRecords {
     }
 
     fn rests(&self, cx: &Constraints<'_>) -> bool {
-        cx.places.is_none()
+        !cx.is_restricted()
             && cx.excluded.is_empty()
             && cx.stalled.is_empty()
             && !self.has_ranks()
@@ -459,7 +463,7 @@ fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
             engine.drawn_for(facts, &unsaid, pool.len())
         };
         if AGAIN
-            && !(cx.places.is_none() && drawn.is_some_and(|drawn| !drawn.claims()))
+            && !(!cx.is_restricted() && drawn.is_some_and(|drawn| !drawn.claims()))
             && facts.named.is_some_and(|named| named.asks_again())
         {
             scratch.forget_draw();
@@ -468,7 +472,7 @@ fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
         if let Some(drawn) = drawn.filter(|drawn| !drawn.claims()) {
             // A request held to places is asked no draw; `Engine::decide_drawn_with` asks no such
             // test of its own.
-            if cx.places.is_none() {
+            if !cx.is_restricted() {
                 return pool.draw::<AGAIN>(
                     engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,
                 );
@@ -476,7 +480,7 @@ fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
             if engine.folds(drawn) {
                 return pool.held::<ASKED>(engine, workers, live, facts, cx, buffers);
             }
-        } else if cx.places.is_none() {
+        } else if !cx.is_restricted() {
             if let Some(decision) = drawn.and_then(|drawn| {
                 pool.claim(
                     engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,
@@ -485,7 +489,11 @@ fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
                 return decision;
             }
         }
-        let (rows, pool_facts, scratch) = buffers.write_whole(pool, workers, live);
+        let (rows, pool_facts, scratch) = if cx.has_hard_exclusions() {
+            buffers.write_admitted(pool, workers, live, cx)
+        } else {
+            buffers.write_whole(pool, workers, live)
+        };
         pool.pass::<ASKED>(engine, facts, &pool_facts, rows, cx, scratch)
     };
     with_buffers(decide)
@@ -545,7 +553,7 @@ fn by_canary_as<const VETOED: bool>(
                     facts
                 };
                 if !drawn.claims() {
-                    if cx.places.is_none() {
+                    if !cx.is_restricted() {
                         let (rows, written, mark, scratch) = buffers.stamped(pool.len());
                         let singly = Singly::new(pool, workers, live);
                         let singly_ref = &singly;
@@ -587,7 +595,7 @@ fn by_canary_as<const VETOED: bool>(
                             scratch,
                         );
                     }
-                } else if cx.places.is_none() {
+                } else if !cx.is_restricted() {
                     if let Some(decision) = pool.claim(
                         engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,
                     ) {
@@ -596,7 +604,11 @@ fn by_canary_as<const VETOED: bool>(
                 }
             }
         }
-        let (rows, pool_facts, scratch) = buffers.write_whole(pool, workers, live);
+        let (rows, pool_facts, scratch) = if cx.has_hard_exclusions() {
+            buffers.write_admitted(pool, workers, live, cx)
+        } else {
+            buffers.write_whole(pool, workers, live)
+        };
         if engine.turns_a_set() {
             pool.say_whole(rows, scratch);
         }

@@ -1293,23 +1293,75 @@ fn canary_ring_positions_respects_the_ring_positions_bound() {
 fn tried_engines_respects_the_vetoes_bound() {
     use crate::service::protocol::frame_ranges::MAX_TRIED_ENGINES;
 
+    let native_demands = Some(proto::Demands {
+        native_realtime: true,
+        ..proto::Demands::default()
+    });
     let at_bound = proto::DecideRequest {
         request_id: vec![1],
+        demands: native_demands,
         tried_engines: (0..MAX_TRIED_ENGINES as u64).collect(),
         ..proto::DecideRequest::default()
     };
     let checked = Checked::new(at_bound).expect("at bound passes");
     assert_eq!(checked.tried_engines().len(), MAX_TRIED_ENGINES);
 
-    let over = proto::DecideRequest {
+    let rejected = [
+        proto::DecideRequest {
+            request_id: vec![1],
+            demands: native_demands,
+            tried_engines: (0..=MAX_TRIED_ENGINES as u64).collect(),
+            ..proto::DecideRequest::default()
+        },
+        proto::DecideRequest {
+            request_id: vec![1],
+            tried_engines: vec![1],
+            ..proto::DecideRequest::default()
+        },
+        proto::DecideRequest {
+            request_id: vec![1],
+            demands: native_demands,
+            facts: Some(proto::RequestFacts {
+                phase: proto::Phase::Prefill.into(),
+                ..proto::RequestFacts::default()
+            }),
+            tried_engines: vec![1],
+            ..proto::DecideRequest::default()
+        },
+        proto::DecideRequest {
+            request_id: vec![1],
+            demands: native_demands,
+            decode_of: Some(7),
+            tried_engines: vec![1],
+            ..proto::DecideRequest::default()
+        },
+        proto::DecideRequest {
+            request_id: vec![1],
+            demands: native_demands,
+            decode_later: true,
+            tried_engines: vec![1],
+            ..proto::DecideRequest::default()
+        },
+        proto::DecideRequest {
+            request_id: vec![1],
+            demands: native_demands,
+            named_worker: Some(0),
+            tried_engines: vec![1],
+            ..proto::DecideRequest::default()
+        },
+    ];
+    for req in rejected {
+        assert_eq!(
+            Checked::new(req).err(),
+            Some(Refusal::OutOfRange("tried_engines"))
+        );
+    }
+    let empty_non_native = proto::DecideRequest {
         request_id: vec![1],
-        tried_engines: (0..=MAX_TRIED_ENGINES as u64).collect(),
+        named_worker: Some(0),
         ..proto::DecideRequest::default()
     };
-    assert_eq!(
-        Checked::new(over).err(),
-        Some(Refusal::OutOfRange("tried_engines"))
-    );
+    assert!(Checked::new(empty_non_native).is_ok());
 }
 
 #[test]

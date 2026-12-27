@@ -130,8 +130,22 @@ pub(crate) fn canary_ring_positions(places: &[u64]) -> Result<(), Refusal> {
 }
 
 #[inline(always)]
-pub(crate) fn tried_engines(engines: &[u64]) -> Result<(), Refusal> {
-    if engines.len() > MAX_TRIED_ENGINES {
+pub(crate) fn tried_engines(
+    engines: &[u64],
+    phase: Phase,
+    native_realtime: bool,
+    decode_later: bool,
+    has_named_worker: bool,
+) -> Result<(), Refusal> {
+    if engines.is_empty() {
+        return Ok(());
+    }
+    if engines.len() > MAX_TRIED_ENGINES
+        || phase != Phase::Single
+        || !native_realtime
+        || decode_later
+        || has_named_worker
+    {
         return Err(Refusal::OutOfRange("tried_engines"));
     }
     Ok(())

@@ -41,7 +41,9 @@ use crate::{
         Role,
     },
     service::{
-        client::{reads_demands, reads_names, wire, DecisionUnavailable, Link},
+        client::{
+            reads_demands, reads_names, wire, DecisionUnavailable, Error as ClientError, Link,
+        },
         protocol::{
             frame_ranges::{MAX_NAMED_PROFILE, MAX_REQUEST_ID, MAX_RING_POSITIONS},
             TAKES_TICKETS,
@@ -451,10 +453,14 @@ fn frame<G: Generation>(
         None
     };
     let rows = tried_rows(objects, lists.into_iter().flatten(), request.tried);
-    let engine_rows = if !request.tried_engines.is_empty() && reads_names(link.welcome().protocol) {
+    let engine_rows = if request.tried_engines.is_empty() {
+        Vec::new()
+    } else if link.welcome().supports_tried_engines {
         tried_rows(objects, lists.into_iter().flatten(), request.tried_engines)
     } else {
-        Vec::new()
+        return Err(Some(DecisionUnavailable::Unsent(ClientError::OutOfRange(
+            "tried_engines",
+        ))));
     };
     let made = Made {
         budget_micros,

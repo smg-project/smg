@@ -1912,9 +1912,54 @@ pub struct Constraints<'a> {
     /// paid the copy of each side's record. The word fits where the
     /// record's last field ended.
     pub(crate) counted: bool,
+    /// Row positions and engine indices excluded independently of optional filters.
+    pub(crate) hard_excluded: Option<&'a HardExclusions<'a>>,
+}
+
+/// Ascending, deduplicated row positions and published engine indices excluded before filtering.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct HardExclusions<'a> {
+    pub(crate) places: &'a [u32],
+    pub(crate) engines: &'a [u32],
+}
+
+#[inline]
+fn contains_sorted_u32(slice: &[u32], value: u32) -> bool {
+    if slice.len() <= 8 {
+        slice.contains(&value)
+    } else {
+        slice.binary_search(&value).is_ok()
+    }
+}
+
+impl HardExclusions<'_> {
+    #[inline]
+    pub(crate) fn admits(self, at: u32, engine: u32) -> bool {
+        (self.places.is_empty() || !contains_sorted_u32(self.places, at))
+            && (self.engines.is_empty() || !contains_sorted_u32(self.engines, engine))
+    }
 }
 
 impl Constraints<'_> {
+    /// Whether this request carries filter-independent place or engine exclusions.
+    #[inline(always)]
+    pub(crate) const fn has_hard_exclusions(&self) -> bool {
+        self.hard_excluded.is_some()
+    }
+
+    /// Whether the candidate domain is restricted by stated places or hard exclusions.
+    #[inline(always)]
+    pub(crate) const fn is_restricted(&self) -> bool {
+        self.places.is_some() || self.hard_excluded.is_some()
+    }
+
+    /// Whether `at` (with published `engine` index) passes [`Self::hard_excluded`].
+    #[inline(always)]
+    pub(crate) fn admits_place(&self, at: u32, engine: u32) -> bool {
+        self.hard_excluded
+            .is_none_or(|excluded| excluded.admits(at, engine))
+    }
+
     /// Whether a standing veto of this host masks the row at `position`,
     /// beside the row's own stalled bit. A decision under no such veto pays
     /// the first test alone.

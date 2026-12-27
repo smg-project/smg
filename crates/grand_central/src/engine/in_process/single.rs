@@ -779,7 +779,7 @@ pub(super) fn decide_pin(
 ) -> Option<Decision> {
     let cx = &request.constraints;
     if cx.subset_hint.is_some()
-        || cx.places.is_some()
+        || cx.is_restricted()
         || (!cx.wire_modes.is_empty() && !cx.wire_modes.contains(members.wires()))
         || request.facts.session_key.is_none()
     {
@@ -993,9 +993,12 @@ fn looked_up<A: overlap::Again>(
     late: Option<&Made<'_, '_>>,
     now: Instant,
     (rows, by_request): (u16, bool),
-    decide: impl FnMut(&mut RequestFacts<'_>, bool) -> Decision,
+    mut decide: impl FnMut(&mut RequestFacts<'_>, bool) -> Decision,
     lent: Option<Lent<'_>>,
 ) -> Decision {
+    if cx.has_hard_exclusions() {
+        return decide(facts, false);
+    }
     let spec = &own.document.spec;
     let (engine, workers) = (spec.engine(), members.workers());
     let (room, kept) = match lent {

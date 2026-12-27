@@ -37,7 +37,7 @@ use crate::{
             Asker, Loaded, PoolMembers, WorkerLists,
         },
         records::PoolRecords,
-        view::{Identity, Phase, RequestFacts, Role, Session, WorkerId},
+        view::{HardExclusions, Identity, Phase, RequestFacts, Role, Session, WorkerId},
         EncodeLists, LentList, PairLists,
     },
     policies::consistent_hashing::LentRing,
@@ -94,6 +94,8 @@ struct PlacementBuffers {
     joins: Joins,
     placed: EncodePlaced,
     index_models: IndexModels,
+    excluded_places: Vec<u32>,
+    excluded_engines: Vec<u32>,
 }
 
 type Deciding<'w> = (Loaded<'w, 'w>, &'w AppliedSpec, Option<u32>, bool);
@@ -356,6 +358,8 @@ fn decide_at(
         places,
         joins,
         index_models,
+        excluded_places,
+        excluded_engines,
         ..
     } = placement;
     let over_none = || FrameRequest::new(frame, &read, left, WorkerLists::None);
@@ -373,26 +377,26 @@ fn decide_at(
             let vetoes = (world.gateway_vetoes(gateway), generation, now);
             let asking = Asking::of(gateway, frame);
             let list = (reach, records);
-            let initial = if frame.native_realtime()
-                && (!frame.tried().is_empty() || !frame.tried_engines().is_empty())
-            {
-                taken_excluding_tried(
-                    places,
-                    joins,
-                    leaving,
-                    list,
-                    asking,
-                    vetoes,
-                    (frame.tried(), frame.tried_engines()),
-                )
-            } else {
-                taken_of(places, joins, leaving, list, asking, vetoes)
-            };
-            let decided = match initial {
+            let decided = match taken_of(places, joins, leaving, list, asking, vetoes) {
                 Taken::Held(held) => {
                     let list = WorkerLists::Single(lent);
                     let maker = FrameRequest::new(frame, &read, left, list);
                     let maker = maker.held_to(held.places, held.stalled, held.held);
+                    let excluded;
+                    let maker = if frame.native_realtime()
+                        && (!frame.tried().is_empty() || !frame.tried_engines().is_empty())
+                    {
+                        excluded = resolve_native_exclusions(
+                            records,
+                            frame.tried(),
+                            frame.tried_engines(),
+                            excluded_places,
+                            excluded_engines,
+                        );
+                        maker.excluding(excluded.as_ref())
+                    } else {
+                        maker
+                    };
                     let ring = lent_ring(
                         world,
                         (frame, &read),
@@ -742,41 +746,37 @@ fn taken_of<'a>(
 
 #[cold]
 #[inline(never)]
-fn taken_excluding_tried<'a>(
-    places: &'a mut GatewayPlaces,
-    joins: &mut Joins,
-    leaving: Option<Leaving<'_>>,
-    (reach, records): (&'a ListReach, &PoolRecords),
-    asking: Asking,
-    (vetoes, of, now): (GatewayVetoes<'_>, &Arc<Members>, Instant),
-    (tried, tried_engines): (&[u64], &[u64]),
-) -> Taken<'a> {
-    let ids = records.by_id();
-    let exact_places = tried
-        .iter()
-        .filter_map(|&id| records.place_of(WorkerId(id)));
-    let engine_places = tried_engines
-        .iter()
-        .flat_map(|&id| records.engine_places_of(WorkerId(id)));
-    let tried_places = exact_places.chain(engine_places);
-    match leaving {
-        None => places.taken_under_with_held(
-            joins,
-            reach,
-            asking,
-            vetoes,
-            Listed { of, ids },
-            now,
-            tried_places,
-        ),
-        Some((store, world)) => {
-            let vetoes = vetoes.standing_among(ids, now);
-            let member = |id| world.lists(id) || store.lists(id);
-            let left = (0_u32..).zip(records.ids()).filter(|&(_, &id)| !member(id));
-            let hold = left.map(|(place, _)| StandingVeto { place, held: true });
-            let tried_vetoes = tried_places.map(|place| StandingVeto { place, held: true });
-            places.taken(reach, asking, vetoes.chain(hold).chain(tried_vetoes))
+fn resolve_native_exclusions<'a>(
+    records: &PoolRecords,
+    tried: &[u64],
+    tried_engines: &[u64],
+    places: &'a mut Vec<u32>,
+    engines: &'a mut Vec<u32>,
+) -> Option<HardExclusions<'a>> {
+    places.clear();
+    for &id in tried {
+        if let Some(place) = records.place_of(WorkerId(id)) {
+            places.push(place);
         }
+    }
+    if places.len() > 1 {
+        places.sort_unstable();
+        places.dedup();
+    }
+    engines.clear();
+    for &id in tried_engines {
+        if let Some(engine) = records.engine_index_of(WorkerId(id)) {
+            engines.push(engine);
+        }
+    }
+    if engines.len() > 1 {
+        engines.sort_unstable();
+        engines.dedup();
+    }
+    if places.is_empty() && engines.is_empty() {
+        None
+    } else {
+        Some(HardExclusions { places, engines })
     }
 }
 
@@ -995,6 +995,7 @@ fn decide_sides(
         joins,
         placed,
         index_models,
+        ..
     } = placement;
     let over_none = || FrameRequest::new(frame, &read, left, WorkerLists::None);
     let (leaving, generation, list_rev) =

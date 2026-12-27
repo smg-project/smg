@@ -2066,3 +2066,213 @@ async fn remote_policy_declined_compact_multirank_and_retry_cap() {
     );
     drop(held_mr);
 }
+
+#[tokio::test]
+async fn remote_retry_rpm_legacy_protocol_and_no_healthy_compact_exclusions() {
+    // (1) Fresh remote pre-open retry with `exclude_workers` is not double-charged under RPM=1.
+    let rpm_spec = r#"apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy, not-tried]
+    pick: round-robin
+admissions:
+  tight:
+    rate_limits:
+      - { by: admission, requests_per_minute: 1, mode: enforce }
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: tight
+"#;
+    under_controller(rpm_spec, |served| async move {
+        tell_native(&served, "grpc://rpm-a:50051", 4);
+        tell_native(&served, "grpc://rpm-b:50051", 4);
+        let app = gateway(served.address, 30_127, 2).await;
+        until("rpm workers synced", || {
+            app.worker_registry
+                .get_by_url("grpc://rpm-a:50051")
+                .is_some()
+                && app
+                    .worker_registry
+                    .get_by_url("grpc://rpm-b:50051")
+                    .is_some()
+        })
+        .await;
+        let first = app
+            .realtime_placer
+            .place(&RealtimePlacementRequest::native_grpc(
+                MODEL,
+                RealtimeOperation::Transcription,
+            ))
+            .await
+            .expect("first setup admitted under RPM=1");
+        let rejected_url = first.worker.url().to_owned();
+        drop(first);
+        let excluded = [rejected_url.clone()];
+        let retry = app
+            .realtime_placer
+            .place(&RealtimePlacementRequest {
+                exclude_workers: &excluded,
+                ..RealtimePlacementRequest::native_grpc(MODEL, RealtimeOperation::Transcription)
+            })
+            .await
+            .expect("pre-open retry excluding rejected worker must not double-charge RPM=1");
+        assert_ne!(retry.worker.url(), rejected_url);
+        let third = app
+            .realtime_placer
+            .place(&RealtimePlacementRequest::native_grpc(
+                MODEL,
+                RealtimeOperation::Transcription,
+            ))
+            .await;
+        assert!(third.is_err(), "fresh third request must hit RPM=1 limit");
+        drop(retry);
+    })
+    .await;
+
+    // (2) Protocol 3 without `supports_tried_engines` keeps expanded rank IDs in `facts.tried`.
+    let mut r0 = scripted_native_row(20, "grpc://old-mr:50051@0", 2, vec![0, 1]);
+    r0.engine = "grpc://old-mr:50051".to_owned();
+    r0.dp_rank = 0;
+    r0.labels.insert(
+        REALTIME_NATIVE_CAPABILITIES_LABEL.to_owned(),
+        native_label(1, 2, vec![0, 1]),
+    );
+    let mut r1 = scripted_native_row(21, "grpc://old-mr:50051@1", 2, vec![0, 1]);
+    r1.engine = "grpc://old-mr:50051".to_owned();
+    r1.dp_rank = 1;
+    r1.labels.insert(
+        REALTIME_NATIVE_CAPABILITIES_LABEL.to_owned(),
+        native_label(1, 2, vec![0, 1]),
+    );
+    let mut spare = scripted_native_row(22, "grpc://old-spare:50051", 1, vec![0]);
+    spare.labels.insert(
+        REALTIME_NATIVE_CAPABILITIES_LABEL.to_owned(),
+        native_label(1, 1, vec![0]),
+    );
+    let mut ctrl = ScriptedController::start_with_workers_and_compact(
+        32,
+        false,
+        Some(ROUND_ROBIN_JSON),
+        vec![r0, r1, spare],
+    )
+    .await;
+    let app = gateway(ctrl.address, 30_128, 3).await;
+    let pushed = serde_json::from_str::<PolicySpec>(ROUND_ROBIN_JSON)
+        .expect("policy spec")
+        .digest()
+        .expect("digest");
+    let engine = app.policy_registry.engine().expect("engine runs");
+    until("legacy spec applied", || {
+        engine.spec().digest() == Some(pushed)
+    })
+    .await;
+    let w_mr = app
+        .worker_registry
+        .get_by_url("grpc://old-mr:50051@0")
+        .expect("legacy mr rank 0");
+    let held_mr = app
+        .realtime_placer
+        .tracker
+        .try_reserve_pending(w_mr.as_ref(), 1)
+        .expect("occupy legacy mr");
+    let legacy_task = tokio::spawn({
+        let placer = Arc::clone(&app.realtime_placer);
+        async move {
+            placer
+                .place(&RealtimePlacementRequest {
+                    setup_timeout: Duration::from_secs(5),
+                    ..RealtimePlacementRequest::native_grpc(MODEL, RealtimeOperation::Transcription)
+                })
+                .await
+        }
+    });
+    let ask1 = ctrl.next_request().await;
+    ctrl.send_pick_targets(&ask1, 1, &[(20, 0), (21, 1)], 1);
+    let ask2 = ctrl.next_request().await;
+    assert!(ask2.tried_engines.is_empty());
+    let tried2 = &ask2.facts.as_ref().expect("facts").tried;
+    assert_eq!(tried2.len(), 2);
+    assert!(tried2.contains(&20) && tried2.contains(&21));
+    ctrl.send_pick(&ask2, 1, 22, 0, 2);
+    let legacy_placed = legacy_task
+        .await
+        .expect("join")
+        .expect("legacy retry lands on spare");
+    assert_eq!(legacy_placed.worker.url(), "grpc://old-spare:50051");
+    drop(legacy_placed);
+    drop(held_mr);
+
+    // (3) Real controller enforces compact `tried_engines` and exact `tried` without `healthy`.
+    let no_healthy_spec = r#"apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [not-tried]
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: default
+"#;
+    under_controller(no_healthy_spec, |served| async move {
+        for idx in 0..5 {
+            let base = format!("grpc://nh-{idx}:50051");
+            for rank in 0..2_u16 {
+                let mut facts = WorkerFacts {
+                    key: format!("{base}@{rank}"),
+                    engine: base.clone(),
+                    incarnation: 1,
+                    role: Role::Single,
+                    wire_modes: WireModes::GRPC,
+                    engine_kind: "vllm".to_owned(),
+                    models: vec![MODEL.to_owned()],
+                    dp_rank: rank,
+                    dp_size: 2,
+                    health: HealthPolicy {
+                        probes: false,
+                        ..HealthPolicy::default()
+                    },
+                    ..WorkerFacts::default()
+                };
+                facts.labels.insert(
+                    REALTIME_NATIVE_CAPABILITIES_LABEL.to_owned(),
+                    native_label(1, 2, vec![0, 1]),
+                );
+                upsert_and_connect(&served, facts);
+            }
+        }
+        let app = gateway(served.address, 30_129, 10).await;
+        until("all 10 ranks synced", || {
+            app.worker_registry
+                .get_by_url("grpc://nh-4:50051@1")
+                .is_some()
+        })
+        .await;
+        let mut guards = Vec::new();
+        for idx in 0..4 {
+            let w = app
+                .worker_registry
+                .get_by_url(&format!("grpc://nh-{idx}:50051@0"))
+                .expect("full listener rank 0");
+            guards.push(
+                app.realtime_placer
+                    .tracker
+                    .try_reserve_pending(w.as_ref(), 1)
+                    .expect("occupy listener"),
+            );
+        }
+        let excl = ["grpc://nh-4:50051@0".to_owned()];
+        let picked = app
+            .realtime_placer
+            .place(&RealtimePlacementRequest {
+                exclude_workers: &excl,
+                setup_timeout: Duration::from_secs(5),
+                ..RealtimePlacementRequest::native_grpc(MODEL, RealtimeOperation::Transcription)
+            })
+            .await
+            .expect("must skip 4 full 2-rank engines and exact rank 0 without healthy filter");
+        assert_eq!(picked.worker.url(), "grpc://nh-4:50051@1");
+        drop(picked);
+        drop(guards);
+    })
+    .await;
+}

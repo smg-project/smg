@@ -162,6 +162,7 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
                 "places",
                 "target_worker",
                 "counted",
+                "hard_excluded",
             ],
             wire_only: &[],
             wire: &[
@@ -664,6 +665,22 @@ fn the_tried_engines_field_is_pinned() {
         .collect();
     let pinned = ("tried_engines".to_owned(), 15, Type::Fixed64, true, false);
     assert_eq!(found, [pinned], "the tried_engines field moved");
+    let welcome = message(controller, "Welcome").expect("the welcome is a message");
+    let flag: Vec<(String, i32, Type, bool, bool)> = fields(welcome)
+        .into_iter()
+        .filter(|(name, _, _, _, _)| name == "supports_tried_engines")
+        .collect();
+    assert_eq!(
+        flag,
+        [(
+            "supports_tried_engines".to_owned(),
+            15,
+            Type::Bool,
+            false,
+            false
+        )],
+        "the supports_tried_engines field moved"
+    );
 }
 
 /// `gateways` is optional: absent means the controller states no count, a stated 0 means it holds

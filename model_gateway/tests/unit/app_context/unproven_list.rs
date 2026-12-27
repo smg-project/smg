@@ -1152,6 +1152,7 @@ pub(crate) mod scripted {
 
     struct Service {
         decide_window: u32,
+        supports_tried_engines: bool,
         spec_push: Option<proto::SpecPush>,
         workers: Vec<proto::WorkerRow>,
         closed: Arc<AtomicBool>,
@@ -1201,6 +1202,7 @@ pub(crate) mod scripted {
             body.dispatch_ttl_ms = 5_000;
             body.grace_period_ms = 10_000;
             body.leader_poll_ms = 1_000;
+            body.supports_tried_engines = self.supports_tried_engines;
             let term = self.term.load(Ordering::SeqCst);
             let mut welcome = proto::ControllerFrame::default();
             welcome.seq = 1;
@@ -1390,6 +1392,15 @@ pub(crate) mod scripted {
             spec_json: Option<&str>,
             workers: Vec<proto::WorkerRow>,
         ) -> Self {
+            Self::start_with_workers_and_compact(decide_window, true, spec_json, workers).await
+        }
+
+        pub(crate) async fn start_with_workers_and_compact(
+            decide_window: u32,
+            supports_tried_engines: bool,
+            spec_json: Option<&str>,
+            workers: Vec<proto::WorkerRow>,
+        ) -> Self {
             let spec_push = spec_json.map(|doc| {
                 let spec: PolicySpec = serde_json::from_str(doc).expect("valid policy spec");
                 let digest = spec.digest().expect("spec digest");
@@ -1409,6 +1420,7 @@ pub(crate) mod scripted {
             let decide_ans_rx = Arc::new(Mutex::new(Some(decide_ans_rx)));
             let svc = Service {
                 decide_window,
+                supports_tried_engines,
                 spec_push,
                 workers,
                 closed: Arc::clone(&closed),

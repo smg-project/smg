@@ -3376,7 +3376,8 @@ impl GatewayRealtimePlacer {
                 retry_after_secs: 1,
             });
         }
-        let protocol = under.link.welcome().protocol;
+        let welcome = under.link.welcome();
+        let protocol = welcome.protocol;
         if under.link.stands() && protocol < MIN_DEMANDS_PROTOCOL {
             return Err(RealtimePlacementError::ControllerUnavailable {
                 model: request.model.to_owned(),
@@ -3411,8 +3412,13 @@ impl GatewayRealtimePlacer {
         };
         let ask_wait = compute_native_ask_wait(configured_wait, remaining);
 
+        #[cfg(test)]
+        let omit_demand = self.omit_native_demand.load(Ordering::Relaxed);
+        #[cfg(not(test))]
+        let omit_demand = false;
         let pool = RoutingPool::GrpcPipelineRegular;
-        let compact_engines = !under.link.stands() || protocol >= LEASE_RESTORE_PROTOCOL;
+        let compact_engines =
+            !omit_demand && (!under.link.stands() || welcome.supports_tried_engines);
         let routing_arc = snapshot.routing_arc();
         local.ensure_exact_ids(routing_arc, pool, request.exclude_workers);
         if compact_engines {
@@ -3495,7 +3501,7 @@ impl GatewayRealtimePlacer {
             tried_ids,
             tried_engines,
             hold: Some(hold),
-            asked_again: *asked_again,
+            asked_again: *asked_again || !request.exclude_workers.is_empty(),
             ..PlacementInputs::default()
         };
         let callers = self.policy_registry.callers();
@@ -3509,10 +3515,6 @@ impl GatewayRealtimePlacer {
             });
         };
         let asking = asking.with_wait(ask_wait);
-        #[cfg(test)]
-        let omit_demand = self.omit_native_demand.load(Ordering::Relaxed);
-        #[cfg(not(test))]
-        let omit_demand = false;
         let ask = if omit_demand {
             asking.ask_of(model_id, snapshot, pool, None, &inputs, stated())
         } else {
@@ -3529,7 +3531,11 @@ impl GatewayRealtimePlacer {
         };
 
         if let Some(by_host) = asked.by_host() {
-            let reason = by_host_reason(by_host, asked.unavailable());
+            let reason = by_host_reason(
+                by_host,
+                asked.unavailable(),
+                under.link.welcome().supports_tried_engines,
+            );
             let retry_delay = match asked.unavailable() {
                 Some(DecisionUnavailable::Busy(busy)) if busy.retry_after_micros > 0 => {
                     Duration::from_micros(u64::from(busy.retry_after_micros))
@@ -4011,14 +4017,28 @@ fn is_excluded(
         }
 }
 
-fn by_host_reason(by_host: ByHost, unavailable: Option<&DecisionUnavailable>) -> &'static str {
+fn by_host_reason(
+    by_host: ByHost,
+    unavailable: Option<&DecisionUnavailable>,
+    supports_tried_engines: bool,
+) -> &'static str {
     if matches!(
         unavailable,
-        Some(DecisionUnavailable::Unsent(
-            ClientError::TooLarge(_) | ClientError::OutOfRange("tried_engines")
-        ))
+        Some(DecisionUnavailable::Unsent(ClientError::TooLarge(_)))
     ) {
         return "controller_exclusion_frame_limit";
+    }
+    if matches!(
+        unavailable,
+        Some(DecisionUnavailable::Unsent(ClientError::OutOfRange(
+            "tried_engines"
+        )))
+    ) {
+        return if supports_tried_engines {
+            "controller_exclusion_frame_limit"
+        } else {
+            "controller_exclusion_unsupported"
+        };
     }
     match by_host {
         ByHost::NoSession => "controller_session_closed",

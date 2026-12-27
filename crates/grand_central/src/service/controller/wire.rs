@@ -125,7 +125,13 @@ impl Checked {
         let named_profile = request.named_profile.into_boxed_slice();
         canary_ring_positions(&request.canary_ring_positions)?;
         let canary_ring_positions = request.canary_ring_positions.into_boxed_slice();
-        tried_engines(&request.tried_engines)?;
+        tried_engines(
+            &request.tried_engines,
+            phase,
+            demands.native_realtime,
+            later,
+            request.named_worker.is_some(),
+        )?;
         let tried_engines = request.tried_engines.into_boxed_slice();
         let rare = (u8::from(text) * TEXT)
             | (u8::from(request.again) * AGAIN)
@@ -439,6 +445,7 @@ impl Checked {
             places: None,
             target_worker: None,
             counted: false,
+            hard_excluded: None,
         }
     }
 }

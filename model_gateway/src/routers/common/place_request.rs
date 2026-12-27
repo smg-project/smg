@@ -333,8 +333,15 @@ pub(crate) fn place_request<'a>(
     request.prompt.entry = Some(inputs);
     request.headers = headers;
     request.request_id = inputs.rid;
-    request.attempt =
-        u8::try_from(inputs.tried.len().saturating_add(inputs.tried_urls.len())).unwrap_or(u8::MAX);
+    request.attempt = u8::try_from(
+        inputs
+            .tried
+            .len()
+            .saturating_add(inputs.tried_urls.len())
+            .saturating_add(inputs.tried_ids.len())
+            .saturating_add(inputs.tried_engines.len()),
+    )
+    .unwrap_or(u8::MAX);
     request.asked_again = inputs.asked_again;
     request.tried = tried;
     request.admits = inputs

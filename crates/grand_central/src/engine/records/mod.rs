@@ -46,8 +46,8 @@ use super::{
     demands::{DemandFacts, Demands, LeastStated, UnmetDemand},
     framework::{Engine, Scratch},
     view::{
-        Candidate, DecodeKv, Engines, FixedFacts, Health, LoadRow, OverloadRegime, Phase,
-        PoolFacts, Role, WireModes, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS,
+        Candidate, Constraints, DecodeKv, Engines, FixedFacts, Health, LoadRow, OverloadRegime,
+        Phase, PoolFacts, Role, WireModes, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS,
     },
 };
 use crate::{
@@ -1063,16 +1063,12 @@ impl PoolRecords {
         engines.rows(row.engine as usize)
     }
 
-    /// All row positions belonging to the engine represented by `id` (or `id`'s own position when
-    /// unranked), using the prebuilt engine row slice.
+    /// Published engine index (`Candidate::engine`) for `id`, in O(1).
     #[cfg(feature = "controller")]
-    pub(crate) fn engine_places_of(&self, id: WorkerId) -> impl Iterator<Item = u32> + '_ {
-        let (slice, single) = match self.place_of(id) {
-            Some(place) if self.has_ranks() => (self.engine_of(place), None),
-            Some(place) => (&[][..], Some(place)),
-            None => (&[][..], None),
-        };
-        slice.iter().copied().chain(single)
+    #[inline]
+    pub(crate) fn engine_index_of(&self, id: WorkerId) -> Option<u32> {
+        let place = self.place_of(id)?;
+        Some(self.fixed.get(place as usize)?.engine)
     }
 
     /// The fixed half of each worker's record, by its place in the list, with every live field at
@@ -1661,6 +1657,73 @@ impl PoolRecords {
                     if stamps {
                         live.stamp(row);
                     }
+                }
+            }
+        }
+        (rows.as_mut_slice(), self.facts(live, reported))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_admitted<'a, 'f>(
+        &'f self,
+        workers: &[Arc<dyn Worker>],
+        live: &Live<'f>,
+        rows: &'a mut Vec<Candidate>,
+        stands: &mut Standing,
+        cx: &Constraints<'_>,
+    ) -> (&'a mut [Candidate], PoolFacts<'f>) {
+        debug_assert_eq!(workers.len(), self.fixed.len());
+        let source = match live.loads {
+            Some(loads) => self
+                .reported
+                .load()
+                .as_deref()
+                .filter(|reported| reported.is_of(loads))
+                .map(|reported| (reported.serial, reported.all)),
+            None => Some((self.serial, self.fixed.is_empty())),
+        };
+        let standing = |source| Standing {
+            source: Some(source),
+            keyed: live.counted_key.is_some(),
+            sessions: live.row.sessions(),
+        };
+        let reported = match source {
+            Some((source, reported))
+                if *stands == standing(source) && rows.len() == workers.len() =>
+            {
+                reported
+            }
+            _ => return self.write_over::<true, false>(workers, live, rows, stands),
+        };
+        let stamps = live.loads.is_some() && live.stamps();
+        let counted = self.counted();
+        let mut refresh = |place: u32| {
+            let at = place as usize;
+            let Some(fixed) = self.fixed.get(at) else {
+                return;
+            };
+            if !cx.admits_place(place, fixed.engine) {
+                return;
+            }
+            let (Some(row), Some(worker)) = (rows.get_mut(at), workers.get(at)) else {
+                return;
+            };
+            let state = counted.and_then(|states| states.get(at)).map(Arc::as_ref);
+            live.object_as::<false>(state, worker.as_ref(), row);
+            if stamps {
+                live.stamp(row);
+            }
+        };
+        match cx.places {
+            Some(places) => {
+                for &place in places {
+                    refresh(place);
+                }
+            }
+            None => {
+                for place in 0..self.fixed.len() as u32 {
+                    refresh(place);
                 }
             }
         }
@@ -2509,6 +2572,18 @@ impl Buffers {
     ) -> (&mut [Candidate], PoolFacts<'f>, &mut Scratch) {
         let (rows, facts) =
             pool.write_held(workers, live, &mut self.whole, &mut self.stands, places);
+        (rows, facts, &mut self.scratch)
+    }
+
+    fn write_admitted<'f>(
+        &mut self,
+        pool: &'f PoolRecords,
+        workers: &[Arc<dyn Worker>],
+        live: &Live<'f>,
+        cx: &Constraints<'_>,
+    ) -> (&mut [Candidate], PoolFacts<'f>, &mut Scratch) {
+        let (rows, facts) =
+            pool.write_admitted(workers, live, &mut self.whole, &mut self.stands, cx);
         (rows, facts, &mut self.scratch)
     }
 

@@ -645,6 +645,9 @@ message Welcome {
   // when an entry had nothing remaining, repeated another, or named a worker
   // the controller holds no row for.
   uint32 vetoes_restored = 14;
+  // Whether this controller enforces `DecideRequest.tried_engines` on native
+  // Realtime single-worker requests. Absent (`false`) on older controllers.
+  bool supports_tried_engines = 15;
 }
 
 // What the transport verified, or what the caller stated on a listener that
@@ -983,7 +986,10 @@ message DecideRequest {
   // excluded for this attempt, carried separately from exact-rank `facts.tried`
   // so multi-rank listeners take one `fixed64` instead of one per rank. At most
   // 4,096 entries; the 64 KiB DecideRequest frame limit still governs total
-  // encoded size. Sent on protocol 3+; ignored by older controllers.
+  // encoded size. Valid only on SINGLE-phase requests with
+  // `demands.native_realtime` set and without `decode_later`, `decode_of`,
+  // `encode`, or `named_worker`. Sent only when `Welcome.supports_tried_engines`
+  // is true.
   repeated fixed64 tried_engines = 15 [packed = true];
 }
 

@@ -502,7 +502,21 @@ fn in_range(request: &DecideRequest) -> Result<(), Error> {
         }
         frame_ranges::named_profile(&request.named_profile)?;
         frame_ranges::canary_ring_positions(&request.canary_ring_positions)?;
-        frame_ranges::tried_engines(&request.tried_engines)
+        let effective_phase = if decode_of != 0 {
+            Phase::Decode
+        } else if request.encode.is_some() {
+            Phase::Prefill
+        } else {
+            phase
+        };
+        let native_realtime = request.demands.as_ref().is_some_and(|d| d.native_realtime);
+        frame_ranges::tried_engines(
+            &request.tried_engines,
+            effective_phase,
+            native_realtime,
+            request.decode_later && decode_of == 0,
+            request.named_worker.is_some(),
+        )
     });
     match checked {
         Ok(()) => Ok(()),

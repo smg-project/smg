@@ -1559,7 +1559,7 @@ impl Buffers {
         mut stands: impl FnMut(&Candidate) -> bool,
     ) {
         self.reserve_empty(read.len());
-        self.open(read.len(), cx);
+        self.open(read, cx);
         self.retain(|at| stands(&read[at as usize]));
         self.lifted = lifted;
     }
@@ -1572,8 +1572,8 @@ impl Buffers {
     }
 
     #[inline(always)]
-    fn open(&mut self, rows: usize, cx: &Constraints<'_>) {
-        places::open(&mut self.kept, rows, cx);
+    fn open(&mut self, candidates: &[Candidate], cx: &Constraints<'_>) {
+        places::open(&mut self.kept, candidates, cx);
     }
 
     #[inline(always)]
@@ -2639,7 +2639,7 @@ fn open_set(
     let mut intact = false;
     match class {
         Some(classes) if places::stated(cx) => {
-            buf.open(candidates.len(), cx);
+            buf.open(candidates, cx);
             buf.retain(|i| classed(classes, candidates[i as usize].pair_class));
             if buf.is_empty() {
                 return ControlFlow::Break(Some(PARTNERS));
@@ -2676,7 +2676,15 @@ fn open_set(
         }
     }
     if buf.is_empty() {
-        return ControlFlow::Break(Some(NO_STAGE));
+        let stage = if cx.has_hard_exclusions()
+            && !candidates.is_empty()
+            && cx.places.is_none_or(|p| !p.is_empty())
+        {
+            NotTried.name()
+        } else {
+            NO_STAGE
+        };
+        return ControlFlow::Break(Some(stage));
     }
     if let Some(p) = partnered {
         intact = false;
@@ -3650,7 +3658,7 @@ fn side_fold<'a>(facts: &RequestFacts<'_>, set: Set<'a>, cx: &Constraints<'_>) -
         return SideFold::Stages;
     }
     if places::stated(cx) {
-        if cx.target_worker.is_some() {
+        if cx.target_worker.is_some() || (cx.places.is_none() && cx.has_hard_exclusions()) {
             return SideFold::Stages;
         }
         return SideFold::Held(tests.asked(facts, cx), classes);
@@ -4206,12 +4214,14 @@ fn open_held(
     buf: &mut Buffers,
     set: &Set<'_>,
 ) -> bool {
-    if let Some(tests) = set.fold {
-        if set.plain() && buf.keep_held(tests.asked(facts, cx), facts, set.candidates, cx) {
-            return true;
+    if !cx.has_hard_exclusions() {
+        if let Some(tests) = set.fold {
+            if set.plain() && buf.keep_held(tests.asked(facts, cx), facts, set.candidates, cx) {
+                return true;
+            }
         }
     }
-    buf.open(set.candidates.len(), cx);
+    buf.open(set.candidates, cx);
     false
 }
 
