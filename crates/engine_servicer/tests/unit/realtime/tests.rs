@@ -2105,17 +2105,25 @@ async fn typed_stash_and_terminal_slack_preserve_controls_and_bounded_close() {
         mh3.emit(partial(2, PartialKind::StableDelta, &format!("d{i}")))
             .await;
     }
+    let tx3 = mh3.sender();
+    #[expect(clippy::disallowed_methods, reason = "awaited right after gate3 opens")]
+    let send_d4 = tokio::spawn(async move {
+        tx3.send(partial(2, PartialKind::StableDelta, "d4"))
+            .await
+            .expect("send d4");
+    });
+    tokio::task::yield_now().await;
     gate3.notify_waiters();
-    let mut deltas = Vec::new();
-    let mut saw_warn = false;
+    send_d4.bounded().await.expect("d4 task");
+    let mut seen = Vec::new();
     let mut saw_cancel = false;
-    while !(deltas.len() == 4 && saw_warn && saw_cancel) {
+    while !(seen.len() == 6 && saw_cancel) {
         match s3.recv().await.payload {
-            Some(server_frame::Payload::Partial(p)) => deltas.push(p.text),
+            Some(server_frame::Payload::Partial(p)) => seen.push(p.text),
             Some(server_frame::Payload::Error(e))
                 if !e.fatal && e.code == ErrorCode::InvalidAudioData as i32 =>
             {
-                saw_warn = true;
+                seen.push("warn".to_string());
             }
             Some(server_frame::Payload::Error(e))
                 if !e.fatal && e.code == ErrorCode::Cancelled as i32 =>
@@ -2125,7 +2133,7 @@ async fn typed_stash_and_terminal_slack_preserve_controls_and_bounded_close() {
             other => panic!("unexpected frame during warn-burst: {other:?}"),
         }
     }
-    assert_eq!(deltas, vec!["d0", "d1", "d2", "d3"]);
+    assert_eq!(seen, vec!["warn", "d0", "d1", "d2", "d3", "d4"]);
     s3.close(CloseReason::ClientRequested, "done");
     s3.expect_closed(CloseReason::ClientRequested).await;
     wait_zero(h3.driver.accounting()).await;
@@ -2253,4 +2261,91 @@ async fn typed_stash_and_terminal_slack_preserve_controls_and_bounded_close() {
         }
     }
     assert!(saw_e2 && saw_fatal5);
+
+    // 6. Failed pending commit releases its PCM reservation and emits its error while gen 1 runs.
+    let mut c6 = caps(1);
+    c6.limits.max_buffered_bytes = (CHUNK_BYTES * 2) as u64;
+    let h6 = Harness::new(MockBackend::new(c6), Default::default());
+    let mut s6 = Session::start(&h6.driver);
+    s6.open("rel-res").await;
+    let mh6 = h6.backend.wait_handle("rel-res").await;
+    for gen in 1..=2 {
+        s6.append(gen, 0, CHUNK_BYTES);
+        s6.commit(gen, &format!("i{gen}"), CHUNK_SAMPLES);
+        let _ = s6.recv().await;
+    }
+    assert_eq!(
+        h6.driver.accounting().snapshot().buffered_bytes,
+        (CHUNK_BYTES * 2) as u64
+    );
+    mh6.emit(RealtimeBackendEvent::Error(
+        RealtimeBackendError::non_fatal(ErrorCode::ContextLengthExceeded, "e2", Some(2)),
+    ))
+    .await;
+    mh6.emit(partial(1, PartialKind::StableDelta, "p1")).await;
+    let mut saw_p1 = false;
+    let mut saw_e2_live = false;
+    while !(saw_p1 && saw_e2_live) {
+        match s6.recv().await.payload {
+            Some(server_frame::Payload::Partial(p)) if p.utterance_generation == 1 => {
+                saw_p1 = true;
+            }
+            Some(server_frame::Payload::Error(e))
+                if !e.fatal
+                    && e.code == ErrorCode::ContextLengthExceeded as i32
+                    && e.utterance_generation == Some(2) =>
+            {
+                saw_e2_live = true;
+            }
+            other => panic!("unexpected frame during rel-res: {other:?}"),
+        }
+    }
+    s6.append(3, 0, 2);
+    wait_until(|| lock(&mh6.appends).len() == 3).await;
+    assert_eq!(
+        h6.driver.accounting().snapshot().buffered_bytes,
+        CHUNK_BYTES as u64 + 2
+    );
+    s6.close(CloseReason::ClientRequested, "done");
+    s6.expect_closed(CloseReason::ClientRequested).await;
+    wait_zero(h6.driver.accounting()).await;
+
+    // 7. Close-flush timeout preserves a completed Final(1) and updates last_completed_generation.
+    let h7 = Harness::new(
+        MockBackend::new(caps(1)),
+        RealtimeDriverConfig {
+            outbound_capacity: 1,
+            close_flush_timeout: Duration::from_millis(20),
+            ..Default::default()
+        },
+    );
+    let mut s7 = Session::start(&h7.driver);
+    s7.open("keep-final").await;
+    let mh7 = h7.backend.wait_handle("keep-final").await;
+    s7.append(1, 0, CHUNK_BYTES);
+    s7.commit(1, "i1", CHUNK_SAMPLES);
+    wait_until(|| lock(&mh7.commits).len() == 1).await;
+    s7.append(2, 0, CHUNK_BYTES);
+    wait_until(|| lock(&mh7.appends).len() == 2).await;
+    mh7.emit(final_ev(1, "i1", "saved")).await;
+    mh7.drop_events();
+    s7.commit(2, "i2", CHUNK_SAMPLES);
+    wait_zero(h7.driver.accounting()).await;
+    assert!(matches!(
+        s7.recv().await.payload,
+        Some(server_frame::Payload::Committed(c)) if c.utterance_generation == 1
+    ));
+    assert!(matches!(
+        s7.recv().await.payload,
+        Some(server_frame::Payload::Final(f)) if f.utterance_generation == 1 && f.text == "saved"
+    ));
+    let fatal7 = s7.expect_err(ErrorCode::EngineFailure, true).await;
+    assert_eq!(fatal7.utterance_generation, None);
+    let closed7 = s7.recv().await;
+    assert!(matches!(
+        closed7.payload,
+        Some(server_frame::Payload::Closed(c))
+            if c.reason == CloseReason::EngineError as i32
+                && c.last_completed_generation == Some(1)
+    ));
 }
