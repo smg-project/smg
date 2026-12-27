@@ -1,0 +1,24 @@
+# Under a pd-pair binding with a hash index on the prefill side, each request
+# names its token ids in the x-smg-routing-tokens header. Mock workers send no
+# cache events, so the index is the gateway's record of where it sent each
+# prefix, keyed at the 16-token boundary.
+apiVersion: smg.policy/v1
+view:
+  boundaries: [16]
+index:
+  mock-model: { kind: hash }
+plans:
+  pd-pair: { pairing: lenient, decode: with-prefill }
+profiles:
+  prefill_cache:
+    filter: [healthy]
+    score:
+      - prefix-affinity: { weight: 4 }
+      - least-load
+    pick: best
+  decode_rr:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    plan: pd-pair
+    profile: { prefill: prefill_cache, decode: decode_rr }

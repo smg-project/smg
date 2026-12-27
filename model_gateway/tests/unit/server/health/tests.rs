@@ -458,6 +458,87 @@ fn http_workers_are_exempt_from_tokenizer_gate() {
     assert!(snapshot.tokenizers_ready);
 }
 
+#[tokio::test]
+async fn multi_model_grpc_worker_gates_readiness_on_every_advertised_model() {
+    let state = probe_state();
+    let registry = WorkerRegistry::new();
+    let router_config = regular_config();
+    let multi: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://g-multi:9000")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .models(vec![ModelCard::new("m1"), ModelCard::new("m2")])
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .status(WorkerStatus::Ready)
+            .build(),
+    );
+    registry.register(Arc::clone(&multi)).unwrap();
+
+    state.recompute_with(
+        &registry,
+        &router_config,
+        |model_id| model_id == "m1",
+        MmProcessingMode::Auto,
+    );
+    assert!(!state.readiness().tokenizers_ready);
+    let response = state.readiness_response();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = json_of(response).await;
+    assert_eq!(body["reason"], "tokenizer not yet registered");
+    assert_eq!(
+        body["models"],
+        json!([
+            {"model": "m1", "ready": true, "healthy_workers": 1, "total_workers": 1},
+            {"model": "m2", "ready": false, "reason": "tokenizer_not_ready",
+             "healthy_workers": 1, "total_workers": 1},
+        ])
+    );
+
+    state.recompute_with(
+        &registry,
+        &router_config,
+        |model_id| matches!(model_id, "m1" | "m2"),
+        MmProcessingMode::Auto,
+    );
+    assert!(state.readiness().tokenizers_ready);
+    let response = state.readiness_response();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_of(response).await;
+    assert_eq!(
+        body["models"],
+        json!([
+            {"model": "m1", "ready": true, "healthy_workers": 1, "total_workers": 1},
+            {"model": "m2", "ready": true, "healthy_workers": 1, "total_workers": 1},
+        ])
+    );
+
+    assert!(registry.refresh_models(
+        &multi,
+        vec![
+            ModelCard::new("m1"),
+            ModelCard::new("m2"),
+            ModelCard::new("m3"),
+        ],
+    ));
+    state.recompute_with(
+        &registry,
+        &router_config,
+        |model_id| matches!(model_id, "m1" | "m2"),
+        MmProcessingMode::Auto,
+    );
+    assert!(!state.readiness().tokenizers_ready);
+    state.recompute_with(
+        &registry,
+        &router_config,
+        |model_id| matches!(model_id, "m1" | "m2" | "m3"),
+        MmProcessingMode::Auto,
+    );
+    assert!(state.readiness().tokenizers_ready);
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod a_followed_worker {
     use std::collections::BTreeMap;
@@ -472,7 +553,10 @@ mod a_followed_worker {
 
     use super::*;
     use crate::{
-        app_context::{worker_follower_tests::controller_config, AppContext},
+        app_context::{
+            worker_follower_tests::{controller_config, controller_shutdown},
+            AppContext,
+        },
         workflow::{
             tokenizer_registration::test_support::tokenizer_dir,
             worker_events::spawn_worker_event_reactions, JobQueue, JobQueueConfig, WorkflowEngines,
@@ -501,9 +585,7 @@ mod a_followed_worker {
         let mut leads = controller.readiness();
         let (store, holder) = (controller.store(), controller.workers());
         let (stop, stopped) = oneshot::channel::<()>();
-        let serve = controller.serve(async {
-            let _ = stopped.await;
-        });
+        let serve = controller.serve(controller_shutdown(stopped));
         let (unserved, plain) = (RefusedAddress::reserve(), RefusedAddress::reserve());
         let url = format!("grpc://{}", unserved.addr());
         let plain_url = format!("http://{}", plain.addr());
@@ -1776,7 +1858,7 @@ mod under_a_controller {
 
     use super::*;
     use crate::{
-        app_context::worker_follower_tests::controller_config,
+        app_context::worker_follower_tests::{controller_config, controller_shutdown},
         server::{build_app_context, start_observability, Extensions, ServerConfig},
     };
 
@@ -1845,9 +1927,7 @@ mod under_a_controller {
             .expect("the gateway's listener");
         let mut leads = controller.readiness();
         let (stop, stopped) = oneshot::channel::<()>();
-        let serve = controller.serve(async {
-            let _ = stopped.await;
-        });
+        let serve = controller.serve(controller_shutdown(stopped));
         let registry = Arc::new(WorkerRegistry::new());
         let followed = async {
             assert_eq!(leads.wait_for(State::Leader).await, Some(State::Leader));
@@ -1955,9 +2035,7 @@ mod under_a_controller {
         let mut leads = controller.readiness();
         let (store, holder) = (controller.store(), controller.workers());
         let (stop, stopped) = oneshot::channel::<()>();
-        let serve = controller.serve(async {
-            let _ = stopped.await;
-        });
+        let serve = controller.serve(controller_shutdown(stopped));
         let unserved = RefusedAddress::reserve();
         let url = format!("http://{}", unserved.addr());
         let followed = async {

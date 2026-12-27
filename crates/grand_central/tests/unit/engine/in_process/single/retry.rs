@@ -331,7 +331,10 @@ fn a_retry_over_a_list_at_rest_writes_no_record() {
     for workers in [4, DRAW_FROM, 64] {
         let engine = preset("round_robin");
         let list = pool(workers);
-        let members = PublishedList::new(Arc::clone(&list));
+        let members = PublishedList::with_summary(
+            Arc::clone(&list),
+            smg_worker::runtime::PoolRoutingSummary::from_workers(&list),
+        );
         let tried = [worker_id(list[0].as_ref())];
         let mut retry = request();
         retry.facts.tried = &tried;

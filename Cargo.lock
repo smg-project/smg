@@ -2078,6 +2078,7 @@ name = "engine-servicer"
 version = "3.0.0"
 dependencies = [
  "axum",
+ "base64 0.23.1",
  "blake3",
  "bytes",
  "chrono",
@@ -2096,6 +2097,7 @@ dependencies = [
  "prost-types",
  "rmp-serde",
  "rmpv",
+ "rustc-hash",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -2116,6 +2118,7 @@ dependencies = [
 name = "engine-zmq-adapter"
 version = "0.6.0"
 dependencies = [
+ "base64 0.23.1",
  "bytes",
  "engine-zmq-client",
  "futures",
@@ -4228,6 +4231,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "smg-grpc-client",
  "tempfile",
  "tokio",
@@ -4237,6 +4241,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "zeromq",
+ "zip",
 ]
 
 [[package]]
@@ -7242,7 +7247,6 @@ dependencies = [
  "bytes",
  "chrono",
  "clap",
- "criterion",
  "dashmap",
  "data-connector",
  "engine-servicer",
@@ -7260,7 +7264,6 @@ dependencies = [
  "k8s-openapi",
  "kube",
  "kv-index",
- "lazy_static",
  "llm-multimodal",
  "llm-tokenizer",
  "lru",
@@ -7332,8 +7335,6 @@ dependencies = [
  "validator",
  "wasm-encoder 0.263.0",
  "wasmtime",
- "wasmtime-wasi",
- "wat",
  "wfaas",
  "x509-parser",
  "xxhash-rust",
@@ -7446,6 +7447,50 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "smg-gateway-benches"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "bytes",
+ "criterion",
+ "engine-servicer",
+ "engine-zmq-client",
+ "futures",
+ "http",
+ "http-body-util",
+ "kv-index",
+ "lazy_static",
+ "llm-tokenizer",
+ "lru",
+ "metrics",
+ "metrics-exporter-prometheus",
+ "mock-worker",
+ "openai-protocol",
+ "rand 0.10.4",
+ "rmp-serde",
+ "serde",
+ "serde_json",
+ "smg",
+ "smg-auth",
+ "smg-grand-central",
+ "smg-grpc-client",
+ "smg-worker",
+ "tempfile",
+ "tikv-jemallocator",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "wasmtime",
+ "wasmtime-wasi",
+ "wat",
 ]
 
 [[package]]

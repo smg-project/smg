@@ -29,6 +29,22 @@ pub const ANSWER_WAIT: Duration = Duration::from_secs(5);
 /// listener accepts.
 pub const KEEPALIVE: Duration = Duration::from_secs(5);
 
+/// Most worker URLs accepted in a single `FlushWorkerCache` call.
+pub const MAX_FLUSH_WORKERS: usize = 4_096;
+
+/// Per-stream HTTP/2 receive window: caps buffering per active stream while staying above BDP.
+#[cfg(any(feature = "follower", feature = "controller"))]
+pub(crate) const HTTP2_STREAM_WINDOW: u32 = 4 << 20;
+
+/// The most one connection can make its peer buffer: a listener can hold this much for every
+/// connection open on it, so it stays far below the memory a controller can spare.
+#[cfg(any(feature = "follower", feature = "controller"))]
+pub(crate) const HTTP2_CONNECTION_WINDOW: u32 = 16 << 20;
+
+/// Above `frame_ranges::MAX_FRAME`, so a whole `DecideRequest` crosses in one DATA frame.
+#[cfg(any(feature = "follower", feature = "controller"))]
+pub(crate) const HTTP2_MAX_FRAME_SIZE: u32 = 256 << 10;
+
 #[cfg(any(feature = "follower", feature = "controller"))]
 const BUILD: &str = concat!(env!("CARGO_PKG_VERSION"), "/", env!("GRAND_CENTRAL_BUILD"));
 
@@ -101,6 +117,10 @@ pub(crate) const SESSION_REPLACED: &str = "a newer session of this gateway took 
 
 #[cfg(any(feature = "follower", feature = "controller"))]
 pub(crate) const WATCH_LEAD_LOST: &str = "this replica no longer leads under the watch's term";
+
+/// Response header sent on a resumed `WatchWorkers` stream when the log holds the position with no pending tellable events.
+#[cfg(any(feature = "follower", feature = "controller"))]
+pub(crate) const WATCH_CAUGHT_UP: &str = "x-smg-watch-caught-up";
 
 #[cfg(any(feature = "follower", feature = "controller"))]
 pub(crate) const PAGED_FROM: u32 = 3;

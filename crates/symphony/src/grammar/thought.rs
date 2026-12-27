@@ -29,7 +29,10 @@ impl Format {
                 };
                 let covered = match (self.emits(from), self.emits(to)) {
                     (Emits::Reasoning, Emits::Reasoning) => true,
-                    (Emits::Reasoning, _) => marker == close,
+                    (Emits::Reasoning, _) => {
+                        marker == close
+                            || (self.is_call_state(to) && !self.ends_inside_another(marker))
+                    }
                     (_, Emits::Reasoning) => marker == open,
                     _ => true,
                 };
@@ -39,6 +42,30 @@ impl Format {
             }
         }
         Some((open, close))
+    }
+
+    fn ends_inside_another(&self, marker: &str) -> bool {
+        self.terminal_texts().any(|other| {
+            other
+                .match_indices(marker)
+                .any(|(at, _)| at + marker.len() < other.len())
+        })
+    }
+
+    /// The markers that end a thought: its close, and the opening of a call.
+    pub fn thought_ends(&self) -> impl Iterator<Item = &str> {
+        self.terminal_texts()
+            .enumerate()
+            .filter_map(|(on, marker)| {
+                (0..self.states())
+                    .any(|from| {
+                        self.emits(from) == Emits::Reasoning
+                            && self
+                                .next_after_text(from, on, false)
+                                .is_some_and(|to| self.emits(to) != Emits::Reasoning)
+                    })
+                    .then_some(marker)
+            })
     }
 
     pub(super) fn thought_from_the_turn_start(&self) -> Option<(&str, &str)> {
@@ -144,10 +171,39 @@ mod tests {
             qwen.recovery_transition("reasoning", "call_close", "content"),
             Table::Json.format(),
             Table::KimiK2.format(),
-            Table::MinimaxM3.format(),
-            Table::DeepSeekV4_1.format(),
+            Table::Ripple
+                .format()
+                .terminal("spaced_call", "\n<tool_call>\n")
+                .transition("calls", "spaced_call", "calls"),
         ] {
             assert_eq!(table.thought_opener_and_close(), None, "{}", table.name());
+        }
+    }
+
+    #[test]
+    fn a_call_may_end_a_thought_without_its_close() {
+        let think = ("<think>", "</think>");
+        for (table, pair) in [
+            (Table::DeepSeekV3_1, think),
+            (Table::DeepSeekV3_2, think),
+            (Table::DeepSeekV4, think),
+            (Table::DeepSeekV4_1, think),
+            (Table::Dots3, think),
+            (Table::Gemma4, ("<|channel>thought\n", "<channel|>")),
+            (Table::MiniCpm5, think),
+            (Table::MinimaxM2, think),
+            (Table::MinimaxM3, ("<mm:think>", "</mm:think>")),
+            (Table::Ripple, think),
+            (Table::Step5, think),
+            (Table::Steptml, think),
+        ] {
+            let table = table.format();
+            assert_eq!(
+                table.thought_opener_and_close(),
+                Some(pair),
+                "{}",
+                table.name()
+            );
         }
     }
 }

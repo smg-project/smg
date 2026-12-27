@@ -312,6 +312,8 @@ pub(super) fn warm_tenants(run: &Run, warm: u64, decide: &impl Fn(u64) -> Option
     }
 }
 
+pub(super) const FLOW_LIMIT: u32 = u32::MAX;
+
 pub(super) fn limited(host: &Host, seed: u64, tenant: bool) -> Option<u32> {
     let request = {
         let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(host.list.lent()));
@@ -332,7 +334,7 @@ pub(super) fn limited(host: &Host, seed: u64, tenant: bool) -> Option<u32> {
         Err(Unplaced::Shed {
             reason: ShedReason::FlowLimit,
             ..
-        }) => Some(0),
+        }) => Some(FLOW_LIMIT),
         Err(_) => None,
     }
 }
@@ -362,7 +364,7 @@ pub(super) fn limited_lending(host: &Host, seed: u64, tenant: bool) -> Option<u3
         }) => {
             let block = request.refusal_block();
             black_box(block.expect("a limit's refusal reads the limit's block"));
-            Some(0)
+            Some(FLOW_LIMIT)
         }
         Err(_) => None,
     }

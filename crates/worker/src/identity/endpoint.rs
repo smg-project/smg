@@ -147,7 +147,7 @@ impl Endpoint {
 
     /// Nothing is split off the end of an unranked address; a worker's spec says which of its
     /// addresses carries a rank (`WorkerSpec::url_is_ranked`).
-    fn parse_unranked(input: &str) -> Result<Self, EndpointError> {
+    pub(crate) fn parse_unranked(input: &str) -> Result<Self, EndpointError> {
         Self::parse_body(input.trim())
     }
 
@@ -285,6 +285,24 @@ impl Endpoint {
             |_| "<unparsable address>".to_string(),
             |endpoint| endpoint.redacted(),
         )
+    }
+
+    /// `redacted_str` for an unverified address whose trailing `@<digits>` may be either a DP rank
+    /// or a numeric host behind userinfo: masks ambiguous authorities to their scheme alone.
+    #[cfg(any(feature = "runtime", test))]
+    pub(crate) fn redacted_str_unmatched(input: &str) -> String {
+        let Ok(unranked) = Self::parse_unranked(input) else {
+            return "<unparsable address>".to_string();
+        };
+        if unranked.is_ipc() || unranked.path.is_some() {
+            return unranked.redacted();
+        }
+        match Self::parse_with_rank(input) {
+            Ok((ranked, Some(_))) => {
+                format!("{}***", ranked.scheme.map_or("", Scheme::as_prefix))
+            }
+            _ => unranked.redacted(),
+        }
     }
 
     /// An address without userinfo, query or fragment is returned byte for byte, so the header a
@@ -954,6 +972,38 @@ mod tests {
             Endpoint::redacted_url_unranked("not an address"),
             "<unparsable address>"
         );
+    }
+
+    #[test]
+    fn redacted_str_unmatched_masks_ambiguous_authorities() {
+        for (input, expected) in [
+            ("http://nowhere:1", "http://nowhere:1"),
+            ("http://secret:pass@host:8000", "http://***@host:8000"),
+            (
+                "http://secret:pass@host:8000/v1?token=q#f",
+                "http://***@host:8000/v1",
+            ),
+            ("http://secret@2130706433", "http://***"),
+            ("grpc://user@2130706433", "grpc://***"),
+            ("http://secret:1234@2130706433", "http://***"),
+            ("http://secret:8000@0", "http://***"),
+            ("http://user:p@ssword@2130706433", "http://***"),
+            ("secret@2130706433", "***"),
+            ("http://user:pass@2130706433", "http://***@2130706433"),
+            ("http://secret@2130706433/", "http://***@2130706433"),
+            ("http://worker:8000?token=q@1234", "http://worker:8000"),
+            ("http://worker:8000#frag@5678", "http://worker:8000"),
+            ("ipc:///tmp/w.sock@0", "ipc:///tmp/w.sock@0"),
+            ("http://proxy:8000/v1@0", "http://proxy:8000/v1@0"),
+            (
+                "http://secret:pass@proxy:8000/v1@0",
+                "http://***@proxy:8000/v1@0",
+            ),
+            ("ws://secret:pass@host:8000", "<unparsable address>"),
+            ("not an address", "<unparsable address>"),
+        ] {
+            assert_eq!(Endpoint::redacted_str_unmatched(input), expected, "{input}");
+        }
     }
 
     #[test]

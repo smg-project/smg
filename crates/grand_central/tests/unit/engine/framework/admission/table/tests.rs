@@ -109,3 +109,27 @@ fn handles_hash_collisions_splits_and_full_collapse() {
     assert!(wide.is_empty());
     assert!(wide.0.is_none());
 }
+
+#[test]
+fn supports_arc_str_keys_and_borrowed_str_lookups() {
+    let mut map: PersistentMap<Arc<str>, Arc<u64>> = PersistentMap::default();
+    for i in 0..64_u64 {
+        map.insert(Arc::from(format!("model-{i}")), Arc::new(i));
+    }
+    let snap = map.clone();
+    map.insert(Arc::from("model-extra"), Arc::new(999));
+
+    assert!(!snap.contains("model-extra"));
+    assert!(map.contains("model-extra"));
+    assert_eq!(map.get("model-extra").map(|v| **v), Some(999));
+    for i in 0..64_u64 {
+        let name = format!("model-{i}");
+        assert_eq!(snap.get(name.as_str()).map(|v| **v), Some(i));
+        assert_eq!(map.get(name.as_str()).map(|v| **v), Some(i));
+    }
+    assert_eq!(shared_root_slots(&snap, &map, Arc::ptr_eq), ARITY - 1);
+
+    let key: Arc<str> = Arc::from("model-extra");
+    map.remove(&key);
+    assert!(!map.contains("model-extra"));
+}

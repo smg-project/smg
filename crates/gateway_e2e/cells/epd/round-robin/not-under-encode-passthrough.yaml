@@ -1,0 +1,15 @@
+# Passthrough pins every image to one encoder instead of rotating across both.
+apiVersion: smg.policy/v1
+plans:
+  pd-pair: { pairing: lenient, decode: with-prefill }
+profiles:
+  encode_rr:
+    pick: passthrough
+  prefill_rr:
+    pick: round-robin
+  decode_rr:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    plan: epd
+    profile: { encode: encode_rr, prefill: prefill_rr, decode: decode_rr }

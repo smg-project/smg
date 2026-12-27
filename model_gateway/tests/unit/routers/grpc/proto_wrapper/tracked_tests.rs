@@ -355,18 +355,267 @@ fn a_prefill_ticket_notes_its_start_and_its_answer_no_lower_than_stamp_one() {
     let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://p1:8000").build());
     let state = worker.runtime_state().unwrap();
     let mut ticket = PrefillTicket::book_at(&worker, 2_001, 0).unwrap();
-    ticket.first_response_at(0, 0);
+    ticket.first_response_at(0, true, 0);
     assert_eq!(
         state.prefill_answered_ago_at(1),
         Some(std::time::Duration::ZERO),
         "answered at one: an answer at 0 reads as none"
     );
     let mut next = PrefillTicket::book_at(&worker, 2_001, 1).unwrap();
-    next.first_response_at(0, 2_001);
+    next.first_response_at(0, true, 2_001);
     assert_eq!(
         state.prefill_rate_tps(),
         2_001,
         "4,002 tokens over 2,000 ms: a start at 0 makes the span 2,001 ms"
+    );
+}
+
+#[test]
+fn behind_encode_ticket_deduplicates_encoders_warms_on_answer_and_skips_allocs_once_warm() {
+    let prefill: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://p1:8000").build());
+    let e1: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://e1:8001").build());
+    let e2: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://e2:8002").build());
+
+    // Duplicate e1 and self-reference prefill are deduplicated to one cold encoder entry.
+    let mut ticket =
+        PrefillTicket::book_behind_encode_at(&prefill, [&e1, &e1, &prefill], 35, 1_000).unwrap();
+    assert!(ticket.behind_encode, "cold prefill tracked");
+    assert_eq!(ticket.cold_encoders.len(), 1, "e1 deduplicated once");
+    assert_eq!(
+        e1.engine_activity()
+            .unwrap()
+            .encoded_cold_start_unanswered_total_at(4_000),
+        Some(std::time::Duration::from_secs(3)),
+        "open cold-start run on e1"
+    );
+
+    ticket.first_response_at(0, true, 5_000);
+    assert!(
+        prefill
+            .engine_activity()
+            .unwrap()
+            .encoded_cold_start_answered(),
+        "first response warmed prefill"
+    );
+    assert!(
+        e1.engine_activity().unwrap().encoded_cold_start_answered(),
+        "first response warmed e1"
+    );
+
+    // Warm prefill + warm e1 book no cold-start tracking and allocate no encoder Vec.
+    let warm = PrefillTicket::book_behind_encode_at(&prefill, [&e1], 35, 6_000).unwrap();
+    assert!(!warm.behind_encode, "warm prefill skips cold tracking");
+    assert_eq!(
+        warm.cold_encoders.capacity(),
+        0,
+        "warm path allocates no encoder Vec"
+    );
+    drop(warm);
+
+    // Warm prefill + cold e2 tracks only e2 and banks unanswered time on drop.
+    let cold_e2 = PrefillTicket::book_behind_encode_at(&prefill, [&e1, &e2], 35, 10_000).unwrap();
+    assert!(!cold_e2.behind_encode, "prefill already warm");
+    assert_eq!(cold_e2.cold_encoders.len(), 1, "only cold e2 tracked");
+    drop(cold_e2);
+    let e2_act = e2.engine_activity().unwrap();
+    assert!(
+        !e2_act.encoded_cold_start_answered(),
+        "a dropped ticket is no answer"
+    );
+    assert_eq!(
+        e2_act.encoded_cold_start_unanswered_total_at(50_000),
+        e2_act.encoded_cold_start_unanswered_total_at(90_000),
+        "the drop closed e2's run: no open time accrues after it"
+    );
+}
+
+#[tokio::test]
+async fn aborted_prefill_complete_does_not_warm_encoded_clocks() {
+    let prefill: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://p1:8000").build());
+    let encoder: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://e1:8001").build());
+
+    let abort_item = Ok(ProtoGenerateResponse::Vllm(Box::new(
+        vllm::GenerateResponse {
+            response: Some(vllm::generate_response::Response::Complete(
+                vllm::GenerateComplete {
+                    finish_reason: "abort".to_string(),
+                    ..Default::default()
+                },
+            )),
+        },
+    )));
+    let ticket = PrefillTicket::book_behind_encode_at(&prefill, [&encoder], 35, 1_000);
+    let mut stream = ProtoStream::Fanout(FanoutStream::<ProtoStream>::new(Vec::new()))
+        .tracked_prefill_side_booked(Arc::clone(&prefill), ticket);
+    if let ProtoStream::Tracked(tracked) = &mut stream {
+        tracked.book(Some(&abort_item));
+    }
+    let p_act = prefill.engine_activity().unwrap();
+    let e_act = encoder.engine_activity().unwrap();
+    assert!(
+        !p_act.encoded_cold_start_answered(),
+        "aborted Complete must not warm prefill encoded clock"
+    );
+    assert!(
+        prefill.prefill_answered_ago().is_none(),
+        "aborted Complete must not count as a successful plain prefill answer"
+    );
+    assert_eq!(
+        p_act.prefill_rate_tps(),
+        0,
+        "aborted Complete must not credit unprocessed tokens to prefill rate"
+    );
+    assert!(
+        !e_act.encoded_cold_start_answered(),
+        "aborted Complete must not warm encoder encoded clock"
+    );
+    assert_eq!(
+        e_act.encoded_cold_start_unanswered_total_at(50_000),
+        e_act.encoded_cold_start_unanswered_total_at(90_000),
+        "aborted Complete closed the open run without leaking it"
+    );
+
+    let ok_item = Ok(ProtoGenerateResponse::Vllm(Box::new(
+        vllm::GenerateResponse {
+            response: Some(vllm::generate_response::Response::Complete(
+                vllm::GenerateComplete {
+                    finish_reason: "stop".to_string(),
+                    ..Default::default()
+                },
+            )),
+        },
+    )));
+    let ticket = PrefillTicket::book_behind_encode_at(&prefill, [&encoder], 35, 95_000);
+    let mut stream = ProtoStream::Fanout(FanoutStream::<ProtoStream>::new(Vec::new()))
+        .tracked_prefill_side_booked(Arc::clone(&prefill), ticket);
+    if let ProtoStream::Tracked(tracked) = &mut stream {
+        tracked.book(Some(&ok_item));
+    }
+    assert!(p_act.encoded_cold_start_answered());
+    assert!(e_act.encoded_cold_start_answered());
+}
+
+#[tokio::test]
+async fn late_sglang_control_frame_leaves_prefill_ticket_open_for_real_output() {
+    let prefill: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://p-ctrl:8000").build());
+    let encoder: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://e-ctrl:8001").build());
+
+    let control_item = || {
+        Ok(ProtoGenerateResponse::Sglang(Box::new(
+            sglang::GenerateResponse {
+                response: None,
+                ..Default::default()
+            },
+        )))
+    };
+    let output_item = Ok(ProtoGenerateResponse::Sglang(Box::new(
+        sglang::GenerateResponse {
+            response: Some(sglang::generate_response::Response::Complete(
+                sglang::GenerateComplete {
+                    finish_reason: "stop".to_string(),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        },
+    )));
+
+    // Read-ahead control frame must not settle or release the ticket.
+    let ahead_control = ProtoStream::Ahead(Box::new(super::AheadStream {
+        inner: ProtoStream::Fanout(FanoutStream::<ProtoStream>::new(Vec::new())),
+        first: Some(control_item()),
+        read_at: std::time::Instant::now(),
+    }));
+    assert!(
+        ahead_control.ahead_response().is_none(),
+        "control-only frame must be skipped by ahead_response()"
+    );
+
+    // TrackedStream::book skips the control frame and settles on the subsequent real output.
+    let ticket = PrefillTicket::book_behind_encode_at(&prefill, [&encoder], 10_000, 1_000);
+    let mut stream = ProtoStream::Fanout(FanoutStream::<ProtoStream>::new(Vec::new()))
+        .tracked_prefill_side_booked(Arc::clone(&prefill), ticket);
+    let control = control_item();
+    if let ProtoStream::Tracked(tracked) = &mut stream {
+        tracked.book(Some(&control));
+        assert!(
+            tracked.prefill.is_some(),
+            "control frame must leave the prefill ticket open"
+        );
+    }
+    let p_act = prefill.engine_activity().unwrap();
+    let e_act = encoder.engine_activity().unwrap();
+    assert!(prefill.prefill_answered_ago().is_none());
+    assert!(!p_act.encoded_cold_start_answered());
+    assert!(!e_act.encoded_cold_start_answered());
+    assert!(p_act.prefill_backlog() > std::time::Duration::ZERO);
+
+    if let ProtoStream::Tracked(tracked) = &mut stream {
+        tracked.book(Some(&output_item));
+        assert!(tracked.prefill.is_none(), "real output settles the ticket");
+    }
+    assert!(prefill.prefill_answered_ago().is_some());
+    assert!(p_act.encoded_cold_start_answered());
+    assert!(e_act.encoded_cold_start_answered());
+    assert_eq!(p_act.prefill_backlog(), std::time::Duration::ZERO);
+}
+
+#[test]
+fn in_flight_behind_encode_ticket_does_not_warm_replacement_engine() {
+    use smg_worker::worker::{ConnectionMode, RuntimeType, WorkerSpec};
+
+    let build = |url: &str, engine: &str| -> Arc<dyn Worker> {
+        let mut spec = WorkerSpec::new(url);
+        spec.connection_mode = ConnectionMode::Grpc;
+        spec.runtime_type = RuntimeType::Sglang;
+        spec.dp_base_url = Some(engine.to_string());
+        Arc::new(BasicWorkerBuilder::from_spec(spec).build())
+    };
+    let old_p = build("grpc://p1:30000", "grpc://eng-p-old:30000");
+    let new_p = build("grpc://p1:30000", "grpc://eng-p-new:30000");
+    let old_e = build("grpc://e1:30020", "grpc://eng-e-old:30020");
+    let new_e = build("grpc://e1:30020", "grpc://eng-e-new:30020");
+
+    let mut ticket = PrefillTicket::book_behind_encode_at(&old_p, [&old_e], 35, 1_000).unwrap();
+    let cancelled_old = PrefillTicket::book_at(&old_p, 10_000, 1_000).unwrap();
+    assert!(new_p.inherit_shared_state_from(old_p.as_ref()));
+    assert!(new_e.inherit_shared_state_from(old_e.as_ref()));
+
+    // Booking on the replacement and cancelling an old-generation ticket must not subtract
+    // the replacement's pending tokens.
+    let active_new = PrefillTicket::book_at(&new_p, 10_000, 2_000).unwrap();
+    let expected_backlog = new_p.engine_activity().unwrap().prefill_backlog();
+    assert!(expected_backlog > std::time::Duration::ZERO);
+    drop(cancelled_old);
+    assert_eq!(
+        new_p.engine_activity().unwrap().prefill_backlog(),
+        expected_backlog,
+        "dropping a predecessor-generation ticket must not disturb replacement pending tokens"
+    );
+    drop(active_new);
+
+    ticket.first_response_at(0, true, 5_000);
+    assert!(old_p
+        .engine_activity()
+        .unwrap()
+        .encoded_cold_start_answered());
+    assert!(old_e
+        .engine_activity()
+        .unwrap()
+        .encoded_cold_start_answered());
+    assert!(
+        !new_p
+            .engine_activity()
+            .unwrap()
+            .encoded_cold_start_answered(),
+        "old ticket must not warm a different-engine prefill replacement"
+    );
+    assert!(
+        !new_e
+            .engine_activity()
+            .unwrap()
+            .encoded_cold_start_answered(),
+        "old ticket must not warm a different-engine encoder replacement"
     );
 }
 
@@ -568,4 +817,426 @@ fn a_dispatch_booking_holds_the_prompt_and_the_pile_until_its_stream_takes_over(
     assert!(booking.progress.is_none());
     drop(booking);
     assert_eq!(books(&worker), none);
+}
+
+#[tokio::test]
+async fn tracked_stream_decoded_recovery_resets_adopted_replacement_breaker_and_ignores_unadopted()
+{
+    use std::time::Duration;
+
+    use bytes::Bytes;
+    use prost::Message as _;
+    use smg_grpc_client::h2;
+    use smg_worker::{
+        health::{
+            circuit_breaker::{CircuitBreakerConfig, CircuitState},
+            liveness,
+        },
+        worker::{ConnectionMode, HealthCheckConfig, RuntimeType, WorkerStatus},
+    };
+    use tokio::sync::oneshot;
+
+    use crate::routers::grpc::backend_client::get_backend_client;
+
+    async fn start_delayed_sglang_peer() -> (
+        String,
+        oneshot::Sender<()>,
+        oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("grpc://{}", listener.local_addr().expect("addr"));
+        let (send_tx, send_rx) = oneshot::channel::<()>();
+        let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+        #[expect(clippy::disallowed_methods, reason = "test-only delayed generate peer")]
+        let task = tokio::spawn(async move {
+            let (io, _) = listener.accept().await.expect("accept");
+            let mut conn = h2::server::handshake(io).await.expect("h2");
+            let mut send_rx = Some(send_rx);
+            let mut stream_send: Option<h2::SendStream<Bytes>> = None;
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    () = async {
+                        if let Some(rx) = send_rx.as_mut() {
+                            let _ = rx.await;
+                        }
+                    }, if send_rx.is_some() && stream_send.is_some() => {
+                        send_rx = None;
+                        if let Some(mut send) = stream_send.take() {
+                            let msg = sglang::GenerateResponse {
+                                request_id: "late-token".into(),
+                                response: Some(sglang::generate_response::Response::Chunk(
+                                    sglang::GenerateStreamChunk {
+                                        token_ids: vec![7],
+                                        ..Default::default()
+                                    },
+                                )),
+                                ..Default::default()
+                            };
+                            let payload = msg.encode_to_vec();
+                            let mut framed = Vec::with_capacity(5 + payload.len());
+                            framed.push(0);
+                            framed.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                            framed.extend_from_slice(&payload);
+                            send.send_data(Bytes::from(framed), false).expect("chunk");
+                            let mut trailers = http::HeaderMap::new();
+                            trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                            send.send_trailers(trailers).expect("trailers");
+                        }
+                    }
+                    next = conn.accept() => {
+                        let Some(Ok((_req, mut respond))) = next else { break };
+                        let head = http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/grpc")
+                            .body(())
+                            .expect("response");
+                        stream_send = Some(respond.send_response(head, false).expect("headers"));
+                    }
+                }
+            }
+        });
+        (url, send_tx, stop_tx, task)
+    }
+
+    let (url, send_tx, stop_tx, peer) = start_delayed_sglang_peer().await;
+    let old_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(&url)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Sglang)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 1,
+                ..Default::default()
+            })
+            .build(),
+    );
+    old_worker.set_status(WorkerStatus::Ready);
+    let backend = get_backend_client(old_worker.as_ref())
+        .await
+        .expect("connect")
+        .expect("grpc conn");
+    let mut client = backend.as_ref().clone();
+    let raw = client
+        .generate(super::ProtoGenerateRequest::Sglang(Box::new(
+            sglang::GenerateRequest {
+                request_id: "late-token".into(),
+                ..Default::default()
+            },
+        )))
+        .await
+        .expect("generate headers");
+    let mut tracked = raw.tracked(Arc::clone(&old_worker), 0, true);
+
+    let replacement: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(&url)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Sglang)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 2,
+                ..Default::default()
+            })
+            .build(),
+    );
+    assert!(replacement.inherit_shared_state_from(old_worker.as_ref()));
+    old_worker.abort_background_tasks();
+
+    let runtime = replacement.runtime_state().expect("shared runtime");
+    let wait = (liveness::budgets().stall + Duration::from_millis(50))
+        .saturating_sub(runtime.contact_age());
+    tokio::time::sleep(wait).await;
+
+    liveness::on_contact_failed(&replacement, "load poll");
+    old_worker.record_circuit_breaker_outcome(false);
+    replacement.record_circuit_breaker_outcome(false);
+    replacement.record_circuit_breaker_outcome(false);
+    assert_eq!(replacement.stall_reason(), Some(StallReason::Unreachable));
+    assert!(runtime.transport_failure_pending());
+    assert_eq!(old_worker.circuit_breaker_state(), CircuitState::Open);
+    assert_eq!(replacement.circuit_breaker_state(), CircuitState::Open);
+
+    let _ = send_tx.send(());
+    let first = tracked
+        .next()
+        .await
+        .expect("decoded item")
+        .expect("ok chunk");
+    assert!(first.is_output());
+    tracked.mark_completed();
+
+    assert_eq!(replacement.stall_reason(), None);
+    assert!(!runtime.transport_failure_pending());
+    assert_eq!(
+        replacement.circuit_breaker_state(),
+        CircuitState::Closed,
+        "decoded recovery on adopted channel must reset live replacement breaker"
+    );
+    assert_eq!(
+        old_worker.circuit_breaker_state(),
+        CircuitState::Open,
+        "retired worker breaker must not be the one reset instead of replacement"
+    );
+    assert!(replacement.is_available());
+
+    let _ = stop_tx.send(());
+    let _ = peer.await;
+
+    let (url2, send_tx2, stop_tx2, peer2) = start_delayed_sglang_peer().await;
+    let old2: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(&url2)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Sglang)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 1,
+                ..Default::default()
+            })
+            .build(),
+    );
+    let backend2 = get_backend_client(old2.as_ref())
+        .await
+        .expect("connect")
+        .expect("grpc conn");
+    let mut client2 = backend2.as_ref().clone();
+    let raw2 = client2
+        .generate(super::ProtoGenerateRequest::Sglang(Box::new(
+            sglang::GenerateRequest {
+                request_id: "late-token".into(),
+                ..Default::default()
+            },
+        )))
+        .await
+        .expect("generate headers");
+    let mut tracked2 = raw2.tracked(Arc::clone(&old2), 0, true);
+
+    let unadopted: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(&url2)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Sglang)
+            .api_key("rotated-key")
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 2,
+                ..Default::default()
+            })
+            .build(),
+    );
+    assert!(unadopted.inherit_shared_state_from(old2.as_ref()));
+    old2.abort_background_tasks();
+
+    let runtime2 = unadopted.runtime_state().expect("shared runtime");
+    let wait2 = (liveness::budgets().stall + Duration::from_millis(50))
+        .saturating_sub(runtime2.contact_age());
+    tokio::time::sleep(wait2).await;
+
+    liveness::on_contact_failed(&unadopted, "load poll");
+    unadopted.record_circuit_breaker_outcome(false);
+    unadopted.record_circuit_breaker_outcome(false);
+    assert_eq!(unadopted.stall_reason(), Some(StallReason::Unreachable));
+    assert_eq!(unadopted.circuit_breaker_state(), CircuitState::Open);
+
+    let _ = send_tx2.send(());
+    let first2 = tracked2
+        .next()
+        .await
+        .expect("decoded item")
+        .expect("ok chunk");
+    assert!(first2.is_output());
+    tracked2.mark_completed();
+
+    assert_eq!(
+        unadopted.stall_reason(),
+        Some(StallReason::Unreachable),
+        "late token on retired unadopted channel must not clear replacement Unreachable"
+    );
+    assert!(runtime2.transport_failure_pending());
+    assert_eq!(unadopted.circuit_breaker_state(), CircuitState::Open);
+
+    let _ = stop_tx2.send(());
+    let _ = peer2.await;
+}
+
+#[tokio::test]
+async fn tracked_stream_tickets_follow_engine_identity_across_replacement() {
+    use smg_worker::worker::{ConnectionMode, HealthCheckConfig, RuntimeType, WorkerSpec};
+
+    let build = |url: &str, engine: &str, key: &str| {
+        let mut spec = WorkerSpec::new(url);
+        spec.connection_mode = ConnectionMode::Grpc;
+        spec.runtime_type = RuntimeType::Sglang;
+        spec.dp_base_url = Some(engine.to_string());
+        spec.api_key = Some(key.to_string());
+        Arc::new(
+            BasicWorkerBuilder::from_spec(spec)
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        ) as Arc<dyn Worker>
+    };
+
+    // Different engine identity: old stream's progress/output tickets and drops never touch replacement.
+    let old_addr = build("grpc://w-tickets-move:30000", "grpc://eng-a:30000", "k1");
+    let mut old_stream = one_chunk_tracked(&old_addr);
+    let moved = build("grpc://w-tickets-move:30000", "grpc://eng-b:30000", "k1");
+    assert!(moved.inherit_shared_state_from(old_addr.as_ref()));
+    old_addr.abort_background_tasks();
+    let rt_moved = moved.runtime_state().unwrap();
+    assert_eq!(rt_moved.tracked_load(), 0);
+    assert!(moved.output_silence().is_none());
+
+    assert!(old_stream.next().await.is_some_and(|item| item.is_ok()));
+    assert!(
+        moved.output_silence().is_none(),
+        "retired different-engine output ticket must not trigger output_silence on replacement"
+    );
+    assert!(old_addr.output_silence().is_some());
+
+    let mut moved_stream = one_chunk_tracked(&moved);
+    assert!(moved_stream.next().await.is_some_and(|item| item.is_ok()));
+    assert_eq!(rt_moved.tracked_load(), 1);
+    assert!(moved.output_silence().is_some());
+
+    drop(old_stream);
+    assert_eq!(
+        rt_moved.tracked_load(),
+        1,
+        "dropping old different-engine ProgressTicket must not decrement replacement tracked_load"
+    );
+    assert!(
+        moved.output_silence().is_some(),
+        "dropping old different-engine OutputTicket must not clear replacement output_silence"
+    );
+    assert!(old_addr.output_silence().is_none());
+
+    drop(moved_stream);
+    assert_eq!(rt_moved.tracked_load(), 0);
+    assert!(moved.output_silence().is_none());
+
+    // Same engine identity (API-key rotation): preserves progress and output tickets across replacement.
+    let old_key = build("grpc://w-tickets-same:30000", "grpc://eng-a:30000", "k1");
+    let mut same_stream = one_chunk_tracked(&old_key);
+    let rotated = build("grpc://w-tickets-same:30000", "grpc://eng-a:30000", "k2");
+    assert!(rotated.inherit_shared_state_from(old_key.as_ref()));
+    old_key.abort_background_tasks();
+    let rt_key = rotated.runtime_state().unwrap();
+    assert_eq!(rt_key.tracked_load(), 1);
+
+    assert!(same_stream.next().await.is_some_and(|item| item.is_ok()));
+    assert!(
+        rotated.output_silence().is_some(),
+        "same-engine replacement must preserve predecessor output ticket"
+    );
+    drop(same_stream);
+    assert_eq!(rt_key.tracked_load(), 0);
+    assert!(rotated.output_silence().is_none());
+}
+
+#[tokio::test]
+async fn tracked_stream_stamps_captured_activity_across_removal_and_replacement() {
+    use std::time::Duration;
+
+    use smg_worker::worker::{ConnectionMode, HealthCheckConfig, RuntimeType, WorkerSpec};
+
+    let build = |url: &str, engine: &str| {
+        let mut spec = WorkerSpec::new(url);
+        spec.connection_mode = ConnectionMode::Grpc;
+        spec.runtime_type = RuntimeType::Sglang;
+        spec.dp_base_url = Some(engine.to_string());
+        Arc::new(
+            BasicWorkerBuilder::from_spec(spec)
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        ) as Arc<dyn Worker>
+    };
+
+    let two_chunks_tracked = |worker: &Arc<dyn Worker>| {
+        let engine: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("grpc://e2:30000").build());
+        let children: Vec<_> = (0..2)
+            .map(|_| {
+                let chunk = ProtoGenerateResponse::Vllm(Box::new(vllm::GenerateResponse {
+                    response: Some(vllm::generate_response::Response::Chunk(
+                        vllm::GenerateStreamChunk::default(),
+                    )),
+                }));
+                let mut child = ProtoStream::Fanout(FanoutStream::new(Vec::new())).tracked(
+                    Arc::clone(&engine),
+                    0,
+                    false,
+                );
+                if let ProtoStream::Tracked(tracked) = &mut child {
+                    tracked.replay = Some(Some(Ok(chunk)));
+                }
+                child
+            })
+            .collect();
+        ProtoStream::Fanout(FanoutStream::new(children)).tracked(Arc::clone(worker), 0, true)
+    };
+
+    // Removed guard owner: draining TrackedStream keeps its captured activity's output_silence fresh.
+    let initial = build("grpc://w-tracked-removed:30000", "grpc://eng-a:30000");
+    let worker = build("grpc://w-tracked-removed:30000", "grpc://eng-a:30000");
+    assert!(worker.inherit_shared_state_from(initial.as_ref()));
+    initial.abort_background_tasks();
+    let mut stream = two_chunks_tracked(&worker);
+    assert!(stream.next().await.is_some_and(|item| item.is_ok()));
+    worker.abort_background_tasks();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let before = worker.output_silence().unwrap();
+    assert!(before >= Duration::from_millis(50));
+    assert!(stream.next().await.is_some_and(|item| item.is_ok()));
+    let after = worker.output_silence().unwrap();
+    assert!(
+        after < before,
+        "draining TrackedStream on removed worker must stamp captured activity ({after:?} vs {before:?})"
+    );
+    drop(stream);
+
+    // Incompatible replacement: old TrackedStream stamps only its captured activity, never replacement's.
+    let old = build("grpc://w-tracked-incompat:30000", "grpc://eng-a:30000");
+    let mut old_stream = two_chunks_tracked(&old);
+    assert!(old_stream.next().await.is_some_and(|item| item.is_ok()));
+
+    let moved = build("grpc://w-tracked-incompat:30000", "grpc://eng-b:30000");
+    assert!(moved.inherit_shared_state_from(old.as_ref()));
+    old.abort_background_tasks();
+    let rt_moved = moved.runtime_state().unwrap();
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let moved_before = rt_moved.progress_reference_ms();
+    let old_before = old.output_silence().unwrap();
+    assert!(old_before >= Duration::from_millis(50));
+
+    assert!(old_stream.next().await.is_some_and(|item| item.is_ok()));
+    let old_after = old.output_silence().unwrap();
+    assert!(
+        old_after < old_before,
+        "old TrackedStream must keep stamping its own captured activity ({old_after:?} vs {old_before:?})"
+    );
+    assert_eq!(
+        rt_moved.progress_reference_ms(),
+        moved_before,
+        "old TrackedStream must never stamp replacement's activity"
+    );
+    drop(old_stream);
 }

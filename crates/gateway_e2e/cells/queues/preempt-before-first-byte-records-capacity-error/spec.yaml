@@ -1,0 +1,31 @@
+# One worker may carry one request. Two queues: the bulk band, which a
+# higher queue may put out ahead of its first byte; and every band above,
+# which may put out. The profile reads the prompt, so the gateway reads each
+# body whole.
+apiVersion: smg.policy/v1
+tenants:
+  "*": { max_priority: 100 }
+profiles:
+  default:
+    score: [prefix-affinity]
+    pick: best
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 1
+          metrics: [{ name: load.running }, { name: sent.requests }]
+    scheduler:
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - priority: -100
+          size: 4
+          timeout_ms: 60000
+          preemptible: before_first_byte
+        - size: 4
+          timeout_ms: 60000
+          can_preempt: true
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: gate

@@ -58,6 +58,9 @@ pub(crate) use self::{
         set_aside_by_the_registry, table_label_read, tables_by_alias, ByAlias, PromptReplay,
         Reading,
     },
-    reader::{asked, assign_for, engine_finish, finished, handing_on, Assignment, Delta, Reader},
+    reader::{
+        asked, assign_for, by_spelling, engine_finish, finished, handing_on, Assignment, Delta,
+        Reader,
+    },
     stops::StopRest,
 };

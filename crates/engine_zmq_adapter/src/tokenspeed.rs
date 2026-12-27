@@ -23,13 +23,13 @@ use engine_zmq_client::{
     ConnectedEngine, EngineId,
 };
 use futures::Stream;
-use openai_protocol::worker::{SchedulerLoadSnapshot, WorkerType};
+use openai_protocol::worker::WorkerType;
 use smg_grpc_client::{common_proto as common, tokenspeed_proto, vllm_proto as vllm};
 use tracing::warn;
 
 use crate::{
     abort_status::engine_abort_status,
-    client::declared_worker_type,
+    client::{declared_worker_type, ObservedRankLoad},
     context_window::admit_prompt,
     fanout::fan_out_n,
     pin_yield::PinYieldNote,
@@ -414,6 +414,11 @@ pub(crate) fn translate_request_tokenspeed_for(
         ),
         None => (None, None, None),
     };
+    let (peer_holder, peer_expected_tokens) = req
+        .peer_prefix_hint
+        .filter(|hint| !hint.holder.is_empty())
+        .map(|hint| (hint.holder, hint.expected_tokens))
+        .unzip();
     let data_parallel_rank = match rendezvous_rank(
         bootstrap_room,
         req.data_parallel_rank,
@@ -530,6 +535,8 @@ pub(crate) fn translate_request_tokenspeed_for(
         bootstrap_host,
         bootstrap_port,
         bootstrap_room,
+        peer_holder,
+        peer_expected_tokens,
         data_parallel_rank,
         // Every other field keeps its neutral default (text requests do not
         // even emit the fields after `stream`; the engine fills them from
@@ -652,6 +659,7 @@ impl RankIndices {
 #[derive(Debug)]
 pub(crate) struct TokenSpeedHandshakes {
     pub(crate) can_tag_sessions: bool,
+    pub(crate) takes_peer_holder: bool,
     pub(crate) takes_generate: bool,
     pub(crate) ranks: RankIndices,
     pub(crate) encoders: Vec<EngineId>,
@@ -683,11 +691,18 @@ impl TokenSpeedHandshakes {
                 .map(|engine| engine.engine_id.clone())
                 .collect()
         };
+        let every_engine = |declares: fn(&EngineCoreReadyResponse) -> bool| {
+            !engines.is_empty()
+                && engines
+                    .iter()
+                    .all(|engine| declares(&engine.ready_response))
+        };
         Self {
-            can_tag_sessions: !engines.is_empty()
-                && engines.iter().all(|engine| {
-                    TokenSpeedProtocol::supports_cache_session_id(&engine.ready_response)
-                }),
+            can_tag_sessions: every_engine(TokenSpeedProtocol::supports_cache_session_id),
+            // A decode engine reads from no peer, and a pair sends it a copy of the prefill's
+            // request, hint and all.
+            takes_peer_holder: !ranks.is_decode()
+                && every_engine(TokenSpeedProtocol::supports_peer_holder),
             takes_generate: engines
                 .iter()
                 .any(|engine| engine.ready_response.takes_generate()),
@@ -705,13 +720,13 @@ impl TokenSpeedHandshakes {
 /// by.
 pub(crate) fn loads_by_rank(
     ranks: &RankIndices,
-    load_of: impl Fn(u32) -> Option<SchedulerLoadSnapshot>,
-) -> Vec<SchedulerLoadSnapshot> {
+    load_of: impl Fn(u32) -> Option<ObservedRankLoad>,
+) -> Vec<ObservedRankLoad> {
     (0..ranks.len())
         .filter_map(|rank| {
             let rank = u32::try_from(rank).ok()?;
             let mut load = load_of(ranks.index_of(rank)?)?;
-            load.dp_rank = i32::try_from(rank).ok()?;
+            load.snapshot.dp_rank = i32::try_from(rank).ok()?;
             Some(load)
         })
         .collect()
@@ -857,8 +872,8 @@ pub(crate) fn translate_tokenspeed_multimodal(
             if grid_tensors == GridTensors::Positions && model_specific_data.contains_key(key) {
                 return Err(format!(
                     "multimodal item carries {key:?}: MRoPE position tensors of this model are \
-                     not derivable over the TokenSpeed ZMQ wire (the Qwen3.5 lineage's and \
-                     Qwen3-Omni's are); use the gRPC transport for this model"
+                     not derivable over the TokenSpeed ZMQ wire (the Qwen3.5 lineage's, \
+                     Qwen3-Omni's and GLM-5.4's are); use the gRPC transport for this model"
                 ));
             }
         }
@@ -1277,6 +1292,52 @@ pub(crate) mod tests {
             serde_json::json!([{"session_ids":["child"],"ended":false}])
         );
         read_add(&input.recv_frames().await.unwrap(), "r2", "parent");
+    }
+
+    #[tokio::test]
+    async fn a_peer_hint_reaches_only_an_engine_that_declares_its_fields() {
+        use crate::test_support::connected_pair_declaring;
+
+        let mut peer_ready = cache_ready();
+        let fields = peer_ready
+            .positional_layouts
+            .get_mut("TokenizedGenerateReqInput")
+            .unwrap();
+        fields.extend(
+            "cache_group_id shared_prefix_tokens peer_holder peer_expected_tokens"
+                .split_whitespace()
+                .map(str::to_owned),
+        );
+        let hinted = |holder: &str| tokenspeed_proto::GenerateRequest {
+            peer_prefix_hint: Some(tokenspeed_proto::PeerPrefixHint {
+                holder: holder.into(),
+                expected_tokens: 4096,
+            }),
+            ..ts_tokenized_req(Default::default())
+        };
+        let decode_ready = EngineCoreReadyResponse {
+            disaggregation_mode: Some("decode".into()),
+            ..peer_ready.clone()
+        };
+        for (ready, holder, arity) in [
+            (peer_ready.clone(), "10.0.0.2:7100", 30),
+            (peer_ready, "", 11),
+            (decode_ready, "10.0.0.2:7100", 11),
+            (cache_ready(), "10.0.0.2:7100", 11),
+            (default_ready_response(), "10.0.0.2:7100", 11),
+        ] {
+            let (client, engine, _dir) =
+                connected_pair_declaring(RuntimeType::TokenSpeed, ready).await;
+            let (mut input, _output) = engine.split();
+            let _stream = client.generate_tokenspeed(hinted(holder)).await.unwrap();
+            let frames = input.recv_frames().await.unwrap();
+            let add = engine_zmq_client::codec::decode_value(&frames[1]).unwrap();
+            assert_eq!(add.as_array().map(Vec::len), Some(arity), "{holder:?}");
+            if arity == 30 {
+                assert_eq!(add[28].as_str(), Some(holder));
+                assert_eq!(add[29].as_u64(), Some(4096));
+            }
+        }
     }
 
     #[tokio::test]
@@ -2003,26 +2064,42 @@ pub(crate) mod tests {
 
     #[test]
     fn loads_are_numbered_by_rank_not_by_engine_index() {
+        use openai_protocol::worker::SchedulerLoadSnapshot;
+
         let load_of = |index: u32| {
-            (index != 7).then(|| SchedulerLoadSnapshot {
-                dp_rank: i32::try_from(index).unwrap(),
-                num_running_reqs: i32::try_from(index).unwrap() * 10,
-                ..Default::default()
+            let waiting = match index {
+                0 => None,
+                1 => Some(0),
+                _ => Some(u64::from(index) * 100),
+            };
+            (index != 7).then(|| ObservedRankLoad {
+                snapshot: SchedulerLoadSnapshot {
+                    dp_rank: i32::try_from(index).unwrap(),
+                    num_running_reqs: i32::try_from(index).unwrap() * 10,
+                    ..Default::default()
+                },
+                waiting_uncached_tokens: waiting,
             })
         };
-        let running_by_rank = |ranks: RankIndices| -> Vec<(i32, i32)> {
+        let running_by_rank = |ranks: RankIndices| -> Vec<(i32, i32, Option<u64>)> {
             loads_by_rank(&ranks, load_of)
                 .into_iter()
-                .map(|load| (load.dp_rank, load.num_running_reqs))
+                .map(|load| {
+                    (
+                        load.snapshot.dp_rank,
+                        load.snapshot.num_running_reqs,
+                        load.waiting_uncached_tokens,
+                    )
+                })
                 .collect()
         };
         assert_eq!(
             running_by_rank(RankIndices::new(vec![1, 0])),
-            vec![(0, 10), (1, 0)]
+            vec![(0, 10, Some(0)), (1, 0, None)]
         );
         assert_eq!(
             running_by_rank(RankIndices::new(vec![4, 7, 3])),
-            vec![(0, 40), (2, 30)]
+            vec![(0, 40, Some(400)), (2, 30, Some(300))]
         );
     }
 

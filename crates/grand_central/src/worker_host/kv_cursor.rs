@@ -30,23 +30,36 @@ pub enum BatchAdmission {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RankCursor {
     applied: Option<u64>,
+    incarnation: u64,
     replay: Option<(u64, u64)>,
     degraded: bool,
     fresh: bool,
 }
 
 impl RankCursor {
+    fn track_incarnation(&mut self, incarnation: u64) {
+        if incarnation != 0 {
+            self.incarnation = incarnation;
+        }
+    }
+
     /// What to do with the batch numbered `seq` ([`BatchAdmission`]); the first batch may start
-    /// anywhere.
-    pub fn admit(&mut self, seq: u64, clears: bool) -> BatchAdmission {
+    /// anywhere. A non-zero `incarnation` that differs from the observed one restarts the rank.
+    pub fn admit(&mut self, seq: u64, clears: bool, incarnation: u64) -> BatchAdmission {
         let fresh = std::mem::replace(&mut self.fresh, false);
+        if incarnation != 0 && self.incarnation != 0 && incarnation != self.incarnation {
+            self.resync_to(seq, false, incarnation);
+            return BatchAdmission::Restart;
+        }
         let Some(last) = self.applied else {
             self.applied = Some(seq);
+            self.track_incarnation(incarnation);
             self.replay = None;
             return BatchAdmission::Apply;
         };
-        if seq == last + 1 {
+        if last.checked_add(1) == Some(seq) {
             self.applied = Some(seq);
+            self.track_incarnation(incarnation);
             self.replay = None;
             return BatchAdmission::Apply;
         }
@@ -55,11 +68,12 @@ impl RankCursor {
             let restarted = clears
                 || (fresh && seq < last)
                 || (seq <= 1 && seq < last)
-                || seq + RESTART_WINDOW <= last;
+                || last.saturating_sub(seq) >= RESTART_WINDOW;
             if !restarted {
                 return BatchAdmission::Stale;
             }
             self.applied = Some(seq);
+            self.track_incarnation(incarnation);
             self.replay = None;
             self.degraded = false;
             return BatchAdmission::Restart;
@@ -74,13 +88,15 @@ impl RankCursor {
         self.replay = None;
         self.degraded = !cleared;
         self.applied = Some(seq);
+        self.track_incarnation(incarnation);
         BatchAdmission::Unrecovered { missed, cleared }
     }
 
     /// Moves the cursor to `seq` for a snapshot chunk, which bypasses admission, and marks the rank
     /// degraded where the snapshot is `partial`.
-    pub fn resync_to(&mut self, seq: u64, partial: bool) {
+    pub fn resync_to(&mut self, seq: u64, partial: bool, incarnation: u64) {
         self.applied = Some(seq);
+        self.incarnation = incarnation;
         self.replay = None;
         self.degraded = partial;
         self.fresh = false;
@@ -97,6 +113,13 @@ impl RankCursor {
             .map_or(0, |(expected, received)| received - expected)
     }
 
+    pub fn reset_sequence(&mut self) {
+        *self = Self {
+            incarnation: self.incarnation,
+            ..Self::default()
+        };
+    }
+
     pub fn reset(&mut self) {
         *self = Self::default();
     }
@@ -104,8 +127,13 @@ impl RankCursor {
     pub fn view(&self) -> KvCursor {
         KvCursor {
             applied: self.applied.unwrap_or(0),
+            publisher_incarnation: self.incarnation,
             replay_pending: self.replay.is_some(),
             degraded: self.degraded,
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/worker_host/kv_cursor/tests.rs"]
+mod tests;

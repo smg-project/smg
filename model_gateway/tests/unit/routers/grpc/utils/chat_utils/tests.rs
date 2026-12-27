@@ -2,7 +2,7 @@ use std::{future::Future, sync::mpsc};
 
 use llm_tokenizer::{
     chat_template::{ChatTemplateContentFormat, ThinkingKeyName},
-    traits::RendererCapabilities,
+    traits::{RendererCapabilities, ToolCallArgumentsPolicies},
 };
 use openai_protocol::{
     chat::{ChatCompletionRequest, ChatMessage, MessageContent},
@@ -19,6 +19,15 @@ use crate::{
     observability::logging::test_support::TestSubscriber,
     routers::grpc::utils::chat_reasoning_starts_in_rendered_prefill,
 };
+
+/// The door as these tests ask it: under the profile the request's own model name selects.
+fn validate_chat_template_content_parts(
+    request: &ChatCompletionRequest,
+    media: MediaListing,
+) -> Result<(), String> {
+    let provider = ProviderProfile::for_model(&request.model);
+    super::validate_chat_template_content_parts(request, provider, media)
+}
 
 /// The error frame is `data: {"error":{"message":..,"type":..}}` with
 /// the message escaped as JSON, whatever it carries.
@@ -2344,6 +2353,9 @@ const NATIVE_CONTINUATION: RendererCapabilities = RendererCapabilities {
     thinking_mode_words: false,
     native_assistant_continuation: true,
     raw_tool_call_arguments: false,
+    tool_call_arguments_policies: ToolCallArgumentsPolicies::uniform(
+        ToolCallArgumentsPolicy::StrictJson,
+    ),
     leading_system_only: false,
     json_requires_separate_reasoning: false,
     json_requires_empty_assistant_prefix: false,
@@ -2354,6 +2366,9 @@ const RAW_ARGUMENTS: RendererCapabilities = RendererCapabilities {
     thinking_mode_words: false,
     native_assistant_continuation: false,
     raw_tool_call_arguments: true,
+    tool_call_arguments_policies: ToolCallArgumentsPolicies::uniform(
+        ToolCallArgumentsPolicy::StrictJson,
+    ),
     leading_system_only: false,
     json_requires_separate_reasoning: false,
     json_requires_empty_assistant_prefix: false,
@@ -2751,7 +2766,7 @@ fn arguments_text_in_history_reaches_the_template_as_the_engines_hand_it() {
                 "function": {"name": "apply_patch", "arguments": arguments}
             }]
         })];
-        process_tool_call_arguments(&mut messages);
+        process_tool_call_arguments(&mut messages, ToolCallArgumentsPolicy::StrictJson);
         messages[0]["tool_calls"][0]["function"]["arguments"].take()
     };
     let parsed = rendered(json!("{\"patch\": \"x\", \"at\": 1}"));
@@ -4410,7 +4425,7 @@ fn tool_call_arguments_are_parsed_in_any_field_order_and_of_an_assistant_alone()
         json!({"role": "assistant", "tool_calls": [call]}),
     ];
     messages.extend(untouched.iter().cloned());
-    process_tool_call_arguments(&mut messages);
+    process_tool_call_arguments(&mut messages, ToolCallArgumentsPolicy::StrictJson);
     for turn in &messages[..2] {
         assert_eq!(
             turn["tool_calls"][0]["function"]["arguments"],
@@ -4557,6 +4572,47 @@ fn a_tool_reference_is_judged_alike_scanned_and_gathered() {
             );
         }
     }
+}
+
+#[test]
+fn resolved_chat_tool_references_follow_worker_card_aliases() {
+    const OPAQUE_PROD: &str = "chat-utils-card/prod";
+    const SHADOWED_PROD: &str = "chat-utils-shadowed/prod";
+    ProviderProfile::register_model_aliases([(SHADOWED_PROD, "chat-utils-shadowed/glm-5.4")]);
+    let tools = vec![function_tool("search"), function_tool("weather")];
+    let content = vec![Value::Array(vec![tool_reference("weather")])];
+
+    let mut glm54_card = tool_reference_request(tools.clone(), content.clone());
+    glm54_card.model = "glm-5.4".to_string();
+    let provider = ProviderProfile::for_resolved_model("glm-5.4", Some(OPAQUE_PROD));
+    assert_eq!(provider, ProviderProfile::Zai);
+    provider
+        .prepare_resolved_chat(&mut glm54_card, "glm-5.4", Some(OPAQUE_PROD))
+        .expect("resolved glm-5.4");
+    glm54_card.model = OPAQUE_PROD.to_string();
+    assert_eq!(
+        super::validate_chat_template_content_parts(
+            &glm54_card,
+            provider,
+            MediaListing::AsRendered
+        ),
+        Ok(())
+    );
+
+    let mut glm52_card = tool_reference_request(tools, content);
+    glm52_card.model = "glm-5.2".to_string();
+    let provider = ProviderProfile::for_resolved_model("glm-5.2", Some(SHADOWED_PROD));
+    assert_eq!(provider, ProviderProfile::Zai);
+    provider
+        .prepare_resolved_chat(&mut glm52_card, "glm-5.2", Some(SHADOWED_PROD))
+        .expect("resolved glm-5.2");
+    glm52_card.model = SHADOWED_PROD.to_string();
+    assert!(super::validate_chat_template_content_parts(
+        &glm52_card,
+        provider,
+        MediaListing::AsRendered
+    )
+    .is_err());
 }
 
 /// A tokenizer with a chat template that records the thread of every render

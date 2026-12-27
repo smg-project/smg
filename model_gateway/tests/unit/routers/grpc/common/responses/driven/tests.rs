@@ -258,3 +258,20 @@ async fn a_reading_that_panics_under_the_poll_leaves_the_slot_empty_and_nothing_
     );
     drop(body);
 }
+
+#[test]
+fn an_unwatched_driven_body_keeps_the_original_boxed_reading() {
+    let (tx, rx) = driven_channel();
+    let reading: Reading = Box::pin(async move {
+        let _keep = tx;
+        ReadingEnd::Complete
+    });
+    let before = std::ptr::from_ref(&*reading).cast::<()>();
+    let body = DrivenBody::new(reading, rx);
+    let stored = body.reading.as_deref().expect("reading stored");
+    let after = std::ptr::from_ref(stored).cast::<()>();
+    assert_eq!(
+        after, before,
+        "unwatched DrivenBody must not re-box Reading"
+    );
+}

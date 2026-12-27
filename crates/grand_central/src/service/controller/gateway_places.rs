@@ -12,16 +12,16 @@ use rustc_hash::FxHashMap;
 
 use super::wire::Checked;
 use crate::{
-    engine::{
-        decision::{SUBSET_HINT, WIRES},
-        view::{WireModes, WorkerId},
-    },
+    engine::view::{WireModes, WorkerId},
     service::protocol::frame_ranges::VETOES_MAX,
     store::{
         snapshot::{GatewayVetoes, Kept, PinnedRun, StandingVeto},
         GatewayId,
     },
-    worker_host::{reach::ListReach, Members},
+    worker_host::{
+        reach::{stride_pick, ListReach, Projected, WIRE_SETS},
+        Members,
+    },
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -59,44 +59,50 @@ pub(crate) struct Held<'a> {
 
 #[derive(Debug, Default)]
 pub(crate) struct GatewayPlaces {
-    places: Vec<u32>,
+    cached: Option<Arc<[u32]>>,
     stalled: Vec<u32>,
     held: Vec<u32>,
     undialed: u64,
 }
 
+fn project_places<'a>(
+    cached: &'a mut Option<Arc<[u32]>>,
+    undialed: &mut u64,
+    reach: &'a ListReach,
+    asking: Asking,
+) -> Result<Option<&'a [u32]>, Taken<'a>> {
+    (*cached, *undialed) = (None, 0);
+    match reach.project(asking.gateway, asking.wires, asking.subset, cached) {
+        Projected::Unreached => Err(Taken::Unreached),
+        Projected::Emptied(stage, n) => {
+            *undialed = n;
+            Err(Taken::Emptied(stage))
+        }
+        Projected::Whole => Ok(None),
+        Projected::Narrowed(places, n) => {
+            *undialed = n;
+            Ok(Some(places))
+        }
+    }
+}
+
 impl GatewayPlaces {
     pub(crate) fn taken<'a>(
         &'a mut self,
-        reach: &ListReach,
+        reach: &'a ListReach,
         asking: Asking,
         vetoes: impl Iterator<Item = StandingVeto>,
     ) -> Taken<'a> {
-        self.places.clear();
         self.stalled.clear();
         self.held.clear();
-        self.undialed = 0;
-        let mut narrowed = false;
-        if asking.subset == Some(0) || !reach.whole(asking.wires) {
-            let dialed = reach.append_places(asking.gateway, asking.wires, &mut self.places);
-            if dialed == 0 {
-                return Taken::Unreached;
-            }
-            // A hint of 0 takes every worker ahead of the wires: they have none to take.
-            if asking.subset == Some(0) {
-                return Taken::Emptied(SUBSET_HINT);
-            }
-            self.undialed = (dialed - self.places.len()) as u64;
-            if self.places.is_empty() {
-                return Taken::Emptied(WIRES);
-            }
-            // The list's host-local workers can all be the asking
-            // gateway's own: it then takes every place, and states none.
-            narrowed = self.places.len() != reach.worker_count();
-        }
+        let places = match project_places(&mut self.cached, &mut self.undialed, reach, asking) {
+            Ok(places) => places,
+            Err(early) => return early,
+        };
+        let narrowed = places.is_some();
         vetoes.for_each(|StandingVeto { place, held }| {
             debug_assert!((place as usize) < reach.worker_count(), "of the list");
-            if narrowed && self.places.binary_search(&place).is_err() {
+            if narrowed && !reach.takes(place, asking.gateway, asking.wires) {
                 return;
             }
             self.stalled.push(place);
@@ -108,7 +114,7 @@ impl GatewayPlaces {
         self.stalled.sort_unstable();
         self.held.sort_unstable();
         Taken::Held(Held {
-            places: narrowed.then_some(self.places.as_slice()),
+            places,
             stalled: &self.stalled,
             held: &self.held,
         })
@@ -118,7 +124,7 @@ impl GatewayPlaces {
     pub(crate) fn taken_under<'a>(
         &'a mut self,
         joins: &mut Joins,
-        reach: &ListReach,
+        reach: &'a ListReach,
         asking: Asking,
         vetoes: GatewayVetoes<'_>,
         list: Listed<'_>,
@@ -137,7 +143,7 @@ impl GatewayPlaces {
     /// ask would make its join again.
     #[cold]
     #[inline(never)]
-    fn taken_with_no_ids<'a>(&'a mut self, reach: &ListReach, asking: Asking) -> Taken<'a> {
+    fn taken_with_no_ids<'a>(&'a mut self, reach: &'a ListReach, asking: Asking) -> Taken<'a> {
         self.taken(reach, asking, std::iter::empty())
     }
 
@@ -145,16 +151,28 @@ impl GatewayPlaces {
     fn remembered<'a>(
         &'a mut self,
         joins: &mut Joins,
-        reach: &ListReach,
+        reach: &'a ListReach,
         asking: Asking,
         vetoes: GatewayVetoes<'_>,
         list: Listed<'_>,
         now: Instant,
     ) -> Taken<'a> {
+        self.stalled.clear();
+        self.held.clear();
+        let places = match project_places(&mut self.cached, &mut self.undialed, reach, asking) {
+            Ok(places) => places,
+            Err(early) => return early,
+        };
+        let narrowed = places.is_some();
+        let tag = usize::from(narrowed) * asking.wires.map_or(0, |w| usize::from(w.bits()));
+        debug_assert_eq!(list.ids.as_ptr().addr() & (usize::from(WIRE_SETS) - 1), 0);
+        debug_assert!(!narrowed || asking.wires != Some(WireModes::NONE));
         let made;
-        let kept = match joins.held(asking.gateway, vetoes, list) {
+        let kept = match joins.held(asking.gateway, tag, places, vetoes, list) {
             Some(kept) => kept,
-            None => match joins.keep(asking.gateway, vetoes, list) {
+            None => match joins.keep(asking.gateway, tag, vetoes, list, |p| {
+                !narrowed || reach.takes(p, asking.gateway, asking.wires)
+            }) {
                 Ok(kept) => kept,
                 Err(kept) => {
                     made = kept;
@@ -162,7 +180,18 @@ impl GatewayPlaces {
                 }
             },
         };
-        self.taken(reach, asking, kept.standing(now))
+        for StandingVeto { place, held } in kept.standing(now) {
+            self.stalled.push(place);
+            if held {
+                self.held.push(place);
+            }
+        }
+        debug_assert!(self.stalled.is_sorted() && self.held.is_sorted());
+        Taken::Held(Held {
+            places,
+            stalled: &self.stalled,
+            held: &self.held,
+        })
     }
 
     pub(crate) fn undialed(&self) -> u64 {
@@ -181,6 +210,8 @@ const JOINS: usize = 4_096;
 const VETOES: usize = 1 << 18;
 
 const _: () = assert!(2 * VETOES_MAX <= VETOES);
+
+const _: () = assert!(align_of::<(WorkerId, u32)>() >= WIRE_SETS as usize);
 
 type Named = (GatewayId, usize);
 
@@ -225,12 +256,21 @@ impl Joins {
     fn held(
         &self,
         gateway: GatewayId,
+        tag: usize,
+        places: Option<&[u32]>,
         vetoes: GatewayVetoes<'_>,
         list: Listed<'_>,
     ) -> Option<&Kept> {
-        let join = self.joins.get(&(gateway, list.ids.as_ptr().addr()))?;
+        let join = self.joins.get(&(gateway, list.ids.as_ptr().addr() | tag))?;
         let held = join.run == vetoes.address() && ptr::eq(join.of.as_ptr(), Arc::as_ptr(list.of));
-        debug_assert!(!held || join.kept == vetoes.kept_among(list.ids));
+        debug_assert!(
+            !held
+                || join.kept
+                    == vetoes.kept_among(list.ids, |p| {
+                        places.is_none_or(|places| places.binary_search(&p).is_ok())
+                    }),
+            "a held join equals one made now"
+        );
         held.then_some(&join.kept)
     }
 
@@ -241,15 +281,17 @@ impl Joins {
     fn keep(
         &mut self,
         gateway: GatewayId,
+        tag: usize,
         vetoes: GatewayVetoes<'_>,
         list: Listed<'_>,
+        takes: impl Fn(u32) -> bool,
     ) -> Result<&Kept, Kept> {
         #[cfg(test)]
         {
             self.made += 1;
         }
-        let named = (gateway, list.ids.as_ptr().addr());
-        let made = vetoes.kept_among(list.ids);
+        let named = (gateway, list.ids.as_ptr().addr() | tag);
+        let made = vetoes.kept_among(list.ids, takes);
         if self.short_of(named, vetoes, &made) {
             self.evict();
             if self.short_of(named, vetoes, &made) {
@@ -313,15 +355,11 @@ impl Joins {
             || self.vetoes + comes + made.len() > most + goes
     }
 
-    /// Each eviction steps a golden-ratio stride through the names, so the join that came last is
-    /// not the next to go and no round of asks keeps step with it.
     fn evict(&mut self) {
-        self.let_go += 1;
-        let stride = self.let_go.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
-        let at = ((stride * self.names.len() as u64) >> 32) as usize;
-        if at >= self.names.len() {
+        if self.names.is_empty() {
             return;
         }
+        let at = stride_pick(&mut self.let_go, self.names.len());
         let named = self.names.swap_remove(at);
         if let Some(join) = self.joins.remove(&named) {
             Self::left(&mut self.runs, &mut self.vetoes, &join);

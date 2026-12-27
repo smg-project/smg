@@ -1,7 +1,7 @@
 //! A JSON value read with every repeated key refused, since [`Value`]'s own reader keeps the last
 //! of a repeated key and so hides the repeat from a later typed read.
 
-use std::{collections::HashSet, fmt};
+use std::{borrow::Cow, collections::HashSet, fmt};
 
 use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 use serde_json::{map::Entry, Map, Number, Value};
@@ -12,36 +12,97 @@ fn duplicate_field_error<E: Error>(key: &str) -> E {
     Error::custom(format_args!("duplicate field `{key}`"))
 }
 
-/// The entries of an object, each value read by [`StrictValue`]: the read
-/// costs what the plain value read costs.
 #[inline(never)]
-pub(crate) fn strict_entries<'de, A: MapAccess<'de>>(
+pub(crate) fn build_small_map(
+    e0: (String, Value),
+    e1: Option<(String, Value)>,
+    e2: Option<(String, Value)>,
+) -> Map<String, Value> {
+    let cap = 1 + usize::from(e1.is_some()) + usize::from(e2.is_some());
+    let mut fields = Map::with_capacity(cap);
+    fields.insert(e0.0, e0.1);
+    if let Some((k, v)) = e1 {
+        fields.insert(k, v);
+    }
+    if let Some((k, v)) = e2 {
+        fields.insert(k, v);
+    }
+    fields
+}
+
+#[cold]
+#[inline(never)]
+fn strict_entries_more<'de, A: MapAccess<'de>>(
     entries: &mut A,
+    staged: [(String, Value); 3],
+    k3: String,
 ) -> Result<Map<String, Value>, A::Error> {
-    let Some(first_key) = entries.next_key::<String>()? else {
-        return Ok(Map::new());
+    if staged.iter().any(|(k, _)| *k == k3) {
+        return Err(duplicate_field_error(&k3));
+    }
+    let v3 = entries.next_value_seed(StrictValue)?;
+    let next = entries.next_key::<String>()?;
+    let mut fields = Map::with_capacity(if next.is_some() { 8 } else { 4 });
+    for (k, v) in staged {
+        fields.insert(k, v);
+    }
+    fields.insert(k3, v3);
+    let mut key = match next {
+        Some(k) => k,
+        None => return Ok(fields),
     };
-    let first_value = entries.next_value_seed(StrictValue)?;
-    let mut fields = Map::new();
-    fields.insert(first_key, first_value);
-    while let Some(key) = entries.next_key::<String>()? {
+    loop {
         let slot = match fields.entry(key) {
             Entry::Occupied(slot) => return Err(duplicate_field_error(slot.key())),
             Entry::Vacant(slot) => slot,
         };
         let value = entries.next_value_seed(StrictValue)?;
         slot.insert(value);
+        match entries.next_key::<String>()? {
+            Some(k) => key = k,
+            None => return Ok(fields),
+        }
     }
-    Ok(fields)
+}
+
+/// The entries of an object, each value read by [`StrictValue`]: the read
+/// costs what the plain value read costs.
+#[inline(never)]
+pub(crate) fn strict_entries<'de, A: MapAccess<'de>>(
+    entries: &mut A,
+) -> Result<Map<String, Value>, A::Error> {
+    let Some(k0) = entries.next_key::<String>()? else {
+        return Ok(Map::new());
+    };
+    let v0 = entries.next_value_seed(StrictValue)?;
+    let Some(k1) = entries.next_key::<String>()? else {
+        return Ok(build_small_map((k0, v0), None, None));
+    };
+    if k1 == k0 {
+        return Err(duplicate_field_error(&k1));
+    }
+    let v1 = entries.next_value_seed(StrictValue)?;
+    let Some(k2) = entries.next_key::<String>()? else {
+        return Ok(build_small_map((k0, v0), Some((k1, v1)), None));
+    };
+    if k2 == k0 || k2 == k1 {
+        return Err(duplicate_field_error(&k2));
+    }
+    let v2 = entries.next_value_seed(StrictValue)?;
+    if let Some(k3) = entries.next_key::<String>()? {
+        return strict_entries_more(entries, [(k0, v0), (k1, v1), (k2, v2)], k3);
+    }
+    Ok(build_small_map((k0, v0), Some((k1, v1)), Some((k2, v2))))
 }
 
 #[inline(never)]
-fn strict_fields_hashed<'de, A: MapAccess<'de>>(
+fn strict_fields_hashed<'de, V, A: MapAccess<'de>>(
     entries: &mut A,
-    mut fields: Vec<(String, Value)>,
-    mut key: String,
-) -> Result<Vec<(String, Value)>, A::Error> {
-    let mut hashed: HashSet<String> = HashSet::with_capacity(fields.len() + 1);
+    mut fields: Vec<(Cow<'de, str>, V)>,
+    mut key: Cow<'de, str>,
+    read_val: &mut impl FnMut(&str, &mut A) -> Result<V, A::Error>,
+) -> Result<Vec<(Cow<'de, str>, V)>, A::Error> {
+    let mut hashed: HashSet<Cow<'de, str>> = HashSet::with_capacity(fields.len() + 1);
     for (known, _) in &fields {
         hashed.insert(known.clone());
     }
@@ -49,36 +110,40 @@ fn strict_fields_hashed<'de, A: MapAccess<'de>>(
         if !hashed.insert(key.clone()) {
             return Err(duplicate_field_error(&key));
         }
-        fields.push((key, entries.next_value_seed(StrictValue)?));
-        let Some(next) = entries.next_key::<String>()? else {
+        let val = read_val(&key, entries)?;
+        fields.push((key, val));
+        let Some(next) = entries.next_key_seed(crate::kind_read::KEY)? else {
             return Ok(fields);
         };
         key = next;
     }
 }
 
-pub(crate) fn strict_fields<'de, A: MapAccess<'de>>(
+pub(crate) fn strict_fields_with<'de, V, A: MapAccess<'de>>(
     entries: &mut A,
-) -> Result<Vec<(String, Value)>, A::Error> {
-    let Some(first_key) = entries.next_key::<String>()? else {
+    cap: usize,
+    mut read_val: impl FnMut(&str, &mut A) -> Result<V, A::Error>,
+) -> Result<Vec<(Cow<'de, str>, V)>, A::Error> {
+    let Some(first_key) = entries.next_key_seed(crate::kind_read::KEY)? else {
         return Ok(Vec::new());
     };
-    let first_value = entries.next_value_seed(StrictValue)?;
-    let mut fields: Vec<(String, Value)> = Vec::with_capacity(8);
+    let first_value = read_val(&first_key, entries)?;
+    let mut fields = Vec::with_capacity(cap);
     fields.push((first_key, first_value));
-    while let Some(key) = entries.next_key::<String>()? {
+    while let Some(key) = entries.next_key_seed(crate::kind_read::KEY)? {
         if fields.len() == WALKED_KEYS {
-            return strict_fields_hashed(entries, fields, key);
+            return strict_fields_hashed(entries, fields, key, &mut read_val);
         }
         if fields.iter().any(|(known, _)| *known == key) {
             return Err(duplicate_field_error(&key));
         }
-        fields.push((key, entries.next_value_seed(StrictValue)?));
+        let val = read_val(&key, entries)?;
+        fields.push((key, val));
     }
     Ok(fields)
 }
 
-/// More keys than any object read by [`strict_fields`] has by its shape; past it a hashed set
+/// More keys than any object read by [`strict_fields_with`] has by its shape; past it a hashed set
 /// finds a repeat, so a client's object of many keys cannot make the check quadratic.
 const WALKED_KEYS: usize = 16;
 
@@ -154,7 +219,22 @@ impl<'de> Visitor<'de> for StrictValue {
         const MAX_PREALLOC: usize = 1usize << (4096 / size_of::<Value>()).ilog2();
         let mut values = match elements.size_hint() {
             Some(hint) => Vec::with_capacity(hint.min(MAX_PREALLOC)),
-            None => Vec::new(),
+            None => {
+                let Some(v0) = elements.next_element_seed(StrictValue)? else {
+                    return Ok(Value::Array(Vec::new()));
+                };
+                let Some(v1) = elements.next_element_seed(StrictValue)? else {
+                    return Ok(Value::Array(vec![v0]));
+                };
+                let Some(v2) = elements.next_element_seed(StrictValue)? else {
+                    return Ok(Value::Array(vec![v0, v1]));
+                };
+                let mut v = Vec::with_capacity(4);
+                v.push(v0);
+                v.push(v1);
+                v.push(v2);
+                v
+            }
         };
         while let Some(value) = elements.next_element_seed(StrictValue)? {
             values.push(value);
@@ -195,7 +275,8 @@ mod tests {
             }
 
             fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Self::Value, A::Error> {
-                strict_fields(&mut entries)
+                strict_fields_with(&mut entries, 8, |_, e| e.next_value_seed(StrictValue))
+                    .map(|v| v.into_iter().map(|(k, v)| (k.into_owned(), v)).collect())
             }
         }
 
@@ -237,7 +318,8 @@ mod tests {
                 formatter.write_str("an object")
             }
             fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Self::Value, A::Error> {
-                strict_fields(&mut entries)
+                strict_fields_with(&mut entries, 8, |_, e| e.next_value_seed(StrictValue))
+                    .map(|v| v.into_iter().map(|(k, v)| (k.into_owned(), v)).collect())
             }
         }
         let read_fields = |text: &str| {
@@ -296,6 +378,40 @@ mod tests {
                 len.next_power_of_two()
             };
             assert_eq!(items.capacity(), want_cap, "len={len}");
+        }
+    }
+
+    #[test]
+    fn strict_entries_preserves_order_and_refuses_duplicates_across_all_staging_boundaries() {
+        let read_value = |text: &str| {
+            let mut de = serde_json::Deserializer::from_str(text);
+            DeserializeSeed::deserialize(StrictValue, &mut de)
+        };
+        for count in 0usize..=10 {
+            let body: String = (0..count)
+                .map(|i| format!(r#""k\u005f{i}\u00e9":{i}"#))
+                .collect::<Vec<_>>()
+                .join(",");
+            let json = format!("{{{body}}}");
+            let strict = read_value(&json).expect("unique keys accepted");
+            let plain: Value = serde_json::from_str(&json).expect("valid JSON");
+            assert_eq!(strict.to_string(), plain.to_string(), "count={count}");
+        }
+        for (raw, dup_key) in [
+            (r#"{"a":1,"a":@}"#, "a"),
+            (r#"{"a":1,"b":2,"a":@}"#, "a"),
+            (r#"{"a":1,"b":2,"b":@}"#, "b"),
+            (r#"{"a":1,"b":2,"c":3,"c":@}"#, "c"),
+            (r#"{"a":1,"b":2,"c":3,"d":4,"a":@}"#, "a"),
+            (r#"{"a":1,"b":2,"c":3,"d":4,"d":@}"#, "d"),
+            (r#"{"a":1,"b":2,"c":3,"d":4,"e":5,"b":@}"#, "b"),
+            (r#"{"k\u00e9":1,"ké":@}"#, "ké"),
+        ] {
+            let err = read_value(raw).unwrap_err().to_string();
+            assert!(
+                err.starts_with(&format!("duplicate field `{dup_key}`")),
+                "raw={raw} err={err}"
+            );
         }
     }
 }

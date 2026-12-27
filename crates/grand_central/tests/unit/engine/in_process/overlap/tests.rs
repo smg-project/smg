@@ -1006,7 +1006,7 @@ fn a_lent_trees_walk_writes_its_decision_into_the_room_it_is_lent() {
             None,
             |_| key,
             || None,
-            |_| true,
+            |_, _| true,
             || None,
             &hand,
             Instant::now,
@@ -1429,4 +1429,15 @@ fn selection_class_records_tree_and_event_branches_and_outcomes() {
         },
     );
     assert_eq!(class_of(&rr), None);
+}
+
+impl Affinity {
+    #[cfg(feature = "controller")]
+    pub(crate) fn flushed_models_len(&self) -> usize {
+        self.flushes
+            .by_worker
+            .load()
+            .as_deref()
+            .map_or(0, |h| h.cur.by_model.len())
+    }
 }

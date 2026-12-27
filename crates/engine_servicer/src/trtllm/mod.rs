@@ -169,6 +169,7 @@ impl TrtllmServicerServer {
                 matches_string_stops: false,
                 // Images cross as the caller's bytes; the engine decodes them.
                 processes_media: false,
+                reports_cache_hits: false,
             },
             config.servicer.metrics_bind_address.is_some(),
         )?;
@@ -187,7 +188,11 @@ impl TrtllmServicerServer {
             })
             .max_decoding_message_size(usize::MAX)
             .max_encoding_message_size(usize::MAX),
-        );
+        )
+        .add_service(crate::realtime::unsupported_server(
+            "trtllm",
+            "TensorRT-LLM",
+        ));
         let connect_state = Arc::clone(&state);
         let server = servicer::Server::start(
             "smg-trtllm-servicer",

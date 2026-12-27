@@ -357,7 +357,7 @@ impl<G: Generation> LoadSink for ClassicLoadSink<G> {
 }
 
 impl<G: Generation> ClassicLoadSink<G> {
-    fn update_rank_cache(&self, tick: &GroupTick<'_>) {
+    pub(super) fn update_rank_cache(&self, tick: &GroupTick<'_>) {
         // The DP cache deliberately keeps last-known-good entries so routing still has a hint when
         // the upstream is briefly unreachable.
         if tick.reports.is_empty() {

@@ -129,6 +129,9 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<trt::GetLoads
             unreported_entry(state, dp_rank, max_running_requests, max_total_num_tokens)
         },
     );
+    if !client.is_alive() {
+        return Err(Status::unavailable("engine is not alive"));
+    }
     Ok(trt::GetLoadsResponse {
         timestamp: chrono::Utc::now().to_rfc3339(),
         version: state
@@ -146,7 +149,7 @@ pub(super) fn rank_load_with_status(
     state: &State,
     dp_rank: Option<i32>,
 ) -> Option<(trt::SchedulerLoad, Sample)> {
-    let client = state.shared.engine().ok()?;
+    let client = state.shared.live_engine().ok()?;
     let max_running_requests = state
         .shared
         .running_window(state.model.max_running_requests);

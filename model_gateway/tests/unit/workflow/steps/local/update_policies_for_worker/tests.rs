@@ -472,14 +472,13 @@ async fn canceling_update_policies_for_worker_retires_unstarted_rank_stalls() {
     use smg_worker::identity::basic::StallReason;
 
     let (app_context, monitor) = context_under_cache_aware();
-    let make = |rank: usize| -> Arc<dyn Worker> {
+    let make = |index: usize| -> Arc<dyn Worker> {
         Arc::new(
-            BasicWorkerBuilder::new("grpc://127.0.0.1:1")
+            BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{}", index + 1))
                 .worker_type(WorkerType::Regular)
                 .connection_mode(ConnectionMode::Grpc)
                 .runtime_type(RuntimeType::TokenSpeed)
                 .model(ModelCard::new(MODEL))
-                .dp_config(rank, 3)
                 .health_config(HealthCheckConfig {
                     disable_health_check: true,
                     ..Default::default()

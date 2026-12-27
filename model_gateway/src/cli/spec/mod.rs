@@ -26,7 +26,9 @@ use tokio::{runtime::Builder, time::timeout};
 use tonic::metadata::AsciiMetadataValue;
 use url::Url;
 
-/// Read, apply or roll back a Grand Central controller's policy spec
+/// Read or preview a Grand Central controller's policy spec
+///
+/// To change the running spec, edit the controller's --spec-file.
 #[derive(Parser, Debug)]
 #[command(bin_name = "smg spec")]
 pub(super) struct Spec {
@@ -47,26 +49,17 @@ pub(super) struct Spec {
 enum Operation {
     /// Write the current document to stdout and its metadata to stderr
     Get,
-    /// Validate and apply up to 128 KiB of YAML or JSON (.json)
+    /// Dry-run up to 128 KiB of YAML or JSON (.json) against the leader
+    ///
+    /// To change the running spec, edit the controller's --spec-file.
     Apply {
         file: PathBuf,
-        #[arg(long, help = "Validate without changing the running spec")]
+        /// Validate without changing the running spec (required)
+        #[arg(long, required = true)]
         dry_run: bool,
-        /// Match the digest from get (required unless --dry-run or --unguarded)
-        #[arg(
-            long,
-            required_unless_present_any = ["dry_run", "unguarded"],
-            value_parser = NonEmptyStringValueParser::new()
-        )]
+        /// Match the current digest from get
+        #[arg(long, value_parser = NonEmptyStringValueParser::new())]
         expected_digest: Option<String>,
-        /// Skip the digest check, including for the first apply to an empty store
-        #[arg(long, conflicts_with_all = ["expected_digest", "dry_run"])]
-        unguarded: bool,
-    },
-    /// Revalidate and restore a retained generation without a digest check
-    Rollback {
-        #[arg(value_parser = clap::value_parser!(u64).range(1..))]
-        generation: u64,
     },
 }
 
@@ -147,7 +140,7 @@ impl Spec {
             let client = controller::Client::new(&url, self.principal, ca)?;
             timeout(Duration::from_secs(30), self.operation.send(client))
                 .await
-                .context("controller request timed out, check the running spec before retrying")?
+                .context("controller request timed out")?
         })
     }
 }
@@ -158,16 +151,14 @@ impl Operation {
             Self::Get => client.get().await,
             Self::Apply {
                 file,
-                dry_run,
+                dry_run: _,
                 expected_digest,
-                ..
             } => {
                 let document = read(&file, MAX_DOCUMENT_BYTES)?;
                 client
-                    .apply(document, Format::of(&file), dry_run, expected_digest)
+                    .apply(document, Format::of(&file), expected_digest)
                     .await
             }
-            Self::Rollback { generation } => client.rollback(generation).await,
         }
     }
 }
@@ -212,3 +203,7 @@ fn read(path: &Path, limit: u64) -> Result<Vec<u8>> {
     );
     Ok(bytes)
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/cli/spec/tests.rs"]
+mod tests;

@@ -209,87 +209,36 @@ After a restart or a change of leader, the controller chooses no decode again fo
 
 ## An audit
 
-An audit runs a whole new spec's profiles as shadows of the running spec, and serves no request with them.
-Send it to the controller with the `ApplyPolicySpec` call, in the mode `AUDIT`.
-[Check and apply a spec at the controller](#check-and-apply-a-spec-at-the-controller), below, describes the call.
-A *generation* is the number that a spec runs under.
+The controller no longer serves `APPLY_MODE_AUDIT`: calling `ApplyPolicySpec` with `AUDIT` returns `UNIMPLEMENTED`.
+Use an explicit [shadow profile](policy-spec.md#a-shadow-profile) in `--spec-file` instead to compare a candidate profile against live decisions.
 
-- A binding is audited where its profile in the new spec is defined differently from its running one: a changed profile, an added one, or another existing one.
-  The same definition under a new name is audited too, so the combined spec names each side as the new spec does.
-- The controller copies that profile into the running spec under the name `audit/<name>`, as the binding's shadow, and runs the combined spec under the next generation.
-- The new spec may differ from the running one only in its `generation`, in its profiles, in the profile that a binding uses, and in its `plugins` entries.
-- It may add a `plugins` entry that a changed or added profile names, and leave out one that its profiles no longer name.
-  An entry in both specs must be the same, or the audit is refused at `plugins.<name>`.
-- An audit with any other change is refused, at the first path that differs.
-- An audit in which no binding's profile differs from its running one is refused too, at `bindings`.
-- A changed or added profile must be one that a binding uses for its live decisions.
-  One that no binding uses so, or that a canary or a shadow names, is refused at `profiles.<name>`.
-- An audit is refused where it changes the profile of a binding that already names a shadow, at `bindings[N].shadow`.
-  The shadow example above is such a spec: remove its `shadow` before an audit of `current`.
-- Under a `pd-pair` or `epd` plan, a binding is audited side by side.
-  An `encode` profile that differs is refused, at `bindings[N].profile.encode`: the encode side has no shadow.
-- Read the result in the shadow counts, under the `binding` number of the running spec's binding.
-  From the sixteenth binding on, that label reads `15`, and its counts add up the shadows of every such binding.
-- The counts carry no label for an audit or a generation.
-  They keep what each earlier spec counted, up to the last read of the metrics endpoint while that spec ran.
-- So read an audit's result as their growth from the last read before the audit to a read while it runs.
-  Between two reads that are both taken while the audit runs, the growth counts the decisions between them alone.
-- A series that is not there before the audit has counted nothing: read it as zero.
-- The counts are each process's own: a controller counts from zero when it starts, and a new leader counts from the time it leads.
-  So across a restart or a change of leader, an audit's result is the sum of each process's growth, each up to its last read.
-- A gateway that refuses the combined spec keeps its own, and the audit then runs at the controller alone.
-
-The controller reads its spec from a file (`--spec-file`), or keeps it in a folder that it writes (`--spec-store`).
-Under both sources, a different `AUDIT` replaces the running one, and the same audit sent again changes nothing.
-What else ends an audit depends on the source:
-
-| Source | What ends it |
-|---|---|
-| `--spec-store` | An accepted `ENFORCE`, or a rollback to a generation that was not an audit. |
-| `--spec-file` | An accepted write with no `generation` line or with a number above the audit's. Stopping all controllers at once also ends the audit. |
-
-The same bytes written again, with no `generation` line, end the audit only when the controller that leads reads the file.
-A standby that has read the rewritten file keeps the audit when it takes over.
-A rolling restart can preserve the audit if a standby receives it from the leader before taking over.
-
-A dry run of an audit is not built: `DRY_RUN` checks the spec by itself, and not as shadows of the running one.
-
-[An audit](guarantees.md#an-audit) has the full rules.
+[An audit](guarantees.md#an-audit) keeps the wire compatibility note.
 
 ## Check and apply a spec at the controller
 
-The controller serves three calls for its spec on its control listener, `--control-listen`, port 30101 by default:
+The controller serves spec reads and dry-run previews on its control listener, `--control-listen`, port 30101 by default:
 
 | Call | What it does |
 |---|---|
-| `ApplyPolicySpec` | Receives a spec in `yaml` or `json`, and a mode: `DRY_RUN`, `ENFORCE` or `AUDIT`. |
+| `ApplyPolicySpec` | Receives a spec in `yaml` or `json` with `APPLY_MODE_DRY_RUN`; `ENFORCE` and `AUDIT` return `UNIMPLEMENTED`. |
 | `GetPolicySpec` | Returns the running spec, or an earlier generation that the controller still keeps, by its number. |
-| `RollbackPolicySpec` | Runs an earlier generation again, under a new number. |
+| `RollbackPolicySpec` | Kept for wire compatibility; returns `UNIMPLEMENTED`. |
 
 - `DRY_RUN` checks a spec and changes nothing.
-- `ENFORCE` and a rollback write only under `--spec-store`.
-  Under `--spec-file` they change nothing: nothing is checked, and the answer carries `read_only`, `accepted` false and no issue.
+- Edit `--spec-file` to apply or roll back a change; `ENFORCE`, `AUDIT` and `RollbackPolicySpec` return `UNIMPLEMENTED`.
 - A spec is 128 KiB at most.
-- An `ENFORCE` and an `AUDIT` accept three `generation` values: none or 0, the running number, or the next one.
-  Any other number is refused, older or higher.
-- Under `ENFORCE`, a changed spec with none or 0 gets the next number.
-  With none, 0 or the running number, a spec identical to the running one changes nothing.
-- In both modes, a changed spec that writes the running number is refused.
-- A rollback to the spec that already runs changes nothing.
-- Where several controllers share a lease, only the one that leads serves `ApplyPolicySpec` and `RollbackPolicySpec`.
-  Another one refuses them with `FAILED_PRECONDITION`, and the refusal's details name the leader it knows.
-  A controller that holds the lease and has not started to lead under it answers `UNAVAILABLE`: send the call again.
-- With `--lease-file` or `--lease-name`, the controller requires `--spec-file` and refuses `--spec-store`.
-  Even the leader returns `read_only` for `ENFORCE` and `RollbackPolicySpec`.
+- Where several controllers share a lease, only the leader serves `ApplyPolicySpec` in `DRY_RUN` mode.
+  A standby refuses it with `FAILED_PRECONDITION`, naming the leader it knows.
+  A controller holding the lease before leading answers `UNAVAILABLE`: send the call again.
+- The controller requires `--spec-file` and refuses `--spec-store`; even the leader returns `UNIMPLEMENTED` for `ENFORCE`, `AUDIT` and `RollbackPolicySpec`.
 
-There is no bundled command for these calls.
-Send them with a gRPC client of your own, to the service `smg.policy.v1.GrandCentral` on the control listener.
+Use `smg spec get` and `smg spec apply <file> --dry-run` on the control listener ([Change the spec](run-as-a-service.md#5-change-the-spec)), or a gRPC client against `smg.policy.v1.GrandCentral`.
 
 Each call needs a caller's name: with none, it answers `UNAUTHENTICATED`.
 Configure `--control-client-ca` on the controller so callers authenticate with a verified client certificate (`METHOD_MTLS`), or include `control` in `--identity-as-told` and send the name in `x-smg-principal`.
 [The service's page](service.md#tls-and-identity) has the listeners' TLS and identity flags.
 
-A listener named by `--identity-as-told` verifies nothing: whoever reaches it can send these calls under any name, an `ENFORCE` or a rollback among them.
+A listener named by `--identity-as-told` verifies nothing: whoever reaches it can send control calls under any name.
 The controller takes the header's value as it arrives: it must be one name, and these calls compare it with nothing.
 By default the control listener binds every IPv4 address.
 
@@ -302,24 +251,23 @@ The request of `ApplyPolicySpec` is an `ApplyRequest`:
 |---|---|
 | `document` | The spec's bytes. |
 | `format` | `yaml` or `json`. |
-| `mode` | `APPLY_MODE_DRY_RUN`, `APPLY_MODE_ENFORCE` or `APPLY_MODE_AUDIT`; with no mode, the call answers `INVALID_ARGUMENT`. |
-| `expected_digest` | Optional. The `digest` of the spec you edited, as `GetPolicySpec` answered it. The call answers `FAILED_PRECONDITION` where another apply came first; an `ENFORCE` under `--spec-file` answers `read_only` instead. |
+| `mode` | `APPLY_MODE_DRY_RUN` only; `ENFORCE` and `AUDIT` answer `UNIMPLEMENTED`, and no mode answers `INVALID_ARGUMENT`. |
+| `expected_digest` | Optional. The `digest` of the spec you edited, as `GetPolicySpec` answered it. Answers `FAILED_PRECONDITION` when another generation stands. |
 
 Its answer is an `ApplyResult`:
 
 | Field | What it is |
 |---|---|
-| `accepted` | Whether the spec was accepted, or would be under a dry run. |
-| `generation`, `digest` | The number the spec runs under, or would, and its `sha256:` digest; for an audit, those of the combined spec. For a spec that is not accepted, the running spec's. |
+| `accepted` | Whether the spec would be accepted under a dry run. |
+| `generation`, `digest` | The number the spec would run under and its `sha256:` digest, or the running spec's when not accepted. |
 | `issues` | For a spec the check refuses, one issue: its `field_path`, its `message`, and the `plugin` it concerns, if any. |
 | `needs` | For an accepted spec, the inputs its decisions read for each model, before the change and after it: prompt hashes, load reports, headers and the like. |
-| `read_only` | `true` in every answer under `--spec-file`. An enforce and a rollback change nothing there. An audit that is accepted there is kept in memory only. |
-| `audit_id` | Not set by any mode yet. |
+| `read_only` | Always `true`: the controller accepts spec changes through `--spec-file` only. |
+| `audit_id` | Not set. |
 
-A spec that the check refuses still gets an OK answer in every mode, with `accepted` false and one issue.
+A spec that the check refuses still gets an OK answer in `DRY_RUN` mode, with `accepted` false and one issue.
 So read `accepted`, and not only the call's status.
-Under `--spec-store`, use the `digest` returned by an accepted `AUDIT` as the `expected_digest` of the next `ENFORCE`.
-`GetPolicySpec` and `RollbackPolicySpec` each name a `generation` in their request; for `GetPolicySpec`, 0 means the running spec.
+For `GetPolicySpec`, `generation` 0 means the running spec.
 
 [The three calls](guarantees.md#the-three-calls) has the full rules.
 

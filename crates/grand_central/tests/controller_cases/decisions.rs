@@ -62,9 +62,7 @@ async fn a_present_gateway_is_answered_which_worker_on_its_decide_stream() {
     store.apply(spec).expect("above the unbound start");
 
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(crate::shutdown::requested(stopped));
     let probe = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         let addr = addresses
@@ -117,69 +115,78 @@ async fn a_present_gateway_is_answered_which_worker_on_its_decide_stream() {
             }
             other => panic!("a Welcome answers a Hello: {other:?}"),
         };
-        assert_eq!(window, 128);
+        assert_eq!(window, 1_024);
 
-        let (requests, sent) = mpsc::channel(256);
+        let (requests, sent) = mpsc::channel(window as usize);
         let mut answers = client
             .decide(stating(Some(GATEWAY), ReceiverStream::new(sent)))
             .await
             .expect("a present gateway's stream opens")
             .into_inner();
-        for id in 0..window {
-            requests
-                .send({
-                    let mut decide_request = DecideRequest::default();
-                    decide_request.request_id = id.to_be_bytes().to_vec();
-                    decide_request.facts = Some({
-                        let mut request_facts = RequestFacts::default();
-                        request_facts.model = MODEL.to_owned();
-                        request_facts.seed = u64::from(id);
-                        request_facts.budget_micros = 5_000_000;
-                        request_facts
-                    });
-                    decide_request.constraints = None;
-                    decide_request.again = false;
-                    decide_request
-                })
-                .await
-                .expect("the stream takes the request");
-        }
         let (mut decided, mut credit) = (0u32, 0u32);
         let mut seen = BTreeSet::new();
         let mut term = None;
-        while credit < window {
-            let answer = timeout(Duration::from_secs(20), answers.message())
-                .await
-                .expect("an answer within the case's patience")
-                .expect("an answer, not a status")
-                .expect("an answer, not the stream's end");
-            let first = *term.get_or_insert(answer.term);
-            assert_eq!(answer.term, first, "the first take's term: {answer:?}");
-            match answer.answer {
-                Some(decide_answer::Answer::Decision(Decision {
-                    outcome: Some(decision::Outcome::Pick(pick)),
-                    ..
-                })) => {
-                    let bytes: [u8; 4] = answer
-                        .request_id
-                        .as_slice()
-                        .try_into()
-                        .expect("four-byte request id");
-                    let id = u32::from_be_bytes(bytes);
-                    assert!(id < window && seen.insert(id), "unexpected id {id}");
-                    let target = pick.targets.first().expect("a target").id;
-                    assert!(workers.contains(&target), "{target}");
-                    decided += 1;
+        let refill = window / 8;
+        let batch = refill / 2;
+        for start in (0..window).step_by(batch as usize) {
+            let end = (start + batch).min(window);
+            for id in start..end {
+                requests
+                    .send({
+                        let mut decide_request = DecideRequest::default();
+                        decide_request.request_id = id.to_be_bytes().to_vec();
+                        decide_request.facts = Some({
+                            let mut request_facts = RequestFacts::default();
+                            request_facts.model = MODEL.to_owned();
+                            request_facts.seed = u64::from(id);
+                            request_facts.budget_micros = 5_000_000;
+                            request_facts
+                        });
+                        decide_request.constraints = None;
+                        decide_request.again = false;
+                        decide_request
+                    })
+                    .await
+                    .expect("the stream takes the request");
+            }
+            let target_credit = (end / refill) * refill;
+            while decided < end || credit < target_credit {
+                let answer = timeout(Duration::from_secs(20), answers.message())
+                    .await
+                    .expect("an answer within the case's patience")
+                    .expect("an answer, not a status")
+                    .expect("an answer, not the stream's end");
+                let first = *term.get_or_insert(answer.term);
+                assert_eq!(answer.term, first, "the first take's term: {answer:?}");
+                match answer.answer {
+                    Some(decide_answer::Answer::Decision(Decision {
+                        outcome: Some(decision::Outcome::Pick(pick)),
+                        ..
+                    })) => {
+                        let bytes: [u8; 4] = answer
+                            .request_id
+                            .as_slice()
+                            .try_into()
+                            .expect("four-byte request id");
+                        let id = u32::from_be_bytes(bytes);
+                        assert!(id < window && seen.insert(id), "unexpected id {id}");
+                        let target = pick.targets.first().expect("a target").id;
+                        assert!(workers.contains(&target), "{target}");
+                        decided += 1;
+                    }
+                    Some(decide_answer::Answer::Credit(Credit { window: grant, .. })) => {
+                        assert!(answer.request_id.is_empty());
+                        assert_eq!((grant, decided % grant), (refill, 0));
+                        credit += grant;
+                    }
+                    other => panic!("a pick or a credit: {other:?}"),
                 }
-                Some(decide_answer::Answer::Credit(Credit { window: grant, .. })) => {
-                    assert!(answer.request_id.is_empty());
-                    assert_eq!((grant, decided % grant), (window / 2, 0));
-                    credit += grant;
-                }
-                other => panic!("a pick or a credit: {other:?}"),
             }
         }
-        assert_eq!((decided, seen.len() as u32), (window, window));
+        assert_eq!(
+            (decided, credit, seen.len() as u32),
+            (window, window, window)
+        );
 
         requests
             .send({
@@ -247,9 +254,7 @@ async fn a_worker_added_over_the_wire_is_decided_for_a_present_gateway() {
     store.apply(spec).expect("above the unbound start");
 
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(crate::shutdown::requested(stopped));
     let probe = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         let gateway = addresses
@@ -520,9 +525,7 @@ async fn a_served_dispatch_and_an_issue_feed_a_registered_scorer_without_lifecyc
         .expect("the gateway listener");
     let (stop, stopped) = oneshot::channel::<()>();
     let (served, ()) = tokio::join!(
-        controller.serve(async {
-            let _ = stopped.await;
-        }),
+        controller.serve(crate::shutdown::requested(stopped)),
         async {
             timeout(PATIENCE, async {
                 assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -744,9 +747,7 @@ bindings:
         .expect("the gateway listener");
     let (stop, stopped) = oneshot::channel::<()>();
     let (served, ()) = tokio::join!(
-        controller.serve(async {
-            let _ = stopped.await;
-        }),
+        controller.serve(crate::shutdown::requested(stopped)),
         async {
             timeout(PATIENCE, async {
                 assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -964,9 +965,7 @@ async fn a_bucket_document_places_a_prefill_by_size_and_hears_its_issue() {
             assert_ne!(placed[0], placed[1], "the first lease's booking was heard");
         };
         let (served, asked) = tokio::join!(
-            controller.serve(async {
-                let _ = stopped.await;
-            }),
+            controller.serve(crate::shutdown::requested(stopped)),
             async {
                 let asked = timeout(PATIENCE, asks).await;
                 stop.send(()).expect("the serve is listening for the stop");
@@ -1013,9 +1012,7 @@ async fn a_served_decisions_lease_is_told_in_a_snapshot() {
     store.apply(spec).expect("above the unbound start");
 
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(crate::shutdown::requested(stopped));
     let probe = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         let gateway = addresses
@@ -1187,7 +1184,42 @@ async fn a_served_decide_accepts_a_named_profile_when_the_binding_profile_sets_s
             .identity_as_told(name)
             .expect("a listener of the configuration");
     }
-    controller.spec_store(dir.path()).await.expect("spec store");
+    let spec_file = dir.path().join("policy.json");
+    let spec = r#"{
+        "apiVersion": "smg.policy/v1",
+        "profiles": {
+            "p1": {
+                "filter": ["healthy"],
+                "score": ["least-load"],
+                "pick": "best",
+                "sent_report_delay_ms": 100
+            },
+            "p2": { "filter": ["healthy"], "pick": "random" }
+        },
+        "admissions": {
+            "adm": {
+                "load_limits": {
+                    "single": [{
+                        "metrics": [{ "name": "sent.requests", "multiplier": 1.0 }],
+                        "limit": 2.0
+                    }]
+                },
+                "scheduler": {
+                    "retry_after_s": { "min": 1, "max": 5 },
+                    "queues": [{ "size": 4, "timeout_ms": 100 }]
+                }
+            }
+        },
+        "bindings": [{
+            "match": { "model": "*" },
+            "plan": "single",
+            "profile": "p1",
+            "admission": "adm",
+            "override": "allowed"
+        }]
+    }"#;
+    std::fs::write(&spec_file, spec).expect("write spec file");
+    controller.spec_file(&spec_file).await.expect("spec file");
     let addresses = controller.addresses();
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
@@ -1205,68 +1237,15 @@ async fn a_served_decide_accepts_a_named_profile_when_the_binding_profile_sets_s
     let worker = ready(&holder, &store, stated).expect("a ready worker");
 
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(crate::shutdown::requested(stopped));
     let probe = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
-        let ctrl_addr = addresses
-            .of(Scope::Control)
-            .expect("control scope is mounted");
         let gw_addr = addresses
             .of(Scope::Gateway)
             .expect("gateway scope is mounted");
-        let mut control = GrandCentralClient::connect(format!("http://{ctrl_addr}"))
-            .await
-            .expect("control listener accepts");
         let mut gateway = GrandCentralClient::connect(format!("http://{gw_addr}"))
             .await
             .expect("gateway listener accepts");
-
-        let spec = r#"{
-            "apiVersion": "smg.policy/v1",
-            "profiles": {
-                "p1": {
-                    "filter": ["healthy"],
-                    "score": ["least-load"],
-                    "pick": "best",
-                    "sent_report_delay_ms": 100
-                },
-                "p2": { "filter": ["healthy"], "pick": "random" }
-            },
-            "admissions": {
-                "adm": {
-                    "load_limits": {
-                        "single": [{
-                            "metrics": [{ "name": "sent.requests", "multiplier": 1.0 }],
-                            "limit": 2.0
-                        }]
-                    },
-                    "scheduler": {
-                        "mode": "enforce",
-                        "retry_after_s": { "min": 1, "max": 5 },
-                        "queues": [{ "size": 4, "timeout_ms": 100 }]
-                    }
-                }
-            },
-            "bindings": [{
-                "match": { "model": "*" },
-                "plan": "single",
-                "profile": "p1",
-                "admission": "adm",
-                "override": "allowed"
-            }]
-        }"#;
-        let mut apply_req = proto::ApplyRequest::default();
-        apply_req.document = spec.as_bytes().to_vec();
-        "json".clone_into(&mut apply_req.format);
-        apply_req.mode = proto::ApplyMode::Enforce.into();
-        let applied = control
-            .apply_policy_spec(stating(Some("admin"), apply_req))
-            .await
-            .expect("apply RPC succeeds")
-            .into_inner();
-        assert!(applied.accepted, "spec accepted: {applied:?}");
 
         let (frames, sent) = mpsc::channel(4);
         let mut session = gateway
@@ -1532,9 +1511,7 @@ async fn a_remote_gateway_hashes_with_the_controllers_learned_block_size_from_we
     store.apply(ctrl_spec).expect("apply gen 1");
 
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(crate::shutdown::requested(stopped));
     let probe = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
 
@@ -1697,7 +1674,6 @@ admissions:
         - limit: 8192
           metrics: [{{ name: sent.uncached_tokens }}]
     scheduler:
-      mode: enforce
       retry_after_s: {{ min: 1, max: 2 }}
       queues: [{{ priority: -1, size: 4, timeout_ms: 60000 }}]
 bindings:
@@ -1819,9 +1795,7 @@ bindings:
         assert_eq!(WorkerId(pick.expect("warm pick")[0]), p_warm);
     };
     let (served, asked) = tokio::join!(
-        controller.serve(async {
-            let _ = stopped.await;
-        }),
+        controller.serve(crate::shutdown::requested(stopped)),
         async {
             let asked = timeout(PATIENCE, asks).await;
             stop.send(()).expect("the serve is listening for the stop");

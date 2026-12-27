@@ -1,17 +1,17 @@
 use std::{future::Future, sync::Arc, time::Duration};
 
 use futures::stream::{FuturesUnordered, StreamExt};
-use reqwest::{
-    header::{HeaderMap, CONTENT_TYPE},
-    Client, StatusCode,
-};
+use reqwest::{Client, StatusCode};
 
 use super::{
     host::POOL_TLS_SUPERSEDED,
     runtimes::{listed, GRPC_RUNTIMES},
 };
 use crate::{
-    connection::engine::{EngineConnection, EngineConnector, HealthAnswer},
+    connection::{
+        engine::{EngineConnection, EngineConnector, HealthAnswer},
+        http_client::answers_grpc,
+    },
     identity::{
         basic::RuntimeType,
         endpoint::{grpc_base_url, strip_protocol, strip_scheme, Endpoint},
@@ -77,21 +77,7 @@ pub fn grpc_reachable_url(url: &str) -> Result<String, String> {
     }
 }
 
-const GRPC_CONTENT_TYPE: &[u8] = b"application/grpc";
-
-const GRPC_STATUS: &str = "grpc-status";
-
 const GRPC_ANSWER: &str = "Health check failed: the answer is a gRPC server's, by its headers";
-
-/// A gRPC server answers an unserved path with HTTP 200 and states its refusal in these headers, so
-/// the HTTP status alone reads its port as an HTTP worker's.
-fn answers_grpc(headers: &HeaderMap) -> bool {
-    let grpc_content = headers.get(CONTENT_TYPE).is_some_and(|content| {
-        let head = content.as_bytes().get(..GRPC_CONTENT_TYPE.len());
-        head.is_some_and(|head| head.eq_ignore_ascii_case(GRPC_CONTENT_TYPE))
-    });
-    grpc_content || headers.contains_key(GRPC_STATUS)
-}
 
 /// Ok when a GET of the worker's HTTP `/health` route answers 2xx from a server that is not gRPC.
 pub async fn try_http_reachable(
@@ -225,7 +211,7 @@ pub async fn connect_grpc_for_probe(
     runtime: RuntimeType,
     dial: &EngineDial,
 ) -> Result<Arc<dyn EngineConnection>, String> {
-    dial.check_grpc(url)?;
+    dial.check_grpc_with_tls(url, connector.supports_tls())?;
     grpc_probe(
         dial,
         connector.connect_grpc_with(&grpc_base_url(url), runtime, dial),
@@ -356,7 +342,7 @@ pub(super) async fn probe_grpc<T>(
     dial: &EngineDial,
     accept: fn(HealthAnswer) -> Result<T, String>,
 ) -> Result<T, String> {
-    dial.check_grpc(url)?;
+    dial.check_grpc_with_tls(url, connector.supports_tls())?;
     let grpc_url = grpc_reachable_url(url)?;
     let timeout = Duration::from_secs(timeout_secs);
 

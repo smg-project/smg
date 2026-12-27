@@ -80,7 +80,6 @@ impl Principal {
         gateway_id(&self.subject)
     }
 
-    #[cfg(feature = "discovery")]
     pub(crate) fn replica(controller_id: &str) -> Self {
         Self {
             subject: controller_id.to_owned(),

@@ -24,10 +24,11 @@
 // Scopes and principals: design 5.2. Three credentialed scopes, each
 // mountable on its own listener; the verified principal is transport
 // metadata, never a field a peer fills in. Gateway: Session, Decide,
-// WatchWorkers and Leader; a Hello whose gateway_id is not the verified
-// subject is refused with UNAUTHENTICATED and the stream closes.
+// WatchWorkers, FlushWorkerCache and Leader; a Hello whose gateway_id is not
+// the verified subject is refused with UNAUTHENTICATED and the stream closes.
 // Control: `user` reads (GetSnapshot, Explain, GetPolicySpec, Leader,
-// WatchRegime), `admin` writes the rest; every call writes an audit event.
+// WatchRegime), `admin` writes the rest (including FlushWorkerCache); every
+// call writes an audit event.
 // Replication: Replicate, whose stream carries a re-sync's snapshot in parts;
 // ReplicaHello.replica_id must equal the subject. Leader is served to every
 // scope; a standby serves Leader, WatchWorkers, GetSnapshot and GetPolicySpec
@@ -173,6 +174,10 @@ service GrandCentral {
   rpc RegisterWorker(RegisterWorkerRequest) returns (WorkerEvent);
   rpc PatchWorker(PatchWorkerRequest) returns (WorkerEvent);
   rpc DeregisterWorker(DeregisterWorkerRequest) returns (WorkerEvent);
+  // Gateway and control scopes, unary. Purges controller-side sent-prefix
+  // trees and predictor records for the named workers (or every registered
+  // worker when empty), optionally scoped to one model.
+  rpc FlushWorkerCache(FlushWorkerCacheRequest) returns (FlushWorkerCacheResponse);
   rpc GetSnapshot(SnapshotRequest) returns (Snapshot);
   rpc Explain(ExplainRequest) returns (DecisionRecord);
   rpc ApplyPolicySpec(ApplyRequest) returns (ApplyResult);
@@ -366,13 +371,12 @@ message HelloPage {
 // message names a worker the controller does not list.
 //
 // A pair returns a side at a time, and whole or not at all: a side on a
-// worker the controller does not list restores neither. A prefill stated
-// dispatched files the pair, and the decode's dispatch follows where that
-// side states one. A decode side listed with no prefill is of a pair whose
+// worker the controller does not list restores neither. A side stated
+// dispatched files the pair, prefill ahead of decode when both are stated
+// dispatched. A decode side listed with no prefill is of a pair whose
 // prefill ended at the gateway: the pair is filed with that side ended, by
 // the decode's dispatch, and its record names no prefill worker. A prefill
-// listed with no decode is read and not restored. So is a pair whose decode
-// is stated dispatched beside a prefill that waits.
+// listed with no decode is read and not restored.
 //
 // A lease the controller holds already under `lease.id` stays as it is
 // held. It counts as restored, whatever worker of those it lists at that
@@ -413,7 +417,9 @@ message LeaseAssertion {
   // `target_index` is 0 files the lease, and one at another index files
   // nothing. A gateway lists a lease that waits on the first target of its
   // pick, the one a Dispatched names by index 0. A pair's side states its
-  // own dispatch, and a pair that waits is filed by its prefill's frame.
+  // own dispatch, and a pair that waits is filed by its own Dispatched
+  // frame: its prefill's, or its decode's where a parallel dispatch says
+  // that first.
   bool dispatched = 5;
   // No build reads it: a restored lease is dated at its restore, as an
   // issue is dated where its controller files it.
@@ -963,6 +969,16 @@ message DecideRequest {
   // every ask. A gateway older than the field states none, and reads as
   // one that holds no request.
   bool holds_requests = 13;
+  // The request's places on its host's hash ring for a binding's canary
+  // profile that reads a hash ring by a place of its own (another form,
+  // another prefix depth, or a ring behind a profile that reads none).
+  // Ordered and bounded as `RequestFacts.ring_positions`: 64 places at most,
+  // the deepest head first. Absent or empty where no such canary takes the
+  // request, or from a host older than the field: the controller then places
+  // a canary-taken request on the canary stage's own ring, never by
+  // `RequestFacts.ring_positions`. Ignored by a controller older than the
+  // field.
+  repeated fixed64 canary_ring_positions = 14 [packed = true];
 }
 
 // The controller checks the request against each worker's registration.
@@ -1080,6 +1096,11 @@ message EncodePlaced {
   // The one key was placed in the items' stead. The answer says it: the
   // list's length does not, since one item reads the same either way.
   bool one = 2;
+  // Every compatible encoder stood over its overload thresholds and the
+  // binding steered, so the encoders were picked with the overload veto
+  // lifted. Kept beside `Decision.trace.lifted` so a pair placed via the
+  // liveness lift still reports an encoder overload fallback.
+  bool overload_lifted = 3;
 }
 
 // Credit added to this Decide stream, a delta as HTTP/2's WINDOW_UPDATE:
@@ -1108,6 +1129,10 @@ message WatchWorkersRequest {
   // replay (replicas match by position and term: the replication contract's
   // rejoin check); a synced standby behind it holds the stream and delivers
   // as it applies, and ends it UNAVAILABLE where it is no longer synced.
+  // After a same-term restart from another or unverified take (or rollback),
+  // any resume under that reused term is treated as another run's (no wait).
+  // A stream open across any restart of the log answers SnapshotRequired at
+  // its next read, held or not, even at a position the new history holds.
   // A leader whose first take found no row in its store holds that
   // SnapshotRequired back where the position is another run's, the stream
   // open and silent, until its list is proven: a row stands, none is
@@ -1154,8 +1179,9 @@ message WorkerEvent {
     WorkerRow relabelled = 8;
     NeedsSummary needs = 9;
     // The tail cannot resume after the requested seq (the position gone, or
-    // held under another term), or the watcher fell behind what the log
-    // retains: the stream ends and the watcher reconnects with resume_seq 0.
+    // held under another term), the replica restored from a snapshot while
+    // the stream was open, or the watcher fell behind what the log retains:
+    // the stream ends and the watcher reconnects with resume_seq 0.
     // The event carries no position of its own: seq and term are 0.
     SnapshotRequired snapshot_required = 10;
     // The answer of a RegisterWorker that states more than one rank
@@ -1695,12 +1721,33 @@ message DeregisterWorkerRequest {
   // The id and the revision the caller read, as in PatchWorkerRequest.
   fixed64 worker_id = 1;
   uint64 revision = 2;
-  // Drain (no new leases, Removed after the last Completed) instead of an
-  // immediate removal that releases its leases. Where the controller counts
-  // no lease the row stays DRAINING until a call without the flag removes
-  // it or the URL's next incarnation replaces it. A drain of a draining row
-  // writes nothing and answers the row unmoved.
+  // Drain (no new leases, then Removed automatically) instead of an immediate
+  // removal that releases its leases. When the worker holds counted leases the
+  // row leaves after its last lease ends or when its drain window
+  // (`drain_settle_secs`, or the default window) elapses, whichever comes
+  // first. Where the controller counts no lease the row stays DRAINING for its
+  // drain window unless a call without the flag removes it or the URL's next
+  // incarnation replaces it; a zero window removes immediately. A drain of a
+  // draining row writes nothing and answers the row unmoved without extending
+  // its deadline.
   bool drain = 3;
+}
+
+message FlushWorkerCacheRequest {
+  // Raw worker URLs (registration keys) whose controller-side sent-prefix
+  // trees and predictor records are purged. Empty purges every registered
+  // worker. At most 4,096 URLs, each 1 to 2,048 bytes with no blank or
+  // control character: INVALID_ARGUMENT by this field's name past either.
+  repeated string worker_urls = 1;
+  // Optional model id filter. Empty purges across every model. At most 256
+  // bytes with no blank or control character: INVALID_ARGUMENT by this
+  // field's name past either.
+  string model = 2;
+}
+
+message FlushWorkerCacheResponse {
+  // Distinct registered workers whose controller cache state was purged.
+  uint32 workers_flushed = 1;
 }
 
 // --- Control scope: the store -----------------------------------------------
@@ -1905,12 +1952,8 @@ message LeaseRow {
 enum ApplyMode {
   APPLY_MODE_UNSPECIFIED = 0;
   APPLY_MODE_ENFORCE = 1;
-  // The document serves no request: its profiles run as shadows beside the
-  // bindings of the standing generation, in a new generation its controller
-  // composes of the two. Served under a spec store, as an enforce is, and
-  // under `source: file`, where the generation is written nowhere: the
-  // file's next document ends it, and so does a start of every replica. No
-  // dry run of an audit is served.
+  // Unimplemented on the controller (`ENFORCE` and `AUDIT` return
+  // UNIMPLEMENTED); kept on the wire for compatibility.
   APPLY_MODE_AUDIT = 2;
   // Validate and report the needs diff; nothing persisted.
   APPLY_MODE_DRY_RUN = 3;
@@ -2075,12 +2118,9 @@ message ApplyRequest {
   string expected_digest = 4;
 }
 
-// Persisted first, then applied; under `source: file` every answer is
-// read_only: an enforce and a rollback carry the standing number and digest
-// and take nothing. An audit is taken under either source: its number and
-// digest are those of the generation its controller composed. Under
-// `source: file` that generation runs and is persisted nowhere. No mode sets
-// `audit_id`. A dry run answers OK whatever its verdict: accepted, with the
+// Returned by APPLY_MODE_DRY_RUN with `read_only: true` and empty `audit_id`
+// (`ENFORCE`, `AUDIT`, and RollbackPolicySpec return UNIMPLEMENTED).
+// A dry run answers OK whatever its verdict: accepted, with the
 // number the document would run under, which is not reserved, and its
 // digest; or not accepted, with the standing number and digest and one
 // issue. `needs` is the feed before and after a document that would run.
@@ -2273,10 +2313,11 @@ message ReplicaHello {
   uint32 max_backlog = 4;
   // The term the event at `last_applied_seq` was written under. A leader
   // continues a standby only when its log holds `last_applied_seq` under
-  // `last_applied_term`; on another term, a position past its head, or one
+  // `last_applied_term` and fields 8 and 9 match its writer take; on another
+  // term, a different or missing take, a position past its head, or one
   // older than it retains, it answers a resync_required batch, never a
-  // continuation: two replicas that agree on a position and its term share
-  // the prefix before it. A standby restored from a snapshot stands at the
+  // continuation: agreement on position, term and writer take shares the
+  // prefix before it. A standby restored from a snapshot stands at the
   // snapshot's place under its term. A non-zero `last_applied_seq` with a
   // zero term is answered resync_required as well: a standby on which its
   // leader's event did not land states its head's number under no term, and
@@ -2288,6 +2329,13 @@ message ReplicaHello {
   bytes settings_digest = 6;
   // Only true permits rate_limits in events or snapshot parts.
   bool rate_limit_copies = 7;
+  // Acquire stamp and holder of the take that wrote `last_applied_seq` under
+  // `last_applied_term` (as ReplicationBatch.acquired_at_micros and
+  // acquired_by). Zero/empty when nothing was applied, when asking to be
+  // restored, when the standby does not know that take, or from an older build;
+  // a non-zero position resumes only when both match the leader's take for it.
+  uint64 last_applied_acquired_at_micros = 8;
+  string last_applied_acquired_by = 9;
 }
 
 message ReplicationAck {
@@ -2371,7 +2419,7 @@ message ReplicationEvent {
   }
 }
 
-// Replace one limit's spending only for the matching policy and limit layout.
+// Replace or patch one limit's spending only for the matching policy and limit layout.
 message RateLimitCopy {
   uint64 generation = 1;
   string digest = 2;
@@ -2400,18 +2448,22 @@ message RateLimitCopy {
   // rows and clears no spending. Sync requires the copy at that sequence.
   uint64 replacement_seq = 12;
   // Up to 65,536 distinct tenant fingerprints, one row each in that order,
-  // or one admission row without a key. A complete empty copy clears the
-  // limit. Spending is finite, nonnegative and includes debt above the burst.
+  // or one admission row without a key. A complete empty whole-table copy
+  // (`base_seq` zero) clears the limit. Spending is finite, nonnegative and
+  // includes debt above the burst.
   repeated fixed64 tenant_fingerprints = 13 [packed = true];
   repeated double spent = 14 [packed = true];
+  // Zero for a whole-table copy; nonzero only on a live BY_TENANT delta for
+  // that base_seq (< source_seq; all-zero deletes; unlisted keyed tenants keep
+  // spending; fallback rows repeat in full when nonzero, else reset to zero).
+  uint64 base_seq = 15;
 }
 
 // The start of the term its batch is written under.
 message TermStart {}
 
 // A generation as the leader applied it (the status, the document the
-// gateways receive), so a standby serves GetPolicySpec and RollbackPolicySpec
-// and runs it after promotion; a rollback replicates the restored one alike.
+// gateways receive), so a standby serves GetPolicySpec and runs it after promotion.
 // The log keeps the number alone. A superseded generation carries no
 // document. For a standby without rate_limit_copies, a copy's position
 // also carries its nonzero generation without a document. The standby

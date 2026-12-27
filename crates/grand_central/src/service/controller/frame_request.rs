@@ -27,6 +27,7 @@ pub(crate) struct FrameRequest<'a, const UNKEYED: bool = false, const NAMES_DECO
     stalled: &'a [u32],
     held: &'a [u32],
     ring: Option<&'a dyn LentRing>,
+    canary_ring: Option<&'a dyn LentRing>,
     held_tokens: u32,
 }
 
@@ -50,6 +51,7 @@ impl<'a> FrameRequest<'a> {
             stalled: &[],
             held: &[],
             ring: None,
+            canary_ring: None,
             held_tokens: 0,
         }
     }
@@ -57,6 +59,14 @@ impl<'a> FrameRequest<'a> {
     #[must_use]
     pub(crate) fn lending(self, ring: Option<&'a dyn LentRing>) -> Self {
         Self { ring, ..self }
+    }
+
+    #[must_use]
+    pub(crate) fn lending_canary(self, canary_ring: Option<&'a dyn LentRing>) -> Self {
+        Self {
+            canary_ring,
+            ..self
+        }
     }
 
     /// Supply allowed positions in ascending order, each once, or `None` for all.
@@ -130,6 +140,7 @@ impl<'a> FrameRequest<'a> {
             stalled,
             held,
             ring,
+            canary_ring,
             held_tokens,
         } = self;
         FrameRequest {
@@ -142,6 +153,7 @@ impl<'a> FrameRequest<'a> {
             stalled,
             held,
             ring,
+            canary_ring,
             held_tokens,
         }
     }
@@ -158,6 +170,18 @@ impl<const UNKEYED: bool, const NAMES_DECODE: bool> RequestMaker
         let mut made = self.made(self.frame.hashes_read(spec));
         made.facts.held_tokens = self.held_tokens;
         made
+    }
+
+    fn canary_ring<'w>(
+        &'w self,
+        spec: &'w AppliedSpec,
+        canary: u16,
+    ) -> Option<(&'w dyn LentRing, &'w [u64])> {
+        let ring = (!UNKEYED).then_some(self.canary_ring).flatten()?;
+        let places = self.frame.canary_ring_places();
+        let (engine, profiles) = (spec.engine(), (Some(usize::from(canary)), None));
+        let placed = engine.key_place_of(profiles) || engine.head_rule_of(profiles).is_some();
+        (!places.is_empty() && placed).then_some((ring, places))
     }
 
     fn loads(&self) -> Option<&Arc<LoadSnapshot>> {
@@ -241,6 +265,14 @@ impl RequestMaker for EntryRequest<'_> {
             facts.held_tokens = self.held_tokens;
         }
         made
+    }
+
+    fn canary_ring<'w>(
+        &'w self,
+        spec: &'w AppliedSpec,
+        canary: u16,
+    ) -> Option<(&'w dyn LentRing, &'w [u64])> {
+        self.request.canary_ring(spec, canary)
     }
 
     fn loads(&self) -> Option<&Arc<LoadSnapshot>> {

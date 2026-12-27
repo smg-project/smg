@@ -20,6 +20,8 @@ default = []
 # The worker runtime's engine port, stated on each engine family's client
 # (`engine_port`). It adds the worker crate's runtime, whose port it is.
 engine-port = ["smg-worker/runtime", "dep:async-trait"]
+# In-memory transport constructors on `Channel` and `engine_port` for tests.
+test-util = []
 
 [dependencies]
 # Workspace dependencies
@@ -80,6 +82,10 @@ required-features = ["engine-port"]
 [[test]]
 name = "grpcs"
 required-features = ["engine-port"]
+
+[[test]]
+name = "in_memory_transport"
+required-features = ["test-util"]
 
 [lints]
 workspace = true

@@ -272,6 +272,8 @@ impl VllmServicerServer {
                 max_model_len: config.model.max_context_length,
                 matches_string_stops: true,
                 processes_media: true,
+                // `--disable-log-stats` sends no scheduler stats: no family that would read zero.
+                reports_cache_hits: config.model.log_stats != Some(false),
             },
             config.servicer.metrics_bind_address.is_some(),
         )?;
@@ -295,7 +297,8 @@ impl VllmServicerServer {
             })
             .max_decoding_message_size(usize::MAX)
             .max_encoding_message_size(usize::MAX),
-        );
+        )
+        .add_service(crate::realtime::unsupported_server("vllm", "vLLM"));
         let connect_state = Arc::clone(&state);
         let stats_state = Arc::clone(&state);
         let server = servicer::Server::start(

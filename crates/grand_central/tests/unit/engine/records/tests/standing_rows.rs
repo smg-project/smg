@@ -48,11 +48,8 @@ fn a_standing_list_is_written_by_its_states_alone_where_no_session_is_counted() 
     let mut document = PolicySpec::preset("manual").expect("a built-in preset");
     document.rule_mut(0).expect("the preset's rule").assignment = Assignment::MinGroup;
     let (grouped, plain) = (applied_of(document), applied("least_load"));
-    let pool = PoolRecords::new(&workers, &grouped, &clock);
-    assert!(
-        pool.counted(&workers).is_some(),
-        "the list hands its states"
-    );
+    let pool = pool_records(&workers, &grouped, &clock);
+    assert!(pool.counted().is_some(), "the list hands its states");
     let (loads, _) = reports(&[10, 20, 30], Duration::from_millis(5));
     let at = Instant::now();
     let counting = Live::at(grouped.engine(), &clock, at, Some(&loads), None);
@@ -299,7 +296,7 @@ fn rows_kept_for_a_pair_read_as_a_fresh_write_at_rest_and_read_whole() {
         RECORDS_WRITTEN.with(|written| written.set(0));
         let prep = pool.prepare_kept((&workers, &live), (&mut kept, keyed, true));
         let _ = stamped(kept.stamp_rows(), class);
-        let (written, _) = pool.finish_kept((&workers, &live), &mut kept, prep, false);
+        let (written, _) = pool.finish_kept((&workers, &live), &mut kept, prep);
         let read = RECORDS_WRITTEN.with(Cell::get);
         let stood = mem::replace(&mut written[0].zone, 0) == 9;
         assert_eq!(stood, stands, "turn {turn}");
@@ -333,7 +330,7 @@ fn a_kept_buffer_another_writer_took_holds_no_standing_rows() {
     };
     let stood = |list: usize, kept: &mut KeptRows| {
         let prep = pools[list].prepare_kept((&lists[list], &live), (kept, false, true));
-        let (written, _) = pools[list].finish_kept((&lists[list], &live), kept, prep, false);
+        let (written, _) = pools[list].finish_kept((&lists[list], &live), kept, prep);
         let stood = mem::replace(&mut written[0].zone, 0) == 9;
         let texts: Vec<_> = written.iter().map(text).collect();
         assert_eq!(texts, fresh(&pools[list], &lists[list], &live));
@@ -387,7 +384,7 @@ fn a_contended_conversion_defers_report_lookups_until_finish_kept() {
             "rest={rest}: contended prepare_kept must defer report lookups until finish_kept"
         );
         let _ = stamped(kept.stamp_rows(), class);
-        let (written, reported) = pool.finish_kept((&workers, &live), &mut kept, prep, false);
+        let (written, reported) = pool.finish_kept((&workers, &live), &mut kept, prep);
         assert_eq!(
             url_reads.load(Ordering::Relaxed),
             3,
@@ -406,14 +403,14 @@ fn a_contended_conversion_defers_report_lookups_until_finish_kept() {
 
     let basic = fleet(3);
     basic[1].increment_load();
-    let basic_pool = PoolRecords::new(&basic, &spec, &clock);
-    assert!(basic_pool.stands(&basic, published_word()));
+    let basic_pool = pool_records(&basic, &spec, &clock);
+    assert!(basic_pool.stands());
     let _hold_basic = basic_pool.hold_conversion();
     let live = Live::at(spec.engine(), &clock, at, Some(&loads), None);
     let mut basic_kept = KeptRows::default();
     let prep = basic_pool.prepare_kept((&basic, &live), (&mut basic_kept, false, true));
     let _ = stamped(basic_kept.stamp_rows(), 7);
-    let (written, reported) = basic_pool.finish_kept((&basic, &live), &mut basic_kept, prep, false);
+    let (written, reported) = basic_pool.finish_kept((&basic, &live), &mut basic_kept, prep);
     let mut fresh_rows = Vec::new();
     let (fresh_rows, fresh_facts) = basic_pool.write(&basic, &live, &mut fresh_rows);
     assert_eq!(reported, fresh_facts.reported);
@@ -425,13 +422,7 @@ fn a_contended_conversion_defers_report_lookups_until_finish_kept() {
     let prep = basic_pool.prepare_kept((&basic, &live), (&mut basic_kept, false, true));
     let _ = stamped(basic_kept.stamp_rows(), 8);
     basic[2].set_status(WorkerStatus::NotReady);
-    AVAILABILITY_PROBED.with(|probed| probed.set(0));
-    let (written, reported) = basic_pool.finish_kept((&basic, &live), &mut basic_kept, prep, true);
-    assert_eq!(
-        AVAILABILITY_PROBED.with(Cell::get),
-        0,
-        "probed contended finish_kept must not rescan availability"
-    );
+    let (written, reported) = basic_pool.finish_kept((&basic, &live), &mut basic_kept, prep);
     assert!(written[0].health.healthy && written[1].health.healthy && !written[2].health.healthy);
     let mut fresh_rows = Vec::new();
     let (fresh_rows, fresh_facts) = basic_pool.write(&basic, &live, &mut fresh_rows);

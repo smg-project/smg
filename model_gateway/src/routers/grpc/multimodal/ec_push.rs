@@ -6,7 +6,9 @@ use std::sync::Arc;
 use axum::response::Response;
 use serde_json::json;
 use smg_grpc_client::vllm_proto as vllm;
-use smg_worker::identity::basic::Worker;
+use smg_worker::{
+    health::liveness, identity::basic::Worker, metrics::writers::Metrics as WorkerMetrics,
+};
 use uuid::Uuid;
 
 use crate::routers::{
@@ -44,9 +46,7 @@ impl PushEncodePlan {
             .as_ref()
             .and_then(|fanout| images::split(request, &fanout.assignments, fanout.anchor))
         else {
-            let cleanup = self
-                .encode_on(self.encoder.as_ref(), request, count)
-                .await?;
+            let cleanup = self.encode_on(&self.encoder, request, count).await?;
             return Ok(vec![cleanup]);
         };
         // One leg per group, and one for the whole prompt below.
@@ -54,7 +54,7 @@ impl PushEncodePlan {
         let calls = groups
             .iter_mut()
             .zip(legs.by_ref())
-            .map(|(group, count)| self.encode_on(group.worker.as_ref(), &mut group.request, count));
+            .map(|(group, count)| self.encode_on(&group.worker, &mut group.request, count));
         let cleanups = futures::future::try_join_all(calls).await?;
         if let Some(merged) = images::merge(
             request,
@@ -69,15 +69,13 @@ impl PushEncodePlan {
         tracing::debug!("Encoder prompt updates require single-worker encoding");
         drop(cleanups);
         let count = legs.next().unwrap_or_default();
-        let cleanup = self
-            .encode_on(self.encoder.as_ref(), request, count)
-            .await?;
+        let cleanup = self.encode_on(&self.encoder, request, count).await?;
         Ok(vec![cleanup])
     }
 
     async fn encode_on(
         &self,
-        worker: &dyn Worker,
+        worker: &Arc<dyn Worker>,
         request: &mut ProtoGenerateRequest,
         count: CountAtSend,
     ) -> Result<PushCleanup, Response> {
@@ -87,9 +85,10 @@ impl PushEncodePlan {
                 "Expected a vLLM request",
             ));
         };
-        let (encoder, mut params) = encoder_request(original, worker, self.destination.as_deref());
+        let (encoder, mut params) =
+            encoder_request(original, worker.as_ref(), self.destination.as_deref());
         let cleanup = PushCleanup::new(&params);
-        let backend = get_backend_client(worker)
+        let backend = get_backend_client(worker.as_ref())
             .await
             .map_err(|e| error::service_unavailable("ec_encoder_connection", e.to_string()))?
             .ok_or_else(|| {
@@ -97,6 +96,7 @@ impl PushEncodePlan {
             })?;
         let mut client = backend.as_ref().clone();
         let encoder = ProtoGenerateRequest::Vllm(Box::new(encoder));
+        WorkerMetrics::record_worker_request(worker.as_ref());
         let mut stream = client
             .generate_with_cache_session(encoder, None, count)
             .await
@@ -125,6 +125,7 @@ impl PushEncodePlan {
                 .unwrap_or("");
             apply_completion(request, complete, &mut params, connector)?;
             stream.mark_completed();
+            liveness::on_decoded_contact(worker);
             return Ok(cleanup);
         }
         Err(error::bad_gateway(

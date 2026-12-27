@@ -239,13 +239,13 @@ impl TokenSpeedScheduler for MockScheduler {
             let mut info = ts::GetModelInfoResponse::decode(recorded)
                 .map_err(|e| Status::internal(format!("the recorded model info: {e}")))?;
             if super::own_tokenizer(&self.cfg) {
-                info.tokenizer_path.clone_from(&self.cfg.tokenizer_path);
+                info.tokenizer_path = self.cfg.advertised_tokenizer_path().to_string();
             }
             return Ok(Response::new(info));
         }
         let mut info = ts::GetModelInfoResponse {
             model_path: self.cfg.model_id.clone(),
-            tokenizer_path: self.cfg.tokenizer_path.clone(),
+            tokenizer_path: self.cfg.advertised_tokenizer_path().to_string(),
             served_model_name: self.cfg.model_id.clone(),
             model_type: "mock".to_string(),
             architectures: vec!["MockForCausalLM".to_string()],
@@ -380,7 +380,7 @@ impl TokenSpeedScheduler for MockScheduler {
         _request: Request<common::GetTokenizerRequest>,
     ) -> Result<Response<Self::GetTokenizerStream>, Status> {
         // The gateway's remote-tokenizer fallback treats Unimplemented as "not supported".
-        match super::recorded_tokenizer(&self.cfg, TOKENIZER_CALL)? {
+        match super::recorded_tokenizer(&self.cfg, TOKENIZER_CALL).await? {
             Some(chunks) => Ok(Response::new(chunks)),
             None => Err(Status::unimplemented("mock-worker")),
         }

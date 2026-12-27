@@ -247,7 +247,7 @@ fn a_queues_threshold_stands_under_its_longest_wait() {
 }
 
 #[test]
-fn a_queues_order_but_fifo_needs_its_threshold() {
+fn a_queue_states_any_order_with_a_threshold_or_with_none() {
     let ordered = |order: &str, starves: Option<u32>| {
         let mut words = json!({ "order": order });
         if let Some(starves) = starves {
@@ -255,28 +255,21 @@ fn a_queues_order_but_fifo_needs_its_threshold() {
         }
         queues(json!([queue_with(0, words)]))
     };
-    let path = "admissions.held.scheduler.queues[0].order";
-    let plain = ordered("fifo", None);
-    assert!(plain.validate().is_ok());
-    assert_eq!(listed(&plain)[0].order, Some(QueueOrder::Fifo));
-    assert!(ordered("fifo", Some(500)).validate().is_ok());
-
-    let passing = [
+    let all = [
+        ("fifo", QueueOrder::Fifo),
         ("first-fit", QueueOrder::FirstFit),
         ("best-fit", QueueOrder::BestFit),
         ("smallest-first", QueueOrder::SmallestFirst),
         ("tenant-fair", QueueOrder::TenantFair),
     ];
-    for (word, order) in passing {
-        let stated = ordered(word, Some(500));
-        assert!(stated.validate().is_ok(), "{word}");
-        assert_eq!(listed(&stated)[0].order, Some(order));
-        assert_eq!(written(&stated)[0]["order"], word);
-
-        let unaged = ordered(word, None);
-        assert_eq!(refused_field(&unaged), bad(path, word));
-        let words = refusal(&unaged).to_string();
-        assert!(words.contains("`starvation_threshold_ms`"), "{words}");
+    for (word, order) in all {
+        for starves in [None, Some(500)] {
+            let stated = ordered(word, starves);
+            assert!(stated.validate().is_ok(), "{word} starves={starves:?}");
+            assert_eq!(listed(&stated)[0].order, Some(order));
+            assert_eq!(listed(&stated)[0].starvation_threshold_ms, starves);
+            assert_eq!(written(&stated)[0]["order"], word);
+        }
     }
 
     let unordered = queues(json!([queue(0)]));
@@ -297,11 +290,8 @@ fn a_host_that_states_no_tenant_refuses_the_tenant_fair_order() {
         path: "admissions.held.scheduler.queues[1].order".to_owned(),
         what: TENANT_FAIR_WITH_NO_TENANT,
     };
-    refused_where_built(&on, &StageRegistry::builtin(), &told);
-    assert!(taken_where_built(
-        &on,
-        &StageRegistry::builtin().stating_tenants()
-    ));
+    refused_where_built(&on, &holding_host(), &told);
+    assert!(taken_where_built(&on, &holding_host().stating_tenants()));
     assert!(queues(listed)
         .validate_in(&StageRegistry::builtin(), &[])
         .is_ok());

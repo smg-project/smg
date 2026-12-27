@@ -332,21 +332,20 @@ fn a_match_by_the_estimate_is_refused_where_no_estimate_is_taken() {
 #[test]
 fn a_match_by_the_estimate_stands_beside_a_hold_and_beside_a_named_profile() {
     let catalog = estimating().naming_profiles().holding_requests();
-    let lacks = |mode: &str, bindings: &str| {
+    let lacks = |bindings: &str| {
         let text = format!(
             r#"{{"apiVersion":"smg.policy/v1",
                 "profiles":{{"first":{{"filter":["healthy"],"pick":"random"}},
                     "second":{{"filter":["healthy"],"pick":"passthrough"}}}},
                 "admissions":{{"batch":{{
                     "load_limits":{{"single":[{{"limit":2,"metrics":[{{"name":"sent.requests"}}]}}]}},
-                    "scheduler":{{{mode}"retry_after_s":{{"min":1,"max":2}},
+                    "scheduler":{{"retry_after_s":{{"min":1,"max":2}},
                         "queues":[{{"priority":-1,"size":8,"timeout_ms":1000}}]}}}}}},
                 "bindings":[{bindings}]}}"#
         );
         let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
         lacks_in(&document, &catalog)
     };
-    let (enforce, count_only) = (r#""mode":"enforce","#, "");
     let estimated = r#"{"match":{"model":"m","uncached_tokens":{"min":1}},"profile":"first"}"#;
 
     let held = format!(
@@ -354,28 +353,26 @@ fn a_match_by_the_estimate_stands_beside_a_hold_and_beside_a_named_profile() {
     );
     let own = r#"{"match":{"model":"m","uncached_tokens":{"min":1}},"profile":"first",
         "admission":"batch"},{"match":{"model":"m"},"profile":"second"}"#;
-    for mode in [enforce, count_only] {
-        assert_eq!(lacks(mode, &held), None, "{mode}");
-        assert_eq!(lacks(mode, own), None, "{mode}");
-    }
+    assert_eq!(lacks(&held), None);
+    assert_eq!(lacks(own), None);
 
     let naming = format!(
         r#"{estimated},{{"match":{{"model":"m"}},"profile":"second","override":"allowed"}}"#
     );
-    assert_eq!(lacks(count_only, &naming), None);
+    assert_eq!(lacks(&naming), None);
     let own = r#"{"match":{"model":"m","uncached_tokens":{"min":1}},"profile":"first",
         "override":"allowed"},{"match":{"model":"m"},"profile":"second"}"#;
-    assert_eq!(lacks(count_only, own), None);
+    assert_eq!(lacks(own), None);
     let apart = format!(
         r#"{estimated},{{"match":{{"model":"m"}},"profile":"second"}},
            {{"match":{{"model":"other"}},"profile":"second","override":"allowed"}}"#
     );
-    assert_eq!(lacks(count_only, &apart), None);
+    assert_eq!(lacks(&apart), None);
     let both = format!(
         r#"{estimated},{{"match":{{"model":"m"}},"profile":"second","override":"allowed",
            "admission":"batch"}}"#
     );
-    assert_eq!(lacks(enforce, &both), None);
+    assert_eq!(lacks(&both), None);
 }
 
 #[test]
@@ -498,7 +495,7 @@ fn the_engine_says_an_admission_that_is_on_reads_a_band() {
                 "bindings":[{{"match":{{"model":"*"}},"profile":"first"{name}}}]}}"#
         );
         let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
-        let engine = document.validate_in(&stating(), &[]);
+        let engine = document.validate_in(&stating().holding_requests(), &[]);
         engine.expect("the document validates").asks_of_callers()
     };
     assert_eq!(asks(true), (false, true));
@@ -1142,6 +1139,281 @@ fn a_target_source_beside_an_estimate_stands_where_the_whole_prompt_finds_it() {
         let expected = lacks.then_some(&refused);
         assert_eq!(checked(&alone).as_ref(), expected, "{alone}");
     }
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn a_target_source_beside_an_estimate_checks_canary_target_eligibility() {
+    const CHOSEN: &str = "a target source chosen by a request's estimated uncached tokens";
+    let placing = StageRegistry::builtin()
+        .asking_by_placing_calls()
+        .stating_tenants();
+    let numbered =
+        r#"{"sources":[{"header":"x-routing-key"},{"header":"x-target","target":true}]}"#;
+    let ring = r#"{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"}"#;
+    let refused = SpecError::NotInBuild {
+        path: "view.routing_key.sources[1].target".to_owned(),
+        what: CHOSEN,
+    };
+    let checked = |bindings: &str| {
+        let mut spec = document(bindings);
+        spec.view.headers = vec!["x-can".to_owned(), "x-other".to_owned()];
+        let ring = serde_json::from_str(ring).expect("a profile");
+        spec.profiles.insert("ring".to_owned(), ring);
+        spec.view.routing_key = Some(serde_json::from_str(numbered).expect("a routing key"));
+        spec.validate_in(&placing, &[]).err()
+    };
+    let with_canary = |head: &str, canary: &str| {
+        if canary.is_empty() {
+            format!(r#"{{{head},"profile":"second"}}"#)
+        } else {
+            format!(r#"{{{head},"profile":"second","canary":{{"profile":"ring",{canary}}}}}"#)
+        }
+    };
+    let min_head = r#""match":{"model":"m","uncached_tokens":{"min":64}}"#;
+    let max_head = r#""match":{"model":"m","uncached_tokens":{"max":64}}"#;
+    let fallback_head = r#""match":{"model":"m"}"#;
+    let hdr_a = r#""header":{"name":"x-can","values":["a"]}"#;
+    let hdr_b = r#""header":{"name":"x-can","values":["b"]}"#;
+    let hdr_ab = r#""header":{"name":"x-can","values":["a","b"]}"#;
+    let hdr_any = r#""header":{"name":"x-can"}"#;
+    let hdr_other = r#""header":{"name":"x-other","values":["a"]}"#;
+    let ten_a = r#""tenants":["t1"]"#;
+    let ten_b = r#""tenants":["t2"]"#;
+    let ten_ab = r#""tenants":["t1","t2"]"#;
+    let share = r#""percent":50"#;
+    for (first, second, lacks) in [
+        (hdr_a, hdr_b, true),
+        (hdr_a, hdr_a, false),
+        (hdr_ab, hdr_a, false),
+        (hdr_any, hdr_a, false),
+        (hdr_a, hdr_any, true),
+        (hdr_a, hdr_other, true),
+        (ten_a, ten_b, true),
+        (ten_ab, ten_a, false),
+        (ten_a, ten_ab, true),
+        (ten_a, hdr_a, true),
+        (hdr_a, share, true),
+        (share, hdr_a, false),
+        (share, share, false),
+        ("", hdr_a, true),
+        (hdr_a, "", false),
+    ] {
+        let bindings = format!(
+            "{},{}",
+            with_canary(min_head, first),
+            with_canary(fallback_head, second)
+        );
+        assert_eq!(
+            checked(&bindings).as_ref(),
+            lacks.then_some(&refused),
+            "{bindings}"
+        );
+    }
+    for canary in [hdr_a, share] {
+        let alone = with_canary(max_head, canary);
+        assert_eq!(checked(&alone).as_ref(), Some(&refused), "{alone}");
+    }
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn a_target_source_narrows_canary_coverage_to_shared_match_predicates() {
+    const CHOSEN: &str = "a target source chosen by a request's estimated uncached tokens";
+    let placing = StageRegistry::builtin()
+        .asking_by_placing_calls()
+        .stating_tenants();
+    let numbered =
+        r#"{"sources":[{"header":"x-routing-key"},{"header":"x-target","target":true}]}"#;
+    let ring = r#"{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"}"#;
+    let refused = SpecError::NotInBuild {
+        path: "view.routing_key.sources[1].target".to_owned(),
+        what: CHOSEN,
+    };
+    let checked = |bindings: &str| {
+        let mut spec = document(bindings);
+        spec.view.headers = vec!["x-can".to_owned(), "x-other".to_owned()];
+        let ring = serde_json::from_str(ring).expect("a profile");
+        spec.profiles.insert("ring".to_owned(), ring);
+        spec.view.routing_key = Some(serde_json::from_str(numbered).expect("a routing key"));
+        spec.validate_in(&placing, &[]).err()
+    };
+    let binding = |matcher: &str, profile: &str, canary: &str| {
+        if canary.is_empty() {
+            format!(r#"{{"match":{matcher},"profile":"{profile}"}}"#)
+        } else {
+            format!(
+                r#"{{"match":{matcher},"profile":"{profile}","canary":{{"profile":"ring",{canary}}}}}"#
+            )
+        }
+    };
+    let m_hdr_a =
+        r#"{"model":"m","uncached_tokens":{"min":64},"header":{"name":"x-can","values":["a"]}}"#;
+    let m_hdr_ab = r#"{"model":"m","uncached_tokens":{"min":64},"header":{"name":"x-can","values":["a","b"]}}"#;
+    let m_hdr_ac = r#"{"model":"m","header":{"name":"x-can","values":["a","c"]}}"#;
+    let m_ten_1 = r#"{"model":"m","uncached_tokens":{"min":64},"tenant":"t1"}"#;
+    let m_any = r#"{"model":"m"}"#;
+    let c_a = r#""header":{"name":"x-can","values":["a"]}"#;
+    let c_b = r#""header":{"name":"x-can","values":["b"]}"#;
+    let c_ab = r#""header":{"name":"x-can","values":["a","b"]}"#;
+    let c_ac = r#""header":{"name":"x-can","values":["a","c"]}"#;
+    let c_any = r#""header":{"name":"x-can"}"#;
+    let c_t1 = r#""tenants":["t1"]"#;
+    let c_t2 = r#""tenants":["t2"]"#;
+    let c_t12 = r#""tenants":["t1","t2"]"#;
+    for (b0, b1, lacks) in [
+        (
+            binding(m_hdr_a, "second", c_a),
+            binding(m_any, "second", c_ab),
+            false,
+        ),
+        (
+            binding(m_hdr_ab, "second", c_a),
+            binding(m_any, "second", c_ab),
+            true,
+        ),
+        (
+            binding(m_hdr_a, "second", c_a),
+            binding(m_any, "second", c_any),
+            false,
+        ),
+        (
+            binding(m_hdr_ab, "second", c_a),
+            binding(m_hdr_ac, "second", c_ac),
+            false,
+        ),
+        (
+            binding(m_hdr_ab, "second", c_a),
+            binding(m_hdr_ac, "second", c_any),
+            false,
+        ),
+        (
+            binding(m_hdr_a, "second", ""),
+            binding(m_any, "second", c_b),
+            false,
+        ),
+        (
+            binding(m_hdr_a, "second", c_a),
+            binding(m_any, "ring", ""),
+            false,
+        ),
+        (
+            binding(m_hdr_ab, "second", c_a),
+            binding(m_any, "ring", ""),
+            true,
+        ),
+        (
+            binding(m_ten_1, "second", c_t1),
+            binding(m_any, "second", c_t12),
+            false,
+        ),
+        (
+            binding(m_ten_1, "second", c_t2),
+            binding(m_any, "second", c_t12),
+            true,
+        ),
+        (
+            binding(m_ten_1, "second", ""),
+            binding(m_any, "second", c_t2),
+            false,
+        ),
+        (
+            binding(m_ten_1, "second", c_t1),
+            binding(m_any, "ring", ""),
+            false,
+        ),
+    ] {
+        let bindings = format!("{b0},{b1}");
+        assert_eq!(
+            checked(&bindings).as_ref(),
+            lacks.then_some(&refused),
+            "{bindings}"
+        );
+    }
+    let max_a =
+        r#"{"model":"m","uncached_tokens":{"max":64},"header":{"name":"x-can","values":["a"]}}"#;
+    assert_eq!(checked(&binding(max_a, "second", c_b)), None);
+    assert_eq!(
+        checked(&binding(max_a, "second", c_a)).as_ref(),
+        Some(&refused)
+    );
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn a_target_source_validates_large_header_lists_without_rescanning() {
+    const CHOSEN: &str = "a target source chosen by a request's estimated uncached tokens";
+    let placing = StageRegistry::builtin().asking_by_placing_calls();
+    let numbered =
+        r#"{"sources":[{"header":"x-routing-key"},{"header":"x-target","target":true}]}"#;
+    let ring = r#"{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"}"#;
+    let refused = SpecError::NotInBuild {
+        path: "view.routing_key.sources[1].target".to_owned(),
+        what: CHOSEN,
+    };
+    let many = (0..10_000)
+        .map(|i| format!("\"{i}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    let unrelated = (0..300)
+        .map(|i| format!(r#"{{"match":{{"model":"u{i}"}},"profile":"ring"}}"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    let other = (0..2_000)
+        .map(|i| format!("\"other-{i}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    let validate = |bindings: &str| {
+        let mut spec = document(bindings);
+        spec.view.headers = vec!["x-can".to_owned()];
+        let ring = serde_json::from_str(ring).expect("a profile");
+        spec.profiles.insert("ring".to_owned(), ring);
+        spec.view.routing_key = Some(serde_json::from_str(numbered).expect("a routing key"));
+        spec.validate_in(&placing, &[]).err()
+    };
+    let check = |canary: &str, shared: &str| {
+        let first = format!(
+            r#"{{"match":{{"model":"m","uncached_tokens":{{"min":64}},"header":{{"name":"x-can","values":[{many}]}}}},"profile":"second","canary":{{"profile":"ring","header":{{"name":"x-can"{canary}}}}}}}"#
+        );
+        let fallback = format!(
+            r#"{{"match":{{"model":"m","header":{{"name":"x-can","values":[{shared},{other}]}}}},"profile":"second","canary":{{"profile":"ring","header":{{"name":"x-can"}}}}}}"#
+        );
+        validate(&format!("{first},{unrelated},{fallback}"))
+    };
+    assert_eq!(check("", "\"0\""), None);
+    assert_eq!(check(r#","values":["0"]"#, "\"0\""), None);
+    assert_eq!(
+        check(r#","values":["0"]"#, "\"0\",\"1\"").as_ref(),
+        Some(&refused)
+    );
+    let canary_many = (0..10_000)
+        .map(|i| {
+            if i == 0 {
+                "\"a\"".to_owned()
+            } else {
+                format!("\"v{i}\"")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let wildcard = format!(
+        r#"{{"match":{{"model":"*","uncached_tokens":{{"min":64}}}},"profile":"second","canary":{{"profile":"ring","header":{{"name":"x-can","values":[{canary_many}]}}}}}}"#
+    );
+    let fallbacks = (0..300)
+        .map(|i| {
+            let vals = if i == 0 { r#""a","v2""# } else { r#""a""# };
+            format!(
+                r#"{{"match":{{"model":"m{i}","header":{{"name":"x-can","values":[{vals}]}}}},"profile":"second","canary":{{"profile":"ring","header":{{"name":"x-can"}}}}}}"#
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    assert_eq!(validate(&format!("{wildcard},{fallbacks}")), None);
+    let uncovered = r#"{"match":{"model":"m300","header":{"name":"x-can","values":["a","z"]}},"profile":"second","canary":{"profile":"ring","header":{"name":"x-can"}}}"#;
+    assert_eq!(
+        validate(&format!("{wildcard},{fallbacks},{uncovered}")).as_ref(),
+        Some(&refused)
+    );
 }
 
 #[cfg(feature = "in-process")]

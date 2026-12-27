@@ -4,7 +4,7 @@ mod common;
 
 use std::mem::size_of;
 
-use common::counting_alloc::{Counting, OWN};
+use common::counting_alloc::{counted, Counting};
 use llm_multimodal::{
     configure_parallelism,
     encoder_inputs::ModelSpecificValue,
@@ -19,13 +19,6 @@ use llm_multimodal::{
 
 #[global_allocator]
 static GLOBAL: Counting = Counting;
-
-fn counted<T>(f: impl FnOnce() -> T) -> (T, usize, usize) {
-    let [calls, bytes, _] = OWN.get();
-    let out = f();
-    let [calls_after, bytes_after, _] = OWN.get();
-    (out, bytes_after - bytes, calls_after - calls)
-}
 
 fn pattern_rgb(width: usize, height: usize, seed: u8) -> Vec<u8> {
     let mut out = Vec::with_capacity(width * height * 3);
@@ -79,7 +72,8 @@ fn hostile_and_mismatched_video_clips_refuse_without_buffer_or_weight_allocation
     // call has warmed the clip byte limit's `OnceLock` (reading a set `SMG_VIDEO_MAX_DECODED_BYTES`
     // allocates its value String on first use).
     drop(proc.preprocess_video_rgb(&[], &clip));
-    let (empty_res, empty_bytes, _) = counted(|| proc.preprocess_video_rgb(&[], &clip));
+    let (empty_res, empty_count) = counted(|| proc.preprocess_video_rgb(&[], &clip));
+    let empty_bytes = empty_count.bytes;
     assert!(
         matches!(empty_res, Err(TransformError::EmptyBatch)),
         "empty: expected EmptyBatch, got {empty_res:?}"
@@ -162,8 +156,8 @@ fn hostile_and_mismatched_video_clips_refuse_without_buffer_or_weight_allocation
     ];
 
     for (name, frames) in cases {
-        let (res, bytes, _) = counted(|| proc.preprocess_video_rgb(&frames, &clip));
-        assert_shape_refusal(name, res, bytes);
+        let (res, count) = counted(|| proc.preprocess_video_rgb(&frames, &clip));
+        assert_shape_refusal(name, res, count.bytes);
     }
 
     let b509 = vec![0u8; 509];
@@ -205,9 +199,9 @@ fn hostile_and_mismatched_video_clips_refuse_without_buffer_or_weight_allocation
 
     for (name, frames) in &second_frame_cases {
         for (i, rp) in ref_procs.iter().enumerate() {
-            let (res, bytes, _) =
+            let (res, count) =
                 counted(|| rp.preprocess_video_rgb_sampled(frames, &clip, Some(&sampling_2)));
-            assert_shape_refusal(&format!("{name} ref[{i}]"), res, bytes);
+            assert_shape_refusal(&format!("{name} ref[{i}]"), res, count.bytes);
         }
     }
 
@@ -226,22 +220,22 @@ fn hostile_and_mismatched_video_clips_refuse_without_buffer_or_weight_allocation
         ];
         for (entry, res, bytes) in [
             {
-                let (r, b, _) = counted(|| proc.preprocess_video_rgb(&frames, &clip));
-                ("packed/rgb", r, b)
+                let (r, c) = counted(|| proc.preprocess_video_rgb(&frames, &clip));
+                ("packed/rgb", r, c.bytes)
             },
             {
-                let (r, b, _) = counted(|| {
+                let (r, c) = counted(|| {
                     proc.preprocess_video_rgb_sampled(&frames, &clip, Some(&sampling_2))
                 });
-                ("packed/sampled", r, b)
+                ("packed/sampled", r, c.bytes)
             },
         ] {
             assert_shape_refusal(&format!("{name} {entry}"), res, bytes);
         }
         for (i, rp) in ref_procs.iter().enumerate() {
-            let (res, bytes, _) =
+            let (res, count) =
                 counted(|| rp.preprocess_video_rgb_sampled(&frames, &clip, Some(&sampling_2)));
-            assert_shape_refusal(&format!("{name} ref[{i}]"), res, bytes);
+            assert_shape_refusal(&format!("{name} ref[{i}]"), res, count.bytes);
         }
     }
 }
@@ -285,15 +279,17 @@ fn multi_frame_packed_video_reuses_resize_scratch_buffers() {
         data: &kept_raw,
     }];
     drop(proc.preprocess_video_rgb(&kept_ref, &clip).unwrap());
-    let (r_kept, bytes_kept, calls_kept) =
-        counted(|| proc.preprocess_video_rgb(&kept_ref, &clip).unwrap());
+    let (r_kept, kept_count) = counted(|| proc.preprocess_video_rgb(&kept_ref, &clip).unwrap());
+    let (bytes_kept, calls_kept) = (kept_count.bytes, kept_count.calls);
     assert_eq!(r_kept.encoder_input.shape(), expected_shape.as_slice());
     drop(r_kept);
 
-    let (r1, bytes_1, calls_1) = counted(|| proc.preprocess_video_rgb(&refs[..1], &clip).unwrap());
+    let (r1, c1) = counted(|| proc.preprocess_video_rgb(&refs[..1], &clip).unwrap());
+    let (bytes_1, calls_1) = (c1.bytes, c1.calls);
     assert_eq!(r1.encoder_input.shape(), expected_shape.as_slice());
     drop(r1);
-    let (r4, _, calls_4) = counted(|| proc.preprocess_video_rgb(&refs[..4], &clip).unwrap());
+    let (r4, c4) = counted(|| proc.preprocess_video_rgb(&refs[..4], &clip).unwrap());
+    let calls_4 = c4.calls;
     drop(r4);
 
     let strip_bytes = 16 * out_w * 3 * size_of::<f32>();

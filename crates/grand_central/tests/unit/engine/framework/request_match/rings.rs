@@ -88,29 +88,25 @@ fn the_profiles_one_models_requests_reach_read_a_ring_alike_beside_a_request_mat
         let apart = deep(with_presets(one_model, &[("ring", heads)]), "zone");
         assert_eq!(lacks_in(&apart, &by_calls), None);
     }
-    // Frame validation rejects a canary's own ring place earlier, even without request matching.
     let canary = r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"ring",
           "canary":{"profile":"zone","percent":5}},
         {"match":{"model":"m"},"profile":"first"}"#;
     assert_eq!(lacks(canary, &[("ring", heads), ("zone", heads)]), None);
     let other = [("ring", heads), ("zone", key)];
-    let by_canary = lacks(canary, &other);
     let own = "a canary profile that reads a hash ring by a place of its own";
-    assert_eq!(
-        by_canary,
-        Some(("bindings[0].canary.profile".to_owned(), own))
-    );
+    let by_canary = Some(("bindings[0].canary.profile".to_owned(), own));
+    assert_eq!(lacks(canary, &other), None, "stock");
     assert_eq!(lent(canary, &other), by_canary, "the lender");
     let deeper = deep(with_presets(canary, &[("ring", heads)]), "zone");
-    assert_eq!(lacks_in(&deeper, &stock), by_canary);
+    assert_eq!(lacks_in(&deeper, &stock), None, "stock deeper");
     assert_eq!(lacks_in(&deeper, &lender), by_canary, "the lender");
     #[cfg(feature = "in-process")]
     {
         let by_calls = StageRegistry::builtin()
             .lending_rings()
             .asking_by_placing_calls();
-        assert_eq!(over(&by_calls, canary, &other), by_canary, "the sum");
-        assert_eq!(lacks_in(&deeper, &by_calls), by_canary, "the sum");
+        assert_eq!(over(&by_calls, canary, &other), None, "the sum");
+        assert_eq!(lacks_in(&deeper, &by_calls), None, "the sum");
     }
     const PAIRS: &str = concat!(
         "a pair's side whose profile reads a hash ring by another rule than its other ",

@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from smg.launch_router import RouterArgs, parse_router_args
+from smg.launch_router import CustomHelpFormatter, RouterArgs, parse_router_args
 from smg.router import Router, backend_from_str, policy_from_str
 from smg.smg_rs import (
     BackendType,
@@ -969,7 +969,16 @@ class TestParseRouterArgs:
 
         defaults = parse_router_args([])
         assert defaults.worker_overload_shed is False
-        assert defaults.zmq_startup_timeout_secs == 3600
+        assert defaults.zmq_startup_timeout_secs is None
+        assert (
+            parse_router_args(["--zmq-startup-timeout-secs", "3600"]).zmq_startup_timeout_secs
+            == 3600
+        )
+        assert (
+            _prefixed(["--router-zmq-startup-timeout-secs", "3600"]).zmq_startup_timeout_secs
+            == 3600
+        )
+        assert _prefixed([]).zmq_startup_timeout_secs is None
         assert defaults.worker_stall_secs == 2
         assert defaults.worker_wedge_secs == 3
         assert defaults.worker_stale_secs == 15
@@ -982,6 +991,33 @@ class TestParseRouterArgs:
         assert defaults.selection_accounting_ttl_ms == 0
         assert defaults.balance_prefix_margin_tokens == 0
         assert defaults.balance_uncached_credit is False
+
+    @pytest.mark.parametrize("use_prefix", [False, True])
+    def test_zmq_startup_timeout_help_omits_none_default(self, use_prefix):
+        """CustomHelpFormatter must not append (default: None) after (default: 3600)."""
+        prefix = "--router-" if use_prefix else "--"
+        parser = argparse.ArgumentParser(
+            formatter_class=lambda prog: CustomHelpFormatter(prog, width=10_000)
+        )
+        RouterArgs.add_cli_args(parser, use_router_prefix=use_prefix)
+        help_text = parser.format_help()
+        match = re.search(
+            rf"^\s+{re.escape(prefix)}zmq-startup-timeout-secs\b.*?(?=\n\s+--|\Z)",
+            help_text,
+            re.MULTILINE | re.DOTALL,
+        )
+        assert match is not None
+        section = match.group(0)
+        assert "(default: 3600)" in section
+        assert "(default: None)" not in section
+
+        omitted = RouterArgs.from_cli_args(parser.parse_args([]), use_router_prefix=use_prefix)
+        assert omitted.zmq_startup_timeout_secs is None
+        explicit = RouterArgs.from_cli_args(
+            parser.parse_args([f"{prefix}zmq-startup-timeout-secs", "3600"]),
+            use_router_prefix=use_prefix,
+        )
+        assert explicit.zmq_startup_timeout_secs == 3600
 
     def test_removed_kv_index_flags_are_refused(self):
         """The deprecated --kv-index, --kv-indexer-ttl-secs and

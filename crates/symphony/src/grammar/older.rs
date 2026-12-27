@@ -29,11 +29,13 @@ fn older(grammar: Grammar, ends: &[String], tail: bool) -> Grammar {
         Grammar::Tag(tag) => Grammar::Tag(in_tag(tag)),
         Grammar::TriggeredTags {
             triggers,
+            excludes,
             tags,
             at_least_one,
             stop_after_first,
         } => Grammar::TriggeredTags {
             triggers,
+            excludes,
             tags: tags.into_iter().map(in_tag).collect(),
             at_least_one,
             stop_after_first,
@@ -606,6 +608,7 @@ mod tests {
     fn tokens_triggers_and_leaves_are_left_as_derived() {
         let grammar = Grammar::TriggeredTags {
             triggers: vec!["<t>".to_string()],
+            excludes: vec!["<x>".to_string()],
             tags: vec![tag(
                 "<t>",
                 Grammar::Sequence(vec![

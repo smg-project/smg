@@ -7,7 +7,7 @@ const HOLDS_LONG: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
     "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
     "admissions":{"batch":{
         "load_limits":{"single":[{"limit":4,"metrics":[{"name":"sent.requests"}]}]},
-        "scheduler":{"mode":"enforce","retry_after_s":{"min":3,"max":3},
+        "scheduler":{"retry_after_s":{"min":3,"max":3},
             "queues":[{"priority":0,"size":4,"timeout_ms":30000}]}}},
     "bindings":[{"match":{"model":"*"},"profile":"p","admission":"batch"}]}"#;
 
@@ -15,7 +15,7 @@ const HOLDS_ONE: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
     "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
     "admissions":{"batch":{
         "load_limits":{"single":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
-        "scheduler":{"mode":"enforce","retry_after_s":{"min":3,"max":3},
+        "scheduler":{"retry_after_s":{"min":3,"max":3},
             "queues":[{"priority":0,"size":4,"timeout_ms":30000}]}}},
     "bindings":[{"match":{"model":"*"},"profile":"p","admission":"batch"}]}"#;
 
@@ -115,9 +115,7 @@ async fn a_held_request_waits_for_a_worker_its_unproven_controller_was_not_told_
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -182,9 +180,7 @@ async fn a_held_http_request_whose_model_is_absent_once_proven_answers_503() {
     let mut first_ready = first.readiness();
     let (store1, holder1) = (first.store(), first.workers());
     let (stop1, stopped1) = oneshot::channel::<()>();
-    let served1 = first.serve(async {
-        let _ = stopped1.await;
-    });
+    let served1 = first.serve(controller_shutdown(stopped1));
 
     let gateway = async {
         assert_eq!(
@@ -235,9 +231,7 @@ async fn a_held_http_request_whose_model_is_absent_once_proven_answers_503() {
         let mut second_ready = second.readiness();
         let (store2, holder2) = (second.store(), second.workers());
         let (stop2, stopped2) = oneshot::channel::<()>();
-        let served2 = second.serve(async {
-            let _ = stopped2.await;
-        });
+        let served2 = second.serve(controller_shutdown(stopped2));
 
         let under_second = async {
             assert_eq!(
@@ -329,9 +323,7 @@ async fn a_held_streamed_http_request_whose_model_is_absent_once_proven_answers_
     let mut first_ready = first.readiness();
     let (store1, holder1) = (first.store(), first.workers());
     let (stop1, stopped1) = oneshot::channel::<()>();
-    let served1 = first.serve(async {
-        let _ = stopped1.await;
-    });
+    let served1 = first.serve(controller_shutdown(stopped1));
 
     let gateway = async {
         assert_eq!(
@@ -376,9 +368,7 @@ async fn a_held_streamed_http_request_whose_model_is_absent_once_proven_answers_
         let mut second_ready = second.readiness();
         let (store2, holder2) = (second.store(), second.workers());
         let (stop2, stopped2) = oneshot::channel::<()>();
-        let served2 = second.serve(async {
-            let _ = stopped2.await;
-        });
+        let served2 = second.serve(controller_shutdown(stopped2));
 
         let under_second = async {
             assert_eq!(
@@ -442,9 +432,7 @@ async fn a_request_queued_before_restart_answers_503_when_resumed_after_relist()
     let mut first_ready = first.readiness();
     let (store1, holder1) = (first.store(), first.workers());
     let (stop1, stopped1) = oneshot::channel::<()>();
-    let served1 = first.serve(async {
-        let _ = stopped1.await;
-    });
+    let served1 = first.serve(controller_shutdown(stopped1));
 
     let gateway = async {
         assert_eq!(
@@ -509,9 +497,7 @@ async fn a_request_queued_before_restart_answers_503_when_resumed_after_relist()
         let mut second_ready = second.readiness();
         let (store2, holder2) = (second.store(), second.workers());
         let (stop2, stopped2) = oneshot::channel::<()>();
-        let served2 = second.serve(async {
-            let _ = stopped2.await;
-        });
+        let served2 = second.serve(controller_shutdown(stopped2));
 
         let under_second = async {
             assert_eq!(
@@ -604,9 +590,7 @@ async fn a_relist_during_the_first_controller_ask_keeps_candidate_evidence() {
     let mut first_ready = first.readiness();
     let (store1, holder1) = (first.store(), first.workers());
     let (stop1, stopped1) = oneshot::channel::<()>();
-    let served1 = first.serve(async {
-        let _ = stopped1.await;
-    });
+    let served1 = first.serve(controller_shutdown(stopped1));
 
     let gateway = async {
         assert_eq!(
@@ -650,9 +634,7 @@ async fn a_relist_during_the_first_controller_ask_keeps_candidate_evidence() {
         let mut second_ready = second.readiness();
         let (store2, holder2) = (second.store(), second.workers());
         let (stop2, stopped2) = oneshot::channel::<()>();
-        let served2 = second.serve(async {
-            let _ = stopped2.await;
-        });
+        let served2 = second.serve(controller_shutdown(stopped2));
 
         let under_second = async {
             assert_eq!(
@@ -746,7 +728,7 @@ async fn a_relist_during_the_first_controller_ask_keeps_candidate_evidence() {
                     )
                     .expect_err("proven controller sheds absent model-b");
                 assert!(!hold.waits(), "proven controller answers with a shed, not a hold");
-                let failure = placement::miss_failure(miss.clone(), &[], MODEL_B, false);
+                let failure = placement::miss_failure(miss.clone(), &[], None, MODEL_B, false);
                 assert!(
                     matches!(failure, PlacementFailure::ShedUnder(_)),
                     "relist during first ask should shed 503, got {failure:?}"
@@ -756,7 +738,7 @@ async fn a_relist_during_the_first_controller_ask_keeps_candidate_evidence() {
                     .get_routing_snapshot(MODEL_A)
                     .pool(RoutingPool::HttpRegular)
                     .clone();
-                let non_empty = placement::miss_failure(miss, &rejoined, MODEL_B, false);
+                let non_empty = placement::miss_failure(miss, &rejoined, None, MODEL_B, false);
                 assert!(
                     matches!(non_empty, PlacementFailure::ShedUnder(_)),
                     "LostPoolShed must also classify as ShedUnder when candidates repopulate, got {non_empty:?}"
@@ -794,9 +776,7 @@ async fn an_unasked_hold_preserves_the_controller_wait_mark() {
     let mut first_ready = first.readiness();
     let (store1, holder1) = (first.store(), first.workers());
     let (stop1, stopped1) = oneshot::channel::<()>();
-    let served1 = first.serve(async {
-        let _ = stopped1.await;
-    });
+    let served1 = first.serve(controller_shutdown(stopped1));
 
     let gateway = async {
         assert_eq!(
@@ -840,9 +820,7 @@ async fn an_unasked_hold_preserves_the_controller_wait_mark() {
         let mut second_ready = second.readiness();
         let (store2, holder2) = (second.store(), second.workers());
         let (stop2, stopped2) = oneshot::channel::<()>();
-        let served2 = second.serve(async {
-            let _ = stopped2.await;
-        });
+        let served2 = second.serve(controller_shutdown(stopped2));
 
         let under_second = async {
             assert_eq!(
@@ -976,7 +954,7 @@ async fn an_unasked_hold_preserves_the_controller_wait_mark() {
                     placement::SingleMiss::UNSAID,
                     "proven controller must answer with a shed, not a hold"
                 );
-                let failure = placement::miss_failure(miss, &[], MODEL_B, false);
+                let failure = placement::miss_failure(miss, &[], None, MODEL_B, false);
                 assert!(
                     matches!(failure, PlacementFailure::ShedUnder(_)),
                     "unasked hold must not clear controller wait mark, got {failure:?}"
@@ -1021,9 +999,7 @@ async fn a_scoped_http_request_held_across_restart_keeps_inference_pool_unavaila
     let mut first_ready = first.readiness();
     let (store1, holder1) = (first.store(), first.workers());
     let (stop1, stopped1) = oneshot::channel::<()>();
-    let served1 = first.serve(async {
-        let _ = stopped1.await;
-    });
+    let served1 = first.serve(controller_shutdown(stopped1));
 
     let gateway = async {
         assert_eq!(
@@ -1089,9 +1065,7 @@ async fn a_scoped_http_request_held_across_restart_keeps_inference_pool_unavaila
         let mut second_ready = second.readiness();
         let (store2, holder2) = (second.store(), second.workers());
         let (stop2, stopped2) = oneshot::channel::<()>();
-        let served2 = second.serve(async {
-            let _ = stopped2.await;
-        });
+        let served2 = second.serve(controller_shutdown(stopped2));
 
         let under_second = async {
             assert_eq!(
@@ -1297,6 +1271,13 @@ pub(crate) mod scripted {
             &self,
             _request: Request<proto::DeregisterWorkerRequest>,
         ) -> Result<Response<proto::WorkerEvent>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
+        async fn flush_worker_cache(
+            &self,
+            _request: Request<proto::FlushWorkerCacheRequest>,
+        ) -> Result<Response<proto::FlushWorkerCacheResponse>, Status> {
             Err(Status::unimplemented(""))
         }
 
@@ -1576,7 +1557,7 @@ const HOLDS_PD_ONE: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
     "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
     "admissions":{"batch":{
         "load_limits":{"prefill":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
-        "scheduler":{"mode":"enforce","retry_after_s":{"min":3,"max":3},
+        "scheduler":{"retry_after_s":{"min":3,"max":3},
             "queues":[{"priority":0,"size":4,"timeout_ms":30000}]}}},
     "bindings":[{"match":{"model":"*"},"plan":"pd-pair",
         "profile":{"prefill":"p","decode":"p"},"admission":"batch"}]}"#;
@@ -1932,7 +1913,7 @@ async fn credit_exhaustion_on_same_session_keeps_explicit_removal_404() {
             )
             .expect_err("same-session NoEndpoints sheds");
         assert!(!hold.waits(), "final refusal leaves no wait");
-        let failure = placement::miss_failure(miss, &[], MODEL_B, false);
+        let failure = placement::miss_failure(miss, &[], None, MODEL_B, false);
         assert!(
             matches!(failure, PlacementFailure::NoCandidates),
             "NoCredit on same session must keep explicit removal 404, got {failure:?}"
@@ -2065,7 +2046,7 @@ async fn single_queued_reask_shed(removal: RemovalPoint, reconnect: bool) -> Pla
             )
             .expect_err("same-session shed");
         assert!(!hold.waits(), "single refusal leaves no wait");
-        placement::miss_failure(miss, &[], MODEL_B, false)
+        placement::miss_failure(miss, &[], None, MODEL_B, false)
     })
     .await
 }

@@ -1355,3 +1355,695 @@ fn a_release_that_takes_its_claim_back_gives_its_keys_room_back_under_no_ttl() {
         }
     }
 }
+
+#[test]
+fn an_unhealthy_pin_is_not_followed_without_a_healthy_filter() {
+    struct Rows<'a>(&'a [Candidate]);
+    impl PoolRows for Rows<'_> {
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+        fn read(&self, place: u32) -> Option<Candidate> {
+            self.0.get(place as usize).copied()
+        }
+        fn place_of(&self, id: WorkerId) -> Option<u32> {
+            self.0.iter().position(|r| r.id == id).map(|at| at as u32)
+        }
+        fn generation(&self) -> u64 {
+            1
+        }
+    }
+    let rr = || Profile {
+        name: "rr".into(),
+        filters: Vec::new(),
+        scorers: Vec::new(),
+        picker: Box::new(RoundRobin::new()),
+    };
+    for (recovery, returns_to_a) in [(Recovery::Original, true), (Recovery::Latest, false)] {
+        let rule = SessionRule {
+            recovery,
+            ..SESSIONS
+        };
+        let engine = session_engine_of(rr(), rule);
+        let mut pool = [candidate(0, 0), candidate(1, 0), candidate(2, 0)];
+        let first = place_keyed(&engine, &pool, 7, 10);
+        assert_eq!(first.position, 0, "first request pins key to worker a");
+        // Advance round-robin back to 0 so placement also tests skipping a.
+        for turn in 0..2 {
+            let unkeyed = RequestFacts {
+                model: "m",
+                now_micros: 11 + turn,
+                ..RequestFacts::default()
+            };
+            let _ = engine.decide(
+                &unkeyed,
+                &PoolFacts::default(),
+                &pool,
+                &Constraints::default(),
+                &mut Scratch::new(),
+            );
+        }
+        pool[0].health.healthy = false;
+        let keyed_req = RequestFacts {
+            model: "m",
+            session_key: Identity::hashed(7),
+            now_micros: 20,
+            ..RequestFacts::default()
+        };
+        assert!(
+            engine
+                .decide_keyed(&keyed_req, &Rows(&pool), &Constraints::default())
+                .is_none(),
+            "keyed path must not follow unhealthy pin ({recovery:?})"
+        );
+        let next = decide_keyed(&engine, &pool, 7, 20);
+        let picked = next.pick().expect("a live worker pick");
+        assert_ne!(
+            picked.targets.first().map(|t| t.position),
+            Some(0),
+            "pin on unhealthy worker a must not be followed"
+        );
+        assert!(
+            picked.targets.iter().all(|t| t.position != 0),
+            "unhealthy worker a must not appear in targets ({recovery:?})"
+        );
+        let moved = place_keyed(&engine, &pool, 7, 21);
+        assert_ne!(moved.position, 0, "moved to a live worker ({recovery:?})");
+        for step in 0..3 {
+            let again = place_keyed(&engine, &pool, 7, 22 + step);
+            assert_eq!(
+                again.position, moved.position,
+                "stays on new pin while a is down"
+            );
+        }
+        pool[0].health.healthy = true;
+        let back = place_keyed(&engine, &pool, 7, 30);
+        assert_eq!(back.position == 0, returns_to_a, "recovery ({recovery:?})");
+    }
+    // Open breaker, stalled, draining, and host mask each refuse the pin like `healthy`.
+    type Mark = (&'static str, fn(&mut Candidate), &'static [u32]);
+    let cases: [Mark; 4] = [
+        ("breaker_open", |c| c.health.breaker_open = true, &[]),
+        ("stalled", |c| c.health.stalled = true, &[]),
+        ("draining", |c| c.health.draining = true, &[]),
+        ("masked", |_| {}, &[0]),
+    ];
+    for (name, mark, masked) in cases {
+        let engine = session_engine_of(rr(), SESSIONS);
+        let mut pool = [candidate(0, 0), candidate(1, 0), candidate(2, 0)];
+        assert_eq!(place_keyed(&engine, &pool, 7, 10).position, 0);
+        mark(&mut pool[0]);
+        let cx = Constraints {
+            stalled: masked,
+            ..Constraints::default()
+        };
+        let req = RequestFacts {
+            model: "m",
+            session_key: Identity::hashed(7),
+            now_micros: 20,
+            ..RequestFacts::default()
+        };
+        assert!(
+            engine.decide_keyed(&req, &Rows(&pool), &cx).is_none(),
+            "{name}: keyed path refuses pin"
+        );
+        let decision = engine.decide(&req, &PoolFacts::default(), &pool, &cx, &mut Scratch::new());
+        let pick = decision.pick().expect("a live worker");
+        assert_ne!(
+            pick.targets.first().map(|t| t.position),
+            Some(0),
+            "{name}: full path refuses pin"
+        );
+    }
+}
+
+#[test]
+fn reading_a_dead_pin_on_unkept_pass_without_a_healthy_filter_does_not_renew_idle_time() {
+    let profile = Profile {
+        name: "rr".into(),
+        filters: Vec::new(),
+        scorers: Vec::new(),
+        picker: Box::new(RoundRobin::new()),
+    };
+    let rule = SessionRule {
+        ttl_micros: Some(60_000_000),
+        sweep_micros: 10_000_000,
+        ..SESSIONS
+    };
+    let engine = session_engine_of(profile, rule);
+    let mut pool = [candidate(0, 0), candidate(1, 0), candidate(2, 0)];
+    let first = place_keyed(&engine, &pool, 7, 1_000);
+    assert_eq!(first.position, 0);
+    let before = engine.sessions().held(session(7)).expect("a pin");
+    for row in &mut pool {
+        row.health.healthy = false;
+    }
+    let decision = decide_keyed(&engine, &pool, 7, 30_000_000);
+    let after = engine.sessions().held(session(7)).expect("a pin");
+    assert_eq!(after, before, "reading a dead pin must not renew idle time");
+    assert!(
+        matches!(
+            decision,
+            Decision::Shed(ref s) if s.reason == ShedReason::NoEndpoints && s.emptied_by == "healthy"
+        ),
+        "expected NoEndpoints shed from healthy, got {decision:?}"
+    );
+}
+
+#[test]
+fn a_dead_pin_on_the_kept_branch_refuses_the_dead_worker_and_matches_healthy_filter_order() {
+    let profile = || Profile {
+        name: "rr".into(),
+        filters: Vec::new(),
+        scorers: Vec::new(),
+        picker: Box::new(RoundRobin::new()),
+    };
+    let rule = SessionRule {
+        ttl_micros: Some(60_000_000),
+        sweep_micros: 10_000_000,
+        ..SESSIONS
+    };
+    let mut engine = session_engine_of(profile(), rule);
+    engine.places_by_key(0);
+    let mut pool = [candidate(0, 0), candidate(1, 0), candidate(2, 0)];
+    let first = place_keyed(&engine, &pool, 7, 1_000);
+    assert_eq!(first.position, 0);
+    pool[0].health.healthy = false;
+    let facts = RequestFacts {
+        model: "m",
+        session_key: Identity::hashed(7),
+        now_micros: 20_000,
+        session_counted: true,
+        ..RequestFacts::default()
+    };
+    let moved = engine.decide(
+        &facts,
+        &PoolFacts::default(),
+        &pool,
+        &Constraints::default(),
+        &mut Scratch::new(),
+    );
+    let pick = moved.pick().expect("kept branch moves off dead worker a");
+    assert_ne!(pick.targets.first().map(|t| t.position), Some(0));
+    // When every worker is unhealthy, kept matches `filter: [healthy]` (lookup before lifted shed).
+    let mut engine = session_engine_of(profile(), rule);
+    engine.places_by_key(0);
+    let mut pool = [candidate(0, 0), candidate(1, 0), candidate(2, 0)];
+    assert_eq!(place_keyed(&engine, &pool, 7, 1_000).position, 0);
+    let before = engine.sessions().held(session(7)).expect("a pin");
+    for row in &mut pool {
+        row.health.healthy = false;
+    }
+    let later = RequestFacts {
+        now_micros: 30_000_000,
+        ..facts
+    };
+    let decision = engine.decide(
+        &later,
+        &PoolFacts::default(),
+        &pool,
+        &Constraints::default(),
+        &mut Scratch::new(),
+    );
+    assert!(
+        matches!(
+            decision,
+            Decision::Shed(ref s) if s.reason == ShedReason::NoEndpoints && s.emptied_by == "healthy"
+        ),
+        "expected NoEndpoints shed from healthy, got {decision:?}"
+    );
+    let after = engine.sessions().held(session(7)).expect("a pin");
+    assert_eq!(after.0, before.0, "dead pin does not move");
+    assert_ne!(
+        after.1, before.1,
+        "kept branch keeps main lookup-before-lifted order"
+    );
+}
+
+#[test]
+fn staged_pass_without_healthy_filter_fuses_health_into_first_row_wise_filter() {
+    #[derive(Debug)]
+    struct SeesHealthy {
+        seen: Arc<Mutex<Vec<u32>>>,
+        soft: bool,
+    }
+    impl Filter for SeesHealthy {
+        fn name(&self) -> &'static str {
+            "sees-healthy"
+        }
+        fn row_wise(&self) -> bool {
+            true
+        }
+        fn soft(&self) -> bool {
+            self.soft
+        }
+        fn keep(&self, _: &RequestFacts<'_>, c: &Candidate, _: &Constraints<'_>) -> bool {
+            self.seen.lock().unwrap().push(c.position);
+            c.in_flight < 5
+        }
+        fn retain(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &Constraints<'_>,
+            _: &mut Vec<u32>,
+        ) {
+            panic!("fused path must not call bulk retain");
+        }
+    }
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let profile = Profile {
+        name: "unfolded-soft".into(),
+        filters: vec![Box::new(SeesHealthy {
+            seen: Arc::clone(&seen),
+            soft: true,
+        })],
+        scorers: Vec::new(),
+        picker: Box::new(RoundRobin::new()),
+    };
+    let engine = session_engine_of(profile, SESSIONS);
+    let mut pool = [candidate(0, 0), candidate(1, 0), candidate(2, 9)];
+    let pinned = place_keyed(&engine, &pool, 7, 10).position;
+    let live = 1 - pinned;
+    pool[pinned as usize].health.healthy = false;
+    seen.lock().unwrap().clear();
+    let next = decide_keyed(&engine, &pool, 7, 20);
+    let pick = next.pick().expect("a live worker");
+    assert_eq!(pick.targets.first().map(|t| t.position), Some(live));
+    assert_eq!(*seen.lock().unwrap(), vec![live, 2]);
+    // Soft-filter fallback restores both healthy rows when every healthy row fails the soft filter.
+    pool[live as usize].in_flight = 9;
+    seen.lock().unwrap().clear();
+    let stepped = decide_keyed(&engine, &pool, 8, 25);
+    let pick = stepped.pick().expect("soft fallback keeps healthy rows");
+    let mut kept: Vec<u32> = pick.targets.iter().map(|t| t.position).collect();
+    kept.sort_unstable();
+    assert_eq!(kept, vec![live, 2]);
+    assert_eq!(*seen.lock().unwrap(), vec![live, 2]);
+    // All unhealthy sheds `healthy` without calling the fused filter.
+    for row in &mut pool {
+        row.health.healthy = false;
+    }
+    seen.lock().unwrap().clear();
+    let shed = decide_keyed(&engine, &pool, 9, 30);
+    assert!(matches!(
+        shed,
+        Decision::Shed(ref s) if s.reason == ShedReason::NoEndpoints && s.emptied_by == "healthy"
+    ));
+    assert!(seen.lock().unwrap().is_empty());
+    // Hard row-wise filter fusion attributes empties to the hard filter when healthy rows exist.
+    let hard_seen = Arc::new(Mutex::new(Vec::new()));
+    let hard_profile = Profile {
+        name: "unfolded-hard".into(),
+        filters: vec![Box::new(SeesHealthy {
+            seen: Arc::clone(&hard_seen),
+            soft: false,
+        })],
+        scorers: Vec::new(),
+        picker: Box::new(RoundRobin::new()),
+    };
+    let hard_engine = session_engine_of(hard_profile, SESSIONS);
+    let mut pool = [candidate(0, 0), candidate(1, 9)];
+    pool[0].health.healthy = false;
+    let hard_shed = decide_keyed(&hard_engine, &pool, 10, 40);
+    assert!(matches!(
+        hard_shed,
+        Decision::Shed(ref s) if s.emptied_by == "sees-healthy"
+    ));
+    assert_eq!(*hard_seen.lock().unwrap(), vec![1]);
+}
+
+#[test]
+fn indexed_not_tried_followed_by_has_room_rule_fuses_health_with_exclusion_index() {
+    use crate::{
+        engine::id_set::id_set_fill_count,
+        stages::{
+            cost_terms::CostTerm,
+            filters::{HasRoomRule, NotTried},
+        },
+    };
+    let room = HasRoomRule::new(&[(CostTerm::InFlight, 1.0)], 0.0, 0.0, 5.0, 0.0, None);
+    let profile = Profile {
+        name: "not-tried-room".into(),
+        filters: vec![Box::new(NotTried), Box::new(room)],
+        scorers: Vec::new(),
+        picker: Box::new(RoundRobin::new()),
+    };
+    let engine = session_engine_of(profile, SESSIONS);
+    let mut pool: Vec<Candidate> = (0..10).map(|i| candidate(i, 0)).collect();
+    pool[0].health.healthy = false;
+    let tried: Vec<WorkerId> = (1..=5).map(|i| pool[i].id).collect();
+    let facts = RequestFacts {
+        model: "m",
+        session_key: Identity::hashed(21),
+        now_micros: 100,
+        tried: &tried,
+        ..RequestFacts::default()
+    };
+    let fills_before = id_set_fill_count();
+    let standalone_before = standalone_healthy_retains();
+    let decision = engine.decide(
+        &facts,
+        &PoolFacts::default(),
+        &pool,
+        &Constraints::default(),
+        &mut Scratch::new(),
+    );
+    assert_eq!(
+        standalone_healthy_retains(),
+        standalone_before,
+        "indexed NotTried must fuse health without invoking standalone health pass"
+    );
+    assert_eq!(
+        id_set_fill_count(),
+        fills_before + 1,
+        "indexed NotTried must prepare the exclusion set exactly once inside fused health pass"
+    );
+    let pick = decision.pick().expect("healthy untried workers stand");
+    assert!(pick.targets.iter().all(|t| t.position >= 6));
+    // Soft fallback when all healthy rows are tried restores only healthy rows, never dead 0.
+    let all_healthy: Vec<WorkerId> = (1..10).map(|i| pool[i].id).collect();
+    let facts_all = RequestFacts {
+        tried: &all_healthy,
+        session_key: Identity::hashed(22),
+        ..facts
+    };
+    let stepped = engine.decide(
+        &facts_all,
+        &PoolFacts::default(),
+        &pool,
+        &Constraints::default(),
+        &mut Scratch::new(),
+    );
+    let pick = stepped.pick().expect("soft fallback restores healthy rows");
+    assert!(pick.targets.iter().all(|t| t.position != 0));
+    // Host exclusions with empty `tried` must not skip leading `NotTried`.
+    let facts_excl = RequestFacts {
+        tried: &[],
+        session_key: Identity::hashed(23),
+        ..facts
+    };
+    let cx_excl = Constraints {
+        excluded: &tried,
+        ..Constraints::default()
+    };
+    let fills_before_excl = id_set_fill_count();
+    let excluded_only = engine.decide(
+        &facts_excl,
+        &PoolFacts::default(),
+        &pool,
+        &cx_excl,
+        &mut Scratch::new(),
+    );
+    assert_eq!(standalone_healthy_retains(), standalone_before);
+    assert_eq!(id_set_fill_count(), fills_before_excl + 1);
+    let pick = excluded_only
+        .pick()
+        .expect("healthy non-excluded workers stand");
+    assert!(pick.targets.iter().all(|t| t.position >= 6));
+    for row in &mut pool {
+        row.health.healthy = false;
+    }
+    let fills_before_dead = id_set_fill_count();
+    let shed = engine.decide(
+        &facts,
+        &PoolFacts::default(),
+        &pool,
+        &Constraints::default(),
+        &mut Scratch::new(),
+    );
+    assert_eq!(
+        standalone_healthy_retains(),
+        standalone_before,
+        "all-unhealthy indexed NotTried must stay on fused pass"
+    );
+    assert_eq!(
+        id_set_fill_count(),
+        fills_before_dead,
+        "all-unhealthy pool must not fill exclusion index"
+    );
+    assert!(matches!(
+        shed,
+        Decision::Shed(ref s) if s.reason == ShedReason::NoEndpoints && s.emptied_by == "healthy"
+    ));
+}
+
+#[test]
+fn empty_not_tried_ahead_of_row_wise_soft_filter_skips_no_op_and_fuses_health_with_next_stage() {
+    use crate::stages::filters::NotTried;
+    #[derive(Debug)]
+    struct Probe(Arc<Mutex<Vec<u32>>>);
+    impl Filter for Probe {
+        fn name(&self) -> &'static str {
+            "probe"
+        }
+        fn row_wise(&self) -> bool {
+            true
+        }
+        fn soft(&self) -> bool {
+            true
+        }
+        fn keep(&self, _: &RequestFacts<'_>, c: &Candidate, _: &Constraints<'_>) -> bool {
+            self.0.lock().unwrap().push(c.position);
+            c.in_flight < 5
+        }
+        fn retain(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &Constraints<'_>,
+            _: &mut Vec<u32>,
+        ) {
+            panic!("empty leading NotTried must skip no-op so health fuses with next soft filter");
+        }
+    }
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let profile = Profile {
+        name: "not-tried-probe".into(),
+        filters: vec![Box::new(NotTried), Box::new(Probe(Arc::clone(&seen)))],
+        scorers: Vec::new(),
+        picker: Box::new(RoundRobin::new()),
+    };
+    let engine = session_engine_of(profile, SESSIONS);
+    let mut pool = [candidate(0, 0), candidate(1, 0), candidate(2, 9)];
+    pool[0].health.healthy = false;
+    let standalone_before = standalone_healthy_retains();
+    let decision = decide_keyed(&engine, &pool, 31, 100);
+    assert_eq!(standalone_healthy_retains(), standalone_before);
+    let pick = decision.pick().expect("healthy worker with room stands");
+    assert_eq!(pick.targets.first().map(|t| t.position), Some(1));
+    assert_eq!(*seen.lock().unwrap(), vec![1, 2]);
+}
+
+#[test]
+fn has_room_rule_with_sent_credit_and_no_healthy_filter_skips_unhealthy_pins_and_preserves_soft_fallback(
+) {
+    use crate::{
+        stages::{cost_terms::CostTerm, filters::HasRoomRule},
+        tracking::dispatch_credit::{DispatchCredit, SentSettings},
+    };
+    let credit = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let room = HasRoomRule::new(
+        &[(CostTerm::SentRequests, 1.0)],
+        0.0,
+        0.0,
+        0.5,
+        0.0,
+        Some(Arc::clone(&credit)),
+    );
+    let profile = Profile {
+        name: "room-sent".into(),
+        filters: vec![Box::new(room)],
+        scorers: Vec::new(),
+        picker: Box::new(RoundRobin::new()),
+    };
+    let engine = session_engine_of(profile, SESSIONS);
+    let mut pool = [candidate(0, 0), candidate(1, 0), candidate(2, 0)];
+    let pinned = place_keyed(&engine, &pool, 7, 100).position;
+    let others: Vec<u32> = (0..3).filter(|&p| p != pinned).collect();
+    let (busy, free) = (others[0], others[1]);
+    pool[pinned as usize].health.healthy = false;
+    let record_send = |pos: u32| {
+        let lease = Lease {
+            issued_micros: 150,
+            ..Lease::default()
+        };
+        let target = Target {
+            position: pos,
+            id: pool[pos as usize].id,
+            dp_rank: 0,
+            pair: None,
+        };
+        credit.dispatched(&lease, &target, Side::Single, 0, || true);
+    };
+    record_send(busy);
+    let moved = decide_keyed(&engine, &pool, 7, 200);
+    let pick = moved.pick().expect("live worker with room is picked");
+    assert_eq!(pick.targets.first().map(|t| t.position), Some(free));
+    // Once every healthy worker has a send, soft fallback keeps both healthy workers and skips dead.
+    record_send(free);
+    let stepped = decide_keyed(&engine, &pool, 8, 250);
+    let pick = stepped.pick().expect("soft fallback restores healthy rows");
+    let mut kept: Vec<u32> = pick.targets.iter().map(|t| t.position).collect();
+    kept.sort_unstable();
+    assert_eq!(kept, others);
+    for row in &mut pool {
+        row.health.healthy = false;
+    }
+    let shed = decide_keyed(&engine, &pool, 9, 300);
+    assert!(matches!(
+        shed,
+        Decision::Shed(ref s) if s.reason == ShedReason::NoEndpoints && s.emptied_by == "healthy"
+    ));
+}
+
+#[test]
+fn has_room_forms_without_healthy_match_declared_healthy_filter() {
+    use crate::{
+        document::spec::{PolicySpec, API_VERSION},
+        engine::view::LoadRow,
+        load::{SignalCell, SignalCells},
+    };
+    const NOW: u64 = 10_000_000;
+    let build = |top_extra: &str, filters: &str| -> Engine {
+        let yaml = format!(
+            "apiVersion: {API_VERSION}
+view:
+  headers: [x-session-id]
+  routing_key:
+    sources:
+      - header: x-session-id
+{top_extra}
+profiles:
+  p:
+    filter: [{filters}]
+    score: [least-requests]
+    pick: best
+sessions:
+  sticky: {{}}
+bindings:
+  - match: {{ model: \"*\" }}
+    profile: p
+    sessions: sticky
+"
+        );
+        let spec: PolicySpec = serde_yaml::from_str(&yaml).expect("valid policy spec");
+        spec.validate().expect("validated engine")
+    };
+    let targets = |engine: &Engine, facts: &RequestFacts<'_>, rows: &[Candidate]| -> Vec<u32> {
+        let pool = PoolFacts {
+            pool_size: rows.len() as u32,
+            ..PoolFacts::default()
+        };
+        match engine.decide(
+            facts,
+            &pool,
+            rows,
+            &Constraints::default(),
+            &mut Scratch::new(),
+        ) {
+            Decision::Pick(pick) => pick.targets.iter().map(|t| t.position).collect(),
+            Decision::Shed(_) | Decision::Queue(_) => Vec::new(),
+        }
+    };
+    let set_report = |row: &mut Candidate, queued: u32| {
+        row.load = Some(LoadRow {
+            queued,
+            ..LoadRow::default()
+        });
+    };
+    // 1. Plain HasRoomRule.
+    let plain_rule = "{has-room: {used: {load.queued: 1}, capacity_per_worker: 5}}";
+    let with_h = build("", &format!("healthy, {plain_rule}"));
+    let no_h = build("", plain_rule);
+    let mut rows = [candidate(0, 0), candidate(1, 0), candidate(2, 0)];
+    rows[0].health.healthy = false;
+    set_report(&mut rows[0], 0);
+    set_report(&mut rows[1], 8);
+    set_report(&mut rows[2], 1);
+    let facts = RequestFacts {
+        model: "m",
+        session_key: Identity::hashed(51),
+        now_micros: NOW,
+        ..RequestFacts::default()
+    };
+    let standalone_before = standalone_healthy_retains();
+    assert_eq!(targets(&no_h, &facts, &rows), vec![2]);
+    assert_eq!(
+        targets(&no_h, &facts, &rows),
+        targets(&with_h, &facts, &rows)
+    );
+    // Soft fallback when both healthy rows fail room restores only healthy rows [1, 2], never dead 0.
+    set_report(&mut rows[2], 8);
+    let fallback_facts = RequestFacts {
+        session_key: Identity::hashed(52),
+        ..facts
+    };
+    let got = targets(&no_h, &fallback_facts, &rows);
+    assert_eq!(got, targets(&with_h, &fallback_facts, &rows));
+    assert_eq!(got.len(), 2);
+    assert!(!got.contains(&0));
+    // 2. HasRoomSignals (signal term + signal capacity).
+    let signals = "signals:\n  kv_used: { unit: tokens }\n  kv_cap: { unit: tokens }";
+    let sig_rule =
+        "{has-room: {used: {signal.kv_used: 1, load.queued: 1}, capacity_per_worker: signal.kv_cap, headroom: 0.25}}";
+    let with_h = build(signals, &format!("healthy, {sig_rule}"));
+    let no_h = build(signals, sig_rule);
+    set_report(&mut rows[0], 0);
+    set_report(&mut rows[1], 0);
+    set_report(&mut rows[2], 0);
+    let fresh = |v| SignalCell::of(v, NOW);
+    // Alphabetical signal columns: 0 = kv_cap, 1 = kv_used.
+    // Row 0 dead (plenty of room), row 1 over bound (900 > 750), row 2 within bound (400 <= 750).
+    let cells = SignalCells::new(
+        vec![
+            fresh(1000.0),
+            fresh(100.0),
+            fresh(1000.0),
+            fresh(900.0),
+            fresh(1000.0),
+            fresh(400.0),
+        ],
+        2,
+    );
+    let sig_facts = RequestFacts {
+        signal_cells: Some(&cells),
+        session_key: Identity::hashed(53),
+        ..facts
+    };
+    assert_eq!(targets(&no_h, &sig_facts, &rows), vec![2]);
+    assert_eq!(
+        targets(&no_h, &sig_facts, &rows),
+        targets(&with_h, &sig_facts, &rows)
+    );
+    // All-unhealthy parity on HasRoomSignals: both profiles must shed NoEndpoints/healthy.
+    for row in &mut rows {
+        row.health.healthy = false;
+    }
+    let pool_facts = PoolFacts {
+        pool_size: rows.len() as u32,
+        ..PoolFacts::default()
+    };
+    for (label, engine) in [("without healthy", &no_h), ("with healthy", &with_h)] {
+        let decision = engine.decide(
+            &sig_facts,
+            &pool_facts,
+            &rows,
+            &Constraints::default(),
+            &mut Scratch::new(),
+        );
+        assert!(
+            matches!(
+                decision,
+                Decision::Shed(ref s)
+                    if s.reason == ShedReason::NoEndpoints && s.emptied_by == "healthy"
+            ),
+            "{label}: expected NoEndpoints/healthy, got {decision:?}"
+        );
+    }
+    assert_eq!(
+        standalone_healthy_retains(),
+        standalone_before,
+        "has-room forms must fuse health without invoking standalone health pass"
+    );
+}

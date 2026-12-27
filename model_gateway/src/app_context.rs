@@ -1236,8 +1236,8 @@ impl AppContextBuilder {
         };
         {
             use smg_grand_central::{
-                service::worker_follower::WorkerFollowerSettings, store::MemoryStore,
-                worker_host::Objects,
+                document::OverloadSwitch, service::worker_follower::WorkerFollowerSettings,
+                store::MemoryStore, worker_host::Objects,
             };
 
             let unset = |field: &str| format!("{field} must be set before the worker follower");
@@ -1274,6 +1274,11 @@ impl AppContextBuilder {
             let engine = policies.engine().ok_or(
                 "Grand Central must be started before the reader of its controller's specs",
             )?;
+            objects.state_overload_switch(
+                &store,
+                engine.spec().overload_switch() != OverloadSwitch::Off,
+                &|| false,
+            );
             let peer = WorkerFollowerSettings::of(address.clone(), tls, name).with_engine(engine);
             let followed_windows =
                 pd_admission::FollowedDecodeWindows::new(registry, config.disable_pd_admission);
@@ -1404,6 +1409,10 @@ impl AppContextBuilder {
         let orchestrator = McpOrchestrator::new(config)
             .await
             .map_err(|e| format!("Failed to initialize MCP orchestrator: {e}"))?;
+        if let Some(mcp_config) = router_config.mcp_config.as_ref() {
+            orchestrator
+                .note_configured_static_servers(mcp_config.servers.iter().map(|s| s.name.clone()));
+        }
 
         mcp_orchestrator_lock
             .set(Arc::new(orchestrator))

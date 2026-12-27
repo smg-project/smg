@@ -59,11 +59,16 @@ impl Paid {
             .turned
             .unwrap_or(now)
             .saturating_duration_since(self.issued);
+        let charged = self.filed_under != super::UNCHARGED;
         Carried {
             seed,
             waited,
             held_tokens: self.held_tokens,
-            under: Some(self.under),
+            under: Some(if charged {
+                self.under
+            } else {
+                super::UNCHARGED
+            }),
         }
     }
 
@@ -242,10 +247,16 @@ impl ChargedHere {
         None
     }
 
-    pub(super) fn turned_charged(&self, id: u64, model: &str, pools: u8) -> Option<(u64, u32)> {
+    pub(super) fn turned_charged(
+        &self,
+        id: u64,
+        model: &str,
+        pools: u8,
+    ) -> Option<(u64, u32, bool)> {
         let p = self.0.get(&id)?;
+        let charged = p.filed_under != super::UNCHARGED;
         (p.turned.is_some() && p.is_of(GatewayId::LOCAL, "", model, pools))
-            .then_some((p.under, p.cached))
+            .then_some((p.under, p.cached, charged))
     }
 
     pub(super) fn take_cached(&mut self, id: u64) -> Option<u32> {

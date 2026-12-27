@@ -556,6 +556,10 @@ impl BoundPlugin for PluginBinding {
         self.plugin.observes()
     }
 
+    fn plugin_id(&self) -> usize {
+        Arc::as_ptr(&self.plugin) as usize
+    }
+
     /// Only the first scorer or picker adapter made from any bound set of the binder forwards the
     /// lifecycle, so an event reaches the plugin once at most (see [`Binder`]).
     fn take_observer(&self) -> bool {

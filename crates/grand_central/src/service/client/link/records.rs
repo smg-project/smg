@@ -3,11 +3,17 @@ use std::{
     collections::VecDeque,
     hash::{Hash, Hasher},
     mem,
-    sync::Arc,
+    sync::{
+        atomic::{
+            AtomicU8,
+            Ordering::{AcqRel, Acquire},
+        },
+        Arc,
+    },
     time::Duration,
 };
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use tokio::time::Instant;
 
 use super::{ID_KEPT, KEYS_LEFT, PIN_GENERATION, UNANSWERED};
@@ -174,23 +180,170 @@ pub(super) struct Held {
 }
 
 #[derive(Clone, Debug)]
+pub(super) struct DecodeGate(Arc<AtomicU8>);
+
+impl DecodeGate {
+    const OPEN: u8 = 0;
+    const ACCEPTED: u8 = 1;
+    const CALLER_CANCELLED: u8 = 2;
+    const SESSION_CLOSED: u8 = 3;
+
+    fn new() -> Self {
+        Self(Arc::new(AtomicU8::new(Self::OPEN)))
+    }
+
+    pub(super) fn accept(&self) -> bool {
+        self.0
+            .compare_exchange(Self::OPEN, Self::ACCEPTED, AcqRel, Acquire)
+            .is_ok()
+    }
+
+    pub(super) fn cancel_by_caller(&self) -> bool {
+        self.0
+            .compare_exchange(Self::OPEN, Self::CALLER_CANCELLED, AcqRel, Acquire)
+            .is_ok()
+    }
+
+    fn cancel_by_session(&self) -> Result<(), u8> {
+        self.0
+            .compare_exchange(Self::OPEN, Self::SESSION_CLOSED, AcqRel, Acquire)
+            .map(|_| ())
+    }
+
+    fn state(&self) -> u8 {
+        self.0.load(Acquire)
+    }
+
+    pub(super) fn is_open(&self) -> bool {
+        self.state() == Self::OPEN
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ProvisionalDecode {
+    call: u64,
+    session: u64,
+    previous: Option<Held>,
+    gate: DecodeGate,
+}
+
+#[derive(Clone, Debug)]
 pub(super) struct Decode {
     pub(super) side: Held,
     named: Option<[(u64, u32); MAX_TARGETS]>,
+    provisional: Option<Box<ProvisionalDecode>>,
 }
 
 impl Decode {
     #[inline]
     pub(super) fn of(side: Held) -> Self {
         let named = side.named();
-        Self { side, named }
+        Self {
+            side,
+            named,
+            provisional: None,
+        }
     }
 
     #[inline]
-    pub(super) fn called(&mut self, called: Held) {
-        if self.side.still_chosen() {
-            self.side.replaced_by(called);
+    pub(super) fn called(&mut self, called: Held, call: u64, session: u64) -> Option<DecodeGate> {
+        if !self.side.still_chosen() {
+            return None;
         }
+        let gate = DecodeGate::new();
+        let previous = Some(self.side.replaced_by(called));
+        self.provisional = Some(Box::new(ProvisionalDecode {
+            call,
+            session,
+            previous,
+            gate: gate.clone(),
+        }));
+        Some(gate)
+    }
+
+    fn restore_previous(&mut self, prev: Held, prefill: bool) -> Held {
+        let replaced = self.side.replaced_by(prev);
+        if !prefill {
+            self.side.dated_anew();
+        }
+        replaced
+    }
+
+    pub(super) fn cancel_provisional(
+        &mut self,
+        session: u64,
+        id: &[u8],
+        prefill: bool,
+    ) -> Option<(u64, DecodeGate)> {
+        if self.side.sent.is_some() || self.side.request.as_slice() != id {
+            return None;
+        }
+        let p = self.provisional.as_mut().filter(|p| p.session == session)?;
+        if p.gate.state() != DecodeGate::CALLER_CANCELLED && !p.gate.cancel_by_caller() {
+            return None;
+        }
+        let (call, gate, prev) = (p.call, p.gate.clone(), p.previous.take());
+        if let Some(prev) = prev {
+            let _ = self.restore_previous(prev, prefill);
+        }
+        Some((call, gate))
+    }
+
+    pub(super) fn reconcile_provisional(
+        &mut self,
+        open_session: Option<u64>,
+        prefill: bool,
+    ) -> (Option<Id>, bool) {
+        if self.side.sent.is_some() {
+            self.provisional = None;
+            return (None, false);
+        }
+        let Some(p) = self.provisional.as_mut() else {
+            return (None, false);
+        };
+        let state = if open_session == Some(p.session) {
+            p.gate.state()
+        } else {
+            match p.gate.cancel_by_session() {
+                Ok(()) => {
+                    let cancelled = self
+                        .provisional
+                        .take()
+                        .and_then(|p| p.previous)
+                        .map(|prev| self.restore_previous(prev, prefill).request);
+                    return (cancelled, !prefill && self.side.still_chosen());
+                }
+                Err(state) => state,
+            }
+        };
+        match state {
+            DecodeGate::OPEN => {}
+            DecodeGate::CALLER_CANCELLED => {
+                if let Some(prev) = p.previous.take() {
+                    let _ = self.restore_previous(prev, prefill);
+                }
+            }
+            _ => self.provisional = None,
+        }
+        (None, false)
+    }
+
+    #[inline]
+    pub(super) fn restore(&mut self, call: u64, prefill: bool) -> bool {
+        if self.side.sent.is_some() {
+            self.provisional = None;
+            return false;
+        }
+        let Some(p) = self.provisional.take_if(|p| p.call == call) else {
+            return false;
+        };
+        if p.gate.state() != DecodeGate::CALLER_CANCELLED && !p.gate.cancel_by_caller() {
+            return false;
+        }
+        if let Some(prev) = p.previous {
+            let _ = self.restore_previous(prev, prefill);
+        }
+        true
     }
 
     #[inline]
@@ -204,9 +357,14 @@ impl Decode {
     }
 
     #[inline]
+    pub(super) fn take_wait(&mut self) -> Option<Arc<Mark>> {
+        self.side.take_wait()
+    }
+
+    #[inline]
     #[must_use]
     pub(super) fn stays_behind_its_prefill(&mut self) -> bool {
-        if self.side.still_chosen() {
+        if self.side.still_chosen() && self.provisional.is_none() {
             return false;
         }
         self.side.dated_anew();
@@ -225,11 +383,14 @@ impl Decode {
 
     #[inline]
     pub(super) fn dispatched(&mut self, index: u32) -> Option<(u64, (u64, u32))> {
-        self.side.dispatched(index)
+        let target = self.side.dispatched(index)?;
+        self.provisional = None;
+        Some(target)
     }
 
     pub(super) fn taken_back(&mut self) {
         if let Some(named) = self.named {
+            self.provisional = None;
             self.side.chosen_again(named);
         }
     }
@@ -336,17 +497,22 @@ impl Held {
         }
     }
 
-    fn replaced_by(&mut self, called: Self) {
+    fn replaced_by(&mut self, called: Self) -> Self {
         let wait = self.wait.take();
-        *self = called;
+        let previous = mem::replace(self, called);
         self.wait = wait;
+        previous
     }
 
     pub(super) fn wait(&self) -> Option<Arc<Mark>> {
         self.wait.clone()
     }
 
-    fn still_chosen(&self) -> bool {
+    pub(super) fn take_wait(&mut self) -> Option<Arc<Mark>> {
+        self.wait.take()
+    }
+
+    pub(super) fn still_chosen(&self) -> bool {
         self.chosen && self.sent.is_none()
     }
 
@@ -393,30 +559,41 @@ pub(super) fn ended(frame: &gateway_frame::Frame) -> Option<(u64, Side)> {
 
 #[derive(Debug, Default)]
 pub(super) struct Unanswered {
-    pub(super) ids: FxHashSet<Id>,
-    pub(super) oldest_first: VecDeque<Id>,
+    pub(super) ids: FxHashMap<Id, u64>,
+    pub(super) oldest_first: VecDeque<(u64, Id)>,
+    next_seq: u64,
 }
 
 impl Unanswered {
     pub(super) fn keep(&mut self, id: &Id) {
-        if !self.ids.insert(id.clone()) {
+        if self.ids.contains_key(id) {
             return;
         }
-        if self.oldest_first.len() == UNANSWERED {
-            if let Some(oldest) = self.oldest_first.pop_front() {
+        while self.ids.len() >= UNANSWERED {
+            let Some((seq, oldest)) = self.oldest_first.pop_front() else {
+                break;
+            };
+            if self.ids.get(&oldest) == Some(&seq) {
                 self.ids.remove(&oldest);
             }
         }
-        self.oldest_first.push_back(id.clone());
+        if self.oldest_first.len() >= 2 * UNANSWERED {
+            self.oldest_first
+                .retain(|(seq, id)| self.ids.get(id) == Some(seq));
+        }
+        self.next_seq += 1;
+        self.ids.insert(id.clone(), self.next_seq);
+        self.oldest_first.push_back((self.next_seq, id.clone()));
     }
 
     pub(super) fn forget(&mut self, id: &[u8]) {
-        if self.ids.remove(id) {
-            self.oldest_first.retain(|kept| kept.as_slice() != id);
+        self.ids.remove(id);
+        if self.ids.is_empty() {
+            self.oldest_first.clear();
         }
     }
 
     pub(super) fn contains(&self, id: &Id) -> bool {
-        self.ids.contains(id)
+        self.ids.contains_key(id)
     }
 }

@@ -35,10 +35,10 @@ const LIMITS: [Limit; 25] = [
     ),
     (
         "The credits of a decide stream",
-        "128",
+        "1,024",
         &[(
             "service/controller/decide.rs",
-            "pub(crate) const WINDOW: u32 = 128;",
+            "pub(crate) const WINDOW: u32 = 1_024;",
         )],
     ),
     (
@@ -82,18 +82,30 @@ const LIMITS: [Limit; 25] = [
     (
         "The leases a `Hello` counts for its pages",
         "65,536, held until the last page in 6.5 MiB",
-        &[(
-            "service/controller/hello_pages.rs",
-            "pub(crate) const LEASES_MAX: u32 = 2 * decide::MAX_STREAMS * decide::WINDOW;",
-        )],
+        &[
+            (
+                "service/controller/hello_pages.rs",
+                "pub(crate) const LEASES_MAX: u32 = HELLO_LEASES;",
+            ),
+            (
+                "service/protocol/frame_ranges.rs",
+                "pub(crate) const HELLO_LEASES: u32 = 65_536;",
+            ),
+        ],
     ),
     (
         "The pins a `Hello` counts for its pages",
         "65,536, held until the last page in 2 MiB",
-        &[(
-            "service/controller/hello_pages.rs",
-            "pub(crate) const LEASES_MAX: u32 = 2 * decide::MAX_STREAMS * decide::WINDOW;",
-        )],
+        &[
+            (
+                "service/controller/hello_pages.rs",
+                "pub(crate) const LEASES_MAX: u32 = HELLO_LEASES;",
+            ),
+            (
+                "service/protocol/frame_ranges.rs",
+                "pub(crate) const HELLO_LEASES: u32 = 65_536;",
+            ),
+        ],
     ),
     (
         "A gateway's grace after a disconnect",

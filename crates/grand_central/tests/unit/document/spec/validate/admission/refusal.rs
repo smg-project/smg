@@ -194,7 +194,11 @@ fn the_limits_in_enforce_of_one_admission_answer_alike_by_amount() {
 #[cfg(feature = "in-process")]
 #[test]
 fn a_written_block_of_an_admission_that_is_on_asks_its_hosts_word() {
-    let silent = || StageRegistry::builtin().stating_tenants();
+    let silent = || {
+        StageRegistry::builtin()
+            .holding_requests()
+            .stating_tenants()
+    };
     let answers = silent().answering_refusal_blocks();
     let lacks = |path: &str| SpecError::NotInBuild {
         path: path.to_owned(),
@@ -373,4 +377,28 @@ fn reached_profiles_covers_direct_shadow_canary_override_and_empty_bindings() {
     }))
     .expect("spec parses");
     assert!(with_override.reached_profiles()("alt"));
+}
+
+#[test]
+fn gateway_reserved_headers_match_named_and_prefixed_entries() {
+    for reserved in [
+        "x-request-id",
+        "request-id",
+        "traceparent",
+        "tracestate",
+        "x-smg-error-code",
+        "X-SMG-Custom",
+        "access-control-allow-origin",
+    ] {
+        assert!(RefusalSpec::is_gateway_reserved(reserved), "{reserved}");
+    }
+    for allowed in [
+        "x-busy",
+        "x-request-id-extra",
+        "request-id-extra",
+        "x-smg",
+        "access-control",
+    ] {
+        assert!(!RefusalSpec::is_gateway_reserved(allowed), "{allowed}");
+    }
 }

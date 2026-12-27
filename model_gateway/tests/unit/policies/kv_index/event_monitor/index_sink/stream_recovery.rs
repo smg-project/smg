@@ -135,6 +135,7 @@ async fn slow_subscriber_data_loss_rebuilds_index_from_snapshot() {
             applied: 50,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
     assert!(!host.is_rank_degraded(0));
@@ -356,6 +357,7 @@ async fn abandoned_snapshot_reclaims_partial_blocks_and_recovers_on_retry() {
             applied: 31,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
     assert!(!host.is_rank_degraded(0));

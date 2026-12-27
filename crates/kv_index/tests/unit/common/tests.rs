@@ -495,3 +495,6 @@ fn ensure_root_rows_populates_once_and_respects_bitset() {
     assert!(!root_map.contains_key(&gated));
     assert!(!counts.contains_key(&gated));
 }
+
+#[path = "node_tenants_tests.rs"]
+mod node_tenants_tests;

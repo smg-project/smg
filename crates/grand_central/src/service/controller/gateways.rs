@@ -667,6 +667,9 @@ impl Gateways {
     pub(crate) async fn run(&self, mut stop: watch::Receiver<bool>) {
         let mut tick = tokio::time::interval((self.grace / 10).max(Duration::from_millis(1)));
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let wake_orders = self
+            .store
+            .with_snapshot(|world| world.applied().ticket_wake());
         loop {
             tokio::select! {
                 _ = tick.tick() => {
@@ -682,6 +685,12 @@ impl Gateways {
                     if let Some(pass) = due {
                         drop(tokio::task::spawn_blocking(move || pass.run()));
                     }
+                }
+                () = wake_orders.notified() => {
+                    let now = tokio::time::Instant::now().into_std();
+                    self.store.deciding(|world| {
+                        world.applied().wake_tickets(now);
+                    });
                 }
                 _ = stop.wait_for(|stop| *stop) => break,
             }

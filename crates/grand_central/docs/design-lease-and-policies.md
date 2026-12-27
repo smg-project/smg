@@ -88,7 +88,8 @@ The release stands, and the file remembers a lease that release took off the fil
 It remembers one for 120 seconds from the release, and the last 4,096 such leases at most.
 A dispatch said in that time files the lease again (`store/memory/remembered.rs`).
 Each side that waited is issued again and books its worker, and the stages hear that issue first, dated at the read of the dispatch's frame.
-A pair is filed again by its prefill's dispatch, and the counts of sends take its decode at that issue (Decision 16).
+A pair is filed again by its prefill's dispatch, or by its decode's while that side waited or stood chosen: parallel dispatch reports the decode first.
+When its decode waited, the counts of sends take that decode at the issue told again (Decision 16); a chosen decode is issued and booked at its dispatch.
 A single filed again is counted at that dispatch, whatever its first issue counted.
 A pair whose prefill had ended is filed again by its decode's dispatch: a decode sent later than its own deadline behind that prefill's end.
 From there the lease lives and ends as any lease on file.
