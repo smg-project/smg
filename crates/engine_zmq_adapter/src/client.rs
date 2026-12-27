@@ -1106,19 +1106,19 @@ impl ZmqEngineClient {
         epochs
     }
 
-    /// Each rank's peer endpoint, in rank order, and the cache identity the ranks share; `None`
-    /// unless every connected engine declared an endpoint and all of them the same identity.
+    /// The peer endpoint of each rank, in the order dispatch numbers the ranks, and the cache identity
+    /// they share; `None` unless every engine declared an endpoint and all of them one identity.
     pub fn peer_prefix(&self) -> Option<(Vec<String>, String)> {
-        let mut ranks: Vec<_> = self
-            .engines()
-            .iter()
-            .map(|engine| &engine.ready_response)
-            .collect();
-        ranks.sort_by_key(|ready| ready.data_parallel_rank);
-        let identity = ranks.first()?.peer_prefix_identity.as_ref()?;
+        let numbered = self.engines().iter().map(|engine| {
+            let rank = self.rank_of_engine(engine.engine_id.engine_index()?)?;
+            Some((rank, &engine.ready_response))
+        });
+        let mut ranks = numbered.collect::<Option<Vec<_>>>()?;
+        ranks.sort_unstable_by_key(|&(rank, _)| rank);
+        let identity = ranks.first()?.1.peer_prefix_identity.as_ref()?;
         let endpoints = ranks
             .iter()
-            .map(|ready| {
+            .map(|(_, ready)| {
                 (ready.peer_prefix_identity.as_ref() == Some(identity))
                     .then(|| ready.peer_prefix_endpoint.clone())?
             })
@@ -4949,27 +4949,31 @@ mod tests {
 
     #[tokio::test]
     async fn a_client_names_its_ranks_peer_endpoints_only_where_all_share_an_identity() {
-        let stated = |said: [(&'static str, &'static str); 2]| async move {
+        let stated = |said: [(u32, &'static str, &'static str); 2]| async move {
             let dir = tempfile::tempdir().unwrap();
             let given = |text: &str| (!text.is_empty()).then(|| text.to_string());
-            let ready =
-                (0u32..)
-                    .zip(said)
-                    .map(|(rank, (endpoint, identity))| EngineCoreReadyResponse {
-                        data_parallel_rank: rank,
-                        peer_prefix_endpoint: given(endpoint),
-                        peer_prefix_identity: given(identity),
-                        ..default_ready_response()
-                    });
-            let client = tokenspeed_ranks(dir.path(), ready.collect()).await;
+            let ready = said.map(|(rank, endpoint, identity)| EngineCoreReadyResponse {
+                data_parallel_rank: rank,
+                peer_prefix_endpoint: given(endpoint),
+                peer_prefix_identity: given(identity),
+                ..default_ready_response()
+            });
+            let client = tokenspeed_ranks(dir.path(), ready.to_vec()).await;
             client.peer_prefix()
         };
-        let both = stated([("10.0.0.2:7100", "aa"), ("10.0.0.2:7100/1", "aa")]).await;
-        let endpoints = ["10.0.0.2:7100", "10.0.0.2:7100/1"].map(str::to_string);
-        assert_eq!(both, Some((endpoints.to_vec(), "aa".to_string())));
-        assert_eq!(stated([("a:1", "aa"), ("a:1/1", "bb")]).await, None);
-        assert_eq!(stated([("a:1", "aa"), ("", "aa")]).await, None);
-        assert_eq!(stated([("a:1", ""), ("a:1/1", "")]).await, None);
+        let shared = |endpoints: [&str; 2]| {
+            let endpoints = endpoints.map(str::to_string).to_vec();
+            Some((endpoints, "aa".to_string()))
+        };
+        let in_order = stated([(0, "a:1", "aa"), (1, "a:1/1", "aa")]).await;
+        assert_eq!(in_order, shared(["a:1", "a:1/1"]));
+        let swapped = stated([(1, "a:1/1", "aa"), (0, "a:1", "aa")]).await;
+        assert_eq!(swapped, shared(["a:1", "a:1/1"]));
+        let unusable_ranks = stated([(2, "a:1", "aa"), (1, "a:2", "aa")]).await;
+        assert_eq!(unusable_ranks, shared(["a:1", "a:2"]), "engine order");
+        assert_eq!(stated([(0, "a:1", "aa"), (1, "a:2", "bb")]).await, None);
+        assert_eq!(stated([(0, "a:1", "aa"), (1, "", "aa")]).await, None);
+        assert_eq!(stated([(0, "a:1", ""), (1, "a:2", "")]).await, None);
     }
 
     fn vllm_request(

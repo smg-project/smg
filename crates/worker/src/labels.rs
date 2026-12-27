@@ -82,13 +82,16 @@ pub fn peer_prefix(worker: &dyn Worker) -> Option<PeerPrefix> {
     let identity = labels.get(PEER_PREFIX_IDENTITY_LABEL)?;
     let listed = labels.get(PEER_PREFIX_ENDPOINTS_LABEL)?;
     let mut endpoints: Vec<String> = serde_json::from_str(listed).ok()?;
+    let alone = worker.dp_size().is_none_or(|ranks| ranks == 1);
     let rank = match (worker.dp_rank(), endpoints.len()) {
         (Some(rank), ranks) if rank < ranks => rank,
-        (None, 1) => 0,
+        (None, 1) if alone => 0,
         _ => return None,
     };
-    Some(PeerPrefix {
-        endpoint: endpoints.swap_remove(rank),
+    let endpoint = endpoints.swap_remove(rank);
+    let usable = !endpoint.is_empty() && !identity.is_empty();
+    usable.then(|| PeerPrefix {
+        endpoint,
         identity: identity.clone(),
     })
 }
@@ -318,15 +321,19 @@ mod tests {
         let two = r#"["10.0.0.2:7100","10.0.0.2:7100/1"]"#;
         let one = r#"["10.0.0.2:7100"]"#;
         let rows = [
-            (Some(one), Some("aa"), None, Some("10.0.0.2:7100")),
-            (Some(two), Some("aa"), Some(1), Some("10.0.0.2:7100/1")),
-            (Some(two), Some("aa"), None, None),
-            (Some(two), Some("aa"), Some(2), None),
-            (Some(one), None, None, None),
-            (None, Some("aa"), None, None),
-            (Some("10.0.0.2:7100"), Some("aa"), None, None),
+            (Some(one), Some("aa"), (None, 1), Some("10.0.0.2:7100")),
+            (Some(two), Some("aa"), (Some(1), 2), Some("10.0.0.2:7100/1")),
+            (Some(two), Some("aa"), (None, 1), None),
+            (Some(two), Some("aa"), (Some(2), 3), None),
+            (Some(two), Some("aa"), (None, 2), None),
+            (Some(one), Some("aa"), (None, 2), None),
+            (Some(one), None, (None, 1), None),
+            (None, Some("aa"), (None, 1), None),
+            (Some(r#"[""]"#), Some("aa"), (None, 1), None),
+            (Some(one), Some(""), (None, 1), None),
+            (Some("10.0.0.2:7100"), Some("aa"), (None, 1), None),
         ];
-        for (endpoints, identity, rank, named) in rows {
+        for (endpoints, identity, (rank, ranks), named) in rows {
             let mut built = <BasicWorkerBuilder>::new("grpc://worker:9000");
             for (key, value) in [
                 ("peer_prefix_endpoints", endpoints),
@@ -336,12 +343,14 @@ mod tests {
                     built = built.label(key, value);
                 }
             }
-            if let Some(rank) = rank {
-                built = built.dp_config(rank, 2);
-            }
+            let built = match rank {
+                Some(rank) => built.dp_config(rank, ranks),
+                None if ranks > 1 => built.zmq_engine_group(ranks),
+                None => built,
+            };
             let peer = peer_prefix(&built.build());
             let endpoint = peer.as_ref().map(|peer| peer.endpoint.as_str());
-            assert_eq!(endpoint, named, "{endpoints:?} at rank {rank:?}");
+            assert_eq!(endpoint, named, "{endpoints:?} at {rank:?} of {ranks}");
             assert!(peer.is_none_or(|peer| peer.identity == "aa"));
         }
     }
