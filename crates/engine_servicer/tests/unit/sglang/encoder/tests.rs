@@ -1671,6 +1671,216 @@ fn encoder_rank_record_stamps_single_rank_mask() {
     server.stop(Duration::from_secs(2)).unwrap();
 }
 
+#[tokio::test]
+async fn encoder_service_forwards_trace_headers_across_paths_and_drops_oversized() {
+    use smg_grpc_client::sglang_encoder_proto::sglang_encoder_client::SglangEncoderClient;
+
+    const TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    let expected_json = json!({
+        "traceparent": TRACEPARENT,
+        "tracestate": "vendor=a",
+    });
+
+    // 1. gRPC EncoderService::encode -> ZMQ execute command carries extracted trace_headers,
+    //    omits them when absent, and drops oversized trace metadata without failing the RPC.
+    let dir = tempfile::tempdir().unwrap();
+    let commands = format!("ipc://{}/commands.sock", dir.path().display());
+    let events = format!("ipc://{}/events.sock", dir.path().display());
+    let cfg = EncoderConfig {
+        control_listen: "127.0.0.1:0".into(),
+        native_commands: commands.clone(),
+        native_events: events.clone(),
+        max_control_bytes: 1024,
+        ..test_config()
+    };
+    let server = EncoderServer::start(
+        cfg,
+        counting_compact_processor(Arc::new(AtomicUsize::new(0))),
+    )
+    .unwrap();
+    let mut pull = PullSocket::new();
+    pull.connect(&commands).await.unwrap();
+    let mut push = PushSocket::new();
+    push.connect(&events).await.unwrap();
+    push.send(ZmqMessage::from(Bytes::from(
+        serde_json::to_vec(&json!({"ready": true})).unwrap(),
+    )))
+    .await
+    .unwrap();
+    let ready_deadline = Instant::now() + Duration::from_secs(2);
+    while !server.runtime.ready() {
+        assert!(
+            Instant::now() < ready_deadline,
+            "encoder did not become ready"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let mut client = SglangEncoderClient::new(
+        crate::testing::grpc_channel(server.thread.address().to_string()).await,
+    );
+
+    // Cold traced request
+    let mut req = Request::new(encode_request("grpc-traced"));
+    req.set_timeout(Duration::from_secs(5));
+    req.metadata_mut()
+        .insert("traceparent", TRACEPARENT.parse().unwrap());
+    req.metadata_mut()
+        .insert("tracestate", "vendor=a".parse().unwrap());
+    let rpc = tokio::spawn({
+        let mut c = client.clone();
+        async move { c.encode(req).await }
+    });
+    let cmd = recv_cmd(&mut pull).await;
+    assert_eq!(cmd["rid"], "grpc-traced");
+    assert_eq!(cmd["trace_headers"], expected_json);
+    push.send(ZmqMessage::from(Bytes::from(
+        serde_json::to_vec(&json!({
+            "sequence": cmd["sequence"],
+            "result": {"released": true}
+        }))
+        .unwrap(),
+    )))
+    .await
+    .unwrap();
+    rpc.await.unwrap().unwrap();
+
+    // Plain request without trace metadata omits `trace_headers`
+    let mut plain_req = Request::new(encode_request("grpc-plain"));
+    plain_req.set_timeout(Duration::from_secs(5));
+    let plain_rpc = tokio::spawn({
+        let mut c = client.clone();
+        async move { c.encode(plain_req).await }
+    });
+    let plain_cmd = recv_cmd(&mut pull).await;
+    assert_eq!(plain_cmd["rid"], "grpc-plain");
+    assert!(plain_cmd.get("trace_headers").is_none());
+    push.send(ZmqMessage::from(Bytes::from(
+        serde_json::to_vec(&json!({
+            "sequence": plain_cmd["sequence"],
+            "result": {"released": true}
+        }))
+        .unwrap(),
+    )))
+    .await
+    .unwrap();
+    plain_rpc.await.unwrap().unwrap();
+
+    // Oversized tracestate exceeding max_control_bytes drops trace_headers without failing the RPC
+    let huge_state = format!("vendor={}", "x".repeat(900));
+    let mut huge_req = Request::new(encode_request("grpc-huge-trace"));
+    huge_req.set_timeout(Duration::from_secs(5));
+    huge_req
+        .metadata_mut()
+        .insert("traceparent", TRACEPARENT.parse().unwrap());
+    huge_req
+        .metadata_mut()
+        .insert("tracestate", huge_state.parse().unwrap());
+    let huge_rpc = tokio::spawn(async move { client.encode(huge_req).await });
+    let huge_cmd = recv_cmd(&mut pull).await;
+    assert_eq!(huge_cmd["rid"], "grpc-huge-trace");
+    assert!(
+        huge_cmd.get("trace_headers").is_none(),
+        "oversized trace_headers must be dropped rather than failing Encode"
+    );
+    push.send(ZmqMessage::from(Bytes::from(
+        serde_json::to_vec(&json!({
+            "sequence": huge_cmd["sequence"],
+            "result": {"released": true}
+        }))
+        .unwrap(),
+    )))
+    .await
+    .unwrap();
+    huge_rpc.await.unwrap().unwrap();
+    server.stop(Duration::from_secs(2)).unwrap();
+
+    // 2. All-hit, partial-hit, and race-eviction fallback preserve trace_headers.
+    let mut cfg = test_config();
+    cfg.max_control_bytes = 4096;
+    let mut h = EncoderHarness::start_with_config(
+        cfg,
+        true,
+        CANCEL_RECEIPT_GRACE,
+        Some(counting_compact_processor(Arc::new(AtomicUsize::new(0)))),
+    )
+    .await;
+    h.mark_ready().await;
+
+    let headers = BTreeMap::from([
+        ("traceparent".to_string(), TRACEPARENT.to_string()),
+        ("tracestate".to_string(), "vendor=a".to_string()),
+    ]);
+    let img_a = "data:image/png;base64,AA==";
+    let img_b = "data:image/png;base64,BB==";
+
+    // Seed cache entry for img_a
+    let mut seed_req = encode_request("seed-trace");
+    seed_req.mm_items = vec![img_a.into()];
+    let seed = tokio::spawn({
+        let rt = h.runtime.clone();
+        let headers = headers.clone();
+        async move {
+            rt.encode_with_trace(seed_req, Duration::from_secs(5), Some(headers))
+                .await
+        }
+    });
+    let seed_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    let key_a = seed_cmd["artifact_v2"]["batches"][0]["item_hashes"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    h.send_reply(json!({
+        "sequence": seed_cmd["sequence"],
+        "result": {"released": true, "cache_resident": [key_a]}
+    }))
+    .await;
+    seed.await.unwrap().unwrap();
+
+    // All-hit carries trace_headers
+    let mut hit_req = encode_request("hit-trace");
+    hit_req.mm_items = vec![img_a.into()];
+    let hit = tokio::spawn({
+        let rt = h.runtime.clone();
+        let headers = headers.clone();
+        async move {
+            rt.encode_with_trace(hit_req, Duration::from_secs(5), Some(headers))
+                .await
+        }
+    });
+    let hit_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(hit_cmd["artifact_v2"]["kind"], "cache_hit");
+    assert_eq!(hit_cmd["trace_headers"], expected_json);
+    h.send_reply(json!({"sequence": hit_cmd["sequence"], "result": {"released": true}}))
+        .await;
+    hit.await.unwrap().unwrap();
+
+    // Partial-hit carries trace_headers, and race-eviction fallback to cold compact preserves them
+    let mut partial_req = encode_request("partial-trace");
+    partial_req.mm_items = vec![img_a.into(), img_b.into()];
+    let partial = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move {
+            rt.encode_with_trace(partial_req, Duration::from_secs(5), Some(headers))
+                .await
+        }
+    });
+    let partial_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(partial_cmd["artifact_v2"]["kind"], "partial_cache_hit");
+    assert_eq!(partial_cmd["trace_headers"], expected_json);
+    h.send_reply(json!({
+        "sequence": partial_cmd["sequence"],
+        "result": {"released": true, "cache_miss": true}
+    }))
+    .await;
+    let fallback_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(fallback_cmd["artifact_v2"]["kind"], "compact");
+    assert_eq!(fallback_cmd["trace_headers"], expected_json);
+    h.send_reply(json!({"sequence": fallback_cmd["sequence"], "result": {"released": true}}))
+        .await;
+    partial.await.unwrap().unwrap();
+}
+
 #[test]
 fn compact_artifact_serializes_video_timestamps_and_omits_when_absent() {
     let with_timestamps = NativeBatchMeta {

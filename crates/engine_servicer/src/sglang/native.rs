@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     pin::Pin,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -82,6 +82,7 @@ impl ManagedConfig {
 pub(super) fn generate(
     state: &Arc<State>,
     mut request: sg::GenerateRequest,
+    trace_headers: Option<BTreeMap<String, String>>,
 ) -> Result<BoxStream<sg::GenerateResponse>, Status> {
     let (registration, cancel) = state.shared.registry.register(&request.request_id)?;
     let config = state
@@ -154,6 +155,7 @@ pub(super) fn generate(
             binding,
             external,
             manifest,
+            trace_headers,
             deadline,
         },
         registration,
@@ -189,6 +191,7 @@ pub(crate) struct PreparedRequest {
     pub(crate) binding: proto::InputBinding,
     pub(crate) external: Option<ManagedExternalEncode>,
     pub(crate) manifest: Option<ManagedDecodeInput>,
+    pub(crate) trace_headers: Option<BTreeMap<String, String>>,
     pub(crate) deadline: Instant,
 }
 
@@ -534,6 +537,7 @@ async fn run_native(
         binding,
         external,
         manifest,
+        trace_headers,
         deadline,
     } = input;
     if *cancel.borrow() || output.is_closed() {
@@ -548,7 +552,13 @@ async fn run_native(
         return (true, false);
     }
     let mut native = match client
-        .generate_sglang_managed(request, &binding, external.as_ref(), manifest)
+        .generate_sglang_managed_with_trace(
+            request,
+            &binding,
+            external.as_ref(),
+            manifest,
+            trace_headers,
+        )
         .await
     {
         Ok(stream) => stream,

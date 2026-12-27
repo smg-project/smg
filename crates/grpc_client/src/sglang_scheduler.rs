@@ -91,6 +91,9 @@ impl SglangSchedulerClient {
         timeout: std::time::Duration,
     ) -> Result<(), tonic::Status> {
         let mut request = Request::new(request);
+        if let Err(e) = self.trace_injector.inject(request.metadata_mut()) {
+            warn!("Failed to inject trace context: {}", e);
+        }
         request.set_timeout(timeout);
         let mut client =
             SglangEncoderClient::new(self.encode_channel()).max_encoding_message_size(usize::MAX);

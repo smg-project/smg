@@ -2,7 +2,7 @@
 //! only an explicit released response permits the control owner to return execution permits.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -819,6 +819,17 @@ impl EncoderRuntime {
         request: EncodeRequest,
         remaining: Duration,
     ) -> Result<(), Status> {
+        self.encode_with_trace(request, remaining, None).await
+    }
+
+    /// Admit an encode RPC with optional W3C trace headers, spawn an independent execution owner,
+    /// and observe its outcome.
+    pub async fn encode_with_trace(
+        self: &Arc<Self>,
+        request: EncodeRequest,
+        remaining: Duration,
+        trace_headers: Option<BTreeMap<String, String>>,
+    ) -> Result<(), Status> {
         if !self.ready() {
             self.forget_unowned(&request.req_id);
             return Err(Status::unavailable("encoder is not ready"));
@@ -832,13 +843,26 @@ impl EncoderRuntime {
         };
         let runtime = self.clone();
         let execution_owner = owner.clone();
+        let span = tracing::debug_span!(
+            "sglang_encoder_execute",
+            rid = %request.req_id,
+            traceparent = trace_headers
+                .as_ref()
+                .and_then(|headers| headers.get("traceparent"))
+                .map(String::as_str),
+        );
         #[expect(
             clippy::disallowed_methods,
             reason = "registry owns preprocessing/native work independently of RPC observers"
         )]
-        tokio::spawn(async move {
-            runtime.execute(request, modality, execution_owner).await;
-        });
+        tokio::spawn(tracing::Instrument::instrument(
+            async move {
+                runtime
+                    .execute(request, modality, execution_owner, trace_headers)
+                    .await;
+            },
+            span,
+        ));
         let _observer = CancelOnDrop(owner.cancel.clone());
         let mut result = owner.result.subscribe();
         loop {
@@ -998,14 +1022,30 @@ impl EncoderRuntime {
     async fn send_and_await_execute(
         &self,
         rid: &str,
-        command: Value,
+        mut command: Value,
         binary_frame: Option<Bytes>,
+        trace_headers: Option<&BTreeMap<String, String>>,
         cancelled: &mut watch::Receiver<bool>,
         owner: &Arc<EncodeOwner>,
     ) -> (PendingReply, bool) {
-        let header_bytes = serde_json::to_vec(&command)
+        let has_trace = match (command.as_object_mut(), trace_headers) {
+            (Some(fields), Some(headers)) if !headers.is_empty() => {
+                fields.insert("trace_headers".into(), serde_json::json!(headers));
+                true
+            }
+            _ => false,
+        };
+        let mut header_bytes = serde_json::to_vec(&command)
             .map(|bytes| bytes.len().saturating_add(32))
             .unwrap_or(usize::MAX);
+        if header_bytes > self.config.max_control_bytes && has_trace {
+            if let Some(fields) = command.as_object_mut() {
+                fields.remove("trace_headers");
+            }
+            header_bytes = serde_json::to_vec(&command)
+                .map(|bytes| bytes.len().saturating_add(32))
+                .unwrap_or(usize::MAX);
+        }
         if header_bytes > self.config.max_control_bytes {
             return (
                 Err(NativeCallError::NotSent(Status::invalid_argument(
@@ -1260,6 +1300,7 @@ impl EncoderRuntime {
         request: EncodeRequest,
         modality: EncoderModality,
         owner: Arc<EncodeOwner>,
+        trace_headers: Option<BTreeMap<String, String>>,
     ) {
         let mut cancelled = owner.cancel.subscribe();
         let EncodeRequest {
@@ -1372,6 +1413,7 @@ impl EncoderRuntime {
                         },
                     }),
                     None,
+                    trace_headers.as_ref(),
                     &mut cancelled,
                     &owner,
                 )
@@ -1470,6 +1512,7 @@ impl EncoderRuntime {
                                         },
                                     }),
                                     inline_pixels,
+                                    trace_headers.as_ref(),
                                     &mut cancelled,
                                     &owner,
                                 )
@@ -1581,7 +1624,14 @@ impl EncoderRuntime {
         // Enqueue `execute` on the FIFO command channel before racing `cancel`, so Python
         // always observes `execute` before any subsequent `cancel` for the same `rid`.
         let (receipt, timed_out_sent) = self
-            .send_and_await_execute(&rid, command, binary_frame, &mut cancelled, &owner)
+            .send_and_await_execute(
+                &rid,
+                command,
+                binary_frame,
+                trace_headers.as_ref(),
+                &mut cancelled,
+                &owner,
+            )
             .await;
         if let Ok(ref val) = receipt {
             if val.get("released").and_then(Value::as_bool) == Some(true) {
@@ -1828,7 +1878,10 @@ impl ep::sglang_encoder_server::SglangEncoder for EncoderService {
     ) -> Result<Response<ep::EncodeResponse>, Status> {
         let remaining = crate::grpc_timeout(request.metadata())
             .ok_or_else(|| Status::invalid_argument("Encode requires a valid bounded deadline"))?;
-        self.runtime.encode(request.into_inner(), remaining).await?;
+        let trace_headers = crate::trace_context::trace_headers(request.metadata());
+        self.runtime
+            .encode_with_trace(request.into_inner(), remaining, trace_headers)
+            .await?;
         Ok(Response::new(ep::EncodeResponse::default()))
     }
 
