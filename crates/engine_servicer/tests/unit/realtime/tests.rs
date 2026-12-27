@@ -1567,46 +1567,49 @@ async fn backend_open_append_commit_errors_and_inbound_status_and_overflow() {
     let e = s0.expect_err(ErrorCode::EnginePaused, true).await;
     assert_eq!((e.retryable, e.retry_after_ms), (true, Some(250)));
 
-    // Non-fatal append/commit error releases reservation and continues to next queued commit.
+    // Non-fatal append settles the active generation (releasing prior chunks); non-fatal commit
+    // releases its reservation and advances.
     let mut s1 = Session::start(&h.driver);
     s1.open("e1").await;
     let mh = h.backend.wait_handle("e1").await;
+    s1.append(1, 0, CHUNK_BYTES);
+    wait_until(|| lock(&mh.appends).len() == 1).await;
     lock(&mh.append_err).push_back(RealtimeBackendError::non_fatal(
         ErrorCode::EngineFailure,
         "bad chunk",
-        Some(1),
-    ));
-    s1.append(1, 0, CHUNK_BYTES);
-    assert_eq!(
-        s1.expect_err(ErrorCode::EngineFailure, false)
-            .await
-            .utterance_generation,
-        None
-    );
-    assert_eq!(h.driver.accounting().snapshot().buffered_bytes, 0);
-
-    lock(&mh.commit_err).push_back(RealtimeBackendError::non_fatal(
-        ErrorCode::EngineFailure,
-        "commit 1 fail",
         None,
     ));
-    s1.append(1, 0, CHUNK_BYTES);
-    s1.commit(1, "i1", CHUNK_SAMPLES);
-    assert!(matches!(
-        s1.recv().await.payload,
-        Some(server_frame::Payload::Committed(_))
-    ));
+    s1.append(1, CHUNK_SAMPLES, CHUNK_BYTES);
     assert_eq!(
         s1.expect_err(ErrorCode::EngineFailure, false)
             .await
             .utterance_generation,
         Some(1)
     );
+    assert_eq!(h.driver.accounting().snapshot().buffered_bytes, 0);
+
+    lock(&mh.commit_err).push_back(RealtimeBackendError::non_fatal(
+        ErrorCode::EngineFailure,
+        "commit 2 fail",
+        None,
+    ));
+    s1.append(2, 0, CHUNK_BYTES);
+    s1.commit(2, "i2", CHUNK_SAMPLES);
+    assert!(matches!(
+        s1.recv().await.payload,
+        Some(server_frame::Payload::Committed(c)) if c.utterance_generation == 2
+    ));
+    assert_eq!(
+        s1.expect_err(ErrorCode::EngineFailure, false)
+            .await
+            .utterance_generation,
+        Some(2)
+    );
 
     // Clear timeout ends fatally.
     let gate = Arc::new(Notify::new());
     *lock(&mh.clear_gate) = Some(Arc::clone(&gate));
-    s1.clear(2);
+    s1.clear(3);
     s1.expect_err(ErrorCode::EngineFailure, true).await;
     s1.expect_closed(CloseReason::EngineError).await;
     gate.notify_waiters();
@@ -2817,4 +2820,124 @@ async fn typed_stash_and_terminal_slack_preserve_controls_and_bounded_close() {
     s18.close(CloseReason::ClientRequested, "done");
     s18.expect_closed(CloseReason::ClientRequested).await;
     wait_zero(h18.driver.accounting()).await;
+
+    // 19. Deferred commit errors flush before IdleTimeout, ClientRequested, and ServerShutdown.
+    for (id, reason) in [
+        ("defer-idle", CloseReason::IdleTimeout),
+        ("defer-close", CloseReason::ClientRequested),
+        ("defer-shutdown", CloseReason::ServerShutdown),
+    ] {
+        let mut c19 = caps(1);
+        if reason == CloseReason::IdleTimeout {
+            c19.limits.idle_timeout_ms = 50;
+        }
+        let h19 = Harness::new(
+            MockBackend::new(c19),
+            RealtimeDriverConfig {
+                outbound_capacity: 2,
+                outbound_control_capacity: 2,
+                close_flush_timeout: Duration::from_millis(20),
+                ..Default::default()
+            },
+        );
+        let mut s19 = Session::start(&h19.driver);
+        s19.open(id).await;
+        let mh19 = h19.backend.wait_handle(id).await;
+        for gen in 1..=3 {
+            lock(&mh19.commit_err).push_back(RealtimeBackendError::non_fatal(
+                ErrorCode::EngineFailure,
+                format!("r{gen}"),
+                Some(gen),
+            ));
+            s19.append(gen, 0, CHUNK_BYTES);
+            s19.commit(gen, &format!("i{gen}"), CHUNK_SAMPLES);
+        }
+        wait_until(|| lock(&mh19.commit_err).is_empty()).await;
+        match reason {
+            CloseReason::IdleTimeout => {}
+            CloseReason::ClientRequested => s19.close(CloseReason::ClientRequested, "bye"),
+            CloseReason::ServerShutdown => h19.registry.cancel_all().expect("cancel_all"),
+            other => panic!("unexpected close reason: {other:?}"),
+        }
+        wait_zero(h19.driver.accounting()).await;
+        for gen in 1..=3 {
+            assert!(matches!(
+                s19.recv().await.payload,
+                Some(server_frame::Payload::Committed(c)) if c.utterance_generation == gen
+            ));
+            assert_eq!(
+                s19.expect_err(ErrorCode::EngineFailure, false)
+                    .await
+                    .utterance_generation,
+                Some(gen)
+            );
+        }
+        s19.expect_closed(reason).await;
+    }
+
+    // 20. Failed/timed-out Clear or Cancel suppresses targeted stashed finals, keeping others.
+    for (id, is_clear, target_gen, return_err, expect_final) in [
+        ("ctl-clear1-to", true, 1, false, false),
+        ("ctl-clear2-err", true, 2, true, false),
+        ("ctl-cancel1-to", false, 1, false, false),
+        ("ctl-cancel2-to", false, 2, false, true),
+    ] {
+        let h20 = Harness::new(
+            MockBackend::new(caps(1)),
+            RealtimeDriverConfig {
+                backend_close_timeout: Duration::from_millis(50),
+                close_flush_timeout: Duration::from_millis(20),
+                ..Default::default()
+            },
+        );
+        let mut s20 = Session::start(&h20.driver);
+        s20.open(id).await;
+        let mh20 = h20.backend.wait_handle(id).await;
+        for gen in 1..=2 {
+            s20.append(gen, 0, CHUNK_BYTES);
+            s20.commit(gen, &format!("i{gen}"), CHUNK_SAMPLES);
+            let _ = s20.recv().await;
+        }
+        let gate = Arc::new(Notify::new());
+        if is_clear {
+            *lock(&mh20.clear_gate) = Some(Arc::clone(&gate));
+            if return_err {
+                lock(&mh20.clear_err).push_back(RealtimeBackendError::non_fatal(
+                    ErrorCode::EngineFailure,
+                    "clear fail",
+                    Some(target_gen),
+                ));
+            }
+            s20.clear(target_gen);
+            wait_until(|| lock(&mh20.clears).as_slice() == [target_gen]).await;
+        } else {
+            *lock(&mh20.cancel_gate) = Some(Arc::clone(&gate));
+            s20.cancel(target_gen, "stop");
+            wait_until(|| lock(&mh20.cancels).as_slice() == [target_gen]).await;
+        }
+        mh20.try_emit(final_ev(1, "i1", "late-1"));
+        wait_until(|| {
+            mh20.sender().capacity() == RealtimeDriverConfig::default().backend_event_capacity
+        })
+        .await;
+        if return_err {
+            gate.notify_waiters();
+        }
+        wait_zero(h20.driver.accounting()).await;
+        gate.notify_waiters();
+        if expect_final {
+            assert!(matches!(
+                s20.recv().await.payload,
+                Some(server_frame::Payload::Final(f))
+                    if f.utterance_generation == 1 && f.text == "late-1"
+            ));
+        }
+        s20.expect_err(ErrorCode::EngineFailure, true).await;
+        assert!(matches!(
+            s20.recv().await.payload,
+            Some(server_frame::Payload::Closed(c))
+                if c.reason == CloseReason::EngineError as i32
+                    && c.last_completed_generation == expect_final.then_some(1)
+        ));
+    }
 }

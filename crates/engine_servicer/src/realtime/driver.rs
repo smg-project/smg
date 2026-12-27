@@ -1140,9 +1140,7 @@ where
                     None => self.event_rx_closed = true,
                 },
                 () = sleep_until_opt(idle_deadline), if idle_deadline.is_some() => {
-                    self.cancel_all_work(RealtimeUtteranceOutcome::Aborted).await;
-                    close_backend(&self.handle, CloseReason::IdleTimeout, self.inner.config.backend_close_timeout).await;
-                    self.finish_closed(CloseReason::IdleTimeout, "session idle timeout", true).await;
+                    self.close_and_finish(CloseReason::IdleTimeout, "session idle timeout", true).await;
                     return;
                 }
             }
@@ -1199,15 +1197,7 @@ where
                     .await
             }
             client_frame::Payload::Close(close) => {
-                self.cancel_all_work(RealtimeUtteranceOutcome::Aborted)
-                    .await;
-                close_backend(
-                    &self.handle,
-                    CloseReason::ClientRequested,
-                    self.inner.config.backend_close_timeout,
-                )
-                .await;
-                self.finish_closed(CloseReason::ClientRequested, close.message, true)
+                self.close_and_finish(CloseReason::ClientRequested, close.message, true)
                     .await;
                 Step::Exit
             }
@@ -1240,7 +1230,18 @@ where
                 message,
                 generation,
             }) => self.fatal(code, message, Some(generation)).await,
-            Err(AppendReject::Backend(error)) => self.handle_post_open_backend_error(error).await,
+            Err(AppendReject::Backend(mut error)) => {
+                if error.fatal {
+                    return self.handle_post_open_backend_error(error).await;
+                }
+                let generation = self.active_gen;
+                error.utterance_generation = Some(generation);
+                self.fail_active_generation(generation, error);
+                if matches!(self.finish_if_fatal_stashed().await, Step::Exit) {
+                    return Step::Exit;
+                }
+                self.flush_failed_commit_errors(0).await
+            }
             Err(AppendReject::FatalStashed) => self.finish_if_fatal_stashed().await,
             Err(AppendReject::EventStreamClosed) => self.finish_event_stream_closed().await,
             Err(AppendReject::PeerClosed) => {
@@ -1369,12 +1370,8 @@ where
                 self.inner.metrics.realtime_audio_bytes(chunk_bytes);
                 Ok(())
             }
-            Err(mut error) => {
+            Err(error) => {
                 self.uncommitted.buffered.release(chunk_bytes, delta_ms);
-                // Omit `utterance_generation` on chunk rejections so `Some(gen)` stays terminal.
-                if !error.fatal {
-                    error.utterance_generation = None;
-                }
                 Err(AppendReject::Backend(error))
             }
         }
@@ -1647,6 +1644,7 @@ where
             self.run_control(
                 handle.clear_utterance(target_gen),
                 target_gen,
+                true,
                 "backend clear_utterance timed out",
             )
             .await,
@@ -1754,6 +1752,7 @@ where
             self.run_control(
                 handle.cancel_utterance(target_gen),
                 target_gen,
+                false,
                 "backend cancel_utterance timed out",
             )
             .await,
@@ -1899,13 +1898,20 @@ where
         Step::Continue
     }
 
-    async fn run_control<F>(&mut self, fut: F, target_gen: u64, timeout_msg: &'static str) -> Step
+    async fn run_control<F>(
+        &mut self,
+        fut: F,
+        target_gen: u64,
+        include_prior: bool,
+        timeout_msg: &'static str,
+    ) -> Step
     where
         F: Future<Output = Result<(), RealtimeBackendError>>,
     {
         match self.call_backend_control(fut).await {
             ControlResult::Done(Ok(())) => Step::Continue,
             ControlResult::Done(Err(error)) => {
+                self.drop_targeted_stashed_terminals(target_gen, include_prior);
                 self.finish_fatal(
                     error.code,
                     error.message,
@@ -1916,10 +1922,30 @@ where
                 Step::Exit
             }
             ControlResult::Timeout => {
+                self.drop_targeted_stashed_terminals(target_gen, include_prior);
                 self.fatal(ErrorCode::EngineFailure, timeout_msg, Some(target_gen))
                     .await
             }
             ControlResult::Exited => Step::Exit,
+        }
+    }
+
+    fn drop_targeted_stashed_terminals(&mut self, target_gen: u64, include_prior: bool) {
+        let targeted = |gen: u64| {
+            if include_prior {
+                gen <= target_gen
+            } else {
+                gen == target_gen
+            }
+        };
+        let before = self.stashed_events.len();
+        self.stashed_events.retain(|ev| match ev {
+            StashedEvent::Final(final_ev) => !targeted(final_ev.utterance_generation),
+            StashedEvent::InFlightError(err) => !err.utterance_generation.is_some_and(targeted),
+            StashedEvent::Partial(_) | StashedEvent::AdvisoryError(_) => true,
+        });
+        for _ in 0..before.saturating_sub(self.stashed_events.len()) {
+            self.inner.metrics.realtime_stale_event_dropped();
         }
     }
 
@@ -2329,27 +2355,31 @@ where
                     self.drop_stashed_for_generation(gen);
                     self.push_failed_commit_error(error);
                 } else if gen == self.active_gen && self.uncommitted.has_appended {
-                    let _ = self.uncommitted.reset();
-                    self.out.discard_generation(gen);
-                    self.drop_stashed_for_generation(gen);
-                    match gen.checked_add(1) {
-                        Some(next) => self.active_gen = next,
-                        None => {
-                            self.fatal_error.get_or_insert_with(|| {
-                                RealtimeBackendError::fatal(
-                                    ErrorCode::ProtocolViolation,
-                                    "utterance_generation counter overflow",
-                                )
-                            });
-                            return;
-                        }
-                    }
-                    self.push_failed_commit_error(error);
+                    self.fail_active_generation(gen, error);
                 } else {
                     self.inner.metrics.realtime_stale_event_dropped();
                 }
             }
         }
+    }
+
+    fn fail_active_generation(&mut self, gen: u64, error: RealtimeBackendError) {
+        let _ = self.uncommitted.reset();
+        self.out.discard_generation(gen);
+        self.drop_stashed_for_generation(gen);
+        match gen.checked_add(1) {
+            Some(next) => self.active_gen = next,
+            None => {
+                self.fatal_error.get_or_insert_with(|| {
+                    RealtimeBackendError::fatal(
+                        ErrorCode::ProtocolViolation,
+                        "utterance_generation counter overflow",
+                    )
+                });
+                return;
+            }
+        }
+        self.push_failed_commit_error(error);
     }
 
     fn drop_stashed_for_generation(&mut self, gen: u64) {
@@ -2732,6 +2762,26 @@ where
         self.uncommitted.reset();
     }
 
+    async fn close_and_finish(
+        &mut self,
+        reason: CloseReason,
+        message: impl Into<String>,
+        discard_data: bool,
+    ) {
+        if matches!(self.flush_failed_commit_errors_terminal().await, Step::Exit) {
+            return;
+        }
+        self.cancel_all_work(RealtimeUtteranceOutcome::Aborted)
+            .await;
+        close_backend(
+            &self.handle,
+            reason,
+            self.inner.config.backend_close_timeout,
+        )
+        .await;
+        self.finish_closed(reason, message, discard_data).await;
+    }
+
     async fn finish_closed(
         &mut self,
         reason: CloseReason,
@@ -2779,6 +2829,9 @@ where
     }
 
     async fn abort_for_shutdown(&mut self) {
+        if matches!(self.flush_failed_commit_errors_terminal().await, Step::Exit) {
+            return;
+        }
         self.cancel_all_work(RealtimeUtteranceOutcome::Aborted)
             .await;
         close_backend(
