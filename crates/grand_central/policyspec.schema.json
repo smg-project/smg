@@ -348,6 +348,17 @@
           "format": "uint32",
           "minimum": 1,
           "default": 120
+        },
+        "peer_reads": {
+          "description": "Has a request name the worker that its own worker reads the rest of a\ncached prefix from. It changes no pick. Absent, no request names one.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PeerReadSpec"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false
@@ -366,6 +377,28 @@
           "const": "hash"
         }
       ]
+    },
+    "PeerReadSpec": {
+      "description": "When a placed request names a peer to read a cached prefix from: the\nworker that holds the most of the prompt, by the cache events of every\nworker of the model, among those that the request's own can read from. A\nworker takes part where its engine states a peer endpoint.",
+      "type": "object",
+      "properties": {
+        "min_tokens": {
+          "description": "The fewest tokens a peer must hold past the worker's own share of the\nprompt. A shorter read can take longer than computing the tokens.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1,
+          "default": 2048
+        },
+        "domain_label": {
+          "description": "A worker label that says which workers reach each other: a request\nnames only a peer of its worker's own value, and none where its worker\nlacks the label. Absent, all workers of one cache identity do.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        }
+      },
+      "additionalProperties": false
     },
     "SignalSpec": {
       "description": "One declared signal: a named value of a worker's report that the\ndocument's stages read beside the rows.",

@@ -489,6 +489,11 @@ impl Affinity {
         self.mode.fetch_or(Self::ASKS_CONTROLLER, Ordering::Release);
     }
 
+    /// The host's index of the cache events of `model`'s workers.
+    pub(super) fn index(&self, model: &str) -> Option<Arc<dyn CacheIndex>> {
+        self.indexes.get()?.index(model)
+    }
+
     #[inline]
     fn local_block_size(&self, model: &str) -> Option<u32> {
         self.indexes.get()?.block_size(model)
@@ -1239,6 +1244,19 @@ fn rows_by_id(ids: &[WorkerId]) -> FxHashMap<WorkerId, u32> {
     ascending.iter().filter_map(found).collect()
 }
 
+/// The id that `worker` lists `model` under, where a request may name it by another.
+pub(super) fn listed_under(worker: &dyn Worker, model: &str) -> Option<String> {
+    let mut named = None;
+    worker.any_model(&mut |card| {
+        let id = card.id == model;
+        if id || (named.is_none() && card.matches(model)) {
+            named = Some(card.id.clone());
+        }
+        id
+    });
+    named
+}
+
 fn set(mask: &mut [u64], at: usize) {
     if let Some(word) = mask.get_mut(at / 64) {
         *word |= 1 << (at % 64);
@@ -1318,14 +1336,7 @@ impl Table {
         // The index is its workers' model's, by the id they registered
         // under: a request may name the model by another.
         let registered = first.model_id();
-        let mut named = None;
-        first.any_model(&mut |card| {
-            let id = card.id == model;
-            if id || (named.is_none() && card.matches(model)) {
-                named = Some(card.id.clone());
-            }
-            id
-        });
+        let named = listed_under(first.as_ref(), model);
         let named = named.as_deref().unwrap_or(registered);
         table.canonical = (named != model).then(|| named.into());
         let settings = spec.index_for(named);

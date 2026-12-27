@@ -436,6 +436,17 @@ fn the_index_map_is_per_model_glob_and_a_hash_index_needs_boundaries() {
         bad_field(&with_index(r#"{"*":{"sweep_s":0,"ttl_s":0}}"#, "{}")),
         "index.*.ttl_s"
     );
+    for (reads, path) in [
+        (r#"{"min_tokens":0}"#, "index.*.peer_reads.min_tokens"),
+        (r#"{"domain_label":""}"#, "index.*.peer_reads.domain_label"),
+    ] {
+        let index = format!(r#"{{"*":{{"peer_reads":{reads}}}}}"#);
+        assert_eq!(bad_field(&with_index(&index, "{}")), path);
+    }
+    let reads = with_index(r#"{"*":{"peer_reads":{}},"chat-*":{}}"#, "{}");
+    assert!(reads.validate().is_ok());
+    let least = |model: &str| Some(reads.index[model].peer_reads.as_ref()?.min_tokens);
+    assert_eq!((least("*"), least("chat-*")), (Some(2048), None));
     assert_eq!(
         with_index(r#"{"*":{"kind":"hash"}}"#, "{}")
             .validate()

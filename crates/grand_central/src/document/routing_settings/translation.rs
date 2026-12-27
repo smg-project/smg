@@ -875,6 +875,7 @@ fn index_spec((kind, ttl_s, max_size, sweep_s): IndexNumbers) -> IndexSpec {
         ttl_s,
         max_size,
         sweep_s,
+        peer_reads: None,
     }
 }
 

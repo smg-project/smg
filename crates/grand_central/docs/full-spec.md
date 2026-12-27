@@ -81,6 +81,9 @@ index:
     ttl_s: 180                     # under hash: the seconds that a placement lives
     max_size: 67108864             # a tree's size bound, summed over its workers
     sweep_s: 120                   # seconds between sweeps
+    peer_reads:                    # a placed request names a worker to read a cached prefix from; unset = none does
+      min_tokens: 2048             # the fewest tokens that worker must hold past the placed one's own share
+      domain_label:                # example: rack; name only a worker with the same value of this label
 
 # ====================================================================================================
 # 4. signals: named values from worker reports

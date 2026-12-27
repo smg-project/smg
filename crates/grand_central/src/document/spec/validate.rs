@@ -303,6 +303,14 @@ fn check_index(index: &BTreeMap<String, IndexSpec>, view: &ViewSpec) -> Result<(
                 model: model.clone(),
             });
         }
+        if let Some(reads) = &spec.peer_reads {
+            if reads.min_tokens == 0 {
+                return Err(at().bad("peer_reads.min_tokens", 0, "above zero"));
+            }
+            if reads.domain_label.as_deref() == Some("") {
+                return Err(at().bad("peer_reads.domain_label", "", "a label's key"));
+            }
+        }
     }
     match overlap(index.keys()) {
         Some((first, second)) => Err(SpecError::IndexOverlap {

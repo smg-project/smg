@@ -78,6 +78,14 @@ It then applies the [tenant's cap](policy-spec.md#tenants).
 | `ttl_s` | integer | 1 or above | `180` | Under `hash`, how many seconds a placement lives in a map that a host lends; the crate's own record never expires one. |
 | `max_size` | integer | 1 or above | `67108864` | A tree's size bound, summed over its workers: tokens, or for text the characters plus 1024 a node. For the record of sent prefixes, divide it by the block size. |
 | `sweep_s` | integer | 1 or above | `120` | The seconds between sweeps; `4294967295` starts no sweep. |
+| `peer_reads` | map | See below | Unset | Has a placed request name a worker to read a cached prefix from. Unset, no request names one. |
+
+### `index.<pattern>.peer_reads`
+
+| Field | Type | Bounds | Default | Meaning |
+|---|---|---|---|---|
+| `min_tokens` | integer | 1 or above | `2048` | The fewest tokens a peer must hold past the worker's own share of the prompt. |
+| `domain_label` | string | Not empty | Unset | A worker label: a request names only a peer with its worker's own value. |
 
 ## `signals.<name>`
 
