@@ -10,6 +10,7 @@ use std::{
 use bytes::Bytes;
 use dashmap::{mapref::entry::Entry, DashMap};
 use kv_index::TenantId;
+use parking_lot::RwLock;
 use rand::seq::IndexedRandom;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use smg_mesh::{DrainHandle, StreamNamespace, MAX_STREAM_CHUNK_BYTES};
@@ -17,7 +18,7 @@ use smg_worker::identity::endpoint::Endpoint;
 use tracing::{debug, error, trace, warn};
 use uuid::Uuid;
 
-use crate::policies::{TreeHandle, TreeKind};
+use crate::policies::{normalize_model_key, TreeHandle, TreeKind};
 
 const PREFIX: &str = "td:";
 pub(crate) const REPAIR_REQUEST_PREFIX: &str = "tree:req:";
@@ -334,6 +335,28 @@ fn decode_cursor(cursor: Option<&[u8]>) -> u64 {
         .unwrap_or(0)
 }
 
+struct WorkerClaim {
+    model: String,
+    worker: TenantId,
+    // An invalidation waits for any replay already writing this generation to the tree.
+    current: RwLock<bool>,
+}
+
+impl WorkerClaim {
+    fn new(model: &str, worker: &str) -> Arc<Self> {
+        Arc::new(Self {
+            model: normalize_model_key(model).into(),
+            worker: worker.into(),
+            current: RwLock::new(true),
+        })
+    }
+
+    fn replay(&self, tree: &dyn TreeHandle, key: &(String, TreeKind), hash: u64) -> Option<bool> {
+        let current = self.current.read();
+        current.then(|| tree.replay_remote_insert(&key.0, key.1, hash, &self.worker))
+    }
+}
+
 struct RepairProgress {
     session_id: Uuid,
     target_peer_id: String,
@@ -344,7 +367,7 @@ struct RepairProgress {
     /// Every page through this index must be applied, even if the last page arrives first.
     terminal_page_index: Option<u32>,
     /// A page can name the right path and the wrong worker.
-    pending: Vec<(u64, TenantId)>,
+    pending: Vec<(u64, Arc<WorkerClaim>)>,
     skipped: usize,
     /// A repeated miss invalidates the slot even while replay runs without the lock.
     dirty: [bool; MAX_PENDING_DELTAS],
@@ -372,22 +395,25 @@ impl RepairProgress {
         }
     }
 
-    fn remember(&mut self, delta: &TreeDelta) {
-        let mut bytes = delta.worker_url.len();
-        for (i, (hash, worker)) in self.pending.iter().enumerate() {
-            if *hash == delta.node_hash && worker.as_ref() == delta.worker_url {
+    fn remember(&mut self, hash: u64, claim: Arc<WorkerClaim>) {
+        if !*claim.current.read() {
+            return;
+        }
+        let mut bytes = claim.worker.len();
+        for (i, (pending, old)) in self.pending.iter_mut().enumerate() {
+            if *pending == hash && old.worker == claim.worker {
+                *old = claim;
                 self.dirty[i] = true;
                 return;
             }
-            bytes = bytes.saturating_add(worker.len());
+            bytes = bytes.saturating_add(old.worker.len());
         }
         if self.pending.len() >= MAX_PENDING_DELTAS || bytes > MAX_PENDING_WORKER_BYTES {
             self.skipped = self.skipped.saturating_add(1);
             return;
         }
         self.dirty[self.pending.len()] = true;
-        self.pending
-            .push((delta.node_hash, Arc::from(delta.worker_url.as_str())));
+        self.pending.push((hash, claim));
     }
 
     fn tried(&self, peer: &str, hash: u64) -> bool {
@@ -396,8 +422,16 @@ impl RepairProgress {
             .any(|(name, sent)| name == peer && sent.binary_search(&hash).is_ok())
     }
 
-    fn pending_hashes(&self) -> Vec<u64> {
-        let mut hashes: Vec<_> = self.pending.iter().map(|(hash, _)| *hash).collect();
+    fn pending_hashes(&self, installed: &[(u64, Arc<WorkerClaim>)]) -> Vec<u64> {
+        let mut hashes = Vec::new();
+        for (hash, claim) in &self.pending {
+            if !installed
+                .iter()
+                .any(|(h, done)| h == hash && Arc::ptr_eq(done, claim))
+            {
+                hashes.push(*hash);
+            }
+        }
         hashes.sort_unstable();
         hashes.dedup();
         hashes
@@ -438,6 +472,7 @@ pub struct TreeSyncAdapter {
     /// At most one session per `(model_id, tree_kind)`. Further unknown hashes coalesce
     /// while it is active because the initial request asks for the whole tree.
     outstanding_repairs: DashMap<(String, TreeKind), RepairProgress>,
+    claims: parking_lot::Mutex<Vec<std::sync::Weak<WorkerClaim>>>,
     serving_repairs: DashMap<(String, String, TreeKind), u64>,
     repair_walks: AtomicU64,
     node_name: String,
@@ -522,6 +557,7 @@ impl TreeSyncAdapter {
             tree,
             peers,
             outstanding_repairs: DashMap::new(),
+            claims: parking_lot::Mutex::default(),
             serving_repairs: DashMap::new(),
             repair_walks: AtomicU64::new(0),
             node_name,
@@ -684,6 +720,20 @@ impl TreeSyncAdapter {
         entries
     }
 
+    pub(crate) fn invalidate_claims(&self, model: Option<&str>, workers: &[TenantId]) {
+        let mut claims = self.claims.lock();
+        claims.retain(|weak| {
+            let Some(claim) = weak.upgrade() else {
+                return false;
+            };
+            if model.is_none_or(|m| m == claim.model) && workers.contains(&claim.worker) {
+                *claim.current.write() = false;
+                return false;
+            }
+            true
+        });
+    }
+
     fn handle_incoming_batch(&self, model_id: &str, fragments: &[Bytes]) {
         let Some(batch) = decode::<Vec<TreeDelta>>(fragments, |err| {
             warn!(model_id, %err, "failed to decode tenant-delta batch");
@@ -696,12 +746,15 @@ impl TreeSyncAdapter {
             "remote tenant-delta batch received"
         );
         for delta in &batch {
+            // A clear must see the claim even when it races the initial miss.
+            let mut claims = self.claims.lock();
             if self.tree.apply_known_remote_insert(
                 model_id,
                 delta.tree_kind,
                 delta.node_hash,
                 &delta.worker_url,
             ) {
+                drop(claims);
                 trace!(
                     model_id,
                     kind = ?delta.tree_kind,
@@ -711,6 +764,14 @@ impl TreeSyncAdapter {
                     "applied remote tenant delta against local tree",
                 );
             } else {
+                let claim = WorkerClaim::new(model_id, &delta.worker_url);
+                if claims.len() == claims.capacity() {
+                    claims.retain(|weak| weak.strong_count() > 0);
+                    let live = claims.len();
+                    claims.reserve(live);
+                }
+                claims.push(Arc::downgrade(&claim));
+                drop(claims);
                 debug!(
                     model_id,
                     kind = ?delta.tree_kind,
@@ -719,7 +780,7 @@ impl TreeSyncAdapter {
                     epoch = delta.epoch,
                     "unknown remote tenant delta hash, requesting repair",
                 );
-                self.request_repair_for_unknown_hash(model_id, delta);
+                self.request_repair_for_unknown_hash(model_id, delta, claim);
             }
         }
     }
@@ -838,10 +899,15 @@ impl TreeSyncAdapter {
         );
     }
 
-    fn request_repair_for_unknown_hash(&self, model_id: &str, delta: &TreeDelta) {
+    fn request_repair_for_unknown_hash(
+        &self,
+        model_id: &str,
+        delta: &TreeDelta,
+        claim: Arc<WorkerClaim>,
+    ) {
         let key = (model_id.to_string(), delta.tree_kind);
         if let Some(mut progress) = self.outstanding_repairs.get_mut(&key) {
-            progress.remember(delta);
+            progress.remember(delta.node_hash, claim);
             return;
         }
         if !self.tree.accepts_repair(model_id) {
@@ -854,25 +920,22 @@ impl TreeSyncAdapter {
             return;
         };
         // A page may have closed a session between the miss and our lookup.
-        if self.tree.replay_remote_insert(
-            model_id,
-            delta.tree_kind,
-            delta.node_hash,
-            &delta.worker_url,
-        ) {
+        if claim.replay(self.tree.as_ref(), &key, delta.node_hash) != Some(false) {
             return;
         }
         let session_id = Uuid::now_v7();
         match self.outstanding_repairs.entry(key) {
             Entry::Occupied(mut active) => {
-                active.get_mut().remember(delta);
+                active.get_mut().remember(delta.node_hash, claim);
                 return;
             }
             Entry::Vacant(slot) => {
                 let mut progress = RepairProgress::new(session_id, target.clone(), Instant::now());
-                progress.remember(delta);
+                progress.remember(delta.node_hash, claim);
                 if progress.pending.is_empty() {
-                    warn!(model_id, kind = ?delta.tree_kind, "repair delta exceeds worker byte budget");
+                    if progress.skipped > 0 {
+                        warn!(model_id, kind = ?delta.tree_kind, "repair delta exceeds worker byte budget");
+                    }
                     return;
                 }
                 progress.requested.push(delta.node_hash);
@@ -982,6 +1045,7 @@ impl TreeSyncAdapter {
     /// Limit unlocked replay to two passes so new misses cannot starve the subscriber.
     fn finish_repair(&self, key: (String, TreeKind), session_id: Uuid) {
         let mut resolved = [false; MAX_PENDING_DELTAS];
+        let mut installed = Vec::new();
         let mut passes = 0;
         loop {
             let Entry::Occupied(mut active) = self.outstanding_repairs.entry(key.clone()) else {
@@ -998,12 +1062,16 @@ impl TreeSyncAdapter {
                     .iter()
                     .enumerate()
                     .filter(|(i, _)| p.dirty[*i])
-                    .map(|(i, (h, worker))| (i, *h, Arc::clone(worker)))
+                    .map(|(i, (h, claim))| (i, *h, Arc::clone(claim)))
                     .collect();
                 p.dirty[..count].fill(false);
                 drop(active);
-                for (i, hash, worker) in batch {
-                    resolved[i] = self.tree.replay_remote_insert(&key.0, key.1, hash, &worker);
+                for (i, hash, claim) in batch {
+                    let replay = claim.replay(self.tree.as_ref(), &key, hash);
+                    if replay == Some(true) {
+                        installed.push(hash);
+                    }
+                    resolved[i] = replay != Some(false);
                 }
                 passes += 1;
                 continue;
@@ -1024,9 +1092,10 @@ impl TreeSyncAdapter {
                 }
                 return;
             }
+            // Eviction can reuse this donor without reopening earlier donors' misses.
+            p.requested.retain(|h| !installed.contains(h));
             p.tried
                 .push((p.target_peer_id.clone(), std::mem::take(&mut p.requested)));
-            // A fresh miss after eviction can reuse the donor within the same retry budget.
             for (_, hashes) in &mut p.tried {
                 hashes.retain(|h| p.pending.iter().any(|(pending, _)| pending == h));
             }
@@ -1042,24 +1111,22 @@ impl TreeSyncAdapter {
         }
     }
 
-    /// Check partial replies outside the lock to avoid fetching the same long prefix twice.
-    fn installed_hashes(&self, key: &(String, TreeKind), sid: Uuid) -> Vec<u64> {
+    /// Keep the claim identity so a fresh miss during unlocked replay still requests its path.
+    fn installed_claims(
+        &self,
+        key: &(String, TreeKind),
+        sid: Uuid,
+    ) -> Vec<(u64, Arc<WorkerClaim>)> {
         let Some(p) = self.outstanding_repairs.get(key) else {
             return Vec::new();
         };
         if p.session_id != sid || p.tried.is_empty() || p.applied.is_empty() {
             return Vec::new();
         }
-        let pending = p.pending.clone();
+        let mut pending = p.pending.clone();
         drop(p);
+        pending.retain(|(hash, claim)| claim.replay(self.tree.as_ref(), key, *hash) == Some(true));
         pending
-            .into_iter()
-            .filter_map(|(hash, worker)| {
-                self.tree
-                    .replay_remote_insert(&key.0, key.1, hash, &worker)
-                    .then_some(hash)
-            })
-            .collect()
     }
 
     fn retry_repair(
@@ -1071,7 +1138,7 @@ impl TreeSyncAdapter {
         max_retries: u32,
     ) {
         let installed = if timeout.is_some() {
-            self.installed_hashes(&key, session_id)
+            self.installed_claims(&key, session_id)
         } else {
             Vec::new()
         };
@@ -1084,6 +1151,13 @@ impl TreeSyncAdapter {
         if p.session_id != session_id || timeout.is_some_and(|t| !p.is_stale(now, t)) {
             return;
         }
+        if !p.pending.is_empty() {
+            p.pending.retain(|(_, claim)| *claim.current.read());
+            if p.pending.is_empty() {
+                active.remove();
+                return;
+            }
+        }
         let session_age_ms = now.duration_since(p.started_at).as_millis();
         if p.retry_count >= max_retries {
             let failed = active.remove();
@@ -1094,14 +1168,10 @@ impl TreeSyncAdapter {
         }
         let mut hashes = Vec::new();
         if !p.tried.is_empty() {
-            hashes = p.pending_hashes();
+            hashes = p.pending_hashes(&installed);
             // Keep one probe when all paths are local. An empty filter asks for the whole tree.
-            if !installed.is_empty() {
-                let probe = hashes.first().copied();
-                hashes.retain(|hash| !installed.contains(hash));
-                if hashes.is_empty() {
-                    hashes.extend(probe);
-                }
+            if hashes.is_empty() {
+                hashes.extend(p.pending.iter().map(|(hash, _)| *hash).min());
             }
             // A full traversal may cover only one policy. Exact lookups check every role.
             if !alive
@@ -1144,7 +1214,7 @@ impl TreeSyncAdapter {
         if cursor.is_some() {
             p.requested.clear();
         } else if hashes.is_empty() {
-            p.requested = p.pending_hashes();
+            p.requested = p.pending_hashes(&[]);
         } else {
             p.requested.clone_from(&hashes);
         }

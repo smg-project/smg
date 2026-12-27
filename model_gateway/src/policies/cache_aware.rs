@@ -712,6 +712,10 @@ impl CacheAwarePolicy {
 
     pub(crate) fn clear_worker_cache(&self, url: &str) {
         let tenant: TenantId = Arc::from(url);
+        let adapter = self.mesh_tree_sync.read().clone();
+        if let Some(adapter) = adapter {
+            adapter.invalidate_claims(None, std::slice::from_ref(&tenant));
+        }
         self.trees.remove_tenant(&tenant);
         self.placement_index.remove_worker(url);
         if let Some(accounting) = &self.accounting {
@@ -730,6 +734,10 @@ impl CacheAwarePolicy {
             .iter()
             .map(|worker_url| TenantId::from(worker_url.as_str()))
             .collect();
+        let adapter = self.mesh_tree_sync.read().clone();
+        if let Some(adapter) = adapter {
+            adapter.invalidate_claims(Some(model_id), &tenants);
+        }
         self.trees.remove_tenants_from_model(model_id, &tenants);
         self.placement_index
             .remove_workers_from_model(model_id, worker_urls);
