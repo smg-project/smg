@@ -534,10 +534,11 @@ async fn a_whole_message_call_a_stop_sequence_ended_keeps_its_complete_members_a
     }
 }
 
-/// The ids the test tokenizer gives the thought's two markers: past every character.
+/// The ids the test tokenizer gives the thought's two markers: past every character. A `>` and the
+/// line break after it are one token too, as in a model's vocabulary.
 const OPEN: u32 = 0x11_0000;
 const CLOSE: u32 = 0x11_0001;
-const MARKERS: [(&str, u32); 2] = [("<think>", OPEN), ("</think>", CLOSE)];
+const MARKERS: [(&str, u32); 3] = [("<think>", OPEN), ("</think>", CLOSE), (">\n", 0x11_0002)];
 
 #[derive(Default)]
 struct Marked {
@@ -756,10 +757,22 @@ async fn a_stop_rests_in_a_thought_that_a_call_ends_and_applies_after_it() {
     let events = marked_chat(spec, &output, 4).await;
     assert_eq!(chat_text(&events, 0, "reasoning_content"), THOUGHT);
     assert_eq!(chat_text(&events, 0, "content"), "Hello ");
-    let named = events
-        .iter()
-        .any(|event| event["choices"][0]["delta"]["tool_calls"][0]["function"]["name"] == "lookup");
-    assert!(named, "{events:#?}");
+    let named = |events: &[Value]| {
+        events.iter().any(|event| {
+            event["choices"][0]["delta"]["tool_calls"][0]["function"]["name"] == "lookup"
+        })
+    };
+    assert!(named(&events), "{events:#?}");
+
+    // A stop that begins in the token that completes the call's opener ends the reply there.
+    const AFTER_THE_OPENER: &str = "\n<｜DSML｜ invoke";
+    let mut spec = assigned(chat_spec(true), deepseek_v4_1(), "<think>");
+    spec.stop = Some(StringOrArray::String(AFTER_THE_OPENER.to_string()));
+    spec.stop_rest = Some(span_for(&spec.symphony, AFTER_THE_OPENER));
+    let events = marked_chat(spec, &marked_ids(&format!("{THOUGHT}{CALL}")), 4).await;
+    assert_eq!(chat_text(&events, 0, "reasoning_content"), THOUGHT);
+    assert!(!named(&events), "{events:#?}");
+    assert_eq!(streamed_call(&events).3, AFTER_THE_OPENER);
 }
 
 async fn marked_chat(mut spec: ChatResponseSpec, output: &[u32], split: usize) -> Vec<Value> {

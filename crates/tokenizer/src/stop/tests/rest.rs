@@ -142,14 +142,19 @@ impl StopContext for EndsAtHi {
 
 #[test]
 fn text_after_a_thought_that_its_parser_ended_leaves_once_and_can_stop() {
-    let config = StopSequenceConfig::default().with_stop_sequence("Hello");
-    let mut decoder = origin_decoder(config);
-    let (open, close) = ("<|open|>".into(), "<|close|>".into());
-    decoder.rest_string_stops_in(open, close, true, 0, Some(Box::new(EndsAtHi)));
-    assert_eq!(
-        fed(&mut decoder, &[1, 5009, 2, 1]),
-        (Some(3), "Hello Hi< world ".into())
-    );
+    // The second stop begins in the token that ends the thought, the third in bytes already sent.
+    for (stop, ids, stopped) in [
+        ("Hello", &[1, 5009, 2, 1][..], (Some(3), "Hello Hi< world ")),
+        ("! world", &[1, 5010, 2], (Some(2), "Hello Hi")),
+        ("|x", &[5011, 5009, 2], (None, "<| Hi< world")),
+    ] {
+        let config = StopSequenceConfig::default().with_stop_sequence(stop);
+        let mut decoder = origin_decoder(config);
+        let (open, close) = ("<|open|>".into(), "<|close|>".into());
+        decoder.rest_string_stops_in(open, close, true, 0, Some(Box::new(EndsAtHi)));
+        let (at, text) = fed(&mut decoder, ids);
+        assert_eq!((at, text.as_str()), stopped, "{stop:?}");
+    }
 }
 
 #[test]
