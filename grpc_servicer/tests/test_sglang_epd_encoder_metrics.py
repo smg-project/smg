@@ -442,6 +442,104 @@ async def test_metrics_scrape_is_off_loop_bounded_and_holds_slot_on_client_cance
 
 
 @pytest.mark.asyncio
+async def test_metrics_scrape_thread_start_failure_keeps_concurrency_cap(monkeypatch):
+    """A failed executor thread start after queueing must not widen the two-scrape limit."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    captured = _install_stub_aiohttp(monkeypatch)
+    monkeypatch.setitem(
+        sys.modules, _SERVER_MODULE, SimpleNamespace(encoder_metrics_collector=object())
+    )
+    monkeypatch.delenv("PROMETHEUS_MULTIPROC_DIR", raising=False)
+    monkeypatch.delenv("prometheus_multiproc_dir", raising=False)
+
+    loop = asyncio.get_running_loop()
+    release_all = threading.Event()
+    blocked_entered = []
+    entered_events = [asyncio.Event(), asyncio.Event()]
+    active_lock = threading.Lock()
+    active_renders = 0
+    max_active_renders = 0
+    recovered_renders = 0
+    both_recovered = asyncio.Event()
+    block_renders = False
+
+    def controlled_generate(_registry):
+        nonlocal active_renders, max_active_renders, recovered_renders
+        if not block_renders:
+            with active_lock:
+                recovered_renders += 1
+                if recovered_renders >= 2:
+                    loop.call_soon_threadsafe(both_recovered.set)
+            return b"recovered 1.0\n"
+        with active_lock:
+            active_renders += 1
+            max_active_renders = max(max_active_renders, active_renders)
+            idx = len(blocked_entered)
+            blocked_entered.append(idx)
+        try:
+            if idx < len(entered_events):
+                loop.call_soon_threadsafe(entered_events[idx].set)
+            assert release_all.wait(5), "blocked scrape was not released"
+            return b"blocked 1.0\n"
+        finally:
+            with active_lock:
+                active_renders -= 1
+
+    _install_fake_prometheus(monkeypatch, generate_fn=controlled_generate)
+    owner = SimpleNamespace(facade=AsyncMock(return_value=None))
+    await epd_encoder._start_http_facade(owner, {"http_listen": "127.0.0.1:0"})
+    handle_metrics = captured["get"]["/metrics"]
+
+    # Reproduce CPython's ThreadPoolExecutor.submit ordering: work is enqueued before Thread.start().
+    executor = ThreadPoolExecutor(max_workers=4)
+    orig_run_in_executor = loop.run_in_executor
+    fail_once = [True]
+    orig_thread_start = threading.Thread.start
+
+    def fail_first_thread_start(self):
+        if fail_once[0]:
+            fail_once[0] = False
+            raise RuntimeError("can't start new thread")
+        return orig_thread_start(self)
+
+    monkeypatch.setattr(
+        loop, "run_in_executor", lambda _ex, fn, *a: orig_run_in_executor(executor, fn, *a)
+    )
+    monkeypatch.setattr(threading.Thread, "start", fail_first_thread_start)
+
+    tasks = []
+    try:
+        with pytest.raises(RuntimeError, match="can't start new thread"):
+            await handle_metrics(SimpleNamespace())
+
+        # Let a subsequent thread start and prove BOTH the orphaned queued item and recovery ran.
+        recovery = await asyncio.wait_for(handle_metrics(SimpleNamespace()), timeout=2.0)
+        assert recovery.status == 200
+        await asyncio.wait_for(both_recovered.wait(), timeout=2.0)
+        assert recovered_renders == 2
+
+        # Now start 3 concurrent blocked scrapes: strictly 2 are admitted and the 3rd gets 429.
+        block_renders = True
+        tasks = [
+            asyncio.create_task(handle_metrics(SimpleNamespace())),
+            asyncio.create_task(handle_metrics(SimpleNamespace())),
+        ]
+        await asyncio.wait_for(entered_events[0].wait(), timeout=2.0)
+        await asyncio.wait_for(entered_events[1].wait(), timeout=2.0)
+        third = await asyncio.wait_for(handle_metrics(SimpleNamespace()), timeout=2.0)
+        assert third.status == 429
+        assert third.headers.get("Retry-After") == "1"
+        assert max_active_renders == 2
+    finally:
+        release_all.set()
+        if tasks:
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            assert all(not isinstance(r, BaseException) and r.status == 200 for r in results)
+        executor.shutdown(wait=True)
+
+
+@pytest.mark.asyncio
 async def test_real_prometheus_multiprocess_default_registry_and_missing_dir(monkeypatch, tmp_path):
     """Real ``prometheus_client`` merges child multiprocess files and falls back to ``REGISTRY``."""
     prom = pytest.importorskip("prometheus_client")

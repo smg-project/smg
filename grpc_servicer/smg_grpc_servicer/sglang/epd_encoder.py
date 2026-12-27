@@ -3788,7 +3788,7 @@ async def _start_http_facade(owner, config):
     app = web.Application(client_max_size=max_body + 1024)
     app.router.add_post("/{route}", handle_route)
     if _encoder_metrics_enabled(config):
-        metrics_slots = threading.Semaphore(_MAX_CONCURRENT_METRICS_SCRAPES)
+        metrics_slots = threading.BoundedSemaphore(_MAX_CONCURRENT_METRICS_SCRAPES)
 
         def _run_scrape():
             try:
@@ -3799,12 +3799,13 @@ async def _start_http_facade(owner, config):
             except Exception as exc:
                 logger.warning("Failed to render encoder metrics: %s", exc, exc_info=exc)
                 raise
+
+        def _finish_scrape(fut):
+            try:
+                if not fut.cancelled():
+                    fut.exception()
             finally:
                 metrics_slots.release()
-
-        def _consume_scrape_exception(fut):
-            if not fut.cancelled():
-                fut.exception()
 
         async def handle_metrics(_request):
             if not metrics_slots.acquire(blocking=False):
@@ -3819,7 +3820,7 @@ async def _start_http_facade(owner, config):
             except BaseException:
                 metrics_slots.release()
                 raise
-            scrape_future.add_done_callback(_consume_scrape_exception)
+            scrape_future.add_done_callback(_finish_scrape)
             try:
                 body, content_type = await asyncio.shield(scrape_future)
             except (ValueError, OSError):
