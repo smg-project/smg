@@ -1647,6 +1647,41 @@ async fn a_ready_zmq_reconnect_submits_a_label_refresh() {
     )
     .await;
     assert!(job_queue.get_status(worker.url()).is_some());
+
+    let base = "ipc:///tmp/fast-group.ipc";
+    let mut rev1 = 0;
+    for rank in 0..2 {
+        let ranked: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(base)
+                .connection_mode(ConnectionMode::Zmq)
+                .dp_config(rank, 2)
+                .build(),
+        );
+        ranked.set_status(WorkerStatus::Ready);
+        if rank == 1 {
+            rev1 = ranked.revision();
+        }
+        registry.register(ranked).unwrap();
+    }
+    apply_connect_signal_and_refresh(
+        &registry,
+        &*registry,
+        WorkerConnected {
+            url: format!("{base}@1"),
+            revision: rev1,
+        },
+        &mut next_check,
+        &test_config(),
+        Some(&*job_queue),
+    )
+    .await;
+    assert!(job_queue.get_status(base).is_some());
+    assert!(job_queue.get_status(&format!("{base}@1")).is_none());
+    #[cfg(feature = "workflow")]
+    assert_eq!(
+        crate::workflow::find_workers_by_url(&registry, base).len(),
+        2
+    );
 }
 
 /// A connect signal during the registration job keeps its label refresh behind that job and runs it

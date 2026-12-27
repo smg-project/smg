@@ -1863,15 +1863,7 @@ async fn apply_connect_signal_and_refresh<G: Generation>(
         apply_connect_signal(registry, sink, connected, next_check, config).or_else(|| {
             let worker_id = registry.get_id_by_url(&url)?;
             let worker = registry.get(&worker_id)?;
-            let slot = ProbeSlot::of_worker(
-                registry,
-                &worker_id,
-                worker.as_ref(),
-                worker.status(),
-                config,
-            );
-            (slot != ProbeSlot::Removal
-                && *worker.connection_mode() == ConnectionMode::Zmq
+            (*worker.connection_mode() == ConnectionMode::Zmq
                 && worker.revision() == revision
                 && worker.status() == WorkerStatus::Ready)
                 .then_some((worker_id, worker))
@@ -2069,7 +2061,10 @@ fn labels_follow_the_engine<G: Generation>(
 }
 
 async fn submit_label_refresh(worker: &Arc<dyn Worker>, job_queue: &dyn WorkerJobs) {
-    let url = worker.url().to_string();
+    let base = (*worker.connection_mode() == ConnectionMode::Zmq)
+        .then(|| worker.metadata().spec.dp_base_url.as_deref())
+        .flatten();
+    let url = base.unwrap_or_else(|| worker.url()).to_string();
     let handed = job_queue
         .refresh_worker_labels(url.clone(), WorkerJobAsker::Health)
         .await;
