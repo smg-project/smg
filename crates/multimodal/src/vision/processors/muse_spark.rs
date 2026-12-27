@@ -239,6 +239,45 @@ fn pil_rgb_bytes(image: &DynamicImage) -> (usize, usize, std::borrow::Cow<'_, [u
 
 struct Frame<'a> {
     data: std::borrow::Cow<'a, [u8]>,
+    pooled: bool,
+}
+
+impl Default for Frame<'static> {
+    fn default() -> Self {
+        Self {
+            data: std::borrow::Cow::Owned(Vec::new()),
+            pooled: false,
+        }
+    }
+}
+
+impl<'a> Frame<'a> {
+    fn pooled(buf: Vec<u8>) -> Self {
+        Self {
+            data: std::borrow::Cow::Owned(buf),
+            pooled: true,
+        }
+    }
+
+    fn take_owned(&mut self) -> Vec<u8> {
+        self.pooled = false;
+        std::mem::take(&mut self.data).into_owned()
+    }
+
+    fn into_cow(mut self) -> std::borrow::Cow<'a, [u8]> {
+        self.pooled = false;
+        std::mem::take(&mut self.data)
+    }
+}
+
+impl Drop for Frame<'_> {
+    fn drop(&mut self) {
+        if self.pooled {
+            if let std::borrow::Cow::Owned(buf) = std::mem::take(&mut self.data) {
+                buffer_pool::recycle(buf);
+            }
+        }
+    }
 }
 
 fn resized_frame<'a>(
@@ -249,7 +288,10 @@ fn resized_frame<'a>(
     do_resize: bool,
 ) -> Result<Frame<'a>, TransformError> {
     if width == plan.width && height == plan.height {
-        return Ok(Frame { data });
+        return Ok(Frame {
+            data,
+            pooled: false,
+        });
     }
     if !do_resize {
         return Err(TransformError::ShapeError(format!(
@@ -280,6 +322,7 @@ fn resized_frame<'a>(
     )?;
     Ok(Frame {
         data: std::borrow::Cow::Owned(resized),
+        pooled: false,
     })
 }
 
@@ -489,7 +532,7 @@ impl MuseSparkVisionProcessor {
                 slot_count == temporal || index + 1 == count
             } else {
                 let frame = resized_frame(data, width, height, plan, do_resize)?;
-                group.push(frame.data);
+                group.push(frame.into_cow());
                 group.len() == temporal || index + 1 == count
             };
             if last_of_group {
@@ -530,6 +573,121 @@ impl MuseSparkVisionProcessor {
             "patches_per_video",
             ModelSpecificValue::int_1d(vec![num_rows as i64]),
         ))
+    }
+
+    fn plan_images(
+        &self,
+        images: &[&DynamicImage],
+    ) -> Result<(Vec<ResizePlan>, usize), TransformError> {
+        TransformError::if_empty(images)?;
+        let mut plans = Vec::with_capacity(images.len());
+        let mut total_rows = 0usize;
+        for image in images {
+            let plan = self
+                .image
+                .plan(image.height() as usize, image.width() as usize)?;
+            total_rows = total_rows.saturating_add(plan.grid_h.saturating_mul(plan.grid_w));
+            plans.push(plan);
+        }
+        Ok((plans, total_rows))
+    }
+
+    fn preprocess_with_plans(
+        &self,
+        images: &[&DynamicImage],
+        plans: &[ResizePlan],
+        total_rows: usize,
+    ) -> Result<PreprocessedEncoderInputs, TransformError> {
+        let settings = self.image;
+        let do_resize = self.do_resize;
+        let features = settings.patch_features();
+        let mut out = Frame::pooled(
+            buffer_pool::try_take(total_rows.saturating_mul(features)).map_err(refused)?,
+        );
+        let mut tokens = Vec::with_capacity(images.len());
+        let mut sizes = Vec::with_capacity(images.len());
+        let mut grids = Vec::with_capacity(images.len() * 3);
+        let mut rows = Vec::with_capacity(images.len());
+        let mut written = 0;
+        #[derive(Default)]
+        struct RunScratch {
+            shared: Option<ClipBicubic>,
+            resize_scratch: ClipResizeScratch,
+            reuse_buf: Frame<'static>,
+        }
+        impl RunScratch {
+            fn clear(&mut self) {
+                *self = Self::default();
+            }
+        }
+        let mut run = RunScratch::default();
+        for (idx, (image, plan)) in images.iter().zip(plans).enumerate() {
+            let (width, height, data) = pil_rgb_bytes(image);
+            let source = (width as u32, height as u32);
+            let target = (plan.width as u32, plan.height as u32);
+            // `settings.plan` is pure in `(height, width)`, so equal sources give equal targets.
+            let next_same = images
+                .get(idx + 1)
+                .is_some_and(|next| (next.width(), next.height()) == source);
+            if do_resize && run.shared.is_none() && next_same {
+                run.shared = ClipBicubic::torch_aa_lanczos(2, source, target);
+            }
+            let item_rows = plan.grid_h * plan.grid_w;
+            let dst = &mut out.data.to_mut()[written * features..][..item_rows * features];
+            let reused = match run.shared.as_ref() {
+                Some(kernels) => {
+                    if run.reuse_buf.data.len() != frame_byte_len(*plan)? {
+                        run.reuse_buf = Frame {
+                            data: frame_buffer(*plan)?.into(),
+                            pooled: false,
+                        };
+                    }
+                    let resized = run.resize_scratch.resize_into(
+                        kernels,
+                        source.0,
+                        source.1,
+                        &data,
+                        run.reuse_buf.data.to_mut(),
+                    );
+                    debug_assert!(resized, "a run's kernel takes every image of the run");
+                    resized
+                }
+                None => false,
+            };
+            if reused {
+                patchify_group(&[&run.reuse_buf.data], *plan, settings, dst);
+                if !next_same {
+                    run.clear();
+                }
+            } else {
+                if run.shared.is_some() {
+                    run.clear();
+                }
+                let frame = resized_frame(data, width, height, *plan, do_resize)?;
+                patchify_group(&[&frame.data], *plan, settings, dst);
+            }
+            written += item_rows;
+            tokens.push(plan.tokens);
+            sizes.push((width as u32, height as u32));
+            grids.extend([1, plan.grid_h as i64, plan.grid_w as i64]);
+            rows.push(item_rows as i64);
+        }
+        let encoder_input = Array2::from_shape_vec((total_rows, features), out.take_owned())
+            .map_err(|error| {
+                TransformError::ShapeError(format!(
+                    "Muse Spark image encoder_input [{total_rows}, {features}]: {error}"
+                ))
+            })?;
+        Ok(PreprocessedEncoderInputs::new(
+            EncoderInput::bytes(encoder_input, self.norm),
+            tokens,
+            sizes,
+        )
+        .with_extra(
+            "image_grid_thw",
+            ModelSpecificValue::int_2d(grids, images.len(), 3),
+        )
+        .with_extra("patches_per_image", ModelSpecificValue::int_1d(rows)))
     }
 }
 
@@ -590,101 +748,8 @@ impl VisionPreProcessor for MuseSparkVisionProcessor {
         &self,
         images: &[&DynamicImage],
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
-        TransformError::if_empty(images)?;
-        let settings = self.image;
-        let do_resize = self.do_resize;
-        let features = settings.patch_features();
-        let mut plans = Vec::with_capacity(images.len());
-        let mut total_rows = 0usize;
-        for image in images {
-            let (width, height) = (image.width() as usize, image.height() as usize);
-            let plan = settings.plan(height, width)?;
-            total_rows = total_rows.saturating_add(plan.grid_h.saturating_mul(plan.grid_w));
-            plans.push(plan);
-        }
-        let mut out =
-            buffer_pool::try_take(total_rows.saturating_mul(features)).map_err(refused)?;
-        let mut tokens = Vec::with_capacity(images.len());
-        let mut sizes = Vec::with_capacity(images.len());
-        let mut grids = Vec::with_capacity(images.len() * 3);
-        let mut rows = Vec::with_capacity(images.len());
-        let mut written = 0;
-        #[derive(Default)]
-        struct RunScratch {
-            shared: Option<ClipBicubic>,
-            resize_scratch: ClipResizeScratch,
-            reuse_buf: Vec<u8>,
-        }
-        impl RunScratch {
-            fn clear(&mut self) {
-                *self = Self::default();
-            }
-        }
-        let mut run = RunScratch::default();
-        for (idx, (image, plan)) in images.iter().zip(&plans).enumerate() {
-            let (width, height, data) = pil_rgb_bytes(image);
-            let source = (width as u32, height as u32);
-            let target = (plan.width as u32, plan.height as u32);
-            // `settings.plan` is pure in `(height, width)`, so equal sources give equal targets.
-            let next_same = images
-                .get(idx + 1)
-                .is_some_and(|next| (next.width(), next.height()) == source);
-            if do_resize && run.shared.is_none() && next_same {
-                run.shared = ClipBicubic::torch_aa_lanczos(2, source, target);
-            }
-            let item_rows = plan.grid_h * plan.grid_w;
-            let dst = &mut out[written * features..][..item_rows * features];
-            let reused = match run.shared.as_ref() {
-                Some(kernels) => {
-                    if run.reuse_buf.len() != frame_byte_len(*plan)? {
-                        run.reuse_buf = frame_buffer(*plan)?;
-                    }
-                    let resized = run.resize_scratch.resize_into(
-                        kernels,
-                        source.0,
-                        source.1,
-                        &data,
-                        &mut run.reuse_buf,
-                    );
-                    debug_assert!(resized, "a run's kernel takes every image of the run");
-                    resized
-                }
-                None => false,
-            };
-            if reused {
-                patchify_group(&[&run.reuse_buf], *plan, settings, dst);
-                if !next_same {
-                    run.clear();
-                }
-            } else {
-                if run.shared.is_some() {
-                    run.clear();
-                }
-                let frame = resized_frame(data, width, height, *plan, do_resize)?;
-                patchify_group(&[&frame.data], *plan, settings, dst);
-            }
-            written += item_rows;
-            tokens.push(plan.tokens);
-            sizes.push((width as u32, height as u32));
-            grids.extend([1, plan.grid_h as i64, plan.grid_w as i64]);
-            rows.push(item_rows as i64);
-        }
-        let encoder_input =
-            Array2::from_shape_vec((total_rows, features), out).map_err(|error| {
-                TransformError::ShapeError(format!(
-                    "Muse Spark image encoder_input [{total_rows}, {features}]: {error}"
-                ))
-            })?;
-        Ok(PreprocessedEncoderInputs::new(
-            EncoderInput::bytes(encoder_input, self.norm),
-            tokens,
-            sizes,
-        )
-        .with_extra(
-            "image_grid_thw",
-            ModelSpecificValue::int_2d(grids, images.len(), 3),
-        )
-        .with_extra("patches_per_image", ModelSpecificValue::int_1d(rows)))
+        let (plans, total_rows) = self.plan_images(images)?;
+        self.preprocess_with_plans(images, &plans, total_rows)
     }
 
     fn preprocess_video(
