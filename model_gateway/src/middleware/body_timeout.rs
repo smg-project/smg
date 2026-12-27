@@ -78,7 +78,9 @@ impl RequestBodyTimeouts {
     /// still sending then gets a reset, often before it reads the refusal. The read can last
     /// `REFUSED_BODY_TIMEOUT`: a caller drops any permit or queue slot before awaiting it.
     pub(crate) async fn discard_refused(self, request: Request<Body>) {
-        self.discard_within(&REFUSED_BODY_READS, request).await;
+        let timeouts = request.extensions().get::<Self>().copied();
+        let timeouts = timeouts.unwrap_or(self);
+        timeouts.discard_within(&REFUSED_BODY_READS, request).await;
     }
 
     async fn discard_within(self, reads: &Semaphore, request: Request<Body>) {
