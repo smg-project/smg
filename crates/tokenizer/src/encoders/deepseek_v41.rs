@@ -791,9 +791,9 @@ fn render_message<S: PromptSink>(
     )
 }
 
-/// System turn carrying request-level tools (overriding any embedded turn
-/// tools, including wiping them when resolved schemas are empty). Kept out of
-/// line so `OnceLock` and `PreparedTools` lookup stay off tool-less turns.
+/// The system turn at the start, its token written by `push_prefix`, with the request-level
+/// tools (overriding any embedded turn tools, including wiping them when resolved schemas are
+/// empty). Kept out of line so `OnceLock` and `PreparedTools` lookup stay off tool-less turns.
 #[inline(never)]
 fn render_system_with_request_tools<S: PromptSink>(
     turn: &Turn<'_>,
@@ -803,9 +803,6 @@ fn render_system_with_request_tools<S: PromptSink>(
 ) {
     let schemas = resolve_request_tools_schemas(request_tools, prepared_tools);
     debug_assert!(!marks::has_marks(&schemas));
-    if turn.index > 0 {
-        prompt.push_control(SYSTEM);
-    }
     prompt.push_str(turn.content);
     push_tools_schemas(prompt, &schemas);
     push_response_format(prompt, turn.response_format);
