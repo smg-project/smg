@@ -101,17 +101,19 @@ def _encoder_trace_span(rid, modality, trace_headers):
             del exc_info, span_cm
 
 
-def _pin_unconfirmed_copy_refs(refs, *, encoder=None, batch_rids=()):
-    """Retain buffers/reservations whose in-flight device copy could not be confirmed."""
-    with _PINNED_UNCONFIRMED_COPY_REFS_LOCK:
-        _PINNED_UNCONFIRMED_COPY_REFS.append(refs)
+def _pin_unconfirmed_copy_refs(refs, *, encoder=None, batch_rids=(), reason="device sync failure"):
+    """Retain buffers/reservations whose device copy or MR release could not be confirmed."""
     if encoder is not None and batch_rids:
         unconfirmed_rids = getattr(encoder, "_smg_unconfirmed_rids", None)
         if not isinstance(unconfirmed_rids, set):
             unconfirmed_rids = set()
             encoder._smg_unconfirmed_rids = unconfirmed_rids
-        unconfirmed_rids.update(r for r in batch_rids if isinstance(r, str) and r)
-    logger.warning("Pinned unconfirmed encoder copy buffers/reservations after device sync failure")
+        for rid in batch_rids:
+            if isinstance(rid, str) and rid:
+                unconfirmed_rids.add(rid)
+    with _PINNED_UNCONFIRMED_COPY_REFS_LOCK:
+        _PINNED_UNCONFIRMED_COPY_REFS.append(refs)
+    logger.warning("Pinned unconfirmed encoder copy buffers/reservations after %s", reason)
 
 
 _ROUTES = {
@@ -3217,6 +3219,7 @@ def _install_mooncake_staging_pool(encoder):
                             pool.pin_unconfirmed(slot_id)
                             raise
                     mm_data.embedding, mm_data._mr_ptr = embedding, ptr
+                    # Event before lease: rollback release_now()s any lease it can see.
                     mm_data._smg_staging_event, mm_data._smg_pool_lease = event, lease
                     return
             if ptr is not None and pool.contains_ptr(ptr):
@@ -3270,6 +3273,7 @@ def _install_mooncake_staging_pool(encoder):
                     raise
                 mm_data.embedding = staged
                 mm_data._mr_ptr = ptr
+                # Event before lease: rollback release_now()s any lease it can see.
                 mm_data._smg_staging_event = event
                 mm_data._smg_pool_lease = lease
                 return
@@ -3342,8 +3346,62 @@ def _install_mooncake_staging_pool(encoder):
             for rid in rids:
                 pool.discard_prestaged(rid)
 
+        _UNLINKED = object()
+
+        def _rollback_staged_item(mm_data, quarantine_chain, slot_idx):
+            rid = getattr(mm_data, "req_id", None)
+            emb = getattr(mm_data, "embedding", None)
+            had_mr_ptr = getattr(mm_data, "_mr_ptr", None) is not None
+            try:
+                encoder._deregister_shared_mr(mm_data)
+                return False
+            except Exception:
+                try:
+                    logger.warning(
+                        "Failed to deregister staged MR during fused rollback for %s",
+                        rid,
+                        exc_info=True,
+                    )
+                except Exception:
+                    pass
+                lease = getattr(mm_data, "_smg_pool_lease", None)
+                has_event = getattr(mm_data, "_smg_staging_event", None) is not None
+                if lease is not None:
+                    mm_data._smg_pool_lease = mm_data._mr_ptr = mm_data.embedding = None
+                    lease.disarm()
+                    pool.pin_unconfirmed(lease._slot_id)
+                    return True
+                if has_event:
+                    return True
+                if had_mr_ptr or getattr(mm_data, "_mr_ptr", None) is not None:
+                    try:
+                        if isinstance(rid, str) and rid:
+                            encoder._smg_unconfirmed_rids.add(rid)
+                    except Exception:
+                        pass
+                    try:
+                        _pin_unconfirmed_copy_refs(
+                            (mm_data, emb),
+                            encoder=encoder,
+                            batch_rids=(),
+                            reason="MR deregistration failure",
+                        )
+                    except Exception:
+                        quarantine_chain[slot_idx] = emb
+                        if quarantine_chain[-1] is _UNLINKED:
+                            quarantine_chain[-1] = getattr(encoder, "_smg_quarantine_head", None)
+                            encoder._smg_quarantine_head = quarantine_chain
+                return False
+
         def _stage_prestaged_batch(ctx, reqs, batch):
-            results, staged, off, pending = [], [], 0, None
+            n_reqs = len(reqs)
+            results = [None] * n_reqs
+            staged = [None] * n_reqs
+            quarantine_chain = [None] * (n_reqs + 2)
+            quarantine_chain[-1] = _UNLINKED
+            if not isinstance(getattr(encoder, "_smg_unconfirmed_rids", None), set):
+                encoder._smg_unconfirmed_rids = set()
+            off, count, pending = 0, 0, None
             aux = getattr(ctx, "aux_data", None) or {}
             orig_sizes = aux.get("original_image_sizes")
             grid = getattr(getattr(ctx, "preprocess_result", None), "grid_thw", None)
@@ -3364,53 +3422,35 @@ def _install_mooncake_staging_pool(encoder):
                     )
                     pending = mm_data
                     encoder._register_shared_mr(mm_data, emb)
-                    staged.append(mm_data)
+                    staged[count] = mm_data
                     pending = None
-                    results.append((emb.nbytes, emb.shape[0], emb.shape[1], None, None))
+                    results[count] = (emb.nbytes, emb.shape[0], emb.shape[1], None, None)
+                    count += 1
                     off = end
                 encoder._stage_embedding_batch(staged)
                 return results
             except BaseException:
                 pinned_slots = False
-
-                def _rollback_item(mm_data):
-                    nonlocal pinned_slots
-                    had_mr_ptr = getattr(mm_data, "_mr_ptr", None) is not None
-                    try:
-                        encoder._deregister_shared_mr(mm_data)
-                    except Exception:
-                        rid = getattr(mm_data, "req_id", None)
-                        logger.warning(
-                            "Failed to deregister staged MR during fused rollback for %s",
-                            rid,
-                            exc_info=True,
-                        )
-                        lease = getattr(mm_data, "_smg_pool_lease", None)
-                        has_event = getattr(mm_data, "_smg_staging_event", None) is not None
-                        if lease is not None:
-                            mm_data._smg_pool_lease = mm_data._mr_ptr = mm_data.embedding = None
-                            lease.disarm()
-                            pool.pin_unconfirmed(lease._slot_id)
-                            pinned_slots = True
-                        elif has_event:
-                            pinned_slots = True
-                        elif had_mr_ptr or getattr(mm_data, "_mr_ptr", None) is not None:
-                            _pin_unconfirmed_copy_refs(
-                                (mm_data, mm_data.embedding),
-                                encoder=encoder,
-                                batch_rids=(rid,) if isinstance(rid, str) and rid else (),
-                            )
-
                 if pending is not None and (
                     getattr(pending, "_smg_pool_lease", None) is not None
                     or getattr(pending, "_mr_ptr", None) is not None
                     or getattr(pending, "_smg_staging_event", None) is not None
                 ):
-                    _rollback_item(pending)
-                for mm_data in staged:
-                    _rollback_item(mm_data)
+                    pinned_slots |= _rollback_staged_item(pending, quarantine_chain, count)
+                idx = count - 1
+                while idx >= 0:
+                    pinned_slots |= _rollback_staged_item(staged[idx], quarantine_chain, idx)
+                    idx -= 1
                 if pinned_slots:
-                    _pin_unconfirmed_copy_refs(batch.slots, encoder=encoder, batch_rids=batch.rids)
+                    try:
+                        _pin_unconfirmed_copy_refs(
+                            batch.slots, encoder=encoder, batch_rids=batch.rids
+                        )
+                    except Exception:
+                        quarantine_chain[n_reqs] = batch.slots
+                        if quarantine_chain[-1] is _UNLINKED:
+                            quarantine_chain[-1] = getattr(encoder, "_smg_quarantine_head", None)
+                            encoder._smg_quarantine_head = quarantine_chain
                 raise
 
         def _stage_or_delegate(ctx, args, kwargs):

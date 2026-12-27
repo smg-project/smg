@@ -5,7 +5,7 @@ import gc
 import inspect
 import logging
 import sys
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -859,14 +859,19 @@ async def test_fused_lifecycle_gc_metrics_error_and_stage_rollback(monkeypatch, 
         finally:
             st_pend.pool.close()
 
-        # 9. Fallback deregister error logs req_id + traceback, keeps the failed fallback tensor
-        #    pinned across GC, and marks only the failed req_id unconfirmed (preserving sibling
-        #    release and original publication error).
+        # 9. Fallback deregister error logs req_id + traceback with MR-deregistration reason,
+        #    keeps the pre-captured tensor pinned even if deregister clears mm_data.embedding,
+        #    and marks only the failed req_id unconfirmed (preserving sibling cleanup even if
+        #    global pin-list append raises MemoryError).
+        def _clear_emb_and_fail_dereg(mm_data):
+            mm_data.embedding = None
+            raise RuntimeError("dereg boom")
+
         enc_dereg, st_dereg = _make_encoder(
             monkeypatch,
             device_type="cuda",
             pool_bytes=256,
-            orig_deregister_fn=lambda _mm: (_ for _ in ()).throw(RuntimeError("dereg boom")),
+            orig_deregister_fn=_clear_emb_and_fail_dereg,
             stage_batch_fn=lambda _embs: (_ for _ in ()).throw(RuntimeError("publish boom")),
         )
         st_dereg.cache.put(k0, _make_tensor(0x11, 2, 4, "cpu", pinned=True, rec=rec))
@@ -875,6 +880,19 @@ async def test_fused_lifecycle_gc_metrics_error_and_stage_rollback(monkeypatch, 
             [k0, k1], [2, 2], [1, 1], ("dr0", "dr1"), device=dev, rec=rec
         )
         pinned_before_dereg = len(epd_encoder._PINNED_UNCONFIRMED_COPY_REFS)
+
+        @contextmanager
+        def _isolate_epd_logger():
+            epd_logger = epd_encoder.logger
+            orig_handlers, orig_propagate = list(epd_logger.handlers), epd_logger.propagate
+            epd_logger.handlers = [caplog.handler]
+            epd_logger.propagate = False
+            try:
+                yield epd_logger
+            finally:
+                epd_logger.handlers = orig_handlers
+                epd_logger.propagate = orig_propagate
+
         try:
             batch_dereg = await epd_encoder.cached_compute_direct_embedding(
                 _fallback, enc_dereg, ctx_dereg, keep_on_gpu=True
@@ -882,26 +900,90 @@ async def test_fused_lifecycle_gc_metrics_error_and_stage_rollback(monkeypatch, 
             import weakref
 
             dr1_ref = weakref.ref(batch_dereg.slots[1])
-            caplog.clear()
-            with caplog.at_level(logging.WARNING):
-                with pytest.raises(RuntimeError, match="publish boom"):
-                    enc_dereg._stage_embeddings(
-                        ctx_dereg, reqs_dereg, batch_dereg, keep_on_gpu=True
-                    )
+            with _isolate_epd_logger():
+                caplog.clear()
+                with caplog.at_level(logging.WARNING):
+                    with pytest.raises(RuntimeError, match="publish boom"):
+                        enc_dereg._stage_embeddings(
+                            ctx_dereg, reqs_dereg, batch_dereg, keep_on_gpu=True
+                        )
+                log_text = caplog.text
+                caplog.clear()
+            assert "Failed to deregister staged MR during fused rollback for dr1" in log_text
+            assert "dereg boom" in log_text
+            assert "after MR deregistration failure" in log_text
+            assert "after device sync failure" not in log_text
             del batch_dereg, ctx_dereg
             gc.collect()
-            assert "Failed to deregister staged MR during fused rollback for dr1" in caplog.text
-            assert "dereg boom" in caplog.text
             assert st_dereg.pool.in_flight_slots == 0
             assert enc_dereg._smg_unconfirmed_rids == {"dr1"}
-            assert dr1_ref() is not None, "failed fallback MR buffer must stay pinned across GC"
             assert len(epd_encoder._PINNED_UNCONFIRMED_COPY_REFS) == pinned_before_dereg + 1
+            assert (
+                dr1_ref() is not None and dr1_ref() in epd_encoder._PINNED_UNCONFIRMED_COPY_REFS[-1]
+            )
+            del epd_encoder._PINNED_UNCONFIRMED_COPY_REFS[pinned_before_dereg:]
+            gc.collect()
+            assert dr1_ref() is None, "only the quarantine pin should have retained the tensor"
         finally:
             del epd_encoder._PINNED_UNCONFIRMED_COPY_REFS[pinned_before_dereg:]
             st_dereg.pool.close()
 
+        # 9b. Quarantine MemoryError on the first rolled-back fallback sibling still rolls back
+        #     remaining siblings and retains the failed tensor via the pre-allocated chain.
+        dereg_calls_9b = []
+
+        def _dereg_fail_last(mm_data):
+            dereg_calls_9b.append(mm_data.req_id)
+            if mm_data.req_id == "q2":
+                raise RuntimeError("q2 dereg fail")
+            mm_data._mr_ptr = None
+
+        enc_q, st_q = _make_encoder(
+            monkeypatch,
+            device_type="cuda",
+            pool_bytes=256,
+            orig_deregister_fn=_dereg_fail_last,
+            stage_batch_fn=lambda _embs: (_ for _ in ()).throw(RuntimeError("stage q fail")),
+        )
+        for k_i, b_i in ((k0, 0x11), (k1, 0x22), (k2, 0x33)):
+            st_q.cache.put(k_i, _make_tensor(b_i, 2, 4, "cpu", pinned=True, rec=rec))
+        ctx_q, reqs_q = _make_fused_ctx(
+            [k0, k1, k2], [2, 2, 2], [1, 1, 1], ("q0", "q1", "q2"), device=dev, rec=rec
+        )
+        orig_pin_fn = epd_encoder._pin_unconfirmed_copy_refs
+        try:
+            batch_q = await epd_encoder.cached_compute_direct_embedding(
+                _fallback, enc_q, ctx_q, keep_on_gpu=True
+            )
+            q2_ref = weakref.ref(batch_q.slots[2])
+            monkeypatch.setattr(
+                epd_encoder,
+                "_pin_unconfirmed_copy_refs",
+                lambda *_a, **_kw: (_ for _ in ()).throw(MemoryError("pin list OOM")),
+            )
+            with _isolate_epd_logger():
+                caplog.clear()
+                with pytest.raises(RuntimeError, match="stage q fail"):
+                    enc_q._stage_embeddings(ctx_q, reqs_q, batch_q, keep_on_gpu=True)
+                caplog.clear()
+            monkeypatch.setattr(epd_encoder, "_pin_unconfirmed_copy_refs", orig_pin_fn)
+            del batch_q, ctx_q
+            gc.collect()
+            assert dereg_calls_9b == ["q2", "q1"], (
+                "q1 must still deregister after q2 quarantine OOM"
+            )
+            assert st_q.pool.in_flight_slots == 0
+            assert enc_q._smg_unconfirmed_rids == {"q2"}
+            assert q2_ref() is not None, "pre-allocated quarantine chain must retain q2 across GC"
+            enc_q._smg_quarantine_head = None
+            gc.collect()
+            assert q2_ref() is None
+        finally:
+            monkeypatch.setattr(epd_encoder, "_pin_unconfirmed_copy_refs", orig_pin_fn)
+            st_q.pool.close()
+
         # 10. Failure storing _smg_staging_event or _smg_pool_lease never recycles an incomplete
-        #     freshly-allocated pool slot during pending rollback.
+        #     slot copy during pending rollback (tested on both fresh-alloc and claim paths).
         for fail_attr in ("_smg_staging_event", "_smg_pool_lease"):
 
             class _FailAttrEmbeddingData(_FakeEmbeddingData):
@@ -927,8 +1009,7 @@ async def test_fused_lifecycle_gc_metrics_error_and_stage_rollback(monkeypatch, 
                 batch_attr = await epd_encoder.cached_compute_direct_embedding(
                     _fallback, enc_attr, ctx_attr, keep_on_gpu=True
                 )
-                # Free req 0's pre-staged slot so req 1 allocates a fresh slot in register_shared_mr
-                # with an unsynced copy event.
+                # 10a. Fresh-allocation path inside register_shared_mr.
                 st_attr.pool.discard_prestaged("at0")
                 assert st_attr.pool.in_flight_slots == 0
                 ctx_attr.items_per_req = [1]
@@ -953,6 +1034,45 @@ async def test_fused_lifecycle_gc_metrics_error_and_stage_rollback(monkeypatch, 
                     # Event was stored first, so pending rollback synced it before slot release.
                     assert len(rec["event_syncs"]) == 1
                     assert st_attr.pool.in_flight_slots == 0
+
+                # 10b. Claim-prestaged path with a pending CUDA event.
+                m_claim0 = _make_tensor(0x81, 2, 4, dev, rec=rec)
+                m_claim1 = _make_tensor(0x82, 2, 4, dev, rec=rec)
+                enc_cl, st_cl = _make_encoder(
+                    monkeypatch,
+                    device_type="cuda",
+                    pool_bytes=512,
+                    emb_data_cls=_FailAttrEmbeddingData,
+                )
+                ctx_cl, reqs_cl = _make_fused_ctx(
+                    [b"cl0" * 10 + b"00", b"cl1" * 10 + b"11"],
+                    [2, 2],
+                    [1, 1],
+                    ("cl0", "cl1"),
+                    miss_map={0: m_claim0, 1: m_claim1},
+                    device=dev,
+                    rec=rec,
+                )
+                try:
+                    batch_cl = await epd_encoder.cached_compute_direct_embedding(
+                        _fallback, enc_cl, ctx_cl, keep_on_gpu=True
+                    )
+                    assert batch_cl.event is not None and st_cl.pool.in_flight_slots == 2
+                    rec["event_syncs"].clear()
+                    with pytest.raises(RuntimeError, match=f"injected {fail_attr} failure"):
+                        enc_cl._stage_embeddings(ctx_cl, reqs_cl, batch_cl, keep_on_gpu=True)
+                    gc.collect()
+                    if fail_attr == "_smg_staging_event":
+                        # Claimed cl0's lease was not exposed; both cl0 and unclaimed cl1 stay
+                        # deferred until batch_cl.event completes.
+                        assert st_cl.pool.in_flight_slots == 2
+                        batch_cl.event.synchronize()
+                        assert st_cl.pool.in_flight_slots == 0
+                    else:
+                        assert len(rec["event_syncs"]) == 1
+                        assert st_cl.pool.in_flight_slots == 0
+                finally:
+                    st_cl.pool.close()
             finally:
                 st_attr.pool.close()
     finally:
