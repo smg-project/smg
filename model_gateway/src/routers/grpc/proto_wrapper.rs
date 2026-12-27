@@ -1647,6 +1647,26 @@ impl ProtoStream {
         matches!(self, Self::Ahead(_))
     }
 
+    pub(crate) fn buffered_first_item(
+        &self,
+    ) -> Option<&Result<ProtoGenerateResponse, tonic::Status>> {
+        match self {
+            Self::Ahead(ahead) => ahead.first.as_ref(),
+            Self::Tracked(t) => t
+                .replay
+                .as_ref()
+                .and_then(Option::as_ref)
+                .or_else(|| t.inner.buffered_first_item()),
+            Self::DecodeSide(side) => side.inner.buffered_first_item(),
+            Self::Watched(w) => w.inner.as_ref().and_then(Self::buffered_first_item),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn has_output_ahead(&self) -> bool {
+        matches!(self.buffered_first_item(), Some(Ok(r)) if !r.engine_error() && r.is_output())
+    }
+
     fn holds_ahead(&self) -> bool {
         match self {
             Self::Ahead(_) => true,

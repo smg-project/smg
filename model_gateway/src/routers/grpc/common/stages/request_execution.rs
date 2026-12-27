@@ -13,7 +13,8 @@ use futures::{
     stream::{FuturesUnordered, Stream, StreamExt},
 };
 use smg_grpc_client::{
-    is_transport_failure, media_identity::sglang as media_contract, RequestDeadline,
+    is_constraint_failure, is_constraint_refusal, is_request_timeout, is_transport_failure,
+    media_identity::sglang as media_contract, RequestDeadline,
 };
 use smg_worker::{
     health::{liveness, liveness::SideReprieve},
@@ -46,7 +47,7 @@ use crate::{
             pd_failure::{PdSide, SidePhase},
             placement::{CountAtSend, Placed, RequestEnd},
             prefill_admission::{PrefillAhead, PrefillLoadGuard},
-            retry::mark_non_retryable,
+            retry::{is_retryable_status, mark_non_retryable},
             snapshot::WorkerRegistry,
         },
         error,
@@ -69,7 +70,11 @@ use crate::{
             utils::{
                 account_pd_side_failure,
                 stream_failure::UpstreamClass,
-                tonic_ext::{is_receive_bound_refusal, TonicResultExt, TonicStatusExt},
+                tonic_ext::{
+                    is_receive_bound_refusal, is_the_engines_own_report, TonicResultExt,
+                    TonicStatusExt,
+                },
+                RendezvousPhase,
             },
             zmq_client::CacheSessionHeaders,
         },
@@ -285,9 +290,14 @@ pub(crate) fn execute_plan<'a>(
             None => None,
         };
 
-        // Dispatch consumes the encode jobs; an early error before dispatch drops them and reclaims
-        // the SHM.
-        let encode = ctx.encode_outputs.take();
+        // Keep `PreparedInput` in `ctx.encode_outputs` while retries remain (O(1) `Arc` clone);
+        // on the final attempt (or Push/Rendezvous) take ownership so inline media moves.
+        let encode = match &ctx.encode_outputs {
+            Some(EncodeOutputs::PreparedInput(input)) if !last_attempt => {
+                Some(EncodeOutputs::PreparedInput(Box::new((**input).clone())))
+            }
+            _ => ctx.encode_outputs.take(),
+        };
         let encode_watch = &mut ctx.encode_watch;
 
         let clients = stage_output(ctx.clients.as_mut(), "execute_plan")?;
@@ -588,9 +598,17 @@ fn tell_sampled_prefill_failure(guard: &PrefillLoadGuard, e: &tonic::Status) -> 
 
 #[cold]
 #[inline(never)]
-fn both_sides_failed(mut prefill: Response, mut decode: Response, sampled_apart: bool) -> Response {
+fn both_sides_failed(
+    mut prefill: Response,
+    mut decode: Response,
+    sampled_apart: bool,
+    decode_cascaded: bool,
+) -> Response {
     if let Some(untold) = UntoldEnd::take(&mut decode).filter(|_| sampled_apart) {
         untold.mark(&mut prefill);
+    }
+    if !decode_cascaded && is_definitive_failure(&prefill) && is_definitive_failure(&decode) {
+        mark_non_retryable(&mut prefill);
     }
     prefill
 }
@@ -1017,10 +1035,9 @@ pub(super) async fn execute_epd_dispatch(
     language_model_reads_grids: bool,
     worker_registry: &WorkerRegistry,
 ) -> Result<ExecutionResult, Response> {
-    let non_retryable_encode = matches!(
-        encode,
-        Some(EncodeOutputs::Push(_) | EncodeOutputs::PreparedInput(_))
-    );
+    let is_push = matches!(encode, Some(EncodeOutputs::Push(_)));
+    let is_prepared = matches!(encode, Some(EncodeOutputs::PreparedInput(_)));
+    let mut non_retryable_encode = is_push;
     let streaming = proto_request.stream();
     let outcome: Result<ExecutionResult, Response> = async {
         if let Some(n) = workers
@@ -1029,6 +1046,7 @@ pub(super) async fn execute_epd_dispatch(
             .and_then(|protocol| pd_fanout_width(&proto_request, protocol))
         {
             if let Some(EncodeOutputs::PreparedInput(input)) = encode {
+                non_retryable_encode = true;
                 let result = execute_fanout_pd(
                     proto_request,
                     n,
@@ -1074,16 +1092,18 @@ pub(super) async fn execute_epd_dispatch(
                     cleanup.disarm();
                 }
             }
-        } else if non_retryable_encode {
-            // Prepared-input attempts are never replayed; drop the watch now so an in-flight
-            // encode RPC cancels immediately rather than racing until `dctx` drops.
+        } else if is_push || is_prepared {
+            // Drop the watch now so any in-flight encode RPC cancels before backoff or return.
             *encode_watch = None;
         }
         result
     }
     .await;
     outcome.map_err(|mut response| {
-        if non_retryable_encode {
+        if non_retryable_encode
+            || (is_prepared && response.extensions().get::<FailedEncode>().is_none())
+        {
+            response.extensions_mut().remove::<FailedEncode>();
             mark_non_retryable(&mut response);
         }
         response
@@ -1131,6 +1151,16 @@ async fn prepare_epd_attempt(
     }
 }
 
+/// Response extension naming the prepared-input encode worker that refused dispatch.
+#[derive(Clone, Debug)]
+pub(crate) struct FailedEncode(String);
+
+impl FailedEncode {
+    pub(crate) fn engine(&self) -> &str {
+        &self.0
+    }
+}
+
 /// Failure watch and dispatched encoder handles carried across PD attempts so retries retain the
 /// encoders that actually received encode work.
 #[derive(Clone, Debug)]
@@ -1149,6 +1179,35 @@ impl EncodeWatch {
 
     pub(crate) fn encoders(&self) -> &[Arc<dyn Worker>] {
         &self.encoders
+    }
+
+    fn published_for_decode(&self, error: &tonic::Status) -> Option<EncodeDispatchFailure> {
+        self.watch
+            .borrow()
+            .as_ref()
+            .filter(|f| encode_overrides_decode(f, error))
+            .cloned()
+    }
+
+    fn non_retryable(&self) -> Option<EncodeDispatchFailure> {
+        self.watch
+            .borrow()
+            .as_ref()
+            .filter(|f| f.retryable_encoder().is_none())
+            .cloned()
+    }
+}
+
+fn is_decode_internal(status: &tonic::Status) -> bool {
+    status.code() == tonic::Code::Internal && !is_transport_failure(status)
+}
+
+fn encode_overrides_decode(failure: &EncodeDispatchFailure, error: &tonic::Status) -> bool {
+    let retryable_enc = failure.retryable_encoder().is_some();
+    if is_decode_internal(error) {
+        !retryable_enc || is_cascading_decode_rendezvous(error)
+    } else {
+        !retryable_enc && is_retryable_decode_error(error)
     }
 }
 
@@ -1172,6 +1231,18 @@ const ENCODE_FAILURE_GRACE: Duration = Duration::from_millis(150);
 
 const PREPARED_LAYOUT_EXPORT_FAILED: &str = "P layout export failed";
 
+const PREPARED_LAYOUT_EXPIRED: &str = "prepared layout expired";
+
+const PREPARED_LAYOUT_LOCAL_META: &str = "x-smg-prepared-layout-local";
+
+fn mark_prepared_layout_local(mut status: tonic::Status) -> tonic::Status {
+    use tonic::metadata::MetadataValue;
+    status
+        .metadata_mut()
+        .insert(PREPARED_LAYOUT_LOCAL_META, MetadataValue::from_static("1"));
+    status
+}
+
 struct EncodeRace {
     watch: EncodeWatch,
     worker: Arc<dyn Worker>,
@@ -1184,10 +1255,39 @@ impl EncodeRace {
         encode_failure_verdict(&self.worker, &self.request_id, failure, "dispatch")
     }
 
+    fn published_verdict(&self, error: &tonic::Status) -> Option<tonic::Status> {
+        Some(self.verdict(&self.watch.published_for_decode(error)?))
+    }
+
+    fn retire_prefill(&self, prefill: SideDispatch) {
+        retire_pd_side(
+            PdSide::Prefill,
+            self.connection,
+            Arc::clone(&self.worker),
+            prefill,
+            Retirement::Silent,
+        );
+    }
+
     async fn failed_verdict(&mut self) -> Option<tonic::Status> {
-        await_encode_failure_grace(&mut self.watch)
-            .await
-            .map(|failure| self.verdict(&failure))
+        match await_encode_grace(&mut self.watch, None, true).await {
+            GraceOutcome::EncodeFailed(failure) => Some(self.verdict(&failure)),
+            _ => None,
+        }
+    }
+}
+
+async fn resolve_decode_encode_verdict(
+    encode: &mut Option<EncodeRace>,
+    error: &tonic::Status,
+) -> Option<(EncodeRace, tonic::Status)> {
+    if is_prepared_layout_local_failure(error) {
+        let mut race = encode.take()?;
+        let verdict = race.failed_verdict().await?;
+        Some((race, verdict))
+    } else {
+        let verdict = encode.as_ref()?.published_verdict(error)?;
+        Some((encode.take()?, verdict))
     }
 }
 
@@ -1319,15 +1419,264 @@ async fn encode_dispatch_failed(watch: Option<&mut EncodeWatch>) -> EncodeDispat
     }
 }
 
-async fn await_encode_failure_grace(watch: &mut EncodeWatch) -> Option<EncodeDispatchFailure> {
-    tokio::time::timeout(ENCODE_FAILURE_GRACE, next_encode_failure(watch))
-        .await
-        .ok()
-        .flatten()
+enum GraceOutcome {
+    EncodeFailed(EncodeDispatchFailure),
+    DecodeOutput,
+    DecodeTerminalRejection(tonic::Status),
+    None,
 }
 
-fn is_prepared_layout_export_cancelled(status: &tonic::Status) -> bool {
-    status.code() == tonic::Code::Cancelled && status.message() == PREPARED_LAYOUT_EXPORT_FAILED
+async fn await_encode_grace(
+    watch: &mut EncodeWatch,
+    decode: Option<&mut ProtoStream>,
+    allow_retryable: bool,
+) -> GraceOutcome {
+    let deadline = tokio::time::Instant::now() + ENCODE_FAILURE_GRACE;
+    await_encode_grace_until(watch, decode, deadline, allow_retryable).await
+}
+
+async fn await_encode_grace_until(
+    watch: &mut EncodeWatch,
+    mut decode: Option<&mut ProtoStream>,
+    deadline: tokio::time::Instant,
+    allow_retryable: bool,
+) -> GraceOutcome {
+    enum HeldDecode {
+        Internal(tonic::Status),
+        EngineError,
+    }
+    let allows = |f: &EncodeDispatchFailure| allow_retryable || f.retryable_encoder().is_none();
+    let classify_rej = |watch: &EncodeWatch, err: tonic::Status| {
+        if let Some(failure) = watch.published_for_decode(&err).filter(allows) {
+            Ok(GraceOutcome::EncodeFailed(failure))
+        } else if is_decode_internal(&err) {
+            Err(HeldDecode::Internal(err))
+        } else {
+            Ok(GraceOutcome::DecodeTerminalRejection(err))
+        }
+    };
+    let mut held: Option<HeldDecode> = None;
+    if let Some(stream) = decode.as_deref() {
+        match classify_decode_first_item(stream.buffered_first_item()) {
+            DecodeFirstItem::TerminalRejection(err) => match classify_rej(watch, err) {
+                Ok(outcome) => return outcome,
+                Err(h) => {
+                    held = Some(h);
+                    decode = None;
+                }
+            },
+            DecodeFirstItem::Output => return GraceOutcome::DecodeOutput,
+            DecodeFirstItem::EngineError => {
+                if let Some(failure) = watch.non_retryable() {
+                    return GraceOutcome::EncodeFailed(failure);
+                }
+                held = Some(HeldDecode::EngineError);
+                decode = None;
+            }
+            DecodeFirstItem::Other if stream.holds_item_ahead() => decode = None,
+            DecodeFirstItem::Other => {}
+        }
+    }
+    loop {
+        let watch_decode = decode.is_some();
+        tokio::select! {
+            biased;
+            first_item = decode_handed_off(decode.as_deref_mut()), if watch_decode => match first_item {
+                DecodeFirstItem::Output => return GraceOutcome::DecodeOutput,
+                DecodeFirstItem::EngineError => {
+                    if let Some(failure) = watch.non_retryable() {
+                        return GraceOutcome::EncodeFailed(failure);
+                    }
+                    held = Some(HeldDecode::EngineError);
+                    decode = None;
+                }
+                DecodeFirstItem::TerminalRejection(err) => match classify_rej(watch, err) {
+                    Ok(outcome) => return outcome,
+                    Err(h) => {
+                        held = Some(h);
+                        decode = None;
+                    }
+                },
+                DecodeFirstItem::Other => decode = None,
+            },
+            timed = tokio::time::timeout_at(deadline, next_encode_failure(watch)) => {
+                let failure = timed.ok().flatten().filter(allows);
+                return match (held, failure) {
+                    (Some(HeldDecode::Internal(rej)), Some(f))
+                        if encode_overrides_decode(&f, &rej) =>
+                    {
+                        GraceOutcome::EncodeFailed(f)
+                    }
+                    (Some(HeldDecode::Internal(rej)), _) => {
+                        GraceOutcome::DecodeTerminalRejection(rej)
+                    }
+                    (Some(HeldDecode::EngineError), Some(f))
+                        if f.retryable_encoder().is_none() =>
+                    {
+                        GraceOutcome::EncodeFailed(f)
+                    }
+                    (Some(HeldDecode::EngineError), _) => GraceOutcome::None,
+                    (None, Some(f)) => GraceOutcome::EncodeFailed(f),
+                    (None, None) => GraceOutcome::None,
+                };
+            }
+        }
+    }
+}
+
+/// True when a retryable decode error carries a KV bootstrap/transfer rendezvous failure.
+fn is_cascading_decode_rendezvous(status: &tonic::Status) -> bool {
+    is_retryable_decode_error(status) && RendezvousPhase::of(status).is_some()
+}
+
+fn prefill_keeps_both_with_decode_rej(prefill: &tonic::Status, decode: &tonic::Status) -> bool {
+    is_cascading_decode_rendezvous(decode)
+        || (is_decode_internal(prefill) && is_decode_internal(decode))
+}
+
+async fn resolve_prefill_alone_grace(
+    mut race: EncodeRace,
+    error: tonic::Status,
+    mut decode: SideDispatch,
+    handoff_to: Option<&Arc<dyn Worker>>,
+) -> PdDispatchOutcome {
+    let deadline = tokio::time::Instant::now() + ENCODE_FAILURE_GRACE;
+    let allow_retryable = !is_decode_internal(&error);
+    let mut held_dec_err: Option<tonic::Status> = None;
+    loop {
+        let wait_decode = held_dec_err.is_none();
+        tokio::select! {
+            biased;
+            res = &mut decode, if wait_decode => match res {
+                Err(dec_err)
+                    if is_prepared_layout_local_failure(&dec_err)
+                        || is_retryable_decode_error(&dec_err)
+                        || is_decode_internal(&dec_err) =>
+                {
+                    held_dec_err = Some(dec_err);
+                }
+                Err(dec_err) => {
+                    return PdDispatchOutcome::FailedFirst {
+                        side: PdSide::Decode,
+                        error: dec_err,
+                        partner: Box::pin(std::future::ready(Err(error))),
+                    };
+                }
+                Ok(mut stream) => {
+                    return match await_encode_grace_until(
+                        &mut race.watch,
+                        Some(&mut stream),
+                        deadline,
+                        allow_retryable,
+                    )
+                    .await
+                    {
+                        GraceOutcome::EncodeFailed(f) => {
+                            PdDispatchOutcome::Both(Err(race.verdict(&f)), Ok(stream))
+                        }
+                        GraceOutcome::DecodeOutput => {
+                            if let Some(worker) = handoff_to {
+                                worker.note_prefill_handoff();
+                            }
+                            PdDispatchOutcome::Both(Err(error), Ok(stream))
+                        }
+                        GraceOutcome::DecodeTerminalRejection(rej) => {
+                            if prefill_keeps_both_with_decode_rej(&error, &rej) {
+                                PdDispatchOutcome::Both(Err(error), Err(rej))
+                            } else {
+                                PdDispatchOutcome::FailedFirst {
+                                    side: PdSide::Decode,
+                                    error: rej,
+                                    partner: Box::pin(std::future::ready(Err(error))),
+                                }
+                            }
+                        }
+                        GraceOutcome::None => PdDispatchOutcome::Both(Err(error), Ok(stream)),
+                    };
+                }
+            },
+            timed = tokio::time::timeout_at(deadline, next_encode_failure(&mut race.watch)) => {
+                let failure = timed
+                    .ok()
+                    .flatten()
+                    .filter(|f| allow_retryable || f.retryable_encoder().is_none());
+                return match held_dec_err {
+                    Some(dec_err) if is_prepared_layout_local_failure(&dec_err) => {
+                        let prefill_err = failure.map_or(error, |f| race.verdict(&f));
+                        PdDispatchOutcome::Both(Err(prefill_err), Err(dec_err))
+                    }
+                    Some(dec_err) => match failure {
+                        Some(f) if encode_overrides_decode(&f, &dec_err) => {
+                            PdDispatchOutcome::Both(Err(race.verdict(&f)), Err(dec_err))
+                        }
+                        None if prefill_keeps_both_with_decode_rej(&error, &dec_err)
+                            || (is_retryable_decode_error(&dec_err)
+                                && !is_decode_internal(&dec_err)) =>
+                        {
+                            PdDispatchOutcome::Both(Err(error), Err(dec_err))
+                        }
+                        _ => PdDispatchOutcome::FailedFirst {
+                            side: PdSide::Decode,
+                            error: dec_err,
+                            partner: Box::pin(std::future::ready(Err(error))),
+                        },
+                    },
+                    None => PdDispatchOutcome::FailedFirst {
+                        side: PdSide::Prefill,
+                        error: failure.map_or(error, |f| race.verdict(&f)),
+                        partner: decode,
+                    },
+                };
+            }
+        }
+    }
+}
+
+fn is_prepared_layout_local_failure(status: &tonic::Status) -> bool {
+    status.metadata().contains_key(PREPARED_LAYOUT_LOCAL_META)
+        || (status.code() == tonic::Code::Cancelled
+            && status.message() == PREPARED_LAYOUT_EXPORT_FAILED)
+        || (status.code() == tonic::Code::DeadlineExceeded
+            && status.message() == PREPARED_LAYOUT_EXPIRED)
+}
+
+fn is_retryable_decode_error(status: &tonic::Status) -> bool {
+    status.media_fault().is_none()
+        && !is_constraint_failure(status)
+        && !is_constraint_refusal(status)
+        && !is_request_timeout(status)
+        && !is_receive_bound_refusal(status)
+        && !(status.code() == tonic::Code::Unavailable
+            && status.message().starts_with("sidecar_timeout"))
+        && is_retryable_status(status.http_status())
+}
+
+fn terminal_decode_rejection(stream: &ProtoStream) -> Option<tonic::Status> {
+    match classify_decode_first_item(stream.buffered_first_item()) {
+        DecodeFirstItem::TerminalRejection(s) => Some(s),
+        _ => None,
+    }
+}
+
+enum DecodeFirstItem {
+    Output,
+    EngineError,
+    TerminalRejection(tonic::Status),
+    Other,
+}
+
+fn classify_decode_first_item(
+    item: Option<&Result<ProtoGenerateResponse, tonic::Status>>,
+) -> DecodeFirstItem {
+    match item {
+        Some(Ok(r)) if r.engine_error() => DecodeFirstItem::EngineError,
+        Some(Ok(r)) if r.is_output() => DecodeFirstItem::Output,
+        Some(Err(s)) if is_the_engines_own_report(s) => DecodeFirstItem::EngineError,
+        Some(Err(s)) if !is_retryable_decode_error(s) || is_decode_internal(s) => {
+            DecodeFirstItem::TerminalRejection(s.clone())
+        }
+        _ => DecodeFirstItem::Other,
+    }
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -2002,7 +2351,7 @@ pub(crate) async fn relay_prefill_layout(
 ) -> Result<(), tonic::Status> {
     let item = tokio::time::timeout_at(deadline, first)
         .await
-        .map_err(|_| tonic::Status::deadline_exceeded("prepared layout expired"))?;
+        .map_err(|_| tonic::Status::deadline_exceeded(PREPARED_LAYOUT_EXPIRED))?;
     let input = match item {
         Some(Ok(response)) => response.into_prepared_layout(),
         Some(Err(error)) => return Err(error),
@@ -2020,9 +2369,15 @@ pub(crate) async fn attach_decode_layout(
 ) -> Result<(), tonic::Status> {
     let bytes = tokio::time::timeout_at(deadline, rx)
         .await
-        .map_err(|_| tonic::Status::deadline_exceeded("prepared layout expired"))?
-        .map_err(|_| tonic::Status::cancelled(PREPARED_LAYOUT_EXPORT_FAILED))?;
-    decode.attach_prepared_layout(bytes, deadline)
+        .map_err(|_| {
+            mark_prepared_layout_local(tonic::Status::deadline_exceeded(PREPARED_LAYOUT_EXPIRED))
+        })?
+        .map_err(|_| {
+            mark_prepared_layout_local(tonic::Status::cancelled(PREPARED_LAYOUT_EXPORT_FAILED))
+        })?;
+    decode
+        .attach_prepared_layout(bytes, deadline)
+        .map_err(mark_prepared_layout_local)
 }
 
 fn sglang_media_reuse_key(req: &ProtoGenerateRequest, workers: &WorkerSelection) -> Option<String> {
@@ -2092,6 +2447,10 @@ async fn parallel_sides_answered(
         Err(e) => tell_sampled_prefill_failure(&prefill_guard, e),
         Ok(_) => true,
     };
+    let decode_cascaded = decode_result
+        .as_ref()
+        .err()
+        .is_some_and(is_cascading_decode_rendezvous);
     let prefill = prefill_result
         .map_err(|e| pd_side_error(PdSide::Prefill, sides.prefill_label, &e, workers));
     let decode =
@@ -2104,10 +2463,14 @@ async fn parallel_sides_answered(
             drop(decode.defer_abort_until_first_item());
             return Err(response);
         }
-        // The dispatch hands on its first failure alone, so no request reaches this arm; it keeps
-        // the rule for a join that hands on both.
+        // Reached when both sides fail together (for example, encode-grace arbitration).
         (Err(response), Err(decode)) => {
-            return Err(both_sides_failed(response, decode, sampled_apart));
+            return Err(both_sides_failed(
+                response,
+                decode,
+                sampled_apart,
+                decode_cascaded,
+            ));
         }
         (Err(response), Ok(_)) | (Ok(_), Err(response)) => return Err(response),
     };
@@ -2155,6 +2518,44 @@ async fn parallel_sides_answered(
         Ok(FirstItem::Failure | FirstItem::End) => {}
     }
 
+    if sides.awaits_encode {
+        if let Some(error) = terminal_decode_rejection(&decode_stream) {
+            let prefill_err = prefill_stream
+                .buffered_first_item()
+                .and_then(|item| item.as_ref().err())
+                .cloned();
+            drop((prefill_stream, decode_stream));
+            if let Some(p_err) =
+                prefill_err.filter(|p| prefill_keeps_both_with_decode_rej(p, &error))
+            {
+                if let Some(status) = p_err.breaker_status() {
+                    workers.record_outcome_prefill(sides.ledger, status);
+                }
+                if let Some(status) = error.breaker_status() {
+                    workers.record_outcome_decode(sides.ledger, status);
+                }
+                let sampled_apart = tell_sampled_prefill_failure(&prefill_guard, &p_err);
+                let p_resp = pd_side_error(PdSide::Prefill, sides.prefill_label, &p_err, workers);
+                let d_resp = pd_side_error(PdSide::Decode, sides.decode_label, &error, workers);
+                return Err(both_sides_failed(
+                    p_resp,
+                    d_resp,
+                    sampled_apart,
+                    is_cascading_decode_rendezvous(&error),
+                ));
+            }
+            if let Some(status) = error.breaker_status() {
+                workers.record_outcome_decode(sides.ledger, status);
+            }
+            return Err(pd_side_error(
+                PdSide::Decode,
+                sides.decode_label,
+                &error,
+                workers,
+            ));
+        }
+    }
+
     // The decode side's abort is deferred until its first response: tearing it down mid KV handoff
     // can crash or leak on the engine.
     let decode_stream = match plain_decode_bound {
@@ -2191,8 +2592,10 @@ fn parallel_side_failed_first(
             )
         }
         PdSide::Decode => {
-            if let Some(status) = status {
-                workers.record_outcome_decode(sides.ledger, status);
+            if !is_prepared_layout_local_failure(error) {
+                if let Some(status) = status {
+                    workers.record_outcome_decode(sides.ledger, status);
+                }
             }
             (
                 sides.decode_label,
@@ -2223,6 +2626,25 @@ fn parallel_side_failed_first(
     pd_side_error(side, label, error, workers)
 }
 
+fn settle_pending_prefill_decode_rej(
+    encode: &mut Option<EncodeRace>,
+    error: tonic::Status,
+    decode_answer: StreamResult,
+    prefill: SideDispatch,
+) -> PdDispatchOutcome {
+    if let Some(verdict) = encode.as_ref().and_then(|r| r.published_verdict(&error)) {
+        if let Some(race) = encode.take() {
+            race.retire_prefill(prefill);
+            return PdDispatchOutcome::Both(Err(verdict), decode_answer);
+        }
+    }
+    PdDispatchOutcome::FailedFirst {
+        side: PdSide::Decode,
+        error,
+        partner: prefill,
+    }
+}
+
 async fn dispatch_pd_sides(
     mut prefill: SideDispatch,
     mut decode: SideDispatch,
@@ -2236,7 +2658,7 @@ async fn dispatch_pd_sides(
         Prefill(StreamResult),
         Decode(StreamResult),
         Alone(PdSide, tonic::Status),
-        Witnessed(bool),
+        Witnessed(DecodeFirstItem),
         EncodeFailed(EncodeDispatchFailure),
     }
 
@@ -2244,16 +2666,23 @@ async fn dispatch_pd_sides(
     // `select!` branches from being disabled at once.
     let mut prefill_result: Option<StreamResult> = None;
     let mut decode_result: Option<StreamResult> = None;
-    let mut watching = handoff_to.is_some();
+    let mut watching = handoff_to.is_some() || encode.is_some();
+    let has_out = |r: &StreamResult| r.as_ref().is_ok_and(ProtoStream::has_output_ahead);
+    let has_engine_err = |r: &StreamResult| {
+        r.as_ref().is_ok_and(|s| {
+            matches!(
+                classify_decode_first_item(s.buffered_first_item()),
+                DecodeFirstItem::EngineError
+            )
+        })
+    };
 
     loop {
         let witnessing = watching && prefill_result.is_none() && decode_result.is_some();
-        // Biased: a decode answer landing in the wakeup of the prefill side's deadline is credited
-        // before the side is judged.
+        // Biased: poll decode handoff and PD completions before `encode_dispatch_failed` so ready
+        // output or an independent terminal prefill rejection is never overridden by a late encode.
         let step = tokio::select! {
             biased;
-            failure = encode_dispatch_failed(encode.as_mut().map(|race| &mut race.watch)),
-                if encode.is_some() => DispatchStep::EncodeFailed(failure),
             handed_off = decode_handed_off(decode_result.as_mut().and_then(|r| r.as_mut().ok())),
                 if witnessing => DispatchStep::Witnessed(handed_off),
             result = &mut decode, if decode_result.is_none() => match result {
@@ -2270,26 +2699,44 @@ async fn dispatch_pd_sides(
             ),
                 if matches!(prefill_result, Some(Ok(_))) =>
                     DispatchStep::Alone(PdSide::Prefill, error),
+            failure = encode_dispatch_failed(encode.as_mut().map(|race| &mut race.watch)),
+                if encode.is_some() => DispatchStep::EncodeFailed(failure),
         };
 
         match step {
             DispatchStep::EncodeFailed(failure) => {
+                if let Some(error) = decode_result
+                    .as_ref()
+                    .and_then(|r| r.as_ref().ok())
+                    .and_then(terminal_decode_rejection)
+                    .filter(|error| !encode_overrides_decode(&failure, error))
+                {
+                    return match prefill_result.take() {
+                        Some(p) => PdDispatchOutcome::Both(p, Err(error)),
+                        None => PdDispatchOutcome::FailedFirst {
+                            side: PdSide::Decode,
+                            error,
+                            partner: prefill,
+                        },
+                    };
+                }
+                if decode_result.as_ref().is_some_and(has_out)
+                    || prefill_result.as_ref().is_some_and(has_out)
+                    || (failure.retryable_encoder().is_some()
+                        && decode_result.as_ref().is_some_and(has_engine_err))
+                {
+                    encode = None;
+                    continue;
+                }
                 let Some(race) = encode.take() else {
                     continue;
                 };
                 let error = race.verdict(&failure);
-                match prefill_result.take() {
-                    Some(_answered) => {}
-                    None => retire_pd_side(
-                        PdSide::Prefill,
-                        race.connection,
-                        Arc::clone(&race.worker),
-                        prefill,
-                        Retirement::Silent,
-                    ),
+                if prefill_result.take().is_none() {
+                    race.retire_prefill(prefill);
                 }
                 return match decode_result.take() {
-                    Some(decode_answer) => PdDispatchOutcome::Both(Err(error), decode_answer),
+                    Some(d) => PdDispatchOutcome::Both(Err(error), d),
                     None => PdDispatchOutcome::FailedFirst {
                         side: PdSide::Prefill,
                         error,
@@ -2297,88 +2744,155 @@ async fn dispatch_pd_sides(
                     },
                 };
             }
-            DispatchStep::Witnessed(handed_off) => {
+            DispatchStep::Witnessed(first_item) => {
                 watching = false;
-                if let Some(worker) = handoff_to.filter(|_| handed_off) {
-                    worker.note_prefill_handoff();
+                match first_item {
+                    DecodeFirstItem::Output => {
+                        if let Some(worker) = handoff_to {
+                            worker.note_prefill_handoff();
+                        }
+                        encode = None;
+                    }
+                    DecodeFirstItem::TerminalRejection(error) if encode.is_some() => {
+                        if let Some(dec) = decode_result.take() {
+                            return settle_pending_prefill_decode_rej(
+                                &mut encode,
+                                error,
+                                dec,
+                                prefill,
+                            );
+                        }
+                    }
+                    DecodeFirstItem::EngineError if encode.is_some() => {
+                        if let Some(verdict) = encode
+                            .as_ref()
+                            .and_then(|r| Some(r.verdict(&r.watch.non_retryable()?)))
+                        {
+                            if let (Some(dec), Some(race)) = (decode_result.take(), encode.take()) {
+                                race.retire_prefill(prefill);
+                                return PdDispatchOutcome::Both(Err(verdict), dec);
+                            }
+                        }
+                    }
+                    DecodeFirstItem::EngineError
+                    | DecodeFirstItem::TerminalRejection(_)
+                    | DecodeFirstItem::Other => {}
                 }
             }
             DispatchStep::Alone(side, error) => {
-                // An encoder failure that triggered `notify_forget` may still be in flight; a short
-                // grace lets its typed status win over the cascading abort.
-                let prefer_encode = side == PdSide::Prefill
-                    || (side == PdSide::Decode && is_prepared_layout_export_cancelled(&error));
-                if prefer_encode {
-                    if let Some(mut race) = encode.take() {
-                        if let Some(verdict) = race.failed_verdict().await {
-                            if side == PdSide::Decode {
-                                if prefill_result.take().is_none() {
-                                    retire_pd_side(
-                                        PdSide::Prefill,
-                                        race.connection,
-                                        Arc::clone(&race.worker),
-                                        prefill,
-                                        Retirement::Silent,
-                                    );
-                                }
-                                return PdDispatchOutcome::FailedFirst {
-                                    side: PdSide::Prefill,
-                                    error: verdict,
-                                    partner: Box::pin(std::future::ready(Err(error))),
-                                };
-                            }
-                            drop(prefill_result.take());
-                            return PdDispatchOutcome::FailedFirst {
-                                side: PdSide::Prefill,
-                                error: verdict,
-                                partner: decode,
-                            };
-                        }
+                // Grace lets a typed encode status win over cascading aborts or local layout errors.
+                if side == PdSide::Prefill && is_cascading_prefill_abort(&error) {
+                    if let Some(race) = encode.take() {
+                        drop(prefill_result.take());
+                        return resolve_prefill_alone_grace(race, error, decode, handoff_to).await;
                     }
                 }
-                let partner = match side {
-                    PdSide::Prefill => decode,
-                    PdSide::Decode => prefill,
-                };
+                if side == PdSide::Decode {
+                    if let Some((race, verdict)) =
+                        resolve_decode_encode_verdict(&mut encode, &error).await
+                    {
+                        if prefill_result.take().is_none() {
+                            race.retire_prefill(prefill);
+                        }
+                        return PdDispatchOutcome::FailedFirst {
+                            side: PdSide::Prefill,
+                            error: verdict,
+                            partner: Box::pin(std::future::ready(Err(error))),
+                        };
+                    }
+                }
                 return PdDispatchOutcome::FailedFirst {
                     side,
                     error,
-                    partner,
+                    partner: if side == PdSide::Prefill {
+                        decode
+                    } else {
+                        prefill
+                    },
                 };
             }
             DispatchStep::Prefill(mut result) => match decode_result.take() {
-                Some(decode) => {
-                    if result.is_err() {
-                        if let Some(mut race) = encode.take() {
-                            if let Some(verdict) = race.failed_verdict().await {
-                                result = Err(verdict);
+                Some(mut decode) => {
+                    if let Err(ref error) = result {
+                        if is_cascading_prefill_abort(error) {
+                            if let Some(mut race) = encode.take() {
+                                match await_encode_grace(
+                                    &mut race.watch,
+                                    decode.as_mut().ok(),
+                                    !is_decode_internal(error),
+                                )
+                                .await
+                                {
+                                    GraceOutcome::EncodeFailed(f) => result = Err(race.verdict(&f)),
+                                    GraceOutcome::DecodeOutput => {
+                                        if let Some(worker) = handoff_to {
+                                            worker.note_prefill_handoff();
+                                        }
+                                    }
+                                    GraceOutcome::DecodeTerminalRejection(rej) => {
+                                        if prefill_keeps_both_with_decode_rej(error, &rej) {
+                                            return PdDispatchOutcome::Both(result, Err(rej));
+                                        }
+                                        return PdDispatchOutcome::FailedFirst {
+                                            side: PdSide::Decode,
+                                            error: rej,
+                                            partner: Box::pin(std::future::ready(result)),
+                                        };
+                                    }
+                                    GraceOutcome::None => {}
+                                }
                             }
                         }
                     }
                     return PdDispatchOutcome::Both(result, decode);
                 }
-                None => prefill_result = Some(result),
+                None => {
+                    if has_out(&result) {
+                        encode = None;
+                    }
+                    prefill_result = Some(result);
+                }
             },
             DispatchStep::Decode(result) => match prefill_result.take() {
                 Some(prefill_answer) => {
-                    if result
+                    let rej = encode
                         .as_ref()
-                        .is_err_and(is_prepared_layout_export_cancelled)
-                    {
-                        if let Some(mut race) = encode.take() {
-                            if let Some(verdict) = race.failed_verdict().await {
-                                drop(prefill_answer);
-                                return PdDispatchOutcome::FailedFirst {
-                                    side: PdSide::Prefill,
-                                    error: verdict,
-                                    partner: Box::pin(std::future::ready(result)),
-                                };
-                            }
+                        .and_then(|_| result.as_ref().ok().and_then(terminal_decode_rejection));
+                    let err = rej.as_ref().or_else(|| result.as_ref().err());
+                    if let Some(err) = err.filter(|_| !has_out(&prefill_answer)) {
+                        if let Some((_, verdict)) =
+                            resolve_decode_encode_verdict(&mut encode, err).await
+                        {
+                            return PdDispatchOutcome::FailedFirst {
+                                side: PdSide::Prefill,
+                                error: verdict,
+                                partner: Box::pin(std::future::ready(result)),
+                            };
                         }
                     }
-                    return PdDispatchOutcome::Both(prefill_answer, result);
+                    return PdDispatchOutcome::Both(prefill_answer, rej.map_or(result, Err));
                 }
-                None => decode_result = Some(result),
+                None => {
+                    if let Some(err) = encode
+                        .as_ref()
+                        .and_then(|_| result.as_ref().ok().and_then(terminal_decode_rejection))
+                    {
+                        return settle_pending_prefill_decode_rej(
+                            &mut encode,
+                            err,
+                            result,
+                            prefill,
+                        );
+                    }
+                    if has_out(&result) {
+                        watching = false;
+                        if let Some(worker) = handoff_to {
+                            worker.note_prefill_handoff();
+                        }
+                        encode = None;
+                    }
+                    decode_result = Some(result);
+                }
             },
         }
     }
@@ -2403,11 +2917,9 @@ async fn prefill_failed_ahead(
     std::future::pending().await
 }
 
-async fn decode_handed_off(decode: Option<&mut ProtoStream>) -> bool {
+async fn decode_handed_off(decode: Option<&mut ProtoStream>) -> DecodeFirstItem {
     match decode {
-        Some(decode) => {
-            matches!(decode.first_item_ahead().await, Some(Ok(response)) if response.is_output())
-        }
+        Some(decode) => classify_decode_first_item(decode.first_item_ahead().await),
         None => std::future::pending().await,
     }
 }
@@ -2433,14 +2945,16 @@ fn pd_side_error(
             return response;
         }
     }
-    UpstreamClass::account_dispatch_failure(side.name(), connection, error);
-    account_pd_side_failure(side.name(), error);
+    if !(side == PdSide::Decode && is_prepared_layout_local_failure(error)) {
+        UpstreamClass::account_dispatch_failure(side.name(), connection, error);
+        account_pd_side_failure(side.name(), error);
+    }
     let worker = match side {
         PdSide::Prefill => workers.prefill_worker(),
         PdSide::Decode => workers.decode_worker(),
     };
     let mut response = pd_start_failure_response(side, worker, error, "execute_parallel_pd");
-    if side == PdSide::Decode {
+    if side == PdSide::Decode && !is_prepared_layout_local_failure(error) {
         owe_decode_end(&mut response, workers, || error.end_status());
     }
     response
@@ -2511,11 +3025,16 @@ pub(crate) fn retire_pd_side(
 ) {
     tokio::spawn(async move {
         let result = dispatch.await;
-        if let (Some(charges), Some(status)) = (
-            retirement.charges(),
-            result.breaker_status().filter(|_| result.is_err()),
-        ) {
-            charges.record_outcome(worker.as_ref(), status);
+        // Local layout failure happens before any decode RPC is sent; leave decode uncharged.
+        let local_layout_failure =
+            side == PdSide::Decode && result.as_ref().is_err_and(is_prepared_layout_local_failure);
+        if !local_layout_failure {
+            if let (Some(charges), Some(status)) = (
+                retirement.charges(),
+                result.breaker_status().filter(|_| result.is_err()),
+            ) {
+                charges.record_outcome(worker.as_ref(), status);
+            }
         }
         let cause = retirement.cause();
         match result {
@@ -2532,7 +3051,7 @@ pub(crate) fn retire_pd_side(
                     drop(stream);
                 }
             }
-            Err(error) if retirement.charges().is_some() => {
+            Err(error) if !local_layout_failure && retirement.charges().is_some() => {
                 UpstreamClass::account_dispatch_failure(side.name(), connection, &error);
                 error!(
                     function = "retire_pd_side",
@@ -2712,6 +3231,8 @@ const ENCODE_DISPATCH_FAILED_MESSAGE: &str = "the request's encode dispatch fail
 
 const ENCODE_VERDICT_METADATA_KEY: &str = "x-smg-encode-verdict";
 
+const ENCODE_RETRY_ENCODER_METADATA_KEY: &str = "x-smg-encode-retry-encoder";
+
 fn is_client_media_encode_status(status: &tonic::Status) -> bool {
     if status.media_fault().is_some() {
         return true;
@@ -2719,6 +3240,23 @@ fn is_client_media_encode_status(status: &tonic::Status) -> bool {
     !is_transport_failure(status)
         && !is_receive_bound_refusal(status)
         && status.http_status() == http::StatusCode::BAD_REQUEST
+}
+
+/// Prefill errors that can cascade from an encoder failure / `notify_forget` abort (including
+/// `NOT_FOUND` from HTTP 404 receiver wakeups), excluding independent terminal rejections.
+fn is_cascading_prefill_abort(status: &tonic::Status) -> bool {
+    !is_the_engines_own_report(status)
+        && !matches!(
+            status.code(),
+            tonic::Code::InvalidArgument
+                | tonic::Code::AlreadyExists
+                | tonic::Code::PermissionDenied
+                | tonic::Code::Unauthenticated
+                | tonic::Code::Unimplemented
+                | tonic::Code::OutOfRange
+                | tonic::Code::FailedPrecondition
+                | tonic::Code::ResourceExhausted
+        )
 }
 
 fn encode_failure_verdict(
@@ -2735,19 +3273,28 @@ fn encode_failure_verdict(
         error = %failure,
         "PD prefill side given up on: the request's encode dispatch failed, so its embedding is not coming"
     );
-    if let EncodeDispatchFailure::Status(status) = failure {
-        if is_client_media_encode_status(status) {
+    let mut verdict = match failure.cause() {
+        EncodeDispatchFailure::Status(status) if is_client_media_encode_status(status) => {
             let mut verdict = (**status).clone();
             verdict.metadata_mut().insert(
                 ENCODE_VERDICT_METADATA_KEY,
                 tonic::metadata::MetadataValue::from_static("1"),
             );
-            return verdict;
+            verdict
         }
+        _ => tonic::Status::failed_precondition(format!(
+            "{ENCODE_DISPATCH_FAILED_MESSAGE} ({phase}): {failure}"
+        )),
+    };
+    if let Some(value) = failure
+        .retryable_encoder()
+        .and_then(|e| tonic::metadata::MetadataValue::try_from(e).ok())
+    {
+        verdict
+            .metadata_mut()
+            .insert(ENCODE_RETRY_ENCODER_METADATA_KEY, value);
     }
-    tonic::Status::failed_precondition(format!(
-        "{ENCODE_DISPATCH_FAILED_MESSAGE} ({phase}): {failure}"
-    ))
+    verdict
 }
 
 pub(crate) fn is_encode_dispatch_failure(status: &tonic::Status) -> bool {
@@ -2758,24 +3305,36 @@ pub(crate) fn is_encode_dispatch_failure(status: &tonic::Status) -> bool {
 
 fn encode_dispatch_failure_response_for(status: &tonic::Status) -> Response {
     if status.metadata().contains_key(ENCODE_VERDICT_METADATA_KEY) {
-        let mut response = if let Some(fault) = status.media_fault() {
-            status.to_http_error(status.media_code().as_str(), status.media_message(fault))
-        } else {
-            status.to_http_error("invalid_request", status.client_message().to_string())
+        let mut r = match status.media_fault() {
+            Some(f) => status.to_http_error(status.media_code().as_str(), status.media_message(f)),
+            None => status.to_http_error("invalid_request", status.client_message().to_string()),
         };
-        mark_non_retryable(&mut response);
-        return response;
+        mark_non_retryable(&mut r);
+        return r;
     }
-    encode_dispatch_failure_response()
-}
-
-pub(crate) fn encode_dispatch_failure_response() -> Response {
-    let mut response = error::bad_gateway(
+    let Some(enc) = status
+        .metadata()
+        .get(ENCODE_RETRY_ENCODER_METADATA_KEY)
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| !v.is_empty())
+    else {
+        return encode_dispatch_failure_response();
+    };
+    let mut r = error::bad_gateway(
         "encode_dispatch_failed",
         "Encode dispatch failed: the request's encode dispatch was not taken, so its embedding is not coming; the request can be retried",
     );
-    mark_non_retryable(&mut response);
-    response
+    r.extensions_mut().insert(FailedEncode(enc.to_owned()));
+    r
+}
+
+pub(crate) fn encode_dispatch_failure_response() -> Response {
+    let mut r = error::bad_gateway(
+        "encode_dispatch_failed",
+        "Encode dispatch failed: the request's encode dispatch was not taken, so its embedding is not coming; the request can be retried",
+    );
+    mark_non_retryable(&mut r);
+    r
 }
 
 /// `None` without a partner: the sequential shape sends the decode after the prefill answered, so a
@@ -2855,9 +3414,11 @@ fn record_pd_dispatch_outcomes(
             prefill_result
                 .breaker_status()
                 .filter(|_| prefill_result.is_err()),
-            decode_result
-                .breaker_status()
-                .filter(|_| decode_result.is_err()),
+            decode_result.breaker_status().filter(|_| {
+                decode_result
+                    .as_ref()
+                    .is_err_and(|e| !is_prepared_layout_local_failure(e))
+            }),
         ),
     }
 }
@@ -3046,80 +3607,138 @@ pub(crate) async fn first_prefill_response_within(
         return Ok(FirstItem::Response);
     };
     let PrefillWait { bound, mut encode } = wait;
-    let Some(bound) = bound else {
-        let Some(watch) = encode.as_mut() else {
-            return Ok(FirstItem::Response);
-        };
-        let first = tokio::select! {
-            biased;
-            failure = encode_dispatch_failed(Some(watch)) => {
-                return Err(encode_failure_verdict(worker, request_id, &failure, "first_response"));
-            }
-            first = stream.first_response() => first,
-        };
-        if matches!(first, FirstItem::Failure) {
-            if let Some(failure) = await_encode_failure_grace(watch).await {
-                return Err(encode_failure_verdict(
-                    worker,
-                    request_id,
-                    &failure,
-                    "first_response",
-                ));
-            }
-        }
-        return Ok(first);
+    let first_verdict = |failure: &EncodeDispatchFailure| {
+        encode_failure_verdict(worker, request_id, failure, "first_response")
     };
-    let partner_worker = partner.as_ref().map(|(partner, _)| *partner);
-    let mut decode = partner
-        .map(|(_, decode)| decode)
-        .filter(|decode| !decode.holds_item_ahead());
-    let mut deadline = bound.deadline;
+    let prefill_is_internal = |s: &ProtoStream| {
+        s.buffered_first_item()
+            .is_some_and(|item| item.as_ref().err().is_some_and(is_decode_internal))
+    };
+    let on_decode_rej =
+        |encode: &Option<EncodeWatch>, error: &tonic::Status, prefill_internal: bool| match encode
+            .as_ref()
+            .and_then(|w| w.published_for_decode(error))
+            .filter(|f| !prefill_internal || f.retryable_encoder().is_none())
+        {
+            Some(failure) => Err(first_verdict(&failure)),
+            None => Ok(FirstItem::Failure),
+        };
+    if encode.is_some() {
+        if let Some(error) = partner
+            .as_ref()
+            .and_then(|(_, d)| terminal_decode_rejection(d))
+        {
+            return on_decode_rej(&encode, &error, prefill_is_internal(stream));
+        }
+    }
+    let mut decode_engine_err = partner.as_ref().is_some_and(|(_, d)| {
+        matches!(
+            classify_decode_first_item(d.buffered_first_item()),
+            DecodeFirstItem::EngineError
+        )
+    });
+    let pending_enc = |w: &EncodeWatch, engine_err: bool| {
+        if engine_err {
+            w.non_retryable()
+        } else {
+            w.watch.borrow().clone()
+        }
+    };
+    if stream.has_output_ahead() || partner.as_ref().is_some_and(|(_, d)| d.has_output_ahead()) {
+        encode = None;
+    }
+    if bound.is_none() && encode.is_none() {
+        return Ok(FirstItem::Response);
+    }
+    let partner_worker = partner.as_ref().map(|(p, _)| *p);
+    let mut decode = partner.map(|(_, d)| d).filter(|d| !d.holds_item_ahead());
+    let mut deadline = bound.as_ref().map(|b| b.deadline);
     let mut voided = Duration::ZERO;
     loop {
+        let watch_decode = decode.is_some() && (bound.is_some() || encode.is_some());
         tokio::select! {
             biased;
-            failure = encode_dispatch_failed(encode.as_mut()), if encode.is_some() => {
-                return Err(encode_failure_verdict(worker, request_id, &failure, "first_response"));
-            }
-            handed_off = decode_handed_off(decode.as_deref_mut()), if decode.is_some() => {
-                if handed_off {
-                    worker.note_prefill_handoff();
+            first_item = decode_handed_off(decode.as_deref_mut()), if watch_decode => {
+                match first_item {
+                    DecodeFirstItem::Output => {
+                        if bound.is_some() {
+                            worker.note_prefill_handoff();
+                        }
+                        encode = None;
+                    }
+                    DecodeFirstItem::EngineError => {
+                        decode_engine_err = true;
+                        if let Some(f) = encode.as_ref().and_then(EncodeWatch::non_retryable) {
+                            return Err(first_verdict(&f));
+                        }
+                    }
+                    DecodeFirstItem::TerminalRejection(error) if encode.is_some() => {
+                        return on_decode_rej(&encode, &error, prefill_is_internal(stream));
+                    }
+                    DecodeFirstItem::TerminalRejection(_) | DecodeFirstItem::Other => {}
                 }
                 decode = None;
                 continue;
             }
-            first = stream.first_response_within(deadline) => {
+            first = async {
+                match deadline {
+                    Some(d) => stream.first_response_within(d).await,
+                    None => Ok(stream.first_response().await),
+                }
+            } => {
                 if let Ok(first) = first {
-                    if matches!(first, FirstItem::Failure) {
-                        if let Some(watch) = encode.as_mut() {
-                            if let Some(failure) = await_encode_failure_grace(watch).await {
-                                return Err(encode_failure_verdict(
-                                    worker,
-                                    request_id,
-                                    &failure,
-                                    "first_response",
-                                ));
+                    let failure = match (first, encode.as_mut()) {
+                        (FirstItem::End, Some(watch)) => pending_enc(watch, decode_engine_err),
+                        (FirstItem::Failure, Some(watch))
+                            if stream.buffered_first_item().is_some_and(|item| {
+                                item.as_ref().err().is_some_and(is_cascading_prefill_abort)
+                            }) =>
+                        {
+                            let allow_retryable =
+                                !decode_engine_err && !prefill_is_internal(stream);
+                            match await_encode_grace(watch, decode.as_deref_mut(), allow_retryable)
+                                .await
+                            {
+                                GraceOutcome::EncodeFailed(failure) => Some(failure),
+                                _ => None,
                             }
                         }
-                    }
-                    return Ok(first);
+                        _ => None,
+                    };
+                    return failure.map_or(Ok(first), |f| Err(first_verdict(&f)));
                 }
             }
+            failure = encode_dispatch_failed(encode.as_mut()), if encode.is_some() => {
+                if decode_engine_err && failure.retryable_encoder().is_some() {
+                    encode = None;
+                    continue;
+                }
+                return Err(first_verdict(&failure));
+            }
         }
-        if let Some(later) = void_round(deadline, bound.bound, &mut voided, worker, request_id) {
-            deadline = later;
+        if let Some(failure) = encode
+            .as_ref()
+            .and_then(|w| pending_enc(w, decode_engine_err))
+        {
+            return Err(first_verdict(&failure));
+        }
+        let (Some(bound), Some(current)) = (&bound, deadline) else {
+            return Ok(FirstItem::Response);
+        };
+        if let Some(later) = void_round(current, bound.bound, &mut voided, worker, request_id) {
+            deadline = Some(later);
             continue;
         }
         let more = judge_prefill_side(
             worker,
             partner_worker,
-            &bound,
+            bound,
             connection,
             request_id,
             prompt_tokens,
             "first_response",
         )?;
-        deadline = Instant::now() + more;
+        deadline = Some(Instant::now() + more);
     }
 }
 
@@ -3130,7 +3749,7 @@ pub(crate) mod tests {
     use smg_grpc_client::{sglang_proto as sglang, tokenspeed_proto as ts, vllm_proto as vllm};
     use smg_worker::{
         health::{circuit_breaker::CircuitBreakerConfig, resilience::ResolvedResilience},
-        identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerType},
+        identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerLoadGuard, WorkerType},
         test_support::no_health_check,
     };
 
@@ -3145,7 +3764,9 @@ pub(crate) mod tests {
             backend_client::BasicWorkerBuilder,
             common::stages::encode,
             proto_wrapper::ProtoEmbedComplete,
-            regular::streaming::tests::eof::{complete, scripted_stream},
+            regular::streaming::tests::eof::{
+                complete, gated_stream, scripted_stream, status_stream,
+            },
         },
     };
 
@@ -5238,7 +5859,7 @@ pub(crate) mod tests {
                         .expect("fan-out encode failure timed out")
                         .expect("fan-out encode must report failure");
                 assert!(matches!(
-                    failure,
+                    failure.cause(),
                     EncodeDispatchFailure::Status(ref status)
                         if status.code() == tonic::Code::Unavailable
                 ));
@@ -5283,7 +5904,7 @@ pub(crate) mod tests {
                     .expect("second encode failure timed out")
                     .expect("second encode must report failure");
             assert!(matches!(
-                failure,
+                failure.cause(),
                 EncodeDispatchFailure::Status(ref status)
                     if status.code() == tonic::Code::Unavailable
             ));
@@ -7827,7 +8448,7 @@ pub(crate) mod tests {
             let sampled_apart = tell_sampled_prefill_failure(&prefill, &prefill_failure);
             let prefill_answer = pd_side_error(PdSide::Prefill, grpc, &prefill_failure, &workers);
             let decode_answer = pd_side_error(PdSide::Decode, grpc, &decode_failure, &workers);
-            let answer = both_sides_failed(prefill_answer, decode_answer, sampled_apart);
+            let answer = both_sides_failed(prefill_answer, decode_answer, sampled_apart, false);
             let mut result = Err(answer);
             tell_end(&mut result, workers.decode_end(Some(&guards)));
             assert!(
@@ -8612,6 +9233,815 @@ pub(crate) mod tests {
         };
         assert!(!is_retryable_response(&resp));
         engine.abort();
+    }
+
+    async fn hung_stream() -> (
+        ProtoStream,
+        oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (tx, rx) = oneshot::channel();
+        let (stream, srv) = gated_stream(Vec::new(), rx, Vec::new(), "0").await;
+        (stream, tx, srv)
+    }
+
+    fn epd_sides<'a>(
+        workers: &'a WorkerSelection,
+        ledger: &'a AttemptLedger,
+        streaming: bool,
+    ) -> PdSides<'a> {
+        PdSides {
+            workers,
+            ledger,
+            prefill_label: metrics_labels::CONNECTION_GRPC,
+            decode_label: metrics_labels::CONNECTION_GRPC,
+            request_id: "r".into(),
+            prompt_tokens: 16,
+            streaming,
+            awaits_encode: true,
+        }
+    }
+
+    async fn run_parallel_err(
+        sides: &PdSides<'_>,
+        p: ProtoStream,
+        d: ProtoStream,
+        w: EncodeWatch,
+    ) -> Response {
+        let pw = Arc::clone(sides.workers.prefill_worker().expect("pair"));
+        let g = PrefillLoadGuard::Unbounded {
+            _guard: WorkerLoadGuard::with_key(pw, None),
+        };
+        let t = PdTiming {
+            prefill_start: Instant::now(),
+            decode_sent: Instant::now(),
+            runtime: "sglang",
+        };
+        let wait = PrefillWait {
+            bound: None,
+            encode: Some(w),
+        };
+        parallel_sides_answered(sides, Ok(p), Ok(d), wait, None, g, t)
+            .await
+            .err()
+            .expect("expected PD error")
+    }
+
+    #[test]
+    fn prepared_encode_verdict_classification_and_plan_rebuild() {
+        use prost::Message as _;
+        use smg_grpc_client::{sglang_managed::proto, WorkerMediaFault};
+        use smg_worker::pd::prepared_input::CAPABILITY_LABEL;
+        use tonic::Status;
+        use EncodeDispatchFailure as Edf;
+
+        use crate::routers::grpc::context::EncodeWorkerAssignment;
+
+        let workers = tokenspeed_pair();
+        let prefill = Arc::clone(workers.prefill_worker().expect("pair"));
+        let enc = "grpc://127.0.0.1:9001";
+        let st = |s: Status| Edf::Status(Box::new(s));
+        let media = st(WorkerMediaFault::Transient.stamp(Status::unavailable("m")));
+        for (f, ret) in [
+            (st(Status::unavailable("d")), true),
+            (st(Status::resource_exhausted("b")), true),
+            (st(Status::cancelled("c")), true),
+            (Edf::Transport("r".into()), true),
+            (Edf::LocalRefusal("t".into()), false),
+            (st(Status::invalid_argument("a")), false),
+            (st(Status::internal("i")), false),
+            (st(Status::deadline_exceeded("s")), false),
+            (media, false),
+        ] {
+            let v = encode_failure_verdict(&prefill, "r", &f.into_retryable(enc), "d");
+            let r = pd_side_error(
+                PdSide::Prefill,
+                metrics_labels::CONNECTION_GRPC,
+                &v,
+                &workers,
+            );
+            let got = r
+                .extensions()
+                .get::<FailedEncode>()
+                .map(FailedEncode::engine);
+            assert_eq!((is_retryable_response(&r), got), (ret, ret.then_some(enc)));
+        }
+
+        let plan = prepared_image_plan(1);
+        let p = prepared_epd_worker(WorkerType::Prefill);
+        let d = prepared_epd_worker(WorkerType::Decode);
+        let build = |url, recv: &str, room| {
+            let mut cap = encode::test_capability(WorkerType::Encode, 1);
+            (cap.receive_endpoint, cap.ready) = (recv.into(), true);
+            let w: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .worker_type(WorkerType::Encode)
+                    .runtime_type(RuntimeType::Sglang)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .label(CAPABILITY_LABEL, serde_json::to_string(&cap).unwrap())
+                    .build(),
+            );
+            let dp = sglang::DisaggregatedParams {
+                bootstrap_host: "10.0.0.8".into(),
+                bootstrap_port: 8998,
+                bootstrap_room: room,
+            };
+            let mut gen = sglang::GenerateRequest {
+                request_id: format!("req-{room}"),
+                disaggregated_params: Some(dp),
+                ..Default::default()
+            };
+            let sel = WorkerSelection::Disaggregated {
+                encode_assignments: Some(vec![EncodeWorkerAssignment {
+                    item_index: 0,
+                    worker: w,
+                }]),
+                prefill: Arc::clone(&p),
+                decode: Arc::clone(&d).into(),
+                runtime_type: RuntimeType::Sglang,
+            };
+            plan.clone().job(&mut gen, &sel).expect("job");
+            let c = proto::PrefillStart::decode(gen.prepared_control.as_slice()).unwrap();
+            let b = c.binding.unwrap();
+            (
+                b.prefill_rid,
+                b.decode_rid,
+                b.bootstrap.unwrap().room,
+                c.encoder_receive_endpoint,
+            )
+        };
+        let a0 = build("grpc://127.0.0.1:9001", "http://127.0.0.1:9101", 11);
+        let a1 = build("grpc://127.0.0.1:9002", "http://127.0.0.1:9102", 22);
+        assert!(a0.0 != a1.0 && a0.1 != a1.1 && (a0.2, a1.2) == (11, 22));
+        assert_eq!(
+            (a0.3.as_str(), a1.3.as_str()),
+            ("http://127.0.0.1:9101", "http://127.0.0.1:9102")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prepared_encode_races_preserve_output_terminal_errors_and_silence_priority() {
+        use http::StatusCode;
+        use tonic::{Code, Status};
+        use EncodeDispatchFailure as Edf;
+
+        let workers = tokenspeed_pair();
+        let prefill = Arc::clone(workers.prefill_worker().unwrap());
+        let ret = |m: &str| {
+            Edf::Status(Box::new(Status::unavailable(m))).into_retryable("grpc://127.0.0.1:9001")
+        };
+        let ts = || Edf::Transport("ts".into());
+        let pw = |f: Edf| {
+            let (w, tx) = encode_watch();
+            let _ = tx.send(Some(f));
+            w
+        };
+        let ef = |s: Status| -> SideDispatch { Box::pin(async move { Err(s) }) };
+        let disp = |p, d, w| dispatch_pd_sides(p, d, None, Some(encode_race(&prefill, w)), None);
+        let ok_p = || -> SideDispatch {
+            Box::pin(async { Ok(ProtoStream::Fanout(FanoutStream::new(Vec::new()))) })
+        };
+
+        // 1. Output ahead suppresses late encode; cascading vs terminal PD errors; parity.
+        let (mut out_s, _ds) = scripted_stream(vec![complete(0, "stop")], "0").await;
+        assert!(out_s.first_item_ahead().await.is_some() && out_s.has_output_ahead());
+        let o = disp(ok_p(), Box::pin(async move { Ok(out_s) }), pw(ret("d"))).await;
+        assert!(matches!(o, PdDispatchOutcome::Both(Ok(_), Ok(_))));
+        for (p_s, d_s, enc, want_enc, code) in [
+            (
+                Some(Status::not_found("404")),
+                None,
+                ret("d"),
+                true,
+                Code::Ok,
+            ),
+            (
+                Some(Status::invalid_argument("a")),
+                None,
+                ret("d"),
+                false,
+                Code::InvalidArgument,
+            ),
+            (
+                None,
+                Some(Status::failed_precondition("f")),
+                ret("d"),
+                false,
+                Code::FailedPrecondition,
+            ),
+            (None, Some(Status::unavailable("u")), ts(), true, Code::Ok),
+            (None, Some(Status::cancelled("c")), ts(), true, Code::Ok),
+            (
+                None,
+                Some(Status::internal("kv transfer failed")),
+                ret("d"),
+                true,
+                Code::Ok,
+            ),
+        ] {
+            let pf = p_s.map_or_else(never_answers, ef);
+            let df = d_s.map_or_else(never_answers, ef);
+            let PdDispatchOutcome::FailedFirst { error, .. } = disp(pf, df, pw(enc)).await else {
+                panic!("FailedFirst");
+            };
+            assert!(if want_enc {
+                is_encode_dispatch_failure(&error)
+            } else {
+                error.code() == code
+            });
+        }
+        for s in [
+            Status::unavailable("d"),
+            Status::cancelled("c"),
+            Status::resource_exhausted("b"),
+            Status::deadline_exceeded("s"),
+            Status::internal("i"),
+            Status::failed_precondition("f"),
+            Status::invalid_argument("a"),
+            Status::aborted("x"),
+            Status::unavailable("sidecar_timeout: exp"),
+        ] {
+            let r = start_failure_response(
+                &s,
+                "t",
+                PdSide::Decode.description(SidePhase::Start),
+                PdSide::Decode.code(SidePhase::Start),
+            );
+            assert_eq!(is_retryable_decode_error(&s), is_retryable_response(&r));
+        }
+
+        // 2. First-item decode rejections vs published encode failures.
+        let ledger = AttemptLedger::default();
+        let sides = epd_sides(&workers, &ledger, false);
+        for (s, enc, http_st, want_fe) in [
+            (
+                Status::failed_precondition("f"),
+                ret("d"),
+                StatusCode::BAD_REQUEST,
+                false,
+            ),
+            (
+                Status::internal("crash"),
+                ret("u"),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                false,
+            ),
+            (
+                Status::internal("kv transfer failed"),
+                ret("d"),
+                StatusCode::BAD_GATEWAY,
+                true,
+            ),
+        ] {
+            let (ds1, _s1) = status_stream(&s).await;
+            let o = disp(
+                never_answers(),
+                Box::pin(async move { Ok(ds1) }),
+                pw(enc.clone()),
+            )
+            .await;
+            assert_eq!(
+                matches!(o, PdDispatchOutcome::Both(Err(ref e), Ok(_)) if is_encode_dispatch_failure(e)),
+                want_fe
+            );
+            let ((ds2, _s2), (ph, _tx, _ps)) = (status_stream(&s).await, hung_stream().await);
+            let r = run_parallel_err(&sides, ph, ds2, pw(enc)).await;
+            let has_fe = r.extensions().get::<FailedEncode>().is_some();
+            assert_eq!((r.status(), has_fe), (http_st, want_fe));
+        }
+        let (dts, _s) = status_stream(&Status::internal("e")).await;
+        let o = disp(never_answers(), Box::pin(async move { Ok(dts) }), pw(ts())).await;
+        assert!(
+            matches!(o, PdDispatchOutcome::Both(Err(ref e), Ok(_)) if is_encode_dispatch_failure(e))
+        );
+
+        // 3. During 150ms grace, decode FAILED_PRECONDITION (10ms) beats late encode (50ms).
+        for via_disp in [false, true] {
+            let (dg_tx, dg_rx) = oneshot::channel();
+            let (dg, _s) = gated_stream(Vec::new(), dg_rx, Vec::new(), "9").await;
+            let pa = if via_disp {
+                None
+            } else {
+                Some(status_stream(&Status::cancelled("c")).await)
+            };
+            let (w, tx) = encode_watch();
+            let late = ret("d");
+            #[expect(clippy::disallowed_methods, reason = "paused-clock grace race")]
+            let _t = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let _ = dg_tx.send(());
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                let _ = tx.send(Some(late));
+            });
+            if via_disp {
+                let pf: SideDispatch = Box::pin(async {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    Err(Status::cancelled("c"))
+                });
+                let o = disp(pf, Box::pin(async move { Ok(dg) }), w).await;
+                assert!(
+                    matches!(o, PdDispatchOutcome::FailedFirst { side: PdSide::Decode, ref error, .. } if error.code() == Code::FailedPrecondition)
+                );
+            } else if let Some((pa_s, _ps)) = pa {
+                let r = run_parallel_err(&sides, pa_s, dg, w).await;
+                let no_fe = r.extensions().get::<FailedEncode>().is_none();
+                assert!(r.status() == StatusCode::BAD_REQUEST && no_fe);
+            }
+        }
+
+        // 4. Encode beats prefill silence (with control); local layout uncharged; engine_error flows.
+        let grpc = metrics_labels::CONNECTION_GRPC;
+        for (watch, want_enc) in [(None, false), (Some(pw(ret("d"))), true)] {
+            let (raw, _tx, _s) = hung_stream().await;
+            let mut st = raw.tracked_prefill_side_booked(Arc::clone(&prefill), None);
+            let b = bound_from(
+                Instant::now() - Duration::from_secs(10),
+                Duration::from_secs(1),
+            );
+            let wait = PrefillWait {
+                bound: Some(b),
+                encode: watch,
+            };
+            let e =
+                first_prefill_response_within(&mut st, wait, Some(&prefill), None, grpc, "r", 16)
+                    .await
+                    .unwrap_err();
+            assert_eq!(
+                (is_encode_dispatch_failure(&e), is_prefill_silence(&e)),
+                (want_enc, !want_enc)
+            );
+        }
+        for s in [
+            Status::cancelled(PREPARED_LAYOUT_EXPORT_FAILED),
+            Status::deadline_exceeded(PREPARED_LAYOUT_EXPIRED),
+            mark_prepared_layout_local(Status::deadline_exceeded("prepared request expired")),
+        ] {
+            let strict_d: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new("grpc://127.0.0.1:9199")
+                    .worker_type(WorkerType::Decode)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::Sglang)
+                    .circuit_breaker_config(CircuitBreakerConfig {
+                        failure_threshold: 1,
+                        ..CircuitBreakerConfig::default()
+                    })
+                    .build(),
+            );
+            let strict_w = WorkerSelection::Disaggregated {
+                encode_assignments: None,
+                prefill: Arc::clone(&prefill),
+                decode: Placed::from(Arc::clone(&strict_d)),
+                runtime_type: RuntimeType::Sglang,
+            };
+            let ok = Ok(ProtoStream::Fanout(FanoutStream::new(Vec::new())));
+            record_pd_dispatch_outcomes(&strict_w, &AttemptLedger::default(), &ok, &Err(s.clone()));
+            assert!(strict_d.circuit_breaker_can_execute());
+            let fresh_l = AttemptLedger::default();
+            let strict_sides = PdSides {
+                workers: &strict_w,
+                ledger: &fresh_l,
+                prefill_label: grpc,
+                decode_label: grpc,
+                request_id: "r".into(),
+                prompt_tokens: 1,
+                streaming: false,
+                awaits_encode: true,
+            };
+            let _ = parallel_side_failed_first(&strict_sides, PdSide::Decode, &s, never_answers());
+            assert!(strict_d.circuit_breaker_can_execute());
+            let (_, gc_w, _, _) = heard_pair_dispatch();
+            assert!(!bears_untold_end(&pd_side_error(
+                PdSide::Decode,
+                grpc,
+                &s,
+                &gc_w
+            )));
+        }
+        // 5. Prefill cascading abort polls pending decode during grace; prefill engine_error is not cascading.
+        let (w_grace, tx_grace) = encode_watch();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "delayed watch send for grace test"
+        )]
+        let _late_enc = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let _ = tx_grace.send(Some(ret("d")));
+        });
+        let delayed_rej: SideDispatch = Box::pin(async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            Err(Status::failed_precondition("decode rejected"))
+        });
+        let o_grace = disp(
+            Box::pin(async { Err(Status::cancelled("cascading")) }),
+            delayed_rej,
+            w_grace,
+        )
+        .await;
+        assert!(
+            matches!(o_grace, PdDispatchOutcome::FailedFirst { side: PdSide::Decode, ref error, .. } if error.code() == Code::FailedPrecondition)
+        );
+        let (w_media, tx_media) = encode_watch();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "delayed watch send for grace test"
+        )]
+        let _late_media = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let _ = tx_media.send(Some(Edf::Status(Box::new(Status::invalid_argument(
+                "bad media",
+            )))));
+        });
+        let delayed_unavail: SideDispatch = Box::pin(async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            Err(Status::unavailable("kv gone"))
+        });
+        let o_media = disp(
+            Box::pin(async { Err(Status::cancelled("cascading")) }),
+            delayed_unavail,
+            w_media,
+        )
+        .await;
+        assert!(
+            matches!(o_media, PdDispatchOutcome::Both(Err(ref e), Err(_)) if is_encode_dispatch_failure(e))
+        );
+        let (w_ok, _tx_ok) = encode_watch();
+        let delayed_transient: SideDispatch = Box::pin(async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            Err(Status::unavailable("decode transient"))
+        });
+        let o_keep_p = disp(
+            Box::pin(async { Err(Status::internal("prefill internal")) }),
+            delayed_transient,
+            w_ok,
+        )
+        .await;
+        assert!(
+            matches!(o_keep_p, PdDispatchOutcome::Both(Err(ref pe), Err(ref de)) if pe.code() == Code::Internal && de.code() == Code::Unavailable)
+        );
+        let (w_int, _tx_int) = encode_watch();
+        let delayed_int: SideDispatch = Box::pin(async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            Err(Status::internal("decode internal"))
+        });
+        let o_dec_int = disp(
+            Box::pin(async { Err(Status::unavailable("prefill unavail")) }),
+            delayed_int,
+            w_int,
+        )
+        .await;
+        assert!(
+            matches!(o_dec_int, PdDispatchOutcome::FailedFirst { side: PdSide::Decode, ref error, .. } if error.code() == Code::Internal)
+        );
+        let (w_kv, _tx_kv) = encode_watch();
+        let delayed_kv: SideDispatch = Box::pin(async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            Err(Status::internal("kv transfer failed"))
+        });
+        let o_kv = disp(
+            Box::pin(async { Err(Status::unavailable("prefill unavail")) }),
+            delayed_kv,
+            w_kv,
+        )
+        .await;
+        assert!(
+            matches!(o_kv, PdDispatchOutcome::Both(Err(ref pe), Err(ref de)) if pe.code() == Code::Unavailable && de.code() == Code::Internal)
+        );
+        let (w_both_int, _tx_both_int) = encode_watch();
+        let delayed_int2: SideDispatch = Box::pin(async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            Err(Status::internal("decode internal"))
+        });
+        let o_both_int = disp(
+            Box::pin(async { Err(Status::internal("prefill internal")) }),
+            delayed_int2,
+            w_both_int,
+        )
+        .await;
+        let PdDispatchOutcome::Both(Err(pe_int), Err(de_int)) = o_both_int else {
+            panic!("expected Both for dual INTERNAL");
+        };
+        let r_both_int = both_sides_failed(
+            pd_side_error(PdSide::Prefill, grpc, &pe_int, &workers),
+            pd_side_error(PdSide::Decode, grpc, &de_int, &workers),
+            true,
+            false,
+        );
+        assert!(!is_retryable_response(&r_both_int));
+        let r_kv_both = both_sides_failed(
+            pd_side_error(
+                PdSide::Prefill,
+                grpc,
+                &Status::internal("prefill internal"),
+                &workers,
+            ),
+            pd_side_error(
+                PdSide::Decode,
+                grpc,
+                &Status::internal("kv transfer failed"),
+                &workers,
+            ),
+            true,
+            true,
+        );
+        assert!(is_retryable_response(&r_kv_both));
+        assert!(r_kv_both.extensions().get::<FailedSide>().is_some());
+        for via_disp in [true, false] {
+            let (dg_tx, dg_rx) = oneshot::channel();
+            let (d_open, _ds_open) = gated_stream(Vec::new(), dg_rx, Vec::new(), "13").await;
+            let p_int = if via_disp {
+                None
+            } else {
+                Some(status_stream(&Status::internal("prefill internal")).await)
+            };
+            let (w_open, _tx_open) = encode_watch();
+            #[expect(clippy::disallowed_methods, reason = "delayed internal trailer test")]
+            let _t = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let _ = dg_tx.send(());
+            });
+            if via_disp {
+                let o_open = disp(
+                    Box::pin(async {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                        Err(Status::internal("prefill internal"))
+                    }),
+                    Box::pin(async move { Ok(d_open) }),
+                    w_open,
+                )
+                .await;
+                assert!(
+                    matches!(o_open, PdDispatchOutcome::Both(Err(ref pe), Err(ref de)) if pe.code() == Code::Internal && de.code() == Code::Internal)
+                );
+            } else if let Some((p_int_s, _ps_i)) = p_int {
+                assert!(!is_retryable_response(
+                    &run_parallel_err(&sides, p_int_s, d_open, w_open).await
+                ));
+            }
+        }
+        let (d_kv_s, _ds_kv) = status_stream(&Status::internal("kv transfer failed")).await;
+        let (w_ts, tx_ts) = encode_watch();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "delayed watch send for grace test"
+        )]
+        let _late_ts = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let _ = tx_ts.send(Some(ts()));
+        });
+        let o_kv_ts = disp(
+            Box::pin(async { Err(Status::unavailable("prefill unavail")) }),
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                Ok(d_kv_s)
+            }),
+            w_ts,
+        )
+        .await;
+        assert!(
+            matches!(o_kv_ts, PdDispatchOutcome::Both(Err(ref e), Ok(_)) if is_encode_dispatch_failure(e))
+        );
+        let d_unimpl = Status::unimplemented("KV transfer unsupported");
+        assert!(!is_cascading_decode_rendezvous(&d_unimpl));
+        let (d_unimpl_s, _ds_unimpl) = status_stream(&d_unimpl).await;
+        let (w_unimpl, _tx_unimpl) = encode_watch();
+        let o_unimpl = disp(
+            Box::pin(async { Err(Status::unavailable("prefill unavail")) }),
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                Ok(d_unimpl_s)
+            }),
+            w_unimpl,
+        )
+        .await;
+        assert!(
+            matches!(o_unimpl, PdDispatchOutcome::FailedFirst { side: PdSide::Decode, ref error, .. } if error.code() == Code::Unimplemented)
+        );
+        let (w_ret, tx_ret) = encode_watch();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "delayed watch send for grace test"
+        )]
+        let _late_ret = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let _ = tx_ret.send(Some(ret("d")));
+        });
+        let delayed_d_unavail: SideDispatch = Box::pin(async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            Err(Status::unavailable("decode unavail"))
+        });
+        let o_dec_first = disp(
+            Box::pin(async { Err(Status::cancelled("cascading")) }),
+            delayed_d_unavail,
+            w_ret,
+        )
+        .await;
+        assert!(
+            matches!(o_dec_first, PdDispatchOutcome::FailedFirst { side: PdSide::Decode, ref error, .. } if error.code() == Code::Unavailable)
+        );
+        assert!(!is_cascading_prefill_abort(&Status::resource_exhausted(
+            "native registry full"
+        )));
+        use crate::routers::grpc::proto_wrapper::ENGINE_ERROR_MESSAGE;
+        assert!(!is_cascading_prefill_abort(&Status::internal(
+            ENGINE_ERROR_MESSAGE
+        )));
+        let (de, _s) = status_stream(&Status::internal(ENGINE_ERROR_MESSAGE)).await;
+        let o = disp(ok_p(), Box::pin(async move { Ok(de) }), pw(ret("d"))).await;
+        assert!(matches!(o, PdDispatchOutcome::Both(Ok(_), Ok(_))));
+        let (de2, _s2) = status_stream(&Status::internal(ENGINE_ERROR_MESSAGE)).await;
+        let o2 = disp(never_answers(), Box::pin(async move { Ok(de2) }), pw(ts())).await;
+        assert!(
+            matches!(o2, PdDispatchOutcome::Both(Err(ref e), Ok(_)) if is_encode_dispatch_failure(e))
+        );
+        for (late_enc, want_enc) in [(ts(), true), (ret("d"), false)] {
+            let (de_late, _s_late) = status_stream(&Status::internal(ENGINE_ERROR_MESSAGE)).await;
+            let (w_de, tx_de) = encode_watch();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "delayed watch send for grace test"
+            )]
+            let _t_de = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                let _ = tx_de.send(Some(late_enc));
+            });
+            let o_de = disp(
+                Box::pin(async { Err(Status::unavailable("prefill unavail")) }),
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    Ok(de_late)
+                }),
+                w_de,
+            )
+            .await;
+            assert!(
+                matches!(o_de, PdDispatchOutcome::Both(Err(ref e), Ok(_)) if is_encode_dispatch_failure(e) == want_enc)
+            );
+        }
+        for (late_enc, want_enc) in [
+            (ret("d"), false),
+            (
+                Edf::Status(Box::new(Status::invalid_argument("bad media"))),
+                true,
+            ),
+        ] {
+            let (d_kv, _ds_kv) = status_stream(&Status::internal("kv transfer failed")).await;
+            let (w_d, tx_d) = encode_watch();
+            let late_d = late_enc.clone();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "delayed watch send for grace test"
+            )]
+            let _t_d = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                let _ = tx_d.send(Some(late_d));
+            });
+            let o_i = disp(
+                Box::pin(async { Err(Status::internal("scheduler oom")) }),
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    Ok(d_kv)
+                }),
+                w_d,
+            )
+            .await;
+            assert!(match &o_i {
+                PdDispatchOutcome::Both(Err(pe), Ok(_)) if want_enc => {
+                    is_encode_dispatch_failure(pe)
+                }
+                PdDispatchOutcome::Both(Err(pe), Err(de)) if !want_enc => {
+                    !is_encode_dispatch_failure(pe)
+                        && pe.code() == Code::Internal
+                        && de.code() == Code::Internal
+                }
+                _ => false,
+            });
+            let (dg_tx, dg_rx) = oneshot::channel();
+            let (d_g, _ds_g) = gated_stream(Vec::new(), dg_rx, Vec::new(), "13").await;
+            let (p_i, _ps_i) = status_stream(&Status::internal("scheduler oom")).await;
+            let (w_i, tx_i) = encode_watch();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "delayed watch send for grace test"
+            )]
+            let _t_i = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let _ = dg_tx.send(());
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                let _ = tx_i.send(Some(late_enc));
+            });
+            let r_i = run_parallel_err(&sides, p_i, d_g, w_i).await;
+            assert!(r_i.extensions().get::<FailedEncode>().is_none());
+            assert_eq!(r_i.status() == StatusCode::BAD_REQUEST, want_enc);
+        }
+    }
+
+    #[tokio::test]
+    async fn fanout_prepared_encode_strips_failed_encode_and_is_non_retryable() {
+        use mock_worker::config::{Config, Role, SchedulerWire};
+        use smg_worker::pd::prepared_input::CAPABILITY_LABEL;
+
+        use crate::routers::grpc::{
+            backend_client::tests::{
+                encode_cb, spawn_scripted_sglang_encoder_with_labels, ScriptedEncodeReply,
+            },
+            client::GrpcClient,
+            context::EncodeWorkerAssignment,
+        };
+
+        let fail = || ScriptedEncodeReply::Immediate(Err(tonic::Status::unavailable("down")));
+        let cap = prepared_epd_cap(WorkerType::Encode);
+        let (enc, enc_srv) = spawn_scripted_sglang_encoder_with_labels(
+            vec![fail(), fail()],
+            encode_cb(5, Duration::from_secs(60)),
+            &[(CAPABILITY_LABEL, cap.as_str())],
+        )
+        .await;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let cfg = Config {
+            http_count: 0,
+            grpc_base_port: port,
+            grpc_count: 1,
+            grpc_wire: SchedulerWire::Sglang,
+            role: Some(Role::Prefill),
+            encode_ms_per_item: 5_000,
+            model_id: "m".into(),
+            tokenizer_path: "m".into(),
+            realistic: false,
+            ..Config::default()
+        };
+        #[expect(clippy::disallowed_methods, reason = "mock worker aborted at test end")]
+        let p_srv =
+            tokio::spawn(
+                async move { mock_worker::grpc::serve_with_listener(Arc::new(cfg), l).await },
+            );
+        let g = GrpcClient::connect(&format!("grpc://127.0.0.1:{port}"), "sglang")
+            .await
+            .unwrap();
+        let c = BackendClient::Grpc(g);
+        let workers = WorkerSelection::Disaggregated {
+            encode_assignments: Some(vec![EncodeWorkerAssignment {
+                item_index: 0,
+                worker: enc,
+            }]),
+            prefill: prepared_epd_worker(WorkerType::Prefill),
+            decode: prepared_epd_worker(WorkerType::Decode).into(),
+            runtime_type: RuntimeType::Sglang,
+        };
+        let dp = sglang::DisaggregatedParams {
+            bootstrap_host: "10.0.0.8".into(),
+            bootstrap_port: 8998,
+            bootstrap_room: 99,
+        };
+        let req = ProtoGenerateRequest::Sglang(Box::new(sglang::GenerateRequest {
+            request_id: "epd-fanout".into(),
+            sampling_params: Some(sglang::SamplingParams {
+                n: 2,
+                ..Default::default()
+            }),
+            disaggregated_params: Some(dp),
+            ..Default::default()
+        }));
+        let mut watch = None;
+        let mut clients = ClientSelection::Disaggregated {
+            prefill: c.clone(),
+            decode: c,
+        };
+        let enc_out = Some(EncodeOutputs::PreparedInput(Box::new(prepared_image_plan(
+            1,
+        ))));
+        let (ahead, ledger, reg) = (
+            classic_ahead(&workers),
+            AttemptLedger::default(),
+            WorkerRegistry::new(),
+        );
+        let resp = execute_epd_dispatch(
+            req,
+            &mut clients,
+            &workers,
+            "m",
+            enc_out,
+            &mut watch,
+            ahead,
+            &ledger,
+            None,
+            false,
+            &reg,
+        )
+        .await
+        .err()
+        .expect("fanout must fail");
+        let code = resp.headers().get(error::HEADER_X_SMG_ERROR_CODE).unwrap();
+        assert_eq!(
+            (resp.status(), code.as_bytes()),
+            (
+                http::StatusCode::BAD_GATEWAY,
+                b"encode_dispatch_failed".as_slice()
+            )
+        );
+        assert!(!is_retryable_response(&resp) && resp.extensions().get::<FailedEncode>().is_none());
+        enc_srv.abort();
+        p_srv.abort();
     }
 
     mod prepared_layout {

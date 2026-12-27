@@ -813,13 +813,13 @@ mod prepared_input_plan {
 
     fn prepared() -> PreparedInputPlan {
         PreparedInputPlan {
-            refs: vllm::MediaRefs {
+            refs: Arc::new(vllm::MediaRefs {
                 items: vec![vllm::MediaRef {
                     modality: common::Modality::Image as i32,
                     url: "data:image/png;base64,AAAA".into(),
                     ..Default::default()
                 }],
-            },
+            }),
             details: vec![None],
             digests: vec![vec![1; 32]],
             deadline: Instant::now() + Duration::from_secs(30),
@@ -920,7 +920,7 @@ mod prepared_input_plan {
 
     fn prepared_over(media: &[(common::Modality, &str, Option<ImageDetail>)]) -> PreparedInputPlan {
         PreparedInputPlan {
-            refs: vllm::MediaRefs {
+            refs: Arc::new(vllm::MediaRefs {
                 items: media
                     .iter()
                     .map(|(modality, url, _)| vllm::MediaRef {
@@ -929,7 +929,7 @@ mod prepared_input_plan {
                         ..Default::default()
                     })
                     .collect(),
-            },
+            }),
             details: media.iter().map(|(_, _, detail)| *detail).collect(),
             digests: vec![vec![1; 32]],
             deadline: Instant::now() + Duration::from_secs(30),

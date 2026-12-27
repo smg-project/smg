@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use axum::response::Response;
 use futures::future::try_join_all;
 use llm_multimodal::{ImageDetail, MediaContentPart};
+use smg_grand_central::engine::MediaCounts;
 #[cfg(test)]
 use smg_grpc_client::sglang_managed::proto;
 use smg_grpc_client::{
@@ -536,7 +537,7 @@ impl PreparedInputError {
 
 #[derive(Clone)]
 pub(crate) struct PreparedInputPlan {
-    refs: vllm::MediaRefs,
+    refs: Arc<vllm::MediaRefs>,
     details: Vec<Option<ImageDetail>>,
     digests: Vec<Vec<u8>>,
     deadline: Instant,
@@ -613,7 +614,7 @@ pub(crate) fn plan_prepared_input(
         .map(|(item, detail)| item_digest(item, *detail))
         .collect();
     Ok(Some(PreparedInputPlan {
-        refs,
+        refs: Arc::new(refs),
         details,
         digests,
         deadline: Instant::now() + PREPARED_INPUT_TIMEOUT,
@@ -645,6 +646,18 @@ fn item_digest(item: &vllm::MediaRef, detail: Option<ImageDetail>) -> Vec<u8> {
 impl PreparedInputPlan {
     pub(crate) fn hashes(&self) -> &[Vec<u8>] {
         &self.digests
+    }
+
+    pub(crate) fn media_counts(&self) -> MediaCounts {
+        let mut counts = MediaCounts::NONE;
+        for item in &self.refs.items {
+            if item.modality == common_proto::Modality::Video as i32 {
+                counts.video = counts.video.saturating_add(1);
+            } else {
+                counts.images = counts.images.saturating_add(1);
+            }
+        }
+        counts
     }
 
     pub(crate) fn job(
@@ -708,24 +721,22 @@ impl PreparedInputPlan {
                 "prepared input has no media items",
             ));
         }
-        let media = self
-            .refs
-            .items
-            .into_iter()
-            .zip(self.details)
-            .map(|(item, detail)| {
-                if item.modality == common_proto::Modality::Video as i32 {
-                    PreparedMedia::Video {
-                        url: item.url,
-                        detail: detail.map(to_prepared_detail),
-                    }
-                } else {
-                    PreparedMedia::Image {
-                        url: item.url,
-                        detail: detail.map(to_prepared_detail),
-                    }
+        let items = Arc::try_unwrap(self.refs)
+            .map(|refs| refs.items)
+            .unwrap_or_else(|refs| refs.items.clone());
+        let media = items.into_iter().zip(self.details).map(|(item, detail)| {
+            if item.modality == common_proto::Modality::Video as i32 {
+                PreparedMedia::Video {
+                    url: item.url,
+                    detail: detail.map(to_prepared_detail),
                 }
-            });
+            } else {
+                PreparedMedia::Image {
+                    url: item.url,
+                    detail: detail.map(to_prepared_detail),
+                }
+            }
+        });
         let layout_contract = if p.supports_layout(prepared_input::LAYOUT_COMPACT)
             && d.supports_layout(prepared_input::LAYOUT_COMPACT)
         {
@@ -797,7 +808,14 @@ impl PreparedInputPart {
         if result.is_ok() {
             liveness::on_sibling_contact(&self.worker);
         }
-        result
+        result.map_err(|failure| {
+            tracing::warn!(
+                worker = self.worker.redacted_url(),
+                error = %failure,
+                "Prepared-input encode RPC failed"
+            );
+            failure.into_retryable(self.worker.base_url())
+        })
     }
 }
 

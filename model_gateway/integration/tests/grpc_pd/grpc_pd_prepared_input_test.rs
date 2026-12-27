@@ -5,8 +5,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::grpc_harness::{
-    grpc_router, grpc_router_config, serve_mock_worker_with, serve_mock_worker_with_bootstrap,
+use common::{
+    grpc_harness::{
+        grpc_router, grpc_router_config, serve_mock_worker_with, serve_mock_worker_with_bootstrap,
+    },
+    metrics_capture::sample,
 };
 use llm_tokenizer::{
     chat_template::ChatTemplateContentFormat, traits::Tokenizer, MockTokenizer, TokenizerRegistry,
@@ -18,7 +21,10 @@ use mock_worker::{
 };
 use serde_json::{json, Value};
 use smg::{
-    config::RoutingMode, middleware::TenantRequestMeta, routers::RouterTrait, tenant::TenantKey,
+    config::{CircuitBreakerConfig, PolicyConfig, RetryConfig, RoutingMode},
+    middleware::TenantRequestMeta,
+    routers::RouterTrait,
+    tenant::TenantKey,
     workflow::Job,
 };
 use smg_worker::identity::basic::{RuntimeType, WorkerType};
@@ -30,6 +36,7 @@ const MODEL: &str = "pd-prepared-input-test-model";
 const OUTPUT_TOKENS: u32 = 3;
 const ANSWER: [u32; OUTPUT_TOKENS as usize] = [1, 2, 6];
 const IMAGE: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+const IMAGE_SECOND: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 const CHAT_TEMPLATE: &str = "{% for message in messages %}{% if message['content'] is string %}{{ message['content'] }}{% else %}{% for content in message['content'] %}{% if content['type'] == 'image' or content['type'] == 'image_url' %}<image>{% elif content['type'] == 'text' %}{{ content['text'] }}{% endif %}{% endfor %}{% endif %}{% endfor %}";
 const REGISTRATION_BOUND: Duration = Duration::from_secs(30);
 
@@ -39,7 +46,7 @@ const ROLES: [(Role, &str, WorkerType); 3] = [
     (Role::Decode, "decode", WorkerType::Decode),
 ];
 
-fn capability(role: &str, bootstrap_port: Option<u16>) -> String {
+fn capability(role: &str, bootstrap_port: Option<u16>, port: u16) -> String {
     let mut capability = json!({
         "version": 1,
         "role": role,
@@ -54,7 +61,7 @@ fn capability(role: &str, bootstrap_port: Option<u16>) -> String {
         "ready": true,
     });
     if role == "encoder" {
-        capability["receive_endpoint"] = json!("http://127.0.0.1:9000");
+        capability["receive_endpoint"] = json!(format!("http://127.0.0.1:{port}"));
     }
     if let Some(port) = bootstrap_port {
         capability["bootstrap_host"] = json!("127.0.0.1");
@@ -64,6 +71,16 @@ fn capability(role: &str, bootstrap_port: Option<u16>) -> String {
 }
 
 async fn worker(role: Role, name: &str, bootstrap: Option<TcpListener>) -> u16 {
+    worker_with(role, name, bootstrap, 0, false).await
+}
+
+async fn worker_with(
+    role: Role,
+    name: &str,
+    bootstrap: Option<TcpListener>,
+    encode_ms_per_item: u64,
+    realistic: bool,
+) -> u16 {
     let bootstrap_port = bootstrap.as_ref().map(|listener| {
         listener
             .local_addr()
@@ -80,12 +97,13 @@ async fn worker(role: Role, name: &str, bootstrap: Option<TcpListener>) -> u16 {
         model_id: MODEL.to_string(),
         tokenizer_path: MODEL.to_string(),
         gen_delay: Duration::ZERO,
+        encode_ms_per_item,
         output_tokens: OUTPUT_TOKENS,
         engine: EngineParams {
             output_prefix: ANSWER.to_vec(),
             ..EngineParams::default()
         },
-        realistic: false,
+        realistic,
         supports_vision: Some(true),
         ..Config::default()
     };
@@ -96,7 +114,7 @@ async fn worker(role: Role, name: &str, bootstrap: Option<TcpListener>) -> u16 {
     let mut info = serde_json::Map::new();
     info.insert(
         "sglang_prepared".to_owned(),
-        Value::String(capability(name, bootstrap_port)),
+        Value::String(capability(name, bootstrap_port, port)),
     );
     if role == Role::Encode {
         info.insert("mm_processor".to_owned(), json!("smg"));
@@ -185,6 +203,55 @@ async fn streamed_chat(router: &dyn RouterTrait, content: Value) -> (http::Statu
     )
 }
 
+async fn boot_prepared_context(
+    config: smg::config::RouterConfig,
+    tok_id: &str,
+    expected: usize,
+) -> (Arc<smg::app_context::AppContext>, tempfile::TempDir) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    std::fs::write(dir.path().join("config.json"), "{}").expect("config.json");
+    let tokenizers = Arc::new(TokenizerRegistry::new());
+    let tok: Arc<dyn Tokenizer> = Arc::new(
+        MockTokenizer::new()
+            .with_content_format(ChatTemplateContentFormat::OpenAI)
+            .with_chat_template(CHAT_TEMPLATE)
+            .expect("chat template"),
+    );
+    let path = dir.path().to_string_lossy();
+    tokenizers
+        .load(tok_id, MODEL, &path, || async move { Ok(tok) })
+        .await
+        .expect("tok");
+    let mut ctx_cfg = config.clone();
+    ctx_cfg.health_check.disable_health_check = true;
+    let ctx = common::create_test_context_with_tokenizer_registry(ctx_cfg, tokenizers).await;
+    let job = Job::InitializeWorkersFromConfig {
+        router_config: Box::new(config),
+    };
+    ctx.worker_job_queue
+        .get()
+        .expect("queue")
+        .submit(job)
+        .await
+        .expect("submit");
+    let started = Instant::now();
+    while ctx
+        .worker_registry
+        .get_all()
+        .iter()
+        .filter(|w| w.is_healthy())
+        .count()
+        < expected
+    {
+        assert!(
+            started.elapsed() < REGISTRATION_BOUND,
+            "workers did not register"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    (ctx, dir)
+}
+
 #[tokio::test]
 async fn an_image_turn_takes_the_prepared_input_road_and_a_text_turn_the_pair_alone() {
     // The bootstrap port is bound ahead of every worker and handed over still bound: a number read
@@ -227,53 +294,9 @@ async fn an_image_turn_takes_the_prepared_input_road_and_a_text_turn_the_pair_al
         .worker_startup_timeout_secs(60)
         .worker_startup_check_interval_secs(1)
         .build_unchecked();
-    let source = tempfile::tempdir().expect("a directory for the model's configuration");
-    std::fs::write(source.path().join("config.json"), "{}")
-        .expect("write the model's configuration");
-    let tokenizers = Arc::new(TokenizerRegistry::new());
-    let tokenizer: Arc<dyn Tokenizer> = Arc::new(
-        MockTokenizer::new()
-            .with_content_format(ChatTemplateContentFormat::OpenAI)
-            .with_chat_template(CHAT_TEMPLATE)
-            .expect("the chat template"),
-    );
-    tokenizers
-        .load(
-            "prepared-input-test-tokenizer",
-            MODEL,
-            &source.path().to_string_lossy(),
-            || async move { Ok(tokenizer) },
-        )
-        .await
-        .expect("load the mock tokenizer");
-    let mut context_config = config.clone();
-    context_config.health_check.disable_health_check = true;
-    let app_context =
-        common::create_test_context_with_tokenizer_registry(context_config, tokenizers).await;
-    app_context
-        .worker_job_queue
-        .get()
-        .expect("the job queue")
-        .submit(Job::InitializeWorkersFromConfig {
-            router_config: Box::new(config),
-        })
-        .await
-        .expect("submit the startup registration");
+    let (app_context, _source) =
+        boot_prepared_context(config, "prepared-input-test-tokenizer", ROLES.len()).await;
     let registry = app_context.worker_registry.clone();
-    let started = Instant::now();
-    while registry
-        .get_all()
-        .iter()
-        .filter(|worker| worker.is_healthy())
-        .count()
-        < ROLES.len()
-    {
-        assert!(
-            started.elapsed() < REGISTRATION_BOUND,
-            "the three workers did not register within {REGISTRATION_BOUND:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
     let registered = registry.get_all();
     for (port, (_, name, worker_type)) in ports.into_iter().zip(ROLES) {
         let worker = registered
@@ -465,4 +488,164 @@ async fn an_image_turn_takes_the_prepared_input_road_and_a_text_turn_the_pair_al
         };
         assert_eq!(status, expected, "{body}");
     }
+}
+
+#[test]
+fn prepared_input_retries_onto_healthy_encoder_and_stops_on_client_or_pd_failures() {
+    let (mut p_url, mut d_url) = (String::new(), String::new());
+    let img1 = || json!([{"type": "text", "text": "a"}, {"type": "image_url", "image_url": {"url": IMAGE}}]);
+    let img2 = || json!([{"type": "image_url", "image_url": {"url": IMAGE}}, {"type": "image_url", "image_url": {"url": IMAGE_SECOND}}]);
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let cb_fail = |snap: &str, u: &str| {
+        let lbl = format!("worker=\"{u}\"");
+        sample(
+            snap,
+            "smg_worker_cb_outcomes",
+            "total",
+            &[&lbl, "outcome=\"failure\""],
+        )
+    };
+
+    metrics::with_local_recorder(&recorder, || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("current-thread runtime");
+        rt.block_on(async {
+            let al = TcpListener::bind("127.0.0.1:0").await.expect("admin");
+            let admin = al.local_addr().expect("addr").port();
+            let acfg = Arc::new(Config::default());
+            #[expect(clippy::disallowed_methods, reason = "mock admin aborted on return")]
+            let admin_task = tokio::spawn(mock_worker::admin::serve_with_listener(acfg, al));
+            let bl = TcpListener::bind("127.0.0.1:0").await.expect("bootstrap");
+            let bp = bl.local_addr().expect("addr").port();
+            let e1 = worker_with(Role::Encode, "encoder", None, 0, true).await;
+            let e2 = worker_with(Role::Encode, "encoder", None, 0, true).await;
+            let prefill = worker_with(Role::Prefill, "prefill", Some(bl), 150, true).await;
+            let decode = worker_with(Role::Decode, "decode", None, 0, true).await;
+            let url = |p: u16| format!("grpc://127.0.0.1:{p}");
+            (p_url, d_url) = (url(prefill), url(decode));
+            let mode = RoutingMode::EncodePrefillDecode {
+                encode_urls: vec![(url(e1), None), (url(e2), None)],
+                prefill_urls: vec![(url(prefill), Some(bp))],
+                decode_urls: vec![url(decode)],
+                encode_policy: Some(PolicyConfig::ConsistentHashing),
+                prefill_policy: None,
+                decode_policy: None,
+            };
+            let retry = RetryConfig {
+                max_retries: 3,
+                initial_backoff_ms: 5,
+                max_backoff_ms: 10,
+                ..RetryConfig::default()
+            };
+            let cb = CircuitBreakerConfig {
+                failure_threshold: 10,
+                ..CircuitBreakerConfig::default()
+            };
+            let cfg = grpc_router_config()
+                .mode(mode)
+                .round_robin_policy()
+                .retry_config(retry)
+                .circuit_breaker_config(cb)
+                .startup_worker_runtime_type(Some(RuntimeType::Sglang))
+                .worker_startup_timeout_secs(60)
+                .worker_startup_check_interval_secs(1)
+                .build_unchecked();
+            let (ctx, _dir) = boot_prepared_context(cfg, "prepared-retry-tok", 4).await;
+            let router = grpc_router(&ctx, Vec::new()).await;
+            let arm = |port: u16, q: &str| {
+                let (http, u) = (
+                    ctx.client.clone(),
+                    format!("http://127.0.0.1:{admin}/admin/fault/grpc:{port}/fail?{q}"),
+                );
+                async move {
+                    let s = http.post(u).send().await.expect("arm").status();
+                    assert_eq!(s, reqwest::StatusCode::OK);
+                }
+            };
+            let pending = |port: u16| {
+                let (http, u) = (
+                    ctx.client.clone(),
+                    format!("http://127.0.0.1:{admin}/admin/fault/grpc:{port}"),
+                );
+                async move {
+                    let r = http.get(u).send().await.expect("read");
+                    r.json::<Value>().await.expect("json")["workers"][0]["fail_pending"].as_u64()
+                }
+            };
+
+            let (b1, b2) = (counted(e1)[1], counted(e2)[1]);
+            assert_eq!(chat(router.as_ref(), img1()).await.0, http::StatusCode::OK);
+            let (primary, backup) = if counted(e1)[1] > b1 {
+                (e1, e2)
+            } else {
+                assert!(counted(e2)[1] > b2);
+                (e2, e1)
+            };
+            let ok = http::StatusCode::OK;
+            for (q, content, want, delta) in [
+                ("status=503&count=10", img1(), ok, Some(1)),
+                ("status=499&count=10", img1(), ok, Some(1)),
+                ("status=429&count=10", img2(), ok, None),
+                (
+                    "status=400&count=10",
+                    img1(),
+                    http::StatusCode::BAD_REQUEST,
+                    Some(0),
+                ),
+            ] {
+                arm(primary, q).await;
+                let before = counted(backup)[1];
+                let (status, body) = chat(router.as_ref(), content).await;
+                assert_eq!(status, want, "{q}: {body}");
+                if want == ok {
+                    assert!(body["usage"]["completion_tokens"].as_u64().unwrap_or(0) > 0);
+                }
+                match delta {
+                    Some(n) => {
+                        assert_eq!(pending(primary).await, Some(9));
+                        assert_eq!(counted(backup)[1], before + n);
+                    }
+                    None => {
+                        assert!(pending(primary).await.is_some_and(|p| p < 10));
+                        assert!(counted(backup)[1] > before);
+                    }
+                }
+            }
+            arm(primary, "status=0").await;
+            // Drain retired PD partners from the 400 abort and confirm recovery before arming P/D.
+            assert_eq!(chat(router.as_ref(), img1()).await.0, ok);
+            let before_pd = handle.render();
+            assert_eq!(cb_fail(&before_pd, &p_url), None, "{before_pd}");
+            assert_eq!(cb_fail(&before_pd, &d_url), None, "{before_pd}");
+
+            for (port, q, want_503) in [
+                (decode, "status=503&after_tokens=1&count=10", false),
+                (prefill, "status=503&count=10", true),
+            ] {
+                arm(port, q).await;
+                let (status, body) = chat(router.as_ref(), img1()).await;
+                assert!(
+                    if want_503 {
+                        status == http::StatusCode::SERVICE_UNAVAILABLE
+                    } else {
+                        status != ok
+                    },
+                    "{body}"
+                );
+                assert_eq!(pending(port).await, Some(9), "{q}: {body}");
+                arm(port, "status=0").await;
+            }
+            admin_task.abort();
+        });
+    });
+
+    let after_pd = handle.render();
+    assert_eq!(cb_fail(&after_pd, &p_url), Some(1.0), "{after_pd}");
+    assert!(
+        cb_fail(&after_pd, &d_url).unwrap_or(0.0) <= 1.0,
+        "{after_pd}"
+    );
 }
