@@ -200,6 +200,15 @@ pub(crate) fn into_without_marks(messages: Vec<Value>) -> Vec<Value> {
     }
 }
 
+/// [`into_without_marks`] for one value.
+pub(crate) fn value_without_marks(value: Value) -> Value {
+    if carries_marks(&value) {
+        stripped(&value)
+    } else {
+        value
+    }
+}
+
 fn strip_slice(values: &[Value]) -> Vec<Value> {
     values.iter().map(stripped).collect()
 }

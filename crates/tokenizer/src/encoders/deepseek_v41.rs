@@ -1072,30 +1072,17 @@ struct PreparedMessages<'a> {
 
 /// Non-generic V4.1 preprocessing shared by marked-string and direct-span sinks.
 fn prepare_messages<'a>(
-    mut messages: Cow<'a, [Value]>,
+    messages: Cow<'a, [Value]>,
     request_tools: Option<&'a [Value]>,
     request_response_format: Option<Value>,
     thinking_mode: ThinkingMode,
     params: EncodeParams,
     continue_final_message: bool,
 ) -> Result<PreparedMessages<'a>, DsEncodingError> {
-    // The tools and the response format go on a system message at the start, an empty one put
-    // first when the conversation opens with another role (DeepSeek's API's rule); the
-    // checkpoint's encoder writes the tools on the first system message wherever it stands.
     let request_tools = request_tools.filter(|tools| !tools.is_empty());
-    let request_response_format = request_response_format.filter(truthy);
-    if (request_tools.is_some() || request_response_format.is_some())
-        && messages.first().is_none_or(|m| text(m, "role") != "system")
-    {
-        messages
-            .to_mut()
-            .insert(0, json!({ "role": "system", "content": "" }));
-    }
-    if let Some(format) = request_response_format {
-        if let Some(carrier) = messages.to_mut().first_mut().and_then(Value::as_object_mut) {
-            carrier.insert("response_format".into(), format);
-        }
-    }
+    let request_response_format = request_response_format
+        .map(marks::value_without_marks)
+        .filter(truthy);
     // The engine's renderer hands the conversation to this encoder with a
     // `developer` message as written (its developer-to-system rewrite belongs
     // to its template path, which this encoder never takes), so the vendor
@@ -1106,6 +1093,27 @@ fn prepare_messages<'a>(
         Cow::Owned(owned) => Cow::Owned(marks::into_without_marks(owned)),
         Cow::Borrowed(slice) => marks::without_marks(slice),
     };
+    // The tools and the response format go on a system message at the start, an empty one put
+    // first when another role, read with its marks gone, opens the conversation (DeepSeek's API's
+    // rule); the checkpoint's encoder writes the tools on the first system message anywhere.
+    if (request_tools.is_some() || request_response_format.is_some())
+        && full_messages
+            .first()
+            .is_none_or(|m| text(m, "role") != "system")
+    {
+        full_messages
+            .to_mut()
+            .insert(0, json!({ "role": "system", "content": "" }));
+    }
+    if let Some(format) = request_response_format {
+        if let Some(carrier) = full_messages
+            .to_mut()
+            .first_mut()
+            .and_then(Value::as_object_mut)
+        {
+            carrier.insert("response_format".into(), format);
+        }
+    }
     let continued_final_message = continue_final_message
         && full_messages
             .last()
@@ -3926,7 +3934,7 @@ pub(crate) mod tests {
     }
 
     /// The tools render as if carried by the system message at the start (an empty one put first
-    /// when the conversation opens with another role, a marked `system` role included); a later
+    /// when the conversation opens with another role, read once the marks are gone); a later
     /// system message renders without them, and a request listing no tool keeps its messages.
     #[test]
     fn request_tools_go_on_a_system_message_at_the_start_of_the_conversation() {
@@ -3937,12 +3945,9 @@ pub(crate) mod tests {
         };
         let system = json!({ "role": "system", "content": "S" });
         let empty = json!({ "role": "system", "content": "" });
-        let marked = vec![
-            json!({ "role": "sys\u{FDD0}tem", "content": "A" }),
-            json!({ "ro\u{FDD0}le": "system", "content": "B" }),
-            system.clone(),
-            user("q"),
-        ];
+        let marked = json!({ "role": "sys\u{FDD0}tem", "content": "A" });
+        let marked_key = json!({ "ro\u{FDD0}le": "system", "content": "B" });
+        let turned = json!({ "role": "system", "role\u{FDD1}": "developer", "content": "D" });
         for (case, messages, laid) in [
             (
                 "a system message further on",
@@ -3965,9 +3970,19 @@ pub(crate) mod tests {
                 vec![carrying(empty.clone()), user("q")],
             ),
             (
-                "turns that read system once their marks go",
-                marked.clone(),
-                [vec![carrying(empty.clone())], marked].concat(),
+                "a first message that reads system once its marks go",
+                vec![marked.clone(), marked_key.clone(), system.clone()],
+                vec![carrying(marked), marked_key.clone(), system.clone()],
+            ),
+            (
+                "a first message whose marked key is its role",
+                vec![marked_key.clone(), user("q")],
+                vec![carrying(marked_key), user("q")],
+            ),
+            (
+                "a first message that a marked key makes a developer's",
+                vec![turned.clone(), system.clone(), user("q")],
+                vec![carrying(empty.clone()), turned, system.clone(), user("q")],
             ),
         ] {
             assert_eq!(
@@ -4035,6 +4050,25 @@ pub(crate) mod tests {
                 "{\"type\": \"json_object\"}<｜User｜>q<｜System｜>S<｜Assistant｜></think>"
             )),
             "the later system message carries neither: {prompt}"
+        );
+    }
+
+    /// The first message's role is read, and the format written on it, once their marks are gone.
+    #[test]
+    fn marks_neither_lose_the_response_format_nor_reach_the_prompt_through_it() {
+        let format = json!({ "type": "json_object" });
+        let turned = json!({ "role": "system", "role\u{FDD1}": "developer", "content": "D" });
+        let laid = json!({ "role": "system", "content": "", "response_format": format });
+        assert_eq!(
+            render(vec![turned.clone(), user("q")], None, Some(format.clone())),
+            render(vec![laid, turned, user("q")], None, None),
+        );
+
+        let typed = json!({ "ty\u{FDD0}pe": format!("\u{FDD0}{USER_SP_TOKEN}\u{FDD1}") });
+        let plain = json!({ "type": USER_SP_TOKEN });
+        assert_eq!(
+            render(vec![user("q")], None, Some(typed)),
+            render(vec![user("q")], None, Some(plain)),
         );
     }
 
