@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import signal
 import sys
 import time
 from types import SimpleNamespace
@@ -112,12 +113,13 @@ async def test_wait_encoder_shutdown_ignores_follower_exit_after_stop_signal():
 
 
 @pytest.mark.asyncio
-async def test_stop_followers_signals_all_isolates_errors_and_joins_in_parallel():
-    """stop_followers isolates per-rank errors, reaps zombies, escalates to kill, and joins concurrently."""
-    # Rank 1: raises on terminate, still alive for kill, raises on join
+async def test_stop_followers_signals_all_isolates_errors_and_joins_in_parallel(caplog):
+    """stop_followers isolates errors, signals unknown-liveness ranks, logs survivors, and joins concurrently."""
+    # Rank 1: raises on terminate, still alive after kill, raises on join
     r1 = _FakeProcess(
         alive=True,
         die_on_terminate=False,
+        die_on_kill=False,
         raise_on_terminate=True,
         raise_on_join=True,
         join_delay=0.12,
@@ -128,17 +130,27 @@ async def test_stop_followers_signals_all_isolates_errors_and_joins_in_parallel(
     r3 = _FakeProcess(alive=False, exitcode=-9, join_delay=0.12)
     # Rank 4: exits cleanly on SIGTERM (should not be killed)
     r4 = _FakeProcess(alive=True, die_on_terminate=True, join_delay=0.12)
+    # Rank 5: is_alive() raises; still receives best-effort terminate + kill + join
+    r5 = _FakeProcess(alive=True, raise_on_is_alive=True, join_delay=0.12)
 
-    start = time.monotonic()
-    await epd_launcher.stop_followers(SimpleNamespace(tp_processes=[r1, r2, r3, r4]))
-    elapsed = time.monotonic() - start
+    with caplog.at_level("WARNING", logger=epd_launcher.logger.name):
+        start = time.monotonic()
+        await epd_launcher.stop_followers(SimpleNamespace(tp_processes=[r1, r2, r3, r4, r5]))
+        elapsed = time.monotonic() - start
 
-    # Two parallel join rounds (0.12s each = ~0.24s), not 6 sequential joins (0.72s).
+    # Two parallel join rounds (0.12s each = ~0.24s), not 9 sequential joins (1.08s).
     assert elapsed < 0.55, f"stop_followers joined sequentially ({elapsed:.2f}s)"
     assert r1.events == ["terminate", ("join", 1), "kill", ("join", 1)]
     assert r2.events == ["terminate", ("join", 1), "kill", ("join", 1)]
     assert r3.events == [("join", 1)]
     assert r4.events == ["terminate", ("join", 1)]
+    assert r5.events == ["terminate", ("join", 1), "kill", ("join", 1)]
+    messages = [rec.message for rec in caplog.records]
+    assert any("rank 1 terminate failed" in m for m in messages)
+    assert any("rank 1 join after terminate failed" in m for m in messages)
+    assert any("rank 1 still alive after SIGKILL" in m for m in messages)
+    assert any("rank 5 liveness check failed" in m for m in messages)
+    assert any("rank 5 post-kill liveness check failed" in m for m in messages)
 
 
 @pytest.mark.asyncio
@@ -337,12 +349,171 @@ async def test_serve_fatal_last_error_at_idle_reaps_followers_and_calls_os_exit(
     }
 
     serve_task = asyncio.create_task(epd_launcher.serve(cfg, args))
-    await asyncio.wait_for(native_entered.wait(), timeout=2.0)
-    fatal_state[0] = "unconfirmed native release"
+    try:
+        await asyncio.wait_for(native_entered.wait(), timeout=2.0)
+        fatal_state[0] = "unconfirmed native release"
 
-    with pytest.raises(_FatalExit) as exc:
-        await asyncio.wait_for(serve_task, timeout=2.0)
-    assert exc.value.args == (1,)
-    assert ("os_exit", 1) in events
-    assert "drain" in events
-    assert "server_stop" not in events
+        done, _ = await asyncio.wait((serve_task,), timeout=2.0)
+        assert serve_task in done, "wait_encoder_shutdown failed to detect fatal last_error()"
+        with pytest.raises(_FatalExit) as exc:
+            serve_task.result()
+        assert exc.value.args == (1,)
+        assert ("os_exit", 1) in events
+        assert "drain" in events
+        assert "server_stop" not in events
+    finally:
+        if not serve_task.done():
+            serve_task.cancel()
+            await asyncio.gather(serve_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_serve_fatal_drains_inflight_and_logs_drain_induced_or_follower_errors(
+    monkeypatch, tmp_path, caplog
+):
+    """Fatal errors wait for bounded drain to release SHM, and drain/follower causes are logged."""
+
+    class _FatalExit(BaseException):
+        pass
+
+    real_wait = epd_launcher.wait_encoder_shutdown
+
+    async def _run_case(*, initial_fatal, drain_sets_fatal, kill_follower, active_ticks):
+        events = []
+        active = [active_ticks]
+        fatal_state = [None]
+        rank1 = _FakeProcess(alive=True)
+        native_entered = asyncio.Event()
+
+        class _FakeServer:
+            def __init__(self, *_args):
+                pass
+
+            def reserve_cpu_bytes(self, _n):
+                return None
+
+            def running(self):
+                return True
+
+            def last_error(self):
+                return fatal_state[0]
+
+            def drain(self):
+                events.append("drain")
+                if drain_sets_fatal:
+                    fatal_state[0] = drain_sets_fatal
+
+            def active(self):
+                val = active[0]
+                if val > 0 and active_ticks < 100:
+                    active[0] -= 1
+                    if active[0] == 0:
+                        events.append("drained_to_zero")
+                return val
+
+            def stop(self, _timeout):
+                events.append("server_stop")
+
+        async def fake_serve_native(_cfg, _backend, _reserve):
+            native_entered.set()
+            if drain_sets_fatal:
+                signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+            await asyncio.Future()
+
+        backend = SimpleNamespace(
+            encoder=SimpleNamespace(
+                _smg_item_cache_budget_bytes=0,
+                preprocessor=SimpleNamespace(max_artifact_bytes=epd_launcher.MAX_CONTEXT_BYTES),
+                model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen3_vl")),
+                model=SimpleNamespace(visual=SimpleNamespace(dtype="bfloat16")),
+            ),
+            scheduler=SimpleNamespace(max_batch_size=8),
+            tp_processes=[rank1],
+            start=lambda: None,
+            stop=lambda: asyncio.sleep(0),
+        )
+
+        monkeypatch.setattr(
+            epd_launcher,
+            "wait_encoder_shutdown",
+            lambda srv, st, tp=(): real_wait(srv, st, tp_processes=tp, poll_interval=0.01),
+        )
+        monkeypatch.setattr(
+            epd_launcher.os, "_exit", lambda code: (_ for _ in ()).throw(_FatalExit(code))
+        )
+        monkeypatch.setitem(
+            sys.modules, "smg.smg_rs", SimpleNamespace(ManagedEncoderServer=_FakeServer)
+        )
+        monkeypatch.setattr(model_artifacts, "encoder_artifact_dirs", lambda _a: ("/m", "/t"))
+        monkeypatch.setattr(epd_encoder, "launch_runtime", lambda _a, _m: backend)
+        monkeypatch.setattr(epd_encoder, "serve_native", fake_serve_native)
+        monkeypatch.setattr(epd_launcher, "fetch_options", lambda overrides=None: {})
+        monkeypatch.setenv("SMG_ZMQ_SOCKET_DIR", str(tmp_path / "epd-drain-cases"))
+        monkeypatch.setenv(WARMUP_ENV, "off")
+
+        args = SimpleNamespace(host="127.0.0.1", port=30000, model_path="m", served_model_name=None)
+        cfg = {
+            "max_active": 8,
+            "max_context_bytes": epd_launcher.MAX_CONTEXT_BYTES,
+            "max_control_bytes": 1024 * 1024,
+            "max_receivers": 4,
+            "embedding_dtype": "bfloat16",
+            "embedding_backend": "mooncake",
+            "processor_options": {},
+            "shutdown_timeout_seconds": 0.15,
+        }
+        task = asyncio.create_task(epd_launcher.serve(cfg, args))
+        try:
+            await asyncio.wait_for(native_entered.wait(), timeout=2.0)
+            if initial_fatal:
+                fatal_state[0] = initial_fatal
+            if kill_follower:
+                rank1.alive = False
+                rank1.exitcode = -9
+            done, _ = await asyncio.wait((task,), timeout=2.0)
+            assert task in done
+            with pytest.raises(_FatalExit) as exc:
+                task.result()
+            assert exc.value.args == (1,)
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        return events
+
+    # 1. Fatal error with in-flight work lets other owners finish draining before fast _exit(1).
+    caplog.clear()
+    with caplog.at_level("ERROR", logger=epd_launcher.logger.name):
+        ev = await _run_case(
+            initial_fatal="fatal release error",
+            drain_sets_fatal=None,
+            kill_follower=False,
+            active_ticks=2,
+        )
+    assert "drained_to_zero" in ev
+    assert "server_stop" not in ev
+    assert any("fatal release error" in r.message for r in caplog.records)
+
+    # 2. Drain-induced fatal error (recorded after drain() while active stays stuck) is logged.
+    caplog.clear()
+    with caplog.at_level("ERROR", logger=epd_launcher.logger.name):
+        await _run_case(
+            initial_fatal=None,
+            drain_sets_fatal="drain cancel unconfirmed release",
+            kill_follower=False,
+            active_ticks=999,
+        )
+    assert any("drain cancel unconfirmed release" in r.message for r in caplog.records)
+
+    # 3. Dead TP follower with stuck active encode logs rank + exitcode before forced _exit(1).
+    caplog.clear()
+    with caplog.at_level("ERROR", logger=epd_launcher.logger.name):
+        await _run_case(
+            initial_fatal=None,
+            drain_sets_fatal=None,
+            kill_follower=True,
+            active_ticks=999,
+        )
+    assert any(
+        "TP follower rank 1 exited unexpectedly (exitcode=-9)" in r.message for r in caplog.records
+    )

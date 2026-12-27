@@ -393,13 +393,17 @@ async def wait_encoder_shutdown(server, stopped, tp_processes=(), poll_interval=
     while not stopped.is_set():
         error = server.last_error()
         if error or not server.running():
-            raise RuntimeError(f"Rust encoder control server stopped: {error or 'server exited'}")
+            message = f"Rust encoder control server stopped: {error or 'server exited'}"
+            logger.error("%s", message)
+            raise RuntimeError(message)
         dead = _dead_tp_follower(tp_processes)
         if dead is not None:
             rank, detail = dead
-            raise RuntimeError(
+            message = (
                 f"Managed encoder TP follower rank {rank} exited unexpectedly (exitcode={detail})"
             )
+            logger.error("%s", message)
+            raise RuntimeError(message)
         try:
             await asyncio.wait_for(stopped.wait(), poll_interval)
         except asyncio.TimeoutError:  # noqa: UP041 - Python 3.10
@@ -567,28 +571,39 @@ async def serve(config, args):
                 if stop_task is not None:
                     stop_task.cancel()
                     await asyncio.gather(stop_task, return_exceptions=True)
-                fatal = server.last_error()
-                if fatal:
-                    # Even at active == 0, bypass server.stop()/backend.stop() and native
-                    # atexit handlers that can block after a fatal Rust encoder error.
-                    with suppress(Exception):
-                        server.drain()
-                    logger.error(
-                        "Managed encoder fatal server error; exiting immediately: %s", fatal
-                    )
-                    try:
-                        await stop_followers(backend)
-                    finally:
-                        os._exit(1)
-                server.drain()
+                logged_fatal = None
+
+                def _check_fatal():
+                    nonlocal logged_fatal
+                    fatal = server.last_error()
+                    if fatal and fatal != logged_fatal:
+                        logger.error("Managed encoder fatal server error: %s", fatal)
+                        logged_fatal = fatal
+                    return fatal
+
+                _check_fatal()
+                with suppress(Exception):
+                    server.drain()
                 shutdown_deadline = loop.time() + config["shutdown_timeout_seconds"]
                 while server.active():
+                    _check_fatal()
                     if loop.time() >= shutdown_deadline:
+                        logger.error(
+                            "Managed encoder drain timed out with %s active request(s); forcing exit",
+                            server.active(),
+                        )
                         try:
                             await stop_followers(backend)
                         finally:
                             os._exit(1)
                     await asyncio.sleep(0.05)
+                if _check_fatal():
+                    # Even at active == 0, bypass server.stop()/backend.stop() and native
+                    # atexit handlers that can block after a fatal Rust encoder error.
+                    try:
+                        await stop_followers(backend)
+                    finally:
+                        os._exit(1)
                 await asyncio.to_thread(
                     server.stop, max(0.5, min(5.0, shutdown_deadline - loop.time()))
                 )
@@ -629,25 +644,44 @@ async def serve(config, args):
 
 async def stop_followers(backend):
     """Signal every TP follower before waiting, then kill and reap any survivors."""
-    tp_processes = tuple(getattr(backend, "tp_processes", ()) or ())
+    tp_processes = tuple(getattr(backend, "tp_processes", None) or ())
     if not tp_processes:
         return
     for force in (False, True):
-        joins = []
-        for process in tp_processes:
-            # Keep child API failures local to one rank and still join a child that
-            # exited between the liveness check and the signal.
-            with suppress(Exception):
+        action = "kill" if force else "terminate"
+        pending = []
+        for rank, process in enumerate(tp_processes, start=1):
+            try:
                 alive = process.is_alive()
-                if force and not alive:
-                    continue
-                if force:
-                    process.kill()
-                elif alive:
-                    process.terminate()
-            joins.append(asyncio.to_thread(process.join, 1))
-        if joins:
-            await asyncio.gather(*joins, return_exceptions=True)
+            except Exception as exc:
+                logger.warning("TP follower rank %d liveness check failed: %s", rank, exc)
+                alive = True
+            if force and not alive:
+                continue
+            if alive:
+                try:
+                    if force:
+                        process.kill()
+                    else:
+                        process.terminate()
+                except Exception as exc:
+                    logger.warning("TP follower rank %d %s failed: %s", rank, action, exc)
+            pending.append((rank, asyncio.to_thread(process.join, 1)))
+        if pending:
+            results = await asyncio.gather(*(coro for _, coro in pending), return_exceptions=True)
+            for (rank, _), result in zip(pending, results, strict=False):
+                if isinstance(result, Exception):
+                    logger.warning(
+                        "TP follower rank %d join after %s failed: %s", rank, action, result
+                    )
+    for rank, process in enumerate(tp_processes, start=1):
+        try:
+            still_alive = process.is_alive()
+        except Exception as exc:
+            logger.warning("TP follower rank %d post-kill liveness check failed: %s", rank, exc)
+            continue
+        if still_alive:
+            logger.warning("TP follower rank %d still alive after SIGKILL and join", rank)
 
 
 def encoder_main(args):
