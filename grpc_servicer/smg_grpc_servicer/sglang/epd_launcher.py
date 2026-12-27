@@ -554,6 +554,9 @@ async def serve(config, args):
                         )
                     if errors:
                         raise errors[0]
+                    for task in tasks:
+                        if task in done and task.cancelled():
+                            task.result()
 
                 if warmup_setting.enabled:
                     warmup_task = asyncio.create_task(

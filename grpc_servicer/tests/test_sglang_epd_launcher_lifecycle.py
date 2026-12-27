@@ -571,7 +571,7 @@ async def test_serve_outer_cleanup_timeout_logs_error_and_forces_exit(
         pass
 
     rank1 = _FakeProcess(alive=True)
-    logs_at_exit = []
+    exit_snapshots = []
 
     def _fail_server(*_args):
         raise ValueError("bad encoder server config")
@@ -593,7 +593,7 @@ async def test_serve_outer_cleanup_timeout_logs_error_and_forces_exit(
     )
 
     def fake_exit(code):
-        logs_at_exit.append(caplog.text)
+        exit_snapshots.append((caplog.text, list(rank1.events)))
         raise _FatalExit(code)
 
     async def fast_wait_for(coro, timeout=None):
@@ -629,7 +629,94 @@ async def test_serve_outer_cleanup_timeout_logs_error_and_forces_exit(
         await epd_launcher.serve(cfg, args)
 
     assert exc.value.args == (1,)
-    assert "terminate" in rank1.events
-    assert logs_at_exit
-    assert "shutdown cleanup timed out" in logs_at_exit[0]
-    assert "bad encoder server config" in logs_at_exit[0]
+    assert len(exit_snapshots) == 1
+    logs_at_exit, follower_events_at_exit = exit_snapshots[0]
+    assert "terminate" in follower_events_at_exit
+    assert ("join", 1) in follower_events_at_exit
+    assert "shutdown cleanup timed out" in logs_at_exit
+    assert "bad encoder server config" in logs_at_exit
+
+
+@pytest.mark.asyncio
+async def test_serve_propagates_unexpected_child_task_cancellation(monkeypatch, tmp_path):
+    """Unexpected cancellation of warmup_task or native_task propagates CancelledError out of serve()."""
+    for cancel_stage in ("warmup", "native"):
+        events = []
+
+        class _FakeServer:
+            def __init__(self, *_args):
+                pass
+
+            def reserve_cpu_bytes(self, _n):
+                return None
+
+            def running(self):
+                return True
+
+            def last_error(self):
+                return None
+
+            def drain(self):
+                events.append("drain")
+
+            def active(self):
+                return 0
+
+            def stop(self, _timeout):
+                events.append("server_stop")
+
+        async def fake_warmup(_backend, _server, _setting, _pending):
+            events.append("warmup")
+            if cancel_stage == "warmup":
+                raise asyncio.CancelledError
+
+        async def fake_serve_native(_cfg, _backend, _reserve):
+            events.append("serve_native")
+            if cancel_stage == "native":
+                raise asyncio.CancelledError
+            await asyncio.Future()
+
+        backend = SimpleNamespace(
+            encoder=SimpleNamespace(
+                _smg_item_cache_budget_bytes=0,
+                preprocessor=SimpleNamespace(max_artifact_bytes=epd_launcher.MAX_CONTEXT_BYTES),
+                model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen3_vl")),
+                model=SimpleNamespace(visual=SimpleNamespace(dtype="bfloat16")),
+            ),
+            scheduler=SimpleNamespace(max_batch_size=8),
+            tp_processes=[],
+            start=lambda: None,
+            stop=lambda: asyncio.sleep(0),
+        )
+
+        monkeypatch.setitem(
+            sys.modules, "smg.smg_rs", SimpleNamespace(ManagedEncoderServer=_FakeServer)
+        )
+        monkeypatch.setattr(model_artifacts, "encoder_artifact_dirs", lambda _a: ("/m", "/t"))
+        monkeypatch.setattr(epd_encoder, "launch_runtime", lambda _a, _m: backend)
+        monkeypatch.setattr(epd_encoder, "warmup_encoder", fake_warmup)
+        monkeypatch.setattr(epd_encoder, "serve_native", fake_serve_native)
+        monkeypatch.setattr(epd_launcher, "fetch_options", lambda overrides=None: {})
+        monkeypatch.setenv("SMG_ZMQ_SOCKET_DIR", str(tmp_path / f"epd-cancel-{cancel_stage}"))
+        monkeypatch.setenv(WARMUP_ENV, "fast" if cancel_stage == "warmup" else "off")
+
+        args = SimpleNamespace(host="127.0.0.1", port=30000, model_path="m", served_model_name=None)
+        cfg = {
+            "max_active": 8,
+            "max_context_bytes": epd_launcher.MAX_CONTEXT_BYTES,
+            "max_control_bytes": 1024 * 1024,
+            "max_receivers": 4,
+            "embedding_dtype": "bfloat16",
+            "embedding_backend": "mooncake",
+            "processor_options": {},
+            "shutdown_timeout_seconds": 0.5,
+        }
+        with pytest.raises(asyncio.CancelledError):
+            await epd_launcher.serve(cfg, args)
+
+        if cancel_stage == "warmup":
+            assert "serve_native" not in events
+        else:
+            assert "serve_native" in events
+        assert "drain" in events
+        assert "server_stop" in events
