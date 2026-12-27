@@ -80,6 +80,7 @@ pub struct AppliedSpec {
     names_target: bool,
     limits_tokens: bool,
     reads_output_limit: bool,
+    reads_usage: bool,
     #[cfg(feature = "in-process")]
     named: Box<[NamedProfile]>,
     keys_whole: bool,
@@ -187,6 +188,7 @@ impl AppliedSpec {
             names_target: key_sources.iter().flatten().any(KeySources::names_target),
             limits_tokens: limits_tokens(document),
             reads_output_limit: reads_output_limit(document),
+            reads_usage: reads_usage(document),
             #[cfg(feature = "in-process")]
             named: Box::default(),
             keys_whole: key_sources
@@ -288,6 +290,7 @@ impl AppliedSpec {
             names_target: false,
             limits_tokens: false,
             reads_output_limit: false,
+            reads_usage: false,
             #[cfg(feature = "in-process")]
             named: Box::default(),
             keys_whole: true,
@@ -616,6 +619,12 @@ impl AppliedSpec {
         self.reads_output_limit
     }
 
+    /// Where true, a host should state worker-reported token usage on completed requests.
+    #[must_use]
+    pub const fn reads_usage(&self) -> bool {
+        self.reads_usage || self.limits_tokens
+    }
+
     /// The unbound generation and a spec with no bindings both default to on.
     #[must_use]
     pub fn overload_switch(&self) -> OverloadSwitch {
@@ -679,6 +688,12 @@ fn reads_output_limit(doc: &PolicySpec) -> bool {
     doc.admissions
         .iter()
         .any(|(n, a)| doc.names_admission(n) && a.load_limits.values().flatten().any(has))
+}
+
+fn reads_usage(doc: &PolicySpec) -> bool {
+    use crate::stages::scorers::LatencyFeedback as Lf;
+    let (r, mut profiles) = (doc.reached_profiles(), doc.profiles.iter());
+    profiles.any(|(n, p)| r(n) && p.score.iter().any(|s| s.name() == Lf::NAME))
 }
 
 /// Exclude the `epd` encode side even for shadows and canaries. Its ring places

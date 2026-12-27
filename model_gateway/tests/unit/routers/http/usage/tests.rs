@@ -870,13 +870,14 @@ fn a_whole_generate_answer_states_its_tokens_by_the_limiters_reader() {
         br#"{"text":"a","meta_info":{"prompt_tokens":7,"completion_tokens":9,"cached_tokens":4}}"#;
     let two: &[u8] = br#"[{"meta_info":{"prompt_tokens":7,"completion_tokens":9}},{"meta_info":{"prompt_tokens":7,"completion_tokens":4}}]"#;
     let chat: &[u8] = br#"{"usage":{"prompt_tokens":7,"completion_tokens":9}}"#;
-    let cases: [(&[u8], Option<u32>, &str); 6] = [
-        (one, Some(1), "completed Ok 200 in 7 out 9"),
+    let cases: [(&[u8], Option<u32>, &str); 7] = [
+        (one, Some(1), "completed Ok 200 in 7 out 9 cached 4"),
         (two, Some(1), "completed Ok 200 in 14 out 13"),
         (two, Some(2), "completed Ok 200 in 7 out 13"),
         (two, Some(3), "completed Ok 200"),
         (chat, Some(1), "completed Ok 200"),
-        (one, None, "completed Ok 200"),
+        (one, None, "completed Ok 200 in 7 out 9 cached 4"),
+        (two, None, "completed Ok 200"),
     ];
     for (body, samples, word) in cases {
         let (heard, guard, end) = heard_request();
@@ -1460,13 +1461,23 @@ fn a_generate_frame_scan_reads_as_the_frame_parse() {
     fn readers(frame: &str) -> [Option<ReportedUsage>; 3] {
         let ended = |scan: FrameScan| {
             let mut latest = None;
-            if let Some((placed, prompt, completion)) = scan.end() {
-                SseUsageTracker::sample_ended(&mut latest, placed, prompt, completion);
+            let mut multi = false;
+            if let Some((placed, prompt, completion, cached)) = scan.end() {
+                SseUsageTracker::sample_ended(
+                    &mut latest,
+                    &mut multi,
+                    placed,
+                    prompt,
+                    completion,
+                    cached,
+                );
             }
             latest
         };
         let mut parsed = None;
-        SseUsageTracker::generate_frame(&mut parsed, frame.as_bytes());
+        let mut multi = false;
+        let mut ambiguous = false;
+        SseUsageTracker::generate_frame(&mut parsed, &mut multi, &mut ambiguous, frame.as_bytes());
         let mut bytewise = FrameScan::default();
         for byte in frame.as_bytes() {
             bytewise.feed(std::slice::from_ref(byte));
@@ -1482,6 +1493,10 @@ fn a_generate_frame_scan_reads_as_the_frame_parse() {
         GENERATE_LAST,
         GENERATE_FIRST,
         GENERATE_SECOND,
+        r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9,"cached_tokens":4}}"#,
+        r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9,"cached_tokens":0}}"#,
+        r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9,"cached_tokens":null}}"#,
+        r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9,"cached_tokens":99}}"#,
         r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}}"#,
         r#" { "meta_info" : { "finish_reason" : "null" , "prompt_tokens" : 0 , "completion_tokens" : 9 } } "#,
         r#"{"index":null,"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}}"#,
@@ -1507,6 +1522,29 @@ fn a_generate_frame_scan_reads_as_the_frame_parse() {
         let [parsed, whole, bytewise] = readers(frame);
         assert_eq!(whole, parsed, "{frame}");
         assert_eq!(bytewise, parsed, "{frame} a byte at a time");
+    }
+    let expected_uncached = Some(ReportedUsage {
+        input_tokens: 7,
+        output_tokens: 9,
+        cached_tokens: None,
+        cache_write_tokens: None,
+    });
+    for frame in [
+        r#"{"meta_info":{"spec":{"finish_reason":null},"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}}"#,
+        r#"{"meta_info":{"spec":{"finish_reason": null},"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}}"#,
+        r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9,"cached_tokens":"bad"}}"#,
+        r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9,"cached_tokens":-1}}"#,
+        r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9,"cached_tokens":4.0}}"#,
+        r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9,"cached_tokens":4e0}}"#,
+        r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9,"cached_tokens":true}}"#,
+        r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9,"cached_tokens":[1]}}"#,
+        r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9,"cached_tokens":{"a":1}}}"#,
+        r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9,"cached_tokens":18446744073709551616}}"#,
+    ] {
+        let [parsed, whole, bytewise] = readers(frame);
+        assert_eq!(parsed, expected_uncached, "{frame}");
+        assert_eq!(whole, expected_uncached, "{frame}");
+        assert_eq!(bytewise, expected_uncached, "{frame} a byte at a time");
     }
     let escaped = [
         r#"{"te\u0078t":"a","meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}}"#,
@@ -1684,6 +1722,10 @@ fn only_an_event_of_usage_alone_is_kept() {
     ];
     let passed = [
         "data: {\"choices\":[{\"index\":0,\"delta\":{}}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2}}\n\n",
+        "data: {\"choices\":{\"delta\":{\"content\":\"hi\"}},\"usage\":{}}\n\n",
+        "data: {\"choices\":{\"delta\":{\"content\":\"hi\"}},\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2}}\n\n",
+        "data: {\"choices\":\"not-an-array\",\"usage\":{}}\n\n",
+        "data: {\"choices\":7,\"usage\":{}}\n\n",
         "data: {\"choices\":[],\"usage\":null}\n\n",
         "data: {\"choices\":[],\"usage\":7}\n\n",
         "data: {\"choices\":[]}\n\n",
@@ -1700,6 +1742,46 @@ fn only_an_event_of_usage_alone_is_kept() {
             let read = read_through(&mut keeping(route), [event]);
             assert_eq!(String::from_utf8_lossy(&read), event, "{route}");
         }
+
+        // Non-array `choices` must still pass through AND account for independently valid usage.
+        let invalid_choices_with_usage = "data: {\"choices\":{\"delta\":{\"content\":\"hi\"}},\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2}}\n\n";
+        let expected = ReportedUsage {
+            input_tokens: 1,
+            output_tokens: 2,
+            cached_tokens: None,
+            cache_write_tokens: None,
+        };
+        let limited = limiting_tokens();
+        let (heard, guard, end) = heard_request();
+        let mut observer = StreamUsageObserver::for_stream(
+            None,
+            route,
+            &end,
+            limited.callers(),
+            CachedPart::Stated,
+            true,
+        )
+        .expect("observer");
+        let read = read_through(&mut observer, [invalid_choices_with_usage]);
+        assert_eq!(
+            String::from_utf8_lossy(&read),
+            invalid_choices_with_usage,
+            "{route} passthrough"
+        );
+        assert_eq!(observer.tracker.reported(), Some(expected), "{route}");
+        observer.state(&end);
+        end.report(200, || true);
+        drop((end, guard));
+        assert_eq!(
+            last_heard(&heard),
+            "completed Ok 200 in 1 out 2",
+            "{route} accounting"
+        );
+        assert_eq!(
+            observer.tracker.finish_clean(),
+            UsageOutcome::Reported(expected),
+            "{route} tenant outcome"
+        );
     }
 }
 
@@ -1790,4 +1872,1391 @@ fn a_chat_or_completions_streams_worker_is_asked_under_a_limit_of_tokens_alone()
     ] {
         assert!(!asks_frame(route, limited.callers()), "{route}");
     }
+}
+
+#[test]
+fn generate_preserves_cached_tokens_for_json_and_unindexed_sse() {
+    use smg_grand_central::{
+        engine::{Candidate, RequestFacts, Scorer, WorkerId},
+        stages::{LatencyFeedback, Lifecycle},
+        tracking::{Lease, Outcome, Side, TransportClass},
+    };
+
+    let cold_json = br#"{"text":"a","meta_info":{"prompt_tokens":512,"completion_tokens":3,"cached_tokens":0}}"#;
+    let warm_json = br#"{"text":"b","meta_info":{"prompt_tokens":5120,"completion_tokens":3,"cached_tokens":4608}}"#;
+    let cold_sse = generate_stream(&[
+        GENERATE_RUNNING,
+        r#"{"text":"a","meta_info":{"finish_reason":{"type":"stop"},"prompt_tokens":512,"completion_tokens":3,"cached_tokens":0}}"#,
+    ]);
+    let warm_sse = generate_stream(&[
+        GENERATE_RUNNING,
+        r#"{"text":"b","meta_info":{"finish_reason":{"type":"stop"},"prompt_tokens":5120,"completion_tokens":3,"cached_tokens":4608}}"#,
+    ]);
+
+    let parse_sse = |stream: &str| {
+        let mut tracker = SseUsageTracker::new(GENERATE_ROUTE);
+        tracker.feed(stream.as_bytes());
+        tracker.reported()
+    };
+
+    let cases: [(&str, Option<ReportedUsage>, Option<ReportedUsage>); 3] = [
+        (
+            "json samples=Some(1)",
+            generate_usage(Some(1), cold_json),
+            generate_usage(Some(1), warm_json),
+        ),
+        (
+            "json samples=None",
+            generate_usage(None, cold_json),
+            generate_usage(None, warm_json),
+        ),
+        ("unindexed sse", parse_sse(&cold_sse), parse_sse(&warm_sse)),
+    ];
+
+    for (label, cold, warm) in cases {
+        let cold = cold.unwrap_or_else(|| panic!("{label}: cold usage missing"));
+        let warm = warm.unwrap_or_else(|| panic!("{label}: warm usage missing"));
+
+        let scorer = LatencyFeedback::new(LatencyFeedback::DEFAULT_ALPHA, 3_000, 0);
+        let mut c0 = Candidate::default();
+        c0.position = 0;
+        c0.id = WorkerId(1);
+        c0.health.healthy = true;
+        let mut c1 = Candidate::default();
+        c1.position = 1;
+        c1.id = WorkerId(2);
+        c1.health.healthy = true;
+        let pool = [c0, c1];
+
+        let outcome_for = |id: WorkerId, dur: u32, u: ReportedUsage| {
+            let mut o = Outcome::reported(200, TransportClass::Ok).with_served(Side::Single, id);
+            o.duration_micros = dur;
+            o.tokens_in = u.input_tokens as u32;
+            o.tokens_out = u.output_tokens as u32;
+            o.tokens_cached = u.cached_tokens.unwrap_or(0) as u32;
+            o
+        };
+        let mut lease = Lease::default();
+        lease.issued_micros = 1_000_000;
+        lease.tokens = 512;
+        scorer.on_completed(&lease, &outcome_for(WorkerId(1), 48_000, cold));
+        scorer.on_completed(&lease, &outcome_for(WorkerId(2), 96_000, warm));
+
+        let mut out = [0.0f32; 2];
+        let mut facts = RequestFacts::default();
+        facts.now_micros = 1_200_000;
+        scorer.score(&facts, &pool, &[0, 1], &mut out);
+        assert_eq!(
+            out[0], 1.0,
+            "{label}: faster 48 ms worker must score 1.0, got {out:?}"
+        );
+        assert!(
+            (out[1] - 0.675).abs() < 1e-6,
+            "{label}: slower 96 ms cached worker must score 0.675, got {out:?}"
+        );
+        assert_eq!(cold.cached_tokens, Some(0), "{label}: cold cached_tokens");
+        assert_eq!(
+            warm.cached_tokens,
+            Some(4_608),
+            "{label}: warm cached_tokens"
+        );
+    }
+
+    let indexed_cached = generate_stream(&[
+        r#"{"text":"a","index":0,"meta_info":{"finish_reason":{"type":"stop"},"prompt_tokens":5120,"completion_tokens":3,"cached_tokens":4608}}"#,
+    ]);
+    assert_eq!(
+        parse_sse(&indexed_cached).and_then(|u| u.cached_tokens),
+        None,
+        "indexed /generate SSE drops prompt and cached counts"
+    );
+
+    let big_text = "x".repeat(MAX_SSE_USAGE_EVENT_BYTES + 64);
+    let over_bound = generate_stream(&[&format!(
+        r#"{{"text":"{big_text}","meta_info":{{"finish_reason":{{"type":"stop"}},"prompt_tokens":5120,"completion_tokens":3,"cached_tokens":4608}}}}"#
+    )]);
+    assert_eq!(
+        parse_sse(&over_bound),
+        Some(ReportedUsage {
+            input_tokens: 5_120,
+            output_tokens: 3,
+            cached_tokens: Some(4_608),
+            cache_write_tokens: None,
+        }),
+        "over-the-bound unindexed /generate SSE preserves cached_tokens"
+    );
+}
+
+#[test]
+fn responses_usage_accepts_classic_format_for_json_and_sse() {
+    let classic_json = br#"{
+        "id": "resp-classic",
+        "usage": {
+            "prompt_tokens": 200,
+            "completion_tokens": 45,
+            "total_tokens": 245,
+            "prompt_tokens_details": {"cached_tokens": 150}
+        }
+    }"#;
+    assert_eq!(
+        extract_buffered_usage(RESPONSES_ROUTE, classic_json),
+        Some(ReportedUsage {
+            input_tokens: 200,
+            output_tokens: 45,
+            cached_tokens: Some(150),
+            cache_write_tokens: None,
+        })
+    );
+
+    let limited = limiting_tokens();
+    let (heard, guard, end) = heard_request();
+    read_whole(
+        RESPONSES_ROUTE,
+        classic_json,
+        None,
+        &end,
+        limited.callers(),
+        Some(1),
+        CachedPart::Stated,
+    );
+    end.report(200, || true);
+    drop((end, guard));
+    assert_eq!(
+        last_heard(&heard),
+        "completed Ok 200 in 200 out 45 cached 150"
+    );
+
+    for event_type in [ResponseEvent::COMPLETED, ResponseEvent::INCOMPLETE] {
+        let payload = format!(
+            "event: {event_type}\ndata: {{\"type\":\"{event_type}\",\"response\":{{\"id\":\"r1\",\"usage\":{{\"prompt_tokens\":40,\"completion_tokens\":9,\"prompt_tokens_details\":{{\"cached_tokens\":32}}}}}}}}\n\n"
+        );
+        let mut tracker = SseUsageTracker::new(RESPONSES_ROUTE);
+        tracker.feed(payload.as_bytes());
+        assert_eq!(
+            tracker.finish_clean(),
+            UsageOutcome::Reported(ReportedUsage {
+                input_tokens: 40,
+                output_tokens: 9,
+                cached_tokens: Some(32),
+                cache_write_tokens: None,
+            }),
+            "{event_type}"
+        );
+    }
+
+    let invalid_modern =
+        br#"{"usage":{"input_tokens":"bad","prompt_tokens":20,"completion_tokens":5}}"#;
+    assert_eq!(
+        extract_buffered_usage(RESPONSES_ROUTE, invalid_modern),
+        None
+    );
+
+    let classic_wrong_details = br#"{"usage":{"prompt_tokens":20,"completion_tokens":5,"input_tokens_details":{"cached_tokens":10}}}"#;
+    assert_eq!(
+        extract_buffered_usage(RESPONSES_ROUTE, classic_wrong_details),
+        Some(ReportedUsage {
+            input_tokens: 20,
+            output_tokens: 5,
+            cached_tokens: None,
+            cache_write_tokens: None,
+        })
+    );
+}
+
+#[test]
+fn multi_sequence_http_usage_tracks_sequences_and_guards_feedback_only_ends() {
+    let feedback = latency_feedback_policy();
+    assert!(feedback.callers().reads_usage() && !feedback.callers().limits_tokens());
+
+    let multi_chat = br#"{"choices":[{"index":0,"message":{"role":"assistant","content":"a"}},{"index":1,"message":{"role":"assistant","content":"b"}}],"usage":{"prompt_tokens":256,"completion_tokens":128}}"#;
+    let (heard, guard, end) = heard_request();
+    read_whole(
+        CHAT_COMPLETIONS_ROUTE,
+        multi_chat,
+        None,
+        &end,
+        feedback.callers(),
+        None,
+        CachedPart::Stated,
+    );
+    end.report(200, || true);
+    drop((end, guard));
+    assert_eq!(
+        last_heard(&heard),
+        "completed Ok 200",
+        "feedback-only multi-choice chat skips stating summed tokens"
+    );
+
+    let multi_gen = br#"[{"meta_info":{"prompt_tokens":256,"completion_tokens":64}},{"meta_info":{"prompt_tokens":256,"completion_tokens":64}}]"#;
+    let (heard, guard, end) = heard_request();
+    read_whole(
+        GENERATE_ROUTE,
+        multi_gen,
+        None,
+        &end,
+        feedback.callers(),
+        Some(2),
+        CachedPart::Stated,
+    );
+    end.report(200, || true);
+    drop((end, guard));
+    assert_eq!(
+        last_heard(&heard),
+        "completed Ok 200",
+        "feedback-only multi-sample /generate skips stating summed tokens"
+    );
+
+    let multi_sse = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}]}\n\n",
+        "data: {\"choices\":[{\"index\":1,\"delta\":{\"content\":\"b\"}}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":256,\"completion_tokens\":128}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let (heard, guard, end) = heard_request();
+    let mut observer = StreamUsageObserver::for_stream(
+        None,
+        CHAT_COMPLETIONS_ROUTE,
+        &end,
+        feedback.callers(),
+        CachedPart::Stated,
+        false,
+    )
+    .expect("observer for feedback-only stream");
+    observer.feed(multi_sse.as_bytes());
+    assert!(observer.tracker.multi_sequence);
+    observer.state(&end);
+    end.report(200, || true);
+    drop((end, guard));
+    assert_eq!(
+        last_heard(&heard),
+        "completed Ok 200",
+        "feedback-only multi-choice SSE chat skips stating summed tokens"
+    );
+
+    // Single-sequence SSE still states tokens on feedback-only HTTP.
+    let single_sse = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":256,\"completion_tokens\":64}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let (heard, guard, end) = heard_request();
+    let mut observer = StreamUsageObserver::for_stream(
+        None,
+        CHAT_COMPLETIONS_ROUTE,
+        &end,
+        feedback.callers(),
+        CachedPart::Stated,
+        false,
+    )
+    .expect("observer");
+    observer.feed(single_sse.as_bytes());
+    assert!(!observer.tracker.multi_sequence);
+    observer.state(&end);
+    end.report(200, || true);
+    drop((end, guard));
+    assert_eq!(last_heard(&heard), "completed Ok 200 in 256 out 64");
+
+    // Under token limits, tokens are still stated for multi-sequence responses.
+    let limited = limiting_tokens();
+    let (heard, guard, end) = heard_request();
+    read_whole(
+        CHAT_COMPLETIONS_ROUTE,
+        multi_chat,
+        None,
+        &end,
+        limited.callers(),
+        Some(2),
+        CachedPart::Stated,
+    );
+    end.report(200, || true);
+    drop((end, guard));
+    assert_eq!(last_heard(&heard), "completed Ok 200 in 256 out 128");
+}
+
+#[test]
+fn generate_buffered_cached_tokens_takes_max_per_prompt_and_sums_prompts() {
+    let one_prompt = br#"[
+        {"meta_info":{"prompt_tokens":9,"completion_tokens":3,"cached_tokens":2}},
+        {"meta_info":{"prompt_tokens":9,"completion_tokens":5,"cached_tokens":6}}
+    ]"#;
+    assert_eq!(
+        generate_usage(Some(2), one_prompt),
+        Some(ReportedUsage {
+            input_tokens: 9,
+            output_tokens: 8,
+            cached_tokens: Some(6),
+            cache_write_tokens: None,
+        })
+    );
+
+    let two_prompts = br#"[
+        {"meta_info":{"prompt_tokens":9,"completion_tokens":3,"cached_tokens":2}},
+        {"meta_info":{"prompt_tokens":9,"completion_tokens":5,"cached_tokens":6}},
+        {"meta_info":{"prompt_tokens":20,"completion_tokens":4,"cached_tokens":15}},
+        {"meta_info":{"prompt_tokens":20,"completion_tokens":2,"cached_tokens":7}}
+    ]"#;
+    assert_eq!(
+        generate_usage(Some(2), two_prompts),
+        Some(ReportedUsage {
+            input_tokens: 29,
+            output_tokens: 14,
+            cached_tokens: Some(21),
+            cache_write_tokens: None,
+        })
+    );
+
+    let partial_missing = br#"[
+        {"meta_info":{"prompt_tokens":9,"completion_tokens":3,"cached_tokens":2}},
+        {"meta_info":{"prompt_tokens":9,"completion_tokens":5}}
+    ]"#;
+    assert_eq!(
+        generate_usage(Some(2), partial_missing),
+        Some(ReportedUsage {
+            input_tokens: 9,
+            output_tokens: 8,
+            cached_tokens: None,
+            cache_write_tokens: None,
+        })
+    );
+
+    let clamped = br#"[
+        {"meta_info":{"prompt_tokens":9,"completion_tokens":3,"cached_tokens":99}},
+        {"meta_info":{"prompt_tokens":9,"completion_tokens":5,"cached_tokens":4}}
+    ]"#;
+    assert_eq!(
+        generate_usage(Some(2), clamped),
+        Some(ReportedUsage {
+            input_tokens: 9,
+            output_tokens: 8,
+            cached_tokens: Some(9),
+            cache_write_tokens: None,
+        })
+    );
+
+    let limited = limiting_tokens();
+    let (heard, guard, end) = heard_request();
+    read_whole(
+        GENERATE_ROUTE,
+        one_prompt,
+        None,
+        &end,
+        limited.callers(),
+        Some(2),
+        CachedPart::Stated,
+    );
+    end.report(200, || true);
+    drop((end, guard));
+    assert_eq!(last_heard(&heard), "completed Ok 200 in 9 out 8 cached 6");
+}
+
+#[test]
+fn generate_buffered_varying_prompts_sum_per_prompt_maxima_for_input_and_cached() {
+    let prompt_one = br#"[
+        {"meta_info":{"prompt_tokens":4,"completion_tokens":1,"cached_tokens":4}},
+        {"meta_info":{"prompt_tokens":5,"completion_tokens":2,"cached_tokens":5}}
+    ]"#;
+    let prompt_two = br#"[
+        {"meta_info":{"prompt_tokens":4,"completion_tokens":3,"cached_tokens":0}},
+        {"meta_info":{"prompt_tokens":5,"completion_tokens":4,"cached_tokens":0}}
+    ]"#;
+    let batched = br#"[
+        {"meta_info":{"prompt_tokens":4,"completion_tokens":1,"cached_tokens":4}},
+        {"meta_info":{"prompt_tokens":5,"completion_tokens":2,"cached_tokens":5}},
+        {"meta_info":{"prompt_tokens":4,"completion_tokens":3,"cached_tokens":0}},
+        {"meta_info":{"prompt_tokens":5,"completion_tokens":4,"cached_tokens":0}}
+    ]"#;
+    let u1 = generate_usage(Some(2), prompt_one).expect("prompt 1");
+    let u2 = generate_usage(Some(2), prompt_two).expect("prompt 2");
+    let batch = generate_usage(Some(2), batched).expect("batched");
+    assert_eq!(
+        u1,
+        ReportedUsage {
+            input_tokens: 5,
+            output_tokens: 3,
+            cached_tokens: Some(5),
+            cache_write_tokens: None,
+        }
+    );
+    assert_eq!(
+        u2,
+        ReportedUsage {
+            input_tokens: 5,
+            output_tokens: 7,
+            cached_tokens: Some(0),
+            cache_write_tokens: None,
+        }
+    );
+    assert_eq!(
+        batch,
+        ReportedUsage {
+            input_tokens: 10,
+            output_tokens: 10,
+            cached_tokens: Some(5),
+            cache_write_tokens: None,
+        }
+    );
+    assert_eq!(
+        batch.input_tokens - batch.cached_tokens.unwrap(),
+        (u1.input_tokens - u1.cached_tokens.unwrap())
+            + (u2.input_tokens - u2.cached_tokens.unwrap())
+    );
+    assert_eq!(
+        usage_from_body(GENERATE_ROUTE, 2, batched)
+            .map(|s| (s.actual_input_tokens, s.completion_tokens)),
+        Some((10, 10))
+    );
+
+    let limited = limiting_tokens();
+    let (heard, guard, end) = heard_request();
+    read_whole(
+        GENERATE_ROUTE,
+        batched,
+        None,
+        &end,
+        limited.callers(),
+        Some(2),
+        CachedPart::Stated,
+    );
+    end.report(200, || true);
+    drop((end, guard));
+    assert_eq!(last_heard(&heard), "completed Ok 200 in 10 out 10 cached 5");
+}
+
+#[test]
+fn oversized_choice_event_withholds_feedback_but_preserves_accounting() {
+    let feedback = latency_feedback_policy();
+    let limited = limiting_tokens();
+
+    let sse = format!(
+        "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"a\"}}}}]}}\n\n\
+         data: {{\"choices\":[{{\"index\":1,\"delta\":{{\"content\":\"{}\"}}}}]}}\n\n\
+         data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":256,\"completion_tokens\":128}}}}\n\n\
+         data: [DONE]\n\n",
+        "x".repeat(MAX_SSE_USAGE_EVENT_BYTES + 128)
+    );
+    let bytes = sse.as_bytes();
+    let expected = ReportedUsage {
+        input_tokens: 256,
+        output_tokens: 128,
+        cached_tokens: None,
+        cache_write_tokens: None,
+    };
+
+    for route in [CHAT_COMPLETIONS_ROUTE, COMPLETIONS_ROUTE] {
+        for cut in [bytes.len(), bytes.len() / 2] {
+            let (heard, guard, end) = heard_request();
+            let mut observer = StreamUsageObserver::for_stream(
+                None,
+                route,
+                &end,
+                feedback.callers(),
+                CachedPart::Stated,
+                false,
+            )
+            .expect("feedback observer");
+            observer.feed(&bytes[..cut]);
+            observer.feed(&bytes[cut..]);
+            observer.state(&end);
+            end.report(200, || true);
+            drop((end, guard));
+            assert_eq!(
+                last_heard(&heard),
+                "completed Ok 200",
+                "{route} cut={cut}: skipped oversized choice event must withhold feedback"
+            );
+            assert_eq!(
+                observer.tracker.finish_clean(),
+                UsageOutcome::Reported(expected),
+                "{route} cut={cut}: tenant billing must still receive usage"
+            );
+
+            let (heard, guard, end) = heard_request();
+            let mut observer = StreamUsageObserver::for_stream(
+                None,
+                route,
+                &end,
+                limited.callers(),
+                CachedPart::Stated,
+                false,
+            )
+            .expect("limited observer");
+            observer.feed(&bytes[..cut]);
+            observer.feed(&bytes[cut..]);
+            observer.state(&end);
+            end.report(200, || true);
+            drop((end, guard));
+            assert_eq!(
+                last_heard(&heard),
+                "completed Ok 200 in 256 out 128",
+                "{route} cut={cut}: token rate limit accounting must still state usage"
+            );
+        }
+    }
+}
+
+#[test]
+fn deeply_nested_choice_extension_preserves_usage_while_usage_stays_strict() {
+    let nested = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    let buffered = format!(
+        r#"{{"choices":[{{"index":0,"message":{{"role":"assistant","content":"hi"}},"ext":{nested}}}],"usage":{{"prompt_tokens":11,"completion_tokens":7}}}}"#
+    );
+    assert_eq!(
+        extract_buffered_usage(CHAT_COMPLETIONS_ROUTE, buffered.as_bytes()),
+        Some(ReportedUsage {
+            input_tokens: 11,
+            output_tokens: 7,
+            cached_tokens: None,
+            cache_write_tokens: None,
+        })
+    );
+    assert_eq!(
+        usage_from_body(CHAT_COMPLETIONS_ROUTE, 1, buffered.as_bytes())
+            .map(|s| (s.actual_input_tokens, s.completion_tokens)),
+        Some((11, 7))
+    );
+
+    let sse = format!(
+        "data: {{\"choices\":[{{\"index\":1,\"delta\":{{\"content\":\"hi\"}},\"ext\":{nested}}}],\"usage\":{{\"prompt_tokens\":11,\"completion_tokens\":7}}}}\n\ndata: [DONE]\n\n"
+    );
+    let mut tracker = SseUsageTracker::new(CHAT_COMPLETIONS_ROUTE);
+    tracker.feed(sse.as_bytes());
+    assert!(tracker.multi_sequence);
+    assert_eq!(
+        tracker.finish_clean(),
+        UsageOutcome::Reported(ReportedUsage {
+            input_tokens: 11,
+            output_tokens: 7,
+            cached_tokens: None,
+            cache_write_tokens: None,
+        })
+    );
+
+    let strict_usage = format!(
+        r#"{{"choices":[{{"index":0}}],"usage":{{"prompt_tokens":11,"completion_tokens":7,"other":{nested}}}}}"#
+    );
+    assert_eq!(
+        extract_buffered_usage(CHAT_COMPLETIONS_ROUTE, strict_usage.as_bytes()),
+        None
+    );
+}
+
+fn latency_feedback_policy() -> PolicyRegistry {
+    use smg_grand_central::document::{AppliedSpec, PolicySpec};
+
+    let doc: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{"p":{"score":["latency-feedback"],"pick":"best"}},
+            "bindings":[{"match":{"model":"*"},"profile":"p"}]}"#,
+    )
+    .expect("valid spec");
+    let spec = AppliedSpec::validate(&doc).expect("valid spec");
+    let registry = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    registry.callers().read_spec(&spec);
+    registry
+}
+
+#[test]
+fn oversized_generate_running_frame_preserves_feedback_and_tracks_index() {
+    let feedback = latency_feedback_policy();
+    let limited = limiting_tokens();
+    let text = "x".repeat(MAX_SSE_USAGE_EVENT_BYTES + 64);
+    let expected = ReportedUsage {
+        input_tokens: 7,
+        output_tokens: 9,
+        cached_tokens: None,
+        cache_write_tokens: None,
+    };
+
+    let compact_running = format!(
+        r#"{{"text":"{text}","meta_info":{{"finish_reason":null,"prompt_tokens":7,"completion_tokens":1}}}}"#
+    );
+    let spaced_running = format!(
+        r#"{{"text":"{text}","meta_info":{{"finish_reason": null,"prompt_tokens":7,"completion_tokens":1}}}}"#
+    );
+    for (label, running) in [("compact", &compact_running), ("spaced", &spaced_running)] {
+        let stream = generate_stream(&[running, GENERATE_LAST]);
+        let bytes = stream.as_bytes();
+        for cut in [bytes.len(), bytes.len() / 2] {
+            let (heard, guard, end) = heard_request();
+            let mut observer = StreamUsageObserver::for_stream(
+                None,
+                GENERATE_ROUTE,
+                &end,
+                feedback.callers(),
+                CachedPart::Stated,
+                false,
+            )
+            .expect("feedback observer");
+            observer.feed(&bytes[..cut]);
+            observer.feed(&bytes[cut..]);
+            assert_eq!(
+                observer.tracker.reported(),
+                Some(expected),
+                "{label} cut={cut}"
+            );
+            observer.state(&end);
+            end.report(200, || true);
+            drop((end, guard));
+            assert_eq!(
+                last_heard(&heard),
+                "completed Ok 200 in 7 out 9",
+                "{label} cut={cut}: valid oversized running frame must preserve feedback"
+            );
+            assert!(
+                !observer.tracker.multi_sequence,
+                "{label} cut={cut}: single-sequence running frame must not set multi_sequence"
+            );
+            assert!(
+                !observer.tracker.ambiguous_multi,
+                "{label} cut={cut}: valid running frame must not set ambiguous_multi"
+            );
+            assert_eq!(
+                observer.tracker.finish_clean(),
+                UsageOutcome::Reported(expected),
+                "{label} cut={cut}: tenant billing must keep counts"
+            );
+        }
+    }
+
+    let indexed_after_compact = format!(
+        r#"{{"text":"{text}","meta_info":{{"finish_reason":null,"prompt_tokens":7,"completion_tokens":1}},"index":1}}"#
+    );
+    let indexed_after_spaced = format!(
+        r#"{{"text":"{text}","meta_info":{{"finish_reason": null,"prompt_tokens":7,"completion_tokens":1}},"index":1}}"#
+    );
+    let indexed_before_compact = format!(
+        r#"{{"index":1,"text":"{text}","meta_info":{{"finish_reason":null,"prompt_tokens":7,"completion_tokens":1}}}}"#
+    );
+    for (label, running) in [
+        ("indexed_after_compact", &indexed_after_compact),
+        ("indexed_after_spaced", &indexed_after_spaced),
+        ("indexed_before_compact", &indexed_before_compact),
+    ] {
+        let stream = generate_stream(&[running, GENERATE_LAST]);
+        let (heard, guard, end) = heard_request();
+        let mut observer = StreamUsageObserver::for_stream(
+            None,
+            GENERATE_ROUTE,
+            &end,
+            feedback.callers(),
+            CachedPart::Stated,
+            false,
+        )
+        .expect("feedback observer");
+        observer.feed(stream.as_bytes());
+        assert!(
+            observer.tracker.multi_sequence,
+            "{label}: oversized running frame with index must mark multi_sequence"
+        );
+        assert!(
+            !observer.tracker.ambiguous_multi,
+            "{label}: valid indexed running frame must not mark ambiguous_multi"
+        );
+        observer.state(&end);
+        end.report(200, || true);
+        drop((end, guard));
+        assert_eq!(
+            last_heard(&heard),
+            "completed Ok 200",
+            "{label}: indexed running frame must withhold feedback"
+        );
+        assert_eq!(
+            observer.tracker.finish_clean(),
+            UsageOutcome::Reported(expected),
+            "{label}: tenant billing must keep counts"
+        );
+    }
+
+    let truncated = format!(r#"{{"text":"{text}","meta_info":{{"finish_reason":null"#);
+    let repeated_count = format!(
+        r#"{{"text":"{text}","meta_info":{{"finish_reason":null,"prompt_tokens":7,"prompt_tokens":8,"completion_tokens":1}}}}"#
+    );
+    for (label, malformed) in [
+        ("truncated", &truncated),
+        ("repeated_count", &repeated_count),
+    ] {
+        let stream = generate_stream(&[malformed, GENERATE_LAST]);
+        let (heard, guard, end) = heard_request();
+        let mut observer = StreamUsageObserver::for_stream(
+            None,
+            GENERATE_ROUTE,
+            &end,
+            feedback.callers(),
+            CachedPart::Stated,
+            false,
+        )
+        .expect("feedback observer");
+        observer.feed(stream.as_bytes());
+        assert!(
+            observer.tracker.ambiguous_multi,
+            "{label}: malformed oversized frame must mark ambiguous_multi"
+        );
+        observer.state(&end);
+        end.report(200, || true);
+        drop((end, guard));
+        assert_eq!(
+            last_heard(&heard),
+            "completed Ok 200",
+            "{label}: malformed oversized frame must withhold feedback"
+        );
+
+        let (heard, guard, end) = heard_request();
+        let mut observer = StreamUsageObserver::for_stream(
+            None,
+            GENERATE_ROUTE,
+            &end,
+            limited.callers(),
+            CachedPart::Stated,
+            false,
+        )
+        .expect("limited observer");
+        observer.feed(stream.as_bytes());
+        observer.state(&end);
+        end.report(200, || true);
+        drop((end, guard));
+        assert_eq!(
+            last_heard(&heard),
+            "completed Ok 200 in 7 out 9",
+            "{label}: token-limit accounting must still receive valid later frame"
+        );
+    }
+}
+
+#[test]
+fn invalid_choices_metadata_withholds_feedback_but_preserves_accounting() {
+    let feedback = latency_feedback_policy();
+    let limited = limiting_tokens();
+    let expected = ReportedUsage {
+        input_tokens: 256,
+        output_tokens: 128,
+        cached_tokens: None,
+        cache_write_tokens: None,
+    };
+
+    let usage_path_sse = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}]}\n\n",
+        "data: {\"choices\":{\"index\":1},\"usage\":{\"prompt_tokens\":256,\"completion_tokens\":128}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let hint_path_sse = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}]}\n\n",
+        "data: {\"choices\":{\"index\":1,\"delta\":{\"content\":\"b\"}}}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":256,\"completion_tokens\":128}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let buffered_body =
+        br#"{"choices":{"index":1},"usage":{"prompt_tokens":256,"completion_tokens":128}}"#;
+
+    for route in [CHAT_COMPLETIONS_ROUTE, COMPLETIONS_ROUTE] {
+        for (label, sse, asked) in [
+            ("usage_path_unasked", usage_path_sse, false),
+            ("usage_path_asked", usage_path_sse, true),
+            ("hint_path_unasked", hint_path_sse, false),
+        ] {
+            let (heard, guard, end) = heard_request();
+            let mut observer = StreamUsageObserver::for_stream(
+                None,
+                route,
+                &end,
+                feedback.callers(),
+                CachedPart::Stated,
+                asked,
+            )
+            .expect("feedback observer");
+            let read = read_through(&mut observer, [sse]);
+            assert_eq!(
+                String::from_utf8_lossy(&read),
+                sse,
+                "{route} {label}: non-array choices event must pass through"
+            );
+            assert_eq!(
+                observer.tracker.reported(),
+                Some(expected),
+                "{route} {label}: reported usage must be preserved"
+            );
+            observer.state(&end);
+            end.report(200, || true);
+            drop((end, guard));
+            assert_eq!(
+                last_heard(&heard),
+                "completed Ok 200",
+                "{route} {label}: invalid choices must withhold latency feedback"
+            );
+            assert!(
+                observer.tracker.ambiguous_multi,
+                "{route} {label}: invalid choices must set ambiguous_multi"
+            );
+            assert_eq!(
+                observer.tracker.finish_clean(),
+                UsageOutcome::Reported(expected),
+                "{route} {label}: tenant billing must keep usage"
+            );
+
+            let (heard, guard, end) = heard_request();
+            let mut observer = StreamUsageObserver::for_stream(
+                None,
+                route,
+                &end,
+                limited.callers(),
+                CachedPart::Stated,
+                asked,
+            )
+            .expect("limited observer");
+            let read = read_through(&mut observer, [sse]);
+            assert_eq!(
+                String::from_utf8_lossy(&read),
+                sse,
+                "{route} {label} limited: passthrough must be preserved"
+            );
+            observer.state(&end);
+            end.report(200, || true);
+            drop((end, guard));
+            assert_eq!(
+                last_heard(&heard),
+                "completed Ok 200 in 256 out 128",
+                "{route} {label}: token-limit accounting must keep usage"
+            );
+            assert_eq!(
+                observer.tracker.finish_clean(),
+                UsageOutcome::Reported(expected),
+                "{route} {label} limited: tenant billing must keep usage"
+            );
+        }
+
+        assert_eq!(
+            extract_buffered_usage(route, buffered_body),
+            Some(expected),
+            "{route} buffered: usage extraction must be preserved"
+        );
+
+        let (heard, guard, end) = heard_request();
+        read_whole(
+            route,
+            buffered_body,
+            None,
+            &end,
+            feedback.callers(),
+            None,
+            CachedPart::Stated,
+        );
+        end.report(200, || true);
+        drop((end, guard));
+        assert_eq!(
+            last_heard(&heard),
+            "completed Ok 200",
+            "{route} buffered: invalid choices must withhold latency feedback"
+        );
+
+        let (heard, guard, end) = heard_request();
+        read_whole(
+            route,
+            buffered_body,
+            None,
+            &end,
+            limited.callers(),
+            None,
+            CachedPart::Stated,
+        );
+        end.report(200, || true);
+        drop((end, guard));
+        assert_eq!(
+            last_heard(&heard),
+            "completed Ok 200 in 256 out 128",
+            "{route} buffered: token-limit accounting must keep usage"
+        );
+    }
+}
+
+fn assert_nested_finish_reason_null_terminal_counts_as_a_sample(cases: &[(&str, String)]) {
+    let feedback = latency_feedback_policy();
+    let limited = limiting_tokens();
+    let single = ReportedUsage {
+        input_tokens: 7,
+        output_tokens: 9,
+        cached_tokens: None,
+        cache_write_tokens: None,
+    };
+    let multi = ReportedUsage {
+        input_tokens: 0,
+        output_tokens: 18,
+        cached_tokens: None,
+        cache_write_tokens: None,
+    };
+
+    for (label, terminal) in cases {
+        let stream = generate_stream(&[terminal, GENERATE_LAST]);
+        let bytes = stream.as_bytes();
+        for cut in [bytes.len(), bytes.len() / 2] {
+            let (heard, guard, end) = heard_request();
+            let mut observer = StreamUsageObserver::for_stream(
+                None,
+                GENERATE_ROUTE,
+                &end,
+                feedback.callers(),
+                CachedPart::Stated,
+                false,
+            )
+            .expect("feedback observer");
+            observer.feed(&bytes[..cut]);
+            observer.feed(&bytes[cut..]);
+            assert_eq!(
+                observer.tracker.reported(),
+                Some(multi),
+                "{label} cut={cut}: both terminal samples must be summed"
+            );
+            assert!(
+                observer.tracker.multi_sequence,
+                "{label} cut={cut}: nested finish_reason:null terminal + GENERATE_LAST must mark multi_sequence"
+            );
+            assert!(
+                !observer.tracker.ambiguous_multi,
+                "{label} cut={cut}: valid nested finish_reason:null terminal must not mark ambiguous_multi"
+            );
+            observer.state(&end);
+            end.report(200, || true);
+            drop((end, guard));
+            assert_eq!(
+                last_heard(&heard),
+                "completed Ok 200",
+                "{label} cut={cut}: multi-sample stream must withhold feedback"
+            );
+            assert_eq!(
+                observer.tracker.finish_clean(),
+                UsageOutcome::Reported(multi),
+                "{label} cut={cut}: tenant billing must keep summed counts"
+            );
+
+            let (heard, guard, end) = heard_request();
+            let mut observer = StreamUsageObserver::for_stream(
+                None,
+                GENERATE_ROUTE,
+                &end,
+                limited.callers(),
+                CachedPart::Stated,
+                false,
+            )
+            .expect("limited observer");
+            observer.feed(&bytes[..cut]);
+            observer.feed(&bytes[cut..]);
+            observer.state(&end);
+            end.report(200, || true);
+            drop((end, guard));
+            assert_eq!(
+                last_heard(&heard),
+                "completed Ok 200 in 0 out 18",
+                "{label} cut={cut}: token-limit accounting must keep summed counts"
+            );
+            assert_eq!(
+                observer.tracker.finish_clean(),
+                UsageOutcome::Reported(multi),
+                "{label} cut={cut} limited: tenant billing must keep summed counts"
+            );
+        }
+
+        let single_stream = generate_stream(&[terminal]);
+        let single_bytes = single_stream.as_bytes();
+        for cut in [single_bytes.len(), single_bytes.len() / 2] {
+            let (heard, guard, end) = heard_request();
+            let mut observer = StreamUsageObserver::for_stream(
+                None,
+                GENERATE_ROUTE,
+                &end,
+                feedback.callers(),
+                CachedPart::Stated,
+                false,
+            )
+            .expect("feedback observer");
+            observer.feed(&single_bytes[..cut]);
+            observer.feed(&single_bytes[cut..]);
+            assert_eq!(
+                observer.tracker.reported(),
+                Some(single),
+                "{label} single cut={cut}: single-sample nested terminal must keep its sample"
+            );
+            assert!(
+                !observer.tracker.multi_sequence && !observer.tracker.ambiguous_multi,
+                "{label} single cut={cut}: single-sample nested terminal must not mark multi or ambiguous"
+            );
+            observer.state(&end);
+            end.report(200, || true);
+            drop((end, guard));
+            assert_eq!(
+                last_heard(&heard),
+                "completed Ok 200 in 7 out 9",
+                "{label} single cut={cut}: single-sample nested terminal must preserve feedback"
+            );
+            assert_eq!(
+                observer.tracker.finish_clean(),
+                UsageOutcome::Reported(single),
+                "{label} single cut={cut}: tenant billing must keep single-sample counts"
+            );
+
+            let (heard, guard, end) = heard_request();
+            let mut observer = StreamUsageObserver::for_stream(
+                None,
+                GENERATE_ROUTE,
+                &end,
+                limited.callers(),
+                CachedPart::Stated,
+                false,
+            )
+            .expect("limited observer");
+            observer.feed(&single_bytes[..cut]);
+            observer.feed(&single_bytes[cut..]);
+            observer.state(&end);
+            end.report(200, || true);
+            drop((end, guard));
+            assert_eq!(
+                last_heard(&heard),
+                "completed Ok 200 in 7 out 9",
+                "{label} single cut={cut}: token-limit accounting must keep single-sample counts"
+            );
+            assert_eq!(
+                observer.tracker.finish_clean(),
+                UsageOutcome::Reported(single),
+                "{label} single cut={cut} limited: tenant billing must keep single-sample counts"
+            );
+        }
+    }
+}
+
+fn assert_single_sample_running_preserves_feedback(cases: &[(&str, String)]) {
+    let feedback = latency_feedback_policy();
+    let expected = ReportedUsage {
+        input_tokens: 7,
+        output_tokens: 9,
+        cached_tokens: None,
+        cache_write_tokens: None,
+    };
+
+    for (label, running) in cases {
+        let running_only = generate_stream(&[running]);
+        let (_heard, _guard, end) = heard_request();
+        let mut running_observer = StreamUsageObserver::for_stream(
+            None,
+            GENERATE_ROUTE,
+            &end,
+            feedback.callers(),
+            CachedPart::Stated,
+            false,
+        )
+        .expect("feedback observer");
+        running_observer.feed(running_only.as_bytes());
+        assert_eq!(
+            running_observer.tracker.reported(),
+            None,
+            "{label}: running frame alone must not report terminal usage"
+        );
+        assert!(
+            !running_observer.tracker.multi_sequence && !running_observer.tracker.ambiguous_multi,
+            "{label}: running frame alone must not mark multi or ambiguous"
+        );
+
+        let stream = generate_stream(&[running, GENERATE_LAST]);
+        let (heard, guard, end) = heard_request();
+        let mut observer = StreamUsageObserver::for_stream(
+            None,
+            GENERATE_ROUTE,
+            &end,
+            feedback.callers(),
+            CachedPart::Stated,
+            false,
+        )
+        .expect("feedback observer");
+        observer.feed(stream.as_bytes());
+        observer.state(&end);
+        end.report(200, || true);
+        drop((end, guard));
+        assert_eq!(
+            last_heard(&heard),
+            "completed Ok 200 in 7 out 9",
+            "{label}: valid single-sample running frame must preserve feedback"
+        );
+        assert!(
+            !observer.tracker.multi_sequence && !observer.tracker.ambiguous_multi,
+            "{label}: valid single-sample running frame must not mark multi or ambiguous"
+        );
+        assert_eq!(
+            observer.tracker.finish_clean(),
+            UsageOutcome::Reported(expected),
+            "{label}: tenant billing must keep counts"
+        );
+    }
+}
+
+#[test]
+fn nested_finish_reason_null_terminal_under_bound_counts_as_a_sample() {
+    let cases = [
+        (
+            "nested_before_stop_spaced",
+            r#"{"meta_info":{"spec":{"finish_reason": null},"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}}"#.to_owned(),
+        ),
+        (
+            "nested_before_stop_compact",
+            r#"{"meta_info":{"spec":{"finish_reason":null},"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}}"#.to_owned(),
+        ),
+        (
+            "nested_after_stop_spaced",
+            r#"{"meta_info":{"finish_reason":"stop","spec":{"finish_reason": null},"prompt_tokens":7,"completion_tokens":9}}"#.to_owned(),
+        ),
+        (
+            "nested_after_stop_compact",
+            r#"{"meta_info":{"finish_reason":"stop","spec":{"finish_reason":null},"prompt_tokens":7,"completion_tokens":9}}"#.to_owned(),
+        ),
+        (
+            "nested_outside_meta_info_spaced",
+            r#"{"spec":{"finish_reason": null},"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}}"#.to_owned(),
+        ),
+        (
+            "nested_outside_meta_info_compact",
+            r#"{"spec":{"finish_reason":null},"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}}"#.to_owned(),
+        ),
+    ];
+    assert_nested_finish_reason_null_terminal_counts_as_a_sample(&cases);
+
+    let feedback = latency_feedback_policy();
+    let malformed = r#"{"meta_info":{"spec":{"finish_reason":null},"finish_reason":"stop","prompt_tokens":"bad","completion_tokens":9}}"#;
+    let stream = generate_stream(&[malformed, GENERATE_LAST]);
+    let (heard, guard, end) = heard_request();
+    let mut observer = StreamUsageObserver::for_stream(
+        None,
+        GENERATE_ROUTE,
+        &end,
+        feedback.callers(),
+        CachedPart::Stated,
+        false,
+    )
+    .expect("feedback observer");
+    observer.feed(stream.as_bytes());
+    assert!(
+        observer.tracker.ambiguous_multi,
+        "malformed nested finish_reason:null frame must mark ambiguous_multi"
+    );
+    observer.state(&end);
+    end.report(200, || true);
+    drop((end, guard));
+    assert_eq!(
+        last_heard(&heard),
+        "completed Ok 200",
+        "malformed nested finish_reason:null frame must withhold feedback"
+    );
+
+    let running_cases = [
+        (
+            "running_text_mentions_finish_reason",
+            r#"{"text":"finish_reason","meta_info":{"finish_reason":null,"prompt_tokens":7,"completion_tokens":1}}"#.to_owned(),
+        ),
+        (
+            "running_with_nested_null_compact",
+            r#"{"meta_info":{"spec":{"finish_reason":null},"finish_reason":null,"prompt_tokens":7,"completion_tokens":1}}"#.to_owned(),
+        ),
+        (
+            "running_with_nested_null_spaced",
+            r#"{"meta_info":{"spec":{"finish_reason":null},"finish_reason": null,"prompt_tokens":7,"completion_tokens":1}}"#.to_owned(),
+        ),
+    ];
+    assert_single_sample_running_preserves_feedback(&running_cases);
+}
+
+#[test]
+fn nested_finish_reason_null_terminal_over_bound_counts_as_a_sample() {
+    let text = "x".repeat(MAX_SSE_USAGE_EVENT_BYTES + 64);
+    let cases = [
+        (
+            "oversized_nested_before_stop_spaced",
+            format!(
+                r#"{{"text":"{text}","meta_info":{{"spec":{{"finish_reason": null}},"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}}}}"#
+            ),
+        ),
+        (
+            "oversized_nested_before_stop_compact",
+            format!(
+                r#"{{"text":"{text}","meta_info":{{"spec":{{"finish_reason":null}},"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}}}}"#
+            ),
+        ),
+        (
+            "oversized_nested_after_stop_spaced",
+            format!(
+                r#"{{"text":"{text}","meta_info":{{"finish_reason":"stop","spec":{{"finish_reason": null}},"prompt_tokens":7,"completion_tokens":9}}}}"#
+            ),
+        ),
+        (
+            "oversized_nested_after_stop_compact",
+            format!(
+                r#"{{"text":"{text}","meta_info":{{"finish_reason":"stop","spec":{{"finish_reason":null}},"prompt_tokens":7,"completion_tokens":9}}}}"#
+            ),
+        ),
+        (
+            "oversized_nested_outside_meta_info_spaced",
+            format!(
+                r#"{{"text":"{text}","spec":{{"finish_reason": null}},"meta_info":{{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}}}}"#
+            ),
+        ),
+        (
+            "oversized_nested_outside_meta_info_compact",
+            format!(
+                r#"{{"text":"{text}","spec":{{"finish_reason":null}},"meta_info":{{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}}}}"#
+            ),
+        ),
+    ];
+    assert_nested_finish_reason_null_terminal_counts_as_a_sample(&cases);
+
+    let running_cases = [
+        (
+            "oversized_running_with_nested_null_compact",
+            format!(
+                r#"{{"text":"{text}","meta_info":{{"spec":{{"finish_reason":null}},"finish_reason":null,"prompt_tokens":7,"completion_tokens":1}}}}"#
+            ),
+        ),
+        (
+            "oversized_running_with_nested_null_spaced",
+            format!(
+                r#"{{"text":"{text}","meta_info":{{"spec":{{"finish_reason":null}},"finish_reason": null,"prompt_tokens":7,"completion_tokens":1}}}}"#
+            ),
+        ),
+    ];
+    assert_single_sample_running_preserves_feedback(&running_cases);
+}
+
+#[test]
+fn generate_index_and_last_frame_counts_guard_feedback_under_and_over_the_bound() {
+    const KEPT: (bool, bool) = (false, false);
+    const MULTI: (bool, bool) = (true, false);
+    const AMBIGUOUS: (bool, bool) = (false, true);
+    // Each frame goes on after `{"pad":"..",` and stands before `GENERATE_LAST`; the flags are
+    // the tracker's `(multi_sequence, ambiguous_multi)`.
+    let cases: [(&str, &str, (bool, bool)); 18] = [
+        (
+            "indexed running",
+            r#""index":1,"meta_info":{"finish_reason":null,"prompt_tokens":7,"completion_tokens":1}}"#,
+            MULTI,
+        ),
+        (
+            "indexed running, spaced",
+            r#""index": 1, "meta_info": {"finish_reason": null, "prompt_tokens": 7, "completion_tokens": 1}}"#,
+            MULTI,
+        ),
+        (
+            "indexed running, nested null",
+            r#""index":1,"meta_info":{"spec":{"finish_reason":null},"finish_reason":null,"prompt_tokens":7,"completion_tokens":1}}"#,
+            MULTI,
+        ),
+        (
+            "running, index last",
+            r#""meta_info":{"finish_reason":null,"prompt_tokens":7,"completion_tokens":1},"index":1}"#,
+            MULTI,
+        ),
+        (
+            "running, null index",
+            r#""index":null,"meta_info":{"finish_reason":null,"prompt_tokens":7,"completion_tokens":1}}"#,
+            KEPT,
+        ),
+        (
+            "running, nested index",
+            r#""logprobs":[{"index":1}],"meta_info":{"finish_reason":null,"prompt_tokens":7,"completion_tokens":1}}"#,
+            KEPT,
+        ),
+        (
+            "running, text index",
+            r#""text":"index","meta_info":{"finish_reason":null,"prompt_tokens":7,"completion_tokens":1}}"#,
+            KEPT,
+        ),
+        (
+            "running, text finish_reason, no prompt_tokens",
+            r#""text":"finish_reason","meta_info":{"completion_tokens":1,"finish_reason":null}}"#,
+            KEPT,
+        ),
+        (
+            "running, spaced, no counts",
+            r#""meta_info": {"finish_reason": null}}"#,
+            KEPT,
+        ),
+        ("no meta_info", r#""error":{"message":"m"}}"#, KEPT),
+        (
+            "running, prompt_tokens a string",
+            r#""meta_info":{"finish_reason":null,"prompt_tokens":"bad","completion_tokens":1}}"#,
+            KEPT,
+        ),
+        (
+            "running, nested null, prompt_tokens a float",
+            r#""meta_info":{"spec":{"finish_reason":null},"finish_reason":null,"prompt_tokens":7.5,"completion_tokens":1}}"#,
+            KEPT,
+        ),
+        (
+            "last, no completion_tokens",
+            r#""meta_info":{"finish_reason":"stop","prompt_tokens":7}}"#,
+            AMBIGUOUS,
+        ),
+        (
+            "last, nested null, no completion_tokens",
+            r#""meta_info":{"spec":{"finish_reason":null},"finish_reason":"stop","prompt_tokens":7}}"#,
+            AMBIGUOUS,
+        ),
+        (
+            "last, no prompt_tokens",
+            r#""meta_info":{"finish_reason":"stop","completion_tokens":9}}"#,
+            AMBIGUOUS,
+        ),
+        (
+            "last, prompt_tokens a string",
+            r#""meta_info":{"finish_reason":"stop","prompt_tokens":"7","completion_tokens":9}}"#,
+            AMBIGUOUS,
+        ),
+        (
+            "last, prompt_tokens twice",
+            r#""meta_info":{"finish_reason":"stop","prompt_tokens":7,"prompt_tokens":8,"completion_tokens":9}}"#,
+            AMBIGUOUS,
+        ),
+        (
+            "indexed last, no completion_tokens",
+            r#""index":1,"meta_info":{"finish_reason":"stop","prompt_tokens":7}}"#,
+            (true, true),
+        ),
+    ];
+    let single = UsageOutcome::Reported(ReportedUsage {
+        input_tokens: 7,
+        output_tokens: 9,
+        cached_tokens: None,
+        cache_write_tokens: None,
+    });
+    let (feedback, limited) = (latency_feedback_policy(), limiting_tokens());
+    let heard_by = |policies: &PolicyRegistry, stream: &[u8], cut: usize| {
+        let (heard, guard, end) = heard_request();
+        let (callers, cached) = (policies.callers(), CachedPart::Stated);
+        let mut observer =
+            StreamUsageObserver::for_stream(None, GENERATE_ROUTE, &end, callers, cached, false)
+                .expect("a heard end under a reader of usage");
+        observer.feed(&stream[..cut]);
+        observer.feed(&stream[cut..]);
+        observer.state(&end);
+        end.report(200, || true);
+        drop((end, guard));
+        let tracker = observer.tracker;
+        let flags = (tracker.multi_sequence, tracker.ambiguous_multi);
+        (last_heard(&heard), flags, tracker.finish_clean())
+    };
+    let mut wrong = Vec::new();
+    for (label, rest, flags) in cases {
+        for pad in [1, MAX_SSE_USAGE_EVENT_BYTES + 64] {
+            let frame = format!(r#"{{"pad":"{}",{rest}"#, "x".repeat(pad));
+            let stream = generate_stream(&[&frame, GENERATE_LAST]);
+            let stream = stream.as_bytes();
+            for cut in [stream.len(), stream.len() / 2] {
+                let word = if flags == KEPT {
+                    "completed Ok 200 in 7 out 9"
+                } else {
+                    "completed Ok 200"
+                };
+                let got = heard_by(&feedback, stream, cut);
+                if got != (word.to_owned(), flags, single) {
+                    wrong.push(format!("{label}, pad {pad}, cut {cut}: {got:?}"));
+                }
+                let (word, _, billed) = heard_by(&limited, stream, cut);
+                if (word.as_str(), billed) != ("completed Ok 200 in 7 out 9", single) {
+                    wrong.push(format!("{label}, pad {pad}, cut {cut}, limited: {word}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

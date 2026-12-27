@@ -204,6 +204,41 @@ fn a_least_cost_decision_after_the_first_allocates_nothing() {
 }
 
 #[test]
+fn a_latency_feedback_decision_after_the_first_allocates_nothing() {
+    let profile = serde_yaml::from_str(
+        "filter: [healthy]\nscore: [latency-feedback, least-load]\npick: best",
+    )
+    .expect("a latency-feedback profile");
+    let engine = PolicySpec::new([("p".to_string(), profile)].into())
+        .validate()
+        .expect("the profile validates");
+    let n = 512;
+    let view = fleet(n);
+    let mut lease = Lease::default();
+    lease.issued_micros = 900_000;
+    lease.tokens = 512;
+    for (i, row) in view.iter().enumerate() {
+        let mut out = Outcome::reported(200, TransportClass::Ok).with_served(Side::Single, row.id);
+        out.ttft_micros = if i == 0 { 90_000 } else { 30_000 };
+        out.duration_micros = if i == 0 { 330_000 } else { 110_000 };
+        out.tokens_in = 512;
+        out.tokens_out = 10;
+        engine.on_completed(&lease, &out);
+    }
+    let cx = Constraints::default();
+    let mut scratch = Scratch::new();
+    let pool = pool(n);
+    assert!(engine
+        .decide(&facts(1), &pool, &view, &cx, &mut scratch)
+        .pick()
+        .is_some());
+    let (decision, allocations) =
+        allocations_during(|| engine.decide(&facts(2), &pool, &view, &cx, &mut scratch));
+    assert!(decision.pick().is_some());
+    assert_eq!(allocations, 0);
+}
+
+#[test]
 fn a_decision_under_a_has_room_rule_allocates_nothing_after_the_first() {
     for picker in ["round-robin", "random"] {
         let profile = serde_yaml::from_str(&format!(

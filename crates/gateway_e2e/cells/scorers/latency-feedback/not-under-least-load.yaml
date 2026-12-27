@@ -1,0 +1,25 @@
+# As spec.yaml, without latency-feedback: least-load treats both idle workers alike.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-pin]
+  labels: [max_context_length=32768, max_context_length=65536]
+profiles:
+  default:
+    filter: [healthy]
+    score: [least-load]
+    pick: best
+  bare:
+    filter: [healthy]
+    score: [least-load]
+    pick: best
+bindings:
+  - match: { model: "*", header: { name: x-pin, values: [fast] } }
+    labels: [max_context_length=32768]
+    profile: default
+  - match: { model: "*", header: { name: x-pin, values: [slow] } }
+    labels: [max_context_length=65536]
+    profile: default
+  - match: { model: "*", header: { name: x-pin, values: [bare] } }
+    profile: bare
+  - match: { model: "*" }
+    profile: default

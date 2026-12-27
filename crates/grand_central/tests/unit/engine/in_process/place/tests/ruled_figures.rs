@@ -275,6 +275,7 @@ fn a_stock_scorer_that_orders_by_its_rows_holds_a_ruled_request() {
         ("least-requests", json!(["least-requests"]), false),
         ("fewest-sessions", json!(["fewest-sessions"]), false),
         ("session-affinity", json!(["session-affinity"]), true),
+        ("latency-feedback", json!(["latency-feedback"]), true),
     ];
     for (name, score, holds) in scorers {
         assert_eq!(held(&scored(score)), holds.then_some(false), "{name}");

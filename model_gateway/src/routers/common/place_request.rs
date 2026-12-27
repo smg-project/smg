@@ -45,6 +45,7 @@ impl Callers {
     const TENANTS: u8 = 1;
     const SIZES: u8 = 4;
     const OUTPUT_LIMIT: u8 = 8;
+    const USAGE: u8 = 16;
 
     pub(crate) fn from_config(config: &RouterConfig) -> Self {
         Self {
@@ -77,7 +78,8 @@ impl Callers {
         let tenants = if tenants { Self::TENANTS } else { 0 };
         let sizes = if spec.limits_tokens() { Self::SIZES } else { 0 };
         let output = u8::from(spec.reads_output_limit()) * Self::OUTPUT_LIMIT;
-        (tenants | sizes | output, bands)
+        let usage = u8::from(spec.reads_usage()) * Self::USAGE;
+        (tenants | sizes | output | usage, bands)
     }
 
     fn warn_of_queue_out_of_reach(&self, spec: &AppliedSpec) {
@@ -120,7 +122,7 @@ impl Callers {
         caller: impl FnOnce() -> Option<&'m RouteRequestMeta>,
     ) -> Stated {
         match self.asked.load(Ordering::Relaxed) {
-            0 => stated,
+            asked if asked & Self::TENANTS == 0 => stated,
             asked => Self::read(stated, asked, caller()),
         }
     }
@@ -133,7 +135,7 @@ impl Callers {
         tokens: impl FnOnce() -> u32,
     ) -> Stated {
         match self.asked.load(Ordering::Relaxed) {
-            0 => stated,
+            asked if asked & (Self::TENANTS | Self::SIZES) == 0 => stated,
             asked if asked & Self::SIZES == 0 => Self::read(stated, asked, caller),
             asked => Self::read(stated.sized(tokens()), asked, caller),
         }
@@ -148,8 +150,8 @@ impl Callers {
         caller: impl FnOnce() -> Option<&'m RouteRequestMeta>,
     ) -> Option<Stated> {
         match self.asked.load(Ordering::Relaxed) {
-            0 => Some(stated),
             asked if asked & (Self::SIZES | Self::OUTPUT_LIMIT) != 0 => None,
+            asked if asked & Self::TENANTS == 0 => Some(stated),
             asked => Some(Self::read(stated, asked, caller())),
         }
     }
@@ -157,6 +159,11 @@ impl Callers {
     #[inline]
     pub(crate) fn limits_tokens(&self) -> bool {
         self.asked.load(Ordering::Relaxed) & Self::SIZES != 0
+    }
+
+    #[inline]
+    pub(crate) fn reads_usage(&self) -> bool {
+        self.asked.load(Ordering::Relaxed) & (Self::SIZES | Self::USAGE) != 0
     }
 
     #[cold]

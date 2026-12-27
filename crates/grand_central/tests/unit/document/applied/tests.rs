@@ -1577,7 +1577,63 @@ fn a_generation_limits_tokens_where_an_admission_that_is_on_writes_such_a_limit(
     preset.generation = 1;
     let applied = AppliedSpec::validate(&preset).expect("the document validates");
     assert!(!applied.limits_tokens());
+    assert!(!applied.reads_usage());
     assert!(!AppliedSpec::unbound().limits_tokens());
+    assert!(!AppliedSpec::unbound().reads_usage());
+}
+
+#[test]
+fn a_generation_reads_usage_where_a_reachable_profile_uses_latency_feedback() {
+    let valid = |text: &str| AppliedSpec::validate(&doc(text)).expect("valid spec");
+    let bound = valid(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{"p":{"score":["latency-feedback"],"pick":"best"}},
+            "bindings":[{"match":{"model":"*"},"profile":"p"}]}"#,
+    );
+    assert!(bound.reads_usage() && !bound.limits_tokens());
+
+    let implicit = valid(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{"p":{"score":[{"latency-feedback":{"decay_ms":0}}],"pick":"best"}}}"#,
+    );
+    assert!(implicit.reads_usage() && !implicit.limits_tokens());
+
+    let unbound = valid(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{
+                "plain":{"pick":"round-robin"},
+                "fb":{"score":["latency-feedback"],"pick":"best"}
+            },
+            "bindings":[{"match":{"model":"*"},"profile":"plain"}]}"#,
+    );
+    assert!(!unbound.reads_usage());
+
+    let override_doc = doc(r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{
+                "plain":{"pick":"round-robin"},
+                "fb":{"score":["latency-feedback"],"pick":"best"}
+            },
+            "bindings":[{"match":{"model":"*"},"profile":"plain","override":"allowed"}]}"#);
+    assert!(reads_usage(&override_doc));
+    #[cfg(feature = "in-process")]
+    {
+        let catalog = StageRegistry::builtin().naming_profiles();
+        let overridable =
+            AppliedSpec::validate_in(&override_doc, &catalog, &[]).expect("valid spec");
+        assert!(overridable.reads_usage() && !overridable.limits_tokens());
+    }
+
+    let limited_doc = doc(r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{"p":{"pick":"round-robin"}},
+            "admissions":{"a":{"rate_limits":[{"by":"admission","tokens_per_minute":9000}]}},
+            "bindings":[{"match":{"model":"*"},"profile":"p","admission":"a"}]}"#);
+    #[cfg(feature = "in-process")]
+    {
+        let limited = AppliedSpec::validate(&limited_doc).expect("valid spec");
+        assert!(limited.reads_usage() && limited.limits_tokens());
+    }
+    #[cfg(not(feature = "in-process"))]
+    assert!(AppliedSpec::validate(&limited_doc).is_err());
 }
 
 #[test]

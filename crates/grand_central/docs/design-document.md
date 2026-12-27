@@ -693,7 +693,7 @@ The built-in stages:
 | Kind | Names |
 |---|---|
 | filter | `healthy`, `not-overloaded`, `has-capacity`, `has-room`, `not-tried` |
-| scorer | `least-load`, `least-requests`, `fewest-sessions`, `session-affinity`, `prefix-affinity`, `kv-pressure`, `warmup-slice`, `bucket`, `consistent-hash`, `resident-work`, `least-cost` |
+| scorer | `least-load`, `least-requests`, `fewest-sessions`, `session-affinity`, `prefix-affinity`, `kv-pressure`, `warmup-slice`, `bucket`, `consistent-hash`, `resident-work`, `least-cost`, `latency-feedback` |
 | picker | `best`, `round-robin`, `random`, `power-of-two`, `count-first`, `power-of-two-count-first`, `passthrough`, `manual`, `best-with-temperature` |
 
 `best-with-temperature` draws its targets by score under a temperature, from the request's seed.

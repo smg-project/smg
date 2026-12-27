@@ -1,0 +1,68 @@
+shows: With latency-feedback alone or beside least-load, the gateway routes every burst request to the fast gRPC worker even when the slow straggler reports idle.
+
+not_under:
+  - file: not-under-least-load.yaml
+    why: Without latency-feedback, least-load sees both idle workers tied and sends part of the burst to the slow worker.
+
+workers:
+  - name: fast
+    wire: grpc
+    args: [--context-length, "32768", --gen-ms, "5"]
+  - name: slow
+    wire: grpc
+    args: [--context-length, "65536", --gen-ms, "250"]
+
+script:
+  - until:
+      report_read: { worker: fast, running: 0, waiting: 0 }
+  - until:
+      report_read: { worker: slow, running: 0, waiting: 0 }
+  # Warm both workers via label pins so latency-feedback observes each worker's speed.
+  - send:
+      as: warm-fast
+      count: 2
+      headers: { x-pin: fast }
+      body: { model: mock-model, max_tokens: 4, stream: true, messages: [{ role: user, content: hello }] }
+  - send:
+      as: warm-slow
+      count: 2
+      headers: { x-pin: slow }
+      body: { model: mock-model, max_tokens: 4, stream: true, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_http_responses_total
+        labels: { path: /v1/chat/completions, status_code: "200", error_code: "" }
+        is: 4
+  - send:
+      as: burst
+      count: 16
+      body: { model: mock-model, max_tokens: 4, stream: true, messages: [{ role: user, content: hello }] }
+  - send:
+      as: burst-bare
+      count: 8
+      headers: { x-pin: bare }
+      body: { model: mock-model, max_tokens: 4, stream: true, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_http_responses_total
+        labels: { path: /v1/chat/completions, status_code: "200", error_code: "" }
+        is: 28
+
+expect:
+  - answers:
+      of: warm-fast
+      status: 200
+      worker: { fast: 2 }
+  - answers:
+      of: warm-slow
+      status: 200
+      worker: { slow: 2 }
+  - answers:
+      of: burst
+      status: 200
+      worker: { fast: 16 }
+  - answers:
+      of: burst-bare
+      status: 200
+      worker: { fast: 8 }
+  - received: { fast: 26, slow: 2 }

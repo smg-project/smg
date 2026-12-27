@@ -680,7 +680,7 @@ pub mod bench_support {
                 black_box(&guard);
                 asks_frame(false, policies);
                 if end == Ended::Answer {
-                    if policies.callers().limits_tokens() {
+                    if policies.callers().reads_usage() {
                         read_answer(&RequestEnd::of(&guard), policies);
                     }
                     drop(guard);

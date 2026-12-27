@@ -357,6 +357,7 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
             "warmup-slice",
             "bucket",
             "consistent-hash",
+            "latency-feedback",
         ]
     );
     let pickers: Vec<&str> = stock

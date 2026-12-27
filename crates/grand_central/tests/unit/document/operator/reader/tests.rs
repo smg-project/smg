@@ -800,6 +800,12 @@ fn every_field_of_single_precision_refuses_a_number_past_it_in_both_forms() {
         ("bucket", "weight", ABOVE),
         ("bucket", "rel_threshold", ONE),
         ("consistent-hash", "weight", ABOVE),
+        ("latency-feedback", "weight", ABOVE),
+        (
+            "latency-feedback",
+            "alpha",
+            "a finite number above 0 and at most 1",
+        ),
     ] {
         let written = key.rsplit('.').fold("1e39".to_owned(), |inner, key| {
             format!(r#"{{"{key}":{inner}}}"#)

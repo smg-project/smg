@@ -92,6 +92,7 @@ A stage and a [load limit](#the-overload-check-is-separate) read the latest repo
 | `least-requests` | The fewest requests in flight. | none |
 | `resident-work` | The least work on the worker: resident tokens and requests. | `request_tokens`, required |
 | `least-cost` | The lowest sum of the terms you name. | `terms`, `margin`, `unreported` |
+| `latency-feedback` | Workers near the fleet's fast EWMA latency baseline without recent failures. | `alpha`, `failure_penalty_ms`, `decay_ms` |
 
 **`least-load`** estimates how long a new request would wait on each worker.
 It divides the worker's queued and running work, in tokens, by its drain rate: the tokens a second it works off.
