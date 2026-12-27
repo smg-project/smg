@@ -36,6 +36,7 @@ use crate::{health::HealthReporter, BoxStream, ServerThread, ServicerError};
 const CANCEL_RECEIPT_GRACE: Duration = Duration::from_secs(30);
 
 /// Distinguishes pre-send failures (slot may be released) from ambiguous post-send outcomes.
+#[derive(Debug)]
 enum NativeCallError {
     NotSent(Status),
     Ambiguous(Status),
@@ -181,9 +182,14 @@ impl NativeEncoderLink {
         Ok(link)
     }
 
+    fn next_sequence(&self) -> u64 {
+        self.state.sequence.fetch_add(1, Ordering::Relaxed)
+    }
+
     async fn enqueue(
         &self,
-        mut command: Value,
+        sequence: u64,
+        header: Bytes,
         artifact: Option<Bytes>,
     ) -> Result<(PendingCall, oneshot::Receiver<PendingReply>), NativeCallError> {
         if self.state.failed.load(Ordering::Acquire) {
@@ -191,15 +197,7 @@ impl NativeEncoderLink {
                 "native encoder connection failed",
             )));
         }
-        let sequence = self.state.sequence.fetch_add(1, Ordering::Relaxed);
-        let fields = command.as_object_mut().ok_or_else(|| {
-            NativeCallError::NotSent(Status::internal("native encoder command must be an object"))
-        })?;
-        fields.insert("sequence".into(), sequence.into());
-        let header = serde_json::to_vec(&command)
-            .map_err(wire_error)
-            .map_err(NativeCallError::NotSent)?;
-        let mut message = ZmqMessage::from(Bytes::from(header));
+        let mut message = ZmqMessage::from(header);
         if let Some(artifact) = artifact {
             message.push_back(artifact);
         }
@@ -1072,26 +1070,34 @@ impl EncoderRuntime {
         }
     }
 
-    async fn send_and_await_execute(
+    /// Serialize one `execute` command with `sequence` and optional `trace_headers` in a single
+    /// pass, trimming `tracestate` then `trace_headers` only when the exact wire bytes exceed
+    /// `max_control_bytes`.
+    fn frame_execute_command(
         &self,
         rid: &str,
         mut command: Value,
-        binary_frame: Option<Bytes>,
+        sequence: u64,
         trace_headers: Option<&BTreeMap<String, String>>,
-        cancelled: &mut watch::Receiver<bool>,
-        owner: &Arc<EncodeOwner>,
-    ) -> (PendingReply, bool) {
-        let has_trace = match (command.as_object_mut(), trace_headers) {
-            (Some(fields), Some(headers)) if !headers.is_empty() => {
+    ) -> Result<Bytes, NativeCallError> {
+        let fields = command.as_object_mut().ok_or_else(|| {
+            NativeCallError::NotSent(Status::internal("native encoder command must be an object"))
+        })?;
+        fields.insert("sequence".into(), sequence.into());
+        let has_trace = match trace_headers {
+            Some(headers) if !headers.is_empty() => {
                 fields.insert("trace_headers".into(), serde_json::json!(headers));
                 true
             }
             _ => false,
         };
-        let mut header_bytes = serde_json::to_vec(&command)
-            .map(|bytes| bytes.len().saturating_add(32))
-            .unwrap_or(usize::MAX);
-        if header_bytes > self.config.max_control_bytes && has_trace {
+        let serialize = |value: &Value| {
+            serde_json::to_vec(value)
+                .map_err(wire_error)
+                .map_err(NativeCallError::NotSent)
+        };
+        let mut header = serialize(&command)?;
+        if header.len() > self.config.max_control_bytes && has_trace {
             let dropped_tracestate = command
                 .as_object_mut()
                 .and_then(|fields| fields.get_mut("trace_headers"))
@@ -1107,10 +1113,8 @@ impl EncoderRuntime {
                         fields.remove("trace_headers");
                     }
                 }
-                header_bytes = serde_json::to_vec(&command)
-                    .map(|bytes| bytes.len().saturating_add(32))
-                    .unwrap_or(usize::MAX);
-                if header_bytes <= self.config.max_control_bytes {
+                header = serialize(&command)?;
+                if header.len() <= self.config.max_control_bytes {
                     tracing::debug!(
                         rid,
                         max_control_bytes = self.config.max_control_bytes,
@@ -1118,30 +1122,44 @@ impl EncoderRuntime {
                     );
                 }
             }
-            if header_bytes > self.config.max_control_bytes {
-                if let Some(fields) = command.as_object_mut() {
-                    fields.remove("trace_headers");
-                }
+            if header.len() > self.config.max_control_bytes
+                && command
+                    .as_object_mut()
+                    .is_some_and(|fields| fields.remove("trace_headers").is_some())
+            {
                 tracing::debug!(
                     rid,
                     max_control_bytes = self.config.max_control_bytes,
                     "dropped trace_headers from native encoder command to fit max_control_bytes"
                 );
-                header_bytes = serde_json::to_vec(&command)
-                    .map(|bytes| bytes.len().saturating_add(32))
-                    .unwrap_or(usize::MAX);
+                header = serialize(&command)?;
             }
         }
-        if header_bytes > self.config.max_control_bytes {
-            return (
-                Err(NativeCallError::NotSent(Status::invalid_argument(
-                    "serialized native encoder command exceeds max_control_bytes",
-                ))),
-                false,
-            );
+        if header.len() > self.config.max_control_bytes {
+            return Err(NativeCallError::NotSent(Status::invalid_argument(
+                "serialized native encoder command exceeds max_control_bytes",
+            )));
         }
+        Ok(Bytes::from(header))
+    }
+
+    async fn send_and_await_execute(
+        &self,
+        rid: &str,
+        command: Value,
+        binary_frame: Option<Bytes>,
+        trace_headers: Option<&BTreeMap<String, String>>,
+        cancelled: &mut watch::Receiver<bool>,
+        owner: &Arc<EncodeOwner>,
+    ) -> (PendingReply, bool) {
+        let sequence = self.native.next_sequence();
+        let header = match self.frame_execute_command(rid, command, sequence, trace_headers) {
+            Ok(header) => header,
+            Err(error) => return (Err(error), false),
+        };
         let mut timed_out_sent = false;
-        let receipt: PendingReply = match self.native.enqueue(command, binary_frame).await {
+        let receipt: PendingReply = match self.native.enqueue(sequence, header, binary_frame).await
+        {
             Ok((_pending, rx)) => {
                 let mut exec = std::pin::pin!(async move {
                     rx.await.map_err(|_| {
@@ -2177,7 +2195,7 @@ impl EncoderServer {
                     Arc::new(move || health_runtime.ready()),
                 );
                 let draining = shutdown.clone().map(move |_| runtime.drain()).shared();
-                let grpc = tonic::transport::Server::builder()
+                let grpc = crate::servicer::grpc_server_builder()
                     .add_service(
                         ep::sglang_encoder_server::SglangEncoderServer::new(service.clone())
                             .max_decoding_message_size(max_control_bytes),
@@ -2187,7 +2205,7 @@ impl EncoderServer {
                     ))
                     .add_service(HealthServer::new(health))
                     .serve_with_incoming_shutdown(
-                        tokio_stream::wrappers::TcpListenerStream::new(listener),
+                        crate::servicer::nodelay_incoming(listener),
                         draining,
                     )
                     .map_err(|error| error.to_string());
