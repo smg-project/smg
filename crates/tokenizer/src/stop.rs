@@ -619,6 +619,7 @@ impl StopSequenceDecoder {
             if rest.inside {
                 // While the thought lasts, even an incomplete close belongs to it.
                 // Give its bytes to the reader on their own token for correct counts.
+                // An opener that ends the thought takes the rest of its piece, unmatched.
                 let through = if found.is_some() || !inside_after {
                     end
                 } else {
