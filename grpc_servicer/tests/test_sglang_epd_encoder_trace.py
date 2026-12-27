@@ -353,11 +353,14 @@ def test_init_encoder_tracing_warns_when_requested_tracing_unavailable(monkeypat
     monkeypatch.setattr(
         runtime_ctx_mod,
         "get_observability",
-        lambda: (_ for _ in ()).throw(RuntimeError("config not published")),
+        lambda: (_ for _ in ()).throw(ValueError("config namespace 'observability' not published")),
     )
     with caplog.at_level("WARNING", logger=epd_launcher.logger.name):
+        assert epd_launcher._init_encoder_tracing(SimpleNamespace(enable_trace=False)) is False
+    assert caplog.records == []
+    with caplog.at_level("WARNING", logger=epd_launcher.logger.name):
         assert epd_launcher._init_encoder_tracing(args) is False
-    assert any("config not published" in rec.message for rec in caplog.records)
+    assert any("observability" in rec.message for rec in caplog.records)
 
 
 @pytest.mark.asyncio

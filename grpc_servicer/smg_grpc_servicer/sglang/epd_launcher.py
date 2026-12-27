@@ -395,7 +395,7 @@ def _init_encoder_tracing(args=None) -> bool:
         return False
     try:
         observability = get_observability()
-    except RuntimeError as exc:
+    except (RuntimeError, ValueError) as exc:
         if requested:
             logger.warning("Encoder request tracing not started: %s", exc)
         return False
