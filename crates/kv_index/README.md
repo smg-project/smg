@@ -611,8 +611,8 @@ at the keepalive timeout (pings every `30 s`, answered within `10 s`—faster pi
 | --- | --- |
 | `smg_policy_inflight_reconciled_total{policy}` | Bookings released at the per-poll in-flight reconciliation because their completion never arrived |
 | `smg_cache_aware_policy_branch_total{selection,branch}` | Cache-aware decision branches (`selection` is `cache-aware-default`, or `engine` for a policy-engine placement) |
-| `smg_cache_aware_match_ratio{selection}` | Matched prefix ratio (`selection` as above) |
-| `smg_selection_decisions_total{selection,outcome}` | Prefill or single-worker picks of a tree or event decision against the deepest prefix held by any candidate read in the tree/index (excluding what accounting only predicts): `miss`, `deepest_holder`, `shallower_holder`, `non_holder`, or `not_deepest` (when only deepest holders or a sample were gathered, so the pick's own prefix is unknown). Counts picks, including a pick replaced by a later pass of the same request |
+| `smg_cache_aware_match_ratio{selection}` | Matched prefix ratio (`selection` as above). In tree mode this measures raw tree coverage, excluding mesh placement hints. |
+| `smg_selection_decisions_total{selection,outcome}` | Prefill or single-worker picks by prefix outcome. The deepest prefix can come from the tree, KV index or a recent mesh dispatch. A dispatch can yield `deepest_holder` without confirmed KV residency. Load accounting alone gives no prefix credit. Other outcomes are `miss`, `shallower_holder`, `non_holder` and `not_deepest` (when the pick's own depth is unknown). Counts picks, including a pick replaced by a later pass of the same request. |
 | `smg_selection_time_to_first_token_seconds{model,selection,outcome}` | On the gRPC router, streamed answer's first token under the outcome class of the prompt's pick (single worker or pair's prefill; decode picks record neither this nor decision counts; `model` matches `smg_router_ttft_seconds`) |
 
 ## Routing evidence per request

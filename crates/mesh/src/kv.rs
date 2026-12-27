@@ -16,7 +16,10 @@ use tokio::sync::mpsc;
 
 use crate::{
     crdt_kv::{CrdtOrMap, MergeStrategy, Operation, OperationLog},
-    transport::chunk_assembler::ChunkAssembler,
+    transport::{
+        chunk_assembler::ChunkAssembler,
+        hints::{HintBus, PeerHints},
+    },
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -289,9 +292,24 @@ pub struct StreamNamespace {
     targeted_buffer_bytes: AtomicUsize,
     subscriber_registry: Arc<SubscriberRegistry>,
     drain_registry: Arc<DrainRegistry>,
+    hints: HintBus,
 }
 
 impl StreamNamespace {
+    /// Callers may skip encoding while no live stream can send a hint.
+    pub fn has_hint_receivers(&self) -> bool {
+        self.routing == StreamRouting::Broadcast && self.hints.has_receivers()
+    }
+
+    /// Offer up to 512 bytes including the key to live peer senders between rounds.
+    /// A true result means the local ring accepted it. Busy peers may drop it.
+    #[must_use]
+    pub fn try_broadcast_hint(&self, key: &str, value: Bytes) -> bool {
+        self.routing == StreamRouting::Broadcast
+            && key.starts_with(&self.prefix)
+            && self.hints.publish(key, value)
+    }
+
     /// Queue `value` for `peer_id` in the next round, evicting the oldest entries past the byte
     /// budget; panics unless the namespace is `Targeted`.
     pub fn publish_to(&self, peer_id: &str, key: &str, value: Bytes) {
@@ -397,6 +415,7 @@ pub struct MeshKV {
     stream_namespaces: RwLock<Vec<Arc<StreamNamespace>>>,
     subscriber_registry: Arc<SubscriberRegistry>,
     drain_registry: Arc<DrainRegistry>,
+    hints: HintBus,
     chunk_assembler: Arc<ChunkAssembler>,
     configs: Arc<CrdtNamespace>,
     server_name: String,
@@ -423,6 +442,7 @@ impl MeshKV {
             stream_namespaces: RwLock::new(Vec::new()),
             subscriber_registry,
             drain_registry: Arc::new(DrainRegistry::new()),
+            hints: HintBus::new(),
             chunk_assembler: Arc::new(ChunkAssembler::new()),
             configs,
             server_name,
@@ -510,9 +530,15 @@ impl MeshKV {
             targeted_buffer_bytes: AtomicUsize::new(0),
             subscriber_registry: self.subscriber_registry.clone(),
             drain_registry: self.drain_registry.clone(),
+            hints: self.hints.clone(),
         });
         self.stream_namespaces.write().push(ns.clone());
         ns
+    }
+
+    /// Each live sync stream subscribes only after it has a peer identity.
+    pub(crate) fn subscribe_hints(&self, peer: &str) -> Option<PeerHints> {
+        self.hints.subscribe(peer)
     }
 
     pub fn server_name(&self) -> &str {

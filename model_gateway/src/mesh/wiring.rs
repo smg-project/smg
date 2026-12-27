@@ -15,6 +15,7 @@ use smg_mesh::{
 use tracing::debug;
 
 use super::adapters::{
+    placement,
     tree_sync::{
         PeerList, RepairEntry, TreeRepairPage, TreeSyncAdapter, REPAIR_PAGE_PREFIX,
         REPAIR_REQUEST_PREFIX, TENANT_DELTA_PREFIX,
@@ -75,14 +76,10 @@ impl MeshAdapters {
                 routing: StreamRouting::Targeted,
             },
         );
-        let worker = WorkerSyncAdapter::new(
-            worker_ns,
-            worker_registry,
-            node_name.clone(),
+        let peers: Arc<dyn PeerList> = Arc::new(ClusterStatePeerList::new(
             cluster_state.clone(),
-        );
-        let peers: Arc<dyn PeerList> =
-            Arc::new(ClusterStatePeerList::new(cluster_state, node_name.clone()));
+            node_name.clone(),
+        ));
         let tree_handle: Arc<dyn TreeHandle> =
             Arc::new(PolicyRegistryTreeHandle::new(policy_registry.clone()));
         let tree = TreeSyncAdapter::new(
@@ -91,10 +88,27 @@ impl MeshAdapters {
             repair_page_ns,
             tree_handle,
             peers,
+            node_name.clone(),
+        );
+        let worker = WorkerSyncAdapter::new_with_hints(
+            worker_ns,
+            worker_registry.clone(),
             node_name,
+            cluster_state,
+            tree.hints.clone(),
         );
         worker.start();
         tree.start();
+        if tree.hints.is_some() {
+            let hints = mesh_kv.configure_stream_prefix(
+                placement::PREFIX,
+                StreamConfig {
+                    max_buffer_bytes: 0, // No targeted FIFO: bounded live ring only.
+                    routing: StreamRouting::Broadcast,
+                },
+            );
+            tree.attach_hints(hints, worker_registry);
+        }
         // Only after the adapter subscribes to `td:` may policies write to it; otherwise the first
         // delta races the subscription setup and is dropped.
         policy_registry.set_mesh_tree_sync(Some(tree.clone()));

@@ -32,6 +32,7 @@ use crate::{
     kv::{MeshKV, RoundBatch},
     metrics,
     transport::{
+        hints::wait_for_round,
         limits::{MAX_MESSAGE_SIZE, STREAM_HEARTBEAT_INTERVAL},
         peer_stream::{handle_frame, next_frame, send_round, Frame, RoundOutcome, SenderState},
         sync_stream::build_heartbeat,
@@ -867,6 +868,9 @@ impl GossipController {
                     let shared_sequence = sequence.clone();
                     let stream_batch_handle = current_stream_batch.clone();
                     let acked_incremental = acked.clone();
+                    let mut hints = mesh_kv
+                        .as_deref()
+                        .and_then(|kv| kv.subscribe_hints(&peer_name));
 
                     #[expect(clippy::disallowed_methods, reason = "incremental sender handle is stored and aborted when the parent sync_stream handler exits")]
                     tokio::spawn(async move {
@@ -874,13 +878,19 @@ impl GossipController {
                         let mut sender = SenderState::default();
                         let mut last_heartbeat = tokio::time::Instant::now();
 
-                        loop {
-                            interval.tick().await;
-
+                        let mut next_sequence = || shared_sequence.fetch_add(1, Ordering::Relaxed);
+                        while wait_for_round(
+                            &mut interval,
+                            &mut hints,
+                            &tx_incremental,
+                            &self_name_incremental,
+                            &mut next_sequence,
+                            std::convert::identity,
+                        ).await {
                             if last_heartbeat.elapsed() >= STREAM_HEARTBEAT_INTERVAL {
                                 last_heartbeat = tokio::time::Instant::now();
                                 let heartbeat = build_heartbeat(
-                                    shared_sequence.fetch_add(1, Ordering::Relaxed),
+                                    next_sequence(),
                                     &self_name_incremental,
                                 );
                                 if tx_incremental.send(heartbeat).await.is_err() {
@@ -896,7 +906,7 @@ impl GossipController {
                                 Some(&peer_name_incremental),
                                 &acked_incremental,
                                 &self_name_incremental,
-                                &mut || shared_sequence.fetch_add(1, Ordering::Relaxed),
+                                &mut next_sequence,
                                 &tx_incremental,
                             );
                             if outcome == RoundOutcome::Closed {

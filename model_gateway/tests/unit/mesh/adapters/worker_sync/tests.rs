@@ -284,6 +284,59 @@ async fn remote_tombstone_removes_mesh_imported_worker() {
 }
 
 #[tokio::test]
+async fn remote_removal_invalidates_placement_hints_before_url_reuse() {
+    use crate::{
+        config::types::PolicyConfig,
+        mesh::{adapters::placement::Probe, MeshAdapters},
+        policies::{PolicyRegistry, WorkerRole},
+    };
+
+    fn tombstone(adapter: &WorkerSyncAdapter, state: &WorkerState) {
+        let key = format!("{PREFIX}{}", state.worker_id);
+        adapter.sync_key_from_store(&key, &state.worker_id);
+    }
+
+    for remove in [
+        tombstone,
+        WorkerSyncAdapter::drop_dead_owner_import,
+        WorkerSyncAdapter::drop_held_back_import,
+    ] {
+        let mesh = MeshKV::new("node-a".into());
+        let registry = Arc::new(WorkerRegistry::new());
+        let adapters = MeshAdapters::start(
+            &mesh,
+            "node-a".into(),
+            registry.clone(),
+            empty_cluster(),
+            Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+        );
+        let adapter = adapters.worker();
+        let url = "http://shared:8080";
+        let state = sample_state("old", url);
+        adapter.apply_state("old", state.clone());
+        let worker = registry.get_by_url(url).unwrap();
+        let tokens = [7; 256];
+        let probe = Probe::new(&state.model_id, WorkerRole::Single, 16, &tokens, 0).unwrap();
+        let tree = adapters.tree();
+        tree.record_dispatch(&probe, &worker);
+        let hints = tree.hints.as_ref().unwrap();
+        let lookup = || hints.lookup(&probe, &tokens, 0, 0.6, [url].into_iter());
+        assert!(lookup().is_some());
+
+        remove(adapter, &sample_state("unknown", url));
+        assert!(
+            lookup().is_some(),
+            "an unrelated key cannot evict this hint"
+        );
+        remove(adapter, &state);
+        assert!(registry.get_by_url(url).is_none());
+        adapter.apply_state("new", sample_state("new", url));
+        assert_eq!(registry.get_id_by_url(url).unwrap().as_str(), "new");
+        assert!(lookup().is_none(), "the replacement inherited a stale hint");
+    }
+}
+
+#[tokio::test]
 async fn remote_tombstone_never_removes_local_worker() {
     let (ns, registry, adapter) = setup();
     adapter.start();

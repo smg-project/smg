@@ -13,11 +13,15 @@ use kv_index::TenantId;
 use rand::seq::IndexedRandom;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use smg_mesh::{DrainHandle, StreamNamespace, MAX_STREAM_CHUNK_BYTES};
-use smg_worker::identity::endpoint::Endpoint;
+use smg_worker::identity::{basic::Worker, endpoint::Endpoint};
 use tracing::{debug, error, trace, warn};
 use uuid::Uuid;
 
-use crate::policies::{TreeHandle, TreeKind};
+use super::placement;
+use crate::{
+    policies::{TreeHandle, TreeKind},
+    routers::common::snapshot::WorkerRegistry,
+};
 
 const PREFIX: &str = "td:";
 pub(crate) const REPAIR_REQUEST_PREFIX: &str = "tree:req:";
@@ -320,6 +324,8 @@ impl RepairProgress {
 
 pub struct TreeSyncAdapter {
     tenant_deltas: Arc<StreamNamespace>,
+    pub(crate) hints: Option<Arc<placement::Directory>>,
+    hint_stream: OnceLock<(Arc<StreamNamespace>, Arc<WorkerRegistry>)>,
     tree_repair_requests: Arc<StreamNamespace>,
     tree_repair_pages: Arc<StreamNamespace>,
     pending_deltas: DashMap<String, Vec<TreeDelta>>,
@@ -409,6 +415,10 @@ impl TreeSyncAdapter {
             tree_repair_requests,
             tree_repair_pages,
             pending_deltas: DashMap::new(),
+            hints: (std::env::var_os("SMG_DISABLE_TOKEN_HINTS").as_deref()
+                != Some(std::ffi::OsStr::new("1")))
+            .then(|| Arc::new(placement::Directory::new())),
+            hint_stream: OnceLock::new(),
             tree,
             peers,
             outstanding_repairs: DashMap::new(),
@@ -417,6 +427,44 @@ impl TreeSyncAdapter {
             node_name,
             drain_handle: OnceLock::new(),
         })
+    }
+
+    /// A missing hint must never trigger tree repair.
+    pub(crate) fn attach_hints(
+        self: &Arc<Self>,
+        ns: Arc<StreamNamespace>,
+        workers: Arc<WorkerRegistry>,
+    ) {
+        if self.hints.is_none() || self.hint_stream.set((ns.clone(), workers)).is_err() {
+            return;
+        }
+        self.subscribe(
+            &ns,
+            placement::PREFIX,
+            "token-placement",
+            |key| (key == placement::PREFIX).then_some(""),
+            |this, _, fragments| {
+                let [data] = fragments else {
+                    return;
+                };
+                if let Some((node_hash, aligned_tokens)) =
+                    this.hints.as_ref().and_then(|h| h.receive(data))
+                {
+                    debug!(node_hash, aligned_tokens, "received token placement hint");
+                }
+            },
+        );
+    }
+
+    pub(crate) fn record_dispatch(&self, probe: &placement::Probe, worker: &Arc<dyn Worker>) {
+        if let Some(directory) = &self.hints {
+            let stream = match self.hint_stream.get() {
+                Some((ns, registry)) if registry.is_current_handle(worker) => Some(ns.as_ref()),
+                Some(_) => return,
+                None => None,
+            };
+            directory.record(probe, worker.url(), stream);
+        }
     }
 
     /// Call once; a second call panics because the mesh allows one drain per prefix.
