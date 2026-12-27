@@ -3128,9 +3128,8 @@ fn fast_added_bounds_speculative_work_on_interleaved_long_candidates() {
             .collect::<Vec<_>>()
     );
 
-    // 4. Budget exhaustion right before a valid token must resume at `start`, never `start + 1`.
-    // With `HANDOVER_WORK_FLOOR = 32`, eight 4-byte misses at 0..=7 exhaust the 32-byte budget
-    // right before `aaab` at 8..12.
+    // 4. Budget exhaustion right before a valid token resumes at `start`, never `start + 1`:
+    // 8 x 4 B = 32 B (`aaab`, kills floor 31) and 10 x 3 B = 30 B before 33 B (`aab`, kills 33).
     let edge_tokens = vec![Added::plain("aaab".into(), 1)];
     let edge_added = AddedTokens::build(&edge_tokens).unwrap().unwrap();
     let edge_fast = edge_added.fast.as_ref().unwrap();
@@ -3147,6 +3146,20 @@ fn fast_added_bounds_speculative_work_on_interleaved_long_candidates() {
     assert_eq!(
         edge_added.matches("aaaaaaab").collect::<Vec<_>>(),
         vec![(4..8, 0)]
+    );
+
+    let step3_tokens = vec![Added::plain("aab".into(), 1)];
+    let step3_added = AddedTokens::build(&step3_tokens).unwrap().unwrap();
+    let step3_fast = step3_added.fast.as_ref().unwrap();
+    let step3_input = "aaaaaaaaaaaaab";
+    let mut step3_state = FastState::default();
+    assert_eq!(step3_fast.next_match(step3_input, &mut step3_state), None);
+    assert!(step3_state.handed_over);
+    assert_eq!(step3_state.at, 10);
+    assert_eq!(step3_state.failed_work_bytes, 30);
+    assert_eq!(
+        step3_added.matches(step3_input).collect::<Vec<_>>(),
+        vec![(11..14, 0)]
     );
 
     // 5. Short prompts whose valid token exceeds `max(text.len() / 2, HANDOVER_WORK_FLOOR)` (40 B
