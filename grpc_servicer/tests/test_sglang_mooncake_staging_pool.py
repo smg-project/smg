@@ -2139,7 +2139,7 @@ def test_serve_native_closes_mooncake_staging_pool_on_shutdown(tmp_path, monkeyp
         task = asyncio.create_task(epd_encoder.serve_native(config, backend))
         try:
             ready = await asyncio.wait_for(evt_sock.recv_json(), timeout=2.0)
-            assert ready == {"ready": True}
+            assert ready == {"ready": True, "heartbeat": True}
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task

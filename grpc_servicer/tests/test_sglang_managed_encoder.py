@@ -231,11 +231,19 @@ async def test_serve_native_ipc_roundtrip_and_clean_shutdown(tmp_path):
     }
     task = asyncio.create_task(epd_encoder.serve_native(cfg, backend))
     try:
-        assert await asyncio.wait_for(pull.recv_json(), timeout=2) == {"ready": True}
+        assert await asyncio.wait_for(pull.recv_json(), timeout=2) == {
+            "ready": True,
+            "heartbeat": True,
+        }
         await push.send_json({"sequence": 1, "operation": "cancel", "rid": "missing"})
         assert await asyncio.wait_for(pull.recv_json(), timeout=2) == {
             "sequence": 1,
             "result": None,
+        }
+        await push.send_json({"sequence": 2, "operation": "ping"})
+        assert await asyncio.wait_for(pull.recv_json(), timeout=2) == {
+            "sequence": 2,
+            "result": {"pong": True},
         }
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -244,6 +252,60 @@ async def test_serve_native_ipc_roundtrip_and_clean_shutdown(tmp_path):
         push.close()
         pull.close()
         ctx.term()
+
+
+@pytest.mark.asyncio
+async def test_serve_native_heartbeat_handshake_and_ping_pong(monkeypatch):
+    """serve_native advertises heartbeat support on ready and answers ping with pong."""
+    backend = SimpleNamespace(encoder=_FakeEncoder(), scheduler=SimpleNamespace())
+    owner = epd_encoder.NativeEncoder({"max_receivers": 2}, backend)
+    assert await owner.dispatch({"operation": "ping", "sequence": 1}, b"") == {"pong": True}
+
+    published = []
+    pong_sent = asyncio.Event()
+    incoming = [json.dumps({"sequence": 7, "operation": "ping"}).encode("utf-8")]
+
+    async def _recv_multipart():
+        if incoming:
+            return [incoming.pop(0)]
+        await pong_sent.wait()
+        raise asyncio.CancelledError
+
+    def _send_json(payload):
+        async def _emit():
+            published.append(payload)
+            if payload.get("sequence") == 7:
+                pong_sent.set()
+
+        return asyncio.create_task(_emit())
+
+    sock = SimpleNamespace(
+        setsockopt=lambda *_a: None,
+        connect=lambda *_a: None,
+        close=lambda *_a: None,
+        recv_multipart=_recv_multipart,
+        send_json=_send_json,
+    )
+    zmq_asyncio = SimpleNamespace(
+        Context=lambda: SimpleNamespace(socket=lambda *_: sock, term=lambda: None)
+    )
+    zmq_mod = SimpleNamespace(PULL=1, PUSH=2, LINGER=3, asyncio=zmq_asyncio)
+    monkeypatch.setitem(sys.modules, "zmq", zmq_mod)
+    monkeypatch.setitem(sys.modules, "zmq.asyncio", zmq_asyncio)
+
+    cfg = {
+        "native_commands": "ipc:///tmp/cmd.sock",
+        "native_events": "ipc:///tmp/evt.sock",
+        "max_control_bytes": 4096,
+        "max_artifact_bytes": 4096,
+        "max_receivers": 2,
+    }
+    with pytest.raises(asyncio.CancelledError):
+        await epd_encoder.serve_native(cfg, backend)
+    assert published == [
+        {"ready": True, "heartbeat": True},
+        {"sequence": 7, "result": {"pong": True}},
+    ]
 
 
 def test_launcher_complete_and_window_validation():
@@ -714,7 +776,10 @@ async def test_serve_native_bounded_shutdown_on_hung_task(tmp_path, monkeypatch)
     }
     task = asyncio.create_task(epd_encoder.serve_native(cfg, backend))
     try:
-        assert await asyncio.wait_for(pull.recv_json(), timeout=2) == {"ready": True}
+        assert await asyncio.wait_for(pull.recv_json(), timeout=2) == {
+            "ready": True,
+            "heartbeat": True,
+        }
         await push.send_json(
             {
                 "sequence": 1,

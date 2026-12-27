@@ -104,13 +104,31 @@ impl EncoderHarness {
         cancel_grace: Duration,
         processor: Option<EncoderProcessor>,
     ) -> Self {
+        Self::start_with_heartbeat(
+            config,
+            connect_pull,
+            cancel_grace,
+            processor,
+            DEFAULT_HEARTBEAT,
+        )
+        .await
+    }
+
+    async fn start_with_heartbeat(
+        config: EncoderConfig,
+        connect_pull: bool,
+        cancel_grace: Duration,
+        processor: Option<EncoderProcessor>,
+        heartbeat: HeartbeatConfig,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let commands = format!("ipc://{}/commands.sock", dir.path().display());
         let events = format!("ipc://{}/events.sock", dir.path().display());
         let channel_cap = config.max_active.saturating_mul(16).clamp(64, 65536);
-        let link = NativeEncoderLink::bind(&commands, &events, channel_cap)
-            .await
-            .unwrap();
+        let link =
+            NativeEncoderLink::bind_with_heartbeat(&commands, &events, channel_cap, heartbeat)
+                .await
+                .unwrap();
         let pull = if connect_pull {
             let mut pull = PullSocket::new();
             pull.connect(&commands).await.unwrap();
@@ -3333,5 +3351,309 @@ async fn encoder_server_advertises_tuned_http2_windows_and_frame_size() {
     assert_eq!(conn_window_increment, Some(64 * 1024 * 1024 - 65_535));
 
     drop(stream);
+    server.stop(Duration::from_secs(2)).unwrap();
+}
+
+#[tokio::test]
+async fn plain_ready_handshake_keeps_legacy_peer_ready_without_heartbeat() {
+    let hb = HeartbeatConfig {
+        interval: Duration::from_millis(25),
+        timeout: Duration::from_millis(50),
+    };
+    let mut h =
+        EncoderHarness::start_with_heartbeat(test_config(), true, CANCEL_RECEIPT_GRACE, None, hb)
+            .await;
+    h.mark_ready().await;
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        h.runtime.ready(),
+        "plain ready handshake must stay ready without heartbeat pings"
+    );
+    let pull = h.pull.as_mut().unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), pull.recv())
+            .await
+            .is_err(),
+        "plain ready handshake must not emit ping frames"
+    );
+}
+
+#[tokio::test]
+async fn heartbeat_detects_idle_wedge_and_recovers_without_poisoning_inflight() {
+    let dir = tempfile::tempdir().unwrap();
+    let bad_cmd = format!("ipc://{}/bad_cmd.sock", dir.path().display());
+    let bad_evt = format!("ipc://{}/bad_evt.sock", dir.path().display());
+    let bad_err = NativeEncoderLink::bind_with_heartbeat(
+        &bad_cmd,
+        &bad_evt,
+        4,
+        HeartbeatConfig {
+            interval: Duration::ZERO,
+            timeout: Duration::from_millis(50),
+        },
+    )
+    .await
+    .err()
+    .expect("zero heartbeat interval must fail");
+    assert_eq!(bad_err.code(), tonic::Code::InvalidArgument);
+
+    let hb = HeartbeatConfig {
+        interval: Duration::from_millis(30),
+        timeout: Duration::from_millis(80),
+    };
+    let mut h =
+        EncoderHarness::start_with_heartbeat(test_config(), true, CANCEL_RECEIPT_GRACE, None, hb)
+            .await;
+    h.send_reply(json!({"ready": true, "heartbeat": true}))
+        .await;
+    h.wait_for(|| h.runtime.ready()).await;
+    assert!(h.runtime.ready());
+
+    // Healthy idle ping/pong keeps the link ready.
+    let ping = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(ping["operation"], "ping");
+    let ping_seq = ping["sequence"].as_u64().unwrap();
+    assert!(ping_seq >= 1);
+    h.send_reply(json!({"sequence": ping_seq, "result": {"pong": true}}))
+        .await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(h.runtime.ready());
+
+    // Start an in-flight execute, then ignore the ping so liveness flips false without poisoning.
+    let runtime = h.runtime.clone();
+    let inflight = tokio::spawn(async move {
+        runtime
+            .encode(encode_request("inflight-hb"), Duration::from_secs(5))
+            .await
+    });
+    let exec_cmd = loop {
+        let cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+        if cmd["operation"] == "execute" {
+            break cmd;
+        }
+        assert_eq!(cmd["operation"], "ping");
+    };
+    let exec_seq = exec_cmd["sequence"].as_u64().unwrap();
+
+    // Ignore idle pings while execute is in flight and wait for liveness to flip false.
+    h.wait_for(|| !h.runtime.ready()).await;
+    assert!(
+        !h.runtime.ready(),
+        "missed pong must flip EncoderRuntime::ready to false"
+    );
+    assert!(
+        h.runtime.fatal_error().is_none(),
+        "missed pong must not poison fatal_error"
+    );
+    let rejected = h
+        .runtime
+        .encode(
+            encode_request("rejected-while-wedged"),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(rejected.code(), tonic::Code::Unavailable);
+
+    // Completing the in-flight execute succeeds and restores liveness immediately.
+    h.send_reply(json!({"sequence": exec_seq, "result": {"released": true}}))
+        .await;
+    tokio::time::timeout(Duration::from_secs(2), inflight)
+        .await
+        .expect("in-flight execute must finish")
+        .unwrap()
+        .expect("in-flight execute must succeed despite transient ping timeout");
+    h.wait_for(|| h.runtime.ready()).await;
+    assert!(
+        h.runtime.ready(),
+        "peer reply must immediately restore EncoderRuntime::ready"
+    );
+
+    // Idle wedge again, then recover via a resumed pong.
+    loop {
+        let cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+        if cmd["operation"] == "ping" {
+            break;
+        }
+    }
+    h.wait_for(|| !h.runtime.ready()).await;
+    assert!(!h.runtime.ready());
+    let recovery_ping = loop {
+        let cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+        if cmd["operation"] == "ping" {
+            break cmd;
+        }
+    };
+    h.send_reply(json!({
+        "sequence": recovery_ping["sequence"].as_u64().unwrap(),
+        "result": {"pong": true},
+    }))
+    .await;
+    h.wait_for(|| h.runtime.ready()).await;
+    assert!(
+        h.runtime.ready(),
+        "resumed pong must recover EncoderRuntime::ready"
+    );
+}
+
+#[tokio::test]
+async fn encoder_server_health_transitions_on_heartbeat_loss_and_recovery() {
+    use sg::sglang_scheduler_client::SglangSchedulerClient;
+    use tonic_health::pb::{
+        health_check_response::ServingStatus, health_client::HealthClient, HealthCheckRequest,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let commands = format!("ipc://{}/commands.sock", dir.path().display());
+    let events = format!("ipc://{}/events.sock", dir.path().display());
+    let config = EncoderConfig {
+        control_listen: "127.0.0.1:0".into(),
+        native_commands: commands.clone(),
+        native_events: events.clone(),
+        ..test_config()
+    };
+    let hb = HeartbeatConfig {
+        interval: Duration::from_millis(350),
+        timeout: Duration::from_millis(150),
+    };
+    let processor = counting_compact_processor(Arc::new(AtomicUsize::new(0)));
+    let server = EncoderServer::start_with_heartbeat(config, processor, hb).unwrap();
+    let address = server.thread.address().to_string();
+    let channel = crate::testing::grpc_channel(address).await;
+    let mut health = HealthClient::new(channel.clone());
+    let mut scheduler = SglangSchedulerClient::new(channel);
+    let services = [
+        "",
+        super::super::SERVICE_NAME,
+        super::super::ENCODER_SERVICE_NAME,
+    ];
+
+    let mut pull = PullSocket::new();
+    pull.connect(&commands).await.unwrap();
+    let mut push = PushSocket::new();
+    push.connect(&events).await.unwrap();
+    push.send(ZmqMessage::from(Bytes::from(
+        serde_json::to_vec(&json!({"ready": true, "heartbeat": true})).unwrap(),
+    )))
+    .await
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !server.runtime.ready() {
+        assert!(Instant::now() < deadline, "encoder did not become ready");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let mut watch = health
+        .watch(HealthCheckRequest {
+            service: String::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let initial = tokio::time::timeout(Duration::from_secs(2), watch.message())
+        .await
+        .expect("initial Health/Watch status")
+        .unwrap()
+        .expect("initial watch frame");
+    assert_eq!(initial.status, ServingStatus::Serving as i32);
+
+    // Ignore first idle ping -> Health/Watch, Health/Check, and SglangScheduler::health_check flip.
+    let first_ping = recv_cmd(&mut pull).await;
+    assert_eq!(first_ping["operation"], "ping");
+    let lost = tokio::time::timeout(Duration::from_secs(2), watch.message())
+        .await
+        .expect("Health/Watch NOT_SERVING on missed pong")
+        .unwrap()
+        .expect("watch NOT_SERVING frame");
+    assert_eq!(lost.status, ServingStatus::NotServing as i32);
+
+    for service in services {
+        let status = health
+            .check(HealthCheckRequest {
+                service: service.into(),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .status;
+        assert_eq!(status, ServingStatus::NotServing as i32);
+    }
+    assert!(
+        !scheduler
+            .health_check(sg::HealthCheckRequest::default())
+            .await
+            .unwrap()
+            .into_inner()
+            .healthy
+    );
+
+    // Reply to next ping -> Health/Watch, Health/Check, and SglangScheduler::health_check recover.
+    let next_ping = recv_cmd(&mut pull).await;
+    assert_eq!(next_ping["operation"], "ping");
+    push.send(ZmqMessage::from(Bytes::from(
+        serde_json::to_vec(&json!({
+            "sequence": next_ping["sequence"].as_u64().unwrap(),
+            "result": {"pong": true},
+        }))
+        .unwrap(),
+    )))
+    .await
+    .unwrap();
+
+    let recovered = tokio::time::timeout(Duration::from_secs(2), watch.message())
+        .await
+        .expect("Health/Watch SERVING on resumed pong")
+        .unwrap()
+        .expect("watch SERVING frame");
+    assert_eq!(recovered.status, ServingStatus::Serving as i32);
+    for service in services {
+        let status = health
+            .check(HealthCheckRequest {
+                service: service.into(),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .status;
+        assert_eq!(status, ServingStatus::Serving as i32);
+    }
+    assert!(
+        scheduler
+            .health_check(sg::HealthCheckRequest::default())
+            .await
+            .unwrap()
+            .into_inner()
+            .healthy
+    );
+
+    // Once draining, a subsequent pong must never override NOT_SERVING.
+    server.drain();
+    let drained = tokio::time::timeout(Duration::from_secs(2), watch.message())
+        .await
+        .expect("Health/Watch NOT_SERVING on drain")
+        .unwrap()
+        .expect("watch drained frame");
+    assert_eq!(drained.status, ServingStatus::NotServing as i32);
+    push.send(ZmqMessage::from(Bytes::from(
+        serde_json::to_vec(&json!({"sequence": 999, "result": {"pong": true}})).unwrap(),
+    )))
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(
+        health
+            .check(HealthCheckRequest {
+                service: String::new(),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .status,
+        ServingStatus::NotServing as i32
+    );
+
+    drop(watch);
     server.stop(Duration::from_secs(2)).unwrap();
 }

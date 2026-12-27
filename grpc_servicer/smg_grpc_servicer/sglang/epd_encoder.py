@@ -4390,7 +4390,7 @@ class NativeEncoder:
         self.waiters.clear()
 
     async def dispatch(self, command, artifact):
-        """Route one IPC command from Rust (`execute`, `cancel`, or `forget`)."""
+        """Route one IPC command from Rust (`execute`, `cancel`, `forget`, or `ping`)."""
         operation = command["operation"]
         if operation == "execute":
             return await self.execute(command, artifact)
@@ -4400,6 +4400,8 @@ class NativeEncoder:
         if operation == "forget":
             self.forget(command["rid"])
             return None
+        if operation == "ping":
+            return {"pong": True}
         raise ValueError("unknown native encoder operation")
 
 
@@ -4606,7 +4608,7 @@ async def serve_native(config, backend, reserve_cpu=None):
 
     try:
         # Signal Rust readiness only after HTTP facade is listening and both IPC sockets are connected.
-        await publish({"ready": True})
+        await publish({"ready": True, "heartbeat": True})
         while True:
             frames = await commands.recv_multipart()
             if not 1 <= len(frames) <= 2 or len(frames[0]) > config["max_control_bytes"]:

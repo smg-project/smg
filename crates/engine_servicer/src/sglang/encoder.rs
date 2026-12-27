@@ -35,6 +35,18 @@ use crate::{health::HealthReporter, BoxStream, ServerThread, ServicerError};
 
 const CANCEL_RECEIPT_GRACE: Duration = Duration::from_secs(30);
 
+/// Timing parameters for optional idle native-IPC liveness probing.
+#[derive(Clone, Copy)]
+pub(crate) struct HeartbeatConfig {
+    pub(crate) interval: Duration,
+    pub(crate) timeout: Duration,
+}
+
+const DEFAULT_HEARTBEAT: HeartbeatConfig = HeartbeatConfig {
+    interval: Duration::from_secs(5),
+    timeout: Duration::from_secs(20),
+};
+
 /// Distinguishes pre-send failures (slot may be released) from ambiguous post-send outcomes.
 #[derive(Debug)]
 enum NativeCallError {
@@ -64,6 +76,7 @@ struct NativeState {
     sequence: AtomicU64,
     pending: Mutex<HashMap<u64, oneshot::Sender<PendingReply>>>,
     connected: AtomicBool,
+    alive: AtomicBool,
     failed: AtomicBool,
 }
 
@@ -87,6 +100,8 @@ struct NativeReply {
     #[serde(default)]
     ready: bool,
     #[serde(default)]
+    heartbeat: bool,
+    #[serde(default)]
     result: Value,
     error: Option<String>,
     error_code: Option<i32>,
@@ -99,6 +114,21 @@ impl NativeEncoderLink {
         events_endpoint: &str,
         capacity: usize,
     ) -> Result<Self, Status> {
+        Self::bind_with_heartbeat(
+            commands_endpoint,
+            events_endpoint,
+            capacity,
+            DEFAULT_HEARTBEAT,
+        )
+        .await
+    }
+
+    pub(crate) async fn bind_with_heartbeat(
+        commands_endpoint: &str,
+        events_endpoint: &str,
+        capacity: usize,
+        heartbeat: HeartbeatConfig,
+    ) -> Result<Self, Status> {
         if !commands_endpoint.starts_with("ipc://")
             || !events_endpoint.starts_with("ipc://")
             || capacity == 0
@@ -107,15 +137,22 @@ impl NativeEncoderLink {
                 "encoder wire requires bounded same-host IPC",
             ));
         }
+        if heartbeat.interval.is_zero() || heartbeat.timeout.is_zero() {
+            return Err(Status::invalid_argument(
+                "encoder heartbeat interval and timeout must be non-zero",
+            ));
+        }
         let mut commands = PushSocket::new();
         let mut events = PullSocket::new();
         commands.bind(commands_endpoint).await.map_err(wire_error)?;
         events.bind(events_endpoint).await.map_err(wire_error)?;
         let (tx, mut rx) = mpsc::channel(capacity);
+        let ping_commands = tx.downgrade();
         let state = Arc::new(NativeState {
             sequence: AtomicU64::new(1),
             pending: Mutex::default(),
             connected: AtomicBool::new(false),
+            alive: AtomicBool::new(false),
             failed: AtomicBool::new(false),
         });
         let link = Self {
@@ -167,15 +204,66 @@ impl NativeEncoderLink {
             reason = "server runtime owns the native IPC reader"
         )]
         tokio::spawn(async move {
+            let mut heartbeat_enabled = false;
+            let mut last_reply = Instant::now();
+            let mut ping_deadline: Option<Instant> = None;
             loop {
-                let message = tokio::select! {
-                    message = events.recv() => message,
-                    _ = closing.changed() => return,
-                };
-                let result = message.map_err(wire_error).and_then(|m| state.receive(m));
-                if let Err(error) = result {
-                    state.fail(error);
-                    return;
+                tokio::select! {
+                    biased;
+                    _ = closing.wait_for(|&closed| closed) => return,
+                    message = events.recv() => {
+                        match message.map_err(wire_error).and_then(|m| state.receive(m)) {
+                            Ok(ready_heartbeat) => {
+                                last_reply = Instant::now();
+                                ping_deadline = None;
+                                if let Some(negotiated) = ready_heartbeat {
+                                    heartbeat_enabled |= negotiated;
+                                } else if state.connected.load(Ordering::Acquire)
+                                    && !state.failed.load(Ordering::Acquire)
+                                    && !state.alive.swap(true, Ordering::AcqRel)
+                                {
+                                    tracing::info!("native encoder IPC liveness recovered");
+                                }
+                            }
+                            Err(error) => {
+                                state.fail(error);
+                                return;
+                            }
+                        }
+                    }
+                    () = tokio::time::sleep_until(
+                        ping_deadline.unwrap_or_else(|| last_reply + heartbeat.interval)
+                    ), if heartbeat_enabled => {
+                        let reason = if ping_deadline.take().is_some() {
+                            Some("liveness probe timed out")
+                        } else {
+                            match ping_commands.upgrade().map(|sender| {
+                                let seq = state.sequence.fetch_add(1, Ordering::Relaxed);
+                                let frame = ZmqMessage::from(Bytes::from(format!(
+                                    r#"{{"operation":"ping","sequence":{seq}}}"#
+                                )));
+                                sender.try_send((seq, frame))
+                            }) {
+                                Some(Ok(())) => {
+                                    ping_deadline = Some(Instant::now() + heartbeat.timeout);
+                                    None
+                                }
+                                Some(Err(mpsc::error::TrySendError::Full(_))) => {
+                                    Some("command queue full during liveness probe")
+                                }
+                                None | Some(Err(mpsc::error::TrySendError::Closed(_))) => return,
+                            }
+                        };
+                        if let Some(reason) = reason {
+                            last_reply = Instant::now();
+                            if state.alive.swap(false, Ordering::AcqRel) {
+                                tracing::warn!(
+                                    reason,
+                                    "native encoder IPC unhealthy; marking not ready"
+                                );
+                            }
+                        }
+                    }
                 }
             }
         });
@@ -228,9 +316,12 @@ impl NativeEncoderLink {
         Ok((pending, rx))
     }
 
-    /// Return whether Python has connected its IPC sockets and the link has no fatal error.
+    /// Return whether Python has connected its IPC sockets, has no fatal error, and passes
+    /// liveness checks when heartbeat is negotiated.
     pub fn ready(&self) -> bool {
-        !self.state.failed.load(Ordering::Acquire) && self.state.connected.load(Ordering::Acquire)
+        !self.state.failed.load(Ordering::Acquire)
+            && self.state.connected.load(Ordering::Acquire)
+            && self.state.alive.load(Ordering::Acquire)
     }
 
     /// Build a JSON control frame for `rid` when the native IPC link is healthy and connected.
@@ -268,15 +359,17 @@ impl NativeEncoderLink {
 
 impl NativeState {
     /// Decode one JSON reply frame from Python and resolve the matching pending waiter.
-    fn receive(&self, message: ZmqMessage) -> Result<(), Status> {
+    /// Returns `Some(heartbeat)` on a `ready` handshake frame and `None` on regular replies.
+    fn receive(&self, message: ZmqMessage) -> Result<Option<bool>, Status> {
         let frames = message.into_vec();
         if frames.len() != 1 || frames[0].len() > 4 * 1024 * 1024 {
             return Err(Status::data_loss("invalid native encoder reply frames"));
         }
         let reply: NativeReply = serde_json::from_slice(&frames[0]).map_err(wire_error)?;
         if reply.ready {
+            self.alive.store(true, Ordering::Release);
             self.connected.store(true, Ordering::Release);
-            return Ok(());
+            return Ok(Some(reply.heartbeat));
         }
         let sender = self
             .pending
@@ -292,7 +385,7 @@ impl NativeState {
             });
             let _ = sender.send(result);
         }
-        Ok(())
+        Ok(None)
     }
 
     fn fail(&self, error: Status) {
@@ -2162,6 +2255,14 @@ impl EncoderServer {
         config: EncoderConfig,
         processor: EncoderProcessor,
     ) -> Result<Self, ServicerError> {
+        Self::start_with_heartbeat(config, processor, DEFAULT_HEARTBEAT)
+    }
+
+    pub(crate) fn start_with_heartbeat(
+        config: EncoderConfig,
+        processor: EncoderProcessor,
+        heartbeat: HeartbeatConfig,
+    ) -> Result<Self, ServicerError> {
         if config.control_listen.is_empty() {
             return Err(ServicerError::InvalidConfig(
                 "missing encoder control listener".into(),
@@ -2173,10 +2274,11 @@ impl EncoderServer {
             "sglang-encoder",
             &address,
             move |listener, shutdown, _| async move {
-                let link = NativeEncoderLink::bind(
+                let link = NativeEncoderLink::bind_with_heartbeat(
                     &config.native_commands,
                     &config.native_events,
                     config.max_active.saturating_mul(16).clamp(64, 65536),
+                    heartbeat,
                 )
                 .await
                 .map_err(|error| error.to_string())?;
