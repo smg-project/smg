@@ -1006,6 +1006,22 @@ class LintModeTests(unittest.TestCase):
         )
         self.assertNotIn("rustup component add", fmt_step["run"])
 
+    def test_all_features_splits_grand_central_clippy_from_workspace(self):
+        # Partitioning smg-grand-central out of the workspace clippy invocation keeps its
+        # unit-test check from overlapping smg's targets while still covering every member.
+        self.assertIn("smg-grand-central", workspace())
+        calls = [self._strip_lint_cfg(call) for call in self._run_lint("all-features")]
+        self.assertEqual(
+            calls,
+            [
+                "clippy --workspace --exclude smg-grand-central --all-targets --all-features"
+                " -- -D warnings",
+                "clippy -p smg-grand-central --all-targets --all-features -- -D warnings",
+                "doc -p smg-grand-central --no-deps --all-features --document-private-items",
+                "doc --workspace --no-deps --all-features",
+            ],
+        )
+
     def test_default_build_lints_grand_central_under_the_gateways_feature_set(self):
         root = tomllib.loads((REPO / "Cargo.toml").read_text())
         ws_dep = root["workspace"]["dependencies"]["smg-grand-central"]
