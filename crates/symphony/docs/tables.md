@@ -135,6 +135,18 @@ What this table says beyond the Qwen ones:
   marker where the blank line stands and holds a newline that may begin it. The bare tag still
   opens a block written without the blank line, as it did; what precedes it is content. The V4
   and V3.2 tables spell their openers the same way.
+- **A tag the model quotes is text** (`reads_markers_by_token`). `<think>`, `</think>` and the
+  sentinel `｜DSML｜` are one token each where the model writes a tag, and several ordinary tokens
+  where it writes about one, as the family's reference encoder renders a message that quotes them.
+  So a thought about the call format goes on past the tags it names, and a block the model writes
+  in a thought it left open still ends it. Without the token ids (the parse endpoint, a stop
+  sequence that contains one of the tokens, a token that decodes to other text) the spelling
+  decides. So it does for a request held to a grammar, which may end the thought or a call at a
+  tag's text; where the engine starts the grammar after the thought instead, a closing tag quoted
+  there still cuts the thought short. The spelling also decides where a streamed request's stop
+  sequences apply: they rest in a thought, a closing tag quoted there ends that rest, and an
+  opening tag quoted in the answer starts one. A parameter's own tags always go by their spelling:
+  the attributed assembler reads them, not the scanner.
 
 ## DeepSeek V4 (`deepseek_v4`)
 

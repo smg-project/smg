@@ -432,6 +432,16 @@ impl Engine {
         engine
     }
 
+    /// Looks up the ids of the tokens its table [reads markers by](Format::reads_markers_by_token),
+    /// before the first delta. Where one has none, every marker is read by its spelling.
+    pub fn read_markers_by_token(&mut self, id: impl Fn(&str) -> Option<u32>) {
+        let tokens = self.format.markers_by_token().iter();
+        let tokens: Option<Vec<_>> = tokens
+            .map(|token| Some((token.as_str(), id(token)?)))
+            .collect();
+        self.scanner.read_by_token(&tokens.unwrap_or_default());
+    }
+
     /// The engine for a request whose answer is JSON (a `json_object` or `json_schema` response
     /// format): inside one of the answer's strings the table's markers are the answer's text.
     #[must_use]
@@ -546,6 +556,8 @@ impl Engine {
     /// new scan stands; at the end of the stream it is finished.
     fn scan_again(&mut self, mut text: String, queue: &mut VecDeque<Piece<'_>>, at_end: bool) {
         let held = self.scanner.set_aside();
+        // What is read again is not the end of the output: its markers go by their spelling.
+        let written = self.scanner.written.take();
         let mut pieces = owned(&self.scanner.feed(&text));
         if let Some(moved) = self.moved.take() {
             if self.scanner.held().is_empty() && ends_at_terminal(&pieces, moved.terminal) {
@@ -571,6 +583,7 @@ impl Engine {
         } else {
             self.scanner.resume(held);
         }
+        self.scanner.written = written;
         for piece in pieces.into_iter().rev() {
             queue.push_front(piece);
         }
@@ -1766,6 +1779,8 @@ impl Parser for Engine {
                 }
                 self.stage = Stage::Streaming;
                 self.tokens.note(text, spans);
+                self.scanner
+                    .note(text, self.tokens.counting().then_some(spans));
                 // A delta that is text whole, with no header pending, is taken as the one piece
                 // the scan would make of it, without the scan and the piece.
                 if self.pending.is_none() && self.scanner.reads_as_text(text) {

@@ -196,14 +196,14 @@ of any of this reaches the client: the response is the same bytes whatever was r
 A caller (a gateway, a test harness, a tool) does four things: picks the table (`formats::for_model`
 for a model id, `Table::named` for a name an operator gives, or compiles one from a response
 template); seeds an engine with the prompt's tail (`Input::Prompt`, which `Format::replay` cuts to
-the part that matters) and the request's tools (`Declared`); feeds each decoded delta with its token
-spans (`Input::Delta`) and the end of the stream with the engine's finish (`Input::End`); and renders
-the events with an adapter, or asks the table for a constraint (`Format::grammar`,
-`answer_grammar`, `turn_grammar`) before the request goes out. What a caller does not do: read the
-events' bytes for structure, match a reason by its text, mint call ids, or decide what a byte is.
-Policy about the output (one call only, which bytes are content, how many tokens the reasoning
-cost) belongs here, as an option on the engine or a helper over the events, so that every caller
-gets the same answer.
+the part that matters) and the request's tools (`Declared`), and, for a table that reads its markers
+by token, their ids (`Engine::read_markers_by_token`); feeds each decoded delta with its token spans
+(`Input::Delta`) and the end of the stream with the engine's finish (`Input::End`); and renders the
+events with an adapter, or asks the table for a constraint (`Format::grammar`, `answer_grammar`,
+`turn_grammar`) before the request goes out. What a caller does not do: read the events' bytes for
+structure, match a reason by its text, mint call ids, or decide what a byte is. Policy about the
+output (one call only, which bytes are content, how many tokens the reasoning cost) belongs here, as
+an option on the engine or a helper over the events, so that every caller gets the same answer.
 
 ## What costs what
 

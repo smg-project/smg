@@ -5,7 +5,7 @@
 //! The table is the design's section 4. What it says:
 //!
 //! - A **terminal** is a spelling the model writes, `<think>` or `</tool_call>`, named so that a
-//!   transition can speak of it. Token ids come in a later step; today a terminal is its text.
+//!   transition can speak of it: its text, or a token too ([`Format::reads_markers_by_token`]).
 //! - A **state** says what the text inside it is: content, reasoning, a call's arguments, or the
 //!   template's wrapping between calls. Text in a content state is `Content`; in a reasoning
 //!   state `Reasoning`; in an arguments state it is fed to the call syntax's assembler and becomes
@@ -298,6 +298,7 @@ pub struct Format {
     start: Option<usize>,
     unopened: Option<Unopened>,
     structural_tokens: Vec<String>,
+    markers_by_token: Vec<String>,
     stop_tokens: Vec<String>,
     extra_stop_tokens: Vec<String>,
     engine_stops: Vec<(String, u32)>,
@@ -396,6 +397,7 @@ impl Format {
             start: None,
             unopened: None,
             structural_tokens: Vec::new(),
+            markers_by_token: Vec::new(),
             stop_tokens: Vec::new(),
             extra_stop_tokens: Vec::new(),
             engine_stops: Vec::new(),
@@ -458,6 +460,21 @@ impl Format {
     pub fn structural_token(mut self, text: &str) -> Self {
         self.structural_tokens.push(text.to_string());
         self
+    }
+
+    /// A marker that holds one of `tokens` is a marker only where the model wrote that vocabulary
+    /// token, and text where other tokens spell it. Without the ids
+    /// ([`Engine::read_markers_by_token`](crate::engine::Engine)) or the spans, and in a call header
+    /// the engine scans again, the spelling decides.
+    #[must_use]
+    pub fn reads_markers_by_token(mut self, tokens: &[&str]) -> Self {
+        self.markers_by_token = tokens.iter().map(ToString::to_string).collect();
+        self
+    }
+
+    /// The tokens given to [`Self::reads_markers_by_token`].
+    pub fn markers_by_token(&self) -> &[String] {
+        &self.markers_by_token
     }
 
     /// Adds a state whose text is `emits`; the first state added is the initial one.
