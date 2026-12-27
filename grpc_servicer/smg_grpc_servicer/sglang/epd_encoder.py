@@ -1856,6 +1856,7 @@ class _PrestagedBatch:
 
     @property
     def is_cuda(self):
+        # Read by epd_plugin.await_encoder_forward: True only while a CUDA copy event is pending.
         return getattr(self.device, "type", None) == "cuda" and self.event is not None
 
 
@@ -1954,14 +1955,12 @@ async def _assemble_embedding_slices(
                     offset += rows
         any_pool, any_fallback = any(allocs), any(a is None for a in allocs)
         # Wait off-loop after async H2D (so pinned slices stay alive through DMA),
-        # fused fallback copies (skipping SGLang's full-device sync), non-CUDA async D2D,
-        # and un-fenced pool slots.
+        # fused fallback copies (skipping SGLang's full-device sync), non-CUDA async D2D
+        # (including fused pooled slots since epd_plugin only awaits CUDA), and un-fenced slots.
         need_wait = target_device.type != "cpu" and (
             has_async_h2d
-            or (
-                any_fallback
-                and (fused_prestage or (has_async_d2d and target_device.type != "cuda"))
-            )
+            or (any_fallback and fused_prestage)
+            or (has_async_d2d and target_device.type != "cuda" and (any_fallback or fused_prestage))
             or (any_pool and event is None and device_sync is not None)
         )
         if event is not None and (any_pool or need_wait):
@@ -3344,7 +3343,7 @@ def _install_mooncake_staging_pool(encoder):
                 pool.discard_prestaged(rid)
 
         def _stage_prestaged_batch(ctx, reqs, batch):
-            results, staged, off = [], [], 0
+            results, staged, off, pending = [], [], 0, None
             aux = getattr(ctx, "aux_data", None) or {}
             orig_sizes = aux.get("original_image_sizes")
             grid = getattr(getattr(ctx, "preprocess_result", None), "grid_thw", None)
@@ -3363,23 +3362,41 @@ def _install_mooncake_staging_pool(encoder):
                         emb,
                         **req_aux,
                     )
+                    pending = mm_data
                     encoder._register_shared_mr(mm_data, emb)
                     staged.append(mm_data)
+                    pending = None
                     results.append((emb.nbytes, emb.shape[0], emb.shape[1], None, None))
                     off = end
                 encoder._stage_embedding_batch(staged)
                 return results
             except BaseException:
                 pinned = False
-                for mm_data in staged:
+                rollback_items = (*staged, pending) if pending is not None else staged
+                for mm_data in rollback_items:
+                    if (
+                        mm_data is pending
+                        and getattr(mm_data, "_smg_pool_lease", None) is None
+                        and getattr(mm_data, "_mr_ptr", None) is None
+                    ):
+                        continue
                     try:
                         encoder._deregister_shared_mr(mm_data)
                     except Exception:
-                        pinned = True
-                        if (lease := getattr(mm_data, "_smg_pool_lease", None)) is not None:
+                        logger.warning(
+                            "Failed to deregister staged MR during fused rollback for %s",
+                            getattr(mm_data, "req_id", None),
+                            exc_info=True,
+                        )
+                        lease = getattr(mm_data, "_smg_pool_lease", None)
+                        has_event = getattr(mm_data, "_smg_staging_event", None) is not None
+                        if lease is not None:
                             mm_data._smg_pool_lease = mm_data._mr_ptr = mm_data.embedding = None
                             lease.disarm()
                             pool.pin_unconfirmed(lease._slot_id)
+                            pinned = True
+                        elif has_event:
+                            pinned = True
                 if pinned:
                     _pin_unconfirmed_copy_refs(batch.slots, encoder=encoder, batch_rids=batch.rids)
                 raise
@@ -3390,30 +3407,49 @@ def _install_mooncake_staging_pool(encoder):
             keep_on_gpu = args[2] if len(args) > 2 else kwargs.get("keep_on_gpu", False)
             if not isinstance(mm_emb, _PrestagedBatch):
                 return orig_stage_embeddings(ctx, *args, **kwargs)
+            reqs_match = (
+                isinstance(reqs, (list, tuple))
+                and len(getattr(ctx, "items_per_req", ())) == len(mm_emb.slots)
+                and tuple(r.get("req_id") if isinstance(r, dict) else None for r in reqs)
+                == mm_emb.rids
+            )
+            if not reqs_match:
+                raise ValueError("pre-staged batch requests do not match assembled request IDs")
             if (
                 keep_on_gpu
                 and fused_prestaging_enabled
                 and getattr(encoder, "rank", 0) == 0
                 and not getattr(ctx, "use_global_cache", False)
-                and isinstance(reqs, (list, tuple))
-                and len(getattr(ctx, "items_per_req", ())) == len(mm_emb.slots)
-                and tuple(r.get("req_id") if isinstance(r, dict) else None for r in reqs)
-                == mm_emb.rids
             ):
                 return _stage_prestaged_batch(ctx, reqs, mm_emb)
             if mm_emb.event is not None:
                 mm_emb.event.synchronize()
-            fused = torch.cat(mm_emb.slots, dim=0)
+            fb_event = st = dev_sync = None
             if mm_emb.device.type != "cpu":
-                _, st, dev_sync = _prepare_device_sync(mm_emb.device)
-                if not _drain_device_copy(stream=st, device_sync=dev_sync):
-                    for s in mm_emb.slots:
-                        if (sid := getattr(s, "_smg_prestaged_slot_id", None)) is not None:
-                            pool.pin_unconfirmed(sid)
-                    _pin_unconfirmed_copy_refs(
-                        (mm_emb.slots, fused), encoder=encoder, batch_rids=mm_emb.rids
-                    )
-                    raise RuntimeError("device sync failed during fused staging fallback")
+                fb_event, st, dev_sync = _prepare_device_sync(mm_emb.device)
+                if fb_event is None and st is None and dev_sync is None:
+                    raise RuntimeError("device sync unavailable during fused staging fallback")
+            fused = None
+            cat_started = drain_failed = False
+            try:
+                cat_started = True
+                fused = torch.cat(mm_emb.slots, dim=0)
+                if mm_emb.device.type != "cpu":
+                    if fb_event is not None:
+                        fb_event.record(st)
+                    if not _drain_device_copy(event=fb_event, stream=st, device_sync=dev_sync):
+                        drain_failed = True
+                        raise RuntimeError("device sync failed during fused staging fallback")
+            except BaseException:
+                if cat_started and mm_emb.device.type != "cpu":
+                    if drain_failed or not _drain_device_copy(stream=st, device_sync=dev_sync):
+                        for s in mm_emb.slots:
+                            if (sid := getattr(s, "_smg_prestaged_slot_id", None)) is not None:
+                                pool.pin_unconfirmed(sid)
+                        _pin_unconfirmed_copy_refs(
+                            (mm_emb.slots, fused), encoder=encoder, batch_rids=mm_emb.rids
+                        )
+                raise
             for rid in mm_emb.rids:
                 pool.discard_prestaged(rid)
             if len(args) > 1:

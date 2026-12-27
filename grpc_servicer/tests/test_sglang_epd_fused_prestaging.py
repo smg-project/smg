@@ -3,6 +3,7 @@
 import asyncio
 import gc
 import inspect
+import logging
 import sys
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -26,14 +27,17 @@ class _FakeDevice:
 
 
 class _FakeEvent:
-    def __init__(self, rec, *, fail_sync=False, fail_query=False):
+    def __init__(self, rec, *, fail_record=False, fail_sync=False, fail_query=False):
         self._rec = rec
+        self._fail_record = fail_record
         self._fail_sync = fail_sync
         self._fail_query = fail_query
         self.recorded = False
         self.sync_calls = 0
 
     def record(self, stream=None):
+        if self._fail_record:
+            raise RuntimeError("injected event.record failure")
         self.recorded = True
         self._rec["event_records"].append(self)
 
@@ -274,17 +278,23 @@ def _install_fake_torch(monkeypatch, *, device_type="cuda", mode=None):
         return out
 
     def _make_dev_mod():
+        def _make_event():
+            if mode.get("fail_event_init"):
+                raise RuntimeError("injected Event() failure")
+            return _FakeEvent(
+                rec,
+                fail_record=mode.get("fail_event_record", False),
+                fail_sync=mode.get("fail_event_sync", False),
+                fail_query=mode.get("fail_event_query", False),
+            )
+
         def _sync(_dev=None):
             rec["dev_syncs"] += 1
             if mode.get("fail_dev_sync"):
                 raise RuntimeError("injected device.synchronize failure")
 
         return SimpleNamespace(
-            Event=lambda: _FakeEvent(
-                rec,
-                fail_sync=mode.get("fail_event_sync", False),
-                fail_query=mode.get("fail_event_query", False),
-            ),
+            Event=_make_event,
             current_stream=lambda _dev=None: _FakeStream(
                 rec, fail_sync=mode.get("fail_stream_sync", False)
             ),
@@ -538,11 +548,17 @@ async def test_fused_hit_partial_and_miss_prestage_directly_into_pool(
                 lambda _e, _b: asyncio.sleep(0, result=batch_p), encoder, batch_p
             )
             assert fwd_p is batch_p
+        else:
+            # Non-CUDA fused pooled D2D waits off-loop during assembly so staging never blocks.
+            assert batch_p.event is None and len(rec["event_syncs"]) == 1
+        syncs_before_stage = len(rec["event_syncs"])
         res_p = encoder._stage_embeddings(ctx_part, reqs_part, batch_p, keep_on_gpu=True)
         res_p = await res_p if async_stage else res_p
         assert res_p == [(16, 2, 4, None, None), (16, 2, 4, None, None)]
         if device_type == "cuda":
             assert batch_p.event.sync_calls == 1, "shared batch event must synchronize only once"
+        else:
+            assert len(rec["event_syncs"]) == syncs_before_stage
         assert st.staged_batches[0].embedding.raw_bytes() == h_page.raw_bytes()
         assert st.staged_batches[1].embedding.raw_bytes() == m_gpu.raw_bytes()
         for m in st.staged_batches:
@@ -658,7 +674,7 @@ async def test_fused_partial_and_full_pool_exhaustion_falls_back_without_clone(m
 
 
 @pytest.mark.asyncio
-async def test_fused_lifecycle_gc_metrics_error_and_stage_rollback(monkeypatch):
+async def test_fused_lifecycle_gc_metrics_error_and_stage_rollback(monkeypatch, caplog):
     """Multi-holder GC, metrics error, mid-stage failure, and sync-fail quarantine stay leak-free."""
     mode = {}
     _fake_torch, rec = _install_fake_torch(monkeypatch, device_type="cuda", mode=mode)
@@ -804,6 +820,77 @@ async def test_fused_lifecycle_gc_metrics_error_and_stage_rollback(monkeypatch):
         finally:
             del epd_encoder._PINNED_UNCONFIRMED_COPY_REFS[pinned_before:]
             st_err.pool.close()
+
+        # 8. Pending fallback MR registered right before a post-registration failure is rolled back.
+        reg_ptrs = []
+        dereg_ptrs = []
+
+        def _reg_then_oom(mm_data, emb):
+            ptr = emb.data_ptr()
+            reg_ptrs.append(ptr)
+            mm_data._mr_ptr = ptr
+            raise MemoryError("post-register OOM")
+
+        def _dereg_rec(mm_data):
+            if mm_data._mr_ptr is not None:
+                dereg_ptrs.append(mm_data._mr_ptr)
+                mm_data._mr_ptr = None
+
+        enc_pend, st_pend = _make_encoder(
+            monkeypatch,
+            device_type="cuda",
+            pool_bytes=256,
+            orig_register_fn=_reg_then_oom,
+            orig_deregister_fn=_dereg_rec,
+        )
+        st_pend.cache.put(k0, _make_tensor(0x11, 2, 4, "cpu", pinned=True, rec=rec))
+        st_pend.cache.put(k1, _make_tensor(0x22, 2, 4, "cpu", pinned=True, rec=rec))
+        ctx_pend, reqs_pend = _make_fused_ctx(
+            [k0, k1], [2, 2], [1, 1], ("pe0", "pe1"), device=dev, rec=rec
+        )
+        try:
+            batch_pend = await epd_encoder.cached_compute_direct_embedding(
+                _fallback, enc_pend, ctx_pend, keep_on_gpu=True
+            )
+            with pytest.raises(MemoryError, match="post-register OOM"):
+                enc_pend._stage_embeddings(ctx_pend, reqs_pend, batch_pend, keep_on_gpu=True)
+            assert len(reg_ptrs) == 1 and dereg_ptrs == reg_ptrs
+            assert st_pend.pool.in_flight_slots == 0
+        finally:
+            st_pend.pool.close()
+
+        # 9. Fallback deregister error logs req_id + traceback without falsely pinning unconfirmed
+        #    refs or masking the original publication failure.
+        enc_dereg, st_dereg = _make_encoder(
+            monkeypatch,
+            device_type="cuda",
+            pool_bytes=256,
+            orig_deregister_fn=lambda _mm: (_ for _ in ()).throw(RuntimeError("dereg boom")),
+            stage_batch_fn=lambda _embs: (_ for _ in ()).throw(RuntimeError("publish boom")),
+        )
+        st_dereg.cache.put(k0, _make_tensor(0x11, 2, 4, "cpu", pinned=True, rec=rec))
+        st_dereg.cache.put(k1, _make_tensor(0x22, 2, 4, "cpu", pinned=True, rec=rec))
+        ctx_dereg, reqs_dereg = _make_fused_ctx(
+            [k0, k1], [2, 2], [1, 1], ("dr0", "dr1"), device=dev, rec=rec
+        )
+        pinned_before_dereg = len(epd_encoder._PINNED_UNCONFIRMED_COPY_REFS)
+        try:
+            batch_dereg = await epd_encoder.cached_compute_direct_embedding(
+                _fallback, enc_dereg, ctx_dereg, keep_on_gpu=True
+            )
+            caplog.clear()
+            with caplog.at_level(logging.WARNING):
+                with pytest.raises(RuntimeError, match="publish boom"):
+                    enc_dereg._stage_embeddings(
+                        ctx_dereg, reqs_dereg, batch_dereg, keep_on_gpu=True
+                    )
+            assert "Failed to deregister staged MR during fused rollback for dr1" in caplog.text
+            assert "dereg boom" in caplog.text
+            assert st_dereg.pool.in_flight_slots == 0
+            assert not getattr(enc_dereg, "_smg_unconfirmed_rids", None)
+            assert len(epd_encoder._PINNED_UNCONFIRMED_COPY_REFS) == pinned_before_dereg
+        finally:
+            st_dereg.pool.close()
     finally:
         st.pool.close()
 
@@ -884,7 +971,7 @@ async def test_fused_defensive_guards_and_fallback_delegation(monkeypatch):
         assert getattr(enc_off, "_smg_fused_prestaging_enabled", False) is False
         monkeypatch.delenv(epd_encoder.MOONCAKE_POOL_MB_ENV, raising=False)
 
-        # 2. keep_on_gpu=False or mismatched requests in _stage_embeddings materializes torch.cat,
+        # 2. keep_on_gpu=False in _stage_embeddings materializes torch.cat,
         #    discards pre-staged slots, and delegates to orig_stage_embeddings.
         ctx_fb, reqs_fb = _make_fused_ctx(
             [k0, k1], [2, 3], [1, 1], ("fb0", "fb1"), device=dev, rec=rec
@@ -898,6 +985,20 @@ async def test_fused_defensive_guards_and_fallback_delegation(monkeypatch):
         assert st.orig_stage_calls[-1][1].raw_bytes() == h0.raw_bytes() + h1.raw_bytes()
         assert st.pool.in_flight_slots == 0
 
+        # 2b. Reversed/mismatched requests reject loudly without misassociating embeddings.
+        ctx_mm, reqs_mm = _make_fused_ctx(
+            [k0, k1], [2, 3], [1, 1], ("mm0", "mm1"), device=dev, rec=rec
+        )
+        batch_mm = await epd_encoder.cached_compute_direct_embedding(
+            _fallback, encoder, ctx_mm, keep_on_gpu=True
+        )
+        orig_calls_before = len(st.orig_stage_calls)
+        rec["cats"].clear()
+        with pytest.raises(ValueError, match="do not match assembled request IDs"):
+            encoder._stage_embeddings(ctx_mm, [reqs_mm[1], reqs_mm[0]], batch_mm, keep_on_gpu=True)
+        assert len(st.orig_stage_calls) == orig_calls_before and rec["cats"] == []
+        assert st.pool.in_flight_slots == 0
+
         # 3. Fallback drain failure pins slots and disarms holders so GC cannot recycle them.
         ctx_pin, reqs_pin = _make_fused_ctx(
             [k0, k1], [2, 3], [1, 1], ("pin0", "pin1"), device=dev, rec=rec
@@ -905,6 +1006,7 @@ async def test_fused_defensive_guards_and_fallback_delegation(monkeypatch):
         batch_pin = await epd_encoder.cached_compute_direct_embedding(
             _fallback, encoder, ctx_pin, keep_on_gpu=True
         )
+        mode["fail_event_sync"] = True
         mode["fail_stream_sync"] = True
         mode["fail_dev_sync"] = True
         pinned_before = len(epd_encoder._PINNED_UNCONFIRMED_COPY_REFS)
@@ -921,6 +1023,47 @@ async def test_fused_defensive_guards_and_fallback_delegation(monkeypatch):
         finally:
             mode.clear()
             del epd_encoder._PINNED_UNCONFIRMED_COPY_REFS[pinned_before:]
+
+        # 3b. Fence-prep failure aborts before torch.cat submits so slots release safely.
+        enc_prep, st_prep = _make_encoder(monkeypatch, device_type="cuda", pool_bytes=4096)
+        st_prep.cache.put(k0, h0)
+        st_prep.cache.put(k1, h1)
+        ctx_prep, reqs_prep = _make_fused_ctx(
+            [k0, k1], [2, 3], [1, 1], ("pr0", "pr1"), device=dev, rec=rec
+        )
+        try:
+            batch_prep = await epd_encoder.cached_compute_direct_embedding(
+                _fallback, enc_prep, ctx_prep, keep_on_gpu=True
+            )
+            rec["cats"].clear()
+            mode["fail_event_init"] = True
+            with pytest.raises(RuntimeError, match="injected Event\\(\\) failure"):
+                enc_prep._stage_embeddings(ctx_prep, reqs_prep, batch_prep, keep_on_gpu=False)
+            assert rec["cats"] == [] and st_prep.pool.in_flight_slots == 0
+            assert len(st_prep.pool._pinned_failed_slots) == 0
+
+            # 3c. Post-cat event.record failure with failed backup sync quarantines slots.
+            mode.clear()
+            batch_rec = await epd_encoder.cached_compute_direct_embedding(
+                _fallback, enc_prep, ctx_prep, keep_on_gpu=True
+            )
+            mode["fail_event_record"] = True
+            mode["fail_stream_sync"] = True
+            mode["fail_dev_sync"] = True
+            pinned_rec = len(epd_encoder._PINNED_UNCONFIRMED_COPY_REFS)
+            try:
+                with pytest.raises(RuntimeError, match="injected event.record failure"):
+                    enc_prep._stage_embeddings(ctx_prep, reqs_prep, batch_rec, keep_on_gpu=False)
+                del batch_rec, ctx_prep
+                gc.collect()
+                assert st_prep.pool.in_flight_slots == 2
+                assert len(st_prep.pool._pinned_failed_slots) == 2
+            finally:
+                mode.clear()
+                del epd_encoder._PINNED_UNCONFIRMED_COPY_REFS[pinned_rec:]
+        finally:
+            mode.clear()
+            st_prep.pool.close()
     finally:
         st.pool.close()
 
@@ -1015,3 +1158,121 @@ async def test_fused_prestaging_with_real_torch_tensors(monkeypatch):
         assert pool.in_flight_slots == 0
     finally:
         pool.close()
+
+
+@pytest.mark.asyncio
+async def test_fused_prestaging_matches_real_sglang_stage_embeddings_parity(monkeypatch):
+    """Compare real MMEncoder._stage_embeddings against the _PrestagedBatch fast path."""
+    torch = pytest.importorskip("torch")
+    server_mod = pytest.importorskip("sglang.srt.disaggregation.encoder.server")
+    preproc_mod = pytest.importorskip("sglang.srt.disaggregation.encoder.preprocessor")
+    try:
+        from sglang.srt.managers.req_types import Modality
+    except ImportError:
+        from sglang.srt.managers.schedule_batch import Modality
+
+    MMEncoder = server_mod.MMEncoder
+    EncodeContext = server_mod.EncodeContext
+    EncoderPreprocessResult = preproc_mod.EncoderPreprocessResult
+
+    def _make_real_encoder():
+        registered = {}
+        engine = SimpleNamespace(
+            register=lambda ptr, n: registered.__setitem__(ptr, n),
+            deregister=lambda ptr: registered.pop(ptr, None),
+        )
+        enc = MMEncoder.__new__(MMEncoder)
+        enc.rank = 0
+        enc.transfer_backend = "mooncake"
+        enc.use_mooncake = True
+        enc.device = "cpu"
+        enc.gpu_id = 0
+        enc.engine = engine
+        enc.req_states = {}
+        enc.abandoned_req_ids = set()
+        enc._embedding_dtype = torch.float16
+        enc._element_size = 2
+        return enc
+
+    enc_ref, enc_fast = _make_real_encoder(), _make_real_encoder()
+    monkeypatch.delenv(epd_encoder.MOONCAKE_POOL_MB_ENV, raising=False)
+    monkeypatch.setattr(epd_encoder, "_mooncake_staging_pool_bytes", lambda _d, **_k: 64 * 1024)
+    pool_fast = epd_encoder._install_mooncake_staging_pool(enc_fast)
+    assert pool_fast is not None and enc_fast._smg_fused_prestaging_enabled
+
+    requests = [
+        {"req_id": "par-0", "num_parts": 2, "part_idx": 0},
+        {"req_id": "par-1", "num_parts": 1, "part_idx": 0},
+    ]
+    grid = torch.tensor([[1, 2, 2], [1, 2, 4], [1, 4, 4]], dtype=torch.int64)
+    aux = {"original_image_sizes": [(16, 16), (32, 32), (64, 64)], "extra_tag": "parity"}
+    t0 = torch.arange(24, dtype=torch.float16).reshape(3, 8)
+    t1 = torch.arange(100, 116, dtype=torch.float16).reshape(2, 8)
+    t2 = torch.arange(200, 232, dtype=torch.float16).reshape(4, 8)
+    fused_ref = torch.cat([t0, t1, t2], dim=0)
+
+    def _make_ctx():
+        preproc = EncoderPreprocessResult(mm_inputs={}, grid_thw=grid, token_counts=[3, 2, 4])
+        preproc._smg_batch_rids = ("par-0", "par-1")
+        return EncodeContext(
+            req_id="par-0",
+            modality=Modality.IMAGE,
+            preprocess_result=preproc,
+            get_feature_fn=lambda _items: None,
+            mm_feature=None,
+            num_items=3,
+            items_per_req=[2, 1],
+            aux_data=dict(aux),
+            str_mm_hashes=None,
+            use_global_cache=False,
+            is_health_check=False,
+        )
+
+    ctx_ref, ctx_fast = _make_ctx(), _make_ctx()
+    ref_states = [enc_ref._acquire_encode_ref(r["req_id"]) for r in requests]
+    fast_states = [enc_fast._acquire_encode_ref(r["req_id"]) for r in requests]
+    try:
+        res_ref = enc_ref._stage_embeddings(ctx_ref, requests, fused_ref, keep_on_gpu=True)
+        if inspect.isawaitable(res_ref):
+            res_ref = await res_ref
+
+        batch_fast = await epd_encoder._assemble_embedding_slices(
+            [t0, t1, t2],
+            torch.device("cpu"),
+            staging_pool=pool_fast,
+            req_id="par-0",
+            items_per_req=[2, 1],
+            owner=ctx_fast.preprocess_result,
+            encoder=enc_fast,
+            batch_rids=("par-0", "par-1"),
+        )
+        assert isinstance(batch_fast, epd_encoder._PrestagedBatch)
+        res_fast = enc_fast._stage_embeddings(ctx_fast, requests, batch_fast, keep_on_gpu=True)
+        if inspect.isawaitable(res_fast):
+            res_fast = await res_fast
+
+        assert res_fast == res_ref
+        assert pool_fast.direct_hits == 2
+        for req in requests:
+            mm_ref = enc_ref.req_states[req["req_id"]].embedding_data
+            mm_fast = enc_fast.req_states[req["req_id"]].embedding_data
+            assert (mm_fast.req_id, mm_fast.num_parts, mm_fast.part_idx, mm_fast.modality) == (
+                mm_ref.req_id,
+                mm_ref.num_parts,
+                mm_ref.part_idx,
+                mm_ref.modality,
+            )
+            assert mm_fast.shape == mm_ref.shape and mm_fast.dtype == mm_ref.dtype
+            assert torch.equal(mm_fast.grid_dim, mm_ref.grid_dim)
+            assert mm_fast.original_image_sizes == mm_ref.original_image_sizes
+            assert mm_fast.extra_tag == mm_ref.extra_tag
+            assert torch.equal(mm_fast.embedding, mm_ref.embedding)
+            enc_ref._deregister_shared_mr(mm_ref)
+            enc_fast._deregister_shared_mr(mm_fast)
+        assert pool_fast.in_flight_slots == 0
+    finally:
+        for s in ref_states:
+            await enc_ref._release_encode_ref(s)
+        for s in fast_states:
+            await enc_fast._release_encode_ref(s)
+        pool_fast.close()
