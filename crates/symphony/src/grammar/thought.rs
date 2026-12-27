@@ -29,7 +29,10 @@ impl Format {
                 };
                 let covered = match (self.emits(from), self.emits(to)) {
                     (Emits::Reasoning, Emits::Reasoning) => true,
-                    (Emits::Reasoning, _) => marker == close || self.is_call_state(to),
+                    (Emits::Reasoning, _) => {
+                        marker == close
+                            || (self.is_call_state(to) && !self.ends_inside_another(marker))
+                    }
                     (_, Emits::Reasoning) => marker == open,
                     _ => true,
                 };
@@ -39,6 +42,14 @@ impl Format {
             }
         }
         Some((open, close))
+    }
+
+    fn ends_inside_another(&self, marker: &str) -> bool {
+        self.terminal_texts().any(|other| {
+            other
+                .match_indices(marker)
+                .any(|(at, _)| at + marker.len() < other.len())
+        })
     }
 
     /// The markers that end a thought: its close, and the opening of a call.
@@ -160,6 +171,10 @@ mod tests {
             qwen.recovery_transition("reasoning", "call_close", "content"),
             Table::Json.format(),
             Table::KimiK2.format(),
+            Table::Ripple
+                .format()
+                .terminal("spaced_call", "\n<tool_call>\n")
+                .transition("calls", "spaced_call", "calls"),
         ] {
             assert_eq!(table.thought_opener_and_close(), None, "{}", table.name());
         }
