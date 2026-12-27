@@ -4491,7 +4491,7 @@ fn run_drawn(
     };
     let hard = cx.has_hard_exclusions();
     let drew = match rows {
-        _ if cx.places.is_some() => false,
+        _ if cx.places.is_some() || (hard && profile.picker.takes_turns()) => false,
         Some(tests) if tests.masked(cx) || hard => draw_by(&mut |c| {
             cx.admits_place(c.position, c.engine)
                 && tests.keeps(facts, c, cx)
@@ -4666,11 +4666,10 @@ impl Engine {
         self.turns_a_set
     }
 
-    /// Whether any profile opens a [`DecisionScope`] over the full candidate slice.
     #[cfg(feature = "in-process")]
     #[inline]
-    pub(crate) fn opens_any_scope(&self) -> bool {
-        self.profiles.iter().any(|profile| profile.scoped())
+    pub(crate) fn drawn_takes_turns(&self, drawn: Drawn) -> bool {
+        self.takes_turns.get(usize::from(drawn.index)) == Some(&true)
     }
 }
 
@@ -4914,6 +4913,7 @@ fn write_unmarked(
     fixed: &[Candidate],
     rows: &mut [Candidate],
     write: &mut dyn FnMut(&Candidate, &mut Candidate),
+    skip_cx: Option<&Constraints<'_>>,
 ) -> bool {
     debug_assert_eq!(fixed.len(), rows.len());
     debug_assert!(
@@ -4924,6 +4924,17 @@ fn write_unmarked(
     let len = fixed.len().min(rows.len());
     let (fixed, rows) = (&fixed[..len], &mut rows[..len]);
     let mut reported = true;
+    let mut write_range = |rows: &mut [Candidate], fixed: &[Candidate], reported: &mut bool| {
+        for (row, src) in rows.iter_mut().zip(fixed) {
+            if skip_cx.is_some_and(|cx| !cx.admits_place(src.position, src.engine)) {
+                row.position = src.position;
+                row.engine = src.engine;
+                continue;
+            }
+            write(src, row);
+            *reported &= row.load.is_some();
+        }
+    };
     let mut start = 0usize;
     for &skip in written.iter() {
         let at = skip as usize;
@@ -4933,17 +4944,11 @@ fn write_unmarked(
         if at >= len {
             break;
         }
-        for (row, src) in rows[start..at].iter_mut().zip(&fixed[start..at]) {
-            write(src, row);
-            reported &= row.load.is_some();
-        }
+        write_range(&mut rows[start..at], &fixed[start..at], &mut reported);
         reported &= rows[at].load.is_some();
         start = at + 1;
     }
-    for (row, src) in rows[start..].iter_mut().zip(&fixed[start..]) {
-        write(src, row);
-        reported &= row.load.is_some();
-    }
+    write_range(&mut rows[start..], &fixed[start..], &mut reported);
     reported
 }
 
@@ -5027,6 +5032,8 @@ fn run_drawn_written<const AGAIN: bool, const IMPLICIT_HEALTHY: bool>(
     let drew = if let Some(left) = left {
         draw = Draw::new(left.state);
         left.drew
+    } else if hard && engine.takes_turns[at] {
+        false
     } else {
         let (written, kept) = (&mut buf.before_soft, &mut buf.kept);
         let picker = &*profile.picker;
@@ -5083,6 +5090,12 @@ fn run_drawn_written<const AGAIN: bool, const IMPLICIT_HEALTHY: bool>(
                 let mut ask = move |fixed: &Candidate| {
                     let pos = fixed.position;
                     if hard && !cx.admits_place(pos, fixed.engine) {
+                        if !marked {
+                            marked = true;
+                            if last_kept != u32::MAX {
+                                written_ref.push(last_kept);
+                            }
+                        }
                         return false;
                     }
                     let Some(row) = rows_ref.get_mut(pos as usize) else {
@@ -5208,16 +5221,22 @@ fn run_drawn_written<const AGAIN: bool, const IMPLICIT_HEALTHY: bool>(
     #[cfg(test)]
     DRAWN_FALLBACK_SCANS.with(|scans| scans.set(scans.get() + 1));
     on_fallback();
+    let skip_cx = (hard && !engine.reads_for(facts.model, facts.phase).1).then_some(cx);
     let reported = if buf.before_soft.is_empty() && buf.kept.is_empty() {
         let mut reported = true;
         for (row, fixed) in rows.iter_mut().zip(fixed) {
+            if skip_cx.is_some_and(|cx| !cx.admits_place(fixed.position, fixed.engine)) {
+                row.position = fixed.position;
+                row.engine = fixed.engine;
+                continue;
+            }
             write(fixed, row);
             reported &= row.load.is_some();
         }
         reported
     } else {
         mark_kept_rows(&mut buf.before_soft, &buf.kept);
-        let reported = write_unmarked(&mut buf.before_soft, fixed, rows, write);
+        let reported = write_unmarked(&mut buf.before_soft, fixed, rows, write, skip_cx);
         buf.before_soft.clear();
         reported
     };

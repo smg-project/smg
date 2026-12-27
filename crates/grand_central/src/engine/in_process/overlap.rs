@@ -43,8 +43,8 @@ use crate::{
             state_holders_slow, state_miss_or_slow, state_tree_slow, NamedDepth, TableMeta,
         },
         view::{
-            blocks_within, units_within, AffinityFacts, AffinityHolder, AffinityRows, Cap,
-            HashKind, Phase, RequestFacts, Session, TreeMatch, WorkerId,
+            blocks_within, units_within, AffinityFacts, AffinityHolder, AffinityRows, Candidate,
+            Cap, HardExclusions, HashKind, Phase, RequestFacts, Session, TreeMatch, WorkerId,
         },
         warm_up::WarmUpState,
     },
@@ -5775,14 +5775,24 @@ pub(super) fn state(decision: &mut Decision, feed: Feed<'_>, facts: &RequestFact
     }
 }
 
-pub(super) fn deepest(feed: Feed<'_>, places: Option<&[u32]>, request_blocks: u32) -> Overlap {
+pub(super) fn deepest(
+    feed: Feed<'_>,
+    places: Option<&[u32]>,
+    excluded: Option<(&HardExclusions<'_>, &[Candidate])>,
+    request_blocks: u32,
+) -> Overlap {
     let depth = |entry: &AffinityFacts| entry.overlap_blocks.max(entry.predicted_blocks);
+    let admitted = |place: u32| {
+        among(places, place)
+            && excluded.is_none_or(|(hard, fixed)| {
+                fixed
+                    .get(place as usize)
+                    .is_some_and(|row| hard.admits(place, row.engine))
+            })
+    };
     let entry = match feed {
         Feed::Named(named) => {
-            let mut held = named
-                .holders
-                .iter()
-                .filter(|holder| among(places, holder.row));
+            let mut held = named.holders.iter().filter(|holder| admitted(holder.row));
             if let Some(tree) = named.tree {
                 return match held.next() {
                     Some(_) => Overlap::in_tree(tree.matched, tree.of, false),
@@ -5792,10 +5802,18 @@ pub(super) fn deepest(feed: Feed<'_>, places: Option<&[u32]>, request_blocks: u3
             held.map(|holder| holder.facts()).max_by_key(depth)
         }
         Feed::Column(column) => match places {
-            Some(places) => {
-                let at = |&place: &u32| column.get(place as usize).copied();
-                places.iter().filter_map(at).max_by_key(depth)
-            }
+            Some(places) => places
+                .iter()
+                .copied()
+                .filter(|&place| admitted(place))
+                .filter_map(|place| column.get(place as usize).copied())
+                .max_by_key(depth),
+            None if excluded.is_some() => column
+                .iter()
+                .enumerate()
+                .filter(|&(at, _)| admitted(at as u32))
+                .map(|(_, &entry)| entry)
+                .max_by_key(depth),
             None => column.iter().copied().max_by_key(depth),
         },
     };

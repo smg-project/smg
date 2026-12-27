@@ -279,14 +279,15 @@ impl PoolRecords {
         cx: &Constraints<'_>,
         buffers: &mut Buffers,
     ) -> Decision {
-        let (rows, pool_facts, scratch) = if cx.has_hard_exclusions() && !engine.opens_any_scope() {
-            buffers.write_admitted(self, workers, live, cx)
-        } else {
-            match cx.places {
-                Some(places) => buffers.write_held(self, workers, live, places),
-                None => buffers.write_whole(self, workers, live),
-            }
-        };
+        let (rows, pool_facts, scratch) =
+            if cx.has_hard_exclusions() && !engine.reads_for(facts.model, facts.phase).1 {
+                buffers.write_admitted(self, workers, live, cx)
+            } else {
+                match cx.places {
+                    Some(places) => buffers.write_held(self, workers, live, places),
+                    None => buffers.write_whole(self, workers, live),
+                }
+            };
         self.pass::<ASKED>(engine, facts, &pool_facts, rows, cx, scratch)
     }
 
@@ -462,21 +463,25 @@ fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
         } else {
             engine.drawn_for(facts, &unsaid, pool.len())
         };
+        let can_draw = |drawn: Drawn| {
+            cx.places.is_none() && !(cx.has_hard_exclusions() && engine.drawn_takes_turns(drawn))
+        };
         if AGAIN
-            && !(cx.places.is_none() && drawn.is_some_and(|drawn| !drawn.claims()))
+            && !drawn.is_some_and(|drawn| !drawn.claims() && can_draw(drawn))
             && facts.named.is_some_and(|named| named.asks_again())
         {
             scratch.forget_draw();
             return Decision::again();
         }
         if let Some(drawn) = drawn.filter(|drawn| !drawn.claims()) {
-            // A request held to places is asked no draw; hard exclusions are enforced per probe.
-            if cx.places.is_none() {
+            // Skip drawing for stated places or hard-excluded turn-taking pickers so the shared
+            // pool cursor stays untouched; other hard exclusions filter per probe.
+            if can_draw(drawn) {
                 return pool.draw::<AGAIN>(
                     engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,
                 );
             }
-            if engine.folds(drawn) {
+            if cx.places.is_some() && engine.folds(drawn) {
                 return pool.held::<ASKED>(engine, workers, live, facts, cx, buffers);
             }
         } else if !cx.is_restricted() {
@@ -488,11 +493,12 @@ fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
                 return decision;
             }
         }
-        let (rows, pool_facts, scratch) = if cx.has_hard_exclusions() && !engine.opens_any_scope() {
-            buffers.write_admitted(pool, workers, live, cx)
-        } else {
-            buffers.write_whole(pool, workers, live)
-        };
+        let (rows, pool_facts, scratch) =
+            if cx.has_hard_exclusions() && !engine.reads_for(facts.model, facts.phase).1 {
+                buffers.write_admitted(pool, workers, live, cx)
+            } else {
+                buffers.write_whole(pool, workers, live)
+            };
         pool.pass::<ASKED>(engine, facts, &pool_facts, rows, cx, scratch)
     };
     with_buffers(decide)
@@ -552,7 +558,9 @@ fn by_canary_as<const VETOED: bool>(
                     facts
                 };
                 if !drawn.claims() {
-                    if cx.places.is_none() {
+                    if cx.places.is_none()
+                        && !(cx.has_hard_exclusions() && engine.drawn_takes_turns(drawn))
+                    {
                         let (rows, written, mark, scratch) = buffers.stamped(pool.len());
                         let singly = Singly::new(pool, workers, live);
                         let singly_ref = &singly;
@@ -603,11 +611,12 @@ fn by_canary_as<const VETOED: bool>(
                 }
             }
         }
-        let (rows, pool_facts, scratch) = if cx.has_hard_exclusions() && !engine.opens_any_scope() {
-            buffers.write_admitted(pool, workers, live, cx)
-        } else {
-            buffers.write_whole(pool, workers, live)
-        };
+        let (rows, pool_facts, scratch) =
+            if cx.has_hard_exclusions() && !engine.reads_for(facts.model, facts.phase).1 {
+                buffers.write_admitted(pool, workers, live, cx)
+            } else {
+                buffers.write_whole(pool, workers, live)
+            };
         if engine.turns_a_set() {
             pool.say_whole(rows, scratch);
         }

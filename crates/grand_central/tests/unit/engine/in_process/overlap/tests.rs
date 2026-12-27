@@ -1431,6 +1431,76 @@ fn selection_class_records_tree_and_event_branches_and_outcomes() {
     assert_eq!(class_of(&rr), None);
 }
 
+#[test]
+fn deepest_ignores_hard_excluded_holders_in_named_and_column_feeds() {
+    let fixed = [
+        Candidate {
+            position: 0,
+            engine: 10,
+            ..Candidate::default()
+        },
+        Candidate {
+            position: 1,
+            engine: 20,
+            ..Candidate::default()
+        },
+    ];
+    let holders = [
+        AffinityHolder {
+            row: 0,
+            overlap_blocks: 256,
+            predicted_blocks: 0,
+        },
+        AffinityHolder {
+            row: 1,
+            overlap_blocks: 64,
+            predicted_blocks: 0,
+        },
+    ];
+    let column = [
+        AffinityFacts {
+            overlap_blocks: 256,
+            ..AffinityFacts::default()
+        },
+        AffinityFacts {
+            overlap_blocks: 64,
+            ..AffinityFacts::default()
+        },
+    ];
+    let tree_holders = [AffinityHolder {
+        row: 0,
+        overlap_blocks: 256,
+        predicted_blocks: 0,
+    }];
+    let named = Feed::Named(AffinityRows {
+        holders: &holders,
+        ..AffinityRows::default()
+    });
+    let tree = Feed::Named(AffinityRows {
+        holders: &tree_holders,
+        tree: Some(TreeMatch::new(4_096, 8_192)),
+        ..AffinityRows::default()
+    });
+    let col = Feed::Column(&column);
+    for hard in [
+        HardExclusions {
+            places: &[0],
+            engines: &[],
+        },
+        HardExclusions {
+            places: &[],
+            engines: &[10],
+        },
+    ] {
+        let excl = Some((&hard, fixed.as_slice()));
+        for places in [None, Some([0, 1].as_slice())] {
+            assert_eq!(deepest(named, places, excl, 512).blocks, 64);
+            assert_eq!(deepest(col, places, excl, 512).blocks, 64);
+            assert_eq!(deepest(tree, places, excl, 512), Overlap::NONE);
+        }
+    }
+}
+
 impl Affinity {
     #[cfg(feature = "controller")]
     pub(crate) fn flushed_models_len(&self) -> usize {
