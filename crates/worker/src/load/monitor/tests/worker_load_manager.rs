@@ -1,6 +1,3 @@
-//! The data-parallel load manager: cached rank loads per worker, the lowest-loaded rank selected
-//! and incremented, nothing for a worker it has not seen.
-
 use super::super::*;
 use crate::{identity::basic::WorkerType, test_support::BasicWorkerBuilder};
 
@@ -75,10 +72,6 @@ fn test_select_and_increment_lowest_dp_load_none_worker() {
     assert_eq!(result, None);
 }
 
-/// The update line names each worker's address masked. The map is keyed by
-/// the address as registered, which may hold a credential in its userinfo or
-/// a token in its query; the loads are cached under the addresses as they
-/// are.
 #[test]
 #[tracing_test::traced_test]
 fn the_update_line_names_each_address_masked() {
@@ -129,10 +122,6 @@ fn the_update_line_names_each_address_masked() {
     );
 }
 
-/// The loads a poll laid are its worker's. A poll can end behind its
-/// worker's eviction and lay them where the next worker registered at the
-/// URL takes requests: that worker counts on a runtime of its own and is
-/// given no rank by them.
 #[test]
 fn loads_laid_for_a_worker_give_no_rank_to_one_registered_anew_at_its_url() {
     let manager = WorkerLoadManager::new();
@@ -151,9 +140,6 @@ fn loads_laid_for_a_worker_give_no_rank_to_one_registered_anew_at_its_url() {
     );
 }
 
-/// A same-URL `replace()` hands the worker that comes the runtime of the
-/// handle that leaves: it reads the loads the handle's poll laid, as it
-/// did, until a poll of its own lays the next.
 #[test]
 fn loads_laid_for_a_worker_are_read_by_the_worker_that_replaces_it() {
     let manager = WorkerLoadManager::new();

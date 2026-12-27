@@ -1,0 +1,55 @@
+shows: A streamed chat with include_usage delivers ordered SSE frames, a usage frame and [DONE] with no error, and settles its token rate-limit estimate to the worker's reported usage.
+
+not_under:
+  - file: not-under-no-limit.yaml
+    why: Without the input-token rate limit `over` answers 200 instead of 429.
+
+workers:
+  - name: a
+    args: [--engine, realistic]
+
+script:
+  - mark: start
+  # 600 words: gateway estimates 780 tokens (1.3 a word) at admission, then trues up to 600 from the usage frame.
+  - send:
+      as: with-usage
+      body: &prompt { model: mock-model, max_tokens: 4, stream: true, stream_options: { include_usage: true }, messages: [{ role: user, content: "hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello hello" }] }
+  - send:
+      as: over
+      body: *prompt
+
+expect:
+  - answers:
+      of: with-usage
+      status: 200
+      worker: { a: 1 }
+      attempts: 1
+      headers:
+        content-type: "text/event-stream"
+      stream:
+        events: { min: 5 }
+        usage: true
+        done: true
+        error: false
+  # 400 of 1000 remain after settlement; `over` asks for 780, short by 380 (~23 s refill).
+  - answers:
+      of: over
+      status: 429
+      code: policy_rate_limit_exceeded
+      attempts: 0
+      headers:
+        retry-after: { min: 23, max: 24, less_seconds_since: start }
+  - answers:
+      of: over
+      status: 429
+      headers:
+        retry-after: { min: 1 }
+  - received: { a: 1 }
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: input, result: passed }
+      is: 1
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: input, result: refused, amount: input_tokens }
+      is: 1

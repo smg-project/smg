@@ -18,6 +18,7 @@ use crate::{
             PairTable, Picker, Plan, Profile, Scorer, Scratch, TieBand, WeightedScorer, DRAW_FROM,
             PARTNERED, WRITTEN_ROWS,
         },
+        masks::take_cursor_steps,
         sticky_sessions::{SessionRule, SessionVerdict},
         view::{
             AffinityFacts, AffinityHolder, AffinityRows, Candidate, Constraints, Engines, Health,
@@ -73,7 +74,6 @@ bindings:
     .expect("a binding with capacity filters")
 }
 
-/// A ready worker over its thresholds, holding `in_flight` requests.
 fn over(position: u32, in_flight: u32) -> Candidate {
     Candidate {
         position,
@@ -89,8 +89,6 @@ fn over(position: u32, in_flight: u32) -> Candidate {
     }
 }
 
-/// The engine of one preset; `shed` writes the binding's
-/// `overload.shed_when_all_vetoed`.
 fn engine_of(preset: &str, shed: bool) -> Engine {
     let mut spec = PolicySpec::preset(preset).expect("the preset's form");
     if shed {
@@ -105,8 +103,6 @@ fn engine_of(preset: &str, shed: bool) -> Engine {
     spec.validate().expect("the preset builds")
 }
 
-/// The round robin preset scored by the requests in flight and picked by
-/// `best`: a pool over on every worker goes to the fewest of them.
 fn by_load(shed: bool) -> Engine {
     let mut spec = PolicySpec::preset("round_robin").expect("the preset's form");
     for profile in spec.profiles.values_mut() {
@@ -125,9 +121,6 @@ fn by_load(shed: bool) -> Engine {
     spec.validate().expect("the document builds")
 }
 
-/// The round robin preset with its one profile's hard filters replaced,
-/// scored by the requests in flight and picked by `best`, so a pool over
-/// on every worker goes to the fewest of them.
 fn engine_filtering(filters: &[&str], shed: bool) -> Engine {
     let mut spec = PolicySpec::preset("round_robin").expect("the preset's form");
     for profile in spec.profiles.values_mut() {
@@ -147,8 +140,6 @@ fn engine_filtering(filters: &[&str], shed: bool) -> Engine {
     spec.validate().expect("the document builds")
 }
 
-/// A request of the cases' host, which writes a key's counts into its
-/// rows.
 fn facts(seed: u64) -> RequestFacts<'static> {
     RequestFacts {
         model: "m",
@@ -168,7 +159,6 @@ fn decide(engine: &Engine, facts: &RequestFacts<'_>, pool: &[Candidate]) -> Deci
     )
 }
 
-/// Refuses every row and counts the rows it was asked about.
 #[derive(Debug)]
 struct Refuses(Arc<AtomicUsize>);
 impl Filter for Refuses {
@@ -181,13 +171,11 @@ impl Filter for Refuses {
     }
 }
 
-/// The positions a pick names, best first.
 fn order(decision: &Decision) -> Vec<u32> {
     let pick = decision.pick().expect("a pick");
     pick.targets.iter().map(|t| t.position).collect()
 }
 
-/// The reason and the stage of a shed.
 fn shed_of(decision: &Decision) -> (ShedReason, &'static str) {
     match decision {
         Decision::Shed(shed) => (shed.reason, shed.emptied_by),
@@ -195,7 +183,6 @@ fn shed_of(decision: &Decision) -> (ShedReason, &'static str) {
     }
 }
 
-/// [`shed_of`], and the side of a pair the shed names.
 fn sided(decision: &Decision) -> ((ShedReason, &'static str), Option<PairSide>) {
     match decision {
         Decision::Shed(shed) => ((shed.reason, shed.emptied_by), shed.side),
@@ -203,11 +190,6 @@ fn sided(decision: &Decision) -> ((ShedReason, &'static str), Option<PairSide>) 
     }
 }
 
-/// The pair plan's shed over `prefills` and one free decode. The prefill
-/// side is filtered by `veto` and then by a filter that refuses every
-/// row, under the host's mask over the prefills and the rows of it the
-/// host holds (`masks`). With the shed, the count of the prefills that
-/// filter was asked about.
 fn pairs_side_shed(
     veto: Box<dyn Filter>,
     prefills: [Candidate; 2],
@@ -267,32 +249,18 @@ fn pairs_side_shed(
     (shed_of(&decision), asked.load(Ordering::Relaxed))
 }
 
-/// A pair's engine built by hand: each side filters by the health stage
-/// and the overload veto and takes the best of equals, so a side the
-/// rule steers is the only one whose pick the requests in flight
-/// decide. `shed` makes its binding shed a pool the veto empties. Each
-/// side's shadow is a twin of its profile.
 fn pair_engine(shed: bool) -> Engine {
     pair_engine_of(shed, [vetoes(), vetoes()])
 }
 
-/// The health stage and the overload veto: a side's filters.
 fn vetoes() -> Vec<Box<dyn Filter>> {
     vec![Box::new(Healthy), Box::new(NotOverloaded)]
 }
 
-/// [`pair_engine`] with its live sides' filters given: the prefill
-/// side's, then the decode side's.
 fn pair_engine_of(shed: bool, [prefill, decode]: [Vec<Box<dyn Filter>>; 2]) -> Engine {
     pair_engine_holding(shed, [prefill, decode], [None, None])
 }
 
-/// A scorer that stands in for a stage that prefers the worker that
-/// holds a session's prefix: the row at `holder` scores highest. Two
-/// words of the stage are apart here. `reads` says whether it declares
-/// that it reads affinity ([`Needs::affinity`]), and `weighs` whether
-/// it says that it weighs load against affinity by a gate of its own
-/// ([`Scorer::balances_load_against_affinity`]).
 #[derive(Clone, Copy, Debug)]
 struct Holds {
     holder: u32,
@@ -333,9 +301,6 @@ impl Scorer for Holds {
     }
 }
 
-/// [`pair_engine_of`] with a scorer on the prefill side: the live
-/// prefill profile's, then its shadow's. `None` leaves that profile
-/// with no scorer.
 fn pair_engine_holding(
     shed: bool,
     [prefill, decode]: [Vec<Box<dyn Filter>>; 2],
@@ -344,8 +309,6 @@ fn pair_engine_holding(
     pair_engine_shadowed(shed, [prefill, decode, vetoes()], holds)
 }
 
-/// [`pair_engine_holding`] with the prefill shadow's own filters: the
-/// live prefill side's, the decode side's, then that shadow's.
 fn pair_engine_shadowed(
     shed: bool,
     [prefill, decode, twin]: [Vec<Box<dyn Filter>>; 3],
@@ -354,7 +317,6 @@ fn pair_engine_shadowed(
     let side = |name: &str, filters, holds: Option<Holds>| Profile {
         name: name.into(),
         filters,
-        // With no stand-in, the fewest requests in flight.
         scorers: vec![WeightedScorer {
             scorer: holds.map_or_else(
                 || Box::new(LeastRequests) as Box<dyn Scorer>,
@@ -389,13 +351,11 @@ fn pair_engine_shadowed(
     engine
 }
 
-/// `worker` in the pair class `class`: classes pair by their number.
 fn classed(mut worker: Candidate, class: u32) -> Candidate {
     worker.pair_class = class;
     worker
 }
 
-/// The pair `engine` decides over `prefills` and `decodes`.
 fn decide_pair(engine: &Engine, prefills: &[Candidate], decodes: &[Candidate]) -> Decision {
     let pools = PairPools {
         prefills,
@@ -412,7 +372,6 @@ fn decide_pair(engine: &Engine, prefills: &[Candidate], decodes: &[Candidate]) -
     )
 }
 
-/// The pair a pick names first: its prefill's position, then its decode's.
 fn pair_of(decision: &Decision) -> (u32, u32) {
     let pick = decision.pick().expect("a pick");
     let first = pick.targets.first().expect("a target");
@@ -420,11 +379,6 @@ fn pair_of(decision: &Decision) -> (u32, u32) {
     (first.position, decode)
 }
 
-/// The pools of a fleet some of whose partners go first. Both prefill
-/// classes pair with both decode classes, and prefill class 1 is paired
-/// with decode class 1 first. Prefill class 2 has no first partner. A
-/// gateway hands such classes for the workers of one known runtime
-/// beside workers whose runtime is unknown.
 fn first_pools<'a>(prefills: &'a [Candidate], decodes: &'a [Candidate]) -> PairPools<'a> {
     PairPools {
         prefills,
@@ -435,9 +389,6 @@ fn first_pools<'a>(prefills: &'a [Candidate], decodes: &'a [Candidate]) -> PairP
     }
 }
 
-/// An engine of one profile: `veto` and a filter that refuses every row,
-/// the veto listed first when `veto_first`. With it, the count of the
-/// rows the refusing filter was asked about.
 fn counted(veto: Box<dyn Filter>, veto_first: bool) -> (Engine, Arc<AtomicUsize>) {
     counted_among(|refuses| {
         if veto_first {
@@ -448,9 +399,6 @@ fn counted(veto: Box<dyn Filter>, veto_first: bool) -> (Engine, Arc<AtomicUsize>
     })
 }
 
-/// An engine of one profile under the filters `listed` gives, among
-/// them a filter that refuses every row. With it, the count of the rows
-/// that filter was asked about.
 fn counted_among(
     listed: impl FnOnce(Box<dyn Filter>) -> Vec<Box<dyn Filter>>,
 ) -> (Engine, Arc<AtomicUsize>) {
@@ -478,7 +426,6 @@ fn counted_among(
     (engine, asked)
 }
 
-/// A ready worker under its thresholds, holding `in_flight` requests.
 fn free(position: u32, in_flight: u32) -> Candidate {
     let mut worker = over(position, in_flight);
     worker.health.overloaded = false;
@@ -492,9 +439,6 @@ fn keyed(key: &'static str) -> RequestFacts<'static> {
     }
 }
 
-/// The ring's order for the request's key over `pool`, found by probes
-/// and never written as places: the pick with every worker ready and
-/// under its thresholds, then with the members found so far not ready.
 fn ring_order(engine: &Engine, facts: &RequestFacts<'_>, pool: &[Candidate]) -> Vec<u32> {
     let mut probe = pool.to_vec();
     for worker in &mut probe {
@@ -509,21 +453,14 @@ fn ring_order(engine: &Engine, facts: &RequestFacts<'_>, pool: &[Candidate]) -> 
     walk
 }
 
-/// The ring's profile under the manual preset's sessions rule, with the
-/// header that rule reads admitted by the view. No gateway composes the
-/// two: the composition is this engine's own.
 fn ring_under_a_rule(assignment: Assignment) -> Engine {
     ring_under(assignment, None, None)
 }
 
-/// The same composition under a rule that delegates, with the rule's
-/// in-flight cap set: the manual preset's own rule has none.
 fn ring_under_a_cap(cap: u16) -> Engine {
     ring_under(Assignment::Delegate, Some(cap), None)
 }
 
-/// The same composition under a rule that delegates and keeps an idle
-/// key for `ttl_s` seconds: `u32::MAX` is for ever.
 fn ring_under_a_ttl(ttl_s: u32) -> Engine {
     ring_under(Assignment::Delegate, None, Some(ttl_s))
 }
@@ -546,8 +483,6 @@ fn ring_under(assignment: Assignment, cap: Option<u16>, ttl_s: Option<u32>) -> E
     spec.validate().expect("the document builds")
 }
 
-/// The worker a request keyed `k1` is sent to, dispatched there so its
-/// pin is written.
 fn dispatched(engine: &Engine, pool: &[Candidate], now: u64) -> u32 {
     let request = RequestFacts {
         session_key: Identity::plain("k1"),
@@ -567,7 +502,6 @@ fn dispatched(engine: &Engine, pool: &[Candidate], now: u64) -> u32 {
     target.position
 }
 
-/// Counts a scope's opens and closes.
 #[derive(Debug, Default)]
 struct Scope {
     opened: AtomicUsize,
@@ -583,18 +517,12 @@ impl DecisionScope for Scope {
     }
 }
 
-/// A concurrent decision, staged: the engine it runs on and the pool it
-/// sees.
 #[derive(Debug, Default)]
 struct Gap {
     engine: OnceLock<Weak<Engine>>,
     staged: Mutex<Vec<Candidate>>,
 }
 
-/// Keeps every row. The first time it is asked under the lifted veto it
-/// runs the request once more, on the same engine and over the staged
-/// pool: another decision's whole run, in the gap between a decision's
-/// read of the pins and its own claim.
 #[derive(Debug)]
 struct InTheGap(Arc<Gap>);
 
@@ -622,9 +550,6 @@ impl Filter for InTheGap {
     }
 }
 
-/// The ring's profile built by hand with `last` behind the health stage
-/// and the overload veto, marked as the validator marks the ring's
-/// profile, under `rule`.
 fn ring_behind(last: Box<dyn Filter>, rule: Option<SessionRule>) -> Engine {
     let mut engine = Engine::new(
         vec![Profile {
@@ -652,7 +577,6 @@ fn ring_behind(last: Box<dyn Filter>, rule: Option<SessionRule>) -> Engine {
     engine
 }
 
-/// [`ring_behind`] with [`InTheGap`] as that filter.
 fn ring_with_a_gap(rule: Option<SessionRule>) -> (Arc<Engine>, Arc<Gap>) {
     let gap = Arc::new(Gap::default());
     let engine = Arc::new(ring_behind(Box::new(InTheGap(Arc::clone(&gap))), rule));
@@ -662,13 +586,6 @@ fn ring_with_a_gap(rule: Option<SessionRule>) -> (Arc<Engine>, Arc<Gap>) {
     (engine, gap)
 }
 
-/// The claim's lead reads the survivors the placement ran over. Another
-/// decision of the key, which sees the key's worker down, claims the
-/// ring's next worker between this decision's read of the pins and its
-/// own claim. This decision sees that worker over its thresholds: the
-/// lifted pass keeps it, and the decision follows the claim onto it.
-/// Read over the workers the standing veto kept, the lead would not
-/// find the claimed worker, and the two decisions would part.
 #[test]
 fn a_claim_made_in_the_gap_is_followed_onto_a_worker_the_lift_keeps() {
     let rule = SessionRule {
@@ -701,10 +618,6 @@ fn a_claim_made_in_the_gap_is_followed_onto_a_worker_the_lift_keeps() {
     );
 }
 
-/// A followed claim leads no worker that carries the cap's requests of
-/// the key either. This decision's own placement, the ring's first
-/// worker, carries them: it leaves the targets behind the claimed
-/// worker, where a dispatch would write it among the key's pins.
 #[test]
 fn a_followed_claim_names_no_alternate_at_the_rules_cap() {
     let rule = SessionRule {
@@ -720,8 +633,6 @@ fn a_followed_claim_names_no_alternate_at_the_rules_cap() {
     let mut pool = [free(0, 4), free(1, 4), free(2, 4), free(3, 4)];
     let ring = ring_order(&ringed, &keyed("k1"), &pool);
     let (engine, gap) = ring_with_a_gap(Some(rule));
-    // The other decision sees the ring's first worker down and claims
-    // the ring's second.
     let mut theirs = pool.to_vec();
     theirs[ring[0] as usize].health.healthy = false;
     *gap.staged.lock().expect("the staged pool") = theirs;
@@ -740,14 +651,6 @@ fn a_followed_claim_names_no_alternate_at_the_rules_cap() {
     );
 }
 
-/// A claim made in the gap beside a pin that stands is followed too,
-/// and the pin stays. The key's pin is the ring's third worker, over
-/// its thresholds in both views: each decision's lifted pass keeps it.
-/// Another decision of the key, which sees the ring's first worker
-/// down, claims the ring's next worker between this decision's read of
-/// the pins and its own claim. This decision's claim sees the newcomer
-/// beside the pin it read and follows the other's worker, under either
-/// recovery. A second claim there would drop the pin.
 #[test]
 fn a_claim_made_in_the_gap_beside_a_standing_pin_is_followed() {
     for recovery in [Recovery::Original, Recovery::Latest] {
@@ -765,8 +668,6 @@ fn a_claim_made_in_the_gap_beside_a_standing_pin_is_followed() {
         let mut pool = [free(0, 4), free(1, 4), free(2, 4), free(3, 4)];
         let ring = ring_order(&ringed, &keyed("k1"), &pool);
         let request = keyed("k1");
-        // The key's pin is the ring's third worker, over its thresholds
-        // in both views: each decision's lifted pass keeps it.
         let pinned = ring[2] as usize;
         let table = engine.sessions();
         table.lookup(request.session(), request.now_micros, &rule);
@@ -800,10 +701,6 @@ fn a_claim_made_in_the_gap_beside_a_standing_pin_is_followed() {
     }
 }
 
-/// The ring's scorer. The first time it is asked it runs the request
-/// once more, on the same engine and over the staged pool: another
-/// decision's whole run between a decision's read of the pins and its
-/// own claim, under a profile that lifts no veto.
 #[derive(Debug)]
 struct ScoresInTheGap(Arc<Gap>, ConsistentHash);
 
@@ -838,9 +735,6 @@ impl Scorer for ScoresInTheGap {
     }
 }
 
-/// The ring's stages built by hand under `rule`, with [`ScoresInTheGap`]
-/// as the scorer and no mark of the validator's: a keyed request of
-/// this profile meets the veto as it stands.
 fn plain_ring_with_a_gap(rule: SessionRule) -> (Arc<Engine>, Arc<Gap>) {
     let gap = Arc::new(Gap::default());
     let engine = Arc::new(Engine::new(
@@ -871,10 +765,6 @@ fn plain_ring_with_a_gap(rule: SessionRule) -> (Arc<Engine>, Arc<Gap>) {
     (engine, gap)
 }
 
-/// One decision of the key `k1` with another's in its gap, the pair on
-/// an engine of its own: the other sees the ring's first worker down
-/// and claims the ring's second. `shape` sets this decision's view of
-/// four free workers. The lead, the verdict and the trace's lift.
 fn followed(
     (engine, gap): (Arc<Engine>, Arc<Gap>),
     ring: &[u32],
@@ -894,16 +784,6 @@ fn followed(
     (order(&decision)[0], verdict, decision.trace().lifted)
 }
 
-/// Another request's claim is a pin of the key: the rule's in-flight
-/// cap holds for it as for the pin read first, whether the decision
-/// placed the key on that worker or follows the claim onto it. Under
-/// the cap the decision follows the claim onto a worker over its
-/// thresholds.
-/// Where that worker carries the cap's requests of the key, the request
-/// is put to the ring again by the veto as it stands. A survivor under
-/// the cap takes the key. A survivor at the cap takes the request and
-/// no pin moves, though the lifted pass would keep a worker under the
-/// cap. Placed on the claimed worker again, the key stays on the claim.
 #[test]
 fn a_followed_claim_at_the_rules_cap_hands_the_key_on() {
     let rule = SessionRule {
@@ -919,8 +799,6 @@ fn a_followed_claim_at_the_rules_cap_hands_the_key_on() {
     let pool = [free(0, 4), free(1, 4), free(2, 4), free(3, 4)];
     let ring = ring_order(&ringed, &keyed("k1"), &pool);
     let (claimed, last) = (ring[1] as usize, ring[3] as usize);
-    // This decision sees the claimed worker over its thresholds, with
-    // `held` requests of the key: the lifted pass alone keeps it.
     let at = |held: u16| {
         move |pool: &mut [Candidate]| {
             pool[claimed].health.overloaded = true;
@@ -933,8 +811,6 @@ fn a_followed_claim_at_the_rules_cap_hands_the_key_on() {
     assert_eq!(under, (ring[1], pinned, LiftedVeto::None), "under the cap");
     let on = followed(ring_with_a_gap(Some(rule)), &ring, at(2));
     assert_eq!(on, (ring[0], handed, LiftedVeto::None), "at the cap");
-    // Every worker the standing veto keeps carries the cap as well.
-    // The ring's last, over its thresholds, is under it.
     let lifted = followed(ring_with_a_gap(Some(rule)), &ring, |pool| {
         for candidate in pool.iter_mut() {
             candidate.session_in_flight = 2;
@@ -959,8 +835,6 @@ fn a_followed_claim_at_the_rules_cap_hands_the_key_on() {
         (ring[0], none, LiftedVeto::None),
         "no worker under it"
     );
-    // This decision sees the ring's first worker down as the other
-    // does: its own placement is the claimed worker.
     let same = followed(ring_with_a_gap(Some(rule)), &ring, |pool| {
         pool[ring[0] as usize].health.healthy = false;
         pool[claimed].session_in_flight = 2;
@@ -972,12 +846,6 @@ fn a_followed_claim_at_the_rules_cap_hands_the_key_on() {
     );
 }
 
-/// The plain form follows a claim made in its gap under the same cap.
-/// The followed worker is among the survivors the standing veto kept.
-/// At the cap the ring places the request again. A survivor under the
-/// cap takes the key. One at the cap takes the request and no pin
-/// moves, though a worker over its thresholds is under the cap: this
-/// form lifts no veto.
 #[test]
 fn a_followed_claim_at_the_cap_hands_the_key_on_under_the_standing_veto() {
     let rule = SessionRule {
@@ -1013,7 +881,6 @@ fn a_followed_claim_at_the_cap_hands_the_key_on_under_the_standing_veto() {
         (ring[0], none, LiftedVeto::None),
         "no survivor under it"
     );
-    // The ring's last is under the cap and over its thresholds.
     let refused = followed(plain_ring_with_a_gap(rule), &ring, |pool| {
         for candidate in pool.iter_mut() {
             candidate.session_in_flight = 2;
@@ -1026,8 +893,6 @@ fn a_followed_claim_at_the_cap_hands_the_key_on_under_the_standing_veto() {
         (ring[0], none, LiftedVeto::None),
         "no veto is lifted"
     );
-    // This decision sees the ring's first worker down as the other
-    // does: its own placement is the claimed worker.
     let same = followed(plain_ring_with_a_gap(rule), &ring, |pool| {
         pool[ring[0] as usize].health.healthy = false;
         pool[claimed].session_in_flight = 2;
@@ -1039,10 +904,6 @@ fn a_followed_claim_at_the_cap_hands_the_key_on_under_the_standing_veto() {
     );
 }
 
-/// A key handed on from another request's claim at the rule's cap moves
-/// its pin where it is decided, in either form, as a respill from a pin
-/// read first does: the worker taken leads the key's pins ahead of its
-/// dispatch, and the claimed worker stands behind it.
 #[test]
 fn a_key_handed_on_from_a_followed_claim_fronts_its_worker_where_it_is_decided() {
     let rule = SessionRule {
@@ -1063,9 +924,6 @@ fn a_key_handed_on_from_a_followed_claim_fronts_its_worker_where_it_is_decided()
         ("plain", plain_ring_with_a_gap(rule)),
     ];
     for (form, (engine, gap)) in forms {
-        // The other decision sees the ring's first worker down and
-        // claims the ring's second. This one sees the claimed worker
-        // with the cap's two requests of the key.
         let mut pool = [free(0, 4), free(1, 4), free(2, 4), free(3, 4)];
         let mut theirs = pool.to_vec();
         theirs[taken].health.healthy = false;
@@ -1088,16 +946,12 @@ fn a_key_handed_on_from_a_followed_claim_fronts_its_worker_where_it_is_decided()
     }
 }
 
-/// What a filter that turns was asked, and whether it turned.
 #[derive(Debug, Default)]
 struct Turn {
     asked: AtomicUsize,
     turned: AtomicBool,
 }
 
-/// A filter whose answer turns within a decision. It keeps every row
-/// until it is asked under the lifted veto, and from then on it refuses
-/// every row it is asked about under the veto as it stands.
 #[derive(Debug)]
 struct Turns(Arc<Turn>);
 
@@ -1114,12 +968,6 @@ impl Filter for Turns {
     }
 }
 
-/// The hand-on's pass under the veto as it stands is put to no rule. It
-/// runs where the same pass kept a worker earlier in the decision, so
-/// it ends empty only under a filter whose answer turned since. The
-/// lifted pass's survivors then decide and the trace says the lift, and
-/// the emptied pass is not run again with the veto lifted: the filter
-/// is asked about the rows of the decision's four passes and no more.
 #[test]
 fn a_hand_ons_pass_a_filter_emptied_is_put_to_no_rule() {
     let rule = SessionRule {
@@ -1138,9 +986,6 @@ fn a_hand_ons_pass_a_filter_emptied_is_put_to_no_rule() {
     let ring = ring_order(&ringed, &keyed("k1"), &pool);
     let owner = ring[0] as usize;
     assert_eq!(dispatched(&engine, &pool, 1_000), ring[0], "the pin");
-    // The pin carries the cap's two requests of the key, over its
-    // thresholds: the lifted pass lands on it and puts the request to
-    // the ring again.
     pool[owner].session_in_flight = 2;
     pool[owner].health.overloaded = true;
     turn.turned.store(false, Ordering::Relaxed);
@@ -1150,8 +995,6 @@ fn a_hand_ons_pass_a_filter_emptied_is_put_to_no_rule() {
         ..keyed("k1")
     };
     let decision = decide(&engine, &request, &pool);
-    // The lifted pass's survivors hold the pin, and the ring places the
-    // key on it again.
     assert_eq!(order(&decision)[0], ring[0]);
     let pick = decision.pick().expect("a pick");
     assert_eq!(pick.session_verdict, SessionVerdict::Pinned);
@@ -1161,16 +1004,59 @@ fn a_hand_ons_pass_a_filter_emptied_is_put_to_no_rule() {
     assert_eq!(turn.asked.load(Ordering::Relaxed), 2 * 3 + 2 * 4);
 }
 
-/// A ready worker under its thresholds that the liveness veto doubts.
 fn doubted(position: u32, in_flight: u32) -> Candidate {
     let mut worker = free(position, in_flight);
     worker.health.stalled = true;
     worker
 }
 
-/// A ready worker over its thresholds that the liveness veto doubts.
 fn doubted_over(position: u32, in_flight: u32) -> Candidate {
     let mut worker = over(position, in_flight);
     worker.health.stalled = true;
     worker
+}
+
+#[test]
+fn mask_doubts_single_liftable_veto_among_many_holds_avoids_linear_places_scan() {
+    let n = 4096;
+    let mut candidates: Vec<Candidate> = (0..n as u32).map(|i| free(i, 0)).collect();
+    for c in &mut candidates[511..4095] {
+        c.health.healthy = false;
+    }
+    let places: Vec<u32> = (0..n as u32).collect();
+    let held: Vec<u32> = (0..511).collect();
+    let stalled: Vec<u32> = (0..511).chain(std::iter::once(4095)).collect();
+    let cx = Constraints {
+        places: Some(&places),
+        stalled: &stalled,
+        held: &held,
+        ..Constraints::default()
+    };
+
+    let _ = take_cursor_steps();
+    assert!(super::mask_doubts(&candidates, &cx));
+    let steps = take_cursor_steps();
+    assert!(
+        steps <= 1_100,
+        "mask_doubts must seek places logarithmically for one liftable veto among many holds (took {steps} steps)"
+    );
+
+    let engine = engine_of("least_load", false);
+    let pool_facts = PoolFacts {
+        pool_size: candidates.len() as u32,
+        ..PoolFacts::default()
+    };
+    let mut scratch = Scratch::new();
+    let decision = engine.decide(
+        &RequestFacts::default(),
+        &pool_facts,
+        &candidates,
+        &cx,
+        &mut scratch,
+    );
+    let pick = decision.pick().expect("liftable veto at 4095 steers");
+    assert_eq!(
+        pick.targets.first().expect("a target").id,
+        candidates[4095].id
+    );
 }

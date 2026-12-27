@@ -1,12 +1,3 @@
-//! The `composed` cell takes `--profile` as JSON without spaces, for example
-//! `{"filter":["healthy"],"score":["least-load"],"pick":"best"}`. It defaults
-//! to the `random` preset. A plain request gives stages no key, ring or holder.
-//!
-//! To isolate framework cost, `--keep-all K` adds K host filters that keep
-//! every worker and `--constant K` adds K host scorers that give each worker
-//! one point, up to 16 of each. Both declare that they read each row alone
-//! unless `--plain-stages 1` leaves `row_wise` at the trait default.
-
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     OnceLock,
@@ -20,7 +11,6 @@ use smg_grand_central::{
 
 use super::{preset, Run};
 
-// An explicit zero still names a switch that only this cell accepts.
 static FIRST_SWITCH: OnceLock<&'static str> = OnceLock::new();
 static PROFILE: OnceLock<String> = OnceLock::new();
 static KEEP_ALL: AtomicUsize = AtomicUsize::new(0);
@@ -134,8 +124,6 @@ impl Scorer for Constant {
     }
 }
 
-/// The cell's document: the `random` preset's, its profile the one the run
-/// states, with the stages the run adds behind its own.
 pub(super) fn document() -> PolicySpec {
     let mut document = preset("random");
     let profile = document
@@ -171,7 +159,6 @@ pub(super) fn catalog() -> StageRegistry {
     stages
 }
 
-/// The words the cell adds at the end of its line.
 pub(super) fn words() -> String {
     let written = PROFILE.get().map_or("random", String::as_str);
     format!(

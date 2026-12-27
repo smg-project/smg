@@ -1,9 +1,3 @@
-//! `GET` and `PUT /rate-limits/tenants`: the tenant rate-limit policy as a
-//! control-plane document. The `admin` role reads the revision in force
-//! with its ETag and replaces it against that ETag: a write without one is
-//! asked for it, a write against another revision is refused with the live
-//! one, and a dry run answers what would change and applies nothing.
-
 use std::sync::Arc;
 
 use axum::{
@@ -32,16 +26,12 @@ use crate::{
     },
 };
 
-/// The resource in audit lines: the document's path under the control-plane
-/// root.
 const RESOURCE: &str = "rate-limits/tenants";
 
-/// The revision in force, beside `ETag` on every answer about the document;
-/// the named-origin CORS policy exposes both to browser clients.
 pub(super) const REVISION_HEADER: HeaderName = HeaderName::from_static("x-smg-config-revision");
 
-/// `?dry_run=true` on a write. Any other key is refused by name, so a
-/// misspelt dry run never applies the document it meant to preview.
+/// `?dry_run=true` on a write. Any other key is refused by name, so a misspelt dry run never
+/// applies the document it meant to preview.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WriteQuery {
@@ -49,8 +39,6 @@ struct WriteQuery {
     dry_run: bool,
 }
 
-/// The answer of a write: the revision in force after it and what the
-/// document given means against the one it was checked against.
 #[derive(Serialize)]
 struct WriteAnswer<'a> {
     applied: bool,
@@ -64,7 +52,6 @@ struct WriteAnswer<'a> {
     buckets: Option<PolicyReplacement>,
 }
 
-/// `response` with the `ETag` and revision headers of `revision`.
 fn with_revision(mut response: Response, revision: &Applied<RateLimitYaml>) -> Response {
     let headers = response.headers_mut();
     if let Ok(etag) = HeaderValue::from_str(&revision.etag) {
@@ -74,7 +61,6 @@ fn with_revision(mut response: Response, revision: &Applied<RateLimitYaml>) -> R
     response
 }
 
-/// The tenant rate limiter, or the 409 of a gateway without one.
 fn limiter(state: &AppState) -> Result<&Arc<RateLimitManager>, Response> {
     state.context.rate_limit_manager.as_ref().ok_or_else(|| {
         refusal(
@@ -85,7 +71,6 @@ fn limiter(state: &AppState) -> Result<&Arc<RateLimitManager>, Response> {
     })
 }
 
-/// The 409 of a manager over a backend of its own, which took no document.
 fn no_document() -> Response {
     refusal(
         StatusCode::CONFLICT,
@@ -94,10 +79,6 @@ fn no_document() -> Response {
     )
 }
 
-/// `GET /rate-limits/tenants`: the document in force with its revision,
-/// ETag, application time and principal. The `admin` role alone, by the
-/// gate's admin-only reads (`ADMIN_ONLY_READS`); 409 without a tenant rate
-/// limiter.
 pub(super) async fn get(State(state): State<Arc<AppState>>) -> Response {
     let manager = match limiter(&state) {
         Ok(manager) => manager,
@@ -109,18 +90,9 @@ pub(super) async fn get(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
-/// `PUT /rate-limits/tenants`: a document checked as the start checks its
-/// file and put in force as the next revision, the live buckets keeping
-/// their fill where their limits stand. `If-Match` carries the ETag of the
-/// revision the caller read: 428 without one, 412 against another.
-/// `?dry_run=true` answers what would change and applies nothing. The
-/// `admin` role alone. The revision lives in this gateway's memory: a
-/// restart reads the start's file again, and another gateway holds its
-/// own.
+/// The revision lives in this gateway's memory: a restart reads the start's file again, and another
+/// gateway holds its own.
 pub(super) async fn put(State(state): State<Arc<AppState>>, request: Request) -> Response {
-    // The role is the control-plane gate's: it admits `admin` alone to a
-    // PUT before any handler, and the role matrix test pins this route. The
-    // principal names the writer in the revision.
     let Some(principal) = request.principal().map(|p| p.id.clone()) else {
         return (
             StatusCode::UNAUTHORIZED,
@@ -142,8 +114,8 @@ pub(super) async fn put(State(state): State<Arc<AppState>>, request: Request) ->
             )
         }
     };
-    // `If-Match: *` matches any revision, which is no protection against a
-    // stale write: it counts as absent.
+    // `If-Match: *` matches any revision, so it protects against no stale write: it counts as
+    // absent.
     let expected = match request.headers().get(IF_MATCH).map(HeaderValue::to_str) {
         Some(Ok(value)) if value.trim() != "*" => value.trim().to_string(),
         _ => {
@@ -163,11 +135,8 @@ pub(super) async fn put(State(state): State<Arc<AppState>>, request: Request) ->
         Ok(AdminJson(document)) => document,
         Err(refused) => return refused,
     };
-    // The replacement walks every live bucket in the writer's turn, and a
-    // second writer waits for that turn: both off the runtime's workers. The
-    // applied write is logged by that task, under this request's span: a
-    // client that leaves mid-write drops this handler's future, not the task,
-    // and the line is written whenever the swap is.
+    // The replacement walks every live bucket and a second writer blocks for its turn, so both run
+    // off the runtime's workers; a client that leaves mid-write drops this future, not the task.
     let span = tracing::Span::current();
     let replaced = tokio::task::spawn_blocking(move || {
         span.in_scope(|| replace_logged(&manager, &expected, document, &principal, dry_run))
@@ -224,10 +193,8 @@ pub(super) async fn put(State(state): State<Arc<AppState>>, request: Request) ->
     }
 }
 
-/// `manager.replace_document(..)` with the applied write's log line written
-/// by the same call. The handler awaits this call off the runtime; a client
-/// that leaves meanwhile drops the handler, not the call, so the line is
-/// never lost to a response nobody reads.
+/// `manager.replace_document(..)` with the applied write's log line written by the same call,
+/// so the line is not lost to a client that leaves before the response.
 fn replace_logged(
     manager: &RateLimitManager,
     expected_etag: &str,

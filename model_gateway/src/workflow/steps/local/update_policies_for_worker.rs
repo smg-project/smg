@@ -1,5 +1,3 @@
-//! Step to update policies for updated workers.
-
 use std::collections::HashSet;
 
 use async_trait::async_trait;
@@ -13,14 +11,10 @@ use crate::{
     routers::common::pd_admission,
     workflow::{
         data::{require_app_context, WorkerUpdateWorkflowData},
-        steps::shared::{start_kv_stream, UpdatePoliciesStep},
+        steps::shared::{start_kv_stream, RetireUnstartedStalls, UpdatePoliciesStep},
     },
 };
 
-/// Step to update policies for updated workers.
-///
-/// After workers are updated, this step re-initializes cache-aware policies
-/// for the affected models to reflect any priority or label changes.
 pub struct UpdatePoliciesForWorkerStep;
 
 #[async_trait]
@@ -36,18 +30,20 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdatePoliciesForWorkerStep {
             })?;
 
         if let Some(source) = &context.data.expanded_zmq_source {
+            let mut unstarted = RetireUnstartedStalls(app_context, updated_workers);
             RemoveFromPolicyRegistryStep::forget(app_context, std::slice::from_ref(source), &[])
                 .await;
+            unstarted.1 = &[];
             let hint = source
                 .metadata()
                 .spec
                 .labels
                 .get("policy")
                 .map(String::as_str);
-            UpdatePoliciesStep::register(app_context, updated_workers, hint).await;
+            UpdatePoliciesStep::register(app_context, updated_workers, hint, true).await;
             let connected = app_context.worker_registry.connect_signal_sender();
             for rank in updated_workers {
-                pd_admission::announce_decode_window(rank.as_ref());
+                pd_admission::announce_decode_window(&app_context.worker_registry, rank);
                 let _ = connected.send(
                     WorkerConnected {
                         url: rank.url().to_owned(),
@@ -59,7 +55,6 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdatePoliciesForWorkerStep {
             return Ok(StepResult::Success);
         }
 
-        // Collect affected models
         let affected_models: HashSet<String> = updated_workers
             .iter()
             .map(|w| w.model_id().to_string())
@@ -75,7 +70,6 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdatePoliciesForWorkerStep {
 
             if let Some(policy) = app_context.policy_registry.get_policy(model_id) {
                 if as_cache_aware(policy.as_ref()).is_some() && !workers.is_empty() {
-                    // Re-initialize cache-aware policy with updated workers
                     app_context
                         .policy_registry
                         .init_cache_aware_policy(model_id, &workers);
@@ -88,9 +82,8 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdatePoliciesForWorkerStep {
                 }
             }
 
-            // Only a registration builds a model's policy: an update that
-            // lands after the model's last worker was removed must not leave
-            // the model one for its next registration to inherit.
+            // Only a registration builds a model's policy: an update that lands after the model's
+            // last worker was removed must not leave one behind.
             for worker in workers.iter() {
                 worker.set_completion_sink(app_context.policy_registry.worker_completion_sink());
             }
@@ -102,25 +95,16 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdatePoliciesForWorkerStep {
             .policy_registry
             .init_pd_cache_aware_policies(&prefill_workers, &decode_workers);
 
-        // An update that rebuilt a worker holds a new object under its URL
-        // (a label refresh is the common case: an engine that came into
-        // service with labels its registration did not have). The stream
-        // started for the object it replaced must follow it: the load
-        // snapshot fences the pushed loads of any other object out, and its
-        // receipts suppress the URL's poll. The same object again changes
-        // nothing on the monitor. Last in the step, after the policy work:
-        // a restart waits for the old task to end. An object the registry no
-        // longer holds (removed, or replaced again since the previous step
-        // swapped it in, or while the restart waited) gets no stream: the
-        // monitor reads the registry under its slot lock before it stops or
-        // starts anything, since a stream for such an object would run until
-        // the URL registers again.
+        // An update that rebuilt a worker holds a new object under its URL, and the stream must
+        // follow it; last in the step because a restart waits for the old task to end.
+        let mut unstarted = RetireUnstartedStalls(app_context, updated_workers);
         for worker in updated_workers {
-            pd_admission::follow_rebuilt_decode_window(worker.as_ref());
+            pd_admission::follow_rebuilt_decode_window(&app_context.worker_registry, worker);
             let needs_kv_events = app_context
                 .policy_registry
                 .worker_needs_kv_events(worker.as_ref());
-            start_kv_stream(app_context, worker, needs_kv_events).await;
+            start_kv_stream(app_context, worker, needs_kv_events, true).await;
+            unstarted.1 = unstarted.1.split_first().map_or(&[], |(_, r)| r);
         }
 
         Ok(StepResult::Success)

@@ -1,5 +1,3 @@
-//! symphony's value hook shares the parser and casts of [`parse_response`](crate::parse_response).
-
 use serde_json::Value;
 use symphony::shape::{Duplicates, Schema, ValueParser, ValueRead};
 
@@ -9,14 +7,8 @@ use crate::{
     response_parser::{coerce, coerce_argument, schema_types},
 };
 
-/// transformers 5.18.0 semantics for [`symphony::Format::reads_values_with`].
-/// Tagged values use `value_parser`, including transformers' `int`, `float` and `bool` rules.
-/// Strings take the first schema type they fit or stay strings. This includes JSON strings
-/// passed to `member` and strings in lists unless `array` is among the types.
-/// `type` (single or list), `anyOf`, `oneOf` and `nullable` supply types. Missing or unreadable
-/// types skip casts. Ignore `$ref`, `allOf`, `enum` and `const`. Repeated keys keep the last value.
-/// On parse or coercion errors or values JSON cannot represent, tagged values revert
-/// to the input as a JSON string and JSON members keep the model's bytes.
+/// transformers 5.18.0 semantics: strings take the first schema type they fit; on parse or coercion
+/// errors, tagged values revert to the input as a JSON string.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Transformers;
 
@@ -69,8 +61,7 @@ fn types(schema: Option<Schema<'_>>) -> Option<Vec<String>> {
         .filter(|types| !types.is_empty())
 }
 
-/// Raw preserves input. Text uses Python's `str.strip` unless `strip: false`.
-/// With `allow_non_json`, JSON in the template's dialect falls back to text on decode errors.
+/// Text uses Python's `str.strip` unless `strip: false`.
 fn sub_parse(parser: &ValueParser, text: &str, taint: &mut Taint) -> PyResult<Value> {
     let content = match parser {
         ValueParser::Raw => return Ok(Value::String(text.to_owned())),

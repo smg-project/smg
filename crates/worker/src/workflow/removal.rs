@@ -1,5 +1,3 @@
-//! The worker steps for removing workers through the registry or a host's store.
-
 use std::{sync::Arc, time::Duration};
 
 use wfaas::{StepDefinition, WorkflowDefinition};
@@ -13,52 +11,33 @@ use super::{
     retry::single_attempt,
 };
 
-/// The id of the removal workflow.
 pub const WORKER_REMOVAL_WORKFLOW: &str = "worker_removal";
 /// The id of the step that selects the workers an address names.
 pub const FIND_WORKERS_TO_REMOVE_STEP: &str = "find_workers_to_remove";
 /// The id of the step that drains the selected workers.
 pub const DRAIN_WORKERS_STEP: &str = "drain_workers";
-/// The id of the step that takes the drained workers out of the registry.
 /// What a host cleans up once a worker has left depends on this step.
 pub const REMOVE_FROM_WORKER_REGISTRY_STEP: &str = "remove_from_worker_registry";
-/// The id of the step that waits the settle time behind a host's drain.
+/// The id of the step that waits out the drained workers' settle window.
 pub const SETTLE_DRAINED_WORKERS_STEP: &str = "settle_drained_workers";
 
 /// The order of a removal a host runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemovalOrder {
-    /// Select the workers, mark them and wait for them to settle, then
-    /// remove them from the registry.
     Registry,
-    /// Select workers and wait for them to settle after the host's drain.
-    /// The host writes membership through its own store.
     Door {
         /// The id of the host's step that marks the workers `Draining`.
         drain: &'static str,
     },
 }
 
-/// The timeout of a step that waits a settle window: one day, where a longer window ends the
-/// removal. The window is a worker's own setting, known only at run time; under the workflow's
-/// default step timeout a longer one would end the removal there and leave its workers draining.
-/// A host that waits for a removal waits at least this long, or it would report a failure while
-/// its run went on to remove the worker.
+/// The settle window is a worker's setting known only at run time; a host waiting for a removal
+/// waits at least this long, or it reports a failure while the removal goes on.
 pub const SETTLE_STEP_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Builds the worker steps of a removal. Each step has one attempt.
-///
-/// Use [`RemovalOrder::Registry`] when the registry owns membership; add the host's cleanup
-/// steps after [`REMOVE_FROM_WORKER_REGISTRY_STEP`].
-///
-/// Use [`RemovalOrder::Door`] when the host's store owns membership. The worker steps select
-/// workers and wait for them to settle; the host owns all writes to the registry and to
-/// worker status in this order.
-///
-/// Use [`StepDefinition::depends_on`] to add the host's drain after
-/// [`FIND_WORKERS_TO_REMOVE_STEP`] and the host's removal after [`SETTLE_DRAINED_WORKERS_STEP`].
 /// The named drain must be present at registration and must fill
-/// [`WorkerRemovalWorkflowData::drained_workers`] with the workers it marked.
+/// [`WorkerRemovalWorkflowData::drained_workers`] with the workers it marked. A host hangs its
+/// drain on [`FIND_WORKERS_TO_REMOVE_STEP`] and its removal on [`SETTLE_DRAINED_WORKERS_STEP`].
 pub fn worker_removal_workflow<H: WorkflowHost>(
     order: RemovalOrder,
 ) -> WorkflowDefinition<WorkerRemovalWorkflowData<H>> {
@@ -132,8 +111,6 @@ mod tests {
 
     type RemovalData = WorkerRemovalWorkflowData<RegistryHost>;
 
-    /// What a host builds on: three steps in a line under the ids this crate
-    /// names, the drain under the bound of a settle, each step tried once.
     #[test]
     fn the_registry_order_is_as_it_was() {
         let mut workflow = worker_removal_workflow::<RegistryHost>(RemovalOrder::Registry);
@@ -319,8 +296,6 @@ mod tests {
         }
     }
 
-    /// A drain window longer than the default step timeout still ends in the removal: the
-    /// worker leaves the registry once the window is over.
     #[tokio::test(start_paused = true)]
     async fn a_drain_window_past_the_default_step_timeout_ends_in_the_removal() {
         let registry = Arc::new(WorkerRegistry::new());
@@ -352,8 +327,6 @@ mod tests {
         assert!(registry.get_by_url(URL).is_none());
     }
 
-    /// The same window in the door's order: the host's removal runs once the window of the
-    /// workers its drain marked is over.
     #[tokio::test(start_paused = true)]
     async fn a_settle_window_past_the_default_step_timeout_reaches_the_hosts_removal() {
         let registry = Arc::new(WorkerRegistry::new());

@@ -1,14 +1,3 @@
-//! Essential coverage for the Kimi-K2.5 tool renderer:
-//!   - encoder shapes a nested-object schema with `?` for optional fields
-//!   - encoder emits a TS union for `enum` schemas
-//!   - encoder preserves `$defs` insertion order (byte-equal with upstream)
-//!   - encoder writes an array's object item at the array's own depth, and
-//!     a described item one level in, as upstream does
-//!   - encoder abandons the TS namespace (returns `None`) on unsupported
-//!     schemas, so the chat template falls back to JSON tool declarations
-//!   - end-to-end: a tokenizer loaded with `KimiK25ForConditionalGeneration`
-//!     dispatches tools through the TS-namespace encoder (not the JSON fallback)
-
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::fs;
@@ -56,10 +45,6 @@ fn encoder_renders_nested_object_with_required() {
     );
 }
 
-/// An object inside an array is written at the array's own depth: its fields
-/// one level under the array's line, its closing brace at that line's
-/// indent (the reference render of this schema; the fields were two levels
-/// deeper before).
 #[test]
 fn encoder_writes_an_arrays_object_item_at_the_arrays_depth() {
     let tools: Vec<Value> = serde_json::from_str(
@@ -100,9 +85,6 @@ fn encoder_writes_an_arrays_object_item_at_the_arrays_depth() {
     );
 }
 
-/// An array item with a description is written one level in, under its
-/// comment, the `>` back at the array's indent (unchanged; pinned beside the
-/// plain item's depth).
 #[test]
 fn encoder_writes_a_described_array_item_one_level_in() {
     let tools: Vec<Value> = serde_json::from_str(
@@ -164,9 +146,8 @@ fn encoder_renders_enum_as_union() {
 
 #[test]
 fn encoder_preserves_defs_insertion_order() {
-    // `$defs` are declared Zebra-then-Apple (non-alphabetical). Upstream emits
-    // interfaces in insertion order; a naive sort would flip them to Apple,
-    // Zebra and break byte-equivalence.
+    // `$defs` are declared Zebra-then-Apple. Upstream emits interfaces in insertion order; a naive
+    // sort would flip them and break byte-equivalence.
     let tools: Vec<Value> = serde_json::from_str(
         r##"[{
             "type": "function",
@@ -204,8 +185,6 @@ fn encoder_preserves_defs_insertion_order() {
 
 #[test]
 fn encoder_returns_none_on_unresolvable_ref() {
-    // `$ref` points at a definition that does not exist. Upstream raises and
-    // the caller falls back to JSON; we signal that by returning `None`.
     let tools: Vec<Value> = serde_json::from_str(
         r##"[{
             "type": "function",
@@ -226,8 +205,6 @@ fn encoder_returns_none_on_unresolvable_ref() {
 
 #[test]
 fn encoder_returns_none_on_unrecognized_schema() {
-    // A non-empty property schema with no type/anyOf/enum/$ref is invalid;
-    // upstream raises `ValueError`, so we abandon the TS namespace.
     let tools: Vec<Value> = serde_json::from_str(
         r#"[{
             "type": "function",
@@ -278,16 +255,22 @@ fn chat_template_renders_typescript_namespace() {
         }
     })];
 
+    let params = || ChatTemplateParams {
+        add_generation_prompt: true,
+        tools: Some(&tools),
+        ..Default::default()
+    };
     let rendered = tok
-        .apply_chat_template(
-            &messages,
-            ChatTemplateParams {
-                add_generation_prompt: true,
-                tools: Some(&tools),
-                ..Default::default()
-            },
-        )
+        .apply_chat_template(&messages, params())
         .expect("render should succeed");
+    let borrowed = tok
+        .apply_chat_template_with_encoding(&messages, params(), None)
+        .expect("borrowed render should succeed");
+    let owned = tok
+        .apply_chat_template_with_encoding_owned(messages.clone(), params(), None)
+        .expect("owned render should succeed");
+    assert_eq!(owned.text, borrowed.text);
+    assert_eq!(owned.text, rendered);
 
     assert!(
         rendered.contains("namespace functions") && rendered.contains("type calc = (_:"),
@@ -299,10 +282,9 @@ fn chat_template_renders_typescript_namespace() {
     );
 }
 
-/// The checkpoint's own tokenizer class sorts the keys of every map in the
-/// tools before it hands them to the encoder, so a tokenizer of this family
-/// renders the `$defs` interfaces in key order whatever order the request
-/// declared them in; the encoder alone keeps the order it is given.
+/// The checkpoint's own tokenizer class sorts the keys of every map in the tools before handing
+/// them to the encoder, so `$defs` interfaces render in key order; the encoder alone keeps the
+/// given order.
 #[test]
 fn the_tokenizer_hands_the_encoder_the_tools_key_sorted() {
     let dir = TempDir::new().unwrap();
@@ -343,16 +325,18 @@ fn the_tokenizer_hands_the_encoder_the_tools_key_sorted() {
         declared.contains("interface zone string\ninterface airport string\n"),
         "the encoder alone keeps the request's order:\n{declared}"
     );
+    let params = || ChatTemplateParams {
+        add_generation_prompt: true,
+        tools: Some(&tools),
+        ..Default::default()
+    };
     let rendered = tok
-        .apply_chat_template(
-            &messages,
-            ChatTemplateParams {
-                add_generation_prompt: true,
-                tools: Some(&tools),
-                ..Default::default()
-            },
-        )
+        .apply_chat_template(&messages, params())
         .expect("render should succeed");
+    let owned = tok
+        .apply_chat_template_with_encoding_owned(messages.clone(), params(), None)
+        .expect("owned render should succeed");
+    assert_eq!(owned.text, rendered);
     assert!(
         rendered.contains("interface airport string\ninterface zone string\n"),
         "the tokenizer renders the interfaces in key order:\n{rendered}"
@@ -363,8 +347,6 @@ fn the_tokenizer_hands_the_encoder_the_tools_key_sorted() {
     );
 }
 
-/// A required list that names a property many times reads as the list naming
-/// it once, and a reference to a definition writes the definition's name.
 #[test]
 fn encoder_reads_a_repeated_required_name_and_a_reference_as_written_once() {
     let tools = |required: Value| {

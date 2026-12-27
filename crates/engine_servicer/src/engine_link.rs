@@ -1,26 +1,21 @@
-//! The link to the engine: unset while the ZMQ handshake runs, then the client or the reason
-//! it failed. Health is gated on it.
-
 use std::{
+    borrow::Cow,
+    collections::HashMap,
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
 use engine_zmq_adapter::{connect_with_eos, EosTokenIds, Handshake, ZmqEngineClient};
-use engine_zmq_client::{EngineLiveness, LoadSignal, StartupBudget};
+use engine_zmq_client::{EngineId, EngineLiveness, LoadSignal, StartupBudget};
 use llm_tokenizer::traits::Tokenizer;
 use openai_protocol::worker::RuntimeType;
+use tokio::sync::watch;
 use tracing::{error, info, warn};
 
 use crate::{record_error, servicer_config::SilenceBounds, SharedError};
 
-/// A servicer's tokenizer, set once: by the lifecycle owner that already loaded it, else by
-/// [`load_tokenizer_once`]. `None` inside when there is none to load; string stops are refused.
 pub(crate) type TokenizerSlot = OnceLock<Option<Arc<dyn Tokenizer>>>;
 
-/// Load the tokenizer from `tokenizer_dir` into `slot`, unless the slot is already set (a
-/// pre-seeded tokenizer wins). No directory, or a failed load, leaves `None` in the slot and
-/// warns once that string stops will be refused.
 pub(crate) async fn load_tokenizer_once(slot: &TokenizerSlot, tokenizer_dir: Option<&str>) {
     let tokenizer = match tokenizer_dir {
         _ if slot.get().is_some() => None,
@@ -43,9 +38,6 @@ pub(crate) async fn load_tokenizer_once(slot: &TokenizerSlot, tokenizer_dir: Opt
     let _ = slot.set(tokenizer);
 }
 
-/// The words a wire's connect says of its peer, as that engine's own documents name it:
-/// `peer` starts the connected log line and the failure message; `party` is what the startup
-/// bound waits on (the failure text says nothing was heard from it).
 pub(crate) struct PeerWords {
     pub(crate) peer: &'static str,
     pub(crate) party: &'static str,
@@ -63,13 +55,8 @@ pub(crate) struct ConnectInputs {
     pub(crate) last_error: SharedError,
 }
 
-/// Connect once in the background while the server listens. Failure blocks health and sets
-/// `last_error`. The lifecycle owner restarts the pair.
-///
-/// `startup_timeout` runs from the latest handshake message or process liveness report.
-/// An optional `startup_ceiling` bounds the whole startup. Run the wire's `configure` on the
-/// connected client first (e.g. structured outputs and tokenizer EOS). Apply `silence` with
-/// the prompt's prefill allowance before publishing the client for its first request.
+/// Run the wire's `configure` on the connected client first, then apply `silence` with the prefill
+/// allowance before publishing the client; failure blocks health.
 pub(crate) async fn connect_engine(
     link: &EngineLink,
     model_path: String,
@@ -95,9 +82,9 @@ pub(crate) async fn connect_engine(
     } else {
         EosTokenIds::from_ids(eos_token_ids)
     };
-    // A `tcp://<host>:<port>` base is the handshake address itself (the data plane binds
-    // ephemeral ports on `<host>`): `Handshake::Derived` lets `zmq_socket_addresses` derive
-    // both without rejecting a separate handshake override.
+    // A `tcp://<host>:<port>` base is the handshake address itself; `Handshake::Derived` lets
+    // `zmq_socket_addresses` derive it and the data-plane addresses without rejecting a separate
+    // handshake override.
     let handshake = if ipc_base_url.starts_with("tcp://") {
         Handshake::Derived
     } else {
@@ -122,9 +109,6 @@ pub(crate) async fn connect_engine(
     .await
     {
         Ok(client) => {
-            // What the handshake declared against what this servicer was launched for: a
-            // mismatch is a connect failure with its reason, never SERVING for a role the wire
-            // cannot serve.
             if let Err(message) = configure(&client) {
                 error!(%message);
                 link.fail(message.clone());
@@ -141,8 +125,8 @@ pub(crate) async fn connect_engine(
                 "{} connected",
                 words.peer
             );
+            let _ = link.managed_ranks.set(RankTable::of(&client));
             let _ = link.client.set(client);
-            // The ranks, their capacity and their entries appeared.
             link.load_signal.bump();
         }
         Err(connect_error) => {
@@ -160,16 +144,59 @@ pub(crate) async fn connect_engine(
     }
 }
 
+pub(crate) fn client_managed_ranks(client: &ZmqEngineClient) -> (Vec<i32>, Option<u64>) {
+    let expected = client.engine_count();
+    let mut ranks: Vec<i32> = client
+        .load_rank_indices(None)
+        .into_iter()
+        .map(|(rank, _)| rank)
+        .chain(
+            client
+                .engines()
+                .iter()
+                .filter(|engine| engine.engine_id.engine_index().is_none())
+                .map(|engine| {
+                    i32::try_from(engine.ready_response.data_parallel_rank).unwrap_or(i32::MAX)
+                }),
+        )
+        .collect();
+    ranks.sort_unstable();
+    ranks.dedup();
+    let mask = (ranks.len() == expected)
+        .then(|| smg_grpc_client::engine_load::dp_rank_mask_of(ranks.iter().copied()))
+        .flatten();
+    (ranks, mask)
+}
+
+struct RankTable {
+    ranks: Vec<i32>,
+    mask: Option<u64>,
+    by_id: HashMap<EngineId, i32>,
+}
+
+impl RankTable {
+    fn of(client: &ZmqEngineClient) -> Self {
+        let (ranks, mask) = client_managed_ranks(client);
+        let mut by_id = HashMap::with_capacity(client.engines().len());
+        for engine in client.engines() {
+            let rank = match engine.engine_id.engine_index() {
+                Some(index) => client.rank_of_engine(index).unwrap_or(index),
+                None => engine.ready_response.data_parallel_rank,
+            };
+            by_id.insert(engine.engine_id.clone(), i32::try_from(rank).unwrap_or(0));
+        }
+        Self { ranks, mask, by_id }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct EngineLink {
     pub(crate) client: OnceLock<ZmqEngineClient>,
+    managed_ranks: OnceLock<RankTable>,
     pub(crate) error: Mutex<Option<String>>,
-    /// Signs of life the lifecycle owner reports while the handshake runs (it polls the
-    /// engine process); they extend the handshake's silence bound.
     pub(crate) liveness: EngineLiveness,
-    /// Bumped on connect, when the state drops, and at every client or load-tracker write that
-    /// may move a rank's load record (dispatches, routed batches, releases). Records-only
-    /// streams wait on it.
+    /// Bumped on connect, when the state drops, and at every write that may move a rank's load
+    /// record; records-only streams wait on it.
     pub(crate) load_signal: LoadSignal,
 }
 
@@ -192,34 +219,61 @@ impl EngineLink {
         }
     }
 
-    /// `EngineLoad.engine_silence_ms` for in-flight requests reported every step.
-    /// `None` while the handshake runs, while no such request is in flight, or right after an
-    /// output.
+    /// `None` while the handshake runs, while no in-flight request reports every step, or right
+    /// after an output.
     pub(crate) fn output_silence_ms(&self) -> Option<u32> {
         let silence = self.client.get()?.output_silence()?;
         Some(u32::try_from(silence.as_millis()).unwrap_or(u32::MAX))
     }
 
-    /// `EngineLoad.engine_reports_steps` is true after a stats-only scheduler step with a load
-    /// record or launcher confirmation of step reporting. `None` until connected.
     pub(crate) fn reports_steps(&self) -> Option<bool> {
         Some(self.client.get()?.reports_steps())
     }
 
-    /// Prompt tokens awaiting first output (`EngineLoad.prefill_pending_tokens`), if connected.
     pub(crate) fn prefill_pending_tokens(&self) -> Option<u32> {
         let tokens = self.client.get()?.prefill_pending_tokens();
         Some(u32::try_from(tokens).unwrap_or(u32::MAX))
     }
 
-    /// The KV-event publisher sent a batch the relay read live, in the publisher's sequence:
-    /// the engine stepped (stored or freed KV blocks), whatever its output wire has said since.
-    /// The connected client ends its silence count on it as on an output; no effect during
-    /// the handshake.
+    fn rank_table(&self) -> Option<&RankTable> {
+        let client = self.client.get()?;
+        Some(self.managed_ranks.get_or_init(|| RankTable::of(client)))
+    }
+
+    pub(crate) fn connected_ranks(&self) -> Option<(&[i32], Option<u64>)> {
+        let table = self.rank_table()?;
+        (!table.ranks.is_empty()).then_some((table.ranks.as_slice(), table.mask))
+    }
+
+    pub(crate) fn managed_ranks(&self, fallback: usize) -> Cow<'_, [i32]> {
+        match self.connected_ranks() {
+            Some((ranks, _)) => Cow::Borrowed(ranks),
+            None => Cow::Owned(crate::load_report::rank_ids(fallback).collect()),
+        }
+    }
+
+    /// O(1) routing rank of the engine handling a request, from the handshake identity-to-rank
+    /// index built once at connect (covering both indexed and opaque identities).
+    pub(crate) fn rank_for_engine(&self, engine_id: &EngineId) -> i32 {
+        if let Some(table) = self.rank_table() {
+            if let Some(&rank) = table.by_id.get(engine_id) {
+                return rank;
+            }
+        }
+        engine_id
+            .engine_index()
+            .and_then(|index| i32::try_from(index).ok())
+            .unwrap_or(0)
+    }
+
     pub(crate) fn note_engine_progress(&self) {
         if let Some(client) = self.client.get() {
             client.note_progress();
         }
+    }
+
+    pub(crate) fn closed(&self) -> Option<watch::Receiver<bool>> {
+        self.client.get().map(ZmqEngineClient::closed)
     }
 }
 

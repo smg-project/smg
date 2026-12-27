@@ -1,8 +1,8 @@
-//! Keep `/dev/shm` segments until the engine reads them, then unlink them.
-//! For vLLM and TokenSpeed, `into_proto` may stage files before the request is complete.
-//! If `build` fails, the protocol layer must try to unlink them because send cleanup won't run.
-//! Use `create_new` and owner-only permissions for probes and payloads in world-writable
-//! `/dev/shm` to avoid clobbering files, following symlinks or exposing data under a loose umask.
+//! If `build` fails after `into_proto` staged files, the protocol layer must unlink them because
+//! send cleanup won't run.
+//!
+//! Probes and payloads open with `create_new` and mode 0600: `/dev/shm` is world-writable, so a
+//! planted symlink is never followed, no file is clobbered and no data shows under a loose umask.
 
 use std::{
     fs::{read_dir, remove_file, OpenOptions},
@@ -34,8 +34,7 @@ pub(super) fn write_tokenspeed_shm(data: &[u8]) -> std::io::Result<common::ShmHa
     })
 }
 
-/// Whether SMG can actually create+write files under `/dev/shm`. Probed once;
-/// when false the SHM transport cannot work, so `auto`/`shm` must stay inline.
+/// When false the SHM transport cannot work, so `auto`/`shm` must stay inline.
 pub fn mm_shm_dev_writable() -> bool {
     static WRITABLE: OnceLock<bool> = OnceLock::new();
     *WRITABLE.get_or_init(|| {
@@ -67,8 +66,6 @@ pub fn mm_shm_dev_writable() -> bool {
 /// Give recent segments a grace period even when the producer PID is missing.
 const ORPHAN_SHM_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(600);
 
-/// Try at most once per `ORPHAN_SHM_MIN_AGE` per counter so orphans still too young after
-/// a quick restart can be reclaimed later. The producer PID must follow the prefix.
 fn sweep_orphans_in_dir(
     dir: &Path,
     prefix: &str,
@@ -108,7 +105,6 @@ fn sweep_orphans_in_dir(
         let Some(pid) = rest.split('-').next().and_then(|p| p.parse::<u32>().ok()) else {
             continue;
         };
-        // Keep our own files and those with a visible PID, even if PID reuse spares an orphan.
         if pid == my_pid || Path::new(&format!("/proc/{pid}")).exists() {
             continue;
         }
@@ -146,8 +142,6 @@ fn sweep_orphan_tokenspeed_shm() {
     );
 }
 
-/// All payload writers use this function to map new files. On reservation, mapping or write
-/// failure, try to remove the file before returning the error.
 #[expect(
     unsafe_code,
     reason = "mapping a new, exclusively owned, fixed-length SHM file"
@@ -170,9 +164,9 @@ fn write_new_shm_file(
         write_fn(&mut [])
     } else {
         reserve_tokenspeed_shm_file(&file, nbytes).and_then(|()| {
-            // SAFETY: this process exclusively owns the newly created file,
-            // reserves its full length before mapping, and does not expose or
-            // truncate it until the callback and mapping have both dropped.
+            // SAFETY: this process exclusively owns the newly created file, reserves its full
+            // length before mapping, and does not expose or truncate it until the callback and
+            // mapping have both dropped.
             let mut mapping = unsafe { MmapOptions::new().len(nbytes).map_mut(&file)? };
             write_fn(&mut mapping)
         })
@@ -184,8 +178,8 @@ fn write_new_shm_file(
     Ok(path)
 }
 
-// Use one segment per tensor at offset zero. Sharing a segment would require consumer
-// support for offsets and a reference count to unlink it once after the last tensor.
+// TODO: pack a request's tensors into one segment at running offsets (`ShmHandle.offset` is always
+// 0 here). Needs consumer offset support and a per-segment refcount to unlink once.
 pub fn write_tokenspeed_shm_with(
     nbytes: usize,
     write_fn: impl FnOnce(&mut [u8]) -> std::io::Result<()>,
@@ -266,7 +260,6 @@ pub fn cleanup_mm_shm_handles(handles: &[common::ShmHandle]) {
     }
 }
 
-/// Try to unlink vLLM or TokenSpeed segments on refusal before any worker receives the request.
 pub(crate) fn cleanup_generate_request_shm(request: &ProtoGenerateRequest) {
     let handles = match request {
         ProtoGenerateRequest::Vllm(request) => collect_vllm_generate_request_shm_handles(request),
@@ -299,7 +292,6 @@ pub(crate) fn finish_tokenspeed_request(
     }
 }
 
-/// On build failure, cleanup covers both the primary batch and `extra_mm_inputs`.
 pub(crate) fn finish_vllm_request(
     vllm_mm: Option<(vllm::MultimodalInputs, Vec<vllm::MultimodalInputs>)>,
     build: impl FnOnce(Option<vllm::MultimodalInputs>) -> Result<vllm::GenerateRequest, String>,
@@ -325,9 +317,8 @@ pub(crate) fn finish_vllm_request(
     }
 }
 
-/// Call only on assembly failure, before send cleanup can see the handles. Include any
-/// `pending` tensor still outside `items`. Only encoder inputs can use SHM at this stage.
-/// On success keep files alive for the worker until cleanup after the RPC.
+/// Call only on assembly failure, before send cleanup can see the handles; on success the files
+/// must stay alive until cleanup after the RPC.
 pub(crate) fn cleanup_tokenspeed_items_encoder_shm(
     items: &[TokenSpeedMultimodalItem],
     pending: Option<&TokenSpeedTensor>,
@@ -368,9 +359,8 @@ fn collect_tokenspeed_tensor_shm_handles(
     }
 }
 
-/// For language-model-only decode, the servicer folds image hashes into `cache_salt` to keep
-/// requests with different images but identical text and expanded placeholder runs distinct
-/// in the prefix cache. Keep modality with the hashes. A batch without hashes has no identity.
+/// The servicer folds image hashes into `cache_salt` so requests with different images but
+/// identical text stay distinct in the prefix cache.
 pub(super) fn vllm_mm_hash_identity(mm: &vllm::MultimodalInputs) -> Option<vllm::MultimodalInputs> {
     if mm.mm_hashes.is_empty() {
         return None;
@@ -422,7 +412,7 @@ fn collect_vllm_tensor_shm_handles(
     }
 }
 
-/// TokenSpeed handle cleanup requires this prefix to avoid unlinking unrelated `/dev/shm` files.
+/// Cleanup refuses any name without this prefix so it cannot unlink unrelated `/dev/shm` files.
 const TOKENSPEED_SHM_NAME_PREFIX: &str = "smg-tokenspeed-";
 const EPD_SHM_NAME_PREFIX: &str = "smg-epd-";
 static EPD_SHM_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -446,7 +436,8 @@ impl EpdShmGuard {
         self.nbytes
     }
 
-    /// Transfer ownership of the `/dev/shm` file to another guard (disarming local unlink-on-drop).
+    /// Hands the `/dev/shm` file's name, path and size to the caller, who must unlink it; the guard
+    /// no longer will.
     pub fn into_parts(mut self) -> (String, PathBuf, usize) {
         let path = self
             .path
@@ -484,8 +475,8 @@ fn next_epd_shm_name() -> String {
     format!("{}{}-{}-{}", EPD_SHM_NAME_PREFIX, process::id(), nanos, seq)
 }
 
-/// Create a private `/dev/shm/smg-epd-...` segment, write `nbytes` directly into its mapping,
-/// and return an RAII [`EpdShmGuard`] that unlinks the segment on error or cancellation.
+/// Create a `/dev/shm/smg-epd-...` segment of `nbytes`, fill it with `write_fn`, and return an
+/// [`EpdShmGuard`] that unlinks the segment when dropped.
 pub fn write_epd_shm_with(
     nbytes: usize,
     write_fn: impl FnOnce(&mut [u8]) -> std::io::Result<()>,

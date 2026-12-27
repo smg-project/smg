@@ -9,14 +9,6 @@ use smg::{
 };
 use smg_worker::identity::basic::{Worker, WorkerType};
 
-// ============================================================================
-// Test Helpers
-// ============================================================================
-
-/// `count` workers the policy can route to. A health-checked worker is built
-/// `Pending` by default, which the policies skip; each is built `Ready` here,
-/// the state the health loop would give it, so the rows measure a selection
-/// and not the empty-pool path.
 fn create_workers(count: usize) -> Vec<Arc<dyn Worker>> {
     (0..count)
         .map(|i| {
@@ -49,10 +41,6 @@ fn warmup_keys(policy: &ManualPolicy, workers: &[Arc<dyn Worker>], keys: &[Strin
 fn gen_keys(count: usize, prefix: &str) -> Vec<String> {
     (0..count).map(|i| format!("{}{}", prefix, i)).collect()
 }
-
-// ============================================================================
-// Benchmarks
-// ============================================================================
 
 fn bench_fast_path_hit(c: &mut Criterion) {
     let mut group = c.benchmark_group("manual_policy/fast_path");
@@ -226,7 +214,6 @@ fn bench_comparison_baseline(c: &mut Criterion) {
     let mut group = c.benchmark_group("manual_policy/vs_baseline");
     let workers = create_workers(16);
 
-    // Baseline: raw random selection without any policy overhead
     group.bench_function("raw_random", |b| {
         let mut rng = rand::rng();
         b.iter(|| black_box(rng.random_range(0..workers.len())));

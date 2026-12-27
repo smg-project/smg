@@ -1,8 +1,3 @@
-//! `worker_host::facts` derives demand facts from discovered worker objects. In these tests,
-//! registering the same worker in place refreshes vision and reference support from its labels.
-//! In `next_life` and `registered_again`, the store must lead term 1 to match `file`.
-//! Both replacements inherit the address's running request count and circuit breaker.
-
 use std::{sync::Arc, time::Instant};
 
 use smg_worker::{
@@ -39,7 +34,6 @@ const VISION: Shed = Some((ShedReason::NoEndpoints, "vision"));
 
 const REFERENCES: Shed = Some((ShedReason::NoEndpoints, "references"));
 
-/// The workers process references, but none uses the requested pipeline.
 const PIPELINE: Shed = Some((ShedReason::NoEndpoints, "pipeline"));
 
 fn bed() -> (Arc<MemoryStore>, Arc<Objects<Members>>) {
@@ -59,7 +53,6 @@ fn address(name: &str) -> String {
     format!("grpc://{name}:9000")
 }
 
-/// `window` is the model card's context length in tokens.
 fn built((name, kind): (&str, WorkerType), model: &str, window: u32) -> Arc<dyn Worker> {
     let object = <BasicWorkerBuilder>::new(address(name))
         .worker_type(kind)
@@ -102,8 +95,6 @@ fn seeing(name: &str, says: Option<&str>) -> Arc<dyn Worker> {
     Arc::new(object.build())
 }
 
-/// For this runtime and wire, `mm_processor` enables references via the registering host's
-/// pipeline. The worker crate applies the same rule for gateway selection.
 fn processing_at(name: &str, labelled: bool) -> Arc<dyn Worker> {
     let object = processing()
         .at(&address(name), labelled.then_some(MM_PROCESSOR_LABEL))
@@ -132,7 +123,6 @@ fn labelled(
     (written_ready(store, objects, facts), takes)
 }
 
-/// All answers must name the same workers in order or agree on one shed.
 fn named(answers: impl Iterator<Item = Decision>) -> Result<Vec<WorkerId>, Shed> {
     let picks: Vec<Vec<WorkerId>> = together(answers.map(|answer| match answer.pick() {
         Some(pick) => Ok(pick.targets.iter().map(|target| target.id).collect()),
@@ -322,7 +312,6 @@ fn a_patch_that_brings_a_label_leaves_the_rows_word_on_images() {
             assert_eq!(answered(&store, &objects), Ok(vec![id]));
         }
 
-        // Both upsert after a patch and direct update refresh the vision flag in place.
         let verb = (!patched).then_some(Over::Updated(&bare));
         let again = door.found_built(&Registrant::Control, Precondition::Any, &blind, verb);
         assert_eq!(again, Ok(MembershipWriteOutcome::InPlace(id)));
@@ -331,7 +320,6 @@ fn a_patch_that_brings_a_label_leaves_the_rows_word_on_images() {
     }
 }
 
-/// For standalone phases, prefill checks only the input window. Decode checks both windows.
 #[test]
 fn a_found_prefill_worker_is_held_to_the_input_alone() {
     let (store, objects) = bed();

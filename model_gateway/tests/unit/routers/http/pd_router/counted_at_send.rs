@@ -1,9 +1,3 @@
-//! The count of a pair the router placed in its controller's stead
-//! (`smg_policy_placed_without_controller_total`): one, made by the first
-//! of its legs handed to the transport. The case's gateway asks a
-//! controller whose address nothing listens at, so each ask comes back with
-//! no session.
-
 use serde_json::json;
 use smg_grand_central::{
     document::{AppliedSpec, PolicySpec},
@@ -20,10 +14,11 @@ use super::{
     },
     *,
 };
-use crate::{routers::common::placement::tests::engine_on, tenant::TenantKey};
+use crate::{
+    routers::common::placement::tests::{engine_on, overload_fallbacks, selections_by_side},
+    tenant::TenantKey,
+};
 
-/// A pair of `n` samples counts once: a pair at its prefill's send, and a
-/// fan-out, which sends no prefill, at its decode's.
 #[tokio::test]
 async fn a_pair_counts_once_at_its_first_legs_send() {
     for (n, prefills_sent) in [(1, 1), (2, 0)] {
@@ -57,8 +52,6 @@ async fn a_pair_counts_once_at_its_first_legs_send() {
     }
 }
 
-/// A concurrent-write pair counts once where its decode's send fails ahead
-/// of its prefill's, whichever side the dispatch polls first.
 #[tokio::test]
 async fn a_concurrent_write_pair_counts_once_whichever_side_goes_out_first() {
     let no_wait = std::time::Duration::ZERO;
@@ -83,8 +76,6 @@ async fn a_concurrent_write_pair_counts_once_whichever_side_goes_out_first() {
     }
 }
 
-/// The router's engine on a pair spec, placing for a controller that gives
-/// no answer.
 fn under_no_session(router: &PDRouter) -> (LinkKeeper, RefusedAddress) {
     let policies = &router.policy_registry;
     let document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
@@ -98,8 +89,6 @@ fn under_no_session(router: &PDRouter) -> (LinkKeeper, RefusedAddress) {
     (keeper, unserved)
 }
 
-/// The count the router's page reads under `no-session`: 0 where it
-/// writes none.
 fn counted(router: &PDRouter) -> u64 {
     let mut page = String::new();
     let engine = router.policy_registry.engine().expect("an engine");
@@ -107,4 +96,104 @@ fn counted(router: &PDRouter) -> u64 {
     let row = "smg_policy_placed_without_controller_total{reason=\"no-session\"} ";
     let count = page.lines().find_map(|line| line.strip_prefix(row));
     count.map_or(0, |count| count.parse().expect("a count"))
+}
+
+#[test]
+fn classic_http_pd_router_counts_decode_selections_under_overload() {
+    use std::collections::BTreeMap;
+
+    use crate::policies::{CacheAwarePolicy, LeastLoadPolicy};
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+
+    metrics::with_local_recorder(&recorder, || {
+        runtime.block_on(async {
+            let (prefill_url, _) = spawn_recording_stub("{}").await;
+            let (decode_url, _) = spawn_recording_stub(r#"{"object":"chat.completion"}"#).await;
+            let router = create_test_pd_router();
+            router
+                .policy_registry
+                .set_prefill_policy(Arc::new(CacheAwarePolicy::new()));
+            router
+                .policy_registry
+                .set_decode_policy(Arc::new(LeastLoadPolicy::new()));
+            assert!(router.policy_registry.engine().is_none(), "classic PD mode");
+
+            let [prefill, decode] = sequential_pair(prefill_url, decode_url);
+            router
+                .worker_registry
+                .register_or_replace(Arc::clone(&prefill));
+            router
+                .worker_registry
+                .register_or_replace(Arc::clone(&decode));
+
+            let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+            let chat: Arc<ChatCompletionRequest> = Arc::new(
+                serde_json::from_value(json!({
+                    "model": "m",
+                    "max_tokens": 16,
+                    "messages": [{"role": "user", "content": "hello"}],
+                }))
+                .expect("valid chat request"),
+            );
+
+            for _ in 0..2 {
+                let response = router
+                    .route_chat(None, &tenant, Arc::clone(&chat), UNKNOWN_MODEL_ID)
+                    .await;
+                assert_eq!(response.status(), StatusCode::OK);
+            }
+            let after_healthy = handle.render();
+            assert_eq!(
+                selections_by_side(&after_healthy),
+                BTreeMap::from([
+                    (("prefill".to_owned(), "cache_aware".to_owned()), 2),
+                    (("decode".to_owned(), "least_load".to_owned()), 2),
+                ]),
+                "healthy requests:\n{after_healthy}"
+            );
+            assert_eq!(overload_fallbacks(&after_healthy), 0);
+
+            router.worker_registry.set_worker_overloaded(&decode, true);
+            for _ in 0..3 {
+                let response = router
+                    .route_chat(None, &tenant, Arc::clone(&chat), UNKNOWN_MODEL_ID)
+                    .await;
+                assert_eq!(response.status(), StatusCode::OK);
+            }
+            let after_decode_overload = handle.render();
+            assert_eq!(
+                selections_by_side(&after_decode_overload),
+                BTreeMap::from([
+                    (("prefill".to_owned(), "cache_aware".to_owned()), 5),
+                    (("decode".to_owned(), "least_load".to_owned()), 5),
+                ]),
+                "decode overload lift:\n{after_decode_overload}"
+            );
+            assert_eq!(overload_fallbacks(&after_decode_overload), 3);
+
+            router.worker_registry.set_worker_overloaded(&prefill, true);
+            for _ in 0..2 {
+                let response = router
+                    .route_chat(None, &tenant, Arc::clone(&chat), UNKNOWN_MODEL_ID)
+                    .await;
+                assert_eq!(response.status(), StatusCode::OK);
+            }
+            let after_both_overload = handle.render();
+            assert_eq!(
+                selections_by_side(&after_both_overload),
+                BTreeMap::from([
+                    (("prefill".to_owned(), "cache_aware".to_owned()), 7),
+                    (("decode".to_owned(), "least_load".to_owned()), 7),
+                ]),
+                "prefill + decode overload lift:\n{after_both_overload}"
+            );
+            assert_eq!(overload_fallbacks(&after_both_overload), 5);
+        });
+    });
 }

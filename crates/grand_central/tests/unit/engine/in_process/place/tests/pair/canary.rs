@@ -1,8 +1,3 @@
-//! The classic router has no canary. `decode_again` matches its own request without redrawing,
-//! even if the tenant changes. It uses the later binding's canary decode profile only if that
-//! profile exists and the first decision chose the canary (`DecodePlacing::under_canary`).
-//! Otherwise the binding's own profile applies unless overridden. Labels reflect the first pick.
-
 use std::collections::BTreeMap;
 
 use super::*;
@@ -47,10 +42,6 @@ fn canaried_where(named: [bool; 2], by: &str, names: bool) -> &'static InProcess
     canaried_under(document, catalog, named, by)
 }
 
-/// Pass one pair binding with any existing canary profiles keyed by side. The canary keeps
-/// its encode profile if present. For prefill and decode, the binding's profiles pick worker
-/// zero and the canary picks worker one per `named` side. The host declares tenant support and
-/// must pass the first decision to the later decode call.
 pub(crate) fn canaried_under(
     mut document: PolicySpec,
     catalog: StageRegistry,
@@ -100,7 +91,6 @@ fn shown(lists: &Lists, placement: &Placement<'_>) -> ([Option<&'static str>; 2]
     (labels, lists.places(placement))
 }
 
-/// A side omitted from the canary retains its binding's profile even when the pair is drawn.
 #[test]
 fn a_placement_labels_each_side_by_the_profile_that_ran_it() {
     let (carried, bare): (&dyn HeaderRead, &dyn HeaderRead) = (&CARRIED, &());
@@ -130,7 +120,6 @@ fn a_placement_labels_each_side_by_the_profile_that_ran_it() {
     }
 }
 
-/// For a keyless request the percentage draw uses the first decision's seed, held by the guard.
 #[test]
 fn a_placements_labels_follow_its_first_decision_to_its_decode_call() {
     let engine = canaried([true; 2], r#""percent": 50"#);
@@ -184,7 +173,6 @@ fn a_canary_by_tenants_takes_a_pair_whose_tenant_is_stated_by_its_fingerprint() 
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// The pair keeps the name. The spec for that override omits the canary on that binding alone.
 #[test]
 fn a_pair_that_names_another_profile_is_not_the_canarys_at_either_call() {
     let engine = canaried_where([true; 2], r#""percent": 100"#, true);

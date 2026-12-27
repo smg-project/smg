@@ -1,11 +1,8 @@
-//! Counts and statuses: the numbers a cell bounds.
-
 use std::{collections::BTreeMap, fmt};
 
 use serde::Deserialize;
 
-/// A count: one number, or a range of `min` and `max`. A range read from a
-/// cell file has a side at least: one with none would hold of every count.
+/// A range read from a cell file has a side at least: one with none would hold of every count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "BoundFile")]
 pub struct Bound {
@@ -14,7 +11,6 @@ pub struct Bound {
 }
 
 impl Bound {
-    /// Exactly `count`.
     pub fn exactly(count: u64) -> Self {
         Self {
             min: Some(count),
@@ -22,15 +18,10 @@ impl Bound {
         }
     }
 
-    /// Whether `count` is inside the bound.
     pub fn holds(&self, count: u64) -> bool {
         self.min.is_none_or(|min| count >= min) && self.max.is_none_or(|max| count <= max)
     }
 
-    /// Whether the bound holds of every count: none is under its least, and
-    /// it has no greatest. As a count of answers it expects nothing. Among
-    /// the statuses of a send it still says that the status may be carried,
-    /// and in a step that waits for a report, that a report was read.
     pub(super) fn holds_of_all(&self) -> bool {
         self.min.unwrap_or(0) == 0 && self.max.is_none()
     }
@@ -77,16 +68,12 @@ impl TryFrom<BoundFile> for Bound {
     }
 }
 
-/// The statuses of a send's answers.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(
     untagged,
     expecting = "one status for every answer, or a map of a status to a count"
 )]
 pub enum Statuses {
-    /// Every answer carries this status.
     Every(u16),
-    /// How many answers carry each status. A status the map leaves out is
-    /// carried by none.
     Counted(BTreeMap<u16, Bound>),
 }

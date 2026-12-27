@@ -1,10 +1,7 @@
-//! Settings shared by all plugin kinds. Each row uses the lifecycle's own `EventSet`
-//! to select which events the plugin receives.
-
 pub(crate) use crate::tracking::lease::EventSet;
 
-/// How a tenant or a session key reaches the plugin: withheld, as its
-/// fingerprint (the default), or in the clear when the host holds it so.
+/// How a tenant or a session key reaches the plugin: withheld, as its fingerprint (the default), or
+/// in the clear.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Reveal {
@@ -14,8 +11,7 @@ pub enum Reveal {
     Plain,
 }
 
-/// A plugin selects headers by bit position in the spec's allow-list (up to 256 names).
-/// The default set is empty.
+/// The headers a plugin sees, one bit per position in the spec's allow-list of up to 256 names.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HeaderSet([u64; 4]);
 
@@ -37,8 +33,8 @@ impl HeaderSet {
     }
 }
 
-/// By default a plugin sees tenant and session key fingerprints and no headers.
-/// Outside this crate, set fields on the default and end patterns with `..` to allow new fields.
+/// What of a request a plugin sees; by default the tenant and session key fingerprints and no
+/// headers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Exposure {
@@ -47,18 +43,10 @@ pub struct Exposure {
     pub headers: HeaderSet,
 }
 
-/// Failure policy when a plugin cannot answer and the stage has no fallback.
-/// The host's plugin row and the spec's `plugins.<name>.failure` use the same type.
 pub use crate::document::spec::PluginFailure as Failure;
 
-/// The breaker opens at the failure threshold (default 5 in 10 s). Traps, invalid answers
-/// and budget exhaustion under the plugin's own bounds count at most once per decision.
-/// A moving p50 above 50% or p99 (second slowest) above 100% can also open the breaker.
-/// Each sample divides the plugin's charge for one decision by the sum of its full frames
-/// capped at the initial budget. A denominator at least twice the charge keeps the sample
-/// at or below 50%. Even without a stated budget, timely answers can trip the p50 rule.
-/// During cool-down (default 30 s), stages fall back without calling the plugin.
-/// Outside this crate, set fields on the default and end patterns with `..` to allow new fields.
+/// A moving p50 above 50% or p99 (second slowest) above 100% of the plugin's capped frame sum can
+/// also open the breaker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct BreakerSpec {
@@ -77,7 +65,6 @@ impl Default for BreakerSpec {
     }
 }
 
-/// Clamp each stage call's frame to the supplied request budget and convert it to fuel only here.
 /// Zero `micros` selects [`Self::DEFAULT_MICROS`], bounding calls even without a request budget.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -88,7 +75,6 @@ pub struct FrameBudget {
 
 impl FrameBudget {
     /// 100 ms in microseconds, matching the default connect frame and guest `init`.
-    /// With no request behind it, guest `observe` has its own default frame.
     pub const DEFAULT_MICROS: u32 = 100_000;
 
     pub fn frame_micros(self, request_budget_micros: u32) -> u32 {
@@ -104,7 +90,7 @@ impl FrameBudget {
         self.fuel_of(self.frame_micros(request_budget_micros))
     }
 
-    /// The fuel of `micros` of wall time at this calibration.
+    /// The fuel `micros` of wall time buy at `fuel_per_micro`, saturating.
     pub fn fuel_of(self, micros: u32) -> u64 {
         u64::from(micros).saturating_mul(self.fuel_per_micro)
     }

@@ -244,7 +244,6 @@ async fn proxies_service_verbatim_and_returns_503_when_endpoints_empty() {
         None,
     );
 
-    // 1. With ready endpoint: streams raw binary payload verbatim.
     let slice = make_endpoint_slice("default", "backend-svc", upstream);
     let dispatcher = build_dispatcher(state_with_entries(vec![entry.clone()]), &[slice], None);
     let payload = Bytes::from_static(&[0x00, 0xFF, 0x13, 0x37]);
@@ -261,7 +260,6 @@ async fn proxies_service_verbatim_and_returns_503_when_endpoints_empty() {
         payload
     );
 
-    // 2. Empty EndpointSliceStore -> 503 Service Unavailable.
     let empty_dispatcher = build_dispatcher(state_with_entries(vec![entry]), &[], None);
     let req = Request::builder()
         .method(Method::POST)
@@ -414,7 +412,6 @@ async fn applies_redirect_url_rewrite_and_header_filters() {
         None,
     );
 
-    // 1. Redirect rule.
     let req = Request::builder()
         .uri("/old/page?a=1")
         .header(HOST, "api.example.com:8080")
@@ -427,7 +424,6 @@ async fn applies_redirect_url_rewrite_and_header_filters() {
         "https://new.example.com/landing?a=1"
     );
 
-    // 2. Rewrite + request/response header modifiers.
     let req = Request::builder()
         .uri("/v1/items")
         .header(HOST, "api.example.com")
@@ -537,14 +533,12 @@ async fn fails_closed_on_invalid_backend_tls_unresolved_backend_and_unmatched_ro
 
     let dispatcher = build_dispatcher(state, &[bad_ca_slice], Some(Router::new()));
 
-    // Unmatched route -> 404.
     let req = Request::builder().uri("/nope").body(Body::empty()).unwrap();
     assert_eq!(
         dispatcher.dispatch(8080, req).await.status(),
         StatusCode::NOT_FOUND
     );
 
-    // BackendSelection::Invalid -> 500.
     let req = Request::builder()
         .uri("/broken")
         .body(Body::empty())
@@ -564,7 +558,6 @@ async fn fails_closed_on_invalid_backend_tls_unresolved_backend_and_unmatched_ro
         StatusCode::BAD_GATEWAY
     );
 
-    // InferencePool BackendTlsResolution::Invalid -> 502 (never downgrades mTLS/TLS).
     let req = Request::builder()
         .uri("/pool-tls-invalid")
         .body(Body::empty())
@@ -574,7 +567,6 @@ async fn fails_closed_on_invalid_backend_tls_unresolved_backend_and_unmatched_ro
         StatusCode::BAD_GATEWAY
     );
 
-    // Configured TLS policy with corrupt CA PEM -> 502 from client cache.
     let req = Request::builder()
         .uri("/tls-bad-ca")
         .body(Body::empty())
@@ -691,7 +683,6 @@ async fn retries_configured_status_codes_and_fires_async_request_mirror() {
     );
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 
-    // Primary backend sees both rule-level and primary backendRef headers.
     let primary_headers = primary_hdr_rx.recv().await.unwrap();
     assert_eq!(primary_headers.get("x-rule-shared").unwrap(), "yes");
     assert_eq!(
@@ -699,8 +690,7 @@ async fn retries_configured_status_codes_and_fires_async_request_mirror() {
         "backend-secret"
     );
 
-    // Async mirror receives the identical payload and rule header, but NEVER
-    // the primary backendRef's scoped header.
+    // The async mirror must never receive the primary backendRef's scoped header.
     let (mirror_headers, mirrored) = timeout(Duration::from_secs(2), mirror_rx.recv())
         .await
         .expect("timed out waiting for async mirror")
@@ -715,7 +705,6 @@ async fn retries_configured_status_codes_and_fires_async_request_mirror() {
 
 #[tokio::test]
 async fn resolves_multi_port_service_ports_through_service_spec_and_fails_closed_otherwise() {
-    // Service `multi`: `http` 80 -> targetPort A, `metrics` 9090 -> targetPort B.
     let http_addr = spawn_tagged_service("http").await;
     let metrics_addr = spawn_tagged_service("metrics").await;
     let slices = [
@@ -787,11 +776,9 @@ async fn resolves_multi_port_service_ports_through_service_spec_and_fails_closed
         assert_eq!(body.as_ref(), b"http");
     }
 
-    // A port the Service does not declare fails closed.
     let (status, _) = get_body(&resolved, "/undeclared").await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 
-    // Forgetting the Service fails closed with UnknownService (503).
     ports.remove("default", "multi");
     assert_eq!(
         ports.resolve("default", "multi", 80),
@@ -807,11 +794,9 @@ async fn resolves_multi_port_service_ports_through_service_spec_and_fails_closed
 
 #[tokio::test]
 async fn unknown_service_with_port_store_fails_closed_even_for_single_named_port() {
-    // A multi-port Service whose pods currently expose only one named
-    // targetPort has EndpointSlices with a single `port_name`. When a
-    // ServicePortStore is configured and the Service has not synced into it
-    // yet, the dispatcher must fail closed with 503 rather than inferring that
-    // the sole EndpointSlice port matches the backendRef port.
+    // When a ServicePortStore is configured and the Service has not synced yet, the dispatcher must
+    // fail closed with 503 rather than infer that the sole EndpointSlice port matches the
+    // backendRef port.
     let metrics_addr = spawn_tagged_service("metrics").await;
     let slices = vec![make_named_endpoint_slice(
         "default",
@@ -848,9 +833,6 @@ async fn unknown_service_with_port_store_fails_closed_even_for_single_named_port
 
 #[tokio::test]
 async fn distributes_weighted_backends_and_endpoints_independently() {
-    // Backend `a` has two endpoints (two slices of the same unnamed port);
-    // backend `b` has one. A 1:1 split must reach both backends, and `a`'s
-    // traffic must reach both of its endpoints.
     let a1 = spawn_tagged_service("a1").await;
     let a2 = spawn_tagged_service("a2").await;
     let b1 = spawn_tagged_service("b1").await;
@@ -989,8 +971,6 @@ async fn bounds_mirrors_and_skips_them_for_oversized_bodies() {
         make_endpoint_slice("default", "mirror", mirror),
     ];
 
-    // A declared body larger than the replay buffer streams to the primary
-    // (no 413) and skips the mirror.
     let small_buffer = Arc::new(build_dispatcher_with(
         state_with_entries(vec![entry.clone()]),
         synced_store(&slices),
@@ -1018,7 +998,6 @@ async fn bounds_mirrors_and_skips_them_for_oversized_bodies() {
         b"16"
     );
 
-    // With no mirror permits, mirrors are dropped while the primary succeeds.
     let no_permits = Arc::new(build_dispatcher_with(
         state_with_entries(vec![entry]),
         synced_store(&slices),
@@ -1258,13 +1237,12 @@ async fn tls_service_presents_wire_sni_for_ip_endpoint_and_never_follows_redirec
     let slice = make_endpoint_slice("default", "tls-svc", addr);
     let dispatcher = build_dispatcher(state, &[slice], None);
 
-    // 1. Dials physical loopback IP while sending BackendTLSPolicy.hostname as wire SNI.
     let (status, body) = get_body(&dispatcher, "/ok").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body.as_ref(), b"tls-ok");
     assert_eq!(observed_sni.lock().as_deref(), Some("backend.internal"));
 
-    // 2. Upstream 302 with an http:// Location is returned verbatim, never followed.
+    // Upstream 302 with an http:// Location is returned verbatim, never followed.
     let req = Request::builder()
         .uri("/redirect")
         .header(HOST, "api.example.com")
@@ -1352,7 +1330,6 @@ async fn body_read_error_returns_400_and_chunked_overflow_returns_413() {
         },
     ));
 
-    // 1. Unsized streaming body exceeding max_buffered_body_bytes -> 413.
     let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(2);
     tx.send(Ok(Bytes::from_static(b"12345678"))).await.unwrap();
     drop(tx);
@@ -1366,7 +1343,6 @@ async fn body_read_error_returns_400_and_chunked_overflow_returns_413() {
         StatusCode::PAYLOAD_TOO_LARGE
     );
 
-    // 2. Mid-body I/O read error -> 400 (not 413).
     let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(2);
     tx.send(Err(io::Error::new(
         io::ErrorKind::UnexpectedEof,
@@ -1412,10 +1388,8 @@ async fn route_timeout_bounds_delayed_response_body_on_tls_and_plaintext() {
         )
     };
 
-    // Plaintext streaming server.
     let plain_addr = spawn_mock_service(make_streaming_app()).await;
 
-    // TLS streaming server.
     let mut server_tls = ServerConfig::builder()
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(RecordingResolver {
@@ -1526,8 +1500,6 @@ fn tls_client_cache_promotes_unchanged_policies_across_snapshot_bumps() {
         assert!(guard.previous.is_empty());
     }
 
-    // Snapshot bumps to v2: policy_a is promoted from `previous` into `entries`
-    // while policy_b stays in `previous`.
     dispatcher.tls_client_for(2, &policy_a).unwrap();
     {
         let guard = dispatcher.tls_clients.read();
@@ -1537,7 +1509,6 @@ fn tls_client_cache_promotes_unchanged_policies_across_snapshot_bumps() {
         assert!(guard.previous.contains_key(&policy_b.digest));
     }
 
-    // Snapshot bumps to v3: policy_a survives again; unused policy_b is evicted.
     dispatcher.tls_client_for(3, &policy_a).unwrap();
     {
         let guard = dispatcher.tls_clients.read();
@@ -1624,7 +1595,6 @@ async fn inference_pool_dispatcher_reuses_pool_tls_context_across_requests_and_s
         );
     }
 
-    // Bump snapshot version with unchanged TLS digest -> same Arc<PoolTlsContext> promoted.
     publisher.publish(make_state());
     let req = Request::builder()
         .method(Method::POST)
@@ -1693,7 +1663,6 @@ async fn mirror_byte_budget_drops_oversized_inflight_mirrors() {
         },
     ));
 
-    // 16-byte body fits replay buffer (64) but exceeds mirror byte budget (8) -> dropped.
     let req = Request::builder()
         .method(Method::POST)
         .uri("/")
@@ -1706,7 +1675,6 @@ async fn mirror_byte_budget_drops_oversized_inflight_mirrors() {
     sleep(Duration::from_millis(150)).await;
     assert_eq!(mirror_calls.load(Ordering::SeqCst), 0);
 
-    // 4-byte body fits mirror byte budget (8) -> mirrored.
     let req = Request::builder()
         .method(Method::POST)
         .uri("/")
@@ -1725,10 +1693,124 @@ async fn mirror_byte_budget_drops_oversized_inflight_mirrors() {
     .expect("small mirror within byte budget was not delivered");
 }
 
+/// A dispatcher whose one rule mirrors every request to a server that runs `mirror`.
+async fn mirroring(
+    mirror: Router,
+    config: GatewayApiDispatcherConfig,
+) -> Arc<GatewayApiDispatcher> {
+    let primary = spawn_tagged_service("ok").await;
+    let mirror = spawn_mock_service(mirror).await;
+    let entry = make_rule(
+        "/",
+        vec![RouteFilter::RequestMirror(RequestMirror {
+            target: BackendTarget::Service {
+                namespace: "default".to_owned(),
+                name: "mirror".to_owned(),
+                port: mirror.port(),
+                filters: Arc::from([]),
+            },
+            fraction: MirrorFraction::ALL,
+        })],
+        vec![service_backend("primary", primary.port())],
+        RouteTimeouts::default(),
+        None,
+    );
+    Arc::new(build_dispatcher_with(
+        state_with_entries(vec![entry]),
+        synced_store(&[
+            make_endpoint_slice("default", "primary", primary),
+            make_endpoint_slice("default", "mirror", mirror),
+        ]),
+        None,
+        config,
+    ))
+}
+
+/// Mirrors one request to a server that streams `CHUNKS` chunks and stops when its client leaves,
+/// as a model server does. Returns how many it wrote.
+async fn chunks_a_streaming_mirror_writes(config: GatewayApiDispatcherConfig) -> usize {
+    let (written_tx, mut written_rx) = mpsc::channel::<usize>(1);
+    let mirror = Router::new().fallback(any(move || {
+        let written_tx = written_tx.clone();
+        async move {
+            let (chunk_tx, chunk_rx) = mpsc::channel::<Result<Bytes, io::Error>>(1);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the mock server writes its reply while the test waits for the count"
+            )]
+            tokio::spawn(async move {
+                let mut written = 0;
+                while written < CHUNKS && chunk_tx.send(Ok(Bytes::from("data"))).await.is_ok() {
+                    written += 1;
+                    sleep(Duration::from_millis(20)).await;
+                }
+                let _ = written_tx.send(written).await;
+            });
+            Body::from_stream(ReceiverStream::new(chunk_rx))
+        }
+    }));
+    let dispatcher = mirroring(mirror, config).await;
+    assert_eq!(get_body(&dispatcher, "/").await.0, StatusCode::OK);
+    timeout(Duration::from_secs(5), written_rx.recv())
+        .await
+        .expect("the mirror never stopped writing")
+        .unwrap()
+}
+
+const CHUNKS: usize = 25;
+
+#[tokio::test]
+async fn a_mirrored_reply_is_read_to_its_end_within_the_mirror_timeout() {
+    let whole = chunks_a_streaming_mirror_writes(GatewayApiDispatcherConfig::default()).await;
+    assert_eq!(whole, CHUNKS);
+
+    let cut = chunks_a_streaming_mirror_writes(GatewayApiDispatcherConfig {
+        mirror_timeout: Duration::from_millis(250),
+        ..GatewayApiDispatcherConfig::default()
+    })
+    .await;
+    assert!(cut < CHUNKS, "the timeout did not end the mirrored reply");
+}
+
+#[tokio::test]
+async fn a_mirror_whose_reply_is_open_holds_none_of_the_byte_budget() {
+    // A reply stays open for as long as the test holds its sender.
+    let (open_tx, mut open_rx) = mpsc::unbounded_channel();
+    let mirror = Router::new().fallback(any(move || {
+        let (chunk_tx, chunk_rx) = mpsc::channel::<Result<Bytes, io::Error>>(1);
+        let _ = open_tx.send(chunk_tx);
+        async move { Body::from_stream(ReceiverStream::new(chunk_rx)) }
+    }));
+    let config = GatewayApiDispatcherConfig {
+        max_inflight_mirror_bytes: 4,
+        ..GatewayApiDispatcherConfig::default()
+    };
+    let dispatcher = mirroring(mirror, config).await;
+    let mut open = Vec::new();
+    // The budget holds one body, and a mirror that finds none is dropped: requests go on until
+    // two mirrors have arrived.
+    timeout(Duration::from_secs(5), async {
+        while open.len() < 2 {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/")
+                .body(Body::from(vec![b'a'; 4]))
+                .unwrap();
+            assert_eq!(
+                dispatcher.dispatch(8080, req).await.status(),
+                StatusCode::OK
+            );
+            if let Ok(reply) = timeout(Duration::from_millis(50), open_rx.recv()).await {
+                open.push(reply);
+            }
+        }
+    })
+    .await
+    .expect("no second mirror while the first one's reply was open");
+}
+
 #[tokio::test]
 async fn deadline_body_aborts_always_ready_streams_and_preserves_proxy_error_bodies() {
-    // 1. An already-expired deadline cuts off an always-ready chunked body
-    // and drops the inner stream immediately.
     let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(2);
     tx.send(Ok(Bytes::from_static(b"chunk-1"))).await.unwrap();
     let past = Instant::now();
@@ -1749,8 +1831,6 @@ async fn deadline_body_aborts_always_ready_streams_and_preserves_proxy_error_bod
         "inner stream must be dropped immediately upon timeout"
     );
 
-    // 2. A locally-generated ServiceProxy 504 returned right at the route
-    // deadline keeps its error body intact.
     let slow_upstream = spawn_mock_service(Router::new().fallback(any(|| async {
         sleep(Duration::from_secs(5)).await;
         "never"
@@ -1829,7 +1909,6 @@ async fn dispatch_with_scheme_rejects_transport_mismatch() {
             .unwrap()
     };
 
-    // Plaintext socket arriving on an HTTPS listener -> 421 Misdirected Request.
     assert_eq!(
         dispatcher
             .dispatch_with_scheme(8443, Some(ListenerScheme::Http), req("/"))
@@ -1837,7 +1916,6 @@ async fn dispatch_with_scheme_rejects_transport_mismatch() {
             .status(),
         StatusCode::MISDIRECTED_REQUEST
     );
-    // HTTPS socket arriving on an HTTP listener -> 421 Misdirected Request.
     assert_eq!(
         dispatcher
             .dispatch_with_scheme(8080, Some(ListenerScheme::Https), req("/"))
@@ -1845,7 +1923,6 @@ async fn dispatch_with_scheme_rejects_transport_mismatch() {
             .status(),
         StatusCode::MISDIRECTED_REQUEST
     );
-    // Matching transport -> 200 OK.
     assert_eq!(
         dispatcher
             .dispatch_with_scheme(8443, Some(ListenerScheme::Https), req("/"))
@@ -1871,7 +1948,6 @@ async fn client_cert_identity_forwarded_to_inference_router_and_not_leaked_upstr
         sha256: [0xab; 32],
     };
 
-    // 1. Streaming InferencePool route forwards ClientCertIdentity intact.
     let (mirror_tx, mut mirror_rx) = mpsc::unbounded_channel::<Option<ClientCertIdentity>>();
     let inference_router = Router::new()
         .route(
@@ -1939,7 +2015,6 @@ async fn client_cert_identity_forwarded_to_inference_router_and_not_leaked_upstr
         None,
     );
 
-    // 2. Service backend route must NOT receive any client-cert headers by default.
     let captured_headers: Arc<Mutex<HeaderMap>> = Arc::new(Mutex::new(HeaderMap::new()));
     let svc_headers = Arc::clone(&captured_headers);
     let upstream = spawn_mock_service(Router::new().route(
@@ -1967,7 +2042,6 @@ async fn client_cert_identity_forwarded_to_inference_router_and_not_leaked_upstr
         Some(inference_router),
     );
 
-    // Streaming InferencePool request carries ClientCertIdentity.
     let mut req = Request::builder()
         .method(Method::POST)
         .uri("/v1/chat")
@@ -1983,8 +2057,6 @@ async fn client_cert_identity_forwarded_to_inference_router_and_not_leaked_upstr
         b"CN=caller.example.com|spiffe://cluster.local/ns/ml/sa/caller"
     );
 
-    // Mirrored/buffered InferencePool request preserves ClientCertIdentity on BOTH
-    // primary and async mirror (via rebuild_request).
     let mut mirrored_req = Request::builder()
         .method(Method::POST)
         .uri("/v1/mirrored")
@@ -2005,7 +2077,6 @@ async fn client_cert_identity_forwarded_to_inference_router_and_not_leaked_upstr
     assert_eq!(first, Some(identity.clone()));
     assert_eq!(second, Some(identity.clone()));
 
-    // Service backend request must not synthesize XFCC or any client-cert header.
     let mut svc_req = Request::builder()
         .method(Method::GET)
         .uri("/svc")

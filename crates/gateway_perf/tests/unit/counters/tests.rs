@@ -10,7 +10,6 @@ use std::{
 use super::*;
 use crate::bed::{BedConfig, BedScript};
 
-/// A bed script that only writes the record `Bed::up` reads back.
 struct WritesRecord {
     dir: PathBuf,
     record: Value,
@@ -26,7 +25,6 @@ impl BedScript for WritesRecord {
     }
 }
 
-/// A bed that is up on paper: a gateway process `pid`, its metrics at `metrics_url`.
 fn bed_of(run_dir: &Path, pid: u32, metrics_url: &str) -> Bed {
     let cfg = BedConfig::new(Path::new("/bed.sh"), Path::new("/m"), Path::new("/l"), "/t");
     let script = WritesRecord {
@@ -43,7 +41,6 @@ fn bed_of(run_dir: &Path, pid: u32, metrics_url: &str) -> Bed {
     bed
 }
 
-/// A metrics endpoint that answers `scrapes` requests and counts them.
 fn metrics_endpoint(scrapes: usize) -> (String, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/metrics", listener.local_addr().unwrap());
@@ -74,9 +71,8 @@ fn metrics_endpoint(scrapes: usize) -> (String, Arc<AtomicUsize>) {
     (url, seen)
 }
 
-/// The order a snapshot keeps. What the scrape starts ends during the wait: the purge
-/// steps the anonymous set down and the process runs on. The memory is the value
-/// after it; the clock and the CPU time are the values before it.
+/// The memory is read after the wait, since the purge the scrape starts steps the anonymous set
+/// down during it; the clock and the CPU time are read before it.
 #[test]
 fn a_snapshot_reads_the_memory_after_its_wait_and_the_clock_and_the_cpu_time_before() {
     let dir = tempfile::tempdir().unwrap();
@@ -119,6 +115,7 @@ fn a_snapshot_reads_the_memory_after_its_wait_and_the_clock_and_the_cpu_time_bef
 
 /// The read after a window waits `STATUS_SETTLE` between its scrape and its memory
 /// read, on the process's own `/proc` entry.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_settled_snapshot_waits_out_the_purge_its_scrape_starts() {
     let dir = tempfile::tempdir().unwrap();
@@ -143,9 +140,6 @@ fn perf_csv_skips_unsupported_and_comments() {
     assert_eq!(parsed["task-clock"], 4.5);
 }
 
-/// A real exit print of a gateway (jemalloc 5.3.0, `stats_print_opts:axe`) cut short: the
-/// first rows of the two size-class tables, a `---` gap in the large one, under summary
-/// rows whose `nmalloc` and `nrequests` count the kept rows alone, as jemalloc sums them.
 const JEMALLOC_LOG: &str = r"gateway lines
 ___ Begin jemalloc statistics ___
 Allocated: 6248384, active: 7962624, metadata: 4166720 (n_thp 0), resident: 26451968, mapped: 55984128, retained: 33669120
@@ -173,7 +167,6 @@ fn jemalloc_exit_statistics_count_requests_and_bytes_by_size_class() {
     assert_eq!(je["nrequests"], small + large);
     assert_eq!(je["small_nrequests"], small);
     assert_eq!(je["large_nrequests"], large);
-    // every printed class counts, the large ones as well
     let small_bytes: u64 = 8 * 111_545 + 16 * 1_305_901;
     let large_bytes: u64 = 16_384 * 14_046 + 20_480 * 2_020 + 262_144 * 4;
     assert_eq!(je["bytes_requested"], small_bytes + large_bytes);
@@ -184,7 +177,6 @@ fn jemalloc_exit_statistics_count_requests_and_bytes_by_size_class() {
     assert!(parse_jemalloc("no statistics here").get("error").is_some());
     let no_tables = "___ Begin jemalloc statistics ___\n--- End jemalloc statistics ---";
     assert!(parse_jemalloc(no_tables).get("error").is_some());
-    // a print cut before its end line (a gateway killed while it printed) is no measurement
     let cut = JEMALLOC_LOG.replace("--- End jemalloc statistics ---", "");
     assert!(parse_jemalloc(&cut).get("error").is_some());
 }
@@ -193,14 +185,11 @@ fn jemalloc_exit_statistics_count_requests_and_bytes_by_size_class() {
 fn a_size_class_table_read_short_of_its_summary_row_is_an_error() {
     let unreadable = |log: &str| parse_jemalloc(log).get("error").is_some();
     assert!(!unreadable(JEMALLOC_LOG));
-    // a row that does not parse ends its table: the rows behind it would be missing unseen
     assert!(unreadable(&JEMALLOC_LOG.replace("16244", "16244?")));
     assert!(unreadable(&JEMALLOC_LOG.replace("20480", "20480?")));
-    // two columns that ran together shift the cells behind them: the row parses, wrongly
     assert!(unreadable(
         &JEMALLOC_LOG.replace("1305901     14510", "130590114510")
     ));
-    // without the summary row nothing says the table was read whole
     assert!(unreadable(&JEMALLOC_LOG.replace("small:", "other:")));
 }
 

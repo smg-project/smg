@@ -1,11 +1,5 @@
-//! Qwen3-Omni image and video preprocessing.
-//!
-//! This processor shares patchification and normalization through
-//! `QwenVLProcessorBase`, but cannot use `Qwen3VLProcessor` directly. Omni
-//! applies video pixel limits per frame rather than across the sampled clip,
-//! gives its video preprocessor config precedence for video-specific limits,
-//! and emits the timing metadata mixed-modality M-RoPE needs at the rate its
-//! processor fixes rather than the clip's sampled rate.
+//! Qwen3-Omni applies video pixel limits per frame, prefers its video preprocessor config for video
+//! limits, and reports timing at its processor's fixed rate, so it cannot use `Qwen3VLProcessor`.
 
 use image::DynamicImage;
 
@@ -32,11 +26,8 @@ pub(crate) const DEFAULT_PATCH_SIZE: usize = 16;
 pub(crate) const DEFAULT_MERGE_SIZE: usize = 2;
 pub(crate) const DEFAULT_TEMPORAL_PATCH_SIZE: usize = 2;
 
-/// The `fps` argument of the checkpoint's processor. It computes a clip's
-/// `video_second_per_grid`, the time one temporal patch spans in the
-/// position ids, as the temporal patch size over this argument, which
-/// defaults to 1.0 and which the serving path leaves at its default: two
-/// seconds a temporal patch, whatever rate the clip was sampled at.
+/// The checkpoint processor's `fps` argument, left at its 1.0 default when serving:
+/// `video_second_per_grid` is temporal patch size over it, whatever the clip's sampled rate.
 const PROCESSOR_FPS_ARGUMENT: f64 = 1.0;
 
 #[derive(Debug, Clone)]
@@ -129,23 +120,16 @@ impl Qwen3OmniVisionProcessor {
         self
     }
 
-    /// See [`QwenVLProcessorBase::validate`].
     pub(crate) fn validate(&self) -> Result<(), TransformError> {
         self.inner.validate()
     }
 
-    /// Build a processor for a resolved image or video configuration.
     pub(crate) fn from_config_for(config: &PreProcessorConfig, modality: Modality) -> Self {
         if modality == Modality::Video && !config.is_image_only_processor_type() {
             Self::from_video_preprocessor_config(config)
         } else {
-            // The checkpoint's one preprocessor_config.json carries the image
-            // bounds. The family's composite processor hands its video
-            // processor a size of its own at call time, the module's video
-            // defaults (128 and 768 merged patches of 32 x 32 pixels per
-            // frame), over whatever that processor read from the file, so
-            // the file's image bounds must not become the per-frame video
-            // budget here.
+            // The composite processor hands its video processor the module's own video defaults at
+            // call time, so the file's image bounds must not become the per-frame video budget.
             Self::from_preprocessor_config(config)
         }
     }
@@ -199,7 +183,6 @@ impl VisionPreProcessor for Qwen3OmniVisionProcessor {
         self.inner.calculate_num_tokens(width, height)
     }
 
-    /// Number of stored patch elements for one image.
     fn image_input_elements(&self, width: u32, height: u32) -> Option<usize> {
         self.inner.image_input_elements(width, height)
     }
@@ -269,11 +252,6 @@ mod tests {
         );
     }
 
-    /// The checkpoint ships one `preprocessor_config.json` for its image and
-    /// its video processor, but the family's composite processor passes its
-    /// own video size at call time, so a clip keeps the per-frame video
-    /// defaults and never takes the file's image bounds: a 720p frame is
-    /// sized to 1152x640 (36 x 20 patches), not kept at 1280x720.
     #[test]
     fn shared_image_config_keeps_omni_video_defaults() {
         let config = PreProcessorConfig::from_json(
@@ -290,8 +268,6 @@ mod tests {
         );
     }
 
-    /// The image bounds and the merge size follow the config: each of
-    /// `min_pixels`, `max_pixels` and `merge_size` moves away from its default.
     #[test]
     fn image_bounds_and_merge_size_follow_the_config() {
         let config = PreProcessorConfig::from_json(
@@ -319,12 +295,6 @@ mod tests {
             .all(|value| (*value + 1.0).abs() < 1e-6));
     }
 
-    /// The checkpoint's processor computes `video_second_per_grid` as the
-    /// temporal patch size over its own `fps` argument, 1.0 unless a caller
-    /// passes one, and the serving path passes none: a two-frame temporal
-    /// patch spans two seconds whatever rate the clip was sampled at, where
-    /// the Qwen2-VL line's processors report the sampled rate's share (0.5
-    /// at 4 frames a second).
     #[test]
     fn video_second_per_grid_is_the_processors_constant() {
         let config = PreProcessorConfig::from_json(
@@ -355,8 +325,6 @@ mod tests {
     #[test]
     fn the_element_estimate_of_an_image_is_the_bases() {
         let omni = Qwen3OmniVisionProcessor::new();
-        // 4096x3136 is exactly the default max_pixels and a multiple of the
-        // 32-pixel factor, so it is kept as is: 3136 * 4096 * 3 * 2.
         assert_eq!(omni.image_input_elements(4096, 3136), Some(77_070_336));
         assert_eq!(
             omni.image_input_elements(4096, 3136),
@@ -364,9 +332,6 @@ mod tests {
         );
     }
 
-    /// `output` against one run of the reference on the same bytes: the
-    /// shape and the grid of its tensor, four of its f32 values by index and
-    /// the SHA-256 of them all.
     fn assert_reference(
         output: &PreprocessedEncoderInputs,
         grid_key: &str,
@@ -399,26 +364,8 @@ mod tests {
         assert_eq!(hex(&Sha256::digest(bytes)), digest, "{grid_key} {grid:?}");
     }
 
-    /// Two seeded images and one clip of three seeded frames through the
-    /// processor as it is built without a config, against the reference
-    /// image and video processors of the family on the same bytes under the
-    /// family's own bounds: an image 3,136 to 12,845,056 pixels, a clip
-    /// frame 128 to 768 merged patches, sized frame by frame. Each input
-    /// comes out at another size than under the bounds of
-    /// `Qwen3VLProcessor`, whose fixtures pin the shared base (width x
-    /// height throughout): 37x23, under the image floor, at 96x64; 259x194,
-    /// above it, at 256x192; a 70x100 frame, under the frame floor, at
-    /// 320x448, the third frame repeated to fill the second temporal patch.
-    ///
-    /// The values are what the reference's `Qwen2VLImageProcessor` and
-    /// `Qwen2VLVideoProcessor` (transformers 5.17, torch 2.13, torchvision
-    /// 0.28) return for the same bytes. To make them again: build both with
-    /// `patch_size=16`, `merge_size=2`, `temporal_patch_size=2`, bicubic
-    /// resampling and a mean and std of 0.5; the image class with
-    /// `min_pixels=3136` and `max_pixels=12845056`; the video class with
-    /// `do_sample_frames=False` and
-    /// `size={"shortest_edge": 131072, "longest_edge": 786432}`; then read
-    /// `pixel_values` and `pixel_values_videos` as little-endian `f32`.
+    /// Expected values come from transformers 5.17 `Qwen2VLImageProcessor`/`Qwen2VLVideoProcessor`
+    /// with patch 16, merge 2, temporal 2, bicubic, mean/std 0.5, the family's bounds.
     #[test]
     fn images_and_a_clip_match_the_reference_bit_for_bit() {
         let omni = Qwen3OmniVisionProcessor::new();
@@ -471,16 +418,6 @@ mod tests {
         );
     }
 
-    /// One clip of two seeded 1280x720 frames (width x height) through the
-    /// processor as it is built without a config. A frame holds 921,600
-    /// pixels, above the frame ceiling of 786,432, so it comes out scaled
-    /// down at 1152x640, about a tenth smaller on each side; the inputs of
-    /// the test above are scaled up, or down by about one percent.
-    ///
-    /// The values are what the reference's `Qwen2VLVideoProcessor`
-    /// (transformers 5.17, torch 2.13, torchvision 0.28) returns as
-    /// `pixel_values_videos` for the same bytes, built with the arguments
-    /// the doc of `images_and_a_clip_match_the_reference_bit_for_bit` names.
     #[test]
     fn a_clip_scaled_down_matches_the_reference_bit_for_bit() {
         let omni = Qwen3OmniVisionProcessor::new();
@@ -505,12 +442,6 @@ mod tests {
         );
     }
 
-    /// A frame with a side under the factor of 32 pixels is sized as the
-    /// reference's per-frame function sizes it under the family's bounds a
-    /// frame (width x height): 20x12 at 480x288, 100x20 at 832x192, 1x1 and
-    /// 28x27 at 384x384, 300x13 at 1760x96, 1900x10 at 4992x32, 5400x27 at
-    /// 5408x32; a side ratio past 200 stays refused. Each size is what that
-    /// function (transformers 5.17) returns for the frame as it stands.
     #[test]
     fn a_frame_with_a_side_under_the_factor_takes_the_references_size() {
         let omni = Qwen3OmniVisionProcessor::new();
@@ -535,8 +466,6 @@ mod tests {
                 if expected.contains("aspect ratio")
         ));
 
-        // The whole road: two frames of 20x12 leave as one temporal patch
-        // of 18 by 30 patches.
         let frames: Vec<DynamicImage> = (41..43).map(|seed| lcg_rgb_image(20, 12, seed)).collect();
         let output = omni
             .preprocess_video(&frames, &VideoClipOptions::sampled_at(2.0))
@@ -549,17 +478,6 @@ mod tests {
         ));
     }
 
-    /// One clip of five seeded 70x100 frames (width x height) through the
-    /// processor as it is built without a config: three temporal patches,
-    /// the second of two different frames (the third and the fourth) and
-    /// the third of the fifth frame repeated. The clip of three frames in
-    /// `images_and_a_clip_match_the_reference_bit_for_bit` holds a later
-    /// patch only as one frame repeated.
-    ///
-    /// The values are what the reference's `Qwen2VLVideoProcessor`
-    /// (transformers 5.17, torch 2.13, torchvision 0.28) returns as
-    /// `pixel_values_videos` for the same bytes, built with the arguments
-    /// the doc of `images_and_a_clip_match_the_reference_bit_for_bit` names.
     #[test]
     fn a_clip_of_five_frames_matches_the_reference_bit_for_bit() {
         let omni = Qwen3OmniVisionProcessor::new();
@@ -584,15 +502,11 @@ mod tests {
 
     #[test]
     fn a_pixel_budget_past_the_image_decoders_allocation_limit_is_refused_on_the_plan() {
-        // A pixel floor this large plans an ordinary image far past the limit
-        // the image decoder admits for one decoded image; the plan alone is
-        // read, no buffer is built.
         let config =
             PreProcessorConfig::from_json(r#"{"min_pixels":268435456,"max_pixels":268435456}"#)
                 .unwrap();
         let processor = Qwen3OmniVisionProcessor::from_config_for(&config, Modality::Image);
         assert!(processor.calculate_num_tokens(640, 480).is_err());
-        // A config that plans within the limit reads as before.
         let within = Qwen3OmniVisionProcessor::from_config_for(
             &PreProcessorConfig::default(),
             Modality::Image,

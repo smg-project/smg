@@ -1,7 +1,3 @@
-//! A prefill-decode completion that asks for its decision record reads the
-//! pair's two rows: the response header names the prefill pick and the
-//! decode pick, each under its side's policy.
-
 use std::time::Duration;
 
 use common::grpc_harness::{
@@ -15,8 +11,6 @@ use crate::common;
 
 const MODEL: &str = "pd-pair-trace-test-model";
 
-/// A PD gRPC router, round robin on both roles, over one canned prefill
-/// worker and one canned decode worker; returned with the two ports.
 async fn build_pd_router() -> (Box<dyn RouterTrait>, u16, u16) {
     let canned = || {
         serve_canned_worker(Canned {
@@ -42,8 +36,6 @@ async fn build_pd_router() -> (Box<dyn RouterTrait>, u16, u16) {
     )
 }
 
-/// The selections of the decision record one completion asks for, each as
-/// its policy and its worker.
 #[expect(
     clippy::expect_used,
     reason = "test helper - panicking on failure is intentional"
@@ -76,8 +68,6 @@ async fn traced_picks(router: &dyn RouterTrait) -> Vec<(String, String)> {
         .collect()
 }
 
-/// One traced completion: the record lists the prefill pick, then the
-/// decode pick, each under round robin.
 #[tokio::test]
 async fn a_traced_pair_names_both_picks() {
     let (router, prefill, decode) = build_pd_router().await;

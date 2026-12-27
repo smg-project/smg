@@ -1,9 +1,3 @@
-//! The first matching `epd` binding decides the pair even without items. Its encode profile
-//! places each item. Each call uses its own request's binding for worker labels and the
-//! sessions rule, and reads the key from that rule or the view. As for a pair, a later
-//! decode uses its call's decode profile, subject to any allowed override. The placement
-//! keeps the original profile names and encoders.
-
 use super::*;
 use crate::{
     document::spec::{Bounds, ProfileNames, TenantSpec},
@@ -13,7 +7,6 @@ use crate::{
 const LONG: &[u32] = &[7; 8];
 const SHORT: &[u32] = &[7; 7];
 
-/// Distinct prefill names reveal which binding won. All three share encode and decode profiles.
 fn by_request() -> &'static InProcess {
     let mut document = fewest(DecodePick::AfterPrefill);
     document.generation = 1;
@@ -77,8 +70,6 @@ fn an_encode_request_is_placed_by_the_binding_its_size_or_its_header_names() {
     }
 }
 
-/// The host supplies the tenant. The engine caps priority before matching, so the wildcard
-/// cap of 200 lets every test priority through, including `acme`'s.
 fn by_caller() -> &'static InProcess {
     let mut document = fewest(DecodePick::AfterPrefill);
     document.generation = 1;
@@ -114,7 +105,6 @@ fn by_caller() -> &'static InProcess {
     hosted(InProcess::new(spec.expect("the document validates")))
 }
 
-/// Here a caller omitted from the request means no tenant and priority zero.
 #[test]
 fn an_encode_request_is_placed_by_the_binding_its_caller_names() {
     let engine = by_caller();
@@ -185,8 +175,6 @@ fn an_encode_requests_later_decode_runs_the_one_decode_profile_whatever_its_call
     }
 }
 
-/// Only the decode profile varies. With one of two decodes busy, two later calls can
-/// distinguish rotation from choosing the worker with fewer requests.
 fn decodes_by_size() -> PolicySpec {
     let mut document = fewest(DecodePick::AfterPrefill);
     document.generation = 1;
@@ -241,7 +229,6 @@ fn a_fact_of_the_request_chooses_the_decode_profile_of_an_encode_requests_pair()
     }
 }
 
-/// The long binding allows a named profile on both sides of the pair. The fallback is locked.
 #[test]
 fn an_epd_binding_beside_a_match_takes_a_name() {
     let mut document = decodes_by_size();
@@ -279,7 +266,6 @@ fn an_epd_binding_beside_a_match_takes_a_name() {
         assert_eq!(named, (labels.0, Some(labels.1)), "{name:?}");
         assert_eq!(three.places(&placement).2, [0], "{name:?}");
     }
-    // The override must still beat the long binding's rotation after prefill.
     let loaded = &three.workers[1][0];
     for turn in 0..2 {
         let request = sized(LONG);
@@ -293,7 +279,6 @@ fn an_epd_binding_beside_a_match_takes_a_name() {
     }
 }
 
-/// Only encode varies. Round robin includes the busy encoder that `fewest` skips here.
 fn encodes_by_size() -> PolicySpec {
     let mut document = fewest(DecodePick::default());
     document.generation = 1;
@@ -358,7 +343,6 @@ fn gold_for_long_prompts() -> &'static InProcess {
     hosted(InProcess::new(applied.expect("the document validates")))
 }
 
-/// Loading just the gold workers makes each label restriction observable against `fewest`.
 #[test]
 fn a_fact_of_the_request_chooses_the_labels_an_encode_requests_lists_are_held_to() {
     let engine = gold_for_long_prompts();
@@ -424,16 +408,18 @@ fn an_encode_requests_later_decode_is_held_to_the_labels_of_its_calls_binding() 
 }
 
 /// 65535 disables the inflight cap. These tests send session requests without ending them.
-const BY_TALK: &str = r#"{"sticky_header":"x-talk","inflight_cap":65535}"#;
-const BY_CHAT: &str = r#"{"sticky_header":"x-chat","inflight_cap":65535}"#;
+const BY_TALK: &str = r#"{"inflight_cap":65535}"#;
+const BY_CHAT: &str = r#"{"inflight_cap":65535,"ttl_s":600}"#;
 
-/// `long` and `rest` are optional JSON sessions rules. The host uses placement calls only,
-/// so it can read the key from the matching binding. Both sides rotate unless pinned.
 fn ruled_by_size(long: Option<&str>, rest: Option<&str>) -> &'static InProcess {
     let presets = PolicySpec::epd_presets("power_of_two", "round_robin", "round_robin");
     let mut document = presets.expect("presets");
     document.generation = 1;
     document.view.headers = vec!["x-talk".to_owned(), "x-chat".to_owned()];
+    document.view.routing_key = Some(
+        serde_json::from_str(r#"{"sources":[{"header":"x-talk"},{"header":"x-chat"}]}"#)
+            .expect("a routing key"),
+    );
     let prefill = document.profiles["prefill"].clone();
     document.profiles.insert("long".to_owned(), prefill);
     let mut first = document.bindings[0].clone();
@@ -507,20 +493,13 @@ fn moved(sent: &[Paired], side: usize) -> bool {
     sent.iter().any(|paired| at(paired) != at(&sent[0]))
 }
 
-/// The other binding's header alone gives no key and leaves the existing pin intact.
 #[test]
 fn a_keyed_encode_request_is_pinned_under_the_rule_of_the_binding_that_takes_it() {
     let host = BySize::of(ruled_by_size(Some(BY_TALK), Some(BY_CHAT)));
-    let (talk, chat) = ([("x-talk", "t-1")], [("x-chat", "c-1")]);
-    for (tokens, own, other, key, binding) in [
-        (
-            LONG,
-            &talk as &dyn HeaderRead,
-            &chat as &dyn HeaderRead,
-            "t-1",
-            "long",
-        ),
-        (SHORT, &chat, &talk, "c-1", "prefill"),
+    let (talk, chat, none) = ([("x-talk", "t-1")], [("x-chat", "c-1")], ());
+    for (tokens, own, key, binding) in [
+        (LONG, &talk as &dyn HeaderRead, "t-1", "long"),
+        (SHORT, &chat, "c-1", "prefill"),
     ] {
         let pinned = host.sent(tokens, own, true);
         assert_eq!(pinned.1.as_deref(), Some(key), "under {binding}");
@@ -529,7 +508,7 @@ fn a_keyed_encode_request_is_pinned_under_the_rule_of_the_binding_that_takes_it(
             for again in host.four(tokens, own, carries) {
                 assert_eq!(again, pinned, "under {binding}, an item: {carries}");
             }
-            let unkeyed = host.four(tokens, other, carries);
+            let unkeyed = host.four(tokens, &none, carries);
             assert!(moved(&unkeyed, 0) && moved(&unkeyed, 1), "{unkeyed:?}");
             for (_, key, by) in unkeyed {
                 assert_eq!((key, by), (None, binding));
@@ -540,7 +519,7 @@ fn a_keyed_encode_request_is_pinned_under_the_rule_of_the_binding_that_takes_it(
 }
 
 #[test]
-fn an_encode_request_whose_binding_states_no_rule_carries_no_key() {
+fn an_encode_request_whose_binding_states_no_rule_is_not_pinned() {
     let session = [("x-talk", "s-1")];
     for (long, rest, ruled, plain) in [
         (Some(BY_TALK), None, LONG, SHORT),
@@ -550,11 +529,13 @@ fn an_encode_request_whose_binding_states_no_rule_carries_no_key() {
         let size = ruled.len();
         let pinned = host.sent(ruled, &session, true);
         assert_eq!(pinned.1.as_deref(), Some("s-1"), "a rule on {size} ids");
-        let unkeyed = host.four(plain, &session, true);
-        assert!(moved(&unkeyed, 0) && moved(&unkeyed, 1), "{unkeyed:?}");
+        let unpinned = host.four(plain, &session, true);
+        assert!(moved(&unpinned, 0) && moved(&unpinned, 1), "{unpinned:?}");
         assert!(
-            unkeyed.iter().all(|(_, key, _)| key.is_none()),
-            "{unkeyed:?}"
+            unpinned
+                .iter()
+                .all(|(_, key, _)| key.as_deref() == Some("s-1")),
+            "{unpinned:?}"
         );
         assert_eq!(
             host.sent(ruled, &session, true),
@@ -566,9 +547,7 @@ fn an_encode_request_whose_binding_states_no_rule_carries_no_key() {
 
 #[test]
 fn the_side_a_rule_covers_is_read_off_an_encode_requests_own_binding() {
-    let sided = |side: &str| {
-        format!(r#"{{"sticky_header":"x-talk","inflight_cap":65535,"sides":["{side}"]}}"#)
-    };
+    let sided = |side: &str| format!(r#"{{"inflight_cap":65535,"sides":["{side}"]}}"#);
     let (decode, prefill) = (sided("decode"), sided("prefill"));
     let host = BySize::of(ruled_by_size(Some(&decode), Some(&prefill)));
     for (tokens, session, kept) in [(LONG, "s-long", 1), (SHORT, "s-short", 0)] {
@@ -579,12 +558,13 @@ fn the_side_a_rule_covers_is_read_off_an_encode_requests_own_binding() {
     }
 }
 
-/// Only short requests use the pin when the other decode becomes less busy after prefill.
 #[test]
 fn an_encode_requests_later_decode_runs_under_the_sessions_rule_of_its_requests_binding() {
     let mut document = fewest(DecodePick::AfterPrefill);
     document.generation = 1;
     document.view.headers = vec!["x-talk".to_owned()];
+    document.view.routing_key =
+        Some(serde_json::from_str(r#"{"sources":[{"header":"x-talk"}]}"#).expect("a routing key"));
     let mut long = document.bindings[0].clone();
     long.matcher.prompt_tokens = Some(Bounds {
         min: Some(8),
@@ -613,7 +593,6 @@ fn an_encode_requests_later_decode_runs_under_the_sessions_rule_of_its_requests_
         ..asking(three.lists(said), items)
     };
     let (named, other) = (&three.workers[1][0], &three.workers[1][1]);
-    // Each send pins its side for the session.
     other.increment_load();
     let mut first = engine.place(&sized(SHORT, false)).expect("a placement");
     assert_eq!(three.places(&first), (0, 0, vec![0]));
@@ -679,16 +658,14 @@ fn a_keyed_encode_request_is_pinned_under_the_rule_of_the_binding_its_tenant_nam
     for again in [(); 4].map(|()| sent(Some("acme"))) {
         assert_eq!(again, pinned);
     }
-    let unkeyed = [(); 4].map(|()| sent(None));
-    assert!(moved(&unkeyed, 0) && moved(&unkeyed, 1), "{unkeyed:?}");
-    for (_, key, by) in unkeyed {
-        assert_eq!((key, by), (None, "prefill"));
+    let unpinned = [(); 4].map(|()| sent(None));
+    assert!(moved(&unpinned, 0) && moved(&unpinned, 1), "{unpinned:?}");
+    for (_, key, by) in unpinned {
+        assert_eq!((key.as_deref(), by), (Some("t-1"), "prefill"));
     }
     assert_eq!(sent(Some("acme")), pinned);
 }
 
-/// With a short-prompt rule, the view tries `x-chat` then the request ID for the key.
-/// Without one, the long and fallback rules read `x-talk` and `x-chat` respectively.
 fn keyed_by_size(rule: Option<&str>) -> &'static InProcess {
     let mut document = fewest(DecodePick::AfterPrefill);
     document.generation = 1;
@@ -705,18 +682,10 @@ fn keyed_by_size(rule: Option<&str>) -> &'static InProcess {
     };
     sides.insert("prefill".to_owned(), "long".to_owned());
     document.bindings.insert(0, long);
-    if let Some(rule) = rule {
-        let key = r#"{"sources":[{"header":"x-chat"},{"rid":true}]}"#;
-        document.view.routing_key = Some(serde_json::from_str(key).expect("a routing key"));
-        let rule = serde_json::from_str(rule).expect("a sessions rule");
-        document.set_rule(1, Some(rule));
-    } else {
-        for (at, header) in ["x-talk", "x-chat"].into_iter().enumerate() {
-            let rule = format!(r#"{{"sticky_header":"{header}"}}"#);
-            let rule = serde_json::from_str(&rule).expect("a sessions rule");
-            document.set_rule(at, Some(rule));
-        }
-    }
+    let key = r#"{"sources":[{"header":"x-chat"},{"rid":true}]}"#;
+    document.view.routing_key = Some(serde_json::from_str(key).expect("a routing key"));
+    let rule = serde_json::from_str(rule.unwrap_or("{}")).expect("a sessions rule");
+    document.set_rule(1, Some(rule));
     let catalog = StageRegistry::builtin().asking_by_placing_calls();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
     hosted(InProcess::new(spec.expect("the document validates")))
@@ -732,7 +701,7 @@ fn an_encode_requests_two_calls_read_the_routing_key_of_the_binding_each_request
     // Request ID, headers, prompts, first key, prefill label and key returned on decode.
     type Case = (
         &'static str,
-        &'static dyn HeaderRead,
+        [&'static dyn HeaderRead; 2],
         [&'static [u32]; 2],
         Option<&'static str>,
         &'static str,
@@ -761,58 +730,70 @@ fn an_encode_requests_two_calls_read_the_routing_key_of_the_binding_each_request
             ..asking(three.lists(said), items)
         }
     };
-    let cases: [Case; 7] = [
-        ("long", &BOTH, [LONG, LONG], Some("t-1"), "long", None),
-        ("short", &BOTH, [SHORT, SHORT], Some("c-1"), "prefill", None),
-        ("plain", &CHAT_ALONE, [LONG, LONG], None, "long", None),
+    let cases: [Case; 6] = [
+        (
+            "long",
+            [&BOTH, &BOTH],
+            [LONG, LONG],
+            Some("c-1"),
+            "long",
+            None,
+        ),
+        (
+            "short",
+            [&BOTH, &BOTH],
+            [SHORT, SHORT],
+            Some("c-1"),
+            "prefill",
+            None,
+        ),
         (
             "other-header",
-            &TALK_ALONE,
+            [&TALK_ALONE, &TALK_ALONE],
             [SHORT, SHORT],
-            None,
+            Some("other-header"),
             "prefill",
             None,
         ),
         (
             "cut",
-            &BOTH,
+            [&BOTH, &BOTH],
             [LONG, SHORT],
-            Some("t-1"),
+            Some("c-1"),
             "long",
-            Some("c-1"),
-        ),
-        (
-            "grown",
-            &BOTH,
-            [SHORT, LONG],
-            Some("c-1"),
-            "prefill",
-            Some("t-1"),
+            None,
         ),
         (
             "keyed-late",
-            &CHAT_ALONE,
+            [&TALK_ALONE, &CHAT_ALONE],
             [LONG, SHORT],
-            None,
+            Some("keyed-late"),
             "long",
             Some("c-1"),
         ),
+        (
+            "dropped-header",
+            [&CHAT_ALONE, &TALK_ALONE],
+            [LONG, SHORT],
+            Some("c-1"),
+            "long",
+            Some("dropped-header"),
+        ),
     ];
     for carries in [true, false] {
-        for (id, headers, [first, again], key, binding, later) in cases {
-            let asked = stated(first, headers, id, carries);
+        for (id, [first_h, again_h], [first, again], key, binding, later) in cases {
+            let asked = stated(first, first_h, id, carries);
             let mut placement = engine.place(&asked).expect("a placement");
             let named = (placement.routing_key, placement.profile);
             assert_eq!(named, (key, binding), "{id}, an item: {carries}");
             placement.sent(Side::Prefill);
-            let called = stated(again, headers, id, carries);
+            let called = stated(again, again_h, id, carries);
             let keyed = placement.decode_again_keyed(&called);
             assert_eq!(keyed, Ok(later), "{id}, an item: {carries}");
         }
     }
 }
 
-/// A short prompt with only `x-talk` and no ID lacks a key. A long prompt lacks a pinning rule.
 #[test]
 fn a_rule_pins_an_encode_requests_routing_key_at_both_of_its_calls() {
     const MISNAMED: [(&str, &str); 1] = [("x-talk", "c-1")];

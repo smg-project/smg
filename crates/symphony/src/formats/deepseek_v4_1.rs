@@ -60,6 +60,8 @@ pub fn deepseek_v4_1() -> Format {
         .transition("calls", "calls_close", "content")
         .calls(CallSyntax::Attributed(Tags::DSML))
         .opens_turn("<｜Assistant｜>")
+        // The model writes a tag it quotes in ordinary tokens: `<`, `think`, `>`.
+        .reads_markers_by_token(&["<think>", "</think>", "｜DSML｜"])
 }
 
 #[cfg(test)]
@@ -73,7 +75,7 @@ mod tests {
             a_call_terminal_ends_an_invoke_whose_arguments_are_json,
             an_invoke_outside_a_block_reads_as_the_engines_do,
             an_invoke_whose_arguments_are_json_reads_as_the_engines_do, arguments_of, bytes, calls,
-            content, dropped, reasoning, weather_tools,
+            content, dropped, malformed, reasoning, weather_tools,
         },
     };
 
@@ -83,7 +85,7 @@ mod tests {
     use crate::{
         engine::Engine,
         event::{DropReason, Event, Events, Text},
-        input::{EngineFinish, Input},
+        input::{EngineFinish, Input, TokenSpan},
         parser::Parser,
         Declared,
     };
@@ -1184,5 +1186,266 @@ mod tests {
             serde_json::json!({"type": "const_string", "value": "</｜DSML｜ calls>"}),
             "{payload}"
         );
+    }
+
+    const TAGS: &[&str] = &["<think>", "</think>", "｜DSML｜"];
+
+    /// A tag written as one token has an id of its own, any other token the id 0.
+    fn delta(tokens: &[&str]) -> (String, Vec<TokenSpan>) {
+        let mut text = String::new();
+        let spans = tokens
+            .iter()
+            .map(|token| {
+                let start = text.len();
+                text.push_str(token);
+                TokenSpan {
+                    token_id: token_id(token),
+                    start,
+                    end: text.len(),
+                    continued: false,
+                }
+            })
+            .collect();
+        (text, spans)
+    }
+
+    fn token_id(text: &str) -> u32 {
+        let tag = TAGS.iter().position(|tag| *tag == text);
+        tag.map_or(0, |at| at as u32 + 1)
+    }
+
+    /// Reads `deltas` in the thought the prompt opened, with the ids of the tags in `known`.
+    fn read_deltas(known: &[&str], deltas: &[(String, Vec<TokenSpan>)]) -> Vec<Event<'static>> {
+        let mut engine =
+            Engine::with_call_ids(Arc::new(deepseek_v4_1()), Declared::default(), ids());
+        engine.read_markers_by_token(|tag| known.contains(&tag).then(|| token_id(tag)));
+        let mut out = Events::new();
+        let prompt = Input::Prompt {
+            token_ids: &[],
+            text: "<｜Assistant｜><think>",
+        };
+        engine.feed(prompt, &mut out).expect("prompt");
+        for (text, spans) in deltas {
+            let delta = Input::Delta {
+                token_ids: &[],
+                text,
+                spans,
+            };
+            engine.feed(delta, &mut out).expect("delta");
+        }
+        let finish = EngineFinish::Stop;
+        engine.feed(Input::End { finish }, &mut out).expect("end");
+        out.into_owned().drain()
+    }
+
+    fn read_tokens(tokens: &[&str], whole: bool, known: &[&str]) -> Vec<Event<'static>> {
+        let size = if whole { tokens.len() } else { 1 };
+        let deltas: Vec<_> = tokens.chunks(size).map(delta).collect();
+        read_deltas(known, &deltas)
+    }
+
+    const QUOTED: [&str; 19] = [
+        "Remove", " `<", "think", ">`", " and", " `</", "think", ">`.", "</think>", "Use", " `<",
+        "think", ">.*?</", "think", ">`", " with", " re", ".sub", ".",
+    ];
+
+    #[test]
+    fn a_think_tag_the_model_quotes_is_text_in_the_thought_and_in_the_answer() {
+        for whole in [false, true] {
+            let events = read_tokens(&QUOTED, whole, TAGS);
+            assert_eq!(
+                reasoning(&events),
+                "Remove `<think>` and `</think>`.",
+                "whole: {whole}"
+            );
+            assert_eq!(
+                content(&events),
+                "Use `<think>.*?</think>` with re.sub.",
+                "whole: {whole}"
+            );
+            assert!(malformed(&events).is_empty(), "whole: {whole}: {events:?}");
+        }
+    }
+
+    #[test]
+    fn without_the_token_ids_the_spelling_decides_as_before() {
+        for whole in [false, true] {
+            let events = read_tokens(&QUOTED, whole, &[]);
+            assert_eq!(reasoning(&events), "Remove `<think>` and `.*?");
+            assert!(
+                content(&events).starts_with("`.</think>Use `"),
+                "{}",
+                content(&events)
+            );
+        }
+    }
+
+    #[test]
+    fn a_delta_without_spans_leaves_the_tags_after_it_to_their_spelling() {
+        let unspanned = ("</think>done".to_string(), Vec::new());
+        let events = read_deltas(TAGS, &[delta(&["quote </", "think", "> "]), unspanned]);
+        assert_eq!(reasoning(&events), "quote </think> ");
+        assert_eq!(content(&events), "done");
+    }
+
+    #[test]
+    fn a_tag_without_an_id_leaves_every_tag_to_its_spelling() {
+        for whole in [false, true] {
+            let by_spelling = read_tokens(&QUOTED, whole, &[]);
+            for known in [&TAGS[1..], &TAGS[..1], &TAGS[..2]] {
+                let events = read_tokens(&QUOTED, whole, known);
+                assert_eq!(said(&events), said(&by_spelling), "known: {known:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_second_closing_token_is_still_a_marker_out_of_place() {
+        let events = read_tokens(
+            &["a", " </", "think", ">", "</think>", "b", "</think>", "c"],
+            true,
+            TAGS,
+        );
+        assert_eq!(reasoning(&events), "a </think>");
+        assert_eq!(content(&events), "b</think>c");
+        assert!(events.iter().any(|event| matches!(
+            event,
+            Event::Malformed {
+                why: crate::event::MalformedReason::MarkerOutOfPlace,
+                ..
+            }
+        )));
+    }
+
+    /// Reads `text` with each tag as its own token, but as several between `«` and `»`.
+    fn read_as_written(text: &str) -> Vec<Event<'static>> {
+        let mut tokens = Vec::new();
+        for (index, part) in text.split(['«', '»']).enumerate() {
+            if index % 2 == 1 {
+                tokens.extend(part.split_inclusive(['｜', '<', ' ', '\n']));
+                continue;
+            }
+            let mut rest = part;
+            while let Some((at, tag)) = TAGS
+                .iter()
+                .filter_map(|tag| Some((rest.find(tag)?, *tag)))
+                .min()
+            {
+                tokens.extend(rest[..at].split_inclusive([' ', '<', '\n']));
+                tokens.push(tag);
+                rest = &rest[at + tag.len()..];
+            }
+            tokens.extend(rest.split_inclusive([' ', '<', '\n']));
+        }
+        let [whole, streamed] = [true, false].map(|whole| read_tokens(&tokens, whole, TAGS));
+        assert_eq!(said(&whole), said(&streamed));
+        for events in [&whole, &streamed] {
+            assert!(malformed(events).is_empty(), "{events:?}");
+        }
+        whole
+    }
+
+    #[test]
+    fn a_dsml_tag_the_model_quotes_is_text() {
+        let events = read_as_written(
+            "The block starts with `«<｜DSML｜ calls>»` and then an invoke.</think>Done.",
+        );
+        assert_eq!(
+            reasoning(&events),
+            "The block starts with `<｜DSML｜ calls>` and then an invoke."
+        );
+        assert_eq!(content(&events), "Done.");
+
+        const BLOCK: &str = "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n\
+            <｜DSML｜ parameter name=\"a\" string=\"true\">1</｜DSML｜ parameter>\n\
+            </｜DSML｜ invoke>\n</｜DSML｜ calls>";
+        let events = read_as_written(&format!("It writes:«{BLOCK}»</think>So:«{BLOCK}» is one."));
+        assert_eq!(reasoning(&events), format!("It writes:{BLOCK}"));
+        assert_eq!(content(&events), format!("So:{BLOCK} is one."));
+        assert!(calls(&events).is_empty());
+    }
+
+    #[test]
+    fn a_call_beside_quoted_dsml_tags_is_read() {
+        let events = read_as_written(
+            "The tag `«<｜DSML｜ calls>»` opens it.\n\n<｜DSML｜ calls>\n\
+             <｜DSML｜ invoke name=\"write\">\n\
+             <｜DSML｜ parameter name=\"text\" string=\"true\">a «</｜DSML｜ invoke>» b\
+             </｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls> Then «<｜DSML｜ calls>».",
+        );
+        assert_eq!(
+            reasoning(&events),
+            "The tag `<｜DSML｜ calls>` opens it.",
+            "a real block ends a thought the model left open"
+        );
+        assert_eq!(
+            calls(&events),
+            [(
+                "write".to_string(),
+                r#"{"text": "a </｜DSML｜ invoke> b"}"#.to_string()
+            )]
+        );
+        assert_eq!(content(&events), " Then <｜DSML｜ calls>.");
+    }
+
+    /// As from a decoder that holds a token's text back and releases it with a later one's.
+    #[test]
+    fn a_closing_token_whose_text_comes_late_still_closes_the_thought() {
+        for early in ["", "</thin"] {
+            let mut held = delta(&["</think>"]);
+            held.0 = early.to_string();
+            held.1[0].end = early.len();
+            let mut released = delta(&[&"</think>"[early.len()..], "</", "think", ">", "done"]);
+            released.1[0].token_id = token_id("</think>");
+            released.1[0].continued = true;
+            let events = read_deltas(TAGS, &[delta(&["quote </think> "]), held, released]);
+            assert_eq!(reasoning(&events), "quote </think> ", "early: {early}");
+            assert_eq!(content(&events), "</think>done", "early: {early}");
+            assert!(malformed(&events).is_empty(), "early: {early}: {events:?}");
+        }
+    }
+
+    #[test]
+    fn a_closing_token_without_text_leaves_the_tag_quoted_around_it_as_text() {
+        let mut hidden = delta(&["</think>"]);
+        hidden.0.clear();
+        hidden.1[0].end = 0;
+        let rest = ["</", "think", ">", "b", "</think>", "c"];
+        for before in [0, 1] {
+            let (early, late) = rest.split_at(before);
+            let deltas = [delta(&["a"]), delta(early), hidden.clone(), delta(late)];
+            let events = read_deltas(TAGS, &deltas);
+            assert_eq!(reasoning(&events), "a</think>b", "before: {before}");
+            assert_eq!(content(&events), "c", "before: {before}");
+        }
+    }
+
+    #[test]
+    fn a_quoted_tag_released_under_the_real_ones_token_is_text() {
+        let released = |text| {
+            let mut released = delta(&[text]);
+            released.1[0].token_id = token_id("</think>");
+            released
+        };
+        let whole = [
+            delta(&["a"]),
+            released("</think>\u{FFFD}</think>"),
+            delta(&["c"]),
+        ];
+        let events = read_deltas(TAGS, &whole);
+        assert_eq!(reasoning(&events), "a</think>\u{FFFD}");
+        assert_eq!(content(&events), "c");
+        let its_end = [delta(&["a", "</thin"]), released("k>")];
+        assert_eq!(reasoning(&read_deltas(TAGS, &its_end)), "a</think>");
+    }
+
+    #[test]
+    fn a_tag_quoted_right_after_another_tags_token_is_text() {
+        let tokens = ["a", "｜DSML｜", "</", "think", ">", "b", "</think>", "c"];
+        for whole in [false, true] {
+            let events = read_tokens(&tokens, whole, TAGS);
+            assert_eq!(reasoning(&events), "a｜DSML｜</think>b", "whole: {whole}");
+            assert_eq!(content(&events), "c", "whole: {whole}");
+        }
     }
 }

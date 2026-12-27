@@ -1,0 +1,43 @@
+shows: Under an HTTP pd-pair binding with a hash index, x-smg-routing-tokens pins repeated prefixes to the warm prefill worker even after load flips to it, while fresh prefixes follow load to the idle peer.
+
+workers:
+  - name: p1
+    role: prefill
+  - name: p2
+    role: prefill
+  - name: d1
+    role: decode
+
+script:
+  # `p2` is busy: the first prompt goes to `p1` by load.
+  - state_load: { worker: p2, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - until:
+      report_read: { worker: p2, waiting: 4 }
+  - until:
+      report_read: { worker: p1, running: 0, waiting: 0 }
+  - send:
+      as: first
+      count: 1
+      headers: { x-smg-routing-tokens: "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20" }
+  # Flip load: `p1` is now busy and `p2` idle; repeats still return to `p1`.
+  - state_load: { worker: p1, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - state_load: { worker: p2, load: { num_running_reqs: 0, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
+  - until:
+      report_read: { worker: p1, waiting: 4 }
+  - until:
+      report_read: { worker: p2, running: 0, waiting: 0 }
+  - send:
+      as: repeat
+      count: 3
+      headers: { x-smg-routing-tokens: "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20" }
+  # Fresh token heads go by load to the idle `p2`.
+  - send:
+      as: fresh
+      count: 2
+      headers: { x-smg-routing-tokens: "50${n},2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20" }
+
+expect:
+  - answers: { of: first, status: 200, worker: { p1: 1, d1: 1 }, attempts: 2 }
+  - answers: { of: repeat, status: 200, worker: { p1: 3, d1: 3 }, attempts: 2 }
+  - answers: { of: fresh, status: 200, worker: { p2: 2, d1: 2 }, attempts: 2 }
+  - received: { p1: 4, p2: 2, d1: 6 }

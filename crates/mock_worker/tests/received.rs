@@ -1,5 +1,3 @@
-//! The generation requests that reached each worker, read through the admin API.
-
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context as _;

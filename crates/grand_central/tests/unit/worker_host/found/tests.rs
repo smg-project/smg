@@ -163,7 +163,6 @@ fn a_fact_the_object_does_not_carry_is_the_standing_rows() {
     assert_eq!(facts(&worker, Some(&old)), expected);
 }
 
-/// As in the gateway, only a literal `false` on the worker's `supports_vision` disables vision.
 #[test]
 fn a_found_worker_takes_images_unless_its_label_says_false() {
     let labelled = |says: Option<&str>| {
@@ -209,13 +208,11 @@ fn a_found_worker_takes_images_unless_its_label_says_false() {
     }
 }
 
-/// The gateway's recorded media decisions for each runtime, wire and `mm_processor` label.
 const MEDIA_SHEET: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/classic/sheets/media_refs.json"
 ));
 
-/// Choose fixtures by their recorded decisions so cases need no runtime assumptions.
 #[derive(Debug, Deserialize)]
 pub(crate) struct Recorded {
     runtime: RuntimeType,
@@ -230,7 +227,6 @@ impl Recorded {
         (self.processes_references, self.gateway_pipeline)
     }
 
-    /// Apply the recorded `mm_processor` only when both the value and `label` are present.
     pub(crate) fn at(&self, url: &str, label: Option<&str>) -> BasicWorkerBuilder {
         let built = <BasicWorkerBuilder>::new(url)
             .runtime_type(self.runtime)
@@ -255,23 +251,18 @@ fn recorded() -> Vec<Recorded> {
     sheet.rows.into_iter().flat_map(|row| row.workers).collect()
 }
 
-/// The first recorded worker that processes references through the gateway pipeline.
 pub(crate) fn processing() -> Recorded {
     let mut workers = recorded().into_iter();
     let own = workers.find(|one| one.words() == (true, true));
     own.expect("the sheet records a worker that runs the gateway's pipeline")
 }
 
-/// `facts` and `stated` must match the gateway's media flags regardless of the standing row.
-/// Without `mm_processor`, both flags are false.
 #[test]
 fn a_found_worker_states_its_media_by_reference_by_its_own_word() {
     let workers = recorded();
     let words: BTreeSet<_> = workers.iter().map(Recorded::words).collect();
     let each = [(false, false), (true, false), (true, true)];
     assert_eq!(words, BTreeSet::from(each), "the words the sheet records");
-    // These workers have no cards. Only replacement by id clears the row's window.
-    // All three write paths preserve the row's runtime and decoding numbers in `demand_facts`.
     let blocks = [(false, false), (true, false), (true, true), (false, true)].map(
         |(references, host_pipeline)| DemandFacts {
             runtime: 7,
@@ -330,7 +321,6 @@ fn a_found_worker_states_its_media_by_reference_by_its_own_word() {
     }
 }
 
-/// The holder's pair-class tests share this label with the worker crate's contract reader.
 pub(crate) const PREPARED: &str = "sglang_prepared_key";
 
 fn offering(runtime: RuntimeType, labels: &[(&str, &str)]) -> impl Worker {
@@ -343,8 +333,6 @@ fn offering(runtime: RuntimeType, labels: &[(&str, &str)]) -> impl Worker {
     <BasicWorkerBuilder>::from_spec(spec).build()
 }
 
-/// The descriptor omits blanks and the worker's prepared-input contract. A contract alone
-/// yields no descriptor.
 #[test]
 fn a_worker_offers_the_pairing_facts_it_derived() {
     let worker = offering(
@@ -363,7 +351,6 @@ fn a_worker_offers_the_pairing_facts_it_derived() {
     let offered = worker.pd_pairing();
     let stated = pairing_descriptor(&worker).expect("a descriptor");
     assert_eq!(stated.protocol.as_deref(), Some("pd"));
-    // The worker trims the contract but preserves its case. It lowercases ASCII in transport names.
     assert_eq!(stated.prepared_input, None);
     assert_eq!(offered.prepared(), Some("Contract-1"));
     assert_eq!(stated.transport.as_deref(), Some("nixl"));
@@ -396,7 +383,6 @@ fn a_worker_offers_the_pairing_facts_it_derived() {
         assert_eq!(stated.transport.as_deref(), worker.pd_pairing().transport());
     }
 
-    // For an unknown connector the worker keeps the padding, but the row trims it.
     let mut spec = WorkerSpec::new(URL.to_owned());
     spec.runtime_type = RuntimeType::Vllm;
     spec.kv_connector = Some(" Custom ".to_owned());
@@ -413,13 +399,11 @@ fn a_worker_offers_the_pairing_facts_it_derived() {
         pairing: Some(stated),
         ..WorkerFacts::default()
     };
-    // Like `facts`, all three writes keep the standing row's pairing descriptor, if any.
+    // `facts` keeps the standing row's pairing descriptor and derives none of its own.
     assert_eq!(facts(&worker, None).pairing, None);
     assert_eq!(facts(&silent, Some(&standing)).pairing, standing.pairing);
 }
 
-/// Spec values override pairing labels so the rebuilt worker offers the same pairing facts.
-/// A blank protocol removes its label. An empty connector leaves its label intact.
 #[test]
 fn a_specs_pairing_facts_are_laid_among_the_rows_labels() {
     let found = |protocol: Option<&str>, connector: Option<&str>| {
@@ -461,8 +445,6 @@ fn a_specs_pairing_facts_are_laid_among_the_rows_labels() {
     }
 }
 
-/// `left_to_object` takes the worker's contract, even if absent, and keeps other row fields.
-/// Without a row descriptor it uses the worker's entire offer, including a lone contract.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_worker_objects_contract_is_read_over_its_rows_descriptor() {
@@ -471,7 +453,6 @@ fn a_worker_objects_contract_is_read_over_its_rows_descriptor() {
     let nixl = ("disaggregation_transfer_backend", "nixl");
     let labelled = offering(RuntimeType::Sglang, &[nixl, (PREPARED, "V1")]);
     let unlabelled = offering(RuntimeType::Sglang, &[nixl]);
-    // Blank and missing labels both mean no contract.
     let blank = offering(RuntimeType::Sglang, &[nixl, (PREPARED, " ")]);
     let alone = offering(RuntimeType::Sglang, &[(PREPARED, "V1")]);
     let silent = offering(RuntimeType::Sglang, &[]);
@@ -496,7 +477,6 @@ fn a_worker_objects_contract_is_read_over_its_rows_descriptor() {
     }
     assert_eq!(left_to_object(None, &silent), None);
 
-    // Make every other field differ from the worker's offer to catch unintended overrides.
     let stating = |contract: Option<&str>| PairingDescriptor {
         protocol: Some("blue".to_owned()),
         prepared_input: contract.map(str::to_owned),
@@ -516,21 +496,18 @@ fn a_worker_objects_contract_is_read_over_its_rows_descriptor() {
         assert_eq!(*read, stating(None));
     }
 
-    // `None` here means the contracts agree, including two absent contracts. No copy is needed.
     assert_eq!(left_to_object(Some(&stating(Some("V1"))), &labelled), None);
     for worker in [&unlabelled, &blank] {
         assert_eq!(left_to_object(Some(&stating(None)), worker), None);
     }
 }
 
-/// Layout names and order must agree. The map drops a fact if the store lacks a slot for it.
 #[test]
 fn the_stores_layout_facts_are_the_workers_own() {
     let slots = LAYOUT_FACTS.iter().map(|&(_, fact)| fact);
     assert!(layout_labels().eq(slots));
 }
 
-/// For every pair and mode, the store must name the same mismatch as the workers.
 fn rows_pair_as_their_workers<W: Worker>(
     fleet: &[W],
     read: fn(&dyn Worker) -> Option<Arc<PairingDescriptor>>,
@@ -570,7 +547,6 @@ fn rows_pair_as_their_workers<W: Worker>(
     }
 }
 
-/// Without a prepared-input contract, the worker's descriptor suffices alongside runtime and wire.
 #[test]
 fn two_rows_pair_as_their_workers_do() {
     let labelled = |labels: &[(&str, &str)]| offering(RuntimeType::Sglang, labels);
@@ -627,7 +603,6 @@ fn two_rows_read_with_their_workers_contracts_pair_as_their_workers_do() {
     rows_pair_as_their_workers(&fleet, |worker| super::left_to_object(None, worker));
 }
 
-/// `facts` inherits unset thresholds from the row. Replacement by id clears omitted thresholds.
 #[test]
 fn an_object_states_the_models_it_serves_now_and_its_own_thresholds() {
     let spec = WorkerSpec {
@@ -703,7 +678,6 @@ fn a_wildcard_names_no_model_and_an_unset_width_is_one() {
     );
 }
 
-/// `facts` preserves the default drain window only when the standing row explicitly sets it.
 #[test]
 fn a_window_at_the_default_reads_back_as_the_standing_row_states_it() {
     let default = HealthCheckConfig::default().drain_settle_secs;
@@ -792,8 +766,6 @@ fn windowed(window: u32) -> DemandFacts<()> {
     }
 }
 
-/// Only gRPC workers with at least one current card and positive windows on all cards qualify,
-/// including prefill workers. Labels cannot supply or override a window.
 #[test]
 fn a_found_worker_states_the_widest_window_its_cards_state_on_the_grpc_wire() {
     let found = |mode, windows: &[Option<u32>]| facts(&carded(mode, windows), None).demand_facts;
@@ -852,7 +824,6 @@ fn a_found_worker_states_the_widest_window_its_cards_state_on_the_grpc_wire() {
     assert_eq!(facts(&late, None).demand_facts, windowed(0));
 }
 
-/// Retried adds, upserts and in-place updates inherit the row's window if the worker gives none.
 #[test]
 fn a_window_is_stated_over_a_standing_rows_and_alone_at_a_replacement_by_id() {
     let row = DemandFacts {
@@ -886,7 +857,6 @@ fn a_window_is_stated_over_a_standing_rows_and_alone_at_a_replacement_by_id() {
         assert_eq!(read(grpc, &[], verb), with(1_024));
         assert_eq!(read(http, &[Some(4_096)], verb), with(1_024));
     }
-    // Replacement by id uses only the worker's window, or zero when absent.
     let replaced = Some(Over::Replaced(&object));
     assert_eq!(read(grpc, &[Some(4_096)], replaced), with(4_096));
     assert_eq!(read(grpc, &[Some(512)], replaced), with(512));
@@ -903,7 +873,6 @@ fn a_window_is_stated_over_a_standing_rows_and_alone_at_a_replacement_by_id() {
     }
 }
 
-/// To preserve grammar use on rebuild, override the label only for an explicit policy.
 #[test]
 fn a_specs_constrained_decoding_is_laid_among_the_rows_labels() {
     let found = |policy: Option<ConstrainedDecoding>, label: Option<&str>| {
@@ -943,7 +912,6 @@ fn a_specs_constrained_decoding_is_laid_among_the_rows_labels() {
     }
 }
 
-/// In-place updates dial no worker, so they keep the row's HTTP version like `facts` does.
 #[test]
 fn a_registrations_write_states_the_http_version_and_an_update_keeps_the_rows() {
     let built = |url: &str, mode, http2| {
@@ -965,6 +933,7 @@ fn a_registrations_write_states_the_http_version_and_an_update_keeps_the_rows() 
         (URL, http, false, HttpVersion::Http11),
         (URL, grpc, true, HttpVersion::Unknown),
         ("https://worker:8000", http, true, HttpVersion::Unknown),
+        ("HTTPS://worker:8000", http, true, HttpVersion::Unknown),
     ];
     for (url, mode, http2, answered) in cases {
         let worker = built(url, mode, http2);
@@ -982,7 +951,6 @@ fn a_registrations_write_states_the_http_version_and_an_update_keeps_the_rows() 
     }
 }
 
-/// A prepared-input capability the worker's pair rule accepts for `role`.
 fn capability(role: &str) -> String {
     let held = serde_json::json!({
         "version": VERSION,
@@ -1010,8 +978,6 @@ fn ending(runtime: RuntimeType, kind: WorkerType, labels: &[(&str, &str)]) -> im
     <BasicWorkerBuilder>::from_spec(spec).build()
 }
 
-/// For found workers, encoder and prefill offers must match the gateway across write paths.
-/// Other roles keep any standing offer. Connector names are trimmed to match the store.
 #[test]
 fn a_found_encoder_and_a_found_prefill_state_their_own_end_of_the_encode_handoff() {
     use EncodeHandoff::{PreparedInput, Push, Rendezvous};
@@ -1033,7 +999,6 @@ fn a_found_encoder_and_a_found_prefill_state_their_own_end_of_the_encode_handoff
         (MM_PROCESSOR_LABEL, "smg"),
     ];
     let takes = [(CAPABILITY_LABEL, prefill.as_str())];
-    // A contract requires prepared input and a capability for the worker's side.
     let contract = Some("2:r1;2:p1;3:f16;2:b1;");
     let end = |handoff, roles: (bool, bool), connector: Option<&str>, references| EncodeOffer {
         handoff,
@@ -1096,7 +1061,6 @@ fn a_found_encoder_and_a_found_prefill_state_their_own_end_of_the_encode_handoff
     }
 }
 
-/// Push and prepared input copy the caller's `references` flag. Other forms leave it false.
 #[test]
 fn an_end_takes_references_under_a_push_or_a_prepared_input_alone() {
     use RuntimeType::{Generic, Sglang, TokenSpeed, Vllm};

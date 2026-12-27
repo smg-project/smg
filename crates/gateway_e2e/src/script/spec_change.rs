@@ -1,6 +1,3 @@
-//! The `spec` step: atomically replaces the bed's watched `spec.yaml` and
-//! waits on the gateway's metrics page for the next generation or a refusal.
-
 use std::{
     collections::BTreeMap,
     time::{Duration, Instant},

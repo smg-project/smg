@@ -1,27 +1,10 @@
-//! The order of the tickets that a controller holds, over the gRPC stage.
-//! A queue of an admission's scheduler states the age past which a band's
-//! first ticket is starved, and the queue's order. The controller's
-//! spec states each, and the controller turns its tickets by them. A
-//! starved ticket takes the next room ahead of a higher band's ticket.
-//! Under `first-fit` a request that fits is placed while its band's first
-//! one waits. Under `best-fit` the request that leaves the least room is
-//! placed past its band's first one. Under `tenant-fair` another tenant's
-//! request is placed while a tenant's second one waits.
-//!
-//! Each case runs twice: for a single request, and for a pair on a
-//! `pd-pair` binding whose load limit reads the prefill workers.
-
 use futures::FutureExt;
 
 use super::*;
 use crate::routers::common::placement::hold::banded_spec;
 
-/// How long a case watches a request before it says that the request
-/// waits.
 const HELD: Duration = Duration::from_millis(300);
 
-/// `spec` on a `pd-pair` binding: its bindings are the pair's of
-/// [`holding_spec`], and its load limit reads the prefill workers.
 fn on_a_pair(mut spec: PolicySpec) -> PolicySpec {
     spec.bindings = holding_spec(60_000, true).bindings;
     let batch = spec.admissions.get_mut("batch");
@@ -31,12 +14,6 @@ fn on_a_pair(mut spec: PolicySpec) -> PolicySpec {
     spec
 }
 
-/// A controller that serves `spec` for a stage of `mode`, with a gateway
-/// under it and that gateway's stage of that mode ([`stage_under`]). In
-/// the single mode the controller is told one regular gRPC worker of
-/// [`MODEL`] at the first of `urls`. In the pair mode it serves the spec
-/// on a `pd-pair` binding ([`on_a_pair`]), and is told a prefill at the
-/// first of `urls` and a decode at the second.
 async fn stage_holding(
     spec: PolicySpec,
     mode: WorkerSelectionMode,
@@ -60,10 +37,6 @@ async fn stage_holding(
     (served, app, stage)
 }
 
-/// One turn of `stage` for `ctx`, a tenant's generate request of
-/// [`MODEL`], with a prompt of `size` token ids and under the priority
-/// header `class`: its context behind the turn, and whether the stage
-/// placed it. A context that is kept keeps its placement's send.
 async fn kept_turn(
     stage: &WorkerSelectionStage,
     mut ctx: RequestContext,
@@ -79,30 +52,21 @@ async fn kept_turn(
     (ctx, placed)
 }
 
-/// Whether `request` still waits, by one poll of it.
 fn waits<F: Future + Unpin>(request: &mut F) -> bool {
     request.now_or_never().is_none()
 }
 
-/// What `page`, a read of a controller's admin page ([`Served::page`]),
-/// tells of its admission `batch` in the family `family`, for the band
-/// `band` under the label `word`.
 fn batch_counted(page: &str, family: &str, band: i32, word: &str) -> u64 {
     let band = format!(r#"band="{band}""#);
     let labels = [r#"admission="batch""#, band.as_str(), word];
     counted_in(page, family, &labels)
 }
 
-/// The requests of `band` that the controller's admission answered a
-/// ticket, as `page` tells them.
 fn held_in(page: &str, band: i32) -> u64 {
     let family = "smg_policy_admission_requests_total{";
     batch_counted(page, family, band, r#"result="held""#)
 }
 
-/// Waits until a read of the controller's page `reads` so, [`WITHIN`] at
-/// the most. Each round runs `drive` first, by which a case polls the
-/// requests that wait meanwhile.
 async fn until_its_page(
     served: &Served,
     what: &str,
@@ -120,9 +84,6 @@ async fn until_its_page(
     }
 }
 
-/// The first of `ahead` and `behind` that the stage answers once room
-/// opens, [`WITHIN`] at the most: the answer of `ahead`, or `None` where
-/// `behind` is answered first.
 async fn first_answered<F>(ahead: &mut F, behind: &mut F) -> Option<F::Output>
 where
     F: Future + Unpin,
@@ -137,23 +98,6 @@ where
     first.expect("room opens for one of the two tickets")
 }
 
-/// A starved ticket of its controller takes the next room ahead of a
-/// higher band's ticket. The controller's spec holds every band up to zero
-/// behind the worker's one send, and its queue of the band -100 gives
-/// that band a threshold of two seconds ([`banded_spec`]). The gateway
-/// takes that spec. A request of the class `bulk`, the band -100, is placed
-/// and keeps the send. The next request of that class waits, and so does a
-/// request of the band zero behind it: the controller's page counts a held
-/// request of each band.
-///
-/// Three seconds later the lower band's ticket is starved. The first
-/// request is let go, and the starved request is placed with its ticket
-/// while the higher band's request still waits. The controller's page
-/// counts that ticket's end once under `aged`. The higher band's request
-/// is placed once the starved one is let go.
-///
-/// In the pair mode each request is a pair, and the one send is its
-/// prefill's.
 async fn a_starved_ticket_takes_the_room_ahead_of_a_higher_band(mode: WorkerSelectionMode) {
     let words = serde_json::json!({ "starvation_threshold_ms": 2_000 });
     let urls = ["grpc://127.0.0.1:8447", "grpc://127.0.0.1:8461"];
@@ -211,12 +155,8 @@ async fn a_starved_pair_of_its_controller_takes_the_room_ahead_of_a_higher_band(
     Box::pin(a_starved_ticket_takes_the_room_ahead_of_a_higher_band(mode)).await;
 }
 
-/// [`banded_spec`] whose load limit sizes a request by its tokens, ten
-/// tokens a worker in the place of one send, on eight tickets a queue.
-/// Its queue of the band -100 says `order` as its order, under a
-/// threshold of half a minute: no ticket of a case is starved. The
-/// threshold stands under the minute that a ticket waits at the longest,
-/// as the validator asks.
+/// The starvation threshold stays under the minute a ticket waits at the longest, as the validator
+/// asks.
 fn sized_spec(order: &str) -> PolicySpec {
     let words = serde_json::json!({
         "starvation_threshold_ms": 30_000,
@@ -235,7 +175,6 @@ fn sized_spec(order: &str) -> PolicySpec {
     serde_json::from_value(text).expect("a spec whose load limit reads tokens")
 }
 
-/// Four tokens fit the second request alone.
 async fn first_fit_places_a_small_request_past_a_large_one(mode: WorkerSelectionMode) {
     let urls = ["grpc://127.0.0.1:8448", "grpc://127.0.0.1:8462"];
     let (served, app, stage) = Box::pin(stage_holding(sized_spec("first-fit"), mode, urls)).await;
@@ -285,15 +224,10 @@ async fn under_first_fit_its_controller_places_a_small_pair_while_a_large_one_wa
     Box::pin(first_fit_places_a_small_request_past_a_large_one(mode)).await;
 }
 
-/// The tenant whose two requests come first in the case of `tenant-fair`.
 const ONE: &str = "auth:one";
 
-/// The tenant whose one request comes behind them.
 const OTHER: &str = "auth:other";
 
-/// [`accepted_now`] for a request of the tenant `tenant`, in the place of
-/// the cases' one tenant. The stage reads the tenant from the request, as
-/// it does for a route's request.
 fn accepted_of(app: &AppContext, tenant: &str) -> RequestContext {
     let mut ctx = accepted_now(app);
     let caller = TenantRequestMeta::new(TenantKey::new(tenant));
@@ -301,16 +235,12 @@ fn accepted_of(app: &AppContext, tenant: &str) -> RequestContext {
     ctx
 }
 
-/// Waits until the controller's page counts `filed` held requests of the
-/// band -100, [`WITHIN`] at the most. Each request of `waiting` is polled
-/// meanwhile, and waits.
 async fn until_held<F: Future + Unpin>(served: &Served, filed: u64, waiting: &mut [F]) {
     let its_ticket = |page: &str| held_in(page, -100) >= filed;
     let drive = || assert!(waiting.iter_mut().all(waits), "each request waits");
     until_its_page(served, "a ticket of the band -100", drive, its_ticket).await;
 }
 
-/// Four tokens allow exactly two turns, one for each tenant.
 async fn tenant_fair_turns_another_tenant_past_a_tenants_second(mode: WorkerSelectionMode) {
     let urls = ["grpc://127.0.0.1:8449", "grpc://127.0.0.1:8463"];
     let (served, app, stage) = Box::pin(stage_holding(sized_spec("tenant-fair"), mode, urls)).await;
@@ -369,7 +299,6 @@ async fn under_tenant_fair_its_controller_places_another_tenants_pair_past_a_ten
     Box::pin(tenant_fair_turns_another_tenant_past_a_tenants_second(mode)).await;
 }
 
-/// Five tokens fit either ticket. Only the later one fills the worker.
 async fn best_fit_places_the_request_that_leaves_the_least_room(mode: WorkerSelectionMode) {
     let urls = ["grpc://127.0.0.1:8450", "grpc://127.0.0.1:8464"];
     let (served, app, stage) = Box::pin(stage_holding(sized_spec("best-fit"), mode, urls)).await;

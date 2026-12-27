@@ -1,9 +1,3 @@
-//! Completions logprobs over a real gRPC worker connection: a unary
-//! response's `choices[].logprobs` lists every generated token in the legacy
-//! shape (`tokens`, `token_logprobs`, `top_logprobs`, `text_offset`), as the
-//! engine's own server returns them, and the stream carries the same lists
-//! chunk by chunk.
-
 use std::{sync::Arc, time::Duration};
 
 use axum::body::to_bytes;
@@ -23,12 +17,8 @@ use crate::{common, scripted_tokenizer, scripted_worker};
 
 const MODEL: &str = "completion-logprobs-model";
 
-/// The model's output, one chunk per token.
 const CHUNKS: &[&str] = &["Red", ",", " green", ",", " blue"];
 
-/// The `logprobs` object of a `logprobs: 2` completion: a unary response's
-/// `choices[0].logprobs`, or the stream's chunks' objects joined list by
-/// list, in order. The choice's text is checked on the way.
 #[expect(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -135,10 +125,6 @@ async fn completion_logprobs(stream: bool) -> Value {
     joined
 }
 
-/// What a `logprobs: 2` completion of [`CHUNKS`] lists: every generated
-/// token with its decode, its logprob (token `i` reports `-(i + 1)`), its
-/// two candidates (itself and the next token, half a nat lower) and its
-/// character offset in the text.
 fn expected_logprobs() -> Value {
     let count = CHUNKS.len();
     let mut offset = 0;
@@ -167,9 +153,6 @@ fn expected_logprobs() -> Value {
     })
 }
 
-/// A unary response's `logprobs` lists every generated token in the legacy
-/// shape, as the engine's own server returns them, and the stream's chunks
-/// carry the same lists piece by piece.
 #[tokio::test]
 async fn unary_and_streamed_completion_logprobs_list_every_generated_token() {
     let expected = expected_logprobs();

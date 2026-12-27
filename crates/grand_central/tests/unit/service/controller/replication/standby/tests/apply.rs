@@ -1,20 +1,11 @@
-//! The standby's applier: what it applies of its leader's log, what the
-//! replica then holds and decides over, the place it asks from, how a
-//! snapshot's parts are staged, and what a restore from them leaves. One
-//! ignored case measures an apply and a restore.
-
 use super::*;
 use crate::{service::controller::Config, store::Registrant, worker_host::DISCOVERY};
 
-/// A standby's applier over a replica's store and log, with the holder
-/// of its worker objects as a controller keeps one.
 fn applier((store, log): &Replica) -> Follower {
     let objects = WorkerObjects::new(Arc::clone(store)).holder();
     Follower::new(Arc::clone(store), Arc::clone(log), objects)
 }
 
-/// A leader's store and log under term 1, and a standby's applier over
-/// its own.
 fn pair() -> (Replica, Follower, Replica) {
     let leader = replica();
     leader.0.set_term(1);
@@ -23,7 +14,6 @@ fn pair() -> (Replica, Follower, Replica) {
     (leader, follower, standby)
 }
 
-/// A log's entries by place, each as its kind and what it names.
 fn told(log: &Log) -> Vec<(Position, String)> {
     entries(log, start(log))
         .into_iter()
@@ -47,8 +37,6 @@ fn told(log: &Log) -> Vec<(Position, String)> {
         .collect()
 }
 
-/// Writes under the first term: registrations, a status change, a
-/// relabel and a resize.
 fn first(leader: &MemoryStore) {
     let revision = |id| leader.row(id).expect("the row").revision;
     let a = leader.upsert(facts("http://a:8000", 1)).id();
@@ -64,8 +52,6 @@ fn first(leader: &MemoryStore) {
     leader.upsert(wide);
 }
 
-/// What follows: a new life of a ready worker (its status comes over),
-/// a removal, the next term's start and a registration under it.
 fn rest(leader: &MemoryStore) {
     leader.upsert(facts("http://a:8000", 2));
     let b = leader.by_key("http://b:8000").expect("the row");
@@ -77,23 +63,17 @@ fn rest(leader: &MemoryStore) {
 #[test]
 fn a_standby_fed_the_leaders_log_holds_its_tables_and_its_log() {
     let ((leader, led), follower, (_, followed)) = pair();
-    // It applied nothing: it names no place of any run, and its log
-    // stands where its own run drew.
     assert_eq!(follower.place(), Position::default());
     assert_eq!(start(&followed), followed.head());
     let at = Instant::now();
     first(&leader);
     follow(&follower, &led, at);
-    // The join told the store its leader's term: under the first term
-    // the standby holds what its leader holds, the term with it.
     assert_eq!(
         format!("{:?}", held_by(&follower)),
         format!("{:?}", held(&leader))
     );
     rest(&leader);
     follow(&follower, &led, at);
-    // Its log starts where its leader's does: it serves a standby that
-    // applied nothing from there when it leads.
     assert_eq!(start(&followed), start(&led));
     assert_eq!(
         format!("{:?}", held_by(&follower)),
@@ -104,11 +84,6 @@ fn a_standby_fed_the_leaders_log_holds_its_tables_and_its_log() {
     assert!(told(&led).len() > 8, "{:?}", told(&led));
 }
 
-/// The holder of `follower`'s worker objects has the object of every
-/// row its leader's `store` holds and of no other, each stating its
-/// row. The standby's store keeps no row to read: the leader's is
-/// written through its own entries, which keep each. A row crosses
-/// with its age, so the instant is left out.
 fn each_row_has_its_object(follower: &Follower, store: &MemoryStore) {
     let (_, rows) = store.all_rows();
     assert!(!rows.is_empty());
@@ -122,9 +97,6 @@ fn each_row_has_its_object(follower: &Follower, store: &MemoryStore) {
     assert_eq!(follower.objects.len(), rows.len(), "an object a row");
 }
 
-/// The applier lays what it applies. Behind each batch the holder of
-/// the standby's worker objects has the object of every row its
-/// leader holds and of no other, each stating its row, with no follow.
 #[test]
 fn a_standby_fed_the_leaders_log_holds_each_rows_object() {
     let ((leader, led), follower, _) = pair();
@@ -137,8 +109,6 @@ fn a_standby_fed_the_leaders_log_holds_each_rows_object() {
     each_row_has_its_object(&follower, &leader);
 }
 
-/// A restore lays what it restores: the cut's rows have their objects
-/// when it returns, with no follow.
 #[test]
 fn a_standby_restored_from_the_snapshot_holds_each_rows_object() {
     let ((leader, _), follower, _) = pair();
@@ -150,8 +120,6 @@ fn a_standby_restored_from_the_snapshot_holds_each_rows_object() {
     each_row_has_its_object(&follower, &leader);
 }
 
-/// The pair classes `objects` derives of the model's two lists under
-/// `mode`, each list's by place.
 fn pair_classes(objects: &Objects<Members>, mode: Pairing) -> [Vec<u32>; 2] {
     let generation = objects.registry().model_generation("m");
     let generation = generation.expect("the model's generation");
@@ -159,12 +127,6 @@ fn pair_classes(objects: &Objects<Members>, mode: Pairing) -> [Vec<u32>; 2] {
     [classes.prefills().to_vec(), classes.decodes().to_vec()]
 }
 
-/// A standby pairs as its leader does. A row that states no pairing
-/// descriptor pairs by what its worker object offers, and each replica
-/// builds a row's object of the row alone. So behind the leader's log
-/// the standby's holder derives the classes a holder over the leader's
-/// own table derives, under each mode, and neither pairs two workers
-/// whose labels name two pairing protocols.
 #[test]
 fn a_standby_derives_its_leaders_pair_classes_of_the_rows_it_followed() {
     let ((leader, led), follower, _) = pair();
@@ -189,11 +151,6 @@ fn a_standby_derives_its_leaders_pair_classes_of_the_rows_it_followed() {
     assert_eq!([lenient.pairs(0, 0), lenient.pairs(1, 0)], [false, true]);
 }
 
-/// A standby started with the worker key builds the object of a row its
-/// leader's discovery made with that key, at the apply: the replica that
-/// takes the lead behind it calls the worker with the key, and learns
-/// none. A control call's row takes none. A standby started with no key
-/// builds the found row's object with none.
 #[test]
 fn a_standby_started_with_the_worker_key_builds_its_leaders_found_row_with_it() {
     const KEY: &str = "found-key";
@@ -229,17 +186,12 @@ fn a_standby_started_with_the_worker_key_builds_its_leaders_found_row_with_it() 
     }
 }
 
-/// What the applier's way through the holder is for: a replica that
-/// takes the lead right behind an applied event decides over that
-/// event's worker. A decision over the holder's lists names the worker
-/// its leader registered and made ready, with no follow run.
 #[test]
 fn a_replica_that_takes_the_lead_decides_over_its_last_applied_event() {
     let ((leader, led), follower, (standby, _)) = pair();
     let id = leader.upsert(facts("http://a:8000", 1)).id();
     leader.set_status(id, WorkerStatus::Ready, 1);
     follow(&follower, &led, Instant::now());
-    // The standby takes the lead, and applies a document of its own.
     standby.set_term(2);
     let applied = standby.apply(preset("round_robin", 1));
     applied.expect("above the unbound start");
@@ -247,8 +199,6 @@ fn a_replica_that_takes_the_lead_decides_over_its_last_applied_event() {
     assert_eq!(named, Some(id));
 }
 
-/// The cut a standby stages from the `parts` of a snapshot, read at
-/// `at`.
 fn staged(parts: &[proto::ReplicationBatch], at: Instant) -> StoreCheckpoint {
     let mut staged = Staged::default();
     let mut cut = None;
@@ -259,8 +209,6 @@ fn staged(parts: &[proto::ReplicationBatch], at: Instant) -> StoreCheckpoint {
     cut.expect("the last part").0
 }
 
-/// A load row as an older leader's stream told it: a leader of this
-/// build sends none.
 fn told_load(id: WorkerId) -> proto::ReplicationEvent {
     proto::ReplicationEvent {
         event: Some(Sent::Load(proto::LoadSample {
@@ -284,8 +232,6 @@ fn a_load_row_an_older_leader_tells_takes_its_place_and_writes_nothing() {
     let [term, first, second] = &sent[..] else {
         panic!("the term's start and two registrations, not {sent:?}");
     };
-    // An older leader's history: a load row of the first worker stands
-    // between the two registrations, at a place of its own.
     let event = |entry: &Entry| worker_wire::replication(entry);
     let older = proto::ReplicationBatch {
         first_seq: term.at.seq,
@@ -299,11 +245,7 @@ fn a_load_row_an_older_leader_tells_takes_its_place_and_writes_nothing() {
         acquired_term: 0,
     };
     assert_eq!(follower.apply(&older, at), Ok(()));
-    // The standby went on with the next watched event: it holds both
-    // rows.
     assert_eq!(standby.members().len(), 2);
-    // The load row's place is journaled alone, so the next event
-    // followed it and the standby stands at the batch's last place.
     let last = Position {
         seq: term.at.seq + 3,
         term: term.at.term,
@@ -319,8 +261,6 @@ fn a_restores_load_part_is_read_past() {
     let (leader, _follower, (standby, _followed)) = pair();
     let at = Instant::now();
     let a = leader.0.upsert(facts("http://a:8000", 1)).id();
-    // An older leader's snapshot: its last part carries a load row, and
-    // one this build could not read were it read.
     let mut parts = snapshot(&leader, at);
     let last = parts.last_mut().and_then(|batch| batch.snapshot.as_mut());
     let last = last.expect("the snapshot's one part");
@@ -341,7 +281,6 @@ fn a_standby_restored_from_the_snapshot_continues_from_its_place() {
     let (leader, follower, (standby, _followed)) = pair();
     let at = Instant::now();
     first(&leader.0);
-    // The standby held a row of its own, under no term.
     standby.upsert(facts("http://stale:8000", 1));
     let first = snapshot(&leader, at);
     assert_eq!(
@@ -353,8 +292,6 @@ fn a_standby_restored_from_the_snapshot_continues_from_its_place() {
     rest(&leader.0);
     follow(&follower, &leader.1, at);
     assert_eq!(held_by(&follower), held(&leader.0));
-    // A snapshot of the term it followed before is a history it left:
-    // refused, the store as it was.
     let place = follower.place();
     assert_eq!(
         follower.restore(staged(&first, at), None, Default::default()),
@@ -375,7 +312,6 @@ fn a_batch_that_is_not_its_snapshots_next_part_is_refused_by_its_path() {
     let events = batch(&entries(&leader.1, start(&leader.1)).remove(0));
     let next = parts[1].clone();
     let part = next.snapshot.clone().expect("a part");
-    // Each after the snapshot's first part, which is staged.
     let refused = |batch: proto::ReplicationBatch| {
         let mut staged = Staged::default();
         assert!(matches!(staged.take(&parts[0], at), Ok(None)));
@@ -396,9 +332,8 @@ fn a_batch_that_is_not_its_snapshots_next_part_is_refused_by_its_path() {
     assert_eq!(refused(carried), ("batch.events", why));
     let why = "a part out of its snapshot's order";
     assert_eq!(refused(parts[0].clone()), ("batch.snapshot.part", why));
-    // A part out of its order that states a generation is refused for its
-    // order: its number is read as a first part's or a later one's only
-    // behind that test.
+    // A part out of its order that states a generation is refused for its order: its
+    // number is read as a first part's or a later one's only behind that test.
     let ahead = proto::ReplicationBatch {
         snapshot: Some(proto::ReplicationSnapshot {
             part: part.part + 1,
@@ -429,7 +364,6 @@ fn a_batch_that_is_not_its_snapshots_next_part_is_refused_by_its_path() {
     for batch in elsewhere {
         assert_eq!(refused(batch), ("batch.first_seq", why));
     }
-    // A first part that says position zero stands at no place.
     let nowhere = proto::ReplicationBatch {
         first_seq: 0,
         ..parts[0].clone()
@@ -441,9 +375,6 @@ fn a_batch_that_is_not_its_snapshots_next_part_is_refused_by_its_path() {
     );
 }
 
-/// A part the leader did not announce is no heartbeat and no batch of
-/// events: the applier refuses it by its path with nothing applied,
-/// the place and the tables as they were.
 #[test]
 fn a_part_the_leader_did_not_announce_is_refused_by_its_path() {
     let (leader, follower, _) = pair();
@@ -463,13 +394,10 @@ fn a_part_the_leader_did_not_announce_is_refused_by_its_path() {
 
 #[test]
 fn a_standby_that_asks_names_its_heads_number_past_zero_under_no_term() {
-    // A log whose places start at the start: its head is zero under no
-    // term, the place of a standby that applied nothing and no ask.
     let (store, log, _) = journaled_from(&LeasePlace::File("shared".into()), 0);
     let follower = applier(&(store, log));
     assert_eq!(follower.place(), Position::default());
     assert_eq!(follower.asking(), Position { seq: 1, term: 0 });
-    // Past it, the head's own number.
     let leader = led();
     follow(&follower, &leader.1, Instant::now());
     let head = follower.place();
@@ -488,22 +416,17 @@ fn an_event_that_does_not_land_halts_the_batch_where_it_stands() {
     let [term, registered, readied] = &sent[..] else {
         panic!("the term's start, a registration and a status change, not {sent:?}");
     };
-    // A history starts with its term's start: the registration before
-    // it is no place a standby that applied nothing joins at.
     let lost = Err(Halt::Lost(registered.at));
     assert_eq!(follower.apply(&batch(registered), at), lost);
     assert_eq!(follower.place(), Position::default());
     assert_eq!(follower.apply(&batch(term), at), Ok(()));
-    // The term's start again: a replay, and no second join.
     let replay = Err(Halt::Lost(term.at));
     assert_eq!(follower.apply(&batch(term), at), replay);
-    // A status change of a worker the standby does not hold.
     let stray = proto::ReplicationBatch {
         first_seq: registered.at.seq,
         ..batch(readied)
     };
     assert_eq!(follower.apply(&stray, at), lost);
-    // An event of no kind, and one of a kind this build does not apply.
     for event in [
         None,
         Some(Sent::Health(proto::HealthRow::default())),
@@ -518,7 +441,6 @@ fn an_event_that_does_not_land_halts_the_batch_where_it_stands() {
             Err(Halt::Unread(refused)) if refused.path == "batch.events"
         ));
     }
-    // A row this build cannot read is refused by its path.
     let mut unknown = batch(registered);
     if let Some(Sent::Membership(member)) = &mut unknown.events[0].event {
         if let Some(proto::worker_event::Event::Registered(row)) = &mut member.event {
@@ -529,10 +451,7 @@ fn an_event_that_does_not_land_halts_the_batch_where_it_stands() {
         follower.apply(&unknown, at),
         Err(Halt::Unread(refused)) if refused.path == "row.status"
     ));
-    // None of them was applied: the standby stands at the term's start.
     assert_eq!((follower.place(), standby.epoch()), (term.at, 0));
-    // The first event of a batch lands and the second does not fit:
-    // the first stands at its place.
     let twice = proto::ReplicationBatch {
         events: vec![worker_wire::replication(registered); 2],
         ..batch(registered)
@@ -541,11 +460,6 @@ fn an_event_that_does_not_land_halts_the_batch_where_it_stands() {
     assert_eq!((follower.place(), standby.epoch()), (registered.at, 1));
 }
 
-/// A measurement, run by name with `--ignored --nocapture` in the
-/// release profile: what the applier costs a status change in batches
-/// of 256 as the leader sends them, and what a restore from the
-/// snapshot's parts costs at 512 and 4,096 workers. The wire's own
-/// decode is the transport's and is not in it.
 #[test]
 #[ignore = "a measurement: run by name"]
 fn the_standbys_numbers() {
@@ -581,8 +495,6 @@ fn the_standbys_numbers() {
         if workers != 512 {
             continue;
         }
-        // The tail after the snapshot: 3,000 status changes, in
-        // batches of 256.
         let place = follower.place();
         let id = ids[0];
         for turn in 1..=3_000 {
@@ -625,13 +537,10 @@ fn the_standbys_numbers() {
     }
 }
 
-/// A standby's applier over its own store and log, through `door`.
 fn through((store, log): &Replica, door: &Arc<Generations>) -> Follower {
     applier(&(Arc::clone(store), Arc::clone(log))).through(Arc::clone(door))
 }
 
-/// One entry as a leader's stream sends it: a generation with the
-/// document `documents` holds for it at the send.
 fn sent(documents: &Generations, entry: &Entry) -> proto::ReplicationBatch {
     let mut batch = batch(entry);
     if let Event::Generation { generation } = entry.event {
@@ -658,8 +567,6 @@ fn a_standby_applies_its_leaders_generations_through_its_own_door() {
     apply(RANDOM).expect("a valid document");
     leader.0.upsert(facts("http://a:8000", 1));
     apply(LEAST_LOAD).expect("a changed document");
-    // An event a batch, each generation with the document the leader's
-    // door holds at the send: the first stands no longer.
     let led = entries(&leader.1, start(&leader.1));
     for entry in &led {
         let batch = sent(&leading, entry);
@@ -673,8 +580,6 @@ fn a_standby_applies_its_leaders_generations_through_its_own_door() {
     );
     assert_eq!(following.apply_counts().applied, 1, "the one that stood");
 
-    // An applier with no door does not apply a generation: its standby
-    // leaves the synced state at that place, the term's start applied.
     let other = replica();
     let bare = applier(&other);
     assert_eq!(bare.apply(&batch(&led[0]), at), Ok(()));
@@ -701,11 +606,9 @@ fn a_snapshot_restores_its_leaders_standing_generation_or_nothing() {
         .apply(LEAST_LOAD.into(), Format::Yaml)
         .expect("a valid document");
     let told = leading.standing_sent();
-    // The first of two parts states the generation, and the last hands it
-    // on with the cut.
     let mut parts = snapshot(&leader, at);
     assert_eq!(parts.len(), 2, "two parts of rows");
-    parts[0].snapshot.as_mut().expect("a part").generation = told.clone().map(Box::new);
+    parts[0].snapshot.as_mut().expect("a part").generation = Some(Box::new(told.clone()));
     let stage = || {
         let mut staging = Staged::default();
         let mut whole = None;
@@ -715,9 +618,8 @@ fn a_snapshot_restores_its_leaders_standing_generation_or_nothing() {
         whole.expect("the last part")
     };
     let (cut, stated, _) = stage();
-    assert_eq!(stated, told);
-    // A document this replica does not read: nothing is restored.
-    let mut unread = told.clone().expect("a held document");
+    assert_eq!(stated, Some(told.clone()));
+    let mut unread = told;
     unread.document.as_mut().expect("a document").format = "toml".to_owned();
     let before = follower.place();
     let refused = follower.restore(cut, Some(&unread), Default::default());
@@ -727,7 +629,6 @@ fn a_snapshot_restores_its_leaders_standing_generation_or_nothing() {
     );
     assert_eq!(follower.place(), before);
     assert_eq!(following.generation(), 0);
-    // The generation lands behind the restore, at no place of its own.
     assert_eq!(
         follower.restore(stage().0, stated.as_ref(), Default::default()),
         Ok(true)
@@ -740,9 +641,6 @@ fn a_snapshot_restores_its_leaders_standing_generation_or_nothing() {
     );
 }
 
-/// A snapshot of one part is whole at that part: the part that states
-/// its leader's standing generation is the first and the last, and hands
-/// it on with the cut.
 #[test]
 fn a_snapshot_of_one_part_hands_on_the_generation_its_part_states() {
     use crate::service::controller::policy::generations::{tests::LEAST_LOAD, Format};
@@ -754,7 +652,7 @@ fn a_snapshot_of_one_part_hands_on_the_generation_its_part_states() {
     leading
         .apply(LEAST_LOAD.into(), Format::Yaml)
         .expect("a valid document");
-    let told = leading.standing_sent().expect("a held document");
+    let told = leading.standing_sent();
     let mut parts = snapshot(&leader, at);
     assert_eq!(parts.len(), 1, "one part of rows");
     parts[0].snapshot.as_mut().expect("a part").generation = Some(Box::new(told.clone()));
@@ -765,8 +663,6 @@ fn a_snapshot_of_one_part_hands_on_the_generation_its_part_states() {
     assert_eq!(stated, Some(told));
 }
 
-/// A snapshot whose parts state no generation, as a leader that holds no
-/// document sends it, hands on none with the cut.
 #[test]
 fn a_snapshot_that_states_no_generation_hands_on_none() {
     let (leader, _, _) = pair();
@@ -781,7 +677,6 @@ fn a_snapshot_that_states_no_generation_hands_on_none() {
     assert_eq!(stated, None);
 }
 
-/// `part` as it states `stated`.
 fn stating(
     part: &proto::ReplicationBatch,
     stated: &proto::GenerationEvent,
@@ -791,8 +686,6 @@ fn stating(
     part
 }
 
-/// The refusal of `last` where the parts of `staged` are staged ahead of
-/// it, each in its order: its path and its reason.
 fn refused_behind(
     staged: &[proto::ReplicationBatch],
     last: &proto::ReplicationBatch,
@@ -808,17 +701,11 @@ fn refused_behind(
     (refused.path, refused.why)
 }
 
-/// The path and the reason of a part behind the first that states a
-/// generation.
 const PAST_THE_FIRST: (&str, &str) = (
     "batch.snapshot.generation",
     "a generation past its snapshot's first part",
 );
 
-/// Two parts of one snapshot that each state a generation: the second is
-/// refused by its path, whether it states another generation or the first
-/// part's own again. A leader of this build states its generation on the
-/// first part alone.
 #[test]
 fn a_generation_stated_again_past_the_first_part_is_refused_by_its_path() {
     use crate::service::controller::policy::generations::{tests::LEAST_LOAD, Format};
@@ -831,8 +718,7 @@ fn a_generation_stated_again_past_the_first_part_is_refused_by_its_path() {
     leading
         .apply(LEAST_LOAD.into(), Format::Yaml)
         .expect("a valid document");
-    let told = leading.standing_sent().expect("a held document");
-    // Another generation, by its status and by its document.
+    let told = leading.standing_sent();
     let mut later = told.clone();
     later.status.as_mut().expect("a status").generation += 1;
     later.document.as_mut().expect("a document").generation += 1;
@@ -845,10 +731,6 @@ fn a_generation_stated_again_past_the_first_part_is_refused_by_its_path() {
     }
 }
 
-/// A snapshot whose first part states no generation and whose second
-/// states one: the second is refused by its path. So is a third part that
-/// states one behind two that state none. A part behind the first states
-/// none, whether the first stated one or not, and whatever its number.
 #[test]
 fn a_generation_first_stated_past_the_first_part_is_refused_by_its_path() {
     use crate::service::controller::policy::generations::{tests::LEAST_LOAD, Format};
@@ -861,13 +743,11 @@ fn a_generation_first_stated_past_the_first_part_is_refused_by_its_path() {
     leading
         .apply(LEAST_LOAD.into(), Format::Yaml)
         .expect("a valid document");
-    let told = leading.standing_sent().expect("a held document");
+    let told = leading.standing_sent();
     let parts = snapshot(&leader, at);
     assert_eq!(parts.len(), 2, "two parts of rows");
     let second = stating(&parts[1], &told);
     assert_eq!(refused_behind(&parts[..1], &second, at), PAST_THE_FIRST);
-    // The second part again as a third in its order, behind a second that
-    // is not the last.
     let mut between = parts[1].clone();
     between.snapshot.as_mut().expect("a part").last = false;
     let mut third = second;
@@ -876,13 +756,6 @@ fn a_generation_first_stated_past_the_first_part_is_refused_by_its_path() {
     assert_eq!(refused_behind(&two, &third, at), PAST_THE_FIRST);
 }
 
-/// A restore lands the snapshot's generation behind the cut's rows: the
-/// rows are built under the word that stood, and the replica's door
-/// then states the generation's overload switch on the holder. Under a
-/// document that switches the default off, the restore returns with
-/// every row that takes a default under the document's word: the row
-/// that stood, laid again with its id, its status and its count in
-/// flight, and the row the cut brought.
 #[test]
 fn a_restore_leaves_every_row_under_its_generations_overload_switch() {
     use smg_worker::{
@@ -903,13 +776,10 @@ fn a_restore_leaves_every_row_under_its_generations_overload_switch() {
     let none = OverloadThresholds::default();
     let (leader, _, standby) = pair();
     let leading = door(&leader);
-    // The standby's holder states a start's thresholds, and its door
-    // states each generation's word on it.
     let objects = Objects::new(Arc::new(WorkerRegistry::new())).with_overload_thresholds(start);
     let objects = Arc::new(objects);
     let catalog = Arc::new(registry::StageRegistry::builtin());
     let (store, log) = (Arc::clone(&standby.0), Arc::clone(&standby.1));
-    // Under a shared lease, and it has not led: its door writes no row.
     let elector = election();
     let fence = Some(elector.fence());
     let lag = Lag::new(Duration::ZERO).1;
@@ -919,12 +789,12 @@ fn a_restore_leaves_every_row_under_its_generations_overload_switch() {
         Arc::clone(&objects),
         fence,
         lag,
+        None,
     );
     let follower = Follower::new(store, log, Arc::clone(&objects)).through(Arc::new(following));
     let object = |url: &str| objects.registry().get_by_url(url).expect("an object");
     let at = Instant::now();
 
-    // A first restore under no generation: the row takes the start's.
     let row = leader.0.upsert(facts(a, 1)).id();
     let revision = leader.0.row(row).expect("the row").revision;
     leader.0.set_status(row, WorkerStatus::Ready, revision);
@@ -934,8 +804,6 @@ fn a_restore_leaves_every_row_under_its_generations_overload_switch() {
     let id = objects.registry().get_id_by_url(a);
     object(a).increment_load();
 
-    // The leader runs a document that switches the default off, and
-    // takes a second row: the next restore brings both.
     leading
         .apply(switched(Some(false), Some(false)).into(), Format::Yaml)
         .expect("every binding off");
@@ -943,7 +811,7 @@ fn a_restore_leaves_every_row_under_its_generations_overload_switch() {
     let told = leading.standing_sent();
     let cut = staged(&snapshot(&leader, at), at);
     assert_eq!(
-        follower.restore(cut, told.as_ref(), Default::default()),
+        follower.restore(cut, Some(&told), Default::default()),
         Ok(true)
     );
     assert_eq!(object(a).metadata().overload, none);
@@ -951,4 +819,740 @@ fn a_restore_leaves_every_row_under_its_generations_overload_switch() {
     assert_eq!(objects.registry().get_id_by_url(a), id, "the same id");
     let running = (object(a).status(), object(a).load());
     assert_eq!(running, (ObjectStatus::Ready, 1), "its running state");
+}
+
+#[test]
+fn a_cold_start_standby_accepts_generation_zero_and_advances_on_a_later_push() {
+    use crate::service::controller::{
+        policy::generations::{tests::LEAST_LOAD, Format},
+        wire::spec_document,
+    };
+
+    let (leader, _, standby) = pair();
+    let (leading, following) = (door(&leader), door(&standby));
+    let follower = through(&standby, &following);
+    let at = Instant::now();
+    first(&leader.0);
+    let mut parts = snapshot(&leader, at);
+    parts[0].snapshot.as_mut().expect("a part").generation =
+        Some(Box::new(worker_wire::generation_told(0)));
+    let (cut, stated, spending) = Staged::default()
+        .take(&parts[0], at)
+        .expect("part zero")
+        .expect("last part");
+    assert_eq!(stated, Some(worker_wire::generation_told(0)));
+    assert_eq!(follower.restore(cut, stated.as_ref(), spending), Ok(true));
+    assert_eq!(follower.place(), leader.1.head());
+    assert_eq!(following.generation(), 0);
+    assert!(!following.file_differs(true));
+
+    let after = leader.1.head();
+    leading
+        .apply(LEAST_LOAD.into(), Format::Yaml)
+        .expect("a valid document");
+    for entry in entries(&leader.1, after) {
+        let batch = sent(&leading, &entry);
+        assert_eq!(follower.apply(&batch, at), Ok(()));
+    }
+    assert_eq!(following.generation(), 1);
+    assert_eq!(
+        spec_document(following.document(0).expect("held")),
+        spec_document(leading.document(0).expect("held"))
+    );
+}
+
+#[test]
+fn a_standby_refuses_a_snapshot_without_a_document_when_generations_differ() {
+    use crate::service::controller::{
+        policy::generations::{
+            tests::{LEAST_LOAD, RANDOM},
+            Format,
+        },
+        wire::spec_document,
+    };
+
+    let (leader, _, standby) = pair();
+    let (leading, following) = (door(&leader), door(&standby));
+    let follower = through(&standby, &following);
+    let at = Instant::now();
+    following
+        .apply(RANDOM.into(), Format::Yaml)
+        .expect("standby holds generation 1");
+    first(&leader.0);
+    let before = (follower.place(), held_by(&follower));
+
+    for (stated, expected_path, expected_why) in [
+        (
+            worker_wire::generation_told(0),
+            "generation.status.generation",
+            "a generation that is not above the one this replica runs",
+        ),
+        (
+            worker_wire::generation_told(2),
+            "generation.document",
+            "a generation above the one this replica runs without a document",
+        ),
+    ] {
+        let cut = staged(&snapshot(&leader, at), at);
+        let refused = follower
+            .restore(cut, Some(&stated), Default::default())
+            .expect_err("generation mismatch without document");
+        assert_eq!((refused.path, refused.why), (expected_path, expected_why));
+        assert_eq!((follower.place(), held_by(&follower)), before);
+        assert_eq!(following.generation(), 1);
+    }
+
+    leading
+        .apply(RANDOM.into(), Format::Yaml)
+        .expect("leader gen 1");
+    leading
+        .apply(LEAST_LOAD.into(), Format::Yaml)
+        .expect("leader gen 2");
+    let cut = staged(&snapshot(&leader, at), at);
+    let told = leading.sent(2);
+    let published = standby.0.publications();
+    assert_eq!(
+        follower.restore(cut, Some(&told), Default::default()),
+        Ok(true)
+    );
+    assert_eq!(
+        standby.0.publications(),
+        published + 1,
+        "restoring a new policy publishes one world"
+    );
+    assert_eq!(following.generation(), 2);
+    assert_eq!(
+        spec_document(following.document(0).expect("held")),
+        spec_document(leading.document(0).expect("held"))
+    );
+}
+
+fn direct_apply_beats_restore(with_doc: bool) {
+    use std::thread;
+
+    use crate::service::controller::{
+        decision_slots::tests::preset,
+        policy::generations::{tests::LEAST_LOAD, Format},
+        replication::election::tests::until,
+    };
+
+    let (leader, _, standby) = pair();
+    let (leading, following) = (door(&leader), door(&standby));
+    let objects = WorkerObjects::new(Arc::clone(&standby.0)).holder();
+    let follower = Follower::new(
+        Arc::clone(&standby.0),
+        Arc::clone(&standby.1),
+        Arc::clone(&objects),
+    )
+    .through(Arc::clone(&following));
+    let at = Instant::now();
+
+    leader.0.upsert(facts("http://old:8000", 1));
+    follow(&follower, &leader.1, at);
+    let place_before = follower.place();
+    let rows_before = held_by(&follower);
+    assert!(place_before.seq > 0 && place_before.term == 1);
+
+    leader.0.upsert(facts("http://new:8000", 1));
+    let cut = staged(&snapshot(&leader, at), at);
+    assert!(cut.at.seq > place_before.seq);
+    let told = if with_doc {
+        leading
+            .apply(LEAST_LOAD.into(), Format::Yaml)
+            .expect("leader gen 1");
+        leading.sent(1)
+    } else {
+        worker_wire::generation_told(0)
+    };
+
+    let result = thread::scope(|scope| {
+        let held = standby.0.holding_lease_turn();
+        let handle = scope.spawn(|| follower.restore(cut, Some(&told), Default::default()));
+        until(
+            "restore passed generation check and waits on store lease turns",
+            || objects.leaving(),
+        );
+        standby
+            .0
+            .apply(preset("random", 1))
+            .expect("direct store apply advances 0 -> 1");
+        drop(held);
+        handle.join().expect("restore thread")
+    });
+
+    let refused = result.expect_err("stale snapshot must be refused after direct apply");
+    assert_eq!(
+        (refused.path, refused.why),
+        (
+            "generation.status.generation",
+            "a generation that is not above the one this replica runs"
+        ),
+        "with_doc={with_doc}"
+    );
+    assert_eq!(
+        standby.0.snapshot().spec().generation(),
+        1,
+        "with_doc={with_doc}"
+    );
+    assert_eq!(
+        follower.place(),
+        place_before,
+        "journal must not restart when direct apply beat restore (with_doc={with_doc})"
+    );
+    assert_eq!(
+        held_by(&follower),
+        rows_before,
+        "rows must not change when direct apply beat restore (with_doc={with_doc})"
+    );
+}
+
+#[test]
+fn a_concurrent_direct_store_apply_rejects_a_validated_generation_zero_snapshot() {
+    direct_apply_beats_restore(false);
+}
+
+#[test]
+fn a_concurrent_direct_store_apply_rejects_a_pending_snapshot_document_before_journal_restart() {
+    direct_apply_beats_restore(true);
+}
+
+#[test]
+fn delta_base_mismatch_logs_installed_and_claimed_seqs_without_version_skew_message() {
+    let ended = Ended::delta_base(12, 9, true);
+    assert_eq!(ended.next, Next::Wait);
+    assert!(ended.applied);
+    let why = ended.why.expect("reason for delta base mismatch");
+    assert!(why.contains("base_seq 9"), "missing claimed seq: {why}");
+    assert!(why.contains("seq 12"), "missing installed seq: {why}");
+    assert!(
+        !why.contains("this build does not follow that leader"),
+        "base_seq drift must not log version-skew wording: {why}"
+    );
+
+    let no_base = Ended::delta_base(0, 9, false);
+    assert_eq!(no_base.next, Next::Wait);
+    assert!(!no_base.applied);
+    let no_base_why = no_base.why.expect("reason when no live base is installed");
+    assert!(
+        no_base_why.contains("base_seq 9"),
+        "missing claimed seq: {no_base_why}"
+    );
+    assert!(
+        no_base_why.contains("no usable live delta base"),
+        "installed == 0 must render missing live delta base: {no_base_why}"
+    );
+    assert!(
+        !no_base_why.contains("seq 0"),
+        "installed == 0 must not print sentinel seq 0: {no_base_why}"
+    );
+    assert!(
+        !no_base_why.contains("this build does not follow that leader"),
+        "base_seq drift must not log version-skew wording: {no_base_why}"
+    );
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum KeeperSeen {
+    Snapshot(Vec<WorkerId>),
+    Load(WorkerId),
+}
+
+#[derive(Debug, Default)]
+struct RestoreKeeperLog {
+    events: Mutex<Vec<KeeperSeen>>,
+    notify: tokio::sync::Notify,
+}
+
+impl RestoreKeeperLog {
+    async fn wait_loads(&self, want: usize) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let notified = self.notify.notified();
+            let got = self
+                .events
+                .lock()
+                .iter()
+                .filter(|ev| matches!(ev, KeeperSeen::Load(_)))
+                .count();
+            if got >= want {
+                return;
+            }
+            tokio::time::timeout_at(deadline, notified)
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("timed out waiting for {want} keeper loads (got {got})")
+                });
+        }
+    }
+}
+
+#[derive(Debug)]
+struct RestoreKeeper(Arc<RestoreKeeperLog>);
+
+mod restore_keeper_impl {
+    use smg_worker::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
+
+    use super::*;
+    use crate::{
+        engine::{
+            framework::{Scorer, TieBand},
+            view::{Candidate, RequestFacts},
+        },
+        stages::Lifecycle,
+        tracking::lease::{Membership, Signal},
+    };
+
+    impl Lifecycle for RestoreKeeper {
+        fn keeps_loads(&self) -> bool {
+            true
+        }
+
+        fn on_membership(&self, change: &Membership<'_>) {
+            if let Membership::Snapshot(ids) = change {
+                self.0
+                    .events
+                    .lock()
+                    .push(KeeperSeen::Snapshot(ids.to_vec()));
+                self.0.notify.notify_waiters();
+            }
+        }
+
+        fn on_signal(&self, signal: &Signal<'_>) {
+            if let Signal::Load { worker, .. } = *signal {
+                self.0.events.lock().push(KeeperSeen::Load(worker));
+                self.0.notify.notify_waiters();
+            }
+        }
+    }
+
+    impl Scorer for RestoreKeeper {
+        fn name(&self) -> &'static str {
+            "restore-keeper"
+        }
+
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            out.fill(0.0);
+            TieBand::NORMALIZED
+        }
+    }
+
+    pub(super) fn waiting_load(sampled_at: Instant, waiting_tokens: i32) -> WorkerLoadResponse {
+        WorkerLoadResponse {
+            dp_rank_count: 1,
+            sampled_at: Some(sampled_at),
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 1,
+                num_waiting_reqs: 1,
+                num_waiting_uncached_tokens: waiting_tokens,
+                gen_throughput: 10.0,
+                sampled_at: Some(sampled_at),
+                ..SchedulerLoadSnapshot::default()
+            }],
+            ..WorkerLoadResponse::default()
+        }
+    }
+}
+
+use restore_keeper_impl::waiting_load;
+
+fn keeper_catalog(log: Arc<RestoreKeeperLog>) -> Arc<registry::StageRegistry> {
+    let mut catalog = registry::StageRegistry::builtin();
+    catalog
+        .scorer("restore-keeper", move || {
+            Box::new(RestoreKeeper(Arc::clone(&log)))
+        })
+        .expect("free scorer name");
+    Arc::new(catalog)
+}
+
+#[tokio::test]
+async fn restoring_a_generation_one_keeper_policy_advances_generations_watch_and_orders_snapshot_before_load(
+) {
+    use smg_worker::load::state::LoadSnapshot;
+    use tokio::sync::watch;
+
+    use crate::service::controller::{frame_loads, policy::generations::Format};
+
+    let (leader, _, standby) = pair();
+    let leader_log = Arc::new(RestoreKeeperLog::default());
+    let standby_log = Arc::new(RestoreKeeperLog::default());
+    let leading = Arc::new(Generations::new(
+        Arc::clone(&leader.0),
+        keeper_catalog(leader_log),
+    ));
+    let following = Arc::new(Generations::new(
+        Arc::clone(&standby.0),
+        keeper_catalog(Arc::clone(&standby_log)),
+    ));
+    let objects = WorkerObjects::new(Arc::clone(&standby.0)).holder();
+    let follower = Follower::new(
+        Arc::clone(&standby.0),
+        Arc::clone(&standby.1),
+        Arc::clone(&objects),
+    )
+    .through(Arc::clone(&following));
+
+    let at = Instant::now();
+    let w0 = leader.0.upsert(facts("http://k0:8000", 1)).id();
+    let rev = leader.0.row(w0).expect("w0 row").revision;
+    leader.0.set_status(w0, WorkerStatus::Ready, rev);
+    let doc = br#"{
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": { "p": { "score": ["restore-keeper"], "pick": "best" } },
+        "bindings": [{ "profile": "p" }]
+    }"#;
+    leading
+        .apply(doc.to_vec(), Format::Json)
+        .expect("leader gen 1 keeper policy");
+
+    let mut parts = snapshot(&leader, at);
+    parts[0].snapshot.as_mut().expect("part zero").generation = Some(Box::new(leading.sent(1)));
+    let (cut, stated, spending) = Staged::default()
+        .take(&parts[0], at)
+        .expect("part zero")
+        .expect("last part");
+
+    let loads = LoadSnapshot::from_loads_for_test(vec![(
+        "http://k0:8000".to_owned(),
+        waiting_load(at, 42),
+    )]);
+    let (_load_tx, load_rx) = watch::channel(loads);
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let mut task = JoinSet::new();
+    task.spawn(frame_loads::tell_engine(
+        Arc::clone(&standby.0),
+        Arc::clone(&objects),
+        load_rx,
+        stop_rx,
+    ));
+    tokio::task::yield_now().await;
+
+    assert_eq!(follower.restore(cut, stated.as_ref(), spending), Ok(true));
+    assert_eq!(
+        *standby.0.generations().borrow(),
+        1,
+        "restoring a generation-1 keeper policy must advance the generations watch"
+    );
+
+    standby_log.wait_loads(1).await;
+    let _ = stop_tx.send(true);
+    let _ = task.join_next().await;
+
+    let seen = standby_log.events.lock();
+    let snap_pos = seen
+        .iter()
+        .position(|ev| matches!(ev, KeeperSeen::Snapshot(ids) if ids.contains(&w0)))
+        .expect("keeper must hear Membership::Snapshot containing w0");
+    let load_pos = seen
+        .iter()
+        .position(|ev| *ev == KeeperSeen::Load(w0))
+        .expect("keeper must receive first load report for w0");
+    assert!(
+        snap_pos < load_pos,
+        "keeper must hear Membership::Snapshot before its first load: {seen:?}"
+    );
+}
+
+#[test]
+fn restoring_a_policy_without_load_keepers_clears_dispatch_revisions() {
+    use crate::service::controller::policy::generations::{tests::RANDOM, Format};
+
+    let (leader, _, standby) = pair();
+    let leader_log = Arc::new(RestoreKeeperLog::default());
+    let standby_log = Arc::new(RestoreKeeperLog::default());
+    let leading = Arc::new(Generations::new(
+        Arc::clone(&leader.0),
+        keeper_catalog(leader_log),
+    ));
+    let following = Arc::new(Generations::new(
+        Arc::clone(&standby.0),
+        keeper_catalog(standby_log),
+    ));
+    let follower = through(&standby, &following);
+    let at = Instant::now();
+
+    leader.0.upsert(facts("http://r0:8000", 1));
+    leader.0.upsert(facts("http://r1:8000", 1));
+    let keeper_doc = br#"{
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": { "p": { "score": ["restore-keeper"], "pick": "best" } },
+        "bindings": [{ "profile": "p" }]
+    }"#;
+    leading
+        .apply(keeper_doc.to_vec(), Format::Json)
+        .expect("leader gen 1 keeper policy");
+
+    let cut1 = staged(&snapshot(&leader, at), at);
+    let told1 = leading.sent(1);
+    assert_eq!(
+        follower.restore(cut1, Some(&told1), Default::default()),
+        Ok(true)
+    );
+    assert_eq!(
+        standby.0.keeper_revisions().0,
+        2,
+        "keeper policy restore must populate dispatch revisions"
+    );
+
+    leading
+        .apply(RANDOM.into(), Format::Yaml)
+        .expect("leader gen 2 without load keepers");
+    let cut2 = staged(&snapshot(&leader, at), at);
+    let told2 = leading.sent(2);
+    assert_eq!(
+        follower.restore(cut2, Some(&told2), Default::default()),
+        Ok(true)
+    );
+    assert_eq!(following.generation(), 2);
+    assert_eq!(*standby.0.generations().borrow(), 2);
+    assert_eq!(
+        standby.0.keeper_revisions(),
+        (0, 0),
+        "restoring a policy with no load keepers must clear and shrink dispatch revisions"
+    );
+}
+
+#[tokio::test]
+async fn restoring_a_keeper_policy_with_unchanged_workers_keeps_loads_accessible_to_decisions() {
+    use std::sync::mpsc;
+
+    use smg_worker::load::state::LoadSnapshot;
+    use tokio::sync::{oneshot, watch};
+
+    use crate::{
+        engine::{
+            framework::{Scorer, TieBand},
+            view::{Candidate, RequestFacts},
+        },
+        service::controller::{
+            decision_slots::{
+                tests::{taken_at, GATEWAY},
+                Part,
+            },
+            frame_decision::{self, FrameBuffers},
+            frame_loads,
+            policy::generations::{tests::RANDOM, Format},
+            wire::Checked,
+        },
+        stages::Lifecycle,
+    };
+
+    type PauseGate = Mutex<Option<(oneshot::Sender<()>, mpsc::Receiver<()>)>>;
+
+    #[derive(Debug)]
+    struct DropPause(Option<Arc<PauseGate>>);
+
+    impl Drop for DropPause {
+        fn drop(&mut self) {
+            if let Some(gate) = &self.0 {
+                if let Some((paused_tx, resume_rx)) = gate.lock().take() {
+                    let _ = paused_tx.send(());
+                    let _ = resume_rx.recv_timeout(Duration::from_secs(5));
+                }
+            }
+        }
+    }
+
+    impl Lifecycle for DropPause {}
+
+    impl Scorer for DropPause {
+        fn name(&self) -> &'static str {
+            "drop-pause"
+        }
+
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            out.fill(0.0);
+            TieBand::NORMALIZED
+        }
+    }
+
+    let make_catalog = |log: Arc<RestoreKeeperLog>, gate: Option<Arc<PauseGate>>| {
+        let mut catalog = registry::StageRegistry::builtin();
+        catalog
+            .scorer("restore-keeper", move || {
+                Box::new(RestoreKeeper(Arc::clone(&log)))
+            })
+            .expect("free keeper name");
+        catalog
+            .scorer("drop-pause", move || Box::new(DropPause(gate.clone())))
+            .expect("free pause name");
+        Arc::new(catalog)
+    };
+
+    let (leader, _, standby) = pair();
+    let pause_gate = Arc::new(PauseGate::new(None));
+    let leader_log = Arc::new(RestoreKeeperLog::default());
+    let standby_log = Arc::new(RestoreKeeperLog::default());
+    let leading = Arc::new(Generations::new(
+        Arc::clone(&leader.0),
+        make_catalog(leader_log, None),
+    ));
+    let following = Arc::new(Generations::new(
+        Arc::clone(&standby.0),
+        make_catalog(Arc::clone(&standby_log), Some(Arc::clone(&pause_gate))),
+    ));
+    let objects = WorkerObjects::new(Arc::clone(&standby.0)).holder();
+    let follower = Follower::new(
+        Arc::clone(&standby.0),
+        Arc::clone(&standby.1),
+        Arc::clone(&objects),
+    )
+    .through(Arc::clone(&following));
+    let at = Instant::now();
+
+    let ready_worker = |url: &str| {
+        let id = leader.0.upsert(facts(url, 1)).id();
+        let rev = leader.0.row(id).expect("leader row").revision;
+        leader.0.set_status(id, WorkerStatus::Ready, rev);
+        id
+    };
+    let _w0 = ready_worker("http://u0:8000");
+    let w1 = ready_worker("http://u1:8000");
+    let _w2 = ready_worker("http://u2:8000");
+    follow(&follower, &leader.1, at);
+
+    // High local in-flight load ensures least-load never picks w1 without the kept LoadSnapshot.
+    let w1_obj = objects.object_of(w1).expect("standby w1 handle");
+    for _ in 0..10 {
+        w1_obj.increment_load();
+    }
+
+    let pause_doc = br#"{
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": { "p": { "score": ["drop-pause"], "pick": "best" } },
+        "bindings": [{ "profile": "p" }]
+    }"#;
+    leading
+        .apply(pause_doc.to_vec(), Format::Json)
+        .expect("leader gen 1");
+    following
+        .apply(pause_doc.to_vec(), Format::Json)
+        .expect("standby gen 1");
+    leading
+        .apply(RANDOM.into(), Format::Yaml)
+        .expect("leader gen 2");
+    following
+        .apply(RANDOM.into(), Format::Yaml)
+        .expect("standby gen 2");
+
+    let snap = LoadSnapshot::from_loads_for_test(vec![
+        ("http://u0:8000".to_owned(), waiting_load(at, 900_000)),
+        ("http://u1:8000".to_owned(), waiting_load(at, 0)),
+        ("http://u2:8000".to_owned(), waiting_load(at, 900_000)),
+    ]);
+    let (_load_tx, load_rx) = watch::channel(snap);
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let mut task = JoinSet::new();
+    task.spawn(frame_loads::tell_engine(
+        Arc::clone(&standby.0),
+        Arc::clone(&objects),
+        load_rx,
+        stop_rx,
+    ));
+    tokio::task::yield_now().await;
+
+    let keeper_doc = br#"{
+        "apiVersion": "smg.policy/v1",
+        "generation": 3,
+        "profiles": { "p": {
+            "score": [{ "least-load": { "weight": 8 } }, "restore-keeper"],
+            "pick": "best"
+        } },
+        "bindings": [{ "profile": "p" }]
+    }"#;
+    leading
+        .apply(keeper_doc.to_vec(), Format::Json)
+        .expect("leader gen 3 least-load + keeper");
+
+    let mut parts = snapshot(&leader, at);
+    parts[0].snapshot.as_mut().expect("part zero").generation = Some(Box::new(leading.sent(3)));
+    let (cut, stated, spending) = Staged::default()
+        .take(&parts[0], at)
+        .expect("part zero")
+        .expect("last part");
+
+    let rev_before = objects.list_revision();
+    let (paused_tx, paused_rx) = oneshot::channel::<()>();
+    let (resume_tx, resume_rx) = mpsc::channel::<()>();
+    *pause_gate.lock() = Some((paused_tx, resume_rx));
+
+    let restore =
+        tokio::task::spawn_blocking(move || follower.restore(cut, stated.as_ref(), spending));
+    timeout(Duration::from_secs(5), paused_rx)
+        .await
+        .expect("restore timed out before drop(before)")
+        .expect("restore dropped paused_tx before pausing");
+
+    let gen_before_reconcile = *standby.0.generations().borrow();
+    if gen_before_reconcile >= 3 {
+        standby_log.wait_loads(3).await;
+        tokio::task::yield_now().await;
+    }
+
+    resume_tx.send(()).expect("resume restore into reconcile");
+    assert_eq!(restore.await.expect("restore join"), Ok(true));
+    assert!(
+        Arc::ptr_eq(
+            &w1_obj,
+            &objects.object_of(w1).expect("standby w1 after restore")
+        ),
+        "workers must remain unchanged across restore"
+    );
+    assert!(
+        objects.list_revision() > rev_before,
+        "reconcile must advance list_revision even for unchanged workers"
+    );
+
+    standby_log.wait_loads(3).await;
+    let _ = stop_tx.send(true);
+    let _ = task.join_next().await;
+
+    let world = standby.0.snapshot();
+    let req = Checked::new(frame_for("m", 1, 1)).expect("checked frame");
+    let now = Instant::now();
+    let taken = taken_at(&req, GATEWAY, (now, now), None);
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let empty = Arc::new(LoadSnapshot::default());
+    let (decision, _) = frame_decision::decide(
+        &standby.0,
+        &world,
+        &objects,
+        &taken,
+        &mut frames,
+        &empty,
+        &own,
+    )
+    .expect("decision succeeds");
+    let picked = decision
+        .pick()
+        .expect("pick")
+        .targets
+        .first()
+        .expect("target")
+        .id;
+    assert_eq!(
+        picked, w1,
+        "decisions must keep access to load reports after restoring unchanged workers with no subsequent reports"
+    );
+    assert_eq!(
+        gen_before_reconcile, 2,
+        "generations watch must not advance before reconcile completes"
+    );
+    assert_eq!(*standby.0.generations().borrow(), 3);
 }

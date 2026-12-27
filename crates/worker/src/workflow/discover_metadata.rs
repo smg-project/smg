@@ -1,5 +1,3 @@
-//! Metadata discovery step for local workers.
-
 use std::collections::HashMap;
 
 use async_trait::async_trait;
@@ -18,13 +16,8 @@ use crate::{
     worker::EngineDial,
 };
 
-/// Reads what a local worker's engine reports about itself into
-/// `discovered_labels`, over HTTP or gRPC. A read that fails leaves the
-/// labels empty and does not fail the registration.
-///
-/// A ZMQ engine reports its metadata at the handshake, which runs after this
-/// step: nothing is read for it here, and what a host knows of such a worker
-/// ahead of the handshake is written by a step of the host's own.
+/// Reads what a local worker's engine reports about itself into `discovered_labels`, over HTTP or
+/// gRPC.
 pub struct DiscoverMetadataStep;
 
 #[async_trait]
@@ -101,8 +94,6 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Discov
                 .await
                 .map(|(labels, rt)| (labels, Some(rt)))
             }
-            // A ZMQ engine reports its metadata at the handshake, which runs
-            // after this step: nothing is read here.
             ConnectionMode::Zmq => return Ok(StepResult::Success),
         };
         let (discovered_labels, detected_runtime) = match fetch_result {

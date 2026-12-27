@@ -1,5 +1,9 @@
 shows: Written as a variant with weight two, least-requests outweighs fewest-sessions at 1.5 and sends each request to the worker with the fewest requests in flight.
 
+not_under:
+  - file: not-under-weight-one.yaml
+    why: At weight 1, least-requests yields to fewest-sessions and sends short to a.
+
 workers:
   # One decode pass every 100 ms: a request of N output tokens runs N passes.
   # Each serves its own context length: the label a binding pins `x-pin`

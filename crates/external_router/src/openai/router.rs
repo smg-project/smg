@@ -44,17 +44,13 @@ use crate::{
 
 const WEBRTC_REQUEST_BODY_LIMIT: usize = 10 * 1024 * 1024;
 
-/// Resolve the provider implementation for a given worker and model.
-///
-/// Checks (in order): worker's per-model provider, model name heuristic,
-/// then falls back to the default provider.
 pub(super) fn resolve_provider(
     registry: &ProviderRegistry,
     worker: &dyn ExternalWorker,
     model: &str,
 ) -> Arc<dyn super::provider::Provider> {
-    if let Some(pt) = worker.provider_for_model(model) {
-        return registry.get_arc(pt);
+    if let Some(pt) = worker.effective_provider_for_model(model) {
+        return registry.get_arc(&pt);
     }
     if let Some(pt) = ProviderType::from_model_name(model) {
         return registry.get_arc(&pt);
@@ -150,7 +146,6 @@ impl ExternalRouter for OpenAIRouter {
         body: ChatCompletionRequest,
         model_id: &str,
     ) -> Response {
-        // Use per-model retry config if set by a worker, otherwise fall back to router default.
         let per_model_retry_config = self.workers.retry_config(model_id);
         let retry_config = per_model_retry_config
             .as_ref()
@@ -279,9 +274,8 @@ impl ExternalRouter for OpenAIRouter {
             }
         };
 
-        // Parse body once to extract model, SDP, and session config.
-        // For multipart, the model comes from the session JSON body.
-        // For application/sdp, the model comes from the query parameter.
+        // For multipart, the model comes from the session JSON body; for application/sdp, from the
+        // query parameter.
         let parsed = match webrtc::parse_webrtc_request(&parts, &body, model).await {
             Ok(p) => p,
             Err(resp) => return resp,
@@ -322,3 +316,7 @@ impl ExternalRouter for OpenAIRouter {
         "openai"
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/openai/router/tests.rs"]
+mod tests;

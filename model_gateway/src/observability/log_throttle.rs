@@ -1,14 +1,10 @@
-//! Use a static throttle per callsite for sustained conditions. Counters carry the volume,
-//! while occasional log lines show that the condition persists.
-
 use std::{
     collections::VecDeque,
     sync::{Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
-/// Admit at most `limit` lines per fixed `window`. Each window starts on the first call
-/// at or after the previous window ends. Each call takes the lock once.
+/// Each window starts on the first call at or after the previous window ends.
 pub struct LogThrottle {
     limit: u32,
     window: Duration,
@@ -47,8 +43,7 @@ impl State {
     }
 }
 
-/// Report `suppressed` on this line. It counts calls suppressed since the last admission,
-/// even across windows.
+/// `suppressed` counts calls suppressed since the last admission, even across windows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Admitted {
     pub suppressed: u64,
@@ -63,7 +58,7 @@ impl LogThrottle {
         }
     }
 
-    /// Admit a line now, or count it as suppressed.
+    /// Admit a line now (`Some`), or count it as suppressed (`None`).
     pub fn admit(&self) -> Option<Admitted> {
         self.admit_at(Instant::now())
     }
@@ -76,14 +71,12 @@ impl LogThrottle {
     }
 }
 
-/// Independent [`LogThrottle`] allowance and suppression count per key, such as a model ID.
-/// Scan at most `max_keys.max(1)` entries under one lock. At capacity a new key evicts
-/// the least recently used key and its state. A returning evicted key starts a fresh window.
+/// At capacity a new key evicts the least recently used key; a returning evicted key starts a fresh
+/// window.
 pub struct KeyedLogThrottle {
     limit: u32,
     window: Duration,
     max_keys: usize,
-    /// The keys in order of last use, the most recent at the back.
     state: Mutex<VecDeque<(String, State)>>,
 }
 
@@ -97,7 +90,7 @@ impl KeyedLogThrottle {
         }
     }
 
-    /// Admit a line about `key` now, or count it as suppressed for `key`.
+    /// Admit a line about `key` now (`Some`), or count it as suppressed for `key` (`None`).
     pub fn admit(&self, key: &str) -> Option<Admitted> {
         self.admit_at(key, Instant::now())
     }

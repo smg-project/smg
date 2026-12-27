@@ -1,6 +1,3 @@
-//! For token counts the classic router selects one prefill by the model's policy, with no decode.
-//! It selects pairs together and asks for neither decode nor encode alone.
-
 use std::{cell::Cell, sync::Arc, time::Instant};
 
 use smg_worker::identity::basic::Worker;
@@ -35,7 +32,6 @@ fn stating<'a>(phase: Phase, seed: u64) -> Request<'a> {
     stated
 }
 
-/// Compare target positions with optional decode positions, shed reasons and stages, or refusals.
 #[derive(Clone, Debug, PartialEq)]
 enum Answer {
     Picked(Vec<(u32, Option<u32>)>),
@@ -67,7 +63,6 @@ fn leased(
     Ok(decided.whole().expect("no place").0)
 }
 
-/// Use one engine only when earlier requests cannot change the answer. Use [`alike`] for rotations.
 fn both(engine: &InProcess, maker: &impl LendsLists, now: Instant) -> (Answer, Answer) {
     let bare = engine.decide_without_lease(maker, now);
     let bare = answer(bare.map(|(decision, _)| decision));
@@ -88,7 +83,6 @@ impl PairAdmission for Open {
     }
 }
 
-/// This maker does not advertise a plain request.
 struct Hands<'a> {
     request: Request<'a>,
     lists: WorkerLists<'a>,
@@ -122,7 +116,6 @@ impl LendsLists for Hands<'_> {
     }
 }
 
-/// Every prefill can pair with either decode.
 struct Paired {
     engine: InProcess,
     sides: [PublishedList; 2],
@@ -164,7 +157,6 @@ impl Paired {
     }
 }
 
-/// Provide matching engines with rotations in step.
 fn alike(bare: &Paired, leasing: &Paired, phase: Phase, lists: usize, now: Instant) -> Answer {
     let asks = Hands::of(stating(phase, 3), bare.lists(lists));
     let alone = bare.engine.decide_without_lease(&asks, now);
@@ -204,8 +196,6 @@ fn a_phase_its_plan_pairs_no_side_of_stands_alone_at_both_entries() {
     }
 }
 
-/// Encode belongs to the pair only under `epd`. Three-list encode requests use a separate entry.
-/// Without a matching binding, every phase stands alone on one list.
 #[test]
 fn both_entries_answer_every_phase_over_every_shape_of_lists_alike() {
     let none = Answer::Shed(ShedReason::NoEndpoints, "none");

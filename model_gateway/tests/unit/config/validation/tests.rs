@@ -43,7 +43,6 @@ fn legacy_engine_counts_keep_their_transport_scope_when_a_config_is_saved() {
     assert!(err.contains("zmq_engine_count"), "{err}");
 }
 
-/// The prepared encoder speaks gRPC; ZMQ (`ipc://`/`tcp://`) and `https://` URLs are refused.
 #[test]
 fn prepared_encoder_requires_a_grpc_capable_url() {
     for url in [
@@ -77,7 +76,6 @@ fn prepared_encoder_requires_a_grpc_capable_url() {
     }
 }
 
-/// The reason reads "Must be > 0", so a signed zero and a negative are refused alike.
 #[test]
 fn require_positive_refuses_zero_and_negative() {
     assert!(require_positive("field", 1_i64).is_ok());
@@ -89,8 +87,6 @@ fn require_positive_refuses_zero_and_negative() {
     }
 }
 
-/// A factor is refused when it is not a number, not finite or under 1.0,
-/// whichever float type holds it, and the error names it as it was written.
 #[test]
 fn require_at_least_one_refuses_nan_infinity_and_under_one() {
     assert!(require_at_least_one("field", 1.0_f32).is_ok());
@@ -105,7 +101,6 @@ fn require_at_least_one_refuses_nan_infinity_and_under_one() {
     }
 }
 
-/// Serialized thresholds survive round trips and reject invalid values for either role.
 #[test]
 fn pd_readiness_config_round_trip_and_validation() {
     let mut value = serde_json::to_value(RouterConfig {
@@ -156,9 +151,6 @@ fn pd_readiness_config_round_trip_and_validation() {
     }
 }
 
-/// The OTLP endpoint is validated as the URL the exporter dials, so an
-/// unbracketed IPv6 literal is a configuration error with the bracketed
-/// form in the message instead of an "invalid URI" abort at startup.
 #[test]
 fn otlp_endpoint_must_be_a_url_the_exporter_can_dial() {
     let trace = |endpoint: &str| TraceConfig {
@@ -199,7 +191,6 @@ fn otlp_endpoint_must_be_a_url_the_exporter_can_dial() {
         );
         assert!(err.to_string().contains("[::1]:4317"), "{bad:?}: {err}");
     }
-    // Tracing off: the endpoint is not looked at.
     ConfigValidator::validate_trace(&TraceConfig {
         enable_trace: false,
         otlp_traces_endpoint: "::1:4317".to_string(),
@@ -340,9 +331,6 @@ fn zero_mm_per_request_image_limit_is_rejected() {
     assert!(ConfigValidator::validate(&config).is_ok());
 }
 
-/// A load monitor interval in milliseconds under the monitor's least is
-/// refused under its own name, zero included. The least itself is
-/// taken, and so is a configuration that states none.
 #[test]
 fn a_load_monitor_interval_under_the_least_is_refused_by_its_name() {
     let least = u64::try_from(LEAST_POLL_INTERVAL.as_millis()).expect("milliseconds");
@@ -361,9 +349,6 @@ fn a_load_monitor_interval_under_the_least_is_refused_by_its_name() {
     assert!(ConfigValidator::validate(&stating(None)).is_ok());
 }
 
-/// A `RouterConfig` built directly, as a language binding or a library
-/// caller builds one: the validator refuses each malformed shape by its
-/// field, and accepts the well-formed values.
 #[test]
 fn malformed_value_shapes_are_refused_by_name_on_a_directly_built_router_config() {
     let defaults = RouterConfig::default;
@@ -433,7 +418,6 @@ fn scheduler_config(path: Option<&str>) -> RouterConfig {
     }
 }
 
-/// A class entry with every field, `queue_timeout_secs` set to `timeout`.
 fn class_yaml(class: &str, timeout: u64) -> String {
     format!(
         "classes:\n  {class}:\n    reserved_floor: 1\n    queue_size: 16\n    \
@@ -442,8 +426,6 @@ fn class_yaml(class: &str, timeout: u64) -> String {
     )
 }
 
-/// The `(value, reason)` of the `priority_scheduler_config` error a
-/// configuration is refused with.
 fn refused_scheduler_config(config: &RouterConfig) -> (String, String) {
     match ConfigValidator::validate(config) {
         Err(ConfigError::InvalidValue {
@@ -485,7 +467,6 @@ fn an_unparsable_priority_scheduler_config_is_a_configuration_error() {
 #[test]
 fn an_invalid_priority_scheduler_config_is_a_configuration_error() {
     let dir = tempfile::tempdir().unwrap();
-    // A class the scheduler does not know.
     let unknown_class = dir.path().join("unknown-class.yaml");
     std::fs::write(&unknown_class, class_yaml("gold", 1)).unwrap();
     let (value, reason) = refused_scheduler_config(&scheduler_config(unknown_class.to_str()));
@@ -494,7 +475,6 @@ fn an_invalid_priority_scheduler_config_is_a_configuration_error() {
         reason.contains("gold"),
         "the reason names the unknown class: {reason}"
     );
-    // A value the scheduler's own validation refuses.
     let zero_timeout = dir.path().join("zero-timeout.yaml");
     std::fs::write(&zero_timeout, class_yaml("bulk", 0)).unwrap();
     let (value, reason) = refused_scheduler_config(&scheduler_config(zero_timeout.to_str()));
@@ -531,7 +511,6 @@ fn an_unknown_priority_scheduler_default_max_class_is_a_configuration_error() {
             ),
         }
     }
-    // The four names in any case are accepted.
     for known in ["system", "Interactive", " default ", "BULK"] {
         let config = RouterConfig {
             priority_scheduler_default_max_class: known.to_owned(),
@@ -539,7 +518,6 @@ fn an_unknown_priority_scheduler_default_max_class_is_a_configuration_error() {
         };
         assert!(ConfigValidator::validate(&config).is_ok(), "{known}");
     }
-    // Not enabled: the flag is not read, like the path.
     let config = RouterConfig {
         priority_scheduler_default_max_class: "gold".to_owned(),
         ..Default::default()
@@ -562,7 +540,6 @@ fn a_priority_scheduler_config_with_an_unknown_key_is_a_configuration_error() {
         reason.starts_with("parsing ") && reason.contains("extra_field"),
         "the reason names the file and the unknown key: {reason}"
     );
-    // A misspelt section is an unknown key, not an empty section.
     let misspelt = dir.path().join("misspelt.yaml");
     std::fs::write(
         &misspelt,
@@ -589,7 +566,6 @@ fn a_valid_or_absent_priority_scheduler_config_is_accepted() {
     config.tenant_resolution.trust_tenant_header = true;
     assert!(ConfigValidator::validate(&config).is_ok());
     assert!(ConfigValidator::validate(&scheduler_config(None)).is_ok());
-    // Not enabled: the path is not read, as for the tenant rate limiter.
     let missing = dir.path().join("missing.yaml");
     let config = RouterConfig {
         priority_scheduler_config: missing.to_str().map(str::to_owned),
@@ -616,10 +592,6 @@ fn zero_runtime_worker_threads_is_rejected() {
     assert!(ConfigValidator::validate(&config).is_ok());
 }
 
-/// The ceiling on the count reads nothing of the host: 1, the host's CPU
-/// count, a deliberate oversubscription of it and the ceiling itself pass
-/// on every host, while one more and the 100,000 that a typo once got
-/// through with are refused naming the ceiling.
 #[test]
 fn runtime_worker_threads_above_the_ceiling_are_rejected_on_every_host_alike() {
     let cpus = available_cpus();
@@ -661,10 +633,6 @@ fn runtime_worker_threads_above_the_ceiling_are_rejected_on_every_host_alike() {
     }
 }
 
-/// The minimum-tokens scheduler is a warning, not a refusal, on a
-/// gateway given no other setting: the pure rule names the scheduler's
-/// scope where it is set and says nothing where it is not, and the
-/// validator passes it.
 #[test]
 fn the_minimum_tokens_scheduler_warns_without_a_refusal() {
     let warning = dp_minimum_tokens_scheduler_scope_warning(true).expect("a warning");
@@ -674,7 +642,6 @@ fn the_minimum_tokens_scheduler_warns_without_a_refusal() {
         "{warning}"
     );
     assert_eq!(dp_minimum_tokens_scheduler_scope_warning(false), None);
-    // It validates: advice, not a refusal.
     let config = RouterConfig::builder()
         .regular_mode(vec![])
         .round_robin_policy()
@@ -683,9 +650,6 @@ fn the_minimum_tokens_scheduler_warns_without_a_refusal() {
     assert!(ConfigValidator::validate(&config).is_ok());
 }
 
-/// `dp_aware` is accepted and does nothing. Set, it is one deprecation
-/// line that says so and names what every registration does; left out,
-/// nothing is said. The validator passes it either way.
 #[test]
 fn dp_aware_set_is_a_deprecation_line_without_a_refusal() {
     let warning = dp_aware_deprecation_warning(true).expect("a deprecation line");
@@ -706,10 +670,6 @@ fn dp_aware_set_is_a_deprecation_line_without_a_refusal() {
     }
 }
 
-/// A count above a small multiple of the CPUs available to the process
-/// is a warning, not a refusal: the pure rule names the advised count
-/// and the CPUs, says nothing within it, counts an unreadable
-/// parallelism as one CPU, and the validator passes such a count.
 #[test]
 fn runtime_worker_threads_above_four_per_cpu_warn_without_a_refusal() {
     assert_eq!(runtime_worker_threads_oversubscription(8, 2), None);
@@ -734,10 +694,6 @@ fn runtime_worker_threads_above_four_per_cpu_warn_without_a_refusal() {
     assert!(ConfigValidator::validate(&config).is_ok());
 }
 
-/// The RDMA lane's listener address is an IP address or nothing: a plain
-/// IPv4 or IPv6 literal passes (padding aside; blank is unset, as the lane
-/// reads it), while a non-address, a hostname, a port or brackets are
-/// refused naming the field, before the lane comes up.
 #[test]
 fn rdma_listen_ip_must_be_an_ip_address_when_set() {
     for ok in [
@@ -784,8 +740,6 @@ fn rdma_listen_ip_must_be_an_ip_address_when_set() {
     }
 }
 
-/// Each optional field of the access-log record is listed once; a field
-/// listed twice is refused by name, the rest of the list is accepted.
 #[test]
 fn an_access_log_field_listed_twice_is_a_configuration_error() {
     let accepted = RouterConfig {
@@ -823,8 +777,6 @@ fn log_dir_config(log_dir: &str) -> RouterConfig {
     }
 }
 
-/// The `(value, reason)` of the `log_dir` error a configuration is
-/// refused with.
 fn refused_log_dir(config: &RouterConfig) -> (String, String) {
     match ConfigValidator::validate(config) {
         Err(ConfigError::InvalidValue {
@@ -903,10 +855,6 @@ fn a_missing_log_dir_under_a_writable_directory_is_accepted_and_not_created() {
     assert!(ConfigValidator::validate(&RouterConfig::default()).is_ok());
 }
 
-/// A relative `--log-dir` (a systemd `WorkingDirectory=`, a container
-/// `WORKDIR`, a local run) that does not exist yet is accepted: its
-/// nearest existing ancestor is the working directory, which the walk
-/// reaches as "" and must read as ".". Nothing is created.
 #[test]
 fn a_missing_relative_log_dir_under_the_working_directory_is_accepted() {
     let leaf = format!(
@@ -961,10 +909,6 @@ fn a_missing_log_dir_under_a_directory_the_gateway_cannot_write_is_a_configurati
     assert!(!under.exists());
 }
 
-/// The Redis configuration's own rules run through the shared validation
-/// too, so the bindings and a directly built configuration refuse a
-/// retention of 0 days (every record expired as it is written) as the
-/// command line does; unset, the retention is persistent and passes.
 #[test]
 fn a_redis_retention_of_zero_days_is_refused_through_the_shared_validation() {
     let redis = |retention_days| RedisConfig {
@@ -994,7 +938,6 @@ fn a_redis_retention_of_zero_days_is_refused_through_the_shared_validation() {
         ..Default::default()
     };
     assert!(ConfigValidator::validate(&config).is_ok());
-    // Another backend leaves the Redis block unread.
     let config = RouterConfig {
         redis: Some(redis(Some(0))),
         ..Default::default()
@@ -1002,11 +945,6 @@ fn a_redis_retention_of_zero_days_is_refused_through_the_shared_validation() {
     assert!(ConfigValidator::validate(&config).is_ok());
 }
 
-/// The shared validation holds the stores' numeric rules and leaves the
-/// connection string to the driver: a Redis socket path and a Postgres
-/// key=value string, which the drivers accept and the command line's URL
-/// check does not, pass it; a zero bound in the same configuration does
-/// not.
 #[test]
 fn the_shared_validation_leaves_the_store_connection_string_to_the_driver() {
     let redis = |pool_max| RedisConfig {
@@ -1095,10 +1033,8 @@ fn worker_url_accepts_allowed_schemes() {
 
 #[test]
 fn worker_url_rejects_non_lowercase_scheme() {
-    // normalize_url in the AddWorker workflow matches schemes
-    // case-sensitively, so `HTTP://…` would be mangled into
-    // `http://HTTP://…` and orphan the reservation just like a
-    // schemeless URL would.
+    // `normalize_url` in the `create_worker` workflow matches schemes case-sensitively, so
+    // `HTTP://…` would be mangled into `http://HTTP://…`.
     assert!(validate_worker_url("HTTP://10.0.0.5:8000").is_err());
     assert!(validate_worker_url("Grpc://10.0.0.5:50051").is_err());
 }
@@ -1113,23 +1049,12 @@ fn worker_url_rejects_empty() {
 
 #[test]
 fn worker_url_rejects_schemeless_host_port() {
-    // The #1533 case: bare host:port input would be rewritten by the
-    // AddWorker workflow, orphaning the API-layer ID reservation.
     assert!(matches!(
         validate_worker_url("10.0.0.5:8000"),
         Err(ConfigError::InvalidValue { ref field, .. }) if field == "worker_url"
     ));
 }
 
-/// A refusal never carries the URL raw: the secret of a URL's userinfo
-/// reaches neither the start-up error nor the API caller's answer. The
-/// masking writes an address the parser accepts with its userinfo masked
-/// (a known scheme in upper case, rendered lowercase) or as written (a
-/// schemeless address without credentials), and one it refuses (an
-/// unknown scheme, an empty socket path, a parse failure) as
-/// `<unparsable address>`. The scheme refusal names the scheme as
-/// written, since the masked address no longer shows it; a prefix that
-/// is not a scheme (it could be a userinfo) is left out of the reason.
 #[test]
 fn worker_url_refusals_never_carry_the_url_raw() {
     let masked = validate_worker_url("HTTP://user:secret@10.0.0.5:8000")
@@ -1176,8 +1101,6 @@ fn worker_url_refusals_never_carry_the_url_raw() {
     }
 }
 
-/// A userinfo is refused on a `tcp://` worker URL (the sockets bind the
-/// host and port; nothing reads it), masked in the refusal.
 #[test]
 fn a_tcp_worker_url_with_userinfo_is_refused_masked() {
     for url in [
@@ -1192,13 +1115,6 @@ fn a_tcp_worker_url_with_userinfo_is_refused_masked() {
     assert!(validate_worker_url("tcp://10.0.0.5:31000").is_ok());
 }
 
-/// What the ZMQ adapter refuses for a userinfo, the validator refuses
-/// first: a `tcp://` URL with an `@` that the endpoint grammar reads as
-/// something else (a rank suffix after it, an empty userinfo) is refused
-/// here, masked, instead of passing to a refusal at registration. The
-/// one the grammar reads with a rank shows its scheme alone: that
-/// reading is not a caller's, so its rendering is not trusted with what
-/// stands before the `@`.
 #[test]
 fn a_tcp_worker_url_the_adapter_refuses_is_refused_by_the_validator() {
     for url in ["tcp://user:secret@host:1@2", "tcp://@host:31000"] {
@@ -1215,10 +1131,6 @@ fn a_tcp_worker_url_the_adapter_refuses_is_refused_by_the_validator() {
     );
 }
 
-/// A `grpc://` worker URL with userinfo stays accepted and earns the one
-/// warning, which names the address masked and never the secret; an
-/// `http://` URL's userinfo is basic auth and earns none, nor does a URL
-/// without one. Over a mode, every listed URL is read once, in order.
 #[test]
 fn a_grpc_worker_url_with_userinfo_is_accepted_and_named_once_masked() {
     validate_worker_url("grpc://user:secret@worker:50051").expect("accepted");
@@ -1226,7 +1138,6 @@ fn a_grpc_worker_url_with_userinfo_is_accepted_and_named_once_masked() {
     assert!(warning.contains("grpc://***@worker:50051"), "{warning}");
     assert!(warning.contains("not sent to a gRPC worker"), "{warning}");
     assert!(!warning.contains("secret"), "{warning}");
-    // An `@` inside a query or fragment is no userinfo: no warning.
     for url in [
         "http://user:secret@worker:8000",
         "grpc://worker:50051",
@@ -1274,15 +1185,8 @@ fn worker_url_rejects_unparsable() {
     assert!(validate_worker_url("http://").is_err());
 }
 
-/// An address the URL library and the gateway's own type read apart is
-/// refused: a client would dial one host while every line named another,
-/// or join its routes under a path the gateway's type takes for a
-/// userinfo. The refusal names the address by its scheme alone and its
-/// reason names no part of it.
 #[test]
 fn a_worker_url_read_two_ways_is_refused() {
-    // The refusal of `url`: the scheme and no other part of the address,
-    // then the reason, whose text is the same for every address.
     let refused = |url: &str, reason: &str| {
         let text = validate_worker_url(url).expect_err(url).to_string();
         let scheme = url.split_once("://").map_or("", |(scheme, _)| scheme);
@@ -1290,11 +1194,6 @@ fn a_worker_url_read_two_ways_is_refused() {
         assert!(text.starts_with(&shown), "{url}: {text}");
         assert!(!text.contains("s3cret"), "{url}: {text}");
     };
-    // A caller's rank suffix. A client dials the digits as the host, or
-    // reads them as the end of the path or the query (the fifth and the
-    // sixth). The last two have no userinfo to the gateway's type, which
-    // reads a host and its rank: a token alone, a user and a password of
-    // digits.
     for url in [
         "http://127.0.0.1:35099@2130706433",
         "http://user:s3cret@127.0.0.1:52605@2130706433",
@@ -1307,9 +1206,6 @@ fn a_worker_url_read_two_ways_is_refused() {
     ] {
         refused(url, "a worker URL cannot end in '@' and digits");
     }
-    // What a client reads and the gateway's type does not: an empty
-    // port, port 0, a tab a client drops, a userinfo before a host of
-    // digits alone.
     for url in [
         "http://user:s3cret@worker:/v1",
         "http://user:s3cret@worker:0",
@@ -1321,11 +1217,6 @@ fn a_worker_url_read_two_ways_is_refused() {
             "the gateway cannot read this address as a host and a port",
         );
     }
-    // Two addresses in one: a backslash ends the authority for an HTTP
-    // client and not for the gateway's type. The hosts part in the
-    // first, the ports alone in the second. In the third a bracket
-    // parts two names under `grpc` that differ beyond their ASCII
-    // case.
     for url in [
         "http://s3cret-dialled\\@named.example",
         "http://worker\\@worker:8000",
@@ -1336,14 +1227,6 @@ fn a_worker_url_read_two_ways_is_refused() {
             "the address reads two ways: a client would dial one host and port",
         );
     }
-    // One host and port to both readers, which end the authority
-    // apart: a client joins every route under the rest as a path, and
-    // the gateway's type reads a userinfo that is not there. At a
-    // backslash under `http` and `https`: alone, with a path behind it,
-    // with a userinfo before it, under `https`. At a slash, a question
-    // mark or a hash before the first `]` of an authority that opens
-    // with a bracket: with a backslash behind the bracket, without one,
-    // with a path behind it, under `grpc`.
     for url in [
         "http://worker:8000\\@worker:8000",
         "http://worker:8000\\@worker:8000/v1",
@@ -1363,10 +1246,6 @@ fn a_worker_url_read_two_ways_is_refused() {
     }
 }
 
-/// An earlier rule of the door names the address it refuses by the
-/// gateway's masked rendering, which reads a token before an `@` and
-/// digits as a host and its rank: such an address shows its scheme alone
-/// in the refusal, whichever rule refuses it.
 #[test]
 fn a_refusal_shows_the_scheme_alone_of_an_address_read_with_a_rank() {
     for (url, shown, reason) in [
@@ -1401,7 +1280,6 @@ fn a_refusal_shows_the_scheme_alone_of_an_address_read_with_a_rank() {
         assert!(text.starts_with(&named), "{url}: {text}");
         assert!(!text.contains("s3cret"), "{url}: {text}");
     }
-    // No rank, no change: the masked rendering, as before.
     let text = validate_worker_url("tcp://user:s3cret@10.0.0.5:31000")
         .expect_err("a tcp userinfo")
         .to_string();
@@ -1411,11 +1289,6 @@ fn a_refusal_shows_the_scheme_alone_of_an_address_read_with_a_rank() {
     );
 }
 
-/// The door as a discovery manifest's reader asks it: an address with no
-/// scheme is asked under `http://`, or under `grpc://` where the URL
-/// library cannot read it under `http://`, a known scheme in any case
-/// under its lowercase form, and the answer is the door's reason alone,
-/// which names no part of the address behind its scheme.
 #[test]
 fn a_listed_worker_url_is_asked_of_the_door_in_the_forms_it_is_stored_in() {
     for url in [
@@ -1461,12 +1334,6 @@ fn a_listed_worker_url_is_asked_of_the_door_in_the_forms_it_is_stored_in() {
     }
 }
 
-/// What the two readings agree on stays accepted, however it is
-/// written: a userinfo (an `@` inside it too), the scheme's own port
-/// written out or left out, a name in upper case or percent-encoded,
-/// an IPv4 address as one number, an IPv6 literal, a query that holds
-/// an `@`, a name outside ASCII under `tcp` or `grpc` in either case, a
-/// backslash behind the authority or under `grpc`.
 #[test]
 fn a_worker_url_both_readings_agree_on_is_accepted() {
     for url in [
@@ -1495,11 +1362,6 @@ fn a_worker_url_both_readings_agree_on_is_accepted() {
     }
 }
 
-/// Routes join to the address less its trailing slashes, and a line may
-/// name a worker by that form: the door reads it both ways too. An
-/// address that is one host to both readers as written, and a rank or
-/// no address at all to the gateway's type without its trailing slashes,
-/// is refused and named by its scheme alone.
 #[test]
 fn a_worker_url_read_two_ways_without_its_trailing_slashes_is_refused() {
     for (url, reason) in [
@@ -1534,8 +1396,6 @@ fn a_worker_url_read_two_ways_without_its_trailing_slashes_is_refused() {
         assert!(text.starts_with(&shown), "{url}: {text}");
         assert!(!text.contains("s3cret"), "{url}: {text}");
     }
-    // A trailing slash alone changes nothing: what both read as one in
-    // both forms stays accepted.
     for url in [
         "http://worker:3000/",
         "http://worker:3000//",
@@ -1548,8 +1408,6 @@ fn a_worker_url_read_two_ways_without_its_trailing_slashes_is_refused() {
     }
 }
 
-/// The refusal ends a start too: the configuration's worker URLs go
-/// through the one door.
 #[test]
 fn a_start_refuses_a_worker_url_read_two_ways() {
     let config = RouterConfig::new(
@@ -1609,9 +1467,6 @@ fn regular_mode_config() -> RouterConfig {
     )
 }
 
-/// A routing-key header is never a credential: every name on the shared
-/// header deny-list is refused at load by name, in any letter case and in
-/// any position of the list, where a plain name beside it is taken.
 #[test]
 fn routing_key_headers_refuse_credential_names() {
     let mut config = regular_mode_config();
@@ -1635,8 +1490,6 @@ fn routing_key_headers_refuse_credential_names() {
     }
 }
 
-/// The deny-list by name: a name dropped from it would be taken as a
-/// routing-key header with no case above turning red.
 #[test]
 fn the_denied_routing_key_headers_are_the_seven_credential_names() {
     assert_eq!(
@@ -1756,10 +1609,6 @@ fn test_validate_whitespace_only_tenant_id_rejected() {
     assert!(ConfigValidator::validate(&config).is_err());
 }
 
-/// A padded-but-otherwise-valid tenant_id (e.g. supplied via a config
-/// file or binding, bypassing the CLI parser's own trim) must be
-/// rejected rather than silently resolving to a different `auth:` key
-/// than the canonical, unpadded tenant_id.
 #[test]
 fn test_validate_padded_tenant_id_rejected() {
     let mut config = regular_mode_config();
@@ -1773,10 +1622,6 @@ fn test_validate_padded_tenant_id_rejected() {
     assert!(err.to_string().contains("whitespace"));
 }
 
-/// Same asymmetry as the padded-tenant_id case, but for `key`: the CLI
-/// trims it, config-file/binding entries don't, so an untrimmed key
-/// would hash differently than intended and silently evade the
-/// duplicate-value check.
 #[test]
 fn test_validate_padded_key_rejected() {
     let mut config = regular_mode_config();
@@ -1804,8 +1649,6 @@ fn test_validate_empty_key_rejected() {
         key: String::new(),
     }];
 
-    // An empty key would make `Authorization: Bearer ` (empty token) a
-    // valid credential for this tenant.
     let err = ConfigValidator::validate(&config).unwrap_err();
     assert!(matches!(err, ConfigError::ValidationFailed { .. }));
     let message = err.to_string();
@@ -1833,7 +1676,6 @@ fn test_validate_empty_worker_urls() {
         PolicyConfig::Random,
     );
 
-    // Empty worker URLs are now allowed to match legacy behavior
     assert!(ConfigValidator::validate(&config).is_ok());
 }
 
@@ -1846,7 +1688,6 @@ fn test_validate_empty_worker_urls_with_service_discovery() {
         PolicyConfig::Random,
     );
 
-    // Enable service discovery
     config.discovery = Some(
         KubernetesDiscoveryConfig {
             selector: vec![("app".to_string(), "test".to_string())]
@@ -1857,7 +1698,6 @@ fn test_validate_empty_worker_urls_with_service_discovery() {
         .into(),
     );
 
-    // Should pass validation since service discovery is enabled
     assert!(ConfigValidator::validate(&config).is_ok());
 }
 
@@ -2031,8 +1871,6 @@ fn test_validate_slurm_discovery() {
     let regular = regular_mode_config().mode;
     let pd = pd_mode_config().mode;
 
-    // Each mode with the job names it needs; a repeated name in one role
-    // is harmless.
     for (mode, discovery) in [
         (&regular, slurm([&["w", "w2"], &[], &[], &[]])),
         (&pd, slurm([&[], &[], &["p", "p2"], &["d"]])),
@@ -2276,21 +2114,14 @@ fn test_validate_cache_aware_pressure_knobs() {
         )
     };
 
-    // Off (defaults) and positive values are valid.
     assert!(ConfigValidator::validate(&make(0.0, 0.0)).is_ok());
     assert!(ConfigValidator::validate(&make(4.0, 0.7)).is_ok());
-    // Negative or non-finite values are rejected for both knobs.
     assert!(ConfigValidator::validate(&make(-0.1, 0.0)).is_err());
     assert!(ConfigValidator::validate(&make(0.0, -1.0)).is_err());
     assert!(ConfigValidator::validate(&make(f32::NAN, 0.0)).is_err());
     assert!(ConfigValidator::validate(&make(0.0, f32::INFINITY)).is_err());
 }
 
-/// NaN passes every `<` and `<=` comparison and an infinity passes the
-/// ones written as a lower bound, so the thresholds a policy compares
-/// that way are checked for finiteness first: a spill gate, token-usage
-/// threshold or load factor that is NaN never fires, which reads as a
-/// quiet routing change instead of the typo it is.
 #[test]
 fn non_finite_policy_thresholds_are_rejected() {
     fn refused_field(config: &RouterConfig) -> String {
@@ -2384,7 +2215,6 @@ fn non_finite_policy_thresholds_are_rejected() {
     }
 }
 
-/// The retry backoff multiplier is a lower bound too.
 #[test]
 fn a_non_finite_retry_backoff_multiplier_is_rejected() {
     let with_multiplier = |backoff_multiplier: f32| {
@@ -2408,9 +2238,6 @@ fn a_non_finite_retry_backoff_multiplier_is_rejected() {
     }
 }
 
-/// The metrics port is a stable, operator-configured port like the other
-/// listeners' ports: 0 (an OS-assigned ephemeral port) is refused naming
-/// the field, as the flag help says.
 #[test]
 fn a_metrics_port_of_zero_is_rejected() {
     let mut config = regular_mode_config();
@@ -2468,11 +2295,8 @@ fn test_validate_cache_index_fields() {
 
     assert!(ConfigValidator::validate(&make(CacheIndexKind::Tree, 180, vec![])).is_ok());
     assert!(ConfigValidator::validate(&make(CacheIndexKind::Hash, 180, vec![16, 64])).is_ok());
-    // TTL must be positive.
     assert!(ConfigValidator::validate(&make(CacheIndexKind::Tree, 0, vec![])).is_err());
-    // Hash mode without boundaries has nothing to key on.
     assert!(ConfigValidator::validate(&make(CacheIndexKind::Hash, 180, vec![])).is_err());
-    // Boundaries must be strictly ascending and non-zero.
     assert!(ConfigValidator::validate(&make(CacheIndexKind::Hash, 180, vec![64, 16])).is_err());
     assert!(ConfigValidator::validate(&make(CacheIndexKind::Hash, 180, vec![16, 16])).is_err());
     assert!(ConfigValidator::validate(&make(CacheIndexKind::Hash, 180, vec![0, 16])).is_err());
@@ -2495,7 +2319,6 @@ fn test_validate_shared_cache_boundaries_field() {
 
 #[test]
 fn test_validate_cache_aware_single_worker() {
-    // Cache-aware with single worker should be allowed (even if not optimal)
     let config = RouterConfig::new(
         RoutingMode::Regular {
             worker_urls: vec!["http://worker1:8000".to_string()],
@@ -2582,7 +2405,6 @@ fn zero_size_prefill_queue_does_not_require_timeout() {
 
 #[test]
 fn test_validate_roundrobin_with_pd_mode() {
-    // RoundRobin with PD mode is now supported
     let config = RouterConfig::new(
         RoutingMode::PrefillDecode {
             prefill_urls: vec![("http://prefill:8000".to_string(), None)],
@@ -2599,7 +2421,6 @@ fn test_validate_roundrobin_with_pd_mode() {
 
 #[test]
 fn test_validate_cache_aware_with_pd_mode() {
-    // CacheAware with PD mode is now supported
     let config = RouterConfig::new(
         RoutingMode::PrefillDecode {
             prefill_urls: vec![("http://prefill:8000".to_string(), None)],
@@ -2616,7 +2437,6 @@ fn test_validate_cache_aware_with_pd_mode() {
 
 #[test]
 fn test_validate_power_of_two_with_regular_mode() {
-    // PowerOfTwo with Regular mode is now supported
     let config = RouterConfig::new(
         RoutingMode::Regular {
             worker_urls: vec![
@@ -2657,10 +2477,6 @@ fn test_validate_pd_mode_with_separate_policies() {
     assert!(result.is_ok());
 }
 
-/// No rule counts the worker URLs a power-of-two policy is given: one
-/// URL registers one worker per data-parallel rank of its engine, which
-/// start-up does not know. One URL validates in every mode, with
-/// `dp_aware` set or not: the setting changes nothing.
 #[test]
 fn power_of_two_with_one_worker_url_validates_in_every_mode() {
     let power_of_two = || PolicyConfig::PowerOfTwo {
@@ -2819,7 +2635,6 @@ fn test_validate_epd_mode_encode_policy_restrictions() {
 
 #[test]
 fn test_validate_empty_urls_allowed_without_service_discovery() {
-    // Test that empty URLs are now allowed in PD mode
     let config = RouterConfig::new(
         RoutingMode::PrefillDecode {
             prefill_urls: vec![],
@@ -2830,10 +2645,8 @@ fn test_validate_empty_urls_allowed_without_service_discovery() {
         PolicyConfig::Random,
     );
 
-    // Should pass validation even with empty URLs
     assert!(ConfigValidator::validate(&config).is_ok());
 
-    // Test that empty URLs are allowed in Regular mode
     let config = RouterConfig::new(
         RoutingMode::Regular {
             worker_urls: vec![],
@@ -2841,10 +2654,8 @@ fn test_validate_empty_urls_allowed_without_service_discovery() {
         PolicyConfig::Random,
     );
 
-    // Should pass validation even with empty URLs
     assert!(ConfigValidator::validate(&config).is_ok());
 
-    // Test that empty URLs are allowed in OpenAI mode
     let config = RouterConfig::new(
         RoutingMode::OpenAI {
             worker_urls: vec![],
@@ -2852,7 +2663,6 @@ fn test_validate_empty_urls_allowed_without_service_discovery() {
         PolicyConfig::Random,
     );
 
-    // Should pass validation even with empty URLs
     assert!(ConfigValidator::validate(&config).is_ok());
 }
 
@@ -2870,7 +2680,6 @@ fn test_validate_grpc_with_model_path() {
 
     let result = ConfigValidator::validate(&config);
     assert!(result.is_ok());
-    // The gateway's own key guards its routes; no gRPC worker is handed it.
     config.api_key = Some("gateway-key".to_string());
     ConfigValidator::validate(&config).expect("a gRPC gateway with a key starts");
     assert_eq!(config.worker_key_for("grpc://worker:50051"), None);
@@ -2917,7 +2726,6 @@ fn test_validate_grpc_with_tokenizer_path() {
     assert!(result.is_ok());
 }
 
-/// A directory with the one file the tokenizer loader looks for first.
 fn tokenizer_dir(dir: &tempfile::TempDir) -> String {
     let tok = dir.path().join("tok");
     std::fs::create_dir(&tok).unwrap();
@@ -2925,8 +2733,6 @@ fn tokenizer_dir(dir: &tempfile::TempDir) -> String {
     tok.to_str().unwrap().to_string()
 }
 
-/// The `(value, reason)` of the `expected_field` error a configuration
-/// is refused with.
 fn refused_source(config: &RouterConfig, expected_field: &str) -> (String, String) {
     match ConfigValidator::validate(config) {
         Err(ConfigError::InvalidValue {
@@ -2938,10 +2744,6 @@ fn refused_source(config: &RouterConfig, expected_field: &str) -> (String, Strin
     }
 }
 
-/// The validator's directory rule is the loader's: a directory holding
-/// `tekken.json` alone is a tokenizer source, and the exact name is the
-/// rule (the loader's directory arm reads that file; another name is a
-/// single-file source, not a directory layout).
 #[test]
 fn a_directory_holding_a_tekken_file_alone_is_a_tokenizer_source() {
     let dir = tempfile::tempdir().unwrap();
@@ -3021,8 +2823,6 @@ fn an_unreadable_tokenizer_path_is_a_configuration_error() {
     }
 }
 
-/// Only the source the gateway loads is checked: a `model_path` beside an
-/// explicit tokenizer path is never read as a tokenizer source.
 #[test]
 fn a_model_path_beside_an_explicit_tokenizer_path_is_not_checked() {
     let dir = tempfile::tempdir().unwrap();
@@ -3035,11 +2835,6 @@ fn a_model_path_beside_an_explicit_tokenizer_path_is_not_checked() {
     assert!(ConfigValidator::validate(&config).is_ok());
 }
 
-/// A source that does not exist on this host is left to the worker
-/// fallback wherever a gRPC worker can still register: gRPC start-up
-/// URLs, IGW mode, a discovery provider; it is refused where none can
-/// (http URLs only, no IGW, no discovery), and one that exists and cannot
-/// serve is refused everywhere.
 #[test]
 fn a_missing_source_is_left_to_the_worker_fallback_where_a_grpc_worker_may_register() {
     let dir = tempfile::tempdir().unwrap();
@@ -3118,8 +2913,6 @@ fn a_missing_source_is_left_to_the_worker_fallback_in_grpc_mode() {
     assert!(reason.contains("does not exist"), "{reason}");
 }
 
-/// The directory rule is the loader's: `vocab.json` counts with
-/// `merges.txt` beside it, not alone.
 #[test]
 fn a_directory_with_vocab_json_alone_is_not_a_tokenizer_source() {
     let dir = tempfile::tempdir().unwrap();
@@ -3157,7 +2950,6 @@ fn a_hub_id_or_a_present_local_tokenizer_is_accepted() {
         };
         assert!(ConfigValidator::validate(&config).is_ok(), "{source}");
     }
-    // With autoload disabled the paths are never read, so not checked.
     let config = RouterConfig {
         tokenizer_path: Some(format!("{}/missing", dir.path().to_str().unwrap())),
         disable_tokenizer_autoload: true,
@@ -3243,8 +3035,6 @@ fn test_reject_empty_storage_context_header_name() {
     assert!(result.is_err());
 }
 
-/// Two listeners on one port are refused naming both flags; distinct
-/// ports pass.
 #[test]
 fn equal_listener_ports_are_rejected() {
     let listeners = |port: u16, metrics_port: u16, probe_port: Option<u16>| RouterConfig {
@@ -3289,10 +3079,6 @@ fn equal_listener_ports_are_rejected() {
     assert!(ConfigValidator::validate(&listeners(30001, 30002, Some(30003))).is_ok());
 }
 
-/// The mesh listener cannot share a port with the HTTP, metrics or probe
-/// listener: refused under the mesh port's field, naming both flags. The
-/// check runs in `server::startup`, so it holds for every way the server
-/// configuration is built.
 #[test]
 fn mesh_port_equal_to_another_listener_is_rejected() {
     for (flag, taken) in [
@@ -3323,11 +3109,6 @@ fn mesh_port_equal_to_another_listener_is_rejected() {
     assert!(validate_mesh_listener_port(30002, 30001, None, None, None).is_ok());
 }
 
-/// The admin listener's settings: a port of 0 is refused (an ephemeral
-/// port is no stable control-plane address), a host without a port names
-/// a listener that does not exist, the host must be a bind host, and the
-/// port must differ from the other listeners'; a port alone, or with a
-/// bind host, passes.
 #[test]
 fn admin_listener_settings_are_validated() {
     let config = |admin_port: Option<u16>, admin_host: Option<&str>| RouterConfig {
@@ -3378,8 +3159,6 @@ fn admin_listener_settings_are_validated() {
     }
 }
 
-/// A connection limit above the runtime's permit maximum is refused by
-/// name; no bound (0) and ordinary counts pass.
 #[test]
 fn a_connection_limit_above_the_permit_maximum_is_rejected() {
     let config = |max_connections: usize| RouterConfig {
@@ -3407,8 +3186,6 @@ fn a_connection_limit_above_the_permit_maximum_is_rejected() {
     }
 }
 
-/// The admin listener's bound has the same ceiling, refused by its own
-/// name; no bound (0) and ordinary counts pass.
 #[test]
 fn an_admin_connection_limit_above_the_permit_maximum_is_rejected() {
     let config = |admin_max_connections: usize| RouterConfig {
@@ -3437,10 +3214,6 @@ fn an_admin_connection_limit_above_the_permit_maximum_is_rejected() {
     }
 }
 
-/// The bound is the admin listener's own: without `admin_port` there is
-/// no listener to bound, so a bound without the port is refused by name
-/// (as a host without the port is); with the port, or without a bound,
-/// the settings pass.
 #[test]
 fn an_admin_connection_bound_without_an_admin_port_is_rejected() {
     let config = |admin_max_connections: usize, admin_port: Option<u16>| RouterConfig {
@@ -3478,22 +3251,18 @@ fn test_reject_health_check_port_zero() {
         PolicyConfig::Random,
     );
 
-    // 0 = OS-ephemeral; breaks the stable-probe-port contract.
     config.health_check_port = Some(0);
     assert!(matches!(
         ConfigValidator::validate(&config),
         Err(ConfigError::InvalidValue { ref field, .. }) if field == "health_check_port"
     ));
 
-    // A real port and the unset (None) default both validate.
     config.health_check_port = Some(8081);
     assert!(ConfigValidator::validate(&config).is_ok());
     config.health_check_port = None;
     assert!(ConfigValidator::validate(&config).is_ok());
 }
 
-/// Every health-check knob at 0 is refused naming the field; the smallest
-/// values pass; a zero interval is refused with probing disabled too.
 #[test]
 fn zero_health_check_knobs_are_rejected() {
     let zeroed = [
@@ -3575,8 +3344,6 @@ fn zero_health_check_knobs_are_rejected() {
     );
 }
 
-/// The CLI parsers reject these, but TOML/JSON and the Python bindings
-/// reach `RouterConfig` without going through clap.
 #[test]
 fn test_reject_degenerate_worker_overload_thresholds() {
     let mut config = RouterConfig::new(
@@ -3586,7 +3353,6 @@ fn test_reject_degenerate_worker_overload_thresholds() {
         PolicyConfig::Random,
     );
 
-    // Unset is the default and always valid.
     assert!(ConfigValidator::validate(&config).is_ok());
 
     config.worker_overload_waiting_requests = Some(0);
@@ -3647,9 +3413,6 @@ fn rl_config_defaults_to_disabled_and_validates_when_enabled() {
     assert!(ConfigValidator::validate(&ok).is_ok());
 }
 
-/// The CORS origin rule holds on every construction path, not only in
-/// the CLI: a lone `*` is the open policy, `*` next to an origin and a
-/// value that is not exactly an origin are refused by name.
 #[test]
 fn cors_allowed_origins_are_exact_origins_or_a_lone_wildcard_on_every_path() {
     let config = |origins: &[&str]| {
@@ -3687,7 +3450,6 @@ fn cors_allowed_origins_are_exact_origins_or_a_lone_wildcard_on_every_path() {
             other => panic!("{refused:?}: {other:?}"),
         }
     }
-    // The launcher's path: the builder's validating `build()`.
     let built = RouterConfig::builder()
         .regular_mode(vec![])
         .round_robin_policy()

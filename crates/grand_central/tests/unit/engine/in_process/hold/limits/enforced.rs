@@ -1,10 +1,3 @@
-//! In `enforce`, an exhausted request budget refuses new singles and pairs before the hold,
-//! even for bands outside the hold. A budget refusal consumes no further budget.
-//!
-//! Local placement treats an early or unknown ticket as a new arrival. A controller recognizes
-//! the gateway's own ticket for the same model and pools at its turn, or while it waits under
-//! the same admission. In either case the original charge covers the repeated ask.
-
 use super::{
     super::{counted, validated},
     *,
@@ -14,7 +7,6 @@ use crate::engine::{
     framework::admission::AdmissionResult,
 };
 
-/// `requests` is the per-admission budget per minute.
 fn enforcing(
     document: PolicySpec,
     load_limits: Value,
@@ -68,7 +60,6 @@ fn a_single_request_over_a_budget_takes_no_ticket_and_no_room() {
     assert_eq!(held(engine), (vec![2.0], 2));
     assert_eq!(judged(engine), (2, 0));
 
-    // The load limit is full, so a held request with budget left would queue.
     let third = place(-100).map(|_| ());
     assert!(over_a_budget(&third), "{third:?}");
     assert_eq!(held(engine), (vec![2.0], 2), "no part booked");
@@ -103,7 +94,6 @@ fn a_pair_over_a_budget_takes_no_ticket_and_no_room() {
     assert_eq!(judged(engine), (2, 0));
     let booked = held(engine);
 
-    // The prefills' load limit is full: a pair with budget left would wait.
     let third = place(-100).map(|_| ());
     assert!(over_a_budget(&third), "{third:?}");
     assert_eq!(held(engine), booked, "no part booked");
@@ -127,7 +117,6 @@ fn shed_over_a_budget(decision: &Decision) -> bool {
     )
 }
 
-/// The lists' call and the call without a lease bypass the hold here. Both still check the budget.
 #[test]
 fn a_pair_over_a_budget_is_shed_by_a_call_that_passes_no_hold() {
     let load_limits = json!({
@@ -227,7 +216,6 @@ async fn a_tickets_turn_is_not_judged_again_and_any_other_ticket_is_a_new_arriva
     drop(placed);
 }
 
-/// Limits use the queue's model and pool checks to recognize the turn across an admission rename.
 #[tokio::test]
 async fn a_turn_behind_an_apply_that_renames_the_admission_is_charged_once() {
     let load_limits =
@@ -294,8 +282,6 @@ fn a_pair_a_controller_asks_for_over_a_budget_takes_no_ticket() {
     drop(fitted);
 }
 
-/// With no admission under the old name, applying the spec turns the waiting ticket without
-/// booking room. The original charge still covers its turn.
 #[tokio::test]
 async fn a_ticket_that_waits_through_an_apply_that_renames_the_admission_is_charged_once() {
     let load_limits =
@@ -419,7 +405,6 @@ fn a_held_request_a_controller_asks_for_again_with_its_ticket_is_charged_once() 
 
 #[test]
 fn another_gateways_ticket_leaves_a_request_a_new_arrival_at_the_limits() {
-    // Leave enough budget for each new arrival to register as a pass.
     let load_limits =
         json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = hosted(&enforcing(stock("round_robin"), load_limits, 4, 6));

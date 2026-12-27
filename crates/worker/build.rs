@@ -1,13 +1,5 @@
-//! Hands the crate's proto directory to a dependent's build script. The
-//! file is copied under `OUT_DIR` and that directory is printed: cargo passes
-//! it to each crate that depends on this one directly, as
-//! `DEP_SMG_WORKER_PROTO_DIR`. A path under `OUT_DIR` follows the target
-//! directory when a checkout moves and is made again when the file changes;
-//! a path into the source tree would do neither.
-//!
-//! The `proto` feature also generates the file's messages here, for the
-//! crate's `common_proto` module. Without it nothing is compiled and the
-//! build needs no `protoc`.
+//! Copies the proto under `OUT_DIR` and prints that dir, which cargo passes to direct dependents as
+//! `DEP_SMG_WORKER_PROTO_DIR`; a source-tree path would not follow moves.
 
 use std::{env, fs, io, path::PathBuf};
 
@@ -24,10 +16,8 @@ fn main() -> io::Result<()> {
         .map_err(|e| io::Error::new(e.kind(), format!("{PROTO} to {}: {e}", copy.display())))?;
     println!("cargo::metadata=dir={}", proto_dir.display());
 
-    // The messages alone: the file holds no service. proto3 `optional` needs
-    // the flag below protoc 3.15, the oldest the repository's build scripts
-    // run under. The generator finds its compiler by `PROTOC`, so another
-    // compiler there makes the messages again.
+    // proto3 `optional` needs the flag below protoc 3.15, the oldest the repository's build scripts
+    // run under.
     #[cfg(feature = "proto")]
     {
         println!("cargo::rerun-if-env-changed=PROTOC");

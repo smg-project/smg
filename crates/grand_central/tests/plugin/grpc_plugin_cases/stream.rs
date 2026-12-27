@@ -1,12 +1,3 @@
-//! The I/O thread marks a lane ready or failed before updating the corresponding count.
-//! On a failed open or a stream end, it must fail the lane before reporting the failure.
-//! A panic in the host clock during reporting could otherwise leave the lane connecting
-//! or open over a dead stream.
-//!
-//! Here a cold decision falls back without waiting for a connection. After failure, a
-//! decision can trigger a retry only after the reconnect pause, regardless of breaker
-//! settings. An explicit `Plugin::warm` during apply skips that pause.
-
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -154,7 +145,6 @@ fn a_refused_socket_under_a_cool_down_of_zero_is_asked_once_a_pause() {
     );
 }
 
-/// The stream failure counts on the breaker independently of a decision.
 #[test]
 fn a_stream_that_ends_counts_on_the_breaker() {
     let served = TestPlugin::serve();
@@ -178,7 +168,6 @@ fn a_stream_that_ends_counts_on_the_breaker() {
     assert_eq!(plugin.stats().bypassed, 1);
 }
 
-/// After one plugin loses both streams together, a failed retry after the pause counts again.
 #[test]
 fn streams_that_end_together_are_one_failure_on_the_breaker() {
     let mut served = TestPlugin::serve();
@@ -248,7 +237,6 @@ fn the_applys_ask_does_not_wait_the_pause() {
     );
 }
 
-/// If the byte limit falls inside a three-byte character, the logged prefix must back up.
 #[test]
 fn a_streams_status_is_cut_in_the_hosts_line() {
     said();
@@ -323,12 +311,10 @@ fn an_open_that_fails_under_a_clock_that_panics_is_asked_for_again() {
     );
 }
 
-/// The I/O thread allows one connect frame for the hello ack.
 #[test]
 fn a_hello_never_acked_fails_a_cold_threads_stream_at_the_connect_frame() {
     let runtime = runtime();
-    // Loading also waits for a hello ack. Retry with a fresh server so a delayed
-    // hello from a failed load cannot enter the count.
+    // Retry with a fresh server so a delayed hello from a failed load cannot enter the count.
     let until = Instant::now() + Duration::from_secs(60);
     let (served, plugin) = loop {
         let served = TestPlugin::serve();
@@ -349,7 +335,6 @@ fn a_hello_never_acked_fails_a_cold_threads_stream_at_the_connect_frame() {
     let engine = single_engine(profile(&plugin, ALL));
     std::thread::scope(|scope| {
         scope.spawn(|| {
-            // The first decision falls back while the I/O thread tries to open this stream.
             assert_eq!(lead(&decide(&engine, &pool(4), 1)), Some(103));
             assert!(
                 eventually(|| plugin.stats().failed_streams == 1),
@@ -367,7 +352,6 @@ fn a_hello_never_acked_fails_a_cold_threads_stream_at_the_connect_frame() {
     });
 }
 
-/// Only one frame was in flight at failure. The pair needs two slots at once after reopening.
 #[test]
 fn a_place_free_when_its_stream_went_serves_the_reopened_stream() {
     let served = TestPlugin::serve();

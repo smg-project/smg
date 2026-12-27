@@ -1,22 +1,3 @@
-//! Full-tensor parity check for Qwen3 audio log-mel preprocessing.
-//!
-//! The golden fixture is produced by `scripts/generate_audio_mel_golden.py`
-//! from HuggingFace `transformers.WhisperFeatureExtractor` -- the feature
-//! extractor Qwen3-ASR / Qwen3-Omni use -- and `torchaudio.functional.resample`
-//! for the non-16 kHz cases. It captures each case's input PCM and the reference
-//! outputs so the pure-Rust frontend can be diffed against it here.
-//!
-//! Cases cover the mel path in isolation (16 kHz), the resample path
-//! (44.1 kHz / 48 kHz -> 16 kHz), a sub-`n_fft` clip (reflect-pad / frame-count
-//! edge), silence (the Whisper log-norm floor), and the batched path (variable
-//! lengths, with `feature_attention_mask` and `audio_feature_lengths`).
-//!
-//! The bar is a tolerance on the full tensor, not bitwise equality: SMG uses
-//! pure-Rust `rustfft` and a pure-Rust resampler, which cannot be bit-identical
-//! to torch / torchaudio. Mel-only cases land ~1e-4; the band-limited resample
-//! approximation is looser, so those cases carry a wider (but still real)
-//! tolerance. Each case prints its observed max-abs-diff so real headroom is
-//! visible in CI logs.
 #![allow(clippy::expect_used, clippy::panic)]
 #![expect(clippy::print_stdout, reason = "integration tests: diagnostic output")]
 
@@ -29,16 +10,8 @@ use llm_multimodal::{
 };
 use serde::Deserialize;
 
-/// Tolerance for the mel-only cases (no resample): pure-Rust `rustfft` vs. the
-/// torch STFT. Observed max-abs-diff is ~1e-4; this leaves headroom while still
-/// catching any real algorithmic regression.
 const MEL_TOL: f32 = 1e-3;
 
-/// Tolerance for the resample cases: SMG's band-limited resampler is a finite
-/// approximation of `torchaudio.functional.resample`, so the resample + mel path
-/// compounds two sources of error. In practice it still lands ~3e-5 (the kernel
-/// matches torchaudio closely); 1e-3 keeps ample headroom for platform FFT
-/// variance while remaining a real gate on resampler drift.
 const RESAMPLE_TOL: f32 = 1e-3;
 
 #[derive(Deserialize)]
@@ -60,14 +33,12 @@ struct Case {
     name: String,
     kind: String,
     sample_rate: usize,
-    // Single-clip cases.
     #[serde(default)]
     pcm: Vec<f32>,
     #[serde(default)]
     mel_shape: Vec<usize>,
     mel: Vec<f32>,
     mel_sum: f64,
-    // Batch case.
     #[serde(default)]
     pcm_clips: Vec<Vec<f32>>,
     #[serde(default)]
@@ -78,7 +49,6 @@ struct Case {
     audio_feature_lengths: Vec<i64>,
 }
 
-/// Max-abs-diff between the Rust output and the golden, plus its flat index.
 fn max_abs_diff(actual: &[f32], expected: &[f32]) -> (f32, usize) {
     assert_eq!(actual.len(), expected.len(), "value count mismatch");
     let mut max_diff = 0.0_f32;
@@ -185,8 +155,6 @@ fn check_batch(processor: &Qwen3AudioProcessor, case: &Case) {
         case.name
     );
 
-    // Route through the public `preprocess` entry point (Arc<AudioClip>), the
-    // batched path production uses.
     let clips: Vec<Arc<AudioClip>> = case
         .pcm_clips
         .iter()
@@ -218,10 +186,9 @@ fn check_batch(processor: &Qwen3AudioProcessor, case: &Case) {
     let values = encoder_f32
         .as_slice_memory_order()
         .unwrap_or_else(|| panic!("{}: encoder_input must be contiguous", case.name));
-    // The reference pads the batch ahead of the transform, so a shorter clip's
-    // last frame and the masked columns past it read that padding; the processor
-    // reads each clip alone, as the engines feed the model. The two readings
-    // share the longest clip whole and a shorter clip's frames ahead of its last.
+    // The reference pads the batch ahead of the transform, so a shorter clip's last frame and the
+    // masked columns past it read padding; the processor reads each clip alone, so only shared
+    // positions are compared.
     let shared: Vec<usize> = case
         .audio_feature_lengths
         .iter()
@@ -246,7 +213,6 @@ fn check_batch(processor: &Qwen3AudioProcessor, case: &Case) {
     let actual_sum: f64 = actual.iter().map(|&v| f64::from(v)).sum();
     let golden_sum: f64 = expected.iter().map(|&v| f64::from(v)).sum();
 
-    // Flat index -> (clip, mel, frame) for a [B, n_mels, max_frames] tensor.
     let at = shared[at];
     let clip = at / (n_mels * max_frames);
     let within = at % (n_mels * max_frames);
@@ -271,7 +237,6 @@ fn check_batch(processor: &Qwen3AudioProcessor, case: &Case) {
         case.name,
     );
 
-    // Batched metadata must match Rust's per-clip semantics exactly.
     let expected_mask: Vec<i64> = case
         .feature_attention_mask
         .iter()
@@ -340,7 +305,6 @@ fn qwen3_audio_log_mel_matches_transformers_golden() {
     );
     assert!(!golden.torch.is_empty(), "torch version missing");
 
-    // Golden fixture is generated with Qwen3AudioParams::default() parameters.
     let processor = Qwen3AudioProcessor::new();
     let params = processor.params();
     assert_eq!(

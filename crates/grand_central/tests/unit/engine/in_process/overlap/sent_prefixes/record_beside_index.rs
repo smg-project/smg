@@ -1,8 +1,3 @@
-//! For single requests hashed by token IDs here, one prefix stage reading events suffices to
-//! skip record reads and writes once the table sees a nonempty index, even for workers with
-//! no blocks. In hash mode the record covers every worker for text hashes or a profile reading
-//! only sent prefixes. The writing thread can see its own pending write in either case.
-
 use super::*;
 
 #[test]
@@ -11,7 +6,6 @@ fn the_index_decides_a_single_request_of_token_ids_alone() {
     let index = index.expect("the index");
     let asked = prompt(1_000, 4);
     let bed = Bed::new(affinity, handed_whole(), 4);
-    // This host withholds the empty index.
     bed.decide(&request(&asked, 7, NOW), Some(3));
     assert_eq!(bed.holding(&asked, NOW), [(3, 0, 4)]);
     let (filled_before, before) = bed.column(&request(&asked, 7, NOW), Phase::Single);
@@ -83,8 +77,6 @@ fn a_request_of_text_is_recorded_for_a_worker_the_index_holds_blocks_for() {
     assert_eq!(bed.affinity.left_out(), 0);
 }
 
-/// Classic keeps one policy per model. Without event blocks its token-tree path matches and
-/// stores in one walk. It has no tree-only setting beside a nonempty index.
 #[test]
 fn a_profile_that_reads_sent_prefixes_alone_is_named_a_worker_the_index_holds_blocks_for() {
     let (affinity, _, index) = hosted(true);
@@ -102,7 +94,6 @@ fn a_profile_that_reads_sent_prefixes_alone_is_named_a_worker_the_index_holds_bl
         "the preset's pick of a worker with a block writes nothing"
     );
 
-    // The same list, index and record under the profile that reads alone.
     let alone = Bed {
         pool: PoolAffinity::default(),
         spec: alone_sampled_as(2, keyed_by_block),
@@ -138,8 +129,6 @@ fn a_profile_that_reads_sent_prefixes_alone_is_named_a_worker_the_index_holds_bl
     assert_eq!(alone.affinity.left_out(), 0);
 }
 
-/// In hash mode with a predictor-only prefix source, a worker drawn by both sources takes two
-/// slots before merging into one row with both counts. The sample may end up short.
 #[test]
 fn a_worker_the_record_and_the_index_both_name_stands_once_in_a_naming() {
     let (affinity, _, index) = hosted(true);
@@ -165,8 +154,6 @@ fn a_worker_the_record_and_the_index_both_name_stands_once_in_a_naming() {
     );
 }
 
-/// For this event reader, both the decode column and a standalone decode must skip deeper sends
-/// to indexed workers, including pending writes, to find the shorter prefix sent to worker 2.
 #[test]
 fn a_profile_that_reads_cache_events_is_named_no_send_to_a_worker_the_index_holds_blocks_for() {
     let (affinity, _, index) = hosted(true);
@@ -174,7 +161,6 @@ fn a_profile_that_reads_cache_events_is_named_no_send_to_a_worker_the_index_hold
     let other = hashes_of(&prompt(9_000, 1));
     store(&index, 0, &other);
     store(&index, 1, &other);
-    // Worker 2 has no indexed block, so the decode side records both prefixes for it.
     let side = Bed::new(affinity, paired_as(keyed_by_block), 3);
     let (written, waiting) = (prompt(1_000, 4), prompt(5_000, 4));
     for first in [1_000, 5_000] {
@@ -200,7 +186,6 @@ fn a_profile_that_reads_cache_events_is_named_no_send_to_a_worker_the_index_hold
     let short = (vec![(0, 0), (0, 0), (0, 2)], vec![(2, 0, 2)]);
     assert_eq!(holds(&side), [short.clone(), short.clone()]);
 
-    // The other profile writes one full prompt and keeps the second write pending on its thread.
     let alone = Bed {
         pool: PoolAffinity::default(),
         spec: alone_sampled_as(2, keyed_by_block),
@@ -273,7 +258,8 @@ fn a_pool_whose_workers_are_all_heard_reads_the_record_for_a_request_of_text() {
         let (mut buffers, mut column) = (Buffers::new(), Column::default());
         let read = table.fill(
             &request(prompt, 7, NOW),
-            table.reader,
+            None,
+            (false, Eligible::All),
             &mut buffers,
             &mut column,
             table.column.len(),
@@ -284,8 +270,6 @@ fn a_pool_whose_workers_are_all_heard_reads_the_record_for_a_request_of_text() {
     assert_eq!(reads(&tokens), (false, 0), "a token request reads none");
 }
 
-/// The table holds the index, so it detects the last block leaving. The next hash-mode decision
-/// here reads and writes the record without waiting for the one-second refresh.
 #[test]
 fn a_list_under_an_index_that_holds_a_block_reads_no_record() {
     let (affinity, _, index) = hosted(true);
@@ -294,7 +278,6 @@ fn a_list_under_an_index_that_holds_a_block_reads_no_record() {
     let asked = prompt(1_000, 4);
     let other = hashes_of(&prompt(9_000, 1))[0];
 
-    // Keep each worker's block map for the matching clear.
     let mut stored = [0, 1].map(|at| {
         let number = index.intern_worker(&address(at)).expect("a worker number");
         let mut map = ChainBlockMap::new();
@@ -338,15 +321,13 @@ fn a_list_under_an_index_that_holds_a_block_reads_no_record() {
     check(NOW + SECOND + 1, true);
 }
 
-/// For this prefill reader, a worker number alone leaves predictions visible. On refresh even
-/// a block of another prompt makes the index authoritative for that worker.
 #[test]
 fn an_empty_index_write_keeps_the_predicted_worker_named() {
     let (affinity, _, index) = hosted(true);
     let index = index.expect("the index");
     let prefills = Bed::new(affinity, paired(), 2);
-    // Worker 1 keeps the model's event index nonempty throughout.
     let other = prompt(9_000, 1);
+    // Worker 1's block keeps the index nonempty, so each step reads it.
     store(&index, 1, &hashes_of(&other));
     let asked = prompt(1_000, 4);
     let facts = request(&asked, 7, NOW);
@@ -395,7 +376,6 @@ fn a_stale_prediction_cannot_name_a_worker_the_index_already_names() {
     );
 }
 
-/// One prefix stage reads events and the other reads only sent prefixes.
 fn mixed() -> AppliedSpec {
     mixed_as(|document| document)
 }
@@ -443,8 +423,6 @@ fn a_stage_that_reads_cache_events_keeps_the_index_holders_first() {
     assert_eq!(warm.holders, [(1, 4, 0)], "row 1 keeps the only slot");
 }
 
-/// This host withholds an empty index. The mixed profile uses the hash record where classic
-/// tree mode would use the token tree for token IDs past the KV pressure check.
 #[test]
 fn a_mixed_profiles_request_under_an_empty_index_reads_and_writes_the_record() {
     let (affinity, _, _) = hosted(true);
@@ -460,8 +438,6 @@ fn a_mixed_profiles_request_under_an_empty_index_reads_and_writes_the_record() {
     assert_eq!(warm.holders, [(0, 0, 4)]);
 }
 
-/// Once the table sees event blocks, even a full sample of head sends adds no record entries
-/// and cannot hide the indexed holder of the turn.
 #[test]
 fn a_hash_index_follows_the_cache_events_however_many_workers_were_sent_a_head() {
     use crate::document::spec::{IndexKind, IndexSpec};

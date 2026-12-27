@@ -1,6 +1,3 @@
-//! When a hard filter empties this single pool, only vetoes at held places can trigger fallback.
-//! These passes ignore the tried list. A liveness veto can come from a row or the host mask.
-
 use std::sync::{
     atomic::{AtomicU32, Ordering},
     Arc,
@@ -34,7 +31,6 @@ impl Filter for Asked {
     }
 }
 
-/// A hard filter can benefit from an overload lift even if it did not set the veto.
 #[derive(Debug)]
 struct Lifted;
 
@@ -65,7 +61,6 @@ fn counting(stock: Vec<Box<dyn Filter>>) -> (Engine, Arc<AtomicU32>) {
     (engine_of(filters), asked)
 }
 
-/// Neither unhealthy row has a veto the rule can lift.
 fn places_not_ready() -> Vec<Candidate> {
     let mut rows = pool(8);
     rows[1].health.healthy = false;
@@ -122,7 +117,6 @@ fn a_doubted_worker_at_a_place_opens_the_rules_pass() {
     assert_eq!(asked.load(Ordering::Relaxed), 4, "the pass and the rule's");
 }
 
-/// Overload at one held place lifts the veto for both here. Overload elsewhere cannot trigger it.
 #[test]
 fn a_hosts_filter_is_asked_under_a_lifted_veto_for_a_places_own_worker_alone() {
     let filters = || -> Vec<Box<dyn Filter>> {
@@ -145,7 +139,6 @@ fn a_hosts_filter_is_asked_under_a_lifted_veto_for_a_places_own_worker_alone() {
     assert!(pick.targets.iter().all(|t| [1, 4].contains(&t.position)));
 }
 
-/// This hard filter exposes whether the pass set aside the tried list.
 #[derive(Debug)]
 struct Untried;
 
@@ -212,7 +205,6 @@ fn a_veto_at_no_place_sets_no_tried_list_aside() {
     }
 }
 
-/// A spurious overload lift would let both rows past `Lifted` and blame `HasCapacity` instead.
 #[test]
 fn a_shed_names_the_stage_that_refused_the_places() {
     let engine = behind_stock(vec![Box::new(Lifted), Box::new(HasCapacity)]);

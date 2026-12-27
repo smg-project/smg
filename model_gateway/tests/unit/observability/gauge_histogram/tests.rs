@@ -65,7 +65,6 @@ fn test_gauge_histogram_handle_registration() {
     let handle = HISTOGRAM.register(&[("router", "rr")]);
     assert_eq!(handle.bucket_count(), 4);
 
-    // This should be zero-allocation
     handle.set_counts(&[1, 2, 3, 4]);
 }
 

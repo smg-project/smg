@@ -1,6 +1,5 @@
-//! Anthropic HTTP transport shared by streaming and non-streaming requests.
-//! Send and body read errors can include the request URL. Strip it before formatting
-//! those errors for clients or logs, and mask the worker URL in log fields.
+//! Send and body read errors can include the request URL, so strip it before formatting them, and
+//! mask the worker URL in log fields.
 
 use std::{
     collections::HashMap,
@@ -35,9 +34,8 @@ pub(crate) fn build_request(
     (url, propagated)
 }
 
-/// Gateway keys stop at the auth middleware. If neither `authorization` nor `x-api-key`
-/// is forwarded, try the configured key as `x-api-key`. When adding it, supply Anthropic's
-/// required version only if the caller omitted `anthropic-version`.
+/// Gateway keys stop at the auth middleware; if no auth header is forwarded, send the configured
+/// key as `x-api-key` with Anthropic's required version unless the caller set one.
 fn propagated_headers(headers: Option<&HeaderMap>, configured_key: Option<&String>) -> HeaderMap {
     let mut propagated = HeaderMap::new();
     if let Some(input_headers) = headers {
@@ -118,7 +116,6 @@ pub(crate) async fn send_request(
     }
 }
 
-/// Parse a successful non-streaming JSON response.
 pub(crate) async fn parse_response(
     response: reqwest::Response,
     model_id: &str,
@@ -162,11 +159,8 @@ pub(crate) async fn parse_response(
     }
 }
 
-/// On the plain non-streaming path, relay successful responses byte for byte so unknown
-/// fields and blocks survive. Keep the upstream status and content type (default
-/// `application/json`) and count usage for token metrics. A body that isn't a JSON object
-/// yields the same 502 `parse_error` as a decoding failure in [`parse_response`].
-/// Body read failures, including mid-body timeouts, use [`send_request`]'s status and labels.
+/// Relays successful bodies byte for byte so unknown fields and blocks survive; a non-object body
+/// yields the same 502 `parse_error` as [`parse_response`].
 pub(crate) async fn relay_response(
     response: reqwest::Response,
     model_id: &str,
@@ -197,7 +191,6 @@ pub(crate) async fn relay_response(
             return error::bad_gateway("request_failed", format!("Request failed: {e}"));
         }
     };
-    // Borrow raw values so checking the top-level object needn't build the nested JSON.
     let answer = match serde_json::from_slice::<HashMap<String, &RawValue>>(&body) {
         Ok(answer) => answer,
         Err(e) => {
@@ -248,7 +241,6 @@ pub(crate) async fn relay_response(
     relayed
 }
 
-/// Handle a non-success response: read body (limited) and record metrics.
 pub(crate) async fn handle_error_response(
     response: reqwest::Response,
     model_id: &str,
@@ -334,7 +326,6 @@ fn record_success_metrics(
     );
 }
 
-/// Record duration before the error, using the fixed Messages labels for both.
 pub(crate) fn record_failure_metrics(
     model_id: &str,
     start_time: Instant,
@@ -360,7 +351,6 @@ pub(crate) fn record_failure_metrics(
     );
 }
 
-/// Tests use a local recorder to check which series counted a failure.
 #[cfg(test)]
 #[path = "../../tests/unit/anthropic/worker/probe.rs"]
 pub(crate) mod probe;

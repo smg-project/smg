@@ -1,30 +1,8 @@
-//! The recorder of the gateway's overload verdict: each row is one worker
-//! with its data-parallel ranks, the thresholds the gateway holds for every
-//! worker and the ones the worker names for itself, a list of steps and
-//! whether the worker reads as overloaded after each. A step is what the
-//! load monitor is handed: a poll's answer (a row a rank), a poll
-//! that brought no report, a load record one rank pushed on its event
-//! stream, or the worker's loads dropped as it leaves the ready set. The
-//! monitor judges a poll's answer by the answer, and a pushed record by the
-//! worker's pushed report: the ranks that have pushed, each at its last
-//! record or at a later poll's figures. The
-//! verdict is the monitor's own, read off the worker after each step. The
-//! Grand Central crate replays the rows through its store
-//! (`crates/grand_central/tests/classic/overload.rs`).
-//!
-//! This file is an ignored test of the worker crate, kept beside the code
-//! it runs. It records from the checkout it is built in and writes the sheet
-//! under `CLASSIC_ROWS_OUT`, naming `CLASSIC_ROWS_COMMIT` as the commit it
-//! recorded from. The sheets the Grand Central crate replays are in
-//! `crates/grand_central/tests/classic/sheets`; to record this one again:
-//!
-//! ```text
-//! CLASSIC_ROWS_OUT=<dir> CLASSIC_ROWS_COMMIT=<commit> \
-//!   cargo test -p smg-worker --all-features --lib load::monitor::classic_overload_rows -- --ignored --nocapture
-//! ```
-//!
-//! Nothing in a row draws. The recorder runs each row twice, each time from
-//! a fresh monitor and a fresh worker, and stops if the two runs differ.
+//! Records the gateway's overload verdict rows; run ignored with CLASSIC_ROWS_OUT and
+//! CLASSIC_ROWS_COMMIT set, and Grand Central replays them from
+//! `crates/grand_central/tests/classic/sheets`. Run: `CLASSIC_ROWS_OUT=<dir>
+//! CLASSIC_ROWS_COMMIT=<commit> cargo test -p smg-worker --all-features --lib
+//! load::monitor::classic_overload_rows -- --ignored --nocapture`.
 
 use std::{fs, path::PathBuf};
 
@@ -42,9 +20,6 @@ use crate::{
 const URL: &str = "http://w0:8000";
 const MODEL: &str = "m";
 
-/// A pair of thresholds: the queued requests summed over a worker's ranks
-/// and the mean KV usage over them, each at or above which the worker is
-/// vetoed. `null` leaves a signal off.
 #[derive(Clone, Copy, Serialize)]
 struct Thresholds {
     waiting_requests: Option<usize>,
@@ -63,9 +38,6 @@ const OFF: Thresholds = Thresholds {
     token_usage: None,
 };
 
-/// One rank's figures, in a poll's answer or a pushed record: its queued
-/// requests, its KV usage, and the share of that usage its running requests
-/// hold where the rank reports one.
 #[derive(Clone, Copy, Serialize)]
 struct Figures {
     waiting: u32,
@@ -123,12 +95,10 @@ fn record(rank: usize, waiting: u32, usage: f64) -> Step {
     }
 }
 
-/// How many times a row repeats the step that leaves a rank unheard: more
-/// report periods than a reader that keeps a silent rank's last figures
-/// for a while would keep them.
+/// More report periods than a reader that keeps a silent rank's last figures for a while would keep
+/// them.
 const AGAIN: usize = 5;
 
-/// `first`, then `again` [`AGAIN`] times, then `last`.
 fn again(first: Vec<Step>, again: Step, last: Vec<Step>) -> Vec<Step> {
     first
         .into_iter()
@@ -137,7 +107,6 @@ fn again(first: Vec<Step>, again: Step, last: Vec<Step>) -> Vec<Step> {
         .collect()
 }
 
-/// Whether the worker reads as overloaded after each step, in order.
 #[derive(Serialize)]
 struct Outcome {
     verdicts: Vec<bool>,
@@ -146,12 +115,9 @@ struct Outcome {
 #[derive(Serialize)]
 struct Row {
     name: &'static str,
-    /// The thresholds the gateway holds for every worker.
     gateway: Thresholds,
-    /// The thresholds the worker names for itself: a value it names stands
-    /// over the gateway's.
+    /// A value the worker names stands over the gateway's.
     worker: Thresholds,
-    /// The worker's data-parallel ranks.
     ranks: usize,
     steps: Vec<Step>,
     outcome: Outcome,
@@ -168,7 +134,6 @@ fn count(n: u32) -> i32 {
     i32::try_from(n).expect("a row's count fits the report's field")
 }
 
-/// A poll omitting every rank can still advertise its managed width.
 fn answer(ranks: usize, figures: &[Option<Figures>]) -> WorkerLoadResponse {
     let loads: Vec<SchedulerLoadSnapshot> = figures
         .iter()
@@ -194,12 +159,6 @@ fn answer(ranks: usize, figures: &[Option<Figures>]) -> WorkerLoadResponse {
     }
 }
 
-/// One run of a row from a fresh monitor and a fresh worker: the worker's
-/// verdict after each step. Each step enters the monitor as the gateway's
-/// own loop hands it over: a poll's answer goes to the reports on file and
-/// then to the verdict, an answer with no row and a failed poll go to the
-/// verdict as no report. Only a zero-width empty answer retracts ranks.
-/// Records and evictions use the monitor's own entry points.
 fn run(gateway: Thresholds, own: Thresholds, ranks: usize, steps: &[Step]) -> Vec<bool> {
     let registry = Arc::new(WorkerRegistry::new());
     let monitor = Arc::new(WorkerMonitor::new(
@@ -242,11 +201,6 @@ fn run(gateway: Thresholds, own: Thresholds, ranks: usize, steps: &[Step]) -> Ve
                 Step::Poll(figures) => {
                     let load = answer(ranks, figures);
                     let asked = format!("{:?}", load.loads);
-                    // The engine's answer as the loop hands it over: to the
-                    // sink and the reports on file under one hold, then to
-                    // the tick's end, where an answer with rows is judged.
-                    // Both empty shapes give the verdict no reading. Only
-                    // the zero-width answer retracts the previous ranks.
                     let mut engine = vec![(Arc::clone(&worker), Some(load))];
                     let carries_rank_capacity = monitor.reconcile_engine(&mut engine, now);
                     let reports: Vec<_> = engine
@@ -309,7 +263,6 @@ fn row(
     }
 }
 
-/// A scheduler can report its managed width before it has readings.
 #[tokio::test]
 async fn an_empty_managed_poll_gives_no_overload_reading() {
     let busy = Step::Poll(vec![rank(9, 0.125), rank(0, 0.125)]);
@@ -557,15 +510,6 @@ fn rows() -> Vec<Row> {
                 Step::Poll(vec![rank(9, 0.125)]),
             ],
         ),
-        // The six rows the Grand Central crate decides differently,
-        // each by a rule of its own that its replay names: a usage inside
-        // half a permille of the threshold; a rank an answer omits, by the
-        // queue's sum and by the usage's mean; and the three that show what
-        // a pushed record is judged over, the ranks that have pushed and no
-        // rank a poll alone reported, less the ranks an answer with no row
-        // took off the report. Each but the first repeats the step that
-        // leaves a rank unheard, so the row shows what the gateway reads
-        // of that rank answer after answer.
         row(
             "a-usage-under-the-threshold-by-less-than-half-a-permille-is-under-it",
             half,

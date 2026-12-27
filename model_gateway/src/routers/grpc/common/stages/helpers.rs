@@ -1,5 +1,3 @@
-//! A retry may change workers. See [`restamp_plan_for_attempt`] for what the plan must keep.
-
 use std::{
     fmt,
     sync::Arc,
@@ -54,7 +52,6 @@ pub(crate) struct SamplingDefaultsMask {
 }
 
 impl SamplingDefaultsMask {
-    /// Transcription uses the synthesized chat request to identify unset sampling fields.
     pub(crate) fn from_chat_request(
         request: &openai_protocol::chat::ChatCompletionRequest,
     ) -> Self {
@@ -109,16 +106,14 @@ impl SamplingDefaultsMask {
     }
 }
 
-/// Middleware accepts a client ID from a configured header or generates one.
 pub(crate) fn middleware_request_id(tenant_meta: Option<&TenantRequestMeta>) -> Option<&str> {
     tenant_meta
         .and_then(|meta| meta.extension::<RequestId>())
         .map(|request_id| request_id.0.as_str())
 }
 
-/// Unix seconds and subsecond nanoseconds from the UUIDv7 charge ID minted for this
-/// request or Responses iteration. Reuse that clock read so `created`, the initial engine
-/// ID stamp and the charge ID agree to the second. Fall back to the clock if unavailable.
+/// Reuse the charge ID's clock read so `created`, the initial engine ID stamp and the charge ID
+/// agree to the second.
 pub(crate) fn request_wall_clock(tenant_meta: Option<&TenantRequestMeta>) -> (u64, u32) {
     tenant_meta
         .and_then(|meta| meta.request_charge_id().get_timestamp())
@@ -133,16 +128,13 @@ pub(crate) fn request_wall_clock(tenant_meta: Option<&TenantRequestMeta>) -> (u6
         )
 }
 
-/// Random bits distinguish UUIDs ordered by [`request_wall_clock`] without another clock read.
 fn request_stamp_uuid(tenant_meta: Option<&TenantRequestMeta>) -> uuid::Uuid {
     let (seconds, nanos) = request_wall_clock(tenant_meta);
     uuid::Uuid::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, seconds, nanos))
 }
 
-/// Capture the ID rule at build so retries generate IDs as a fresh build would.
-/// NIXL-tagged prefill retains the ID until its KV lease expires, and Responses tool
-/// loops dispatch each iteration separately. Derived engine IDs need a fresh component
-/// per dispatch, subject to the `Exact` and `BatchIdStamp` rules.
+/// NIXL-tagged prefill retains the ID until its KV lease expires, so retries generate IDs as a
+/// fresh build would.
 pub(crate) enum IdStamp {
     /// Bare `rid` outside PD stays stable across attempts by `/generate` contract.
     Exact,
@@ -159,13 +151,9 @@ pub(crate) struct BatchIdStamp {
     /// `None`: the shared id is minted fresh per attempt as `{prefix}{uuid}`.
     pub stable_shared: Option<String>,
     pub prefix: &'static str,
-    /// Add a fresh UUID per sub-request in PD or for middleware IDs.
-    /// Sub-request IDs from a client `rid` stay stable outside PD.
     pub unique_subs: bool,
 }
 
-/// Single requests prefer `rid`, then the middleware ID, then `{prefix}{uuid}`.
-/// Initial UUIDs use the request timestamp. See [`IdStamp`] for retries.
 pub(crate) fn resolve_request_id_stamp(
     request_type: &RequestType,
     tenant_meta: Option<&TenantRequestMeta>,
@@ -196,7 +184,6 @@ pub(crate) fn resolve_request_id_stamp(
     }
 }
 
-/// Preallocate the known length to avoid the buffer growth of `format!` for these IDs.
 fn suffixed_id(base: &str, uuid: uuid::Uuid) -> String {
     let mut id = String::with_capacity(base.len() + 1 + uuid::fmt::Hyphenated::LENGTH);
     id.push_str(base);
@@ -227,8 +214,6 @@ fn push_hyphenated(id: &mut String, uuid: uuid::Uuid) {
     id.push_str(uuid.hyphenated().encode_lower(&mut text));
 }
 
-/// Keep the shared client or middleware ID unsuffixed for the response.
-/// `BatchIdStamp::unique_subs` governs the engine IDs.
 pub(crate) fn resolve_batch_id_stamp(
     request_type: &RequestType,
     tenant_meta: Option<&TenantRequestMeta>,
@@ -260,9 +245,7 @@ pub(crate) fn batch_sub_id(shared: &str, index: usize, unique: bool) -> String {
     }
 }
 
-/// For tokenized `Generate`, workers generate from IDs. Only worker-side media processors
-/// need `original_text`. Omit it on text-only requests to avoid retaining and sending
-/// a second copy of the prompt alongside its IDs.
+/// Only worker-side media processors need `original_text`; omit it on text-only requests.
 pub(crate) fn wire_prompt_text(rendered_prompt: String, carries_media: bool) -> String {
     if carries_media {
         rendered_prompt
@@ -332,9 +315,8 @@ impl IdStamp {
     }
 }
 
-/// Before applying the first worker's defaults, save only the fields `restore_masked`
-/// can read. Other entries stay at their defaults. Restore masked fields before applying
-/// the retry worker's defaults so the previous worker's values cannot leak through.
+/// Restore masked fields before applying the retry worker's defaults so the previous worker's
+/// values cannot leak through.
 #[derive(Clone)]
 pub(crate) enum SamplingBaseline {
     Sglang(sglang_proto::SamplingParams),
@@ -440,9 +422,7 @@ impl SamplingBaseline {
     }
 }
 
-/// Use the same `AutoTag` or `AnswerTag` table for the initial build and stamped retries.
 pub(crate) trait TagForStart: fmt::Debug + Send + Sync {
-    /// Use the engine's grammar start and supported node vocabulary.
     /// `None` means the table supplies no tag for that engine.
     fn tag_for(
         &self,
@@ -450,12 +430,8 @@ pub(crate) trait TagForStart: fmt::Debug + Send + Sync {
         vocabulary: utils::TagVocabulary,
     ) -> Result<Option<String>, String>;
 
-    /// Without a tag, a JSON answer falls back to the request's schema, serialized only
-    /// when needed. `auto` returns `None` and leaves an untagged request unconstrained.
     fn schema(&self) -> Option<&serde_json::Value>;
 
-    /// If the prompt opened the JSON answer, start on the first token because no closing
-    /// thought marker will trigger the reasoning parser. Otherwise use the worker's start.
     fn starts_at_once(&self) -> bool {
         false
     }
@@ -465,15 +441,11 @@ pub(crate) trait TagForStart: fmt::Debug + Send + Sync {
 /// suppresses it on SGLang, so a retry can restore it.
 #[derive(Clone, Debug)]
 pub(crate) enum ToolConstraintStamp {
-    /// Reuse the tag built for the model's common grammar start.
     Fixed {
         tag: String,
-        /// Preserve a tag built for the first token unchanged and signal that start on retries.
         first_token: bool,
         require_reasoning: bool,
     },
-    /// Recompute the `auto` or JSON answer tag for each worker's start and vocabulary.
-    /// A later retry can restore a tag after the fallback in [`TagForStart::schema`].
     Table {
         tag: Arc<dyn TagForStart>,
         require_reasoning: bool,
@@ -481,10 +453,8 @@ pub(crate) enum ToolConstraintStamp {
 }
 
 impl ToolConstraintStamp {
-    /// Capture only a forced call's structural tag. A JSON schema needs no reshaping.
-    /// Pass `own_format` as the builder saw `response_format` (`None` if set aside).
-    /// When the body's format wins, retries must keep it, including a structural tag
-    /// that could otherwise be mistaken for the forced call's tag.
+    /// Pass `own_format` as the builder saw `response_format` (`None` if set aside); when the
+    /// body's format wins, retries must keep it.
     pub(crate) fn capture(
         unshaped: Option<(String, String)>,
         first_token: bool,
@@ -507,9 +477,6 @@ impl ToolConstraintStamp {
         })
     }
 
-    /// A JSON answer can be stamped with its tag or with its schema alone.
-    /// Capture `auto` only if the built request carries a structural tag. If it carries
-    /// none, including when `response_format` displaced the tag, retries cannot add one.
     pub(crate) fn capture_table(
         tag: Arc<dyn TagForStart>,
         require_reasoning: bool,
@@ -542,8 +509,6 @@ impl ToolConstraintStamp {
                 format!("Invalid tool constraint: {e}"),
             )
         };
-        // Match `GenerateRequestBuildOptions` for dialects that can bypass the reasoning
-        // gate when the grammar starts at the first token.
         let (first_token, require_reasoning) = match self {
             Self::Fixed {
                 tag,
@@ -779,16 +744,8 @@ fn apply_tokenspeed_sampling_defaults(
     apply_opt!(repetition_penalty);
 }
 
-/// Response processing must match and trim the returned strings with `StopSequenceDecoder`.
-/// Strip them on these paths and add any that the available tokenizer encodes as one
-/// token to `stop_token_ids` for early stopping.
-///
-/// - SGLang gRPC rejects string stops with HTTP 400 under `skip_tokenizer_init=True`.
-/// - Direct ZMQ sends only token IDs to vLLM EngineCore and TokenSpeed, so neither
-///   can match the strings on that wire.
-///
-/// Leave other paths unchanged and return an empty list. vLLM gRPC detokenizes
-/// server-side for stops, TRT-LLM tokenizes stop words and MLX has no string stop field.
+/// SGLang gRPC rejects string stops under `skip_tokenizer_init=True`, and direct ZMQ sends only
+/// token IDs, so strip them and match them in response processing.
 pub(crate) fn resolve_string_stops(
     request: &mut ProtoGenerateRequest,
     tokenizer: Option<&Arc<dyn Tokenizer>>,
@@ -803,8 +760,6 @@ pub(crate) fn resolve_string_stops(
             }
         }
         ProtoGenerateRequest::Vllm(req) if token_only_wire => {
-            // The ZMQ client handles EOS injection for tokenizer-less EngineCore in
-            // `zmq_client::fold_tokenizer_eos_backstop`.
             if let Some(params) = req.sampling_params.as_mut() {
                 let stops = std::mem::take(&mut params.stop);
                 encode_single_token_stops(&stops, &mut params.stop_token_ids, tokenizer);
@@ -824,8 +779,6 @@ pub(crate) fn resolve_string_stops(
     Vec::new()
 }
 
-/// See `PdRendezvous::SglangBootstrap`. Sequential PD handles connector parameters
-/// separately in `routers::grpc::sequential_pd`.
 pub(crate) fn maybe_inject_pd_metadata(
     request: &mut ProtoGenerateRequest,
     workers: &WorkerSelection,
@@ -874,9 +827,8 @@ fn inject_sglang_bootstrap_metadata(
     );
 }
 
-/// For `KvBootstrapRoom`, mint one room per request before `execute_parallel_pd` clones it.
-/// Both sides need the same parameters. Decode finds the KV source by room on prefill's
-/// Mooncake bootstrap server, independently of EPD's per-item encode rooms.
+/// For `KvBootstrapRoom`, mint one room per request before `execute_parallel_pd` clones it; both
+/// sides need the same parameters.
 pub(crate) fn maybe_inject_pd_rendezvous(
     request: &mut ProtoGenerateRequest,
     workers: &WorkerSelection,
@@ -904,9 +856,6 @@ fn builder_client<'a>(
     stage_output(clients, function).map(ClientSelection::builder)
 }
 
-/// With no media intermediate, return `None`. Otherwise take it for prefill serialization
-/// once the worker is known. Resolve the builder here so the caller needn't borrow clients
-/// across this call. Preserve media errors and reserve in-flight capacity for inline bytes.
 pub(crate) async fn assemble_prompt_media(
     ctx: &mut RequestContext,
     function: &'static str,
@@ -940,11 +889,8 @@ pub(crate) async fn assemble_prompt_media(
     Ok(Some(data))
 }
 
-/// Resolve Symphony's `Format::engine_stops` before finalization. Prefer the worker
-/// tokenizer's single-token ID. If unavailable, fall back to the format's ID only when
-/// the model marks the table via its cards or registry name (`marked_by_the_model`).
-/// Skip that fallback for a table chosen by parser labels or flags alone because the ID
-/// may mean another token. `ignore_eos` skips all table stops to let generation continue.
+/// Fall back to the format's ID only when the model marks the table, because otherwise the ID may
+/// mean another token.
 pub(crate) fn table_stop_ids(
     ctx: &RequestContext,
     stops: &[(String, u32)],
@@ -974,10 +920,7 @@ pub(crate) fn table_stop_ids(
     ids
 }
 
-/// Finalize stops before planning. Leave the dispatch plan in `encode_outputs` when
-/// moving per-item encode rooms. Attach KV rendezvous data where required and media
-/// references for worker-side processing before PD clones the request for both sides.
-/// Worker selection may already have assembled the references.
+/// Attach KV rendezvous data and media references before PD clones the request for both sides.
 pub(crate) fn finish_generate_request(
     ctx: &mut RequestContext,
     proto_request: &mut ProtoGenerateRequest,
@@ -1036,9 +979,7 @@ pub(crate) fn finish_generate_request(
     Ok(())
 }
 
-/// For prefill KV or encode embeddings, prefer registered host and port independently,
-/// then handshake values, then the default port. A direct-ZMQ URL names the gateway's
-/// bind address, so it cannot identify the engine host.
+/// A direct-ZMQ URL names the gateway's bind address, so it cannot identify the engine host.
 pub(crate) fn bootstrap_rendezvous<'a>(
     registered_host: &'a str,
     registered_port: Option<u16>,
@@ -1068,8 +1009,7 @@ fn inject_kv_bootstrap_room(
             .as_deref()
             .and_then(BackendClient::declared_bootstrap),
     );
-    // Use 63 bits to limit collisions without deduplication. With `RoomResidue` under
-    // `round_robin`, decode follows the prefill residue so prefix reuse can reduce KV transfer.
+    // Use 63 bits to limit collisions without deduplication.
     let room_id = mint_room(dp_placement, prefill_worker, i64::MAX);
 
     request.set_kv_bootstrap_info(hostname.to_string(), bootstrap_port as i32, room_id);
@@ -1080,9 +1020,9 @@ fn inject_kv_bootstrap_room(
     );
 }
 
-/// Draw in `0..bound`. For `RoomResidue` with a valid rank and `1 < dp_size < bound`,
-/// ensure `room % dp_size` equals the selected rank. The engine uses this for placement,
-/// so do not shard on the low bits. Other cases, including oversized groups, draw freely.
+/// Draw in `0..bound`; for `RoomResidue` with a valid rank and `1 < dp_size < bound`,
+/// `room % dp_size` equals the selected rank, which the engine uses for placement, so do not
+/// shard on the low bits.
 pub(super) fn mint_room(dp_placement: DpPlacement, worker: &Arc<dyn Worker>, bound: i64) -> i64 {
     match (dp_placement, worker.dp_rank(), worker.dp_size()) {
         (DpPlacement::RoomResidue, Some(rank), Some(dp))

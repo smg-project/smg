@@ -1,20 +1,5 @@
-//! The outline of a tool-call object as it arrives: where its name is and where its arguments are.
-//!
-//! A model writes a call as a JSON object,
-//! `{"name": "get_weather", "arguments": {"city": "Paris"}}` in some order and with its own
-//! spacing, and the object arrives in pieces. `outline` reads the object so far and reports the
-//! call's name once its string is complete, the byte span of the arguments value from the moment
-//! its first byte has arrived, and where the object closed, so the caller knows how many of its
-//! bytes the object took. The span is a range into the model's own text, so an argument stream
-//! emits exactly the bytes the model wrote, as they arrive, and a byte of the value, once there,
-//! stays.
-//!
-//! A call's member names are `name` or `tool_name` for the name and `arguments`, `parameters` or
-//! `args` (which Inkling's template writes) for the arguments; the first of each that appears
-//! counts. Where the shape of an envelope names its two keys ([`Scanner::keyed`]), the name and
-//! the arguments are read at those keys alone and every other key is another member. The outline
-//! does not check that the name is a declared tool or that the arguments are an object; those
-//! are the format's decisions, made with the span in hand.
+//! The outline of a tool-call object as it arrives: its name, and where its arguments are as a byte
+//! span into the model's own text.
 
 use std::{borrow::Cow, ops::Range};
 
@@ -23,12 +8,8 @@ use super::prefix::Prefix;
 /// What the object so far reveals about the call.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Outline {
-    /// The call's name, once its string has arrived whole.
     pub name: Option<String>,
-    /// One past the closing quote of the name's string, once the name is there: where the head
-    /// of a call that starts with its name ends.
     pub name_end: usize,
-    /// The arguments value's bytes, from its first byte to where it ends or to where the text ends.
     pub arguments: Option<Span>,
     /// An arguments member's key has arrived, whether or not its value began: an object whose
     /// outline stops at a delimiter where the value should start has the key and no span.
@@ -38,16 +19,11 @@ pub struct Outline {
 }
 
 impl Outline {
-    /// Whether the object's closing brace has arrived.
     #[cfg(test)]
     pub fn complete(&self) -> bool {
         self.close.is_some()
     }
 
-    /// Which of the call's members `key` names: the name while no name has come, the arguments
-    /// while no arguments have, so the first member of each kind counts; anything else another
-    /// member. The name and the arguments are at the places `keys` gives in [`NAME_KEYS`] and
-    /// [`ARGUMENTS_KEYS`] where a shape names them, else at any of those keys.
     fn member_named(&self, key: &str, keys: Option<[u8; 2]>) -> Member {
         let (name, arguments) = match keys {
             Some([name, arguments]) => (
@@ -70,9 +46,7 @@ impl Outline {
 /// known only once the value is complete. `text` and `range` take that same text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Span {
-    /// The byte at which the value starts.
     pub start: usize,
-    /// One past the value's last byte, once the value is complete.
     pub end: Option<usize>,
 }
 
@@ -91,11 +65,6 @@ impl Span {
 const NAME_KEYS: [&str; 2] = ["name", "tool_name"];
 const ARGUMENTS_KEYS: [&str; 3] = ["arguments", "parameters", "args"];
 
-/// Read the object in `text`, which may be cut anywhere after its opening brace.
-///
-/// Text before the brace is skipped if it is whitespace; anything else, or no brace, gives an empty
-/// outline. Members are read in order; a member whose key or value has not finished arriving ends
-/// the reading, with the arguments span open if that member is the arguments.
 #[cfg(test)]
 pub fn outline(text: &str) -> Outline {
     let mut scanner = Scanner::default();
@@ -103,30 +72,20 @@ pub fn outline(text: &str) -> Outline {
     scanner.found().clone()
 }
 
-/// The outline taken as the object arrives: it keeps its place and its state between pieces, so
-/// the text grows by appending and each byte is read once. `advance` takes the whole text so
-/// far, reads only what came after the last call, and the outline in `found` is the one
-/// `outline` gives for that text, unless the scanner judges the members' values too
-/// ([`Self::judging_values`]).
+/// Keeps its place and state between pieces: `advance` takes the whole text so far, which must grow
+/// only by appending, and reads only what came after the last call.
 #[derive(Clone, Debug, Default)]
 pub struct Scanner {
     found: Outline,
-    /// Bytes read so far.
     at: usize,
     stage: Stage,
-    /// Whether a member's value other than the arguments is judged as a JSON prefix
-    /// ([`Self::judging_values`]).
     judging: bool,
-    /// The judge of the value being read, while one is judged.
     judge: Option<Prefix>,
-    /// The places of the keys of the name and of the arguments in [`NAME_KEYS`] and
-    /// [`ARGUMENTS_KEYS`], where a shape names them ([`Self::keyed`]).
     keys: Option<[u8; 2]>,
 }
 
 #[derive(Clone, Debug, Default)]
 enum Stage {
-    /// Before the opening brace.
     #[default]
     Start,
     /// After the brace or a comma, before a key.
@@ -137,7 +96,6 @@ enum Stage {
     Colon { key: Member },
     /// After the colon, before the value.
     ValueStart { key: Member },
-    /// Inside the value, which started at `start`.
     Value {
         key: Member,
         start: usize,
@@ -148,7 +106,6 @@ enum Stage {
     Done,
 }
 
-/// Which of the call's members a key names, decided once the key is whole.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Member {
     Name,
@@ -161,29 +118,21 @@ enum Shape {
     String {
         escaped: bool,
     },
-    /// A container, with the brackets open inside it and the string state.
     Container {
         depth: usize,
         in_string: bool,
         escaped: bool,
     },
-    /// A number or a literal: it ends at a delimiter or whitespace, and may still grow at the
-    /// end of the text.
     Scalar,
 }
 
-/// What a byte is to the value being read.
 enum Read {
-    /// The value's, and the value goes on.
     Inside,
-    /// The value's last: the value ends after it.
     Last,
-    /// Not the value's: the value ended before it, and the byte is the next stage's to read.
     Past,
 }
 
 impl Shape {
-    /// The shape of a value whose first byte is `c`.
     fn opened_by(c: char) -> Self {
         match c {
             '"' => Self::String { escaped: false },
@@ -196,9 +145,6 @@ impl Shape {
         }
     }
 
-    /// Read the value's next byte: a string ends at its closing quote, a container where its
-    /// last bracket closes, brackets and quotes inside a string not counting, and a scalar before
-    /// a delimiter or whitespace.
     fn read(&mut self, c: char) -> Read {
         match self {
             Self::String { escaped } => match (*escaped, c) {
@@ -266,15 +212,11 @@ impl Scanner {
         &self.found
     }
 
-    /// Where the outline stopped reading short of the object's close, if it did: the byte it could
-    /// not place as a member, a colon, a value or the closing brace, and so the first byte that is
-    /// not the object's. `None` while the object is being read, and once it has closed.
+    /// `None` while the object is being read, and once it has closed.
     pub fn stopped_at(&self) -> Option<usize> {
         (matches!(self.stage, Stage::Done) && self.found.close.is_none()).then_some(self.at)
     }
 
-    /// Whether the text so far ends inside a string of the object, a key or a value at any
-    /// depth, whose every byte up to its closing quote is the string's.
     pub(crate) fn in_string(&self) -> bool {
         match &self.stage {
             Stage::Key { .. } => true,
@@ -290,22 +232,16 @@ impl Scanner {
         }
     }
 
-    /// Stop too where a member's value other than the arguments stops being a JSON prefix: a
-    /// literal that runs into the text after an object whose brace was left off (`true</f>`), or
-    /// a container that text cuts (`{"x": 1</f>`), at the byte that broke it or at the first
-    /// letter of a word that is no literal. A string never stops it: its bytes are a prefix until
-    /// it closes. The arguments are the caller's own to judge. Without this, a value's bytes are
-    /// read for their brackets and quotes only.
+    /// The outline also stops where a member's value other than the arguments stops being a JSON
+    /// prefix (`true</f>`), at the byte that broke it or at the first letter of a word no literal.
     #[must_use]
     pub fn judging_values(mut self) -> Self {
         self.judging = true;
         self
     }
 
-    /// Take the name at the key `name` alone and the arguments at the key `arguments` alone, as
-    /// the shape of an envelope names them: any other key is another member. A key that is not
-    /// one of the keys a call's name or arguments can stand at, which the shape's check refuses,
-    /// leaves every one of them read.
+    /// A key that is not one of the keys a call's name or arguments can stand at leaves every one
+    /// of them read.
     #[must_use]
     pub fn keyed(mut self, name: &str, arguments: &str) -> Self {
         let place = |keys: &[&str], key: &str| {
@@ -318,16 +254,14 @@ impl Scanner {
         self
     }
 
-    /// Feed the value's byte `c` at `at` to the value's judge, while the value is judged, and
-    /// return where the value stopped being a JSON prefix, as an offset from its start, if it has.
     fn judged(&mut self, text: &str, at: usize, c: char) -> Option<usize> {
         self.judge
             .as_mut()
             .and_then(|judge| judge.feed(&text[at..at + c.len_utf8()]))
     }
 
-    /// Read the bytes of `text` that came after the last call; `text` holds every byte fed so
-    /// far, in order.
+    /// Read the bytes of `text` that came after the last call; `text` holds every byte fed so far,
+    /// in order.
     pub fn advance(&mut self, text: &str) {
         while self.at < text.len() {
             if matches!(self.stage, Stage::Done) {
@@ -344,11 +278,7 @@ impl Scanner {
         }
     }
 
-    /// How many of the bytes at the start of `rest` the stage takes without a change of any
-    /// state, so they go in one pass instead of a step each: whitespace around the parts of a
-    /// member and the commas between members, the body of a key, and inside a value no judge
-    /// reads every byte but a quote, a backslash and, outside a string, a bracket. Every byte
-    /// that ends a run is ASCII, so the run ends on a character boundary.
+    /// Every byte that ends a run is ASCII, so the run ends on a character boundary.
     fn quiet_run(&self, rest: &[u8]) -> usize {
         let string_body = |b: u8| b == b'"' || b == b'\\';
         match &self.stage {
@@ -470,7 +400,6 @@ impl Scanner {
                         return false;
                     }
                 };
-                // A judged value stops the outline where it stops being a JSON prefix.
                 if let Some(from) = self.judged(text, at, c) {
                     self.at = start + from;
                     self.stage = Stage::Done;
@@ -485,8 +414,6 @@ impl Scanner {
         }
     }
 
-    /// The value from `start` is complete at `end`: the name is decoded, the arguments span
-    /// closes, and the next member follows.
     fn value_ends(&mut self, text: &str, key: Member, start: usize, end: usize) {
         match key {
             Member::Name => {
@@ -505,9 +432,6 @@ impl Scanner {
     }
 }
 
-/// The string the quoted JSON text at `quoted` denotes, if it is a complete, valid string. Text
-/// between the quotes with no backslash, quote or control character denotes itself, so it is
-/// borrowed as it stands; anything else is decoded.
 fn decode_string(quoted: &str) -> Option<Cow<'_, str>> {
     let plain = quoted
         .strip_prefix('"')
@@ -519,7 +443,6 @@ fn decode_string(quoted: &str) -> Option<Cow<'_, str>> {
     }
 }
 
-/// How many bytes of `rest` come before the first one `stop` takes: all of them where none does.
 fn bytes_before(rest: &[u8], stop: impl Fn(u8) -> bool) -> usize {
     rest.iter().position(|&b| stop(b)).unwrap_or(rest.len())
 }
@@ -704,8 +627,6 @@ mod tests {
 
     #[test]
     fn inklings_args_names_the_arguments_for_every_syntax_that_reads_the_outline() {
-        // `args` is Inkling's spelling and the outline is shared, so a JSON call of any family
-        // written with it has its arguments; the first member named for them is the arguments.
         let text = r#"{"name": "f", "args": {"a": 1}}"#;
         let found = outline(text);
         assert_eq!(found.name.as_deref(), Some("f"));
@@ -722,7 +643,6 @@ mod tests {
 
     #[test]
     fn a_keyed_scanner_reads_the_name_and_the_arguments_at_the_shapes_keys_alone() {
-        // The other keys of each kind come first, so a reading of every key would take them.
         let text = r#"{"name": "g", "args": {"b": 2}, "tool_name": "f", "parameters": {"a": 1}}"#;
         let mut scanner = Scanner::default().keyed("tool_name", "parameters");
         scanner.advance(text);
@@ -732,7 +652,6 @@ mod tests {
             found.arguments.as_ref().expect("arguments").text(text),
             r#"{"a": 1}"#
         );
-        // A key no call's name stands at leaves every key read, the first of each counting.
         let mut scanner = Scanner::default().keyed("tool", "parameters");
         scanner.advance(text);
         assert_eq!(scanner.found().name.as_deref(), Some("g"));

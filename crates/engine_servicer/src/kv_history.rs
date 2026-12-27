@@ -1,16 +1,5 @@
-//! A bounded, contiguous history of relayed KV-event batches: what a subscriber's
-//! `start_sequence_number` is served from, and what a lagging subscriber catches up from.
-//!
-//! - The window covers one unbroken range of the publisher's sequence numbers. A sequence the
-//!   relay could not obtain (the publisher dropped it and its replay lacked it) occupies its
-//!   slot as a hole, so the window stays contiguous and a resume past it skips it as the live
-//!   stream did.
-//! - Two caps bound it: a batch count (default
-//!   [`crate::kv_events::DEFAULT_HISTORY_BATCHES`], the engines' `buffer_steps`) and a byte
-//!   budget over the encoded batches plus entry overhead. Eviction always spares the newest
-//!   entry.
-//! - Each batch is kept encoded (one encode at the push, a decode by each stream that replays
-//!   it), so the live channel can hand the relayed batch itself on as it is.
+//! A bounded, contiguous history of relayed KV-event batches; a sequence the relay could not obtain
+//! stays in its slot as a hole, and eviction always spares the newest entry.
 
 use std::collections::VecDeque;
 
@@ -24,8 +13,6 @@ enum Entry {
     Lost,
 }
 
-/// Bookkeeping charged per slot against the byte budget on top of the encoded batch: the queue
-/// slot and the heap block that holds the bytes.
 const ENTRY_OVERHEAD: usize = 96;
 
 /// A relayed batch as the window keeps it: encoded once, decoded by each stream that replays it.
@@ -33,7 +20,7 @@ const ENTRY_OVERHEAD: usize = 96;
 pub struct EncodedBatch(Bytes);
 
 impl EncodedBatch {
-    /// `batch` encoded once, off any lock the caller holds.
+    /// Encodes `batch` into the bytes the window keeps; call it outside any lock.
     pub fn new(batch: &KvEventBatch) -> Self {
         Self(Bytes::from(batch.encode_to_vec()))
     }
@@ -59,7 +46,6 @@ impl EncodedBatch {
     }
 }
 
-/// Why a cursor cannot be served from the history.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Window {
     /// Nothing relayed yet.
@@ -71,7 +57,6 @@ pub(crate) enum Window {
 }
 
 pub struct History {
-    /// The sequence number of `entries[0]`.
     first: u64,
     entries: VecDeque<Entry>,
     bytes: usize,
@@ -114,7 +99,7 @@ impl History {
 
     pub(crate) fn newest(&self) -> Option<u64> {
         self.oldest()
-            .map(|first| first + self.entries.len() as u64 - 1)
+            .map(|first| first + (self.entries.len() as u64 - 1))
     }
 
     /// A subscriber without a cursor can take a nonempty, hole-free history starting at zero
@@ -134,26 +119,27 @@ impl History {
         self.append(seq, Entry::Lost, ENTRY_OVERHEAD);
     }
 
-    /// Record that `from..=to` passed without batches (`from` as for [`Self::push`]). Only the
-    /// newest `max_batches` could stay in the window, so a longer run starts the window over at
+    /// Only the newest `max_batches` can stay, so a run longer than that starts the window over at
     /// the slots that would have survived.
     pub(crate) fn push_lost_range(&mut self, from: u64, to: u64) {
         if to < from {
             return;
         }
-        let mut from = from;
-        if to - from + 1 > self.max_batches as u64 {
+        let max_span = (self.max_batches - 1) as u64;
+        let start = if to - from > max_span {
             self.clear();
-            from = to + 1 - self.max_batches as u64;
-        }
-        for seq in from..=to {
+            to - max_span
+        } else {
+            from
+        };
+        for seq in start..=to {
             self.push_lost(seq);
         }
     }
 
     fn append(&mut self, seq: u64, entry: Entry, bytes: usize) {
         if let Some(newest) = self.newest() {
-            if seq != newest + 1 {
+            if newest.checked_add(1) != Some(seq) {
                 return;
             }
         } else {
@@ -194,8 +180,6 @@ impl History {
         self.first = 0;
     }
 
-    /// The batches after `cursor`, in order, holes skipped; or why the window cannot serve that
-    /// cursor. A cursor equal to the newest sequence yields nothing and is fine.
     pub(crate) fn after(&self, cursor: u64) -> Result<Vec<EncodedBatch>, Window> {
         let (Some(oldest), Some(newest)) = (self.oldest(), self.newest()) else {
             return Err(Window::Empty);
@@ -203,12 +187,41 @@ impl History {
         if cursor > newest {
             return Err(Window::Ahead { newest });
         }
+        if cursor == newest {
+            return Ok(Vec::new());
+        }
         let want = cursor + 1;
         if want < oldest {
             return Err(Window::Behind { oldest });
         }
         let skip = (want - oldest) as usize;
         Ok(self.batches(skip))
+    }
+
+    /// Batches after `cursor` when the suffix is in-window with no `Entry::Lost` holes.
+    pub(crate) fn unbroken_after(&self, cursor: u64) -> Option<Vec<EncodedBatch>> {
+        let (oldest, newest) = (self.oldest()?, self.newest()?);
+        if cursor > newest {
+            return None;
+        }
+        if cursor == newest {
+            return Some(Vec::new());
+        }
+        let want = cursor + 1;
+        if want < oldest {
+            return None;
+        }
+        let skip = (want - oldest) as usize;
+        if self.holes > 0
+            && self
+                .entries
+                .iter()
+                .skip(skip)
+                .any(|entry| matches!(entry, Entry::Lost))
+        {
+            return None;
+        }
+        Some(self.batches(skip))
     }
 
     /// Every batch in the window, holes skipped.

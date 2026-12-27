@@ -1,7 +1,3 @@
-//! The `Embed` RPC: one pooling request, answered when the engine's single
-//! finished output arrives, under the frame every wire shares
-//! ([`crate::embed::guarded`]: registered so the `Abort` RPC can end it).
-
 use std::sync::Arc;
 
 use engine_zmq_adapter::PoolerDefaults;
@@ -11,7 +7,6 @@ use tonic::Status;
 use super::State;
 use crate::embed::guarded;
 
-/// Handle one `Embed` request against the connected engine.
 pub(super) async fn embed(
     state: &Arc<State>,
     req: vllm::EmbedRequest,

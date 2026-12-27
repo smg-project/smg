@@ -1,6 +1,3 @@
-//! Within one worker life, omitting `kv_engine_id` keeps the row's label if it fits.
-//! An explicit label wins. An empty value clears the live id. A new life inherits no engine id.
-
 use smg_worker::registry::WorkerRegistry;
 use tokio::sync::broadcast::error::TryRecvError;
 
@@ -40,8 +37,7 @@ fn object(objects: &Objects<Members>) -> Arc<dyn Worker> {
     registry.get_by_url(URL).expect("the row's object")
 }
 
-/// Model a successful controller probe. The health loop updates the live id before the adapter
-/// asks the holder to write the row.
+/// The health loop updates the live id before the adapter asks the holder to write the row.
 fn engine_reports(store: &MemoryStore, objects: &Objects<Members>, id: &str) {
     let worker = object(objects);
     let held = objects.registry().get_id_by_url(URL).expect("its id");
@@ -54,7 +50,6 @@ fn engine_reports(store: &MemoryStore, objects: &Objects<Members>, id: &str) {
     );
 }
 
-/// The id the row under [`URL`] holds, and the one in force on its object.
 fn ids(_store: &MemoryStore, objects: &Objects<Members>) -> (Option<String>, Option<String>) {
     let row = objects.read_row_under(URL).expect("the row");
     let on_the_row = row.facts.labels.get(LABEL).cloned();
@@ -72,7 +67,6 @@ fn store_id(wrote: Result<MembershipWriteOutcome, MembershipWriteRefused>) -> Wo
     }
 }
 
-/// Preserving the probed id before comparing facts makes an otherwise equal retry a no-op.
 #[test]
 fn a_registration_stated_again_silent_of_the_engine_id_writes_nothing() {
     let (store, objects, door) = held();
@@ -107,7 +101,6 @@ fn a_registration_stated_again_silent_of_the_engine_id_writes_nothing() {
     assert_eq!(standing.kv_engine_id().as_deref(), Some("engine-1"));
 }
 
-/// At the label limit, skip the inherited id so it cannot cause registration to fail.
 #[test]
 fn a_registration_in_place_silent_of_the_engine_id_keeps_the_rows() {
     let (store, objects, door) = held();
@@ -141,8 +134,6 @@ fn a_registration_in_place_silent_of_the_engine_id_keeps_the_rows() {
     assert_eq!(ids(&store, &objects), (None, None));
 }
 
-/// If an in-place registration omits the id and inherits it, pending rereads carry over.
-/// A later probe of the old object can still update the new object's id.
 #[test]
 fn a_registration_in_place_silent_of_the_engine_id_shares_its_objects_state() {
     let (store, objects, door) = held();
@@ -196,7 +187,6 @@ fn a_registration_that_states_the_engine_id_label_is_of_record() {
     assert_eq!(ids(&store, &objects), (Some(String::new()), None));
 }
 
-/// This discovery pass omits the label when the engine reports no id.
 #[test]
 fn a_found_rows_pass_whose_read_gives_no_engine_id_keeps_the_rows() {
     let (store, objects, door) = held();
@@ -228,8 +218,6 @@ fn a_found_rows_pass_whose_read_gives_no_engine_id_keeps_the_rows() {
     assert_eq!(ids(&store, &objects), both("engine-1"));
 }
 
-/// Adding a model starts a new life. If the new worker starts unready, the health loop reads
-/// its own engine's id.
 #[test]
 fn a_registration_that_starts_another_life_takes_its_own_labels_whole() {
     let (store, objects, door) = held();

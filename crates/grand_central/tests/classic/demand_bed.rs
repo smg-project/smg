@@ -1,8 +1,3 @@
-//! Replay hard demands over the full worker list, even for a retry tied to one wire.
-//! As in the recorder, sample round-robin placements and compare the set of positions,
-//! ignoring frequency. Refusals compare status and code, excluding message and retry hint.
-//! Each sheet maps its own shed stages and delegates other sheds to `pool_refusal`.
-
 use std::{collections::BTreeSet, sync::Arc, time::Instant};
 
 use serde::{de::DeserializeOwned, Deserialize};
@@ -29,15 +24,11 @@ const ROUNDS: usize = 16;
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
-    /// Ready and under its thresholds.
     Free,
-    /// Ready and over its thresholds.
     Over,
-    /// Not ready.
     Down,
 }
 
-/// The wire a retry's retained plan was built for.
 #[derive(Debug, Deserialize)]
 pub struct Wire {
     pub runtime: String,
@@ -88,7 +79,6 @@ impl Runtimes {
         u32::try_from(at + 1).unwrap_or(u32::MAX)
     }
 
-    /// A first attempt has no wire constraint.
     pub fn stays_on(&mut self, wire: Option<&Wire>) -> Result<(WireModes, u32), String> {
         match wire {
             None => Ok((WireModes::NONE, 0)),
@@ -97,8 +87,7 @@ impl Runtimes {
     }
 }
 
-/// For sheds outside the sheet's demands, saturation takes precedence. Otherwise the
-/// gateway treats a retry with no worker on its wire like a model with no workers.
+/// For sheds outside the sheet's demands, saturation takes precedence.
 pub fn pool_refusal(reason: ShedReason, emptied_by: &str) -> Refusal {
     match (reason, emptied_by) {
         (ShedReason::Saturated, _) => Refusal::of(503, "worker_overload_protection_shed"),
@@ -110,13 +99,11 @@ pub fn pool_refusal(reason: ShedReason, emptied_by: &str) -> Refusal {
 pub struct Pooled {
     pub wire_modes: WireModes,
     pub state: State,
-    /// Whether it takes images: its record's own bit.
     pub vision: bool,
     pub facts: DemandFacts,
 }
 
-/// `InProcess::place` borrows the engine for the life of the process. A decision-only
-/// bed owns its engine.
+/// `InProcess::place` borrows the engine for the life of the process.
 enum Kept {
     Own(Box<InProcess>),
     Standing(&'static InProcess),
@@ -131,7 +118,6 @@ impl Kept {
     }
 }
 
-/// Keep one list cell and one set of fixed facts per worker list, with facts in list order.
 pub struct Bed {
     engine: Kept,
     list: Arc<[Arc<dyn Worker>]>,
@@ -162,7 +148,6 @@ impl LendsLists for Asked<'_> {
     }
 }
 
-/// The one wire `wires` names, as a worker object dials one.
 pub fn dialed(wires: WireModes) -> Result<ConnectionMode, String> {
     match wires {
         WireModes::HTTP => Ok(ConnectionMode::Http),
@@ -172,8 +157,7 @@ pub fn dialed(wires: WireModes) -> Result<ConnectionMode, String> {
     }
 }
 
-/// Worker facts and retry demands must use the same number for each runtime and transport
-/// pair. An absent runtime stays zero on every transport.
+/// Worker facts and retry demands must use the same number for each runtime and transport pair.
 fn on_wire(runtime: u32, wire: ConnectionMode) -> u32 {
     let transport = match wire {
         ConnectionMode::Http => 0,
@@ -207,12 +191,10 @@ fn object(place: usize, worker: &Pooled) -> Result<Arc<dyn Worker>, String> {
 }
 
 impl Bed {
-    /// Enable `shed` to refuse a pool when every eligible worker exceeds its thresholds.
     pub fn new(shed: bool, workers: &[Pooled]) -> Result<Self, String> {
         Self::made(shed, workers, false)
     }
 
-    /// Use this constructor for `answer_by_rule`.
     pub fn standing(shed: bool, workers: &[Pooled]) -> Result<Self, String> {
         Self::made(shed, workers, true)
     }
@@ -278,7 +260,6 @@ impl Bed {
         Ok(constraints)
     }
 
-    /// Return a refusal on an initial shed. A shed after a pick is a replay error.
     pub fn answer(
         &mut self,
         constraints: Constraints<'_>,
@@ -306,7 +287,6 @@ impl Bed {
                     lent
                 },
             };
-            // A maker that says no request plain is answered whole.
             let engine = self.engine.get();
             let decided = engine.decide_under(GatewayId::LOCAL, &asked, self.now);
             let decided = decided.map_err(|refused| format!("no decision: {refused:?}"))?;
@@ -315,7 +295,6 @@ impl Bed {
                 Decision::Pick(pick) => {
                     let target = pick.targets.first().ok_or("a pick that names no worker")?;
                     let place = target.position as usize;
-                    // The target's position and worker id must identify the same object.
                     let object = self.list.get(place).ok_or("a worker of no place")?;
                     if target.id != WorkerId::from_address(object.url()) {
                         return Err(format!("place {place} under another worker's id"));
@@ -337,16 +316,6 @@ impl Bed {
         Ok(Answer::Placed(placed))
     }
 
-    /// Use a standing bed with ready workers under their thresholds, as in the recordings.
-    /// The gateway checks hints before worker state and reports a hint mismatch itself.
-    /// The engine may instead name the worker state in a shed.
-    ///
-    /// Supply one `takes` value per worker in list order. The engine has no fact for this
-    /// host rule. Retries follow `Self::stated`. With round robin, `InProcess::place` checks
-    /// the rule on every worker before deciding. The rule must check both `takes` and the
-    /// demands. Pass the demands separately too. If they exclude everyone, the shed names
-    /// the demand regardless of the rule. Otherwise the engine chooses among workers the
-    /// rule accepts or names the rule in a shed if it accepts none.
     pub fn answer_by_rule(
         &self,
         demands: Demands,
@@ -401,7 +370,6 @@ impl Bed {
     }
 }
 
-/// Replay must return answers in recorded request order.
 pub trait Replayed {
     fn name(&self) -> &str;
     fn recorded(&self) -> &[Answer];

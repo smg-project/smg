@@ -1,10 +1,3 @@
-//! The classic router skips workers whose own objects report a stall. It has no per-gateway
-//! vetoes or stages that see rows. Grand Central's built-in stages read row bits and masks.
-//! Plugins see row bits alone, so the engine declines masked rows under `written-rows` if a
-//! profile shows them to a plugin. If the live, canary or shadow profile shows rows, fold
-//! standing vetoes into the rows and clear the masks for every request on that binding.
-//! With all workers vetoed, the binding's rule decides. Held vetoes still exclude workers.
-
 use std::{sync::Arc, time::Instant};
 
 use parking_lot::Mutex;
@@ -30,10 +23,8 @@ use crate::{
 
 const MODEL: &str = "model-a";
 
-/// Stalled positions and their breaker flags when the scope last opened.
 type Seen = Arc<Mutex<Vec<(u32, bool)>>>;
 
-/// Observe vetoes as a plugin would without filtering any rows.
 #[derive(Debug)]
 struct Shown(Seen);
 
@@ -140,7 +131,6 @@ fn places(decision: &Decision) -> Vec<u32> {
     })
 }
 
-/// Writing a held veto sets both bits. Places outside the list have no row to mark.
 #[test]
 fn the_vetoes_are_written_for_a_profile_that_shows_its_rows_and_for_no_other() {
     let (plain, shown, _) = with_a_shown_stage(preset("random"));
@@ -184,7 +174,6 @@ fn a_veto_beside_rows_a_plugin_is_shown_is_written_into_them() {
     assert!(seen.lock().is_empty());
 }
 
-/// Use the same preset for both engines so their rotations start in step.
 #[test]
 fn rows_written_under_a_veto_are_decided_as_the_mask_beside_them_is() {
     let masks: [(&[u32], &[u32]); 4] = [
@@ -214,7 +203,6 @@ fn rows_written_under_a_veto_are_decided_as_the_mask_beside_them_is() {
     }
 }
 
-/// The stock shadow must agree on the first worker given the same rows and constraints.
 #[test]
 fn a_decision_with_a_shadow_behind_it_is_decided_under_a_veto_too() {
     let (catalog, seen) = catalog();
@@ -297,7 +285,6 @@ fn a_request_under_a_veto_is_decided_over_a_list_at_both_kinds_of_entry() {
     }
 }
 
-/// Both the canary and shadow use `zz-next` to sort after each preset's own profile.
 fn with_a_shown_canary(mut document: PolicySpec, percent: u8) -> (AppliedSpec, Seen) {
     document.generation = 1;
     let (catalog, seen) = catalog();
@@ -385,7 +372,6 @@ fn with_a_shown_shadow(mut document: PolicySpec) -> (AppliedSpec, Seen) {
     (spec.expect("the catalog holds the stage"), seen)
 }
 
-/// The in-process host supplies the widest budget when the request specifies none.
 #[test]
 fn a_veto_beside_rows_a_shadows_plugin_is_shown_is_written_into_them() {
     let (spec, seen) = with_a_shown_shadow(preset("round_robin"));

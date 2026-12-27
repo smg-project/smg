@@ -55,7 +55,6 @@ pub struct ViewSpec {
     pub block_size: Option<u32>,             // token block size until a worker publishes one
     pub boundaries: Vec<u32>,                // token positions for prefix keys
     pub max_block_hashes: u32,               // most block hashes a request carries
-    pub max_report_age_ms: Option<u64>,      // oldest load report the stages may use
     pub labels: Vec<String>,                 // worker labels a stage may read
     pub zones: Vec<String>,                  // zones a stage may tell apart
     pub engines: Vec<String>,                // runtime families, written `runtimes`
@@ -99,7 +98,7 @@ pub struct Match {
 A single request passes over a binding of `pd-pair` or `epd`.
 The first match in document order wins.
 The spec states its key sources once under `view.routing_key`, and every binding reads them.
-Without that block, a binding reads its sessions rule's headers, or reads no key where it has no rule.
+Without that block, a binding reads no key and may name no sessions rule.
 A binding may list labels of the view under its own `labels` key.
 The engine over worker lists holds each request to the workers whose rows carry every label, as places of the request (`Constraints::places`), behind the one call the function that decides a made single request makes and ahead of every way that decision runs (`engine/in_process/binding_labels.rs`).
 Such a request is made, but for one place.
@@ -174,15 +173,15 @@ The engine then reads those bindings and the patterns' alone, in document order,
 A binding may also state a fact of the request: the prompt's size (`prompt_tokens`), its estimated uncached tokens (`uncached_tokens`), the tenant, the priority band or a header.
 It then takes a request where every field it states holds, and the first binding that takes a request decides it.
 The estimate is matched under a host whose engine takes it: the placing calls do, and their sum says so (`StageRegistry::asking_by_placing_calls`).
-The call that places a request takes one estimate for the match, where the request's facts are first stated (`Made::held_blocks`).
+The call that places a request takes one estimate for the match, where the request's facts are first stated (`Made::held_tokens`).
 It is the prompt's size less the deepest prefix that a worker of the request's list holds by the model's index of cache events (`overlap::deepest_held`).
 A pair's list is its prefill list: a prefill computes the prompt, and no decode is asked.
-The facts state that prefix as a count of blocks, in the two bytes they had spare, and the match reads the estimate off it (`RequestFacts::uncached_tokens`).
+The facts state that prefix as a count of tokens, in whole blocks of the size that the call hashes by, and the match reads the estimate off it (`RequestFacts::uncached_tokens`).
 The count is kept with the call's hashes of the prompt, so a match that found its binding by it finds that binding at every later statement of the request.
-A ticket that an admission holds the request on keeps the count too, in the engine's file of tickets, from its issue to its end (`Tickets::held_blocks`).
-The call that places the request again with its ticket states that count and asks no list, so it finds the binding whose admission issued the ticket.
-A pair's lease keeps the count while the pair's decode stands chosen (`DecisionGuard::held_blocks`).
-The decode decided again states that count and asks no list, so its decision finds the binding that the pair's first decision found.
+A ticket that an admission holds the request on keeps the count too, in the engine's file of tickets, from its issue to its end (`Tickets::held_tokens`).
+The call that places the request again with its ticket states that count and asks no list, so it finds the binding whose admission issued the ticket, whatever block size it hashes by.
+A pair's lease keeps the count while the pair's decode stands chosen (`DecisionGuard::held_tokens`).
+The decode decided again states that count and asks no list, so its decision finds the binding that the pair's first decision found, whatever block size it hashes by.
 Such a document hashes every prompt whole, and none of its requests is picked or drawn ahead of its making.
 A tenant is compared by its fingerprint, and by its text where the request holds the text.
 A header is found by its place in `view.headers`.
@@ -411,7 +410,7 @@ A controller keeps its own prefix ring, and places on it a frame that does not s
 That ring reads a key in the request's blocks, hashed by the size its model's workers state.
 There a size above the ring's depth leaves no key, and the next stage places it.
 A frame that states those places is placed on the controller's lay of its gateway's ring, which reads no block.
-The settings name the size only where each of those depths holds no more blocks of it than a request carries (`view.max_block_hashes`, 256 at every size).
+The settings name the size only where each of those depths holds no more blocks of it than a request carries (`view.max_block_hashes`, 4,096 at every size).
 Past that they write the document they wrote, and the check refuses it as it did.
 A size a policy names is never turned: beside `cache_aware` a ring under one block stands as it stood, and the size's own flag at the ring's depth (`--block-size 8`) binds both.
 
@@ -719,7 +718,7 @@ It refuses an id in `tenants`, a binding's tenant or a canary's tenant that no r
 A scorer that answers yes places a request by who holds the prompt's beginning, and a gate of its own bounds where it sends the request by the workers' load: `prefix-affinity` moves a request off that worker once it is loaded well past the others.
 Under a binding that steers, one whose `shed_when_all_vetoed` is false, a pair's prefill profile with such a scorer is decided with the overload filter lifted, so a prompt stays on the prefill that holds its beginning while that worker is over its thresholds.
 The lift rests on that answer alone, as classic's rests on its policy's answer of the same name: `LoadBalancingPolicy::balances_load_against_affinity` (`model_gateway/src/policies/mod.rs`), read where `select_pair` places a pair (`model_gateway/src/routers/common/placement.rs`).
-`prefix-affinity` and `warmup-slice` answer yes, by their spill gate.
+`prefix-affinity` answers yes by its spill gate, and `warmup-slice` by its fewest-in-flight gate.
 What a stage reads says nothing of a gate: a stage that reads the cache records and answers no keeps the filter for its profile, a scorer a program adds answers for itself, and a plugin's stage answers no.
 A filter or a picker has no such word: one that reads the cache records keeps the filter for its profile.
 

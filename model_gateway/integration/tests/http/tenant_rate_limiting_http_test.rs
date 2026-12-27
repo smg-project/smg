@@ -1,8 +1,5 @@
-//! For requests subject to tenant limits, `route_typed_request` reserves once before dispatch.
-//! Retries share that reservation. Failures and buffered successes without readable usage keep
-//! the estimate. This router has no tokenizer, so it counts input IDs or uses `ceil(words * 1.3)`
-//! for text. `PROMPT_TEXT` therefore reserves `ESTIMATED_INPUT_TOKENS`.
-//! In the full app case, tenant limits force buffering for the typed route.
+//! This router has no tokenizer, so it counts input IDs or uses `ceil(words * 1.3)` for text.
+//! `PROMPT_TEXT` therefore reserves `ESTIMATED_INPUT_TOKENS`.
 
 #![expect(
     clippy::unwrap_used,
@@ -72,7 +69,6 @@ pub(super) const MODEL: &str = "tenant-rl-http-test-model";
 #[derive(Clone, Default)]
 struct WorkerState {
     body: Arc<Mutex<Value>>,
-    /// How many of the next requests are answered 503 instead.
     failures: Arc<AtomicUsize>,
     requests: Arc<AtomicUsize>,
 }
@@ -156,13 +152,11 @@ pub(super) async fn mock_worker() -> MockWorker {
     MockWorker { url, state, task }
 }
 
-/// Own the model ID because `ReserveRequest` borrows it.
 struct Reserved {
     estimated_input_tokens: u32,
     model_id: Option<String>,
 }
 
-/// Admits every reservation so tests can inspect how the router resolves it.
 #[derive(Default)]
 pub(super) struct RecordingBackend {
     reserves: Mutex<Vec<Reserved>>,
@@ -200,7 +194,6 @@ impl RecordingBackend {
         self.abandons.load(Ordering::SeqCst)
     }
 
-    /// Dropping a streamed body schedules abandonment of its open reservation on another task.
     pub(super) async fn await_abandons(&self, n: usize) {
         tokio::time::timeout(Duration::from_secs(5), async {
             while self.abandons() < n {
@@ -237,9 +230,7 @@ impl RateLimitBackend for RecordingBackend {
 
 pub(super) enum Limiter {
     Off,
-    /// In-memory tokens per minute. The request limit exceeds each test's request count.
     Tokens(u32),
-    /// Tokens per minute for an exact model match. The in-memory default is 1,000.
     ModelRule(&'static str, u32),
     Recording(Arc<RecordingBackend>),
 }
@@ -253,7 +244,6 @@ pub(super) async fn limited_context(
     limited_context_with_policy(limiter, retries, PolicyConfig::Random).await
 }
 
-/// [`limited_context`] routing by `policy`.
 pub(super) async fn limited_context_with_policy(
     limiter: Limiter,
     retries: bool,
@@ -263,7 +253,6 @@ pub(super) async fn limited_context_with_policy(
     limited_context_over(regular, limiter, retries).await
 }
 
-/// Like [`limited_context`], with the gateway in pair mode and `policy` on both sides.
 pub(super) async fn limited_pair_context_with_policy(
     limiter: Limiter,
     retries: bool,
@@ -336,7 +325,6 @@ async fn limited_context_over(
     (ctx, dir)
 }
 
-/// [`limited_context`] with `worker` registered as its one regular worker.
 pub(super) async fn context(
     limiter: Limiter,
     worker: &MockWorker,
@@ -375,7 +363,6 @@ pub(super) async fn body_of(response: Response) -> String {
     String::from_utf8(bytes.to_vec()).unwrap()
 }
 
-/// An endpoint the HTTP router reserves on.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Endpoint {
     Generate,
@@ -476,7 +463,6 @@ impl Endpoint {
         }
     }
 
-    /// What [`Self::usage_body`] settles.
     pub(super) fn settlement(self, input: u32, output: u32) -> UsageSettlement {
         match self {
             Self::Embeddings | Self::Classify => usage(input, 0),
@@ -497,7 +483,6 @@ pub(super) fn usage(input: u32, output: u32) -> UsageSettlement {
     }
 }
 
-/// A fresh bucket starts full. Settling 5 of 6 leaves just 1 for the next 3-token reservation.
 #[tokio::test]
 async fn a_denial_the_tenant_can_wait_out_carries_retry_after() {
     let worker = mock_worker().await;
@@ -537,7 +522,6 @@ async fn an_impossible_request_is_denied_without_retry_after() {
     }
 }
 
-/// The estimate includes inputs that routing skips.
 #[tokio::test]
 async fn every_input_the_request_carries_is_reserved() {
     let worker = mock_worker().await;
@@ -648,7 +632,6 @@ async fn a_buffered_success_settles_the_usage_its_body_reports() {
     }
 }
 
-/// Sum prompt counts across a batch. The `n` samples of one prompt repeat its count.
 #[tokio::test]
 async fn a_generate_batch_settles_each_prompt_once_and_every_completion() {
     for (body, answer, settled) in [
@@ -700,7 +683,6 @@ async fn a_cached_messages_prompt_settles_whole() {
     assert_eq!((backend.closes(), backend.abandons()), (0, 0));
 }
 
-/// Closing at the estimate leaves no open reservation for the cell to abandon on drop.
 #[tokio::test]
 async fn usage_the_answer_does_not_report_whole_closes_at_the_estimate() {
     for (endpoint, answer) in [
@@ -732,7 +714,6 @@ async fn usage_the_answer_does_not_report_whole_closes_at_the_estimate() {
     }
 }
 
-/// A full refund would admit the third request. Charging over 3 tokens would block the second.
 #[tokio::test]
 async fn an_answer_without_usage_keeps_exactly_its_estimate() {
     let worker = mock_worker().await;
@@ -747,7 +728,6 @@ async fn an_answer_without_usage_keeps_exactly_its_estimate() {
     assert_eq!(third.status(), StatusCode::TOO_MANY_REQUESTS);
 }
 
-/// The router relays SSE without parsing usage. Abandoning the open reservation keeps the debit.
 #[tokio::test]
 async fn a_streamed_answer_resolves_when_its_body_drops() {
     for endpoint in Endpoint::STREAMING {
@@ -780,7 +760,6 @@ async fn a_streamed_answer_resolves_when_its_body_drops() {
     }
 }
 
-/// At most 2 tokens per stream would let four fit. Above 3 each, the third would fail.
 #[tokio::test]
 async fn a_streamed_answer_keeps_exactly_its_estimate() {
     let worker = mock_worker().await;
@@ -882,11 +861,11 @@ async fn an_opted_out_endpoint_never_reserves() {
     assert!(backend.estimates().is_empty(), "neither reserved");
 }
 
-/// One model, known length, retries off and no need for text otherwise allow unread streaming.
 #[tokio::test]
 async fn the_app_does_not_stream_a_request_past_the_tenant_budget() {
     let worker = mock_worker().await;
     worker.answer(Endpoint::Chat.usage_body(1, 1));
+    // Retries off and a content length leave the tenant limit the one reason to buffer the body.
     let (ctx, _dir) = context(Limiter::Tokens(1), &worker, false).await;
     let router = Arc::new(HttpRouter::new(&ctx).await.unwrap());
     let app = create_test_app_with_context(router, ctx);

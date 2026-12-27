@@ -1,7 +1,3 @@
-//! The jobs the worker stack asks of its host. The health manager, a discovery source and the
-//! registration steps ask through [`WorkerJobs`]. The queue takes those requests for any host
-//! whose jobs can carry a [`WorkerJob`].
-
 use std::collections::HashMap;
 
 use async_trait::async_trait;
@@ -25,55 +21,38 @@ pub mod queue;
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum WorkerJobAsker {
-    /// A call of the worker API.
     Api,
-    /// An address the host was started with.
     Startup,
-    /// A discovery source. It names no source today; with two it would carry the provider word
-    /// the reconciler writes on the worker's label.
     Discovery,
-    /// The health manager.
     Health,
 }
 
 /// Semantics of the final worker registry write.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WorkerRegistrationMode {
-    /// `POST /workers`: fail when a worker stands at the URL, plain or a rank worker at
-    /// `{url}@{rank}`, whoever registered it.
     CreateOnly,
     /// Startup and service discovery: register the URL, replacing every worker this node
     /// registered at it, each under its own address. A registration that would leave one of them
     /// beside its own is refused and changes nothing: one that reads ranks where a plain worker
     /// stands, no ranks where rank workers stand, or fewer ranks than stand. Remove the workers at
     /// the address to register the new shape. A worker imported from a peer is claimed where the
-    /// registration writes its address. A peer's worker of another shape is left, and the engine
+    /// registration writes its address; a peer's worker of another shape is left, so the engine
     /// can stand twice on this node until the peer's state changes.
     #[default]
     Upsert,
-    /// `PUT /workers/{id}`: replace the worker only while `worker_id` still
-    /// holds the URL at `expected_revision`.
-    ///
-    /// `PUT` answers 202 and registers later, so other writes for the same URL can land in
-    /// between. Binding the write to what the request validated makes the late write fail instead
-    /// of resurrecting a worker a `DELETE` removed, overwriting one a `POST` created, or
-    /// restoring the older specification over a second `PUT` that finished first.
+    /// `PUT` answers 202 and registers later, so a late write must fail instead of resurrecting a
+    /// worker a `DELETE` removed or overwriting a newer write for the URL.
     ReplaceById {
         worker_id: String,
         expected_revision: u64,
     },
 }
 
-/// What the worker stack asks of its host's job queue for a worker. The health manager asks to
-/// remove one that failed and to re-read the labels of one that came into service. A discovery
-/// source asks to register a worker, to remove the workers at an address, and whether a job of an
-/// address is in flight. The host's job queue implements it; no caller names a job. Each caller
-/// states its [`WorkerJobAsker`].
+/// What the worker stack asks of its host's job queue for a worker.
 #[async_trait]
 pub trait WorkerJobs: Send + Sync {
     /// Queue the removal of workers at `url`: each one a guard names by its id, and only at the
-    /// revision the guard holds. `url` may be a base address other workers share: the removal
-    /// takes the named workers alone.
+    /// revision the guard holds.
     async fn remove_workers_at(
         &self,
         url: String,
@@ -102,11 +81,8 @@ pub trait WorkerJobs: Send + Sync {
         asker: WorkerJobAsker,
     ) -> Result<bool, String>;
 
-    /// Queue the registration of the worker `spec` describes, under `mode`. `Ok(false)` when a
-    /// registration of that address is in flight: nothing is queued, and the caller asks again
-    /// later. The check and the claim of the address are one step: of two callers at once one is
-    /// queued and the other refused, and a caller that waits for a queue slot holds its claim
-    /// while it waits.
+    /// `Ok(false)` when a registration of that address is in flight: nothing is queued, and the
+    /// caller asks again later.
     async fn add_worker(
         &self,
         spec: WorkerSpec,
@@ -114,10 +90,8 @@ pub trait WorkerJobs: Send + Sync {
         asker: WorkerJobAsker,
     ) -> Result<bool, String>;
 
-    /// Same as [`Self::add_worker`], also carrying the expected `BackendTlsPolicyConfig` BLAKE3
-    /// digest for an `https://` `InferencePool` worker, kept outside [`WorkerSpec`], so a queued
-    /// registration never probes or commits with a policy other than the one stamped into its
-    /// discovery spec hash.
+    /// [`Self::add_worker`] carrying the expected `BackendTlsPolicyConfig` digest of an `https://`
+    /// `InferencePool` worker, so the registration never probes or commits with another policy.
     async fn add_worker_with_pool_tls_digest(
         &self,
         spec: WorkerSpec,
@@ -128,14 +102,8 @@ pub trait WorkerJobs: Send + Sync {
         self.add_worker(spec, mode, asker).await
     }
 
-    /// Whether the host's record of the address `url`, as written, shows a job in flight. The
-    /// queue keeps one record per address. It writes the record for a registration or a label
-    /// re-read at the claim, and a plain submission's once a slot is held. Success clears the
-    /// record; failure leaves a terminal one. A discovery source registers an address
-    /// [as published] and asks its removal at the address's [lookup form].
-    ///
-    /// [as published]: crate::identity::endpoint::Endpoint::render
-    /// [lookup form]: crate::identity::endpoint::Endpoint::lookup_form
+    /// The queue keeps one record per address as written: a discovery source registers an address
+    /// as published and asks its removal at the address's lookup form.
     fn job_in_flight(&self, url: &str) -> bool;
 }
 
@@ -146,8 +114,6 @@ pub enum WorkerJob {
         spec: Box<WorkerSpec>,
         mode: WorkerRegistrationMode,
         asker: WorkerJobAsker,
-        /// Expected `BackendTlsPolicyConfig` digest of a discovery-queued `https://`
-        /// `InferencePool` registration; process-local, outside [`WorkerSpec`].
         expected_pool_tls_digest: Option<[u8; 32]>,
     },
     Update {
@@ -161,16 +127,15 @@ pub enum WorkerJob {
     },
     Remove {
         url: String,
-        /// Revisions by worker id. A pin with no revision accepts any revision of that id. A
-        /// removal with no pins takes the whole address.
+        /// Revision pins by worker id; a `None` pin accepts any revision. With no map (`None`)
+        /// the removal takes the whole address.
         expected_revisions: Option<HashMap<String, Option<u64>>>,
         asker: WorkerJobAsker,
     },
 }
 
 impl WorkerJob {
-    /// The type word of an update, as the queue files a status under it. A host whose own job
-    /// wraps this one reads the words here.
+    /// The job type under which the queue files the status of an update.
     pub const UPDATE_TYPE: &'static str = "UpdateWorker";
     pub const REFRESH_LABELS_TYPE: &'static str = "RefreshWorkerLabels";
     pub const REMOVAL_TYPE: &'static str = "RemoveWorker";
@@ -205,8 +170,6 @@ impl QueueJob for WorkerJob {
         matches!(self, Self::Remove { .. })
     }
 
-    /// Two removals of one asker merge into one job with the pins of both. For a worker both
-    /// pin, the later revision stays. A key so keeps at most one removal for each asker.
     fn merge_removals(mut held: Self, mut newer: Self) -> Result<Self, (Self, Self)> {
         match (&mut held, &mut newer) {
             (
@@ -238,9 +201,8 @@ impl QueueJob for WorkerJob {
     }
 }
 
-/// Merged removals take the union of their pins. For a worker both pin, a pin that accepts any
-/// revision wins, then the later revision: a revision only grows, so the earlier can no longer
-/// match. An unguarded removal takes the whole address.
+/// For a worker both pin, a pin that accepts any revision wins, then the later revision: a revision
+/// only grows. An unguarded removal takes the whole address.
 fn merge_pins(
     held: Option<HashMap<String, Option<u64>>>,
     newer: Option<HashMap<String, Option<u64>>>,

@@ -65,9 +65,7 @@ fn test_preempt_loses_race_against_ttft() {
 
 #[test]
 fn test_try_mark_first_byte_clamps_to_avoid_sentinel_collision() {
-    // u64::MAX is the preempt sentinel; a TTFT measurement that happens
-    // to equal that value would falsely appear as "preempted" to any
-    // reader. Clamp to u64::MAX - 1.
+    // u64::MAX is the preempt sentinel, so a TTFT equal to it is clamped to u64::MAX - 1.
     let handle = handle();
     assert!(handle.try_mark_first_byte(u64::MAX));
     assert_eq!(handle.first_byte_at_raw(Ordering::Acquire), u64::MAX - 1);
@@ -81,10 +79,6 @@ fn test_initial_state_is_zero() {
 
 #[test]
 fn test_ttft_at_zero_ms_does_not_collide_with_unset_sentinel() {
-    // Regression: now_ms == 0 (TTFT in the same millisecond as
-    // admission) must not write 0 into first_byte_at. If it did, a
-    // subsequent try_mark_preempted would see the "unset" sentinel
-    // and succeed, breaking mutual exclusion.
     let handle = handle();
     assert!(handle.try_mark_first_byte(0), "first call must succeed");
     assert!(
@@ -102,8 +96,6 @@ fn test_admission_order_holds_one_place_per_request_in_flight_at_its_busiest() {
     let mut order = AdmissionOrder::new();
     let mut live: Vec<(usize, Arc<InflightHandle>)> = Vec::new();
     for round in 0..1_000_usize {
-        // At eight in flight, release two out of admission order; a round
-        // then admits one, so released places are taken again.
         if live.len() == 8 {
             for at in [round % 8, round % 7] {
                 let (place, released) = live.remove(at);
@@ -155,9 +147,6 @@ fn test_admission_order_newest_kept_takes_out_the_handles_it_refuses() {
     assert_eq!(newest, Some(Arc::as_ptr(&kept.1)));
     assert_eq!(inspected, 3, "the two refused handles and the kept one");
 
-    // The two refused handles keep their places until their release: a
-    // later admission takes a new place, and their releases leave the
-    // order as it is.
     let later = Arc::new(handle());
     assert_eq!(order.push(Arc::clone(&later)), 4);
     for (place, released) in [&passed_second, &passed_first] {
@@ -167,7 +156,6 @@ fn test_admission_order_newest_kept_takes_out_the_handles_it_refuses() {
     let expected = [&later, &kept.1, &oldest.1].map(Arc::as_ptr);
     assert_eq!(newest_first, expected);
 
-    // The places they left are taken again.
     let next = Arc::new(handle());
     assert_eq!(order.push(Arc::clone(&next)), passed_first.0);
     assert_eq!(order.places.len(), 5, "no new place is made");
@@ -184,9 +172,6 @@ fn test_admission_order_releases_behind_a_cut_leave_no_stale_link() {
         assert!(streaming.try_mark_first_byte(1));
     }
     assert!(order.newest_kept(InflightHandle::is_preemptible).is_some());
-    // Nothing is admitted behind the cut, so these two releases meet the
-    // links the cut wrote: a link it left would turn the next admission
-    // into a place that points at itself.
     order.remove(run_oldest.0, &run_oldest.1);
     order.remove(kept.0, &kept.1);
     for _ in 0..2 {
@@ -215,8 +200,6 @@ fn test_admission_order_releases_a_passed_run_in_any_order() {
             assert!(streaming.try_mark_first_byte(1));
         }
         assert!(order.newest_kept(InflightHandle::is_preemptible).is_some());
-        // An admission behind the cut: the order then has a newest place
-        // the releases of the run must leave alone.
         let later = Arc::new(handle());
         let later_place = order.push(Arc::clone(&later));
         for at in releases {
@@ -226,7 +209,6 @@ fn test_admission_order_releases_a_passed_run_in_any_order() {
             let expected = [&later, &kept.1].map(Arc::as_ptr);
             assert_eq!(newest_first, expected, "releases {releases:?} at {at}");
         }
-        // The three places the run left are taken again; no new one is made.
         let places = order.places.len();
         for _ in 0..3 {
             order.push(Arc::new(handle()));

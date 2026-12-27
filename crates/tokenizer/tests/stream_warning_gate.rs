@@ -1,7 +1,3 @@
-//! Invalid-UTF-8 warning gate on a byte-level `Sequence` stream, isolated in
-//! its own test binary so no parallel test thread can race `tracing`'s global
-//! callsite interest cache.
-
 #![expect(
     clippy::expect_used,
     reason = "test setup and reference failures must fail the test"
@@ -51,9 +47,6 @@ fn capture_warnings(run: impl FnOnce()) -> Vec<String> {
     std::mem::take(&mut *events)
 }
 
-/// Minimal byte-level BPE tokenizer with all 256 byte tokens: the alphabet of
-/// `tokenizers::pre_tokenizers::byte_level::ByteLevel`, with ids in code-point
-/// order.
 fn byte_level_tokenizer() -> (Arc<dyn Tokenizer>, u32, u32) {
     let mut alphabet: Vec<char> = ByteLevelPreTokenizer::alphabet().into_iter().collect();
     alphabet.sort_unstable();
@@ -79,10 +72,6 @@ fn byte_level_tokenizer() -> (Arc<dyn Tokenizer>, u32, u32) {
     (tok, stray, h)
 }
 
-/// One test function in this binary: captures warning events sequentially on
-/// the sole thread through `Sequence::append_token_into` (`step_into`) and
-/// `Sequence::append_token` (`step`), before and after `Sequence::clear`
-/// (`reset`).
 #[test]
 fn byte_level_stream_warns_once_per_stream_and_again_after_clear() {
     let (tok, stray, h) = byte_level_tokenizer();
@@ -103,7 +92,6 @@ fn byte_level_stream_warns_once_per_stream_and_again_after_clear() {
             (out, warnings)
         };
 
-        // Two invalid runs in one stream: exactly one warning, at index 2.
         let (first_out, first_warnings) = feed(&mut seq, &[h, stray, h, stray, h]);
         assert_eq!(first_out, "h\u{FFFD}h\u{FFFD}h", "use_into={use_into}");
         assert_eq!(
@@ -117,7 +105,6 @@ fn byte_level_stream_warns_once_per_stream_and_again_after_clear() {
             "use_into={use_into}: {first_warnings:?}"
         );
 
-        // `clear()` resets the decoder's warning gate and token counter.
         seq.clear();
         let (second_out, second_warnings) = feed(&mut seq, &[stray, h, stray, h]);
         assert_eq!(second_out, "\u{FFFD}h\u{FFFD}h", "use_into={use_into}");

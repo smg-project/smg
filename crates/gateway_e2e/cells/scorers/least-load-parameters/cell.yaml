@@ -1,5 +1,9 @@
 shows: Under least-load with its throughput, mean prefill and weight written, the worker with the shorter expected wait takes the request, though its queue is the longer.
 
+not_under:
+  - file: not-under-default-parameters.yaml
+    why: With default least-load parameters and weight 1, a wins.
+
 gateway:
   # One runtime thread: no scrape or pick runs between the engine's restating
   # of the load limit and its storing of the loads that placement reads.

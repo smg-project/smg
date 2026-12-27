@@ -1,16 +1,9 @@
-//! Compare both sides' shadows on the first decision and only the decode's on a later call.
-//!
-//! Require [`Room`] and a true [`Scratch::sides_shadowed`]. A refusal before any profile ran
-//! has no shadow and may leave a stale binding in scratch. Check the trace before reusing
-//! the live binding from [`Engine::shadow_found`], even when request facts choose it.
-//!
-//! Only decisions by the binding's own profiles qualify. Canary decisions have no shadows.
-//! A runnable shadow ([`Engine::shadows_side`]) then counts as [`ShadowKind::Skipped`] for
-//! no live pick, a stated budget below [`SHADOW_FLOOR`], or an engine run returning `None`.
-//! Shadows may write scratch and their own stages, but record no sent prefixes, issue no
-//! leases and send no stage notifications.
+//! A refusal before any profile ran has no shadow and may leave a stale binding in scratch, so
+//! check the trace before reusing the live binding.
 
 use super::{first_decode, under_canary, Beside, Held};
+#[cfg(doc)]
+use crate::engine::in_process::pair::decided;
 use crate::engine::{
     decision::{Decision, PairSide, Pick, ShadowKind},
     explain::shadow::{budget_left, ShadowSide, Shadowed, SHADOW_FLOOR},
@@ -19,36 +12,13 @@ use crate::engine::{
     records::with_shadow::{left_behind, Lends},
     view::{Constraints, PoolFacts, RequestFacts, WorkerId},
 };
-#[cfg(doc)]
-use crate::engine::{
-    framework::Engine,
-    in_process::{
-        pair::{decide_decode_records, decide_records, decided},
-        InProcess,
-    },
-};
 
-/// Prefill then decode. `None` means no shadow was due or its run panicked. Each side has
-/// its own [`InProcess::caught`] so a panic counts as an engine fault without failing the
-/// request or preventing the other side's run.
+/// Prefill then decode. `None` means no shadow was due or its run panicked.
 pub(in crate::engine::in_process) type SidesSaid = [Option<Shadowed>; 2];
 
-/// Entries that count no side shadows lend no room and ask none. When neither live side
-/// reads a ring, a shadow that needs one can ask for its own place via
-/// [`RequestMaker::shadow_ring`](crate::engine::RequestMaker::shadow_ring).
-/// Ask inside the catch so a lender panic counts as a shadow fault. Ask before filtering
-/// if a filter declares the need or the run uses a session rule or assignment. Otherwise
-/// ask only after filtering and only if rows survive.
+/// A shadow's ask for its own ring is inside the catch, so a lender panic counts as a shadow fault.
 pub(in crate::engine::in_process) type Room<'s, 'l> = (&'s mut SidesSaid, Lends<'l>);
 
-/// Call immediately after [`decide_records`] or [`decide_decode_records`], before any other
-/// scratch write. Borrow the live decision's inputs so the pass need not retain them for
-/// shadows it may never ask. Pass each side's original places and mask in prefill, decode
-/// order. When both sides used the request's constraints, pass `None` for `stated` so
-/// [`Beside::unstated`] clears places and masks.
-///
-/// With `held`, the prefill already ran. Leave its slot empty in `said` since only the
-/// decode slot receives the result of [`later_shadow`].
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
@@ -80,11 +50,6 @@ pub(super) fn ask_sides(
     }
 }
 
-/// Separate closures in [`ask_sides`] and [`sides_under`] allow inlining and defer copying
-/// the live constraints (prefill then decode) until the binding and canary checks pass.
-/// Session rules, picker assignments, all-vetoed steering, the pair default and a weighing
-/// prefill's lift still allow comparison. See [`Engine::shadow_side_as`] for when a shadow
-/// follows the live rule or runs its own profile.
 fn side_shadows<'c>(
     own: Loaded<'_, '_>,
     (facts, lends): (&RequestFacts<'_>, Lends<'_>),
@@ -100,7 +65,6 @@ fn side_shadows<'c>(
     let Some((at, ShadowRows::Sides)) = word else {
         return [None; 2];
     };
-    // Repeat the live decision's canary test on the same facts.
     if engine.pair_canary_takes(at, facts) {
         return [None; 2];
     }
@@ -148,9 +112,7 @@ fn side_shadows<'c>(
 }
 
 /// Call immediately after the encode pass with the scratch and constraints from
-/// [`Scratch::beside_encode_pair`]. This keeps [`side_shadows`] on the live rows, including
-/// any restrictions to prefill classes with an open encoder and decodes that take images.
-/// Pass the final decision as `live` so a shed after the pair's pick skips each due shadow.
+/// [`Scratch::beside_encode_pair`].
 pub(in crate::engine::in_process) fn sides_under(
     own: Loaded<'_, '_>,
     request: (&RequestFacts<'_>, Lends<'_>),
@@ -164,11 +126,6 @@ pub(in crate::engine::in_process) fn sides_under(
     side_shadows(own, request, sides, pool, pools, live, scratch)
 }
 
-/// The ordinary run returns `None` for shadows that show rows to a plugin. The request
-/// waits for the plugin, so read the clock once per such side to give the scoped run the
-/// budget left after the live decision and any preceding prefill shadow. Skip the whole
-/// shadow if the rows carry a stalled mask or the plugin frames plus [`SHADOW_FLOOR`]
-/// exceed that budget.
 #[cold]
 #[inline(never)]
 fn shown<'f>(
@@ -208,11 +165,6 @@ fn beside(side: PairSide, pick: &Pick, shadow: &Decision) -> (ShadowKind, Option
     (kind, first.map(|first| first.id))
 }
 
-/// When request facts select among the model's pair bindings and none matches this call,
-/// the live decode falls back to the first of them. [`Engine::shadow_decode_later_as`]
-/// uses the same partners of the held prefill and the live call's draw sequence. Supply
-/// [`first_decode`] so a rotation can keep that decode without taking another turn when
-/// the shadow's own profile and filters allow it.
 fn later_shadow(
     own: Loaded<'_, '_>,
     (facts, lends): (&RequestFacts<'_>, Lends<'_>),
@@ -244,11 +196,11 @@ fn later_shadow(
     let Some(pick) = live.pick().filter(|_| budget_left(facts) >= SHADOW_FLOOR) else {
         return said(ShadowKind::Skipped, None);
     };
-    // The run sets the decode phase when it reads the decode pool.
     let decode_cx = stated.map_or_else(|| Beside::unstated(cx), |decodes| *decodes);
     let first = first_decode(held);
+    let prefill = (held.id, held.position);
     if engine.side_shown(at, PairSide::Decode) {
-        let (cx, prefill, scratch) = (decode_cx, held.id, &mut *scratch);
+        let (cx, scratch) = (decode_cx, &mut *scratch);
         return shown(own, at, PairSide::Decode, facts, pick, &mut move |left| {
             engine.shadow_decode_later_as::<true>(
                 at, left, pool, pools, prefill, first, &cx, scratch, lends,
@@ -257,7 +209,7 @@ fn later_shadow(
     }
     let ran = own.caught(|| {
         let cx = &decode_cx;
-        Ok(engine.shadow_decode_later(at, facts, pool, pools, held.id, first, cx, scratch, lends))
+        Ok(engine.shadow_decode_later(at, facts, pool, pools, prefill, first, cx, scratch, lends))
     });
     match ran {
         Ok(Some(shadow)) => {
@@ -270,8 +222,7 @@ fn later_shadow(
 }
 
 /// Use `again = false` for a first decision ([`decided`]) and `true` for a later decode
-/// so [`with_shadow::count`] counts them separately. Borrow `said` to avoid copying it
-/// just to check for empty slots when only another binding names a shadow.
+/// so [`with_shadow::count`] counts them separately.
 #[inline]
 pub(in crate::engine::in_process) fn count_sides(
     own: Loaded<'_, '_>,

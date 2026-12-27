@@ -1,11 +1,3 @@
-//! `smg_kv_event_lag_seconds` is exported as a histogram, not a summary.
-//!
-//! Drives the recorder `start_prometheus` installs and scrapes the metrics
-//! HTTP server, so the bucket matchers under test are the production ones
-//! and the per-worker series render as they do for `/metrics`. The recorder
-//! is this binary's, installed once for all its tests (see `recorder()` in
-//! the group's `mod.rs`).
-
 use smg::{
     observability::metrics_server::start_metrics_server,
     server::connection_timeouts::ConnectionTimeouts,
@@ -54,8 +46,6 @@ async fn kv_event_lag_renders_histogram_buckets() {
         lag_lines.join("\n")
     );
 
-    // A 4 ms lag lands in the 5 ms bucket; a 2 s lag only from the 2.5 s
-    // bucket upward: the edges span sub-millisecond to seconds.
     let bucket = |worker: &str, le: &str| -> f64 {
         lag_lines
             .iter()

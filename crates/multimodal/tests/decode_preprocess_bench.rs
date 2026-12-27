@@ -1,10 +1,5 @@
-//! Microbench: SMG (Rust) JPEG decode (libjpeg-turbo) + Qwen3-VL preprocess,
-//! on a real image + the real model preprocessor config. Compare against the
-//! HF/PIL path that vLLM uses (scripts: bench_hf_preprocess.py).
-//!
-//! Run:
-//!   REAL_JPEG=/path/x.jpg PP_CONFIG=/path/preprocessor_config.json \
-//!     cargo test -p llm-multimodal --test decode_preprocess_bench -- --ignored --nocapture
+//! Run: `REAL_JPEG=/path/x.jpg PP_CONFIG=/path/preprocessor_config.json cargo test -p
+//! llm-multimodal --test decode_preprocess_bench -- --ignored --nocapture`.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -33,7 +28,6 @@ fn bench_decode_preprocess() {
             .expect("parse preprocessor config");
     let proc = Qwen3VLProcessor::from_config_for(&config, Modality::Image);
 
-    // warmup
     let img = jpeg_turbo::decode_jpeg_rgb(&bytes).expect("turbojpeg decode");
     let _ = proc.preprocess(&[&img]).expect("preprocess");
 

@@ -1,12 +1,8 @@
-//! Independent checks of prepared-input placement against the gateway's load and chunk rules.
-//! `counts` measure requests in flight. `limits` cap running requests.
-
 use super::{
     lent_rings::{addressed, encoders_of, encoding_by, reaches, TEXTS},
     *,
 };
 
-/// The order the cases' ring reaches four encoders in.
 const ORDER: [u32; 4] = [2, 0, 3, 1];
 
 /// One item on a lent ring. `None` means the encoder has no stated limit.
@@ -33,9 +29,6 @@ fn encoder_of(bed: &Bed, engine: &Engine) -> u32 {
 const ALL: [usize; 4] = [0, 1, 2, 3];
 
 /// Reference for the gateway's `bounded_load_cap` and `find_by_bounded_hash` on this ring.
-/// Walk from the key's position to the first encoder below the ceiling and any limit.
-/// If none qualifies, prefer encoders below their limit or without one, then lower load.
-/// Break ties in list order starting at `place` modulo the number of candidates.
 fn classic(counts: [u32; 4], limits: [Option<u32>; 4], among: &[usize], place: u64) -> u32 {
     let n = among.len();
     let total: u64 = among.iter().map(|&at| u64::from(counts[at])).sum();
@@ -56,11 +49,6 @@ fn classic(counts: [u32; 4], limits: [Option<u32>; 4], among: &[usize], place: u
     least.expect("an encoder") as u32
 }
 
-/// Reference for the gateway's `assign_prepared_encode_workers` and `chunk_anchor_indices`.
-/// Light encoders hold fewer than two requests and have room under any limit.
-/// The first item's bounded pick uses the sole light encoder or, with none, all encoders.
-/// With multiple light encoders, split into contiguous chunks, longer ones first. Each chunk's
-/// first item makes a bounded pick among light encoders unused by earlier chunks.
 fn classic_spread(counts: [u32; 4], limits: [Option<u32>; 4], places: &[u64]) -> Vec<u32> {
     let is_light =
         |&at: &usize| counts[at] < 2 && limits[at].is_none_or(|limit| counts[at] < limit);
@@ -88,10 +76,8 @@ fn one_item_of_a_prepared_input_is_placed_under_the_load_bound() {
     let ring = reaches(&ORDER);
     let none = [None; 4];
     let fleets = [
-        // A mean below one gives a ceiling of one, even with a busy encoder.
         ([0, 0, 0, 0], none),
         ([0, 0, 1, 0], none),
-        // The next two fleets share a ceiling of five. Only the second has an owner at the cap.
         ([4, 3, 3, 3], none),
         ([5, 3, 3, 3], none),
         ([2, 2, 2, 2], [Some(2), None, None, None]),
@@ -135,7 +121,6 @@ fn one_item_of_a_prepared_input_is_placed_under_the_load_bound() {
     );
 }
 
-/// Push keeps the ring owner even when it exceeds its running request limit.
 #[test]
 fn a_class_of_another_form_reads_no_bound() {
     let engine = encoding_by("consistent_hashing");
@@ -149,7 +134,6 @@ fn a_class_of_another_form_reads_no_bound() {
     }
 }
 
-/// As in the gateway, a policy without a load bound uses its plain pick, even at the limit.
 #[test]
 fn a_profile_that_places_by_no_text_reads_no_bound() {
     let counts = [1, 2, 2, 2];
@@ -162,12 +146,10 @@ fn a_profile_that_places_by_no_text_reads_no_bound() {
     }
 }
 
-/// With no lent ring and no encoder under cap, fallback order starts at the key's fingerprint.
 #[test]
 fn a_key_with_no_place_on_a_lent_ring_is_held_to_the_bound_too() {
     let engine = encoding_by("consistent_hashing");
     for key in 0..8 {
-        // One encoder idle under a ceiling of 1: every key takes it.
         let mut bed = fleet([1, 1, 0, 1], [None; 4], "unread");
         bed.ring = None;
         bed.keys = vec![Identity::hashed(key)];
@@ -186,7 +168,6 @@ fn several_items_of_a_prepared_input_are_spread_as_the_gateway_spreads_them() {
     let none = [None; 4];
     let fleets = [
         ([0, 0, 0, 0], none),
-        // The ceiling stays at one while any remaining light encoder is idle.
         ([1, 0, 1, 0], none),
         ([1, 1, 1, 1], none),
         ([2, 0, 1, 5], none),
@@ -199,7 +180,6 @@ fn several_items_of_a_prepared_input_are_spread_as_the_gateway_spreads_them() {
     for (counts, limits) in fleets {
         for first in 0..TEXTS.len() {
             for items in 2..=5 {
-                // Texts three apart: no two items of a request are one.
                 let texts = (0..items).map(|item| TEXTS[(first + item * 3) % TEXTS.len()]);
                 let texts: Vec<&str> = texts.collect();
                 let mut bed = fleet(counts, limits, texts[0]);
@@ -244,7 +224,6 @@ fn a_chunk_is_keyed_by_the_first_item_of_its_run() {
     }
 }
 
-/// Plain picks spread chunks over unused light encoders. Even an idle encoder may be at its limit.
 #[test]
 fn a_profile_that_places_by_no_text_spreads_over_the_light_encoders_too() {
     let engine = engine();
@@ -262,7 +241,6 @@ fn a_profile_that_places_by_no_text_spreads_over_the_light_encoders_too() {
     assert_eq!(three([3, 2, 4, 5], [None; 4]), [1]);
 }
 
-/// If a chunk key is refused, drop all chunks and retry the first item over all offered encoders.
 #[test]
 #[expect(clippy::single_range_in_vec_init, reason = "a list of the one run")]
 fn a_chunk_that_is_turned_away_leaves_the_request_to_one_encoder() {
@@ -270,6 +248,7 @@ fn a_chunk_that_is_turned_away_leaves_the_request_to_one_encoder() {
         for profile in engine.profiles.iter_mut().map(own) {
             profile.filters.push(Box::new(RefusesTheKey));
         }
+        refold(&mut engine);
         let mut bed = fleet([0; 4], [None; 4], "unread");
         bed.ring = None;
         bed.keys = vec![Identity::hashed(11), Identity::hashed(12)];
@@ -277,7 +256,6 @@ fn a_chunk_that_is_turned_away_leaves_the_request_to_one_encoder() {
         assert!(matches!(decision, Decision::Pick(_)), "{decision:?}");
         let runs: Vec<_> = placed.runs(2).map(|(_, run)| run).collect();
         assert_eq!(runs, [0..2], "one encoder takes both items");
-        // If the first key is also refused on retry, the whole request gets that refusal.
         bed.keys.reverse();
         let (decision, placed) = bed.decide_with(&engine);
         assert_eq!(shed_of(&decision).1, "refuses-the-key");
@@ -285,7 +263,6 @@ fn a_chunk_that_is_turned_away_leaves_the_request_to_one_encoder() {
     }
 }
 
-/// `runs` uses the supplied item count, leaving empty runs for any excess encoders.
 #[test]
 #[expect(clippy::single_range_in_vec_init, reason = "a list of the one run")]
 fn an_answer_names_the_run_of_items_each_encoder_takes() {

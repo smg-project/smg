@@ -1,5 +1,3 @@
-//! The `spec` step's words in `cell.yaml`, their check, and loading its files.
-
 use std::{collections::BTreeMap, ffi::OsStr, path::Path};
 
 use anyhow::{ensure, Context, Result};
@@ -9,35 +7,39 @@ use serde_json::{Map, Value};
 use super::{read_spec, Cell, Step, CELL_FILE, SPEC_FILE};
 use crate::files;
 
-/// The policy spec replaced by another file of the cell's folder.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpecChange {
-    /// A plain file name in the cell's folder, other than `cell.yaml`, read at load.
     pub file: String,
-    /// Whether the new spec is to be refused, and the old one kept.
     #[serde(default)]
     pub refused: bool,
 }
 
 impl SpecChange {
     pub(super) fn check(&self) -> Result<()> {
-        let path = Path::new(&self.file);
-        ensure!(
-            path.file_name() == Some(OsStr::new(&self.file)) && !self.file.contains('\0'),
-            "`spec.file` must be a plain file name, got `{}`",
-            self.file
-        );
-        ensure!(
-            self.file != CELL_FILE,
-            "`spec.file` cannot name `{CELL_FILE}`"
-        );
-        Ok(())
+        check_plain_file(&self.file, "`spec.file`")
     }
 }
 
-/// Reads every file named by a `spec` step of `cell` from `dir`, refusing any
-/// step that repeats the spec in force.
+fn check_plain_file(file: &str, field: &str) -> Result<()> {
+    let path = Path::new(file);
+    ensure!(
+        path.file_name() == Some(OsStr::new(file)) && !file.contains('\0'),
+        "{field} must be a plain file name, got `{file}`"
+    );
+    ensure!(file != CELL_FILE, "{field} cannot name `{CELL_FILE}`");
+    Ok(())
+}
+
+pub(super) fn check_not_under_file(file: &str) -> Result<()> {
+    check_plain_file(file, "`not_under.file`")?;
+    ensure!(
+        file != SPEC_FILE,
+        "`not_under.file` cannot name `{SPEC_FILE}`"
+    );
+    Ok(())
+}
+
 pub(super) fn read_specs(
     dir: &Path,
     cell: &Cell,
@@ -60,12 +62,15 @@ pub(super) fn read_specs(
         };
         specs.insert(change.file.clone(), bytes);
     }
+    for file in cell.not_under_files() {
+        let bytes = files::read_document(&dir.join(file))
+            .with_context(|| format!("the `{file}` of the cell {name}"))?;
+        specs.insert(file.to_owned(), bytes);
+    }
     check_loaded(cell, spec_text, &specs).with_context(|| format!("the cell {name}"))?;
     Ok(specs)
 }
 
-/// Checks that every `spec` step's file is in `specs` and differs from the spec
-/// in force at that point in the script.
 pub(super) fn check_loaded(
     cell: &Cell,
     spec_text: &[u8],
@@ -94,11 +99,23 @@ pub(super) fn check_loaded(
             in_force = bytes.as_slice();
         }
     }
+    for (index, file) in cell.not_under_files().enumerate() {
+        let at = || format!("entry {} of `not_under`", index + 1);
+        let bytes = specs
+            .get(file)
+            .with_context(|| format!("{}: the cell loaded no spec file `{file}`", at()))?;
+        read_spec(bytes).with_context(|| format!("{}: `{file}` is not a valid YAML spec", at()))?;
+        ensure!(
+            !same_spec(bytes, spec_text),
+            "{}: `{file}` matches `{SPEC_FILE}`: a neighbouring spec must differ from the \
+             cell's own spec",
+            at()
+        );
+    }
     Ok(())
 }
 
-/// Optional top-level spec sections whose empty map `{}` serializes identically
-/// to omitting the section in Grand Central's canonical digest.
+/// The sections whose empty map Grand Central's canonical digest omits, as it omits a missing one.
 const EMPTY_DEFAULT_SECTIONS: &[&str] = &[
     "view",
     "index",
@@ -111,12 +128,8 @@ const EMPTY_DEFAULT_SECTIONS: &[&str] = &[
     "explain",
 ];
 
-/// Whether `candidate` matches `standing` closely enough that the gateway treats
-/// it as unchanged: identical bytes, or valid YAML values equal once comments,
-/// key order, valid `generation` integers, empty optional top-level sections,
-/// and the `view.engines` alias for `view.runtimes` are normalized. Malformed
-/// fixtures (including locally tagged keys or values and invalid `generation`
-/// types) fall back to byte equality so `refused: true` tests stay allowed.
+/// Malformed fixtures (including locally tagged keys or values and invalid `generation` types) fall
+/// back to byte equality so `refused: true` tests stay allowed.
 fn same_spec(candidate: &[u8], standing: &[u8]) -> bool {
     if candidate == standing {
         return true;

@@ -61,25 +61,18 @@ const STREAMS: &str = "grpc://10.0.0.1:9000";
 const OTHER: &str = "grpc://10.0.0.2:9000";
 const CALLED: &str = "grpc://10.0.0.3:9000";
 const PLAIN: &str = "http://10.0.0.4:8000";
-/// A data-parallel engine of two ranks.
 const RANKED: &str = "grpc://10.0.0.5:9000";
 const MODEL: &str = "served";
 const WAIT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(1);
-/// The pause between a wake's two passes: the default check interval. Only tests that advance a
-/// paused clock reach it.
 const PAUSE: Duration = Duration::from_secs(30);
 const INTERVAL: Duration = Duration::from_secs(1);
-/// Workers one model's KV index holds at once: the worker host's `INDEX_WORKERS`.
 const BOUND: usize = 1_024;
 
-/// Another writer's step ahead of a door turn, handed the turn's number from one.
 type Ahead = Box<dyn FnMut(usize) + Send>;
 
-/// The hook receives the URL only after a turn writes a row.
 type Behind = Box<dyn FnMut(&str) + Send>;
 
-/// Counts the replica door's turns and injects races through the before and after hooks.
 struct Asked {
     door: ReplicaMembershipWriter,
     turns: AtomicUsize,
@@ -201,7 +194,6 @@ impl Bed {
         assert!(laid.is_some(), "the store takes the row under {url}");
     }
 
-    /// Lay both gRPC ranks with separate URLs under the discovery registrant.
     fn lay_ranks(&self, engine: &str) {
         for rank in 0..2_u16 {
             let facts = WorkerFacts {
@@ -218,7 +210,6 @@ impl Bed {
         }
     }
 
-    /// Registry order is the order a pass encounters rank rows.
     fn lists_rank_0_first(&self, engine: &str) -> bool {
         let listed = self.objects.registry().get_all_with_ids();
         let place = |rank| {
@@ -229,8 +220,6 @@ impl Bed {
         place(0) < place(1)
     }
 
-    /// Find both registry orders without depending on which order the registry gives
-    /// a particular engine.
     fn engines_listed_both_ways(&self) -> Vec<String> {
         let mut engines = Vec::new();
         loop {
@@ -273,7 +262,6 @@ impl Bed {
         registry.get_by_url(url).expect("the row's object")
     }
 
-    /// Count door turns, store epoch and log position to detect both local and replicated writes.
     fn counted(&self) -> (usize, u64, u64) {
         (self.turns(), self.store.epoch(), self.log.head().seq)
     }
@@ -290,13 +278,10 @@ impl Bed {
         enter(&self.store, name, generation);
     }
 
-    /// Replay membership writes after `after` through the standby's applier; returns
-    /// the last position read.
     fn hand(&self, follower: &Follower, after: Position) -> Position {
         self.hand_each(follower, after, &mut |_| {})
     }
 
-    /// Call `behind` only for an applied write that carries a row.
     fn hand_each(
         &self,
         follower: &Follower,
@@ -333,8 +318,6 @@ impl Bed {
     }
 }
 
-/// The fixture omits the load monitor, so an unindexed gRPC worker has no stream here.
-/// The controller opens load-only streams for unindexed gRPC workers whose load the monitor wants.
 struct Follower {
     store: Arc<MemoryStore>,
     objects: Arc<Objects<Members>>,
@@ -369,7 +352,6 @@ impl Follower {
     }
 }
 
-/// Feed snapshot batches directly into the collector's host without a transport.
 struct Streams {
     objects: Arc<Objects<Members>>,
     host: KvHost<Members>,
@@ -383,8 +365,6 @@ impl Streams {
         }
     }
 
-    /// Open on rank 0 and admit one snapshot block per rank through the same sink; returns the
-    /// sink's outcome for rank 0's chunk and for rank 1's.
     fn snapshot(&self, engine: &str) -> [BatchOutcome; 2] {
         let lowest = self.objects.registry().get_by_url(&rank_url(engine, 0));
         let lowest = lowest.expect("the rank 0 row's object");
@@ -401,7 +381,6 @@ impl Streams {
     }
 }
 
-/// The engine opens through its rank 0 row when that row carries the signal.
 fn starts(row: &WorkerRow) -> Option<&str> {
     let facts = &row.facts;
     let starts = facts.dp_size > 1 && facts.dp_rank == 0 && facts.signals.events;
@@ -481,10 +460,9 @@ async fn served(mut serving: impl Future<Output = ()> + Unpin, times: usize) {
     }
 }
 
-/// Keep a second dispatcher registered so callsite interest stays per thread,
-/// even if a test without a subscriber reaches the callsite first.
 struct Lines {
     written: Logged,
+    /// A second dispatcher keeps callsite interest per thread, whoever reaches the line first.
     _beside: Dispatch,
     _kept: DefaultGuard,
 }
@@ -514,7 +492,6 @@ impl Lines {
     }
 }
 
-/// The provider source is never read; the returned elector lets a test hold or release its fence.
 fn leading(bed: &Bed, told: watch::Receiver<u64>) -> (Discovery, Elector) {
     let lease = ElectionSettings {
         duration: Duration::from_secs(60),
@@ -561,7 +538,6 @@ async fn an_apply_that_reads_the_index_turns_each_found_rows_word() {
     let place = bed.hand(&follower, place);
     let object = follower.objects.object(first.id).expect("its object");
 
-    // The starting spec reads no index.
     let written = bed.store.epoch();
     assert_eq!(bed.signals.pass().await, Ok(moved(0)));
     assert_eq!((bed.turns(), bed.store.epoch()), (0, written));
@@ -627,7 +603,6 @@ async fn an_apply_that_reads_no_index_turns_the_word_back_and_the_stream_ends() 
         .await;
 }
 
-/// Control registrations own their signal. HTTP-only rows do not subscribe to cache events.
 #[tokio::test]
 async fn a_control_calls_row_and_a_row_on_another_wire_take_no_turn() {
     let bed = Bed::new();
@@ -661,8 +636,6 @@ async fn a_draining_row_is_left() {
     assert!(!bed.asks(STREAMS));
 }
 
-/// The first pass settles the spec entered before the task. A spec entered with no word asks no
-/// pass, and a generation told during a pass asks one more behind it.
 #[tokio::test]
 async fn a_generation_told_during_a_pass_asks_one_more_pass() {
     let bed = Bed::new();
@@ -702,7 +675,6 @@ async fn a_generation_told_during_a_pass_asks_one_more_pass() {
     assert_eq!(bed.turns(), 5);
 }
 
-/// Loss of leadership surfaces the door's reason and leaves later rows for the next term.
 #[tokio::test]
 async fn a_lead_lost_in_a_pass_ends_it_and_the_next_lead_settles_the_rest() {
     let bed = Bed::new();
@@ -732,7 +704,6 @@ async fn a_lead_lost_in_a_pass_ends_it_and_the_next_lead_settles_the_rest() {
     assert_eq!(bed.turns(), 3);
 }
 
-/// Use current row facts so a patch survives without rereading the registration source.
 #[tokio::test]
 async fn a_row_patched_since_its_registration_keeps_the_patch() {
     let bed = Bed::new();
@@ -756,8 +727,6 @@ async fn a_row_patched_since_its_registration_keeps_the_patch() {
     );
 }
 
-/// Retry a conflicting row once if its signal still needs a change. Count and
-/// defer a second conflict.
 #[tokio::test]
 async fn a_row_another_writer_moved_under_the_pass_is_asked_once_more() {
     let bed = Bed::new();
@@ -791,8 +760,6 @@ async fn a_row_another_writer_moved_under_the_pass_is_asked_once_more() {
     assert!(bed.asks(STREAMS), "the next pass states it");
 }
 
-/// At `BOUND` rows, an unchanged pass asks no door turn and writes nothing; each changed row takes
-/// one turn, one store write, one log entry and one replacement object.
 #[tokio::test]
 async fn a_pass_at_the_indexs_bound_asks_one_turn_and_one_write_a_moved_word() {
     let bed = Bed::new();
@@ -821,8 +788,6 @@ async fn a_pass_at_the_indexs_bound_asks_one_turn_and_one_write_a_moved_word() {
     assert_eq!(laid_again, BOUND);
 }
 
-/// Rank 0 opens cache events after higher ranks have registered their index lanes for
-/// the initial snapshot.
 #[tokio::test]
 async fn an_engines_rank_0_row_takes_the_signal_last_and_loses_it_first() {
     let bed = Bed::new();
@@ -859,7 +824,6 @@ async fn an_engines_rank_0_row_takes_the_signal_last_and_loses_it_first() {
         assert_eq!(leader.blocks(upper(engine), 1), 1, "{engine} on the leader");
     }
 
-    // Repeat at each replayed rank 0 write to check the follower's lane ordering too.
     let streams = Streams::over(&follower.objects);
     let mut answered = Vec::new();
     bed.hand_each(&follower, place, &mut |row| {
@@ -882,7 +846,6 @@ async fn an_engines_rank_0_row_takes_the_signal_last_and_loses_it_first() {
     }
 }
 
-/// Either interrupted transition keeps rank 0's cache-event signal off between rank writes.
 #[tokio::test]
 async fn a_pass_that_ends_between_an_engines_rows_leaves_rank_0_without_the_signal() {
     let bed = Bed::new();
@@ -918,8 +881,6 @@ async fn a_pass_that_ends_between_an_engines_rows_leaves_rank_0_without_the_sign
     assert_eq!(bed.turns(), 6);
 }
 
-/// Two conflicts on the higher rank defer rank 0 before its door turn.
-/// Disabling uses reverse order.
 #[tokio::test]
 async fn a_row_is_held_back_while_a_row_of_its_engine_waits_for_its_write() {
     let bed = Bed::new();
@@ -987,7 +948,6 @@ async fn a_term_passes_while_its_provider_starts_and_while_it_runs() {
     timeout(WAIT, both).await.expect("the case ends in time");
 }
 
-/// The pass log reports whether a second pass is scheduled.
 #[tokio::test(start_paused = true)]
 async fn a_row_a_pass_left_is_written_one_check_interval_later_and_no_pass_follows() {
     let lines = Lines::kept();
@@ -1050,7 +1010,6 @@ async fn a_row_a_pass_left_is_written_one_check_interval_later_and_no_pass_follo
     assert_eq!(bed.turns(), 4);
 }
 
-/// A notified generation cancels the pending second pass and starts its own interval.
 #[tokio::test(start_paused = true)]
 async fn a_generation_told_in_the_wait_passes_at_once_and_once_more_behind_it() {
     let bed = Bed::new();
@@ -1086,8 +1045,6 @@ async fn a_generation_told_in_the_wait_passes_at_once_and_once_more_behind_it() 
     assert_eq!((bed.asks(STREAMS), bed.turns()), (true, 3), "its second");
 }
 
-/// Both passes must stay silent and leave the door, store and log untouched when
-/// every signal matches.
 #[tokio::test(start_paused = true)]
 async fn a_second_pass_that_finds_each_signal_standing_asks_nothing_and_says_no_line() {
     let lines = Lines::kept();
@@ -1118,8 +1075,6 @@ async fn a_second_pass_that_finds_each_signal_standing_asks_nothing_and_says_no_
     assert_eq!(lines.passes(), Vec::<String>::new());
 }
 
-/// A registration can use the earlier signal and publish its object after the
-/// first pass lists rows.
 #[tokio::test(start_paused = true)]
 async fn a_row_the_first_pass_did_not_read_is_written_by_the_second() {
     let bed = Bed::new();
@@ -1139,7 +1094,6 @@ async fn a_row_the_first_pass_did_not_read_is_written_by_the_second() {
     assert_eq!((bed.asks(STREAMS), bed.turns()), (true, 1));
 }
 
-/// The provider supplies the interval before the second pass, even with no generation notification.
 #[tokio::test(start_paused = true)]
 async fn a_term_passes_once_more_its_check_interval_behind_a_pass() {
     let bed = Bed::new();
@@ -1169,7 +1123,6 @@ async fn a_term_passes_once_more_its_check_interval_behind_a_pass() {
     assert_eq!((bed.asks(OTHER), bed.turns()), (true, 2), "the second pass");
 }
 
-/// Ending the term cancels both the provider and the pending pass.
 #[tokio::test(start_paused = true)]
 async fn a_term_that_ends_in_the_wait_passes_no_more() {
     let bed = Bed::new();
@@ -1199,4 +1152,140 @@ async fn a_term_that_ends_in_the_wait_passes_no_more() {
     time::advance(INTERVAL).await;
     served(&mut serve, 16).await;
     assert_eq!((bed.asks(OTHER), bed.turns()), (false, 1), "no pass");
+}
+
+#[tokio::test]
+async fn an_uncached_tokens_match_turns_the_event_signal_and_stream_on() {
+    use smg_worker::kv_events::SubscriptionKind;
+
+    use crate::{
+        document::spec::{AppliedSpec, PolicySpec},
+        service::controller::Controller,
+        stages::registry::StageRegistry,
+    };
+
+    let bed = Bed::new();
+    bed.lay(STREAMS, WireModes::GRPC, discovery(STREAMS));
+    assert!(!bed.asks(STREAMS));
+
+    let text = format!(
+        r#"{{
+          "apiVersion": "smg.policy/v1",
+          "generation": 1,
+          "profiles": {{
+            "warm": {{ "filter": ["healthy"], "score": ["least-load"], "pick": "best" }},
+            "cold": {{ "filter": ["healthy"], "pick": "round-robin" }}
+          }},
+          "bindings": [
+            {{ "match": {{ "model": "{MODEL}", "uncached_tokens": {{ "max": 32 }} }}, "profile": "warm" }},
+            {{ "match": {{ "model": "{MODEL}" }}, "profile": "cold" }}
+          ]
+        }}"#
+    );
+    let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
+    let catalog = Controller::served_catalog(StageRegistry::builtin());
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("the controller takes it");
+    bed.store.apply(spec).expect("the generation enters");
+
+    let passed = bed.signals.pass().await.expect("the pass completes");
+    assert_eq!(passed.moved, 1);
+    assert!(bed.asks(STREAMS));
+
+    let feed = KvFeed::new(Arc::clone(&bed.objects));
+    let (id, worker) = bed
+        .objects
+        .registry()
+        .get_all_with_ids()
+        .into_iter()
+        .find(|(_, w)| w.url() == STREAMS)
+        .expect("the worker's object");
+    assert_eq!(feed.stream_of(&id, &worker), Some(SubscriptionKind::Events));
+}
+
+#[tokio::test]
+async fn generations_reload_at_512_workers_restates_signals_in_place_without_replacing_objects() {
+    use crate::{
+        document::spec::PolicySpec,
+        service::controller::{
+            policy::generations::{Format, Generations},
+            replication::standby::Lag,
+        },
+        stages::registry::StageRegistry,
+    };
+
+    const FLEET: usize = 512;
+    let bed = Bed::new();
+    let urls: Vec<String> = (0..FLEET)
+        .map(|row| format!("grpc://10.3.{}.{}:9000", row / 256, row % 256))
+        .collect();
+    for url in &urls {
+        bed.lay(url, WireModes::GRPC, discovery(url));
+    }
+    let standing: Vec<_> = urls.iter().map(|url| bed.object(url)).collect();
+    let rev_before: Vec<u64> = urls.iter().map(|url| bed.row(url).revision).collect();
+    let lag = Lag::new(Duration::ZERO).1;
+    let generations = Generations::stating(
+        Arc::clone(&bed.store),
+        Arc::new(StageRegistry::builtin()),
+        Arc::clone(&bed.objects),
+        None,
+        lag,
+        None,
+    );
+    let mut cache_spec = PolicySpec::preset("cache_aware").expect("preset");
+    cache_spec.generation = 0;
+    let cache_aware = serde_yaml::to_string(&cache_spec)
+        .expect("yaml")
+        .into_bytes();
+    let mut least_spec = PolicySpec::preset("least_load").expect("preset");
+    least_spec.generation = 0;
+    let least_load = serde_yaml::to_string(&least_spec)
+        .expect("yaml")
+        .into_bytes();
+    let tables = bed.objects.kv_tables().expect("tables");
+
+    let epoch_before = bed.store.epoch();
+    let seq_before = bed.log.head().seq;
+    #[cfg(feature = "test-util")]
+    let builds_before = bed.objects.registry().fleet_builds();
+
+    generations
+        .apply(cache_aware, Format::Yaml)
+        .expect("apply cache_aware");
+    let first_pass = bed.signals.pass().await;
+
+    let rows = u64::try_from(FLEET).expect("fleet count");
+    assert_eq!(bed.store.epoch() - epoch_before, rows);
+    assert_eq!(bed.log.head().seq - seq_before, rows + 1);
+    #[cfg(feature = "test-util")]
+    assert_eq!(bed.objects.registry().fleet_builds() - builds_before, 1);
+    let replaced = urls
+        .iter()
+        .zip(&standing)
+        .filter(|(url, before)| !Arc::ptr_eq(&bed.object(url), before))
+        .count();
+    assert_eq!(replaced, 0);
+    assert!(urls
+        .iter()
+        .zip(&rev_before)
+        .all(|(url, rev)| bed.asks(url) && bed.row(url).revision == rev + 1));
+    assert_eq!(tables.lane_metrics().len(), FLEET);
+    assert_eq!(first_pass, Ok(moved(0)));
+    assert_eq!(bed.turns(), 0);
+
+    let epoch_off = bed.store.epoch();
+    let seq_off = bed.log.head().seq;
+    generations
+        .apply(least_load, Format::Yaml)
+        .expect("apply least_load");
+
+    assert_eq!(bed.store.epoch() - epoch_off, rows);
+    assert_eq!(bed.log.head().seq - seq_off, rows + 1);
+    assert!(urls
+        .iter()
+        .zip(&rev_before)
+        .all(|(url, rev)| !bed.asks(url) && bed.row(url).revision == rev + 2));
+    assert_eq!(tables.lane_metrics().len(), 0);
+    assert_eq!(bed.signals.pass().await, Ok(moved(0)));
+    assert_eq!(bed.turns(), 0);
 }

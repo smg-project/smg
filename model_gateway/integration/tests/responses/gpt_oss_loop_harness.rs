@@ -1,5 +1,3 @@
-//! One worker serves turns in order. Logs keep prompt render order and stop IDs in request order.
-
 use std::{
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -33,18 +31,14 @@ use ts::generate_response::Response as GenResp;
 
 use crate::common;
 
-/// The name marks the model for the reader's `gpt_oss` table.
 const MODEL: &str = "gpt-oss-loop-usage-model";
 
 pub(super) const ANSWER: &str = "<|channel|>final<|message|>The answer after the search<|return|>";
 
 #[derive(Clone, Copy)]
 pub(super) enum End {
-    /// The terminal frame, with this finish reason.
     Finish(&'static str),
-    /// The stream ends before its terminal frame.
     Eof,
-    /// The stream fails before its terminal frame.
     Fails,
 }
 
@@ -55,7 +49,6 @@ pub(super) struct Turn {
     pub(super) end: End,
 }
 
-/// The scripted tokenizer decodes its vocabulary from this id on.
 const FIRST_ID: u32 = 100;
 
 const MARKERS: [&str; 7] = [
@@ -173,21 +166,16 @@ impl TokenSpeedAnswers for ScriptedTurns {
 }
 
 pub(super) struct Served {
-    /// The plain response or the response from the stream's terminal event.
     pub(super) response: Value,
-    /// The stream's events in order; none in the plain form.
     pub(super) events: Vec<Value>,
     pub(super) stored: Value,
     pub(super) stored_input: Value,
     pub(super) generations: usize,
-    /// The tool calls the tool server received.
     pub(super) tool_calls: usize,
     pub(super) prompts: Vec<String>,
     pub(super) stop_token_ids: Vec<Vec<u32>>,
 }
 
-/// For plain and streamed Responses, setup, protocol or storage failures panic and stop the table.
-/// This wrapper supplies `Hello` to the loop with the mock MCP server.
 pub(super) async fn serve(turns: &[Turn], stream: bool) -> Served {
     serve_with_input(turns, stream, json!("Hello")).await
 }
@@ -198,11 +186,8 @@ pub(super) async fn serve_with_input(turns: &[Turn], stream: bool, input: Value)
 
 #[derive(Clone, Copy)]
 pub(super) struct Setup<'a> {
-    /// The model the worker serves and the request names.
     pub(super) model: &'a str,
-    /// `None` selects the scripted tokenizer's own template.
     pub(super) template: Option<&'a str>,
-    /// The tools the request declares beside the tool server.
     pub(super) tools: &'a [Value],
 }
 
@@ -390,7 +375,6 @@ async fn bed(turns: &[Turn], setup: &Setup<'_>) -> Bed {
     }
 }
 
-/// Plain chat and Messages helpers return JSON answers regardless of HTTP status.
 pub(super) struct Chat {
     pub(super) status: StatusCode,
     pub(super) body: Value,
@@ -419,7 +403,6 @@ pub(super) async fn serve_messages(turns: &[Turn], body: Value, setup: &Setup<'_
     answered(&bed, response).await
 }
 
-/// The counted prompt must match the one rendered by the Messages route.
 #[expect(clippy::unwrap_used, reason = "test helper: failures should panic")]
 pub(super) async fn count_messages(body: Value, setup: &Setup<'_>) -> Chat {
     let bed = bed(&[], setup).await;

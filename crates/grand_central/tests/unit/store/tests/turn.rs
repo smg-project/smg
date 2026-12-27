@@ -1,7 +1,3 @@
-//! Lease frames can wait for a busy thread or a watch. Notifications run under the file's turn.
-//! Each run loads one snapshot at its first notification. Frames applied together form one run,
-//! as do the leases expired by one issue or by one sweep of a file.
-
 use super::*;
 
 #[test]
@@ -11,7 +7,6 @@ fn a_frame_handed_where_nobody_is_at_work_is_applied_by_its_hand() {
     let hand = Hand::new(GatewayId(1));
     let dispatch = Said::Dispatched(Dispatch::default(), now);
     store.hand(&hand, ids[0], dispatch);
-    // No later turn should be needed to report the state the frame found.
     let kept = told();
     assert_eq!(kept.len(), 1);
     assert_eq!(
@@ -57,8 +52,6 @@ thread_local! {
     static LATER: Cell<bool> = const { Cell::new(true) };
 }
 
-/// Publish during the first notification to expose a second load in the same batch.
-/// Setting this veto publishes in every build. The join publishes only with the controller.
 fn under(store: &MemoryStore, world: &StoreSnapshot, _: &Sides, _: Said, _: Option<DecisionSlot>) {
     UNDER.with_borrow_mut(|under| under.push(std::ptr::from_ref(world)));
     if LATER.replace(false) {
@@ -68,7 +61,6 @@ fn under(store: &MemoryStore, world: &StoreSnapshot, _: &Sides, _: Said, _: Opti
     }
 }
 
-/// Returns the snapshot after setup and IDs of term 1 leases with [`issued_at`]'s deadline.
 fn under_bed(
     leases: u64,
     now: Instant,
@@ -83,7 +75,6 @@ fn under_bed(
     (store, a, ids, first)
 }
 
-/// The watcher's next look or first step back at work applies frames left for it.
 #[test]
 fn a_frame_handed_under_a_watch_is_left_to_the_watching_thread() {
     let now = Instant::now();
@@ -112,7 +103,6 @@ fn a_frame_handed_under_a_watch_is_left_to_the_watching_thread() {
     );
 }
 
-/// Only a look that finds a lease starts a watch. In-process callers that rest each time keep none.
 #[test]
 fn a_watch_starts_at_a_look_and_stands_through_a_job() {
     let now = Instant::now();
@@ -143,7 +133,6 @@ fn a_watch_starts_at_a_look_and_stands_through_a_job() {
     );
 }
 
-/// Even a missing lease's frame counts for scheduling if queued at the look and leases remain.
 #[test]
 fn a_look_says_whether_it_applied_a_frame() {
     let now = Instant::now();
@@ -162,7 +151,6 @@ fn a_look_says_whether_it_applied_a_frame() {
     assert_eq!(in_flight(&store), [(a, 1)]);
 }
 
-/// Once the watch ends, the thread owes no further look.
 #[test]
 fn a_look_that_finds_no_lease_on_file_ends_the_watch() {
     let now = Instant::now();
@@ -190,7 +178,6 @@ fn a_look_that_finds_no_lease_on_file_ends_the_watch() {
     );
 }
 
-/// Clear the flag before the final look to catch frames left between an empty look and the clear.
 #[test]
 fn a_watch_ends_behind_one_more_look() {
     let now = Instant::now();
@@ -200,7 +187,6 @@ fn a_watch_ends_behind_one_more_look() {
     assert_eq!(place.look(), LookOutcome::Quiet);
     store.hand(&hand, ids[0], GONE);
     assert_eq!(told_ids(), []);
-    // A lease found in that gap keeps the watch alive.
     assert_eq!(place.end_watch(), LookOutcome::Fed);
     assert_eq!(
         (told_ids(), in_flight(&store), store.watches()),
@@ -218,7 +204,6 @@ fn a_watch_ends_behind_one_more_look() {
     assert_eq!(told_ids(), [(third, GONE)]);
 }
 
-/// Rest and drop end the watch even if leases remain.
 #[test]
 fn a_place_that_rests_or_drops_ends_its_watch() {
     let now = Instant::now();
@@ -245,7 +230,6 @@ fn a_place_that_rests_or_drops_ends_its_watch() {
     );
 }
 
-/// While the watcher waits, the sweep must apply queued dispatches before checking deadlines.
 #[test]
 fn the_sweep_applies_at_a_watched_file_whose_thread_waits() {
     let now = Instant::now();
@@ -269,7 +253,6 @@ fn the_sweep_applies_at_a_watched_file_whose_thread_waits() {
     );
 }
 
-/// After unwind the sweep must apply a pending release even with an empty deadline queue.
 #[test]
 fn the_sweep_applies_a_release_left_before_an_unwind() {
     let now = Instant::now();
@@ -309,7 +292,6 @@ fn a_full_ring_under_a_watch_is_applied_by_its_hand() {
         store.hand(&hand, *id, GONE);
     }
     assert_eq!(told_ids(), [], "the ring holds its room");
-    // The hand drains the full ring in order while the watcher waits, leaving its own frame queued.
     store.hand(&hand, ids[MemoryStore::HANDOVER], GONE);
     let applied = told_ids();
     assert_eq!(applied.len(), MemoryStore::HANDOVER);
@@ -325,7 +307,6 @@ fn a_full_ring_under_a_watch_is_applied_by_its_hand() {
     );
 }
 
-/// If lease reports may cause refusal, apply idle watchers' frames. Busy threads apply their own.
 #[test]
 fn a_place_applies_what_waits_at_the_other_files_whose_threads_wait() {
     let now = Instant::now();
@@ -407,7 +388,6 @@ fn a_places_apply_takes_no_turn_at_a_file_that_shows_no_watch() {
     assert_eq!(in_flight(&store), [(a, 0)]);
 }
 
-/// When lease reports can cause refusal, `apply_waiting` must wait for the turn `apply` only tries.
 #[test]
 fn a_places_apply_applies_what_was_handed_at_its_own_file() {
     let (store, a, ids) = handed_bed(1, Instant::now());
@@ -419,13 +399,11 @@ fn a_places_apply_applies_what_was_handed_at_its_own_file() {
     assert_eq!(in_flight(&store), [(a, 0)]);
 }
 
-/// After `apply_waiting`, one count read must see the release even if the watcher starts work.
 #[test]
 fn a_places_apply_reads_behind_a_watchs_frames_beside_a_job_that_begins() {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 
     const ROUNDS: u64 = 20_000;
-    // Vary the delay in spins between allowing the job to start and applying pending frames.
     const SPINS: u64 = 64;
     const WATCHES: u64 = 1;
     const TAKE_UP: u64 = 2;
@@ -450,8 +428,6 @@ fn a_places_apply_reads_behind_a_watchs_frames_beside_a_job_that_begins() {
         scope.spawn(move || {
             let _acting = DecisionSlot::new(1).enter();
             let mut place = store.at_work();
-            // Spin while waiting for the job. Yield outside the race to avoid losing a time slice
-            // on a busy host.
             let heard = |wanted: u64, pause: fn()| {
                 while word.load(SeqCst) != wanted {
                     if left.load(SeqCst) {
@@ -499,7 +475,6 @@ fn a_places_apply_reads_behind_a_watchs_frames_beside_a_job_that_begins() {
             wait_for(WATCHES);
             drop(told());
             store.hand(&hand, LeaseId(1 << 32 | lease.load(SeqCst)), GONE);
-            // Under the turn, the watcher marks itself busy and then applies any pending frames.
             let begins = round % 2 == 0;
             if begins {
                 word.store(TAKE_UP, SeqCst);
@@ -523,7 +498,6 @@ fn a_places_apply_reads_behind_a_watchs_frames_beside_a_job_that_begins() {
     });
 }
 
-/// Measures uncontended calls with empty rings, including the caller's own turn.
 #[test]
 #[ignore = "a measurement for the Numbers table, run by name"]
 fn a_places_apply_at_the_other_files_measured() {
@@ -591,6 +565,7 @@ fn the_frames_of_a_take_are_told_under_one_world() {
 fn the_leases_an_issue_ends_are_told_under_one_world() {
     let now = Instant::now();
     let (store, a, _, first) = under_bed(3, now);
+    // All three are past due; an issue ends two at most, so the next issue ends the third.
     let late = now + Duration::from_secs(6);
     issued_at(&store, a, late);
     let later = store.snapshot();
@@ -623,7 +598,6 @@ fn the_leases_a_sweep_ends_in_a_file_are_told_under_one_world() {
     );
 }
 
-/// Separate loads are a known limitation. Sharing one would give both runs the first snapshot.
 #[test]
 fn an_issues_frames_and_its_ends_are_told_under_a_load_each() {
     let now = Instant::now();
@@ -642,7 +616,6 @@ fn an_issues_frames_and_its_ends_are_told_under_a_load_each() {
     );
 }
 
-/// `apply` tries once before reading counts. Another file's decision may hold the turn for a read.
 #[test]
 fn a_thread_at_work_does_not_wait_for_a_held_turn_before_its_reads() {
     let store = Arc::new(hosted(MemoryStore::new()));
@@ -669,7 +642,6 @@ fn a_thread_at_work_does_not_wait_for_a_held_turn_before_its_reads() {
         working
             .recv_timeout(PATIENCE)
             .expect("the thread is at work");
-        // Another holder is parked under the turn, in an issue's tell.
         scope.spawn(move || {
             let record = booking(GatewayId(1), 0, a, t0);
             let issued = store.issue_decided(record, |_| {
@@ -701,7 +673,6 @@ fn a_dispatch_handed_in_time_saves_its_lease_from_the_deadlines_end() {
         ids[0],
         Said::Dispatched(Dispatch::default(), in_time),
     );
-    // As in a sweep, a later issue must apply queued dispatches before expiring leases.
     let late = t0 + Duration::from_secs(6);
     assert_eq!(issued_at(&store, a, late).1, [2]);
     let state = |id| MemoryStore::get(&store, GatewayId(1), id).map(|record| record.state);
@@ -719,7 +690,6 @@ fn a_full_ring_makes_its_caller_apply_and_no_frame_is_dropped() {
     for id in &ids {
         store.hand(&hand, *id, GONE);
     }
-    // This caller can drain the full ring itself because it is the thread at work.
     let applied = told_ids();
     assert_eq!(applied.len(), MemoryStore::HANDOVER);
     assert!(applied.iter().map(|(lease, _)| *lease).eq(1..=room));
@@ -739,7 +709,6 @@ fn a_streams_end_applies_what_it_handed() {
     store.hand(&hand, ids[0], GONE);
     store.hand(&hand, ids[1], GONE);
     assert_eq!(told_ids(), []);
-    // The stream's end does not wait for the thread at work.
     store.hand_back(hand);
     assert_eq!(
         (told_ids(), in_flight(&store)),
@@ -771,7 +740,6 @@ fn a_tell_that_takes_a_door_of_the_leases_is_refused_in_a_debug_build() {
     store.hand(&hand, issued.expect("minted").id, GONE);
 }
 
-/// The leaver must signal departure before its last check or a frame may wait for another turn.
 #[test]
 fn a_frame_handed_as_a_thread_leaves_its_work_is_applied_by_one_of_the_two() {
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
@@ -780,10 +748,8 @@ fn a_frame_handed_as_a_thread_leaves_its_work_is_applied_by_one_of_the_two() {
         HEARD.fetch_add(1, SeqCst);
     }
     const ROUNDS: usize = 100_000;
-    /// How long the rounds run at most: past it the case asks no more.
     const RUN: Duration = Duration::from_secs(20);
     const BOUND: Duration = Duration::from_secs(60);
-    /// Tells the case's two threads to end, where the case unwinds too.
     struct Ends<'a>(&'a AtomicUsize);
     impl Drop for Ends<'_> {
         fn drop(&mut self) {
@@ -837,7 +803,6 @@ fn a_frame_handed_as_a_thread_leaves_its_work_is_applied_by_one_of_the_two() {
                 asked = next(asked);
             }
         });
-        // Bound the waits and stop both threads on unwind so a failure cannot strand either thread.
         let _ends = Ends(round);
         let wait = |count: &AtomicUsize, asked: usize| {
             while count.load(SeqCst) != 2 * asked {
@@ -865,7 +830,6 @@ fn a_frame_handed_as_a_thread_leaves_its_work_is_applied_by_one_of_the_two() {
     assert_eq!(short, 0, "of {ran} rounds, a handed frame waited on a lull");
 }
 
-/// The leaver waits for the held turn to report the frame without another lease call.
 #[test]
 fn a_thread_that_leaves_its_work_waits_for_a_held_turn() {
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -900,7 +864,6 @@ fn a_thread_that_leaves_its_work_waits_for_a_held_turn() {
         working
             .recv_timeout(PATIENCE)
             .expect("the thread is at work");
-        // Another holder is parked under the turn, in an issue's hook.
         scope.spawn(move || {
             let record = booking(gateway, 0, a, now);
             let issued = store.issue_decided(record, |_| {
@@ -929,7 +892,6 @@ fn a_thread_that_leaves_its_work_waits_for_a_held_turn() {
     );
 }
 
-/// Formatting under the turn must skip the lease count to avoid taking the turn recursively.
 #[test]
 fn the_store_is_printed_from_under_its_leases_turn() {
     thread_local!(static PRINTED: RefCell<String> = const { RefCell::new(String::new()) });
@@ -973,7 +935,6 @@ fn frames_handed_from_other_threads_are_all_applied_whoever_is_at_work() {
             });
             streams.push(issued);
         }
-        // Vary whether a decider is working so both hands and the decider can apply frames.
         for round in 0..ROUNDS {
             let _at_work = (round % 3 != 0).then(|| store.at_work());
             for stream in &streams {
@@ -989,7 +950,6 @@ fn frames_handed_from_other_threads_are_all_applied_whoever_is_at_work() {
     assert_eq!(in_flight(&store), [(a, 0)]);
 }
 
-/// The file determines the decider across threads. An unnamed single-file store reports none.
 #[test]
 fn a_leases_events_are_told_under_its_files_decider() {
     let issue = |store: &MemoryStore, a| {
@@ -1001,7 +961,6 @@ fn a_leases_events_are_told_under_its_files_decider() {
     let a = ready(&store, "http://a:1");
     MemoryStore::set_term(&store, 1);
     store.tell_through(heard);
-    // Without an acting decider, issuance here defaults to the first file.
     let fourth = {
         let _acting = DecisionSlot::new(3).enter();
         issue(&store, a)

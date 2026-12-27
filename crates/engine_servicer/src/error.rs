@@ -1,6 +1,4 @@
-//! Errors a servicer surfaces to its (Python) lifecycle owner.
-
-/// Errors a servicer surfaces to its (Python) lifecycle owner.
+/// The errors of configuring, starting and stopping a servicer.
 #[derive(Debug, thiserror::Error)]
 pub enum ServicerError {
     #[error("invalid servicer config: {0}")]

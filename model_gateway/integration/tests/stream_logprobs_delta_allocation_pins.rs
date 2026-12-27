@@ -1,6 +1,3 @@
-//! Measure the extra allocations for logprobs directly because benchmark noise can hide
-//! per-chunk copies. The counting global allocator needs a separate executable.
-
 #![expect(
     clippy::print_stderr,
     reason = "the counts a pin reads are printed for the Numbers table"
@@ -20,7 +17,6 @@ use smg::routers::grpc::{EngineScript, StreamBench};
 use smg_grpc_client::vllm_proto as proto;
 
 thread_local! {
-    /// Allocation and reallocation calls this thread made.
     static CALLS: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -48,7 +44,6 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
-/// The candidates per token the logprobs stream asks for and the chunks carry.
 const CANDIDATES: u32 = 5;
 
 fn allocations_during<T>(work: impl FnOnce() -> T) -> (T, usize) {
@@ -57,12 +52,10 @@ fn allocations_during<T>(work: impl FnOnce() -> T) -> (T, usize) {
     (out, CALLS.with(Cell::get) - before)
 }
 
-/// The text of `tokens` one-character tokens.
 fn text(tokens: usize) -> String {
     "abcdefghij".chars().cycle().take(tokens).collect()
 }
 
-/// With logprobs, the sampled token is separate from its `CANDIDATES` ranked alternatives.
 fn chunk_bytes(id: u32, logprobs: bool) -> Vec<u8> {
     let value = |k: u32| -0.5 - f32::from(u8::try_from(k).unwrap_or(u8::MAX));
     let output_logprobs = logprobs.then(|| proto::OutputLogProbs {
@@ -87,9 +80,6 @@ fn chunk_bytes(id: u32, logprobs: bool) -> Vec<u8> {
     .encode_to_vec()
 }
 
-/// The slope between warmed runs gives allocation calls per token without fixed stream costs.
-/// Both cases request logprobs without tools or a reasoning split. In the baseline only,
-/// the scripted chunks omit logprobs.
 async fn per_token(bench: &StreamBench, logprobs: bool, symphony: bool) -> usize {
     let mut counts = [0usize; 2];
     for (slot, tokens) in [32usize, 64].into_iter().enumerate() {
@@ -117,10 +107,6 @@ async fn per_token(bench: &StreamBench, logprobs: bool, symphony: bool) -> usize
     counts[1].saturating_sub(counts[0]) / 32
 }
 
-/// Beyond the plain delta, allow prost's message lists and one decode per sampled or
-/// candidate text. The writer must use the message view without allocating per chunk for
-/// objects, byte-list copies or candidate and entry lists. One extra call covers changes
-/// in flush boundaries for larger frames.
 async fn a_logprobs_delta_adds_only_the_lists_and_the_decodes(symphony: bool) {
     let path = if symphony {
         "the chat stream under Symphony's table"
@@ -166,13 +152,11 @@ async fn a_logprobs_delta_adds_only_the_lists_and_the_decodes(symphony: bool) {
     );
 }
 
-/// Without a parser the delta takes the emission's content path.
 #[tokio::test]
 async fn a_logprobs_delta_adds_the_message_lists_and_one_decode_per_text_and_nothing_of_its_own() {
     a_logprobs_delta_adds_only_the_lists_and_the_decodes(false).await;
 }
 
-/// Under Symphony's table the step writer's first text event carries logprobs from the view.
 #[tokio::test]
 async fn under_the_symphony_table_a_logprobs_delta_adds_the_same_and_nothing_of_its_own() {
     a_logprobs_delta_adds_only_the_lists_and_the_decodes(true).await;

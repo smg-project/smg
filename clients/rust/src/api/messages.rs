@@ -16,7 +16,8 @@ impl Messages {
         Self { transport }
     }
 
-    /// Create a non-streaming message.
+    /// Create a non-streaming message; fails with `SmgError::Stream` when
+    /// `request.stream` is `Some(true)`.
     pub async fn create(&self, request: &CreateMessageRequest) -> Result<Message, SmgError> {
         if request.stream == Some(true) {
             return Err(SmgError::Stream(
@@ -28,11 +29,6 @@ impl Messages {
         serde_json::from_str(&body).map_err(SmgError::from)
     }
 
-    /// Create a streaming message.
-    ///
-    /// Returns a `TypedStream` that yields `MessageStreamEvent` variants.
-    /// Anthropic SSE uses `event: type\ndata: {...}` format — the event type
-    /// is embedded in each `MessageStreamEvent` variant via serde tag.
     pub async fn create_stream(
         &self,
         request: &CreateMessageRequest,
@@ -46,8 +42,6 @@ impl Messages {
         let byte_stream = resp.bytes_stream();
         let raw_events = sse_stream(byte_stream);
 
-        // Anthropic events need the SSE `event:` field injected into JSON
-        // as `"type"` for serde deserialization of the tagged enum.
         let typed_events = futures::stream::StreamExt::map(raw_events, inject_event_type);
         Ok(TypedStream::new(typed_events))
     }

@@ -1,8 +1,3 @@
-//! For a single, the controller applies `lease_events::single` to the lease lent by
-//! `Sides::with_held_single`. These tests use `open` without worker objects. A file can see
-//! completion without dispatch, release after dispatch or a dispatch outside the pick,
-//! cases a host holding its decision would not encounter.
-
 use std::{
     mem,
     sync::Arc,
@@ -47,7 +42,6 @@ pub(super) const DISPATCH_TTL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Event {
-    /// Dispatch can issue a chosen decode if no call issued it. Only `Issued` carries the pick.
     Issued(Lease, Box<Decision>),
     Dispatched(Lease, Target, Side, u32),
     Completed(Lease, Outcome),
@@ -129,7 +123,6 @@ impl Bed {
         }
     }
 
-    /// What the stages were told since the last read.
     pub(super) fn told(&self) -> Vec<Event> {
         mem::take(&mut *self.events.lock())
     }
@@ -168,7 +161,6 @@ impl Bed {
         completed(&self.store, &hand, &frame).expect("the frame reads");
     }
 
-    /// This release names no side and reports `ClientGone`.
     fn released(&self, lease: u64) {
         let hand = open(&self.store, GATEWAY);
         released(&self.store, &hand, &a_released(lease)).expect("the frame reads");
@@ -178,7 +170,6 @@ impl Bed {
         self.file(id, false);
     }
 
-    /// The sessions rule bypasses the profile. `untold` must survive in the lent pick.
     fn file_kept(&self, id: u64) {
         self.file(id, true);
     }
@@ -255,8 +246,6 @@ fn told_of(frames: impl FnOnce(&Bed)) -> Vec<Event> {
     bed.told()
 }
 
-/// On a switch, dispatch uses the new index with the original booking. Completion uses
-/// the new booking.
 #[test]
 fn a_singles_dispatch_and_end_name_the_target_the_dispatch_took() {
     let told = told_of(|bed| {
@@ -305,7 +294,6 @@ fn a_stage_is_handed_the_cached_count_a_completions_frame_states() {
     assert_eq!((heard.tokens_in, heard.tokens_cached), (12, 5));
 }
 
-/// An out-of-range dispatch must neither notify a stage nor move the booking.
 #[test]
 fn a_singles_words_with_no_dispatch_carry_the_lease_as_issued() {
     let told = told_of(|bed| {
@@ -327,8 +315,6 @@ fn a_singles_words_with_no_dispatch_carry_the_lease_as_issued() {
     );
 }
 
-/// `untold` suppresses dispatch notifications to stages. The session pin still follows the
-/// target, and stages still hear completion and release.
 #[test]
 fn a_kept_singles_dispatch_moves_its_pin_and_reaches_no_stage() {
     let told = told_of(|bed| {
@@ -373,8 +359,6 @@ fn a_singles_release_behind_its_dispatch_names_the_target_it_went_to() {
     );
 }
 
-/// The file lends the target separately from a pick with no targets. The decode fields carry
-/// the single's token count and, for text, its lengths in characters and bytes.
 #[test]
 fn a_singles_lease_is_lent_as_it_stood_before_the_word() {
     let bed = Bed::new();
@@ -456,8 +440,6 @@ fn decided() -> Decision {
     })
 }
 
-/// A reissue reconstructs targets and `untold` from the record. Only the generation survives
-/// in the trace.
 fn single_on_file(untold: bool) -> Decision {
     let mut targets = if untold {
         Targets::untold()
@@ -477,8 +459,6 @@ fn single_on_file(untold: bool) -> Decision {
     })
 }
 
-/// Date the reissue when the dispatch frame is read. For stages that book on issue, the first
-/// release and final completion must balance the two issues.
 #[test]
 fn a_single_filed_again_is_told_its_issue_again_ahead_of_its_dispatch() {
     let bed = Bed::new();
@@ -515,8 +495,6 @@ fn a_single_filed_again_is_told_its_issue_again_ahead_of_its_dispatch() {
     );
 }
 
-/// The `untold` rule also suppresses both issue notifications when a late dispatch refiles
-/// the lease. The pin still follows the dispatch.
 #[test]
 fn a_kept_single_filed_again_is_told_no_issue_and_its_pin_follows_its_dispatch() {
     let bed = Bed::new();
@@ -539,7 +517,6 @@ fn a_kept_single_filed_again_is_told_no_issue_and_its_pin_follows_its_dispatch()
     );
 }
 
-/// Without a late send, release after deadline expiry must not notify stages again.
 #[test]
 fn a_script_with_no_late_send_tells_the_words_it_told_before_a_file_remembered() {
     let bed = Bed::new();

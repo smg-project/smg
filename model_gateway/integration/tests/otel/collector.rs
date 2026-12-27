@@ -1,6 +1,3 @@
-//! An OTLP trace collector for the tracing tests: a gRPC `TraceService` on a local port that
-//! counts the spans it receives, shared by the binaries that initialize the gateway's tracer.
-
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
@@ -26,7 +23,6 @@ impl TestOtelCollector {
         }
     }
 
-    /// The spans received so far, over every export.
     pub fn get_span_count(&self) -> usize {
         self.span_count.load(Ordering::SeqCst)
     }
@@ -56,14 +52,12 @@ impl TraceService for TestOtelCollector {
     }
 }
 
-/// A collector serving until `shutdown_rx` fires, and the port it serves on:
-/// a port of the system's choice, bound here. A port picked first and bound
-/// afterwards can be handed to another process in between.
+/// The port is chosen by the system and bound here; a port picked first and bound afterwards can be
+/// handed to another process in between.
 #[expect(clippy::disallowed_methods, reason = "test infrastructure")]
 pub async fn start_collector(
     shutdown_rx: oneshot::Receiver<()>,
 ) -> Result<(TestOtelCollector, u16), Box<dyn std::error::Error>> {
-    // Bound before this returns: an exporter may connect at once.
     let listener = TcpListener::bind(("0.0.0.0", 0)).await?;
     let port = listener.local_addr()?.port();
     let collector = TestOtelCollector::new();

@@ -174,12 +174,6 @@ async fn create_worker_rejects_mixed_case_scheme() {
     assert!(matches!(err, WorkerServiceError::BadRequest { .. }));
 }
 
-/// A worker URL that ends in `@` and digits is refused with a 400 and
-/// its reason: every line would name a rank of the host before the
-/// digits while the probe dialled the digits as the host. The answer
-/// shows the scheme of the address and no other part: the last two are
-/// a token alone, and a user with a password of digits, which the
-/// gateway's own rendering reads as a host and writes whole.
 #[tokio::test]
 async fn create_worker_refuses_an_address_read_two_ways() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -212,9 +206,6 @@ async fn create_worker_accepts_schemed_url() {
     let registry = Arc::new(WorkerRegistry::new());
     let service = make_service(registry);
 
-    // The harness leaves the job queue uninitialized, so a valid URL
-    // passes boundary validation and stops at queue submission —
-    // proving validation did not reject it.
     let err = service
         .create_worker(worker_spec("grpc://10.0.0.5:8000"))
         .await
@@ -226,7 +217,6 @@ async fn create_worker_accepts_schemed_url() {
 #[tokio::test]
 async fn create_worker_releases_reservation_when_submission_fails() {
     let registry = Arc::new(WorkerRegistry::new());
-    // A queue whose AppContext is gone rejects every submission.
     let queue = Arc::new(std::sync::OnceLock::new());
     queue
         .set(JobQueue::new(
@@ -248,9 +238,6 @@ async fn create_worker_releases_reservation_when_submission_fails() {
     assert!(registry.get_url_by_id(&reserved).is_none());
 }
 
-/// A registered data-parallel group stands under its rank URLs, none
-/// under the id its `POST` answered. The read of that id answers from
-/// the ranks, the least ready one, where it answered 404.
 #[tokio::test]
 async fn get_worker_reads_a_registered_data_parallel_group_by_the_id_of_its_post() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -282,8 +269,7 @@ async fn get_worker_reads_a_registered_data_parallel_group_by_the_id_of_its_post
     assert_eq!(group.id, id.as_str());
     assert!(group.is_healthy, "every rank is ready");
 
-    // The lookup's second rank, so that a read of the first one found
-    // would still say healthy.
+    // The second rank: a read of only the first rank found would still say healthy.
     let not_ready = find_workers_by_url(&registry, url)[1].clone();
     not_ready.set_status(WorkerStatus::NotReady);
     let GetWorkerResponse(group) = service
@@ -297,8 +283,6 @@ async fn get_worker_reads_a_registered_data_parallel_group_by_the_id_of_its_post
     );
 }
 
-/// The job a `POST` of `url` claims the queue with (the claim reads the
-/// job's type and URL, not its registration mode).
 fn registration(url: &str) -> Job {
     Job::AddWorker {
         config: Box::new(worker_spec(url)),
@@ -308,11 +292,6 @@ fn registration(url: &str) -> Job {
     }
 }
 
-/// A registration in flight holds the queue's claim for its URL, and a
-/// POST's has reserved the id its 202 named: a POST refused by that claim
-/// is told to poll that id and leaves the mapping and the queue alone (a
-/// queue with no context behind it fails any submission, so reaching it
-/// would show).
 #[tokio::test]
 async fn a_post_under_a_posts_registration_in_flight_is_told_to_poll_its_id_and_leaves_it() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -343,16 +322,11 @@ async fn a_post_under_a_posts_registration_in_flight_is_told_to_poll_its_id_and_
     );
 }
 
-/// A POST refused by the queue's claim reserves nothing: the registration
-/// in flight here is a startup or discovery one, which reserves no id, so
-/// there is none to poll, and none outlives the refusal for a DELETE to
-/// find.
 #[tokio::test]
 async fn a_post_refused_for_a_registration_of_another_kind_leaves_no_reservation() {
     let registry = Arc::new(WorkerRegistry::new());
     let url = "grpc://10.0.0.5:8000";
     let queue = JobQueue::new(JobQueueConfig::default(), std::sync::Weak::new());
-    // The discovery registration's claim, with no reservation behind it.
     assert!(queue.claim_if_idle(&registration(url)));
     let held = Arc::new(std::sync::OnceLock::new());
     held.set(queue).ok();
@@ -372,11 +346,6 @@ async fn a_post_refused_for_a_registration_of_another_kind_leaves_no_reservation
     );
 }
 
-/// A mapping with no job behind it is a reservation left over (a
-/// data-parallel registration leaves its base URL's once its ranks are
-/// registered under their own URLs, and nothing releases it): the next
-/// POST adopts it and is admitted under that id, as it was before the
-/// queue's claim moved in front of the reservation.
 #[tokio::test]
 async fn a_leftover_reservation_with_no_job_in_flight_is_admitted_under_its_id() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -402,19 +371,11 @@ async fn a_leftover_reservation_with_no_job_in_flight_is_admitted_under_its_id()
     assert_eq!(registry.get_id_by_url_or_reservation(url), Some(reserved));
 }
 
-/// An id with no worker behind it is a registration in flight: a PATCH
-/// of it is told to poll the id and submits nothing, so the registration's
-/// entry in the job queue, and with it the claim that keeps a second POST
-/// off its id, stay its own. Before this, the update job's status took
-/// the entry and the second POST was admitted under the same id; a DELETE
-/// then cancelled the first registration alone, whose end released the
-/// shared reservation, and the second registered under a fresh id.
 #[tokio::test]
 async fn a_patch_of_a_registration_in_flight_is_told_to_poll_it_and_leaves_its_claim() {
     let registry = Arc::new(WorkerRegistry::new());
     let url = "grpc://10.0.0.5:8000";
     let context = app_context_for_tests(RouterConfig::default(), Arc::clone(&registry));
-    // A queue that accepts jobs and never runs one: no slot to run one in.
     let queue = JobQueue::new(
         JobQueueConfig {
             max_concurrent_jobs: 0,
@@ -450,11 +411,6 @@ async fn a_patch_of_a_registration_in_flight_is_told_to_poll_it_and_leaves_its_c
     );
 }
 
-/// A successful data-parallel POST leaves its id mapped to the base URL,
-/// the ranks registered under the rank URLs and no job in flight: a PATCH
-/// by that id is admitted and reaches every rank, as before the in-flight
-/// guard, which read the empty base as a registration in flight and
-/// refused the group's PATCH on every try.
 #[tokio::test]
 async fn a_patch_of_a_completed_data_parallel_group_by_its_post_id_reaches_every_rank() {
     use crate::workflow::WorkflowEngines;
@@ -475,8 +431,6 @@ async fn a_patch_of_a_completed_data_parallel_group_by_its_post_id_reaches_every
         context.worker_job_queue.set(Arc::clone(&queue)).is_ok(),
         "the queue is set once"
     );
-    // The group as its POST leaves it: the id reserved for the base URL,
-    // the ranks registered under the rank URLs, the job over.
     let id = registry.reserve_id_for_url(url);
     for rank in 0..2 {
         let worker = BasicWorkerBuilder::new(url)
@@ -503,7 +457,6 @@ async fn a_patch_of_a_completed_data_parallel_group_by_its_post_id_reaches_every
         .expect("the group's PATCH is admitted");
     assert_eq!(updated.worker_id, id);
 
-    // The update job reaches both ranks.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         let ranks = find_workers_by_url(&registry, url);
@@ -529,17 +482,11 @@ async fn a_patch_of_a_completed_data_parallel_group_by_its_post_id_reaches_every
     }
 }
 
-/// A DELETE behind a removal in flight for its URL keeps its removal for
-/// that removal's end (`run_kept`), where before it was answered by the
-/// removal in flight alone: a guarded cleanup (the entries a
-/// registration's end saw) skips a worker replaced since its snapshot,
-/// and a DELETE answered by it removed nothing.
 #[tokio::test]
 async fn a_delete_behind_a_removal_in_flight_keeps_its_removal() {
     let registry = Arc::new(WorkerRegistry::new());
     let url = "http://10.0.0.7:8000";
     let context = app_context_for_tests(RouterConfig::default(), Arc::clone(&registry));
-    // A queue that accepts jobs and never runs one: no slot to run one in.
     let queue = JobQueue::new(
         JobQueueConfig {
             max_concurrent_jobs: 0,
@@ -557,8 +504,6 @@ async fn a_delete_behind_a_removal_in_flight_keeps_its_removal() {
     let id = registry
         .register(Arc::new(worker))
         .expect("the worker registers");
-    // The cleanup removal of a registration's end, pinned to the entry it
-    // saw, holds the URL.
     let cleanup = Job::RemoveWorker {
         url: url.to_string(),
         expected_revisions: Some(HashMap::from([(id.as_str().to_string(), Some(1))])),
@@ -576,7 +521,6 @@ async fn a_delete_behind_a_removal_in_flight_keeps_its_removal() {
     );
 }
 
-/// The status, the body and the Retry-After header of an error's answer.
 async fn answer(err: WorkerServiceError) -> (StatusCode, serde_json::Value, Option<String>) {
     let response = err.into_response();
     let status = response.status();
@@ -594,11 +538,6 @@ async fn answer(err: WorkerServiceError) -> (StatusCode, serde_json::Value, Opti
     )
 }
 
-/// A registration of a URL whose worker is being removed is refused for
-/// the drain window under the code it had, with an answer that says what
-/// holds: the removal in progress, the drain, when to retry, and a
-/// Retry-After of the drain. A live worker's refusal keeps its hint to
-/// replace or update it.
 #[tokio::test]
 async fn create_worker_names_the_removal_in_progress_of_a_draining_worker() {
     use openai_protocol::worker::{HealthCheckConfig, WorkerStatus};
@@ -673,11 +612,6 @@ async fn create_worker_names_the_removal_in_progress_of_a_draining_worker() {
     );
 }
 
-/// A PUT re-runs one registration under one id, which a rank of a
-/// data-parallel engine cannot be: the PUT of a rank worker is refused by
-/// name, on a gateway given no setting for it. The PUT of a plain worker
-/// passes that test: here it stops at the next thing it needs, the job
-/// queue this service was given none of.
 #[tokio::test]
 async fn a_put_is_refused_for_a_rank_worker_and_for_no_other() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -716,8 +650,6 @@ async fn a_put_is_refused_for_a_rank_worker_and_for_no_other() {
     );
 }
 
-/// A worker that a removal is draining is leaving, and a PUT does not
-/// bring it back to serve inside the drain.
 #[tokio::test]
 async fn a_put_does_not_bring_a_draining_worker_back() {
     use wfaas::{StepExecutor, WorkflowContext, WorkflowInstanceId};
@@ -737,7 +669,6 @@ async fn a_put_does_not_bring_a_draining_worker_back() {
     };
     let worker = build();
     let id = registry.register(Arc::clone(&worker)).unwrap();
-    // The run of a PUT answered now, bound to the revision it read.
     let run_of_a_put = |replacement: &Arc<dyn Worker>| {
         let mut data = create_worker_workflow_data(
             worker_spec(url),
@@ -810,11 +741,6 @@ async fn a_put_does_not_bring_a_draining_worker_back() {
     );
 }
 
-/// A registered data-parallel group stands under its rank URLs, none
-/// under the id its `POST` answered. A second `POST` of its address is
-/// refused with that id while a rank stays, and as a removal with the
-/// longest drain once every rank is leaving. A registration of the
-/// address in flight is still the answer to poll.
 #[tokio::test]
 async fn create_worker_refuses_the_address_of_a_registered_data_parallel_group() {
     use openai_protocol::worker::HealthCheckConfig;
@@ -884,8 +810,6 @@ async fn create_worker_refuses_the_address_of_a_registered_data_parallel_group()
     );
 }
 
-/// A control character in a string the log writes as it came is refused
-/// at the door, on POST and PUT: the URL, a model's id, a parser's name.
 #[tokio::test]
 async fn a_control_character_in_a_string_the_log_writes_is_refused_on_post_and_put() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -941,10 +865,6 @@ async fn a_control_character_in_a_string_the_log_writes_is_refused_on_post_and_p
     ));
 }
 
-/// A registration whose labels or fields the routers could not read is
-/// refused at the boundary with a 400 naming the field, before any job
-/// is queued; one they can read passes the boundary (and stops at the
-/// uninitialized queue of this harness).
 #[tokio::test]
 async fn create_worker_refuses_labels_and_fields_the_routers_cannot_read() {
     let service = make_service(Arc::new(WorkerRegistry::new()));
@@ -1016,13 +936,11 @@ async fn create_worker_refuses_labels_and_fields_the_routers_cannot_read() {
         );
         assert!(err.to_string().contains(field), "{body}: {err}");
     }
-    // A window wider than 65535 passes the boundary: the routers saturate
-    // it. A window set here is the worker's only window, kept as set on
-    // every dp-aware rank worker; only a discovered one is divided per rank.
     let spec: WorkerSpec = serde_json::from_value(json!({
         "url": url, "cost": 2.5, "kv_block_size": 16, "dp_rank": 1, "dp_size": 2,
         "resilience": {"cb_failure_threshold": 1, "cb_success_threshold": 1, "cb_timeout_secs": 1, "cb_window_secs": 1},
         "labels": {
+            // `max_num_seqs` over 65535 on purpose: it passes, and the routers saturate it.
             "max_running_requests": "256", "max_num_seqs": "70000",
             "supports_vision": "true", "served_model_name": "m"
         }
@@ -1037,7 +955,6 @@ async fn create_worker_refuses_labels_and_fields_the_routers_cannot_read() {
     ));
 }
 
-/// An update is held to the same rules for the fields it may change.
 #[tokio::test]
 async fn update_worker_refuses_a_cost_or_labels_the_routers_cannot_read() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -1073,10 +990,6 @@ async fn update_worker_refuses_a_cost_or_labels_the_routers_cannot_read() {
     ));
 }
 
-/// The early check counts the labels the merge leaves: a window set by
-/// the update replaces a discovered one under the other name, so swapping
-/// the window's name on a full worker passes (as the step would take it),
-/// while a new key on a full worker is refused.
 #[test]
 fn the_early_cap_check_counts_the_labels_the_merge_leaves() {
     let mut full: HashMap<String, String> = (1..MAX_WORKER_LABELS)
@@ -1101,10 +1014,6 @@ fn the_early_cap_check_counts_the_labels_the_merge_leaves() {
     );
 }
 
-/// The label cap holds for the worker, not the request: a PATCH merges
-/// its labels into the existing ones, so one that would leave more than
-/// the cap on the worker is refused, while one that only rewrites keys
-/// the worker has is taken.
 #[tokio::test]
 async fn update_worker_holds_the_label_cap_over_the_merged_labels() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -1140,9 +1049,6 @@ async fn update_worker_holds_the_label_cap_over_the_merged_labels() {
     ));
 }
 
-/// A worker over the cap through the labels discovered at registration
-/// still takes an update that adds no key through the endpoint: a rewrite
-/// of keys it has reaches the queue, a new key is refused by name.
 #[tokio::test]
 async fn update_worker_over_the_cap_takes_a_rewrite_through_the_endpoint() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -1178,10 +1084,6 @@ async fn update_worker_over_the_cap_takes_a_rewrite_through_the_endpoint() {
     );
 }
 
-/// No request can write the labels discovery reads ownership from: a
-/// key under the reserved prefix is a 400 naming it on a POST, on a PUT
-/// and on a PATCH of a manual worker, before any job is queued; a key
-/// that only resembles the prefix passes.
 #[tokio::test]
 async fn a_label_under_the_discovery_prefix_is_refused_on_post_put_and_patch() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -1244,8 +1146,6 @@ async fn a_label_under_the_discovery_prefix_is_refused_on_post_put_and_patch() {
     ));
 }
 
-/// A probe interval or timeout the health schedule cannot hold is refused
-/// at the door, on POST, PUT and PATCH; the longest it can hold is taken.
 #[tokio::test]
 async fn a_probe_delay_past_the_schedules_bound_is_refused_on_post_put_and_patch() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -1559,8 +1459,6 @@ async fn put_and_a_label_patch_of_a_discovered_worker_are_refused_naming_its_pro
     ));
 }
 
-/// A rejected key is not echoed whole: a key the size of the payload
-/// limit comes back as its first characters and its length.
 #[test]
 fn a_rejected_label_key_is_shown_truncated() {
     let long = "k".repeat(1 << 20);

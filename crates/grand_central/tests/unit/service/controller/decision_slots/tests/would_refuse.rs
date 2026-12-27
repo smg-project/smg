@@ -1,7 +1,3 @@
-//! When a `count-only` rate limit runs out of room, `Decision.would_refuse` reports the amount
-//! without blocking the request. The deciding thread must clear it after each decision, even
-//! when the reply is `Busy` or the thread catches a panic.
-
 use serde_json::{json, Value};
 
 use super::{
@@ -10,7 +6,6 @@ use super::{
 };
 use crate::service::controller::Controller;
 
-/// Bind the requests being counted to `batch`. This admission is on with no load limit.
 fn counting(generation: u64, profiles: &Value, bindings: &Value) -> AppliedSpec {
     let limit = json!({ "by": "tenant", "requests_per_minute": 1, "mode": "count-only" });
     let written = json!({
@@ -61,7 +56,7 @@ fn lacked(bed: &Bed) -> u64 {
     rows.map(count).sum()
 }
 
-/// Use one deciding thread so tenant b's first frame would expose a leaked amount from tenant a.
+/// Callers' beds have one decider, so tenant b's frame would show an amount tenant a leaked.
 async fn asked_in_turn(bed: &mut Bed, frame: impl Fn(u8) -> proto::DecideRequest) {
     let none = proto::LimitAmount::Unspecified;
     let frames = [
@@ -133,7 +128,6 @@ async fn the_word_of_a_frame_answered_busy_ends_with_its_frame() {
     let answer = bed.ask(of_tenant(frame(2, 2), "a")).await;
     assert_eq!(busy(&answer), Reason::NotLeader);
     assert_eq!(lacked(&bed), 1, "the frame was charged, and had no room");
-    // The fence stands open again for the next frame.
     bed.script.steps.lock().push_back(Step::At(Duration::ZERO));
     let answer = bed.ask(of_tenant(frame(3, 3), "b")).await;
     assert!(matches!(outcome(&answer), Outcome::Pick(_)), "{answer:?}");
@@ -145,7 +139,6 @@ async fn the_word_of_a_frame_whose_decision_panics_ends_with_its_frame() {
     let mut bed = bed(Some(counting_singles(1)), true, (1, 8), []);
     let answer = bed.ask(of_tenant(frame(1, 1), "a")).await;
     assert_eq!(stated(&answer), proto::LimitAmount::Unspecified);
-    // The second read of the clock panics: the frame was charged by then.
     let steps = [Step::At(Duration::ZERO), Step::Panic];
     bed.script.steps.lock().extend(steps);
     let answer = bed.ask(of_tenant(frame(2, 2), "a")).await;

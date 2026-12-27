@@ -30,7 +30,6 @@ impl ListRows {
     }
 }
 
-/// A list's rows by worker id ([`rows_by_id`]); empty where the list keeps no record.
 #[derive(Clone, Debug, Default)]
 pub(super) struct RowsById(Option<Arc<FxHashMap<WorkerId, u32>>>);
 
@@ -45,16 +44,13 @@ impl RowsById {
     }
 }
 
-/// The hash a table finds an address by ([`RowsByAddress::rows_at`]): the crate's map hash, which
-/// reads sixteen bytes a step where a key's `fingerprint` reads one. It never leaves the process's
-/// table: a row it finds is checked against the address, rows at one address keep their order under
-/// any hash, and no answer, trace row, kept record or wire field holds it.
+/// The hash never leaves the process's table: a row it finds is checked against the address, and no
+/// answer, trace row, kept record or wire field holds it.
 fn address_word(address: &str) -> u64 {
     FxBuildHasher.hash_one(address)
 }
 
-/// A list's rows ascending by address hash and then by row, with the run of them at each hash;
-/// empty where the host lends no tree and no placement map.
+/// Empty where the host lends no tree and no placement map.
 #[derive(Clone, Debug, Default)]
 pub(super) struct RowsByAddress(Option<Arc<AddressRuns>>);
 
@@ -77,7 +73,6 @@ impl RowsByAddress {
         Self(Some(Arc::new(AddressRuns { rows, runs })))
     }
 
-    /// Calls `each` with every row at `address`, ascending and checked against the address.
     pub(super) fn rows_at(
         &self,
         workers: &[Arc<dyn Worker>],

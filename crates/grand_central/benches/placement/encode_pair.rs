@@ -1,9 +1,5 @@
-//! Compare `epd` with `pair_alone` on the same pools to isolate encode cost. With
-//! zero items and no decode image requirement, the decision skips the encode pass
-//! and reads no encode membership.
-//!
-//! Linking these pair entries into `epd` would prevent whole-binary optimization
-//! from inlining the profile run in its per-item decisions.
+//! Linking these pair entries into `epd` would prevent whole-binary optimization from inlining the
+//! profile run in its per-item decisions.
 #![expect(
     clippy::expect_used,
     reason = "a bench's setup has no caller to answer; a preset that fails to validate is a bug the unit tests catch"
@@ -31,7 +27,6 @@ use smg_grand_central::{
 
 const SIZES: [usize; 3] = [8, 64, 512];
 
-/// Keep the synthetic load for each position while making every row ready in pair class 1.
 fn side_view(n: usize, role: Role, first: u64) -> Vec<Candidate> {
     let mut out = Vec::with_capacity(n);
     build_view(&fleet(n), &mut out);
@@ -48,9 +43,6 @@ fn side_view(n: usize, role: Role, first: u64) -> Vec<Candidate> {
     out
 }
 
-/// Both sides use least load. Each item's content hash goes to the encode profile
-/// over one push class compatible with the chosen prefill. Under `consistent_hashing`,
-/// the ring learns its members during warm-up on the first decision with items.
 fn encode_pair(c: &mut Criterion) {
     let mut group = c.benchmark_group("engine/encode_pair");
     for preset in ["consistent_hashing", "least_load"] {
@@ -148,10 +140,6 @@ fn encode_pair(c: &mut Criterion) {
     group.finish();
 }
 
-/// The second encode class has no ready encoder, excluding half the prefills. The
-/// decode image requirement excludes every other decode. The pair uses copies of the
-/// admitted halves. In `far`, encode class numbers exceed the row count as in a
-/// gateway view of host-local pairs, so the encode side reads its lists.
 fn left_out(c: &mut Criterion) {
     let mut group = c.benchmark_group("engine/encode_pair");
     let engine = PolicySpec::epd_presets("consistent_hashing", "least_load", "least_load")

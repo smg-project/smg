@@ -1,8 +1,3 @@
-//! Cases of a spec's view and its counts: the headers, the block sizes
-//! and the lists a view takes, the index map and its keys, the source a
-//! stage reads, and the count of sends that profiles share or a later
-//! spec takes over.
-
 use super::*;
 
 #[test]
@@ -89,8 +84,30 @@ fn a_priority_header_alone_keeps_the_stock_values_and_default() {
             ..PrioritySpec::default()
         }
     );
-    // A build without the engine over worker lists holds no table.
     assert_eq!(spec.validate().is_ok(), cfg!(feature = "in-process"));
+}
+
+#[test]
+fn a_priority_table_is_default_exactly_where_it_equals_a_built_default() {
+    let changes: [fn(&mut PrioritySpec); 7] = [
+        |_| {},
+        |table| table.header = "x-importance".to_owned(),
+        |table| table.default = 1,
+        |table| _ = table.values.insert("system".to_owned(), 201),
+        |table| _ = table.values.remove("bulk"),
+        |table| _ = table.values.insert("urgent".to_owned(), 300),
+        |table| {
+            table.values.remove("bulk");
+            table.values.insert("urgent".to_owned(), -100);
+        },
+    ];
+    for (at, change) in changes.into_iter().enumerate() {
+        let mut table = PrioritySpec::default();
+        change(&mut table);
+        let built = table == PrioritySpec::default();
+        assert_eq!(table.is_default(), built, "change {at}");
+        assert_eq!(built, at == 0, "change {at}");
+    }
 }
 
 #[test]
@@ -160,8 +177,6 @@ fn the_priority_header_refuses_a_stock_denied_name() {
     );
 }
 
-/// A written table is read, so its header is held to the names that the
-/// host keeps to itself: the engine over worker lists reads it.
 #[cfg(feature = "in-process")]
 #[test]
 fn the_priority_header_refuses_a_host_denied_name() {
@@ -175,9 +190,6 @@ fn the_priority_header_refuses_a_host_denied_name() {
     );
 }
 
-/// A host may keep the unwritten priority header to itself. A document
-/// that reads no priority is taken there: nothing reads the header. One
-/// that states a priority or reads one is refused by the header's path.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_host_denied_priority_header_is_refused_where_a_document_reads_it() {
@@ -195,9 +207,6 @@ fn a_host_denied_priority_header_is_refused_where_a_document_reads_it() {
     );
 }
 
-/// A build without the engine over worker lists holds no table of
-/// priorities, so it refuses the words that the table serves: a written
-/// `view.priority`, and a binding's match by priority.
 #[cfg(not(feature = "in-process"))]
 #[test]
 fn a_build_without_the_placing_engine_refuses_the_priority_words() {
@@ -306,7 +315,7 @@ fn the_view_checks_block_size_boundaries_and_the_hash_cap() {
     );
     let spec = spec_with_view(r#"{"block_size":128,"boundaries":[256,1024,4096]}"#);
     assert!(spec.validate().is_ok());
-    assert_eq!(spec.view.max_block_hashes, 256);
+    assert_eq!(spec.view.max_block_hashes, 4_096);
 }
 
 #[test]
@@ -315,8 +324,6 @@ fn the_view_lists_are_capped_named_and_listed_once() {
         let names: Vec<String> = (0..count).map(|n| format!("\"n{n}\"")).collect();
         format!("[{}]", names.join(","))
     };
-    // Each list under a key a document writes it by, and the name a
-    // refusal says: the runtime list is `view.runtimes` under both its keys.
     let caps = [
         ("labels", "labels", MAX_LABELS),
         ("zones", "zones", MAX_ZONES),
@@ -347,8 +354,6 @@ fn the_view_lists_are_capped_named_and_listed_once() {
             "{field}"
         );
     }
-    // A label is a key, or a key and a value split at the first `=`:
-    // neither side is empty, and the value may hold a `=` of its own.
     for label in ["=gold", "tier="] {
         let empty = spec_with_view(&format!(r#"{{"labels":["tier","{label}"]}}"#));
         assert_eq!(bad_field(&empty), "view.labels[1]", "{label}");
@@ -373,10 +378,8 @@ fn a_view_that_declares_no_list_is_written_as_before() {
     );
 }
 
-/// The runtime list's key is `runtimes`. The key's first name, `engines`,
-/// is still read, as the same field: the two documents are one document,
-/// and each validates into the lists of the other. The view writes the
-/// list back under `runtimes`, whichever key it was read under.
+/// The runtime list's key is `runtimes`; the first name, `engines`, is still read as the same
+/// field, and the view writes the list back under `runtimes`.
 #[test]
 fn the_runtime_list_reads_under_both_of_its_keys_and_is_written_under_runtimes() {
     let named = spec_with_view(r#"{"runtimes":["alpha","beta"]}"#);
@@ -400,9 +403,6 @@ fn the_runtime_list_reads_under_both_of_its_keys_and_is_written_under_runtimes()
     }
 }
 
-/// A view that writes the list under both of its keys is refused by the
-/// typed read as a field written twice, whichever key comes first and
-/// whether the two lists are one or not.
 #[test]
 fn a_view_that_writes_the_runtime_list_under_both_keys_is_refused() {
     for view in [
@@ -425,8 +425,6 @@ fn the_index_map_is_per_model_glob_and_a_hash_index_needs_boundaries() {
         ))
     };
     assert_eq!(bad_field(&with_index(r#"{"a*b":{}}"#, "{}")), "index.a*b");
-    // Each count is above zero, refused by its own name, the first
-    // written in the type's order where two are zero.
     for count in ["ttl_s", "max_size", "sweep_s"] {
         let index = format!(r#"{{"*":{{"{count}":0}}}}"#);
         assert_eq!(
@@ -452,8 +450,6 @@ fn the_index_map_is_per_model_glob_and_a_hash_index_needs_boundaries() {
     assert_eq!(hashed.index["chat-*"].sweep_s, 120);
 }
 
-/// A zero count of an index key is refused whole: by its path, its
-/// value and its reason.
 #[test]
 fn a_zero_count_of_an_index_key_is_refused_by_path_value_and_reason() {
     for count in ["ttl_s", "max_size", "sweep_s"] {
@@ -471,8 +467,6 @@ fn a_zero_count_of_an_index_key_is_refused_by_path_value_and_reason() {
     }
 }
 
-/// A document that names no source reads each worker by what it has:
-/// its stage asks a host for cache events and for the prefixes sent.
 #[test]
 fn a_source_left_out_reads_cache_events_and_sent_prefixes() {
     let needs = |score: &str| spec_with_score(score).validate().expect(score).needs();
@@ -486,8 +480,6 @@ fn a_source_left_out_reads_cache_events_and_sent_prefixes() {
     assert!(index.events && !index.sent_prefixes);
 }
 
-/// Only a `sent.` term makes the profile's count of sends, and a time
-/// limit on the sends needs one where `least-cost` is the only scorer.
 #[test]
 fn least_cost_keeps_a_count_of_sends_only_for_a_sent_term() {
     for (term, limit, want) in [
@@ -515,9 +507,6 @@ fn least_cost_keeps_a_count_of_sends_only_for_a_sent_term() {
     }
 }
 
-/// Profiles under one time limit and one report delay read one count
-/// of sends. A profile under another limit or another delay keeps a
-/// count of its own.
 #[test]
 fn profiles_under_one_sent_setting_read_one_count_of_sends() {
     for (sent, want) in [
@@ -532,8 +521,6 @@ fn profiles_under_one_sent_setting_read_one_count_of_sends() {
         (q.sent_ttl_ms, q.sent_report_delay_ms) = sent;
         let engine = spec.validate().expect("a valid document");
         assert_eq!(engine.sent_credits.len(), want, "q under {sent:?}");
-        // Both scorers hold a count of the list, the ones the engine
-        // feeds: the list holds each count once beside its readers.
         let readers = engine
             .sent_credits
             .iter()
@@ -542,10 +529,6 @@ fn profiles_under_one_sent_setting_read_one_count_of_sends() {
     }
 }
 
-/// A later document's count takes over the standing count under its
-/// two settings, whichever profile reads that one, and shares its
-/// entries. Where none stands under them it takes a copy of the sends
-/// the standing counts hold, and shares no entry.
 #[test]
 fn a_later_count_shares_the_standing_one_under_its_settings_or_takes_a_copy() {
     let both = r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"score":["least-load"],"pick":"best"},"q":{"score":["least-load"],"pick":"best"}},"bindings":[{"match":{"model":"m"},"profile":"p"},{"match":{"model":"*"},"profile":"q"}]}"#;
@@ -555,7 +538,6 @@ fn a_later_count_shares_the_standing_one_under_its_settings_or_takes_a_copy() {
         id: worker,
         ..Default::default()
     };
-    // A document with the limits its `p` and its `q` set.
     let built = |document: &str, limits: [Option<u32>; 2]| {
         let mut spec = doc(document);
         for (name, limit) in ["p", "q"].into_iter().zip(limits) {
@@ -565,25 +547,13 @@ fn a_later_count_shares_the_standing_one_under_its_settings_or_takes_a_copy() {
         }
         spec.validate().expect("a valid document")
     };
-    // The entries a count holds: the map itself, told by its address.
     let entries = |count: &Arc<DispatchCredit>| count.credits().tally.load_full();
-    // The limits of the standing `p` and `q`, the later document and
-    // its limits, and of each later count, in the order its engine
-    // holds them, the sends it holds and whether it shares a standing
-    // count's entries. The send is in every standing count.
     let (shared, copied) = ((1, true), (1, false));
     for (was, later, limits, want) in [
-        // The same document again.
         ([None, None], both, [None, None], vec![shared]),
-        // `p` read the shared count first and leaves: `q` keeps it.
         ([None, None], q_alone, [None, None], vec![shared]),
-        // Both under a new limit: their one count takes a copy.
         ([None, None], both, [Some(43), Some(43)], vec![copied]),
-        // `p` leaves the shared count for a limit of its own: `q`
-        // keeps the count, and `p` takes a copy of its send.
         ([None, None], both, [Some(43), None], vec![copied, shared]),
-        // `p` takes the limit `q` had and `q` a new one: `p` shares
-        // the count under its limit, and `q` takes a copy.
         (
             [Some(1), Some(9)],
             both,
@@ -611,12 +581,6 @@ fn a_later_count_shares_the_standing_one_under_its_settings_or_takes_a_copy() {
     }
 }
 
-/// A later count holds the sends its own time limit still counts,
-/// whichever standing count let them go. A standing count under a
-/// shorter limit has let go what one under a longer limit still
-/// holds. So where `p` takes the limit `q` had and `q` a longer one,
-/// both later counts hold a send that is inside both limits, though
-/// the count `p` made has let it go.
 #[test]
 fn a_later_count_keeps_the_sends_its_own_limit_still_counts() {
     const SENT: u64 = 91_300;
@@ -630,7 +594,6 @@ fn a_later_count_keeps_the_sends_its_own_limit_still_counts() {
         id: worker,
         ..Default::default()
     };
-    // The document with the limits its `p` and its `q` set.
     let built = |limits: [Option<u32>; 2]| {
         let mut spec = doc(both);
         for (name, limit) in ["p", "q"].into_iter().zip(limits) {
@@ -639,8 +602,6 @@ fn a_later_count_keeps_the_sends_its_own_limit_still_counts() {
         }
         spec.validate().expect("a valid document")
     };
-    // The sends the count under the time limit `limit` holds at `now`,
-    // as a decision under a profile of that limit reads them.
     let read = |engine: &Engine, limit: u32, now_micros: u64| {
         let facts = RequestFacts {
             now_micros,
@@ -651,20 +612,15 @@ fn a_later_count_keeps_the_sends_its_own_limit_still_counts() {
         let count = count.expect("a count under the limit");
         count.read(&facts, &row).requests
     };
-    // `p` counts a send for one millisecond, and `q` for nine.
     let standing = built([Some(1), Some(9)]);
     let lease = crate::tracking::Lease {
         issued_micros: SENT,
         ..Default::default()
     };
     standing.on_dispatched(&lease, &target, crate::tracking::Side::Single, 0);
-    // Two milliseconds on, a decision under each profile reads its
-    // count: the send is past `p`'s limit and inside `q`'s.
     let now = SENT + 2_000;
     assert_eq!(read(&standing, 1, now), 0, "past one millisecond");
     assert_eq!(read(&standing, 9, now), 1, "inside nine");
-    // `p` takes the limit `q` had, and `q` a longer one: the send is
-    // inside both.
     let next = built([Some(9), Some(43)]);
     next.succeed(&standing);
     let held = [9, 43].map(|limit| read(&next, limit, now));

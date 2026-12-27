@@ -1,16 +1,9 @@
-//! The families a document binds ([`PolicySpec::binds`]), held to the
-//! engine's own answer: a request of a family the document binds is one
-//! the engine finds a binding for, and no other.
-
 use super::*;
 use crate::document::{
     spec::{PlanName, PRESETS},
     ConnectionModeSetting,
 };
 
-/// Whether the engine declined the decision for its binding: under its
-/// own name and ahead of either side. A host answers such a request that
-/// no plan is bound for its model.
 fn unbound(decision: &Decision) -> bool {
     let Decision::Shed(shed) = decision else {
         return false;
@@ -19,9 +12,6 @@ fn unbound(decision: &Decision) -> bool {
     said == (ShedReason::PolicyDeclined, "binding", None)
 }
 
-/// Whether the engine of `document` finds a binding for a single
-/// request, for a pair and for an encode request, over one bed. `None`
-/// for a document the check refuses.
 fn engine_binds(document: &PolicySpec) -> Option<[bool; 3]> {
     let engine = document.validate().ok()?;
     let bed = Bed::new();
@@ -40,25 +30,14 @@ fn unlimited() -> RoutingSettings {
     }
 }
 
-/// What the document's own rule says of the same three families.
 fn document_binds(document: &PolicySpec) -> [bool; 3] {
     [PlanName::Single, PlanName::PdPair, PlanName::Epd].map(|family| document.binds(family))
 }
 
-/// The rule the document module reads off a document's bindings is the
-/// engine's, family by family. It is held over a document with no
-/// binding, over three documents of one plan each, and over the document
-/// of every stock policy in each mode,
-/// over each connection mode, of one router and of many. A binding of
-/// three sides binds pairs too, and no single request. A pair's own
-/// document, which a pair mode keeps where its main policy has no
-/// document, binds neither a single request nor an encode request.
 #[test]
 fn a_document_binds_the_families_the_engine_finds_a_binding_for() {
     let preset = |document: Result<PolicySpec, spec::SpecError>| document.expect("the presets");
     let turns = "round_robin";
-    // A document with no binding: its one profile takes every request
-    // under the `single` plan.
     let mut bare = preset(PolicySpec::preset(turns));
     bare.bindings.clear();
     for (document, binds) in [
@@ -124,8 +103,6 @@ fn a_document_binds_the_families_the_engine_finds_a_binding_for() {
     }
     assert_eq!(held, 240, "documents were held to the engine");
 
-    // The pair's own document, where the main policy reads a setting no
-    // document says: of one router, and of many.
     let mut unsaid = PolicySettings::of_label("cache_aware").expect("the policy");
     if let PolicySettings::CacheAware {
         selection_policy, ..
@@ -146,21 +123,13 @@ fn a_document_binds_the_families_the_engine_finds_a_binding_for() {
     }
 }
 
-/// A binding that takes some requests of its models alone, by a fact of
-/// the request, does not end the walk: a request it leaves is the next
-/// binding's. One that lists labels and no fact of a request ends it: its
-/// labels choose no request, so it takes them all. Here a binding of the
-/// single plan stands ahead of a pair's. Narrowed by a tenant, the
-/// document binds pairs. With labels in the tenant's place it binds none,
-/// as with neither, and the engine of a host that holds a binding's labels
-/// declines its pair. The narrowed document is held on its own text: this
-/// build's check refuses a plan of several sides beside a match on a fact
-/// of the request.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_binding_narrowed_by_a_request_fact_does_not_end_the_walk() {
     use crate::stages::registry::StageRegistry;
 
+    // The narrowed document is held on its own text: this build's check refuses a plan of several
+    // sides beside a match on a fact of the request.
     let ahead_of_a_pair = |narrowed: &str, labels: &str| -> PolicySpec {
         let text = format!(
             r#"{{"apiVersion":"smg.policy/v1",
@@ -187,7 +156,6 @@ fn a_binding_narrowed_by_a_request_fact_does_not_end_the_walk() {
     }
 }
 
-/// A pair mode with the hash ring on both sides.
 fn unnamed_hashed() -> ModeSettings {
     ModeSettings::PrefillDecode {
         prefill_policy: Some(PolicySettings::ConsistentHashing),

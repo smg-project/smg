@@ -1,9 +1,3 @@
-//! A plain single request picked before it is made must agree with a decision
-//! without repeating the pick on a miss. See [`by_request`] for request matching
-//! and [`retried`] for picks during a retry's first ask.
-//! For random draws compare sets. The pick uses the thread's stream and a whole
-//! decision uses its own seed, so the order need not match.
-
 use super::*;
 use crate::{
     engine::in_process::{document::SingleFirst, lists::ListCell},
@@ -16,9 +10,7 @@ mod met_demand;
 mod retried;
 mod unmet_demand;
 
-/// The pool word counts standalone picks, including misses. Only whole decisions
-/// record budgets and return filtered targets in list order. `panics` and the
-/// 2 ms delay from `slow` affect only `pick_alone`.
+/// The pool word counts standalone picks, including misses. Only whole decisions record budgets.
 #[derive(Debug)]
 struct ByTurn {
     hears: EventSet,
@@ -38,7 +30,6 @@ impl Picker for ByTurn {
         "by-turn"
     }
 
-    // A picker that places by itself refuses by no report.
     fn refuses_by_reports(&self) -> bool {
         false
     }
@@ -78,7 +69,6 @@ impl Picker for ByTurn {
     }
 }
 
-/// The random preset with [`ByTurn`] and its whole-decision budgets in microseconds.
 fn by_turn(hears: EventSet, panics: bool) -> (&'static InProcess, Budgets) {
     by_turn_at(hears, panics, false)
 }
@@ -121,8 +111,6 @@ fn place_in(list: &[Arc<dyn Worker>], placement: &Placement<'_>) -> usize {
     list.iter().position(taken).expect("a worker of the list")
 }
 
-/// Sampling or lease events can require a decision even for a single pick. In these
-/// cases the key comes first when only the session table needs lease events.
 #[test]
 fn a_document_says_what_a_single_request_is_asked_first() {
     for name in ["round_robin", "random", "passthrough"] {
@@ -166,7 +154,6 @@ fn a_document_says_what_a_single_request_is_asked_first() {
     assert_eq!(first_under(silent), SingleFirst::Place);
 }
 
-/// A canary depends on request facts even when it takes 100% of requests.
 #[test]
 fn a_canarys_binding_has_a_decision_asked_first() {
     let text = r#"{
@@ -226,7 +213,6 @@ fn a_place_asked_ahead_is_the_place_a_decision_answers() {
             let word = &engine.members_of(lent).rotation.0;
             word.store(turn, atomic::Ordering::Relaxed);
             let request = PlaceRequest::of(MODEL, WorkerLists::Single(lent));
-            // On an unready turn, the picker's pass takes the first ready worker on both paths.
             for _ in 0..20 {
                 let placement = if road == 0 {
                     engine.place(&request)
@@ -257,7 +243,6 @@ fn a_place_asked_ahead_is_the_place_a_decision_answers() {
     }
 }
 
-/// With no ready worker, the first decision must shed without repeating the pick.
 #[test]
 fn a_pick_ahead_that_keeps_nobody_is_asked_once() {
     let mut said = Vec::new();
@@ -294,7 +279,6 @@ fn a_pick_ahead_that_keeps_nobody_is_asked_once() {
     assert_eq!(said, vec![shed; 6]);
 }
 
-/// The engine must catch both picker panics and faults on the first fill of the list cell.
 #[test]
 fn a_pick_ahead_that_panics_costs_its_request_alone() {
     let faulted = Some(Unplaced::Refused(DecisionRefused::Faulted));
@@ -323,8 +307,6 @@ fn a_pick_ahead_that_panics_costs_its_request_alone() {
     assert_eq!(engine.faults(), 1);
 }
 
-/// The charge itself has no failing input. Call `charged_ahead` directly to test its
-/// catch during list initialization. Normally the earlier pick fills the cell first.
 #[test]
 fn a_fault_at_a_charged_place_costs_its_request_alone() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
@@ -352,8 +334,6 @@ fn a_fault_at_a_charged_place_costs_its_request_alone() {
     }
 }
 
-/// Even if the pick uses up the budget, the first decision still gets it in full.
-/// Later asks count elapsed time from before the pick.
 #[test]
 fn a_budget_is_counted_from_ahead_of_the_pick() {
     let shed = |reason, emptied_by| Unplaced::Shed {
@@ -406,7 +386,6 @@ fn a_budget_is_counted_from_ahead_of_the_pick() {
     assert_eq!(*budgets.lock(), [1_000], "no decision for a spent budget");
 }
 
-/// Even with `SingleFirst::Place`, a ruled first attempt goes straight to the decision path.
 #[test]
 fn a_request_that_states_a_rule_is_asked_a_decision() {
     for name in ["round_robin", "random", "passthrough"] {

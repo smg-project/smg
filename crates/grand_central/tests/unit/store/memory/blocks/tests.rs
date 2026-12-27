@@ -1,3 +1,5 @@
+//! On one core, the concurrency tests may miss the overlap between reads, claims and rises.
+
 use std::{
     collections::BTreeSet,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
@@ -9,13 +11,10 @@ use super::{Blocks, Minted, BLOCK, BLOCKS, BLOCK_BITS, KEPT, MARK};
 use crate::tracking::lease::LeaseId;
 
 impl Blocks {
-    /// The terms whose tables are kept, the newest first.
     pub(in crate::store::memory) fn kept_terms(&self) -> Vec<u64> {
         self.kept.load().iter().map(|table| table.term).collect()
     }
 
-    /// Leave `left` ids without minting nearly 2^32. Assign blocks through the next id to `file`
-    /// and return the remainder of that block. If spent, all blocks are claimed and none remain.
     pub(in crate::store::memory) fn spend(&self, term: u64, left: u32, file: u8) -> Minted {
         let next = u64::from(u32::MAX - left) + 1;
         let block = next >> BLOCK_BITS;
@@ -39,7 +38,6 @@ fn id(term: u64, counter: u32) -> LeaseId {
     LeaseId(term << u32::BITS | u64::from(counter))
 }
 
-/// A file claims a block when it mints the first id in it.
 #[test]
 fn one_file_mints_the_counter_from_1_on_across_its_blocks() {
     let blocks = Blocks::default();
@@ -52,7 +50,6 @@ fn one_file_mints_the_counter_from_1_on_across_its_blocks() {
     assert_eq!(Minted::default().mint(&blocks, 0, 1), Some(2 * BLOCK));
 }
 
-/// Skipping zero shortens the first block by one id.
 #[test]
 fn one_file_mints_its_first_block_to_its_end() {
     let blocks = Blocks::default();
@@ -67,7 +64,6 @@ fn one_file_mints_its_first_block_to_its_end() {
     assert_eq!(Minted::default().mint(&blocks, 0, 1), Some(2 * BLOCK));
 }
 
-/// A file that spends its block takes the next free block regardless of intervening owners.
 #[test]
 fn an_id_names_the_file_that_minted_it() {
     let blocks = Blocks::default();
@@ -90,7 +86,6 @@ fn an_id_names_the_file_that_minted_it() {
     assert_eq!(blocks.file_of(id(0, counter), files.len()), 1);
 }
 
-/// Minting can cross the three-quarter mark. Exhaustion stops every file in that term.
 #[test]
 fn the_claim_past_the_last_block_fails_as_a_spent_term() {
     let blocks = Blocks::default();
@@ -112,7 +107,6 @@ fn the_claim_past_the_last_block_fails_as_a_spent_term() {
     );
 }
 
-/// Even at the host's file limit, the first blocks use just 1/16 of the counter.
 #[test]
 fn the_first_ids_of_the_most_files_leave_the_term_its_span() {
     let blocks = Blocks::default();
@@ -129,7 +123,6 @@ fn the_first_ids_of_the_most_files_leave_the_term_its_span() {
     }
 }
 
-/// Unused ids and file assignments from the old term must not carry into the new one.
 #[test]
 fn a_rise_starts_the_blocks_again_and_drops_a_table_no_lease_holds() {
     let blocks = Blocks::default();
@@ -149,8 +142,6 @@ fn a_rise_starts_the_blocks_again_and_drops_a_table_no_lease_holds() {
     assert!(blocks.kept.load().is_empty());
 }
 
-/// While the lease stays on file, `Completed` must reach its minting file across rises on the
-/// same replica. Keep at most one table per term with leases on file.
 #[test]
 fn a_rise_keeps_the_table_of_a_term_that_holds_a_lease() {
     let blocks = Blocks::default();
@@ -158,7 +149,6 @@ fn a_rise_keeps_the_table_of_a_term_that_holds_a_lease() {
         let counter = Minted::default().mint(&blocks, term, file);
         id(term, counter.expect("the term's first block"))
     };
-    // By their blocks alone both ids would name the first file.
     let lease = first(0, 2);
     blocks.rise(1, [lease].into_iter());
     assert_eq!(blocks.file_of(lease, 3), 2, "kept at the rise past it");
@@ -174,7 +164,6 @@ fn a_rise_keeps_the_table_of_a_term_that_holds_a_lease() {
     assert_eq!(blocks.file_of(id(1, 2 * BLOCK), 3), 2);
 }
 
-/// Restoring a lease later cannot revive the table. Its frames must follow the fallback file.
 #[test]
 fn a_kept_table_goes_at_the_first_rise_behind_its_last_lease() {
     let blocks = Blocks::default();
@@ -189,7 +178,6 @@ fn a_kept_table_goes_at_the_first_rise_behind_its_last_lease() {
     assert!(blocks.kept.load().is_empty());
 }
 
-/// Without a leading or kept table, use block number modulo file count, even for gateway ids.
 #[test]
 fn an_id_of_another_term_names_its_file_by_its_block() {
     let blocks = Blocks::default();
@@ -211,8 +199,6 @@ fn an_id_of_another_term_names_its_file_by_its_block() {
     }
 }
 
-/// With multiple files, unclaimed blocks of the leading term and terms that can still lead
-/// are unsettled until the store exceeds 31 term bits. Gateway ids are always settled.
 #[test]
 fn an_ids_file_is_settled_from_a_claimed_block_or_under_a_term_that_led() {
     let blocks = Blocks::default();
@@ -234,14 +220,11 @@ fn an_ids_file_is_settled_from_a_claimed_block_or_under_a_term_that_led() {
     blocks.rise(10, std::iter::empty());
     assert_eq!(blocks.settled(id(9, 5 * BLOCK + 17), 4), Some(1));
     assert_eq!(blocks.settled(id(10, 1), 4), None);
-    // Keeping a table claims no block in the next term.
     blocks.rise(11, [id(10, 1)].into_iter());
     assert_eq!(blocks.kept_terms(), [10]);
     assert_eq!(blocks.settled(id(11, 1), 4), None);
 }
 
-/// Restore claims through the block only for an id of the leading term with a counter below
-/// the mark, while the store's term fits in 31 bits. New blocks use block number modulo file count.
 #[test]
 fn a_restore_claims_the_blocks_up_to_an_id_of_the_leading_term() {
     let blocks = Blocks::default();
@@ -262,7 +245,6 @@ fn a_restore_claims_the_blocks_up_to_an_id_of_the_leading_term() {
     );
     assert_eq!(Minted::default().mint(&blocks, 1, 3), Some(6 * BLOCK));
     assert_eq!(file.mint(&blocks, 1, 2), Some(2));
-    // An existing claim keeps its file without advancing the count.
     assert_eq!(blocks.claim_to(1, id(1, 6 * BLOCK + 9), 4), Some(3));
     assert_eq!(blocks.claim_to(1, id(1, 3), 4), Some(2));
     assert_eq!(Minted::default().mint(&blocks, 1, 0), Some(7 * BLOCK));
@@ -299,7 +281,6 @@ fn a_block_past_the_first_256_names_its_file_as_any_block_does() {
     assert_eq!(blocks.file_of(lease, 3), 1, "its number, 301, among 3");
 }
 
-/// Claims must serialize. Bound waits and claim counts to catch a missing or endless claimant.
 #[test]
 fn two_files_that_claim_at_once_take_each_block_once() {
     const TERMS: u64 = 200;
@@ -320,7 +301,6 @@ fn two_files_that_claim_at_once_take_each_block_once() {
                     }
                     let claims = std::iter::from_fn(|| blocks.claim(under, file));
                     let claims = claims.take(2 * BLOCKS as usize);
-                    // The claims of this file, and its end of the term.
                     let claimed = (claims.count() as u64) << u32::BITS | 1;
                     taken.fetch_add(claimed, Ordering::AcqRel);
                 }
@@ -346,8 +326,6 @@ fn two_files_that_claim_at_once_take_each_block_once() {
     );
 }
 
-/// Every published id stays on file across rises. A cleared byte would send it to file 0.
-/// On one core, these concurrency tests may miss the overlap between reads, claims and rises.
 #[test]
 fn a_read_beside_a_rise_is_of_one_standing() {
     /// Stop the reader even if the rising thread unwinds.
@@ -425,8 +403,6 @@ fn a_block_under_claim_is_not_settled_before_its_byte_is_written() {
     assert_eq!(wrong, 0, "a block read as settled under a cleared byte");
 }
 
-/// Once the store's term exceeds 31 bits, minting stops and the last leading table stays fixed.
-/// Gateway ids have the high bit set and use their block number throughout.
 #[test]
 fn a_term_past_31_bits_leads_no_table() {
     for past in [1 << 31, 1 << 31 | 5] {
@@ -444,7 +420,6 @@ fn a_term_past_31_bits_leads_no_table() {
         assert_eq!((blocks.claim(past, 0), blocks.claim(4, 0)), (None, None));
         let named = (blocks.settled(own, 3), blocks.settled(held, 3));
         assert_eq!(named, (Some(1), Some(2)));
-        // The unclaimed block reads a cleared byte. The other term uses block number modulo 3.
         assert_eq!(settled(), [Some(0), Some(2)]);
         assert!(blocks.kept_terms().is_empty());
         blocks.rise(past + 1, [own, held].into_iter());
@@ -453,7 +428,6 @@ fn a_term_past_31_bits_leads_no_table() {
     }
 }
 
-/// Claims and rises must serialize or a stale claim could write the old term back.
 #[test]
 fn a_claim_beside_a_rise_leaves_the_risen_term() {
     const TERMS: u64 = 500;

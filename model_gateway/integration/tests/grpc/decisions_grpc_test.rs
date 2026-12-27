@@ -1,4 +1,3 @@
-//! OpenAI Decisions through the production HTTP app and a real SGLang gRPC connection.
 #![expect(clippy::unwrap_used, reason = "test failures should panic")]
 
 use std::sync::{Arc, Mutex};
@@ -50,9 +49,6 @@ const LABELS: [(&str, u32); 6] = [
     ("1", 6),
 ];
 
-/// A deterministic tokenizer: answer labels each occupy one token, with all
-/// other characters encoded separately. This exercises the real preparation
-/// stage's rendering and checks at the answer position without a model download.
 struct DecisionTokenizer(MockTokenizer);
 
 impl Encoder for DecisionTokenizer {
@@ -160,7 +156,6 @@ impl SglangScheduler for ScoringWorker {
     type GetTokenizerStream = RpcStream<common_proto::GetTokenizerChunk>;
     type SubscribeKvEventsStream = RpcStream<common_proto::KvEventBatch>;
 
-    /// Serve deterministic fake scheduler output for routing decision tests.
     async fn generate(
         &self,
         request: GrpcRequest<sg::GenerateRequest>,
@@ -403,8 +398,6 @@ async fn fixture_options(
     }
 }
 
-/// The gateway side of a fixture: the production app over one gRPC worker
-/// registered at `address`, with the tokenizer of this file for its model.
 async fn gateway_over(
     address: std::net::SocketAddr,
     runtime: RuntimeType,
@@ -725,8 +718,6 @@ async fn mixed_model_pool_routes_only_to_supported_sglang_workers() {
         .worker_registry
         .register(unsupported.registered_worker.clone())
         .unwrap();
-    // Round-robin must complete a full rotation of the eligible set. If the
-    // unsupported worker enters it, one of these requests reaches that worker.
     for _ in 0..4 {
         let (status, result) = call(&supported, predicate_request()).await;
         assert_eq!(status, StatusCode::OK, "{result}");
@@ -854,11 +845,6 @@ async fn rate_limit_accounts_for_all_question_prompts_without_output_tokens() {
     assert_eq!(fixture.worker.requests.lock().unwrap().len(), 1);
 }
 
-/// A predicate over the mock worker of the repository on the SGLang wire, the
-/// one wire a decision is scored on: the worker is scripted with the scores of
-/// the two labels and one output token, which the zero token limit of a
-/// scoring request cuts; the answer reads the share of the first score in the
-/// two as its probability, and the script of the worker reads one hit.
 #[tokio::test]
 async fn a_predicate_reads_the_scores_scripted_on_the_mock_worker() {
     let port = super::mock_worker_on(mock_worker::config::SchedulerWire::Sglang, MODEL).await;

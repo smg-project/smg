@@ -1,31 +1,6 @@
-//! Bounded storage wrappers: every call to a remote history store ends within
-//! the backend's `op_timeout_secs`.
-//!
-//! The connection pool and the client library bound their own steps (waiting
-//! for a pooled connection, connecting, a response), but nothing bounded a
-//! call as a whole on Postgres, on Redis the client library's own response
-//! timeout was the only bound, and on Oracle the driver's blocking call had
-//! none. A store that accepts bytes and does not answer (a frozen or
-//! partitioned server, a stalled proxy, a half-open connection) held every
-//! request that touched it for as long as the client waited.
-//!
-//! These wrappers put one bound around each call of the three storage traits.
-//! A call that exceeds it is answered as the error type's `Timeout`, with one
-//! WARN naming the backend, the operation and the bound, and its future is
-//! dropped. On the async drivers (Postgres, Redis) that ends the call: the
-//! pooled connection goes back to the pool and a reply that arrives later is
-//! discarded by the client library. On a driver that runs each call on a
-//! blocking thread (Oracle) the bound ends the wait, not the statement: it
-//! runs on, is applied if it completes (the pooled connections autocommit),
-//! and its connection returns to the pool when the driver returns (each of
-//! its round trips ends within the driver's own call timeout of twice the
-//! bound; a statement with several round trips takes longer in total); so
-//! a write answered as a timeout may have been applied. Like the hooked
-//! wrappers, they forward every
-//! method of a trait: a method added to a storage trait is forwarded here too.
-//! The exceptions are `get_response_chain` and `get_response_chain_for`, left
-//! to the trait's default so that a chain walk is bounded per record: a long
-//! `previous_response_id` chain over a slow store is not refused as a whole.
+//! Each remote history store call is answered within the backend's `op_timeout_secs` (a chain walk
+//! per record). On Oracle the bound ends the wait, not the statement, so a write answered as a
+//! timeout may have been applied.
 
 use std::{future::Future, sync::Arc, time::Duration};
 
@@ -42,8 +17,6 @@ use crate::core::{
     ResponseStorageError, StoredResponse,
 };
 
-/// The bound of one store call, with the backend's name for the error message
-/// and the log line.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CallBound {
     backend: &'static str,
@@ -55,7 +28,6 @@ impl CallBound {
         Self { backend, timeout }
     }
 
-    /// Runs one store call under the bound.
     async fn run<T, E, F>(
         &self,
         operation: &'static str,
@@ -81,10 +53,6 @@ impl CallBound {
         }
     }
 }
-
-// ────────────────────────────────────────────────────────────────────────────
-// Responses
-// ────────────────────────────────────────────────────────────────────────────
 
 pub(crate) struct BoundedResponseStorage {
     inner: Arc<dyn ResponseStorage>,
@@ -132,9 +100,8 @@ impl ResponseStorage for BoundedResponseStorage {
             .await
     }
 
-    // `get_response_chain` and `get_response_chain_for` stay the trait's
-    // default: each record of a walk is one bounded `get_response` (see the
-    // module doc).
+    // `get_response_chain` and `get_response_chain_for` stay the trait's default so each record of
+    // a walk is one bounded `get_response`.
 
     async fn find_response_by_output_item(
         &self,
@@ -232,10 +199,6 @@ impl ResponseStorage for BoundedResponseStorage {
     }
 }
 
-// ────────────────────────────────────────────────────────────────────────────
-// Conversations
-// ────────────────────────────────────────────────────────────────────────────
-
 pub(crate) struct BoundedConversationStorage {
     inner: Arc<dyn ConversationStorage>,
     bound: CallBound,
@@ -300,10 +263,6 @@ impl ConversationStorage for BoundedConversationStorage {
     }
 }
 
-// ────────────────────────────────────────────────────────────────────────────
-// Conversation items
-// ────────────────────────────────────────────────────────────────────────────
-
 pub(crate) struct BoundedConversationItemStorage {
     inner: Arc<dyn ConversationItemStorage>,
     bound: CallBound,
@@ -345,8 +304,7 @@ impl ConversationItemStorage for BoundedConversationItemStorage {
             .await
     }
 
-    /// Forwarded as one bounded call: a backend may link the batch in one
-    /// round trip.
+    /// Forwarded so a backend's one-round-trip override runs instead of the per-item default.
     async fn link_items(
         &self,
         conversation_id: &ConversationId,

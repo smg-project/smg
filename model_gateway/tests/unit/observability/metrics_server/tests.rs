@@ -26,8 +26,6 @@ use crate::{
     server::http_client,
 };
 
-/// Scrape one endpoint with its own recorder before each step and once after the last step.
-/// Every scrape must succeed.
 async fn scraped_around(
     engine: Option<&'static InProcess>,
     steps: &mut [&mut dyn FnMut()],
@@ -57,8 +55,6 @@ async fn scraped(engine: Option<&'static InProcess>) -> String {
     scraped_around(engine, &mut []).await.remove(0)
 }
 
-/// Each shadow kind starts at zero for a binding with a shadow. The family is absent
-/// if the gateway has no engine or the spec names no shadow.
 #[tokio::test]
 async fn a_scrape_publishes_the_shadow_counts_of_the_engine_it_was_started_with() {
     let engine = |spec| -> &'static InProcess { Box::leak(Box::new(InProcess::new(spec))) };
@@ -76,7 +72,6 @@ async fn a_scrape_publishes_the_shadow_counts_of_the_engine_it_was_started_with(
     }
 }
 
-/// Faults count panics caught by the engine. Each kind starts at zero.
 #[tokio::test]
 async fn a_scrape_publishes_the_fault_counts_of_the_engine_it_was_started_with() {
     let preset = PolicySpec::preset("round_robin").expect("a stock preset");
@@ -89,8 +84,6 @@ async fn a_scrape_publishes_the_fault_counts_of_the_engine_it_was_started_with()
     assert!(!classic.contains("smg_policy_faults_total"), "{classic}");
 }
 
-/// The startup spec counts as applied. An omitted generation reads as zero.
-/// Rejecting a spec increments only the rejection count.
 #[tokio::test]
 async fn a_scrape_shows_the_spec_of_the_engine_it_was_started_with() {
     let numbered = |number: u64| {
@@ -139,7 +132,6 @@ async fn a_scrape_shows_the_spec_of_the_engine_it_was_started_with() {
     assert!(!classic.contains("smg_policy_spec_"), "{classic}");
 }
 
-/// `smg_policy_hosts` reads 0 until a count, then the last; none with no engine.
 #[tokio::test]
 async fn a_scrape_shows_the_count_of_gateways_stated_to_the_engine() {
     let preset = PolicySpec::preset("round_robin").expect("a stock preset");
@@ -162,8 +154,6 @@ async fn a_scrape_shows_the_count_of_gateways_stated_to_the_engine() {
     assert!(!classic.contains("smg_policy_hosts"), "{classic}");
 }
 
-/// Each scrape with an engine sets the classic manual cache gauge to the session count.
-/// Without an engine the scrape leaves it alone. Here no classic manual policy writes it either.
 #[tokio::test]
 async fn a_scrape_shows_the_size_of_the_session_table_of_the_engine_it_was_started_with() {
     let settings = PolicyConfig::Manual {
@@ -395,7 +385,6 @@ async fn busy_port_returns_error_instead_of_panicking() {
     assert!(err.contains("failed to bind metrics server"), "got: {err}");
 }
 
-/// Silent connections get the same header read timeout on metrics, probe and data listeners.
 #[tokio::test]
 async fn side_listeners_end_a_connection_that_sends_no_request() {
     use tokio::io::AsyncReadExt;

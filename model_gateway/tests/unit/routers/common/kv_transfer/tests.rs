@@ -3,9 +3,6 @@ use smg_worker::identity::basic::{BasicWorker, WorkerType};
 use super::*;
 use crate::routers::grpc::backend_client::BasicWorkerBuilder;
 
-/// The decode side's bootstrap URL must parse for every spelling the
-/// bootstrap host arrives in: bracketed from a worker URL, bare from a
-/// label or a configured value, IPv4, or a hostname.
 #[test]
 fn mooncake_decode_params_bracket_an_ipv6_bootstrap_host() {
     for (host, expected) in [
@@ -157,8 +154,7 @@ fn moriio_endpoint_rejects_missing_mode_dp_and_bad_numbers() {
         .label("moriio_mode", "read")
         .build();
     assert!(moriio_endpoint(&nixl).is_err());
-    // One worker per rank would let the two sides of a request pick
-    // different ranks.
+    // One worker per rank would let the two sides of a request pick different ranks.
     let per_rank = BasicWorkerBuilder::new("http://decode:8200")
         .worker_type(WorkerType::Decode)
         .kv_connector(MORIIO_CONNECTOR)
@@ -254,14 +250,11 @@ fn moriio_write_target_must_be_another_engine_the_prefill_can_reach() {
             endpoint("127.0.0.1", 6301, 62005),
             true,
         ),
-        // A sequential decode side reaches the prefill at the side channel
-        // the prefill reports in its handoff ...
         (
             &endpoint("127.0.0.1", 6301, 61005),
             endpoint("10.0.0.2", 6301, 61005),
             false,
         ),
-        // ... a concurrent one at the side channel named here.
         (
             &endpoint("127.0.0.1", 6301, 61005),
             MoriIoEndpoint {
@@ -388,7 +381,7 @@ fn moriio_handoff_must_name_the_side_channel_the_decode_was_told() {
 
 #[test]
 fn moriio_handoff_must_carry_the_minted_id_and_the_prefill_peer() {
-    // Shape returned by a vLLM 0.30.1rc1 MoRIIOConnector producer.
+    // The handoff a vLLM 0.30.1rc1 MoRIIOConnector producer returns.
     let valid = serde_json::json!({
         "do_remote_prefill": true, "do_remote_decode": false,
         "remote_block_ids": [[484, 485]], "remote_engine_id": "10.24.112.125:6301",
@@ -498,7 +491,6 @@ fn moriio_handoff_fields_must_have_the_shape_the_decode_engine_parses() {
         ("remote_dp_size", serde_json::json!("abc")),
         ("remote_dp_size_local", serde_json::json!(-1)),
         ("remote_dp_rank", serde_json::json!([0])),
-        // A string rank never equals the decode engine's own rank.
         ("remote_dp_rank", serde_json::json!("0")),
         ("remote_dp_size", serde_json::json!("1")),
         ("tp_size", serde_json::json!("two")),
@@ -507,10 +499,6 @@ fn moriio_handoff_fields_must_have_the_shape_the_decode_engine_parses() {
     ] {
         assert!(check(key, &value).is_err(), "{key}={value} must be refused");
     }
-    // Also valid: a group without blocks next to one with blocks, numeric
-    // ports, and any host the decode engine may dial. The host is not
-    // compared with the labels: it can be a name, or an address on
-    // another interface.
     for (key, value) in [
         ("remote_block_ids", serde_json::json!([[484], []])),
         ("remote_handshake_port", serde_json::json!(6301)),
@@ -526,8 +514,6 @@ fn moriio_handoff_fields_must_have_the_shape_the_decode_engine_parses() {
     }
 }
 
-/// A store connector takes the store mode whatever bootstrap metadata the
-/// side carries: nothing is minted from it.
 #[test]
 fn kv_connector_mode_store_connectors_take_the_store_mode() {
     for connector in [
@@ -550,9 +536,6 @@ fn kv_connector_mode_store_connectors_take_the_store_mode() {
     assert_eq!(KvConnectorMode::Store.metrics_label(), "store");
 }
 
-/// Unknown connectors, and the connectors whose blocks stay in the engine
-/// or whose disaggregated mode the request would have to address, keep
-/// the passthrough handling.
 #[test]
 fn kv_connector_mode_unknown_or_missing_is_passthrough() {
     for connector in [

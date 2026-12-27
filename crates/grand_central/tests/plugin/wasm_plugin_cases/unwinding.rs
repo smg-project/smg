@@ -1,5 +1,3 @@
-//! Scope cleanup across panics in a decision, a pair, or the plugin itself.
-
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering},
     Arc,
@@ -51,8 +49,6 @@ impl smg_grand_central::engine::DecisionScope for PanicsAtItsOpen {
     fn close(&self) {}
 }
 
-/// The engine closes the scopes opened before a panicking open. Left open, the decision would pass
-/// its number and budget to the next one, and the plugin that failed it would be bypassed there.
 #[test]
 fn a_scope_that_panics_at_its_open_leaves_the_threads_next_decision_its_own() {
     let runtime = runtime();
@@ -62,8 +58,6 @@ fn a_scope_that_panics_at_its_open_leaves_the_threads_next_decision_its_own() {
         guest::record_guest(),
         mode::LEAST_IN_FLIGHT,
     );
-    // The plugin's scope opens first, then the one that panics: the plugin's open is what a leak
-    // would keep.
     let mut profile = plugin_profile(&plugin, None, None, None);
     profile
         .filters
@@ -73,7 +67,6 @@ fn a_scope_that_panics_at_its_open_leaves_the_threads_next_decision_its_own() {
     let mut pool_facts = PoolFacts::default();
     pool_facts.pool_size = 3;
     pool_facts.generation = 1;
-    // A budget gone on arrival: the plugin fails this decision at its open.
     let mut gone = facts(1);
     gone.budget_micros = 0;
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -117,7 +110,6 @@ impl ScopeCounts {
     }
 }
 
-/// Closing before a successful open panics because no state was stored.
 #[derive(Debug)]
 struct StoresAtItsOpen {
     counts: Arc<ScopeCounts>,
@@ -170,8 +162,6 @@ impl smg_grand_central::engine::DecisionScope for StoresAtItsOpen {
     }
 }
 
-/// A scope is closed only if its open returned: not the one that panicked, nor any after it.
-/// Closing the panicked one would find nothing stored and panic inside the unwinding.
 #[test]
 fn a_scope_is_closed_only_after_its_open_returned() {
     let (before, opened_before) = StoresAtItsOpen::stage(false);
@@ -247,7 +237,6 @@ impl smg_grand_central::engine::DecisionScope for PanicsAtItsClose {
     }
 }
 
-/// A second panic escaping a close during unwind would abort the process.
 #[test]
 fn a_close_that_panics_inside_an_opens_unwinding_stops_at_the_engine() {
     let close_counts = Arc::new(ScopeCounts::default());
@@ -320,7 +309,6 @@ fn close_panics_once() -> (Box<PanicsAtItsClose>, Arc<ScopeCounts>) {
     (stage, counts)
 }
 
-/// Distinct payloads show which close panic the engine resumed.
 #[derive(Debug)]
 struct ClosePanicsWith(u32, AtomicBool);
 
@@ -383,8 +371,6 @@ fn decide_caught(engine: &Engine) -> Box<dyn std::any::Any + Send> {
     .expect_err("the decision panicked")
 }
 
-/// On a decision's own way out the first close panic is resumed, but only after the remaining
-/// closes run.
 #[test]
 fn a_close_that_panics_alone_keeps_no_scope_after_it_open() {
     let first = Box::new(ClosePanicsWith(1, AtomicBool::new(true)));
@@ -402,7 +388,6 @@ fn a_close_that_panics_alone_keeps_no_scope_after_it_open() {
         (1, 1),
         "the scope after the first panic is closed"
     );
-    // A clean next decision proves the third scope's one-shot close ran in the first one.
     let next = decide(&engine, &pool(3), 2);
     assert!(!pick_ids(&next).is_empty(), "the next decision picks");
     assert_eq!(closed_after_it.read(), (2, 2));
@@ -441,7 +426,6 @@ fn pair_decide_caught(engine: &Engine) -> Box<dyn std::any::Any + Send> {
         .expect_err("the pair decision panicked")
 }
 
-/// Prefill opens first, so its decision guard owns cleanup if decode's open panics.
 #[test]
 fn a_pairs_prefill_close_that_panics_while_its_decode_side_opens_stops_at_the_engine() {
     let (close_panics, close_counts) = close_panics_once();
@@ -482,7 +466,6 @@ fn a_pairs_prefill_close_that_panics_while_its_decode_side_opens_stops_at_the_en
     assert_eq!(panicked.read(), (2, 1));
 }
 
-/// The decode opening guard closes its opened scope before the decision guard closes prefill.
 #[test]
 fn a_pairs_prefill_close_that_panics_after_a_decode_scope_opened_stops_at_the_engine() {
     let (close_panics, close_counts) = close_panics_once();
@@ -530,8 +513,6 @@ fn a_pairs_prefill_close_that_panics_after_a_decode_scope_opened_stops_at_the_en
     assert_eq!(panicked.read(), (2, 1));
 }
 
-/// The decode opening guard catches the decode close panic. The decision guard still closes the
-/// prefill side.
 #[test]
 fn a_pairs_decode_close_that_panics_inside_its_own_opens_unwinding_stops_at_the_engine() {
     let (prefill, prefill_counts) = StoresAtItsOpen::stage(false);
@@ -568,7 +549,6 @@ fn a_pairs_decode_close_that_panics_inside_its_own_opens_unwinding_stops_at_the_
     assert_eq!(panicked.read(), (2, 1));
 }
 
-/// Decode closes first, so its panic takes precedence over a prefill close panic.
 #[test]
 fn a_pairs_prefill_close_that_panics_while_its_decode_sides_close_unwinds_stops_at_the_engine() {
     let (prefill_panics, prefill_counts) = close_panics_once();
@@ -610,7 +590,6 @@ fn a_pairs_prefill_close_that_panics_while_its_decode_sides_close_unwinds_stops_
     assert_eq!(closed_after_prefill.read(), (2, 2));
 }
 
-/// A panic payload whose drop panics with another: `n` more `DropPanics`, then a `&str`.
 struct DropPanics(u8);
 
 impl Drop for DropPanics {
@@ -649,9 +628,6 @@ impl smg_grand_central::engine::DecisionScope for ClosePanicsWithADrop {
     }
 }
 
-/// A suppressed payload's drop panics, and so does the drop of the payload that panic carries.
-/// Neither may escape: inside an unwinding it would abort, and on a decision's own way out it
-/// would replace the first panic and leave the scopes after it open.
 #[test]
 fn a_caught_payload_whose_drop_panics_stops_at_the_engine() {
     let with_a_drop = Box::new(ClosePanicsWithADrop(AtomicBool::new(true)));
@@ -732,7 +708,6 @@ impl smg_grand_central::engine::DecisionScope for ClosePanicsWithACount {
     }
 }
 
-/// Forgetting a suppressed close payload would leak one allocation per recurring fault.
 #[test]
 fn a_caught_payload_the_engine_does_not_resume_is_freed() {
     let (with_a_count, drops) = ClosePanicsWithACount::stage();
@@ -775,9 +750,6 @@ fn a_caught_payload_the_engine_does_not_resume_is_freed() {
     );
 }
 
-/// The engine closes no scope whose open did not return, so a plugin's open that stops half-way
-/// undoes its phase mark and its count of the decision itself. Left half-open, the phase would
-/// read as open to the next decision, and that one would ask the plugin nothing.
 #[test]
 fn a_plugins_open_that_stops_half_way_undoes_itself() {
     let clock_panics = Arc::new(AtomicBool::new(false));
@@ -861,9 +833,6 @@ impl smg_grand_central::engine::Picker for TellsThePick {
     }
 }
 
-/// A close gives up its phases and its count of the decision before any guest destructor runs, and
-/// a walk that does not return forgets the slot it marked for rebuild. Any of the three left
-/// undone would make a later decision ask the plugin nothing.
 #[test]
 fn a_plugins_close_that_stops_half_way_leaves_its_scope_closed() {
     const LATER: u64 = 8;
@@ -922,8 +891,6 @@ fn a_plugins_close_that_stops_half_way_leaves_its_scope_closed() {
             "the plugin's close panicked at the clock: {:?}",
             plugin.stats()
         );
-        // A leaked phase makes the next decision ask nothing. A leaked count merges the later
-        // decisions into one: the first fails in its destructor, so the second asks nothing.
         let mut silent = None;
         let mut before_it = std::time::Duration::ZERO;
         for later in 0..LATER {
@@ -940,10 +907,6 @@ fn a_plugins_close_that_stops_half_way_leaves_its_scope_closed() {
         let Some((later, off_the_cpu)) = silent else {
             break;
         };
-        // A decision's `init` runs under the init frame on the wall clock when the close before
-        // it could not rebuild. A try where a decision asked nothing, with its thread or the
-        // previous decision's off the CPU half that frame, is made again, up to `TRIES`: the
-        // last try fails on it.
         assert!(
             off_the_cpu >= INIT_FRAME / 2 && made < TRIES,
             "every later decision asks the plugin as a decision of its own: decision {later} after the stop asked nothing (try {made}, a thread off the CPU {off_the_cpu:?}): {:?}",
@@ -958,15 +921,11 @@ fn a_plugins_close_that_stops_half_way_leaves_its_scope_closed() {
     }
 }
 
-/// Undo reuses the close path. A panic there must not escape: the open's panic is the one the host
-/// sees, and a second panic inside that unwinding would abort the process.
 #[test]
 fn an_undo_that_panics_inside_its_opens_unwinding_stops_at_the_plugin() {
     tried(an_undo_that_panics_inside_its_opens_unwinding_stops_at_the_plugin_in_a_try);
 }
 
-/// A stopped undo leaves the slot empty, so the next decision's `init` runs under the init frame
-/// on the wall clock, and a hold of the runner can end it.
 fn an_undo_that_panics_inside_its_opens_unwinding_stops_at_the_plugin_in_a_try(made: u32) -> bool {
     const CASE: &str = "an undo that panics inside its open's unwinding";
     let clock_panics = Arc::new(AtomicBool::new(true));
@@ -1010,7 +969,6 @@ fn an_undo_that_panics_inside_its_opens_unwinding_stops_at_the_plugin_in_a_try(m
         "the open's panic is the one the host sees"
     );
     assert_eq!(plugin.stats().traps, 1, "the constructor trapped once");
-    // Disable the clock fault so the next trap proves the plugin was asked.
     clock_panics.store(false, Ordering::Relaxed);
     let (wall, cpu) = (std::time::Instant::now(), bound_clock());
     let next = decide(&engine, &candidates, 2);

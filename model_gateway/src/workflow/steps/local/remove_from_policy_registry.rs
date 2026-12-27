@@ -19,8 +19,7 @@ use crate::{
     workflow::data::{require_app_context, WorkerRemovalWorkflowData},
 };
 
-/// Bound CPU-heavy radix-tree purges during a fleet-wide scale-down. The
-/// worker has already left the routing registry before any task waits here.
+/// The worker has already left the routing registry before any task waits here.
 const MAX_CONCURRENT_CACHE_REMOVALS: usize = 4;
 static CACHE_REMOVAL_PERMITS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_CACHE_REMOVALS);
 
@@ -51,7 +50,6 @@ impl RemoveFromPolicyRegistryStep {
         }
     }
 
-    /// A new registration at the dial URL keeps the existing pool during cleanup.
     /// The exact lookup misses ranks registered under `url@rank`.
     pub(crate) fn forget_encode_pool_if_unserved(registry: &WorkerRegistry, url: &str) {
         if registry.get_by_url(url).is_none() {
@@ -100,7 +98,6 @@ impl RemoveFromPolicyRegistryStep {
             workers_to_remove.len()
         );
 
-        // The monitor limits concurrent KV index purges.
         join_all(
             workers_to_remove
                 .iter()
@@ -109,7 +106,6 @@ impl RemoveFromPolicyRegistryStep {
         .await;
 
         for worker in workers_to_remove {
-            // Per-URL state such as dispatch tallies would leak as workers come and go.
             app_context
                 .policy_registry
                 .remove_worker_from_policies(worker.url());
@@ -117,9 +113,8 @@ impl RemoveFromPolicyRegistryStep {
             Self::forget_encode_pool_if_unserved(&app_context.worker_registry, worker.base_url());
         }
 
-        // A same-URL replacement during drain may serve different models. Cache trees and
-        // policies need the registered and current models of both the worker found and the
-        // one removed. Either may be the last local worker serving a secondary model.
+        // A same-URL replacement during drain may serve different models, so clean up the models of
+        // both the worker found and the one removed.
         let mut cache_removals: HashMap<String, HashSet<String>> = HashMap::new();
         for worker in workers_to_remove.iter().chain(removed_workers) {
             for model_id in WorkerRegistry::policy_model_ids(worker) {
@@ -131,8 +126,6 @@ impl RemoveFromPolicyRegistryStep {
         }
         Self::remove_cache_state(Arc::clone(&app_context.policy_registry), cache_removals).await;
 
-        // Registration counts can drift on re-registration or mesh removal. Only workers
-        // owned by this node keep a model's policy alive.
         let models: HashSet<String> = workers_to_remove
             .iter()
             .chain(removed_workers)

@@ -16,7 +16,6 @@ fn byte_fallback_tokenizer() -> Arc<dyn Tokenizer> {
     Arc::new(llm_tokenizer::HuggingFaceTokenizer::from_file(file.path().to_str().unwrap()).unwrap())
 }
 
-/// One choice's matcher of a request whose one string stop is `stop`.
 fn choice_decoder(tokenizer: &Arc<dyn Tokenizer>, stop: &str) -> Option<StopSequenceDecoder> {
     RequestStops::new(Some(tokenizer), &[stop.into()], true)
         .unwrap()
@@ -45,8 +44,6 @@ fn byte_fallback_stop_observation_honors_min_tokens() {
             "cached={cached}"
         );
 
-        // A stop beginning inside the window but ending past it still
-        // matches; the incomplete UTF-8 character crosses the boundary.
         let decoder = choice_decoder(&tokenizer, "té");
         let mut matcher = StopMatcher::new(decoder, 1);
         assert_eq!(matcher.feed(&[1, 2]).unwrap(), None);
@@ -56,10 +53,6 @@ fn byte_fallback_stop_observation_honors_min_tokens() {
 
 #[test]
 fn byte_fallback_invalid_byte_after_a_character_does_not_fail_stop_observation() {
-    // <0xC3> <0xA9> <0xF2> " suffix": "é" is observed before the invalid
-    // byte makes batch decoding rewrite the run; observation goes on with
-    // the rest of the run instead of failing, for matching and
-    // non-matching stops alike.
     for cached in [false, true] {
         let native = byte_fallback_tokenizer();
         let tokenizer: Arc<dyn Tokenizer> = if cached {

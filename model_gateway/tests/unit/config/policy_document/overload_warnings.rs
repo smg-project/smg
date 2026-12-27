@@ -1,5 +1,3 @@
-//! The warnings a start gives of a supplied spec's overload blocks.
-
 use smg_grand_central::document::{BindingSpec, OverloadSpec, PolicySpec};
 
 use super::{PolicyConfig, RouterConfig};
@@ -17,7 +15,6 @@ fn warned(config: &RouterConfig, text: &str) -> Vec<String> {
     lines.filter(|line| line.contains(text)).collect()
 }
 
-/// A gateway that runs `document` alone.
 fn supplied(document: PolicySpec) -> RouterConfig {
     RouterConfig {
         grand_central: true,
@@ -54,6 +51,21 @@ fn startup_names_supplied_overload_switches_in_one_warning() {
             );
         }
     }
+}
+
+#[test]
+fn startup_omits_ignored_overload_switch_warning_under_a_controller() {
+    let mut off = OverloadSpec::default();
+    off.enabled = false;
+    let mut document = PolicySpec::preset("round_robin").expect("a preset");
+    document.bindings[0].overload = Some(off);
+    let mut config = supplied(document);
+    config.grand_central_address = Some("http://127.0.0.1:50051".to_owned());
+    let lines = warned(&config, "gateway ignores bindings[");
+    assert!(
+        lines.is_empty(),
+        "follower honors overload.enabled and must not emit ignored-switch warning: {lines:?}"
+    );
 }
 
 #[test]

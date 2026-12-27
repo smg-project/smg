@@ -1,7 +1,3 @@
-//! A chat request's cache partition fields through the pipeline. The
-//! pipeline refuses a value that the wire cannot carry before any stage
-//! runs. It sends the request only to a worker that applies its fields.
-
 use smg_worker::labels::CACHE_PARTITION_FIELDS_LABEL;
 
 use super::*;
@@ -69,7 +65,6 @@ async fn the_pipeline_refuses_a_salt_that_the_wire_cannot_carry() {
     assert_eq!(calls(&seen), 0);
 }
 
-/// An empty value is unset: any worker takes the request.
 #[tokio::test]
 async fn a_chat_with_an_empty_salt_reaches_any_worker() {
     let model_dir = unreadable_model_dir();
@@ -83,7 +78,6 @@ async fn a_chat_with_an_empty_salt_reaches_any_worker() {
 
 #[tokio::test]
 async fn an_extra_key_needs_a_worker_that_lists_it() {
-    // The SGLang wire carries the extra key, but the label lists only the salt.
     let model_dir = unreadable_model_dir();
     let (pipeline, components, seen) = chat_pipeline_over(
         RuntimeType::Sglang,
@@ -129,8 +123,6 @@ async fn the_pipeline_refuses_a_field_that_is_not_a_string() {
     }
 }
 
-/// The pipeline stamps the salt on the request that it builds for a vLLM
-/// worker. Ingress runs to the built plan. The test makes no engine call.
 #[tokio::test]
 async fn the_built_request_carries_the_salt() {
     let model_dir = unreadable_model_dir();

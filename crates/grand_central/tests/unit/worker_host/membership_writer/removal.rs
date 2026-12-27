@@ -1,7 +1,3 @@
-//! A removal by each asker: the row it saw and no other, the host's own
-//! source under any key, and health inside its scope. A drain leaves the
-//! row's maker as it was.
-
 use super::*;
 
 #[test]

@@ -1,23 +1,3 @@
-//! The cases of an encode request that names its worker: its pair is
-//! counted as a pair's is, a side at a time, by the number its request
-//! carries under the view's target source, and its items go to encoders
-//! beside the pair the number reaches. The number names no encoder.
-//!
-//! A case that is read against the classic router names its lines: of
-//! its encode stage
-//! (`model_gateway/src/routers/grpc/common/stages/worker_selection.rs`,
-//! `WS` below), of its pair selection
-//! (`model_gateway/src/routers/common/placement.rs`, `P`) and of its hash
-//! policy (`model_gateway/src/policies/consistent_hashing.rs`, `CH`), on
-//! main `86e4dfb33`. That stage hands the pair selection its rule of the
-//! workers an encoder serves as the request's filter (`WS:2671-2674`,
-//! `WS:2683`), and the selection counts the workers its filter takes
-//! (`P:3208-3213`, `P:3249-3252`). Here the count asks the route's rule
-//! ([`PlaceRequest::admits`]) and no encoder. One case says where the engine's own
-//! device would answer otherwise: a rule that changes the worker it is
-//! asked of. The cases of a header reader that panics and of a request
-//! that names no worker hold the engine to its own word, and name no line.
-
 mod decode_alone;
 
 use smg_worker::{
@@ -30,13 +10,8 @@ use super::{
 };
 use crate::{document::spec::Bounds, engine::References};
 
-/// One item, under a key its host holds as a fingerprint.
 const KEYS: [Identity<'static>; 1] = [Identity::hashed(1)];
 
-/// The stock encode document over the pair of the presets `prefill` and
-/// `decode`, its encoders under the preset `encode`, as `edit` changes
-/// it. A side of the pair that is the hash ring sets the view's target
-/// source.
 fn stock_of(
     [encode, prefill, decode]: [&str; 3],
     edit: impl FnOnce(&mut PolicySpec),
@@ -48,14 +23,10 @@ fn stock_of(
     hosted(engine_of(&document))
 }
 
-/// [`stock_of`] with the encoders under the `power_of_two` preset, and the
-/// document as its presets make it.
 fn stock(prefill: &str, decode: &str) -> &'static InProcess {
     stock_of(["power_of_two", prefill, decode], |_| {})
 }
 
-/// `document` with an encode side that keeps a worker that cannot be sent
-/// to, and picks the encoder that holds the fewest requests.
 fn keeps_its_encoders(document: &mut PolicySpec) {
     let encode = document.profiles.get_mut("encode");
     let encode = encode.expect("the encode profile");
@@ -64,23 +35,15 @@ fn keeps_its_encoders(document: &mut PolicySpec) {
     encode.pick = "count-first".into();
 }
 
-/// The stock encode document over a pair of two hash rings: both sides of
-/// the pair read the target source.
 fn rings() -> &'static InProcess {
     stock("consistent_hashing", "consistent_hashing")
 }
 
-/// [`rings`] whose binding holds its workers to those that carry
-/// `tier=gold`, under a host whose catalog says that it holds a binding's
-/// labels.
 fn gold_rings() -> &'static InProcess {
     let ring = "consistent_hashing";
     gold_of(ring, ring)
 }
 
-/// [`stock`] whose binding holds its workers to those that carry
-/// `tier=gold`, under a host whose catalog says that it holds a binding's
-/// labels.
 fn gold_of(prefill: &str, decode: &str) -> &'static InProcess {
     let presets = PolicySpec::epd_presets("power_of_two", prefill, decode);
     let mut document = presets.expect("presets");
@@ -92,9 +55,6 @@ fn gold_of(prefill: &str, decode: &str) -> &'static InProcess {
     hosted(InProcess::new(applied.expect("the document validates")))
 }
 
-/// Three lists of ready workers that carry `tier=gold` where `carries`
-/// says so: the prefills, the decodes, the encoders. Every prefill pairs
-/// with every decode.
 pub(super) fn gold_lists(carries: [&[bool]; 3]) -> Three {
     let mut three = Three::of(carries.map(<[bool]>::len), |_, _| false);
     for (list, carries) in carries.into_iter().enumerate() {
@@ -118,7 +78,6 @@ pub(super) fn gold_lists(carries: [&[bool]; 3]) -> Three {
     three
 }
 
-/// An encode request of one item over `lists` that carries `headers`.
 fn carrying<'a>(lists: EncodeLists<'a>, headers: &'a dyn HeaderRead) -> PlaceRequest<'a> {
     let items = EncodeItems {
         keys: &KEYS,
@@ -130,8 +89,6 @@ fn carrying<'a>(lists: EncodeLists<'a>, headers: &'a dyn HeaderRead) -> PlaceReq
     }
 }
 
-/// The places in `three` of the pair `request` is placed on, where each
-/// item it carries is placed on an encoder: `items` of them.
 fn placed(
     engine: &'static InProcess,
     three: &Three,
@@ -144,8 +101,6 @@ fn placed(
     Ok((prefill, decode))
 }
 
-/// The places of the pair an encode request of one item that names
-/// `number` is placed on over `lists`, under one routing value.
 fn named(
     engine: &'static InProcess,
     three: &Three,
@@ -156,12 +111,6 @@ fn named(
     placed(engine, three, &carrying(lists, &headers), 1)
 }
 
-/// What stands behind the answers that a case of an answer that stands
-/// compares, of its three calls: a request that names no worker, one that
-/// names the number `1`, and one that names a number past the prefills,
-/// each with its reads of the header. Each call looked for the header
-/// once, and the number past the prefills was the target's miss: the
-/// count ran ahead of the answer.
 fn counted_first(answered: [(Option<Unplaced>, u32); 3]) {
     let [.., (past, _)] = answered;
     assert_eq!(past, Some(missed_on(PairSide::Prefill)), "said first");
@@ -169,9 +118,6 @@ fn counted_first(answered: [(Option<Unplaced>, u32); 3]) {
     assert_eq!(reads, [1; 3], "the header is looked for once a call");
 }
 
-/// A filter of a host's own that keeps no worker under the key of the
-/// cases' one item ([`KEYS`]), and every worker under another key: it is
-/// asked for an item under the item's key.
 #[derive(Debug)]
 struct NotTheItem;
 
@@ -185,9 +131,6 @@ impl Filter for NotTheItem {
     }
 }
 
-/// The stock encode document over two hash rings, whose encode side runs
-/// [`NotTheItem`] behind its own filters: a stage of a host's that leaves
-/// the item no encoder, under a name of its own.
 fn keeping_no_encoder() -> &'static InProcess {
     let mut stages = StageRegistry::builtin();
     let added = stages.filter("item-only", || Box::new(NotTheItem));
@@ -203,20 +146,6 @@ fn keeping_no_encoder() -> &'static InProcess {
     hosted(InProcess::new(spec.expect("the stages hold the filter")))
 }
 
-/// An encode request that names its worker goes to the worker at that
-/// number on each side of its pair, ahead of its routing value, with its
-/// item on an encoder beside them: under the stock encode document over
-/// two hash rings, over three prefills and three decodes that all pair
-/// and are all available, each number takes the prefill and the decode at
-/// that place, whichever workers own the request's routing value, and
-/// with no routing value too. The header is read once a call. A request
-/// that names no worker goes to its routing value's owners, as before.
-///
-/// The classic router takes such a request's pair by its pair selection
-/// (`WS:2675-2683`), where each side's policy reads the header over its
-/// own workers (`P:3427-3428`, `P:3490`; `CH:187-193`). It reads the
-/// header for no encoder: an item's encoder is picked under headers that
-/// hold the item's content hash alone (`WS:2800-2819`).
 #[test]
 fn an_encode_request_that_names_its_worker_goes_to_that_worker_on_each_side() {
     let engine = rings();
@@ -250,21 +179,6 @@ fn an_encode_request_that_names_its_worker_goes_to_that_worker_on_each_side() {
     }
 }
 
-/// An encode request whose number reaches no worker is shed with no
-/// endpoint under `target-worker`, on the side the worker was missed on,
-/// and moves to no other worker. The prefills are counted first: a text
-/// that is no number and a number past the prefills counted miss on the
-/// prefill's side, and a number that reaches a prefill and none of its
-/// partners misses on the decode's. An empty text names no worker. The
-/// count runs ahead of the request's decision: over no encoder at all, a
-/// number that reaches no worker is said first, and one that reaches a
-/// pair is answered by the encoders its request lacks.
-///
-/// The classic policy misses a text it cannot read as a number and a
-/// number outside the workers it is handed, and names no other worker
-/// (`CH:150-162`, `CH:187-193`). The pair selection refuses the pair for
-/// the role of the policy that answered so: the prefill's, which it asks
-/// first (`P:3427-3428`, `P:3446`), or the decode's (`P:3490-3492`).
 #[test]
 fn an_encode_request_whose_number_reaches_no_worker_is_shed_on_that_side() {
     let engine = rings();
@@ -288,18 +202,6 @@ fn an_encode_request_whose_number_reaches_no_worker_is_shed_on_that_side() {
     assert_eq!(at("1"), Err(lacking), "its encoders' answer");
 }
 
-/// Where no prefill is counted there is nobody to name: the request leaves
-/// its hold and is placed as an encode request that names no worker,
-/// whatever its header's text. Over prefills that are all over their
-/// thresholds it goes where its profile places it, with its item on an
-/// encoder, as the same request does with no named worker. The
-/// header is read all the same, once a call: the count is what finds
-/// nobody. The request is placed as it states its items: one that holds
-/// its decode to images, over decodes that take none, is answered the gap
-/// of the decodes with a worker named as with none.
-///
-/// The classic router finds no prefill its policy could be handed, and
-/// pairs by load with no read of the header (`P:3302-3320`).
 #[test]
 fn where_no_prefill_is_counted_an_encode_request_leaves_its_hold() {
     let engine = rings();
@@ -308,7 +210,6 @@ fn where_no_prefill_is_counted_an_encode_request_leaves_its_hold() {
         prefill.set_overloaded(true);
     }
     three.workers[0][1].increment_load();
-    // The header's reads of one call, and the prefill it places on.
     let prefill_of = |carried: &[(&str, &str)]| {
         let headers = Counted::of(carried);
         let request = carrying(three.lists((&[PLAIN; 2], &[1; 2])), &headers);
@@ -326,7 +227,6 @@ fn where_no_prefill_is_counted_an_encode_request_leaves_its_hold() {
         let named = prefill_of(&[keyed, (TARGET, "1")]);
         assert_eq!(named, (1, alone), "{key}, names 1");
     }
-    // The gap a request that holds its decode to images is answered.
     let to_images = EncodeItems {
         keys: &KEYS,
         decode_images: true,
@@ -344,17 +244,6 @@ fn where_no_prefill_is_counted_an_encode_request_leaves_its_hold() {
     assert_eq!(gap_of(&[(TARGET, "1")]), Some("decode-vision"), "names 1");
 }
 
-/// Three lists with no item are held to the worker their request names as
-/// a pair's two lists are, by the pair's own rule: each number takes the
-/// prefill and the decode at that place, a number that reaches no worker
-/// is shed under `target-worker` on its side, and the placement names no
-/// encoder. A request that states no items, and one that states an empty
-/// list of them and holds its decode to no images, are answered alike:
-/// the encode pass is laid for neither.
-///
-/// The classic router assigns no encoder where a request has no item
-/// (`WS:2584`, `WS:2673`), and takes its pair by the same pair selection
-/// (`WS:2675-2683`).
 #[test]
 fn three_lists_with_no_item_are_held_to_the_worker_their_request_names() {
     let engine = rings();
@@ -378,21 +267,6 @@ fn three_lists_with_no_item_are_held_to_the_worker_their_request_names() {
     }
 }
 
-/// The count asks no encoder. A request that states no rule is counted as
-/// a pair is, so its number can reach a prefill no encoder serves: the
-/// second of three prefills here is of an encode class with no encoder.
-/// The decision held to that prefill's place names no worker, and the
-/// request is shed under `target-worker`, as a pair is where a filter
-/// refuses the prefill it is held to. The shed names no side: the encode
-/// pass refused the place, and said of neither list that it was left with
-/// nobody. The request moves to no other prefill. The numbers that reach
-/// a prefill an encoder serves are placed there.
-///
-/// The classic router's hash policy names nobody where its number reaches
-/// no worker it may use, and the request is refused (`CH:150-162`,
-/// `CH:187-193`). Its count is narrowed by its stage's rule, which the
-/// case `the_number_counts_among_the_workers_the_gateways_rule_takes`
-/// states.
 #[test]
 fn a_number_that_reaches_a_prefill_no_encoder_serves_is_shed_under_the_targets_name() {
     let engine = rings();
@@ -401,8 +275,6 @@ fn a_number_that_reaches_a_prefill_no_encoder_serves_is_shed_under_the_targets_n
     assert_eq!(named(engine, &three, lists(), "0"), Ok((0, 0)));
     assert_eq!(named(engine, &three, lists(), "1"), Err(MISSED));
     assert_eq!(named(engine, &three, lists(), "2"), Ok((2, 2)));
-    // With no named worker the same request goes to a prefill an encoder
-    // serves, under each routing value.
     for key in ["talk-1", "talk-2", "talk-3", "talk-4", "talk-5", "talk-6"] {
         let headers = [(MANUAL_SESSION_HEADER, key)];
         let pair = placed(engine, &three, &carrying(lists(), &headers), 1);
@@ -411,29 +283,10 @@ fn a_number_that_reaches_a_prefill_no_encoder_serves_is_shed_under_the_targets_n
     }
 }
 
-/// The number names no encoder, so what a request held to its pair is
-/// answered for its encoders stands as it is. Over each fleet here it is
-/// what the same request is answered with no worker named. Encoders that
-/// are all over their thresholds, under a binding that sheds such a list,
-/// shed it as saturated. Encoders that are all held back by their
-/// breakers shed it with no endpoint, under the encode side's own name. A
-/// stage of the encode side that leaves an item no encoder sheds it under
-/// that stage's name, a host's own here. None is the target's miss, and
-/// none names a side of the pair. Each call looks for the header once,
-/// and the request that names a worker was counted ahead of its answer:
-/// over the same encoders, a number past the prefills is the target's
-/// miss.
-///
-/// The classic router answers a request that carries an item and that no
-/// available encoder takes ahead of its pair selection (`WS:2584`,
-/// `WS:2590`, `WS:2605-2634`).
 #[test]
 fn a_shed_made_for_the_encoders_of_a_named_pair_stands() {
     let three = Three::of([2, 2, 2], |_, _| false);
     let lists = || three.lists((&[PLAIN; 2], &[1; 2]));
-    // What a request is answered with no worker named, naming one, and
-    // naming a number past the prefills, each with its reads of the
-    // header.
     let answers = |engine: &'static InProcess| {
         let answer = |carried: &[(&str, &str)]| {
             let headers = Counted::of(carried);
@@ -469,7 +322,6 @@ fn a_shed_made_for_the_encoders_of_a_named_pair_stands() {
     assert_eq!(named, unnamed, "as with no worker named");
     counted_first(answered);
 
-    // The shed with no endpoint that names no side, under `stage`.
     let emptied_by = |stage: &'static str| Unplaced::Shed {
         reason: ShedReason::NoEndpoints,
         emptied_by: stage,
@@ -495,28 +347,10 @@ fn a_shed_made_for_the_encoders_of_a_named_pair_stands() {
     counted_first(answered);
 }
 
-/// A gap the encode pass says over the lists whole stands for a request
-/// that names its worker, under the pass's own name: no place the pair is
-/// held to opens it, and none closes it. So the request is answered as it
-/// is with no worker named. The pass's four names beside the encoders' own
-/// are shown here: no encoder takes the request's images, none takes its
-/// references, none hands to a prefill of a pair, and no decode of a pair
-/// an encoder serves takes the images the request holds its decode to.
-/// Each call looks for the header once, and the request that names a
-/// worker was counted ahead of its answer: over the same lists, a number
-/// past the prefills is the target's miss.
-///
-/// The classic router says each from its registered workers, ahead of its
-/// pair selection and of any read of the header: the encoders' three
-/// (`WS:2607-2634`) and the pairs' two (`WS:2656-2665`).
 #[test]
 fn a_gap_the_encode_pass_says_over_the_lists_whole_stands_for_a_named_request() {
     let engine = rings();
-    // No worker of the three lists takes images.
     let three = Three::of([2, 2, 2], |_, _| false);
-    // What a request is answered with no worker named, naming one, and
-    // naming a number past the prefills, each with its reads of the
-    // header.
     let answers = |said: Said<'_>, demands: Demands, items: EncodeItems<'_>| {
         let answer = |carried: &[(&str, &str)]| {
             let headers = Counted::of(carried);
@@ -547,7 +381,6 @@ fn a_gap_the_encode_pass_says_over_the_lists_whole_stands_for_a_named_request() 
         vision: true,
         ..none
     };
-    // Each prefill is of the encoders' class, or of one with no encoder.
     let served: Said<'_> = (&[PLAIN; 2], &[1; 2]);
     let unserved: Said<'_> = (&[PLAIN; 2], &[2; 2]);
     let gaps = [
@@ -570,18 +403,6 @@ fn a_gap_the_encode_pass_says_over_the_lists_whole_stands_for_a_named_request() 
     }
 }
 
-/// The count does not read the items' hold of the decode to images. A
-/// request that holds its decode to the workers that take images, and
-/// states no rule, has its decode counted among them all: the number can
-/// reach a decode that takes no images. The encode pass refuses that
-/// place, and the request is shed under `target-worker`, on no side. The
-/// rule here refuses that decode, as the rule the gateway's encode stage
-/// states refuses, for such a request, a decode of one serving engine
-/// that takes no images (`WS:2650-2654`, `WS:2669-2674`). Under it the
-/// number passes over that decode: it reaches the decode the gateway's
-/// own selection reaches (`P:3458-3460`, `P:3490`).
-///
-/// The first decode takes no images, and every other worker does.
 #[test]
 fn a_decode_that_takes_no_images_takes_a_number_under_no_rule() {
     let engine = rings();
@@ -591,8 +412,6 @@ fn a_decode_that_takes_no_images_takes_a_number_under_no_rule() {
         decode_images: true,
         ..EncodeItems::default()
     };
-    // The rule: it refuses the first decode, the one worker of the bed
-    // that takes no images.
     let rule = |worker: &dyn Worker| worker_id(worker) != three.id(1, 0);
     let at = |number: &str, admits: Option<WorkerRule<'_>>| {
         let headers = [(MANUAL_SESSION_HEADER, "talk-1"), (TARGET, number)];
@@ -615,30 +434,12 @@ fn a_decode_that_takes_no_images_takes_a_number_under_no_rule() {
     assert_eq!(third, Err(missed_on(PairSide::Decode)), "two decodes");
 }
 
-/// The number counts among the workers the route's rule takes, and the
-/// rule says which workers an encoder serves. The rule here is the one
-/// the gateway's encode stage states: a worker that an available encoder
-/// is compatible with (`WS:2671-2674`). The second of three prefills is of
-/// an encode class with no encoder, so the rule refuses it. The number `1`
-/// then reaches the third prefill, the second the rule takes, and the
-/// request is placed there with its item on an encoder. The number `2`
-/// reaches nobody. The rule is asked of no encoder.
-///
-/// The gateway's own selection reaches the same worker. Its candidates
-/// are the available prefills its filter takes that have an open partner
-/// (`P:3208-3213`, `P:3249-3252`, `P:3329-3344`), and its hash policy
-/// takes the worker at the number in that list (`P:3391`, `P:3427-3428`;
-/// `CH:150-162`). The decode's number counts the open partners of that
-/// prefill (`P:3458-3460`, `P:3490`).
 #[test]
 fn the_number_counts_among_the_workers_the_gateways_rule_takes() {
     let engine = rings();
     let three = Three::of([3, 3, 2], |_, _| false);
     let (facts, classes) = ([PLAIN; 2], [1, 2, 1]);
     let of_encoders = Cell::new(0_u32);
-    // The stage's rule: an available encoder hands to the worker. A
-    // prefill takes the encoders of its encode class, and every decode is
-    // served.
     let rule = |worker: &dyn Worker| {
         let id = worker_id(worker);
         let at = |list: usize| (0..3).find(|&place| three.id(list, place) == id);
@@ -664,12 +465,6 @@ fn the_number_counts_among_the_workers_the_gateways_rule_takes() {
     assert_eq!(of_encoders.get(), 0, "the rule is asked of no encoder");
 }
 
-/// A retry that names its encode request's pair is handed the pair again,
-/// though its failed attempt was sent to both workers. A side that is not
-/// held steps aside from the worker the request tried.
-///
-/// The classic router keeps the tried workers in a held side's candidates,
-/// and narrows a side under another policy (`P:3399-3401`, `P:3475-3477`).
 #[test]
 fn a_retry_that_names_its_encode_requests_pair_is_handed_it_again() {
     let three = Three::of([3, 3, 2], |_, _| false);
@@ -693,33 +488,11 @@ fn a_retry_that_names_its_encode_requests_pair_is_handed_it_again() {
     }
 }
 
-/// An item's encoder is no part of the pair its request names. Where the
-/// encoder a decision named cannot be sent to, held back by its circuit
-/// breaker under a document whose encode side keeps such a worker, the
-/// call decides again and is told that encoder, as any encode request's
-/// call is, and the pair stays the one the request names: behind two such
-/// encoders the call's third decision places the item, under each number
-/// and whichever pair owns the request's routing value. A rule that takes
-/// every worker changes nothing of it: the pair is held on both sides, and
-/// the rule is asked of no list behind an encoder. Where the third
-/// encoder cannot be sent to either, the request has no worker behind
-/// that third decision, though a fourth encoder is ready: a call asks
-/// three times. It says so as it does for a request that names no worker:
-/// the pair could be sent to at each ask, so the target is not missed.
-/// The later decisions keep the decode the number reached where it stands
-/// at another place than its prefill: under a rule that passes over the
-/// first decode, the number 0 reaches the first prefill and the second
-/// decode.
-///
-/// The classic router offers an item the encoders that are available
-/// alone, whatever worker its request names (`WS:2590`, `WS:2605`).
 #[test]
 fn a_named_pairs_item_is_placed_past_an_encoder_that_cannot_be_sent_to() {
     let ring = "consistent_hashing";
     let engine = stock_of(["power_of_two", ring, ring], keeps_its_encoders);
     let three = Three::of([3, 3, 4], |_, _| false);
-    // The encoders hold more requests from the first to the fourth, and
-    // the breakers of the first two are open.
     for (held, encoder) in three.workers[2].iter().enumerate() {
         for _ in 0..held {
             encoder.increment_load();
@@ -728,7 +501,6 @@ fn a_named_pairs_item_is_placed_past_an_encoder_that_cannot_be_sent_to() {
     trip(&three.workers[2][0]);
     trip(&three.workers[2][1]);
     let rule = |_: &dyn Worker| true;
-    // Where a request that names `number` is placed, under `admits`.
     let asked = |number: &str, admits: Option<WorkerRule<'_>>| {
         let headers = [(MANUAL_SESSION_HEADER, "talk-1"), (TARGET, number)];
         let request = PlaceRequest {
@@ -756,16 +528,6 @@ fn a_named_pairs_item_is_placed_past_an_encoder_that_cannot_be_sent_to() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A pair held on both sides stands on one pair of places, in an encode
-/// request's call as in a pair's own: behind a side that cannot be sent
-/// to it has no worker, and the request is shed under `target-worker`.
-/// The route's rule here takes the named prefill at the count and refuses
-/// it where the call would send to it. The call makes no second decision,
-/// though the rule would take the prefill again: it is asked of that
-/// prefill twice.
-///
-/// The classic router asks its filter of the workers it gathers as
-/// candidates, ahead of its policies (`P:3208-3213`, `P:3329-3344`).
 #[test]
 fn a_named_pair_one_side_of_which_cannot_be_sent_to_is_asked_no_second_time() {
     let engine = rings();
@@ -787,22 +549,11 @@ fn a_named_pair_one_side_of_which_cannot_be_sent_to_is_asked_no_second_time() {
     assert_eq!(of_prefill.get(), 2, "the count's ask and one decision's");
 }
 
-/// An ask given up for an encoder alone says so of itself, and of no ask
-/// behind it. The first encoder cannot be sent to, so the call decides
-/// again. The route's rule refuses the named prefill where that second
-/// decision would send to it: the call ends there, with no third
-/// decision, and the request is shed under `target-worker`. The rule is
-/// asked of the named prefill three times: at the count, and where each
-/// of the two decisions would send to it.
-///
-/// The classic router asks its filter of the workers it gathers as
-/// candidates, ahead of its policies (`P:3208-3213`, `P:3329-3344`).
 #[test]
 fn a_side_refused_behind_an_encoder_that_could_not_be_sent_to_ends_the_call() {
     let ring = "consistent_hashing";
     let engine = stock_of(["power_of_two", ring, ring], keeps_its_encoders);
     let three = Three::of([3, 3, 2], |_, _| false);
-    // The first encoder holds fewer requests, and its breaker is open.
     three.workers[2][1].increment_load();
     trip(&three.workers[2][0]);
     let of_prefill = Cell::new(0_u32);
@@ -822,17 +573,6 @@ fn a_side_refused_behind_an_encoder_that_could_not_be_sent_to_ends_the_call() {
     assert_eq!(of_prefill.get(), 3, "the count's ask and two decisions'");
 }
 
-/// An ask is given up for an encoder alone only where its pair could be
-/// sent to. Here the first encoder cannot be sent to, and the route's rule
-/// refuses the named prefill where the same decision would send to it:
-/// that ask is given up for the side. The pair is held on both sides, so
-/// the call makes no second decision, though the rule would take the
-/// prefill again and the other encoder stands ready. The request is shed
-/// under `target-worker`, behind one decision: the stages hear one pair
-/// issued and let go.
-///
-/// The classic router asks its filter of the workers it gathers as
-/// candidates, ahead of its policies (`P:3208-3213`, `P:3329-3344`).
 #[test]
 fn a_side_and_an_encoder_lost_in_one_walk_end_a_named_pairs_call() {
     let ring = "consistent_hashing";
@@ -841,12 +581,9 @@ fn a_side_and_an_encoder_lost_in_one_walk_end_a_named_pairs_call() {
     keeps_its_encoders(&mut document);
     let (engine, heard) = hearing(document);
     let three = Three::of([3, 3, 2], |_, _| false);
-    // The first encoder holds fewer requests, and its breaker is open.
     three.workers[2][1].increment_load();
     trip(&three.workers[2][0]);
     let of_prefill = Cell::new(0_u32);
-    // The rule takes the named prefill at the count, and refuses it where
-    // the first decision would send to it.
     let rule = |worker: &dyn Worker| {
         if worker_id(worker) != three.id(0, 1) {
             return true;
@@ -861,7 +598,6 @@ fn a_side_and_an_encoder_lost_in_one_walk_end_a_named_pairs_call() {
     };
     assert_eq!(placed(engine, &three, &request, 1), Err(MISSED));
     assert_eq!(of_prefill.get(), 2, "the count's ask and one decision's");
-    // No second decision stands behind the side that could not be sent to.
     let (prefill, decode) = (three.id(0, 1), three.id(1, 1));
     let released = |worker| ("released CommitFailed".to_owned(), worker);
     let one = [
@@ -873,25 +609,6 @@ fn a_side_and_an_encoder_lost_in_one_walk_end_a_named_pairs_call() {
     assert_eq!(*heard.lock(), one, "one decision");
 }
 
-/// A rule that refuses the place of the prefill a request names, behind
-/// an ask given up for an encoder alone, misses the target. The pair is
-/// held on its prefill alone, and the first encoder cannot be sent to:
-/// the first decision's pair could be sent to, so that ask is given up
-/// for the encoder alone. The call asks again as any pair's does, and
-/// asks the rule of the one place the prefill is held to. The rule
-/// refuses the prefill there, and the request is shed under
-/// `target-worker` on the prefills' side, the list the rule emptied,
-/// behind one decision: the stages hear one pair issued and let go. That
-/// refusal is the pair's, whatever the ask before it was given up for: it
-/// is no answer of the encoders, and does not stand under the rule's own
-/// name.
-///
-/// The classic router asks its filter of the workers it gathers as
-/// candidates, ahead of its policies (`P:3208-3213`, `P:3329-3344`). A
-/// filter that refuses the named prefill there leaves the number to the
-/// two prefills left: the open prefills are its policy's list
-/// (`P:3388-3391`), and that router places the pair on the one the
-/// number reaches among them (`CH:150-162`).
 #[test]
 fn a_rule_that_refuses_the_named_prefill_behind_an_encoder_misses_the_target() {
     let ring = "consistent_hashing";
@@ -901,12 +618,9 @@ fn a_rule_that_refuses_the_named_prefill_behind_an_encoder_misses_the_target() {
     let (engine, heard) = hearing(document);
     // One decode: a decision has one pair to send to.
     let three = Three::of([3, 1, 2], |_, _| false);
-    // The first encoder holds fewer requests, and its breaker is open.
     three.workers[2][1].increment_load();
     trip(&three.workers[2][0]);
     let of_prefill = Cell::new(0_u32);
-    // The rule takes the named prefill twice: at the count, and where the
-    // first decision would send to it.
     let rule = |worker: &dyn Worker| {
         if worker_id(worker) != three.id(0, 1) {
             return true;
@@ -922,7 +636,6 @@ fn a_rule_that_refuses_the_named_prefill_behind_an_encoder_misses_the_target() {
     let on_prefills = Err(missed_on(PairSide::Prefill));
     assert_eq!(placed(engine, &three, &request, 1), on_prefills);
     assert_eq!(of_prefill.get(), 3, "the count's ask, a send's, the list's");
-    // No second decision stands behind the list's refusal.
     let (prefill, decode) = (three.id(0, 1), three.id(1, 0));
     let released = |worker| ("released CommitFailed".to_owned(), worker);
     let one = [
@@ -934,23 +647,8 @@ fn a_rule_that_refuses_the_named_prefill_behind_an_encoder_misses_the_target() {
     assert_eq!(*heard.lock(), one, "one decision");
 }
 
-/// A named worker that changes between the count that reached it and its
-/// request's decision is missed on its own side in each leg here. Each
-/// request carries its item, and its pair is held on both sides. The rule
-/// is asked of a worker as the count takes it, and the worker it names
-/// here changes behind that. One that stops being ready leaves the
-/// decision held to the two places nobody on its side, and that shed
-/// takes the target's name with the side. A named worker that comes over
-/// its thresholds, under a binding that sheds such a list, is missed so
-/// too, on either side: a shed as saturated over a list of the pair is
-/// the pair's, and no word of the encoders.
-///
-/// The classic router's pair selection refuses the pair for the role of
-/// the policy that found its target nowhere (`P:3446`, `P:3490-3492`).
 #[test]
 fn a_named_worker_that_cannot_take_an_encode_request_after_all_is_missed_on_its_side() {
-    // The answer of a request that names the second worker of each side,
-    // where the rule changes the second worker of `list` by `change`.
     let changing = |engine: &'static InProcess, list: usize, change: fn(&dyn Worker)| {
         let three = Three::of([2, 2, 2], |_, _| false);
         let changed = three.id(list, 1);
@@ -1003,43 +701,11 @@ fn a_named_worker_that_cannot_take_an_encode_request_after_all_is_missed_on_its_
     );
 }
 
-/// A rule that refuses the prefill a request names, behind the count that
-/// took it, misses the target. The pair is held on its prefill alone
-/// here, so the call asks again as any pair's does: it asks the rule of
-/// that one place, the rule takes nobody there, and the request is shed
-/// under `target-worker` and not under the rule's own name. The request
-/// carries its item, and its miss names the prefills' side, the list the
-/// rule emptied, as a pair's own call does. A rule that keeps the named
-/// prefill and refuses every decode behind the count is answered alike:
-/// the request with its item is missed on the decodes' side.
-///
-/// The last requests make that prefill not ready as the count takes it,
-/// so the first decision sheds each with the prefill's side. None of
-/// them states a hard demand, so that shed goes to the rule
-/// (`pair::goes_to_the_rule`): with its item, with no items stated and
-/// with an empty list of them. The rule takes nobody at the one place,
-/// and the miss names the prefills' side again, the rule's list. The rule
-/// is asked of that prefill twice for each of them.
-///
-/// The classic router asks its filter of the workers it gathers as
-/// candidates, ahead of its policies (`P:3208-3213`, `P:3329-3344`). A
-/// filter that refuses the named prefill there leaves the number to the
-/// two prefills left: the open prefills are its policy's list
-/// (`P:3388-3391`), and that router places the pair on the one the
-/// number reaches among them (`CH:150-162`). One that refuses every
-/// decode leaves no prefill a partner, and that router refuses for the
-/// decode's role (`P:3345-3372`). The
-/// rule that changes its worker is this case's device for a worker that
-/// leaves between the count and the decision. Where that router gathers
-/// its candidates it asks its filter ahead of a worker's availability
-/// (`P:3249-3252`), and the count reads the worker's state first: under
-/// this very rule that router would count past the prefill.
 #[test]
 fn a_rule_that_refuses_the_named_prefill_behind_the_count_misses_the_target() {
     let engine = stock("consistent_hashing", "round_robin");
     let three = Three::of([3, 3, 2], |_, _| false);
     let of_prefill = Cell::new(0_u32);
-    // The rule takes the named prefill once, at the count.
     let rule = |worker: &dyn Worker| {
         if worker_id(worker) != three.id(0, 1) {
             return true;
@@ -1056,10 +722,8 @@ fn a_rule_that_refuses_the_named_prefill_behind_the_count_misses_the_target() {
     assert_eq!(placed(engine, &three, &request, 1), on_prefills);
     assert!(of_prefill.get() > 2, "asked again at the one place");
 
-    // The rule keeps the named prefill and refuses every decode behind the
-    // count: it takes a decode until that prefill was asked a second time,
-    // where the first decision's walk reads it. The miss names the decode
-    // side, the list the rule emptied, as a pair's own does.
+    // The rule keeps the named prefill and refuses every decode behind the count: it takes a decode
+    // until that prefill was asked a second time, where the first decision's walk reads it.
     let decodes_left = {
         let three = Three::of([3, 3, 2], |_, _| false);
         let of_prefill = Cell::new(0_u32);
@@ -1079,10 +743,6 @@ fn a_rule_that_refuses_the_named_prefill_behind_the_count_misses_the_target() {
     let on_decodes = Err(missed_on(PairSide::Decode));
     assert_eq!(decodes_left, on_decodes, "the request with its item");
 
-    // The rule again, and it makes the prefill not ready as the count
-    // takes it: the answer of the request with its item, with no items
-    // stated, or with an empty list of them, and how often the rule was
-    // asked of that prefill.
     let left = |encode: Option<Option<EncodeItems<'static>>>| {
         let three = Three::of([3, 3, 2], |_, _| false);
         let of_prefill = Cell::new(0_u32);
@@ -1102,29 +762,12 @@ fn a_rule_that_refuses_the_named_prefill_behind_the_count_misses_the_target() {
         let answer = placed(engine, &three, &request, usize::from(encode.is_none()));
         (answer, of_prefill.get())
     };
-    // The request with its item, with no items stated and with an empty
-    // list of them: none states a hard demand. The first decision's shed
-    // goes to the rule, which takes nobody at the place, and the miss
-    // names the side of the rule's list.
     for encode in [None, Some(None), Some(Some(EncodeItems::default()))] {
         let on_prefills = Err(missed_on(PairSide::Prefill));
         assert_eq!(left(encode), (on_prefills, 2));
     }
 }
 
-/// A request that names no worker is placed as under a document with no
-/// target source, whatever it states of its items: the view's target
-/// source costs it one lookup of the header, and changes nothing else of
-/// its answer. Three lists under a binding of the
-/// pair's own plan are a host's wrong hand, which the engine's entry for
-/// three lists declines by name and a pair's own takes. With the header
-/// absent, and with its text empty, a request that states items by an
-/// empty list goes to that entry and is declined, and one that states
-/// none is placed as its pair: as each is under a document that names no
-/// target. The header is looked for once. One that names a worker and
-/// that the encode pass is not laid for is its pair's alone, and is
-/// answered as a pair that names that worker is, under either statement
-/// of its items.
 #[test]
 fn a_request_that_names_no_worker_is_placed_as_before_under_a_target_source() {
     let ring = "consistent_hashing";
@@ -1165,25 +808,11 @@ fn a_request_that_names_no_worker_is_placed_as_before_under_a_target_source() {
     assert_eq!(asked(&named, empty), Ok((1, 1)), "its pair's alone");
 }
 
-/// Places its host states for the encoders stand beside a pair the
-/// request names. An item goes to an encoder at them alone, whichever
-/// holds fewer requests. Where they hold the request off every encoder
-/// that takes it, the request is shed under the places' name, as it is
-/// with no worker named: that shed is the encoders', by the decision's own
-/// word, and the target is not missed. A place of the encoders that a
-/// standing veto of their host masks takes no item either. A pair held
-/// on its prefill alone is answered the same way. The second encoder
-/// holds more requests, and the first takes no images.
-///
-/// The classic router states no places of its encoders: the case answers
-/// as no line of it.
 #[test]
 fn places_stated_for_the_encoders_stand_beside_a_named_pair() {
     let engine = rings();
     let three = Three::of([2, 2, 2], |list, place| (list, place) != (2, 0));
     three.workers[2][1].increment_load();
-    // Where a request under `demands` is placed, its item held to the
-    // encoders at `places`.
     let asked = |carried: &[(&str, &str)], demands: Demands, places: &[u32]| {
         let headers = Counted::of(carried);
         let mut lists = three.lists((&[PLAIN; 2], &[1; 2]));
@@ -1202,8 +831,6 @@ fn places_stated_for_the_encoders_stand_beside_a_named_pair() {
     let second = Ok((1, 1, vec![1]));
     assert_eq!(asked(&named, none, &[1]), second, "the place, not the load");
 
-    // The request demands vision: the places hold it off the one encoder
-    // that takes images.
     let vision = Demands {
         vision: true,
         ..none
@@ -1218,7 +845,6 @@ fn places_stated_for_the_encoders_stand_beside_a_named_pair() {
     assert_eq!(asked(&named, vision, &[0]), held_off, "as with none named");
     assert_eq!(asked(&named, vision, &[1]), second, "the one that sees");
 
-    // A pair held on its prefill alone: the shed is its encoders' too.
     let alone = stock("consistent_hashing", "round_robin");
     let mut lists = three.lists((&[PLAIN; 2], &[1; 2]));
     lists.encoders_places = Some(&[0]);
@@ -1231,8 +857,6 @@ fn places_stated_for_the_encoders_stand_beside_a_named_pair() {
         .map(|placement| three.places(&placement));
     assert_eq!(answer, held_off, "held on its prefill alone");
 
-    // The first encoder stands under a standing veto of its host: the
-    // item goes past it, to the one that holds more requests.
     let mut lists = three.lists((&[PLAIN; 2], &[1; 2]));
     lists.encoders_stalled = &[0];
     let request = carrying(lists, &named);
@@ -1241,14 +865,6 @@ fn places_stated_for_the_encoders_stand_beside_a_named_pair() {
     assert_eq!(past, second, "past the masked encoder");
 }
 
-/// A place its host masks takes no number in an encode request's call, as
-/// in a pair's own: the first decode stands under a standing veto of the
-/// lists' host, so the number 0 reaches the second decode, and the number
-/// 1 reaches none. The prefills' mask is read so too, and so are the
-/// places the lists' host states for each side.
-///
-/// The mask is the engine's word to a host that lends it lists: the case
-/// answers as no line of the classic router.
 #[test]
 fn a_place_its_host_masks_takes_no_number_in_an_encode_requests_call() {
     let engine = rings();
@@ -1274,24 +890,11 @@ fn a_place_its_host_masks_takes_no_number_in_an_encode_requests_call() {
     );
 }
 
-/// A pair held on its prefill alone asks again as any pair's call does,
-/// and its rule is asked of the one place the number reached. Behind an
-/// encoder that cannot be sent to, under a rule that takes every worker,
-/// the call's later decisions stay on the prefill the request names,
-/// whichever prefill owns its routing value, and the item goes to the
-/// next encoder. Where no encoder can be sent to, the call has no worker
-/// behind its third decision, as a request that names none: the prefill
-/// it names could be sent to at each ask, so the target is not missed.
-///
-/// The classic router holds a side under its hash policy to the worker
-/// the header names, whatever its filter takes (`P:3427-3428`;
-/// `CH:187-193`).
 #[test]
 fn a_pair_held_on_its_prefill_alone_stays_on_it_behind_an_encoder() {
     let sides = ["power_of_two", "consistent_hashing", "round_robin"];
     let engine = stock_of(sides, keeps_its_encoders);
     let three = Three::of([3, 3, 2], |_, _| false);
-    // The first encoder holds fewer requests, and its breaker is open.
     three.workers[2][1].increment_load();
     trip(&three.workers[2][0]);
     let rule = |_: &dyn Worker| true;
@@ -1316,18 +919,6 @@ fn a_pair_held_on_its_prefill_alone_stays_on_it_behind_an_encoder() {
     assert_eq!(answer, Some(Unplaced::NoWorkers), "its encoders' answer");
 }
 
-/// An encode request held to the two workers it names has its decode
-/// decided with its prefill. Under a document that picks a pair's decode
-/// behind its prefill, its decision books the decode with its prefill, as
-/// a pair's own does: a decode asked again is refused as one that never
-/// stood chosen, and the placement stands on the decode the request
-/// named. So does one named on its decode side alone, whose decision
-/// counts the number. The same request with no worker named has its
-/// decode decided again, and so has one held to its prefill alone: it
-/// names no decode.
-///
-/// The classic router picks a pair's decode once, with its prefill, by
-/// its pair selection (`P:3458-3460`, `P:3490`).
 #[test]
 fn an_encode_request_held_to_the_decode_it_names_books_it_with_its_prefill() {
     let later = |prefill: &str, decode: &str| {
@@ -1336,8 +927,6 @@ fn an_encode_request_held_to_the_decode_it_names_books_it_with_its_prefill() {
         })
     };
     let three = Three::of([3, 3, 2], |_, _| false);
-    // The pair a request is placed on, what its decode asked again is
-    // answered behind the prefill's dispatch, and the pair it then names.
     let again = |engine: &'static InProcess, carried: &[(&str, &str)]| {
         let headers = Counted::of(carried);
         let request = PlaceRequest {
@@ -1377,16 +966,6 @@ fn an_encode_request_held_to_the_decode_it_names_books_it_with_its_prefill() {
     );
 }
 
-/// A request that names its worker lends its items the ring it states, as
-/// every encode request's call does. An item that carries its text goes to
-/// the encoder that ring's walk reaches from where the text stands,
-/// whatever ring its caller wrote into the items, beside the pair the
-/// number reaches. The call lends the items whole: handed as one, over
-/// encoders that push, they take one encoder beside that pair, and the
-/// placement says so.
-///
-/// The classic router places an item by its content hash on the model's
-/// ring, under headers that hold no number (`WS:2800-2819`).
 #[test]
 fn a_named_encode_requests_items_are_lent_the_ring_their_request_states() {
     let ring = "consistent_hashing";
@@ -1399,7 +978,6 @@ fn a_named_encode_requests_items_are_lent_the_ring_their_request_states() {
         Lent(order.iter().map(url).collect())
     };
     let (stated, turned) = (of(&order), of(&reversed));
-    // Six texts at six places of the ring's eight.
     let texts = ["a0", "a1", "a2", "a3", "a4", "a5"];
     let keys = texts.map(Identity::plain);
     let headers = [(TARGET, "1")];
@@ -1415,7 +993,6 @@ fn a_named_encode_requests_items_are_lent_the_ring_their_request_states() {
     };
     let placement = engine.place(&request).expect("a placement");
     let (prefill, decode, encoders) = three.places(&placement);
-    // The encoder a ring of `order` reaches first from each text's place.
     let walked = |order: &[usize]| -> Vec<usize> {
         let first = |text: &&str| order[(stated.position(text) % 8) as usize];
         texts.iter().map(first).collect()
@@ -1429,7 +1006,6 @@ fn a_named_encode_requests_items_are_lent_the_ring_their_request_states() {
     assert_eq!(encoders, by_the_call, "the call's ring, not the items' own");
     assert_eq!((prefill, decode), (1, 1), "the pair the number reaches");
 
-    // Items handed as one, over encoders that push.
     let pushing = [EncoderFacts {
         handoff: EncodeHandoff::Push,
         ..PLAIN
@@ -1449,15 +1025,8 @@ fn a_named_encode_requests_items_are_lent_the_ring_their_request_states() {
     assert_eq!((prefill, decode, encoders.len()), (1, 1, 1));
 }
 
-/// A header reader that panics where it is asked for the target header
-/// costs its encode request alone. The call reads that header under the
-/// engine's catch, as the request's decision reads every other: it answers
-/// a fault, the engine counts it as a decision's, and the next request is
-/// placed. That is so whatever the request states of its items: with an
-/// item, with no items stated, and with an empty list of them.
 #[test]
 fn a_header_reader_that_panics_on_the_target_costs_its_encode_request_alone() {
-    /// Headers whose read of the target header panics.
     struct Panics;
 
     impl HeaderRead for Panics {
@@ -1485,30 +1054,6 @@ fn a_header_reader_that_panics_on_the_target_costs_its_encode_request_alone() {
     assert_eq!(named(engine, &three, lists(), "1"), Ok((1, 1)), "the next");
 }
 
-/// The numbers count among the workers that meet each side's part of the
-/// request's hard demands, as the request's decision holds that side. A
-/// request that carries an item leaves the media's part of its demand to
-/// its encoders: a worker of its pair that takes no images takes a number
-/// all the same, and one off the request's wire takes none. A request
-/// that carries no item takes no encoder, and holds its pair to the whole
-/// demand: a worker that takes no images takes no number there. That is
-/// so for one the encode pass is not laid for, which is its pair's alone,
-/// and for one that holds its decode to images with no item. Each other
-/// part of a demand is counted by the side that holds it: the way a
-/// constraint is decided is the decodes' alone, with an item as without,
-/// and references are the encoders' where the request carries an item.
-/// A window stays the pair's beside an item: the input's bound counts
-/// both sides, and the completion's the decodes alone.
-///
-/// The first prefill and the first decode take no images and state a
-/// window of 64, the third of each state another runtime than the
-/// request's wire, and both encoders take images on that wire. The
-/// decodes behind the first decide a constraint the way the request asks,
-/// and the encoders alone process references.
-///
-/// The classic router narrows both pools of a pinned request to its wire
-/// ahead of its policies (`P:3208-3213`), and holds an encode request's
-/// media to its encoders (`WS:2595-2605`).
 #[test]
 fn the_numbers_count_among_the_workers_that_meet_the_pairs_part_of_a_demand() {
     let engine = rings();
@@ -1560,7 +1105,6 @@ fn the_numbers_count_among_the_workers_that_meet_the_pairs_part_of_a_demand() {
     };
     let missed = Err(missed_on(PairSide::Prefill));
 
-    // An item: its encoders meet the media's part, and the pair the rest.
     let item = &KEYS[..];
     for place in 0..3 {
         let number = place.to_string();
@@ -1570,7 +1114,6 @@ fn the_numbers_count_among_the_workers_that_meet_the_pairs_part_of_a_demand() {
     assert_eq!(at("1", wire, item), Ok((1, 1)));
     assert_eq!(at("2", wire, item), missed, "two a side on the wire");
 
-    // No item: the pair meets the whole demand.
     let none: &[Identity<'static>] = &[];
     assert_eq!(at("0", media, none), Ok((1, 1)), "the first that sees");
     assert_eq!(at("1", media, none), Ok((2, 2)));
@@ -1578,8 +1121,6 @@ fn the_numbers_count_among_the_workers_that_meet_the_pairs_part_of_a_demand() {
     assert_eq!(at("0", wire, none), Ok((1, 1)), "the one that meets both");
     assert_eq!(at("1", wire, none), missed, "one a side meets both");
 
-    // No item, and a decode held to images: an encode request's own call,
-    // whose pair meets the whole demand too.
     let to_images = EncodeItems {
         decode_images: true,
         ..EncodeItems::default()
@@ -1596,9 +1137,6 @@ fn the_numbers_count_among_the_workers_that_meet_the_pairs_part_of_a_demand() {
         "two a side take images"
     );
 
-    // The way a constraint is decided holds the decodes alone, beside an
-    // item too: the decode's number passes over the first decode, and
-    // every prefill takes a number.
     let decided = Demands {
         decoding: 3,
         ..Demands::default()
@@ -1612,9 +1150,6 @@ fn the_numbers_count_among_the_workers_that_meet_the_pairs_part_of_a_demand() {
     let on_decodes = Err(missed_on(PairSide::Decode));
     assert_eq!(at("2", decided, item), on_decodes, "two decodes decide so");
 
-    // A window is the pair's to hold beside an item too: the input's
-    // bound holds both sides, and the completion's the decodes alone. The
-    // first prefill and the first decode state a window of 64.
     let input = Demands {
         input_window: 128,
         ..Demands::default()
@@ -1628,8 +1163,6 @@ fn the_numbers_count_among_the_workers_that_meet_the_pairs_part_of_a_demand() {
     assert_eq!(at("0", completion, item), Ok((0, 1)), "the decodes alone");
     assert_eq!(at("2", completion, item), on_decodes, "two decodes hold it");
 
-    // References are the encoders' to process beside an item: no worker
-    // of the pair processes them, and each takes its number.
     let by_reference = Demands {
         references: References::Any,
         ..Demands::default()
@@ -1641,15 +1174,6 @@ fn the_numbers_count_among_the_workers_that_meet_the_pairs_part_of_a_demand() {
     }
 }
 
-/// An encode request that names its worker is not held ahead of its first
-/// ask, under a picker that takes turns too: its count asked the rule.
-/// Here the prefills' side reads the number and the decodes turn, over one
-/// worker a list, and the rule refuses the prefill. The count asks the
-/// rule of the prefill and of the decode and counts no prefill, so the
-/// call goes on as one that names no worker: the rule is asked of the
-/// first decision's pick and of the prefill once more behind it, and the
-/// request is shed under the rule's name. Held ahead, the prefill would be
-/// asked once more.
 #[test]
 fn an_encode_request_whose_number_counts_no_prefill_is_not_held_ahead_of_its_first_ask() {
     let engine = stock("consistent_hashing", "round_robin");
@@ -1676,18 +1200,8 @@ fn an_encode_request_whose_number_counts_no_prefill_is_not_held_ahead_of_its_fir
     );
 }
 
-/// An encode request that names its worker takes no turn of a list of its
-/// pair where its rule alone left no prefill to count, as a pair takes
-/// none, with an item or with none. Here the prefills' side reads the
-/// number and the decodes turn, over three prefills, three decodes and two
-/// encoders, and the rule refuses every prefill. Run 600 times, two
-/// requests with no rule and then one such request: the requests with no
-/// rule go 400, 400 and 400 on the decodes, and each such request is shed
-/// under the rule's name.
 #[test]
 fn a_named_encode_request_whose_rule_leaves_no_prefill_to_count_takes_no_turn_of_a_list() {
-    /// A request over `lists` that carries `headers`: of one item where
-    /// `item` says so, and with its three lists alone otherwise.
     fn asked<'a>(
         lists: EncodeLists<'a>,
         headers: &'a dyn HeaderRead,
@@ -1736,17 +1250,9 @@ fn a_named_encode_request_whose_rule_leaves_no_prefill_to_count_takes_no_turn_of
     }
 }
 
-/// An encode request whose binding lists labels counts its pair as a
-/// labelled pair's request does: on each side the number counts the
-/// workers the labels leave out too. A number that reaches a worker that
-/// carries them on both sides is placed there. One that reaches a worker
-/// they leave out is shed under the target's name, for the side of that
-/// worker, the prefills' first. A request that names no worker goes to
-/// workers that carry the labels on each of its three lists.
 #[test]
 fn a_labelled_encode_requests_number_counts_the_workers_its_labels_leave_out() {
     let engine = gold_rings();
-    // Prefills 0 and 1 carry the label, decodes 1 and 2, and encoder 1.
     let three = gold_lists([&[true, true, false], &[false, true, true], &[false, true]]);
     let at = |number: &str| named(engine, &three, three.lists((&[PLAIN; 2], &[1; 3])), number);
     assert_eq!(at("1"), Ok((1, 1)));
@@ -1762,10 +1268,6 @@ fn a_labelled_encode_requests_number_counts_the_workers_its_labels_leave_out() {
     }
 }
 
-/// The stock encode document over a pair of two hash rings, stated by two
-/// bindings, in the engine of a host that keys a request by its own
-/// binding. A prompt of eight token ids or more goes under the first,
-/// and every other request under the second.
 fn rings_by_size() -> &'static InProcess {
     let ring = "consistent_hashing";
     let presets = PolicySpec::epd_presets("power_of_two", ring, ring);
@@ -1782,9 +1284,6 @@ fn rings_by_size() -> &'static InProcess {
     hosted(InProcess::new(applied.expect("the document validates")))
 }
 
-/// A prompt of either size goes to the worker at its number on each side
-/// of its pair. Its item goes to an encoder beside them and the target
-/// header is read once.
 #[test]
 fn an_encode_requests_number_is_read_under_either_binding_its_request_takes() {
     let engine = rings_by_size();

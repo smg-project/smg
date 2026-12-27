@@ -1,8 +1,3 @@
-//! The control-plane handlers of the production route table name the
-//! resource they acted on in their response, for the audit outcome line: a
-//! worker's replacement names its worker id; a refused body and a read name
-//! none.
-
 use axum::{
     body::Body,
     extract::Request,

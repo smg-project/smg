@@ -1,6 +1,3 @@
-//! Signal positions belong to each side's own worker list. Neither side uses caller-indexed cells,
-//! even without a snapshot.
-
 use super::*;
 use crate::engine::{
     framework::pair_classes::PartnerClasses,
@@ -8,7 +5,6 @@ use crate::engine::{
     view::Phase,
 };
 
-/// Each read records the phase, position in that phase's list and `held` in tokens.
 type SideRead = Arc<Mutex<Vec<(Phase, u32, Option<f64>)>>>;
 
 #[derive(Debug)]
@@ -46,7 +42,6 @@ impl Scorer for ReadsSide {
     }
 }
 
-/// Observe cell availability without requesting signals.
 #[derive(Debug)]
 struct SeesSide(Arc<Mutex<Vec<(Phase, bool)>>>);
 
@@ -99,7 +94,6 @@ fn sides(document: &str) -> Sides {
     }
 }
 
-/// Pass the signal declarations without outer braces and each profile as a JSON object.
 fn pair(signals: &str, prefill: &str, decode: &str) -> String {
     format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
@@ -115,7 +109,6 @@ const COUNTS: &str = r#""kv_tokens_capacity":{"unit":"tokens"},"kv_tokens_used":
 const READS: &str = r#"{"score":["reads-side"],"pick":"best"}"#;
 const SEES: &str = r#"{"score":["sees-side"],"pick":"best"}"#;
 
-/// `None` gives a single-rank worker. `Some` selects one of two data-parallel ranks.
 fn typed(url: &str, worker_type: WorkerType, rank: Option<usize>) -> Arc<dyn Worker> {
     let builder = <BasicWorkerBuilder>::new(url)
         .worker_type(worker_type)
@@ -143,7 +136,6 @@ impl PairAdmission for Open {
     }
 }
 
-/// Prefills come first. Every prefill can pair with every decode.
 struct Lists {
     members: [PublishedList; 2],
     classes: PartnerClasses,
@@ -196,7 +188,6 @@ impl Lists {
         }
     }
 
-    /// `of` takes the side (0 for prefill, 1 for decode) and the position within that side.
     fn reports(&self, of: impl Fn(usize, usize) -> WorkerLoadResponse) -> Arc<LoadSnapshot> {
         let sides = self.members.iter().enumerate();
         let reports = sides.flat_map(|(side, list)| {
@@ -211,7 +202,6 @@ impl Lists {
         self.reports(|side, at| report(held(bases[side] + at as f64)))
     }
 
-    /// Only decode `fits` has enough token capacity for the test request.
     fn room_at(&self, fits: usize) -> Arc<LoadSnapshot> {
         self.reports(|side, at| {
             let used = if side == 1 && at == fits { 100 } else { 2_000 };
@@ -265,7 +255,6 @@ fn pair_of(decision: &Decision) -> (usize, usize) {
     (first.position as usize, pair.decode_position as usize)
 }
 
-/// Drain reads in list order, prefills first, collapsing adjacent duplicates after sorting.
 fn read_of(sides: &Sides) -> Vec<(Phase, u32, Option<f64>)> {
     let mut read = mem::take(&mut *sides.read.lock());
     read.sort_by_key(|&(side, place, _)| (side == Phase::Decode, place));
@@ -278,7 +267,6 @@ fn stepped_side(side: Phase, workers: u32, base: f64) -> Vec<(Phase, u32, Option
     (0..workers).map(|at| (side, at, value(at))).collect()
 }
 
-/// Unequal lengths and distinct values at matching positions expose a swapped list.
 #[test]
 fn each_side_of_a_pair_reads_its_own_lists_values() {
     let sides = sides(&pair(HELD, READS, READS));
@@ -297,7 +285,6 @@ fn each_side_of_a_pair_reads_its_own_lists_values() {
     assert_eq!(converted, [1, 1], "one conversion a list for the snapshot");
 }
 
-/// With or without a lease, use the current call's snapshot, including on a lease-free retry.
 #[test]
 fn a_rule_bounded_by_a_named_value_keeps_the_decodes_the_request_fits() {
     let plain = r#"{"score":["least-requests"],"pick":"best"}"#;
@@ -350,7 +337,6 @@ fn a_cost_term_of_a_named_signal_names_the_prefill_that_states_the_least() {
     }
 }
 
-/// For ranks with separate decode rows on one engine, the monitor splits pushed values by rank.
 #[tokio::test]
 async fn each_rank_that_is_a_row_of_the_decode_list_reads_its_own_value() {
     let sides = sides(&pair(HELD, SEES, READS));
@@ -371,13 +357,10 @@ async fn each_rank_that_is_a_row_of_the_decode_list_reads_its_own_value() {
     );
 }
 
-/// The polled engine returns both ranks in one response. Rank 1's value is already 200 ms old.
 const TWO_RANKS: &str = r#"{"loads":[
     {"dp_rank":0,"values":[{"name":"held","unit":"tokens","value":5.0}]},
     {"dp_rank":1,"values":[{"name":"held","unit":"tokens","value":7.0,"age_ms":200}]}]}"#;
 
-/// One poll supplies a separate single-rank report for each row.
-/// Both paths add elapsed time since the monitor read the response to the value's reported age.
 #[tokio::test]
 async fn each_rank_row_of_a_polled_engine_reads_its_own_values() {
     let aged = r#""held":{"unit":"tokens","max_age_ms":500}"#;
@@ -414,7 +397,6 @@ async fn each_rank_row_of_a_polled_engine_reads_its_own_values() {
     }
 }
 
-/// A decode retry skips prefill stages. Fresh lists reveal any lookup of the prefill `ahead` entry.
 #[test]
 fn the_decode_decided_again_reads_the_snapshot_of_its_own_call() {
     let sides = sides(&pair(HELD, READS, READS));
@@ -491,7 +473,6 @@ fn under_no_snapshot_both_sides_read_no_value_and_the_pair_is_decided() {
     assert_eq!(read_of(&sides), both);
 }
 
-/// The cached word applies to the first model and phase only. Other phases consult the spec.
 #[test]
 fn a_lists_word_is_of_the_phase_it_was_first_asked_for() {
     let sides = sides(&pair(HELD, SEES, READS));
@@ -517,14 +498,11 @@ fn admitted_pair(signals: &str, prefill: &str, decode: &str) -> String {
     pair(signals, prefill, decode).replacen(r#""bindings":[{"#, named, 1)
 }
 
-/// The first request for a list's signal cells initializes its `ahead` entry.
 fn kept_ahead(engine: &InProcess, lists: &Lists, side: usize) -> bool {
     let members = engine.members_of(lists.members[side].lent());
     members.ahead.get().is_some()
 }
 
-/// With admission on, neither list caches a word here unless a stage reads a named signal.
-/// When only decode reads one, both lists cache their words.
 #[test]
 fn a_pair_under_an_admission_asks_its_lists_for_cells_under_a_signal_alone() {
     let unread = sides(&admitted_pair("", SEES, SEES));

@@ -1,16 +1,13 @@
-//! String stops that rest between a thought's opener and close.
-
 use std::sync::Arc;
 
 use serde_json::json;
 
 use super::origin_decoder;
 use crate::{
-    HuggingFaceTokenizer, SequenceDecoderOutput, SequenceDecoderStep, StopSequenceConfig,
-    StopSequenceDecoder,
+    stop::StopContext, HuggingFaceTokenizer, SequenceDecoderOutput, SequenceDecoderStep,
+    StopSequenceConfig, StopSequenceDecoder,
 };
 
-/// String stops rest between the mock's `<|open|>` and `<|close|>`.
 fn resting(config: StopSequenceConfig, inside: bool, min_tokens: u32) -> StopSequenceDecoder {
     let mut decoder = origin_decoder(config);
     let (open, close) = ("<|open|>".into(), "<|close|>".into());
@@ -18,7 +15,6 @@ fn resting(config: StopSequenceConfig, inside: bool, min_tokens: u32) -> StopSeq
     decoder
 }
 
-/// Feeds `ids` and says where the stream stopped, if it did, with the text.
 fn fed(decoder: &mut StopSequenceDecoder, ids: &[u32]) -> (Option<usize>, String) {
     let mut text = String::new();
     for (at, &id) in ids.iter().enumerate() {
@@ -133,6 +129,47 @@ fn a_possible_close_releases_its_bytes_on_their_own_steps() {
     }
 }
 
+/// A parser whose thought ends at `o Hi`, as another format's may end at a tool call.
+struct EndsAtHi([Arc<str>; 1]);
+
+impl StopContext for EndsAtHi {
+    fn advance(&mut self, text: &str) -> anyhow::Result<Option<bool>> {
+        let ended = text.ends_with(&*self.0[0]).then_some(false);
+        Ok(text.ends_with("<|open|>").then_some(true).or(ended))
+    }
+
+    fn reset(&mut self) {}
+
+    fn ends(&self) -> &[Arc<str>] {
+        &self.0
+    }
+}
+
+#[test]
+fn a_thought_ends_at_a_marker_its_parser_names_and_text_after_it_can_stop() {
+    // The marker spans two tokens. The second stop begins in the token that completes it, the
+    // third in a close after it. The last two follow an opener, in that token or its own.
+    for (stop, ids, stopped) in [
+        ("Hello", &[1, 5009, 2, 1][..], (Some(3), "Hello Hi< world ")),
+        ("! world", &[1, 5010, 2], (Some(2), "Hello Hi")),
+        ("<|c", &[1, 5012], (Some(1), "Hello Hi")),
+        ("Hello", &[1, 5011], (None, "Hello Hi<|open|>Hello")),
+        (
+            "Hello",
+            &[1, 5009, 5004, 1],
+            (None, "Hello Hi< <|open|> Hello"),
+        ),
+    ] {
+        let config = StopSequenceConfig::default().with_stop_sequence(stop);
+        let mut decoder = origin_decoder(config);
+        let (open, close) = ("<|open|>".into(), "<|close|>".into());
+        let context = EndsAtHi(["o Hi".into()]);
+        decoder.rest_string_stops_in(open, close, true, 0, Some(Box::new(context)));
+        let (at, text) = fed(&mut decoder, ids);
+        assert_eq!((at, text.as_str()), stopped, "{stop:?}");
+    }
+}
+
 #[test]
 fn an_incomplete_opener_is_answer_text_at_the_end_of_the_stream() {
     for (stop, min_tokens, text, matched) in [
@@ -214,7 +251,6 @@ fn window_tokenizer(decoder: serde_json::Value) -> Arc<dyn crate::TokenizerTrait
     )))
 }
 
-/// The stream as a plain decoder releases it, and where each step's text ends.
 fn released(
     tokenizer: &Arc<dyn crate::TokenizerTrait>,
     ids: &[u32],

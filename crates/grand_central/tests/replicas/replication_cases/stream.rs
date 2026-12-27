@@ -1,5 +1,3 @@
-//! `Replicate` stream tests cover resume positions, refusals and termination.
-
 use std::{convert::Infallible, path::Path, time::Duration};
 
 use prost::Message as _;
@@ -21,7 +19,6 @@ use crate::{
     with_leader, writes, Standby,
 };
 
-/// The standard `google.rpc.Status` envelope for gRPC error details.
 #[derive(Clone, PartialEq, prost::Message)]
 struct RpcStatus {
     #[prost(int32, tag = "1")]
@@ -56,6 +53,7 @@ async fn a_standby_is_sent_the_log_from_its_place_and_restored_from_any_other() 
         let mut fresh = replicate(leader.replication, place(0, 0))
             .await
             .expect("a stream");
+        assert!(!fresh.take_verified);
         let first = fresh.batch().await;
         assert_eq!((first.first_seq, first.term), (nth(1), term));
         assert_eq!(
@@ -74,28 +72,40 @@ async fn a_standby_is_sent_the_log_from_its_place_and_restored_from_any_other() 
         assert_eq!((registered.seq, registered.term), (nth(2), term));
         assert!(matches!(&registered.event, Some(Event::Registered(row)) if row.id == id.0));
 
-        let mut joined = replicate(leader.replication, place(nth(5), term))
+        let mut matching = place(nth(5), term);
+        matching.last_applied_acquired_at_micros = first.acquired_at_micros;
+        matching.last_applied_acquired_by = first.acquired_by.clone();
+        let mut joined = replicate(leader.replication, matching.clone())
             .await
             .expect("a stream");
+        assert!(joined.take_verified);
         turn(&leader, id, 3);
         let next = joined.batch().await;
         assert_eq!((next.first_seq, next.term), (nth(6), term));
         assert_eq!(cases(&next.events), ["membership"]);
         assert_eq!(fresh.batch().await.events, next.events);
-        // An idle second: the leader says where its head stands.
         let beat = joined.beat().await;
         assert_eq!((beat.first_seq, beat.term), (nth(7), term));
 
-        // Here the standby saw the current term, but its position is past the head
-        // or lacks an applied term. Either requires resync.
-        for lost in [place(nth(70), term), {
-            let mut replica_hello = place(nth(5), term);
-            replica_hello.last_applied_term = 0;
-            replica_hello
-        }] {
+        let mut other_stamp = matching.clone();
+        other_stamp.last_applied_acquired_at_micros = first.acquired_at_micros + 1;
+        let mut other_holder = matching;
+        other_holder.last_applied_acquired_by = "other@127.0.0.1:9".to_owned();
+        for lost in [
+            place(nth(70), term),
+            place(nth(5), term),
+            other_stamp,
+            other_holder,
+            {
+                let mut replica_hello = place(nth(5), term);
+                replica_hello.last_applied_term = 0;
+                replica_hello
+            },
+        ] {
             let mut stream = replicate(leader.replication, lost.clone())
                 .await
                 .expect("a stream");
+            assert!(!stream.take_verified, "{lost:?}");
             let restored = stream.restored().await.expect("a snapshot");
             let at = (restored.replication_seq, restored.replication_term);
             assert_eq!(at, (nth(6), term), "{lost:?}");
@@ -122,7 +132,6 @@ async fn a_standby_is_sent_the_log_from_its_place_and_restored_from_any_other() 
             panic!("a standby that saw a later term is not served");
         };
         assert_eq!(deposed.code(), Code::FailedPrecondition);
-        // This replica knows no leader to name in the NotLeader detail.
         let details = RpcStatus::decode(deposed.details()).expect("a google.rpc.Status");
         assert_eq!(details.code, Code::FailedPrecondition as i32);
         let [detail] = details.details.as_slice() else {
@@ -135,12 +144,9 @@ async fn a_standby_is_sent_the_log_from_its_place_and_restored_from_any_other() 
         let named = proto::NotLeader::decode(detail.value.as_slice()).expect("a NotLeader");
         assert_eq!(named.leader_address, "", "this replica knows no leader");
 
-        // The higher term in the hello prompts the leader to step down. The open stream
-        // must abort when it next finds the fence closed.
         assert_eq!(fresh.ended().await, Some(Code::Aborted));
-        // The fence closes before the release is written. Expiry alone could also abort
-        // the stream without changing the record. The release proves the step-down
-        // but cannot establish which event ended the stream.
+        // The fence closes before the release is written, so the release proves the step-down but
+        // not which event ended the stream.
         let released = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let record = stored(&lease);
@@ -154,8 +160,6 @@ async fn a_standby_is_sent_the_log_from_its_place_and_restored_from_any_other() 
         .expect("the leave's release within 30 s");
         assert_eq!(released.term, term + 1);
 
-        // During the hold in `settings`, the closed fence rejects even a previously
-        // accepted hello before inspecting its fields.
         let Err(left) = replicate(leader.replication, place(nth(5), term)).await else {
             panic!("a replica that left its lease serves no standby");
         };
@@ -171,8 +175,6 @@ async fn a_standby_that_acknowledges_nothing_is_cut_at_its_backlog() {
         let id = writes(&leader, 0);
         let mut hello = place(0, 0);
         hello.max_backlog = 300;
-        // Read each round before writing the next. Even an acknowledgement one round
-        // late keeps this standby below its 300-event backlog.
         let mut steady = replicate(leader.replication, hello.clone())
             .await
             .expect("a stream");
@@ -199,7 +201,6 @@ async fn a_standby_that_acknowledges_nothing_is_cut_at_its_backlog() {
                 .expect("the stream's own channel");
         }
 
-        // A full backlog left unacknowledged for a second triggers resync on this stream.
         let mut slow = replicate(leader.replication, hello)
             .await
             .expect("a stream");
@@ -284,7 +285,6 @@ async fn a_controller_that_leads_itself_serves_no_standby() {
     .await;
 }
 
-/// The hello must match the transport principal and cannot supply a missing one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_standby_is_the_principal_its_call_states() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -361,7 +361,6 @@ async fn a_frame_out_of_the_streams_order_is_refused_and_a_frame_of_no_kind_is_i
             .await
             .expect("the stream's own channel");
         assert_eq!(joined.ended().await, Some(Code::InvalidArgument));
-        // Unreadable frames must propagate the transport error. This one exceeds 4 MiB.
         let mut joined = replicate(leader.replication, place(0, 0))
             .await
             .expect("a stream");
@@ -394,7 +393,6 @@ async fn a_standby_that_closes_its_half_ends_the_stream() {
             .await
             .expect("a stream");
         drop(frames);
-        // What was on its way arrives, then the stream ends with no status.
         let ended = tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 match batches.message().await {
@@ -411,8 +409,7 @@ async fn a_standby_that_closes_its_half_ends_the_stream() {
     .await;
 }
 
-/// A renewal can undo a removal between its read and rename. Repeat until the stream
-/// ends so a removal can survive until the holder's next lease check.
+/// A renewal can undo a removal between its read and rename, so repeat until the stream ends.
 async fn removed_again(lease: &Path) -> Infallible {
     loop {
         let _ = std::fs::remove_file(lease);
@@ -420,7 +417,6 @@ async fn removed_again(lease: &Path) -> Infallible {
     }
 }
 
-/// On seeing the lease gone, abort the open stream and refuse even a hello requiring resync.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_leader_that_loses_its_lease_ends_its_stream_and_joins_no_other() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -432,9 +428,8 @@ async fn a_leader_that_loses_its_lease_ends_its_stream_and_joins_no_other() {
         let mut open = replicate(leader.replication, held.clone())
             .await
             .expect("a stream");
-        // Poll once to put this request ahead of `Leader` on the connection.
-        // The reply establishes transport order but cannot show whether the runtime
-        // has admitted the stream yet.
+        // Poll once to put this request ahead of `Leader` on the connection; the reply gives
+        // transport order but not whether the runtime has admitted the stream.
         let mut waits = client(leader.replication).await;
         let (late, sent) = mpsc::channel(1);
         let mut call = Box::pin({
@@ -477,8 +472,6 @@ async fn a_leader_that_loses_its_lease_ends_its_stream_and_joins_no_other() {
             .expect("the one call")
             .expect("the call's task")
             .expect_err("a replica that lost the lead joins no feed");
-        // If admitted before the loss, this call aborts on rechecking the fence at hello.
-        // If first checked after the loss, it fails the precondition at admission.
         assert!(
             matches!(refused.code(), Code::Aborted | Code::FailedPrecondition),
             "{refused:?}"

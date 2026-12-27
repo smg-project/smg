@@ -1,16 +1,8 @@
-//! Ripple: an optional thought between `<think>` and `</think>` that the model opens itself, each
-//! tool call between `<tool_call>` and `</tool_call>` as a JSON object,
-//! `{"name": …, "arguments": {…}}`, everything else content. The markers are those of
-//! [`qwen3()`](crate::formats::qwen3()) under the JSON syntax; what sets the table apart is how
-//! the family reads a marker out of its place: a call's marker inside an open thought ends the
-//! thought and opens the call, where Qwen3's template reads it as thought text, and a second
-//! `<think>` inside the thought is dropped where it stands.
-//!
-//! Notes on this table, and on what it leaves open: `docs/tables.md`.
+//! Ripple: Qwen3's JSON-syntax markers, but a call's marker inside an open thought ends the thought
+//! and opens the call, and a second `<think>` inside the thought is dropped.
 
 use crate::format::{CallSyntax, Emits, Format};
 
-/// The Ripple table.
 pub fn ripple() -> Format {
     Format::new("ripple")
         .terminal("think_open", "<think>")
@@ -71,11 +63,6 @@ mod tests {
         out.into_owned().drain()
     }
 
-    /// The turn as the template writes it and the markers out of their place, whole and at every
-    /// cut in two: the thought, the content and the call read apart; a call's marker inside an
-    /// open thought ends the thought; a second `<think>` in the thought is dropped and a
-    /// `</think>` in the content stays content; a call with no `arguments` member takes an empty
-    /// object; a turn with no thought is content.
     #[test]
     fn the_turn_and_its_markers_out_of_place_read_as_the_family_reads_them() {
         const CALL: &str = concat!(
@@ -83,7 +70,6 @@ mod tests {
             "\n</tool_call>"
         );
         let paris = Some(r#"{"city": "Paris"}"#);
-        // The output, then its thought, its content and the arguments of its one call.
         let rows = [
             (
                 format!("<think>\nThe user asks about Paris.\n</think>\nLet me check.\n{CALL}"),
@@ -150,9 +136,6 @@ mod tests {
 
     #[test]
     fn the_layout_is_the_one_qwen3_gives_the_checkpoint() {
-        // The table moves how a marker out of its place reads, not how the structural tags write
-        // a turn: a forced call after the thought, and a prompt that closed it, are read with the
-        // layout `qwen3` gives the checkpoint under the JSON syntax.
         assert_eq!(
             ripple().layout(),
             crate::formats::qwen3(CallSyntax::Json).layout()

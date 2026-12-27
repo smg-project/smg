@@ -208,7 +208,10 @@ Kimi K2.5 and K3, Inkling2, GLM-5.3), `config.json`'s architecture selects it, w
 template the checkpoint ships or the operator gives: for DeepSeek's checkpoints that is the
 prompt DeepSeek's API serves. GLM-5.3 is the exception: its encoder is selected only while the
 active template is GLM-5.3's own, so a `--chat-template` of another kind renders a GLM-5.3
-checkpoint through that template. Kimi K2.5's encoder wraps the request's tools and renders
+checkpoint through that template. Mistral v15 is selected by `tekken.json`'s
+`config.version == "v15"` (`encoders/mistral_v15.rs`, with `[MODEL_SETTINGS]` built from
+`model_settings_builder`), and only when no chat template is shipped, given at load or set later:
+NemoChonk ships none, while Mistral Medium 3.5, Small 4 and Large 4 render through theirs. Kimi K2.5's encoder wraps the request's tools and renders
 through the chat template, so it needs one. Every other checkpoint renders through its chat
 template.
 

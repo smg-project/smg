@@ -1,18 +1,8 @@
-//! Plain: a template that writes the message's content and nothing else. No thought, no calls, no
-//! marker: the output is the content, byte for byte. As recorded for
-//! `TinyLlama/TinyLlama-1.1B-Chat-v1.0`, `microsoft/Phi-4-mini-instruct` and
-//! `microsoft/Phi-4-multimodal-instruct`, whose parse sets carry neither a reasoning nor a call
-//! (bellwether refuses a parse case whose template drops either), only content.
-//!
-//! The table has one state, content, and no terminal, so every byte of the output is content and
-//! the prompt replay moves nothing: it is the table for a model the gateway otherwise reads
-//! through no parser at all, with the same events, the same byte accounting and the same finish
-//! as every other table. A model whose template has markers for a thought or for calls takes its
-//! own table; this one is for the templates that have none.
+//! Plain: a table for templates with no thought, no calls and no marker; every byte of the output
+//! is content.
 
 use crate::format::{Emits, Format};
 
-/// The plain table.
 pub fn plain() -> Format {
     Format::new("plain").state("content", Emits::Content)
 }
@@ -49,8 +39,6 @@ mod tests {
 
     #[test]
     fn another_formats_markers_are_text_here() {
-        // A template without a thought or calls has no marker to read: what another family would
-        // take as a thought or a call block is this model's prose.
         let output = "<think>a plan</think>Sure.<tool_call>{\"name\": \"f\"}</tool_call>";
         let events = run("", &[output]);
         assert_eq!(content(&events), output);

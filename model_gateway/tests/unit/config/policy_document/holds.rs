@@ -1,24 +1,20 @@
-//! The cases of a policy spec whose admissions hold requests, as this
-//! gateway's start checks it: an admission under `enforce` beside the
-//! priority scheduler, the caps that reach the bound on requests in
-//! flight, and `enforce` under a controller's address. Each refusal is
-//! read by field, value and reason.
-
 use super::*;
 use crate::config::types::{DiscoveryConfig, KubernetesDiscoveryConfig};
 
-/// A spec of one admission a binding. Each of `admissions` is a name, a mode and a cap, and the
-/// binding that names it matches the model of that name.
-fn holding(admissions: &[(&str, &str, u16)]) -> PolicySpec {
-    let section = |&(name, mode, cap): &(&str, &str, u16)| {
-        format!(
+fn holding(admissions: &[(&str, Option<u16>)]) -> PolicySpec {
+    let section = |&(name, cap): &(&str, Option<u16>)| match cap {
+        Some(cap) => format!(
             r#""{name}":{{
                 "load_limits":{{"single":[{{"limit":4,"metrics":[{{"name":"sent.requests"}}]}}]}},
-                "scheduler":{{"mode":"{mode}","retry_after_s":{{"min":1,"max":2}},
+                "scheduler":{{"retry_after_s":{{"min":1,"max":2}},
                     "queues":[{{"priority":-1,"size":{cap},"timeout_ms":1000}}]}}}}"#
-        )
+        ),
+        None => format!(
+            r#""{name}":{{
+                "load_limits":{{"single":[{{"limit":4,"metrics":[{{"name":"sent.requests"}}]}}]}}}}"#
+        ),
     };
-    let binding = |&(name, ..): &(&str, &str, u16)| {
+    let binding = |&(name, ..): &(&str, Option<u16>)| {
         format!(r#"{{"match":{{"model":"{name}"}},"profile":"p","admission":"{name}"}}"#)
     };
     let sections: Vec<String> = admissions.iter().map(section).collect();
@@ -33,7 +29,6 @@ fn holding(admissions: &[(&str, &str, u16)]) -> PolicySpec {
     serde_json::from_str(&text).expect("a policy spec")
 }
 
-/// The refusal of the admission `name` at `field` and `value` for `reason`.
 fn refused(name: &str, field: &str, value: &str, reason: &'static str) -> Result<(), SpecError> {
     Err(SpecError::BadField {
         path: format!("admissions.{name}.{field}"),
@@ -42,9 +37,6 @@ fn refused(name: &str, field: &str, value: &str, reason: &'static str) -> Result
     })
 }
 
-/// What the start answers `spec` over the gateway's own catalog
-/// ([`RouterConfig::stage_table`]), with the priority scheduler on or off
-/// and `in_flight` as `max_concurrent_requests`.
 fn hosted(scheduler: bool, in_flight: i32, spec: &PolicySpec) -> Result<(), SpecError> {
     let config = RouterConfig {
         priority_scheduler_enabled: scheduler,
@@ -55,31 +47,27 @@ fn hosted(scheduler: bool, in_flight: i32, spec: &PolicySpec) -> Result<(), Spec
     config.hosted_policy(spec, &stages).map(|_| ())
 }
 
-/// An admission under `enforce` is refused at its `mode` while the priority scheduler is on, as a
-/// request waits for its class in one hold alone. One that only logs passes.
 #[test]
 fn an_admission_under_enforce_is_refused_beside_the_priority_scheduler() {
-    let spec = holding(&[("batch", "enforce", 8)]);
-    let refusal = refused("batch", "scheduler.mode", "enforce", BESIDE_SCHEDULER);
+    let spec = holding(&[("batch", Some(8))]);
+    let refusal = refused("batch", "scheduler", "written", BESIDE_SCHEDULER);
     let beside = Some(BESIDE_SCHEDULER);
     assert_eq!(RouterConfig::holds_fit(&spec, beside, None), refusal);
     let answer = hosted(true, 0, &spec);
     assert_eq!(answer, refusal);
     let said = answer.expect_err("a refusal").to_string();
-    let begins = "admissions.batch.scheduler.mode = enforce is not a mode this gateway takes while";
+    let begins = "admissions.batch.scheduler = written is not a scheduler this gateway takes while";
     assert!(said.starts_with(begins), "{said}");
-    let logs = holding(&[("batch", "count-only", 8)]);
-    assert_eq!(RouterConfig::holds_fit(&logs, beside, None), Ok(()));
+    let unscheduled = holding(&[("batch", None)]);
+    assert_eq!(RouterConfig::holds_fit(&unscheduled, beside, None), Ok(()));
     assert_eq!(RouterConfig::holds_fit(&spec, None, None), Ok(()));
 }
 
-/// Caps under `enforce` stay under the bound on requests in flight: the admission where their sum
-/// reaches it is refused at its `size`, in name order. Admissions that only log add none.
 #[test]
 fn the_caps_under_enforce_stay_under_the_bound_on_requests_in_flight() {
-    let fits = holding(&[("a", "enforce", 8), ("b", "enforce", 7)]);
+    let fits = holding(&[("a", Some(8)), ("b", Some(7))]);
     assert_eq!(RouterConfig::holds_fit(&fits, None, Some(16)), Ok(()));
-    let reaches = holding(&[("a", "enforce", 8), ("b", "enforce", 8)]);
+    let reaches = holding(&[("a", Some(8)), ("b", Some(8))]);
     let unset = "unset (its queues' sizes sum to 8)";
     let refusal = refused("b", "scheduler.size", unset, HOLDS_REACH_IN_FLIGHT);
     assert_eq!(RouterConfig::holds_fit(&reaches, None, Some(16)), refusal);
@@ -89,12 +77,11 @@ fn the_caps_under_enforce_stay_under_the_bound_on_requests_in_flight() {
         .to_string();
     let begins = "admissions.b.scheduler.size = unset (its queues' sizes sum to 8) is not a cap";
     assert!(said.starts_with(begins), "{said}");
-    let mut alone = holding(&[("a", "enforce", 16)]);
+    let mut alone = holding(&[("a", Some(16))]);
     let written = alone.admissions.get_mut("a").expect("the admission");
     written.scheduler.as_mut().expect("a scheduler").size = Some(16);
     let refusal = refused("a", "scheduler.size", "16", HOLDS_REACH_IN_FLIGHT);
     assert_eq!(RouterConfig::holds_fit(&alone, None, Some(16)), refusal);
-    // An admission of rate limits alone has no scheduler and adds nothing to the sum.
     let mut limited = alone;
     let limits = r#"{"rate_limits":
         [{"by":"admission","requests_per_minute":100000,"mode":"count-only"}]}"#;
@@ -102,29 +89,29 @@ fn the_caps_under_enforce_stay_under_the_bound_on_requests_in_flight() {
     limited.admissions.insert("a".to_owned(), limits);
     assert_eq!(RouterConfig::holds_fit(&limited, None, Some(16)), Ok(()));
     assert_eq!(hosted(false, 16, &limited), Ok(()));
-    let logged = holding(&[
-        ("a", "enforce", 8),
-        ("b", "count-only", 900),
-        ("c", "enforce", 7),
-    ]);
-    assert_eq!(RouterConfig::holds_fit(&logged, None, Some(16)), Ok(()));
-    // With no bound no cap is refused.
-    let wide = holding(&[("a", "enforce", u16::MAX), ("b", "enforce", u16::MAX)]);
+    let unscheduled = holding(&[("a", Some(8)), ("b", None), ("c", Some(7))]);
+    assert_eq!(
+        RouterConfig::holds_fit(&unscheduled, None, Some(16)),
+        Ok(())
+    );
+    let wide = holding(&[("a", Some(u16::MAX)), ("b", Some(u16::MAX))]);
     assert_eq!(RouterConfig::holds_fit(&wide, None, None), Ok(()));
 }
 
-/// Under a controller's address `enforce` and a cap reaching `max_concurrent_requests` are taken
-/// (caps are the fleet's); beside the priority scheduler `enforce` is refused, address or none.
 #[test]
 fn an_admission_under_enforce_is_taken_under_a_controllers_address() {
-    let spec = |mode: &str| -> PolicySpec {
+    let spec = |scheduled: bool| -> PolicySpec {
+        let sched = if scheduled {
+            r#","scheduler":{"retry_after_s":{"min":3,"max":3},
+                "queues":[{"priority":0,"size":1,"timeout_ms":1000}]}"#
+        } else {
+            ""
+        };
         let text = format!(
             r#"{{"apiVersion":"smg.policy/v1","generation":1,
                 "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
                 "admissions":{{"batch":{{
-                    "load_limits":{{"single":[{{"limit":1,"metrics":[{{"name":"sent.requests"}}]}}]}},
-                    "scheduler":{{"mode":"{mode}","retry_after_s":{{"min":3,"max":3}},
-                        "queues":[{{"priority":0,"size":1,"timeout_ms":1000}}]}}}}}},
+                    "load_limits":{{"single":[{{"limit":1,"metrics":[{{"name":"sent.requests"}}]}}]}}{sched}}}}},
                 "bindings":[{{"match":{{"model":"*"}},"profile":"p","admission":"batch"}}]}}"#
         );
         serde_json::from_str(&text).expect("a policy spec")
@@ -139,11 +126,9 @@ fn an_admission_under_enforce_is_taken_under_a_controllers_address() {
         let stages = config.stage_table(own);
         config.hosted_policy(spec, &stages).map(|_| ())
     };
-    let enforce = spec("enforce");
+    let enforce = spec(true);
     assert_eq!(under(false, 0, None, &enforce), Ok(()));
-    let refusal = refused("batch", "scheduler.mode", "enforce", BESIDE_SCHEDULER);
-    // A host's own table that says `holding_requests` itself keeps it, so the judge alone stands
-    // between its spec and a hold.
+    let refusal = refused("batch", "scheduler", "written", BESIDE_SCHEDULER);
     let says = StageRegistry::builtin().holding_requests();
     assert_eq!(under(true, 0, Some(says), &enforce), refusal);
     assert_eq!(under(true, 0, None, &enforce), refusal);
@@ -152,11 +137,9 @@ fn an_admission_under_enforce_is_taken_under_a_controllers_address() {
     let unset = "unset (its queues' sizes sum to 1)";
     let reaches = refused("batch", "scheduler.size", unset, HOLDS_REACH_IN_FLIGHT);
     assert_eq!(hosted(false, 1, &enforce), reaches);
-    assert_eq!(under(true, 0, None, &spec("count-only")), Ok(()));
+    assert_eq!(under(true, 0, None, &spec(false)), Ok(()));
 }
 
-/// Room under a controller for requests that wait on a ticket: one fewer than the bound on requests
-/// in flight, zero beside the priority scheduler, `None` with the bound off or no controller.
 #[test]
 fn a_gateway_under_a_controller_keeps_room_for_fewer_waits_than_its_bound() {
     let room = |address: bool, scheduler: bool, in_flight: i32| {
@@ -172,12 +155,10 @@ fn a_gateway_under_a_controller_keeps_room_for_fewer_waits_than_its_bound() {
     assert_eq!(room(true, false, 1), Some(0));
     assert_eq!(room(true, true, 256), Some(0));
     assert_eq!(room(true, false, 0), None);
-    // With no controller the judge holds the caps.
     assert_eq!(room(false, false, 256), None);
     assert_eq!(room(false, true, 256), None);
 }
 
-/// Only a gateway whose router settings name a watch promises a count.
 #[test]
 fn a_share_of_auto_is_taken_by_every_gateway() {
     let sharing = |share: &str| -> PolicySpec {
@@ -229,16 +210,14 @@ fn a_share_of_auto_is_taken_by_every_gateway() {
     }
 }
 
-/// The gateway states `counting_worker_load` when deciding in its own process,
-/// so `sent.in_flight` validates locally and is rejected under a controller.
 #[test]
-fn sent_in_flight_validates_in_process_and_is_rejected_under_a_controller() {
+fn candidate_in_flight_validates_in_process_and_is_rejected_under_a_controller() {
     let spec: PolicySpec = serde_json::from_str(
         r#"{"apiVersion":"smg.policy/v1","generation":1,
             "profiles":{"p":{"filter":["healthy"],"pick":"random"}},
             "admissions":{"batch":{
-                "load_limits":{"single":[{"limit":4,"metrics":[{"name":"sent.in_flight"}]}]},
-                "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":2},
+                "load_limits":{"single":[{"limit":4,"metrics":[{"name":"candidate.in_flight"}]}]},
+                "scheduler":{"retry_after_s":{"min":1,"max":2},
                     "queues":[{"priority":-1,"size":4,"timeout_ms":1000}]}}},
             "bindings":[{"match":{"model":"*"},"profile":"p","admission":"batch"}]}"#,
     )
@@ -248,7 +227,7 @@ fn sent_in_flight_validates_in_process_and_is_rejected_under_a_controller() {
     let local_stages = local.stage_table(None);
     assert!(
         local.hosted_policy(&spec, &local_stages).is_ok(),
-        "in-process gateway accepts sent.in_flight"
+        "in-process gateway accepts candidate.in_flight"
     );
 
     let remote = RouterConfig {
@@ -262,10 +241,9 @@ fn sent_in_flight_validates_in_process_and_is_rejected_under_a_controller() {
             Err(SpecError::NotInBuild { ref path, .. })
                 if path == "admissions.batch.load_limits.single[0].metrics[0].name"
         ),
-        "controller-backed gateway rejects sent.in_flight"
+        "controller-backed gateway rejects candidate.in_flight"
     );
 
-    // `stage_table` clears a pre-enabled `counting_worker_load` under a controller.
     let pre_enabled = StageRegistry::builtin().counting_worker_load();
     let remote_from_own = remote.stage_table(Some(pre_enabled));
     assert!(

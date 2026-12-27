@@ -1,5 +1,3 @@
-//! `ResponseFormat` enum.
-
 use serde::{Deserialize, Serialize};
 use smg_mcp::{BuiltinToolType, ResponseFormatConfig};
 
@@ -7,16 +5,11 @@ use smg_mcp::{BuiltinToolType, ResponseFormatConfig};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ResponseFormat {
-    /// Pass through MCP result unchanged as `mcp_call` output.
     #[default]
     Passthrough,
-    /// Transform to OpenAI `web_search_call` format.
     WebSearchCall,
-    /// Transform to OpenAI `code_interpreter_call` format.
     CodeInterpreterCall,
-    /// Transform to OpenAI `file_search_call` format.
     FileSearchCall,
-    /// Transform to OpenAI `image_generation_call` format.
     ImageGenerationCall,
 }
 

@@ -255,7 +255,7 @@ smg-grand-central = { git = "https://github.com/smg-project/smg", features = ["c
 - `controller`: the listeners, the command line and `controller::run`.
 - `worker-host`: the cache-event feed. `controller` turns it on: a controller reads cache events from each gRPC worker whose row asks for them and names a model.
 - `kubernetes`: the Lease election the Helm chart's replicas use.
-- `client`: the reference client of the protocol. The example's tests ask
+- `follower`: the reference client of the protocol. The example's tests ask
   the started controller its decisions through it.
 - The default features hold the WebAssembly plugin host.
 
@@ -313,8 +313,8 @@ repository of your own needs its tag.
 - State. `Lifecycle` reports what became of each decision to a scorer that
   learns from it. `Pack` reads the view alone.
 - Kept load reports. A scorer that keeps a number of each worker's load
-  report answers true to `keeps_loads`. A controller tells such a scorer no
-  report yet, and a document that holds one reads no load report.
+  report answers true to `keeps_loads`. See
+  [What a stateful stage hears](../../crates/grand_central/docs/extending.md#what-a-stateful-stage-hears).
 - A fallback. A plugin that fails falls back to a built-in stage. A stage in
   code is the controller's own code and has none.
 - A name of its own. `--version` and `/version` answer the crate's name and

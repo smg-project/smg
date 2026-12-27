@@ -210,9 +210,6 @@ fn a_group_pattern_excludes_a_renamed_id_with_a_negative_lookahead() {
     assert!(gates.threshold_for("decode/x").unwrap().is_none());
 }
 
-/// A back-reference pattern over nested repeats runs past the backtracking limit on
-/// a long id: the match fails, and the failure is an error naming the pattern and the
-/// id, not a miss that would leave the id report-only.
 #[test]
 fn a_pattern_that_fails_at_match_time_is_an_error_not_a_skipped_gate() {
     let gates = gated("^(a+)+\\1$");

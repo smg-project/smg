@@ -24,7 +24,6 @@ fn by_sessions() -> Profile {
     }
 }
 
-/// A keyed request of model `m` at `now`, its key's counts held.
 fn keyed_at(key: u64, now: u64) -> RequestFacts<'static> {
     RequestFacts {
         model: "m",
@@ -35,7 +34,6 @@ fn keyed_at(key: u64, now: u64) -> RequestFacts<'static> {
     }
 }
 
-/// The worker of a decision's first target.
 fn first_of(decision: &Decision) -> Option<WorkerId> {
     decision
         .pick()
@@ -43,7 +41,6 @@ fn first_of(decision: &Decision) -> Option<WorkerId> {
         .map(|target| target.id)
 }
 
-/// Dispatch the target at `at` of a live decision, as a host commits it.
 fn commit(engine: &Engine, facts: &RequestFacts<'_>, live: &Decision, at: usize) -> WorkerId {
     let pick = live.pick().expect("a pick");
     let target = pick.targets.as_slice()[at];
@@ -57,11 +54,6 @@ fn commit(engine: &Engine, facts: &RequestFacts<'_>, live: &Decision, at: usize)
     target.id
 }
 
-/// A live profile that reads no ring states no place on one, and its
-/// shadow is apart from none: a ring the request's caller lends is the
-/// shadow's, under the plain ring and under the prefix form alike. The
-/// shadow's first target is the worker that ring reaches first,
-/// whichever it is.
 #[test]
 fn a_shadow_beside_a_live_profile_that_reads_no_ring_keeps_the_lent_ring() {
     use crate::policies::{
@@ -155,10 +147,6 @@ fn shadow_picks_with_its_own_profile_over_the_same_rows() {
     );
 }
 
-/// A shadow is lent no word of the pool. Where the live profile and its
-/// shadow both rotate, the live decisions take the list's rows one after
-/// the other, and the word counts them alone, whatever the shadows
-/// between them take.
 #[test]
 fn a_shadow_turns_no_rotation_of_the_live_list() {
     use std::sync::atomic::Ordering;
@@ -287,10 +275,6 @@ fn shadow_sampling_draws_from_the_seed_and_leaves_the_live_draw_alone() {
     );
 }
 
-/// A kept key's shadow is decided over the binding's own set, as the
-/// live decision is. Over a pool the liveness doubt leaves nobody it
-/// goes to the fewest in flight by the lift of that veto, under a
-/// sessions rule and under none, and claims no pin.
 #[test]
 fn shadow_puts_a_kept_keys_doubted_pool_to_the_liveness_tier() {
     for sessions in [None, Some(SESSIONS)] {
@@ -332,11 +316,6 @@ fn shadow_puts_a_kept_keys_doubted_pool_to_the_liveness_tier() {
     }
 }
 
-/// A twin: the shadow profile holds the live profile's stages under
-/// another place. Asked behind the live decision, made through the
-/// keeping entry, with that decision's scratch, it decides as the live
-/// one does on every path: wherever the shadow's entry leaves the live
-/// one's, the two disagree here.
 #[test]
 fn shadow_twin_decides_as_the_live_profile_on_every_path() {
     let stages = || Profile {
@@ -360,8 +339,6 @@ fn shadow_twin_decides_as_the_live_profile_on_every_path() {
         }
         engine
     };
-    // What a decision says, apart from the profile that made it and
-    // the claim a live decision alone makes.
     let said = |decision: &Decision| match decision {
         Decision::Pick(pick) => (
             pick.targets.iter().map(|t| t.id).collect::<Vec<_>>(),
@@ -386,13 +363,8 @@ fn shadow_twin_decides_as_the_live_profile_on_every_path() {
     let down = with(|row| row.health.healthy = false);
     let mut one_over = free;
     one_over[1].health.overloaded = true;
-    // Prefill workers: no key is kept over them.
     let mut prefill = with(|row| row.role = Role::Prefill);
     prefill[1].health.overloaded = true;
-    // Nor over decode or encode workers: every role but the regular
-    // one passes the key on, as the gateway's own placement asks that
-    // every candidate is a regular worker (`select_pass`, at main
-    // `450084124`, `model_gateway/src/routers/common/placement.rs:1337`).
     let mut decode = with(|row| row.role = Role::Decode);
     decode[1].health.overloaded = true;
     let mut encode = with(|row| row.role = Role::Encode);
@@ -407,8 +379,6 @@ fn shadow_twin_decides_as_the_live_profile_on_every_path() {
         now_micros: 71,
         ..plain
     };
-    // Each path: its rule, whether the key is kept, the request, the
-    // rows, and whether the key holds a pin where it is decided.
     let paths = [
         ("plain", None, false, &plain, &free, false),
         (
@@ -520,14 +490,12 @@ fn shadow_twin_decides_as_the_live_profile_on_every_path() {
         let made = || {
             let engine = twin(sessions, keeps);
             if pinned {
-                // The key's pin, as an earlier dispatch left it.
                 let table = engine.sessions();
                 table.lookup(facts.session(), 10, &SESSIONS);
                 table.dispatched(facts.session(), SessionVerdict::Pinned, free[1].id, 0);
             }
             engine
         };
-        // What the live decision alone leaves of the key.
         let alone = made();
         let _ = alone.decide_keeping(facts, &pool, rows, cx, &mut scratch);
         let engine = made();
@@ -537,8 +505,6 @@ fn shadow_twin_decides_as_the_live_profile_on_every_path() {
             .expect("a shadow decision");
         assert_eq!(said(&shadow), said(&live), "{path}");
         assert_eq!(shadow.trace().profile, 1, "{path}");
-        // A worker of another role over its thresholds passes the key
-        // on: a kept key would take it.
         if rows[0].role != Role::Single {
             assert_eq!(said(&live).0, [free[0].id], "{path}");
         }
@@ -552,11 +518,6 @@ fn shadow_twin_decides_as_the_live_profile_on_every_path() {
     }
 }
 
-/// A commit moves the key's pins, so a shadow asked behind it starts
-/// from the pins its live decision read. A key no pin held is placed by
-/// the shadow's own stages behind the claim's commit: the two disagree
-/// where the profiles prefer different rows. The key's next request
-/// reads the pin, and the two agree.
 #[test]
 fn shadow_behind_a_claims_commit_places_the_key_by_its_own_stages() {
     let engine = with_shadow(by_sessions(), Some(SESSIONS));
@@ -580,7 +541,6 @@ fn shadow_behind_a_claims_commit_places_the_key_by_its_own_stages() {
         decision::ShadowKind::of(&live, &shadow),
         decision::ShadowKind::OtherTarget
     );
-    // The key's next request: the pin stood before its decision.
     let next = keyed_at(61, 89);
     let live = engine.decide_keeping(&next, &pool, &rows, &cx, &mut scratch);
     assert_eq!(
@@ -594,17 +554,11 @@ fn shadow_behind_a_claims_commit_places_the_key_by_its_own_stages() {
     assert_eq!(first_of(&shadow), Some(rows[1].id));
 }
 
-/// A live respill fronts the worker it takes where it is decided, and
-/// its commit fronts the worker it landed on. The shadow asked behind
-/// it still reads the pin at its cap, and hands the key on by its own
-/// stages: a respill of its own, which moves no pin.
 #[test]
 fn shadow_behind_a_respills_commit_hands_the_key_on_by_its_own_stages() {
     let engine = with_shadow(by_sessions(), Some(SESSIONS));
     let mut rows = [candidate(0, 1), candidate(1, 3), candidate(2, 13)];
     assert_eq!(place_keyed(&engine, &rows, 61, 71).id, rows[0].id);
-    // The pin at its cap. The live stages prefer the second row, the
-    // shadow's the third.
     rows[0].session_in_flight = 2;
     rows[0].in_flight = 5;
     rows[0].active_sessions = 9;
@@ -633,9 +587,6 @@ fn shadow_behind_a_respills_commit_hands_the_key_on_by_its_own_stages() {
     assert_eq!(pins(), moved, "the shadow's respill moves no pin");
 }
 
-/// A claim's commit on an alternate withdraws the claim and fronts the
-/// alternate. A twin asked behind it still names the live decision's
-/// targets, in the plain form and in the form of a kept key.
 #[test]
 fn shadow_twin_behind_a_commit_on_an_alternate_names_the_live_targets() {
     let stages = || Profile {
@@ -685,10 +636,6 @@ fn shadow_twin_behind_a_commit_on_an_alternate_names_the_live_targets() {
     }
 }
 
-/// The live filters dropped the key's pin, and the live decision
-/// claimed another worker. A shadow whose filters keep the pin still
-/// follows it behind the claim's commit: the pins the live decision
-/// read hold it.
 #[test]
 fn shadow_behind_a_claims_commit_follows_the_pin_its_own_filters_keep() {
     let live_stages = Profile {
@@ -723,9 +670,6 @@ fn shadow_behind_a_claims_commit_follows_the_pin_its_own_filters_keep() {
     assert_eq!(first_of(&shadow), Some(rows[0].id));
 }
 
-/// The plain entry keeps no reading, under a binding that names a
-/// shadow or under none: it is the decision it was. The keeping entry
-/// keeps one.
 #[test]
 fn shadow_reading_is_kept_by_the_keeping_entry_alone() {
     let rows = [candidate(0, 13), candidate(1, 3)];
@@ -745,11 +689,6 @@ fn shadow_reading_is_kept_by_the_keeping_entry_alone() {
     assert!(scratch.sessions_found.is_of(key, &facts));
 }
 
-/// A keeping decision that answers before it reads its key leaves no
-/// reading of an earlier one. The same request is decided again, and
-/// the live filters keep nobody. Its shadow, whose filters keep the
-/// pool, reads the pins as they stand: the worker the first decision's
-/// commit pinned, where its own stages would place another.
 #[test]
 fn shadow_behind_a_decision_that_read_nothing_takes_no_earlier_reading() {
     let live_stages = Profile {
@@ -784,11 +723,6 @@ fn shadow_behind_a_decision_that_read_nothing_takes_no_earlier_reading() {
     assert_eq!(first_of(&shadow), Some(rows[0].id));
 }
 
-/// A host that shadows a request decides it through the keeping entry.
-/// Here one mixes the two: a keeping decision is committed, and the
-/// same request is decided again through the entry that keeps none.
-/// The scratch still holds the first decision's reading, and a debug
-/// build stops where the shadow would take it.
 #[cfg(debug_assertions)]
 #[test]
 #[should_panic(expected = "the shadow takes a reading behind a plain decision")]
@@ -806,10 +740,6 @@ fn shadow_behind_a_plain_decision_of_a_kept_request_stops_a_debug_build() {
     let _ = engine.shadow(&facts, &pool, &rows, &cx, &mut scratch);
 }
 
-/// The order a host that shadows keeps: each decision of the request
-/// through the keeping entry. Behind the second one the shadow starts
-/// from what that decision read, the pin the first one's commit left,
-/// where its own stages would place another worker.
 #[test]
 fn shadow_behind_a_second_keeping_decision_starts_from_its_reading() {
     let engine = with_shadow(least_requests_profile(), Some(SESSIONS));
@@ -828,10 +758,6 @@ fn shadow_behind_a_second_keeping_decision_starts_from_its_reading() {
     assert_eq!(first_of(&shadow), Some(rows[0].id));
 }
 
-/// The reading holds both pins the live decision read. The key's first
-/// pin is unhealthy, the live decision fails over to the second, and
-/// the shadow fails over to it too: with the second pin lost it would
-/// place the key on an unpinned worker by its own stages.
 #[test]
 fn shadow_fails_over_to_the_second_pin_the_live_decision_read() {
     let engine = with_shadow(least_requests_profile(), Some(SESSIONS));
@@ -856,10 +782,6 @@ fn shadow_fails_over_to_the_second_pin_the_live_decision_read() {
     assert_eq!(first_of(&shadow), Some(rows[1].id));
 }
 
-/// A reading is of one request: its key, its clock and its seed.
-/// Another request of the same key at the same clock takes none of
-/// it. Its shadow reads the pins as they stand, the worker the first
-/// request's commit pinned, where the reading held no pin.
 #[test]
 fn shadow_of_a_request_of_another_seed_takes_no_reading() {
     let engine = with_shadow(by_sessions(), Some(SESSIONS));
@@ -878,11 +800,6 @@ fn shadow_of_a_request_of_another_seed_takes_no_reading() {
     assert_eq!(first_of(&shadow), Some(rows[1].id));
 }
 
-/// The reading holds the key's pins as the table held them, whether or
-/// not the live filters keep their workers. Here they drop the pin's
-/// worker and the live decision claims another. The shadow, whose
-/// filters keep that worker, follows the pin the live decision read:
-/// the claim's commit has moved the pins since.
 #[test]
 fn shadow_follows_a_pin_the_live_filters_left_out() {
     let live_stages = Profile {
@@ -916,9 +833,6 @@ fn shadow_follows_a_pin_the_live_filters_left_out() {
     assert_eq!(first_of(&shadow), Some(rows[0].id));
 }
 
-/// The best survivor, picked once another thread has had its turn at
-/// the table: the stages place a request between its read of the key
-/// and its claim, and one thread has no seam there.
 #[derive(Debug)]
 struct Turned {
     go: mpsc::Sender<()>,
@@ -927,9 +841,6 @@ struct Turned {
 }
 
 impl Turned {
-    /// The picker, with the two ends the other thread holds: it waits
-    /// on the first for the pick, has its turn at the table, and says
-    /// so on the second.
     fn new() -> (Self, mpsc::Receiver<()>, mpsc::Sender<()>) {
         let (go, went) = mpsc::channel();
         let (did, done) = mpsc::channel();
@@ -968,12 +879,6 @@ impl Picker for Turned {
     }
 }
 
-/// Another request's respill turns the key's pins between a decision's
-/// read and its claim. The claim is not taken and no pin came in, so
-/// the table answers with the decision's own pick. That pick is no
-/// pin of the key. A shadow of another profile reads the pins the
-/// claim found against its own pick and keeps its own placement: it
-/// counts the other target it chose, and no false agreement.
 #[test]
 fn shadow_of_another_profile_keeps_its_pick_where_the_claim_found_no_new_pin() {
     let (picker, went, did) = Turned::new();
@@ -1017,8 +922,6 @@ fn shadow_of_another_profile_keeps_its_pick_where_the_claim_found_no_new_pin() {
     let mut scratch = Scratch::new();
     let live = std::thread::scope(|scope| {
         scope.spawn(move || {
-            // Another request's respill, once the live decision has
-            // read the key: both pins stay, turned.
             if went.recv_timeout(Duration::from_secs(10)).is_ok() {
                 table.dispatched(key, SessionVerdict::Respill, turned, 0);
             }
@@ -1026,8 +929,6 @@ fn shadow_of_another_profile_keeps_its_pick_where_the_claim_found_no_new_pin() {
         });
         engine.decide_keeping(&facts, &pool, &rows, &cx, &mut scratch)
     });
-    // The claim was not taken and nothing was recorded: the pins stand
-    // as the respill left them.
     assert_eq!(table.pins(key), Some([rows[0].id, rows[1].id]));
     assert_eq!(first_of(&live), Some(rows[3].id));
     let shadow = engine
@@ -1040,16 +941,6 @@ fn shadow_of_another_profile_keeps_its_pick_where_the_claim_found_no_new_pin() {
     assert_eq!(first_of(&shadow), Some(rows[2].id));
 }
 
-/// Another request's pin comes in between a decision's read of the key
-/// and its claim. The key holds a pin already, on a worker that is not
-/// ready, and the newcomer joins behind it. The claim is not taken,
-/// the table answers with the newcomer, and the live decision follows
-/// it. A shadow of another profile, whose own stages place the key
-/// elsewhere, reads the pins the claim found against the pins it
-/// started from and follows the newcomer too. It takes them at the
-/// claim, not at its read. In the kept form the newcomer is over its
-/// thresholds: read first, the pins would hold no worker the shadow's
-/// standing pass keeps, and it would keep its own placement.
 #[test]
 fn shadow_follows_the_pin_that_came_in_where_the_claim_was_not_taken() {
     let rule = SessionRule {
@@ -1083,9 +974,6 @@ fn shadow_follows_the_pin_that_came_in_where_the_claim_was_not_taken() {
             engine.places_by_key(0);
             engine.places_by_key(1);
         }
-        // The shadow's stages place the key on the first row and the
-        // live ones on the third. The newcomer is the row between
-        // them, and the key's pin is the last row, which is not ready.
         let mut rows = [
             candidate(0, 5),
             candidate(1, 3),
@@ -1105,8 +993,6 @@ fn shadow_follows_the_pin_that_came_in_where_the_claim_was_not_taken() {
         let mut scratch = Scratch::new();
         let live = std::thread::scope(|scope| {
             scope.spawn(move || {
-                // Another request's dispatch, once the live decision
-                // has read the key: the newcomer joins behind the pin.
                 if went.recv_timeout(Duration::from_secs(10)).is_ok() {
                     table.dispatched(key, SessionVerdict::Pinned, newcomer, 0);
                 }
@@ -1114,7 +1000,6 @@ fn shadow_follows_the_pin_that_came_in_where_the_claim_was_not_taken() {
             });
             engine.decide_keeping(&facts, &pool, &rows, &cx, &mut scratch)
         });
-        // The claim was not taken and nothing was recorded.
         assert_eq!(table.pins(key), Some([pinned, newcomer]), "kept: {kept}");
         assert_eq!(first_of(&live), Some(newcomer), "kept: {kept}");
         let shadow = engine
@@ -1186,7 +1071,6 @@ fn shadow_uses_session_pins_without_claiming_touching_or_sweeping() {
     );
     assert_eq!(engine.sessions().held(key), pinned);
 
-    // Idle until 112: the rule's next sweep is at 121.
     facts.now_micros += 33;
     let expired = engine
         .shadow(&facts, &pool, &rows, &cx, &mut scratch)
@@ -1387,13 +1271,8 @@ fn shadow_respects_binding_order_and_separate_profile_state() {
     assert!(run(&reused, "second").is_none());
 }
 
-/// What each open of a case's scope was handed: the request's budget, and
-/// the places whose own stalled bit was set.
 type Opens = Arc<Mutex<Vec<(u32, Vec<u32>)>>>;
 
-/// A filter of a host's own build that opens a scope over the rows, as a
-/// plugin's stage does, and states a frame. It keeps every row, and keeps
-/// what each open was handed.
 #[derive(Debug)]
 struct Framed {
     frame: u32,
@@ -1431,9 +1310,6 @@ impl Filter for Framed {
     }
 }
 
-/// The engine of [`with_shadow`] whose shadow profile holds a scope of
-/// each frame of `frames` and picks by `picker`, and what the scopes were
-/// handed.
 fn with_framed_shadow(frames: &[u32], picker: Box<dyn Picker>) -> (Engine, Opens) {
     let opens = Opens::default();
     let framed = |&frame: &u32| -> Box<dyn Filter> {
@@ -1451,19 +1327,10 @@ fn with_framed_shadow(frames: &[u32], picker: Box<dyn Picker>) -> (Engine, Opens
     (with_shadow(shadow, None), opens)
 }
 
-/// What the scopes of a case were handed since the last read.
 fn handed(opens: &Opens) -> Vec<(u32, Vec<u32>)> {
     std::mem::take(&mut *opens.lock().expect("no case panics under the lock"))
 }
 
-/// A shadow profile that shows its rows to a plugin is asked under its
-/// scope where its request has the plugins' frames left beside the floor
-/// of every shadow: each scope opens once, under the budget less the
-/// floor. A request with a microsecond less is declined under a word of
-/// its own and no scope opens: its host counts that shadow as one it did
-/// not ask. The widest budget, which a host that states none shows, holds
-/// every frame. A scope that states no frame waits for no answer: its
-/// shadow is asked at the floor.
 #[test]
 fn a_shadow_that_shows_its_rows_is_asked_where_its_frames_are_left() {
     let rows = [candidate(0, 3), candidate(1, 5)];
@@ -1486,8 +1353,6 @@ fn a_shadow_that_shows_its_rows_is_asked_where_its_frames_are_left() {
     assert_eq!(handed(&opens), [(5_000, vec![]), (5_000, vec![])]);
     for short in [held - 1, floor, floor - 1, 0] {
         let decision = asked(&engine, short);
-        // The decline is no decision of the shadow profile: beside a live
-        // pick and beside a live shed it is counted as one not asked.
         for live in [&picked, &decision] {
             let kind = decision::ShadowKind::of(live, &decision);
             assert_eq!(kind, decision::ShadowKind::Skipped, "{short}");
@@ -1516,12 +1381,6 @@ fn a_shadow_that_shows_its_rows_is_asked_where_its_frames_are_left() {
     assert!(handed(&opens).is_empty());
 }
 
-/// A shadow profile that shows its rows declines rows that carry a mask
-/// beside them, as a live profile that shows its rows does, and no scope
-/// opens: the rows were not written for the plugin. The binding's one word
-/// says so to its host, which writes the rows for the two decisions; the
-/// needs alone carry no mark of it. Over written rows the scope is shown
-/// the bit. An assignment that places runs under the open scope too.
 #[test]
 fn a_shadow_that_shows_its_rows_reads_rows_written_for_it() {
     let (engine, opens) = with_framed_shadow(&[1_000], Box::new(Best));
@@ -1567,9 +1426,6 @@ fn a_shadow_that_shows_its_rows_reads_rows_written_for_it() {
     assert_eq!(handed(&opens).len(), 1, "one open under the assignment");
 }
 
-/// A shadow's run marks its thread until it ends, and no longer. A run
-/// inside another leaves the outer one's mark standing at its own end: the
-/// close of the outer run's scopes still reads it.
 #[cfg(feature = "wasm")]
 #[test]
 fn a_shadows_run_marks_its_thread_until_it_ends() {

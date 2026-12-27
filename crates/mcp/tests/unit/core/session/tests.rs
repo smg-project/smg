@@ -67,7 +67,6 @@ fn test_resolve_tool_server_label_fallback() {
     }];
     let session = McpToolSession::new(&orchestrator, mcp_servers, "test-request");
 
-    // Tool doesn't exist, should fall back to first label
     let label = session.resolve_tool_server_label("nonexistent_tool");
     assert_eq!(label, "my_label");
 }
@@ -77,7 +76,6 @@ fn test_resolve_tool_server_label_no_servers() {
     let orchestrator = McpOrchestrator::new_test();
     let session = McpToolSession::new(&orchestrator, vec![], "test-request");
 
-    // No servers, should fall back to DEFAULT_SERVER_LABEL
     let label = session.resolve_tool_server_label("nonexistent_tool");
     assert_eq!(label, DEFAULT_SERVER_LABEL);
 }
@@ -92,7 +90,6 @@ fn create_test_tool(name: &str) -> McpTool {
     )
 }
 
-/// Puts the test tool `name` of `server` into `orchestrator`'s inventory.
 fn insert_test_tool(orchestrator: &McpOrchestrator, server: &str, name: &str) {
     orchestrator
         .tool_inventory()
@@ -181,7 +178,6 @@ fn a_labels_approval_reaches_a_tool_attributed_to_another_label_of_its_server() 
         ..open.clone()
     };
 
-    // `echo` is attributed to `conf`, the first label that admits it.
     let mut session = McpToolSession::new(
         &orchestrator,
         vec![open.clone(), narrow.clone()],
@@ -195,7 +191,6 @@ fn a_labels_approval_reaches_a_tool_attributed_to_another_label_of_its_server() 
         "`conf-b` does not admit `big`"
     );
 
-    // The other order attributes `echo` to `conf-b`.
     let mut session = McpToolSession::new(&orchestrator, vec![narrow, open], "test-request");
     session.set_approval_mode("conf", None, ApprovalMode::Interactive);
     assert_eq!(mode(&session, "echo"), Some(ApprovalMode::Interactive));
@@ -240,8 +235,6 @@ fn a_labels_approval_reaches_an_alias_and_a_padded_name_its_allowlist_admits() {
     }
 }
 
-/// A session calls what it listed: an alias registered again with
-/// another target is not this session's tool.
 #[tokio::test]
 async fn an_alias_registered_again_with_another_target_is_not_called() {
     let orchestrator = McpOrchestrator::new_test();
@@ -271,7 +264,6 @@ async fn an_alias_registered_again_with_another_target_is_not_called() {
         })
     };
 
-    // Registered again with the target it had, the alias is still called.
     orchestrator
         .register_alias("find", "server1", "search", None)
         .unwrap();
@@ -288,7 +280,6 @@ async fn an_alias_registered_again_with_another_target_is_not_called() {
         refused.error_message.as_deref(),
         Some("Tool 'find' is not in this session's exposed tool map")
     );
-    // The refusal reads under the label the alias was listed with.
     assert_eq!(refused.server_label, "one");
 }
 
@@ -401,8 +392,6 @@ fn test_exposed_names_handle_pre_suffixed_name_conflicts() {
     assert_eq!(exposed_names.len(), 3);
 }
 
-// --- Builtin server filtering tests ---
-
 fn create_builtin_orchestrator() -> McpOrchestrator {
     use crate::core::config::{BuiltinToolType, McpConfig, McpServerConfig};
 
@@ -443,13 +432,11 @@ fn test_mcp_servers_filters_builtin() {
 
     let session = McpToolSession::new(&orchestrator, mcp_servers, "test-request");
 
-    // mcp_servers() should only return non-builtin servers
     let visible = session.mcp_servers();
     assert_eq!(visible.len(), 1);
     assert_eq!(visible[0].label, "regular");
     assert_eq!(visible[0].server_key, "regular-server");
 
-    // all_mcp_servers() should return everything
     assert_eq!(session.all_mcp_servers().len(), 2);
 }
 
@@ -550,9 +537,6 @@ fn test_allowed_tools_filters_inventory_and_list_tools() {
     assert_eq!(listed[0].tool_name(), "brave_web_search");
 }
 
-/// A server bound under two labels lists each label's own tools, the
-/// model sees the union, and a tool is attributed to the first label
-/// whose allowlist admits it.
 #[test]
 fn a_server_bound_under_two_labels_lists_per_label_and_attributes_the_first() {
     fn names(entries: &[ToolEntry]) -> Vec<&str> {
@@ -605,8 +589,6 @@ fn a_server_bound_under_two_labels_lists_per_label_and_attributes_the_first() {
     assert_eq!(session.resolve_tool_server_label("echo"), "conf");
     assert_eq!(session.resolve_tool_server_label("big"), "conf");
 
-    // Two allowlists: the model still sees both tools, each attributed
-    // to the first label admitting it.
     let session = McpToolSession::new(
         &orchestrator,
         vec![
@@ -802,11 +784,9 @@ fn test_is_internal_server_label_checks_all_bindings_for_shared_label() {
 fn test_allowed_tools_filters_only_target_server() {
     let orchestrator = McpOrchestrator::new_test();
 
-    // server1 has two tools
     insert_test_tool(&orchestrator, "server1", "brave_web_search");
     insert_test_tool(&orchestrator, "server1", "brave_local_search");
 
-    // server2 has two tools
     insert_test_tool(&orchestrator, "server2", "deepwiki_search");
     insert_test_tool(&orchestrator, "server2", "deepwiki_read");
 
@@ -831,14 +811,12 @@ fn test_allowed_tools_filters_only_target_server() {
         "test-request",
     );
 
-    // server1 is filtered
     assert!(session.has_exposed_tool("brave_web_search"));
     assert!(!session.has_exposed_tool("brave_local_search"));
     let listed_server1 = session.list_tools_for_server("server1");
     assert_eq!(listed_server1.len(), 1);
     assert_eq!(listed_server1[0].tool_name(), "brave_web_search");
 
-    // server2 is unfiltered
     assert!(session.has_exposed_tool("deepwiki_search"));
     assert!(session.has_exposed_tool("deepwiki_read"));
     let listed_server2 = session.list_tools_for_server("server2");
@@ -869,9 +847,6 @@ fn test_session_preserves_forwarded_headers_in_request_context() {
     );
 }
 
-/// An alias listed through the alias index's own key, its target's server
-/// not among the bindings, is still told from the builtin bindings: the
-/// session looks them up for it.
 #[test]
 fn an_alias_listed_without_its_targets_server_keeps_its_builtin_routing() {
     let orchestrator = create_builtin_orchestrator();
@@ -899,7 +874,6 @@ thread_local! {
     static COMPARISONS: Cell<u64> = const { Cell::new(0) };
 }
 
-/// A name that counts every comparison and every hash taken of it.
 #[derive(Clone, Copy, Debug)]
 struct Counted(u32);
 
@@ -921,8 +895,6 @@ impl Hash for Counted {
 
 #[test]
 fn an_address_bound_again_keeps_its_first_entry_a_name_in_linear_work() {
-    // The first binding's entries stay; a later binding of the address adds
-    // the names nothing held before it, in its own order.
     let first = [(1, 'a'), (2, 'a')];
     let again = [(3, 'b'), (2, 'b'), (4, 'b')];
     let mut tools = Vec::new();
@@ -931,8 +903,6 @@ fn an_address_bound_again_keeps_its_first_entry_a_name_in_linear_work() {
     append_new_names(&mut tools, &mut held, again, |entry| entry.0);
     assert_eq!(tools, [(1, 'a'), (2, 'a'), (3, 'b'), (4, 'b')]);
 
-    // Two bindings of one address that list the same `n` names, at two
-    // sizes: every comparison and hash of a name is counted.
     for n in [1_000_u32, 8_000] {
         let mut tools = Vec::new();
         let mut held = HashSet::new();

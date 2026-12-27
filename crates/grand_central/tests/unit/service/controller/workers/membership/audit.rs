@@ -1,9 +1,3 @@
-//! The cases of the audit lines: the line every call leaves, written,
-//! unmoved or refused, a line a row for a registration of several ranks, a
-//! removal that health asked, a refresh in its own words, a write refused
-//! where the replica does not lead, a refusal's line behind the turn, and
-//! the line every write of a provider leaves.
-
 use super::*;
 use crate::tests::logs::{subscribe, CapturedLogs};
 
@@ -38,8 +32,6 @@ fn every_call_leaves_its_audit_line_written_unmoved_or_refused() {
         door.deregister(&operator(), under(TERM), &drain)
             .expect(answer);
     }
-    // A line a call, in the calls' order: what a write made, `nothing`
-    // where a call wrote none, a refusal by its code.
     let logged = logs.text();
     let lines: Vec<&str> = logged.lines().collect();
     let want = [
@@ -66,9 +58,6 @@ fn every_call_leaves_its_audit_line_written_unmoved_or_refused() {
     assert!(!logged.contains(URL), "{logged}");
 }
 
-/// A registration that states several ranks leaves a line a row: what
-/// the call made of each rank, `nothing` where it moved none, and each
-/// row that left.
 #[test]
 fn a_registration_of_several_ranks_leaves_an_audit_line_a_row() {
     let logs = CapturedLogs::start();
@@ -107,7 +96,6 @@ fn a_registration_of_several_ranks_leaves_an_audit_line_a_row() {
             "removed"
         ]
     );
-    // No line holds the URL: it may carry a credential.
     assert!(!logged.contains(URL), "{logged}");
 }
 
@@ -294,14 +282,8 @@ fn every_write_of_a_provider_leaves_its_audit_line() {
     }
 }
 
-/// A provider's write on a replica that does not lead leaves a refusal's
-/// audit line under the call's own name: the code and the words that
-/// call's read of the fence answered, and an asker on the drain's line and
-/// on the removal's alone. No line holds the URL or the provider's key.
 #[test]
 fn a_write_refused_where_the_replica_does_not_lead_leaves_its_audit_line() {
-    // What the fence answers at each read, another code or other words
-    // each time: a line carries the code and the words of its own call.
     const READS: [(Code, &str); 3] = [
         (Code::FailedPrecondition, "this replica does not lead"),
         (Code::Unavailable, "the lease of this replica ran out"),
@@ -355,23 +337,17 @@ fn a_write_refused_where_the_replica_does_not_lead_leaves_its_audit_line() {
     }
 }
 
-/// A refusal's audit line is written once its call has let the door's
-/// turn go, at both doors: the line of a control call the fence refuses,
-/// of a provider's write the fence refuses, and of a provider's write the
-/// door refuses under a term that leads.
 #[test]
 fn a_refusals_audit_line_is_written_once_the_turn_is_let_go() {
     let (_store, door) = door();
     let door = Arc::new(door);
     let maker = found("pods/a");
-    // The row stands before the lines are kept: a write's own line is
-    // written inside the turn.
+    // The row stands before the lines are kept: a write's own line is written inside the turn.
     let leader = ReplicaMembershipWriter::new(Arc::clone(&door), operator(), under(TERM));
     leader
         .found_one(&maker, URL, &|_| found_facts())
         .expect("registered");
 
-    // The lines' writer reads the door's turn as each line reaches it.
     let lines = Logged::default();
     let held = Arc::new(AtomicUsize::new(0));
     let (writer, watched, seen) = (lines.clone(), Arc::clone(&door), Arc::clone(&held));
@@ -397,8 +373,6 @@ fn a_refusals_audit_line_is_written_once_the_turn_is_let_go() {
         Err(MembershipWriteRefused::Stands)
     );
 
-    // A line a refusal, in the calls' order, each told by its call and
-    // its code.
     let logged = String::from_utf8(lines.0.lock().clone()).expect("the lines are text");
     let lines: Vec<&str> = logged.lines().collect();
     let want = [

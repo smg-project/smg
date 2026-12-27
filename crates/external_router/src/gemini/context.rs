@@ -10,16 +10,12 @@ use crate::{
     worker::{ExternalWorker, WorkerSource},
 };
 
-/// `GeminiRouter::new` creates these immutable components once. Requests share the
-/// worker registry and the router's configured per-request timeout via `Arc`.
 pub(crate) struct SharedComponents {
     pub workers: Arc<dyn WorkerSource>,
 
     pub request_timeout: Duration,
 }
 
-/// Each attempt starts at `SelectWorker` with fresh processing state. Steps set `state` to
-/// select the next step. The planned SSE channel and counters belong to the streaming task.
 pub(crate) struct RequestContext {
     pub input: RequestInput,
 
@@ -30,7 +26,6 @@ pub(crate) struct RequestContext {
     pub processing: ProcessingState,
 }
 
-/// Immutable client input. The `Arc` lets tasks share the original request cheaply.
 pub(crate) struct RequestInput {
     pub original_request: Arc<InteractionsRequest>,
 
@@ -45,17 +40,14 @@ pub(crate) struct RequestInput {
     pub tenant_request_meta: TenantRequestMeta,
 }
 
-/// `worker_selection` sets both the worker and its `/v1beta/interactions` URL.
 #[derive(Default)]
 pub(crate) struct ProcessingState {
     pub worker: Option<Arc<dyn ExternalWorker>>,
 
     pub upstream_url: Option<String>,
 
-    /// `request_building` sets the POST body. Resuming after tool calls would update it.
     pub payload: Option<Value>,
 
-    /// Latest response JSON from an execution step.
     pub upstream_response: Option<Value>,
 }
 

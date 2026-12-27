@@ -1,21 +1,14 @@
-//! Worker registration tests use the gateway's `BackendConnector` and a mock gRPC engine
-//! for reachability, runtime detection and metadata reads.
-
 use std::sync::Arc;
 
 use smg_worker::identity::basic::RuntimeType;
 
 use crate::routers::grpc::backend_client::BackendConnector;
 
-/// Returns the mock's `grpc://` URL on an ephemeral loopback port and its overrides.
-/// Health checks report healthy by default.
 #[cfg(test)]
 pub(crate) async fn mock_grpc_engine() -> (String, Arc<mock_worker::overrides::WorkerOverrides>) {
     mock_grpc_engine_on(mock_worker::config::SchedulerWire::TokenSpeed).await
 }
 
-/// Like [`mock_grpc_engine`] for reads that select a client by runtime name.
-/// The mock serves model and server info unless overridden.
 #[cfg(test)]
 pub(crate) async fn mock_grpc_engine_on(
     wire: mock_worker::config::SchedulerWire,
@@ -23,7 +16,6 @@ pub(crate) async fn mock_grpc_engine_on(
     serve_mock(wire, Vec::new()).await
 }
 
-/// Returns the mock's `grpc://` URL. Every load report includes `value` for `name` in `unit`.
 #[cfg(test)]
 pub(crate) async fn mock_grpc_engine_stating(
     wire: mock_worker::config::SchedulerWire,
@@ -109,8 +101,6 @@ mod tests {
         .map(|(labels, runtime)| (labels, runtime.unwrap_or_default()))
     }
 
-    /// Binding port 0 assigns a nonzero port, so dialing 0 avoids a reuse race. A failed
-    /// transport check costs one dial. The aggregate error requires all runtime probes to finish.
     #[tokio::test]
     async fn unreachable_transport_short_circuits_the_runtime_fanout() {
         let connector = BackendConnector::shared();
@@ -134,7 +124,6 @@ mod tests {
         }
     }
 
-    /// An unhealthy reply identifies the runtime but fails reachability with the engine's reason.
     #[tokio::test]
     async fn an_engine_that_reports_not_healthy_is_not_reachable_yet() {
         let (url, engine) = mock_grpc_engine().await;
@@ -217,8 +206,6 @@ mod tests {
         }
     }
 
-    /// For accepted URLs, probes must dial the logged host and port. Validation rejects
-    /// rank suffixes whose digits a client would interpret as the host.
     #[test]
     fn the_probes_dial_the_host_a_line_names() {
         use crate::config::validate_worker_url;
@@ -276,7 +263,6 @@ mod tests {
             validate_worker_url(address).is_err(),
             "{address} is refused at the door"
         );
-        // `Endpoint` sees host and rank, leaving a token or a user with a numeric password visible.
         for address in [
             "http://s3cret-token@8080",
             "http://s3cret-user:8080@2130706433",
@@ -327,8 +313,7 @@ mod tests {
         assert_eq!(label(&labels, server_label), Some("mock"));
     }
 
-    /// Use the same label to prove both presence and absence of server info. Flattening drops
-    /// vLLM's empty connector, so patch it first. SGLang supplies its version.
+    /// Flattening drops vLLM's empty connector, so patch it first.
     fn with_server_label(
         engine: &mock_worker::overrides::WorkerOverrides,
         runtime: &str,
@@ -346,7 +331,6 @@ mod tests {
         }
     }
 
-    /// Both protocols tolerate `Unimplemented` for server info even in strict mode.
     #[tokio::test]
     async fn an_engine_without_server_info_keeps_its_model_labels_on_a_plain_and_a_strict_read() {
         use mock_worker::{config::SchedulerWire, overrides::InfoAnswer};
@@ -415,7 +399,6 @@ mod tests {
         }
     }
 
-    /// Registration needs the model fields, so even a plain read must fail if model info fails.
     #[tokio::test]
     async fn a_failing_model_info_fails_the_grpc_read_by_name() {
         use mock_worker::{config::SchedulerWire, overrides::InfoAnswer};

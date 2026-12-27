@@ -1,9 +1,3 @@
-//! The generate endpoint's token series: a generate answer counts its prompt
-//! and its cache hit in `smg_router_tokens_total` once per request, beside
-//! the completion tokens of every choice, streamed (on the plain loop and on
-//! the one that carries logprobs) and collected alike, as the chat answers
-//! do; the figures are the ones the client reads in `meta_info`.
-
 use std::time::Instant;
 
 use smg_grpc_client::vllm_engine::{proto, proto::generate_response::Response as GenerationEvent};
@@ -21,9 +15,6 @@ use crate::{
 
 const MODEL: &str = "generate-tokens-test";
 
-/// The `Complete` of index `index` on `stop`, reporting the request's prompt
-/// of 7 tokens, 3 of them a cache hit, as every choice's `Complete` reports
-/// the one prompt.
 fn complete_with_cache_hit(index: u32) -> proto::GenerateResponse {
     let mut terminal = complete_with_prompt(index, "stop", 7);
     if let Some(GenerationEvent::Complete(complete)) = &mut terminal.response {
@@ -32,8 +23,6 @@ fn complete_with_cache_hit(index: u32) -> proto::GenerateResponse {
     terminal
 }
 
-/// The value of the generate endpoint's `smg_router_tokens_total` series of
-/// `token_type` for this file's model in `rendered`, if the series exists.
 fn tokens(rendered: &str, token_type: &str) -> Option<f64> {
     let model = format!("model=\"{MODEL}\"");
     let token_type = format!("token_type=\"{token_type}\"");
@@ -48,9 +37,6 @@ fn tokens(rendered: &str, token_type: &str) -> Option<f64> {
         .map(|line| line.rsplit(' ').next().unwrap().parse().unwrap())
 }
 
-/// The scrape after a two-choice generate stream of one chunk per choice,
-/// driven over the plain loop or, with `with_logprobs`, the loop that
-/// carries logprobs.
 fn streamed_scrape(with_logprobs: bool) -> String {
     let rt = runtime();
     render_with_recorder(|| {
@@ -144,15 +130,13 @@ fn a_collected_generate_answer_counts_its_prompt_and_cache_hit_once_per_request(
                     },
                     dispatch,
                     &mut decoder,
-                    false,
+                    None,
                     Instant::now(),
                     metrics_labels::ENDPOINT_GENERATE,
                 )
                 .await
                 .unwrap_or_else(|response| panic!("{}", response.status()));
             server.abort();
-            // The figures the scrape counts are the ones every choice's
-            // `meta_info` reports to the client.
             assert_eq!(responses.len(), 2, "one answer per choice");
             for response in &responses {
                 assert_eq!(response.meta_info.prompt_tokens, 7);

@@ -1,7 +1,3 @@
-//! As in the controller, generations share a stage registry. Factory numbers distinguish
-//! retained pickers from replacements. After publication, only retained pickers here hear
-//! events for leases from the preceding generation.
-
 use std::{
     mem,
     sync::{
@@ -46,7 +42,6 @@ const FILTERED: &str = r#""healthy""#;
 enum Word {
     Members(Vec<WorkerId>),
     Joined(WorkerId),
-    /// A late dispatch can refile a lease and trigger another issue.
     Issued(u64),
     Dispatched(u64, WorkerId),
     Completed(u64),
@@ -157,8 +152,6 @@ impl Bed {
         }
     }
 
-    /// Changing filters rebuilds `moved`. A view change rebuilds both profiles unless only
-    /// the header list differs.
     fn spec_under(&self, generation: u64, filters: &str, view: &str) -> AppliedSpec {
         let text = format!(
             r#"{{
@@ -256,7 +249,6 @@ impl Bed {
     }
 }
 
-/// Distinct object numbers in order of first notification.
 fn objects(log: &Log) -> Vec<u32> {
     let mut made = Vec::new();
     for (object, _) in log.lock().iter() {
@@ -285,7 +277,6 @@ fn kept_replaced_built(bed: &Bed) -> (u32, u32, u32) {
     (kept[0], moved[0], moved[1])
 }
 
-/// Retained stages already know the members from the initial list and joins. Skip a second list.
 #[test]
 fn an_apply_keeps_an_unchanged_profiles_stage_and_lists_the_members_to_a_stage_built_new() {
     let bed = Bed::new();
@@ -357,8 +348,6 @@ fn a_lease_filed_again_under_a_later_document_is_told_to_the_stage_kept_and_to_n
     assert!(lease_words(&bed.moved, built).is_empty());
 }
 
-/// All generations share the engine's session table. As in the gateway, refusing all targets
-/// withdraws a claim and dispatch to another worker pins the actual target.
 #[test]
 fn a_keyed_lease_of_an_earlier_document_is_told_to_the_stage_kept_and_to_the_session_table() {
     let bed = Bed::new();
@@ -411,7 +400,6 @@ fn a_pairs_lease_of_an_earlier_document_is_told_by_side_to_the_stage_kept() {
     bed.dispatched(1, proto::Side::Prefill);
     bed.dispatched(1, proto::Side::Decode);
     bed.completed(1, proto::Side::Prefill, p);
-    // A release without a side ends all remaining sides.
     bed.released(1);
     bed.released(2);
     let (kept, replaced, built) = kept_replaced_built(&bed);
@@ -428,7 +416,6 @@ fn a_pairs_lease_of_an_earlier_document_is_told_by_side_to_the_stage_kept() {
     assert!(lease_words(&bed.moved, replaced).is_empty());
 }
 
-/// A block size change follows the same rebuild rule as in-process placement.
 #[test]
 fn a_document_of_another_view_keeps_no_stage() {
     let bed = Bed::new();
@@ -472,7 +459,6 @@ fn a_document_that_changes_its_header_list_alone_keeps_its_stages() {
     assert_eq!(lease_words(&bed.kept, objects(&bed.kept)[0]), words);
 }
 
-/// As on the leader, retained stages on a standby still hear events for earlier leases.
 #[test]
 fn a_generation_a_standby_follows_keeps_as_an_apply_does() {
     let bed = Bed::new();
@@ -491,7 +477,6 @@ fn a_generation_a_standby_follows_keeps_as_an_apply_does() {
     assert!(lease_words(&bed.moved, replaced).is_empty());
 }
 
-/// The store checks source admission under both locks before rejecting a stale generation.
 #[test]
 fn a_refused_document_leaves_the_standing_stages_as_they_were() {
     let bed = Bed::new();
@@ -533,7 +518,6 @@ fn an_apply_that_waited_for_another_keeps_from_the_document_that_one_applied() {
     let store = &bed.store;
     thread::scope(|scope| {
         scope.spawn(move || {
-            // Hold generation 2 inside the admission check under the store locks.
             let admit = || {
                 holds.send(()).expect("the case waits for it");
                 gone.recv().is_ok()
@@ -571,7 +555,6 @@ fn a_dispatch(at: Instant) -> Said {
     Said::Dispatched(dispatch, at)
 }
 
-/// A batch loads one world, but each event must use the generation in force at that event.
 #[test]
 fn a_word_handed_a_world_of_the_generation_before_is_told_by_the_generation_in_force() {
     let bed = Bed::new();
@@ -596,8 +579,6 @@ fn a_word_handed_a_world_of_the_generation_before_is_told_by_the_generation_in_f
     assert!(lease_words(&bed.moved, replaced).is_empty());
 }
 
-/// Publication determines the active generation even after the engine turns. The new
-/// generation cannot issue a lease before its world is published.
 #[test]
 fn a_word_said_inside_an_apply_is_told_by_the_generation_the_standing_world_holds() {
     let bed = Bed::new();
@@ -626,7 +607,6 @@ fn a_word_said_inside_an_apply_is_told_by_the_generation_the_standing_world_hold
 #[derive(Debug, Default)]
 struct Left {
     dropped: Mutex<Vec<(u32, ThreadId)>>,
-    /// The first dispatch reports its object number from inside the callback, then waits.
     gate: Mutex<Option<(mpsc::Sender<u32>, mpsc::Receiver<()>)>>,
 }
 
@@ -656,7 +636,6 @@ impl Lifecycle for Leaves {
         let gate = self.left.gate.lock().take();
         if let Some((inside, go)) = gate {
             inside.send(self.made).expect("the case waits for it");
-            // A case that failed lets the gate go by dropping its end.
             let _gone = go.recv();
         }
     }
@@ -684,8 +663,6 @@ impl Picker for Leaves {
     }
 }
 
-/// Given a stale snapshot, dispatch loads the current world. The writer retains it through
-/// both applies and drops the stage on the first publication after the last reader leaves.
 #[test]
 fn a_telling_that_outlasts_two_applies_lets_no_stage_go_on_its_own_thread() {
     let left = Arc::new(Left::default());
@@ -697,7 +674,6 @@ fn a_telling_that_outlasts_two_applies_lets_no_stage_go_on_its_own_thread() {
         Box::new(Leaves { made, left })
     };
     catalog.picker("leaves", build).expect("a free name");
-    // Alternate filters to force a fresh stage each generation.
     let spec = |generation: u64| {
         let filters = if generation.is_multiple_of(2) {
             FILTERED
@@ -728,7 +704,7 @@ fn a_telling_that_outlasts_two_applies_lets_no_stage_go_on_its_own_thread() {
     *left.gate.lock() = Some((inside, gone));
     let (third, fourth) = (spec(3), spec(4));
     let (stage, telling) = thread::scope(|scope| {
-        // Dropped where this closure unwinds: a stage at the gate goes on.
+        // Moved in, so it drops if this closure unwinds and the stage at the gate goes on.
         let go = go;
         let telling = scope.spawn(|| {
             told(&store, &older, &found, a_dispatch(now), None, |_, _| true);
@@ -750,8 +726,6 @@ fn a_telling_that_outlasts_two_applies_lets_no_stage_go_on_its_own_thread() {
     assert_eq!(on_the_telling.count(), 0, "{dropped:?}");
 }
 
-/// A stale world or the gap between engine switch and publication costs one extra world load.
-/// Timings in nanoseconds include two clock reads and exclude the file's turn.
 #[test]
 #[ignore = "a measurement for the Numbers table, run by name"]
 fn a_words_cost_in_its_three_states_measured() {

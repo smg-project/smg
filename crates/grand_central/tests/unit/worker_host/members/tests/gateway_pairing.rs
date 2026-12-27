@@ -1,6 +1,3 @@
-//! The controller's pair rule beside the gateway's, over one fleet of
-//! worker objects: the two read a worker's pairing facts the same way.
-
 use std::sync::Arc;
 
 use smg_worker::{
@@ -22,9 +19,6 @@ const MODES: [(Pairing, PdPairingMode); 3] = [
     (Pairing::Strict, PdPairingMode::Strict),
 ];
 
-/// Every worker of a grid over the facts a worker reports for pairing:
-/// its runtime, protocol, transport, one layout fact, version and
-/// prepared-input contract, each also left unreported.
 fn fleet(kind: WorkerType) -> Vec<Arc<dyn Worker>> {
     let runtimes = [
         RuntimeType::Unspecified,
@@ -66,8 +60,6 @@ fn fleet(kind: WorkerType) -> Vec<Arc<dyn Worker>> {
     workers
 }
 
-/// What the controller's rule reads of a worker: its row's engine kind and
-/// the descriptor the worker host lays for it.
 fn descriptor(worker: &dyn Worker) -> Option<Arc<PairingDescriptor>> {
     left_to_object(None, worker)
 }

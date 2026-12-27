@@ -1,8 +1,4 @@
 //! The gateway's OpenAPI 3.1 document, built from the protocol crate's types.
-//!
-//! `document` is the whole document; the binary writes it as YAML. The
-//! control-plane routes are listed as data (`CONTROL_PLANE_ROUTES`), so the
-//! gateway's route-table test and this crate's document test read one list.
 
 use std::collections::BTreeMap;
 
@@ -10,11 +6,6 @@ use schemars::{schema_for, Schema};
 use serde::Serialize;
 use serde_json::Value;
 
-// ============================================================================
-// OpenAPI 3.1 document structure (minimal, just what we need)
-// ============================================================================
-
-/// The document: serialize it as YAML or JSON.
 #[derive(Serialize)]
 pub struct OpenApiDoc {
     openapi: String,
@@ -37,7 +28,6 @@ struct Components {
     security_schemes: BTreeMap<String, SecurityScheme>,
 }
 
-/// The credential a route takes: the control plane's bearer.
 #[derive(Serialize)]
 struct SecurityScheme {
     #[serde(rename = "type")]
@@ -46,7 +36,6 @@ struct SecurityScheme {
     description: String,
 }
 
-/// The name of the bearer scheme in `components` and on the operations.
 const BEARER_SCHEME: &str = "bearerAuth";
 
 fn bearer_scheme() -> BTreeMap<String, SecurityScheme> {
@@ -77,7 +66,6 @@ struct PathItem {
 }
 
 impl PathItem {
-    /// The operation of `method` (an HTTP method name in capitals), if any.
     fn operation_mut(&mut self, method: &str) -> Option<&mut Operation> {
         match method {
             "GET" => self.get.as_mut(),
@@ -103,7 +91,6 @@ struct Operation {
     responses: BTreeMap<String, Response>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     deprecated: bool,
-    /// The credential the route takes: set on every control-plane route.
     #[serde(skip_serializing_if = "Option::is_none")]
     security: Option<Vec<BTreeMap<String, Vec<String>>>>,
 }
@@ -128,8 +115,6 @@ struct Parameter {
 struct ParameterSchema {
     #[serde(rename = "type")]
     schema_type: String,
-    /// The item schema of an `array` parameter: a query key the route reads repeated, one
-    /// value per occurrence (OpenAPI's default `form` style with `explode`).
     #[serde(skip_serializing_if = "Option::is_none")]
     items: Option<Box<ParameterSchema>>,
 }
@@ -168,13 +153,8 @@ struct Response {
     content: Option<BTreeMap<String, MediaType>>,
 }
 
-// ============================================================================
-// Schema collection
-// ============================================================================
-
-/// Post-process a JSON value tree to fix schemars output for OpenAPI compatibility:
-/// 1. Rewrite `#/$defs/X` → `#/components/schemas/X`
-/// 2. Replace boolean `true` in `anyOf`/`oneOf`/`allOf` arrays with `{}` (empty = any)
+/// Rewrites `#/$defs/X` to `#/components/schemas/X` and replaces boolean `true` in
+/// `anyOf`/`oneOf`/`allOf` arrays with `{}`, for OpenAPI compatibility.
 fn fixup_schema(value: &mut Value) {
     match value {
         Value::String(s) => {
@@ -208,12 +188,8 @@ fn fixup_schema(value: &mut Value) {
     }
 }
 
-/// Collect a root schema and all its definitions into the schemas map.
-/// Returns the top-level schema name.
-///
-/// schemars 1.0 returns a single `Schema` (a JSON object) holding the root
-/// schema inline, plus `$defs` for referenced subschemas and a `$schema`
-/// meta-schema key.
+/// schemars 1.0 returns one `Schema` holding the root inline, plus `$defs` for referenced
+/// subschemas and a `$schema` meta-schema key.
 fn collect_schema(root: Schema, schemas: &mut BTreeMap<String, Value>) -> anyhow::Result<String> {
     let mut root_value = root.to_value();
     let Value::Object(map) = &mut root_value else {
@@ -225,12 +201,9 @@ fn collect_schema(root: Schema, schemas: &mut BTreeMap<String, Value>) -> anyhow
         _ => "Unknown".to_string(),
     };
 
-    // Pull out the referenced subschemas and the meta-schema key so only the
-    // root schema body remains.
     let defs = map.remove("$defs");
     map.remove("$schema");
 
-    // Add all definitions (sub-schemas referenced by the root)
     if let Some(Value::Object(defs)) = defs {
         for (name, mut value) in defs {
             fixup_schema(&mut value);
@@ -238,16 +211,11 @@ fn collect_schema(root: Schema, schemas: &mut BTreeMap<String, Value>) -> anyhow
         }
     }
 
-    // Add the root schema itself
     fixup_schema(&mut root_value);
     schemas.insert(title.clone(), root_value);
 
     Ok(title)
 }
-
-// ============================================================================
-// Helper functions
-// ============================================================================
 
 fn schema_ref(name: &str) -> Value {
     serde_json::json!({ "$ref": format!("#/components/schemas/{name}") })
@@ -257,8 +225,6 @@ fn json_content(name: &str) -> BTreeMap<String, MediaType> {
     inline_content(schema_ref(name))
 }
 
-/// A JSON media map over a schema written in place (a shape the protocol
-/// crate does not define).
 fn inline_content(schema: Value) -> BTreeMap<String, MediaType> {
     BTreeMap::from([("application/json".to_string(), MediaType { schema })])
 }
@@ -270,7 +236,6 @@ fn json_body(name: &str) -> RequestBody {
     }
 }
 
-/// A body the route reads when given and defaults when absent.
 fn optional_json_body(name: &str) -> RequestBody {
     RequestBody {
         required: false,
@@ -282,7 +247,6 @@ fn json_response(name: &str, desc: &str) -> BTreeMap<String, Response> {
     status_response("200", name, desc)
 }
 
-/// One response, `status`, with the schema `name`.
 fn status_response(status: &str, name: &str, desc: &str) -> BTreeMap<String, Response> {
     BTreeMap::from([(
         status.to_string(),
@@ -293,18 +257,262 @@ fn status_response(status: &str, name: &str, desc: &str) -> BTreeMap<String, Res
     )])
 }
 
-/// A 200 response with a schema written in place.
 fn inline_response(desc: &str, schema: Value) -> BTreeMap<String, Response> {
-    BTreeMap::from([(
-        "200".to_string(),
-        Response {
-            description: desc.to_string(),
-            content: Some(inline_content(schema)),
-        },
-    )])
+    BTreeMap::from([("200".to_string(), inline_status_response(desc, schema))])
 }
 
-/// `responses` plus the refusal envelope `name` on every 4xx status.
+fn inline_status_response(desc: &str, schema: Value) -> Response {
+    Response {
+        description: desc.to_string(),
+        content: Some(inline_content(schema)),
+    }
+}
+
+fn failed_worker_item(worker_desc: &str, error_desc: &str) -> Value {
+    serde_json::json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "worker": {"type": "string", "description": worker_desc},
+            "error": {"type": "string", "description": error_desc}
+        },
+        "required": ["worker", "error"]
+    })
+}
+
+fn flush_cache_schema(status: &str, description: &str, extra: &[(&str, Value)]) -> Value {
+    let mut properties = serde_json::Map::from_iter([
+        (
+            "status".to_string(),
+            serde_json::json!({"type": "string", "enum": [status]}),
+        ),
+        (
+            "message".to_string(),
+            serde_json::json!({"type": "string", "description": "Summary of the cache flush operation"}),
+        ),
+        (
+            "workers_flushed".to_string(),
+            serde_json::json!({"type": "integer", "minimum": 0, "description": "Number of workers whose cache flush succeeded"}),
+        ),
+        (
+            "total_http_workers".to_string(),
+            serde_json::json!({"type": "integer", "minimum": 0, "description": "Number of registered HTTP workers"}),
+        ),
+        (
+            "total_grpc_workers".to_string(),
+            serde_json::json!({"type": "integer", "minimum": 0, "description": "Number of registered gRPC workers, plus direct-ZMQ workers with an available flush-capable connection"}),
+        ),
+        (
+            "total_zmq_workers_skipped".to_string(),
+            serde_json::json!({"type": "integer", "minimum": 0, "description": "Number of registered direct-ZMQ workers skipped because no flush-capable connection was available (including transports without cache flush or pending handshakes)"}),
+        ),
+        (
+            "total_workers".to_string(),
+            serde_json::json!({"type": "integer", "minimum": 0, "description": "Total number of registered workers"}),
+        ),
+        (
+            "controller_cache".to_string(),
+            serde_json::json!({
+                "type": "string",
+                "enum": ["unsupported"],
+                "description": "Present when a remote Grand Central controller did not implement FlushWorkerCache and controller prefix caches could not be cleared"
+            }),
+        ),
+    ]);
+    let mut required = vec![
+        "status",
+        "message",
+        "workers_flushed",
+        "total_http_workers",
+        "total_grpc_workers",
+        "total_zmq_workers_skipped",
+        "total_workers",
+    ];
+    for (name, schema) in extra {
+        properties.insert((*name).to_string(), schema.clone());
+        required.push(name);
+    }
+    serde_json::json!({
+        "type": "object",
+        "additionalProperties": false,
+        "description": description,
+        "properties": properties,
+        "required": required
+    })
+}
+
+fn flush_cache_responses() -> BTreeMap<String, Response> {
+    let successful = serde_json::json!({
+        "type": "array",
+        "description": "Worker addresses whose cache flush succeeded, with credentials and query parameters masked",
+        "items": {"type": "string"}
+    });
+    let failed_item = failed_worker_item(
+        "Worker address with credentials and query parameters masked",
+        "Error reported while flushing the worker's cache",
+    );
+    let partial_failed = serde_json::json!({
+        "type": "array",
+        "description": "Workers whose cache flush failed",
+        "minItems": 1,
+        "items": failed_item.clone()
+    });
+    let error_failed = serde_json::json!({
+        "type": "array",
+        "description": "Workers whose cache flush failed; empty when every worker flush succeeded before gateway cleanup failed",
+        "items": failed_item
+    });
+    let cleanup_error = serde_json::json!({
+        "type": "string",
+        "description": "Error from clearing the gateway's local policy caches after flushing workers"
+    });
+    BTreeMap::from([
+        (
+            "200".to_string(),
+            inline_status_response(
+                "No attempted worker cache flush failed (every attempted worker flushed, or no flush-capable worker connection was available)",
+                flush_cache_schema(
+                    "success",
+                    "Cache flush completed with no failed worker attempts",
+                    &[],
+                ),
+            ),
+        ),
+        (
+            "206".to_string(),
+            inline_status_response(
+                "At least one worker failed to flush its cache; per-worker outcomes are in successful and failed",
+                flush_cache_schema(
+                    "partial_success",
+                    "Cache flush failed on at least one worker",
+                    &[("successful", successful.clone()), ("failed", partial_failed)],
+                ),
+            ),
+        ),
+        (
+            "500".to_string(),
+            inline_status_response(
+                "Workers were flushed, but clearing the gateway's local policy caches failed; per-worker outcomes are preserved",
+                flush_cache_schema(
+                    "error",
+                    "Gateway policy cache cleanup failed after flushing workers",
+                    &[
+                        ("cache_cleanup_error", cleanup_error),
+                        ("successful", successful),
+                        ("failed", error_failed),
+                    ],
+                ),
+            ),
+        ),
+    ])
+}
+
+fn profile_schema(status: &str, description: &str, extra: &[(&str, Value)]) -> Value {
+    let mut properties = serde_json::Map::from_iter([
+        (
+            "status".to_string(),
+            serde_json::json!({"type": "string", "enum": [status]}),
+        ),
+        (
+            "message".to_string(),
+            serde_json::json!({"type": "string", "description": "Summary of the profiling operation"}),
+        ),
+        (
+            "workers_profiled".to_string(),
+            serde_json::json!({"type": "integer", "minimum": 0, "description": "Number of workers on which the profiling operation succeeded"}),
+        ),
+        (
+            "total_workers".to_string(),
+            serde_json::json!({"type": "integer", "minimum": 0, "description": "Number of targeted workers"}),
+        ),
+    ]);
+    let mut required = vec!["status", "message", "workers_profiled", "total_workers"];
+    for (name, schema) in extra {
+        properties.insert((*name).to_string(), schema.clone());
+        required.push(name);
+    }
+    serde_json::json!({
+        "type": "object",
+        "additionalProperties": false,
+        "description": description,
+        "properties": properties,
+        "required": required
+    })
+}
+
+fn profile_responses(
+    ok_desc: &str,
+    partial_desc: &str,
+    worker_error_name: &str,
+    error_name: &str,
+) -> BTreeMap<String, Response> {
+    let successful = serde_json::json!({
+        "type": "array",
+        "description": "Worker addresses on which the profiling operation succeeded, with credentials and query parameters masked",
+        "items": {"type": "string"}
+    });
+    let failed = serde_json::json!({
+        "type": "array",
+        "description": "Workers on which the profiling operation failed",
+        "minItems": 1,
+        "items": failed_worker_item(
+            "Worker address with credentials and query parameters masked",
+            "Error reported for this worker",
+        )
+    });
+    BTreeMap::from([
+        (
+            "200".to_string(),
+            inline_status_response(ok_desc, profile_schema("success", ok_desc, &[])),
+        ),
+        (
+            "206".to_string(),
+            inline_status_response(
+                partial_desc,
+                profile_schema(
+                    "partial_success",
+                    partial_desc,
+                    &[("successful", successful), ("failed", failed)],
+                ),
+            ),
+        ),
+        (
+            "400".to_string(),
+            Response {
+                description: "Malformed or invalid JSON request body".to_string(),
+                content: Some(json_content(worker_error_name)),
+            },
+        ),
+        (
+            "404".to_string(),
+            inline_status_response(
+                "No workers are registered, or no registered worker matched the requested url",
+                profile_schema(
+                    "error",
+                    "No matching workers were available for profiling",
+                    &[],
+                ),
+            ),
+        ),
+        (
+            "413".to_string(),
+            inline_status_response(
+                "Request body exceeded the payload limit (streamed overrun returns WorkerErrorResponse; declared Content-Length over the limit returns ErrorResponse)",
+                serde_json::json!({
+                    "oneOf": [schema_ref(worker_error_name), schema_ref(error_name)]
+                }),
+            ),
+        ),
+        (
+            "415".to_string(),
+            Response {
+                description: "Unsupported Content-Encoding on the request body".to_string(),
+                content: Some(json_content(worker_error_name)),
+            },
+        ),
+    ])
+}
+
 fn refused_with(
     mut responses: BTreeMap<String, Response>,
     name: &str,
@@ -344,7 +552,6 @@ fn optional_query_param(name: &str) -> Parameter {
     typed_query_param(name, ParameterSchema::of("string"))
 }
 
-/// An optional query parameter with the schema the route parses it by.
 fn typed_query_param(name: &str, schema: ParameterSchema) -> Parameter {
     Parameter {
         name: name.to_string(),
@@ -398,14 +605,6 @@ fn get_endpoint(op_id: &str, summary: &str, resp_name: &str) -> PathItem {
     }
 }
 
-// ============================================================================
-// Main: generate the OpenAPI spec
-// ============================================================================
-
-/// The control-plane routes (method, path) the gateway mounts behind its
-/// control-plane authentication, as its route table registers them. The
-/// gateway's own test reads this list against the route table; the test
-/// below reads it against the document, so the two cannot drift apart unseen.
 pub const CONTROL_PLANE_ROUTES: &[(&str, &str)] = &[
     ("GET", "/inflight"),
     ("GET", "/config"),
@@ -436,9 +635,6 @@ pub const CONTROL_PLANE_ROUTES: &[(&str, &str)] = &[
     ("DELETE", "/workers/{worker_id}"),
 ];
 
-/// The RL control-plane routes, behind the same authentication, mounted only
-/// with `--enable-rl`. The gateway's route-list test reads this list against
-/// the RL crate's router; the test below reads it against the document.
 pub const RL_CONTROL_PLANE_ROUTES: &[(&str, &str)] = &[
     ("GET", "/v1/rl/workers"),
     ("GET", "/v1/rl/workers/{worker_id}"),
@@ -448,19 +644,15 @@ pub const RL_CONTROL_PLANE_ROUTES: &[(&str, &str)] = &[
     ("POST", "/v1/rl/engine/{path}"),
 ];
 
-/// The whole document. Fails when a listed control-plane route has no
-/// operation to carry the bearer scheme.
 pub fn document() -> anyhow::Result<OpenApiDoc> {
     let mut schemas = BTreeMap::new();
     let mut paths = BTreeMap::new();
 
-    // ---- Shared types (not tied to a specific endpoint) ----
     use openai_protocol::common::{Detail, ErrorDetail, ErrorResponse};
     let error_name = collect_schema(schema_for!(ErrorResponse), &mut schemas)?;
     collect_schema(schema_for!(ErrorDetail), &mut schemas)?;
     collect_schema(schema_for!(Detail), &mut schemas)?;
 
-    // ---- Chat Completions ----
     use openai_protocol::chat::*;
     let req_name = collect_schema(schema_for!(ChatCompletionRequest), &mut schemas)?;
     let resp_name = collect_schema(schema_for!(ChatCompletionResponse), &mut schemas)?;
@@ -475,7 +667,6 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
         ),
     );
 
-    // ---- Completions ----
     use openai_protocol::completion::*;
     let req_name = collect_schema(schema_for!(CompletionRequest), &mut schemas)?;
     let resp_name = collect_schema(schema_for!(CompletionResponse), &mut schemas)?;
@@ -490,7 +681,6 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
         ),
     );
 
-    // ---- Embeddings ----
     use openai_protocol::embedding::*;
     let req_name = collect_schema(schema_for!(EmbeddingRequest), &mut schemas)?;
     let resp_name = collect_schema(schema_for!(EmbeddingResponse), &mut schemas)?;
@@ -499,7 +689,6 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
         post_endpoint("createEmbedding", "Create embedding", &req_name, &resp_name),
     );
 
-    // ---- Rerank ----
     use openai_protocol::rerank::*;
     let req_name = collect_schema(schema_for!(RerankRequest), &mut schemas)?;
     let resp_name = collect_schema(schema_for!(RerankResponse), &mut schemas)?;
@@ -508,7 +697,6 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
         post_endpoint("createRerank", "Rerank documents", &req_name, &resp_name),
     );
 
-    // ---- Messages (Anthropic) ----
     use openai_protocol::messages::*;
     let req_name = collect_schema(schema_for!(CreateMessageRequest), &mut schemas)?;
     let resp_name = collect_schema(schema_for!(Message), &mut schemas)?;
@@ -534,7 +722,6 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
         ),
     );
 
-    // ---- Responses API ----
     use openai_protocol::responses::*;
     let req_name = collect_schema(schema_for!(ResponsesRequest), &mut schemas)?;
     let resp_name = collect_schema(schema_for!(ResponsesResponse), &mut schemas)?;
@@ -542,7 +729,6 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
         "/v1/responses".to_string(),
         post_endpoint("createResponse", "Create response", &req_name, &resp_name),
     );
-    // GET + DELETE /v1/responses/{response_id}
     let response_id_param = vec![path_param("response_id")];
     paths.insert(
         "/v1/responses/{response_id}".to_string(),
@@ -564,7 +750,6 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
             ..PathItem::default()
         },
     );
-    // POST /v1/responses/{response_id}/cancel
     paths.insert(
         "/v1/responses/{response_id}/cancel".to_string(),
         PathItem {
@@ -578,7 +763,6 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
             ..PathItem::default()
         },
     );
-    // GET /v1/responses/{response_id}/input_items — returns generic JSON list
     let mut input_items_content = BTreeMap::new();
     input_items_content.insert(
         "application/json".to_string(),
@@ -621,7 +805,6 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
         },
     );
 
-    // ---- Classify ----
     use openai_protocol::classify::*;
     let req_name = collect_schema(schema_for!(ClassifyRequest), &mut schemas)?;
     let resp_name = collect_schema(schema_for!(ClassifyResponse), &mut schemas)?;
@@ -631,7 +814,6 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
         post_endpoint("classify", "Classify text", &req_name, &resp_name),
     );
 
-    // ---- Parser ----
     use openai_protocol::parser::*;
     let req_name = collect_schema(schema_for!(ParseFunctionCallRequest), &mut schemas)?;
     let resp_name = collect_schema(schema_for!(ParseFunctionCallResponse), &mut schemas)?;
@@ -656,17 +838,14 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
         ),
     );
 
-    // ---- Workers ----
-    // Note: worker mutation endpoints return 202 Accepted with ad-hoc JSON
-    // (not WorkerApiResponse), and list returns a different stats shape than
-    // WorkerListResponse. We use inline schemas matching the actual server responses.
+    // Worker mutation endpoints return 202 Accepted with ad-hoc JSON, not WorkerApiResponse, and
+    // list returns a different stats shape than WorkerListResponse, so inline schemas are used.
     use openai_protocol::worker::*;
     let worker_spec_name = collect_schema(schema_for!(WorkerSpec), &mut schemas)?;
     let worker_info_name = collect_schema(schema_for!(WorkerInfo), &mut schemas)?;
     let worker_update_name = collect_schema(schema_for!(WorkerUpdateRequest), &mut schemas)?;
     let worker_error_name = collect_schema(schema_for!(WorkerErrorResponse), &mut schemas)?;
 
-    // Inline schema for 202 Accepted mutation responses
     let worker_accepted_schema = serde_json::json!({
         "type": "object",
         "description": "202 Accepted response with {status, worker_id, message/url/location}",
@@ -697,7 +876,6 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
         responses
     };
 
-    // Inline schema for worker list response
     let worker_list_schema = serde_json::json!({
         "type": "object",
         "description": "Worker list with stats",
@@ -733,7 +911,6 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
         },
     );
 
-    // POST + GET /workers
     paths.insert(
         "/workers".to_string(),
         PathItem {
@@ -761,7 +938,6 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
             ..PathItem::default()
         },
     );
-    // GET + PUT + PATCH + DELETE /workers/{worker_id}
     let worker_id_param = vec![path_param("worker_id")];
     paths.insert(
         "/workers/{worker_id}".to_string(),
@@ -810,8 +986,6 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
         },
     );
 
-    // ---- Fleet control (control plane) ----
-    let flush_name = collect_schema(schema_for!(FlushCacheResult), &mut schemas)?;
     paths.insert(
         "/flush_cache".to_string(),
         PathItem {
@@ -820,12 +994,11 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
                 "Flush the KV cache of every worker",
                 None,
                 None,
-                json_response(&flush_name, "The workers flushed and the ones that failed"),
+                flush_cache_responses(),
             )),
             ..PathItem::default()
         },
     );
-    let profile_name = collect_schema(schema_for!(ProfileResult), &mut schemas)?;
     let start_profile_name = collect_schema(schema_for!(StartProfileRequest), &mut schemas)?;
     let stop_profile_name = collect_schema(schema_for!(StopProfileRequest), &mut schemas)?;
     paths.insert(
@@ -836,9 +1009,11 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
                 "Start a profiling run on every worker, or on the one `url` names",
                 None,
                 Some(optional_json_body(&start_profile_name)),
-                json_response(
-                    &profile_name,
-                    "The workers that started and the ones that failed",
+                profile_responses(
+                    "Profiling started on every targeted worker",
+                    "Profiling failed to start on at least one targeted worker; per-worker outcomes are in successful and failed",
+                    &worker_error_name,
+                    &error_name,
                 ),
             )),
             ..PathItem::default()
@@ -852,9 +1027,11 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
                 "Stop the profiling run on every worker, or on the one `url` names",
                 None,
                 Some(optional_json_body(&stop_profile_name)),
-                json_response(
-                    &profile_name,
-                    "The workers that stopped and the ones that failed",
+                profile_responses(
+                    "Profiling stopped on every targeted worker",
+                    "Profiling failed to stop on at least one targeted worker; per-worker outcomes are in successful and failed",
+                    &worker_error_name,
+                    &error_name,
                 ),
             )),
             ..PathItem::default()
@@ -999,9 +1176,6 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
         },
     );
 
-    // ---- The tenant rate-limit document (control plane) ----
-    // The policy types are the gateway's own; their shape is written here as
-    // the start's YAML file has it and the route answers it.
     let tenant_policy = serde_json::json!({
         "type": "object",
         "additionalProperties": false,
@@ -1180,9 +1354,6 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
         },
     );
 
-    // ---- WASM modules (control plane) ----
-    // The module types live in the WASM runtime crate, which this generator
-    // does not build; their shape is written here as the gateway answers it.
     let wasm_descriptor = serde_json::json!({
         "type": "object",
         "description": "A module to load, and after the load its result",
@@ -1299,10 +1470,8 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
         },
     );
 
-    // ---- Fleet load ----
-    // A gateway under a controller answers both routes 409 in the worker
-    // routes' error body. The alias's 401 is the admin key's own answer, in
-    // a body of its own, and nothing here declares it.
+    // A gateway under a controller answers both routes 409 in the worker routes' error body; the
+    // alias's 401 is the admin key's own answer and is not declared here.
     let worker_load_name = collect_schema(schema_for!(WorkerLoadResponse), &mut schemas)?;
     let loads_operation = |op_id: &str, summary: &str| {
         let mut responses = json_response(&worker_load_name, summary);
@@ -1337,11 +1506,8 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
         },
     );
 
-    // ---- RL control plane ----
-    // Engine-native routes are proxied verbatim: `{path}` is the engine route
-    // (it may contain slashes) and the body is whatever that route takes, so
-    // both are free-form here. The per-worker proxy mirrors the engine's
-    // status, hence the `default` response.
+    // `{path}` is the engine route and may contain slashes; the body is free-form; the per-worker
+    // proxy mirrors the engine's status, hence the `default` response.
     use openai_protocol::rl::*;
     let rl_workers_name = collect_schema(schema_for!(RlWorkersResponse), &mut schemas)?;
     let rl_entry_name = collect_schema(schema_for!(RlWorkerEntry), &mut schemas)?;
@@ -1444,7 +1610,6 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
         },
     );
 
-    // ---- Generate (SGLang native) ----
     use openai_protocol::generate::*;
     let req_name = collect_schema(schema_for!(GenerateRequest), &mut schemas)?;
     let resp_name = collect_schema(schema_for!(GenerateResponse), &mut schemas)?;
@@ -1458,7 +1623,6 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
         ),
     );
 
-    // ---- Tokenize / Detokenize ----
     use openai_protocol::tokenize::*;
     let req_name = collect_schema(schema_for!(TokenizeRequest), &mut schemas)?;
     let resp_name = collect_schema(schema_for!(TokenizeResponse), &mut schemas)?;
@@ -1474,7 +1638,6 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
         post_endpoint("detokenize", "Detokenize tokens", &req_name, &resp_name),
     );
 
-    // ---- Tokenizer management (control plane) ----
     let add_tokenizer_name = collect_schema(schema_for!(AddTokenizerRequest), &mut schemas)?;
     let tokenizer_added_name = collect_schema(schema_for!(AddTokenizerResponse), &mut schemas)?;
     let tokenizer_list_name = collect_schema(schema_for!(ListTokenizersResponse), &mut schemas)?;
@@ -1555,7 +1718,6 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
         },
     );
 
-    // ---- A kept routing decision ----
     paths.insert(
         "/policy/explain/{request_id}".to_string(),
         PathItem {
@@ -1580,7 +1742,6 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
         },
     );
 
-    // ---- Models ----
     use openai_protocol::models::ListModelsResponse as OpenAIListModelsResponse;
     let resp_name = collect_schema(schema_for!(OpenAIListModelsResponse), &mut schemas)?;
     paths.insert(
@@ -1588,7 +1749,6 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
         get_endpoint("listModels", "List available models", &resp_name),
     );
 
-    // ---- The control-plane routes take the bearer ----
     let bearer = vec![BTreeMap::from([(BEARER_SCHEME.to_string(), Vec::new())])];
     for (method, path) in CONTROL_PLANE_ROUTES.iter().chain(RL_CONTROL_PLANE_ROUTES) {
         let operation = paths
@@ -1600,7 +1760,6 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
         operation.security = Some(bearer.clone());
     }
 
-    // ---- Assemble OpenAPI document ----
     Ok(OpenApiDoc {
         openapi: "3.1.0".to_string(),
         info: Info {

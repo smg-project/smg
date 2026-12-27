@@ -1,11 +1,6 @@
-//! A frame whose request names a profile, under a binding with a canary and a shadow,
-//! at a controller.
-
 use super::*;
 use crate::{engine::decision::PROFILE_OVERRIDE, service::controller::Controller};
 
-/// One binding written as `binding`, over `first` (the first worker each time), `shade`
-/// (`first` under another name) and `turns` (the next worker in rotation).
 fn served_spec(binding: &str) -> AppliedSpec {
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
@@ -29,8 +24,6 @@ fn naming(id: u8, name: &[u8]) -> proto::DecideRequest {
     }
 }
 
-/// A frame that names the binding's own profile is decided as one that names none, so the
-/// canary draws it: here the canary takes every request, and its rotation decides them.
 #[test]
 fn a_frame_that_names_the_bindings_own_profile_is_drawn_by_its_canary() {
     let store = Arc::new(MemoryStore::new());
@@ -65,8 +58,6 @@ fn a_frame_that_names_the_bindings_own_profile_is_drawn_by_its_canary() {
     assert_eq!(own.len(), 3, "and one that names the binding's own profile");
 }
 
-/// Beside a canary, the shadow is due for a frame that names another profile: the override
-/// skips the draw. A frame that names the shadow's profile is declined.
 #[test]
 fn a_shadow_beside_a_canary_is_due_for_each_frame_that_names_another_profile() {
     let store = Arc::new(MemoryStore::new());

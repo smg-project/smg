@@ -49,8 +49,6 @@ async fn context_not_available_after_scope_exits() {
     assert!(current_request_context().is_none());
 }
 
-// ── ExtraColumns task-local ──────────────────────────────────────────
-
 #[tokio::test]
 async fn extra_columns_returns_none_outside_scope() {
     assert!(current_extra_columns().is_none());
@@ -59,10 +57,7 @@ async fn extra_columns_returns_none_outside_scope() {
 #[tokio::test]
 async fn extra_columns_available_inside_scope() {
     let mut extra = ExtraColumns::new();
-    extra.insert(
-        "tenant_id".to_string(),
-        serde_json::Value::String("t-123".to_string()),
-    );
+    extra.insert("tenant_id".to_string(), Value::String("t-123".to_string()));
 
     let result = with_extra_columns(extra, async {
         let ec = current_extra_columns().expect("should be set");

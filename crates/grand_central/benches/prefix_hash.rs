@@ -26,10 +26,8 @@ use smg_grand_central::{
 
 const SIZES: [usize; 3] = [8, 64, 512];
 
-/// The 64-token boundary in blocks of 16 tokens.
 const SHALLOW_BLOCKS: usize = 4;
 
-/// The 1,024-token prompt has 64 hashes. The 256-token key folds the first 16 whole blocks.
 fn prompt() -> Vec<u64> {
     (1..=64u64)
         .map(|block| block.wrapping_mul(0x9e37_79b9_7f4a_7c15))
@@ -65,7 +63,6 @@ fn placed(engine: &Engine, view: &[Candidate], hashes: &[u64]) -> usize {
     pick.targets.first().expect("a target").position as usize
 }
 
-/// Idle placement identifies the owner. The fleet's initial loads must keep it within its bound.
 fn owner_of(engine: &Engine, view: &[Candidate], hashes: &[u64]) -> usize {
     let mut idle = view.to_vec();
     for row in &mut idle {
@@ -80,7 +77,6 @@ fn owner_of(engine: &Engine, view: &[Candidate], hashes: &[u64]) -> usize {
     owner
 }
 
-/// The gate also builds on base. Skip both `levels_` cases if the build rejects the boundaries.
 fn levelled() -> Option<Engine> {
     let mut spec = PolicySpec::preset("prefix_hash").expect("a preset of this build");
     spec.view.boundaries = vec![64, 256];

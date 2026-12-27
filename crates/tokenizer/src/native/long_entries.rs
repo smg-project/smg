@@ -1,39 +1,19 @@
-//! A filter over the vocabulary's entries longer than the seed's keys.
-//!
-//! Under `ignore_merges` a piece that is an entry is that entry, so a piece neither the thread's
-//! cache nor the seed holds is looked up whole in the model's vocabulary before it is merged
-//! (see `NativeEncoder::tokenize_piece`). That costs a string mapping, a hash, a probe and a
-//! compare, a memory latency and more on a cold piece. The seed spares it for a short piece, as
-//! it holds every short entry.
-//!
-//! A long piece (more than `SHORT_PIECE_MAX_BYTES` bytes) is rarely an entry: one to five
-//! entries in a hundred are that long in the vocabularies in use. This filter answers "no entry"
-//! for nearly every such piece from one word. Two bits of a word, picked by the piece's length
-//! and its first and last eight bytes, are set at load for every long entry. A piece with either
-//! bit clear was never an entry; one with both set is looked up as before, so a false positive
-//! costs what every lookup cost. The rate is about one piece in twenty at eight bits per entry;
-//! rounding the word count to a power of two gives up to sixteen bits and a rate down to two in
-//! a hundred.
+//! A filter over long vocabulary entries: a piece with either of its two bits clear was never an
+//! entry; one with both set is looked up as before.
 
 use super::short_pieces::SHORT_PIECE_MAX_BYTES;
 
-/// Filter bits per long entry, at least.
 const BITS_PER_ENTRY: usize = 8;
-/// The least words of a filter: 512 bytes, for a vocabulary with few long entries.
 const MIN_WORDS: usize = 64;
-/// The filter's hash multiplier.
 const MULTIPLIER: u64 = 0x9E37_79B9_7F4A_7C15;
 
-/// The filter; see the module documentation.
 pub(super) struct LongEntryFilter {
     words: Box<[u64]>,
-    /// Bits a piece's hash is shifted right by to give its word; the filter
-    /// holds `1 << (64 - shift)` words.
+    /// The filter holds `1 << (64 - shift)` words.
     shift: u32,
 }
 
 impl LongEntryFilter {
-    /// A filter sized for `entries` long entries.
     pub(super) fn for_entries(entries: usize) -> Self {
         let words = (entries * BITS_PER_ENTRY)
             .div_ceil(u64::BITS as usize)
@@ -45,8 +25,6 @@ impl LongEntryFilter {
         }
     }
 
-    /// The word of `piece` and its two bits, from its length and its first and last eight
-    /// bytes; `None` for a piece the seed's keys cover, which the filter never answers for.
     fn slot(&self, piece: &[u8]) -> Option<(usize, u64)> {
         if piece.len() <= SHORT_PIECE_MAX_BYTES {
             return None;
@@ -64,7 +42,6 @@ impl LongEntryFilter {
         Some((word, bits))
     }
 
-    /// Records `piece` as an entry.
     pub(super) fn insert(&mut self, piece: &[u8]) {
         if let Some((word, bits)) = self.slot(piece) {
             self.words[word] |= bits;
@@ -80,7 +57,6 @@ impl LongEntryFilter {
         }
     }
 
-    /// Bytes the filter holds, for the load log.
     pub(super) fn bytes(&self) -> usize {
         size_of_val(&*self.words)
     }
@@ -91,7 +67,6 @@ mod tests {
     use super::*;
 
     fn pieces(n: usize) -> Vec<Vec<u8>> {
-        // Distinct pieces of 16 to 40 bytes from a small alphabet, like long entries.
         let mut state = 0x2545_F491_4F6C_DD1Du64;
         (0..n)
             .map(|_| {

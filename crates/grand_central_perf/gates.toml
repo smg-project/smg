@@ -38,6 +38,21 @@
 # `rate-limit-refused` and `turn-*`) moved up to 22 % under valgrind in CI runs, so the
 # valgrind pattern excludes them and leaves them report only.
 #
+# Two builds are one more source of noise than one build counted twice: the linker and
+# the allocator put the strings a decision compares elsewhere. For 2 to 31 bytes glibc's
+# x86-64 `memcmp` costs 18 instructions. It costs 4 to 9 more where a 32-byte read of an
+# operand could cross a page. Main's bench and the same with one unused switch more read
+# `round-robin` at 8 workers 499.0 and 503.2, 0.8 % apart (2026-12-19). So the
+# `in_process` bench compares fewer than 32 bytes by a routine of its own, whose count
+# follows the length and the bytes alone. Two builds with it, one with two strings more
+# in its untimed setup, read 255 gated ids twice a side by the workflow's other switches.
+# One build's two counts differed by 0.002 % in the middle, and so did the two builds.
+# The two builds differed by 0.06 % at the most over the 225 ids that both counted within
+# one instruction. The largest difference, 0.51 %, was `cache-aware-no-holder` at 8
+# workers, where one build's own two counts differed by 0.99 %. A compare of 32 bytes or
+# more and a copy over 256 bytes still follow an operand's alignment, by one turn of the
+# library's loop. The cache-aware cells differed by 6 to 13 instructions, 0.05 %.
+#
 # The anonymous set of a bench process is 1 to 16 MB, and up to 0.27 MB of it moves from
 # run to run with the allocator's caches. Unpinned on a shared machine, a set near 1 MB
 # read from 0.89 to 1.08 MB, and the middles of two sides of one source differed by at most

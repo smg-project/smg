@@ -1,12 +1,3 @@
-//! A checkpoint whose own tokenizer class sorts the keys of every map in the
-//! tools before its template reads them (the Kimi family's
-//! `tokenization_kimi.py`) renders them so here: the tool declaration the
-//! template writes with `tojson` carries each object's keys in order at every
-//! depth, whatever order the request declared them in. Only the tools are
-//! sorted (a tool call's arguments are written as sent), a prepared tool set
-//! renders the same bytes, and a checkpoint of another class keeps the
-//! request's order.
-
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::fs;
@@ -21,9 +12,6 @@ use tempfile::TempDir;
 
 const MIN_TIKTOKEN_MODEL: &str = "aGVsbG8= 0\n";
 
-/// The family's tool declaration and tool-call lines, as the vendor's
-/// templates write them: the tools through `tojson` with compact separators,
-/// a call's arguments through the plain `tojson`.
 const TEMPLATE: &str = "{%- if tools -%}<|im_system|>tool_declare<|im_middle|>\
     {{ tools | tojson(separators=(',', ':')) }}<|im_end|>{%- endif -%}\
     {%- for message in messages -%}\
@@ -39,8 +27,6 @@ const KIMI_TOKENIZER_CONFIG: &str = r#"{
     "auto_map": {"AutoTokenizer": ["tokenization_kimi.TikTokenTokenizer", null]}
 }"#;
 
-/// The tool declaration the reference writes for these tools: every map's
-/// keys in order, at every depth.
 const SORTED_DECLARATION: &str = concat!(
     r#"<|im_system|>tool_declare<|im_middle|>[{"function":{"description":"Get the current weather for a city","#,
     r#""name":"get_weather","parameters":{"properties":{"city":{"description":"City name","type":"string"},"#,

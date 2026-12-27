@@ -5,7 +5,6 @@ use crate::{
     config::types::RoutingKeyOverrideConfig, routers::common::placement::tests::hearing_pairs_on,
 };
 
-/// An encode request's decode asked again is held to its prompt and budget.
 #[tokio::test]
 async fn a_decode_asked_again_demands_a_window_that_holds_the_request() {
     let model_id = "test-model";

@@ -1,7 +1,3 @@
-//! The engine may give no answer when a booking ends. Check both the load limit and the
-//! profile's send count after upkeep. Dispatch replaces a booking with a send, while release
-//! before dispatch cancels the booking.
-
 use std::sync::Arc;
 
 use serde_json::{json, Value};
@@ -13,7 +9,7 @@ use super::{
     load_limits_of, pool, request, stock,
 };
 use crate::{
-    document::spec::{AdmissionMode, AppliedSpec, PolicySpec},
+    document::spec::{AppliedSpec, PolicySpec},
     engine::{
         in_process::{lists::PublishedList, InProcess, WorkerLists},
         view::{Candidate, RequestFacts, WorkerId},
@@ -26,29 +22,22 @@ use crate::{
     },
 };
 
-/// This limit counts only local sends and includes workers without reports.
 fn sends() -> Value {
     json!({ "single": [{ "limit": 8, "metrics": [{ "name": "sent.requests" }] }] })
 }
 
-/// The `least_load` profile counts dispatches it hears about.
-fn admitted_at(share: f64, mode: AdmissionMode) -> PolicySpec {
+fn admitted_at(share: f64) -> PolicySpec {
     let mut document = admitting(stock("least_load"), 1, sends());
     for admission in document.admissions.values_mut() {
         admission.share = share;
-        admission.scheduler.as_mut().expect("a scheduler").mode = mode;
     }
     document
 }
 
 type Hosted = (&'static InProcess, Arc<[Arc<dyn Worker>]>, PublishedList);
 
-fn hosting(document: &PolicySpec, mode: AdmissionMode) -> Hosted {
-    let catalog = StageRegistry::builtin();
-    let catalog = match mode {
-        AdmissionMode::Enforce => catalog.holding_requests(),
-        AdmissionMode::CountOnly => catalog,
-    };
+fn hosting(document: &PolicySpec) -> Hosted {
+    let catalog = StageRegistry::builtin().holding_requests();
     let applied = AppliedSpec::validate_in(document, &catalog, &[]);
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(
         applied.expect("the document validates"),
@@ -60,11 +49,10 @@ fn hosting(document: &PolicySpec, mode: AdmissionMode) -> Hosted {
     (engine, list, members)
 }
 
-fn keeping(share: f64, mode: AdmissionMode) -> Hosted {
-    hosting(&admitted_at(share, mode), mode)
+fn keeping(share: f64) -> Hosted {
+    hosting(&admitted_at(share))
 }
 
-/// Returns load limit use and the profile's send count across the list after upkeep.
 fn told(engine: &InProcess, list: &[Arc<dyn Worker>]) -> (f64, u32) {
     swept(engine);
     let used = load_limits_of(engine)[0].0;
@@ -91,7 +79,7 @@ fn placed<'a>(
 
 #[test]
 fn a_held_requests_end_beside_a_booking_takes_its_send_alone() {
-    let (engine, list, members) = keeping(0.5, AdmissionMode::Enforce);
+    let (engine, list, members) = keeping(0.5);
     let mut beside = placed(engine, &members, -100);
     beside.sent(Side::Single);
     assert_eq!(told(engine, &list), (1.0, 1), "the request beside it");
@@ -114,7 +102,7 @@ fn a_held_requests_end_beside_a_booking_takes_its_send_alone() {
 
 #[test]
 fn a_dispatch_and_a_release_of_a_booked_request_end_its_part() {
-    let (engine, list, members) = keeping(0.5, AdmissionMode::Enforce);
+    let (engine, list, members) = keeping(0.5);
     let unsent = placed(engine, &members, -100);
     assert_eq!(told(engine, &list), (1.0, 0), "a part and no send");
     drop(unsent);
@@ -146,11 +134,10 @@ fn a_dispatch_and_a_release_of_a_booked_request_end_its_part() {
     assert_eq!(told(engine, &list).0, 0.0);
 }
 
-/// Priority zero books nothing at either share. Only the half-share spec keeps bookings here.
 #[test]
 fn a_request_that_booked_no_part_is_told_alike_beside_a_booking_and_beside_none() {
     let read = |share: f64| {
-        let (engine, list, members) = keeping(share, AdmissionMode::CountOnly);
+        let (engine, list, members) = keeping(share);
         let mut steps = Vec::new();
         let mut first = placed(engine, &members, 0);
         steps.push(("placed", told(engine, &list)));
@@ -174,16 +161,18 @@ fn a_request_that_booked_no_part_is_told_alike_beside_a_booking_and_beside_none(
     assert_eq!(used, [0.0, 1.0, 2.0, 1.0, 1.0, 0.0], "the load limit's use");
 }
 
-/// The profile counts the first send for the key. Admission alone counts sends following the pin.
 #[test]
 fn a_send_kept_from_the_profile_that_booked_no_part_is_told_alike_beside_a_booking_and_beside_none()
 {
     let read = |share: f64| {
-        let mut document = admitted_at(share, AdmissionMode::CountOnly);
+        let mut document = admitted_at(share);
         document.view.headers = vec!["x-talk".to_owned()];
-        let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
+        document.view.routing_key = Some(
+            serde_json::from_str(r#"{"sources":[{"header":"x-talk"}]}"#).expect("a routing key"),
+        );
+        let rule = serde_json::from_str(r#"{"rule_placed":"untold"}"#);
         document.set_rule(0, Some(rule.expect("a sessions rule")));
-        let (engine, list, members) = hosting(&document, AdmissionMode::CountOnly);
+        let (engine, list, members) = hosting(&document);
         let talks = [("x-talk", "talk-1")];
         let follows = || {
             let asks = PlaceRequest {

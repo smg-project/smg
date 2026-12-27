@@ -1,19 +1,20 @@
-//! Namespaced content hashing.
-//!
-//! A block stored under a LoRA adapter or a cache salt is not reusable by a plain prompt, and two
-//! salts are not reusable by each other. The engines fold these into their own block hashes; this
-//! crate recomputes content hashes from token ids, so it folds them into the XXH3 seed instead.
-//! The mixing is fixed (seed = 1337 + xxh3(lora_name, 0) + xxh3(cache_salt, 1), wrapping), so a
-//! corpus hashed elsewhere by the same rule stays comparable. Empty strings count as absent: a
-//! client sending `lora_name = ""` means the base model.
-//!
-//! A host with no token ids hashes fixed windows of a request's text
-//! ([`request_text_hashes_with_seed`]). Their seed adds xxh3("text", 2) to the namespace's, so a
-//! window of text and a block of token ids over the same bytes never share a hash.
+//! The namespace is folded into the XXH3 seed as 1337 + xxh3(lora_name, 0) + xxh3(cache_salt, 1),
+//! wrapping; empty strings count as absent.
 
-use xxhash_rust::xxh3::xxh3_64_with_seed;
+use xxhash_rust::xxh3::{xxh3_64_with_seed, Xxh3};
 
 use crate::{block::hash_token_ids, ContentHash, XXH3_SEED};
+
+const MULTIMODAL_KEY_DOMAIN_TAG: u8 = 3;
+const MULTIMODAL_SEED_MIX: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// One multimodal item's identifier and placeholder token span `[offset, offset + length)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MediaSpan<'a> {
+    pub identifier: &'a str,
+    pub offset: usize,
+    pub length: usize,
+}
 
 /// The XXH3 seed for a cache namespace; [`XXH3_SEED`] when there is none.
 pub fn namespace_seed(lora_name: Option<&str>, cache_salt: Option<&str>) -> u64 {
@@ -28,17 +29,13 @@ pub fn namespace_seed(lora_name: Option<&str>, cache_salt: Option<&str>) -> u64 
 }
 
 /// [`crate::compute_content_hash`] under an explicit seed, in the same form: one shot over the
-/// block's bytes. The streaming hasher derives a seeded secret per instance before it sees a
-/// byte, which outweighs hashing a 16-token block. Same digest either way (the tests pin that).
-/// The plain hash and this one share one inlined body, so the plain hash's seed folds as a
-/// constant.
+/// block's bytes.
 pub fn content_hash_with_seed(token_ids: &[u32], seed: u64) -> ContentHash {
     ContentHash(hash_token_ids(token_ids, seed))
 }
 
-/// [`crate::compute_request_content_hashes`] under an explicit seed (see
-/// [`namespace_seed`]): one hash per full block of `block_size` tokens, the
-/// partial tail ignored.
+/// [`crate::compute_request_content_hashes`] under an explicit seed (see [`namespace_seed`]): one
+/// hash per full block of `block_size` tokens, the partial tail ignored.
 pub fn request_content_hashes_with_seed(
     token_ids: &[u32],
     block_size: usize,
@@ -53,17 +50,11 @@ pub fn request_content_hashes_with_seed(
         .collect()
 }
 
-/// The seed a namespace's text windows hash under: the namespace's own with the text kind
-/// folded in, as [`namespace_seed`] folds its parts.
 fn text_seed(seed: u64) -> u64 {
     seed.wrapping_add(xxh3_64_with_seed(b"text", 2))
 }
 
-/// The text form of [`request_content_hashes_with_seed`], for a host with
-/// no token ids: one hash per full window of `window` bytes of the text,
-/// the partial tail ignored. A window is of the text's bytes as the request
-/// carries them, so it may end inside a character. `seed` is the
-/// namespace's (see [`namespace_seed`]).
+/// A window is of the text's bytes as the request carries them, so it may end inside a character.
 pub fn request_text_hashes_with_seed(text: &[u8], window: usize, seed: u64) -> Vec<ContentHash> {
     if window == 0 {
         return Vec::new();
@@ -82,6 +73,84 @@ pub fn namespaced_request_content_hashes(
     cache_salt: Option<&str>,
 ) -> Vec<ContentHash> {
     request_content_hashes_with_seed(token_ids, block_size, namespace_seed(lora_name, cache_salt))
+}
+
+/// Mixes one `(identifier, relative_offset)` multimodal extra key into `block_seed` under domain
+/// tag `3`, order-sensitively.
+pub fn fold_multimodal_key(block_seed: u64, identifier: &str, relative_offset: i64) -> u64 {
+    let mut hasher = Xxh3::with_seed(block_seed ^ MULTIMODAL_SEED_MIX);
+    hasher.update(&[MULTIMODAL_KEY_DOMAIN_TAG]);
+    hasher.update(&(identifier.len() as u64).to_le_bytes());
+    hasher.update(identifier.as_bytes());
+    hasher.update(&relative_offset.to_le_bytes());
+    hasher.digest()
+}
+
+/// [`request_content_hashes_with_seed`] with overlapping [`MediaSpan`]s folded into each block's
+/// seed in prompt-offset order; empty `media` delegates directly to the plain path.
+pub fn request_content_hashes_with_media(
+    token_ids: &[u32],
+    block_size: usize,
+    seed: u64,
+    media: &[MediaSpan<'_>],
+) -> Vec<ContentHash> {
+    if media.is_empty() {
+        return request_content_hashes_with_seed(token_ids, block_size, seed);
+    }
+    if block_size == 0 {
+        return Vec::new();
+    }
+    if media.is_sorted_by_key(|span| span.offset) {
+        hash_sorted_media(token_ids, block_size, seed, media)
+    } else {
+        let mut sorted = media.to_vec();
+        sorted.sort_by_key(|span| span.offset);
+        hash_sorted_media(token_ids, block_size, seed, &sorted)
+    }
+}
+
+fn hash_sorted_media(
+    token_ids: &[u32],
+    block_size: usize,
+    seed: u64,
+    media: &[MediaSpan<'_>],
+) -> Vec<ContentHash> {
+    let mut rest = media;
+    token_ids
+        .chunks_exact(block_size)
+        .enumerate()
+        .map(|(block_idx, block)| {
+            let block_start = block_idx * block_size;
+            let block_end = block_start + block_size;
+            while let Some((first, tail)) = rest.split_first() {
+                if first.offset.saturating_add(first.length) > block_start {
+                    break;
+                }
+                rest = tail;
+            }
+            let mut block_seed = seed;
+            let mut fold_span = |span: &MediaSpan<'_>| {
+                if span.length > 0 {
+                    let relative_offset = (span.offset as i128 - block_start as i128) as i64;
+                    block_seed = fold_multimodal_key(block_seed, span.identifier, relative_offset);
+                }
+            };
+            if let Some((first, tail)) = rest.split_first() {
+                if first.offset < block_end {
+                    fold_span(first);
+                    for span in tail {
+                        if span.offset >= block_end {
+                            break;
+                        }
+                        if span.offset.saturating_add(span.length) > block_start {
+                            fold_span(span);
+                        }
+                    }
+                }
+            }
+            content_hash_with_seed(block, block_seed)
+        })
+        .collect()
 }
 
 #[cfg(test)]

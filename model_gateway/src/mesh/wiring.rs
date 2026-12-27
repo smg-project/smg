@@ -26,26 +26,17 @@ use crate::{
     routers::common::snapshot::WorkerRegistry,
 };
 
-/// Buffer budget for the broadcast tenant-delta namespace (`td:`). Undersized
-/// buffers FIFO-evict pending deltas before drain — the receiver then repairs
-/// through the (much more expensive) `tree:req:`/`tree:page:` path. Sized to
-/// cover a few gossip rounds of steady-state routing traffic.
+/// Undersized buffers FIFO-evict pending deltas before drain, and the receiver then repairs through
+/// the much more expensive `tree:req:`/`tree:page:` path.
 const TD_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 
-/// Buffer budget for the targeted repair-request namespace. Requests
-/// carry small per-session metadata (session id, requester + target
-/// peer id, model id, tree kind, an opaque resume cursor, and a
-/// reason enum) so this stays modest.
 const REPAIR_REQ_BUFFER_BYTES: usize = 256 * 1024;
 
-/// Buffer budget for the targeted repair-page namespace. Cold-start replay
-/// pages can span megabytes per session — keep this generous so a slow peer
+/// Cold-start replay pages can span megabytes per session; keep this generous so a slow peer
 /// draining pages doesn't drop earlier ones.
 const REPAIR_PAGE_BUFFER_BYTES: usize = 32 * 1024 * 1024;
 
-/// Owns the started mesh sync adapters. Mesh on means every adapter here is
-/// constructed, its namespace registered, and its inbound loop running —
-/// mesh off is represented by the absence of the whole struct.
+/// Owns the started mesh sync adapters.
 #[derive(Debug)]
 pub struct MeshAdapters {
     worker: Arc<WorkerSyncAdapter>,
@@ -53,27 +44,8 @@ pub struct MeshAdapters {
 }
 
 impl MeshAdapters {
-    /// Register the `worker:` (last-writer-wins) CRDT namespace plus the
-    /// `td:` / `tree:req:` / `tree:page:` stream namespaces, construct the
-    /// adapters, and start their inbound sync loops. One call because the
-    /// adapters' `start` methods are not idempotent (each call spawns another
-    /// subscription task).
-    ///
-    /// MUST be called before `MeshServer::start` spawns gossip: a remote op
-    /// arriving for an unregistered prefix would merge through the default
-    /// last-writer-wins engine with the wrong semantics, and a remote tenant
-    /// delta arriving before the tree adapter subscribes would be dropped.
-    ///
-    /// After construction the tree adapter is attached to `policy_registry`,
-    /// which propagates it (and raises the mesh flag) to every
-    /// existing and future [`CacheAwarePolicy`] instance.
-    ///
-    /// # Panics
-    ///
-    /// Panics if any adapter's `start` invariants are violated — the
-    /// concrete sources are a double `start` call on the same [`MeshKV`]
-    /// (each adapter registers exactly one drain per prefix) and an
-    /// empty `node_name` (asserted by every adapter).
+    /// Must run before `MeshServer::start` spawns gossip: a remote op for an unregistered prefix
+    /// merges with the wrong semantics, and an early tenant delta is dropped.
     pub fn start(
         mesh_kv: &MeshKV,
         node_name: String,
@@ -123,27 +95,22 @@ impl MeshAdapters {
         );
         worker.start();
         tree.start();
-        // Only after the adapter is subscribed to the `td:` stream do we
-        // let policies start writing to it — otherwise the very first
-        // hot-path delta races the subscription setup and is dropped.
+        // Only after the adapter subscribes to `td:` may policies write to it; otherwise the first
+        // delta races the subscription setup and is dropped.
         policy_registry.set_mesh_tree_sync(Some(tree.clone()));
         Arc::new(Self { worker, tree })
     }
 
-    /// Worker sync adapter.
     pub fn worker(&self) -> &Arc<WorkerSyncAdapter> {
         &self.worker
     }
 
-    /// Tree sync adapter (cache-aware tenant deltas + repair).
+    /// Returns the adapter that shares cache-aware tenant tree deltas with peers and repairs them.
     pub fn tree(&self) -> &Arc<TreeSyncAdapter> {
         &self.tree
     }
 }
 
-/// [`PeerList`] impl backed by the mesh [`ClusterState`]. Reports every
-/// confirmed `Alive` member except this node. Read on the
-/// gossip tick (repair scan), so a read-lock is fine.
 struct ClusterStatePeerList {
     state: ClusterState,
     self_name: String,
@@ -191,18 +158,6 @@ impl PolicyRegistryTreeHandle {
         Self { registry }
     }
 
-    /// Visit every distinct [`CacheAwarePolicy`] the registry could
-    /// dispatch requests through for `model_id`, in
-    /// most-specific-first order (per-model → default → PD/EPD roles),
-    /// invoking `f` on each. The `Arc<dyn ...>` is held for the
-    /// duration of each `f` call, so downcast borrows are safe
-    /// against concurrent registry churn.
-    ///
-    /// Emits a single `debug!` when the chain contains no
-    /// cache-aware policy so operators can distinguish a legitimate
-    /// empty result from "this node is not authoritative for that
-    /// model" — the two look identical on the wire otherwise, and
-    /// the second case can drive spurious repair traffic.
     fn for_each_cache_aware(&self, model_id: &str, mut f: impl FnMut(&CacheAwarePolicy)) {
         let policies = self.registry.policies_for_model(model_id);
         let mut hit = false;

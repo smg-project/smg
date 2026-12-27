@@ -1,10 +1,3 @@
-//! On these nonempty lists, a rule accepting nobody sheds under `admits` unless
-//! no worker meets the hard demand or reading the records faults.
-//! Turn-taking pickers check the list before deciding. Under `InOrder` the rule
-//! sees ready targets first, then the list once if none can take the request.
-//! The list check includes unready workers so a rule accepting only those leaves
-//! the refusal to the decision's health filter.
-
 use super::*;
 
 #[test]
@@ -38,8 +31,6 @@ fn a_rule_that_takes_no_worker_sheds_ahead_of_a_decision_under_turns() {
     }
 }
 
-/// A host rule can reject everyone on demand alone. Classic selection checks the wire
-/// first, so the decision must report `wires` when no worker matches that runtime.
 #[test]
 fn a_demand_no_worker_meets_is_refused_by_the_decision_where_the_rule_takes_none() {
     for (road, fresh) in turning() {
@@ -126,8 +117,6 @@ fn a_rule_that_takes_no_worker_sheds_where_a_worker_meets_the_demands() {
     }
 }
 
-/// One fact for two workers faults on the first record read. With a demand, the engine
-/// must catch that fault. Without one, this refusal must leave the records unread.
 #[test]
 fn a_rule_that_takes_no_worker_reads_its_lists_records_for_a_demand_alone() {
     use crate::engine::in_process::lists::ListCell;
@@ -177,7 +166,6 @@ fn a_rule_that_takes_no_worker_reads_its_lists_records_for_a_demand_alone() {
     }
 }
 
-/// Classic gRPC has its own refusal when no worker supports the images, regardless of health.
 #[test]
 fn a_rule_that_takes_no_worker_is_shed_under_its_name() {
     let (engine, heard) = in_order(false);

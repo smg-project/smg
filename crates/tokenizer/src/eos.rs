@@ -22,17 +22,8 @@ fn collect_eos_ids(cfg: &Value, ids: &mut BTreeSet<TokenIdType>) {
     }
 }
 
-/// Load and merge EOS token IDs from `config.json` and `generation_config.json`.
-///
-/// Models may define different EOS tokens in each file (e.g. Kimi-K2.5 uses
-/// `[EOS]` (163585) in config.json and `<|im_end|>` (163586) in
-/// generation_config.json). We merge both into a deduplicated, sorted list so
-/// the StopDecoder can strip any of them before decoding.
-///
-/// This matches how the serving engines resolve EOS:
-/// - one engine's server: `hf_config.eos_token_id` (from config.json via AutoConfig) +
-///   `generation_config.eos_token_id` (merged in `update_from_generation_config`)
-/// - another's: `model_info["eos_token_ids"]` (from model config, includes both sources)
+/// Models may define different EOS ids in config.json and generation_config.json; both are merged,
+/// as the serving engines do.
 pub fn load_eos_token_ids(dir: &Path) -> Vec<TokenIdType> {
     let mut ids = BTreeSet::new();
 
@@ -47,14 +38,8 @@ pub fn load_eos_token_ids(dir: &Path) -> Vec<TokenIdType> {
     ids.into_iter().collect()
 }
 
-/// Add the tokenizer's own `eos_token` to the EOS set.
-///
-/// `config.json` and `generation_config.json` name the id generation stops on,
-/// while `tokenizer_config.json` names the tokenizer's `eos_token`, and the
-/// two can differ (Kimi K3: `<|im_end|>` 163586 vs `[EOS]` 163585). Engine
-/// grammars for structured outputs terminate on the tokenizer's eos, so the
-/// stop decoder must know it too, or it is decoded as literal text after the
-/// JSON. Keeps the list sorted and deduplicated.
+/// Engine grammars for structured outputs terminate on the tokenizer's eos, which can differ from
+/// the config files' id, so the stop decoder must know it too.
 pub fn with_tokenizer_eos(
     mut ids: Vec<TokenIdType>,
     eos_id: Option<TokenIdType>,
@@ -114,7 +99,6 @@ mod tests {
 
     #[test]
     fn test_with_tokenizer_eos_adds_missing_id_sorted() {
-        // Kimi K3: config files say <|im_end|>, the tokenizer's eos is [EOS].
         assert_eq!(
             with_tokenizer_eos(vec![163586], Some(163585)),
             vec![163585, 163586]

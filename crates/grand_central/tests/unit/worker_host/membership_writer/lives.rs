@@ -1,10 +1,3 @@
-//! The write of one row: a found worker registered under its maker, a
-//! label and a demand fact written in place, and a changed role that
-//! starts another life.
-//! Equal facts over a checked row that is not draining write nothing. A
-//! registrant that did not make a row is refused its registration, its
-//! drain and its removal there.
-
 use super::*;
 
 #[test]
@@ -95,10 +88,6 @@ fn a_changed_label_is_written_in_place_and_a_changed_role_is_another_life() {
     assert_eq!((row.facts.role, row.revision), (Role::Decode, 1));
 }
 
-/// A registration that changes the runtime a worker states is written in
-/// place. The worker keeps its id, and the row states the new number
-/// when the write is answered. The row keeps its status, its maker and
-/// the instant it was admitted at, and its revision steps.
 #[test]
 fn a_changed_demand_fact_is_written_in_place() {
     let (store, door) = door();
@@ -112,7 +101,6 @@ fn a_changed_demand_fact_is_written_in_place() {
     };
     door.found_one(&maker, URL, &|_| stating(7))
         .expect("registered");
-    // Its checks are on: a check's word makes the row ready.
     let pending = store.by_key(URL).expect("the registered row");
     store
         .set_status(pending.id, WorkerStatus::Ready, pending.revision)

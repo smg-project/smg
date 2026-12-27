@@ -1,7 +1,3 @@
-//! Tenant caps can only lower priority. Binding and admission use the resulting band.
-//! Count a reduction on the first decision, even if held. Retries and requests returning a
-//! local ticket still take the cap without another count.
-
 use std::{sync::Arc, time::Instant};
 
 use serde_json::{json, Value};
@@ -26,7 +22,6 @@ use crate::{
 
 const FAMILY: &str = "smg_policy_tenant_priority_cut_total";
 
-/// `*` also covers tenants without an explicit cap and requests without a tenant.
 fn bounds() -> Value {
     json!({
         "acme": { "max_priority": -100 },
@@ -36,14 +31,11 @@ fn bounds() -> Value {
     })
 }
 
-/// Only the fallback allows overrides. `batch` sets a limit of one send per worker for negative
-/// bands under the selected mode. The spec samples every decision.
-fn applied(number: u64, mode: &str, tenants: Value) -> AppliedSpec {
+fn applied(number: u64, tenants: Value) -> AppliedSpec {
     let turns = json!({ "filter": ["healthy"], "pick": "round-robin" });
     let batch = json!({
         "load_limits": { "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] },
         "scheduler": {
-            "mode": mode,
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
         },
@@ -74,9 +66,8 @@ fn applied(number: u64, mode: &str, tenants: Value) -> AppliedSpec {
     applied.expect("the document validates")
 }
 
-/// Leak the engine to match the host's process lifetime.
-fn hosted(mode: &str) -> &'static InProcess {
-    Box::leak(Box::new(InProcess::new(applied(1, mode, bounds()))))
+fn hosted() -> &'static InProcess {
+    Box::leak(Box::new(InProcess::new(applied(1, bounds()))))
 }
 
 fn pool(workers: usize) -> Arc<[Arc<dyn Worker>]> {
@@ -99,10 +90,9 @@ fn cut(engine: &InProcess) -> u64 {
     count.parse().expect("a count")
 }
 
-/// With these tenant entries, an unstated priority uses the table default before the cut.
 #[test]
 fn a_placed_request_is_matched_and_admitted_in_its_band_as_cut() {
-    let engine = hosted("count-only");
+    let engine = hosted();
     let shown = format!("# TYPE {FAMILY} counter\n{FAMILY} 0\n");
     assert!(page(engine).contains(&shown), "{}", page(engine));
     let members = PublishedList::new(pool(2));
@@ -142,11 +132,9 @@ fn a_placed_request_is_matched_and_admitted_in_its_band_as_cut() {
     assert_eq!(cut(engine), 5, "and counts nothing");
 }
 
-/// With no custom table, the four built-in `x-smg-priority` values override the host's number
-/// before the cut. An unknown value supplies no priority.
 #[test]
 fn a_placed_requests_header_is_read_through_the_table_and_cut() {
-    let engine = hosted("count-only");
+    let engine = hosted();
     let members = PublishedList::new(pool(2));
     let placed = |tenant: &'static str, class: &'static str, band: i32| {
         let request = PlaceRequest {
@@ -178,7 +166,7 @@ fn a_placed_requests_header_is_read_through_the_table_and_cut() {
 /// Priority values ignore ASCII case and trim ASCII whitespace, including vertical tabs.
 #[test]
 fn a_call_takes_the_made_band_back_out_of_its_request() {
-    let engine = hosted("count-only");
+    let engine = hosted();
     let members = PublishedList::new(pool(2));
     let request = PlaceRequest {
         tenant: Some("free"),
@@ -196,7 +184,7 @@ fn a_call_takes_the_made_band_back_out_of_its_request() {
 
 #[test]
 fn a_request_that_names_its_profile_is_cut_ahead_of_its_bindings_word() {
-    let engine = hosted("count-only");
+    let engine = hosted();
     let members = PublishedList::new(pool(2));
     let named = |tenant: &'static str, profile: &[u8]| {
         let request = PlaceRequest {
@@ -216,7 +204,7 @@ fn a_request_that_names_its_profile_is_cut_ahead_of_its_bindings_word() {
 
 #[tokio::test]
 async fn a_request_that_states_a_ticket_is_counted_no_second_time() {
-    let engine = hosted("enforce");
+    let engine = hosted();
     let members = PublishedList::new(pool(1));
     let place = |ticket: Option<Ticket>| {
         let request = PlaceRequest {
@@ -252,7 +240,6 @@ impl RequestMaker for Hands<'_> {
         self.0
     }
 
-    // The request's own word: a first attempt that states no constraint.
     fn plain(&self) -> Option<Plain> {
         self.0.plain()
     }
@@ -264,10 +251,9 @@ impl LendsLists for Hands<'_> {
     }
 }
 
-/// The host supplies the original band. The recorded binding reflects the cut.
 #[test]
 fn a_request_its_host_makes_is_cut_where_it_is_made() {
-    let engine = hosted("count-only");
+    let engine = hosted();
     let members = PublishedList::new(pool(2));
     let decided = |id: &'static [u8], attempt: u8| {
         let facts = RequestFacts {
@@ -288,7 +274,6 @@ fn a_request_its_host_makes_is_cut_where_it_is_made() {
     assert_eq!(cut(engine), 1, "and counts nothing");
 }
 
-/// With a tenant cap, the engine must make the host's plain request to check its priority.
 #[test]
 fn a_hosts_plain_request_is_made_under_the_section() {
     let turning = |tenants: Value| {
@@ -318,7 +303,7 @@ fn a_hosts_plain_request_is_made_under_the_section() {
 /// A ticket supplied by `Asker` suppresses the count but leaves the cap in force.
 #[test]
 fn a_controllers_frame_is_cut_at_its_entry_and_a_tickets_counts_nothing() {
-    let engine = hosted("count-only");
+    let engine = hosted();
     let members = PublishedList::new(pool(2));
     let under = |tenant: &'static str, priority: i32, ticket: Option<u64>| {
         let facts = RequestFacts {
@@ -354,11 +339,9 @@ fn a_controllers_frame_is_cut_at_its_entry_and_a_tickets_counts_nothing() {
     assert_eq!(cut(engine), 1, "and counts nothing");
 }
 
-/// Without tenant entries, priority matches still cap at the table default. A spec that neither
-/// sets nor reads priority skips cuts and hides the counter without resetting it.
 #[test]
 fn the_count_goes_on_across_documents_and_shows_where_a_priority_is_read() {
-    let engine = hosted("count-only");
+    let engine = hosted();
     let members = PublishedList::new(pool(2));
     let placed = || {
         let request = PlaceRequest {
@@ -368,7 +351,7 @@ fn the_count_goes_on_across_documents_and_shows_where_a_priority_is_read() {
         engine.place(&request).expect("a placement").profile
     };
     assert_eq!((placed(), cut(engine)), ("rest", 1));
-    let unwritten = applied(2, "count-only", json!({}));
+    let unwritten = applied(2, json!({}));
     engine
         .apply(unwritten)
         .expect("a number above the standing");
@@ -379,7 +362,7 @@ fn the_count_goes_on_across_documents_and_shows_where_a_priority_is_read() {
     engine.apply(plain).expect("a number above the standing");
     placed();
     assert!(!page(engine).contains(FAMILY), "{}", page(engine));
-    let bounded = applied(4, "count-only", bounds());
+    let bounded = applied(4, bounds());
     engine.apply(bounded).expect("a number above the standing");
     assert_eq!(cut(engine), 2, "the count of before");
     assert_eq!((placed(), cut(engine)), ("rest", 3));

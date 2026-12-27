@@ -1,10 +1,6 @@
-//! Without a TTL, an unplaced request that saw no pin or a claim withdrawn without a target
-//! can free a key only if no pin or claim remains and the request was its sole reader.
-//! Its timestamp must be nonzero. If a read created the entry, it must also exceed
-//! `Room::instant`, the latest timestamp among reads of keys removed by a walk and reads
-//! refused by a full table. At or before that instant a request may have missed a new life.
-//! A claim that created the entry skips this comparison on withdrawal.
-//! With a TTL, neither call frees the key before expiry.
+//! Without a TTL, an unplaced request that saw no pin or a claim withdrawn without a target frees a
+//! key only if no pin or claim remains and it was the sole reader; a read-created entry also needs
+//! a timestamp above `Room::instant`.
 
 use super::*;
 
@@ -84,7 +80,6 @@ fn a_request_sent_behind_a_withdrawn_claim_pins_its_key_under_no_ttl() {
     }
 }
 
-/// An undated claim call that finds changed pins must mark a second reader without changing dates.
 #[test]
 fn a_claim_call_at_no_instant_keeps_the_key_it_followed_under_no_ttl() {
     let table = SessionTable::new(0);
@@ -108,7 +103,6 @@ fn a_claim_call_at_no_instant_keeps_the_key_it_followed_under_no_ttl() {
     );
 }
 
-/// The claim creates the entry at `Room::instant`. Every target then refuses the commit.
 #[test]
 fn a_withdrawn_claim_gives_back_the_room_of_the_entry_it_made_under_no_ttl() {
     let table = SessionTable::new(0);
@@ -130,7 +124,6 @@ fn a_withdrawn_claim_gives_back_the_room_of_the_entry_it_made_under_no_ttl() {
     assert_eq!(table.pins(s(1)), None);
 }
 
-/// A follower can read between claim and withdrawal even if its timestamp predates the claim.
 #[test]
 fn a_request_that_read_a_claims_entry_keeps_it_behind_the_withdrawal_under_no_ttl() {
     let pinned = [WorkerId(1), WorkerId(0)];
@@ -156,7 +149,6 @@ fn a_request_that_read_a_claims_entry_keeps_it_behind_the_withdrawal_under_no_tt
     }
 }
 
-/// The dates cannot distinguish a lookup or a following claim at the original claim's instant.
 #[test]
 fn a_second_call_at_a_claims_instant_keeps_the_entry_it_made_under_no_ttl() {
     let pinned = [WorkerId(1), WorkerId(0)];
@@ -183,7 +175,6 @@ fn a_second_call_at_a_claims_instant_keeps_the_entry_it_made_under_no_ttl() {
     }
 }
 
-/// A claim call can recreate a key without claiming it. Even a later withdrawal leaves that key.
 #[test]
 fn an_entry_a_claim_call_took_no_claim_on_stays_unsent_under_no_ttl() {
     let none = [WorkerId(0); 2];
@@ -198,7 +189,6 @@ fn an_entry_a_claim_call_took_no_claim_on_stays_unsent_under_no_ttl() {
         Claim::Standing(WorkerId(2), none),
         "the call names its own pick and takes no claim"
     );
-    // All targets refused. No claim to withdraw, and `unplaced` ignores reads that saw a pin.
     table.move_claim(s(1), WorkerId(2), WorkerId(0), 10);
     table.unplaced(s(1), read, 10);
     assert_eq!(table.held(s(1)), Some((none, SessionExpiry::Never)));
@@ -211,7 +201,6 @@ fn an_entry_a_claim_call_took_no_claim_on_stays_unsent_under_no_ttl() {
     assert_eq!(table.held(s(1)), Some((none, SessionExpiry::Never)));
 }
 
-/// This undated lookup sets the oldest date to zero. `hidden_reader` records the second read.
 #[test]
 fn a_request_at_no_instant_keeps_the_key_it_followed_under_no_ttl() {
     let pinned = [WorkerId(1), WorkerId(0)];
@@ -236,7 +225,6 @@ fn a_request_at_no_instant_keeps_the_key_it_followed_under_no_ttl() {
     );
 }
 
-/// The late follower still needs the entry, so even the newest reader cannot give it back.
 #[test]
 fn a_later_request_leaves_an_entry_that_outlasted_its_claim_under_no_ttl() {
     let (none, pinned) = ([WorkerId(0); 2], [WorkerId(1), WorkerId(0)]);
@@ -273,10 +261,8 @@ fn a_later_request_leaves_an_entry_that_outlasted_its_claim_under_no_ttl() {
     }
 }
 
-/// With no oldest reader date, removing the first pin must mark the entry for the late follower.
 #[test]
 fn a_walk_under_a_later_claim_keeps_an_entry_a_claim_made_under_no_ttl() {
-    // The third request finds the first worker down and every target refuses its commit.
     let (none, first) = ([WorkerId(0); 2], [WorkerId(1), WorkerId(0)]);
     let table = SessionTable::new(0);
     assert_eq!(
@@ -323,7 +309,6 @@ fn a_claim_behind_another_decisions_end_pins_its_key_under_no_ttl() {
     }
 }
 
-/// A decode call counts as another read even under the first decision's lease.
 #[test]
 fn a_decode_call_behind_its_pairs_withdrawn_claim_pins_its_key_under_no_ttl() {
     for call in [20, 10] {
@@ -350,7 +335,6 @@ fn a_decode_call_behind_its_pairs_withdrawn_claim_pins_its_key_under_no_ttl() {
     }
 }
 
-/// The old pin's reader can follow the new claim even when both reads have the same date.
 #[test]
 fn a_request_that_follows_a_claim_on_a_key_made_again_pins_its_key_under_no_ttl() {
     let table = SessionTable::new(0);
@@ -379,7 +363,6 @@ fn a_request_that_follows_a_claim_on_a_key_made_again_pins_its_key_under_no_ttl(
     );
 }
 
-/// The old request saw a pin, so `unplaced` must leave the new entry alone.
 #[test]
 fn a_claim_on_a_key_made_again_outlasts_another_requests_end_under_no_ttl() {
     let table = SessionTable::new(0);
@@ -403,7 +386,6 @@ fn a_claim_on_a_key_made_again_outlasts_another_requests_end_under_no_ttl() {
     );
 }
 
-/// The reads at 10 µs see no pins but belong to different lives.
 #[test]
 fn a_request_that_names_no_worker_leaves_a_life_begun_since_its_read_under_no_ttl() {
     let table = SessionTable::new(0);
@@ -457,7 +439,6 @@ fn a_request_that_names_no_worker_leaves_a_life_begun_since_a_pin_left_under_no_
     );
 }
 
-/// The first request can claim in a new life begun at the same instant as its earlier read.
 #[test]
 fn a_withdrawn_claim_leaves_a_life_begun_since_its_read_under_no_ttl() {
     let table = SessionTable::new(0);
@@ -488,7 +469,6 @@ fn a_withdrawn_claim_leaves_a_life_begun_since_its_read_under_no_ttl() {
     );
 }
 
-/// A refused read can share a timestamp with a later read that creates the entry.
 #[test]
 fn a_read_a_full_table_refused_leaves_a_life_begun_since_under_no_ttl() {
     let table = SessionTable::new(0);
@@ -518,7 +498,6 @@ fn a_read_a_full_table_refused_leaves_a_life_begun_since_under_no_ttl() {
     );
 }
 
-/// Swap the dates within one shard so the walk encounters the older read last in one case.
 #[test]
 fn a_walk_writes_the_newest_read_among_the_keys_it_takes_out_under_no_ttl() {
     for reads in [[10, 20], [20, 10]] {

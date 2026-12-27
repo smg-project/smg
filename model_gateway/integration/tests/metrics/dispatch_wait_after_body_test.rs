@@ -1,9 +1,5 @@
-//! Dispatch wait starts at request entry. The after-body metric subtracts only time spent waiting
-//! for the client during the body read. Both include admission, whether the route reads after
-//! admission or an attached WASM request hook reads first.
-//! Chat cases must share `chat_response_row` with the stream cut test. It measures exact deltas
-//! on the same 200 counter with no test-specific label. Transcription leaves that row alone.
-//! Any case may be first in the process. Install the recorder before requests to avoid losing data.
+//! Chat cases must share `chat_response_row` with the stream cut test, which measures exact deltas
+//! on the same 200 counter.
 
 use std::{convert::Infallible, str::FromStr, sync::Arc, time::Duration};
 
@@ -38,7 +34,6 @@ use crate::metrics::recorder;
 const MODEL: &str = "dispatch-wait-after-body-test-model";
 const HOOKED_MODEL: &str = "dispatch-wait-with-a-request-hook-model";
 const UNHOOKED_MODEL: &str = "dispatch-wait-without-a-request-hook-model";
-/// The upload pause should dwarf the gateway's work after the body arrives.
 const PAUSE: Duration = Duration::from_millis(1500);
 const HELD: Duration = Duration::from_millis(1000);
 const DISPATCH_WAIT: &str = "smg_router_dispatch_wait_seconds";
@@ -54,7 +49,6 @@ fn sample<T: FromStr>(rendered: &str, family: &str, field: &str, model: &str) ->
         .and_then(|value| value.parse().ok())
 }
 
-/// The seconds and the observations `family` holds under `model`.
 #[expect(
     clippy::expect_used,
     reason = "test helper: a family with no series for the answer fails the test"
@@ -89,7 +83,6 @@ async fn answered(app: axum::Router, body: Body) -> u16 {
     sent(app, "/v1/chat/completions", "application/json", body).await
 }
 
-/// Returns the status after draining the response.
 #[expect(clippy::expect_used, reason = "test helper")]
 async fn sent(app: axum::Router, path: &str, content_type: &str, body: Body) -> u16 {
     let request = Request::builder()
@@ -122,7 +115,6 @@ fn in_two_parts(whole: Bytes) -> Body {
     Body::from_stream(parts)
 }
 
-/// A valid component without exports exercises the hook's body read without changing the request.
 #[expect(clippy::expect_used, reason = "test helper")]
 fn attach_an_inert_module(context: &AppContext) {
     let mut module = Module::new();
@@ -153,8 +145,6 @@ fn attach_an_inert_module(context: &AppContext) {
         .expect("the inert module registers");
 }
 
-/// Returns dispatch and after-body waits in seconds. WASM stays enabled in both cases.
-/// The body is complete at entry, so its read needs no wait for the client.
 #[expect(
     clippy::expect_used,
     clippy::disallowed_methods,
@@ -182,7 +172,6 @@ async fn waits_behind_a_held_permit(
         .expect("the one permit is free ahead of the request");
 
     let answer = tokio::spawn(answered(app, Body::from(chat_of(model))));
-    // Start `HELD` only once the gauge shows the request waiting for the sole permit.
     let asked = tokio::time::Instant::now();
     while !queued(&handle.render()).is_some_and(|depth| depth >= 1.0) {
         assert!(
@@ -266,7 +255,6 @@ async fn a_wait_for_a_permit_is_in_both_waits_with_no_module_and_behind_a_reques
 }
 
 /// Transcription recognizes this tenant rate limit fixture's model ID.
-/// No other test in this binary records waits for it.
 const UPLOAD_MODEL: &str = "qwen3-asr-tenant-rl-test-model";
 const BOUNDARY: &str = "dispatch-wait-after-body-upload";
 
@@ -290,7 +278,6 @@ fn upload_of() -> Bytes {
     )
 }
 
-/// Transcription measures upload time even without a body deadline.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_slow_multipart_upload_is_in_the_dispatch_wait_and_not_in_the_wait_after_the_body() {
     let handle = recorder();
@@ -300,7 +287,7 @@ async fn a_slow_multipart_upload_is_in_the_dispatch_wait_and_not_in_the_wait_aft
         output_tokens: 4,
     })
     .await;
-    // For this audio turn, template text skips media processing. IDs from 100 up need words.
+    // The canned worker answers with IDs from 100 up, so naming them makes the transcript text.
     let tokenizer = MockTokenizer::new()
         .with_renderer_capabilities(RendererCapabilities {
             media_handling: MediaHandling::TemplateText,

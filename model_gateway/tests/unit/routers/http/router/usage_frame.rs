@@ -1,13 +1,3 @@
-//! Under a token limit, typed chat and completion streams request a usage frame.
-//! A request limit alone does not trigger this. The stub sends the frame only when asked.
-//! If the client sets `include_usage` to true, its options and the frame pass through.
-//! If only the route asks, the relay hides the usage-only frame and leaves choice chunks
-//! intact. Clients see the same bytes unless the worker changes those chunks, for example
-//! by adding `"usage":null`.
-//!
-//! One test uses the active spec. The others set the token-limit flag via `limiting_tokens_on`.
-//! With the flag set, a listening engine gets the frame's counts on clean completion.
-
 use std::{sync::Mutex, time::Duration};
 
 use http_body_util::BodyExt;
@@ -33,7 +23,6 @@ use crate::{
     tenant::TenantKey,
 };
 
-/// How the worker represents `usage` on chunks without counts.
 #[derive(Clone, Copy)]
 pub(crate) enum Writes {
     NoMember,
@@ -58,7 +47,6 @@ pub(crate) fn stream_of(writes: Writes, asked: bool) -> String {
     )
 }
 
-/// The bodies a worker was sent, as JSON.
 pub(crate) type Sent = Arc<Mutex<Vec<Value>>>;
 
 pub(crate) fn streaming_worker(writes: Writes) -> (axum::Router, Sent) {
@@ -122,7 +110,6 @@ fn options_sent(sent: &Sent) -> Option<Value> {
     body.get("stream_options").cloned()
 }
 
-/// The relay reports completion from a separate task.
 async fn end_heard(heard: &Heard, ends: usize) -> String {
     let completed = |heard: &Heard| -> Vec<String> {
         let heard = heard.lock().expect("the stage heard");
@@ -138,7 +125,6 @@ async fn end_heard(heard: &Heard, ends: usize) -> String {
     completed(heard).pop().unwrap_or_default()
 }
 
-/// When only the route asks, it drops `continuous_usage_stats` to avoid usage on every chunk.
 #[tokio::test]
 async fn a_chat_streams_worker_is_asked_for_the_usage_frame_under_a_limit_of_tokens() {
     for writes in [Writes::NoMember, Writes::Null] {
@@ -209,8 +195,6 @@ async fn a_spec_whose_admission_limits_tokens_asks_a_chat_streams_worker() {
     }
 }
 
-/// The route skips the frame for nonstreaming requests and streams that report counts
-/// another way, such as `/generate` with `meta_info`.
 #[tokio::test]
 async fn a_completions_streams_worker_is_asked_and_no_other_requests() {
     let (router, sent) = router_over_a_worker_that(Writes::NoMember).await;
@@ -238,7 +222,6 @@ async fn a_completions_streams_worker_is_asked_and_no_other_requests() {
     assert_eq!(options_sent(&sent), None);
 }
 
-/// Hiding the frame requires a scan even when no stage reads the request's end.
 #[tokio::test]
 async fn an_asked_stream_is_kept_where_nobody_reads_its_usage() {
     let (router, sent) = router_over_a_worker_that(Writes::NoMember).await;

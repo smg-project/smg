@@ -1,6 +1,3 @@
-//! The stream waits for the hand-over answer before naming a successor. Even on write failure,
-//! the loop tries to answer only after the release attempt returns. A name cannot grant a lease.
-
 use tokio::sync::oneshot;
 
 use super::*;
@@ -21,8 +18,6 @@ fn timed() -> ElectionSettings {
     }
 }
 
-/// Allow slack for a step two periods after last seeing the take held. To skip the wait,
-/// the first matching release read must finish within one renew deadline of that sight.
 fn roomy() -> ElectionSettings {
     ElectionSettings {
         duration: PERIOD * 6,
@@ -31,9 +26,7 @@ fn roomy() -> ElectionSettings {
     }
 }
 
-/// With no lease record, this take waits one renew deadline from the later of the step time
-/// and the write's return. Run two deadlines ahead so a plain release at `at` owes no wait.
-/// The standby sees only the lease record.
+/// Run two deadlines ahead so a plain release at `at` owes no wait.
 struct Leads {
     elector: Elector,
     at: Instant,
@@ -52,15 +45,12 @@ impl Leads {
         assert!(released.expect("the release"));
     }
 
-    /// Request the half-period wait before releasing. Standbys with a binding name can skip
-    /// that wait on a matching release. A candidate without the name waits from first sight.
     fn leaves_for_a_successor(&mut self) {
         assert!(self.elector.names_a_successor(), "its take owes nothing");
         self.releases();
     }
 }
 
-/// With no wait on this term 1 release, the next take can lead immediately under term 2.
 fn left_once(lease: &MemoryLease) {
     let released = LeaseRecord {
         holder: String::new(),
@@ -167,7 +157,6 @@ fn answer_told(answer: &mut oneshot::Receiver<()>) -> bool {
     told
 }
 
-/// The wait may cover an unseen holder. Every candidate must inherit the remainder.
 #[test]
 fn a_take_that_still_waits_to_lead_tells_no_name_at_a_hand_over() {
     let lease = MemoryLease::new();
@@ -201,7 +190,6 @@ fn a_take_that_still_waits_to_lead_tells_no_name_at_a_hand_over() {
     ended(running);
 }
 
-/// The fence closes before the write can fail. A hand-over for an unheld term gets no answer.
 #[test]
 fn a_hand_over_is_answered_behind_a_release_that_failed_and_dropped_where_none_was_made() {
     let stalled = Duration::from_millis(300);
@@ -284,7 +272,6 @@ fn the_named_replica_takes_a_lease_file_at_its_first_step() {
     the_named_replica_takes_at_its_first_step(&|| Box::new(FileLease::new(&path)));
 }
 
-/// A plain release isolates a half-period error either way, early on schedule or late on restart.
 #[test]
 fn another_replica_holds_its_next_step_back_one_renew_period() {
     unheld(
@@ -317,7 +304,6 @@ fn another_replica_holds_its_next_step_back_one_renew_period() {
     );
 }
 
-/// Charging the release wait from the delayed step would cost both standbys another period.
 #[test]
 fn a_name_of_a_replica_that_is_gone_leaves_one_leader() {
     unheld(
@@ -362,7 +348,6 @@ fn a_name_of_a_replica_that_is_gone_leaves_one_leader() {
     );
 }
 
-/// A disconnected or older standby can miss the name and need an extra step.
 #[test]
 fn a_replica_that_reads_no_name_waits_out_the_wait_the_leave_states() {
     unheld(
@@ -414,7 +399,6 @@ fn a_name_that_comes_behind_another_replicas_take_follows_the_taker() {
     taker.stop();
 }
 
-/// A holder ignores both its own name and another's without logging either as a nomination.
 #[test]
 fn a_replica_that_holds_the_lease_keeps_its_steps_at_a_name() {
     let elector = Elector::alone(LEADER, brisk()).expect("the settings are in order");

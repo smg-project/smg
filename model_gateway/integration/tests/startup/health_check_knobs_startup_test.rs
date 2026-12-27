@@ -1,17 +1,9 @@
-//! The gateway refuses to start on a health-check knob set to 0 (the probe
-//! interval, the probe timeout, the failure and the success threshold): the
-//! configuration error names the field, the process exits non-zero without
-//! a panic, and its port is never bound. A zero interval used to start the
-//! gateway with a busy probe loop. The gateway runs as a process on purpose:
-//! the check belongs before the runtime and the listener exist.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::allow_attributes)]
 
 use gateway_launch::{launch, Until, EXIT_TIMEOUT};
 
 use crate::gateway_launch;
 
-/// Each knob at 0 is refused before anything listens, with the field in the
-/// error and no panic.
 #[test]
 fn a_zero_health_check_knob_refuses_to_start() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -54,8 +46,6 @@ fn a_zero_health_check_knob_refuses_to_start() {
     }
 }
 
-/// The smallest interval is a configuration like any other: the gateway
-/// serves its health route.
 #[test]
 fn a_one_second_health_check_interval_serves() {
     let dir = tempfile::tempdir().expect("a temp dir");

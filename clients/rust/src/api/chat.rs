@@ -18,7 +18,8 @@ impl Chat {
         Self { transport }
     }
 
-    /// Create a non-streaming chat completion.
+    /// Create a non-streaming chat completion; fails with `SmgError::Stream` when
+    /// `request.stream` is set.
     pub async fn create(
         &self,
         request: &ChatCompletionRequest,

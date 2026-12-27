@@ -1,5 +1,3 @@
-//! Reusing `KeptRows` must give the same targets, in order, as a fresh thread's full read.
-
 use super::{
     binding_rest::{decision_of, lent_ring, ring_pair},
     *,
@@ -9,8 +7,6 @@ use crate::{
     engine::{framework::Scorer, records::RECORDS_WRITTEN},
 };
 
-/// Since the last call on this thread, count one write per worker read (object or shared state)
-/// and per row copied at rest. Rows reused at rest add none.
 fn records_written() -> u32 {
     RECORDS_WRITTEN.with(|written| written.replace(0))
 }
@@ -37,7 +33,6 @@ pub(super) fn at_rest<T>(mut round: impl FnMut() -> T) -> T {
     panic!("the process's word of published states never stood still");
 }
 
-/// An unread count leaves rows reusable. A veto forces object reads and a fresh copy at rest.
 #[test]
 fn a_pair_at_rest_copies_its_rows_once_and_picks_as_a_first_decision() {
     let hosts = [(); 2].map(|()| host_of(ring_pair(None), 4, 4));
@@ -60,7 +55,6 @@ fn a_pair_at_rest_copies_its_rows_once_and_picks_as_a_first_decision() {
     };
     step(0, 8, "the first decision copies both lists");
     (1..8).for_each(|position| step(position, 0, "the rows stand"));
-    // What a worker object alone knows: a request in flight a side.
     for host in &hosts {
         host.prefills[1].increment_load();
         host.decodes[2].increment_load();
@@ -77,7 +71,6 @@ fn a_pair_at_rest_copies_its_rows_once_and_picks_as_a_first_decision() {
     (1..8).for_each(|position| step(position, 0, "the rows stand again"));
 }
 
-/// A stage reading in-flight counts needs every worker's count from the state of a standing list.
 #[test]
 fn a_pair_read_whole_writes_over_its_rows_and_picks_as_a_first_decision() {
     let pair = || PolicySpec::pair_presets("least_load", "least_load").expect("the pair presets");
@@ -96,7 +89,6 @@ fn a_pair_read_whole_writes_over_its_rows_and_picks_as_a_first_decision() {
     }
 }
 
-/// The later call rewrites the held prefill row and, for a counted decode, its row too.
 #[test]
 fn another_writer_of_the_threads_rows_leaves_none_standing() {
     let hosts = [(); 3].map(|()| host_of(ring_pair(None), 4, 4));
@@ -126,7 +118,6 @@ fn another_writer_of_the_threads_rows_leaves_none_standing() {
     };
     let (first, _) = step(None, false, &[8], "the first decision copies both lists");
     step(None, false, &[0], "the rows stand");
-    // The later call relies on the saved prefill answer, so `at_rest` must cover both decisions.
     let alone = prefill_alone(first.id);
     let again = at_rest(|| {
         step(None, false, &[0, 4, 8], "ahead of the decode again");
@@ -147,11 +138,9 @@ fn another_writer_of_the_threads_rows_leaves_none_standing() {
     step(None, false, &[8], "the first host's rows are copied again");
 }
 
-/// Decode flag, position, requests in flight, requests for this key, active keys.
 type Shown = (bool, u32, u32, u16, u16);
 
 thread_local! {
-    /// Each record [`ReadsTheCounts`] was shown on this thread.
     static SHOWN: RefCell<Vec<Shown>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -203,7 +192,6 @@ fn moved_onto_another_state(worker: &Arc<dyn Worker>, in_flight: usize) {
     assert_eq!(worker.load(), in_flight);
 }
 
-/// Both sides read session counts of saved states where both lists stand, and of objects on a veto.
 #[test]
 fn a_hosts_own_stage_that_alone_reads_the_session_counts_is_shown_them_on_both_sides_of_a_pair() {
     const KEY: &str = "talk-1";
@@ -240,7 +228,7 @@ fn a_hosts_own_stage_that_alone_reads_the_session_counts_is_shown_them_on_both_s
         shown.dedup();
         shown
     };
-    // Populate the saved rows before the swap so the list's old states still count zero.
+    // The list's first ask takes each worker's state, so it comes ahead of the swap.
     shown();
     moved_onto_another_state(&host.prefills[0], 2);
     moved_onto_another_state(&host.decodes[1], 3);
@@ -268,7 +256,6 @@ fn a_hosts_own_stage_that_alone_reads_the_session_counts_is_shown_them_on_both_s
         ],
         "both lists stand: the moved workers' keys are on their new states"
     );
-    // A veto a side: no vetoed worker is shown, and every object is read.
     assert!(host.prefills[1].set_overloaded(true));
     assert!(host.decodes[2].set_overloaded(true));
     assert_eq!(

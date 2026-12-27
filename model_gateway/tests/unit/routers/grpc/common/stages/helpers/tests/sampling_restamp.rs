@@ -1,6 +1,3 @@
-//! A retry re-applies the sampling defaults from the request's baseline, not from the previous
-//! worker. Flash sampling also passes through request extraction and worker defaults.
-
 use std::sync::Arc;
 
 use axum::{
@@ -51,10 +48,6 @@ fn sglang_params(plan: &ExecutionPlan) -> &sglang_proto::SamplingParams {
     }
 }
 
-/// Attempt N's effective sampling params must be exactly (request values)
-/// + (worker N's defaults). A retry worker that omits a field the first
-/// worker defaulted must fall back to the build-time baseline, never to
-/// the first worker's value.
 #[test]
 fn retry_reapplies_defaults_from_the_baseline_not_the_previous_worker() {
     let mask = SamplingDefaultsMask::from_request_type(&RequestType::Chat(Arc::new(
@@ -82,8 +75,6 @@ fn retry_reapplies_defaults_from_the_baseline_not_the_previous_worker() {
         assert_eq!(params.top_k, 7);
     }
 
-    // Worker B omits temperature: it must return to the baseline (1.0),
-    // not keep worker A's 0.5.
     let worker_b = worker_with_defaults("grpc://worker-b:30000", Some(r#"{"top_k":9}"#));
     restamp_plan_for_attempt(&mut plan, &stamp, &worker_b).unwrap();
     {
@@ -92,8 +83,6 @@ fn retry_reapplies_defaults_from_the_baseline_not_the_previous_worker() {
         assert_eq!(params.top_k, 9, "worker B's default applied");
     }
 
-    // Worker C has no defaults label at all: everything returns to the
-    // baseline.
     let worker_c = worker_with_defaults("grpc://worker-c:30000", None);
     restamp_plan_for_attempt(&mut plan, &stamp, &worker_c).unwrap();
     {
@@ -103,9 +92,6 @@ fn retry_reapplies_defaults_from_the_baseline_not_the_previous_worker() {
     }
 }
 
-/// A baseline captures the masked fields alone: the stop strings, the logit
-/// bias and the constraint text stay with the request, on every backend
-/// whose request takes worker defaults.
 #[test]
 fn a_baseline_captures_the_masked_fields_alone() {
     let stop = || vec!["</answer>".to_string()];
@@ -206,7 +192,6 @@ fn a_baseline_captures_the_masked_fields_alone() {
     assert_eq!(baseline, masked);
 }
 
-/// Read a POST body through the production Chat Completions extractor.
 async fn chat_request(body: &Value) -> Result<ChatCompletionRequest, (StatusCode, Value)> {
     let request = Request::post("/v1/chat/completions")
         .header("content-type", "application/json")
@@ -222,7 +207,6 @@ async fn chat_request(body: &Value) -> Result<ChatCompletionRequest, (StatusCode
     }
 }
 
-/// Flash's normalized sampling values reach both engines through worker defaults.
 #[tokio::test]
 async fn glm_flash_sampling_reaches_vllm_and_sglang() {
     let worker = worker_with_defaults(
@@ -284,7 +268,6 @@ async fn glm_flash_sampling_reaches_vllm_and_sglang() {
     }
 }
 
-/// The mask of a chat request that set no sampling field: every default applies.
 fn chat_mask() -> SamplingDefaultsMask {
     SamplingDefaultsMask::from_request_type(&RequestType::Chat(Arc::new(
         ChatCompletionRequest::default(),
@@ -292,8 +275,6 @@ fn chat_mask() -> SamplingDefaultsMask {
     .expect("chat requests always carry a mask")
 }
 
-/// A disaggregated pair whose sides carry the given default-sampling labels
-/// (`None` leaves a side unlabelled).
 fn labelled_pair(prefill_json: Option<&str>, decode_json: Option<&str>) -> WorkerSelection {
     fn side(url: &str, worker_type: WorkerType, json: Option<&str>) -> Arc<dyn Worker> {
         let mut builder = BasicWorkerBuilder::new(url).worker_type(worker_type);
@@ -317,8 +298,6 @@ fn sglang_params_of(request: &ProtoGenerateRequest) -> &sglang_proto::SamplingPa
     }
 }
 
-/// A disaggregated request samples under the decode worker's defaults: that
-/// side produces the visible tokens, so its label is the one read.
 #[test]
 fn a_disaggregated_request_takes_the_decode_workers_defaults() {
     let pair = labelled_pair(
@@ -332,8 +311,6 @@ fn a_disaggregated_request_takes_the_decode_workers_defaults() {
     assert_eq!(params.top_k, 11, "the decode worker's default");
 }
 
-/// The prefill worker's label is not read: a pair whose decode side carries
-/// none leaves the request as it was built.
 #[test]
 fn a_prefill_workers_label_alone_defaults_nothing() {
     let pair = labelled_pair(Some(r#"{"temperature":0.2,"top_k":5}"#), None);

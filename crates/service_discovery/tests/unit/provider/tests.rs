@@ -1,6 +1,5 @@
 use super::*;
 
-/// Each provider's kind stamps its own name on a worker and on a series.
 #[test]
 fn each_kind_has_its_own_labels() {
     let kinds = [
@@ -44,15 +43,12 @@ fn worker_at(url: &str) -> DiscoveredWorker {
 fn fingerprint_is_deterministic_and_spelling_insensitive() {
     let a = worker_at("10.0.0.1:8080");
     assert_eq!(a.fingerprint(), a.clone().fingerprint());
-    // Two spellings that parse to one endpoint register identically.
     assert_eq!(
         worker_at("[::1]:8080").fingerprint(),
         worker_at("[0:0:0:0:0:0:0:1]:8080").fingerprint()
     );
 }
 
-/// Every configuration field moves the fingerprint, so a change to any of
-/// them is a change the source made to this worker.
 #[test]
 fn every_configuration_field_moves_the_fingerprint() {
     let base = worker_at("10.0.0.1:8080");
@@ -89,19 +85,14 @@ fn every_configuration_field_moves_the_fingerprint() {
             pairing_protocol: Some("p".to_string()),
             ..base.clone()
         },
-        // A change of the value, not only its arrival: a Pod relabelled
-        // in the middle of a rollout updates its worker in place.
         DiscoveredWorker {
             pairing_protocol: Some("q".to_string()),
             ..base.clone()
         },
-        // Stated and empty is not the same answer as not stated.
         DiscoveredWorker {
             pairing_protocol: Some(String::new()),
             ..base.clone()
         },
-        // Out-of-band transport digest tag moves the fingerprint so TLS CA or
-        // client-cert rotation triggers an in-place upsert.
         DiscoveredWorker {
             transport_tag: Some("0123456789abcdef0123456789abcdef".to_string()),
             ..base.clone()
@@ -115,7 +106,6 @@ fn every_configuration_field_moves_the_fingerprint() {
             transport_tag: Some("p".to_string()),
             ..base.clone()
         },
-        // Stated and empty transport_tag differs from absent.
         DiscoveredWorker {
             transport_tag: Some(String::new()),
             ..base.clone()
@@ -129,10 +119,7 @@ fn every_configuration_field_moves_the_fingerprint() {
     }
 }
 
-/// A worker that states no pairing protocol keeps the fingerprint it had
-/// before the field was read: these two are the fingerprints of the same
-/// two records on the commit before it. Reading the field therefore
-/// re-registers no worker that does not use it.
+/// Both are the fingerprints these records had before the field was read: never update them.
 #[test]
 fn a_worker_with_no_pairing_protocol_keeps_its_earlier_fingerprint() {
     assert_eq!(
@@ -154,10 +141,6 @@ fn a_worker_with_no_pairing_protocol_keeps_its_earlier_fingerprint() {
     );
 }
 
-/// Identity and compatibility labels are set aside in the hash. Otherwise a
-/// new instance at the same address and an edit to the configuration would
-/// be indistinguishable, and a provider's bookkeeping labels could force
-/// replacements.
 #[test]
 fn identity_and_compat_labels_do_not_move_the_fingerprint() {
     let base = worker_at("10.0.0.1:8080");
@@ -169,11 +152,8 @@ fn identity_and_compat_labels_do_not_move_the_fingerprint() {
     assert_eq!(base.fingerprint(), renamed.fingerprint());
 }
 
-/// The length prefix is what keeps a value from forging a field boundary.
-/// The presence byte alone separates `"ab"|"c"` from `"a"|"bc"`, but not a
-/// value that contains the presence byte itself: without lengths, both of
-/// these encode as `\x01 a \x01 b \x01 c`. Provider input is operator-written
-/// text, so a control byte in it is not hypothetical.
+/// The length prefix keeps a value from forging a field boundary: without lengths, `"a\x01b"|"c"`
+/// and `"a"|"b\x01c"` both encode as `\x01 a \x01 b \x01 c`.
 #[test]
 fn a_value_cannot_forge_a_field_boundary() {
     let left = DiscoveredWorker {
@@ -188,8 +168,6 @@ fn a_value_cannot_forge_a_field_boundary() {
     };
     assert_ne!(left.fingerprint(), right.fingerprint());
 
-    // Absent and empty are different answers, which the presence byte
-    // (not the length) guarantees.
     let absent = worker_at("10.0.0.1:8080");
     let empty = DiscoveredWorker {
         kv_role: Some(String::new()),

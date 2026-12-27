@@ -1,18 +1,5 @@
-//! JSON calls alone in the turn: the whole output is one call object, `{"name": …, "parameters":
-//! {…}}` (`arguments` reads the same), or several with `;` or whitespace between them, or a list
-//! of them, or content; Llama 3.1's format, whose template renders a call as the bare object and
-//! whose models write the call behind the template's call token, `<|python_tag|>{"name": …,
-//! "parameters": {…}}`, and their parallel calls as `<|python_tag|>{…}; {…}`; Llama 3.2 Instruct
-//! writes its parallel calls as consecutive objects with a blank line between them, `{…}\n\n{…}`,
-//! and the engines' own readers of the family read every object of either sequence. The marker
-//! is read at the output's start and dropped, so an output with it and one without read the
-//! same. The format the gateway's older `json` parser reads for a model that names it, and its
-//! older `llama` parser's (Llama 3.2 writes the same). The recorded groups that write it (Nemotron
-//! Ultra CPT, UltraLong, Safety Guard, the 70B Reward Principle, Llama 3.2 1B/3B Instruct and
-//! 11B/90B Vision Instruct) record the template's bare object; the marker and the `;` form stand
-//! on the unit tests, which hold a model's output verbatim.
-//!
-//! Notes on this table, and on what it leaves open: `docs/tables.md`.
+//! JSON calls alone in the turn (Llama 3.1's format); a leading `<|python_tag|>` is read at the
+//! output's start only and dropped.
 use openai_protocol::common::Tool;
 use serde_json::{json, Map, Value};
 
@@ -22,7 +9,6 @@ use crate::format::{CallSyntax, Emits, Format};
 /// call's object; the `json` table drops it where the output opens with it.
 pub const PYTHON_TAG: &str = "<|python_tag|>";
 
-/// The JSON table.
 pub fn json() -> Format {
     Format::new("json")
         .state("calls", Emits::Arguments)
@@ -127,9 +113,6 @@ mod tests {
         out.into_owned().drain()
     }
 
-    /// Prose between two objects of a list: the chat message's content and the stream's deltas
-    /// are the model's words with the spaces between them, whole, at every cut and one
-    /// character at a time alike; both objects are calls.
     #[test]
     fn text_between_the_lists_objects_reaches_the_client_as_the_model_wrote_it() {
         let output = concat!(
@@ -208,8 +191,6 @@ mod tests {
         }
     }
 
-    /// Whole, and one byte at a time: the same calls, the same bytes accounted for, the same
-    /// dropped and malformed text by reason, and the same finish.
     fn whole_and_per_byte(output: &str) -> Vec<Event<'static>> {
         let whole = run(&[output]);
         assert_eq!(bytes(&whole), output);
@@ -227,7 +208,6 @@ mod tests {
         whole
     }
 
-    /// The dropped text by reason, each reason's text joined.
     fn dropped(events: &[Event]) -> Vec<(DropReason, String)> {
         let mut joined: Vec<(DropReason, String)> = Vec::new();
         for event in events {
@@ -241,7 +221,6 @@ mod tests {
         joined
     }
 
-    /// The malformed text by reason, each reason's text joined.
     fn malformed(events: &[Event]) -> Vec<(MalformedReason, String)> {
         let mut joined: Vec<(MalformedReason, String)> = Vec::new();
         for event in events {
@@ -255,14 +234,11 @@ mod tests {
         joined
     }
 
-    /// One Llama 3.1 call as the model writes it, verbatim from a served checkpoint's output.
     const ONE_CALL: &str = concat!(
         "<|python_tag|>{\"name\": \"get_stock_info\", \"parameters\": {\"company_name\": ",
         "\"Apple Inc.\", \"detail_level\": \"detailed\", \"market\": \"NASDAQ\"}}"
     );
 
-    /// Four parallel calls as the model writes them, verbatim: one marker, `; ` between the
-    /// objects.
     const PARALLEL_CALLS: &str = concat!(
         "<|python_tag|>{\"name\": \"calculate_average\", \"parameters\": {\"numbers\": \"[23, 45, 67, 89]\"}}; ",
         "{\"name\": \"calculate_average\", \"parameters\": {\"numbers\": \"[12, 34, 56, 78]\"}}; ",
@@ -270,7 +246,6 @@ mod tests {
         "{\"name\": \"calculate_average\", \"parameters\": {\"numbers\": \"[87, 65, 43, 21]\"}}"
     );
 
-    /// Two calls of different tools, verbatim.
     const TWO_TOOLS: &str = concat!(
         "<|python_tag|>{\"name\": \"scientist_info_get_birthdate\", \"parameters\": {\"name\": \"Nikola Tesla\"}}; ",
         "{\"name\": \"scientist_info_get_famous_discovery\", \"parameters\": {\"name\": \"Nikola Tesla\", ",
@@ -279,7 +254,6 @@ mod tests {
 
     #[test]
     fn the_call_token_and_the_semicolons_between_calls_are_the_templates_wrapping() {
-        // The one call: the marker dropped, the arguments as written, nothing in content.
         let events = whole_and_per_byte(ONE_CALL);
         assert_eq!(
             calls(&events),
@@ -303,8 +277,6 @@ mod tests {
                 ..
             })
         ));
-        // The parallel calls: one call per object, numbered in order, each with its own
-        // arguments; the `; ` between them dropped with the marker.
         let events = whole_and_per_byte(PARALLEL_CALLS);
         let numbers = [
             "[23, 45, 67, 89]",
@@ -340,7 +312,6 @@ mod tests {
                 ..
             })
         ));
-        // Two tools, and the same two with the marker left out, or the `;` spaced otherwise.
         let expected = [
             (
                 "scientist_info_get_birthdate".to_string(),
@@ -363,7 +334,6 @@ mod tests {
         );
         let tight = bare.replacen("; ", ";", 1);
         assert_eq!(calls(&whole_and_per_byte(&tight)), expected);
-        // Whitespace around the marker is wrapping too, and a list after it is the list.
         let events = whole_and_per_byte(&format!("\n{PYTHON_TAG}\n{bare}"));
         assert_eq!(calls(&events), expected);
         assert_eq!(
@@ -397,8 +367,6 @@ mod tests {
                 "{tail:?}"
             );
             assert!(dropped(&events).is_empty(), "{tail:?}");
-            // Whole, the text after the arguments is one run and one event, with no event of no
-            // bytes after it.
             assert_eq!(
                 events
                     .iter()
@@ -410,9 +378,6 @@ mod tests {
         }
     }
 
-    /// Two parallel calls of different tools as a served Llama 3.2 Instruct checkpoint writes
-    /// them, verbatim: consecutive objects, each on its own lines, a blank line between them,
-    /// no call token, no `;` and no list.
     const OBJECTS_ON_BLANK_LINES: &str = concat!(
         "{\n",
         "    \"name\": \"triangle_properties_get\",\n",
@@ -436,7 +401,6 @@ mod tests {
         "}",
     );
 
-    /// Four, verbatim from the same checkpoint, with one newline between the objects.
     const OBJECTS_ON_NEWLINES: &str = concat!(
         "{\n",
         "    \"name\": \"get_scientist_for_discovery\",\n",
@@ -474,9 +438,6 @@ mod tests {
 
     #[test]
     fn consecutive_objects_on_blank_lines_or_newlines_are_the_familys_parallel_calls() {
-        // Every object of the sequence is a call, in order, with its own arguments as written;
-        // nothing is content, the whitespace between the objects is the template's wrapping, and
-        // the finish counts them: the engines' own readers of the family read every object.
         let events = whole_and_per_byte(OBJECTS_ON_BLANK_LINES);
         assert_eq!(
             calls(&events),
@@ -539,7 +500,6 @@ mod tests {
                 ..
             })
         ));
-        // At every two-way cut as well, the sequence cut between and inside the objects.
         for output in [OBJECTS_ON_BLANK_LINES, OBJECTS_ON_NEWLINES] {
             let whole = run(&[output]);
             for cut in 1..output.len() {
@@ -554,8 +514,6 @@ mod tests {
 
     #[test]
     fn the_call_token_before_prose_is_dropped_and_inside_prose_or_cut_short_it_is_text() {
-        // The model declines after writing its call token: the token is the template's, the
-        // sentence is the answer.
         let events = whole_and_per_byte("<|python_tag|>I cannot help with that.");
         assert!(calls(&events).is_empty());
         assert_eq!(content(&events), "I cannot help with that.");
@@ -571,21 +529,17 @@ mod tests {
                 ..
             })
         ));
-        // The token after prose, or an object after it then, is the model's text, whole: the
-        // marker is read at the output's start only, as the engine's own reader reads it.
         let output = format!("Sure, here it is: {ONE_CALL}");
         let events = whole_and_per_byte(&output);
         assert!(calls(&events).is_empty());
         assert_eq!(content(&events), output);
         assert!(dropped(&events).is_empty());
-        // Cut inside the token, or not the token after all: text.
         for output in ["<|pyth", "<|pyxx", "<|python_tag|", "<", "<b>bold</b>"] {
             let events = whole_and_per_byte(output);
             assert!(calls(&events).is_empty(), "{output:?}");
             assert_eq!(content(&events), output, "{output:?}");
             assert!(dropped(&events).is_empty(), "{output:?}");
         }
-        // A second token after the first is text too.
         let events = whole_and_per_byte("<|python_tag|><|python_tag|>{\"name\": \"f\"}");
         assert!(calls(&events).is_empty());
         assert_eq!(content(&events), "<|python_tag|>{\"name\": \"f\"}");
@@ -597,9 +551,6 @@ mod tests {
 
     #[test]
     fn without_its_calls_the_table_shows_the_output_as_written() {
-        // A request without tools reads with the table without its calls: the output is the
-        // text it was, the call token included, as the legacy parsers leave it when they run no
-        // tool parser.
         let events = run_with(json().without_calls(), &[PARALLEL_CALLS]);
         assert!(calls(&events).is_empty());
         assert_eq!(content(&events), PARALLEL_CALLS);
@@ -616,8 +567,6 @@ mod tests {
         assert!(xlam().starts_in_calls());
         assert!(!qwen3(CallSyntax::Json).starts_in_calls());
         assert!(!plain().starts_in_calls());
-        // Inkling starts in an arguments state, but a row enters it and its call has a marker
-        // after the name; Llama Nemotron writes xLAM's list between markers.
         assert!(!inkling().starts_in_calls());
         assert!(!llama_nemotron().starts_in_calls());
     }

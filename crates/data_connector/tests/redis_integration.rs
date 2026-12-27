@@ -1,11 +1,6 @@
-//! Integration tests for the Redis backend against a live Redis server.
-//!
-//! Opt-in (`#[ignore]`) like the Postgres ones, since they need a real server.
-//! To run locally:
-//!
-//!   docker run -d -p 6379:6379 redis:7
-//!   DATA_CONNECTOR_TEST_REDIS_URL=redis://127.0.0.1:6379/0 \
-//!       cargo test -p data-connector --test redis_integration -- --ignored
+//! Opt-in (`#[ignore]`) like the Postgres ones, since they need a real server. Run:
+//! `DATA_CONNECTOR_TEST_REDIS_URL=redis://127.0.0.1:6379/0 cargo test -p data-connector --test
+//! redis_integration -- --ignored`.
 
 use std::{
     sync::Arc,
@@ -51,8 +46,6 @@ async fn redis_bundle(url: &str) -> Result<StorageBundle, String> {
     .await
 }
 
-/// A response with two output items whose ids are unique to this run (the
-/// server keeps the keys of earlier runs).
 fn response_with_output_items() -> (StoredResponse, String, String) {
     let mut stored = StoredResponse::new(None);
     let msg_id = format!("msg_{}", stored.id.0);
@@ -96,7 +89,6 @@ async fn find_response_by_output_item_follows_the_keys_written_at_store_time() {
         .expect("lookup of an unknown id");
     assert!(unknown.is_none());
 
-    // The keys go with the response.
     resp.delete_response(&response_id)
         .await
         .expect("delete response");
@@ -140,11 +132,6 @@ async fn deleting_the_responses_of_an_identifier_drops_their_output_item_keys() 
     assert!(gone.is_none());
 }
 
-/// A conversation longer than a listing's limit: under `Desc` the listing is
-/// the newest items, newest first (the window a request replays, put back in
-/// stored order by its loader); under `Asc` the oldest, oldest first (the
-/// public listing's default page). The same limit, the two ends of the
-/// conversation.
 #[tokio::test]
 #[ignore = "requires a live Redis server; set DATA_CONNECTOR_TEST_REDIS_URL and run with -- --ignored"]
 async fn a_conversation_longer_than_the_listing_lists_its_newest_items_under_desc_and_its_oldest_under_asc(
@@ -166,8 +153,6 @@ async fn a_conversation_longer_than_the_listing_lists_its_newest_items_under_des
         .expect("create conversation");
     let items = bundle.conversation_item_storage;
 
-    // 150 items, their ids unique to this run (the server keeps the keys of earlier runs), linked
-    // in order and each stamped later than the one before, as the conversations API does.
     let nonce = &conversation.id.0;
     let mut stamps = AddedAtSequence::new();
     let mut ids = Vec::new();
@@ -216,13 +201,6 @@ async fn a_conversation_longer_than_the_listing_lists_its_newest_items_under_des
     assert_eq!(list(SortOrder::Asc).await, ids[..101].to_vec());
 }
 
-/// A cursor late among links that share a score: 40 items linked with one stamp, which
-/// the server orders by their ids, two items linked before them and two behind. A page
-/// of one or two items behind the last of the 40 asks the index for fewer links than
-/// the 40, from the first of them, and reaches no link behind the cursor: the store
-/// reads on from the last link it read and counts the links of that score once. The
-/// page lists the items behind the cursor in both orders, and the page that reaches the
-/// last item says the list ended.
 #[tokio::test]
 #[ignore = "requires a live Redis server; set DATA_CONNECTOR_TEST_REDIS_URL and run with -- --ignored"]
 async fn a_page_behind_a_cursor_late_among_items_of_one_stamp_lists_the_items_behind_it() {
@@ -243,8 +221,6 @@ async fn a_page_behind_a_cursor_late_among_items_of_one_stamp_lists_the_items_be
         .expect("create conversation");
     let items = bundle.conversation_item_storage;
 
-    // Two items, 40 that share one stamp, two more; their ids unique to this run (the
-    // server keeps the keys of earlier runs) and, among the 40, in the order of the list.
     let nonce = &conversation.id.0;
     let mut stamps = AddedAtSequence::new();
     let mut links = vec![
@@ -295,7 +271,6 @@ async fn a_page_behind_a_cursor_late_among_items_of_one_stamp_lists_the_items_be
         }
     };
 
-    // Oldest first the last of the 40 is the cursor, newest first the first of them.
     let (first_of_40, last_of_40) = (&ids[2], &ids[41]);
     assert_eq!(
         page(SortOrder::Asc, last_of_40, 1).await,
@@ -335,8 +310,6 @@ async fn a_walk_by_pages_through_items_of_one_stamp_lists_every_item_once() {
         .expect("create conversation");
     let items = bundle.conversation_item_storage;
 
-    // Two items, 40 that share one stamp, two more, as in the case above: their ids
-    // unique to this run and, among the 40, in the order of the list.
     let nonce = &conversation.id.0;
     let mut stamps = AddedAtSequence::new();
     let mut links = vec![
@@ -369,9 +342,6 @@ async fn a_walk_by_pages_through_items_of_one_stamp_lists_every_item_once() {
         ids.push(id);
     }
 
-    // A caller of the items route asks the page behind the last item of the page before
-    // it as long as a page is full and the list did not end. Three walks an order, begun
-    // behind none, one and two items, so that a cursor falls on every one of the 40.
     for order in [SortOrder::Asc, SortOrder::Desc] {
         let mut in_order = ids.clone();
         if order == SortOrder::Desc {
@@ -423,8 +393,6 @@ async fn deleting_a_conversation_answers_once_whether_it_existed() {
         .await
         .expect("create conversation");
 
-    // The delete pipeline removes the conversation key and its item index
-    // (two counts); the store answers whether the conversation existed.
     let deleted = conversations
         .delete_conversation(&created.id)
         .await
@@ -442,10 +410,6 @@ async fn deleting_a_conversation_answers_once_whether_it_existed() {
         .is_none());
 }
 
-/// A store that accepts the connection and then stops answering (a frozen or
-/// partitioned server, a stalled proxy) fails the call at the configured
-/// bound, with an error that names the backend, the call and the bound; once
-/// the store answers again, the same pool serves the next call.
 #[tokio::test]
 #[ignore = "requires a live Redis server; set DATA_CONNECTOR_TEST_REDIS_URL and run with -- --ignored"]
 async fn a_store_that_stops_answering_fails_the_call_at_its_bound() {
@@ -453,7 +417,6 @@ async fn a_store_that_stops_answering_fails_the_call_at_its_bound() {
         return;
     };
     let (relay, relayed_url) = Relay::in_front_of(&url, 6379).expect("start the relay");
-    // The bound as an operator configures it; one second here.
     let redis_cfg: RedisConfig = serde_json::from_value(json!({
         "url": relayed_url,
         "pool_max": 4,
@@ -495,7 +458,6 @@ async fn a_store_that_stops_answering_fails_the_call_at_its_bound() {
         "{message}"
     );
 
-    // The store answers again: the pool serves the next call.
     let read_back = tokio::time::timeout(Duration::from_secs(10), resp.get_response(&id))
         .await
         .expect("the read after the release must return")
@@ -503,9 +465,6 @@ async fn a_store_that_stops_answering_fails_the_call_at_its_bound() {
     assert_eq!(read_back.map(|r| r.id), Some(id));
 }
 
-/// A store a few hundred milliseconds away still answers: the configured
-/// call bound, not the client library's own defaults, decides how slow is
-/// too slow.
 #[tokio::test]
 #[ignore = "requires a live Redis server; set DATA_CONNECTOR_TEST_REDIS_URL and run with -- --ignored"]
 async fn a_store_a_few_hundred_milliseconds_away_still_answers() {
@@ -515,7 +474,6 @@ async fn a_store_a_few_hundred_milliseconds_away_still_answers() {
     let (relay, relayed_url) = Relay::in_front_of(&url, 6379).expect("start the relay");
     // 400 ms on each direction: about 0.8 s per round trip, connecting included.
     relay.delay(Duration::from_millis(400));
-    // The default bound.
     let redis_cfg: RedisConfig = serde_json::from_value(json!({
         "url": relayed_url,
         "pool_max": 4,
@@ -552,13 +510,6 @@ async fn a_store_a_few_hundred_milliseconds_away_still_answers() {
     );
 }
 
-/// Under a schema that skips the object column there is no status to check:
-/// the conditional store writes while the record exists and answers
-/// `Missing` only for a record that is gone, as the SQL stores' plain update
-/// does for the same schema (it answered `Missing` for every record before
-/// and wrote nothing). Under the default schema a hash that lost its object
-/// field counts as open the same way, as a NULL object column does in the
-/// SQL stores.
 #[tokio::test]
 #[ignore = "requires a live Redis server; set DATA_CONNECTOR_TEST_REDIS_URL and run with -- --ignored"]
 async fn a_conditional_store_without_an_object_column_writes_while_the_record_exists() {
@@ -615,8 +566,6 @@ async fn a_conditional_store_without_an_object_column_writes_while_the_record_ex
         .expect("the record");
     assert_eq!(read.model.as_deref(), Some("m2"), "the write landed");
     assert!(read.raw_response.is_null(), "no object column");
-    // Nothing closes a record without a status: a further write lands too,
-    // and a transition has nothing to move.
     assert!(matches!(
         resp.store_response_if_open(queued.clone())
             .await
@@ -642,7 +591,6 @@ async fn a_conditional_store_without_an_object_column_writes_while_the_record_ex
     );
     resp.delete_response(&id).await.expect("delete response");
 
-    // The default schema: a hash that lost its object field is open, not missing.
     let resp = redis_bundle(&url)
         .await
         .expect("failed to initialize Redis storage")
@@ -685,13 +633,6 @@ async fn a_conditional_store_without_an_object_column_writes_while_the_record_ex
     resp.delete_response(&id).await.expect("delete response");
 }
 
-/// A background record on its way through the store, reached through a
-/// relay: stored as `queued`, moved to `in_progress` once (which leaves the
-/// conditional script in the server's cache, so the next conditional write
-/// is one `EVALSHA` whose answer the relay can drop), its retention
-/// shortened to 600 s so a refresh shows. With it the result that closes it
-/// (two output items) and a connection of the test's own to the server for
-/// what the storage does not expose.
 struct OpenRecord {
     relay: Relay,
     storage: Arc<dyn ResponseStorage>,
@@ -756,7 +697,6 @@ impl OpenRecord {
         }
     }
 
-    /// The seconds left on `key` (`-2`: no such key).
     async fn ttl(&mut self, key: &str) -> i64 {
         redis::cmd("TTL")
             .arg(key)
@@ -765,7 +705,6 @@ impl OpenRecord {
             .expect("TTL")
     }
 
-    /// The response the output-item key of `item_id` finds.
     async fn found_by(&self, item_id: &str) -> Option<ResponseId> {
         self.storage
             .find_response_by_output_item(item_id)
@@ -774,8 +713,6 @@ impl OpenRecord {
             .map(|response| response.id)
     }
 
-    /// The record holds the object in `status`, each of its output items
-    /// finds it, the keys carry the retention and the hash has it afresh.
     async fn assert_holds(&mut self, status: &str) {
         let current = self
             .storage
@@ -804,14 +741,6 @@ impl OpenRecord {
     }
 }
 
-/// The connection drops once the conditional store's script has run and
-/// before its answer arrives: the call fails, the record holds the result,
-/// and the retry finds it closed. The output-item keys that find the
-/// response and the refreshed retention are there all the same: the script
-/// writes them with the record. Before, a pipeline after the script wrote
-/// them, the drop lost it, and the retry (refused: the record is closed)
-/// never redid it, so an item reference to the response's output found
-/// nothing for good.
 #[tokio::test]
 #[ignore = "requires a live Redis server; set DATA_CONNECTOR_TEST_REDIS_URL and run with -- --ignored"]
 async fn a_conditional_store_whose_answer_is_lost_has_written_its_output_item_keys() {
@@ -831,8 +760,6 @@ async fn a_conditional_store_whose_answer_is_lost_has_written_its_output_item_ke
     );
     record.assert_holds("completed").await;
 
-    // The retry finds the record closed with this very result and writes
-    // nothing more; the keys stay.
     let ConditionalStore::Closed(current) = record
         .storage
         .store_response_if_open(record.result.clone())
@@ -852,10 +779,6 @@ async fn a_conditional_store_whose_answer_is_lost_has_written_its_output_item_ke
     assert!(record.found_by(&record.msg_id).await.is_none());
 }
 
-/// The same drop on a status transition that carries output items (a cancel
-/// with the output so far): the moved object's items find the response and
-/// the retention is refreshed, whatever became of the connection after the
-/// script.
 #[tokio::test]
 #[ignore = "requires a live Redis server; set DATA_CONNECTOR_TEST_REDIS_URL and run with -- --ignored"]
 async fn a_conditional_object_update_whose_answer_is_lost_has_written_its_output_item_keys() {
@@ -896,8 +819,6 @@ async fn a_conditional_object_update_whose_answer_is_lost_has_written_its_output
     assert!(record.found_by(&record.msg_id).await.is_none());
 }
 
-/// The milliseconds left on `key` (`-1`: no expiry, `-2`: no such key),
-/// read through the test's own connection.
 #[expect(
     clippy::expect_used,
     reason = "a helper of the tests below: a failure in one fails the test"
@@ -910,8 +831,6 @@ async fn pttl(server: &mut MultiplexedConnection, key: &str) -> i64 {
         .expect("PTTL")
 }
 
-/// The milliseconds left on `record` and on `index`, read in one round trip
-/// so the two are compared at one instant.
 #[expect(
     clippy::expect_used,
     reason = "a helper of the tests below: a failure in one fails the test"
@@ -927,14 +846,6 @@ async fn pttl_pair(server: &mut MultiplexedConnection, record: &str, index: &str
         .expect("PTTL")
 }
 
-/// With a retention every conversation hash and item hash expires, and the
-/// sorted set listing a conversation's items did not: it stayed, one member
-/// per item ever linked, after everything it pointed at was gone, so a
-/// conversation never deleted left its index behind for good. The index
-/// carries the retention from its newest link (the one write of the link
-/// and its expiry), so it goes by itself and no earlier than the newest
-/// item it lists; a listing skips the entry of an item the retention took,
-/// as the memory store lists only the items it holds.
 #[tokio::test]
 #[ignore = "requires a live Redis server; set DATA_CONNECTOR_TEST_REDIS_URL and run with -- --ignored"]
 async fn the_item_index_of_a_conversation_expires_with_its_items() {
@@ -956,8 +867,6 @@ async fn the_item_index_of_a_conversation_expires_with_its_items() {
         .expect("create conversation");
     let items = bundle.conversation_item_storage;
 
-    // Four items, their ids unique to this run (the server keeps the keys of
-    // earlier runs): three linked as a batch, the fourth on its own later.
     let nonce = &conversation.id.0;
     let ids: Vec<ConversationItemId> = ["a", "b", "c", "d"]
         .iter()
@@ -987,9 +896,8 @@ async fn the_item_index_of_a_conversation_expires_with_its_items() {
         .await
         .expect("link items");
 
-    // The index expires as the newest item it lists does: its expiry was
-    // written after the item's with the same retention, so it goes no earlier
-    // (the two reads are one round trip, a millisecond apart at most).
+    // The index's expiry was written after the item's with the same retention, so it goes no
+    // earlier; the two reads are one round trip, a millisecond apart at most.
     let index_key = format!("conversation:{}:items", conversation.id.0);
     let (item_left, index_left) =
         pttl_pair(&mut server, &format!("item:{}", ids[2].0), &index_key).await;
@@ -1006,7 +914,6 @@ async fn the_item_index_of_a_conversation_expires_with_its_items() {
         "the index ({index_left} ms left) goes with its newest item ({item_left} ms left), not before"
     );
 
-    // A later link refreshes it: the index lives as long as its newest link.
     tokio::time::sleep(Duration::from_millis(1_100)).await;
     items
         .link_item(&conversation.id, &ids[3], stamps.next_added_at())
@@ -1018,9 +925,6 @@ async fn the_item_index_of_a_conversation_expires_with_its_items() {
         "a link refreshes the index's retention ({refreshed} ms left of {RETENTION_MS})"
     );
 
-    // The retention takes the first item (brought forward here through the
-    // test's own connection): the listing skips its entry, as the memory
-    // store lists only the items it holds, and the item is gone.
     let _: () = redis::cmd("PEXPIRE")
         .arg(format!("item:{}", ids[0].0))
         .arg(1)
@@ -1051,14 +955,6 @@ async fn the_item_index_of_a_conversation_expires_with_its_items() {
         .expect("delete conversation");
 }
 
-/// The sorted set listing a safety identifier's responses had no expiry
-/// either: an identifier never listed again kept one member per response it
-/// ever made, after the records themselves were gone. The index carries the
-/// retention from its newest entry, written with the record's own writes and
-/// refreshed by the conditional writes that refresh the record's (a status
-/// transition's object update, the store of the result); the listing still
-/// drops the entry of a record the retention took, as the memory store lists
-/// only the records it holds.
 #[tokio::test]
 #[ignore = "requires a live Redis server; set DATA_CONNECTOR_TEST_REDIS_URL and run with -- --ignored"]
 async fn the_identifier_index_expires_with_the_responses_it_indexes() {
@@ -1075,9 +971,6 @@ async fn the_identifier_index_expires_with_the_responses_it_indexes() {
         .await
         .expect("connect");
 
-    // Two responses under one safety identifier (unique to this run): the
-    // first stored whole, the second queued and then stored through the
-    // conditional write, a background response's way.
     let mut first = StoredResponse::new(None);
     let identifier = format!("sid_{}", first.id.0);
     first.safety_identifier = Some(identifier.clone());
@@ -1111,9 +1004,6 @@ async fn the_identifier_index_expires_with_the_responses_it_indexes() {
         "the index ({index_left} ms left) goes with its newest record ({record_left} ms left), not before"
     );
 
-    // A status transition's object update refreshes the index's expiry as
-    // its script refreshes the record's, so a record that ends in a failure
-    // or a cancel is listed under its identifier for as long as it exists.
     tokio::time::sleep(Duration::from_millis(1_100)).await;
     assert!(matches!(
         resp.update_response_object_if_open(
@@ -1130,7 +1020,6 @@ async fn the_identifier_index_expires_with_the_responses_it_indexes() {
         "a status transition refreshes the index's retention ({refreshed} ms left of {RETENTION_MS})"
     );
 
-    // So does the conditional store of the result.
     tokio::time::sleep(Duration::from_millis(1_100)).await;
     second.raw_response = json!({"id": second.id.0, "status": "completed", "output": []});
     assert!(matches!(
@@ -1145,9 +1034,6 @@ async fn the_identifier_index_expires_with_the_responses_it_indexes() {
         "a conditional store refreshes the index's retention ({refreshed} ms left of {RETENTION_MS})"
     );
 
-    // The retention takes the first record (brought forward through the
-    // test's own connection): the listing answers the second alone and drops
-    // the first's entry from the index.
     let _: () = redis::cmd("PEXPIRE")
         .arg(format!("response:{}", first_id.0))
         .arg(1)
@@ -1180,4 +1066,138 @@ async fn the_identifier_index_expires_with_the_responses_it_indexes() {
     resp.delete_response(&second_id)
         .await
         .expect("delete response");
+}
+
+#[tokio::test]
+#[ignore = "requires a live Redis server; set DATA_CONNECTOR_TEST_REDIS_URL and run with -- --ignored"]
+async fn expire_response_tightens_missing_or_longer_ttl_and_never_extends() {
+    let Some(url) = test_redis_url() else {
+        return;
+    };
+    let resp = redis_bundle(&url)
+        .await
+        .expect("failed to initialize Redis storage")
+        .response_storage;
+    let client = redis::Client::open(url.as_str()).expect("client");
+    let mut server = client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("connect");
+
+    let missing_id = ResponseId::from(format!("resp_missing_{}", StoredResponse::new(None).id.0));
+    resp.expire_response(&missing_id, Duration::from_secs(600))
+        .await
+        .expect("expire missing response");
+    assert_eq!(
+        pttl(&mut server, &format!("response:{}", missing_id.0)).await,
+        -2
+    );
+
+    let (stored, msg_id, rs_id) = response_with_output_items();
+    let id = resp.store_response(stored).await.expect("store response");
+    let keys = [
+        format!("response:{}", id.0),
+        format!("output_item:{msg_id}"),
+        format!("output_item:{rs_id}"),
+    ];
+    resp.expire_response(&id, Duration::from_secs(600))
+        .await
+        .expect("tighten to 600 s");
+    for key in &keys {
+        let left = pttl(&mut server, key).await;
+        assert!(left > 0 && left <= 600_000, "{key}: {left} ms");
+    }
+
+    resp.expire_response(&id, Duration::from_secs(300))
+        .await
+        .expect("tighten to 300 s");
+    let mut before = Vec::with_capacity(keys.len());
+    for key in &keys {
+        let left = pttl(&mut server, key).await;
+        assert!(left > 0 && left <= 300_000, "{key}: {left} ms");
+        before.push(left);
+    }
+
+    resp.expire_response(&id, Duration::from_secs(600))
+        .await
+        .expect("later 600 s call");
+    for (key, prev) in keys.iter().zip(&before) {
+        let after = pttl(&mut server, key).await;
+        assert!(
+            after > 0 && after <= *prev,
+            "{key} extended from {prev} ms to {after} ms"
+        );
+    }
+
+    for key in &keys {
+        let _: () = redis::cmd("PEXPIRE")
+            .arg(key)
+            .arg(1_300)
+            .query_async(&mut server)
+            .await
+            .expect("seed 1300 ms PEXPIRE");
+    }
+    resp.expire_response(&id, Duration::from_secs(1))
+        .await
+        .expect("tighten 1300 ms to 1000 ms");
+    for key in &keys {
+        let left = pttl(&mut server, key).await;
+        assert!(
+            left > 0 && left <= 1_000,
+            "{key}: expected <= 1000 ms, got {left} ms"
+        );
+    }
+
+    resp.expire_response(&id, Duration::ZERO)
+        .await
+        .expect("clamp Duration::ZERO to 1 ms");
+    for key in &keys {
+        let left = pttl(&mut server, key).await;
+        assert!(left == -2 || (0..=1).contains(&left), "{key}: {left} ms");
+    }
+    resp.delete_response(&id).await.expect("delete response");
+
+    let no_ttl_cfg = RedisConfig {
+        url,
+        pool_max: 2,
+        op_timeout_secs: RedisConfig::default_op_timeout_secs(),
+        schema: None,
+        retention_days: None,
+    };
+    let no_ttl_resp = create_storage(StorageFactoryConfig {
+        backend: &HistoryBackend::Redis,
+        oracle: None,
+        postgres: None,
+        redis: Some(&no_ttl_cfg),
+        memory: None,
+        hook: None,
+    })
+    .await
+    .expect("initialize no-retention Redis storage")
+    .response_storage;
+    let (persist, p_msg, p_rs) = response_with_output_items();
+    let persist_id = no_ttl_resp
+        .store_response(persist)
+        .await
+        .expect("store persistent response");
+    let persist_keys = [
+        format!("response:{}", persist_id.0),
+        format!("output_item:{p_msg}"),
+        format!("output_item:{p_rs}"),
+    ];
+    for key in &persist_keys {
+        assert_eq!(pttl(&mut server, key).await, -1, "{key}");
+    }
+    no_ttl_resp
+        .expire_response(&persist_id, Duration::from_secs(600))
+        .await
+        .expect("set 600 s on persistent response");
+    for key in &persist_keys {
+        let left = pttl(&mut server, key).await;
+        assert!(left > 0 && left <= 600_000, "{key}: {left} ms");
+    }
+    no_ttl_resp
+        .delete_response(&persist_id)
+        .await
+        .expect("delete persistent response");
 }

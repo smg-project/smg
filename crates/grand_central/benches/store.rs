@@ -37,9 +37,6 @@ fn facts(key: &str, incarnation: u64) -> WorkerFacts {
     }
 }
 
-/// A store with `WORKERS` registered workers, and their ids in order. The
-/// store has no holder of worker objects: it takes each row as a decided
-/// change ([`MemoryStore::follow`]), stated as a registration leaves it.
 fn populated() -> (MemoryStore, Vec<WorkerId>) {
     let store = MemoryStore::new();
     let now = Instant::now();
@@ -62,7 +59,6 @@ fn populated() -> (MemoryStore, Vec<WorkerId>) {
             id
         })
         .collect();
-    // Each registration landed: the store's epoch counts the writes it took.
     assert_eq!(
         MemoryStore::epoch(&store),
         WORKERS,

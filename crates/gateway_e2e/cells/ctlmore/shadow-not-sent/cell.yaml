@@ -1,0 +1,56 @@
+shows: Under a controller a shadow that picks the overloaded worker for half the requests sends it none, and the controller counts each of its decisions once.
+
+not_under:
+  - file: not-under-no-filter.yaml
+    why: With no filter the live profile takes both workers in turn, so `b` receives five requests and the shadow agrees every time.
+  - file: not-under-no-shadow.yaml
+    why: With no shadow the controller counts no shadow decision.
+
+controller: { replicas: [lead] }
+
+gateway:
+  # The gateway places a request by itself when the controller's answer
+  # takes longer than this wait (5 ms unwritten): the cell waits the most
+  # the flag allows.
+  args: [--grand-central-answer-wait-ms, "50"]
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # Eight waiting requests put `b` at the controller's overload threshold.
+  - state_load: { worker: b, load: { num_waiting_reqs: 8 } }
+  # One overload verdict has changed: the controller holds `b` overloaded.
+  - until:
+      metric: { of: lead, name: smg_grand_central_overload_flips_total, is: 1 }
+  # One after the other, so twin's turns alternate.
+  - send: { as: chats, count: 10 }
+
+expect:
+  - answers:
+      of: chats
+      status: 200
+      worker: { a: 10 }
+  # `b` is twin's pick five times, and the live pick never.
+  - received: { a: 10, b: 0 }
+  # A shadow's pick is no selection.
+  - metric:
+      name: smg_worker_selection_total
+      is: 10
+  # The controller asks the shadow, and counts on its own page.
+  - metric:
+      of: lead
+      name: smg_policy_shadow_decisions_total
+      is: 10
+  # Over an even count, twin's turns meet `a` on every second request.
+  - metric:
+      of: lead
+      name: smg_policy_shadow_decisions_total
+      labels: { binding: "0", side: single, kind: agreed }
+      is: 5
+  - metric:
+      of: lead
+      name: smg_policy_shadow_decisions_total
+      labels: { binding: "0", side: single, kind: other-target }
+      is: 5

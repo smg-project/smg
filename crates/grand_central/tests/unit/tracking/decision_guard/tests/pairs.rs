@@ -1,7 +1,3 @@
-//! A pair's handle: what it keeps of its two sides and the reports it says of each, over the
-//! in-process engine. A door in front of the engine lends its host's lists to each request and
-//! decode call, and keeps each report with the index and chosen side the handle lent beside it.
-
 use std::{
     mem,
     sync::Arc,
@@ -46,17 +42,10 @@ const GATEWAY: GatewayId = GatewayId(11);
 
 const STRANGER: &str = "another gateway";
 
-/// What a handle lent with a report or a decode call: its name, the index of the target taken,
-/// and whether the decode side it lent stood chosen.
 type Lent = Vec<(&'static str, u8, bool)>;
 
-/// The engine with a door in front. The door lends each request and each decode call its host's
-/// lists, so a request stated ahead is decided over them as one its host makes is. It keeps each
-/// report a handle says, and the index and chosen side the handle lent with each report and call.
-///
-/// A call under another gateway than [`GATEWAY`] is answered a fault and asks no engine. A report
-/// under one is kept as [`STRANGER`] and told to no engine. So a case fails at its own line, and
-/// nothing fails inside a handle's drop.
+/// The door answers a call under a gateway other than [`GATEWAY`] with a fault and asks no engine;
+/// a report under one is kept as [`STRANGER`] and told to no engine.
 struct Door<'a> {
     engine: &'a InProcess,
     lists: WorkerLists<'a>,
@@ -197,8 +186,6 @@ impl DecisionEngine for Door<'_> {
     }
 }
 
-/// A scorer that scores every worker alike and takes lease events, so a pair's first pick is leased
-/// under a document that holds it, even for a pair booked whole.
 #[derive(Debug)]
 struct Takes;
 
@@ -227,7 +214,6 @@ fn engine(document: &PolicySpec) -> InProcess {
     InProcess::new(spec.expect("a valid document"))
 }
 
-/// `count` workers of one side of a pair, built with no health checker and so ready.
 fn workers(name: &str, worker_type: WorkerType, count: usize) -> Arc<[Arc<dyn Worker>]> {
     let ready = |at: usize| -> Arc<dyn Worker> {
         let spec = WorkerSpec {
@@ -253,9 +239,6 @@ impl PairAdmission for Open {
     }
 }
 
-/// A host's two lists of ready workers, every prefill a partner of every decode. `of` uses the
-/// stock pair document with round robin on both sides and [`Takes`] on the decode side, so every
-/// pair is leased; `under` takes the case's own document.
 struct PairHost {
     engine: InProcess,
     prefills: Arc<[Arc<dyn Worker>]>,
@@ -331,8 +314,6 @@ impl PairHost {
     }
 }
 
-/// A host's one list of three ready workers that serve [`MODEL`], under `least_load`. That document
-/// counts each send, so it takes dispatch events and a single request is leased.
 struct ListHost {
     engine: InProcess,
     members: PublishedList,
@@ -411,8 +392,6 @@ fn decode_of(target: &Target) -> WorkerId {
     target.pair.expect("a pair's target").decode_id
 }
 
-/// A decode's end said with no dispatch says the dispatch first. A prefill's end its host names
-/// as a single's is said under the prefill side. A dispatch or an end said twice is told once.
 #[test]
 fn each_side_of_a_pair_is_dispatched_and_ended_by_its_own_word() {
     for explicit in [true, false] {
@@ -456,8 +435,6 @@ fn each_side_of_a_pair_is_dispatched_and_ended_by_its_own_word() {
     }
 }
 
-/// Under a document that takes no lease events a pair booked whole holds no lease: no report
-/// reaches the door and its decode call is refused as a lease that is gone. A later decode has one.
 #[test]
 fn a_pairs_handle_holds_no_lease_where_nothing_is_owed_of_it() {
     let document = PolicySpec::pair_presets("round_robin", "round_robin");
@@ -481,8 +458,6 @@ fn a_pairs_handle_holds_no_lease_where_nothing_is_owed_of_it() {
     assert!(later.lease().is_some() && later.decode_chosen());
 }
 
-/// A decode call before the prefill went out is refused by name and asks no door. After it, the
-/// pick replaces the targets and issues the side under the prefill's lease; a second is refused.
 #[test]
 fn a_handle_asks_for_its_decode_once_the_prefill_went_out() {
     let host = PairHost::of(1, 3);
@@ -557,8 +532,6 @@ fn a_handle_asks_for_its_decode_once_the_prefill_went_out() {
     );
 }
 
-/// A decode call the door sheds leaves the handle as it stood: its first pick, the target its host
-/// took, and the side chosen. The side's dispatch then goes to that target's decode.
 #[test]
 fn a_handle_keeps_its_first_pick_when_the_decode_call_sheds() {
     let host = PairHost::of(1, 2);
@@ -568,7 +541,6 @@ fn a_handle_keeps_its_first_pick_when_the_decode_call_sheds() {
     let picked = handle.take(1).expect("an alternate target");
     let original = *handle.decision();
     handle.dispatched(now);
-    // A pair is narrowed by no subset: a request that states one is shed.
     let mut narrowed = later_request();
     narrowed.constraints.subset_hint = Some(0);
     assert_eq!(handle.decide_decode(&narrowed, now).ok(), Some(&original));
@@ -627,8 +599,6 @@ fn a_handle_asks_its_decode_again_for_a_request_its_host_makes() {
     assert_eq!(handle.decide_decode_under(&LATER, now).err(), Some(stands));
 }
 
-/// The made request's flag decides whether the decode stands chosen: the drop then releases the
-/// prefill alone, and where the decode is issued with its prefill, both sides in one report.
 #[test]
 fn a_handle_decided_under_a_maker_holds_the_decode_as_the_made_request_said() {
     for later in [true, false] {
@@ -638,8 +608,6 @@ fn a_handle_decided_under_a_maker_holds_the_decode_as_the_made_request_said() {
         let mut handle =
             DecisionGuard::decide_under(&door, GATEWAY, &made, now).expect("a pair's handle");
         assert_eq!(handle.decode_chosen(), later);
-        // Ahead of the prefill's dispatch a call is refused by name; a decode issued with its
-        // prefill never stood chosen.
         let refused = if later {
             DecodeRefused::PrefillNotHeld
         } else {
@@ -655,11 +623,8 @@ fn a_handle_decided_under_a_maker_holds_the_decode_as_the_made_request_said() {
     }
 }
 
-/// A decode a call issued keeps the first decision's issue instant and spans its dispatch from that
-/// decision, so a credit dated by both survives a report sampled while the prefill ran.
 #[test]
 fn a_decode_asked_later_is_dated_by_its_own_dispatch() {
-    // The lease shows the call's deadline, and still the first decision's issue instant.
     let host = PairHost::of(1, 1);
     let door = host.door();
     let now = Instant::now();
@@ -688,15 +653,12 @@ fn a_decode_asked_later_is_dated_by_its_own_dispatch() {
     assert_eq!(decode, Some((8_000_060, sent_at)));
 }
 
-/// The state a handle lends is read before the report moves it: an end carries the target index
-/// taken, a decode's dispatch whether it stood chosen. A single lends no session, no chosen side.
 #[test]
 fn a_handle_lends_the_index_taken_and_whether_the_decode_stood_chosen() {
     let host = PairHost::of(1, 2);
     let door = host.door();
     let now = Instant::now();
     let asked = later_request();
-    // No decode call: the first pick's decode goes out, a side that stood chosen until its send.
     let mut handle = chosen(&door, now);
     let taken = handle.take(1).expect("the alternate target");
     handle.dispatched(now);
@@ -715,8 +677,6 @@ fn a_handle_lends_the_index_taken_and_whether_the_decode_stood_chosen() {
             ("ended", 1, false),
         ]
     );
-    // A call's pick issues the side and takes the call's first target: its dispatch is lent index 0
-    // and a side that stands issued.
     let mut handle = chosen(&door, now);
     handle.take(1).expect("the alternate target");
     handle.dispatched(now);
@@ -745,8 +705,6 @@ fn a_handle_lends_the_index_taken_and_whether_the_decode_stood_chosen() {
     assert_eq!(door.lent(), [("sent", 0, false), ("ended", 0, false)]);
 }
 
-/// A decode given up while chosen owes no report, so the store still holds it chosen: the handle
-/// refuses the call by name and asks no door.
 #[test]
 fn a_decode_given_up_while_chosen_takes_no_call() {
     let host = PairHost::of(1, 1);
@@ -788,8 +746,6 @@ fn a_decode_that_left_with_its_prefill_is_a_lease_that_is_gone() {
     assert_eq!(door.lent(), [], "no door was asked, and no word said");
 }
 
-/// A handle that never asks sends the decode its first pick named. The side's target is taken only
-/// behind the prefill's dispatch, and its own dispatch, its issue, is said once.
 #[test]
 fn a_handle_that_never_asks_sends_the_first_picks_decode() {
     let host = PairHost::of(1, 1);
@@ -812,8 +768,6 @@ fn a_handle_that_never_asks_sends_the_first_picks_decode() {
     );
 }
 
-/// A chosen decode is owed no report: a drop says the prefill's end alone, and a release the host
-/// names for it says nothing. The side takes no target after that release or the prefill's end.
 #[test]
 fn a_handle_dropped_with_its_decode_still_chosen_says_nothing_of_it() {
     for was_sent in [false, true] {
@@ -849,7 +803,6 @@ fn a_handle_dropped_with_its_decode_still_chosen_says_nothing_of_it() {
     let prefill = handle.take(0).expect("the first target").id;
     handle.dispatched(now);
     let _ = door.words();
-    // A named release would show here, while the prefill is still held.
     handle.released_decode(ReleaseReason::ClientGone, now);
     assert_eq!(door.words(), []);
     assert_eq!(handle.take_decode(0), None);
@@ -945,8 +898,6 @@ fn a_pair_given_up_before_any_send_ends_both_sides_in_one_word() {
     assert_eq!(door.words(), [Said::Released(None, reason)]);
 }
 
-/// A decode its host releases by name ends alone, once: as a cancelled completion behind its
-/// dispatch, as a release ahead of it. The prefill is given up at the drop.
 #[test]
 fn a_pair_dropped_with_one_side_sent_completes_it_and_gives_the_other_up() {
     for went in [Side::Prefill, Side::Decode] {
@@ -1013,7 +964,6 @@ fn a_pair_dropped_with_one_side_sent_completes_it_and_gives_the_other_up() {
     }
 }
 
-/// A pair's lease holds no encode side: an encode outcome ends neither side and is said to nobody.
 #[test]
 fn an_encode_outcome_on_a_pairs_handle_ends_neither_side() {
     let host = PairHost::of(1, 1);
@@ -1039,15 +989,12 @@ fn an_encode_outcome_on_a_pairs_handle_ends_neither_side() {
     );
 }
 
-/// An encode decision held by `holding` keeps the pair's two sides under the prefill's lease and
-/// nothing of the encoder. A drop with its decode sent gives the prefill up and cancels the decode.
 #[test]
 fn a_handle_of_an_encode_pair_holds_the_pairs_two_sides() {
     let preset = "round_robin";
     let document = PolicySpec::epd_presets(preset, preset, preset);
     let host = PairHost::under(&document.expect("the encode presets"), 1, 1);
     let encoders = PublishedList::new(workers("encode", WorkerType::Encode, 1));
-    // The one encoder hands to the one prefill.
     let facts = [EncoderFacts {
         class: 1,
         ..EncoderFacts::default()
@@ -1108,7 +1055,6 @@ fn a_prefill_taken_behind_a_sent_decode_stays_on_its_prefill() {
     let alternate = handle.take(1).expect("the alternate target");
     assert_eq!(alternate.id, first.id, "the pick lists one prefill");
     assert_eq!(handle.take(0), Some(first));
-    // The pick lists one prefill. Add a target to exercise the handle's check.
     let other = host.another_prefill(first.id);
     let Decision::Pick(pick) = &mut handle.decided.decision else {
         panic!("a pair pick");
@@ -1123,8 +1069,6 @@ fn a_prefill_taken_behind_a_sent_decode_stays_on_its_prefill() {
     assert_eq!(handle.take(1), Some(alternate), "the same prefill");
 }
 
-/// A guard has nothing to hold of a place. The `round_robin` document takes no lease events, so the
-/// engine answers a plain request a place alone; the guard refuses it as a fault and says no word.
 #[test]
 fn a_guard_refuses_a_place_answered_alone_as_a_fault() {
     let document = PolicySpec::preset("round_robin");
@@ -1141,4 +1085,122 @@ fn a_guard_refuses_a_place_answered_alone_as_a_fault() {
     let made = DecisionGuard::decide_under(&door, GATEWAY, &asked, now);
     assert_eq!(made.err(), Some(DecisionRefused::Faulted));
     assert_eq!(door.words(), [], "no word is said of a place");
+}
+
+#[test]
+fn a_decode_call_preserves_the_prefills_dispatch_overlap_only_from_target_zero() {
+    use crate::engine::decision::{Overlap, OverlapSource};
+
+    let host = PairHost::of(1, 2);
+    let door = host.door();
+    let now = Instant::now();
+    let stated = Overlap {
+        blocks: 128,
+        of: 256,
+        source: OverlapSource::Index,
+        ..Overlap::NONE
+    };
+    let make = || {
+        let mut handle = chosen(&door, now);
+        let Decision::Pick(pick) = &mut handle.decided.decision else {
+            panic!("a pair pick");
+        };
+        pick.targets.state(stated);
+        handle
+    };
+
+    let mut from_first = make();
+    assert!(from_first.take(0).is_some());
+    from_first.dispatched(now);
+    assert!(from_first.take_decode(1).is_some());
+    let again = from_first
+        .decide_decode(&later_request(), now)
+        .expect("a decode decision");
+    assert_eq!(
+        again.pick().expect("a pick").overlap(),
+        stated,
+        "prefill dispatched on target 0 keeps its overlap across decode_again"
+    );
+    drop(from_first);
+
+    let mut from_alt = make();
+    assert!(from_alt.take(1).is_some());
+    from_alt.dispatched(now);
+    let again = from_alt
+        .decide_decode(&later_request(), now)
+        .expect("a decode decision");
+    assert_eq!(
+        again.pick().expect("a pick").overlap(),
+        Overlap::NONE,
+        "prefill dispatched off target 0 had zero cached credit"
+    );
+    drop(from_alt);
+
+    let mut rolled_back = make();
+    assert!(rolled_back.take(0).is_some());
+    rolled_back.dispatched(now);
+    let later = later_request();
+    let rejected = rolled_back
+        .decode_placed_under(
+            |door, gateway, held| door.decide_decode_under(gateway, &later, held, now),
+            |_| false,
+            |_| {},
+        )
+        .expect("rollback returns unplaced decision");
+    assert!(rejected.is_some());
+    assert_eq!(
+        rolled_back.decision().pick().expect("a pick").overlap(),
+        stated,
+        "rollback keeps the original overlap"
+    );
+    let retried = rolled_back
+        .decide_decode(&later, now)
+        .expect("retry after rollback");
+    assert_eq!(retried.pick().expect("a pick").overlap(), stated);
+    drop(rolled_back);
+}
+
+#[test]
+fn a_pair_dispatch_records_its_prefill_target_index_on_the_held_lease() {
+    let host = PairHost::of(1, 2);
+    let door = host.door();
+    let now = Instant::now();
+
+    let mut unsent = paired(&door, now);
+    assert!(unsent.take(1).is_some());
+    assert_eq!(unsent.lease().expect("prefill lease").lease.target_index, 0);
+    drop(unsent);
+
+    let mut plain = paired(&door, now);
+    let alt = plain.take(1).expect("alternate target");
+    plain.dispatched(now);
+    assert_eq!(plain.lease().expect("prefill lease").lease.target_index, 1);
+    assert!(plain.take_decode(0).is_some());
+    plain.dispatched_decode(now);
+    assert_eq!(plain.lease().expect("prefill lease").lease.target_index, 1);
+    plain.completed(&outcome(Side::Prefill, alt.id, TransportClass::Ok), now);
+    assert_eq!(plain.lease().expect("prefill lease").lease.target_index, 1);
+    drop(plain);
+
+    let mut later = chosen(&door, now);
+    assert!(later.take(1).is_some());
+    later.dispatched(now);
+    assert_eq!(later.lease().expect("prefill lease").lease.target_index, 1);
+    let req = later_request();
+    let rolled = later
+        .decode_placed_under(
+            |door, gateway, held| door.decide_decode_under(gateway, &req, held, now),
+            |_| false,
+            |_| {},
+        )
+        .expect("rollback returns unplaced decision");
+    assert!(
+        matches!(rolled, Some(Decision::Pick(_))),
+        "expected rolled-back pick, got {rolled:?}"
+    );
+    assert_eq!(later.lease().expect("prefill lease").lease.target_index, 1);
+    assert!(later.decide_decode(&req, now).is_ok());
+    assert!(!later.decode_chosen());
+    assert_eq!(later.lease().expect("prefill lease").lease.target_index, 1);
+    drop(later);
 }

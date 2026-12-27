@@ -1,10 +1,6 @@
-//! What every in-tree backend does with a record: it stores the record
-//! equal, and it writes only over the record its writer expects.
-
 use super::*;
 
-// The backend contract, over every in-tree backend. The third element
-// keeps the backend's place alive: the file's directory, the Kubernetes
+// The third element keeps the backend's place alive: the file's directory, the Kubernetes
 // stand-in's runtime and server.
 
 type Backend = (&'static str, Box<dyn LeaseBackend>, Box<dyn std::any::Any>);

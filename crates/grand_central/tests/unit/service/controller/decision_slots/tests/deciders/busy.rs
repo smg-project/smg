@@ -1,6 +1,3 @@
-//! The budget checks at intake and handoff both require a whole microsecond.
-//! Both report expiry as `BudgetGoneOnArrival`. Expiry at intake does not raise `outlasted`.
-
 use super::*;
 
 /// A zero budget on the wire means none. Leave 999 ns to test expiry in the queue.
@@ -151,7 +148,6 @@ async fn a_replica_that_does_not_lead_says_so_before_it_reads_a_prompt_as_text()
     assert_eq!(bed.counts.texts.load(Ordering::Relaxed), 0);
 }
 
-/// A leader counts and rejects prompt text before the budget check.
 #[tokio::test]
 async fn a_prompt_as_text_whose_budget_is_gone_is_still_counted_as_a_text() {
     let mut bed = leading([Step::At(BUDGET)]);
@@ -166,7 +162,6 @@ async fn a_prompt_as_text_whose_budget_is_gone_is_still_counted_as_a_text() {
     assert_eq!(busy(&answer), Reason::BudgetGoneOnArrival);
 }
 
-/// Handoff reuses the fence's clock read. Half the dispatch span isolates budget expiry.
 #[tokio::test]
 async fn a_decision_whose_budget_ended_while_it_was_made_leaves_as_busy_and_is_counted_apart() {
     let budget = DISPATCH_TTL / 2;
@@ -199,17 +194,13 @@ async fn a_decision_whose_budget_ended_while_it_was_made_leaves_as_busy_and_is_c
     assert_eq!(bed.script.readers.lock().len(), 7);
 }
 
-/// The first lead starts over an empty store, leaving the list unproven.
-/// Workers register after the take.
 fn unproven(steps: impl IntoIterator<Item = Step>) -> Bed {
     let journaled = journaled_at(&LeasePlace::Process, 0, 2);
-    // The election reports the take before the term and opening.
-    journaled.0.lead_taken();
+    journaled.0.lead_taken(1, true);
     journaled.0.lead_opened(Instant::now());
     bed_over(journaled, Some(preset("random", 1)), true, (2, 8), steps)
 }
 
-/// The leader still ends the first ask's undispatched lease before answering the retry `Busy`.
 #[tokio::test]
 async fn a_leader_that_holds_a_watch_for_its_unproven_list_answers_busy_until_it_is_proven() {
     let mut bed = unproven([]);
@@ -232,7 +223,6 @@ async fn a_leader_that_holds_a_watch_for_its_unproven_list_answers_busy_until_it
     assert_eq!((unspecified(&bed), bed.store.live(GATEWAY)), (3, 1));
 }
 
-/// Each decider checks the bound at intake without changing the stored word.
 #[tokio::test]
 async fn an_ask_taken_at_the_bound_of_an_unproven_list_is_decided_and_nothing_turned_the_word() {
     let minute = Duration::from_secs(60);
@@ -247,7 +237,6 @@ async fn an_ask_taken_at_the_bound_of_an_unproven_list_is_decided_and_nothing_tu
     assert!(bed.store.decides_nothing(bed.script.taken + minute));
 }
 
-/// The leadership check comes first. Reacquiring leadership proves no row.
 #[tokio::test]
 async fn a_lead_that_ends_under_the_hold_keeps_the_word_across_the_next_take() {
     let mut bed = unproven([]);
@@ -256,7 +245,7 @@ async fn a_lead_that_ends_under_the_hold_keeps_the_word_across_the_next_take() {
     assert_eq!(busy(&bed.ask(frame(1, 1)).await), Reason::NotLeader);
     let tick = bed.elector.tick(bed.script.taken).expect("the take");
     assert_eq!(tick, TickOutcome::Acquired { term: 2 });
-    bed.store.lead_taken();
+    bed.store.lead_taken(2, true);
     bed.store.set_term(2);
     let answer = bed.ask(frame(2, 1)).await;
     assert_eq!((busy(&answer), answer.term), (Reason::Unspecified, 2));
@@ -269,7 +258,6 @@ async fn a_lead_that_ends_under_the_hold_keeps_the_word_across_the_next_take() {
 
 const UNSERVED: &str = "model-b";
 
-/// No watch is held. The worker may still register, so neither a shed nor a cause is counted.
 #[tokio::test]
 async fn a_leader_with_an_unproven_list_answers_busy_where_a_model_has_no_worker_yet() {
     let mut bed = unproven([]);
@@ -305,7 +293,6 @@ async fn a_leader_with_an_unproven_list_answers_busy_where_a_model_has_no_worker
     assert_eq!(unspecified(&bed), 2);
 }
 
-/// The engine counts the shed under `NoEndpoints` with no stage once proven or at the bound.
 #[tokio::test]
 async fn a_model_nobody_serves_is_shed_once_an_unproven_list_is_proven_and_at_its_bound() {
     let none = declined(proto::ShedReason::NoEndpoints, "none");
@@ -335,7 +322,6 @@ async fn a_model_nobody_serves_is_shed_once_an_unproven_list_is_proven_and_at_it
     assert_eq!(bed.counts.busy[0].load(Ordering::Relaxed), 1);
 }
 
-/// A named stage had workers to judge, so the healthy filter's shed still counts here.
 #[tokio::test]
 async fn a_shed_that_names_a_stage_stands_under_an_unproven_list() {
     let mut bed = unproven([]);
@@ -347,4 +333,402 @@ async fn a_shed_that_names_a_stage_stands_under_an_unproven_list() {
     assert_eq!(*outcome(&answer), unready);
     assert_eq!(bed.counts.busy[0].load(Ordering::Relaxed), 0);
     assert_eq!(sheds(&bed.store).len(), 1);
+}
+
+#[tokio::test]
+async fn a_shard_refuses_when_its_measured_backlog_would_outlast_a_requests_budget() {
+    let (reached, at_read) = std_mpsc::sync_channel(1);
+    let (release, go) = std_mpsc::sync_channel(1);
+    let steps = [
+        Step::At(Duration::ZERO),
+        Step::At(Duration::from_millis(1)),
+        Step::Hold { reached, go },
+    ];
+    let mut bed = bed(Some(preset("random", 1)), true, (1, 8), steps);
+    let first = bed.ask(frame(1, 1)).await;
+    assert!(bed.workers.contains(&picked(&first)));
+    let at = Duration::from_millis(1);
+    assert_eq!(bed.submit_at(frame(2, 2), GATEWAY, at), None);
+    at_read
+        .recv_timeout(PATIENCE)
+        .expect("the decider took the second request");
+    assert_eq!(
+        bed.submit_at(budgeted(frame(3, 3), Duration::from_millis(4)), GATEWAY, at),
+        Some(Refused::Full)
+    );
+    assert_eq!(
+        bed.submit_at(
+            budgeted(frame(4, 4), Duration::from_micros(4_001)),
+            GATEWAY,
+            at,
+        ),
+        None
+    );
+    assert_eq!(
+        bed.submit_at(budgeted(frame(5, 5), Duration::from_millis(6)), GATEWAY, at),
+        Some(Refused::Full)
+    );
+    assert_eq!(
+        bed.submit_at(
+            budgeted(frame(6, 6), Duration::from_millis(10)),
+            GATEWAY,
+            at,
+        ),
+        None
+    );
+    release.send(()).expect("the decider waits for the case");
+    for id in [2, 4, 6] {
+        let answer = bed.answer().await;
+        assert_eq!(answer.request_id, [id]);
+        assert!(bed.workers.contains(&picked(&answer)));
+    }
+    let slow = [Step::At(Duration::ZERO), Step::At(Duration::from_millis(5))];
+    let mut idle = bed_with_steps(slow);
+    let answer = idle.ask(frame(7, 7)).await;
+    assert!(idle.workers.contains(&picked(&answer)));
+    assert_eq!(
+        idle.submit_at(
+            budgeted(frame(8, 8), Duration::from_millis(1)),
+            GATEWAY,
+            Duration::from_millis(5),
+        ),
+        None
+    );
+    let answer = idle.answer().await;
+    assert!(idle.workers.contains(&picked(&answer)));
+}
+
+#[tokio::test]
+async fn a_long_budget_ask_is_capped_by_admit_horizon_past_base_queue_depth() {
+    let backlog = ShardBacklog::default();
+    let mut ewma = None;
+    backlog.record_service(Duration::from_millis(1), &mut ewma);
+    let long = Duration::from_secs(60);
+    assert!(!backlog.would_outlast(BASE_QUEUE_DEPTH - 1, long));
+    assert!(backlog.would_outlast(BASE_QUEUE_DEPTH, long));
+
+    let fast = ShardBacklog::default();
+    let mut fast_ewma = None;
+    fast.record_service(Duration::from_micros(10), &mut fast_ewma);
+    assert!(!fast.would_outlast(BASE_QUEUE_DEPTH, long));
+    let cap = usize::try_from((ADMIT_HORIZON / 2).as_nanos() / 10_000).expect("fits usize");
+    assert!(!fast.would_outlast(cap - 2, long));
+    assert!(fast.would_outlast(cap - 1, long));
+    assert!(fast.would_outlast(BASE_QUEUE_DEPTH, Duration::from_millis(2)));
+
+    let bed = leading([]);
+    let (queue, _jobs) = std_mpsc::sync_channel(BASE_QUEUE_DEPTH + 2);
+    let shard = Shard::new(queue, Arc::new(backlog));
+    let make = |id: u8, retry: bool| {
+        let mut req = budgeted(frame(id, u64::from(id)), long);
+        req.again = retry;
+        Job {
+            request: checked(req),
+            gateway: GATEWAY,
+            received: bed.script.taken,
+            answers: bed.sender.clone(),
+        }
+    };
+    for idx in 0..BASE_QUEUE_DEPTH {
+        let id = u8::try_from(idx + 1).expect("under 256");
+        assert!(shard.submit(make(id, false), &bed.reads.clock).is_none());
+    }
+    let refused = shard
+        .submit(make(200, false), &bed.reads.clock)
+        .map(|(why, _)| why);
+    assert_eq!(refused, Some(Refused::Full));
+    assert!(shard.submit(make(201, true), &bed.reads.clock).is_none());
+}
+
+fn bed_with_steps(steps: impl IntoIterator<Item = Step>) -> Bed {
+    bed(Some(preset("random", 1)), true, (1, 8), steps)
+}
+
+#[tokio::test]
+async fn a_cold_shard_bounds_backlog_with_initial_estimate_and_releases_on_channel_full() {
+    let (reached, at_read) = std_mpsc::sync_channel(1);
+    let (release, go) = std_mpsc::sync_channel(1);
+    let steps = [
+        Step::Hold { reached, go },
+        Step::At(Duration::ZERO),
+        Step::At(Duration::ZERO),
+        Step::At(Duration::ZERO),
+        Step::At(Duration::ZERO),
+        Step::At(Duration::from_millis(10)),
+    ];
+    let mut bed = bed(Some(preset("random", 1)), true, (1, 1), steps);
+    assert_eq!(bed.submit(frame(1, 1)), None);
+    at_read
+        .recv_timeout(PATIENCE)
+        .expect("the decider took the first request");
+    assert_eq!(
+        bed.submit(budgeted(
+            frame(2, 2),
+            Duration::from_nanos(4 * INITIAL_SERVICE_NS)
+        )),
+        Some(Refused::Full)
+    );
+    assert_eq!(
+        bed.submit(budgeted(
+            frame(3, 3),
+            Duration::from_nanos(4 * INITIAL_SERVICE_NS) + Duration::from_micros(1)
+        )),
+        None
+    );
+    assert_eq!(bed.submit(frame(4, 4)), Some(Refused::Full));
+    release.send(()).expect("the decider waits for the case");
+    for id in [1, 3] {
+        let answer = bed.answer().await;
+        assert_eq!(answer.request_id, [id]);
+        assert!(bed.workers.contains(&picked(&answer)));
+    }
+    let answer = bed.ask(frame(5, 5)).await;
+    assert!(bed.workers.contains(&picked(&answer)));
+    assert_eq!(
+        bed.submit_at(
+            budgeted(frame(6, 6), Duration::from_millis(1)),
+            GATEWAY,
+            Duration::from_millis(10),
+        ),
+        None
+    );
+    let answer = bed.answer().await;
+    assert!(bed.workers.contains(&picked(&answer)));
+}
+
+#[test]
+fn a_cold_shard_caps_backlog_near_base_queue_depth_at_the_default_budget() {
+    let cold = ShardBacklog::default();
+    let five_ms = Duration::from_millis(5);
+    assert!(!cold.would_outlast(123, five_ms));
+    assert!(cold.would_outlast(124, five_ms));
+    let long = Duration::from_secs(5);
+    assert!(!cold.would_outlast(BASE_QUEUE_DEPTH - 1, long));
+    assert!(cold.would_outlast(BASE_QUEUE_DEPTH, long));
+}
+
+#[tokio::test]
+async fn a_dropped_decider_clears_backlog_so_subsequent_submits_report_gone() {
+    let backlog = ShardBacklog::default();
+    let mut ewma = None;
+    assert!(backlog.would_outlast(1, Duration::from_nanos(4 * INITIAL_SERVICE_NS)));
+    assert!(!backlog.would_outlast(1, Duration::from_nanos(4 * INITIAL_SERVICE_NS + 2)));
+    backlog.record_service(Duration::from_millis(8), &mut ewma);
+    assert_eq!(ewma, Some(8_000_000));
+    backlog.record_service(Duration::ZERO, &mut ewma);
+    assert_eq!(ewma, Some(7_000_000));
+    backlog.record_service(Duration::from_millis(15), &mut ewma);
+    assert_eq!(ewma, Some(8_000_000));
+    let zero_sample = ShardBacklog::default();
+    let mut zero_ewma = None;
+    zero_sample.record_service(Duration::ZERO, &mut zero_ewma);
+    assert!(zero_sample.would_outlast(1, Duration::ZERO));
+    zero_sample.ended();
+    assert!(!zero_sample.would_outlast(1, Duration::ZERO));
+
+    let bed = leading([]);
+    let decider = deciding(&bed);
+    let (queue, jobs) = std_mpsc::sync_channel(1);
+    let shard = Shard::new(queue, Arc::clone(&decider.backlog));
+    assert!(shard.backlog.try_admit(false, || BUDGET));
+    drop(decider);
+    drop(jobs);
+    let job = Job {
+        request: checked(budgeted(frame(1, 1), Duration::from_micros(1))),
+        gateway: GATEWAY,
+        received: bed.script.taken,
+        answers: bed.sender.clone(),
+    };
+    let refused = shard.submit(job, &bed.reads.clock).map(|(why, _)| why);
+    assert_eq!(refused, Some(Refused::Gone));
+}
+
+#[tokio::test]
+async fn an_again_retry_bypasses_predictive_shedding_but_still_respects_the_hard_queue_cap() {
+    let (reached, at_read) = std_mpsc::sync_channel(1);
+    let (release, go) = std_mpsc::sync_channel(1);
+    let steps = [
+        Step::At(Duration::ZERO),
+        Step::At(Duration::from_millis(1)),
+        Step::Hold { reached, go },
+    ];
+    let mut bed = bed(Some(preset("random", 1)), true, (1, 2), steps);
+    let first = bed.ask(frame(1, 1)).await;
+    assert!(bed.workers.contains(&picked(&first)));
+    assert_eq!(bed.store.live(GATEWAY), 1);
+
+    let at = Duration::from_millis(1);
+    assert_eq!(bed.submit_at(frame(2, 2), GATEWAY, at), None);
+    at_read
+        .recv_timeout(PATIENCE)
+        .expect("the decider took the second request");
+    assert_eq!(
+        bed.submit_at(budgeted(frame(3, 3), Duration::from_millis(1)), GATEWAY, at),
+        Some(Refused::Full)
+    );
+    assert_eq!(
+        bed.submit_at(
+            budgeted(again(frame(1, 1)), Duration::from_millis(1)),
+            GATEWAY,
+            at,
+        ),
+        None
+    );
+    assert_eq!(
+        bed.submit_at(
+            budgeted(frame(4, 4), Duration::from_micros(4_001)),
+            GATEWAY,
+            at,
+        ),
+        Some(Refused::Full)
+    );
+    assert_eq!(
+        bed.submit_at(
+            budgeted(again(frame(5, 5)), Duration::from_millis(1)),
+            GATEWAY,
+            at,
+        ),
+        None
+    );
+    assert_eq!(
+        bed.submit_at(
+            budgeted(again(frame(6, 6)), Duration::from_millis(1)),
+            GATEWAY,
+            at,
+        ),
+        Some(Refused::Full)
+    );
+
+    release.send(()).expect("the decider waits for the case");
+    for id in [2, 1, 5] {
+        let answer = bed.answer().await;
+        assert_eq!(answer.request_id, [id]);
+        assert!(bed.workers.contains(&picked(&answer)));
+    }
+    assert_eq!(asked_again(&bed), [1, 1]);
+    assert_eq!(bed.store.live(GATEWAY), 3);
+
+    assert_eq!(
+        bed.submit_at(
+            budgeted(frame(7, 7), Duration::from_micros(500)),
+            GATEWAY,
+            at,
+        ),
+        None
+    );
+    let answer = bed.answer().await;
+    assert_eq!(answer.request_id, [7]);
+    assert!(bed.workers.contains(&picked(&answer)));
+}
+
+#[tokio::test]
+async fn a_shard_subtracts_elapsed_pre_submit_time_from_the_admitted_budget() {
+    let (reached, at_read) = std_mpsc::sync_channel(1);
+    let (release, go) = std_mpsc::sync_channel(1);
+    let steps = [
+        Step::At(Duration::ZERO),
+        Step::At(Duration::from_millis(1)),
+        Step::Hold { reached, go },
+    ];
+    let mut bed = bed(Some(preset("random", 1)), true, (1, 8), steps);
+    let first = bed.ask(frame(1, 1)).await;
+    assert!(bed.workers.contains(&picked(&first)));
+
+    let at = Duration::from_millis(1);
+    assert_eq!(bed.submit_at(frame(2, 2), GATEWAY, at), None);
+    at_read
+        .recv_timeout(PATIENCE)
+        .expect("the decider took the second request");
+    assert_eq!(
+        bed.submit_at(
+            budgeted(frame(3, 3), Duration::from_millis(5)),
+            GATEWAY,
+            Duration::ZERO,
+        ),
+        Some(Refused::Full)
+    );
+    assert_eq!(
+        bed.submit_at(
+            budgeted(frame(4, 4), Duration::from_micros(500)),
+            GATEWAY,
+            Duration::ZERO,
+        ),
+        Some(Refused::Full)
+    );
+    assert_eq!(
+        bed.submit_at(
+            budgeted(frame(5, 5), Duration::from_micros(5_001)),
+            GATEWAY,
+            Duration::ZERO,
+        ),
+        None
+    );
+
+    *bed.script.shown.lock() = Duration::from_millis(2);
+    assert_eq!(
+        bed.submit_at(
+            budgeted(frame(6, 6), Duration::from_millis(8)),
+            GATEWAY,
+            Duration::ZERO,
+        ),
+        Some(Refused::Full)
+    );
+    assert_eq!(
+        bed.submit_at(
+            budgeted(frame(7, 7), Duration::from_micros(8_001)),
+            GATEWAY,
+            Duration::ZERO,
+        ),
+        None
+    );
+
+    release.send(()).expect("the decider waits for the case");
+    for id in [2, 5, 7] {
+        let answer = bed.answer().await;
+        assert_eq!(answer.request_id, [id]);
+        assert!(bed.workers.contains(&picked(&answer)));
+    }
+}
+
+#[tokio::test]
+async fn a_fast_shard_admits_production_queue_depth_ordinary_jobs_and_refuses_the_next() {
+    let (reached, at_read) = std_mpsc::sync_channel(1);
+    let (release, go) = std_mpsc::sync_channel(1);
+    let steps = [
+        Step::At(Duration::ZERO),
+        Step::At(Duration::from_micros(1)),
+        Step::Hold { reached, go },
+    ];
+    let mut bed = bed(Some(preset("random", 1)), true, (1, QUEUE_DEPTH), steps);
+    let (sender, answers) = mpsc::channel(QUEUE_DEPTH + 2);
+    bed.sender = sender;
+    bed.answers = answers;
+
+    let first = bed.ask(frame(1, 1)).await;
+    assert!(bed.workers.contains(&picked(&first)));
+
+    let at = Duration::from_micros(1);
+    assert_eq!(bed.submit_at(frame(2, 2), GATEWAY, at), None);
+    at_read
+        .recv_timeout(PATIENCE)
+        .expect("the decider took the held request");
+
+    let ordinary = |idx: u16| {
+        let mut req = frame(0, u64::from(idx));
+        req.request_id = idx.to_be_bytes().to_vec();
+        req
+    };
+    for idx in 1..=1_024_u16 {
+        assert_eq!(bed.submit_at(ordinary(idx), GATEWAY, at), None);
+    }
+    assert_eq!(
+        bed.submit_at(ordinary(1_025), GATEWAY, at),
+        Some(Refused::Full)
+    );
+
+    release.send(()).expect("the decider waits for the case");
+    for _ in 0..=1_024 {
+        let answer = bed.answer().await;
+        assert!(bed.workers.contains(&picked(&answer)));
+    }
 }

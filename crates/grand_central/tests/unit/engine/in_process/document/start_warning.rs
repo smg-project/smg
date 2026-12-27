@@ -1,17 +1,13 @@
-//! The engine emits each applicable warning once when it takes a spec, including through
-//! the store. Validation alone is silent. Hosts that start no engine can explicitly call
-//! `InProcess::warn_of_start`.
-//! The ring warning lists binding positions, including rings used only by a pair side,
-//! shadow or canary. The depth warning requires a match or load limit that uses the
-//! uncached-token estimate and a depth of at most 256 block hashes. The load limit tests
-//! cover the boundary. See `hold::tests::put_out` for `preemptible` queues with no higher
-//! queue acting on them.
+//! The engine emits each applicable warning once when it takes a spec, including through the store.
+//! Validation alone is silent.
 
 use std::{collections::BTreeMap, fmt};
 
 use super::*;
 use crate::{
-    document::spec::{Bounds, CanarySpec, ConsistentHashParams, Match, ScoreStage, ShadowSpec},
+    document::spec::{
+        Bounds, CanarySpec, ConsistentHashParams, Match, ScoreStage, ShadowSpec, ViewSpec,
+    },
     engine::{
         framework::admission::edges::tests::logged,
         in_process::policy_labels::{PolicyLabelHost, PolicyLabels},
@@ -20,11 +16,11 @@ use crate::{
     store::MemoryStore,
 };
 
-/// The keyless ring and the uncached-token match at default depth trigger both warnings.
 fn both(number: u64) -> PolicySpec {
     let mut document = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
     document.generation = number;
     document.view.routing_key = None;
+    document.view.max_block_hashes = 256;
     document.bindings[0].matcher.uncached_tokens = Some(Bounds {
         min: Some(1),
         max: None,
@@ -45,8 +41,6 @@ fn each_warned(said: &str) -> [usize; 2] {
     ]
 }
 
-/// A ring with neither a routing key source nor `prefix_tokens` scores every worker zero.
-/// An `epd` encoder keys by item content instead and gets no warning.
 #[test]
 fn a_ring_whose_requests_have_no_key_source_is_warned_of_at_its_start() {
     let warned = |said: &str| {
@@ -155,6 +149,16 @@ fn a_start_says_each_warning_of_its_document_once() {
     let engine = engine.expect("the engine started");
     let said = logged(|| _ = engine.apply(checked(2)));
     assert_eq!(each_warned(&said), [1, 1], "put in force: {said}");
+    let mut default_depth = both(3);
+    default_depth.view.max_block_hashes = ViewSpec::default().max_block_hashes;
+    let default_depth = AppliedSpec::validate_in(&default_depth, &estimating(), &[])
+        .expect("the document validates");
+    let said = logged(|| _ = engine.apply(default_depth));
+    assert_eq!(
+        each_warned(&said),
+        [1, 0],
+        "default depth does not warn: {said}"
+    );
 }
 
 fn warning_rows(said: &str) -> Vec<&str> {
@@ -250,7 +254,6 @@ fn a_labels_spec_that_says_what_stands_says_no_warning() {
     assert_eq!(each_warned(&said), [0, 0], "a spec that stands: {said}");
 }
 
-/// The warning names the first earlier `single` that can decline a pair for a shared model.
 #[test]
 fn a_pairs_binding_behind_a_single_one_is_warned_of_at_its_start() {
     let warned = |said: &str| {
@@ -306,7 +309,6 @@ fn a_pairs_binding_behind_a_single_one_is_warned_of_at_its_start() {
 const PAIR: bool = true;
 const SINGLE: bool = false;
 
-/// A `pd-pair` binding where `order` says `PAIR`, else a `single` one, each of its model.
 fn ordered(order: &[(bool, &str)]) -> PolicySpec {
     let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("two presets");
     let one = PolicySpec::preset("random").expect("a built-in preset");
@@ -321,7 +323,6 @@ fn ordered(order: &[(bool, &str)]) -> PolicySpec {
     document
 }
 
-/// The one row the engine says at its start of the warning whose line holds `words`.
 fn row_of(document: &PolicySpec, words: &str) -> String {
     let checked = AppliedSpec::validate(document).expect("the document validates");
     let said = logged(|| _ = InProcess::new(checked));
@@ -351,7 +352,6 @@ fn a_single_binding_that_no_pair_reaches_first_is_not_warned_of() {
 
     let said = row(&ordered(&[(SINGLE, "m"), (PAIR, "m")]));
     assert!(said.contains("bindings=1 behind 0"), "{said}");
-    // Models outside `a*` still reach the single binding first.
     let said = row(&ordered(&[(PAIR, "a*"), (SINGLE, "*"), (PAIR, "*")]));
     assert!(said.contains("bindings=2 behind 1"), "{said}");
     let said = row(&ordered(&[(SINGLE, "*"), (SINGLE, "m"), (PAIR, "m")]));
@@ -374,7 +374,6 @@ fn a_single_binding_that_no_pair_reaches_first_is_not_warned_of() {
     ]));
     assert_eq!(said, "", "each single binding is shielded");
 
-    // Matching on a request fact leaves some pairs of `m` uncovered, so validation fails here.
     let mut asking = ordered(&[(PAIR, "m"), (SINGLE, "m"), (PAIR, "*")]);
     asking.bindings[0].matcher.prompt_tokens = Some(Bounds {
         min: Some(4_096),
@@ -387,8 +386,6 @@ fn a_single_binding_that_no_pair_reaches_first_is_not_warned_of() {
     );
 }
 
-/// The warning names the first binding of the plan ahead that asks nothing of a request and names
-/// every model of the binding behind.
 #[test]
 fn a_binding_an_earlier_one_hides_is_warned_of_at_its_start() {
     let row = |document: &PolicySpec| row_of(document, "stands behind one of its plan");
@@ -447,8 +444,6 @@ fn a_binding_an_earlier_one_hides_is_warned_of_at_its_start() {
     );
 }
 
-/// The warning lists only priorities above every cap. A spec that neither sets nor reads
-/// priorities has no priority table.
 #[test]
 fn the_values_above_every_cap_are_warned_of_at_the_start() {
     let warned = |said: &str| {
@@ -480,7 +475,6 @@ fn the_values_above_every_cap_are_warned_of_at_the_start() {
     );
     let reached = r#","tenants":{"acme":{"max_priority":7}}"#;
     assert_eq!(warned(&started(&format!("{table}{reached}"))), 0);
-    // On the default table, a priority without a cap leaves `interactive` unreachable too.
     let said = started(r#","tenants":{"acme":{"max_priority":100}}"#);
     assert!(said.contains("values=system (200)"), "{said}");
     let said = started(r#","tenants":{"acme":{"priority":-5}}"#);

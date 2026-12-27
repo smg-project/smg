@@ -1,5 +1,3 @@
-//! Image-only fan-out, retaining the original prompt outside image anchors.
-
 use std::sync::Arc;
 
 use smg_grpc_client::{common_proto::Modality, vllm_proto as vllm};
@@ -9,8 +7,6 @@ use crate::routers::grpc::{context::EncodeWorkerAssignment, proto_wrapper::Proto
 
 #[cfg(test)]
 thread_local! {
-    /// The batched keys a merge read on this thread, one step a key of the
-    /// list: the count a merge case reads.
     static KEY_TEST_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -27,7 +23,6 @@ fn tokens(request: &vllm::GenerateRequest) -> Option<&[u32]> {
     }
 }
 
-/// Batch images assigned to the same E; leave single-E and mixed media alone.
 pub(super) fn split(
     request: &mut ProtoGenerateRequest,
     assignments: &[EncodeWorkerAssignment],
@@ -65,11 +60,8 @@ pub(super) fn split(
     if owners.len() < 2 {
         return None;
     }
-    // The request is copied once: an item carries its whole `url` (a `data:`
-    // url is the payload), so a copy per group would copy every payload once
-    // per encoder. The ids and the text are set aside around that copy, not
-    // copied, and its items are taken out; each group then gets the ids it
-    // keeps and its own items, moved.
+    // Copy the request with its items once and take them out before the per-group copies: a
+    // `data:` url item is the payload, so copying it per group copies it once per encoder.
     let vllm::generate_request::Input::Tokenized(prompt) = original.input.as_mut()? else {
         return None;
     };
@@ -85,7 +77,6 @@ pub(super) fn split(
     let mut groups = Vec::with_capacity(owners.len());
     let last = owners.len() - 1;
     for (turn, (worker, indices)) in owners.into_iter().enumerate() {
-        // The last group takes what is left itself.
         let mut child = if turn == last {
             std::mem::take(&mut rest)
         } else {
@@ -199,9 +190,7 @@ pub(super) fn merge(
     let mut mm = first.clone();
     mm.mm_hashes.clear();
     mm.mm_placeholders.clear();
-    // The clone holds the tensors of the first answer. A key of the list
-    // takes the payload of its tensor there, once: a key the list repeats
-    // and a key that holds no tensor take nothing.
+    // A key takes its tensor's payload once; a repeated key or one with no tensor takes nothing.
     let mut listed = 0;
     for key in &first.batched_keys {
         #[cfg(test)]
@@ -260,8 +249,6 @@ pub(super) fn merge(
             transfer_ids.into_iter().collect::<Option<Vec<_>>>()?.into(),
         );
     }
-    // The identity below replaces the references, so they are left out of
-    // the copy rather than copied.
     let mut merged = request.clone_without_mm_pixels_or_media_refs();
     if !merged.apply_media_identity(vllm::MediaIdentity {
         prompt_token_ids: expanded,

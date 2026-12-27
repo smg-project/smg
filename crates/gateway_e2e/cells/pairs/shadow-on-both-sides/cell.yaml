@@ -1,0 +1,63 @@
+shows: A pd-pair binding's per-side shadow records shadow decisions for both prefill and decode without sending traffic to the shadow's picks.
+
+workers:
+  - name: p1
+    role: prefill
+  - name: p2
+    role: prefill
+  - name: d1
+    role: decode
+  - name: d2
+    role: decode
+
+script:
+  # Until each side's load limit counts both workers: see the README (#11676).
+  - send: { as: prime, count: 2, headers: { x-setup: "on" } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: worker_load, role: prefill }, is: 2 }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: worker_load, role: decode }, is: 2 }
+  # p2 has one request after the primes: its count of 1 in `received` leaves none for `chats`.
+  - until:
+      metric: { name: smg_worker_requests_total, labels: { worker: "${p2}" }, is: 1 }
+  - state_load: { worker: p2, load: { num_waiting_reqs: 8 } }
+  - state_load: { worker: d2, load: { num_waiting_reqs: 8 } }
+  # The engine reads the reports after the gateway shows them: 8 of 16 on each side.
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: worker_load, role: prefill }, is: 0.5 }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: worker_load, role: decode }, is: 0.5 }
+  - send: { as: chats, count: 6 }
+
+expect:
+  - answers: { of: prime, status: 200, worker: { d1: 1, d2: 1 }, attempts: 2 }
+  - answers:
+      of: chats
+      status: 200
+      worker: { d1: 6 }
+      attempts: 2
+  - received: { p1: 7, p2: 1, d1: 7, d2: 1 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: live_p }
+      is: 6
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: live_d }
+      is: 6
+  - metric:
+      name: smg_policy_shadow_decisions_total
+      labels: { binding: "1", side: prefill, kind: agreed }
+      is: 3
+  - metric:
+      name: smg_policy_shadow_decisions_total
+      labels: { binding: "1", side: prefill, kind: other-target }
+      is: 3
+  - metric:
+      name: smg_policy_shadow_decisions_total
+      labels: { binding: "1", side: decode, kind: agreed }
+      is: 3
+  - metric:
+      name: smg_policy_shadow_decisions_total
+      labels: { binding: "1", side: decode, kind: other-target }
+      is: 3

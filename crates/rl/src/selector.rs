@@ -19,7 +19,6 @@ struct Term {
     values: Vec<String>,
 }
 
-/// A parsed selector. Terms are AND-ed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Selector {
     source: String,
@@ -210,7 +209,8 @@ impl Selector {
         &self.source
     }
 
-    /// Exact-match evaluation against a merged label view.
+    /// Whether the labels in `view`, as `merged_labels` builds them, satisfy every term, comparing
+    /// values exactly.
     pub fn matches(&self, view: &HashMap<String, String>) -> bool {
         self.terms.iter().all(|t| {
             let actual = view.get(&t.key);

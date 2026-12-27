@@ -44,10 +44,8 @@ use smg_grand_central::{
     tracking::{Outcome, PlacementSide, TransportClass},
 };
 
-/// Allow ample time for loopback even under Callgrind.
 const WAIT: Duration = Duration::from_secs(60);
 
-/// The tokens a request of a cell under a limit states of its body.
 const BODY: u32 = 64;
 
 fn limited(refuses: bool) -> AppliedSpec {
@@ -146,7 +144,6 @@ fn main() {
             "--requests" => requests = number(word()).expect("a count of requests"),
             "--workers" => workers = number(word()).expect("a count of workers"),
             "--limit" => limit = word(),
-            // What `cargo bench` hands every target.
             _ => {}
         }
     }

@@ -1,5 +1,3 @@
-//! The push reader belongs to its link's keeper. See [`LinkKeeper::read_pushes`].
-
 use std::{
     net::{Ipv4Addr, SocketAddr},
     pin::pin,
@@ -46,7 +44,6 @@ fn validated(document: &str) -> AppliedSpec {
         .expect("the stock stages hold it")
 }
 
-/// Like the host, keep the engine alive for the process lifetime.
 pub(super) fn engine_under(document: &str) -> &'static InProcess {
     Box::leak(Box::new(InProcess::new(validated(document))))
 }
@@ -56,8 +53,6 @@ fn runs(engine: &InProcess) -> (u64, Option<Digest>) {
     (spec.generation(), spec.digest())
 }
 
-/// The callback holds a clone of `held` until the reader thread ends or the callback is
-/// dropped unused. Either way the test regains the sole reference.
 fn applying(
     engine: &'static InProcess,
     held: &Arc<()>,
@@ -69,7 +64,6 @@ fn applying(
     }
 }
 
-/// Keep the socket bound but idle to test a keeper with no listening controller.
 fn keeping_nobody() -> (LinkKeeper, TcpSocket) {
     let socket = TcpSocket::new_v4().unwrap();
     socket
@@ -95,7 +89,6 @@ pub(super) fn taken() -> proto::GatewayAckRow {
     }
 }
 
-/// The controller lists a gateway's answer only while its session stands.
 pub(super) async fn answers(
     controller: &mut Serving,
     what: &str,
@@ -135,7 +128,6 @@ fn said(lines: &Logged, words: &str) -> usize {
     taken.matches(words).count()
 }
 
-/// The engine uses its next generation. The gateway acknowledges the controller's generation.
 #[tokio::test]
 async fn a_keepers_reader_puts_a_pushed_document_in_force_and_answers_its_controller() {
     let file = spec_file(RANDOM);
@@ -170,9 +162,7 @@ async fn a_keepers_reader_puts_a_pushed_document_in_force_and_answers_its_contro
     controller.stop().await;
 }
 
-/// Records whether the keeper task was still running when the reader dropped its callback.
 struct AtItsDrop {
-    /// Closed once the keeper's task has ended.
     task: watch::Receiver<bool>,
     stood: Arc<Mutex<Option<bool>>>,
 }
@@ -183,8 +173,6 @@ impl Drop for AtItsDrop {
     }
 }
 
-/// Stop waits for the current push while the keeper can still redial for its answer.
-/// Here the test's last link clone keeps the session open until dropped.
 #[tokio::test]
 async fn a_push_in_hand_at_the_stop_is_answered_ahead_of_the_sessions_end() {
     let file = spec_file(RANDOM);
@@ -240,7 +228,6 @@ async fn a_push_in_hand_at_the_stop_is_answered_ahead_of_the_sessions_end() {
     controller.stop().await;
 }
 
-/// Dropping the keeper signals the reader without waiting for it.
 #[tokio::test]
 async fn a_keeper_dropped_unstopped_ends_its_reader() {
     let (mut keeper, _socket) = keeping_nobody();
@@ -278,7 +265,6 @@ fn a_runtime_that_ends_under_a_standing_keeper_is_not_held_by_its_reader() {
             Vec::new(),
             applying(engine, &held),
         );
-        // Give the reader time to block. An unstarted reader would not hold up shutdown.
         time::sleep(Duration::from_millis(100)).await;
         (keeper, socket)
     });
@@ -338,7 +324,6 @@ fn pushing(generation: u64, document: &str) -> proto::ControllerFrame {
     }
 }
 
-/// Queue a second push while the first callback blocks. Signal stop before releasing it.
 async fn a_stop_with_a_push_waiting() -> (usize, (u64, Option<Digest>)) {
     let mut leader = Leading::start(|_| quiet()).await;
     let engine = engine_under(LEAST_LOAD);
@@ -373,7 +358,6 @@ async fn a_stop_with_a_push_waiting() -> (usize, (u64, Option<Digest>)) {
         .expect("the first push reaches the host's function")
         .expect("the reader holds the function");
 
-    // Observe the queued push independently of the blocked reader.
     push(2, LEAST_LOAD);
     let mut pushes = link.spec_pushes();
     let next = async {
@@ -412,7 +396,6 @@ async fn a_push_that_waits_behind_the_one_in_hand_is_not_read_at_a_stop() {
     }
 }
 
-/// The keeper does not restart a reader that exits on its own.
 #[tokio::test]
 async fn a_function_that_panics_ends_the_reader_with_one_error_line() {
     let (lines, _taken) = logged();
@@ -474,7 +457,6 @@ async fn a_function_that_panics_under_a_stop_is_said_in_one_warning() {
     controller.stop().await;
 }
 
-/// Return zero when the host count is absent from the engine's metrics.
 fn hosts(engine: &InProcess) -> u64 {
     let mut page = String::new();
     engine.render_series(&mut page);
@@ -484,7 +466,6 @@ fn hosts(engine: &InProcess) -> u64 {
     shown.map_or(0, |count| count.parse().expect("a count"))
 }
 
-/// A frame can update the gateway count without a payload. An omitted count preserves the last one.
 #[tokio::test]
 async fn a_keepers_reader_states_its_controllers_count_of_gateways_to_the_hosts_engine() {
     let mut leader = Leading::start(|_| quiet()).await;
@@ -530,7 +511,6 @@ const AUTO: &str = "apiVersion: smg.policy/v1\n\
     - by: admission\n      requests_per_minute: 600\n\
     bindings:\n- profile: default\n  admission: shared\n";
 
-/// The reader marks the supplied stage registry as reporting host counts for `share: auto`.
 #[tokio::test]
 async fn a_keepers_reader_takes_a_pushed_share_of_auto_under_a_catalog_that_said_no_count() {
     let mut leader = Leading::start(|_| quiet()).await;

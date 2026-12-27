@@ -1,40 +1,8 @@
-//! Inbound `Gossip` gRPC service.
-//!
-//! Implements the proto-defined `Gossip` service (see
-//! `proto/gossip.proto`). For each accepted connection this file
-//! handles both RPCs:
-//!
-//! - **`PingServer` (unary)**: SWIM-style ping with optional embedded
-//!   `state_sync` and `ping_req` indirect-probe forwarding. Used by
-//!   the membership channel; no streaming, no per-call task state.
-//! - **`SyncStream` (bidirectional streaming)**: spawns **two tasks**
-//!   per accepted stream that share a few small pieces of state:
-//!   - **Inbound-handler task** — reads frames the dialer sends.
-//!     The first non-empty `msg.peer_id` is written into
-//!     `learned_peer: Arc<RwLock<Option<String>>>` and later frames are
-//!     held to it. Each frame is handled by
-//!     [`handle_frame`], the
-//!     same way the dialer handles its own; the idle timeout around
-//!     `incoming.next()` lives in
-//!     [`next_frame`].
-//!   - **Inbound-sender task** — every 1 Hz, reads the shared
-//!     [`RoundBatch`](crate::kv::RoundBatch) slot produced by
-//!     [`gossip_controller`](crate::gossip_controller)'s event loop and
-//!     runs [`send_round`]
-//!     for the learned peer.
-//!
-//! Asymmetry with the outbound side: the dialer (gossip_controller)
-//! knows its counterparty by name at task-spawn time. The acceptor
-//! here does not — the only way to associate the in-flight TCP/gRPC
-//! connection with a logical mesh identity (today, pre-mTLS-derived
-//! identity) is to read the first inbound frame's `peer_id`. That
-//! learning step is what `learned_peer` exists for.
-
 use std::{net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use futures::Stream;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tonic::{
     transport::{
         server::{Router, TcpIncoming},
@@ -48,15 +16,16 @@ use tracing::instrument;
 use super::{
     crdt_kv::CrdtWatermark,
     dialer::Dialer,
+    membership::{
+        member_transition_line, notify_membership, status_of, write_member, ClusterState, Probe,
+        Write,
+    },
     metrics::{peer_connection_opened, record_ack, record_nack, record_peer_reconnect},
     partition::PartitionDetector,
-    service::{
-        gossip::{
-            self,
-            gossip_server::{Gossip, GossipServer},
-            GossipMessage, NodeState, NodeStatus, NodeUpdate, Ping, PingReq, StreamMessage,
-        },
-        member_transition_line, status_of, write_member, ClusterState, Probe, Write,
+    service::gossip::{
+        self,
+        gossip_server::{Gossip, GossipServer},
+        GossipMessage, NodeState, NodeStatus, NodeUpdate, Ping, PingReq, StreamMessage,
     },
     transport::{
         limits::MAX_MESSAGE_SIZE,
@@ -66,23 +35,19 @@ use super::{
 };
 use crate::kv::{MeshKV, RoundBatch};
 
-/// Where a prepared gossip server accepts: a listener its caller bound, or
-/// the configured address, bound when it serves.
 enum Incoming {
     Listener(TcpIncoming),
     Address(SocketAddr),
 }
 
-/// A gossip server built by [`GossipService::prepare`] and not yet serving:
-/// its TLS configuration, when the node has TLS material, is already built.
-/// [`serve`](Self::serve) runs it until the shutdown signal completes.
+/// A gossip server built by [`GossipService::prepare`] and not yet serving: its TLS configuration,
+/// when the node has TLS material, is already built.
 pub struct PreparedGossipServer {
     router: Router,
     incoming: Incoming,
 }
 
 impl PreparedGossipServer {
-    /// Serves until `signal` completes.
     pub async fn serve<F: std::future::Future<Output = ()>>(self, signal: F) -> Result<()> {
         match self.incoming {
             Incoming::Listener(incoming) => {
@@ -98,14 +63,8 @@ impl PreparedGossipServer {
     }
 }
 
-/// Server-side handler for the proto-defined `Gossip` service.
-///
-/// One instance per mesh node. Configured at startup by
-/// `service.rs::MeshServerBuilder` and registered with tonic. Holds
-/// shared references to the cluster state, mTLS config, partition
-/// detector, the per-node `RoundBatch` slot owned by the controller,
-/// and the node's `MeshKV`. See module docs for the per-accepted-
-/// stream task topology spawned by `sync_stream`.
+/// Server-side handler for the `Gossip` service: one per mesh node, built by
+/// `service.rs::MeshServer`.
 #[derive(Debug)]
 pub struct GossipService {
     state: ClusterState,
@@ -113,26 +72,14 @@ pub struct GossipService {
     advertise_addr: SocketAddr,
     self_name: String,
     partition_detector: Option<Arc<PartitionDetector>>,
-    /// The node's dials: the relayed probes go through it, and the listener's
-    /// TLS configuration comes from the identity it holds.
     dialer: Arc<Dialer>,
-    /// Shared reference to the current stream RoundBatch, drained once
-    /// per round by the GossipController. Server-side handlers read
-    /// broadcast drain_entries and also emit targeted_entries addressed
-    /// to the remote peer learned from the first inbound message, so
-    /// publish_to(peer) works in both directions of a peer pair.
     current_stream_batch: Option<Arc<parking_lot::RwLock<Arc<RoundBatch>>>>,
-    /// Node-wide MeshKV handle. Owns the stream buffers, subscriber
-    /// registry, and chunk assembler shared with the client-side
-    /// SyncStream handlers.
     mesh_kv: Option<Arc<MeshKV>>,
+    membership: Option<Arc<watch::Sender<u64>>>,
 }
 
-/// The HTTP/2 flow-control credit one stream on an accepted connection may
-/// hold (the server default).
 const STREAM_WINDOW_BYTES: u32 = 1 << 20;
-/// The credit of the whole accepted connection: the sync stream from a peer
-/// and that peer's probes share it, so it is four streams' worth, not one.
+/// Four streams' worth, because a peer's sync stream and its probes share it.
 const CONNECTION_WINDOW_BYTES: u32 = 4 << 20;
 
 impl GossipService {
@@ -151,14 +98,10 @@ impl GossipService {
             dialer: Dialer::new(None),
             current_stream_batch: None,
             mesh_kv: None,
+            membership: None,
         }
     }
 
-    /// Attach the shared stream RoundBatch reference. Server-side
-    /// handlers emit broadcast drain_entries plus targeted_entries
-    /// whose target matches the remote peer learned from the first
-    /// inbound StreamMessage, so publish_to() works in both directions
-    /// of a peer pair.
     pub fn with_current_stream_batch(
         mut self,
         current_stream_batch: Arc<parking_lot::RwLock<Arc<RoundBatch>>>,
@@ -167,10 +110,6 @@ impl GossipService {
         self
     }
 
-    /// Attach the node-wide MeshKV handle. Plumbed from the server
-    /// builder so stream buffers, subscribers, and the chunk assembler
-    /// are shared between the client-side (outbound) and server-side
-    /// (inbound) SyncStream handlers.
     pub fn with_mesh_kv(mut self, mesh_kv: Arc<MeshKV>) -> Self {
         self.mesh_kv = Some(mesh_kv);
         self
@@ -181,26 +120,20 @@ impl GossipService {
         self
     }
 
-    /// The node's dialer, shared with the gossip controller and the handler:
-    /// with the node's TLS identity, the listener serves TLS.
     pub(crate) fn with_dialer(mut self, dialer: Arc<Dialer>) -> Self {
         self.dialer = dialer;
         self
     }
 
-    /// The tonic server for this service: with the node's TLS material, the
-    /// server's TLS configuration is built here, from the files the mTLS
-    /// manager reads, so material that exists but cannot be used fails here,
-    /// not where the server is polled.
+    pub(crate) fn with_membership_watch(mut self, membership: Arc<watch::Sender<u64>>) -> Self {
+        self.membership = Some(membership);
+        self
+    }
+
+    /// Material that exists but cannot be used fails here, not where the server is polled.
     async fn server_builder(&self) -> Result<Server> {
-        // The sync stream a peer dials runs on the channel its probes use,
-        // so the two share this connection's flow-control window. The
-        // server default gives the connection no more credit than one
-        // stream may take (1 MiB each), and a stream whose reader is busy
-        // with a large batch or a full reply queue would hold the whole
-        // window while the peer's probe waits for credit, until its deadline
-        // marked this node Suspected. The connection gets four times what a
-        // stream may take, so the probes keep their headroom.
+        // The server default gives the connection no more credit than one stream (1 MiB), so a busy
+        // stream reader could starve the probes that share it until this node is marked Suspected.
         let mut server = Server::builder()
             .initial_stream_window_size(STREAM_WINDOW_BYTES)
             .initial_connection_window_size(CONNECTION_WINDOW_BYTES);
@@ -221,19 +154,14 @@ impl GossipService {
         Ok(server)
     }
 
-    /// This service's server, built but not serving: on `listener` when one
-    /// is given (the caller bound it), else on the configured listen address,
-    /// bound when it serves. Everything that can fail before the server
-    /// serves happens here, the TLS configuration first of all, so a caller
-    /// learns of it before it serves anything itself.
+    /// Builds the server without serving it, on `listener` when given, else on the configured
+    /// listen address, which is bound only when it serves.
     pub async fn prepare(
         self,
         listener: Option<tokio::net::TcpListener>,
     ) -> Result<PreparedGossipServer> {
         let incoming = match listener {
-            // The socket option the address path sets (tonic's server
-            // default): TCP_NODELAY on every accepted connection; no
-            // keepalive either way.
+            // As the address path does (tonic's default): TCP_NODELAY, no keepalive.
             Some(listener) => {
                 Incoming::Listener(TcpIncoming::from(listener).with_nodelay(Some(true)))
             }
@@ -251,36 +179,46 @@ impl GossipService {
         })
     }
 
-    /// A live node raises its own version past a peer's later one so its
-    /// next leave wins. A peer that missed the leave and probed the stopped
-    /// node can have a suspicion at the same version as the leave.
+    /// A live node raises its own version past a peer's later one so its next leave wins.
     fn merge_state(&self, incoming_nodes: Vec<NodeState>) -> bool {
-        let mut state = self.state.write();
         let mut updated = false;
-        for node in incoming_nodes {
-            let Some((held, entry)) = write_member(&mut state, &self.self_name, Write::Peer(node))
-            else {
-                continue;
-            };
-            updated = true;
-            match held {
-                _ if entry.name == self.self_name => {}
-                None => log::info!(
-                    "{}",
-                    member_transition_line(&entry, "joined this node's table")
-                ),
-                Some(held) if held.status != entry.status => log::info!(
-                    "{}",
-                    member_transition_line(
-                        &entry,
-                        format_args!("a peer's table; was {:?}", status_of(&held))
-                    )
-                ),
-                Some(_) => {}
+        let mut changed = false;
+        {
+            let mut state = self.state.write();
+            for node in incoming_nodes {
+                let Some((held, entry)) =
+                    write_member(&mut state, &self.self_name, Write::Peer(node))
+                else {
+                    continue;
+                };
+                updated = true;
+                if held.as_ref() != Some(&entry) {
+                    changed = true;
+                }
+                match held {
+                    _ if entry.name == self.self_name => {}
+                    None => log::info!(
+                        "{}",
+                        member_transition_line(&entry, "joined this node's table")
+                    ),
+                    Some(held) if held.status != entry.status => log::info!(
+                        "{}",
+                        member_transition_line(
+                            &entry,
+                            format_args!("a peer's table; was {:?}", status_of(&held))
+                        )
+                    ),
+                    Some(_) => {}
+                }
+            }
+            if updated {
+                log::info!("Cluster state updated. Current nodes: {}", state.len());
             }
         }
-        if updated {
-            log::info!("Cluster state updated. Current nodes: {}", state.len());
+        if changed {
+            if let Some(tx) = &self.membership {
+                notify_membership(tx);
+            }
         }
         updated
     }
@@ -304,7 +242,6 @@ impl Gossip for GossipService {
                     log::debug!("Merging state from Ping: {} nodes", stat_sync.nodes.len());
                     self.merge_state(stat_sync.nodes);
                 }
-                // Return current status of self node (could be Alive or Leaving)
                 let current_status = {
                     let state = self.state.read();
                     state
@@ -325,9 +262,8 @@ impl Gossip for GossipService {
                         "PingReq names no member this node holds at that address",
                     ));
                 }
-                // The probe sent on the asker's behalf carries no table: the
-                // asker's is not this node's to send, and the target's own
-                // answer is what the asker is waiting for.
+                // The relayed probe carries no table: the asker's is not this node's to send,
+                // and the asker is waiting for the target's own answer.
                 let probe = gossip::gossip_message::Payload::Ping(Ping { state_sync: None });
                 let res = self.dialer.ping(&node, Some(probe)).await?;
                 Ok(Response::new(res))
@@ -348,21 +284,12 @@ impl Gossip for GossipService {
         const CHANNEL_CAPACITY: usize = 128;
         let (tx, rx) = mpsc::channel::<Result<StreamMessage, Status>>(CHANNEL_CAPACITY);
 
-        // Remote peer identity, learned from the first inbound message and
-        // used by the sender to filter targeted_entries.
         let learned_peer: Arc<parking_lot::RwLock<Option<String>>> =
             Arc::new(parking_lot::RwLock::new(None));
 
-        // Per-peer CRDT send watermark: the highest version this peer has acked
-        // for each key. The sender filters the op-log by it; the inbound handler
-        // advances it on CrdtAck. Keyed by key so a dropped/late op only delays
-        // that one key (resent next round), never strands it.
         let acked: Arc<parking_lot::RwLock<CrdtWatermark>> =
             Arc::new(parking_lot::RwLock::new(CrdtWatermark::new()));
 
-        // Server-side stream sender: the shared round every second, for the
-        // peer once it is learned (until then only the CRDT ops go out).
-        // Skipped when no current_stream_batch is attached.
         let sender_handle = if let Some(stream_batch_handle) = self.current_stream_batch.clone() {
             let tx_sender = tx.clone();
             let self_name_sender = self_name.clone();
@@ -380,11 +307,8 @@ impl Gossip for GossipService {
                 loop {
                     interval.tick().await;
 
-                    // If the paired inbound handler has dropped its end of
-                    // the mpsc, we have nobody to send to. Exit cleanly
-                    // instead of looping forever — important when peer never
-                    // identifies (so we never reach try_send to learn the
-                    // channel is closed).
+                    // Nothing reads this channel once tonic dropped `rx`: exit here, since a peer
+                    // that never identifies never reaches try_send to learn the channel is closed.
                     if tx_sender.is_closed() {
                         return;
                     }
@@ -419,21 +343,14 @@ impl Gossip for GossipService {
             reason = "server-side inbound handler bound to sync_stream lifetime; terminates when the stream closes"
         )]
         tokio::spawn(async move {
-            // The dialer's name comes with its first frame; the stream is
-            // counted under that name only, so no series carries a
-            // placeholder for the time before the name is known. The count
-            // lives in `counted` and goes when the task ends, however it ends.
             let mut peer_id = String::new();
             let mut counted = None;
             let mut sequence: u64 = 0;
 
             let mut peer_arc: Arc<str> = Arc::from("");
             while let Some(msg) = next_frame(&mut incoming, &peer_id).await {
-                // Bind peer_id to the first non-empty inbound id. A later
-                // frame whose msg.peer_id (empty or otherwise) doesn't
-                // match is treated as identity change and closes the
-                // stream. Pre-mTLS-binding defence; mTLS-derived
-                // identity is the authoritative long-term fix.
+                // Bind peer_id to the first non-empty inbound id; a later frame with a different
+                // peer_id (empty or otherwise) closes the stream.
                 if peer_id.is_empty() {
                     if !msg.peer_id.is_empty() {
                         peer_id = msg.peer_id.clone();
@@ -462,8 +379,6 @@ impl Gossip for GossipService {
                 )
                 .await;
                 match frame {
-                    // The dialer names itself with a heartbeat; answering it
-                    // is the acceptor's part, once per heartbeat received.
                     Frame::Heartbeat => {
                         if tx
                             .send(Ok(build_heartbeat(sequence, &self_name)))
@@ -483,10 +398,6 @@ impl Gossip for GossipService {
                 }
             }
 
-            // The stream is over: its count goes with the guard, and its end
-            // is counted under the name it was learned as. A stream that
-            // closed before its first frame named the dialer was never a peer
-            // connection: nothing is recorded for it.
             if counted.take().is_some() {
                 record_peer_reconnect(&peer_id);
             }

@@ -1,14 +1,4 @@
-//! The history a Responses request continues, as the input items the
-//! engine-side builders consume.
-//!
-//! Every path that rebuilds a request's history (the buffered, streaming and
-//! background responses) goes through [`load_history`]: the
-//! stored chain behind `previous_response_id`, then the stored items of
-//! `conversation`, then the request's own input, each stored item converted
-//! back by the one conversion of this module. A stored turn's tool calls and
-//! their outputs come back as they were stored, in the order they were stored;
-//! a conversation longer than [`MAX_CONVERSATION_HISTORY_ITEMS`] replays its
-//! newest items, from a turn boundary on.
+//! The history a Responses request continues, as the input items the engine-side builders consume.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -35,19 +25,24 @@ use super::{
 use crate::routers::{
     common::{
         persistence_utils::split_stored_message_content,
-        responses_compat::lower_responses_request_for_local_backend,
+        responses_compat::lower_responses_request_for_local_backend_mapped,
     },
     error,
 };
 
-/// How many of a conversation's stored items a request replays: its newest
-/// ones, oldest first; what is older is not in the prompt. A window this
-/// limit cuts can begin inside a turn, so it begins at its first turn
-/// boundary (a message the client sent, or a call with its output) and the
-/// outputs of the calls before the window are left out of it.
+pub(crate) struct LoadedHistory {
+    pub request: ResponsesRequest,
+    /// Maps each `request.input` item index to the caller's submitted `input` index,
+    /// or `None` for replayed history, text inputs, and gateway-appended items.
+    pub input_item_indices: Vec<Option<usize>>,
+}
+
+pub(crate) const CONVERSATION_NOT_FOUND_CODE: &str = "conversation_not_found";
+pub(crate) const ITEM_NOT_FOUND_CODE: &str = "item_not_found";
+
+/// A cut window begins at its first turn boundary (a client message, or a call with its output).
 const MAX_CONVERSATION_HISTORY_ITEMS: usize = 100;
 
-/// The stores a request's history is read from.
 #[derive(Clone, Copy)]
 pub(crate) struct HistoryStores<'a> {
     pub responses: &'a Arc<dyn ResponseStorage>,
@@ -56,7 +51,6 @@ pub(crate) struct HistoryStores<'a> {
 }
 
 impl ResponsesContext {
-    /// The stores this context reads a request's history from.
     pub(crate) fn history_stores(&self) -> HistoryStores<'_> {
         HistoryStores {
             responses: &self.response_storage,
@@ -66,18 +60,23 @@ impl ResponsesContext {
     }
 }
 
-/// `request` with the history it continues loaded into its input: the items
-/// of the `previous_response_id` chain, then the items of `conversation`,
-/// then the request's own input, every `item_reference` among them resolved.
-/// `previous_response_id` is cleared once its chain is loaded; a request that
-/// continues nothing keeps its input as it came. `tenant` is the caller's
-/// tenant: a previous response or a conversation of another tenant answers as
-/// a missing one does.
+/// A previous response or a conversation of another tenant answers as a missing one does.
+#[cfg(test)]
 pub(crate) async fn load_history(
     stores: HistoryStores<'_>,
     request: &ResponsesRequest,
     tenant: Option<&str>,
 ) -> Result<ResponsesRequest, Response> {
+    load_history_mapped(stores, request, tenant)
+        .await
+        .map(|loaded| loaded.request)
+}
+
+pub(crate) async fn load_history_mapped(
+    stores: HistoryStores<'_>,
+    request: &ResponsesRequest,
+    tenant: Option<&str>,
+) -> Result<LoadedHistory, Response> {
     let mut history: Vec<ResponseInputOutputItem> = Vec::new();
     let mut continues = false;
 
@@ -90,8 +89,7 @@ pub(crate) async fn load_history(
         );
         continues = true;
     }
-    // Where the chain's items end, for the pass below (resolution maps every
-    // item to one item, so it holds after it).
+    // Resolution maps each item to one item, so this position still holds after it.
     let chain_items = history.len();
 
     if let Some(conversation) = &request.conversation {
@@ -99,20 +97,18 @@ pub(crate) async fn load_history(
         continues = true;
     }
 
+    let own_len = match &request.input {
+        ResponseInput::Items(items) => Some(items.len()),
+        ResponseInput::Text(_) => None,
+    };
     let mut loaded = request.clone();
     if continues {
-        // The copy of the request's own input made just above is the one that
-        // joins the history, moved out of the loaded request; the normaliser
-        // reshapes it in place instead of copying every item a second time.
         let own_input = std::mem::replace(&mut loaded.input, ResponseInput::Items(Vec::new()));
         history.extend(current_input_items(own_input));
         loaded.input = ResponseInput::Items(history);
         loaded.previous_response_id = None;
     }
 
-    // Resolve `item_reference` input items against what this request already
-    // loaded (the previous_response_id chain, the conversation history) and,
-    // failing that, the response store.
     if let ResponseInput::Items(items) = &loaded.input {
         if items
             .iter()
@@ -124,19 +120,9 @@ pub(crate) async fn load_history(
         }
     }
 
-    // The chain's items, their references resolved (a stored call behind an
-    // `item_reference` counts as loaded): the results of calls that did not
-    // survive the reload go. A chain is cut at the store's depth cap, at an
-    // expired or deleted record or at another tenant's, with no word of it,
-    // and the oldest turn kept then opens with the result of a call the turn
-    // before it issued, which is gone: it answers nothing the request
-    // replays, and the contract profiles refuse a tool result with no call
-    // before it (`ProviderProfile::unanswerable_tool_result`), so keeping it
-    // would refuse every later request on the chain for a call the client
-    // never sent. A conversation's window keeps its own rule
-    // (`conversation_items`), and the request's own items stay out of it: a
-    // result among them with no call before it is the client's and keeps its
-    // refusal.
+    // The chain is cut silently at the store's depth cap or at an expired, deleted or other
+    // tenant's record, and the profiles refuse a result with no call; the request's own items keep
+    // that refusal.
     if chain_items > 0 {
         if let ResponseInput::Items(items) = &mut loaded.input {
             let rest = items.split_off(chain_items);
@@ -153,11 +139,20 @@ pub(crate) async fn load_history(
         }
     }
 
-    // Lower any inline `additional_tools` / `agent_message` items (from the
-    // loaded history or the current turn) into standard top-level `tools` and
-    // `user` messages for local backends, while keeping the caller's original
-    // `request` untouched for persistence so subsequent turns can replay them.
-    lower_responses_request_for_local_backend(&mut loaded)?;
+    // After chain pruning above, the caller's items are the final `own_len` items.
+    let own_start = match (&loaded.input, own_len) {
+        (ResponseInput::Items(items), Some(len)) if continues => items.len().saturating_sub(len),
+        _ => 0,
+    };
+    // The caller's `request` stays untouched for persistence, so later turns can replay its
+    // `additional_tools` and `agent_message` items.
+    let kept = lower_responses_request_for_local_backend_mapped(&mut loaded)?;
+    let input_item_indices = match (&loaded.input, own_len) {
+        (ResponseInput::Items(items), Some(_)) => (0..items.len())
+            .map(|i| kept.as_deref().map_or(i, |m| m[i]).checked_sub(own_start))
+            .collect(),
+        _ => Vec::new(),
+    };
     if continues && loaded.tool_choice.is_none() {
         loaded.normalize();
     }
@@ -171,13 +166,12 @@ pub(crate) async fn load_history(
         "Loaded conversation history"
     );
 
-    Ok(loaded)
+    Ok(LoadedHistory {
+        request: loaded,
+        input_item_indices,
+    })
 }
 
-/// The request's own input as items: a text input is the user message it
-/// stands for; an item list is normalized (a bare `{role, content}` message
-/// becomes a message item), every other item kept as it came. The input is
-/// taken by value: what is not reshaped moves, nothing is copied.
 pub(crate) fn current_input_items(input: ResponseInput) -> Vec<ResponseInputOutputItem> {
     match input {
         ResponseInput::Text(text) => vec![ResponseInputOutputItem::Message {
@@ -191,8 +185,6 @@ pub(crate) fn current_input_items(input: ResponseInput) -> Vec<ResponseInputOutp
     }
 }
 
-/// The items a stored response replays as: its input items, then its output
-/// items, each as it was stored.
 fn stored_response_items(stored: &StoredResponse) -> Vec<ResponseInputOutputItem> {
     let output = stored.raw_response.get("output").and_then(Value::as_array);
     stored
@@ -207,7 +199,6 @@ fn stored_response_items(stored: &StoredResponse) -> Vec<ResponseInputOutputItem
         .collect()
 }
 
-/// Whether a stored item is one the history replays: see [`unreplayed_kind`].
 fn replays(item: &ResponseInputOutputItem) -> bool {
     match unreplayed_kind(item) {
         Some(kind) => {
@@ -221,18 +212,8 @@ fn replays(item: &ResponseInputOutputItem) -> bool {
     }
 }
 
-/// Whether the chat conversion (`responses_to_chat`) carried `part` of a
-/// message with `role` when a stored turn was answered. A stored message
-/// replays the content parts the conversion carried: it never carried an
-/// `input_file`, an `input_image` without an `image_url` (a `file_id` is not
-/// resolvable here) or a media part of a `developer` message (the developer
-/// turn folds into the system text). Such parts are left out when the
-/// history loads, as an unreplayed item is ([`unreplayed_kind`]): the turn
-/// was answered without them, and a continuation refused on them until the
-/// client edits a chain it cannot edit is a conversation the client cannot
-/// carry on. A request's own input is not filtered and keeps its refusal, and
-/// so does a conversation item the client added itself (no response wrote
-/// it, so the conversion never answered without its parts).
+/// The chat conversion never carried an `input_file`, an `input_image` without an `image_url`, or a
+/// media part of a `developer` message.
 fn chat_carried(role: &str, part: &ResponseContentPart) -> bool {
     match part {
         ResponseContentPart::InputFile { .. } => false,
@@ -245,8 +226,6 @@ fn chat_carried(role: &str, part: &ResponseContentPart) -> bool {
     }
 }
 
-/// `item` with the content parts the chat conversion never carried left out
-/// (see [`chat_carried`]); an item that is not a message is returned as it is.
 fn replayed_parts(mut item: ResponseInputOutputItem) -> ResponseInputOutputItem {
     fn keep_carried(role: &str, parts: &mut Vec<ResponseContentPart>) {
         parts.retain(|part| {
@@ -276,16 +255,8 @@ fn replayed_parts(mut item: ResponseInputOutputItem) -> ResponseInputOutputItem 
     item
 }
 
-/// The name of a stored item's kind when neither conversion takes it as
-/// input (a hosted image generation, an approval the client sent, the
-/// computer, shell, patch and local-shell tools, a compaction), `None` for a
-/// kind the history replays. Such rows are left out when the history loads
-/// rather than refused later: the gateway wrote them itself (a hosted tool's
-/// output, the client's approval turn), and a continuation that fails on
-/// them until the client deletes the row is a conversation the client cannot
-/// carry on. A request's own input items are not filtered and keep their
-/// refusal. Every variant is named, so a new one has to say whether the
-/// history replays it.
+/// Kinds neither conversion takes as input are left out at load, not refused later: the gateway
+/// wrote them itself, and a continuation could not be carried on until the client deletes them.
 fn unreplayed_kind(item: &ResponseInputOutputItem) -> Option<&'static str> {
     match item {
         ResponseInputOutputItem::ImageGenerationCall { .. } => Some("image_generation_call"),
@@ -320,11 +291,8 @@ fn unreplayed_kind(item: &ResponseInputOutputItem) -> Option<&'static str> {
     }
 }
 
-/// What a stored hosted tool call replays as its result: its output when it
-/// has one, else its error's text when it failed (a failed call stores an
-/// empty output and the failure under `error`; replaying it as an empty
-/// result would tell the model the call succeeded and said nothing), else
-/// nothing (a call that has not run).
+/// A failed call stores an empty output and the failure under `error`; an empty result would tell
+/// the model the call succeeded and said nothing.
 pub(crate) fn hosted_call_result(
     output: Option<&str>,
     error: Option<&McpToolCallError>,
@@ -351,13 +319,6 @@ pub(crate) fn hosted_call_result(
     }
 }
 
-/// The input item a conversation row replays as: a message row from its
-/// content parts and the phase label it may carry, a reasoning row added
-/// through the conversations API from the bare content it stores, any other
-/// row from the whole item it stores. `None` for a row that has no input form
-/// (a built-in tool call, an older schema), which is left out. The row is
-/// consumed: its strings become the item's, with no copy; a row that carries
-/// its id on the row only has that id written into the item.
 fn conversation_item_as_input(item: ConversationItem) -> Option<ResponseInputOutputItem> {
     match item.item_type.as_str() {
         "message" => {
@@ -389,9 +350,8 @@ fn conversation_item_as_input(item: ConversationItem) -> Option<ResponseInputOut
             }
         },
         _ => {
-            // A whole-item row keeps the item under its own fields; a row
-            // added through the conversations API carries its id on the row
-            // only, and an item is found by id when referenced.
+            // A row added through the conversations API carries its id on the row only; the id
+            // is written into the item when it has none, as an item is found by id when referenced.
             let mut whole = item.content;
             let id = item.id.0;
             if let Some(fields) = whole.as_object_mut() {
@@ -410,20 +370,12 @@ fn conversation_item_as_input(item: ConversationItem) -> Option<ResponseInputOut
     }
 }
 
-/// The input item a stored item replays as, read from the stored value in
-/// place; `None` for one with no input form (a built-in tool call, an older
-/// schema), which is left out.
 fn stored_item_as_input(item: &Value) -> Option<ResponseInputOutputItem> {
     ResponseInputOutputItem::deserialize(item)
         .map_err(|e| warn!("Failed to deserialize stored item: {}. Item: {}", e, item))
         .ok()
 }
 
-/// The replayable items of a conversation, its newest
-/// [`MAX_CONVERSATION_HISTORY_ITEMS`] oldest first, as the caller's `tenant`
-/// may see it: a conversation of another tenant is as missing. An
-/// `item_reference` row of the window is resolved as one of the request's own
-/// is ([`resolve_item_references`], its 404 and its 400 included).
 async fn conversation_items(
     stores: HistoryStores<'_>,
     conversation_id: &str,
@@ -443,26 +395,20 @@ async fn conversation_items(
         })?;
     if !conversation.is_some_and(|conversation| conversation.is_visible_to(tenant)) {
         return Err(error::not_found(
-            "conversation_not_found",
+            CONVERSATION_NOT_FOUND_CODE,
             format!(
                 "Conversation '{conversation_id}' not found. Please create the conversation first using the conversations API."
             ),
         ));
     }
 
-    // The newest items, listed newest first so that the limit cuts the
-    // oldest off, then put back in the order they were stored. One more than
-    // the limit is asked for: a conversation of exactly the limit replays
-    // whole, and only one with an item past the window is cut.
+    // One more than the limit is asked for: a conversation of exactly the limit replays whole, and
+    // only one with an item past the window is cut.
     let params = data_connector::ListParams {
         limit: MAX_CONVERSATION_HISTORY_ITEMS + 1,
         order: data_connector::SortOrder::Desc,
         after: None,
     };
-    // A listing the store did not answer (or refused) is not an answer
-    // without the conversation's context: the client reads a 503 for a
-    // timed-out store and a 500 for any other failure, as every other
-    // store-dependent answer of this path does.
     let mut stored = stores
         .conversation_items
         .list_items(&conv_id, params)
@@ -480,12 +426,8 @@ async fn conversation_items(
         stored.drain(..stored.len() - MAX_CONVERSATION_HISTORY_ITEMS);
     }
     let mut hidden = false;
-    // The rows the rule hid, converted: the call of an output among them is
-    // not replayed either.
     let mut skipped = Vec::new();
-    // A row a stored response wrote was answered without the parts the
-    // pipeline never carried; a row the client added to the conversation
-    // itself (no response id) was answered by nobody and keeps every part,
+    // A row the client added itself (no response id) was answered by nobody and keeps every part,
     // so the conversion refuses it as it would the request's own.
     let items: Vec<ResponseInputOutputItem> = stored
         .into_iter()
@@ -503,9 +445,6 @@ async fn conversation_items(
         .collect();
     let mut items = without_calls_answered_by(items, &skipped);
     if cut {
-        // The window is cut at the limit: it begins at its first turn boundary
-        // (the tail of the turn the cut split is not replayed), and an output
-        // whose call is before it is not either.
         debug!(
             conversation_id,
             limit = MAX_CONVERSATION_HISTORY_ITEMS,
@@ -513,11 +452,7 @@ async fn conversation_items(
         );
         items = from_turn_boundary(items);
     }
-    // The output of a call the rule hid is no history, as after a cut.
     let lost_rows = cut || hidden;
-    // A call the window holds as an `item_reference` row pairs as a stored
-    // call does: what the boundary left is resolved before the outputs are
-    // matched with their calls.
     let references: Vec<(usize, ResponseInputOutputItem)> = items
         .iter()
         .enumerate()
@@ -526,20 +461,19 @@ async fn conversation_items(
         .collect();
     if !references.is_empty() {
         let mut marked = resolve_item_references(stores.responses.as_ref(), items, tenant).await?;
-        // Each reference row goes back in front of the item it named, as a
-        // mark: the pair rule passes it by, whatever it takes out.
+        // Each reference row goes back in front of the item it named, as a mark: the pair rule
+        // passes it by, whatever it takes out.
         for (at, row) in references.into_iter().rev() {
             marked.insert(at, row);
         }
         if !cut {
-            // Not after a cut: the boundary may have dropped the output the
-            // first run kept a stored call for, and a run here would take
-            // that call from under the output the request brings.
+            // Not after a cut: the boundary may have dropped the output the first run kept a stored
+            // call for, and a run here would take that call from under the output the request
+            // brings.
             marked = without_calls_answered_by(marked, &skipped);
         }
-        // An output before a reference pairs with the calls before that
-        // reference alone: a call a reference names must not keep an
-        // older output of its id.
+        // An output before a reference pairs with the calls before that reference alone: a call
+        // a reference names must not keep an older output of its id.
         items = Vec::with_capacity(marked.len());
         for item in marked {
             if !matches!(item, ResponseInputOutputItem::ItemReference { .. }) {
@@ -556,19 +490,12 @@ async fn conversation_items(
     })
 }
 
-/// Replace every `item_reference` input item by the item it points to: an item
-/// already in the list (loaded from the previous_response_id chain or the
-/// conversation history) or an output item of a stored response the caller's
-/// `tenant` may see. An unknown id answers 404, as the public API does, and
-/// so does an item of another tenant's response.
 async fn resolve_item_references(
     storage: &dyn ResponseStorage,
     items: Vec<ResponseInputOutputItem>,
     tenant: Option<&str>,
 ) -> Result<Vec<ResponseInputOutputItem>, Response> {
     let mut resolved = ResolvedRows::with_capacity(items.len());
-    // The output of the stored response the last look-up handed back: a
-    // reference to another of its items reads it there, not from the store.
     let mut held: Option<HeldOutput> = None;
     for item in items {
         let ResponseInputOutputItem::ItemReference { id, .. } = &item else {
@@ -580,8 +507,7 @@ async fn resolve_item_references(
         }
         let mut at = held.as_mut().and_then(|held| held.position_of(id));
         if at.is_none() {
-            // One stored response at a time: the held one goes before the
-            // look-up.
+            // One stored response at a time: the held one goes before the look-up.
             drop(held.take());
             #[cfg(test)]
             OUTPUT_ITEM_LOOKUPS.set(OUTPUT_ITEM_LOOKUPS.get() + 1);
@@ -595,10 +521,8 @@ async fn resolve_item_references(
                         &e,
                     )
                 })?
-                // The items of a response its client asked not to store are
-                // not stored items (its record is kept for its polling window
-                // only), and a response of another tenant has none the caller
-                // may see.
+                // The items of a response its client asked not to store are not stored items, and a
+                // response of another tenant has none the caller may see.
                 .filter(|response| {
                     !data_connector::is_unstored(response) && response.is_visible_to(tenant)
                 })
@@ -607,12 +531,10 @@ async fn resolve_item_references(
         }
         let Some(candidate) = at.and_then(|at| held.as_ref()?.items.get(at)) else {
             return Err(error::not_found(
-                "item_not_found",
+                ITEM_NOT_FOUND_CODE,
                 format!("Item with id '{id}' not found."),
             ));
         };
-        // a stored item that has no input form (a built-in tool call, an older
-        // schema) exists but cannot be re-injected: say so, not "not found"
         match ResponseInputOutputItem::deserialize(candidate) {
             Ok(found) => resolved.push(found),
             Err(e) => {
@@ -633,45 +555,23 @@ async fn resolve_item_references(
     Ok(resolved.rows)
 }
 
-/// How many times over the references of one request may walk a list (the
-/// rows resolved so far, the output of a held response) before its ids are
-/// indexed.
 const WALKS_BEFORE_ID_INDEX: usize = 4;
 
 #[cfg(test)]
 thread_local! {
-    /// The rows the references resolved on this thread walked to compare
-    /// their ids. A test reads it to pin where the walks end.
     static REFERENCE_ROWS_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// The keys the index of the ids copied for the rows pushed on this
-    /// thread. A test reads it to pin which pushes copy one.
     static ID_KEYS_COPIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// The output items of a held response the references on this thread
-    /// walked to compare their ids. A test reads it to pin where the walks
-    /// end.
     static HELD_OUTPUT_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// The stored responses the references on this thread looked up. A test
-    /// reads it to pin which references ask the store.
     static OUTPUT_ITEM_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Where the first entry of each id stands in a list that only grows. A
-/// look-up walks from the first entry, which is what a few look-ups cost
-/// least. Once the walks have read more entries than `WALKS_BEFORE_ID_INDEX`
-/// times the list holds, the ids are indexed and a look-up reads one entry.
-/// The entry a look-up finds is the same by the walk and by the index: the
-/// first one of its id.
 #[derive(Default)]
 struct FirstOfId {
-    /// Entries the walks read so far, one compare an entry.
     walked: usize,
-    /// Where the first entry of each id stands; `None` while the walks serve.
     index: Option<HashMap<String, usize>>,
 }
 
 impl FirstOfId {
-    /// Notes `entry`, pushed at `at`, under its id where the index stands,
-    /// unless an earlier entry has that id.
     fn note<T>(&mut self, entry: &T, at: usize, id_of: impl Fn(&T) -> Option<&str>) {
         if let Some(index) = &mut self.index {
             if let Some(id) = id_of(entry) {
@@ -682,7 +582,6 @@ impl FirstOfId {
         }
     }
 
-    /// Where the first of `entries` that has `id` stands, if one does.
     fn find<T>(
         &mut self,
         entries: &[T],
@@ -710,8 +609,6 @@ impl FirstOfId {
     }
 }
 
-/// The output items of the stored response a reference looked up. The rest
-/// of the response is dropped at once.
 struct HeldOutput {
     items: Vec<Value>,
     ids: FirstOfId,
@@ -729,7 +626,6 @@ impl HeldOutput {
         }
     }
 
-    /// Where the first output item that has `id` stands, if one does.
     fn position_of(&mut self, id: &str) -> Option<usize> {
         #[cfg(test)]
         let walked = self.ids.walked;
@@ -740,13 +636,10 @@ impl HeldOutput {
     }
 }
 
-/// The id an output item of a stored response carries.
 fn output_item_id(item: &Value) -> Option<&str> {
     item.get("id").and_then(Value::as_str)
 }
 
-/// The rows `resolve_item_references` resolved so far; a reference finds the
-/// first row of its id through `FirstOfId`.
 struct ResolvedRows {
     rows: Vec<ResponseInputOutputItem>,
     ids: FirstOfId,
@@ -760,17 +653,12 @@ impl ResolvedRows {
         }
     }
 
-    /// Adds a row of the request or of the store. Where the index stands, the
-    /// row is noted under its id unless an earlier row has that id.
     fn push(&mut self, row: ResponseInputOutputItem) {
         self.ids.note(&row, self.rows.len(), input_item_id);
         self.rows.push(row);
     }
 
-    /// Adds a copy of the first row that has `id` and says whether one does.
-    /// That first row stays the one a reference finds, so the index of the
-    /// ids is left as it stands: the copy costs it no key and no second
-    /// look-up.
+    /// That first row stays the one a reference finds, so the id index is left as it stands.
     fn push_copy_of(&mut self, id: &str) -> bool {
         let Some(found) = self.first_of(id).cloned() else {
             return false;
@@ -779,7 +667,6 @@ impl ResolvedRows {
         true
     }
 
-    /// The first row that has `id`, if one does.
     fn first_of(&mut self, id: &str) -> Option<&ResponseInputOutputItem> {
         #[cfg(test)]
         let walked = self.ids.walked;
@@ -790,8 +677,6 @@ impl ResolvedRows {
     }
 }
 
-/// The id an input item carries, for `item_reference` resolution. Every
-/// variant is named, so a new one has to say whether it carries an id.
 fn input_item_id(item: &ResponseInputOutputItem) -> Option<&str> {
     match item {
         ResponseInputOutputItem::Message { id, .. }
@@ -821,8 +706,6 @@ fn input_item_id(item: &ResponseInputOutputItem) -> Option<&str> {
         | ResponseInputOutputItem::ShellCallOutput { id, .. }
         | ResponseInputOutputItem::ApplyPatchCall { id, .. }
         | ResponseInputOutputItem::ApplyPatchCallOutput { id, .. } => id.as_deref(),
-        // a reference is what gets resolved, never a resolution; a bare input
-        // message carries no id
         ResponseInputOutputItem::ItemReference { .. }
         | ResponseInputOutputItem::SimpleInputMessage { .. } => None,
     }

@@ -1,6 +1,5 @@
-//! Test support of the regular stages: the shared components of a gateway
-//! with no parser names (without a worker, or over given
-//! registries and parser), and a builder client on a mock engine.
+//! Test support for the regular stages: shared gateway components and a builder client on a mock
+//! engine.
 
 use std::sync::Arc;
 
@@ -29,9 +28,6 @@ use crate::routers::{
     },
 };
 
-/// The gateway's shared components over `tokenizer_registry` and `worker_registry`,
-/// reading with `parser`: no parser names, no multimodal components, the tokenizer
-/// autoload on.
 pub(crate) fn components_over(
     tokenizer_registry: Arc<TokenizerRegistry>,
     worker_registry: Arc<WorkerRegistry>,
@@ -48,7 +44,6 @@ pub(crate) fn components_over(
     })
 }
 
-/// A gateway with no parser names and no worker.
 pub(crate) fn components() -> Arc<SharedComponents> {
     components_over(
         Arc::new(TokenizerRegistry::new()),
@@ -56,9 +51,6 @@ pub(crate) fn components() -> Arc<SharedComponents> {
     )
 }
 
-/// The components of a gateway whose workers process the media of `model`,
-/// a model without a media spec: `tokenizer` registered for it over a text
-/// family's config, in the directory handed back for the test to keep.
 pub(crate) async fn components_forwarding_media_of(
     model: &str,
     tokenizer: Arc<dyn Tokenizer>,
@@ -131,8 +123,6 @@ pub(crate) async fn effort_prompt_of(request: ChatCompletionRequest, model_type:
     }
 }
 
-/// A builder client connected to a mock engine serving `model_id`, with the
-/// engine's task, aborted by the test when it is done.
 pub(crate) async fn mock_backend_client(model_id: &str) -> (BackendClient, JoinHandle<()>) {
     let (url, engine) = mock_engine(model_id).await;
     let client = VllmEngineClient::connect(&url)
@@ -141,20 +131,8 @@ pub(crate) async fn mock_backend_client(model_id: &str) -> (BackendClient, JoinH
     (BackendClient::Grpc(GrpcClient::Vllm(client)), engine)
 }
 
-/// A forced call's structural tag as preparation spells one. With no worker
-/// selected the shaping leaves it as it is, so the engine's request carries
-/// it unchanged and the attempt stamp carries it unshaped.
 pub(crate) const FORCED_CALL_TAG: &str = r#"{"type":"structural_tag","format":{"type":"triggered_tags","triggers":["<tool_call>"],"tags":[]}}"#;
 
-/// What the sequence the chat and Messages builders share makes of a fixed
-/// request on the mock engine's wire: `temperature` 0.5 and `max_tokens` 7
-/// asked, the ids `[1, 2, 3]` for the prompt, [`FORCED_CALL_TAG`] as the
-/// constraint, no media, no selected worker, no PD. The plan carries the id
-/// minted under `prefix`, the ids as the prompt with no text beside them, the
-/// client's sampling knobs and the tag as the request carried it; the attempt
-/// stamp carries the minted id, the mask of the knobs the client left unset,
-/// the pre-default baseline and the unshaped constraint with no parser and no
-/// first-token lead.
 pub(crate) fn assert_fixed_request_plan(
     plan: &ExecutionPlan,
     stamp: &AttemptStamp,

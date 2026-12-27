@@ -1,57 +1,26 @@
-//! How a chat template writes a table's turn where the response template's patterns leave the
-//! text open.
-//!
-//! A response template reads more than one spelling of a call (`\s*` takes any whitespace,
-//! `[^>]*?` any attributes, and the text outside every field is dropped whatever it is). A
-//! structural tag writes one spelling, and it has to be the one the model's chat template renders,
-//! or the constraint pushes the model off the text it was trained on. A [`Layout`] is that
-//! spelling, as the chat template rendered a turn:
-//!
-//! - how one call is written ([`CallLayout`]): the text before the call's terminal, the header,
-//!   a parameter, the text around the parameters, the trailer and the terminal that closes the
-//!   call, each a [`Written`] text with the places where the tool's name, the key and the value
-//!   stand, and the call's index for a template that numbers its calls ([`Segment::Index`]); a
-//!   call whose arguments are one JSON value has no parameter, and its tag writes the tool's
-//!   schema where the value stands;
-//! - what comes between two calls and after the last;
-//! - how a value that is not a string is spelled ([`Spellings`]);
-//! - what a thought and an answer are written with around the table's terminals, and the terminal
-//!   that closes each, of the ones the table has ([`Message`]).
-//!
-//! Whoever compiles a table learns its layout from a rendering of the chat template (a probe
-//! conversation, read back through the table) and gives it to the table
-//! ([`Format::with_layout`]). Parsing does not read it. [`Layout::check`] says whether it fits the
-//! table. The structural tags of a shaped call, and a table's thought and answer, are written from
-//! the layout ([`Format::grammar_for`]); a shaped call whose table has no layout that fits has no
-//! tag.
-//!
-//! [`Format::with_layout`]: crate::Format::with_layout
-//! [`Format::grammar_for`]: crate::Format::grammar_for
+//! How a chat template writes a table's turn where the response template's patterns leave the text
+//! open; a structural tag must write the spelling the chat template renders.
 
 use super::{
     Arguments, Atom, CallShape, Class, Match, Matcher, NameSource, Pattern, Slot, Verdict,
 };
 use crate::format::{CallSyntax, Emits, Format};
 
-/// A text as the template writes it, with the places where a call's name, a parameter's key and
-/// its value stand.
+/// A text as the template writes it, with the places where a call's name, a parameter's key and its
+/// value stand.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Written(pub Box<[Segment]>);
 
 /// One segment of a [`Written`] text.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Segment {
-    /// These characters.
     Lit(Box<str>),
-    /// The place of the tool's name, a parameter's key or its value.
     Slot(Slot),
-    /// The place of the call's index (Kimi K2's `functions.NAME:N`): the number a template gives
-    /// each call of a turn, which no request knows ahead. A tag writes any run of digits there; a
-    /// written-out text reads `0`.
+    /// The call's index (Kimi K2's `functions.NAME:N`), which no request knows ahead; a tag writes
+    /// any run of digits there, and a written-out text reads `0`.
     Index,
 }
 
-/// The index as a written-out text reads it: the first call's.
 const INDEX_SAMPLE: &str = "0";
 /// A second index the check reads the header with: two digits, since the tag writes any run of
 /// digits and a pattern that reads one digit alone would pass `INDEX_SAMPLE` but not the tag.
@@ -80,8 +49,6 @@ impl Written {
             .count()
     }
 
-    /// The text with `name` and `key` written in their places, cut where the value stands: what
-    /// comes before it and after it (empty when the text has no value). The index reads `0`.
     pub(crate) fn around_the_value(&self, name: &str, key: &str) -> (String, String) {
         let (mut before, mut after) = (String::new(), String::new());
         let mut out = &mut before;
@@ -97,8 +64,6 @@ impl Written {
         (before, after)
     }
 
-    /// The text with `name` written in its place, cut where the call's index stands: what comes
-    /// before it and after it, or `None` when the text has no index.
     pub(crate) fn around_the_index(&self, name: &str) -> (String, Option<String>) {
         let (mut before, mut after) = (String::new(), None);
         for segment in &*self.0 {
@@ -113,8 +78,6 @@ impl Written {
         (before, after)
     }
 
-    /// The text with `name`, `key` and `value` written in their places, and where each stands in
-    /// it, by its slot; the call's index reads `index`.
     fn filled(
         &self,
         name: &str,
@@ -147,31 +110,16 @@ impl Written {
     }
 }
 
-/// How a template writes one call of a shaped table, part by part, as its rendering showed: a
-/// call is `lead`, the region's terminal, `header`, `before`, the parameters (each as `parameter`
-/// says, `between` two of them), `after`, `trailer` and `close`. Text that `between` and `after`
-/// both begin with follows every parameter (the newline a template writes after each), so a call
-/// with no parameter has `before`, then the rest of `after`. Under the JSON syntax
-/// ([`CallSyntax::Json`]) a call is the table's opening marker, `header`, the arguments, `trailer`
-/// and the closing marker, and no other part is written.
+/// Text that `between` and `after` both begin with follows every parameter, so a call with no
+/// parameter has `before`, then the rest of `after`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct CallLayout {
-    /// Before the call's terminal where the call is the first thing written after the prompt or a
-    /// thought, or nothing; may name the tool (Muse Glimmer: ` to=NAME<|message|>…`).
     pub lead: Written,
-    /// The header, after the terminal, with the tool's name in its place where the header captures
-    /// it (`\n<function=NAME>` for the `\s*<function=(?P<name>…)>` of Qwen 3.5's).
     pub header: Written,
-    /// What comes after the header, before the first parameter.
     pub before: Box<str>,
-    /// One parameter: its tag with the key and the value in their places, and the end the template
-    /// writes after the value (`<parameter=KEY>\nVALUE\n</parameter>`).
     pub parameter: Written,
-    /// What comes between two parameters.
     pub between: Box<str>,
-    /// What comes after the last parameter, before the trailer.
     pub after: Box<str>,
-    /// The trailer, before the closing terminal (`</function>\n`); empty for a shape with none.
     pub trailer: Box<str>,
     /// The terminal that closes each call; `None` when the stream's stop closes the last (a stop
     /// token, hidden by the stop decoder), and [`Layout::between_calls`] holds a closing terminal.
@@ -182,45 +130,33 @@ pub struct CallLayout {
 /// close it, as its rendering showed.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Message {
-    /// What it writes before the terminal that opens the region (Muse Glimmer's space before
-    /// `to=user<|message|>`).
     pub before: Box<str>,
-    /// After the region's close, before what comes next (Muse Glimmer: `<|start|>assistant` after
-    /// a thought's `<|eom|>`); for an answer the stop ends, before the stop.
     pub after: Box<str>,
-    /// Whether the stream's stop ends the region (a stop token, which the stop decoder hides)
-    /// rather than a terminal the template writes.
     pub stops: bool,
-    /// The terminal that closes the region as the rendering wrote it, which the tags write: a
-    /// template may close a region more than one way (a response template's `close` given as a
-    /// list), and the table's rows do not say which one its chat template renders. `None` where
-    /// the stop ends the region, or where the layout does not say: the tags then write the
-    /// region's first row out in the table.
+    /// The close the rendering wrote, since a region may close more than one way; `None` where the
+    /// stop ends the region or the layout does not say, and the tags write the region's first row
+    /// out.
     pub close: Option<Box<str>>,
 }
 
 /// How a template writes `true`, `false` and `null`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Words {
-    /// As JSON writes them.
     #[default]
     Json,
-    /// As Python does: `True`, `False`, `None`.
     Python,
 }
 
 /// How a template writes a list or an object.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Nested {
-    /// As JSON, which the value's schema constrains.
     #[default]
     Json,
-    /// As text no schema spells (Python's repr).
     Text,
 }
 
 /// How a template writes a value its schema types as other than a string, as its rendering of a
-/// call showed. A number is JSON.
+/// call showed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Spellings {
     pub words: Words,
@@ -228,61 +164,40 @@ pub struct Spellings {
 }
 
 /// How a chat template writes a turn of a table where the response template's patterns leave the
-/// text open, as it rendered one (the module doc says why). The tags are written from it;
-/// parsing does not read it. [`Layout::check`] says whether it fits a table.
+/// text open, as it rendered one.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Layout {
-    /// How it writes one call.
     pub call: CallLayout,
-    /// What it writes after one call (after its close, when it writes one) and before the next
-    /// call's lead, or `None` when it writes one call in a turn: a tag then holds one call.
+    /// `None` when the template writes one call in a turn: a tag then holds one call.
     pub between_calls: Option<Box<str>>,
-    /// What it writes after the last call (after its close, when it writes one), up to the end of
-    /// the turn: a stop token that ends the turn is not written, since the stop decoder hides it.
+    /// A stop token that ends the turn is not written, since the stop decoder hides it.
     pub after_calls: Box<str>,
-    /// How it writes a value that is not a string.
     pub values: Spellings,
-    /// How it writes the thought, for a table with one.
     pub thought: Option<Message>,
-    /// How it writes an answer.
     pub answer: Option<Message>,
 }
 
 /// Why a layout does not fit a table.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum LayoutError {
-    /// Calls neither given as data nor the JSON syntax's, or calls given as data whose arguments
-    /// are neither tagged parameters nor one JSON value (the two ways a layout knows).
     #[error("the table's calls are not tagged parameters or a JSON value given as data")]
     Calls,
-    /// A layout that writes a parameter, or text around the parameters, for arguments that are
-    /// one JSON value, which the tag writes as the tool's schema alone after the header.
     #[error(
         "the table's arguments are one JSON value, which takes no parameter and no text around it"
     )]
     JsonArguments,
-    /// A text with places other than the ones its part holds once each.
     #[error("the {0} as written has places its part does not hold")]
     Places(&'static str),
-    /// A part as written that its pattern does not read as the layout says: no match, a match that
-    /// ends elsewhere, or a place the pattern does not capture.
     #[error("the {0} as written does not match its pattern where the layout says")]
     Unmatched(&'static str),
-    /// Text around the parameters that holds the literal a parameter's tag begins with, where a
-    /// search for parameters would find one.
     #[error("the text {0} the parameters holds the literal a parameter's tag begins with")]
     Trigger(&'static str),
-    /// A terminal the layout names that has no such row in the table; or, under the JSON syntax, a
-    /// close named for a call at all: such a call ends with the table's closing marker alone.
     #[error("the {0} is no terminal that closes it in the table")]
     Close(&'static str),
-    /// A thought or an answer the table has no state for.
     #[error("the table has no state for the {0}")]
     Region(&'static str),
 }
 
-/// A sample of `min` characters (at least one) a class holds, for writing a place a pattern
-/// captures: a letter where the class takes one.
 fn sample(class: &Class, min: u16) -> String {
     let one = ['f', 'a', 'x', 'k', '0', '_', '-', '.']
         .into_iter()
@@ -292,7 +207,6 @@ fn sample(class: &Class, min: u16) -> String {
     std::iter::repeat_n(one, usize::from(min.max(1))).collect()
 }
 
-/// The class and the least length of the run `pattern` captures as `slot`.
 fn captured(pattern: &Pattern, slot: Slot) -> Option<(&Class, u16)> {
     pattern.0.iter().find_map(|atom| match atom {
         Atom::Run {
@@ -305,7 +219,6 @@ fn captured(pattern: &Pattern, slot: Slot) -> Option<(&Class, u16)> {
     })
 }
 
-/// Whether `found` matched `text` up to `length`, each of `spans` where the layout put it.
 fn fits(found: &Match, length: usize, spans: &[Option<(usize, usize)>; 3], slots: &[Slot]) -> bool {
     found.end() == length
         && slots.iter().all(|&slot| {
@@ -319,30 +232,8 @@ fn fits(found: &Match, length: usize, spans: &[Option<(usize, usize)>; 3], slots
 }
 
 impl Layout {
-    /// Whether the layout fits `format`, a table whose calls are given as data
-    /// ([`CallSyntax::Shaped`]) with tagged parameters or one JSON value for their arguments, or
-    /// the JSON syntax ([`CallSyntax::Json`]).
-    ///
-    /// # Errors
-    /// The first part that does not fit, as a [`LayoutError`]. For given-as-data calls:
-    /// - the texts hold the places their parts hold: the lead and the header the name (the header
-    ///   once where it captures the name; the lead at most once), the header alone the call's
-    ///   index (at most once), a parameter its key and its value once each; a JSON value takes
-    ///   no parameter and no text around it;
-    /// - the header, a parameter and the trailer as written match the shape's patterns where the
-    ///   layout puts the places, with the text that follows each in a call;
-    /// - the text around the parameters holds no literal a parameter begins with;
-    /// - the call's close is a terminal with a row out of the call's state, or, for none, the
-    ///   table's stop row closes the call;
-    /// - the table has a thought and an answer where the layout writes them, the stop ending the
-    ///   answer only where a stop token closes it, and a close the layout names for either is a
-    ///   terminal with a row out of its state.
-    ///
-    /// A table of the JSON syntax fits a layout whose call writes nothing, or a header that holds
-    /// the name once and no other place, with its trailer, and no other part and no close (the
-    /// table's markers open and close each call); its thought and answer are held the same way.
-    /// The header's text is not read back as the object the syntax reads: that it spells one is
-    /// for whoever gives the layout to get right.
+    /// The header's text is not read back as the object the JSON syntax reads: that it spells one
+    /// is for whoever gives the layout to get right.
     pub fn check(&self, format: &Format) -> Result<(), LayoutError> {
         let shape = match format.call_syntax() {
             Some(CallSyntax::Shaped(shape)) => shape,
@@ -440,10 +331,8 @@ impl Layout {
         self.check_rows(format)
     }
 
-    /// What a layout may write for a table of the JSON syntax, the one question [`Self::check`]
-    /// and [`Self::json_call`] ask: `Ok(false)` for a call that writes nothing, `Ok(true)` for a
-    /// header that holds the name once and no other place, with its trailer. No other part is
-    /// written and no close named: the table's markers open and close each call.
+    /// `Ok(false)` for a call that writes nothing, `Ok(true)` for a header that holds the name once
+    /// and no other place, with its trailer.
     fn json_parts(&self) -> Result<bool, LayoutError> {
         let call = &self.call;
         if !call.lead.0.is_empty() {
@@ -471,10 +360,9 @@ impl Layout {
         Ok(written)
     }
 
-    /// What the layout writes around the arguments of a call to `name` under the JSON syntax: the
-    /// header with `name` in its place, and the trailer. `name` is the text of the name as a JSON
-    /// string, without the quotes. `None` where the layout's call is not one [`Self::check`] holds
-    /// for the syntax, or writes nothing: the call then takes the family's spelling.
+    /// `name` is the name as a JSON string without the quotes; `None` where the call is not one
+    /// [`Self::check`] holds for the syntax, or writes nothing, and the call takes the family's
+    /// spelling.
     pub(crate) fn json_call(&self, name: &str) -> Option<(String, &str)> {
         match self.json_parts() {
             Ok(true) => Some((
@@ -485,12 +373,6 @@ impl Layout {
         }
     }
 
-    /// The header as written for a call to `name` after `terminal`, if the shape's header reads it
-    /// back as a call to that tool, with the call's text after it as a stream reads it: the header
-    /// captures exactly the name where the layout puts it, or, for a name the template writes,
-    /// `name` is that one; the call's index, where the header has its place, reads `0`. `None`
-    /// for a name the header's class does not hold, or one longer than the most a header holds
-    /// undecided.
     pub(crate) fn header_for(
         &self,
         shape: &CallShape,
@@ -500,7 +382,6 @@ impl Layout {
         self.header_written(shape, terminal, name, INDEX_SAMPLE)
     }
 
-    /// [`Self::header_for`] with the call's index written as `index`.
     fn header_written(
         &self,
         shape: &CallShape,
@@ -527,9 +408,6 @@ impl Layout {
         reads(&mut matcher, &follows, header.len(), &spans, slots).then_some(header)
     }
 
-    /// One parameter as written for `key`, cut where its value stands, if the shape's tag reads it
-    /// back with that key, its value where the layout puts it, with the call's text after it as a
-    /// stream reads it. `None` for a key the tag's class does not hold.
     pub(crate) fn parameter_for(&self, shape: &CallShape, key: &str) -> Option<(String, String)> {
         let Arguments::Params { tag, ends, .. } = &shape.arguments else {
             return None;
@@ -549,9 +427,6 @@ impl Layout {
             .then(|| call.parameter.around_the_value("", key))
     }
 
-    /// Two parameters as written, with samples for the key and the value, and what follows the
-    /// last: the call's text after the header, as a header's match reads on into it. For
-    /// arguments that are one JSON value, an empty object and the trailer.
     fn sample_parameters(&self, shape: &CallShape) -> String {
         let call = &self.call;
         let (key, value) = match &shape.arguments {
@@ -569,8 +444,6 @@ impl Layout {
         )
     }
 
-    /// The rows the layout names: the call's close, the thought's and the answer's states, and
-    /// the closes it names for them.
     fn check_rows(&self, format: &Format) -> Result<(), LayoutError> {
         let calls = (0..format.states()).find(|&s| format.emits(s) == Emits::Arguments);
         let Some(calls) = calls else {
@@ -624,7 +497,6 @@ impl Layout {
     }
 }
 
-/// The terminal of the first row into the table's call state.
 fn call_terminal(format: &Format) -> Option<&str> {
     format
         .transitions()
@@ -632,8 +504,6 @@ fn call_terminal(format: &Format) -> Option<&str> {
         .map(|(_, on, _)| format.terminal_text(on))
 }
 
-/// Whether `matcher`, fed `text` to its end, matches it up to `length` with each of `slots` where
-/// `spans` put it.
 fn reads(
     matcher: &mut Matcher<'_>,
     text: &str,
@@ -671,8 +541,6 @@ mod tests {
         Atom::Lit(text.into())
     }
 
-    /// A shaped call on abstract tags: after `<c`, attributes skipped up to `n="NAME">`; each
-    /// parameter `<p KEY>` and its value up to `</p>`; `trailer` before the close.
     fn shape(trailer: Pattern) -> CallShape {
         CallShape {
             header: Pattern(
@@ -710,8 +578,6 @@ mod tests {
         }
     }
 
-    /// A table around `shape`: framing outside, a thought, an answer the stop token `<s>` ends,
-    /// and the call between `<c` and `</c>`.
     fn table(shape: CallShape) -> Format {
         Format::new("laid out")
             .terminal("open", "<c")
@@ -743,8 +609,6 @@ mod tests {
         Segment::Lit(text.into())
     }
 
-    /// The layout the abstract table's template would render: `@NAME` and a newline before a
-    /// call, a space before `n="NAME">`, one parameter a line.
     fn layout() -> Layout {
         Layout {
             call: CallLayout {
@@ -830,7 +694,6 @@ mod tests {
             parameter.check(&format),
             Err(LayoutError::Unmatched("parameter"))
         );
-        // The key's place stands inside the value the pattern reads.
         let mut swapped = layout();
         swapped.call.parameter = written([
             text("<p "),
@@ -955,8 +818,6 @@ mod tests {
         assert_eq!(layout().check(&plain), Err(LayoutError::Calls));
     }
 
-    /// The layout of a call whose arguments are one JSON value: the header alone, no parameter and
-    /// nothing around the value.
     fn json_layout() -> Layout {
         Layout {
             call: CallLayout {
@@ -985,8 +846,6 @@ mod tests {
         };
         let format = table(json);
         assert_eq!(json_layout().check(&format), Ok(()));
-        // The tagged layout writes a parameter and text around it, which a JSON value has no
-        // place for; so does any one of the four parts alone.
         assert_eq!(layout().check(&format), Err(LayoutError::JsonArguments));
         for part in 0..4 {
             let mut laid = json_layout();
@@ -1002,18 +861,15 @@ mod tests {
                 "{part}"
             );
         }
-        // The header still has to read back, with the JSON value after it.
         let mut unread = json_layout();
         unread.call.header = written([text(" m=\""), Segment::Slot(Slot::Name), text("\">")]);
         assert_eq!(unread.check(&format), Err(LayoutError::Unmatched("header")));
-        // A JSON layout does not fit tagged parameters: the parameter's places are missing.
         assert_eq!(
             json_layout().check(&table(shape(Pattern::default()))),
             Err(LayoutError::Places("parameter"))
         );
     }
 
-    /// A shape whose header numbers the call, `f.NAME:N>`, the arguments one JSON value.
     fn numbered() -> CallShape {
         CallShape {
             header: Pattern(
@@ -1043,8 +899,6 @@ mod tests {
             text(">"),
         ]);
         assert_eq!(laid.check(&format), Ok(()));
-        // Written out, the index is the first call's; cut at the index, the header is its two
-        // halves with the name in place.
         assert_eq!(
             laid.header_for(&numbered(), "<c", "lookup").as_deref(),
             Some("f.lookup:0>")
@@ -1057,8 +911,6 @@ mod tests {
             json_layout().call.header.around_the_index("lookup"),
             (" n=\"lookup\">".to_string(), None)
         );
-        // A header pattern that reads one digit alone passes the first call's `0` and not the
-        // longer index the tag lets the model write: the layout does not fit it.
         let one_digit = CallShape {
             header: Pattern(
                 [
@@ -1082,14 +934,12 @@ mod tests {
             laid.check(&table(one_digit)),
             Err(LayoutError::Unmatched("header"))
         );
-        // Without the place the header does not read back (the pattern wants the digits).
         let mut unnumbered = json_layout();
         unnumbered.call.header = written([text("f."), Segment::Slot(Slot::Name), text(">")]);
         assert_eq!(
             unnumbered.check(&format),
             Err(LayoutError::Unmatched("header"))
         );
-        // One place at most, and in the header only.
         let mut twice = laid.clone();
         twice.call.header = written([
             text("f."),

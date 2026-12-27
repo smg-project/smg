@@ -1,7 +1,3 @@
-//! For plain single requests the bare path gives stages default facts. It requires a compatible
-//! spec and stages that declare they need only the seed and decision time.
-//! At equal seeds and times, both paths must agree on targets and trace even without a lease.
-
 use super::*;
 use crate::engine::{
     decision_engine::Decides,
@@ -21,8 +17,6 @@ pub(super) struct Noted {
     pub(super) issued: Mutex<Vec<Lease>>,
 }
 
-/// Equal scores leave the draw to the seed. Even when `unread` declares only seed and time, record
-/// priority to distinguish bare facts from the full request.
 #[derive(Debug)]
 struct Level {
     unread: bool,
@@ -89,7 +83,6 @@ pub(super) fn leveled(
     (hosted(engine), noted)
 }
 
-/// Both `least-requests` and the preset's `least-load` declare that they read no request facts.
 pub(super) fn two_by(scorers: &[&str]) -> InProcess {
     let mut document = PolicySpec::preset("power_of_two").expect("a built-in preset");
     document.generation = 1;
@@ -99,7 +92,6 @@ pub(super) fn two_by(scorers: &[&str]) -> InProcess {
     engine_of(&document)
 }
 
-/// `None` rules out the shortcut for this model's single requests.
 pub(super) fn word_under(engine: &'static InProcess) -> Option<AloneAsks> {
     let members = PublishedList::new(pool(2));
     let loaded = engine.loaded();
@@ -108,7 +100,6 @@ pub(super) fn word_under(engine: &'static InProcess) -> Option<AloneAsks> {
     word.map(|(_, asks)| asks)
 }
 
-/// The ID, tenant, header and priority distinguish a full request from bare defaults.
 pub(super) fn stated<'a>(members: &'a PublishedList, prompt: Prompt<'a>) -> PlaceRequest<'a> {
     PlaceRequest {
         prompt,
@@ -129,7 +120,6 @@ pub(super) fn of_tokens(tokens: &[u32]) -> Prompt<'_> {
     }
 }
 
-/// A non-plain request or a stage that omits its declaration requires the full request.
 #[test]
 fn a_plain_request_of_a_place_that_reads_none_is_decided_with_none_made() {
     let list = pool(8);
@@ -163,7 +153,6 @@ fn a_plain_request_of_a_place_that_reads_none_is_decided_with_none_made() {
     assert_eq!(noted.issued.lock().len(), 1, "one lease issued");
 }
 
-/// When both paths issue leases here, only their IDs may differ. The scorer must hear both.
 #[test]
 fn the_bare_decision_is_the_made_requests_at_one_seed() {
     let tokens: Vec<u32> = (0..300).collect();
@@ -179,8 +168,6 @@ fn the_bare_decision_is_the_made_requests_at_one_seed() {
         Prompt::NONE,
     ];
     let (level, noted) = leveled(true, |_| {});
-    // The flag says whether `single::issued` leases the full decision. With `least-load` here only
-    // send counts use the lease. With `least-requests` alone nothing does.
     let engines = [
         (hosted(preset("power_of_two")), true, None),
         (hosted(two_by(&["least-requests"])), false, None),
@@ -193,7 +180,6 @@ fn the_bare_decision_is_the_made_requests_at_one_seed() {
     ];
     for (engine, leased, noted) in engines {
         assert_eq!(word_under(engine), Some(AloneAsks::Bare));
-        // Give each worker a distinct load so the built-in scorers can distinguish them.
         let list = pool(8);
         for (at, worker) in list.iter().enumerate() {
             (0..at).for_each(|_| worker.increment_load());
@@ -241,8 +227,6 @@ fn the_bare_decision_is_the_made_requests_at_one_seed() {
                     continue;
                 };
                 assert_eq!(whole.lease.booked, picked.id, "the lease books the pick");
-                // When only send counts use a lease, placement skips it for either path here.
-                // Calling `single::issued` directly gives the full request a lease.
                 let Some(bare) = bare.lease else {
                     assert!(noted.is_none(), "the preset's own scorer");
                     continue;
@@ -258,7 +242,6 @@ fn the_bare_decision_is_the_made_requests_at_one_seed() {
             }
         }
         assert!(drawn.len() > 2, "{drawn:?}");
-        // Both built-in scorers penalize the busiest worker.
         assert!(noted.is_some() || !drawn.contains(&7), "{drawn:?}");
         let Some(noted) = noted else { continue };
         let issued = noted.issued.lock();
@@ -273,8 +256,6 @@ fn the_bare_decision_is_the_made_requests_at_one_seed() {
     }
 }
 
-/// Routing key sources and canaries need request facts. If one single decision looks up prompt
-/// holders by block, all single requests do. Sampling alone allows bare decisions.
 #[test]
 fn a_document_that_reads_more_of_a_request_has_it_made() {
     let (plain, _) = leveled(true, |_| {});
@@ -341,7 +322,6 @@ fn a_bare_decision_is_kept_as_a_sample_under_its_requests_id() {
     assert_eq!((record.binding, record.shadow), (Some(0), None));
 }
 
-/// Even where placement can use bare facts, the host's maker must run once to supply its seed.
 #[test]
 fn a_hosts_own_maker_makes_its_request() {
     let (engine, noted) = leveled(true, |_| {});

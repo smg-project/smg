@@ -1,50 +1,27 @@
-//! The HTTP client factory: installs the process-level rustls crypto provider and builds the
-//! clients that need it.
-//!
-//! reqwest's `rustls-no-provider` feature makes a client build panic when no provider is
-//! installed, so every client of the gateway, its bindings and its tests comes from the functions
-//! here, which install the provider first (see [`install_crypto_provider`]). The gateway's server
-//! module re-exports them (`server::http_client()` and siblings). The direct constructors are
-//! disallowed by `clippy.toml` (`disallowed-methods`) everywhere but here.
+//! reqwest's `rustls-no-provider` feature makes a client build panic when no provider is installed;
+//! the direct constructors are disallowed by `clippy.toml` everywhere but here.
 
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT_ENCODING};
 use rustls::crypto::{ring, CryptoProvider};
 
 /// Installs `ring` as the process-level rustls crypto provider, unless one is installed already.
-///
-/// `ring` is the only backend compiled into the gateway's binaries. The bare rustls builders
-/// (HTTPS and mesh listeners) pick it up on their own; the HTTP client uses whatever provider the
-/// process installed and panics when there is none. Idempotent: a provider installed earlier (by
-/// an embedding process or a previous start in the same process) stays. The gateway's start and
-/// this module's client functions call it; nothing else needs to.
 pub fn install_crypto_provider() {
     if CryptoProvider::get_default().is_none() {
-        // An error here means another thread installed one in between,
-        // which is the outcome wanted.
+        // An error here means another thread installed one in between, which is the outcome wanted.
         let _ = ring::default_provider().install_default();
     }
 }
 
-/// The headers every factory client sends: `accept-encoding: identity`. The relays pass an
-/// upstream body through as it came and drop `content-encoding`, and the client has no decoders,
-/// so a coded body would arrive unlabelled; an upstream that honours the header never sends one
-/// (RFC 9110, section 12.5.3).
+/// The relays pass a body through and drop `content-encoding`, and the client has no decoders, so a
+/// coded body would arrive unlabelled (RFC 9110, section 12.5.3).
 fn default_request_headers() -> HeaderMap {
     let mut headers = HeaderMap::new();
     headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
     headers
 }
 
-/// A client with reqwest's defaults and the factory's request headers, the process provider
-/// installed.
-///
-/// # Panics
-///
-/// Like `reqwest::Client::new`, when the client cannot be built. It cannot where the environment
-/// holds no root certificate: the TLS backend loads the platform's roots at build time and
-/// refuses with none. A caller that must run there, and configures no TLS of its own, builds
-/// through [`build_client`](super::http_client::build_client), which then builds the client
-/// without a root store.
+/// Panics where the environment holds no root certificate; such a caller builds through
+/// [`build_client`](super::http_client::build_client).
 #[expect(
     clippy::panic,
     reason = "the same panic as `reqwest::Client::new`: the form admits no error, and a host with no root certificate builds no client"
@@ -56,7 +33,8 @@ pub fn http_client() -> reqwest::Client {
     }
 }
 
-/// A client builder with the factory's request headers, the process provider installed.
+/// A client builder that asks for uncoded bodies (`accept-encoding: identity`), with the process
+/// crypto provider installed.
 #[expect(
     clippy::disallowed_methods,
     reason = "the crate's one direct client construction; the process TLS crypto provider is installed first"
@@ -66,16 +44,13 @@ pub fn http_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder().default_headers(default_request_headers())
 }
 
-/// The factory's builder with redirects off, for a client of a worker or an upstream. A request
-/// goes only to the address the operator registered; a redirect answer reaches the caller as
-/// that answer, and a caller that judges an answer asks a 2xx of it.
+/// A client builder that asks for uncoded bodies and follows no redirect, for a client of a worker
+/// or an upstream.
 pub fn worker_client_builder() -> reqwest::ClientBuilder {
     http_client_builder().redirect(reqwest::redirect::Policy::none())
 }
 
 /// A blocking client with reqwest's defaults, the process provider installed.
-///
-/// Like `reqwest::blocking::Client::new`, panics when the client cannot be built.
 #[expect(
     clippy::disallowed_methods,
     reason = "the crate's one direct client construction; the process TLS crypto provider is installed first"
@@ -91,7 +66,6 @@ mod tests {
 
     use super::*;
 
-    /// Both constructors send `accept-encoding: identity` with every request.
     #[tokio::test]
     async fn every_client_names_identity_as_its_accepted_content_coding() {
         let (tx, mut rx) = mpsc::unbounded_channel::<HeaderMap>();

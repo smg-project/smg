@@ -1,0 +1,18 @@
+# As spec.yaml, but the index is a hash index that keys a request's head
+# at token 32 alone.
+apiVersion: smg.policy/v1
+view:
+  boundaries: [32]
+index:
+  mock-model: { kind: hash }
+profiles:
+  cache:
+    filter: [healthy]
+    score:
+      # Weighed four times least-load, as the cache_aware preset weighs it.
+      - prefix-affinity: { weight: 4 }
+      - least-load
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: cache

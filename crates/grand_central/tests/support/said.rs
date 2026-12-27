@@ -1,11 +1,5 @@
-//! What the host says: the warnings a test process logs, for the cases that
-//! read a line of the host (a breaker's opening). One subscriber for the
-//! process, shared by the plugin kinds' test binaries.
-
 use std::sync::Arc;
 
-/// What the host says: a subscriber that keeps every warning of this crate
-/// as its level and its fields.
 pub struct Said(Arc<std::sync::Mutex<Vec<String>>>);
 
 impl tracing::Subscriber for Said {
@@ -54,15 +48,8 @@ impl tracing::Subscriber for Said {
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
-/// The lines the subscriber panics at, one entry a plugin: what names the
-/// plugin, a text, and how many times more. A case arms and reads its own
-/// plugin's entry, so two cases of one binary do not take each other's
-/// panics.
 static TRAPS: std::sync::Mutex<Vec<(String, String, u32)>> = std::sync::Mutex::new(Vec::new());
 
-/// Arms the subscriber to panic, on the thread that says it, at each of the
-/// next `times` lines that name `plugin` and hold `text`: a case's way to
-/// make the host's own telling of a failure panic where it is told.
 pub fn panic_at(plugin: &str, text: &str, times: u32) {
     assert!(times > 0, "a trap is armed for one panic at least");
     said();
@@ -72,7 +59,6 @@ pub fn panic_at(plugin: &str, text: &str, times: u32) {
     traps.push((named, text.to_owned(), times));
 }
 
-/// Whether every panic a case armed for `plugin` has been made.
 pub fn trap_spent(plugin: &str) -> bool {
     let named = format!("plugin=\"{plugin}\"");
     !TRAPS
@@ -82,12 +68,8 @@ pub fn trap_spent(plugin: &str) -> bool {
         .any(|(armed, _, _)| *armed == named)
 }
 
-/// The warnings this test process logs, for the cases that read a line of
-/// the host. The subscriber is the process's, installed on the first call:
-/// a thread's own would miss a line whose callsite another case's thread
-/// met first, the callsite cache being the process's. Every warning from
-/// then on lands in one buffer, and a case reads the lines that name its
-/// plugin.
+/// The subscriber is the process's, installed on the first call: a thread's own would miss a line
+/// whose callsite another case's thread met first.
 pub fn said() -> Arc<std::sync::Mutex<Vec<String>>> {
     static SAID: std::sync::OnceLock<Arc<std::sync::Mutex<Vec<String>>>> =
         std::sync::OnceLock::new();
@@ -100,7 +82,6 @@ pub fn said() -> Arc<std::sync::Mutex<Vec<String>>> {
     }))
 }
 
-/// The kept lines that name `plugin` and hold `text`.
 pub fn lines(plugin: &str, text: &str) -> Vec<String> {
     let named = format!("plugin=\"{plugin}\"");
     said()
@@ -112,7 +93,6 @@ pub fn lines(plugin: &str, text: &str) -> Vec<String> {
         .collect()
 }
 
-/// The lines of an opening that name `plugin`.
 pub fn openings(plugin: &str) -> Vec<String> {
     lines(plugin, "breaker opened")
 }

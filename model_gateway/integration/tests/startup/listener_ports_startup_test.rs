@@ -1,7 +1,3 @@
-//! The CLI must reject duplicate router ports before starting the runtime. The server checks
-//! the mesh port separately because it sits outside `RouterConfig`. After validation, a missing
-//! storage hook or an empty file for both TLS paths must still fail before any bind.
-//! In the held-port cases, metrics bind first, then optional probes, mesh and HTTP.
 //! The mesh must wait for all binds before serving so a port conflict cannot cause a brief join.
 #![allow(
     clippy::unwrap_used,
@@ -18,7 +14,6 @@ use tokio::net::TcpSocket;
 
 use crate::gateway_launch;
 
-/// The mesh server on `mesh_port`, bound and advertised on the loopback.
 fn mesh_args(mesh_port: u16) -> Vec<String> {
     let ip = IP.to_string();
     [
@@ -224,7 +219,6 @@ fn a_held_mesh_port_refuses_to_start() {
     drop(held);
 }
 
-/// Only on Linux does `free_ports` reserve ports until the `serial` guard drops.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_picked_port_is_kept_from_another_socket() {
@@ -233,7 +227,6 @@ fn a_picked_port_is_kept_from_another_socket() {
     let held = TcpListener::bind((IP, 0)).expect("a port to hold");
     let held_port = held.local_addr().expect("the held address").port();
     let [port, metrics_port, _] = free_ports();
-    // If another process held this source port exclusively, metrics would fail before mesh.
     let other = TcpSocket::new_v4().expect("a TCP socket");
     let taken = other.bind((IP, metrics_port).into());
     let mut args = base_args(port, metrics_port);

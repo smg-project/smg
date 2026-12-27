@@ -1,13 +1,4 @@
-//! Benchmarks for the radix tree implementations used in cache-aware routing.
-//!
-//! This benchmark tests all three implementations:
-//! - StringTree: Character-based tree for HTTP router (text input)
-//! - TokenTree: Token-based tree for gRPC router (pre-tokenized input)
-//! - ChainIndex: Event-driven indexer for gRPC router (KV cache events)
-//!
-//! Run with: cargo bench --bench radix_tree_benchmark
-//!
-//! For quick validation: cargo bench --bench radix_tree_benchmark -- benchmark_summary --exact
+//! Run: `cargo bench --bench radix_tree_benchmark`.
 #![expect(
     clippy::unwrap_used,
     clippy::print_stderr,
@@ -35,7 +26,6 @@ use rand::{
     rng as thread_rng, RngExt,
 };
 
-// Global results storage for summary
 lazy_static::lazy_static! {
     static ref BENCHMARK_RESULTS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
 }
@@ -47,7 +37,6 @@ fn add_result(category: &str, result: String) {
     results.insert(key, result);
 }
 
-/// Common conversation prefixes that create shared tree paths
 const CONVERSATION_PREFIXES: [&str; 6] = [
     "<|system|>\nYou are a helpful assistant.\n<|user|>\n",
     "<|im_start|>system\nYou are a helpful AI assistant.<|im_end|>\n<|im_start|>user\n",
@@ -57,15 +46,12 @@ const CONVERSATION_PREFIXES: [&str; 6] = [
     "### Instruction:\n",
 ];
 
-/// Token ID type
 type TokenId = u32;
 
-/// Generate random ASCII strings of given length
 fn random_ascii_string(len: usize) -> String {
     Alphanumeric.sample_string(&mut thread_rng(), len)
 }
 
-/// Generate fixed-size strings for benchmarks
 fn generate_fixed_char_strings(count: usize, char_len: usize) -> Vec<String> {
     let mut rng = thread_rng();
     (0..count)
@@ -78,7 +64,6 @@ fn generate_fixed_char_strings(count: usize, char_len: usize) -> Vec<String> {
         .collect()
 }
 
-/// Generate fixed-size token sequences for size-specific benchmarks
 fn generate_fixed_token_sequences(count: usize, token_len: usize) -> Vec<Vec<TokenId>> {
     let mut rng = thread_rng();
     (0..count)
@@ -86,7 +71,6 @@ fn generate_fixed_token_sequences(count: usize, token_len: usize) -> Vec<Vec<Tok
         .collect()
 }
 
-/// Generate worker endpoint URLs for scaling tests
 fn generate_worker_endpoints(count: usize) -> Vec<String> {
     (0..count)
         .map(|i| {
@@ -99,11 +83,6 @@ fn generate_worker_endpoints(count: usize) -> Vec<String> {
         .collect()
 }
 
-// ============================================================================
-// Benchmark Macros
-// ============================================================================
-
-/// Macro for INSERT benchmarks with string-based trees (StringTree)
 macro_rules! bench_string_insert {
     ($group:expr, $num_workers:expr, $char_size:expr, $workers:expr, $strings:expr,
      $prefix:literal, $category:literal, $tree_new:expr, $insert_method:ident) => {{
@@ -146,7 +125,6 @@ macro_rules! bench_string_insert {
     }};
 }
 
-/// Macro for MATCH benchmarks with string-based trees
 macro_rules! bench_string_match {
     ($group:expr, $num_workers:expr, $char_size:expr, $tree:expr, $strings:expr,
      $prefix:literal, $category:literal, $match_method:ident) => {{
@@ -189,7 +167,6 @@ macro_rules! bench_string_match {
     }};
 }
 
-/// Macro for CONCURRENT benchmarks with string-based trees
 macro_rules! bench_string_concurrent {
     ($group:expr, $num_workers:expr, $workers:expr, $num_threads:expr, $ops_per_thread:expr,
      $prefix:literal, $category:literal, $tree_new:expr, $insert_method:ident, $match_method:ident) => {{
@@ -253,7 +230,6 @@ macro_rules! bench_string_concurrent {
     }};
 }
 
-/// Macro for INSERT benchmarks with TokenTree
 macro_rules! bench_token_insert {
     ($group:expr, $num_workers:expr, $token_size:expr, $workers:expr, $sequences:expr) => {{
         let printed = Arc::new(AtomicBool::new(false));
@@ -295,7 +271,6 @@ macro_rules! bench_token_insert {
     }};
 }
 
-/// Macro for MATCH benchmarks with TokenTree
 macro_rules! bench_token_match {
     ($group:expr, $num_workers:expr, $token_size:expr, $tree:expr, $sequences:expr) => {{
         let printed = Arc::new(AtomicBool::new(false));
@@ -337,7 +312,6 @@ macro_rules! bench_token_match {
     }};
 }
 
-/// Macro for CONCURRENT benchmarks with TokenTree
 macro_rules! bench_token_concurrent {
     ($group:expr, $num_workers:expr, $workers:expr, $num_threads:expr, $ops_per_thread:expr) => {{
         let printed = Arc::new(AtomicBool::new(false));
@@ -359,7 +333,6 @@ macro_rules! bench_token_concurrent {
                             let worker = workers_ref[t % workers_ref.len()].clone();
                             thread::spawn(move || {
                                 for i in 0..$ops_per_thread {
-                                    // Generate deterministic token sequence
                                     let tokens: Vec<TokenId> = (0..1024)
                                         .map(|j| (t * 10000 + i * 100 + j) as u32)
                                         .collect();
@@ -397,15 +370,10 @@ macro_rules! bench_token_concurrent {
     }};
 }
 
-// ============================================================================
-// ChainIndex Helpers
-// ============================================================================
-
 /// Worker slots of the benchmark's chain indexes: the largest fleet below,
 /// which is also the index's own ceiling.
 const MAX_WORKERS: usize = 1024;
 
-/// Generate token chunks of `block_size` tokens each.
 fn generate_token_chunks(num_blocks: usize, block_size: usize) -> Vec<Vec<TokenId>> {
     let mut rng = thread_rng();
     (0..num_blocks)
@@ -432,8 +400,6 @@ fn flatten_tokens(chunks: &[Vec<TokenId>]) -> Vec<TokenId> {
     chunks.iter().flat_map(|c| c.iter().copied()).collect()
 }
 
-/// Build a populated indexer. Workers share `shared_prefix_blocks` initial blocks
-/// (simulating common system prompt) then diverge.
 fn build_populated_indexer(
     workers: &[String],
     blocks_per_worker: usize,
@@ -480,11 +446,6 @@ fn build_populated_indexer(
     (indexer, all_worker_chunks)
 }
 
-// ============================================================================
-// ChainIndex Benchmark Macros
-// ============================================================================
-
-/// Macro for STORE benchmarks with ChainIndex
 macro_rules! bench_indexer_store {
     ($group:expr, $num_workers:expr, $blocks_per_worker:expr, $block_size:expr, $workers:expr) => {{
         let printed = Arc::new(AtomicBool::new(false));
@@ -533,7 +494,6 @@ macro_rules! bench_indexer_store {
     }};
 }
 
-/// Macro for MATCH benchmarks with ChainIndex (find_matches — the hot path)
 macro_rules! bench_indexer_match {
     ($group:expr, $num_workers:expr, $query_blocks:expr, $block_size:expr,
      $indexer:expr, $query_hashes:expr) => {{
@@ -580,32 +540,23 @@ macro_rules! bench_indexer_match {
     }};
 }
 
-/// Macro for CONCURRENT benchmarks with ChainIndex.
-///
-/// All setup (indexer creation, population, worker interning, data generation)
-/// happens OUTSIDE the timing loop. Only actual concurrent DashMap operations
-/// (+ thread spawn/join, amortized over `iters`) are timed.
 macro_rules! bench_indexer_concurrent {
     ($group:expr, $num_workers:expr, $block_size:expr, $num_threads:expr, $ops_per_thread:expr) => {{
         let printed = Arc::new(AtomicBool::new(false));
         let bench_name = format!("indexer_concurrent_{}w", $num_workers);
 
-        // === Pre-compute everything OUTSIDE timing ===
         let workers = generate_worker_endpoints($num_workers);
         let (indexer, worker_chunks) = build_populated_indexer(&workers, 64, $block_size, 8);
 
-        // Per-thread data: worker_id, pre-computed query hashes, pre-computed write blocks
         let thread_data: Arc<Vec<_>> = Arc::new(
             (0..$num_threads)
                 .map(|t| {
                     let chunks = &worker_chunks[t % workers.len()];
                     let worker_id = indexer.intern_worker(&workers[t % workers.len()]).unwrap();
 
-                    // Read data: pre-computed content hashes
                     let query_tokens = flatten_tokens(chunks);
                     let content_hashes = compute_request_content_hashes(&query_tokens, $block_size);
 
-                    // Write data: pool of pre-computed blocks + parent hashes
                     let mut rng = thread_rng();
                     let write_pool: Vec<(Vec<StoredBlock>, SequenceHash)> = (0..$ops_per_thread)
                         .map(|_| {
@@ -627,7 +578,6 @@ macro_rules! bench_indexer_concurrent {
             let thread_data = thread_data.clone();
 
             b.iter_custom(|iters| {
-                // Only thread spawn/join + actual concurrent ops are timed
                 let start = Instant::now();
 
                 let handles: Vec<_> = (0..$num_threads)
@@ -642,10 +592,8 @@ macro_rules! bench_indexer_concurrent {
                             for _ in 0..iters {
                                 for i in 0..$ops_per_thread {
                                     if i % 3 == 0 {
-                                        // Read: find_matches (pure DashMap lookup)
                                         black_box(indexer.find_matches(content_hashes, false));
                                     } else {
-                                        // Write: apply_stored (pure DashMap insert)
                                         let (ref blocks, parent) = write_pool[i % write_pool.len()];
                                         let _ = indexer.apply_stored(
                                             worker_id,
@@ -684,40 +632,28 @@ macro_rules! bench_indexer_concurrent {
     }};
 }
 
-// ============================================================================
-// Main Benchmark
-// ============================================================================
-
-/// Main benchmark for StringTree, TokenTree, and ChainIndex
 fn bench_summary(c: &mut Criterion) {
     let mut group = c.benchmark_group("benchmark_summary");
 
-    // Reduce warmup and measurement time for faster runs
     group.warm_up_time(std::time::Duration::from_millis(500));
     group.measurement_time(std::time::Duration::from_secs(2));
     group.sample_size(50);
 
-    // Configuration constants
     const TREE_SIZE: usize = 2_000;
     const INSERT_POOL_SIZE: usize = 2_000;
     const NUM_THREADS: usize = 32;
     const OPS_PER_THREAD: usize = 100;
 
-    // Worker counts and sizes to test (reduced for faster runs)
     const WORKER_COUNTS: [usize; 3] = [10, 100, 500];
     const TOKEN_SIZES: [usize; 3] = [1024, 4096, 16384];
     const CHAR_SIZES: [usize; 3] = [4096, 16384, 65536];
 
-    // ========================================================================
-    // StringTree Benchmark
-    // ========================================================================
     for &num_workers in &WORKER_COUNTS {
         let workers = generate_worker_endpoints(num_workers);
 
         for &char_size in &CHAR_SIZES {
             let fixed_strings = generate_fixed_char_strings(INSERT_POOL_SIZE, char_size);
 
-            // Pre-populate tree for MATCH
             let string_tree = Arc::new(StringTree::new());
             for (i, s) in fixed_strings.iter().take(TREE_SIZE).enumerate() {
                 let tenant = &workers[i % workers.len()];
@@ -761,16 +697,12 @@ fn bench_summary(c: &mut Criterion) {
         );
     }
 
-    // ========================================================================
-    // TokenTree Benchmark
-    // ========================================================================
     for &num_workers in &WORKER_COUNTS {
         let workers = generate_worker_endpoints(num_workers);
 
         for &token_size in &TOKEN_SIZES {
             let fixed_sequences = generate_fixed_token_sequences(INSERT_POOL_SIZE, token_size);
 
-            // Pre-populate tree for MATCH
             let token_tree = Arc::new(TokenTree::new());
             for (i, seq) in fixed_sequences.iter().take(TREE_SIZE).enumerate() {
                 let tenant = &workers[i % workers.len()];
@@ -784,9 +716,6 @@ fn bench_summary(c: &mut Criterion) {
         bench_token_concurrent!(group, num_workers, workers, NUM_THREADS, OPS_PER_THREAD);
     }
 
-    // ========================================================================
-    // ChainIndex Benchmark
-    // ========================================================================
     const BLOCK_SIZES: [usize; 2] = [16, 64];
     const BLOCKS_PER_WORKER: [usize; 3] = [64, 256, 1024];
     const QUERY_BLOCK_COUNTS: [usize; 3] = [32, 128, 512];
@@ -796,18 +725,15 @@ fn bench_summary(c: &mut Criterion) {
         let workers = generate_worker_endpoints(num_workers);
 
         for &block_size in &BLOCK_SIZES {
-            // STORE benchmarks
             for &blocks_per_worker in &BLOCKS_PER_WORKER {
                 bench_indexer_store!(group, num_workers, blocks_per_worker, block_size, workers);
             }
 
-            // MATCH benchmarks: build a populated indexer, then query it
             let max_blocks = *BLOCKS_PER_WORKER.last().unwrap();
             let (indexer, worker_chunks) =
                 build_populated_indexer(&workers, max_blocks, block_size, SHARED_PREFIX_BLOCKS);
 
             for &query_blocks in &QUERY_BLOCK_COUNTS {
-                // Generate query hashes: mix of cached (from worker 0) and novel tokens
                 let num_queries = 100;
                 let query_hashes: Vec<Vec<ContentHash>> = (0..num_queries)
                     .map(|i| {
@@ -835,7 +761,6 @@ fn bench_summary(c: &mut Criterion) {
     group.finish();
 }
 
-/// Print final summary table
 fn print_summary() {
     use std::io::Write;
     let _ = std::io::stdout().flush();
@@ -843,7 +768,6 @@ fn print_summary() {
 
     let results = BENCHMARK_RESULTS.lock().unwrap();
 
-    // Collect results by category
     let mut string_results = Vec::new();
     let mut token_results = Vec::new();
     let mut indexer_results = Vec::new();
@@ -897,28 +821,19 @@ fn print_summary() {
     eprintln!("\n{}", "=".repeat(95));
 }
 
-/// Benchmark the fused `match_and_insert` against the legacy
-/// `match_prefix_with_counts` + `insert_*` pair that cache-aware routing used to
-/// run on every request. The win grows with prefix length because the pair walks
-/// the whole prefix twice; the fused call walks it once. Includes a long-context
-/// (128K-token / 512K-char) case representative of large agentic prompts where
-/// the double traversal dominated routing latency.
 fn bench_match_and_insert(c: &mut Criterion) {
     let mut group = c.benchmark_group("match_and_insert");
     group.warm_up_time(std::time::Duration::from_millis(500));
     group.measurement_time(std::time::Duration::from_secs(2));
     group.sample_size(30);
 
-    // Sizes span the short request path up to long-context prompts.
     const TOKEN_SIZES: [usize; 4] = [1024, 16384, 65536, 131072];
     const CHAR_SIZES: [usize; 4] = [4096, 65536, 262144, 524288];
     const TENANT: &str = "grpc://worker-0.sglang.svc.cluster.local:50051";
 
-    // ---- TokenTree ----
     for &token_size in &TOKEN_SIZES {
-        // A single shared sequence: after the first insert every request is a
-        // full cache hit, so both the pair and the fused call traverse the whole
-        // prefix (worst case for the double traversal, best case for fusion).
+        // A single shared sequence makes every request after the first a full cache hit, so both
+        // the pair and the fused call traverse the whole prefix.
         let seq: Vec<TokenId> = (0..token_size as u32).collect();
 
         let pair_name = format!("token_pair_{token_size}tok");
@@ -932,8 +847,6 @@ fn bench_match_and_insert(c: &mut Criterion) {
             });
         });
 
-        // `match_and_insert_with` is the exact production hot-path entry
-        // (cache-aware routing picks the tenant from the match result).
         let fused_name = format!("token_fused_{token_size}tok");
         group.bench_function(&fused_name, |b| {
             let tree = TokenTree::new();
@@ -945,7 +858,6 @@ fn bench_match_and_insert(c: &mut Criterion) {
         });
     }
 
-    // ---- StringTree ----
     for &char_size in &CHAR_SIZES {
         let text = random_ascii_string(char_size);
 

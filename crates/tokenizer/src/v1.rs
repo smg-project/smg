@@ -26,7 +26,6 @@ pub(crate) struct V1Encoder {
     encode_special_tokens: bool,
 }
 
-/// Whether `pre` is a `Metaspace` pre-tokenizer, alone or in a sequence.
 fn has_metaspace(pre: Option<&PreTokenizerWrapper>) -> bool {
     match pre {
         Some(PreTokenizerWrapper::Metaspace(_)) => true,
@@ -38,10 +37,8 @@ fn has_metaspace(pre: Option<&PreTokenizerWrapper>) -> bool {
     }
 }
 
-/// Whether a match of `after` (an added token matched after normalization)
-/// could begin before a match of `raw` (one matched on the raw text) and
-/// reach into it: `after` holds `raw`, or ends with a prefix of it. Cutting
-/// the two kinds in one pass would then take `after` where the reference's
+/// Whether `after` (matched after normalization) holds `raw` (matched on the raw text) or ends with
+/// a prefix of it. If so, cutting both kinds in one pass would take `after` where the reference's
 /// raw pass, which runs first, takes `raw`.
 fn reaches_into(after: &str, raw: &str) -> bool {
     let (after, raw) = (after.as_bytes(), raw.as_bytes());
@@ -49,25 +46,9 @@ fn reaches_into(after: &str, raw: &str) -> bool {
         || (1..after.len()).any(|at| raw.starts_with(&after[at..]))
 }
 
-/// Whether the pipeline is handed the added tokens matched after normalization as raw ones.
-///
-/// The reader lowers a `Metaspace` pre-tokenizer into the last normalizer (the pipeline has no
-/// `Metaspace` pre-tokenizer), and the pipeline cuts the raw added tokens before the normalizers
-/// run and the others after them; the reference cuts both kinds first and runs the pre-tokenizer
-/// on each split that remains, with the split's offset. The two agree until such a token meets
-/// the word marker the scheme prepends: a marker token that opens the text gets a word-marker
-/// piece in front of it (`first`), the split after one loses its word marker (`always`), and a
-/// token with a space in it is never found (the spaces of the text are the marker by then). With
-/// no normalizer the text matched after normalization is the raw text, so the raw pass finds the
-/// same tokens and cuts them before the lowered pre-tokenizer runs: the reference's order.
-///
-/// Declines the shapes where the pass order decides a match: a token matched after normalization
-/// that could reach into a raw one; a `single_word` token (one pass judges its boundary against
-/// the token after it over the whole text where the reference's second pass judges it at the end
-/// of a piece, and after a boundary miss resumes one byte on where the reference skips the
-/// match); a strip that would take whitespace held by the neighbouring token's content;
-/// `encode_special_tokens` (the reference's raw pass leaves a special token's text to its second
-/// pass, where one pass has moved on).
+/// The pipeline cuts raw added tokens before the normalizers and the others after, while the
+/// reference cuts both first; with no normalizer and a lowered `Metaspace` the raw pass gives the
+/// reference's order.
 fn added_tokens_cut_raw<M: Model>(tokenizer: &TokenizerOf<M>) -> Result<bool, Declined> {
     if tokenizer.get_normalizer().is_some() || !has_metaspace(tokenizer.get_pre_tokenizer()) {
         return Ok(false);
@@ -146,7 +127,6 @@ fn added_tokens_cut_raw<M: Model>(tokenizer: &TokenizerOf<M>) -> Result<bool, De
     Ok(true)
 }
 
-/// The serialized tokenizer with every added token marked as matched raw.
 fn with_added_tokens_raw(json: &str) -> Result<String> {
     let mut tokenizer: Value = serde_json::from_str(json)?;
     let tokens = tokenizer
@@ -162,9 +142,8 @@ fn with_added_tokens_raw(json: &str) -> Result<String> {
     Ok(tokenizer.to_string())
 }
 
-// The RC reader (rc.3 as rc.2) can accept a Split without a usable regex engine.
-// Check the constructed pipeline, including its fused DeepSeek sequence, before
-// selecting it.
+// The RC reader can accept a Split without a usable regex engine, so check the constructed
+// pipeline, including its fused DeepSeek sequence, before selecting it.
 fn supported_splits(pre: &PipelinePreTokenizer) -> bool {
     match pre {
         PipelinePreTokenizer::Split(split) => {
@@ -180,8 +159,7 @@ fn supported_splits(pre: &PipelinePreTokenizer) -> bool {
     }
 }
 
-// The RC normalizer enum has no Clone implementation; isolate this adapter here
-// until the upstream reader exposes the BPE cache limit.
+// The RC normalizer enum has no Clone implementation.
 fn clone_normalizer(n: &PipelineNormalizer) -> PipelineNormalizer {
     match n {
         PipelineNormalizer::Metaspace(n) => PipelineNormalizer::Metaspace(n.clone()),
@@ -202,14 +180,10 @@ fn clone_normalizer(n: &PipelineNormalizer) -> PipelineNormalizer {
 }
 
 impl V1Encoder {
-    /// The pipeline for `tokenizer`, or why it declines: a configuration
-    /// outside what the RC is trusted with here.
     pub(crate) fn from_tokenizer<M: Model + ModelView + Serialize>(
         tokenizer: &TokenizerOf<M>,
         cache_capacity: usize,
     ) -> Result<Self, Declined> {
-        // Limit the RC to deterministic, unpadded/untruncated BPE. Other models
-        // keep the established implementation, including its rich Encoding metadata.
         let ModelWrapper::BPE(bpe) = tokenizer.get_model().wrapper() else {
             return Err(Declined::from("the model is not BPE"));
         };
@@ -298,9 +272,8 @@ impl V1Encoder {
 
 impl Encoder for V1Encoder {
     fn encode(&self, input: &str, add_special_tokens: bool) -> Result<Encoding> {
-        // The borrowed serial API avoids copying input and assembling a batch handle. Small
-        // inputs gain nothing from splitting; CachedTokenizer already fans out on Rayon
-        // workers, so calls there stay serial instead of nesting the v1 pool.
+        // CachedTokenizer already fans out on Rayon workers, so calls there stay serial instead of
+        // nesting the v1 pool.
         if input.len() < 16 * 1024
             || rayon::current_thread_index().is_some()
             || !tokenizers_v1::parallelism::get_parallelism()

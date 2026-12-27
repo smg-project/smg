@@ -1,16 +1,3 @@
-//! For an unnamed pair with a possible match and no hold ahead, `goes_to_the_rule`
-//! sends the first wait to the route's rule if present. If both workers qualify
-//! here, the second decision confirms the wait. Named pairs check the rule when
-//! counting workers.
-//!
-//! Round robin checks ahead. If both workers qualify, the first wait stands.
-//! If a list loses all workers, no hold applies and the usual checks follow.
-//!
-//! The classic gateway combines a retry's wire and route rule in one filter before
-//! checking capacity. In these cases it refuses for the prefill role if none qualify,
-//! or for decode if an open prefill has no open partner. Here the rule can instead
-//! shed the pair without naming a side.
-
 use super::{turns::turning, *};
 
 /// `PairAdmission` checks each prefill's limit at most once per decision.
@@ -51,9 +38,7 @@ enum Takes {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stated {
     Plain,
-    /// Every worker meets the demand, so the decision still gets both lists whole.
     Demand,
-    /// An earlier attempt that tried the one prefill.
     Retry,
 }
 
@@ -64,7 +49,6 @@ const RULED: Unplaced = Unplaced::Shed {
     side: None,
 };
 
-/// Neither picker keeps order here and the pair has no hold ahead.
 fn waiting(takes: Option<Takes>, stated: Stated) -> (Option<Unplaced>, u32, u32) {
     let (engine, heard) = paired(false);
     let answered = waiting_under(engine, takes, stated);
@@ -72,8 +56,6 @@ fn waiting(takes: Option<Takes>, stated: Stated) -> (Option<Unplaced>, u32, u32)
     answered
 }
 
-/// With one full prefill and one open decode, return the error, prefill limit reads
-/// and rule calls. `None` in `takes` omits the rule.
 fn waiting_under(
     engine: &'static InProcess,
     takes: Option<Takes>,
@@ -118,7 +100,6 @@ fn waiting_under(
     (answer, limit.read.get(), asks.get())
 }
 
-/// Refusing the only prefill short-circuits the rule before it sees the decode.
 #[test]
 fn a_pair_waits_for_no_room_of_a_prefill_its_rule_refuses() {
     let answered = waiting(Some(Takes::Decode), Stated::Plain);
@@ -150,7 +131,6 @@ fn a_pair_held_ahead_waits_behind_its_first_decision() {
     assert_eq!(held(None, Stated::Plain), (waits, 1, 0), "no rule");
 }
 
-/// The extra decision gets the accepted prefill and no decode. Its result leaves `RULED` intact.
 #[test]
 fn a_pair_whose_rule_takes_its_full_prefill_and_no_decode_is_shed_under_the_rule() {
     let answered = waiting(Some(Takes::Prefill), Stated::Plain);
@@ -167,7 +147,6 @@ fn a_pair_that_states_a_hard_demand_asks_its_rule_ahead_of_the_wait() {
     assert_eq!(demanding(None), (waits, 1, 0), "no rule");
 }
 
-/// The tried prefill stays eligible here because no alternative remains.
 #[test]
 fn a_retry_asks_its_rule_ahead_of_the_wait_for_the_prefill_it_tried() {
     let waits = Some(Unplaced::PrefillsFull);

@@ -1,6 +1,3 @@
-//! As on the regular route, the pair route passes the body's ID to Grand Central.
-//! The spec determines the key. Retained decisions are indexed by the stated ID.
-
 use std::sync::{Mutex, PoisonError};
 
 use serde_json::json;
@@ -36,7 +33,6 @@ use crate::{
 
 const STAGE: &str = "notes-the-key";
 
-/// The id the first case's body states: a conversation's second turn.
 const OWN_ID: &str = "conversation-1_t2";
 
 const PREFILL_ANSWER: &str =
@@ -44,7 +40,6 @@ const PREFILL_ANSWER: &str =
 
 const CHAT_ANSWER: &str = r#"{"object":"chat.completion"}"#;
 
-/// Scorer and server observations in order.
 pub(super) type Said = Arc<Mutex<Vec<String>>>;
 
 pub(super) fn say(said: &Said, word: impl Into<String>) {
@@ -56,7 +51,6 @@ fn keyed_by(key: &str) -> String {
     format!("key {}", fingerprint(key.as_bytes()))
 }
 
-/// The engine reports a zero hash for a missing key.
 #[derive(Debug)]
 struct NotesKey(Said);
 
@@ -80,9 +74,8 @@ impl Scorer for NotesKey {
     }
 }
 
-/// With the sticky override off, the route derives no key from the ID. The engine needs
-/// the ID itself. This spec uses the full ID alone, including the turn, and retains every
-/// decision named by an ID.
+/// With the sticky override off, the route derives no key from the ID. The engine needs the ID
+/// itself.
 fn pair_router_keyed_by_id(stages: &StageRegistry) -> (PDRouter, WorkerMonitor) {
     let document = PolicySpec::pair_presets("round_robin", "round_robin");
     let mut document = document.expect("the pair presets");
@@ -99,8 +92,6 @@ fn pair_router_keyed_by_id(stages: &StageRegistry) -> (PDRouter, WorkerMonitor) 
     pair_router_under(document, Some(stages))
 }
 
-/// Use gateway startup validation with `stages` or the default table. The engine reads the
-/// returned load monitor.
 pub(super) fn pair_router_under(
     document: PolicySpec,
     stages: Option<&StageRegistry>,
@@ -152,7 +143,6 @@ async fn spawn_answering(said: &Said, word: Option<&'static str>, reply: &'stati
     .await
 }
 
-/// A decode engine of the runtime whose pair goes out prefill first, ready.
 fn decode_row(url: &str) -> Arc<dyn Worker> {
     let row = BasicWorkerBuilder::new(url)
         .worker_type(WorkerType::Decode)
@@ -219,10 +209,7 @@ async fn the_engine_keys_a_pair_by_the_id_its_body_states() {
     }
 }
 
-// With the sticky override on, gateway startup accepts only the spec generated from flags.
-
 /// Install the engine by hand to model a controller push, which can preserve lineage.
-/// These workers are for selection only.
 fn pair_router_with_the_override_on(keeps_lineage: bool) -> PDRouter {
     let settings = RouterConfig {
         mode: RoutingMode::PrefillDecode {
@@ -264,8 +251,6 @@ fn pair_router_with_the_override_on(keeps_lineage: bool) -> PDRouter {
     router
 }
 
-/// Match the route's inputs. Both fields carry the derived key, but the reader supplies the
-/// body ID. Read the decode's total keyed load and count for `key` while the guards hold.
 async fn keyed(router: &PDRouter, id: &str, key: &str) -> (usize, usize) {
     let policies = &router.policy_registry;
     let rid_key = policies.derive_rid_key(Some(id));
@@ -308,7 +293,6 @@ async fn a_pair_of_two_turn_suffixes_keys_as_the_classic_override_keys_it() {
     assert_eq!(keyed(&router, id, "conversation_t1").await, (1, 1));
 }
 
-/// Passing the derived key would merge turns even when the spec preserves lineage.
 #[tokio::test]
 async fn a_pair_keys_turn_by_turn_under_a_document_that_keeps_the_lineage() {
     let router = pair_router_with_the_override_on(true);

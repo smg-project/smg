@@ -1,5 +1,3 @@
-//! Step to update cache-aware policies for remaining workers after removal.
-
 use async_trait::async_trait;
 use smg_worker::identity::endpoint::Endpoint;
 use tracing::{debug, info};
@@ -10,10 +8,8 @@ use crate::{
     workflow::data::{require_app_context, WorkerRemovalWorkflowData},
 };
 
-/// Step to update cache-aware policies for remaining workers.
-///
-/// After workers are removed, this step re-initializes cache-aware policies
-/// for the affected models using the remaining workers.
+/// After a removal, rebuilds each affected model's cache-aware policy and the PD cache-aware
+/// policies from the workers that remain.
 pub struct UpdateRemainingPoliciesStep;
 
 #[async_trait]
@@ -55,7 +51,6 @@ impl StepExecutor<WorkerRemovalWorkflowData> for UpdateRemainingPoliciesStep {
             .policy_registry
             .init_pd_cache_aware_policies(&prefill_workers, &decode_workers);
 
-        // Log final result at info level
         if worker_urls.len() == 1 {
             info!("Removed worker {}", Endpoint::redacted_str(&worker_urls[0]));
         } else {

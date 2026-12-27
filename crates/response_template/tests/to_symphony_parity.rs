@@ -1,22 +1,3 @@
-//! Compiled tables read against transformers' own reading of recorded sessions.
-//!
-//! - A compiled table reads every recorded session of its template as transformers 5.18.0 does
-//!   (`parse_response(output + stop, template, prefix=prompt, tools=tools)` for the public
-//!   templates of `fixtures/compiled/`, and the crate's own recordings in `fixtures/hf/`), whole
-//!   and at every chunking: whole, a character at a time, in steps of three and seven, cut once at
-//!   every place (for an output of at most 2 KiB) and around every marker, and thirty seeded
-//!   plans. A session whose message differs is listed in `to_symphony_differs.tsv` with the codes
-//!   of the documented differences that explain it, each checked by undoing it; a difference none
-//!   explains fails, and so does a listed session that reads as transformers does. A session that
-//!   gives a marker back (an open whose header does not match, a close without its trailer) reads
-//!   exactly as transformers does, with no difference listed.
-//! - At every chunking the table keeps symphony's contract: every byte of the output in exactly
-//!   one event, in order; what it says the same whatever the chunking; a call's arguments a JSON
-//!   prefix after every fragment; every token counted once, in the event that carries its first
-//!   byte.
-//! - Where transformers' own stream differs from its whole-text reading (`streamed` records), the
-//!   table reads the whole text's message at that chunking too.
-
 #![expect(
     clippy::unwrap_used,
     clippy::panic,
@@ -45,8 +26,6 @@ use symphony::{
     TokenSpan,
 };
 
-/// The compiled tables of a fixture directory by template id, each with the literal text of its
-/// template's delimiters, compiled once.
 type Tables = BTreeMap<String, (Format, Vec<String>, Option<ResponseTemplate>)>;
 
 fn tables(dir: &Path, with_stops: bool) -> Tables {
@@ -80,7 +59,6 @@ fn fixture_tables() -> &'static Tables {
     TABLES.get_or_init(|| tables(&fixtures_dir(), false))
 }
 
-/// The tools a session names, as the API declares them, and as JSON for the template's reader.
 fn tools(dir: &Path, session: &Value) -> (Declared, Vec<Value>) {
     let Some(set) = session.get("tools").and_then(Value::as_str) else {
         return (Declared::default(), Vec::new());
@@ -96,7 +74,6 @@ fn tools(dir: &Path, session: &Value) -> (Declared, Vec<Value>) {
     (Declared::of(&api), listed)
 }
 
-/// A synthetic tokenization of `text`, one to three characters a token, the same every time.
 fn token_boundaries(text: &str) -> Vec<usize> {
     let chars: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
     let mut boundaries = vec![0];
@@ -116,7 +93,6 @@ fn token_boundaries(text: &str) -> Vec<usize> {
     boundaries
 }
 
-/// Every token counted once, in the event that carries its first byte, at the cuts given.
 fn check_tokens(
     place: &str,
     format: &Format,
@@ -197,7 +173,6 @@ fn check_tokens(
     assert_eq!(total, starts.len(), "{place}: every token counted once");
 }
 
-/// A message as both readers give it: reasoning, content, and each call's name and arguments.
 #[derive(Clone, Debug, PartialEq)]
 struct Message {
     reasoning: String,
@@ -251,27 +226,21 @@ fn theirs(message: &Value) -> Message {
     }
 }
 
-/// A session to replay: its id, prompt, output (without the stop text), how it ended, its tools,
-/// transformers' message (`None` where transformers raised), and what it covers.
 #[derive(Clone)]
 struct Session {
     id: String,
     template: String,
-    /// What the session was recorded to cover (`give-back`, `cut`, ...).
     covers: Vec<String>,
     prompt: String,
     output: String,
-    /// The stop text transformers was fed after the output, which the stream does not show.
     stop: String,
     end: EngineFinish,
     declared: Declared,
-    /// The tools as transformers read them.
     tools: Vec<Value>,
     message: Option<Value>,
     streamed: Vec<Value>,
 }
 
-/// The sessions of `fixtures/compiled/`: the output as the stop decoder hands it over.
 fn public_sessions() -> Vec<Session> {
     let dir = compiled_dir();
     read_jsonl(&dir, "sessions")
@@ -306,7 +275,6 @@ fn public_sessions() -> Vec<Session> {
         .collect()
 }
 
-/// The sessions of `fixtures/hf/`: the whole text, which transformers read with no stop.
 fn fixture_sessions() -> Vec<Session> {
     let dir = fixtures_dir();
     ["sessions", "random"]
@@ -331,10 +299,6 @@ fn fixture_sessions() -> Vec<Session> {
         .collect()
 }
 
-/// Replay every session of a compiled template at every chunking: the contract holds at each,
-/// and what the table says is the same at each. Returns the sessions whose message differs from
-/// transformers', each with the code of the documented difference whose check it passes, or
-/// `unlisted`, and both readings.
 fn replay_sessions(
     corpus: &str,
     sessions: &[Session],
@@ -413,25 +377,9 @@ fn replay_sessions(
     differs
 }
 
-/// The documented differences that explain why the table's reading of `session` differs from
-/// transformers' `theirs` (`None` where transformers raised), as codes in the order they apply:
-/// with each undone, the table reads transformers' message. `None` when none do.
-///
-/// - X5: transformers raised; the table's events are defined.
-/// - X2: the prompt wrote text after its anchor, which the table leaves to the prompt. Generated
-///   instead, it reads as transformers reads it.
-/// - X9: the prompt holds no anchor, so the table reads from the output on, where transformers
-///   reads the whole prompt as the message's start. With the prompt read as output, it reads as
-///   transformers reads it.
-/// - X3: the stop text, which the stream does not show, is text transformers keeps. Shown, it
-///   reads as transformers reads it.
-/// - X4: the stream cut a call inside a parameter; the table says the open parameter's bytes
-///   once as malformed text, which the message keeps as content, where transformers drops them.
-///   With the saying left out, it reads as transformers reads it.
-/// - X1: a field that does not repeat was written more than once; the table keeps every stay
-///   where transformers keeps the last. The table reads what the template's reader closes in
-///   each field, joined. Such a field has no join of its own (loading refuses a join without
-///   repeats), so its stays are joined in order with nothing between them.
+/// X5: transformers raised; X2: prompt text after its anchor is left to the prompt; X9: no anchor
+/// in the prompt; X3: the unshown stop text is kept by transformers; X4: a cut inside a parameter;
+/// X1: a field that does not repeat is joined.
 fn explain(
     session: &Session,
     format: &Format,
@@ -440,7 +388,6 @@ fn explain(
 ) -> Option<String> {
     let theirs = theirs?;
     let anchor_end = template.and_then(|template| template.last_anchor_end(&session.prompt));
-    // The prompt as the table reads it, and what of it is read as output.
     let mut shifts: Vec<(Vec<&str>, &str, String)> =
         vec![(Vec::new(), session.prompt.as_str(), String::new())];
     match anchor_end {
@@ -503,9 +450,6 @@ fn explain(
     None
 }
 
-/// The message with the cut's own saying left out: what the table reads without its
-/// `Malformed { UnterminatedRegion }` events, as transformers reads a call the stream cut inside a
-/// parameter.
 fn without_the_cut_said(events: &[Event]) -> Message {
     let kept: Vec<Event> = events
         .iter()
@@ -523,8 +467,6 @@ fn without_the_cut_said(events: &[Event]) -> Message {
     ours(&kept)
 }
 
-/// What the template's reader closes in each field of the output, every region's value joined in
-/// order: the message the table gives where a field is written more than once.
 fn joined(template: &ResponseTemplate, session: &Session) -> Option<Message> {
     let mut parser = ResponseParser::new(template, &session.prompt, &session.tools).ok()?;
     let mut events = parser
@@ -549,9 +491,6 @@ fn joined(template: &ResponseTemplate, session: &Session) -> Option<Message> {
     Some(message)
 }
 
-/// The literal text a template's delimiters write, for the cuts around markers: the literals of
-/// `open`, `close` and `start_anchor`, and the runs of literal characters of their patterns and
-/// of a tag pattern.
 fn literal_texts(spec: &Value) -> Vec<String> {
     let mut out = Vec::new();
     let mut add = |value: &Value, pattern: bool| {
@@ -602,9 +541,6 @@ fn literal_texts(spec: &Value) -> Vec<String> {
     out
 }
 
-/// The sessions whose message differs, each with its documented difference, as
-/// `to_symphony_differs.tsv` pins them (`TO_SYMPHONY_WRITE=1` rewrites it): a session no
-/// difference explains fails, and so does a listed session that reads as transformers does.
 #[test]
 fn compiled_tables_read_the_messages_transformers_parses() {
     let mut differs = replay_sessions("compiled", &public_sessions(), public_tables());
@@ -643,7 +579,6 @@ fn where_transformers_own_stream_differs_the_table_reads_the_whole_text() {
         ));
         let starts: Vec<usize> = session.output.char_indices().map(|(at, _)| at).collect();
         for record in &session.streamed {
-            // Offsets in characters, or one character a chunk.
             let cuts: Vec<usize> = match record["cuts"].as_array() {
                 Some(offsets) => offsets
                     .iter()
@@ -664,7 +599,6 @@ fn where_transformers_own_stream_differs_the_table_reads_the_whole_text() {
     }
 }
 
-/// An output of at least `bytes` bytes for `template`: its sessions' outputs, one after another.
 fn long_output(sessions: &[Session], template: &str, bytes: usize) -> String {
     let outputs: Vec<&str> = sessions
         .iter()
@@ -687,7 +621,6 @@ fn long_output(sessions: &[Session], template: &str, bytes: usize) -> String {
     out
 }
 
-/// The time a table takes to read `output` in pieces of sixteen bytes, the least of five runs.
 fn read_time(format: &Format, output: &str) -> Duration {
     let starts: Vec<usize> = output.char_indices().map(|(at, _)| at).collect();
     let cuts: Vec<usize> = starts
@@ -713,8 +646,6 @@ fn read_time(format: &Format, output: &str) -> Duration {
         .unwrap()
 }
 
-/// A compiled table reads in linear time: per byte, 64 KiB take at most 1.5 times what 8 KiB
-/// take. Timing; run alone in a release build (`cargo test --release -- --ignored`).
 #[test]
 #[ignore = "timing: run alone in a release build"]
 #[expect(clippy::print_stdout, reason = "the timings are the test's record")]

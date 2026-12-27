@@ -1,6 +1,3 @@
-//! Policy specs bind plugins registered with `StageRegistry::plugin` by name to filter, score, or
-//! pick stages. The `plugins` block declares use and failure behaviour.
-
 use std::sync::Arc;
 
 #[cfg(feature = "in-process")]
@@ -46,7 +43,6 @@ fn refusal(stages: &StageRegistry, plugins: Option<&str>, profile: &str) -> Spec
     validated.expect_err("a document the validator refuses")
 }
 
-/// A plugin whose row lists no lifecycle event, so a spec may name it under `filter` alone.
 fn quiet(runtime: &Arc<Runtime>, name: &str, mode: u8) -> Arc<Plugin> {
     let mut row = spec(name, guest::record_guest(), mode);
     row.observes = EventSet::NONE;
@@ -123,12 +119,10 @@ fn a_document_names_a_loaded_plugin_as_a_scorer_a_filter_or_a_picker() {
     assert_eq!(pick_ids(&decide(&all, &candidates, 1)), vec![102, 100]);
 }
 
-/// The spec's `failure` decides, whatever the row says; left out, it is `open`.
 #[test]
 fn a_named_plugin_fails_as_its_document_says() {
     let runtime = runtime();
     let candidates = pool(4);
-    // The rows' own `failure` differs: `declines` is `open`, `keeps-none` is `closed`.
     let declines = load(
         &runtime,
         "declines",
@@ -275,8 +269,6 @@ fn a_document_is_refused_by_the_path_of_what_it_cannot_name() {
     }
 }
 
-/// A plugin whose row lists lifecycle events is refused under `filter` alone: a filter's stage is
-/// told none. Naming it as a scorer or picker in another profile lifts the refusal.
 #[test]
 fn a_plugin_that_hears_the_lifecycle_is_refused_under_filter_alone() {
     let runtime = runtime();
@@ -319,8 +311,6 @@ fn a_plugin_that_hears_the_lifecycle_is_refused_under_filter_alone() {
     assert_eq!(pick_ids(&decide(&as_before, &pool(4), 1)), vec![102, 100]);
 }
 
-/// An empty `plugins` block is the spec without one: equal, same digest, written without the key.
-/// A host's adapter held as a stage is still named with no block.
 #[test]
 fn a_document_with_no_block_is_the_document_it_was() {
     let bare = document(None, r#""score":["least-requests"],"pick":"best""#);
@@ -396,8 +386,6 @@ fn a_plugin_and_a_stage_share_one_namespace() {
     );
 }
 
-/// A changed `plugins` entry builds anew the profiles that name its plugin, and no other, or a kept
-/// stage would fail as the old entry said. Writing the same block again keeps every profile.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_changed_entry_builds_anew_the_profiles_that_name_its_plugin() {
@@ -415,7 +403,6 @@ fn a_changed_entry_builds_anew_the_profiles_that_name_its_plugin() {
         mode::LEAST_IN_FLIGHT,
     );
     let stages = catalog(&[&declines, &scores]);
-    // Model `m` misses `small*`, so `p` decides the requests.
     let applied = |generation: u64, word: &str| {
         let text = format!(
             r#"{{"apiVersion":"smg.policy/v1","generation":{generation},
@@ -465,8 +452,6 @@ fn a_changed_entry_builds_anew_the_profiles_that_name_its_plugin() {
     }
 }
 
-/// Two profiles that score with `hears`: `kept` picks with the stock picker, `anew` with the plugin
-/// `other`, whose entry is `word`. Models matching `small*` go to `anew`, all others to `kept`.
 #[cfg(feature = "in-process")]
 fn two_that_hear(
     stages: &StageRegistry,
@@ -486,9 +471,6 @@ fn two_that_hear(
     spec.expect("the catalog holds the plugins")
 }
 
-/// An apply that keeps one of two profiles naming `hears` and rebuilds the other tells it a lease
-/// event once. Its observer is in the first profile by name; the kept one is `k`, then `z`, against
-/// `r`.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_plugin_of_a_kept_profile_and_of_one_built_anew_hears_a_word_once() {
@@ -541,9 +523,6 @@ fn a_plugin_of_a_kept_profile_and_of_one_built_anew_hears_a_word_once() {
     }
 }
 
-/// A lease in flight across an apply is told on to the plugin that heard its issue. The plugin
-/// hears through its first `score` place in profile-name order, whether that profile is kept or
-/// built anew.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_lease_in_flight_is_told_on_to_the_plugin_that_heard_its_issue() {

@@ -1,5 +1,3 @@
-//! HTTP proxy configuration for MCP connections.
-
 use super::config::{McpProxyConfig, McpServerConfig};
 use crate::error::{McpError, McpResult};
 
@@ -31,8 +29,6 @@ fn configured(
     Ok(proxy)
 }
 
-/// Leave the builder open for further settings such as auth headers.
-/// Proxy construction errors become `McpError::Config` naming the scheme.
 pub(super) fn apply_proxy_to_builder(
     mut builder: reqwest::ClientBuilder,
     proxy_cfg: &McpProxyConfig,

@@ -1,12 +1,5 @@
-//! The startup handshake's deadline: a bound on silence that signs of life
-//! reset, under a ceiling.
-//!
-//! An engine's start can run for the better part of an hour with nothing on the ZMQ wire (a large
-//! checkpoint streams in, the KV cache is sized, graphs are captured). A fixed deadline kills
-//! healthy starts of large models; no deadline waits forever on a wedged one. So a wait fails
-//! after [`StartupBudget::silence`] without a sign of life (a handshake message, or a touch of
-//! [`EngineLiveness`] by whoever supervises the engine process), and [`StartupBudget::ceiling`]
-//! bounds the whole start however alive the engine is.
+//! An engine's start can run silent on the ZMQ wire for most of an hour, so a wait fails after
+//! `silence` without a sign of life, and `ceiling` bounds the whole start.
 
 use std::{
     future::Future,
@@ -21,8 +14,7 @@ use tokio::time::{sleep_until, Instant};
 
 use crate::error::{Error, Result};
 
-/// The record's value before the first touch; a touch stores milliseconds since `base` plus one,
-/// so it is never this.
+/// A touch stores milliseconds since `base` plus one, so it is never this.
 const NEVER: u64 = 0;
 
 /// `at + after`, or a deadline that never comes when the sum does not fit an `Instant`: a huge
@@ -36,10 +28,8 @@ fn far_future() -> Instant {
     Instant::now() + Duration::from_secs(30 * 365 * 24 * 60 * 60)
 }
 
-/// Signs of life from outside the ZMQ wire. The lifecycle owner that launched the engine process
-/// calls [`EngineLiveness::touch`] while it sees the process alive; the handshake's silence bound
-/// then counts from the latest sign of life, wire message or touch, not from the last message.
-/// Clones share one record.
+/// When an engine was last seen alive outside the ZMQ wire, which restarts a startup handshake's
+/// silence bound; clones share one record.
 #[derive(Clone, Debug)]
 pub struct EngineLiveness {
     base: Instant,
@@ -78,19 +68,14 @@ impl EngineLiveness {
 /// How long a startup handshake may take.
 #[derive(Clone, Debug)]
 pub struct StartupBudget {
-    /// The longest stretch without a sign of life (a handshake message, an input registration,
-    /// or a touch of `liveness`) before the handshake fails.
     pub silence: Duration,
-    /// The longest the whole handshake may take, however alive the engine is; `None` leaves that
-    /// to the silence bound and the lifecycle owner.
+    /// `None` leaves the whole handshake to the silence bound and the lifecycle owner.
     pub ceiling: Option<Duration>,
-    /// Signs of life from outside the wire; `None` counts wire messages only, so `silence` is a
-    /// plain per-message timeout.
+    /// `None` counts wire messages only, so `silence` is a plain per-message timeout.
     pub liveness: Option<EngineLiveness>,
 }
 
 impl From<Duration> for StartupBudget {
-    /// A plain per-message timeout: wire messages only, no ceiling.
     fn from(silence: Duration) -> Self {
         Self {
             silence,
@@ -100,7 +85,6 @@ impl From<Duration> for StartupBudget {
     }
 }
 
-/// The clock one handshake runs under.
 pub(crate) struct StartupClock {
     started: Instant,
     budget: StartupBudget,
@@ -114,16 +98,12 @@ impl StartupClock {
         }
     }
 
-    /// Await `future` under the budget: the wait fails with [`Error::HandshakeTimeout`] after
-    /// `silence` without a sign of life, and with [`Error::StartupCeiling`] once the ceiling
-    /// passes. `stage` names the wait in the error.
     pub(crate) async fn wait<T>(
         &self,
         stage: &'static str,
         future: impl Future<Output = T>,
     ) -> Result<T> {
         tokio::pin!(future);
-        // The wire's own latest sign of life: the message before this wait.
         let last_message = Instant::now();
         loop {
             let now = Instant::now();
@@ -168,7 +148,6 @@ mod tests {
     // host that stalls the test's thread cannot run a bound out.
     const SILENCE: Duration = Duration::from_millis(80);
 
-    /// An engine that stays alive: a sign of life every quarter silence.
     async fn alive_forever(liveness: EngineLiveness) {
         loop {
             liveness.touch();
@@ -196,8 +175,6 @@ mod tests {
             ceiling: None,
             liveness: Some(liveness.clone()),
         });
-        // Four silences of loading with a sign of life every quarter silence: a plain timeout
-        // would have failed the wait at the first silence.
         let ready = async {
             for _ in 0..16 {
                 liveness.touch();
@@ -231,8 +208,6 @@ mod tests {
         assert!(started.elapsed() >= ceiling);
     }
 
-    /// A bound too large for an `Instant` is no bound, not a panic: a panic in the handshake's
-    /// background task would leave the link neither connected nor failed.
     #[tokio::test(start_paused = true)]
     async fn bounds_beyond_the_clock_never_come() {
         let clock = StartupClock::new(StartupBudget {

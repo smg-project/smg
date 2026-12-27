@@ -1,7 +1,5 @@
-//! Opt-in routing evidence, scoped to one pipeline run across async retries.
-//! Backend epochs come from registration metadata and are withdrawn after a
-//! health failure until worker removal and registration. An undetected restart still needs
-//! native epoch evidence; several epochs do not identify a request's DP replica.
+//! Opt-in routing evidence, scoped to one pipeline run across async retries; epochs are withdrawn
+//! after a health failure, and several epochs do not identify a request's DP replica.
 
 use std::{
     cell::RefCell,
@@ -32,9 +30,8 @@ struct Capture {
     scores: Vec<Value>,
 }
 
-/// Capture live state, including epoch validity, just before the pick, possibly under a
-/// caller's lock. Defer JSON and reads of the immutable URL and advertised epochs until
-/// after the pick and release of that lock.
+/// Capture live state just before the pick, possibly under a caller's lock; defer JSON and URL and
+/// epoch reads until after that lock is released.
 struct Candidate {
     worker: Arc<dyn Worker>,
     load: usize,
@@ -128,20 +125,17 @@ tokio::task_local! {
     static CAPTURE: RefCell<Capture>;
 }
 
-/// Capture for all requests when [`configured`], or for a request that opted in via [`scope`].
 pub(crate) fn enabled() -> bool {
     configured() || CAPTURE.try_with(|_| ()).is_ok()
 }
 
-/// Either switch enables process-wide capture. `SMG_CACHE_TRACE=1` logs dispatches and failures
-/// at INFO. Only dispatch logs are sampled. `SMG_CACHE_TRACE_HEADER=1` independently requests
-/// the `x-smg-cache-trace` response header for each dispatch.
+/// `SMG_CACHE_TRACE=1` logs dispatches and failures at INFO; `SMG_CACHE_TRACE_HEADER=1`
+/// independently requests the `x-smg-cache-trace` response header.
 pub(crate) fn configured() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| log_enabled() || header_enabled())
 }
 
-/// `x-smg-cache-trace: 1` requests a decision header even with both switches off.
 /// The request header alone does not enable INFO logging.
 pub(crate) const REQUEST_HEADER: HeaderName = HeaderName::from_static("x-smg-cache-trace");
 
@@ -193,8 +187,7 @@ fn sampler() -> &'static Sampler {
     })
 }
 
-/// Evidence lines over `SMG_CACHE_TRACE_MAX_BYTES` trigger [`compact`].
-/// An unset or unparsable value leaves lines uncapped.
+/// An unset or unparsable `SMG_CACHE_TRACE_MAX_BYTES` leaves lines uncapped.
 fn max_bytes() -> Option<usize> {
     static MAX_BYTES: OnceLock<Option<usize>> = OnceLock::new();
     *MAX_BYTES
@@ -237,8 +230,6 @@ fn encode_capped(mut value: Value, cap: Option<usize>) -> String {
     encoded
 }
 
-/// Keep the decision record and mark it `capped`. Replace each selection's candidate, score
-/// and gate lists with counts under `elided`. Drop top-level gate lists without counting them.
 fn compact(value: &mut Value) {
     const LISTS: [&str; 3] = ["candidates", "scores", "gates"];
     if let Some(selections) = value.get_mut("selections").and_then(Value::as_array_mut) {
@@ -374,9 +365,8 @@ pub(crate) struct Observed {
     finished_ns: u64,
 }
 
-/// For a pick that may use two lists and returns workers instead of indices, observe each list
-/// before the call. Keep the results and pass each to [`selection_of`] after the pick.
-/// Returns `None` outside a capture.
+/// For a pick that may use two lists and returns workers, observe each list before the call and
+/// pass each result to [`selection_of`] after the pick.
 pub(crate) fn observe(workers: &[Arc<dyn Worker>]) -> Option<Observed> {
     CAPTURE
         .try_with(|_| {
@@ -392,8 +382,6 @@ pub(crate) fn observe(workers: &[Arc<dyn Worker>]) -> Option<Observed> {
         .ok()
 }
 
-/// Use `policy` and `origin` as in [`selection`], and `None` if no worker was picked.
-/// This path is for picks without predictions, scores or gates.
 pub(crate) fn selection_of(
     policy: &'static str,
     origin: &'static str,
@@ -499,7 +487,6 @@ fn failure_evidence(capture: &Capture, root_id: Option<&str>, status: u16) -> Va
         "truncated": capture.truncated})
 }
 
-/// Full selection rows before compaction, or an empty list outside a capture.
 #[cfg(test)]
 pub(crate) fn captured_selections() -> Vec<Value> {
     CAPTURE

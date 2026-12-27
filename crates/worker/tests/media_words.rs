@@ -1,4 +1,3 @@
-//! Whether a worker takes images, read of its `supports_vision` label.
 #![cfg(feature = "test-util")]
 
 use smg_worker::{
@@ -6,7 +5,6 @@ use smg_worker::{
     test_support::BasicWorkerBuilder,
 };
 
-/// Only a `supports_vision` label of `false` says a worker takes no images.
 #[test]
 fn a_worker_takes_images_unless_its_label_says_false() {
     for (label, images) in [

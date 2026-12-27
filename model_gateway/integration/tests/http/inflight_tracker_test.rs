@@ -104,12 +104,8 @@ async fn test_inflight_request_appears_in_bucket() {
     let resp = response_future.await.unwrap().unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
-    // Snapshot while the response body is still held. A drain observer must
-    // retain this request even though its handler has already returned.
     let before = inflight_snapshot(&ctx).await;
     let repeated = inflight_snapshot(&ctx).await;
-    // The snapshot requests themselves finish between calls; the held
-    // response is the request that must appear in both observations.
     let previous: Vec<_> = before["request_ids"]
         .as_array()
         .unwrap()
@@ -118,16 +114,14 @@ async fn test_inflight_request_appears_in_bucket() {
         .collect();
     assert!(!previous.is_empty());
 
-    // The in-flight guard rides the response BODY (streaming responses stay
-    // counted while they generate), so the request deregisters when the body
-    // is consumed to completion, not when the handler returns.
+    // The in-flight guard rides the response BODY, so the request deregisters when the body is
+    // consumed to completion, not when the handler returns.
     let _ = resp.into_body().collect().await.unwrap();
     assert!(
         tracker_clone.is_empty(),
         "Request should be deregistered after the body completes"
     );
 
-    // Later requests must not keep the original cohort from draining.
     let newer = tracker.track();
     let after = inflight_snapshot(&ctx).await;
     assert_eq!(before["instance_id"], after["instance_id"]);
@@ -190,8 +184,6 @@ async fn test_failed_request_still_deregisters() {
     let resp = app.oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
 
-    // Dropping the response without reading its body (client-disconnect
-    // shape) must also release the body-held guard.
     drop(resp);
     assert!(tracker.is_empty());
 

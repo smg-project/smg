@@ -1,0 +1,55 @@
+shows: A standalone controller with no gateway registers gRPC workers and probes their metadata without calling GetTokenizer.
+
+controller: { replicas: [lead] }
+gateways: []
+
+workers:
+  - name: a
+    wire: grpc
+    tokenizer: remote
+  - name: b
+    wire: grpc
+    tokenizer: remote
+    joins: later
+
+script:
+  - until:
+      metric:
+        of: lead
+        name: smg_engine_running_requests
+        labels: { worker: "${a}" }
+        is: 0
+  - join: b
+  - until:
+      metric:
+        of: lead
+        name: smg_engine_running_requests
+        labels: { worker: "${b}" }
+        is: 0
+  - until:
+      metric:
+        of: lead
+        name: smg_grand_central_worker_list_unproven
+        is: 0
+      within_ms: 20000
+
+expect:
+  - calls:
+      method: get_tokenizer
+      worker: { a: 0, b: 0 }
+  - calls:
+      method: get_model_info
+      worker: { a: { min: 1 }, b: { min: 1 } }
+  - calls:
+      method: get_server_info
+      worker: { a: { min: 1 }, b: { min: 1 } }
+  - metric:
+      of: lead
+      name: smg_engine_running_requests
+      labels: { worker: "${a}" }
+      is: 0
+  - metric:
+      of: lead
+      name: smg_engine_running_requests
+      labels: { worker: "${b}" }
+      is: 0

@@ -1,4 +1,3 @@
-//! Mandatory HuggingFace golden checks for Qwen image preprocessing.
 #![allow(clippy::expect_used, clippy::panic)]
 
 use image::DynamicImage;
@@ -109,8 +108,6 @@ fn check_case(processor: &dyn VisionPreProcessor, case: &GoldenCase) {
         case.model,
         case.width,
         case.height,
-        // Keep a small sample in failure output to distinguish resize/layout
-        // regressions from one-bit normalization differences.
         &values[..values.len().min(24)]
     );
 }
@@ -161,7 +158,6 @@ fn qwen_preprocessing_matches_huggingface_golden() {
         "Qwen video golden coverage changed"
     );
 
-    // The generator names these bounds for the cases of this family.
     let qwen2 = Qwen2VLProcessor::from_preprocessor_config(&PreProcessorConfig {
         min_pixels: Some(256 * 28 * 28),
         max_pixels: Some(1280 * 28 * 28),

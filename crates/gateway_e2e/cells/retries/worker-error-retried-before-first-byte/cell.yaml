@@ -1,0 +1,37 @@
+shows: A worker 503 error before any response byte is retried onto another healthy worker with not-tried and answers 200 in two attempts.
+
+not_under:
+  - file: not-under-no-not-tried.yaml
+    why: Without not-tried the retry lands back on `bad` and answers 503.
+
+gateway:
+  args: [--retry-max-retries, "2", --retry-initial-backoff-ms, "10", --disable-circuit-breaker]
+
+workers:
+  - name: bad
+    args: [--engine, realistic]
+  - name: good
+    args: [--engine, realistic]
+
+script:
+  - state_load: { worker: good, load: { num_waiting_reqs: 8 } }
+  - until: { report_read: { worker: good, waiting: 8 } }
+  - until: { report_read: { worker: bad, running: 0, waiting: 0 } }
+  - fault: { worker: bad, status: 503, count: 2 }
+  - send: { as: retried }
+
+expect:
+  - answers:
+      of: retried
+      status: 200
+      worker: { good: 1 }
+      attempts: 2
+  - received: { bad: 1, good: 1 }
+  - metric:
+      name: smg_worker_retries_total
+      labels: { worker_type: regular, endpoint: chat }
+      is: 1
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered, reason: retryable }
+      is: 1

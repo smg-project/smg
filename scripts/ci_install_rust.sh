@@ -27,15 +27,15 @@ echo "connect-timeout = 10" > "${curl_home}/.curlrc"
 # again instead of holding its step. Five attempts and their waits then end
 # within 1,050 seconds, inside the limit of every job that runs the install.
 CURL_HOME="${curl_home}" bash "$(dirname "${BASH_SOURCE[0]}")/ci_retry.sh" 5 10 timeout 180 bash -o pipefail -c \
-    "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.100.0"
+    "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.100.0 --profile minimal -c clippy,rustfmt"
 
 
 # Follow the installation prompts, then reload your shell
+# shellcheck source=/dev/null
 . "$HOME/.cargo/env"
-source $HOME/.cargo/env
 
 # Add cargo bin to GITHUB_PATH so subsequent steps can find rustc/cargo
-echo "$HOME/.cargo/bin" >> $GITHUB_PATH
+echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
 # Verify installation
 rustc --version

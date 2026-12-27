@@ -1,28 +1,12 @@
-//! Merges caller-declared hosted-tool configuration into model-emitted tool-call arguments
-//! before MCP dispatch. Pure functions: no session state, no I/O.
-//!
-//! The Responses API lets a request declare hosted-tool settings, e.g.
-//! `{"type": "image_generation", "size": "512x512"}`. The model's call often carries only the
-//! dynamic arguments (`{"prompt": "a cat"}`), so the declared settings are merged in here.
-//!
-//! - [`extract_hosted_tool_overrides`] reads the first declaration of a kind and drops `type`
-//!   (the kind is already known) and null entries (an absent field must not overwrite a
-//!   model-supplied value).
-//! - [`apply_hosted_tool_overrides`] writes them into the arguments; overrides win.
-//!
-//! Symmetric with [`super::transformer`], which handles the inverse direction (MCP result to
-//! `ResponseOutputItem`).
+//! Drops the `type` discriminator and null entries, so an absent field does not overwrite a
+//! model-supplied value.
 
 use openai_protocol::responses::ResponseTool;
 use serde_json::Value;
 use smg_mcp::BuiltinToolType;
 
-/// Extracts the configuration the request declared for the hosted-tool `kind`.
-///
-/// Matches the first declaration in `tools` for `kind`, serializes it, and drops the `type`
-/// discriminator and null entries. Returns `None` if there is no such declaration or no field
-/// remains. Fields are forwarded verbatim, so a field added to a tool struct needs no change
-/// here.
+/// The non-null fields, `type` left out, of the request's declaration of the hosted tool `kind`;
+/// `None` when it declared no such tool or no field.
 pub fn extract_hosted_tool_overrides(
     tools: &[ResponseTool],
     kind: BuiltinToolType,
@@ -44,7 +28,6 @@ pub fn extract_hosted_tool_overrides(
 }
 
 /// Merges `overrides` into the model's tool-call `arguments`; an override wins on a shared key.
-/// A no-op if `arguments` or `overrides` is not an object.
 pub fn apply_hosted_tool_overrides(arguments: &mut Value, overrides: &Value) {
     let Value::Object(args_map) = arguments else {
         return;
@@ -58,8 +41,6 @@ pub fn apply_hosted_tool_overrides(arguments: &mut Value, overrides: &Value) {
     }
 }
 
-/// Whether `tool` is the `ResponseTool` variant for `kind`. Only the four kinds listed below
-/// match.
 fn matches_kind(tool: &ResponseTool, kind: BuiltinToolType) -> bool {
     matches!(
         (tool, kind),

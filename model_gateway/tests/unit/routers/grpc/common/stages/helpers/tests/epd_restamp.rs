@@ -1,5 +1,3 @@
-//! An encode-prefill-decode restamp re-mints the prefill-decode room and keeps the encode rooms.
-
 use std::sync::Arc;
 
 use smg_grpc_client::tokenspeed_proto;
@@ -47,11 +45,8 @@ fn tokenspeed_rendezvous(
     }
 }
 
-/// An EPD retry re-selects only the prefill/decode pair. The PD KV room
-/// must be re-minted for the new prefill, while the encode rooms must
-/// survive untouched — the first attempt's encode jobs are already
-/// parked at those rendezvous points, so re-minting them would strand
-/// the embeddings.
+/// On an EPD retry the encode rooms must survive: the first attempt's encode jobs are parked at
+/// those rendezvous points, so re-minting them would strand the embeddings.
 #[test]
 fn epd_restamp_remints_pd_room_and_keeps_encode_rooms() {
     let mut request = ProtoGenerateRequest::TokenSpeed(Box::default());

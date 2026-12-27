@@ -1,7 +1,3 @@
-//! After a whole pass, the built-in rotation uses the rows the pass kept. The list key
-//! supplied by `decide` must match the key computed over the same rows after `PoolRecords::write`
-//! so both entry points advance one rotation.
-
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
@@ -28,7 +24,6 @@ fn targets(decision: &Decision) -> Vec<(u32, WorkerId)> {
     })
 }
 
-/// This host scorer uses the trait defaults and forces a whole pass before rotation.
 #[derive(Debug)]
 struct Level;
 
@@ -45,7 +40,6 @@ impl Scorer for Level {
     }
 }
 
-/// When the pass filters out an unready worker, the rotation needs the survivors' key.
 #[test]
 fn a_rotation_behind_a_whole_pass_takes_one_sets_turns_at_either_entry() {
     let mut catalog = StageRegistry::builtin();
@@ -110,8 +104,8 @@ struct Asked {
     among: AtomicUsize,
 }
 
-/// A host picker can share the rotation's name and `pick` while `pick_among` returns the
-/// trait default of the first row. `words` controls both `picks_alone` and `takes_turns`.
+/// A host picker can share the rotation's name and `pick`, but its `pick_among` returns the trait
+/// default's first row unless `among` forwards it to the rotation.
 #[derive(Debug)]
 struct Wrapped {
     rotation: RoundRobin,
@@ -181,7 +175,6 @@ fn built_in_code(words: bool, among: bool) -> (Engine, Arc<Asked>) {
     (engine, asked)
 }
 
-/// For an engine built in code, host stages may read report age, so the front stamps every row.
 #[test]
 fn an_engine_built_in_code_stamps_a_reports_age() {
     let (engine, _) = built_in_code(false, false);
@@ -236,7 +229,6 @@ fn a_hosts_picker_of_the_rotations_name_is_asked_for_its_pick_at_the_front() {
     );
 }
 
-/// A catalog rotation uses the list key only if the front wrote and the pass kept every row.
 #[test]
 fn a_whole_pass_of_a_catalogs_rotation_asks_one_turn_among_the_list_written_whole() {
     let (mut engine, asked) = built_in_code(true, true);
@@ -250,7 +242,6 @@ fn a_whole_pass_of_a_catalogs_rotation_asks_one_turn_among_the_list_written_whol
     assert_eq!(asked.pick.load(Ordering::Relaxed), 24);
 }
 
-/// Even with the rotation's name and both flags, a host's `pick_among` may differ from `pick`.
 #[test]
 fn a_hosts_picker_that_states_the_rotations_words_is_asked_for_its_pick_at_the_front() {
     let (engine, asked) = built_in_code(true, false);

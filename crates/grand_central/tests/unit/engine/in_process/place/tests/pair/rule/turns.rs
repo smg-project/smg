@@ -1,19 +1,3 @@
-//! For these pairs a rotating picker on either side triggers `Ahead` before the
-//! first decision. When a pair is held, round robin rotates each narrowed list
-//! separately, as in the classic gateway. A list left whole shares its rotation
-//! with requests that have no rule.
-//!
-//! The hold precedes binding selection. A rotating picker in any pair binding
-//! or canary the model can use suffices, even if the request selects another.
-//! An unbound profile can set the spec's mark but cannot trigger the hold.
-//!
-//! If the rule empties a list, the classic gateway asks no policy. Here the first
-//! decision sees every place in these lists. To spare ordinary turns, it uses a
-//! separate rotation on a side only if every possible binding and canary uses the
-//! built-in rotation there. This thread-local word lasts for that decision alone,
-//! even on panic. Applying it to a different picker could select the first remaining
-//! worker without consulting that picker.
-
 use super::*;
 use crate::document::spec::{Bounds, ProfileNames};
 
@@ -23,7 +7,6 @@ pub(super) fn turning() -> &'static InProcess {
     hosted(engine_of(&document))
 }
 
-/// Replace `side` with `InOrder`, which keeps no rotation. Only that picker records leases.
 pub(super) fn turning_beside_in_order(side: &str) -> (&'static InProcess, HeardBy) {
     let heard = HeardBy::default();
     let kept = Arc::clone(&heard);
@@ -72,7 +55,6 @@ fn placed_under(
     placed_by(engine, lists, rule)
 }
 
-/// List 0 is prefill and list 1 is decode.
 pub(super) fn id_at(lists: &Lists, list: usize, place: usize) -> WorkerId {
     if list == 0 {
         lists.prefill_id(place)
@@ -81,8 +63,6 @@ pub(super) fn id_at(lists: &Lists, list: usize, place: usize) -> WorkerId {
     }
 }
 
-/// Expected checks for a held pick on equal lists of `workers` places each.
-/// Check each list once in order, prefills first, then both picks.
 pub(super) fn calls_of(lists: &Lists, workers: usize, at: [usize; 2]) -> Vec<WorkerId> {
     let prefills = (0..workers).map(|place| (0, place));
     let decodes = (0..workers).map(|place| (1, place));
@@ -167,7 +147,6 @@ fn the_hold_ahead_asks_each_list_once_and_keeps_each_place_the_rule_takes() {
     assert_eq!(*asked.borrow(), calls, "the two lists, then the pick");
 }
 
-/// Trying four refused decodes before narrowing would spend a second prefill turn.
 #[test]
 fn a_pair_is_held_ahead_where_either_picker_takes_turns() {
     let (engine, _) = turning_beside_in_order("prefill");
@@ -215,8 +194,6 @@ fn a_pair_is_not_held_ahead_where_another_profiles_picker_takes_turns() {
     assert_eq!(asked.get(), 2, "the pick's two workers");
 }
 
-/// These accepted workers cannot pair. The held decision comes first under round
-/// robin and second under `power_of_two`. The gateway also finds no decode.
 #[test]
 fn a_rule_whose_workers_of_the_two_lists_do_not_pair_is_answered_as_under_no_order() {
     let answered = |engine: &'static InProcess| {
@@ -242,7 +219,6 @@ fn a_rule_whose_workers_of_the_two_lists_do_not_pair_is_answered_as_under_no_ord
     assert_eq!(said, (ShedReason::NoEndpoints, Some(PairSide::Decode)));
 }
 
-/// The extra pass before the decision reaches decodes only if a prefill qualifies.
 #[test]
 fn a_pairs_rule_that_takes_no_worker_of_a_list_is_answered_behind_a_decision() {
     for (list, calls) in [(0, 12), (1, 18)] {
@@ -314,8 +290,6 @@ fn a_pairs_rule_that_panics_in_the_hold_reaches_its_caller_and_leaves_no_lease()
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// If all prefills qualify and no decode does, the later decision gets no decode
-/// and takes no prefill turn.
 #[test]
 fn a_pair_whose_rule_takes_no_worker_of_a_list_takes_no_turn_of_either() {
     for workers in [3, 12] {
@@ -349,8 +323,6 @@ fn a_pair_whose_rule_takes_no_worker_of_a_list_takes_no_turn_of_either() {
     }
 }
 
-/// Interrupt six alternating placements after `before` turns to detect a change of rotation.
-/// Try both offsets (one and two). A stray rotation could start on either prefill.
 fn held_around(
     engine: &'static InProcess,
     lists: &Lists,
@@ -510,13 +482,10 @@ fn a_request_the_rule_places_is_decided_under_no_word() {
 }
 
 thread_local! {
-    /// What [`RunsAtIssue`] runs at the next issue it hears on this thread,
-    /// once.
     pub(in super::super) static AT_ISSUE: RefCell<Option<Box<dyn FnOnce()>>> =
         const { RefCell::new(None) };
 }
 
-/// The hook lets a stage place a nested request on the issuing thread.
 #[derive(Debug)]
 struct RunsAtIssue;
 
@@ -564,7 +533,6 @@ pub(in super::super) fn turning_beside_an_issue_hook(
     hosted(InProcess::new(spec.expect("the stages hold the picker")))
 }
 
-/// The decision must return its word with the thread's buffers before issuing the lease.
 #[test]
 fn a_request_a_stage_places_at_an_issue_is_decided_under_no_word() {
     for before in [1, 2] {
@@ -597,8 +565,6 @@ fn a_request_a_stage_places_at_an_issue_is_decided_under_no_word() {
     }
 }
 
-/// The header selects `InOrder` for prefill and leaves decode unchanged.
-/// The recorded budgets show whether the canary's picker ran.
 fn turning_under_a_canary_in_order() -> (&'static InProcess, Budgets) {
     let budgets = Budgets::default();
     let told = Arc::clone(&budgets);
@@ -647,7 +613,6 @@ fn a_side_a_canary_of_another_picker_decides_is_said_no_word() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A rule that accepts every stated prefill must preserve the caller's subset.
 #[test]
 fn the_hold_keeps_to_the_places_a_pairs_caller_states() {
     let stated: &[u32] = &[1, 2, 3];
@@ -691,7 +656,6 @@ fn the_hold_keeps_to_the_places_a_pairs_caller_states() {
     assert_eq!([0, 1, 2, 3].map(taken), [0, 2, 2, 2], "{six:?}");
 }
 
-/// The decision applies binding labels after the hold, so labels can still empty a side.
 #[test]
 fn a_ruled_labelled_pair_is_held_to_the_meet_of_its_labels_and_its_rule() {
     let engine = named::gold("round_robin", "round_robin");
@@ -727,8 +691,6 @@ fn a_ruled_labelled_pair_is_held_to_the_meet_of_its_labels_and_its_rule() {
 pub(in super::super) const LONG: &[u32] = &[7; 8];
 pub(in super::super) const SHORT: &[u32] = &[7; 7];
 
-/// Split a single binding so the model alone cannot select one. The long branch
-/// inherits the prefill profile unless the spec supplies `long`.
 pub(in super::super) fn by_size(document: &mut PolicySpec) {
     let rest = document.bindings[0].clone();
     let mut long = rest.clone();
@@ -820,7 +782,6 @@ fn a_pair_nobody_can_take_takes_no_turn_where_its_facts_choose_its_binding() {
     }
 }
 
-/// Even short prompts pay for both list checks because long prompts use round robin.
 #[test]
 fn a_pair_is_held_ahead_where_another_binding_of_its_model_takes_turns() {
     let mut document = PolicySpec::pair_presets("power_of_two", "power_of_two").expect("presets");

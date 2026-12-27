@@ -108,8 +108,6 @@ fn a_control_plane_entry_parses_and_a_bad_one_is_refused_unechoed() {
     }
 }
 
-/// The parts' debug form names the entry's id, name and role and writes
-/// the key redacted, so a logged or expected value never shows it.
 #[test]
 fn the_control_plane_parts_debug_form_redacts_the_key() {
     let parts = control_plane_api_key_parts("ops:Operators:Admin:cp-s3cret").expect("parsed");

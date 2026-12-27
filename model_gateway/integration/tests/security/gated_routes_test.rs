@@ -1,9 +1,3 @@
-//! The gated control-plane routes on the production route tables: without
-//! control-plane authentication they are not mounted, so the shared serving
-//! key gets 404 for them on the data listener and on the admin listener
-//! alike; with it they sit with the control plane on the admin listener and
-//! nowhere on the data listener.
-
 use axum::{
     body::Body,
     extract::Request,
@@ -29,8 +23,6 @@ fn control_plane_auth() -> ControlPlaneAuthState {
     )
 }
 
-/// A gateway with the shared serving key: the credential that opens the
-/// admin and worker routes when no control-plane authentication is set.
 fn shared_key_config(port: u16) -> RouterConfig {
     let mut config = TestRouterConfig::round_robin(port);
     config.api_key = Some(SHARED_KEY.to_string());
@@ -65,13 +57,10 @@ async fn without_control_plane_authentication_the_gated_routes_are_not_mounted_o
     let admin = apps.admin.expect("an admin router with the admin listener");
     let data = apps.data;
 
-    // The shared key opens the control plane's other routes here...
     assert_eq!(
         status(&admin, "GET", "/workers", SHARED_KEY).await,
         StatusCode::OK
     );
-    // ...and gets 404 for every gated route on both listeners: the path is
-    // unknown, not refused.
     for (method, path) in GATED_ROUTES {
         assert_eq!(
             status(&admin, method, path, SHARED_KEY).await,
@@ -100,8 +89,6 @@ async fn with_control_plane_authentication_the_gated_routes_sit_on_the_admin_lis
     let data = apps.data;
 
     for (method, path) in GATED_ROUTES {
-        // The gate passed: the route answers for itself (the reload is a
-        // 409 here, no key having come from a file).
         let answer = status(&admin, method, path, ADMIN_KEY).await;
         assert!(
             !matches!(
@@ -113,7 +100,6 @@ async fn with_control_plane_authentication_the_gated_routes_sit_on_the_admin_lis
             ),
             "{method} {path} on the admin listener with the admin key: {answer}"
         );
-        // The shared serving key is no control-plane credential.
         assert_eq!(
             status(&admin, method, path, SHARED_KEY).await,
             StatusCode::UNAUTHORIZED,

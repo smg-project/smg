@@ -1,6 +1,5 @@
 use std::{sync::Arc, time::Duration};
 
-use tokio::sync::oneshot;
 use tracing::info;
 use url::Url;
 
@@ -10,7 +9,10 @@ use crate::{
         CallBound,
     },
     config::{HistoryBackend, MemoryConfig, OracleConfig, PostgresConfig, RedisConfig},
-    core::{ConversationItemStorage, ConversationStorage, ResponseStorage},
+    core::{
+        contact_blocking, ConversationItemStorage, ConversationStorage, ResponseStorage,
+        StoreContactError,
+    },
     hooked::{HookedConversationItemStorage, HookedConversationStorage, HookedResponseStorage},
     hooks::StorageHook,
     memory::{MemoryConversationItemStorage, MemoryConversationStorage, MemoryResponseStorage},
@@ -36,54 +38,9 @@ pub struct StorageFactoryConfig<'a> {
     pub oracle: Option<&'a OracleConfig>,
     pub postgres: Option<&'a PostgresConfig>,
     pub redis: Option<&'a RedisConfig>,
-    /// Bounds of the memory backend; `None` = [`MemoryConfig::default`].
     pub memory: Option<&'a MemoryConfig>,
     /// Wraps all three handles. Hook time falls outside remote store timeouts.
     pub hook: Option<Arc<dyn StorageHook>>,
-}
-
-/// An unreachable history store prevents startup. Postgres and Redis allow `op_timeout_secs`
-/// for a connection and round trip. Oracle uses the pool wait for its synchronous login.
-/// A refusal fails immediately. A missed deadline reports the bound.
-#[derive(Debug)]
-pub(crate) enum StoreContactError {
-    Failed(String),
-    NoAnswer,
-}
-
-/// Run synchronous login or bootstrap on a dedicated thread. Runtime shutdown waits for
-/// `spawn_blocking` tasks, so a stalled driver could otherwise prevent exit after timeout.
-/// `None` waits indefinitely. A timeout returns `NoAnswer` while the thread can continue
-/// until the driver returns or the process exits. `Failed` carries the cause. Keep thread
-/// errors generic because either startup step can fail.
-pub(crate) async fn contact_blocking<T: Send + 'static>(
-    bound: Option<Duration>,
-    connect: impl FnOnce() -> Result<T, String> + Send + 'static,
-) -> Result<T, StoreContactError> {
-    let (tx, rx) = oneshot::channel();
-    std::thread::Builder::new()
-        .name("history-store-start-up".to_string())
-        .spawn(move || {
-            // The receiver is gone when the bound fired first: nothing to do.
-            let _ = tx.send(connect());
-        })
-        .map_err(|e| {
-            StoreContactError::Failed(format!("the start-up thread could not start: {e}"))
-        })?;
-    let answer = match bound {
-        Some(bound) => match tokio::time::timeout(bound, rx).await {
-            Ok(answer) => answer,
-            Err(_elapsed) => return Err(StoreContactError::NoAnswer),
-        },
-        None => rx.await,
-    };
-    match answer {
-        Ok(Ok(value)) => Ok(value),
-        Ok(Err(cause)) => Err(StoreContactError::Failed(cause)),
-        Err(_gone) => Err(StoreContactError::Failed(
-            "the start-up thread ended without an answer".to_string(),
-        )),
-    }
 }
 
 /// Callers must mask passwords in store URLs before formatting the error.
@@ -99,8 +56,7 @@ fn contact_error(backend: &str, store: &str, bound: Duration, err: StoreContactE
     }
 }
 
-/// Mask the password in URL userinfo and `password` query parameters for logs, errors
-/// and configuration views. Postgres accepts either form.
+/// Postgres accepts the password in URL userinfo or a `password` query parameter; both are masked.
 pub fn redacted_url(url: &str) -> String {
     match Url::parse(url) {
         Ok(mut parsed) => {
@@ -130,10 +86,8 @@ pub fn redacted_url(url: &str) -> String {
     }
 }
 
-/// Create all configured storage handles.
-///
-/// # Errors
-/// Returns error string if required configuration is missing or initialization fails
+/// Create the storage handles of the configured history backend, or an error message when the
+/// configuration is invalid or the backend cannot be set up.
 pub async fn create_storage(config: StorageFactoryConfig<'_>) -> Result<StorageBundle, String> {
     let bundle = match config.backend {
         HistoryBackend::Memory => {
@@ -176,7 +130,6 @@ pub async fn create_storage(config: StorageFactoryConfig<'_>) -> Result<StorageB
                 oracle_cfg.pool_min, oracle_cfg.pool_max, oracle_cfg.op_timeout_secs
             );
 
-            // A timeout ends the wait. The thread runs until the driver returns.
             let storages = bounded(
                 create_oracle_storage(oracle_cfg).await?,
                 CallBound::new("oracle", oracle_cfg.op_timeout()),
@@ -189,7 +142,6 @@ pub async fn create_storage(config: StorageFactoryConfig<'_>) -> Result<StorageB
             let postgres_cfg = config
                 .postgres
                 .ok_or("Postgres configuration is required when history_backend=postgres")?;
-            // Reject a zero `op_timeout_secs` by name before it can fail every call.
             postgres_cfg
                 .validate_bounds()
                 .map_err(|e| format!("Invalid Postgres configuration: {e}"))?;

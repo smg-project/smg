@@ -1,14 +1,3 @@
-//! The Gateway API `InferencePool` a worker belongs to.
-//!
-//! A worker that discovery projects from an `InferencePool` carries the pool's key on its spec
-//! labels, under [`INFERENCE_POOL_LABEL`], as the canonical `{namespace}/{name}`. Labels travel
-//! with the spec (mesh sync included), so the key needs no wire change.
-//!
-//! The key is distinct from the registry's internal worker-pool grouping (its pool-size gauge
-//! groups by worker type, connection mode and model): an `InferencePool` is an operator-declared
-//! set of model-server Pods, and two pools may serve the same model (a stable and a canary
-//! rollout).
-
 #[cfg(feature = "runtime")]
 use std::sync::Arc;
 use std::{fmt, str::FromStr};
@@ -21,21 +10,12 @@ use crate::{
     registry::{Generation, WorkerRegistry},
 };
 
-/// The spec label that carries a worker's `InferencePool`, as the canonical `{namespace}/{name}`
-/// of an [`InferencePoolKey`]; a worker outside every pool carries none.
-///
 /// It sits outside the `smg.ai/discovery-` prefix because discovery's reconciler reserves that
-/// prefix for provenance metadata and strips it from provider compatibility labels.
-/// `validate_labels` does not check this label, so a malformed value on a worker spec is ignored
-/// and reads back as `None`. [`crate::labels`] re-exports this constant.
+/// prefix and strips it from provider compatibility labels.
 pub const INFERENCE_POOL_LABEL: &str = "smg.ai/inference-pool";
 
-/// Value of [`crate::labels::DISCOVERY_PROVIDER_LABEL`] stamped on workers
-/// registered by `InferencePool` discovery.
-///
-/// Checked alongside [`INFERENCE_POOL_LABEL`], so hand-labelled admin, classic Kubernetes or
-/// mesh-imported workers cannot join an `InferencePool` selection scope or pick up pool backend
-/// TLS policies. `smg_service_discovery::DiscoveryKind::InferencePool::as_label()` returns it.
+/// Checked alongside [`INFERENCE_POOL_LABEL`], so hand-labelled or mesh-imported workers cannot
+/// join an `InferencePool` scope or pick up pool backend TLS policies.
 pub const INFERENCE_POOL_DISCOVERY_PROVIDER: &str = "inference-pool";
 
 /// Whether `spec` describes a discovery-owned `InferencePool` worker
@@ -47,9 +27,8 @@ pub fn is_inference_pool_spec(spec: &crate::worker::WorkerSpec) -> bool {
         == Some(INFERENCE_POOL_DISCOVERY_PROVIDER)
 }
 
-/// Whether `spec` is an `https://` discovery-owned `InferencePool` worker, whose TLS trust roots,
-/// SNI hostname and optional client certificate come from the process-local
-/// `PoolBackendTlsRegistry`.
+/// Whether `spec` is an `https://` discovery-owned `InferencePool` worker, whose TLS settings come
+/// from the `PoolBackendTlsRegistry`.
 pub fn is_https_inference_pool_spec(spec: &crate::worker::WorkerSpec) -> bool {
     spec.url
         .get(..8)
@@ -57,16 +36,10 @@ pub fn is_https_inference_pool_spec(spec: &crate::worker::WorkerSpec) -> bool {
         && is_inference_pool_spec(spec)
 }
 
-/// The longest namespace Kubernetes admits (an RFC 1123 label).
 const MAX_NAMESPACE_LEN: usize = 63;
-/// The longest object name Kubernetes admits (an RFC 1123 subdomain).
 const MAX_NAME_LEN: usize = 253;
 
 /// One `InferencePool`, by its namespace and name.
-///
-/// Fields are private, so every value comes from [`Self::new`] or [`Self::parse`] and satisfies
-/// the RFC 1123 rules; that keeps `Display`, `Serialize`, `Deserialize` and
-/// [`Self::matches_label`] lossless. Ordering is by namespace, then name.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct InferencePoolKey {
     namespace: String,
@@ -76,11 +49,8 @@ pub struct InferencePoolKey {
 /// Why a string is not an [`InferencePoolKey`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InferencePoolKeyError {
-    /// No `/` between the namespace and the name, or more than one.
     MissingSeparator,
-    /// The namespace is not an RFC 1123 label of at most 63 characters.
     InvalidNamespace(String),
-    /// The name is not an RFC 1123 subdomain of at most 253 characters.
     InvalidName(String),
 }
 
@@ -105,8 +75,7 @@ impl fmt::Display for InferencePoolKeyError {
 impl std::error::Error for InferencePoolKeyError {}
 
 impl InferencePoolKey {
-    /// The key of the pool `name` in `namespace`, checked the way the API
-    /// server checks them.
+    /// The key of the pool `name` in `namespace`, checked the way the API server checks them.
     pub fn new(
         namespace: impl Into<String>,
         name: impl Into<String>,
@@ -144,7 +113,6 @@ impl InferencePoolKey {
     }
 }
 
-/// `{namespace}/{name}` split at its one `/`.
 fn split_key(value: &str) -> Option<(&str, &str)> {
     let (namespace, name) = value.split_once('/')?;
     (!name.contains('/')).then_some((namespace, name))
@@ -201,11 +169,7 @@ impl<'de> Deserialize<'de> for InferencePoolKey {
     }
 }
 
-/// The `InferencePool` a worker's spec labels place it in.
-///
-/// `None` for a worker outside every pool or with a malformed [`INFERENCE_POOL_LABEL`] value.
-/// The admin API's `validate_labels` does not reject a malformed value; registration refuses one
-/// only for a discovery-owned `InferencePool` worker.
+/// `None` also for a malformed label value; `validate_labels` does not reject one.
 #[cfg(feature = "runtime")]
 pub fn inference_pool_key_of(worker: &dyn Worker) -> Option<InferencePoolKey> {
     worker
@@ -251,7 +215,7 @@ pub fn workers_in_inference_pool<G: Generation>(
 }
 
 /// The workers of `model_id` (canonical or alias) that `pool` holds: the registry's model index
-/// read, narrowed by the pool label. Two pools of one model stay apart here.
+/// read, narrowed by the pool label.
 #[cfg(feature = "runtime")]
 pub fn model_workers_in_inference_pool<G: Generation>(
     registry: &WorkerRegistry<G>,
@@ -261,8 +225,7 @@ pub fn model_workers_in_inference_pool<G: Generation>(
     filter_inference_pool(&registry.get_by_model(model_id), pool)
 }
 
-/// The workers of `model_id`, scoped to `pool` when one is given. With no pool it is the
-/// registry's own model read, returned as is.
+/// The workers of `model_id`, scoped to `pool` when one is given.
 #[cfg(feature = "runtime")]
 pub fn model_workers_scoped<G: Generation>(
     registry: &WorkerRegistry<G>,

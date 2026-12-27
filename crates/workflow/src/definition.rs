@@ -23,12 +23,8 @@ pub enum ValidationError {
     CycleDetected(StepId),
 }
 
-/// A dependency is satisfied when it succeeds or is skipped. Both lists apply.
-/// - Every `depends_on` entry must be satisfied. One failure in this list blocks the step.
-/// - At least one entry in a nonempty `depends_on_any` must be satisfied.
-///   Failures in this list block the step only if every entry fails.
-///
-/// With both lists empty, the step is eligible for parallel scheduling at startup.
+/// A dependency is satisfied when it succeeds or is skipped; every `depends_on` entry must be, and
+/// at least one entry of a nonempty `depends_on_any`.
 pub struct StepDefinition<D: WorkflowData> {
     pub id: StepId,
     pub name: String,
@@ -97,13 +93,13 @@ impl<D: WorkflowData> StepDefinition<D> {
     }
 
     /// An empty slice clears this list without changing `depends_on_any`.
-    /// See [`StepDefinition`] for the combined requirements.
     pub fn depends_on(mut self, deps: &[&str]) -> Self {
         self.depends_on = deps.iter().map(|s| StepId::new(*s)).collect();
         self
     }
 
-    /// A nonempty list adds a requirement to `depends_on`. See [`StepDefinition`].
+    /// Makes the step also wait until at least one of `deps` succeeds or is skipped; an empty slice
+    /// removes this condition.
     pub fn depends_on_any(mut self, deps: &[&str]) -> Self {
         self.depends_on_any = deps.iter().map(|s| StepId::new(*s)).collect();
         self
@@ -115,17 +111,14 @@ impl<D: WorkflowData> StepDefinition<D> {
         self
     }
 
-    /// The step cannot start before this time. If it has passed when the step becomes
-    /// ready, the engine logs at debug level and skips just the scheduled wait.
-    /// See [`Self::with_delay`] for how the waits combine.
+    /// If the time has passed when the step becomes ready, the engine skips just the scheduled
+    /// wait.
     pub fn scheduled_at(mut self, time: DateTime<Utc>) -> Self {
         self.scheduled_at = Some(time);
         self
     }
 
     /// A false condition marks the step `Skipped` (see [`StepDefinition`]).
-    /// Failure to load the context fails the step. The closure cannot be serialized,
-    /// so workflows using `run_if` cannot be persisted and resumed from external storage.
     pub fn run_if<F>(mut self, condition: F) -> Self
     where
         F: Fn(&WorkflowContext<D>) -> bool + Send + Sync + 'static,
@@ -201,8 +194,8 @@ impl<D: WorkflowData> WorkflowDefinition<D> {
         step.timeout.unwrap_or(self.default_timeout)
     }
 
-    /// Rejects missing dependencies and cycles across both dependency lists.
-    /// On success, caches initial step indices and indexes dependents for O(1) lookup.
+    /// Rejects a dependency on a step that does not exist and a cycle through `depends_on` or
+    /// `depends_on_any`.
     #[must_use = "validation result should be checked"]
     pub fn validate(&mut self) -> Result<(), ValidationError> {
         let steps_map: HashMap<&StepId, &StepDefinition<D>> =

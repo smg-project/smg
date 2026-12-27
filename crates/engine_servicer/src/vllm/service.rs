@@ -1,6 +1,3 @@
-//! `vllm.grpc.engine.VllmEngine` over the shared state: each RPC delegates to
-//! its handler module.
-
 use std::sync::Arc;
 
 use smg_grpc_client::{
@@ -13,7 +10,6 @@ use tonic::{Request, Response, Status};
 use super::{admin, embed, generate, info, State};
 use crate::{kv_events, rpc, trace_context, BoxStream};
 
-/// The `VllmEngine` service over the shared state.
 #[derive(Clone)]
 pub(super) struct VllmEngineService {
     pub(super) state: Arc<State>,

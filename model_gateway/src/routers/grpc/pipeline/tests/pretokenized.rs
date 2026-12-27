@@ -1,14 +1,3 @@
-//! A prompt that arrives as token ids instead of text, on the two routes that take one: the
-//! native `/generate` (`input_ids`) and `/v1/completions` (`prompt` as an array of ids, or of
-//! id arrays). The ids reach the worker as they were sent, the tokenizer encodes nothing, the
-//! engine counts them as the prompt, and the answer decodes as it does for a text prompt. The
-//! text request on the same path keeps its one encode. On `/generate` the shapes the path does
-//! not take (a batch of id lists, a negative id) are refused before any worker is spoken to; on
-//! `/v1/completions` a batch of id lists is one engine request per prompt, as a batch of texts
-//! is, and an `echo` opens the answer with the ids' decode. On both routes an id past the
-//! model's vocabulary (or past the embedding table its workers report) is refused before any
-//! worker is spoken to; an added token the tokenizer knows by lookup passes.
-
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use llm_tokenizer::{
@@ -20,23 +9,14 @@ use serde_json::{json, Value};
 
 use super::*;
 
-/// Ids that map to no text in the mock vocabulary but sit inside the vocabulary the mock
-/// reports ([`VOCAB`]): nothing on the path can rebuild them from a text, so the worker sees
-/// them only if the gateway forwards what it was given.
 const IDS: [u32; 7] = [11, 12, 13, 14, 15, 16, 17];
 
-/// The vocabulary size the counting tokenizer reports: wide enough for [`IDS`], below
-/// [`ADDED`].
 const VOCAB: usize = 1_000;
 
-/// An added token above the reported vocabulary, known to the tokenizer by lookup alone.
 const ADDED: u32 = 5_000;
 
-/// The mock vocabulary's "Hello world": ids whose decode an `echo` can show.
 const HELLO_WORLD: [u32; 2] = [1, 2];
 
-/// The mock tokenizer behind a count of its encode calls, with the stub's answer token (100)
-/// in its vocabulary so a decoded answer reads as a word and a skipped decode as nothing.
 struct CountingTokenizer {
     inner: MockTokenizer,
     encodes: AtomicUsize,
@@ -72,8 +52,6 @@ impl Encoder for CountingTokenizer {
 }
 
 impl Decoder for CountingTokenizer {
-    /// As the tiktoken decoder: an id this tokenizer knows neither by its range nor by lookup
-    /// refuses the decode, so a table-only id reaching it fails the row instead of vanishing.
     fn decode(&self, token_ids: &[u32], skip_special_tokens: bool) -> anyhow::Result<String> {
         let known = |id: u32| {
             usize::try_from(id).is_ok_and(|id| id < VOCAB) || self.inner.id_to_token(id).is_some()
@@ -86,8 +64,6 @@ impl Decoder for CountingTokenizer {
 }
 
 impl Tokenizer for CountingTokenizer {
-    /// The mock counts its few tokens as its vocabulary; this bed reports one wide enough for
-    /// the ids it sends, so the gateway's bound admits them while nothing maps them to text.
     fn vocab_size(&self) -> usize {
         VOCAB
     }
@@ -109,8 +85,6 @@ impl Tokenizer for CountingTokenizer {
     }
 }
 
-/// One route's pipeline over one stub worker, with the counting tokenizer loaded for the
-/// model and the stub's record of what it received.
 struct Bed {
     pipeline: RequestPipeline,
     components: Arc<SharedComponents>,
@@ -120,7 +94,6 @@ struct Bed {
 }
 
 impl Bed {
-    /// `Endpoint::Chat` is the chat+generate pipeline; `Endpoint::Completion` the completions one.
     async fn new(endpoint: Endpoint) -> Self {
         Self::with_worker_labels(endpoint, &[]).await
     }
@@ -185,7 +158,6 @@ impl Bed {
         drain(response).await
     }
 
-    /// The pipeline's answer to a `/v1/completions` `body`: its status and its bytes.
     async fn complete(&self, body: Value) -> (http::StatusCode, bytes::Bytes) {
         let request: Arc<CompletionRequest> =
             Arc::new(serde_json::from_value(body).expect("completion request"));
@@ -243,14 +215,12 @@ fn json_body(body: &bytes::Bytes) -> Value {
         .unwrap_or_else(|e| panic!("json body: {e}: {}", String::from_utf8_lossy(body)))
 }
 
-/// The request was answered 200, or the body says why not.
 #[track_caller]
 fn answered_ok(status: http::StatusCode, body: &bytes::Bytes) {
     let body = String::from_utf8_lossy(body);
     assert_eq!(status, http::StatusCode::OK, "{body}");
 }
 
-/// The `data:` payloads of an SSE body that ends with `[DONE]`.
 fn sse_events(body: &bytes::Bytes) -> Vec<Value> {
     let body = String::from_utf8_lossy(body);
     assert!(
@@ -301,6 +271,7 @@ async fn a_text_request_on_the_same_path_encodes_once() {
         .generate(json!({
             "model": MODEL,
             "text": "Hello world",
+            "return_prompt_token_ids": true,
             "sampling_params": {"max_new_tokens": 4},
             "stream": false,
         }))
@@ -318,9 +289,26 @@ async fn a_text_request_on_the_same_path_encodes_once() {
         vec![vec![1, 2]],
         "the encoded ids ride the wire"
     );
+    assert_eq!(body["prompt_token_ids"], json!(bed.seen_ids()[0]));
     assert_eq!(body["meta_info"]["prompt_tokens"], json!(2), "{body}");
     assert_eq!(body["output_ids"], json!([100]), "{body}");
     assert_eq!(body["text"], "Paris", "{body}");
+}
+
+#[tokio::test]
+async fn an_ids_prompt_comes_back_whole_when_the_request_asks() {
+    let bed = Bed::new(Endpoint::Chat).await;
+
+    // The logprobs start inside the prompt; the ids that come back do not.
+    let mut request = ids_request(false);
+    request["return_prompt_token_ids"] = json!(true);
+    request["return_logprob"] = json!(true);
+    request["logprob_start_len"] = json!(2);
+    let (status, body) = bed.generate(request).await;
+
+    answered_ok(status, &body);
+    assert_eq!(bed.seen_ids(), vec![IDS.to_vec()]);
+    assert_eq!(json_body(&body)["prompt_token_ids"], json!(IDS));
 }
 
 #[tokio::test]
@@ -339,7 +327,6 @@ async fn a_streamed_ids_request_reports_the_ids_count_on_every_event() {
             "{event}"
         );
     }
-    // Every event carries the text decoded so far; the last one is the whole answer.
     assert_eq!(
         events.last().map(|event| &event["text"]),
         Some(&json!("Paris")),
@@ -348,6 +335,46 @@ async fn a_streamed_ids_request_reports_the_ids_count_on_every_event() {
     );
     assert_eq!(bed.seen_ids(), vec![IDS.to_vec()]);
     assert_eq!(bed.tokenizer.encodes(), 0);
+}
+
+#[tokio::test]
+async fn unsupported_prompt_options_are_refused_before_tokenization() {
+    let bed = Bed::new(Endpoint::Chat).await;
+    for (request, code, message) in [
+        (
+            json!({"text": "Hello world", "token_ids_logprob_rows": []}),
+            "token_ids_logprob_rows_not_supported",
+            "token_ids_logprob_rows is not supported yet.",
+        ),
+        (
+            json!({"text": "Hello world", "return_prompt_token_ids": true, "stream": true}),
+            "return_prompt_token_ids_not_supported_with_stream",
+            "return_prompt_token_ids requires stream=false.",
+        ),
+    ] {
+        let (status, body) = bed.generate(request).await;
+        let body = json_body(&body);
+        assert_eq!(status, http::StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], code, "{body}");
+        assert_eq!(body["error"]["message"], message, "{body}");
+    }
+    assert_eq!(bed.tokenizer.encodes(), 0);
+    assert!(bed.seen_ids().is_empty());
+}
+
+#[tokio::test]
+async fn null_prompt_options_are_served_as_absent_ones() {
+    let bed = Bed::new(Endpoint::Chat).await;
+    for option in ["token_ids_logprob_rows", "return_prompt_token_ids"] {
+        let mut request = ids_request(false);
+        request[option] = Value::Null;
+
+        let (status, body) = bed.generate(request).await;
+
+        answered_ok(status, &body);
+        assert!(json_body(&body).get("prompt_token_ids").is_none());
+    }
+    assert_eq!(bed.seen_ids(), vec![IDS.to_vec(); 2]);
 }
 
 #[tokio::test]
@@ -419,9 +446,6 @@ async fn an_id_past_the_vocabulary_is_refused_before_any_worker_call() {
     assert_eq!(bed.tokenizer.encodes(), 0);
 }
 
-/// A stop token id is judged by the bound of the prompt's ids, on the generate and the
-/// completions request alike: one the model does not know is refused before any worker call,
-/// naming the id and the bound.
 #[tokio::test]
 async fn a_stop_token_id_past_the_vocabulary_is_refused_before_any_worker_call() {
     let unknown = VOCAB as u32 + 500;
@@ -471,9 +495,8 @@ async fn a_stop_token_id_past_the_vocabulary_is_refused_before_any_worker_call()
     }
 }
 
-/// The engine's embedding table is padded past the tokenizer's last id and the engine samples
-/// over the padded logits, so an id from that gap is one the model itself can emit: when a
-/// worker reports its table size, such an id passes as it would on the engine.
+/// The engine's embedding table is padded past the tokenizer's last id and the engine samples over
+/// the padded logits, so an id from that gap is one the model itself can emit.
 #[tokio::test]
 async fn an_id_inside_the_reported_embedding_table_reaches_the_worker() {
     let bed = Bed::with_worker_labels(Endpoint::Chat, &[("vocab_size", "2000")]).await;
@@ -490,6 +513,7 @@ async fn an_id_inside_the_reported_embedding_table_reaches_the_worker() {
         .await;
 
     answered_ok(status, &body);
+    assert!(json_body(&body).get("prompt_token_ids").is_none());
     assert_eq!(
         bed.seen_ids(),
         vec![ids],
@@ -610,7 +634,6 @@ async fn a_batch_of_completion_token_prompts_is_one_engine_request_per_prompt() 
 
     answered_ok(status, &body);
     let body = json_body(&body);
-    // The batch's requests are dispatched together; the stub records them as they land.
     let mut seen = bed.seen_ids();
     seen.sort();
     let mut sent = vec![IDS.to_vec(), HELLO_WORLD.to_vec()];
@@ -700,7 +723,6 @@ async fn a_streamed_completion_token_prompt_reports_the_ids_count_in_its_usage()
 #[tokio::test]
 async fn a_completion_id_past_the_vocabulary_is_refused_before_any_worker_call() {
     let bed = Bed::new(Endpoint::Completion).await;
-    // Above the reported vocabulary and none of the mock's added tokens, as on `/generate`.
     let unknown = VOCAB as u32 + 500;
 
     let (status, body) = bed

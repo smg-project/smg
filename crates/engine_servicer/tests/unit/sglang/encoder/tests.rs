@@ -20,6 +20,9 @@ fn test_config() -> EncoderConfig {
         model_type: "qwen3_vl".into(),
         mm_item_limits: String::new(),
         item_cache_bytes: None,
+        max_image_items: None,
+        max_image_items_source: None,
+        partial_cache_hit: true,
         capabilities: Capabilities {
             role: "encoder".into(),
             model_revision: "rev1".into(),
@@ -48,7 +51,6 @@ fn encode_request(id: &str) -> EncodeRequest {
     }
 }
 
-/// A processor that counts its calls and answers one compact batch for the items it is handed.
 fn counting_compact_processor(calls: Arc<AtomicUsize>) -> EncoderProcessor {
     Arc::new(move |_modality, items, _| {
         calls.fetch_add(1, Ordering::SeqCst);
@@ -66,6 +68,7 @@ fn counting_compact_processor(calls: Arc<AtomicUsize>) -> EncoderProcessor {
                         placeholder_lengths: vec![4; count],
                         second_per_grid_ts: None,
                         second_per_grid_shape: Vec::new(),
+                        video_timestamps: None,
                         item_hashes: hashes,
                     }],
                     shm_name: None,
@@ -187,7 +190,6 @@ async fn cancel_releases_queued_immediately_and_inflight_only_after_receipt() {
     let exec1 = recv_cmd(h.pull.as_mut().unwrap()).await;
     assert_eq!(exec1["operation"], "execute");
 
-    // Queued request cancelled before execution releases immediately and notifies Python.
     let h2 = tokio::spawn({
         let rt = h.runtime.clone();
         async move {
@@ -220,7 +222,6 @@ async fn cancel_releases_queued_immediately_and_inflight_only_after_receipt() {
     assert_eq!(h.runtime.loads().0, 1);
 }
 
-/// A cancelled encode holds its CPU budget through native release and leaves room for smaller work.
 #[tokio::test]
 async fn cpu_memory_is_shared_and_returns_on_native_release() {
     let config = EncoderConfig {
@@ -323,7 +324,6 @@ async fn cancel_receipt_timeout_quarantines_and_recovers_on_late_release() {
         .unwrap_err();
     assert_eq!(rejected.code(), tonic::Code::Unavailable);
 
-    // Late release clears quarantine and returns the slot.
     h.send_reply(
         json!({"sequence": exec["sequence"], "result": {"released": true, "error": "cancelled"}}),
     )
@@ -335,7 +335,6 @@ async fn cancel_receipt_timeout_quarantines_and_recovers_on_late_release() {
     assert_eq!(h.runtime.loads(), (0, 0));
 }
 
-/// An unsafe receipt quarantines both the native slot and the CPU bytes it may still own.
 #[tokio::test]
 async fn unconfirmed_release_receipt_marks_fatal_and_retains_slot() {
     let config = EncoderConfig {
@@ -437,8 +436,6 @@ async fn forget_unowned_protects_live_owner_and_notifies_while_draining() {
     assert!(saw_forget, "expected forget notification while draining");
 }
 
-/// Managed encoder accepts valid positional `item_options` (`low`/`high`/`auto`/`default`)
-/// for both images and videos, and rejects length, modality, or detail mismatches.
 #[tokio::test]
 async fn item_options_forward_to_processor_and_reject_mismatches() {
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -605,7 +602,6 @@ async fn compact_artifact_and_pre_decode_cache_hit_skips_processor() {
     let mut h = EncoderHarness::start(true, CANCEL_RECEIPT_GRACE, Some(processor)).await;
     h.mark_ready().await;
 
-    // 1. Cold request populates PreDecodeCache via cache_resident feedback.
     let t1 = tokio::spawn({
         let rt = h.runtime.clone();
         async move {
@@ -624,7 +620,6 @@ async fn compact_artifact_and_pre_decode_cache_hit_skips_processor() {
     .await;
     t1.await.unwrap().unwrap();
 
-    // 2. Identical data: image hits PreDecodeCache without invoking processor.
     let t2 = tokio::spawn({
         let rt = h.runtime.clone();
         async move {
@@ -642,7 +637,6 @@ async fn compact_artifact_and_pre_decode_cache_hit_skips_processor() {
         .await;
     t2.await.unwrap().unwrap();
 
-    // 3. Different detail option must NOT collide with cached source key.
     let mut diff_opt = encode_request("diff-opt-3");
     diff_opt.item_options.push(ep::ImageOption {
         detail: "high".into(),
@@ -658,7 +652,6 @@ async fn compact_artifact_and_pre_decode_cache_hit_skips_processor() {
         .await;
     t3.await.unwrap().unwrap();
 
-    // 4. Remote HTTP URLs are never cached in PreDecodeCache.
     let mut http_req = encode_request("http-4");
     http_req.mm_items = vec!["https://example.test/img.png".into()];
     let http_req4 = http_req.clone();
@@ -720,7 +713,6 @@ async fn a_host_whose_item_cache_is_off_keeps_no_pre_decode_entry() {
 
 #[test]
 fn item_cache_bytes_reads_a_whole_number_or_null_and_refuses_the_rest() {
-    // The text is parsed as a start parses it. The launcher writes a whole number of bytes.
     let read = |key: Option<Value>| {
         let mut text = json!({
             "max_active": 4, "max_cpu": 2, "execution_capacity": 1, "max_images": 4,
@@ -763,6 +755,7 @@ async fn pre_decode_cache_eviction_and_race_miss_fallback_to_full_decode() {
                         placeholder_lengths: vec![4],
                         second_per_grid_ts: None,
                         second_per_grid_shape: Vec::new(),
+                        video_timestamps: None,
                         item_hashes: vec!["aa".repeat(32)],
                     }],
                     shm_name: None,
@@ -778,7 +771,6 @@ async fn pre_decode_cache_eviction_and_race_miss_fallback_to_full_decode() {
     h.mark_ready().await;
 
     let resident_key = "ab".repeat(32);
-    // Populate PreDecodeCache.
     let t1 = tokio::spawn({
         let rt = h.runtime.clone();
         async move {
@@ -795,8 +787,6 @@ async fn pre_decode_cache_eviction_and_race_miss_fallback_to_full_decode() {
     t1.await.unwrap().unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-    // Simulate LRU eviction race on Python: Python returns cache_miss=true; Rust falls back
-    // to full decode under the exact same rid and completes cleanly.
     let t2 = tokio::spawn({
         let rt = h.runtime.clone();
         async move {
@@ -824,7 +814,6 @@ async fn pre_decode_cache_eviction_and_race_miss_fallback_to_full_decode() {
     .await;
     t2.await.unwrap().unwrap();
 
-    // Explicit cache_evicted feedback clears PreDecodeCache before the next request.
     let t3 = tokio::spawn({
         let rt = h.runtime.clone();
         async move {
@@ -876,6 +865,7 @@ async fn shm_guard_unlinks_after_release_and_on_unsent_error() {
                         placeholder_lengths: vec![4],
                         second_per_grid_ts: None,
                         second_per_grid_shape: Vec::new(),
+                        video_timestamps: None,
                         item_hashes: vec!["cc".repeat(32)],
                     }],
                     shm_name: Some("smg-epd-test-1".into()),
@@ -955,7 +945,6 @@ async fn burst_128_queues_behind_execution_capacity_without_resource_exhausted()
         }));
     }
 
-    // All 128 requests must be admitted (running <= 8, waiting >= 120), never RESOURCE_EXHAUSTED.
     h.wait_for(|| {
         let (running, waiting) = h.runtime.loads();
         running + waiting == 128
@@ -972,7 +961,6 @@ async fn burst_128_queues_behind_execution_capacity_without_resource_exhausted()
         "expected queued waiters, got waiting={waiting}"
     );
 
-    // Drain all 128 executes in waves of up to execution_capacity, verifying bounded concurrency.
     let mut completed = 0usize;
     let mut in_flight: Vec<u64> = Vec::new();
     let mut peak_inflight = 0usize;
@@ -1004,7 +992,6 @@ async fn queue_enforces_hard_bound_and_releases_on_cancel_or_deadline() {
     let mut h = EncoderHarness::start(true, CANCEL_RECEIPT_GRACE, None).await;
     h.mark_ready().await;
 
-    // Fill max_active = 4 (1 running + 3 queued).
     let h1 = tokio::spawn({
         let rt = h.runtime.clone();
         async move {
@@ -1039,7 +1026,6 @@ async fn queue_enforces_hard_bound_and_releases_on_cancel_or_deadline() {
     h.wait_for(|| h.runtime.loads() == (1, 3)).await;
     assert_eq!(h.runtime.loads(), (1, 3));
 
-    // 5th request exceeds hard max_active=4 -> ResourceExhausted while all 4 owners are live.
     let overflow = h
         .runtime
         .encode(encode_request("q-5-full"), Duration::from_secs(5))
@@ -1050,7 +1036,6 @@ async fn queue_enforces_hard_bound_and_releases_on_cancel_or_deadline() {
     assert_eq!(forget_full["operation"], "forget");
     assert_eq!(forget_full["rid"], "q-5-full");
 
-    // Cancel q-2 and q-3 while queued; both release immediately without running.
     h2.abort();
     h3.abort();
     h.wait_for(|| h.runtime.loads() == (1, 1)).await;
@@ -1064,7 +1049,6 @@ async fn queue_enforces_hard_bound_and_releases_on_cancel_or_deadline() {
     cancel_forgets.sort();
     assert_eq!(cancel_forgets, vec!["q-2", "q-3"]);
 
-    // Submit a short-deadline queued request after overflow is checked; it expires and frees its slot.
     let h_short = tokio::spawn({
         let rt = h.runtime.clone();
         async move {
@@ -1080,7 +1064,6 @@ async fn queue_enforces_hard_bound_and_releases_on_cancel_or_deadline() {
     assert_eq!(forget_short["operation"], "forget");
     assert_eq!(forget_short["rid"], "q-3-short");
 
-    // Releasing q-1 lets live q-4 proceed directly (never stolen by cancelled/expired waiters).
     h.send_reply(json!({"sequence": exec1["sequence"], "result": {"released": true}}))
         .await;
     h1.await.unwrap().unwrap();
@@ -1114,7 +1097,6 @@ async fn admit_accepts_multi_encoder_part_counts_up_to_max_images() {
         .await;
     task.await.unwrap().unwrap();
 
-    // Exceeding max_images (4 in test_config) or part_idx >= num_parts is still rejected.
     for (rid, num_parts, part_idx) in [("zero", 0, 0), ("oob-idx", 4, 4), ("too-many", 5, 0)] {
         let mut bad = encode_request(rid);
         bad.num_parts = num_parts;
@@ -1148,12 +1130,10 @@ async fn encoder_enforces_shared_queued_control_byte_budget() {
         modality: "image".into(),
     };
     let req_len = large_req("r1").encoded_len();
-    // Allow exactly 1 large request queued while another holds the single execution slot.
     config.max_queued_control_bytes = req_len + 16;
 
     let mut h = EncoderHarness::start_with_config(config, true, Duration::from_secs(1), None).await;
     h.mark_ready().await;
-    // r1 acquires the execution permit and releases its queued-control reservation.
     let r1 = {
         let rt = h.runtime.clone();
         tokio::spawn(async move { rt.encode(large_req("r1"), Duration::from_secs(5)).await })
@@ -1167,7 +1147,6 @@ async fn encoder_enforces_shared_queued_control_byte_budget() {
     };
     tokio::time::sleep(Duration::from_millis(30)).await;
 
-    // r3 exceeds the shared queued-control byte budget even though max_active=8.
     let err = h
         .runtime
         .encode(large_req("r3"), Duration::from_secs(5))
@@ -1176,7 +1155,6 @@ async fn encoder_enforces_shared_queued_control_byte_budget() {
     assert_eq!(err.code(), tonic::Code::ResourceExhausted);
     assert!(err.message().contains("queued control"));
 
-    // Releasing r1 promotes r2 into execution (freeing r2's queued reservation), so r3 now admits.
     h.send_reply(json!({"sequence": r1_cmd["sequence"], "result": {"released": true}}))
         .await;
     r1.await.unwrap().unwrap();
@@ -1246,7 +1224,6 @@ async fn late_not_sent_after_cancel_timeout_clears_quarantine_without_draining()
     h.wait_for(|| !h.runtime.ready()).await;
     assert!(h.runtime.fatal_error().is_none());
 
-    // Once NotSent arrives, quarantine clears without setting draining and the slot returns.
     h.wait_for(|| h.runtime.ready() && h.runtime.loads() == (0, 0))
         .await;
     assert!(h.runtime.ready());
@@ -1272,13 +1249,11 @@ fn pre_decode_cache_generation_prevents_stale_eviction_after_reinsert() {
     // At capacity 2 with order [(a,0-stale), (b,1), (a,2)], inserting c must skip
     // the stale (a,0) entry, evict b, and keep the freshly re-inserted a.
     cache.insert(k_c, meta("cc"));
-    assert!(cache.lookup_all(&[Some(k_a)]).is_some());
-    assert!(cache.lookup_all(&[Some(k_b)]).is_none());
-    assert!(cache.lookup_all(&[Some(k_c)]).is_some());
+    assert_eq!(cache.lookup_partial(&[Some(k_a)]).0.len(), 1);
+    assert!(cache.lookup_partial(&[Some(k_b)]).0.is_empty());
+    assert_eq!(cache.lookup_partial(&[Some(k_c)]).0.len(), 1);
 }
 
-/// An encoder whose image bound is one still takes a part of a request split
-/// in two, and no part of a request split in three.
 #[tokio::test]
 async fn admit_takes_a_part_of_two_under_an_image_bound_of_one() {
     let config = EncoderConfig {
@@ -1316,9 +1291,6 @@ async fn admit_takes_a_part_of_two_under_an_image_bound_of_one() {
     );
 }
 
-/// A preprocessing failure publishes the typed gRPC status (including media
-/// fault/code trailers) to the caller and still sends `forget` to wake early
-/// prefill waiters, leaving admission state clean.
 #[tokio::test]
 async fn preprocessing_media_fault_preserves_trailers_and_notifies_forget() {
     let processor: EncoderProcessor = Arc::new(|_, _, _| {
@@ -1392,6 +1364,7 @@ fn encoder_server_prepare_warmup_image_runs_before_ready_and_releases_budget() {
                         placeholder_lengths: vec![4],
                         second_per_grid_ts: None,
                         second_per_grid_shape: Vec::new(),
+                        video_timestamps: None,
                         item_hashes: vec!["aa".repeat(32)],
                     }],
                     shm_name: Some("smg-epd-warmup.bin".into()),
@@ -1527,7 +1500,6 @@ fn encoder_server_prepare_warmup_image_times_out_when_processor_stalls() {
     assert_eq!(err.code(), tonic::Code::DeadlineExceeded);
     started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
 
-    // CPU permit, byte reservation, and active count stay held while the stalled processor runs.
     assert_eq!(
         server.active(),
         1,
@@ -1616,7 +1588,6 @@ fn encoder_server_prepare_warmup_image_cancels_promptly_on_drain() {
     );
     drain_thread.join().unwrap();
 
-    // Even after drain returns Cancelled promptly, in-flight capacity stays held until work finishes.
     assert_eq!(server.active(), 1);
     assert_eq!(server.runtime.cpu.available_permits(), 0);
     assert_eq!(server.runtime.cpu_budget.used.load(Ordering::Acquire), 128);
@@ -1654,7 +1625,6 @@ fn encoder_server_prepare_warmup_image_does_not_start_processor_after_deadline()
     });
 
     let server = EncoderServer::start(cfg, processor).unwrap();
-    // Hold the sole CPU permit past the warmup deadline.
     let held_permit = server.runtime.cpu.clone().try_acquire_owned().unwrap();
     let err = server
         .prepare_warmup_image(
@@ -1665,7 +1635,6 @@ fn encoder_server_prepare_warmup_image_does_not_start_processor_after_deadline()
         .unwrap();
     assert_eq!(err.code(), tonic::Code::DeadlineExceeded);
 
-    // Release the permit after expiry and verify the expired owner never starts the processor.
     drop(held_permit);
     std::thread::sleep(Duration::from_millis(50));
     assert_eq!(
@@ -1675,5 +1644,1522 @@ fn encoder_server_prepare_warmup_image_does_not_start_processor_after_deadline()
     );
     assert_eq!(server.active(), 0);
     assert_eq!(server.runtime.cpu.available_permits(), 1);
+    server.stop(Duration::from_secs(2)).unwrap();
+}
+
+#[test]
+fn encoder_rank_record_stamps_single_rank_mask() {
+    use crate::load_stream::RankedLoads;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config();
+    cfg.control_listen = "127.0.0.1:0".into();
+    cfg.native_commands = format!("ipc://{}/commands.sock", dir.path().display());
+    cfg.native_events = format!("ipc://{}/events.sock", dir.path().display());
+    let server = EncoderServer::start(
+        cfg,
+        Arc::new(|_, _, _| Box::pin(async { Err(Status::unimplemented("unused")) })),
+    )
+    .unwrap();
+    let service = EncoderService {
+        runtime: server.runtime.clone(),
+    };
+    let record = service.rank_record(0).expect("rank 0 record");
+    assert_eq!(record.dp_rank_count, None);
+    assert_eq!(record.dp_rank_mask, Some(0b1));
+    assert!(service.rank_record(1).is_none());
+    server.stop(Duration::from_secs(2)).unwrap();
+}
+
+#[tokio::test]
+async fn encoder_service_forwards_trace_headers_across_paths_and_drops_oversized() {
+    use smg_grpc_client::sglang_encoder_proto::sglang_encoder_client::SglangEncoderClient;
+
+    const TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    let expected_json = json!({
+        "traceparent": TRACEPARENT,
+        "tracestate": "vendor=a",
+    });
+
+    // 1. gRPC EncoderService::encode -> ZMQ execute command carries extracted trace_headers,
+    //    omits them when absent, and drops oversized trace metadata without failing the RPC.
+    let dir = tempfile::tempdir().unwrap();
+    let commands = format!("ipc://{}/commands.sock", dir.path().display());
+    let events = format!("ipc://{}/events.sock", dir.path().display());
+    let cfg = EncoderConfig {
+        control_listen: "127.0.0.1:0".into(),
+        native_commands: commands.clone(),
+        native_events: events.clone(),
+        max_control_bytes: 1024,
+        ..test_config()
+    };
+    let server = EncoderServer::start(
+        cfg,
+        counting_compact_processor(Arc::new(AtomicUsize::new(0))),
+    )
+    .unwrap();
+    let mut pull = PullSocket::new();
+    pull.connect(&commands).await.unwrap();
+    let mut push = PushSocket::new();
+    push.connect(&events).await.unwrap();
+    push.send(ZmqMessage::from(Bytes::from(
+        serde_json::to_vec(&json!({"ready": true})).unwrap(),
+    )))
+    .await
+    .unwrap();
+    let ready_deadline = Instant::now() + Duration::from_secs(2);
+    while !server.runtime.ready() {
+        assert!(
+            Instant::now() < ready_deadline,
+            "encoder did not become ready"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let client = SglangEncoderClient::new(
+        crate::testing::grpc_channel(server.thread.address().to_string()).await,
+    );
+
+    // Cold traced request
+    let mut req = Request::new(encode_request("grpc-traced"));
+    req.set_timeout(Duration::from_secs(5));
+    req.metadata_mut()
+        .insert("traceparent", TRACEPARENT.parse().unwrap());
+    req.metadata_mut()
+        .insert("tracestate", "vendor=a".parse().unwrap());
+    let rpc = tokio::spawn({
+        let mut c = client.clone();
+        async move { c.encode(req).await }
+    });
+    let cmd = recv_cmd(&mut pull).await;
+    assert_eq!(cmd["rid"], "grpc-traced");
+    assert_eq!(cmd["trace_headers"], expected_json);
+    push.send(ZmqMessage::from(Bytes::from(
+        serde_json::to_vec(&json!({
+            "sequence": cmd["sequence"],
+            "result": {"released": true}
+        }))
+        .unwrap(),
+    )))
+    .await
+    .unwrap();
+    rpc.await.unwrap().unwrap();
+
+    // Plain request without trace metadata omits `trace_headers`
+    let mut plain_req = Request::new(encode_request("grpc-plain"));
+    plain_req.set_timeout(Duration::from_secs(5));
+    let plain_rpc = tokio::spawn({
+        let mut c = client.clone();
+        async move { c.encode(plain_req).await }
+    });
+    let plain_cmd = recv_cmd(&mut pull).await;
+    assert_eq!(plain_cmd["rid"], "grpc-plain");
+    assert!(plain_cmd.get("trace_headers").is_none());
+    push.send(ZmqMessage::from(Bytes::from(
+        serde_json::to_vec(&json!({
+            "sequence": plain_cmd["sequence"],
+            "result": {"released": true}
+        }))
+        .unwrap(),
+    )))
+    .await
+    .unwrap();
+    plain_rpc.await.unwrap().unwrap();
+
+    // Oversized tracestate exceeding max_control_bytes trims tracestate first so traceparent survives
+    let huge_state = format!("vendor={}", "x".repeat(900));
+    let mut huge_req = Request::new(encode_request("grpc-huge-trace"));
+    huge_req.set_timeout(Duration::from_secs(5));
+    huge_req
+        .metadata_mut()
+        .insert("traceparent", TRACEPARENT.parse().unwrap());
+    huge_req
+        .metadata_mut()
+        .insert("tracestate", huge_state.parse().unwrap());
+    let huge_rpc = tokio::spawn({
+        let mut c = client.clone();
+        async move { c.encode(huge_req).await }
+    });
+    let huge_cmd = recv_cmd(&mut pull).await;
+    assert_eq!(huge_cmd["rid"], "grpc-huge-trace");
+    assert_eq!(
+        huge_cmd["trace_headers"],
+        json!({ "traceparent": TRACEPARENT }),
+        "oversized tracestate must be trimmed first while preserving traceparent"
+    );
+    push.send(ZmqMessage::from(Bytes::from(
+        serde_json::to_vec(&json!({
+            "sequence": huge_cmd["sequence"],
+            "result": {"released": true}
+        }))
+        .unwrap(),
+    )))
+    .await
+    .unwrap();
+    huge_rpc.await.unwrap().unwrap();
+    server.stop(Duration::from_secs(2)).unwrap();
+
+    // 2. Tight queued control budget accounts for retained trace_headers and trims/drops
+    //    without rejecting valid requests; when command budget cannot fit traceparent,
+    //    trace_headers is dropped completely without failing the RPC.
+    let sample_req = encode_request("budget-probe");
+    let req_bytes = sample_req.encoded_len();
+    let traceparent_bytes = "traceparent".len() + TRACEPARENT.len();
+
+    let mut tight_cfg = test_config();
+    tight_cfg.max_control_bytes = 4096;
+    tight_cfg.execution_capacity = 1;
+    tight_cfg.max_active = 2;
+    // Allow an active request plus a queued request + traceparent, but not + tracestate.
+    tight_cfg.max_queued_control_bytes = req_bytes + traceparent_bytes + 8;
+    let mut tight_h = EncoderHarness::start_with_config(
+        tight_cfg,
+        true,
+        CANCEL_RECEIPT_GRACE,
+        Some(counting_compact_processor(Arc::new(AtomicUsize::new(0)))),
+    )
+    .await;
+    tight_h.mark_ready().await;
+
+    // Hold the lone execution slot so the second request waits queued after admission.
+    let blocker_req = encode_request("budget-blocker");
+    let blocker_task = tokio::spawn({
+        let rt = tight_h.runtime.clone();
+        async move { rt.encode(blocker_req, Duration::from_secs(5)).await }
+    });
+    let blocker_cmd = recv_cmd(tight_h.pull.as_mut().unwrap()).await;
+    // Blocker has finished preprocessing and released its queued control bytes.
+    assert_eq!(
+        tight_h.runtime.owners.lock().unwrap().queued_control_bytes,
+        0
+    );
+
+    let trim_headers = BTreeMap::from([
+        ("traceparent".to_string(), TRACEPARENT.to_string()),
+        (
+            "tracestate".to_string(),
+            "vendor=oversized-for-queue".to_string(),
+        ),
+    ]);
+    let trim_req = encode_request("budget-probe");
+    let trim_task = tokio::spawn({
+        let rt = tight_h.runtime.clone();
+        async move {
+            rt.encode_with_trace(trim_req, Duration::from_secs(5), Some(trim_headers))
+                .await
+        }
+    });
+    let wait_deadline = Instant::now() + Duration::from_secs(2);
+    while tight_h.runtime.loads() != (1, 1) {
+        assert!(
+            Instant::now() < wait_deadline,
+            "second request did not enter queued state"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        tight_h.runtime.owners.lock().unwrap().queued_control_bytes,
+        req_bytes + traceparent_bytes,
+        "admitted queued request must charge retained traceparent bytes while waiting"
+    );
+
+    tight_h
+        .send_reply(json!({"sequence": blocker_cmd["sequence"], "result": {"released": true}}))
+        .await;
+    blocker_task.await.unwrap().unwrap();
+
+    let trim_cmd = recv_cmd(tight_h.pull.as_mut().unwrap()).await;
+    assert_eq!(
+        trim_cmd["trace_headers"],
+        json!({ "traceparent": TRACEPARENT }),
+        "admission must trim tracestate when queued control headroom fits only traceparent"
+    );
+    tight_h
+        .send_reply(json!({"sequence": trim_cmd["sequence"], "result": {"released": true}}))
+        .await;
+    trim_task.await.unwrap().unwrap();
+    assert_eq!(
+        tight_h.runtime.owners.lock().unwrap().queued_control_bytes,
+        0,
+        "retained trace_headers bytes must be reclaimed after completion"
+    );
+
+    // Zero headroom above the request body drops trace_headers at admission rather than rejecting.
+    let mut zero_headroom_cfg = test_config();
+    zero_headroom_cfg.max_control_bytes = 4096;
+    zero_headroom_cfg.max_queued_control_bytes = req_bytes;
+    let mut zero_h = EncoderHarness::start_with_config(
+        zero_headroom_cfg,
+        true,
+        CANCEL_RECEIPT_GRACE,
+        Some(counting_compact_processor(Arc::new(AtomicUsize::new(0)))),
+    )
+    .await;
+    zero_h.mark_ready().await;
+
+    let drop_headers = BTreeMap::from([("traceparent".to_string(), TRACEPARENT.to_string())]);
+    let drop_req = encode_request("budget-probe");
+    let drop_task = tokio::spawn({
+        let rt = zero_h.runtime.clone();
+        async move {
+            rt.encode_with_trace(drop_req, Duration::from_secs(5), Some(drop_headers))
+                .await
+        }
+    });
+    let drop_cmd = recv_cmd(zero_h.pull.as_mut().unwrap()).await;
+    assert!(
+        drop_cmd.get("trace_headers").is_none(),
+        "zero queue headroom must drop trace_headers at admission without rejecting the request"
+    );
+    zero_h
+        .send_reply(json!({"sequence": drop_cmd["sequence"], "result": {"released": true}}))
+        .await;
+    drop_task.await.unwrap().unwrap();
+    assert_eq!(
+        zero_h.runtime.owners.lock().unwrap().queued_control_bytes,
+        0
+    );
+
+    // Ample queue headroom with a tight command budget keeps trace_headers through admit(),
+    // then exercises send_and_await_execute's full-drop fallback when even traceparent cannot fit.
+    let mut untraced_cmd = plain_cmd.clone();
+    untraced_cmd.as_object_mut().unwrap().remove("sequence");
+    let untraced_cmd_len = serde_json::to_vec(&untraced_cmd).unwrap().len();
+    let mut tight_cmd_cfg = test_config();
+    tight_cmd_cfg.max_control_bytes = untraced_cmd_len + 32 + 24;
+    tight_cmd_cfg.max_queued_control_bytes = 8192;
+    let mut tight_cmd_h = EncoderHarness::start_with_config(
+        tight_cmd_cfg.clone(),
+        true,
+        CANCEL_RECEIPT_GRACE,
+        Some(counting_compact_processor(Arc::new(AtomicUsize::new(0)))),
+    )
+    .await;
+    tight_cmd_h.mark_ready().await;
+
+    let cmd_drop_headers = BTreeMap::from([
+        ("traceparent".to_string(), TRACEPARENT.to_string()),
+        ("tracestate".to_string(), "vendor=a".to_string()),
+    ]);
+    assert!(
+        trace_headers_retained_bytes(&cmd_drop_headers) <= tight_cmd_cfg.max_control_bytes,
+        "trace_headers must fit admission budget so send_and_await_execute performs the full drop"
+    );
+    let cmd_drop_req = encode_request("cmd-budget");
+    let cmd_drop_task = tokio::spawn({
+        let rt = tight_cmd_h.runtime.clone();
+        async move {
+            rt.encode_with_trace(cmd_drop_req, Duration::from_secs(5), Some(cmd_drop_headers))
+                .await
+        }
+    });
+    let cmd_drop_cmd = recv_cmd(tight_cmd_h.pull.as_mut().unwrap()).await;
+    assert_eq!(cmd_drop_cmd["rid"], "cmd-budget");
+    assert!(
+        cmd_drop_cmd.get("trace_headers").is_none(),
+        "send_and_await_execute must drop trace_headers completely when even traceparent overflows max_control_bytes"
+    );
+    tight_cmd_h
+        .send_reply(json!({"sequence": cmd_drop_cmd["sequence"], "result": {"released": true}}))
+        .await;
+    cmd_drop_task.await.unwrap().unwrap();
+    assert_eq!(
+        tight_cmd_h
+            .runtime
+            .owners
+            .lock()
+            .unwrap()
+            .queued_control_bytes,
+        0
+    );
+
+    // 3. All-hit, partial-hit, and race-eviction fallback preserve trace_headers.
+    let mut cfg = test_config();
+    cfg.max_control_bytes = 4096;
+    let mut h = EncoderHarness::start_with_config(
+        cfg,
+        true,
+        CANCEL_RECEIPT_GRACE,
+        Some(counting_compact_processor(Arc::new(AtomicUsize::new(0)))),
+    )
+    .await;
+    h.mark_ready().await;
+
+    let headers = BTreeMap::from([
+        ("traceparent".to_string(), TRACEPARENT.to_string()),
+        ("tracestate".to_string(), "vendor=a".to_string()),
+    ]);
+    let img_a = "data:image/png;base64,AA==";
+    let img_b = "data:image/png;base64,BB==";
+
+    // Seed cache entry for img_a
+    let mut seed_req = encode_request("seed-trace");
+    seed_req.mm_items = vec![img_a.into()];
+    let seed = tokio::spawn({
+        let rt = h.runtime.clone();
+        let headers = headers.clone();
+        async move {
+            rt.encode_with_trace(seed_req, Duration::from_secs(5), Some(headers))
+                .await
+        }
+    });
+    let seed_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    let key_a = seed_cmd["artifact_v2"]["batches"][0]["item_hashes"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    h.send_reply(json!({
+        "sequence": seed_cmd["sequence"],
+        "result": {"released": true, "cache_resident": [key_a]}
+    }))
+    .await;
+    seed.await.unwrap().unwrap();
+
+    // All-hit carries trace_headers
+    let mut hit_req = encode_request("hit-trace");
+    hit_req.mm_items = vec![img_a.into()];
+    let hit = tokio::spawn({
+        let rt = h.runtime.clone();
+        let headers = headers.clone();
+        async move {
+            rt.encode_with_trace(hit_req, Duration::from_secs(5), Some(headers))
+                .await
+        }
+    });
+    let hit_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(hit_cmd["artifact_v2"]["kind"], "cache_hit");
+    assert_eq!(hit_cmd["trace_headers"], expected_json);
+    h.send_reply(json!({"sequence": hit_cmd["sequence"], "result": {"released": true}}))
+        .await;
+    hit.await.unwrap().unwrap();
+
+    // Partial-hit carries trace_headers, and race-eviction fallback to cold compact preserves them
+    let mut partial_req = encode_request("partial-trace");
+    partial_req.mm_items = vec![img_a.into(), img_b.into()];
+    let partial = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move {
+            rt.encode_with_trace(partial_req, Duration::from_secs(5), Some(headers))
+                .await
+        }
+    });
+    let partial_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(partial_cmd["artifact_v2"]["kind"], "partial_cache_hit");
+    assert_eq!(partial_cmd["trace_headers"], expected_json);
+    h.send_reply(json!({
+        "sequence": partial_cmd["sequence"],
+        "result": {"released": true, "cache_miss": true}
+    }))
+    .await;
+    let fallback_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(fallback_cmd["artifact_v2"]["kind"], "compact");
+    assert_eq!(fallback_cmd["trace_headers"], expected_json);
+    h.send_reply(json!({"sequence": fallback_cmd["sequence"], "result": {"released": true}}))
+        .await;
+    partial.await.unwrap().unwrap();
+}
+
+#[test]
+fn compact_artifact_serializes_video_timestamps_and_omits_when_absent() {
+    let with_timestamps = NativeBatchMeta {
+        pixel_dtype: "bfloat16".into(),
+        pixel_shape: vec![24, 3],
+        pixel_offset: 0,
+        pixel_nbytes: 144,
+        grid_thw: vec![[2, 2, 2], [2, 2, 2], [3, 2, 2]],
+        placeholder_lengths: vec![2, 2, 3],
+        second_per_grid_ts: None,
+        second_per_grid_shape: Vec::new(),
+        video_timestamps: Some(vec![
+            Some(vec![0.25, 1.25]),
+            None,
+            Some(vec![0.5, 1.5, 2.5]),
+        ]),
+        item_hashes: vec!["a".repeat(64), "b".repeat(64), "c".repeat(64)],
+    };
+    let envelope = compact_artifact_v2(None, 0, &[with_timestamps]);
+    let batch_json = &envelope["batches"][0];
+    assert_eq!(
+        batch_json["video_timestamps"],
+        json!([[0.25, 1.25], null, [0.5, 1.5, 2.5]])
+    );
+    assert!(
+        batch_json.get("second_per_grid_ts").is_none(),
+        "second_per_grid_ts must be omitted when None"
+    );
+
+    let roundtrip: NativeBatchMeta = serde_json::from_value(batch_json.clone()).unwrap();
+    assert_eq!(
+        roundtrip.video_timestamps,
+        Some(vec![
+            Some(vec![0.25, 1.25]),
+            None,
+            Some(vec![0.5, 1.5, 2.5]),
+        ])
+    );
+    assert_eq!(roundtrip.second_per_grid_ts, None);
+
+    let without_timestamps = NativeBatchMeta {
+        pixel_dtype: "bfloat16".into(),
+        pixel_shape: vec![8, 3],
+        pixel_offset: 0,
+        pixel_nbytes: 48,
+        grid_thw: vec![[2, 2, 2]],
+        placeholder_lengths: vec![2],
+        second_per_grid_ts: Some(vec![1.0]),
+        second_per_grid_shape: vec![1],
+        video_timestamps: None,
+        item_hashes: vec!["c".repeat(64)],
+    };
+    let legacy_envelope = compact_artifact_v2(None, 0, &[without_timestamps]);
+    let legacy_json = &legacy_envelope["batches"][0];
+    assert!(
+        legacy_json.get("video_timestamps").is_none(),
+        "video_timestamps must be omitted when None for backward compatibility"
+    );
+    assert_eq!(legacy_json["second_per_grid_ts"], json!([1.0]));
+    let legacy_roundtrip: NativeBatchMeta = serde_json::from_value(legacy_json.clone()).unwrap();
+    assert_eq!(legacy_roundtrip.video_timestamps, None);
+    assert_eq!(legacy_roundtrip.second_per_grid_ts, Some(vec![1.0]));
+}
+
+#[test]
+fn pre_decode_cache_lookup_partial_partitions_hits_and_misses_in_order() {
+    let mut cache = PreDecodeCache::new(8);
+    let k_a = [1u8; 32];
+    let k_b = [2u8; 32];
+    let k_c = [3u8; 32];
+    cache.insert(
+        k_a,
+        CachedSourceMeta {
+            item_key_hex: "aa".repeat(32),
+            grid_thw: [1, 2, 2],
+            token_count: 4,
+        },
+    );
+    cache.insert(
+        k_c,
+        CachedSourceMeta {
+            item_key_hex: "cc".repeat(32),
+            grid_thw: [1, 4, 4],
+            token_count: 16,
+        },
+    );
+
+    let (hits, misses) = cache.lookup_partial(&[Some(k_a), Some(k_b), Some(k_c), None, Some(k_a)]);
+    assert_eq!(
+        hits.iter()
+            .map(|(idx, meta)| (*idx, meta.token_count, meta.grid_thw))
+            .collect::<Vec<_>>(),
+        vec![(0, 4, [1, 2, 2]), (2, 16, [1, 4, 4]), (4, 4, [1, 2, 2])],
+        "hits must preserve original prompt indices and cached metadata"
+    );
+    assert_eq!(
+        misses,
+        vec![1, 3],
+        "misses must collect both uncached data keys and non-cacheable None keys in order"
+    );
+
+    let (all_hits, no_misses) = cache.lookup_partial(&[Some(k_a), Some(k_c)]);
+    assert_eq!(all_hits.len(), 2);
+    assert!(no_misses.is_empty());
+
+    let (no_hits, all_misses) = cache.lookup_partial(&[Some(k_b), None]);
+    assert!(no_hits.is_empty());
+    assert_eq!(all_misses, vec![0, 1]);
+}
+
+#[tokio::test]
+async fn partial_pre_decode_hit_decodes_only_misses_and_populates_feedback_in_order() {
+    let seen_urls = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let seen_proc = seen_urls.clone();
+    let processor: EncoderProcessor = Arc::new(move |_modality, items, _| {
+        let urls: Vec<String> = items.iter().map(|i| i.url.clone()).collect();
+        seen_proc.lock().unwrap().push(urls);
+        Box::pin(async move {
+            let mut grids = Vec::with_capacity(items.len());
+            let mut lengths = Vec::with_capacity(items.len());
+            let mut hashes = Vec::with_capacity(items.len());
+            let mut tokens = 0u64;
+            for item in &items {
+                let (grid, count, hex_byte) = if item.url.ends_with("CC==") {
+                    ([1, 4, 4], 16u32, "cc")
+                } else if item.url.ends_with("BB==") {
+                    ([1, 2, 4], 8u32, "bb")
+                } else if item.url.ends_with("DD==") || item.url.starts_with("https://") {
+                    ([1, 6, 6], 36u32, "dd")
+                } else {
+                    ([1, 2, 2], 4u32, "aa")
+                };
+                grids.push(grid);
+                lengths.push(count);
+                hashes.push(hex_byte.repeat(32));
+                tokens += u64::from(count);
+            }
+            let count = items.len();
+            Ok(EncoderArtifact {
+                payload: EncoderPayload::Compact {
+                    batches: vec![NativeBatchMeta {
+                        pixel_dtype: "bfloat16".into(),
+                        pixel_shape: vec![4 * count as u32, 1],
+                        pixel_offset: 0,
+                        pixel_nbytes: 8 * count,
+                        grid_thw: grids,
+                        placeholder_lengths: lengths,
+                        second_per_grid_ts: None,
+                        second_per_grid_shape: Vec::new(),
+                        video_timestamps: None,
+                        item_hashes: hashes,
+                    }],
+                    shm_name: None,
+                    shm_nbytes: 0,
+                    shm_guard: None,
+                    inline_pixels: Some(Bytes::from(vec![0u8; 8 * count])),
+                },
+                embedding_tokens: tokens,
+            })
+        })
+    });
+
+    let mut h = EncoderHarness::start(true, CANCEL_RECEIPT_GRACE, Some(processor)).await;
+    h.mark_ready().await;
+
+    let img_a = "data:image/png;base64,AA==";
+    let img_b = "data:image/png;base64,BB==";
+    let img_c = "data:image/png;base64,CC==";
+    let img_d = "data:image/png;base64,DD==";
+    let img_remote = "https://example.test/remote.png";
+    let key_a = "11".repeat(32);
+    let key_b = "22".repeat(32);
+    let key_c = "33".repeat(32);
+    let key_d = "44".repeat(32);
+    let key_remote = "55".repeat(32);
+
+    // 1. Seed `img_a` and `img_c` into `PreDecodeCache`.
+    let mut seed_req = encode_request("seed-ac");
+    seed_req.mm_items = vec![img_a.into(), img_c.into()];
+    let seed = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move { rt.encode(seed_req, Duration::from_secs(5)).await }
+    });
+    let seed_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(seed_cmd["artifact_v2"]["kind"], "compact");
+    h.send_reply(json!({
+        "sequence": seed_cmd["sequence"],
+        "result": {"released": true, "cache_resident": [key_a, key_c]}
+    }))
+    .await;
+    seed.await.unwrap().unwrap();
+
+    // 2. Interleaved multi-turn inline request `[img_a, img_b, img_c, img_d]`:
+    //    hits at [0, 2], misses at [1, 3]; only misses run through `self.processor`.
+    let mut partial_req = encode_request("partial-turn");
+    partial_req.mm_items = vec![img_a.into(), img_b.into(), img_c.into(), img_d.into()];
+    let partial = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move { rt.encode(partial_req, Duration::from_secs(5)).await }
+    });
+    let partial_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(partial_cmd["item_count"], 4);
+    assert_eq!(
+        partial_cmd["embedding_tokens"],
+        4 + 8 + 16 + 36,
+        "partial_cache_hit must combine cached hit tokens with miss tokens"
+    );
+    let art = &partial_cmd["artifact_v2"];
+    assert_eq!(art["kind"], "partial_cache_hit");
+    assert_eq!(art["hit_indices"], json!([0, 2]));
+    assert_eq!(art["miss_indices"], json!([1, 3]));
+    assert_eq!(art["item_keys"], json!([key_a, key_c]));
+    assert_eq!(art["grid_thw"], json!([[1, 2, 2], [1, 4, 4]]));
+    assert_eq!(art["token_counts"], json!([4, 16]));
+    assert_eq!(art["batches"][0]["grid_thw"], json!([[1, 2, 4], [1, 6, 6]]));
+    assert_eq!(art["batches"][0]["placeholder_lengths"], json!([8, 36]));
+    assert_eq!(
+        seen_urls.lock().unwrap().last().unwrap(),
+        &vec![img_b.to_owned(), img_d.to_owned()],
+        "processor must decode only miss items in prompt order"
+    );
+    h.send_reply(json!({
+        "sequence": partial_cmd["sequence"],
+        "result": {"released": true, "cache_resident": [key_a, key_b, key_c, key_d]}
+    }))
+    .await;
+    partial.await.unwrap().unwrap();
+
+    // 3. Follow-up `[img_a, img_b, img_c, img_d]` is now 100% cache_hit without calling processor again.
+    let calls_before_all_hit = seen_urls.lock().unwrap().len();
+    let mut warm_req = encode_request("all-hit-after-partial");
+    warm_req.mm_items = vec![img_a.into(), img_b.into(), img_c.into(), img_d.into()];
+    let warm = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move { rt.encode(warm_req, Duration::from_secs(5)).await }
+    });
+    let warm_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(warm_cmd["artifact_v2"]["kind"], "cache_hit");
+    assert_eq!(
+        warm_cmd["artifact_v2"]["item_keys"],
+        json!([key_a, key_b, key_c, key_d])
+    );
+    assert_eq!(
+        warm_cmd["artifact_v2"]["grid_thw"],
+        json!([[1, 2, 2], [1, 2, 4], [1, 4, 4], [1, 6, 6]])
+    );
+    assert_eq!(
+        warm_cmd["artifact_v2"]["token_counts"],
+        json!([4, 8, 16, 36])
+    );
+    assert_eq!(
+        seen_urls.lock().unwrap().len(),
+        calls_before_all_hit,
+        "feedback from partial hit must populate miss inline items into PreDecodeCache"
+    );
+    h.send_reply(json!({"sequence": warm_cmd["sequence"], "result": {"released": true}}))
+        .await;
+    warm.await.unwrap().unwrap();
+
+    // 4. Mixing a warm inline image with a remote HTTPS URL skips speculative partial hits so a
+    //    cache-eviction race can never repeat the remote download.
+    let mut remote_mixed = encode_request("remote-mixed-single-fetch");
+    remote_mixed.mm_items = vec![img_a.into(), img_remote.into()];
+    let remote_task = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move { rt.encode(remote_mixed, Duration::from_secs(5)).await }
+    });
+    let remote_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(remote_cmd["artifact_v2"]["kind"], "compact");
+    assert_eq!(
+        seen_urls.lock().unwrap().last().unwrap(),
+        &vec![img_a.to_owned(), img_remote.to_owned()]
+    );
+    h.send_reply(json!({
+        "sequence": remote_cmd["sequence"],
+        "result": {"released": true, "cache_resident": [key_a, key_remote]}
+    }))
+    .await;
+    remote_task.await.unwrap().unwrap();
+
+    // 5. Video modality never uses partial pre-decode cache.
+    let mut video_req = encode_request("video-no-partial");
+    video_req.modality = "video".into();
+    video_req.mm_items = vec![img_a.into(), img_b.into()];
+    let video_task = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move { rt.encode(video_req, Duration::from_secs(5)).await }
+    });
+    let video_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(video_cmd["artifact_v2"]["kind"], "compact");
+    assert_eq!(
+        seen_urls.lock().unwrap().last().unwrap(),
+        &vec![img_a.to_owned(), img_b.to_owned()]
+    );
+    h.send_reply(json!({"sequence": video_cmd["sequence"], "result": {"released": true}}))
+        .await;
+    video_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn partial_pre_decode_race_eviction_cleans_miss_shm_budget_and_falls_back_to_full_decode() {
+    let dir = tempfile::tempdir().unwrap();
+    let shm_dir = dir.path().to_path_buf();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let created_paths = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+
+    let calls_proc = calls.clone();
+    let paths_proc = created_paths.clone();
+    let processor: EncoderProcessor = Arc::new(move |_, items, memory| {
+        let call_idx = calls_proc.fetch_add(1, Ordering::SeqCst);
+        let paths_proc = paths_proc.clone();
+        let shm_name = format!("smg-epd-partial-race-{call_idx}.bin");
+        let shm_path = shm_dir.join(&shm_name);
+        Box::pin(async move {
+            let count = items.len();
+            memory.reserve(64 * count)?;
+            std::fs::write(&shm_path, vec![1u8; 8 * count]).unwrap();
+            paths_proc.lock().unwrap().push(shm_path.clone());
+            Ok(EncoderArtifact {
+                payload: EncoderPayload::Compact {
+                    batches: vec![NativeBatchMeta {
+                        pixel_dtype: "bfloat16".into(),
+                        pixel_shape: vec![4 * count as u32, 1],
+                        pixel_offset: 0,
+                        pixel_nbytes: 8 * count,
+                        grid_thw: vec![[1, 2, 2]; count],
+                        placeholder_lengths: vec![4; count],
+                        second_per_grid_ts: None,
+                        second_per_grid_shape: Vec::new(),
+                        video_timestamps: None,
+                        item_hashes: vec!["aa".repeat(32); count],
+                    }],
+                    shm_name: Some(shm_name),
+                    shm_nbytes: 8 * count,
+                    shm_guard: Some(ShmGuard::new(shm_path)),
+                    inline_pixels: None,
+                },
+                embedding_tokens: 4 * count as u64,
+            })
+        })
+    });
+
+    // 160-byte budget fits either 1 miss item (64 B) OR the 2-item fallback (128 B), but NOT both
+    // simultaneously (192 B > 160 B), proving partial miss memory is released before fallback.
+    let mut cfg = test_config();
+    cfg.max_cpu_work_bytes = Some(160);
+    let mut h =
+        EncoderHarness::start_with_config(cfg, true, CANCEL_RECEIPT_GRACE, Some(processor)).await;
+    h.mark_ready().await;
+
+    let img_a = "data:image/png;base64,AA==";
+    let img_b = "data:image/png;base64,BB==";
+    let key_a = "aa".repeat(32);
+
+    let seed = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move {
+            rt.encode(encode_request("seed-a"), Duration::from_secs(5))
+                .await
+        }
+    });
+    let seed_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    h.send_reply(json!({
+        "sequence": seed_cmd["sequence"],
+        "result": {"released": true, "cache_resident": [key_a]}
+    }))
+    .await;
+    seed.await.unwrap().unwrap();
+    assert_eq!(h.runtime.cpu_budget.used.load(Ordering::Acquire), 0);
+
+    let mut req = encode_request("partial-race");
+    req.mm_items = vec![img_a.into(), img_b.into()];
+    let task = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move { rt.encode(req, Duration::from_secs(5)).await }
+    });
+
+    let partial_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(partial_cmd["artifact_v2"]["kind"], "partial_cache_hit");
+    assert_eq!(partial_cmd["artifact_v2"]["hit_indices"], json!([0]));
+    assert_eq!(partial_cmd["artifact_v2"]["miss_indices"], json!([1]));
+    let partial_shm = created_paths.lock().unwrap()[1].clone();
+    assert!(
+        partial_shm.exists(),
+        "miss SHM file must remain live while partial_cache_hit is in-flight"
+    );
+    assert_eq!(h.runtime.cpu_budget.used.load(Ordering::Acquire), 64);
+
+    // Simulate Python race eviction of `key_a`.
+    h.send_reply(json!({
+        "sequence": partial_cmd["sequence"],
+        "result": {"released": true, "cache_miss": true, "cache_evicted": [key_a]}
+    }))
+    .await;
+
+    let fallback_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(fallback_cmd["rid"], "partial-race");
+    assert_eq!(fallback_cmd["artifact_v2"]["kind"], "compact");
+    assert_eq!(
+        fallback_cmd["artifact_v2"]["batches"][0]["grid_thw"],
+        json!([[1, 2, 2], [1, 2, 2]]),
+        "fallback after race eviction must decode all items in full"
+    );
+    assert!(
+        !partial_shm.exists(),
+        "partial miss SHM file must be unlinked before fallback decode runs"
+    );
+    assert_eq!(
+        h.runtime.cpu_budget.used.load(Ordering::Acquire),
+        128,
+        "only the 2-item fallback reservation may remain active"
+    );
+
+    // Reply without re-seeding `cache_resident` so the eviction of `key_a` stays observable.
+    h.send_reply(json!({
+        "sequence": fallback_cmd["sequence"],
+        "result": {"released": true}
+    }))
+    .await;
+    task.await.unwrap().unwrap();
+    assert_eq!(h.runtime.loads(), (0, 0));
+    assert_eq!(h.runtime.cpu_budget.used.load(Ordering::Acquire), 0);
+
+    // Next `[img_a, img_b]` must go straight to `compact` because `evict_cache_miss` removed `key_a`.
+    let mut after_evict_req = encode_request("after-explicit-evict");
+    after_evict_req.mm_items = vec![img_a.into(), img_b.into()];
+    let after_evict = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move { rt.encode(after_evict_req, Duration::from_secs(5)).await }
+    });
+    let after_evict_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(after_evict_cmd["artifact_v2"]["kind"], "compact");
+    assert_eq!(
+        after_evict_cmd["artifact_v2"]["batches"][0]["grid_thw"],
+        json!([[1, 2, 2], [1, 2, 2]])
+    );
+    // Re-seed only `key_a` (leaving `img_b` uncached via empty resident entry) for the next checks.
+    h.send_reply(json!({
+        "sequence": after_evict_cmd["sequence"],
+        "result": {"released": true, "cache_resident": [key_a, ""]}
+    }))
+    .await;
+    after_evict.await.unwrap().unwrap();
+    assert_eq!(h.runtime.cpu_budget.used.load(Ordering::Acquire), 0);
+
+    // Successful `partial_cache_hit` must release both `miss_memory` and its SHM file on reply.
+    let mut ok_req = encode_request("partial-success-release");
+    ok_req.mm_items = vec![img_a.into(), img_b.into()];
+    let ok_task = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move { rt.encode(ok_req, Duration::from_secs(5)).await }
+    });
+    let ok_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(ok_cmd["artifact_v2"]["kind"], "partial_cache_hit");
+    let ok_shm = created_paths.lock().unwrap().last().unwrap().clone();
+    assert!(ok_shm.exists());
+    assert_eq!(h.runtime.cpu_budget.used.load(Ordering::Acquire), 64);
+    h.send_reply(json!({
+        "sequence": ok_cmd["sequence"],
+        "result": {"released": true, "cache_resident": [key_a, ""]}
+    }))
+    .await;
+    ok_task.await.unwrap().unwrap();
+    assert_eq!(
+        h.runtime.cpu_budget.used.load(Ordering::Acquire),
+        0,
+        "successful partial_cache_hit must release miss_memory when released=true"
+    );
+    assert!(
+        !ok_shm.exists(),
+        "successful partial_cache_hit must unlink miss SHM file on completion"
+    );
+
+    // A `cache_miss` receipt omitting `cache_evicted` must still evict via `fallback_keys`.
+    let mut no_evicted_req = encode_request("partial-race-fallback-keys");
+    no_evicted_req.mm_items = vec![img_a.into(), img_b.into()];
+    let no_evicted_task = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move { rt.encode(no_evicted_req, Duration::from_secs(5)).await }
+    });
+    let no_evicted_partial = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(
+        no_evicted_partial["artifact_v2"]["kind"],
+        "partial_cache_hit"
+    );
+    h.send_reply(json!({
+        "sequence": no_evicted_partial["sequence"],
+        "result": {"released": true, "cache_miss": true}
+    }))
+    .await;
+    let no_evicted_fallback = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(no_evicted_fallback["artifact_v2"]["kind"], "compact");
+    h.send_reply(json!({
+        "sequence": no_evicted_fallback["sequence"],
+        "result": {"released": true}
+    }))
+    .await;
+    no_evicted_task.await.unwrap().unwrap();
+
+    let mut verify_fallback_evict_req = encode_request("after-fallback-keys-evict");
+    verify_fallback_evict_req.mm_items = vec![img_a.into(), img_b.into()];
+    let verify_fallback_evict = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move {
+            rt.encode(verify_fallback_evict_req, Duration::from_secs(5))
+                .await
+        }
+    });
+    let verify_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(
+        verify_cmd["artifact_v2"]["kind"], "compact",
+        "fallback_keys eviction must prevent another speculative partial hit"
+    );
+    h.send_reply(json!({
+        "sequence": verify_cmd["sequence"],
+        "result": {"released": true}
+    }))
+    .await;
+    verify_fallback_evict.await.unwrap().unwrap();
+
+    assert_eq!(h.runtime.loads(), (0, 0));
+    assert_eq!(h.runtime.cpu_budget.used.load(Ordering::Acquire), 0);
+    for path in created_paths.lock().unwrap().iter() {
+        assert!(
+            !path.exists(),
+            "SHM file {} must be unlinked after release",
+            path.display()
+        );
+    }
+}
+
+#[tokio::test]
+async fn partial_pre_decode_hit_enforces_effective_image_limit_identically_to_cold_request() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_proc = calls.clone();
+    let processor: EncoderProcessor = Arc::new(move |_, items, _| {
+        calls_proc.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            let count = items.len();
+            Ok(EncoderArtifact {
+                payload: EncoderPayload::Compact {
+                    batches: vec![NativeBatchMeta {
+                        pixel_dtype: "bfloat16".into(),
+                        pixel_shape: vec![4 * count as u32, 1],
+                        pixel_offset: 0,
+                        pixel_nbytes: 8 * count,
+                        grid_thw: vec![[1, 2, 2]; count],
+                        placeholder_lengths: vec![4; count],
+                        second_per_grid_ts: None,
+                        second_per_grid_shape: Vec::new(),
+                        video_timestamps: None,
+                        item_hashes: vec!["aa".repeat(32); count],
+                    }],
+                    shm_name: None,
+                    shm_nbytes: 0,
+                    shm_guard: None,
+                    inline_pixels: Some(Bytes::from(vec![0u8; 8 * count])),
+                },
+                embedding_tokens: 4 * count as u64,
+            })
+        })
+    });
+
+    let mut cfg = test_config();
+    cfg.max_images = 1024;
+    cfg.max_image_items = Some(1);
+    cfg.max_image_items_source = Some("SMG_IMAGE_MAX_COUNT".into());
+    let mut h =
+        EncoderHarness::start_with_config(cfg, true, CANCEL_RECEIPT_GRACE, Some(processor)).await;
+    h.mark_ready().await;
+
+    let img_a = "data:image/png;base64,AA==";
+    let img_b = "data:image/png;base64,BB==";
+    let key_a = "11".repeat(32);
+
+    let mut cold_req = encode_request("cold-over-limit");
+    cold_req.mm_items = vec![img_a.into(), img_b.into()];
+    let cold_err = h
+        .runtime
+        .encode(cold_req, Duration::from_secs(5))
+        .await
+        .unwrap_err();
+    assert_eq!(cold_err.code(), tonic::Code::InvalidArgument);
+    assert_eq!(
+        cold_err.message(),
+        "media_refs carries 2 image items, above this worker's limit of 1 (SMG_IMAGE_MAX_COUNT)"
+    );
+    let forget_cold = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(forget_cold["operation"], "forget");
+    assert_eq!(forget_cold["rid"], "cold-over-limit");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    let mut warm_req = encode_request("warm-a");
+    warm_req.mm_items = vec![img_a.into()];
+    let warm = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move { rt.encode(warm_req, Duration::from_secs(5)).await }
+    });
+    let warm_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    h.send_reply(json!({
+        "sequence": warm_cmd["sequence"],
+        "result": {"released": true, "cache_resident": [key_a]}
+    }))
+    .await;
+    warm.await.unwrap().unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let mut partial_req = encode_request("partial-over-limit");
+    partial_req.mm_items = vec![img_a.into(), img_b.into()];
+    let partial_err = h
+        .runtime
+        .encode(partial_req, Duration::from_secs(5))
+        .await
+        .unwrap_err();
+    assert_eq!(partial_err.code(), cold_err.code());
+    assert_eq!(partial_err.message(), cold_err.message());
+    let forget_partial = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(forget_partial["operation"], "forget");
+    assert_eq!(forget_partial["rid"], "partial-over-limit");
+
+    let mut all_hit_req = encode_request("all-hit-over-limit");
+    all_hit_req.mm_items = vec![img_a.into(), img_a.into()];
+    let all_hit_err = h
+        .runtime
+        .encode(all_hit_req, Duration::from_secs(5))
+        .await
+        .unwrap_err();
+    assert_eq!(all_hit_err.code(), cold_err.code());
+    assert_eq!(all_hit_err.message(), cold_err.message());
+    let forget_all = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(forget_all["operation"], "forget");
+    assert_eq!(forget_all["rid"], "all-hit-over-limit");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let mut video_req = encode_request("video-allowed");
+    video_req.modality = "video".into();
+    video_req.mm_items = vec![img_a.into(), img_b.into()];
+    let video = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move { rt.encode(video_req, Duration::from_secs(5)).await }
+    });
+    let video_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(video_cmd["modality"], "video");
+    assert_eq!(video_cmd["item_count"], 2);
+    h.send_reply(json!({"sequence": video_cmd["sequence"], "result": {"released": true}}))
+        .await;
+    video.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn partial_pre_decode_hit_budgets_cloned_miss_payload_and_falls_back_when_tight() {
+    let observed_budget_on_entry = Arc::new(Mutex::new(Vec::<usize>::new()));
+    let budget_ref: Arc<Mutex<Option<Arc<CpuBudget>>>> = Arc::new(Mutex::new(None));
+
+    let entry_obs = observed_budget_on_entry.clone();
+    let budget_obs = budget_ref.clone();
+    let processor: EncoderProcessor = Arc::new(move |_, items, memory| {
+        let entry_obs = entry_obs.clone();
+        let budget_obs = budget_obs.clone();
+        Box::pin(async move {
+            let used_before = budget_obs
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .used
+                .load(Ordering::Acquire);
+            entry_obs.lock().unwrap().push(used_before);
+            memory.reserve(64)?;
+            let count = items.len();
+            Ok(EncoderArtifact {
+                payload: EncoderPayload::Compact {
+                    batches: vec![NativeBatchMeta {
+                        pixel_dtype: "bfloat16".into(),
+                        pixel_shape: vec![4 * count as u32, 1],
+                        pixel_offset: 0,
+                        pixel_nbytes: 8 * count,
+                        grid_thw: vec![[1, 2, 2]; count],
+                        placeholder_lengths: vec![4; count],
+                        second_per_grid_ts: None,
+                        second_per_grid_shape: Vec::new(),
+                        video_timestamps: None,
+                        item_hashes: vec!["aa".repeat(32); count],
+                    }],
+                    shm_name: None,
+                    shm_nbytes: 0,
+                    shm_guard: None,
+                    inline_pixels: Some(Bytes::from(vec![0u8; 8 * count])),
+                },
+                embedding_tokens: 4 * count as u64,
+            })
+        })
+    });
+
+    // Budget fits the small miss clone (48 + 26 + 64 = 138 <= 256) but NOT a 320-byte inline miss.
+    let mut cfg = test_config();
+    cfg.max_control_bytes = 8192;
+    cfg.max_cpu_work_bytes = Some(256);
+    let mut h =
+        EncoderHarness::start_with_config(cfg, true, CANCEL_RECEIPT_GRACE, Some(processor)).await;
+    *budget_ref.lock().unwrap() = Some(h.runtime.cpu_budget.clone());
+    h.mark_ready().await;
+
+    let img_a = "data:image/png;base64,AA==";
+    let img_small = "data:image/png;base64,BB==";
+    let img_mid = format!("data:image/png;base64,{}", "C".repeat(160));
+    let img_large = format!("data:image/png;base64,{}", "D".repeat(320));
+    let key_a = "11".repeat(32);
+
+    let mut seed_req = encode_request("seed-budget");
+    seed_req.mm_items = vec![img_a.into()];
+    let seed = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move { rt.encode(seed_req, Duration::from_secs(5)).await }
+    });
+    let seed_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    h.send_reply(json!({
+        "sequence": seed_cmd["sequence"],
+        "result": {"released": true, "cache_resident": [key_a]}
+    }))
+    .await;
+    seed.await.unwrap().unwrap();
+    assert_eq!(observed_budget_on_entry.lock().unwrap()[0], 0);
+
+    let mut small_req = encode_request("partial-small-clone");
+    small_req.mm_items = vec![img_a.into(), img_small.into()];
+    let small = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move { rt.encode(small_req, Duration::from_secs(5)).await }
+    });
+    let small_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(small_cmd["artifact_v2"]["kind"], "partial_cache_hit");
+    let expected_clone_bytes = size_of::<EncoderMediaItem>() + img_small.len();
+    assert_eq!(
+        observed_budget_on_entry.lock().unwrap()[1],
+        expected_clone_bytes,
+        "cloned miss payload must be charged in cpu_budget while processor runs"
+    );
+    assert_eq!(
+        h.runtime.cpu_budget.used.load(Ordering::Acquire),
+        64,
+        "clone reservation must be released as soon as processor returns"
+    );
+    h.send_reply(json!({"sequence": small_cmd["sequence"], "result": {"released": true}}))
+        .await;
+    small.await.unwrap().unwrap();
+    assert_eq!(h.runtime.cpu_budget.used.load(Ordering::Acquire), 0);
+
+    let mut mid_req = encode_request("partial-mid-clone-exhausts-processor");
+    mid_req.mm_items = vec![img_a.into(), img_mid.clone()];
+    let mid = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move { rt.encode(mid_req, Duration::from_secs(5)).await }
+    });
+    let mid_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(mid_cmd["artifact_v2"]["kind"], "compact");
+    let expected_mid_clone = size_of::<EncoderMediaItem>() + img_mid.len();
+    assert_eq!(
+        observed_budget_on_entry.lock().unwrap()[2],
+        expected_mid_clone,
+        "intermediate miss clone fits initially before clone + processor bytes exhaust cpu_budget"
+    );
+    assert_eq!(
+        observed_budget_on_entry.lock().unwrap()[3],
+        0,
+        "clone-induced ResourceExhausted must release speculative reservations and retry zero-copy"
+    );
+    h.send_reply(json!({"sequence": mid_cmd["sequence"], "result": {"released": true}}))
+        .await;
+    mid.await.unwrap().unwrap();
+    assert_eq!(h.runtime.cpu_budget.used.load(Ordering::Acquire), 0);
+
+    let mut large_req = encode_request("partial-tight-fallback");
+    large_req.mm_items = vec![img_a.into(), img_large];
+    let large = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move { rt.encode(large_req, Duration::from_secs(5)).await }
+    });
+    let large_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(large_cmd["artifact_v2"]["kind"], "compact");
+    assert_eq!(
+        observed_budget_on_entry.lock().unwrap()[4],
+        0,
+        "fallback path moves items without duplicating them"
+    );
+    h.send_reply(json!({"sequence": large_cmd["sequence"], "result": {"released": true}}))
+        .await;
+    large.await.unwrap().unwrap();
+    assert_eq!(h.runtime.cpu_budget.used.load(Ordering::Acquire), 0);
+}
+
+#[tokio::test]
+async fn finish_processor_aborts_before_invoking_processor_when_cancelled_or_expired() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_proc = calls.clone();
+    let processor: EncoderProcessor = Arc::new(move |_, _, _| {
+        calls_proc.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Err(Status::internal("processor must not run")) })
+    });
+
+    let mut cfg = test_config();
+    cfg.max_cpu = 1;
+    cfg.max_cpu_work_bytes = Some(256);
+    let h =
+        EncoderHarness::start_with_config(cfg, true, CANCEL_RECEIPT_GRACE, Some(processor)).await;
+
+    let (cancel_tx, _) = watch::channel(true);
+    let cancelled_owner = EncodeOwner {
+        deadline: Instant::now() + Duration::from_secs(5),
+        cancel: cancel_tx,
+        result: watch::channel(None).0,
+        running: AtomicBool::new(false),
+        queued_control_bytes: AtomicUsize::new(0),
+    };
+    let clone_guard = h.runtime.cpu_memory();
+    clone_guard.reserve(64).unwrap();
+    let memory = h.runtime.cpu_memory();
+    let cpu = h.runtime.cpu.clone().acquire_owned().await.unwrap();
+    let cancel_err = h
+        .runtime
+        .finish_processor(
+            cpu,
+            EncoderModality::Image,
+            Vec::new(),
+            Some(clone_guard),
+            &memory,
+            false,
+            &cancelled_owner,
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(cancel_err.code(), tonic::Code::Cancelled);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(h.runtime.cpu.available_permits(), 1);
+    assert_eq!(h.runtime.cpu_budget.used.load(Ordering::Acquire), 0);
+
+    let expired_owner = EncodeOwner {
+        deadline: Instant::now(),
+        cancel: watch::channel(false).0,
+        result: watch::channel(None).0,
+        running: AtomicBool::new(false),
+        queued_control_bytes: AtomicUsize::new(0),
+    };
+    let clone_guard = h.runtime.cpu_memory();
+    clone_guard.reserve(64).unwrap();
+    let cpu = h.runtime.cpu.clone().acquire_owned().await.unwrap();
+    let expired_err = h
+        .runtime
+        .finish_processor(
+            cpu,
+            EncoderModality::Image,
+            Vec::new(),
+            Some(clone_guard),
+            &memory,
+            false,
+            &expired_owner,
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(expired_err.code(), tonic::Code::DeadlineExceeded);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(h.runtime.cpu.available_permits(), 1);
+    assert_eq!(h.runtime.cpu_budget.used.load(Ordering::Acquire), 0);
+}
+
+#[tokio::test]
+async fn partial_pre_decode_hit_is_gated_by_partial_cache_hit_capability() {
+    let seen_urls = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let seen_proc = seen_urls.clone();
+    let processor: EncoderProcessor = Arc::new(move |_, items, _| {
+        seen_proc
+            .lock()
+            .unwrap()
+            .push(items.iter().map(|i| i.url.clone()).collect());
+        Box::pin(async move {
+            let count = items.len();
+            Ok(EncoderArtifact {
+                payload: EncoderPayload::Compact {
+                    batches: vec![NativeBatchMeta {
+                        pixel_dtype: "bfloat16".into(),
+                        pixel_shape: vec![4 * count as u32, 1],
+                        pixel_offset: 0,
+                        pixel_nbytes: 8 * count,
+                        grid_thw: vec![[1, 2, 2]; count],
+                        placeholder_lengths: vec![4; count],
+                        second_per_grid_ts: None,
+                        second_per_grid_shape: Vec::new(),
+                        video_timestamps: None,
+                        item_hashes: vec!["aa".repeat(32); count],
+                    }],
+                    shm_name: None,
+                    shm_nbytes: 0,
+                    shm_guard: None,
+                    inline_pixels: Some(Bytes::from(vec![0u8; 8 * count])),
+                },
+                embedding_tokens: 4 * count as u64,
+            })
+        })
+    });
+
+    let mut cfg = test_config();
+    cfg.partial_cache_hit = false;
+    let mut h =
+        EncoderHarness::start_with_config(cfg, true, CANCEL_RECEIPT_GRACE, Some(processor)).await;
+    h.mark_ready().await;
+
+    let img_a = "data:image/png;base64,AA==";
+    let img_b = "data:image/png;base64,BB==";
+    let key_a = "11".repeat(32);
+
+    let mut seed_req = encode_request("seed-cap");
+    seed_req.mm_items = vec![img_a.into()];
+    let seed = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move { rt.encode(seed_req, Duration::from_secs(5)).await }
+    });
+    let seed_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    h.send_reply(json!({
+        "sequence": seed_cmd["sequence"],
+        "result": {"released": true, "cache_resident": [key_a]}
+    }))
+    .await;
+    seed.await.unwrap().unwrap();
+
+    let mut all_hit_req = encode_request("all-hit-cap");
+    all_hit_req.mm_items = vec![img_a.into()];
+    let all_hit = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move { rt.encode(all_hit_req, Duration::from_secs(5)).await }
+    });
+    let all_hit_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(all_hit_cmd["artifact_v2"]["kind"], "cache_hit");
+    h.send_reply(json!({"sequence": all_hit_cmd["sequence"], "result": {"released": true}}))
+        .await;
+    all_hit.await.unwrap().unwrap();
+
+    let mut mixed_req = encode_request("mixed-cap-off");
+    mixed_req.mm_items = vec![img_a.into(), img_b.into()];
+    let mixed = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move { rt.encode(mixed_req, Duration::from_secs(5)).await }
+    });
+    let mixed_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(mixed_cmd["artifact_v2"]["kind"], "compact");
+    assert_eq!(
+        seen_urls.lock().unwrap().last().unwrap(),
+        &vec![img_a.to_owned(), img_b.to_owned()]
+    );
+    h.send_reply(json!({"sequence": mixed_cmd["sequence"], "result": {"released": true}}))
+        .await;
+    mixed.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn encoder_server_exposes_standard_grpc_health_service() {
+    use tonic::server::NamedService;
+    use tonic_health::pb::{
+        health_check_response::ServingStatus, health_client::HealthClient, HealthCheckRequest,
+    };
+
+    assert_eq!(
+        super::super::SERVICE_NAME,
+        sg::sglang_scheduler_server::SglangSchedulerServer::<EncoderService>::NAME
+    );
+    assert_eq!(
+        super::super::ENCODER_SERVICE_NAME,
+        ep::sglang_encoder_server::SglangEncoderServer::<EncoderService>::NAME
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let commands = format!("ipc://{}/commands.sock", dir.path().display());
+    let events = format!("ipc://{}/events.sock", dir.path().display());
+    let config = EncoderConfig {
+        control_listen: "127.0.0.1:0".into(),
+        native_commands: commands,
+        native_events: events.clone(),
+        ..test_config()
+    };
+    let processor = counting_compact_processor(Arc::new(AtomicUsize::new(0)));
+    let server = EncoderServer::start(config, processor).unwrap();
+    let address = server.thread.address().to_string();
+    let mut client = HealthClient::new(crate::testing::grpc_channel(address.clone()).await);
+    let services = [
+        "",
+        super::super::SERVICE_NAME,
+        super::super::ENCODER_SERVICE_NAME,
+    ];
+
+    for service in services {
+        let status = client
+            .check(HealthCheckRequest {
+                service: service.into(),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .status;
+        assert_eq!(
+            status,
+            ServingStatus::NotServing as i32,
+            "before ready handshake, {service:?} must be NOT_SERVING"
+        );
+    }
+
+    let err = client
+        .check(HealthCheckRequest {
+            service: "unknown.Service".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::NotFound);
+
+    let probe_channel = smg_grpc_client::connect_channel(&format!("grpc://{address}"))
+        .await
+        .unwrap();
+    let instance_id = probe_channel
+        .probe_instance_id()
+        .await
+        .unwrap()
+        .expect("health check must carry smg-instance-id");
+    assert_eq!(instance_id.len(), 32);
+
+    let mut push = PushSocket::new();
+    push.connect(&events).await.unwrap();
+    push.send(ZmqMessage::from(Bytes::from(
+        serde_json::to_vec(&json!({"ready": true})).unwrap(),
+    )))
+    .await
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !server.runtime.ready() {
+        assert!(
+            Instant::now() < deadline,
+            "encoder runtime did not become ready"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    for service in services {
+        let status = client
+            .check(HealthCheckRequest {
+                service: service.into(),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .status;
+        assert_eq!(
+            status,
+            ServingStatus::Serving as i32,
+            "once ready, {service:?} must be SERVING"
+        );
+    }
+    assert_eq!(
+        probe_channel.probe_instance_id().await.unwrap().as_deref(),
+        Some(instance_id.as_str()),
+        "smg-instance-id must stay stable across readiness transitions"
+    );
+    drop(probe_channel);
+
+    let mut watch = client
+        .watch(HealthCheckRequest {
+            service: String::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let initial = tokio::time::timeout(Duration::from_secs(2), watch.message())
+        .await
+        .expect("timed out waiting for initial watch update")
+        .unwrap()
+        .expect("initial watch message");
+    assert_eq!(initial.status, ServingStatus::Serving as i32);
+
+    server.drain();
+    let drained = tokio::time::timeout(Duration::from_secs(2), watch.message())
+        .await
+        .expect("timed out waiting for NOT_SERVING watch update")
+        .unwrap()
+        .expect("drained watch message");
+    assert_eq!(drained.status, ServingStatus::NotServing as i32);
+    drop(watch);
+
+    for service in services {
+        let status = client
+            .check(HealthCheckRequest {
+                service: service.into(),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .status;
+        assert_eq!(
+            status,
+            ServingStatus::NotServing as i32,
+            "while draining, {service:?} must return NOT_SERVING"
+        );
+    }
+
     server.stop(Duration::from_secs(2)).unwrap();
 }

@@ -1,40 +1,23 @@
-//! The README's models table, read here and checked against the registry, so it says what the
-//! crate holds: every checkpoint group bellwether has a manifest for, the table that reads it, how
-//! far it is. A row is edited by hand in `README.md`; these tests
-//! fail when the table and the registry differ.
-
 use std::{fs, path::PathBuf};
 
 use openai_protocol::common::{Function, Tool};
 use serde_json::json;
 use symphony::formats::{groups, table_for, Table};
 
-/// The markers in `README.md` around the table.
 const BEGIN: &str = "<!-- models: begin -->";
 const END: &str = "<!-- models: end -->";
-/// Where bellwether keeps a group's manifest and sets.
 const BELLWETHER: &str = "https://github.com/smg-project/bellwether/tree/main/fixtures";
 
-/// A row of the README's models table: a checkpoint group of bellwether's, the checkpoints that
-/// share a tokenizer and a template, recorded once by the group's primary.
 struct Row {
-    /// When the primary was released: the day its Hugging Face repository was created.
     released: String,
-    /// bellwether's slug for the primary.
     slug: String,
-    /// The primary's Hugging Face id.
     model: String,
-    /// The group's other checkpoints, by name, under the primary's organisation.
     also: Vec<String>,
-    /// The table that reads the group's output as the README names it ([`table_cell`]), or a dash.
     table: String,
-    /// The parse cases bellwether's main holds for the group, or a dash.
     set: String,
-    /// Where the group stands: ready, replaying the set, awaiting fixtures, or pending.
     status: String,
 }
 
-/// The rows of the README's models table: every line between the markers below the header.
 #[expect(
     clippy::expect_used,
     clippy::panic,
@@ -78,7 +61,6 @@ fn rows() -> Vec<Row> {
     rows
 }
 
-/// How the README names a table: the function, and the call syntax where the function takes one.
 fn table_cell(table: Table) -> String {
     match table {
         Table::Qwen3Tagged => format!("`{}`, tagged calls", table.format().name()),
@@ -90,7 +72,6 @@ fn table_cell(table: Table) -> String {
     }
 }
 
-/// `n` with thousands separators, as the README writes counts.
 fn count(n: u32) -> String {
     let digits = n.to_string();
     let mut out = String::new();
@@ -107,12 +88,7 @@ fn readme_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("README.md")
 }
 
-/// The variable naming a directory to write every table's structural tag into, as a request
-/// carries it, one file per table and request shape (`<Table>-required|optional-closed|open.json`),
-/// the directory's earlier files of those names removed first; `tools/compile_structural_tags.py`
-/// compiles them with xgrammar, the engines' grammar library.
 const WRITE_TAGS_ENV: &str = "SYMPHONY_WRITE_TAGS";
-/// How the written files end, one per request shape: what a run removes before it writes.
 const TAG_FILE_ENDINGS: [&str; 4] = [
     "-required-closed.json",
     "-optional-closed.json",
@@ -120,10 +96,6 @@ const TAG_FILE_ENDINGS: [&str; 4] = [
     "-optional-open.json",
 ];
 
-/// Tools whose schemas reach every value shape the grammars write: a required string, a number
-/// with a bound, a string enum, a boolean, `null`, a list of strings, an object with properties, a
-/// reference to a definition holding an enum, a property that pins no type, and a tool without
-/// properties.
 fn tag_tools() -> Vec<Tool> {
     let tool = |name: &str, parameters: serde_json::Value| Tool {
         tool_type: "function".to_string(),
@@ -169,9 +141,8 @@ fn every_tables_structural_tag_is_written_when_asked() {
     };
     let directory = PathBuf::from(directory);
     fs::create_dir_all(&directory).expect("the directory");
-    // Only this run's tags: a payload an earlier run left for a table or a shape that no longer
-    // derives one would be compiled as if it were current. Only files named as this test names
-    // them go, so a directory holding anything else keeps it.
+    // `tools/compile_structural_tags.py` compiles every file with these endings, so old ones go
+    // first; files named otherwise stay.
     for entry in fs::read_dir(&directory).expect("the directory's entries") {
         let path = entry.expect("an entry").path();
         let name = path
@@ -224,7 +195,6 @@ fn the_registry_reads_every_group_with_a_table_and_no_other() {
         );
         let organisation = row.model.split('/').next().expect("an organisation");
         for also in &row.also {
-            // A repository name is one under the primary's organisation; a full id names its own.
             let id = if also.contains('/') {
                 also.clone()
             } else {
@@ -233,8 +203,6 @@ fn the_registry_reads_every_group_with_a_table_and_no_other() {
             assert_eq!(table_for(&id), table, "{}: {also}", row.slug);
         }
     }
-    // And the other way: every group the registry knows is a row of the README, with the same
-    // checkpoints and table, so neither list gains an entry the other lacks.
     let mut registered = 0;
     for (model, also, table) in groups() {
         let row = rows
@@ -260,8 +228,6 @@ fn every_named_table_builds_and_every_status_has_what_it_claims() {
                 .validate()
                 .unwrap_or_else(|why| panic!("{}: {why}", row.slug));
         }
-        // Every status but pending claims a table; ready and replaying claim a recorded set too,
-        // and a group that awaits fixtures has none.
         let (table, set) = (row.table != "—", row.set != "—");
         let claimed = match row.status.as_str() {
             "ready" | "replaying the set" => (true, true),
@@ -282,8 +248,6 @@ fn every_named_table_builds_and_every_status_has_what_it_claims() {
     }
 }
 
-/// Whether `date` is a calendar day written `YYYY-MM-DD`, from 2020 on: the month in its range,
-/// the day in the month's, February's 29th in a leap year only.
 fn is_a_day(date: &str) -> bool {
     let Some((year, rest)) = date.split_once('-') else {
         return false;

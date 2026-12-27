@@ -1,16 +1,6 @@
-//! Only after a definitive answer (the worker's own 500, [`OWN_ANSWER`]) does the program
-//! pass a rule on each retry. It excludes the answering engine by base URL, including
-//! untried ranks. Connect failures and timeouts alone exclude nobody.
-//!
-//! For pairs, only the first failure in send order determines the attempt's status and
-//! can exclude its worker. The rule spares the partner. A side's status can reflect its
-//! partner's work, so the gateway's HTTP `settle_attempt` may exclude the partner instead
-//! if no available pair remains without the answering engine but one remains without the partner.
-//!
-//! With no available alternative its ledger admits, the gateway's `AttemptLedger::settle`
-//! marks the definitive answer final before another selection. Within its attempt limit,
-//! the example asks again. A shed under `admits` preserves that answer. Other sheds
-//! return [`NO_WORKER`].
+//! Only after a definitive answer (the worker's own 500, [`OWN_ANSWER`]) is a rule passed on each
+//! retry, excluding the answering engine by base URL, including untried ranks. Connect failures and
+//! timeouts exclude nobody.
 
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -48,8 +38,6 @@ fn answering(own: String, idle: String) -> impl Fn(&dyn Worker) -> u16 + Send + 
     }
 }
 
-/// Once both workers have been tried, the rule still forces a new pick within the same
-/// placement call if the engine picks the worker that gave the definitive answer.
 #[test]
 fn a_worker_that_answered_a_request_itself_takes_no_retry_of_it() {
     let fleet = workers(2);
@@ -102,8 +90,6 @@ fn a_send_no_worker_answered_refuses_nobody() {
     }
 }
 
-/// The rule considers the whole model. If it admits only a worker excluded by health
-/// or wire constraints, the shed names that filter.
 #[test]
 fn a_shed_for_another_cause_at_a_retry_is_answered_as_at_a_first_attempt() {
     let not_ready = workers(2);
@@ -181,7 +167,6 @@ fn a_pairs_decode_that_answered_itself_is_refused_and_its_prefill_is_not() {
     }
 }
 
-/// A decode's 500 after a failed prefill must leave the only decode available for the retry.
 #[test]
 fn a_decodes_answer_behind_a_failed_prefill_refuses_nobody() {
     let fleet = fleet(2, 1);
@@ -214,7 +199,6 @@ fn a_decodes_answer_behind_a_failed_prefill_refuses_nobody() {
     assert!(met > 0, "no request met the failing prefill: {answers:?}");
 }
 
-/// After a definitive answer, sequential retries pass the rule to both calls, as in `RequestAgain`.
 #[test]
 fn a_pair_in_turn_refuses_the_decode_that_answered_itself() {
     let fleet = fleet(1, 2);

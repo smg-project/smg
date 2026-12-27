@@ -1,7 +1,3 @@
-//! Retry mechanism integration tests
-//!
-//! Tests for retry behavior: exponential backoff, max retries, and retry-on-failure scenarios.
-
 use std::sync::Arc;
 
 use axum::{
@@ -22,7 +18,6 @@ use crate::common::{
 mod retry_tests {
     use super::*;
 
-    /// Test that retries succeed when at least one worker is healthy
     #[tokio::test]
     async fn test_retry_succeeds_with_healthy_fallback() {
         let retry_config = RetryConfig {
@@ -44,7 +39,6 @@ mod retry_tests {
 
         let app = ctx.create_app();
 
-        // Request should succeed via retry to healthy worker
         let payload = json!({
             "text": "Test retry to healthy worker",
             "stream": false
@@ -67,7 +61,6 @@ mod retry_tests {
         ctx.shutdown().await;
     }
 
-    /// Test that retries are disabled when configured
     #[tokio::test]
     async fn test_retries_disabled() {
         let mut config = RouterConfig::builder()
@@ -93,7 +86,6 @@ mod retry_tests {
 
         let app = ctx.create_app();
 
-        // With retries disabled, request should fail immediately
         let payload = json!({
             "text": "Test no retries",
             "stream": false
@@ -116,10 +108,8 @@ mod retry_tests {
         ctx.shutdown().await;
     }
 
-    /// A worker that answers every request with its own 500 is not asked
-    /// again for the same request: with one worker there is nothing to retry
-    /// on, so the answer comes back after one attempt (the retry budget on
-    /// transient failures is covered by the router's unit tests).
+    /// A worker that answers with its own 500 is not asked again for the same request; with one
+    /// worker there is nothing to retry on.
     #[tokio::test]
     async fn test_max_retries_limit() {
         let retry_config = RetryConfig {
@@ -138,7 +128,6 @@ mod retry_tests {
 
         let app = ctx.create_app();
 
-        // All retries will fail, should return error after exhausting retries
         let payload = json!({
             "text": "Test max retries",
             "stream": false
@@ -153,7 +142,6 @@ mod retry_tests {
 
         let resp = app.oneshot(req).await.unwrap();
 
-        // The worker's own answer is what the client gets.
         assert_eq!(
             resp.status(),
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -164,10 +152,6 @@ mod retry_tests {
         ctx.shutdown().await;
     }
 
-    /// A worker that does not answer within the request timeout is not
-    /// retried: the client gets the 504 `call_upstream_timeout` once, after
-    /// one timeout, and the request runs on one worker once (the other
-    /// worker never sees it).
     #[tokio::test]
     async fn a_request_timeout_is_not_replayed_on_another_worker() {
         let retry_config = RetryConfig {
@@ -219,7 +203,6 @@ mod retry_tests {
         ctx.shutdown().await;
     }
 
-    /// Test retry with multiple workers - should eventually find healthy one
     #[tokio::test]
     async fn test_retry_finds_healthy_worker() {
         let retry_config = RetryConfig {
@@ -242,7 +225,6 @@ mod retry_tests {
 
         let app = ctx.create_app();
 
-        // With round robin and retries, should eventually hit the healthy worker
         let payload = json!({
             "text": "Test find healthy worker",
             "stream": false

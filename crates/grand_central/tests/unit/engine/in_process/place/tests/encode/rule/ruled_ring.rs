@@ -1,14 +1,5 @@
-//! The case of an encode request under hash rings with a bounded-load rule
-//! whose request states a route's rule: the pair's own hold stands ahead of
-//! its first decision ([`pair::Ahead`]), by the rings' word.
-
 use super::*;
 
-/// The calls of its rule one encode request pays, and the places in its
-/// pair's two lists it is placed on, under the stock encode document whose
-/// pair's two sides stand under the preset `ring`. The request carries one
-/// item where `item` says so, and its three lists alone otherwise. Its
-/// rule takes every worker.
 fn asked_under(ring: &str, three: &Three, item: bool) -> (Vec<WorkerId>, [usize; 2]) {
     let document = PolicySpec::epd_presets("power_of_two", ring, ring).expect("the presets");
     let engine = hosted(engine_of(&document));
@@ -35,7 +26,6 @@ fn asked_under(ring: &str, three: &Three, item: bool) -> (Vec<WorkerId>, [usize;
     (calls, [prefill, decode])
 }
 
-/// An encode request's rule is asked of its pair's lists ahead under a bounded ring alone.
 #[test]
 fn an_encode_request_under_bounded_rings_asks_its_rule_of_its_pairs_lists_ahead() {
     for (kind, item) in [("one item", true), ("no item", false)] {

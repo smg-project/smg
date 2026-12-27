@@ -1,10 +1,7 @@
-//! The pool's gate stays open while any worker has room, and closes with the last.
-
 use std::time::{Duration, Instant};
 
 use super::{queued_and_sent, room};
 
-/// Under a limit that counts sends, the pool opens while one worker has room and closes with none.
 #[test]
 fn a_pool_stays_open_while_one_worker_has_room_and_closes_with_the_last() {
     let room = room(vec![queued_and_sent(4.0)], 2);

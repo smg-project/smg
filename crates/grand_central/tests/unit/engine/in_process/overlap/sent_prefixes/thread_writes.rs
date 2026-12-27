@@ -1,13 +1,5 @@
-//! A pick never waits to write the record. Only its thread sees a pending write.
-//! A worker leaving makes all pending writes for that record stale, even for other workers.
-//! The thread keeps the newest eight writes across records. Eviction and thread exit count
-//! unwritten entries as left out unless a leave stopped them.
-//! The gateway's `select_worker_with_tokens` defers no tree writes. When it stores a prompt,
-//! it does so during worker selection.
-
 use super::*;
 
-/// With a hash index, the thread can retry pending writes at its next record write or repeat.
 #[test]
 fn a_pick_that_meets_a_held_record_keeps_its_prefix_for_its_thread() {
     let (affinity, _, _) = hosted(false);
@@ -33,7 +25,6 @@ fn a_pick_that_meets_a_held_record_keeps_its_prefix_for_its_thread() {
     assert!(elsewhere().is_empty());
     bed.decide(&request(&asked, 7, NOW), Some(2));
     assert_eq!(elsewhere(), [(2, 0, 4)]);
-    // After the last-use tick, even a full match can need a write to refresh it.
     {
         let _reader = record.predictor.read();
         bed.decide(&request(&asked, 7, NOW + 2 * SECOND), Some(2));
@@ -57,7 +48,6 @@ fn a_pick_that_meets_a_held_record_keeps_its_prefix_for_its_thread() {
     assert_eq!(bed.affinity.left_out(), 0);
 }
 
-/// For the same record and worker, a pending extension replaces its prefix as the newest write.
 #[test]
 fn a_thread_keeps_eight_writes_and_a_conversations_turns_are_one() {
     let (affinity, _, _) = hosted(false);
@@ -98,11 +88,9 @@ fn a_thread_keeps_eight_writes_and_a_conversations_turns_are_one() {
         assert_eq!(eight, (0, vec![(2, 0, 4)], vec![(2, 0, 6)]));
         assert_eq!(nine, (1, vec![], vec![(2, 0, 6)], vec![(2, 0, 4)]));
     });
-    // One eviction plus eight writes still pending at thread exit.
     assert_eq!(bed.affinity.left_out(), 9);
 }
 
-/// A continuation for the same worker replaces a stale prefix whatever the leave count.
 #[test]
 fn a_stale_kept_write_leaves_for_the_write_that_continues_it() {
     let (affinity, _, _) = hosted(false);
@@ -116,7 +104,8 @@ fn a_stale_kept_write_leaves_for_the_write_that_continues_it() {
         let keeper = scope.spawn(|| {
             other.affinity.while_held(|| {
                 bed.affinity.while_held(|| {
-                    // An extra slot for the stale prefix would evict the other record's write.
+                    // Eight writes fill `Waiting::MOST`: a stale prefix kept in a slot of its own
+                    // would push out `other`'s write.
                     other.decide(&request(&prompt(8_000, 4), 7, NOW), Some(2));
                     bed.decide(&request(&leading, 7, NOW), Some(1));
                     for more in 2..8 {
@@ -140,7 +129,6 @@ fn a_stale_kept_write_leaves_for_the_write_that_continues_it() {
     });
 }
 
-/// Even with its record locked, a stale write must let the next free record's write through.
 #[test]
 fn a_stale_kept_write_met_held_leaves_and_the_write_behind_it_is_written() {
     for leading in [false, true] {
@@ -186,8 +174,6 @@ fn a_stale_kept_write_met_held_leaves_and_the_write_behind_it_is_written() {
     }
 }
 
-/// With no accounting time here, named rows bypass the record under the tree index.
-/// A pair side or a single decision given the whole column can reach it and retry writes.
 #[test]
 fn a_named_decision_writes_no_kept_write_on() {
     let (affinity, _, _) = hosted(false);
@@ -219,8 +205,6 @@ fn a_named_decision_writes_no_kept_write_on() {
     assert_eq!(bed.affinity.left_out(), 0);
 }
 
-/// Beyond the eight retained rows, the pick's column entry still identifies a full match.
-/// A same-tick repeat records nothing. Two seconds later a refresh adds no blocks.
 #[test]
 fn a_pick_of_a_holder_past_the_kept_rows_leaves_nothing_out() {
     let (affinity, _, _) = hosted(false);
@@ -240,4 +224,337 @@ fn a_pick_of_a_holder_past_the_kept_rows_leaves_nothing_out() {
         bed.decide(&request(&asked, 7, now), Some(9));
     }
     assert_eq!(bed.affinity.left_out(), 0);
+}
+
+#[test]
+fn a_queued_shorter_write_replays_when_a_combined_longer_write_cannot_fit() {
+    thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let (affinity, _, _) = hosted(false);
+                let bed = Bed::new(affinity, recorded("cache_aware"), 4);
+                let four = prompt(1_000, 4);
+                let two = prompt(1_000, 2);
+                bed.decide(&request(&four, 7, NOW), Some(0));
+                let record = {
+                    let records = bed.affinity.records.lock();
+                    Arc::clone(records.get(MODEL).expect("the model's record"))
+                };
+                record.bound_to(4);
+                assert_eq!(record.predictor.read().bound(), 4);
+                bed.affinity.while_held(|| {
+                    bed.decide(&request(&four, 7, NOW), Some(1));
+                    bed.decide(&request(&two, 7, NOW), Some(1));
+                });
+                bed.decide(&request(&four, 7, NOW), Some(1));
+                assert_eq!(bed.holders(&two, NOW), [(0, 0, 2), (1, 0, 2)]);
+                assert_eq!(bed.affinity.left_out(), 0);
+            })
+            .join()
+            .expect("the writer");
+    });
+    thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let bed = accounting_bed(Some(200));
+                let four = prompt(1_000, 4);
+                let two = prompt(1_000, 2);
+                bed.decide(&request(&four, 7, NOW), Some(0));
+                let record = {
+                    let records = bed.affinity.records.lock();
+                    Arc::clone(records.get(MODEL).expect("the model's record"))
+                };
+                record.bound_to(4);
+                assert_eq!(record.predictor.read().bound(), 4);
+                bed.affinity.while_held(|| {
+                    bed.decide(&request(&four, 7, NOW + 50 * MS), Some(1));
+                    bed.decide(&request(&two, 7, NOW + 100 * MS), Some(1));
+                });
+                bed.decide(&request(&four, 7, NOW + 50 * MS), Some(1));
+                assert_eq!(bed.holders(&two, NOW + 300 * MS), [(0, 0, 2), (1, 0, 2)]);
+                assert!(bed.holders(&two, NOW + 301 * MS).is_empty());
+                assert_eq!(bed.affinity.left_out(), 0);
+            })
+            .join()
+            .expect("the writer");
+    });
+}
+
+#[test]
+fn a_shortfall_replay_folds_the_combined_writes_newer_stamp() {
+    thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let bed = accounting_bed(Some(200));
+                let four = prompt(1_000, 4);
+                let two = prompt(1_000, 2);
+                bed.decide(&request(&four, 7, NOW), Some(0));
+                let record = {
+                    let records = bed.affinity.records.lock();
+                    Arc::clone(records.get(MODEL).expect("the model's record"))
+                };
+                record.bound_to(4);
+                bed.affinity.while_held(|| {
+                    bed.decide(&request(&four, 7, NOW + 50 * MS), Some(1));
+                    bed.decide(&request(&two, 7, NOW + 100 * MS), Some(1));
+                });
+                bed.decide(&request(&four, 7, NOW + 150 * MS), Some(1));
+                assert_eq!(bed.holders(&two, NOW + 350 * MS), [(0, 0, 2), (1, 0, 2)]);
+                assert!(bed.holders(&two, NOW + 351 * MS).is_empty());
+                assert_eq!(bed.affinity.left_out(), 0);
+            })
+            .join()
+            .expect("the writer");
+    });
+}
+
+#[test]
+fn a_covering_shortfall_replay_carries_unresolved_shorter_stamps() {
+    for (depth3_ms, depth1_end_ms, depth2_end_ms) in [(50, 300, 250), (120, 320, 320)] {
+        thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let bed = accounting_bed(Some(200));
+                    let fill = prompt(9_000, 28);
+                    let one = prompt(1_000, 1);
+                    let two = prompt(1_000, 2);
+                    let three = prompt(1_000, 3);
+                    bed.decide(&request(&fill, 7, NOW), Some(0));
+                    let record = {
+                        let records = bed.affinity.records.lock();
+                        Arc::clone(records.get(MODEL).expect("the model's record"))
+                    };
+                    record.bound_to(4);
+                    assert_eq!(record.predictor.read().len(), 28);
+                    bed.affinity.while_held(|| {
+                        bed.decide(&request(&two, 7, NOW), Some(1));
+                        bed.decide(&request(&one, 7, NOW + 100 * MS), Some(1));
+                        assert_eq!(
+                            bed.holders(&one, NOW + 300 * MS),
+                            [(1, 0, 1)],
+                            "depth3_ms={depth3_ms}: queued depth 1"
+                        );
+                    });
+                    bed.decide(&request(&three, 7, NOW + depth3_ms * MS), Some(1));
+                    assert_eq!(
+                        bed.holders(&one, NOW + depth1_end_ms * MS),
+                        [(1, 0, 1)],
+                        "depth3_ms={depth3_ms}: flushed depth 1"
+                    );
+                    assert!(bed.holders(&one, NOW + (depth1_end_ms + 1) * MS).is_empty());
+                    assert_eq!(
+                        bed.holders(&two, NOW + depth2_end_ms * MS),
+                        [(1, 0, 2)],
+                        "depth3_ms={depth3_ms}: flushed depth 2"
+                    );
+                    assert!(bed.holders(&two, NOW + (depth2_end_ms + 1) * MS).is_empty());
+                    assert_eq!(bed.affinity.left_out(), 0);
+                })
+                .join()
+                .expect("the writer");
+        });
+    }
+}
+
+#[test]
+fn an_equal_depth_queued_holder_preserves_the_committed_repeat_fast_path() {
+    thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let (affinity, _, _) = hosted(false);
+                let bed = Bed::new(affinity, recorded("cache_aware"), 4);
+                let asked = prompt(1_000, 4);
+                bed.decide(&request(&asked, 7, NOW), Some(0));
+                bed.affinity.while_held(|| {
+                    bed.decide(&request(&asked, 7, NOW), Some(1));
+                    for more in 2..9 {
+                        bed.decide(&request(&prompt(1_000 * more, 2), 7, NOW), Some(2));
+                    }
+                    assert_eq!(bed.affinity.left_out(), 0);
+                    bed.decide(&request(&asked, 7, NOW), Some(0));
+                    assert_eq!(bed.affinity.left_out(), 0);
+                    assert_eq!(bed.holders(&asked, NOW), [(0, 0, 4), (1, 0, 4)]);
+                    bed.decide(&request(&asked, 7, NOW), Some(1));
+                    assert_eq!(bed.affinity.left_out(), 0);
+                    assert_eq!(bed.holders(&asked, NOW), [(0, 0, 4), (1, 0, 4)]);
+                });
+                with_buffers(|buffers| buffers.waiting.write_on(tick_of(NOW)));
+                assert_eq!(bed.affinity.left_out(), 0);
+                let elsewhere = thread::scope(|inner| {
+                    inner
+                        .spawn(|| bed.holders(&asked, NOW))
+                        .join()
+                        .expect("a reader")
+                });
+                assert_eq!(elsewhere, [(0, 0, 4), (1, 0, 4)]);
+
+                let fresh = prompt(20_000, 4);
+                let fresh_longer = prompt(20_000, 6);
+                bed.decide(&request(&fresh, 7, NOW), Some(0));
+                bed.affinity.while_held(|| {
+                    bed.decide(&request(&fresh, 7, NOW), Some(1));
+                    bed.decide(&request(&fresh_longer, 7, NOW), Some(0));
+                    let (b_done, a_done) = with_buffers(|buffers| {
+                        let writes = &buffers.waiting.writes;
+                        (writes[0].done, writes[1].done)
+                    });
+                    assert_eq!(b_done, 0);
+                    assert_eq!(a_done, 4);
+                });
+                with_buffers(|buffers| buffers.waiting.write_on(tick_of(NOW)));
+                assert_eq!(bed.holders(&fresh_longer, NOW), [(0, 0, 6)]);
+                assert_eq!(bed.holders(&fresh, NOW), [(0, 0, 4), (1, 0, 4)]);
+                assert_eq!(bed.affinity.left_out(), 0);
+            })
+            .join()
+            .expect("the writer");
+    });
+}
+
+#[test]
+fn a_partial_slice_retains_unplaced_carried_stamps_for_later_slices() {
+    thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let bed = accounting_bed(Some(200));
+                let fill = prompt(9_000, 42);
+                let sixteen = prompt(1_000, 16);
+                let seventeen = prompt(1_000, 17);
+                bed.decide(&request(&fill, 7, NOW), Some(2));
+                let record = {
+                    let records = bed.affinity.records.lock();
+                    Arc::clone(records.get(MODEL).expect("the model's record"))
+                };
+                record.bound_to(17);
+                assert_eq!(record.predictor.read().len(), 42);
+                bed.affinity.while_held(|| {
+                    bed.decide(&request(&sixteen, 7, NOW + 150 * MS), Some(0));
+                    assert_eq!(bed.holders(&sixteen, NOW + 350 * MS), [(0, 0, 16)]);
+                });
+                bed.decide(&request(&seventeen, 7, NOW + 100 * MS), Some(0));
+                assert_eq!(bed.holders(&sixteen, NOW + 350 * MS), [(0, 0, 16)]);
+                assert!(bed.holders(&sixteen, NOW + 351 * MS).is_empty());
+                assert_eq!(bed.holders(&seventeen, NOW + 300 * MS), [(0, 0, 17)]);
+                assert!(bed.holders(&seventeen, NOW + 301 * MS).is_empty());
+                assert_eq!(bed.affinity.left_out(), 0);
+            })
+            .join()
+            .expect("the writer");
+    });
+    thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let bed = accounting_bed(Some(200));
+                let fill = prompt(9_000, 40);
+                let one = prompt(1_000, 1);
+                let sixteen = prompt(1_000, 16);
+                let seventeen = prompt(1_000, 17);
+                bed.decide(&request(&fill, 7, NOW), Some(2));
+                bed.decide(&request(&one, 7, NOW), Some(0));
+                let record = {
+                    let records = bed.affinity.records.lock();
+                    Arc::clone(records.get(MODEL).expect("the model's record"))
+                };
+                record.bound_to(17);
+                assert_eq!(record.predictor.read().len(), 41);
+                bed.affinity.while_held(|| {
+                    bed.decide(&request(&one, 7, NOW + 20 * MS), Some(1));
+                    bed.decide(&request(&sixteen, 7, NOW + 150 * MS), Some(0));
+                });
+                bed.decide(&request(&seventeen, 7, NOW + 100 * MS), Some(0));
+                assert_eq!(bed.holders(&sixteen, NOW + 350 * MS), [(0, 0, 16)]);
+                assert!(bed.holders(&sixteen, NOW + 351 * MS).is_empty());
+                assert_eq!(bed.holders(&seventeen, NOW + 350 * MS), [(0, 0, 16)]);
+                assert!(bed.holders(&seventeen, NOW + 351 * MS).is_empty());
+                assert_eq!(bed.affinity.left_out(), 0);
+            })
+            .join()
+            .expect("the writer");
+    });
+    thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let bed = accounting_bed(Some(200));
+                let fill = prompt(9_000, 44);
+                let one = prompt(1_000, 1);
+                let seventeen = prompt(1_000, 17);
+                let eighteen = prompt(1_000, 18);
+                bed.decide(&request(&fill, 7, NOW), Some(2));
+                bed.decide(&request(&one, 7, NOW), Some(0));
+                let record = {
+                    let records = bed.affinity.records.lock();
+                    Arc::clone(records.get(MODEL).expect("the model's record"))
+                };
+                record.bound_to(19);
+                assert_eq!(record.predictor.read().len(), 45);
+                bed.affinity.while_held(|| {
+                    bed.decide(&request(&one, 7, NOW + 20 * MS), Some(1));
+                    bed.decide(&request(&seventeen, 7, NOW + 150 * MS), Some(0));
+                });
+                bed.decide(&request(&eighteen, 7, NOW + 100 * MS), Some(0));
+                assert_eq!(bed.holders(&seventeen, NOW + 350 * MS), [(0, 0, 17)]);
+                assert!(bed.holders(&seventeen, NOW + 351 * MS).is_empty());
+                assert_eq!(bed.holders(&eighteen, NOW + 300 * MS), [(0, 0, 18)]);
+                assert!(bed.holders(&eighteen, NOW + 301 * MS).is_empty());
+                assert_eq!(bed.affinity.left_out(), 0);
+            })
+            .join()
+            .expect("the writer");
+    });
+}
+
+#[test]
+fn a_merged_retry_replays_unresolved_ends_after_the_final_sweep() {
+    thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let (affinity, _, _) = hosted(false);
+                let bed = Bed::new(affinity, recorded("cache_aware"), 4);
+                let two = prompt(1_000, 2);
+                let three = prompt(1_000, 3);
+                bed.decide(&request(&two, 7, NOW), Some(0));
+                bed.decide(&request(&two, 7, NOW), Some(2));
+                let record = {
+                    let records = bed.affinity.records.lock();
+                    Arc::clone(records.get(MODEL).expect("the model's record"))
+                };
+                record.bound_to(4);
+                bed.affinity.while_held(|| {
+                    bed.decide(&request(&three, 7, NOW), Some(1));
+                    bed.decide(&request(&two, 7, NOW), Some(1));
+                });
+                bed.affinity.forget_prefixes(&[bed.ids[0]]);
+                bed.decide(&request(&three, 7, NOW), Some(1));
+                assert_eq!(bed.holders(&two, NOW), [(1, 0, 2), (2, 0, 2)]);
+                assert_eq!(bed.affinity.left_out(), 0);
+            })
+            .join()
+            .expect("the writer");
+    });
+    thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let bed = accounting_bed(Some(200));
+                let two = prompt(1_000, 2);
+                let three = prompt(1_000, 3);
+                bed.decide(&request(&two, 7, NOW), Some(0));
+                bed.decide(&request(&two, 7, NOW), Some(2));
+                let record = {
+                    let records = bed.affinity.records.lock();
+                    Arc::clone(records.get(MODEL).expect("the model's record"))
+                };
+                record.bound_to(4);
+                bed.affinity.while_held(|| {
+                    bed.decide(&request(&three, 7, NOW + 10 * MS), Some(1));
+                    bed.decide(&request(&two, 7, NOW + 100 * MS), Some(1));
+                });
+                bed.affinity.forget_prefixes(&[bed.ids[0]]);
+                bed.decide(&request(&three, 7, NOW + 150 * MS), Some(1));
+                assert_eq!(bed.holders(&two, NOW + 350 * MS), [(1, 0, 2), (2, 0, 2)]);
+                assert!(bed.holders(&two, NOW + 351 * MS).is_empty());
+                assert_eq!(bed.affinity.left_out(), 0);
+            })
+            .join()
+            .expect("the writer");
+    });
 }

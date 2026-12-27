@@ -1,6 +1,3 @@
-//! Up to `EMPTIED_CAP` partitions emptied by the feed keep their windows and cut schedules
-//! for each model's next worker.
-
 use super::*;
 
 #[test]
@@ -30,7 +27,6 @@ fn a_model_whose_last_worker_left_keeps_its_partition_for_its_next_one() {
     assert_eq!(loads(&scorer), (vec![0, 0, 0], 6_000));
 }
 
-/// The cap selects the partition emptied first. Its model starts fresh if retirement succeeds.
 #[test]
 fn the_table_keeps_the_partitions_of_so_many_models_that_list_nobody() {
     let scorer = scorer(NEVER, 1.5, 5);
@@ -71,7 +67,6 @@ fn the_table_keeps_the_partitions_of_so_many_models_that_list_nobody() {
         );
     };
     lists_again();
-    // Relisting frees the slot, so repeated cycles here never consume a second slot.
     for _ in 0..2 * EMPTIED_CAP {
         scorer.on_membership(&Membership::Removed(row[0].id));
         lists_again();
@@ -92,7 +87,6 @@ fn the_table_keeps_the_partitions_of_so_many_models_that_list_nobody() {
 #[test]
 fn a_partition_emptied_once_more_is_not_retired_by_its_first_stamp() {
     let mut pool = Pool::new();
-    // The table hands each emptying the stamp one past its last.
     let (first, second) = (1, 2);
     assert_eq!(pool.drop_emptying_stamp(), None, "it bears none yet");
     pool.stamp_emptying(first);
@@ -108,7 +102,6 @@ fn a_partition_emptied_once_more_is_not_retired_by_its_first_stamp() {
     assert!(pool.has_left());
 }
 
-/// Retirement under the cap must match the current stamp in case the partition emptied again.
 #[test]
 fn the_entry_of_a_first_emptying_retires_no_partition_emptied_once_more() {
     let scorer = scorer(NEVER, 1.5, 5);
@@ -141,14 +134,12 @@ fn the_entry_of_a_first_emptying_retires_no_partition_emptied_once_more() {
     assert!(scorer.partitions.load().get("m").is_none());
 }
 
-/// `lists` follows the worker index. Retaining an empty partition alone cannot keep it true.
 #[test]
 fn the_word_of_a_listed_worker_follows_the_index() {
     let lists = |scorer: &Bucket| scorer.lists.load(atomic::Ordering::SeqCst);
     let scorer = scorer(NEVER, 1.5, 5);
     let pool = pool(2);
     assert!(!lists(&scorer));
-    // An issue ahead of any listing books nothing and lists nobody.
     book(&scorer, &pool, 0, 9, SECOND);
     assert!(!lists(&scorer) && scorer.listed.load().is_empty());
     assert_eq!(led(&scorer, &pool, 0, SECOND), Some(0));
@@ -170,7 +161,6 @@ fn the_word_of_a_listed_worker_follows_the_index() {
     assert_eq!(loads(&scorer), (vec![0, 70], 210));
 }
 
-/// The feed leaves a new entry in place while its first decision has yet to list a worker.
 #[test]
 fn a_word_of_the_feed_leaves_an_entry_that_lists_nobody_yet() {
     let scorer = scorer(NEVER, 1.5, 5);
@@ -197,7 +187,6 @@ fn a_word_of_the_feed_leaves_an_entry_that_lists_nobody_yet() {
     assert_eq!(loads(&scorer), (vec![0, 0], 0));
 }
 
-/// With only fenced rows, a listing attempt retires a new entry but preserves a kept partition.
 #[test]
 fn a_view_of_fenced_rows_alone_leaves_no_partition_of_its_own_behind() {
     let scorer = scorer(NEVER, 1.5, 5);
@@ -216,7 +205,6 @@ fn a_view_of_fenced_rows_alone_leaves_no_partition_of_its_own_behind() {
     assert!(Arc::ptr_eq(&of(&scorer, "m"), &kept));
     assert_eq!(ranges(&scorer), [(0, 0, u32::MAX)]);
 
-    // The decision retires this new entry because the feed has no worker to remove from it.
     let scorer = self::scorer(NEVER, 1.5, 5);
     scorer.on_membership(&Membership::Removed(pool[0].id));
     scorer.on_membership(&Membership::Removed(pool[1].id));
@@ -229,7 +217,6 @@ fn a_view_of_fenced_rows_alone_leaves_no_partition_of_its_own_behind() {
     assert!(scorer.partitions.load().is_empty());
 }
 
-/// Removal requires the same partition, even when the model name matches.
 #[test]
 fn forgetting_a_partition_leaves_an_entry_made_since_under_its_model() {
     let scorer = scorer(NEVER, 1.5, 5);
@@ -243,7 +230,6 @@ fn forgetting_a_partition_leaves_an_entry_made_since_under_its_model() {
     assert!(scorer.partitions.load().is_empty());
 }
 
-/// Check the retirement mark under the partition lock before listing, and retry if marked.
 #[test]
 fn a_decider_that_took_a_partition_before_it_left_takes_the_next() {
     let scorer = Arc::new(scorer(NEVER, 1.5, 5));
@@ -256,7 +242,6 @@ fn a_decider_that_took_a_partition_before_it_left_takes_the_next() {
         let (scorer, pool) = (Arc::clone(&scorer), pool.clone());
         std::thread::spawn(move || tell.send(led(&scorer, &pool, 0, SECOND)));
     }
-    // The extra reference shows the decider has the entry but cannot yet hold its lock.
     let deadline = Instant::now() + std::time::Duration::from_secs(5);
     while Arc::strong_count(&left) == hands && Instant::now() < deadline {
         std::thread::yield_now();

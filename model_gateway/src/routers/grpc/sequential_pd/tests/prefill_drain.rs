@@ -3,8 +3,6 @@ use smg_worker::identity::basic::WorkerLoadGuard;
 use super::*;
 use crate::routers::grpc::regular::streaming::tests::eof::scripted_stream;
 
-/// The drain keeps the longer of the prompt's length the prefill reported
-/// and its media identity's prompt: either may come without the other.
 #[tokio::test]
 async fn the_drain_keeps_the_prompt_length_the_prefill_reported() {
     let prefill: Arc<dyn Worker> = Arc::new(

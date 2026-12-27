@@ -1,5 +1,3 @@
-//! Stream batches and heartbeats for `Gossip::sync_stream`.
-
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -16,10 +14,7 @@ use crate::{
     },
 };
 
-/// Include all broadcasts and only targets matching a nonempty `peer_id`. Pass `""` for
-/// broadcasts alone, even if a target is empty. Without broadcasts or matching targets,
-/// return no batches. Split oversized values and limit each batch to `DEFAULT_MAX_CHUNKS_PER_BATCH`
-/// chunks and `MAX_STREAM_CHUNK_BYTES` payload bytes.
+/// Pass `""` for broadcasts alone; targets match only a nonempty `peer_id`.
 pub fn build_peer_stream_batches(round_batch: &RoundBatch, peer_id: &str) -> Vec<StreamBatch> {
     let mut entries =
         Vec::with_capacity(round_batch.drain_entries.len() + round_batch.targeted_entries.len());
@@ -71,13 +66,8 @@ pub fn build_heartbeat(sequence: u64, self_name: &str) -> StreamMessage {
     }
 }
 
-/// Notify subscribers directly for `total_chunks == 1` and only after full reassembly for
-/// multi-chunk values. Copy each payload out of the decoded frame first. A tiny `Bytes` view
-/// could pin the entire batch in the assembler or a subscriber queue, defeating the assembler
-/// byte cap and subscriber backpressure.
-///
-/// Reuse the connection's `Arc<str>` so slow subscribers don't retain a name per batch.
-/// Unnamed sources share the empty peer name for reassembly.
+/// Copy each payload out of the decoded frame: a tiny `Bytes` view could pin the whole batch,
+/// defeating the assembler byte cap and subscriber backpressure.
 pub(crate) fn dispatch_stream_batch(
     mesh_kv: &MeshKV,
     source_peer: Option<&Arc<str>>,

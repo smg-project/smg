@@ -1,10 +1,4 @@
-//! A host reusing a `RuleCell` must keep the rule's answers stable. The cell covers
-//! whole lists, so caller-specified places bypass it. A spec-wide mark alone cannot
-//! enable reuse. The pair must qualify for a hold ahead.
-//!
-//! With round robin here, the first request caches accepted places. Later requests
-//! still check picks. Debug assertions recheck cached lists before deciding and panic
-//! on a mismatch. To simulate a change without tripping that check, the two tests
+//! Debug assertions recheck cached lists before deciding and panic on a mismatch, so the tests
 //! using `looks` preserve the original answers for the six debug calls per request.
 
 use super::{
@@ -199,7 +193,6 @@ fn a_cell_is_not_read_where_another_profiles_picker_takes_turns() {
     assert_eq!(kept(&cell), keeps("None", "None"));
 }
 
-/// A changed rule can upset the rotation. Only the third decode is both kept and accepted.
 #[test]
 fn a_rule_that_turns_under_its_cell_sends_no_pair_to_a_worker_it_refuses_now() {
     let (engine, lists, cell) = (turning(), Lists::of(3, 3), RuleCell::new());
@@ -224,7 +217,6 @@ fn a_rule_that_turns_under_its_cell_sends_no_pair_to_a_worker_it_refuses_now() {
     assert_eq!(kept(&cell), keeps("Some(None)", "Some(Some(2))"));
 }
 
-/// Rechecking picks can exclude kept workers but cannot add a newly accepted decode.
 #[test]
 fn a_rule_that_turns_from_every_kept_place_is_shed_where_no_cell_places() {
     let (engine, lists, cell) = (turning(), Lists::of(3, 3), RuleCell::new());
@@ -260,7 +252,6 @@ fn a_rule_that_turns_from_every_kept_place_is_shed_where_no_cell_places() {
     };
     assert_eq!(engine.place(&request).err(), Some(shed));
     assert_eq!(kept(&cell), keeps("Some(None)", "Some(Some(2))"));
-    // Without a cell, apply the changed rule from the first list check.
     asked.set(looks);
     let at = placed_by(engine, &lists, Some(&admits));
     assert_eq!(at[1], 0, "the decode the rule takes now");
@@ -275,7 +266,6 @@ fn a_rule_that_turns_under_its_cell_is_caught_by_a_debug_build() {
     let refused = Cell::new(0);
     let admits = |worker: &dyn Worker| worker_id(worker) != decodes[refused.get()];
     placed_kept(engine, &lists, &admits, &cell);
-    // What the decode side's picker heard, the one picker that hears.
     let leases = || -> Vec<(String, WorkerId)> {
         let pickers = heard.lock();
         pickers.iter().flat_map(|one| one.lock().clone()).collect()
@@ -300,7 +290,6 @@ fn a_rule_that_turns_under_its_cell_is_caught_by_a_debug_build() {
     assert_eq!(kept(&cell), keeps("Some(None)", "Some(Some(2))"));
 }
 
-/// Callers finding an empty entry each ask the rule without waiting for one another.
 #[test]
 fn requests_that_fill_one_cell_at_once_keep_one_answer() {
     let (engine, lists, cell) = (turning(), Lists::of(3, 3), RuleCell::new());
@@ -324,7 +313,6 @@ fn requests_that_fill_one_cell_at_once_keep_one_answer() {
     assert_eq!(kept(&cell), keeps("Some(None)", "Some(Some(2))"));
 }
 
-/// Rejecting every prefill skips the early decode check, leaving its cell entry unset.
 #[test]
 fn a_pair_that_lends_a_cell_takes_no_turn_where_its_rule_takes_no_worker_of_a_list() {
     let words = [

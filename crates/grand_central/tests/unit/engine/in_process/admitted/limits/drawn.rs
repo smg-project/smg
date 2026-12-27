@@ -1,6 +1,3 @@
-//! With `power_of_two`, adding a load limit to the request limit on the same admission
-//! requires a whole decision instead of an early two-row draw.
-
 use super::*;
 use crate::engine::decision::ShedReason;
 
@@ -9,7 +6,6 @@ fn judged(engine: &'static InProcess, members: &PublishedList) -> bool {
     own.load_limits[0].get().is_some()
 }
 
-/// A caller asking only for picks sees the same blocking stage with or without the charge.
 #[test]
 fn a_place_drawn_but_for_a_limit_keeps_its_draw() {
     let limits = json!([{ "by": "admission", "requests_per_minute": 3 }]);
@@ -94,7 +90,6 @@ fn a_plain_request_under_a_limit_alone_is_charged_and_drawn() {
     assert_eq!(limits_of(engine), seven);
 }
 
-/// Here the decision after an empty draw sheds without building a request or charging again.
 #[test]
 fn a_request_whose_draw_names_nobody_is_charged_once() {
     let limits = json!([{ "by": "admission", "requests_per_minute": 600 }]);
@@ -141,7 +136,6 @@ fn a_draw_charges_the_binding_that_names_the_limit_alone() {
     assert!(!judged(engine, &members), "no whole decision ran");
 }
 
-/// A binding requiring a whole decision here also disables the limited binding's early draw.
 #[test]
 fn a_spec_that_mixes_a_charged_draw_with_a_whole_decision_stays_whole() {
     let limits = json!([{ "by": "admission", "requests_per_minute": 600 }]);

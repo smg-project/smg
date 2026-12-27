@@ -1,5 +1,3 @@
-//! This stage accepts text or token IDs, singly or batched, for embedding and classify requests.
-
 use async_trait::async_trait;
 use axum::response::Response;
 use llm_tokenizer::traits::Tokenizer;
@@ -45,11 +43,9 @@ impl PipelineStage for EmbeddingPreparationStage {
         };
         let input = embedding_inputs(input)?;
 
-        // `resolve_tokenizer` also caches the tokenizer for possible reuse.
         let tokenizer =
             utils::resolve_tokenizer(ctx, "EmbeddingPreparationStage::execute").map_err(|e| *e)?;
 
-        // Defer the table lookup to `first_unknown_token_id`, as for completion prompts.
         let worker_registry = &ctx.components.worker_registry;
         let model_id = ctx.input.model_id.as_str();
         let embedding_rows = || reported_embedding_rows(worker_registry, model_id);
@@ -89,16 +85,10 @@ impl PipelineStage for EmbeddingPreparationStage {
     }
 }
 
-/// Unsupported input shape, such as an array of objects. Without validation this can also
-/// be an object, a mixed array or a negative ID.
 pub(crate) const INVALID_INPUT_CODE: &str = "invalid_input";
-/// Empty text, ID list, batch or batch member.
 pub(crate) const EMPTY_INPUT_CODE: &str = "empty_input";
-/// The token ID fails the model vocabulary check (see [`reject_unknown_token_id`]).
 pub(crate) const INVALID_INPUT_TOKEN_CODE: &str = "invalid_input_token";
 
-/// Reject unsupported shapes and empty inputs or batch members by name before resolving
-/// the tokenizer or contacting a worker.
 fn embedding_inputs(input: &Value) -> Result<CompletionPrompt, Response> {
     // The embeddings validator allows structured arrays for the engine's own server.
     // The tokenized gRPC format cannot represent them, so give a specific error.
@@ -135,7 +125,6 @@ fn embedding_inputs(input: &Value) -> Result<CompletionPrompt, Response> {
     }
 }
 
-/// Name the first empty member, or `input` for an empty batch.
 fn empty_member(members: impl ExactSizeIterator<Item = bool>) -> Option<String> {
     if members.len() == 0 {
         return Some("input".to_owned());
@@ -174,9 +163,6 @@ async fn encode_inputs(
         .collect())
 }
 
-/// Apply the same [`reject_unknown_token_id`] check as completions and `/generate`.
-/// Forward valid IDs unchanged without text. Pass `field` as `input` or lazy `input[b]`
-/// format arguments so only a rejection builds the name.
 fn token_input(
     tokenizer: &dyn Tokenizer,
     ids: Vec<u32>,

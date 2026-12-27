@@ -1,12 +1,3 @@
-//! Per-request body-path decision (`--max-buffered-request-bytes`).
-//!
-//! An eligible request larger than the retry-buffer cap must flow to the
-//! worker as a chunked stream, byte-for-byte; with retries disabled it must
-//! stream at any size. Under the cap with retries enabled, without a
-//! Content-Length, under a text-needing policy, or in a registry serving
-//! more than one model, the buffered typed path (which re-serializes and
-//! sends a Content-Length) must be used instead.
-
 use std::sync::Arc;
 
 use axum::{
@@ -90,8 +81,6 @@ fn base_config(max_payload_size: usize) -> RouterConfig {
         .build_unchecked()
 }
 
-/// App wired through the real `build_app` stack with the capture stub as the
-/// only worker.
 async fn streaming_app(
     policy: PolicyConfig,
     max_buffered_request_bytes: u64,
@@ -217,10 +206,6 @@ async fn large_chat_body_streams_to_worker_chunked() {
     ctx.shutdown().await;
 }
 
-/// The buffered typed path re-serializes a chat request: one with tools and
-/// `tool_choice: "none"` reaches the worker with both as sent, so an upstream
-/// that renders the prompt itself declares the tools, as the engine's own
-/// server does for such a request.
 #[tokio::test]
 async fn tool_choice_none_forwards_the_tools_to_the_worker() {
     let (app, captured, ctx) =
@@ -310,8 +295,6 @@ async fn retries_disabled_streams_a_small_body() {
     ctx.shutdown().await;
 }
 
-/// `{"model":"mock-model","messages":[{"role":"user","content":"hi"}]}` as a
-/// gzip stream (`gzip -9n`).
 const CHAT_GZIP: &[u8] = &[
     0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x03, 0xab, 0x56, 0xca, 0xcd, 0x4f, 0x49,
     0xcd, 0x51, 0xb2, 0x52, 0xca, 0xcd, 0x4f, 0xce, 0xd6, 0x85, 0x70, 0x74, 0x94, 0x72, 0x53, 0x8b,
@@ -321,12 +304,6 @@ const CHAT_GZIP: &[u8] = &[
     0x00,
 ];
 
-/// A body under `gzip` alone is one the JSON extractor decodes: on the road
-/// that streams a plain body (a declared length, retries off) it takes the
-/// buffered path and reaches the worker as the JSON it holds, with no
-/// header of the coding. A body under any other `Content-Encoding`, which
-/// the extractor refuses, streams as a plain body does: the worker is sent
-/// the bytes as they came.
 #[tokio::test]
 async fn a_gzip_body_is_buffered_and_decoded_and_any_other_coding_streams_as_it_came() {
     let mut config = base_config(64 * 1024 * 1024);
@@ -483,9 +460,6 @@ async fn default_config_buffers_small_and_streams_past_one_mib() {
     ctx.shutdown().await;
 }
 
-/// Streamed selection is content-blind, so a second model in the registry
-/// must force the buffered typed path — which reads the model and lands the
-/// request on the right worker even past the retry-buffer cap.
 #[tokio::test]
 async fn multi_model_registry_buffers_and_routes_to_the_right_model() {
     let (url_a, captured_a) = spawn_capture_worker().await;

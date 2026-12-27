@@ -1,9 +1,3 @@
-//! `--print-policy-spec` answers with the policy document of a command line
-//! and starts nothing: the document alone on stdout and a zero exit, or one
-//! sentence on stderr and a failing exit. It reads the routing part of the
-//! line, and one file where the line names it: the priority scheduler's,
-//! whose caps the document holds.
-
 use std::{
     io,
     process::{Command, Output},
@@ -11,7 +5,6 @@ use std::{
 
 use smg_grand_central::document::PolicySpec;
 
-/// The binary's whole answer to `args` and the print option.
 fn print(args: &[&str]) -> io::Result<Output> {
     Command::new(env!("CARGO_BIN_EXE_smg-test-gateway"))
         .args(args)
@@ -23,9 +16,6 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// Whether `stderr` is the binary's one sentence of error that begins with
-/// `head`: one line, ended by one line break. The words behind the head are
-/// the Grand Central crate's, and no case of the gateway holds them.
 fn is_one_sentence_headed(stderr: &str, head: &str) -> bool {
     stderr
         .strip_prefix("error: ")
@@ -42,7 +32,6 @@ fn disabling_protection_prints_the_switch_on_every_binding_without_limits() {
     let spec: PolicySpec = serde_yaml::from_slice(&answer.stdout).expect("a printed spec");
     assert!(spec.bindings.len() > 1);
     assert!(spec.admissions.is_empty());
-    assert_eq!(spec.view.max_report_age_ms, None);
     for binding in spec.bindings {
         assert!(binding.admission.is_none());
         assert!(!binding.overload.expect("the explicit switch").enabled);
@@ -65,11 +54,9 @@ fn the_print_is_the_document_alone_on_stdout_and_a_zero_exit() {
     assert_eq!(text(&answer.stderr), "");
     let mut document: PolicySpec =
         serde_yaml::from_slice(&answer.stdout).expect("stdout is a document and nothing else");
-    // The preset, beside the load limits the default overload thresholds write.
     let preset = PolicySpec::preset("cache_aware").expect("a preset");
     let limits: Vec<&str> = document.admissions.keys().map(String::as_str).collect();
     assert_eq!(limits, ["worker_load_single"]);
-    assert_eq!(document.view.max_report_age_ms, None);
     document.admissions.clear();
     for binding in &mut document.bindings {
         assert_eq!(binding.admission.as_deref(), Some("worker_load_single"));
@@ -77,9 +64,6 @@ fn the_print_is_the_document_alone_on_stdout_and_a_zero_exit() {
     }
     assert_eq!(document, preset);
 
-    // A pair mode under the sticky override has its document too: the
-    // override's rule stands on the pair's binding and on the binding of
-    // single requests behind it.
     let answer = print(&[
         "--pd-disaggregation",
         "--prefill",
@@ -100,9 +84,6 @@ fn the_print_is_the_document_alone_on_stdout_and_a_zero_exit() {
         .collect();
     assert_eq!(rules, [true, true]);
 
-    // A gateway of many routers under the override has that document too:
-    // its routers share one sticky map, so the pair's binding stands ahead
-    // of the binding of every other request, each with the rule.
     let answer = print(&["--enable-igw", "--routing-key-override"]).expect("the binary runs");
     assert_eq!(answer.status.code(), Some(0), "{}", text(&answer.stderr));
     assert_eq!(text(&answer.stderr), "");
@@ -115,8 +96,6 @@ fn the_print_is_the_document_alone_on_stdout_and_a_zero_exit() {
         .collect();
     assert_eq!(rules, [true, true]);
 
-    // Beside a prefill under `consistent_hashing` the rule on the pair's
-    // binding names the decode side, which it covers alone.
     let answer = print(&[
         "--pd-disaggregation",
         "--prefill",
@@ -132,8 +111,6 @@ fn the_print_is_the_document_alone_on_stdout_and_a_zero_exit() {
     assert_eq!(text(&answer.stderr), "");
     let document: PolicySpec =
         serde_yaml::from_slice(&answer.stdout).expect("stdout is a document and nothing else");
-    // Each of the two bindings names a rule, and the pair's alone names a
-    // side.
     assert_eq!(document.bindings.len(), 2);
     let sides: Vec<Option<Vec<String>>> = document
         .bindings
@@ -143,10 +120,6 @@ fn the_print_is_the_document_alone_on_stdout_and_a_zero_exit() {
         .collect();
     assert_eq!(sides, [Some(vec!["decode".to_string()]), None]);
 
-    // A pair whose main policy is the hash policy itself, beside a decode
-    // side the override places. No binding of the override stands behind
-    // the pair's: its rule is the document's one, and the view lists no
-    // client header of the hash side.
     let answer = print(&[
         "--pd-disaggregation",
         "--prefill",
@@ -217,8 +190,6 @@ fn the_print_reports_a_failed_stdout_write() {
 
 #[test]
 fn a_setting_no_document_says_is_one_sentence_on_stderr_and_a_failing_exit() {
-    // The document has no rank policy, so the minimum-tokens scheduler has
-    // none.
     let answer = print(&["--dp-minimum-tokens-scheduler"]).expect("the binary runs");
     assert_eq!(answer.status.code(), Some(1));
     assert_eq!(text(&answer.stdout), "");
@@ -229,8 +200,6 @@ fn a_setting_no_document_says_is_one_sentence_on_stderr_and_a_failing_exit() {
     );
 }
 
-/// The uncached credit beside a hash index prints its document, and this
-/// gateway's check takes it: no word on stderr, and a passing exit.
 #[test]
 fn the_uncached_credit_beside_a_hash_index_prints_its_document() {
     let answer = print(&[
@@ -253,8 +222,7 @@ fn the_uncached_credit_beside_a_hash_index_prints_its_document() {
 
 #[test]
 fn the_print_reads_no_secret_file() {
-    // A start refuses this line at the key file it cannot read. The print
-    // comes before the secrets and has its document.
+    // A start refuses this line at the key file it cannot read; the print comes before the secrets.
     let answer = print(&["--api-key-file", "/nonexistent/smg-api-key"]).expect("the binary runs");
     assert_eq!(answer.status.code(), Some(0), "{}", text(&answer.stderr));
     assert!(!answer.stdout.is_empty());
@@ -262,10 +230,7 @@ fn the_print_reads_no_secret_file() {
 
 #[test]
 fn the_print_reads_no_file_a_start_reads() {
-    // A start refuses each of these lines: the store has no address, and the
-    // certificate, the key and the MCP configuration are not there. The
-    // print reads none of those flags and none of those files, and has its
-    // document.
+    // A start refuses each line; the print reads none of those flags or files.
     let lines: [&[&str]; 3] = [
         &["--history-backend", "postgres"],
         &[
@@ -286,8 +251,6 @@ fn the_print_reads_no_file_a_start_reads() {
 
 #[test]
 fn the_tenant_header_as_a_routing_key_prints_with_the_gateways_refusal() {
-    // The gateway is the controller's host and denies its tenant header to
-    // the view. The document prints, with the refusal a hosted start gives.
     let answer = print(&[
         "--policy",
         "manual",

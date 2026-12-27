@@ -1,22 +1,11 @@
-//! Step-5: reasoning between `<think>` and `</think>` (opened by the prompt), each tool call
-//! between `<tool_call>` and `</tool_call>` using Qwen 3.5's tagged `<function=NAME>` /
-//! `<parameter=KEY>` syntax with each value on its own line, everything else content.
-//!
-//! What sets the table apart from [`qwen3()`](crate::formats::qwen3()) under the tagged syntax:
-//!
-//! - The template writes nothing (`""`) after `</think>` before the content or the first call, so
-//!   forced tool-call and JSON-answer structural tags do not inject `\n\n` after `</think>`.
-//! - A `<tool_call>` inside a thought the model did not close ends the thought and opens the call
-//!   (matching SGLang's `Step5Detector`), rather than keeping the call inside reasoning text.
-//!
-//! Notes on this table, and on what it leaves open: `docs/tables.md`.
+//! Step-5: Qwen 3.5's tagged calls, with nothing written after `</think>`; a `<tool_call>` inside
+//! an unclosed thought ends it and opens the call, matching SGLang's `Step5Detector`.
 
 use crate::{
     format::{CallSyntax, Emits, Format},
     tagged::{Placement, Spelling},
 };
 
-/// The Step-5 table.
 pub fn step5() -> Format {
     Format::new("step5")
         .terminal("think_open", "<think>")
@@ -93,9 +82,6 @@ mod tests {
         )
     }
 
-    /// Prompt-opened and standalone turns, whole and at every single-byte cut:
-    /// thought + content + call, a call inside an unclosed thought, a `</think>`
-    /// in content staying content, a parameterless call, and a plain answer.
     #[test]
     fn the_turn_and_unclosed_thought_call_read_as_step5_writes_them() {
         const PROMPT_OPENED: &str = "<|im_start|>assistant\n<think>\n";

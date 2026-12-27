@@ -33,7 +33,6 @@ async fn body_of(response: Response) -> Value {
 
 type Resolved = (CreateMessageRequest, Option<ThreadTurn>);
 
-/// The resolution of a request the thread store accepts.
 fn accepted(outcome: Result<Resolved, Response>) -> Resolved {
     match outcome {
         Ok(resolved) => resolved,
@@ -41,7 +40,6 @@ fn accepted(outcome: Result<Resolved, Response>) -> Resolved {
     }
 }
 
-/// The refusal of a request the thread store refuses.
 fn refusal(outcome: Result<Resolved, Response>) -> Response {
     match outcome {
         Ok(_) => panic!("accepted"),
@@ -49,8 +47,6 @@ fn refusal(outcome: Result<Resolved, Response>) -> Response {
     }
 }
 
-/// A thread of `turns` user turns under `tenant`, each answered by a
-/// text reply under the id `msg_<tag>_<turn>`; answers the last id.
 async fn thread(threads: &MessageThreads, tenant: Option<&str>, turns: usize, tag: &str) -> String {
     let mut previous: Option<String> = None;
     for index in 1..=turns {
@@ -83,7 +79,6 @@ async fn thread(threads: &MessageThreads, tenant: Option<&str>, turns: usize, ta
     previous.expect("at least one turn")
 }
 
-/// A request without `thread` is routed as it came.
 #[tokio::test]
 async fn a_plain_request_is_no_turn() {
     let threads = MessageThreads::new();
@@ -99,9 +94,6 @@ async fn a_plain_request_is_no_turn() {
     assert_eq!(request.messages.len(), 1);
 }
 
-/// A stored answer that carries an MCP exchange (the `mcp_tool_use` and
-/// `mcp_tool_result` blocks the MCP loop writes beside its text) is read
-/// back as the assistant's turn, blocks and all, so the thread continues.
 #[tokio::test]
 async fn a_stored_mcp_exchange_is_continued() {
     let threads = MessageThreads::new();
@@ -160,9 +152,6 @@ async fn a_stored_mcp_exchange_is_continued() {
     );
 }
 
-/// A continue request becomes the whole conversation: the create turn's
-/// `system` and `tools`, every turn's messages and answer, then the new
-/// messages; the answer the client gets is the router's, byte for byte.
 #[tokio::test]
 async fn a_continue_rebuilds_the_conversation() {
     let threads = MessageThreads::new();
@@ -202,8 +191,6 @@ async fn a_continue_rebuilds_the_conversation() {
     assert!(roles.iter().step_by(2).all(|role| **role == Role::User));
 }
 
-/// A continue from an id nobody issued, or whose create turn is gone, is
-/// the public API's 404 with its code in `error.details`.
 #[tokio::test]
 async fn an_unknown_id_is_not_found() {
     let threads = MessageThreads::new();
@@ -232,7 +219,6 @@ async fn an_unknown_id_is_not_found() {
     assert_eq!(body["error"]["details"]["error_code"], "thread_not_found");
 }
 
-/// A continue that changes a fixed field names it, as a 400.
 #[tokio::test]
 async fn a_changed_fixed_field_is_a_mismatch() {
     let threads = MessageThreads::new();
@@ -262,8 +248,6 @@ async fn a_changed_fixed_field_is_a_mismatch() {
     );
 }
 
-/// A turn stored under a tenant is continued by that tenant alone; one
-/// stored under none by every caller.
 #[tokio::test]
 async fn a_thread_stays_with_its_tenant() {
     let threads = MessageThreads::new();
@@ -287,9 +271,6 @@ async fn a_thread_stays_with_its_tenant() {
     }
 }
 
-/// A streamed answer with no events, an error and an answer with no id
-/// leave the turn unstored, and the answer as it was; the next continue
-/// is the 404.
 #[tokio::test]
 async fn an_unstored_turn_cannot_be_continued() {
     let threads = MessageThreads::new();
@@ -325,8 +306,6 @@ async fn an_unstored_turn_cannot_be_continued() {
     assert_eq!(refused.status(), StatusCode::NOT_FOUND);
 }
 
-/// The tool loop: an answer that calls a tool is continued by the
-/// result alone, paired against the stored call.
 #[tokio::test]
 async fn a_tool_result_continues_the_stored_call() {
     let threads = MessageThreads::new();
@@ -377,11 +356,8 @@ async fn a_tool_result_continues_the_stored_call() {
     assert_eq!(unpaired.status(), StatusCode::NOT_FOUND);
 }
 
-/// The gateway mints a thread turn's message id: a client's `rid` would
-/// become the answer's id on the regular gRPC path, so a repeated one
-/// would name a stored turn. The rid stays a trace id, echoed as the
-/// answer's `request-id`, on a stored and on a streamed turn; a turn
-/// without one gets no echo.
+/// The gateway mints a thread turn's message id because a client's `rid` would become the answer's
+/// id on the regular gRPC path, so a repeated `rid` would name a stored turn.
 #[tokio::test]
 async fn a_thread_turn_takes_a_minted_message_id() {
     let threads = MessageThreads::new();
@@ -455,11 +431,6 @@ async fn a_thread_turn_takes_a_minted_message_id() {
     assert!(answered.headers().get("request-id").is_none());
 }
 
-/// An evicted root's id written again by another create (a backend's
-/// repeated id) is another thread's root: an old child's continue onto
-/// it is refused, never spliced onto the new root's system and tools.
-/// Retention runs from the write, so the root expires while the child,
-/// written later, stays.
 #[tokio::test]
 async fn a_reused_root_id_is_refused_not_spliced() {
     let threads = MessageThreads::kept(MemoryConfig::default().max_responses, 4);
@@ -524,8 +495,6 @@ async fn a_reused_root_id_is_refused_not_spliced() {
     assert_eq!(error["error"]["details"]["error_code"], "thread_not_found");
 }
 
-/// A reissued answer is serialized again under its fresh id, so the
-/// `content-length` of the answer it replaces does not go out with it.
 #[tokio::test]
 async fn a_reissued_answer_drops_the_stale_content_length() {
     let threads = MessageThreads::new();
@@ -563,9 +532,6 @@ async fn a_reissued_answer_drops_the_stale_content_length() {
     assert_ne!(answer["id"], json!("msg_taken"));
 }
 
-/// A thread whose create turn the store let go (the count bound reached
-/// under its continues) cannot be continued: the client replays. The
-/// store itself let the turn go, not only the walk's depth.
 #[tokio::test]
 async fn an_evicted_create_turn_ends_the_thread() {
     let threads = MessageThreads::from_config(&MemoryConfig {
@@ -602,11 +568,6 @@ async fn an_evicted_create_turn_ends_the_thread() {
     assert_eq!(error["error"]["details"]["error_code"], "thread_not_found");
 }
 
-/// A second answer under an id that is already a stored turn (another
-/// caller's guess) leaves the first turn as it was and is reissued under
-/// a fresh id: the owner continues the first, the second caller
-/// continues their own under the fresh id and gets the 404 under the
-/// guessed one.
 #[tokio::test]
 async fn an_answer_under_a_stored_id_leaves_the_first_turn() {
     let threads = MessageThreads::new();
@@ -664,10 +625,6 @@ async fn an_answer_under_a_stored_id_leaves_the_first_turn() {
     );
 }
 
-/// A client that sends one `rid` on every turn: the second answer comes
-/// back under a fresh id, the turn is stored under it, and the third
-/// turn's conversation is whole. Before the reissue the second turn was
-/// unstored and the third turn silently lost it.
 #[tokio::test]
 async fn a_repeated_rid_keeps_the_thread_whole() {
     let threads = MessageThreads::new();
@@ -719,8 +676,6 @@ async fn a_repeated_rid_keeps_the_thread_whole() {
     assert_eq!(texts, ["m1", "a1", "m2", "a2", "m3"]);
 }
 
-/// A streamed answer as the router writes it: `events` as `event:` and
-/// `data:` lines, then cut into frames at the byte offsets `cuts`.
 fn sse(events: &[(&str, Value)]) -> Vec<u8> {
     let mut out = Vec::new();
     for (name, data) in events {
@@ -796,7 +751,6 @@ fn continue_from(id: &str, text: &str) -> CreateMessageRequest {
     }))
 }
 
-/// The texts of a rebuilt conversation, one per message.
 fn texts(request: &CreateMessageRequest) -> Vec<String> {
     request
         .messages
@@ -811,10 +765,6 @@ fn texts(request: &CreateMessageRequest) -> Vec<String> {
         .collect()
 }
 
-/// A streamed create is stored from its events, cut across frames as
-/// they come: the client reads the router's bytes unchanged, and the
-/// continue from the `message_start` id carries the streamed text, the
-/// stop reason and the usage of the final `message_delta`.
 #[tokio::test]
 async fn a_streamed_answer_is_stored_from_its_events() {
     let threads = MessageThreads::new();
@@ -851,8 +801,6 @@ async fn a_streamed_answer_is_stored_from_its_events() {
     assert_eq!(turns[0].input["messages"][0]["content"], "hi");
 }
 
-/// A streamed tool call's input is the JSON its deltas spell, parsed when
-/// the block closes.
 #[tokio::test]
 async fn a_streamed_tool_call_is_stored_whole() {
     let threads = MessageThreads::new();
@@ -898,9 +846,6 @@ async fn a_streamed_tool_call_is_stored_whole() {
     assert_eq!(stored["stop_reason"], "tool_use");
 }
 
-/// A streamed answer whose `message_start` id is a stored turn's is
-/// reissued in that event: the client continues under the fresh id, the
-/// first turn keeps its own.
 #[tokio::test]
 async fn a_streamed_answer_under_a_stored_id_is_reissued() {
     let threads = MessageThreads::new();
@@ -943,12 +888,6 @@ async fn a_streamed_answer_under_a_stored_id_is_reissued() {
     assert_eq!(texts(&rebuilt), ["one", "first answer", "more"]);
 }
 
-/// A stream that ends before its `message_stop`, or that carries an error
-/// event (here one a `message_stop` still follows), leaves no turn: the
-/// place is given back by the stream's end (at the error event on the
-/// failed path, at the end-of-stream arm on the cut one), while the body
-/// is still held (the drop guard is the other path), and the continue
-/// from its id is the 404.
 #[tokio::test]
 async fn a_cut_or_failed_stream_leaves_no_turn() {
     let threads = MessageThreads::new();
@@ -988,11 +927,6 @@ async fn a_cut_or_failed_stream_leaves_no_turn() {
     }
 }
 
-/// A streamed answer with a block of a kind this gateway does not read
-/// reaches the client as it came and is stored with the block as the
-/// upstream sent it, beside the text it reads. A continue from it reads
-/// the stored blocks as the request's input, which has no form for a kind
-/// no API has, so it is the 404.
 #[tokio::test]
 async fn a_streamed_block_this_gateway_does_not_read_is_stored_as_sent() {
     let threads = MessageThreads::new();
@@ -1041,9 +975,6 @@ async fn a_streamed_block_this_gateway_does_not_read_is_stored_as_sent() {
     );
 }
 
-/// A block that arrives whole in its start event counts toward the limit
-/// as deltas do: an answer whose blocks pass the bound with no delta at
-/// all is not stored, and the same answer under a wider bound is.
 #[tokio::test]
 async fn a_block_started_whole_counts_toward_the_limit() {
     let block = json!({"type": "a_block_kind_of_no_api", "detail": "x".repeat(2048)});
@@ -1077,9 +1008,6 @@ async fn a_block_started_whole_counts_toward_the_limit() {
     }
 }
 
-/// An answer with a block past the bound on blocks is not stored, as
-/// the record would lack that block: the client reads the stream as it
-/// came, and the continue from its id is the 404.
 #[tokio::test]
 async fn a_block_past_the_block_bound_leaves_no_turn() {
     let threads = MessageThreads::new();
@@ -1110,10 +1038,6 @@ async fn a_block_past_the_block_bound_leaves_no_turn() {
     assert!(!stored, "a turn that lacks a block the client read");
 }
 
-/// A stream with data this gateway cannot read (a tool call whose input
-/// deltas are no JSON document) reaches the client as it came and leaves
-/// no turn: the record is the answer the client read or nothing, so the
-/// continue from its id is the 404.
 #[tokio::test]
 async fn an_unreadable_stream_leaves_no_turn() {
     let threads = MessageThreads::new();
@@ -1160,9 +1084,6 @@ async fn an_unreadable_stream_leaves_no_turn() {
     assert_eq!(refused.status(), StatusCode::NOT_FOUND);
 }
 
-/// A stream framed with CRLF blank lines (one of the relay's three
-/// framings) reaches the client event by event as it comes, and is
-/// stored whole.
 #[tokio::test]
 async fn a_crlf_framed_stream_passes_as_it_comes_and_is_stored() {
     let threads = MessageThreads::new();
@@ -1201,9 +1122,6 @@ async fn a_crlf_framed_stream_passes_as_it_comes_and_is_stored() {
     assert_eq!(texts(&rebuilt), ["hi", "carriage", "again"]);
 }
 
-/// A body dropped before its `message_stop` (the client went away) gives
-/// its place back: no record stays under the dropped id and the thread
-/// cannot be continued from it.
 #[tokio::test]
 async fn a_dropped_stream_leaves_no_turn() {
     let threads = MessageThreads::new();
@@ -1242,10 +1160,6 @@ async fn a_dropped_stream_leaves_no_turn() {
     assert_eq!(refused.status(), StatusCode::NOT_FOUND);
 }
 
-/// A streamed turn whose place the store's count bound dropped before
-/// its `message_stop`, and whose id another turn took meanwhile, leaves
-/// that turn alone: the streamed answer is not written over it, and the
-/// continue from the id is the other turn's.
 #[tokio::test]
 async fn an_evicted_place_is_left_to_the_turn_that_took_its_id() {
     let threads = MessageThreads::bounded(1);
@@ -1295,9 +1209,6 @@ async fn an_evicted_place_is_left_to_the_turn_that_took_its_id() {
     assert_eq!(texts(&rebuilt), ["taker", "took the id", "again"]);
 }
 
-/// A stream cut after the store's count bound dropped its place, and
-/// after another turn took the id, removes nothing: the other turn stays
-/// and the continue from the id is its own.
 #[tokio::test]
 async fn a_cut_stream_leaves_an_evicted_place_to_the_turn_that_took_its_id() {
     let threads = MessageThreads::bounded(1);
@@ -1343,9 +1254,6 @@ async fn a_cut_stream_leaves_an_evicted_place_to_the_turn_that_took_its_id() {
     assert_eq!(texts(&rebuilt), ["taker", "took the id", "again"]);
 }
 
-/// An answer with more content than the limit is not stored: the place
-/// is given back as the deltas pass the bound, the client reads the
-/// stream as it came, and the continue from its id is the 404.
 #[tokio::test]
 async fn an_answer_over_the_limit_leaves_no_turn() {
     let threads = MessageThreads::new().limited(16);
@@ -1367,14 +1275,9 @@ async fn an_answer_over_the_limit_leaves_no_turn() {
 }
 
 thread_local! {
-    /// The scan positions `event_end` visited on this thread, read by the
-    /// test that feeds one event in many frames.
     pub(super) static SCAN_POSITIONS: Cell<usize> = const { Cell::new(0) };
 }
 
-/// An event that arrives in many frames is scanned once: the scan of
-/// each buffer resumes where it stopped, three bytes back, instead of
-/// starting from the first byte at every frame.
 #[tokio::test]
 async fn an_event_in_many_frames_is_scanned_once() {
     let threads = MessageThreads::new();
@@ -1406,16 +1309,9 @@ async fn an_event_in_many_frames_is_scanned_once() {
 }
 
 thread_local! {
-    /// The bytes `fold` moved on this thread to drop the events it read,
-    /// read by the test that feeds many events in one frame.
     pub(super) static MOVED_BYTES: Cell<usize> = const { Cell::new(0) };
 }
 
-/// A frame of many events is moved once: the record reads the events of a
-/// frame in place and drops them together, instead of moving all that
-/// follows an event once per event. No byte is moved twice, in one frame
-/// and in frames that end inside an event alike, and the stored answer
-/// holds every delta once.
 #[tokio::test]
 async fn a_frame_of_many_events_is_moved_once() {
     let mut events = text_events("msg_moved", "x");
@@ -1455,10 +1351,6 @@ async fn a_frame_of_many_events_is_moved_once() {
     }
 }
 
-/// A frame boundary inside an event's delimiter still ends the event, at
-/// every split of the two-byte and of the four-byte delimiter: the
-/// resumed scan starts a delimiter's overlap back, before the first
-/// `message_start` and within the answer alike.
 #[tokio::test]
 async fn a_delimiter_split_by_a_frame_boundary_still_ends_the_event() {
     let events = text_events("msg_split", "hello");
@@ -1496,10 +1388,6 @@ async fn a_delimiter_split_by_a_frame_boundary_still_ends_the_event() {
     }
 }
 
-/// A body with no event end within the limit is not a stream this
-/// gateway reads. Before `message_start`, the bytes pass to the client
-/// once they are over it, not at the body's end. After it, the place is
-/// given back and the bytes keep passing; the continue is the 404.
 #[tokio::test]
 async fn a_body_without_an_event_end_passes_once_over_the_limit() {
     let threads = MessageThreads::new();
@@ -1565,9 +1453,6 @@ async fn a_body_without_an_event_end_passes_once_over_the_limit() {
     assert_eq!(refused.status(), StatusCode::NOT_FOUND);
 }
 
-/// A turn older than the operator's retention is gone when the store
-/// next evicts: the thread ends with the public 404 and the client
-/// replays.
 #[tokio::test]
 async fn a_turn_past_the_retention_ends_the_thread() {
     let threads = MessageThreads::from_config(&MemoryConfig {
@@ -1589,8 +1474,7 @@ async fn a_turn_past_the_retention_ends_the_thread() {
     assert_eq!(refused.status(), StatusCode::NOT_FOUND);
 }
 
-/// A thread longer than the history store's default chain depth of 100
-/// is read back whole: the walk goes as deep as the store keeps turns.
+/// 120 turns: past the store's default chain depth of 100.
 #[tokio::test]
 async fn a_long_thread_is_read_back_whole() {
     let threads = MessageThreads::new();
@@ -1609,10 +1493,6 @@ async fn a_long_thread_is_read_back_whole() {
     assert_eq!(rebuilt.messages.len(), 241);
 }
 
-/// The echoed `request-id` keeps the request-id layer's rules: a `rid`
-/// over 128 characters or with a space in it is not echoed (a client
-/// cannot size the header), and a `request-id` the route set stays (a
-/// relayed upstream id is the one its support asks for).
 #[tokio::test]
 async fn the_echoed_request_id_keeps_the_layers_rules() {
     let threads = MessageThreads::new();
@@ -1668,8 +1548,6 @@ fn create_turn() -> CreateMessageRequest {
     }))
 }
 
-/// A 200 answer that is not JSON goes to the client as it came; the turn
-/// is left unstored and the log says why.
 #[tokio::test]
 #[traced_test]
 async fn a_non_json_answer_is_left_unstored_with_a_warning() {
@@ -1689,8 +1567,6 @@ async fn a_non_json_answer_is_left_unstored_with_a_warning() {
     assert!(logs_contain("the answer is not JSON"));
 }
 
-/// A JSON answer without an id goes to the client as it came; the turn
-/// is left unstored and the log says why.
 #[tokio::test]
 #[traced_test]
 async fn an_answer_without_an_id_is_left_unstored_with_a_warning() {

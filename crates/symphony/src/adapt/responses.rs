@@ -1,31 +1,5 @@
-//! Responses: parser events as the output items of one response.
-//!
-//! [`output`] folds a whole event sequence into the response's `output` list and its status. It is
-//! pure like [`chat::message`](super::chat::message): call ids ride on the events, the status is
-//! decided from the `Finish` event alone, and nothing is remembered between calls. The driver wraps
-//! the items in the response envelope (id, model, timestamps, usage, the request's echoed fields)
-//! and sets `logprobs` where it has them, since the events carry none.
-//!
-//! [`Stream`] is the streaming half: it opens, continues and completes output items as the events
-//! arrive and produces the API's stream events, typed here as [`StreamEvent`] because the gateway
-//! builds them as untyped JSON and `openai-protocol` has no type for them. Their items and parts
-//! are the same `ResponseOutputItem` and `ResponseContentPart` the final response carries, so the
-//! stream and the fold share one shape; they serialise as the API's `type`-tagged objects without
-//! `sequence_number`, which the driver adds as it numbers every event of the response, its own
-//! `response.created`, `response.in_progress` and the terminal event included. A `reasoning` item
-//! opens at the first reasoning text and completes when the region ends; the `message` opens at the
-//! first content with substance and stays open to the end, so content after a call continues it; a
-//! `function_call` item opens at `ToolCallStart`, takes its fragments as
-//! `function_call_arguments.delta` and completes at `ToolCallEnd`, so a client can act on a call
-//! while the model goes on. `Finish` completes what is open and hands back the response's
-//! [`Output`], items in the order they opened, for the driver's terminal event. When the reasoning
-//! comes first, in one region, and the first content with substance comes before the first call,
-//! those items are the fold's, statuses included. Otherwise the stream keeps the order the items
-//! opened in, where the fold gathers each kind into one item in OpenAI's order: a call before any
-//! content comes first, reasoning after content follows the message, and a second reasoning region
-//! is a second item.
-//!
-//! Notes on what this module decides, and on what it leaves open: `docs/adapters.md`.
+//! Responses: parser events as the output items of one response; the driver wraps them in the
+//! envelope and sets `logprobs`, since the events carry none.
 
 use std::{collections::BTreeSet, mem};
 
@@ -44,9 +18,7 @@ pub struct Output {
     /// The output items: from [`output`], in OpenAI's order (reasoning, message, then the calls as
     /// they started); from [`Stream`], in the order the items opened.
     pub items: Vec<ResponseOutputItem>,
-    /// The response status decided from the `Finish` event.
     pub status: ResponseStatus,
-    /// Why the response is incomplete, when it is.
     pub incomplete_details: Option<IncompleteDetails>,
 }
 
@@ -91,113 +63,68 @@ pub fn output<'a, 'd: 'a>(
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type")]
 pub enum StreamEvent {
-    /// An item opened at `output_index`, in the state it is in at that point.
     #[serde(rename = "response.output_item.added")]
     OutputItemAdded {
-        /// The item's position in the response's output.
         output_index: u32,
-        /// The item as added: a reasoning item with no content, a message with no parts, a call
-        /// with no arguments.
         item: ResponseOutputItem,
     },
-    /// The item at `output_index` is complete.
     #[serde(rename = "response.output_item.done")]
     OutputItemDone {
-        /// The item's position in the response's output.
         output_index: u32,
-        /// The whole item.
         item: ResponseOutputItem,
     },
-    /// A content part opened inside a reasoning item or a message.
     #[serde(rename = "response.content_part.added")]
     ContentPartAdded {
-        /// The item's position in the response's output.
         output_index: u32,
-        /// The item's id.
         item_id: String,
-        /// The part's position in the item's content.
         content_index: u32,
-        /// The part as added, with no text yet.
         part: Part,
     },
-    /// A content part is complete.
     #[serde(rename = "response.content_part.done")]
     ContentPartDone {
-        /// The item's position in the response's output.
         output_index: u32,
-        /// The item's id.
         item_id: String,
-        /// The part's position in the item's content.
         content_index: u32,
-        /// The whole part.
         part: Part,
     },
-    /// More text for the message's text part.
     #[serde(rename = "response.output_text.delta")]
     OutputTextDelta {
-        /// The item's position in the response's output.
         output_index: u32,
-        /// The item's id.
         item_id: String,
-        /// The part's position in the item's content.
         content_index: u32,
-        /// The new text.
         delta: String,
     },
-    /// The message's text part is complete.
     #[serde(rename = "response.output_text.done")]
     OutputTextDone {
-        /// The item's position in the response's output.
         output_index: u32,
-        /// The item's id.
         item_id: String,
-        /// The part's position in the item's content.
         content_index: u32,
-        /// The whole text.
         text: String,
     },
-    /// More text for the reasoning item's text part.
     #[serde(rename = "response.reasoning_text.delta")]
     ReasoningTextDelta {
-        /// The item's position in the response's output.
         output_index: u32,
-        /// The item's id.
         item_id: String,
-        /// The part's position in the item's content.
         content_index: u32,
-        /// The new text.
         delta: String,
     },
-    /// The reasoning item's text part is complete.
     #[serde(rename = "response.reasoning_text.done")]
     ReasoningTextDone {
-        /// The item's position in the response's output.
         output_index: u32,
-        /// The item's id.
         item_id: String,
-        /// The part's position in the item's content.
         content_index: u32,
-        /// The whole text.
         text: String,
     },
-    /// More of a call's arguments, the model's own bytes.
     #[serde(rename = "response.function_call_arguments.delta")]
     FunctionCallArgumentsDelta {
-        /// The item's position in the response's output.
         output_index: u32,
-        /// The item's id.
         item_id: String,
-        /// The new argument bytes.
         delta: String,
     },
-    /// A call's arguments are complete.
     #[serde(rename = "response.function_call_arguments.done")]
     FunctionCallArgumentsDone {
-        /// The item's position in the response's output.
         output_index: u32,
-        /// The item's id.
         item_id: String,
-        /// The whole arguments.
         arguments: String,
     },
 }
@@ -206,49 +133,31 @@ pub enum StreamEvent {
 #[derive(Clone, Debug, Serialize)]
 #[serde(untagged)]
 pub enum Part {
-    /// A message's `output_text` part.
     Text(ResponseContentPart),
-    /// A reasoning item's `reasoning_text` part.
     Reasoning(ResponseReasoningContent),
 }
 
-/// The streaming half: parser events as Responses stream events, items opened and completed as the
-/// events arrive.
-///
-/// One per response, like the parser that feeds it. Feed every event in order. `Finish` completes
-/// what is open and returns the response's [`Output`] for the driver's terminal event, the fold's
-/// when the items opened in OpenAI's order (the module doc says when); [`Stream::close`] does the
-/// same for a stream that ends without `Finish`.
+/// One per response; feed every event in order. [`Stream::close`] completes the open items for a
+/// stream that ends without `Finish`.
 #[derive(Clone, Debug)]
 pub struct Stream {
-    /// The response id the item ids are built from.
     response_id: String,
-    /// Every item opened so far, in output order.
     records: Vec<Record>,
-    /// The open reasoning item, as a position in `records`.
     reasoning: Option<usize>,
     /// The message item, as a position in `records`; open from its first content to the end.
     message: Option<usize>,
-    /// Whitespace-only content that arrived before any content with substance.
     held: String,
-    /// How many reasoning items have opened, for their ids.
     reasoning_items: u32,
-    /// The open call that started while no other call was open: its index and its position in
-    /// `records`.
     alone: Option<(u32, usize)>,
-    /// The open calls that started beside an open one: the index of each and its position in
-    /// `records`.
     beside: BTreeSet<(u32, usize)>,
 }
 
-/// One item of the stream and what its events said.
 #[derive(Clone, Debug)]
 enum Record {
     Reasoning {
         index: u32,
         id: String,
         text: String,
-        /// Whether the region is still open.
         open: bool,
     },
     Message {
@@ -277,8 +186,7 @@ impl Stream {
         }
     }
 
-    /// Appends the stream events `event` produces to `out`, in order. Returns the response's
-    /// [`Output`] when `event` is `Finish`, after completing every open item.
+    /// Appends the stream events `event` produces to `out`, in order.
     pub fn feed(&mut self, event: &Event<'_>, out: &mut Vec<StreamEvent>) -> Option<Output> {
         match event {
             Event::Content(text) | Event::Malformed { text, .. } => self.content(&text.text, out),
@@ -301,12 +209,10 @@ impl Stream {
         self.end(None, out)
     }
 
-    /// The next item's index.
     fn next_index(&self) -> u32 {
         u32::try_from(self.records.len()).unwrap_or(u32::MAX)
     }
 
-    /// Reasoning text into the open reasoning item, opened first when none is.
     fn reasoning(&mut self, text: &str, out: &mut Vec<StreamEvent>) {
         if text.is_empty() {
             return;
@@ -332,7 +238,6 @@ impl Stream {
         }
     }
 
-    /// Opens a reasoning item and its text part at the next index, and returns its position.
     fn open_reasoning(&mut self, out: &mut Vec<StreamEvent>) -> usize {
         let index = self.next_index();
         let id = if self.reasoning_items == 0 {
@@ -369,8 +274,6 @@ impl Stream {
         position
     }
 
-    /// Completes the open reasoning item, if any, with `status`: `completed` when its region ended,
-    /// the response's item status when the response ended first.
     fn close_reasoning(&mut self, status: &str, out: &mut Vec<StreamEvent>) {
         let Some(position) = self.reasoning.take() else {
             return;
@@ -404,8 +307,6 @@ impl Stream {
         }
     }
 
-    /// Content into the message item, opened at the first content with substance; whitespace
-    /// before that is held and leads it. Content with substance ends an open reasoning region.
     fn content(&mut self, text: &str, out: &mut Vec<StreamEvent>) {
         if text.is_empty() {
             return;
@@ -439,7 +340,6 @@ impl Stream {
         }
     }
 
-    /// Opens the message and its text part at the next index, and returns its position.
     fn open_message(&mut self, out: &mut Vec<StreamEvent>) -> usize {
         let index = self.next_index();
         let id = format!("msg_{}", self.response_id);
@@ -469,7 +369,6 @@ impl Stream {
         position
     }
 
-    /// Opens a call's item.
     fn start_call(&mut self, call: u32, id: &str, name: &str, out: &mut Vec<StreamEvent>) {
         self.close_reasoning("completed", out);
         let index = self.next_index();
@@ -493,8 +392,7 @@ impl Stream {
         self.records.push(Record::Call { index, call });
     }
 
-    /// The position of the first open item of call `call`, if it has one. The call that started
-    /// alone opened ahead of every call that started beside it.
+    /// The call that started alone opened ahead of every call that started beside it.
     fn open_call(&self, call: u32) -> Option<usize> {
         if let Some((index, position)) = self.alone {
             #[cfg(test)]
@@ -509,7 +407,6 @@ impl Stream {
             .map(|&(_, position)| position)
     }
 
-    /// A fragment into its call's open item; content when the call has no open item.
     fn arguments(&mut self, call: u32, json: &str, out: &mut Vec<StreamEvent>) {
         if json.is_empty() {
             return;
@@ -528,14 +425,12 @@ impl Stream {
         }
     }
 
-    /// Completes a call's item, if it is open.
     fn end_call(&mut self, call: u32, out: &mut Vec<StreamEvent>) {
         if let Some(position) = self.open_call(call) {
             self.complete_call(position, "completed", out);
         }
     }
 
-    /// Completes the call item at `position` with `status`: arguments done, then the item.
     fn complete_call(&mut self, position: usize, status: &str, out: &mut Vec<StreamEvent>) {
         if let Record::Call { index, call } = &mut self.records[position] {
             call.ended = true;
@@ -556,7 +451,6 @@ impl Stream {
         }
     }
 
-    /// Completes the message, if it opened, with `status`: text done, part done, then the item.
     fn complete_message(&mut self, status: &str, out: &mut Vec<StreamEvent>) {
         let Some(position) = self.message.take() else {
             return;
@@ -581,9 +475,6 @@ impl Stream {
         }
     }
 
-    /// Completes every open item under the engine's reason and returns the response's output,
-    /// each item with the status it reached: what the end closes is `in_progress` when the response
-    /// did not finish or the engine failed, what ended on its own keeps its status.
     fn end(&mut self, finish: Option<&FinishReason>, out: &mut Vec<StreamEvent>) -> Output {
         let (status, incomplete_details) = response_status(finish);
         let open_status = item_status(&status, false);
@@ -619,9 +510,6 @@ impl Stream {
     }
 }
 
-/// The status of an item under the response's status: while the response has not finished, and
-/// when the engine failed, `in_progress` unless the item's own events ended it; `completed`
-/// otherwise.
 fn item_status(status: &ResponseStatus, ended: bool) -> &'static str {
     if !ended && matches!(status, ResponseStatus::InProgress | ResponseStatus::Failed) {
         "in_progress"
@@ -630,7 +518,6 @@ fn item_status(status: &ResponseStatus, ended: bool) -> &'static str {
     }
 }
 
-/// A reasoning item with `text` as its one `reasoning_text` part and no summary.
 fn reasoning_item(id: String, text: String, status: &str) -> ResponseOutputItem {
     ResponseOutputItem::new_reasoning(
         id,
@@ -640,7 +527,6 @@ fn reasoning_item(id: String, text: String, status: &str) -> ResponseOutputItem 
     )
 }
 
-/// The assistant message with `text` as its one `output_text` part.
 fn message_item(id: String, text: String, status: &str) -> ResponseOutputItem {
     ResponseOutputItem::Message {
         id,
@@ -651,7 +537,6 @@ fn message_item(id: String, text: String, status: &str) -> ResponseOutputItem {
     }
 }
 
-/// An `output_text` part with no annotations; `logprobs` are the driver's.
 fn text_part(text: String) -> ResponseContentPart {
     ResponseContentPart::OutputText {
         text,
@@ -660,8 +545,6 @@ fn text_part(text: String) -> ResponseContentPart {
     }
 }
 
-/// A call's `function_call` item: `id` and `call_id` from the event, `output` absent, and
-/// `incomplete` in place of `completed` when the arguments never became a whole JSON value.
 fn call_item(call: Call, status: &str) -> ResponseOutputItem {
     let status = if status == "completed" && !whole_arguments(&call.arguments) {
         "incomplete"
@@ -679,7 +562,6 @@ fn call_item(call: Call, status: &str) -> ResponseOutputItem {
     }
 }
 
-/// The response status for the engine's reason, and why it is incomplete when it is.
 fn response_status(finish: Option<&FinishReason>) -> (ResponseStatus, Option<IncompleteDetails>) {
     match finish {
         None => (ResponseStatus::InProgress, None),
@@ -698,10 +580,8 @@ fn response_status(finish: Option<&FinishReason>) -> (ResponseStatus, Option<Inc
     }
 }
 
-/// Whether the joined argument fragments are a whole JSON value. No fragment at all is none:
-/// every syntax writes `{}` for a call the model closed without arguments, so a call that ended
-/// with no fragment is one the parser did not read whole (cut right after its name, or a tagged
-/// call whose every pair the syntax refused, which gets no close).
+/// No fragment at all is not whole: every syntax writes `{}` for a call closed without arguments,
+/// so a call with no fragment is one the parser did not read whole.
 fn whole_arguments(arguments: &str) -> bool {
     serde_json::from_str::<IgnoredAny>(arguments).is_ok()
 }
@@ -928,9 +808,6 @@ mod tests {
             "the status describes the call, whatever stopped the output"
         );
 
-        // No fragment at all: every syntax writes `{}` for a call the model closed without
-        // arguments, so a call that ended with none is one the parser did not read whole (a cut
-        // right after its name, a tagged call whose every pair the syntax refused).
         let without_a_fragment = [call(0, "get_time"), end(0), finish(FinishReason::Stop, 1)];
         assert_eq!(
             statuses(&output("r", &without_a_fragment).items),
@@ -1012,7 +889,6 @@ mod tests {
         assert_eq!(out.status, ResponseStatus::Completed);
     }
 
-    /// Every event through one machine; the output returned by `Finish`, if any.
     fn stream(response_id: &str, events: &[Event]) -> (Vec<StreamEvent>, Option<Output>) {
         let mut machine = Stream::new(response_id);
         let mut out = Vec::new();
@@ -1468,8 +1344,6 @@ mod tests {
         let row = |id: &str, name: &str, arguments: &str| {
             (id.to_string(), name.to_string(), arguments.to_string())
         };
-        // Calls out of the place their index names keep their readings: the whole answer gives a
-        // fragment and an end to the first call of the index, the stream to the first open one.
         let from_one = [
             call(1, "get_weather"),
             call(2, "get_time"),
@@ -1511,8 +1385,6 @@ mod tests {
                 row("call_0", "get_time", r#""Paris"}"#),
             ]
         );
-        // The first call of an index may stand apart and ahead of the call at the place the index
-        // names: the whole answer gives a fragment and an end to it.
         let ahead = [
             call(1, "get_weather"),
             call(1, "get_time"),
@@ -1527,8 +1399,6 @@ mod tests {
                 row("call_1", "get_time", ""),
             ]
         );
-        // One index started three times, at no place it names: the whole answer keeps the first
-        // of them, the stream the first that is still open.
         let thrice = [
             call(7, "get_weather"),
             call(7, "get_time"),
@@ -1578,8 +1448,6 @@ mod tests {
 
     #[test]
     fn a_call_that_starts_behind_an_open_call_of_its_index_takes_none_of_its_fragments() {
-        // The lone call ends while a call beside it stays open: a call of that index that starts
-        // then opened behind it, and the stream gives their fragment to the first open one.
         let events = [
             call(0, "get_weather"),
             call(1, "get_time"),

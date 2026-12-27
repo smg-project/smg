@@ -1,26 +1,10 @@
 use serde_json::Value;
 
 use crate::{
+    context::ExtraColumns,
     core::ConversationMetadata,
-    hooks::ExtraColumns,
     schema::{SchemaConfig, TableConfig},
 };
-
-/// Pool errors wrap driver errors that may show only `db error`. Include the server message
-/// from the source chain, skipping causes whose text already ends the message.
-pub(crate) fn describe_error(error: &dyn std::error::Error) -> String {
-    let mut text = error.to_string();
-    let mut source = error.source();
-    while let Some(cause) = source {
-        let cause_text = cause.to_string();
-        if !text.ends_with(&cause_text) {
-            text.push_str(": ");
-            text.push_str(&cause_text);
-        }
-        source = cause.source();
-    }
-    text
-}
 
 /// Oracle and Postgres read by name, so SELECT order is conventional. Only these core
 /// columns may be skipped, and extra columns must not shadow them.
@@ -36,8 +20,6 @@ pub(super) const RESPONSE_COLUMNS: &[&str] = &[
     "tenant",
 ];
 
-/// Build the response SELECT prefix at construction to avoid formatting it per query.
-/// Exclude skipped columns and write-only extras.
 pub(super) fn build_response_select_base(schema: &SchemaConfig) -> String {
     let s = &schema.responses;
     let table = s.qualified_table(schema.owner.as_deref());
@@ -61,14 +43,12 @@ pub(super) fn extra_column_defs(tc: &TableConfig) -> Vec<String> {
         .collect()
 }
 
-/// Get extra column names sorted alphabetically for deterministic SQL generation.
 pub(super) fn sorted_extra_column_names(tc: &TableConfig) -> Vec<&str> {
     let mut names: Vec<&str> = tc.extra_columns.keys().map(String::as_str).collect();
     names.sort_unstable();
     names
 }
 
-/// Bind hook values and defaults as text, leaving strings unquoted.
 pub(super) fn value_to_sql_string(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
@@ -76,8 +56,6 @@ pub(super) fn value_to_sql_string(v: &Value) -> String {
     }
 }
 
-/// For each configured extra in name order, take the first non-null value from the hook
-/// or schema default, or `None` if neither supplies one.
 pub(super) fn resolve_extra_column_values<'a>(
     tc: &'a TableConfig,
     hook_extra: &ExtraColumns,

@@ -1,6 +1,3 @@
-//! The scheduler's phases over a three-step definition: `a`, `b` after
-//! `a`, and `c` after either of them.
-
 use serde::{Deserialize, Serialize};
 
 use super::*;
@@ -28,7 +25,6 @@ fn step(id: &str) -> StepDefinition<Data> {
     StepDefinition::new(id, id, Arc::new(Noop))
 }
 
-/// `a`; `b` after `a`; `c` after `a` or `b`; `c` delayed when `delay_c`.
 fn three_steps(delay_c: Option<Duration>) -> WorkflowDefinition<Data> {
     let mut c = step("c").depends_on_any(&["a", "b"]);
     if let Some(delay) = delay_c {
@@ -122,13 +118,11 @@ fn scheduling_launches_an_any_step_once_and_defers_a_delayed_step_to_its_wait() 
     };
     type Engine = WorkflowEngine<Data, InMemoryStore<Data>>;
 
-    // c satisfied twice (by a and by b) launches once.
     let definition = three_steps(None);
     let mut tracker = StepTracker::default();
     let (ready, waiting) = Engine::schedule_ready(&mut tracker, &definition, &scan(vec![1, 2, 2]));
     assert_eq!((ready, waiting), (vec![1, 2], 0));
 
-    // A delayed c goes to wait instead, and a wait that is over launches.
     let definition = three_steps(Some(Duration::from_secs(60)));
     let mut tracker = StepTracker::default();
     let (ready, waiting) = Engine::schedule_ready(&mut tracker, &definition, &scan(vec![1, 2]));
@@ -177,7 +171,6 @@ async fn a_deadlock_with_no_failed_step_keeps_the_last_attempts_step() {
         .await
         .expect("the state is saved");
 
-    // No step failed, so the blocked verdict is a deadlock.
     let tracker = Arc::new(RwLock::new(StepTracker::default()));
     engine
         .fail_blocked(id, &tracker)

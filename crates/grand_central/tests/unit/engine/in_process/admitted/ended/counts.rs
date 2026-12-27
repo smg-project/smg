@@ -1,17 +1,3 @@
-//! Load limits read worker lists at placement. After a spec push, placing and
-//! dropping an unsent pair lets the new limits read both lists.
-//!
-//! With load limits in both specs, counts of whole sends without a time limit can
-//! survive a change in report delay. Reused rows follow the new delay, and ended
-//! sends stay excluded. Match counts by the settings in use, even after a delay change.
-//! To identify a limit's previous count, match admission name and role, then look
-//! for the rows its handle reads. Profile names need not match.
-//!
-//! Within one spec, different delays need separate rows. A shorter delay can discard
-//! sends a longer one still needs. When the paired limits here split a shared count,
-//! one keeps it. The other copies its sends, including which ones ended, and receives
-//! later updates from the old engine.
-
 use super::*;
 use crate::document::spec::ProfileNames;
 
@@ -85,8 +71,6 @@ fn a_second_push_under_another_report_delay_reads_each_earlier_documents_sends()
     );
 }
 
-/// The remainder metric needs matching settings. Here the new delay has no match.
-/// Without a time limit the copy treats old sends as ended, protecting later credit.
 #[test]
 fn the_count_of_the_tokens_left_goes_on_under_its_own_settings_alone() {
     let left = |number, delay_ms| admitting(under(None, delay_ms), number, tokens_left());
@@ -164,7 +148,6 @@ fn a_send_decided_two_pushes_back_counts_and_ends_on_the_one_count() {
     assert_eq!(load_limits_of(engine), [(0.0, 200.0, 2)]);
 }
 
-/// Rejoining does not restore the discarded row or its in-flight send.
 #[test]
 fn a_worker_that_leaves_behind_such_a_push_takes_its_earlier_sends_with_it() {
     let engine = hosted(&counting(1, None, None));
@@ -194,7 +177,6 @@ fn a_worker_that_leaves_behind_such_a_push_takes_its_earlier_sends_with_it() {
     assert_eq!(load_limits_of(engine), [(0.0, 100.0, 1)]);
 }
 
-/// No binding names `stood`. It keeps the preset's settings.
 fn beside_stood(mut document: PolicySpec) -> PolicySpec {
     let stood = stock("least_load").profiles.get("least_load").cloned();
     let stood = stood.expect("the preset's profile");
@@ -202,7 +184,6 @@ fn beside_stood(mut document: PolicySpec) -> PolicySpec {
     document
 }
 
-/// No limit needs the old delay, so the load limit keeps the rows and `stood` gets a copy.
 #[test]
 fn a_load_limits_count_goes_on_where_another_profile_keeps_the_settings_before() {
     let engine = hosted(&counting(1, None, None));
@@ -226,7 +207,6 @@ fn a_load_limits_count_goes_on_where_another_profile_keeps_the_settings_before()
     );
 }
 
-/// Even unchanged stages must be rebuilt because they hold the count moving to the new delay.
 #[test]
 fn a_profile_that_keeps_the_settings_of_a_load_limits_count_is_built_anew_over_a_copy() {
     let engine = hosted(&beside_stood(counting(1, None, None)));
@@ -270,7 +250,6 @@ fn a_profile_that_keeps_the_settings_of_a_load_limits_count_is_built_anew_over_a
     let own = own.expect("the other profile's count, its own");
     let held = own.read(&RequestFacts::default(), &row).requests;
     assert_eq!(held, 1, "the copy holds the earlier send whole");
-    // The copy needs separate rows because each count receives the later send once.
     let later = sent(engine, &members, 0);
     swept(engine);
     assert_eq!(load_limits_of(engine), [(2.0, 200.0, 2)], "each send once");
@@ -284,7 +263,6 @@ fn a_profile_that_keeps_the_settings_of_a_load_limits_count_is_built_anew_over_a
     );
 }
 
-/// Before the push, only `stood` shares the limit's whole-send count. See [`crediting`].
 #[test]
 fn a_load_limits_count_goes_on_where_its_own_profile_credits_a_remainder() {
     let engine = hosted(&beside_stood(crediting(1, None)));
@@ -308,7 +286,6 @@ fn a_load_limits_count_goes_on_where_its_own_profile_credits_a_remainder() {
     );
 }
 
-/// The old profile keeps its settings even though the role moves to a new profile and delay.
 #[test]
 fn a_load_limits_count_goes_on_where_its_pool_is_bound_to_another_profile() {
     let engine = hosted(&counting(1, None, None));
@@ -338,7 +315,6 @@ fn a_load_limits_count_goes_on_where_its_pool_is_bound_to_another_profile() {
     );
 }
 
-/// After the first push the limit's handle follows the original count through its rows.
 #[test]
 fn a_load_limits_count_that_follows_one_goes_on_beside_a_profile_that_keeps_its_delay() {
     let engine = hosted(&counting(1, None, None));
@@ -371,7 +347,6 @@ fn a_load_limits_count_that_follows_one_goes_on_beside_a_profile_that_keeps_its_
     );
 }
 
-/// Decode keeps the shared count because its delay stays the same. Prefill gets the copy.
 #[test]
 fn of_two_load_limits_on_one_count_the_load_limit_whose_delay_changes_reads_its_sends_on() {
     let load_limits = json!({
@@ -432,8 +407,6 @@ fn of_two_load_limits_on_one_count_the_load_limit_whose_delay_changes_reads_its_
     );
 }
 
-/// When both delays change, the first of the two limits' counts keeps the rows.
-/// The other gets a copy even though `stood` still uses the original delay.
 #[test]
 fn of_two_load_limits_counts_that_read_one_standing_count_each_reads_its_sends_on() {
     let load_limits = json!({
@@ -491,8 +464,6 @@ fn of_two_load_limits_counts_that_read_one_standing_count_each_reads_its_sends_o
     assert_eq!(reads(), [0.0, 0.0], "and each side's end takes its send");
 }
 
-/// The prefill copy must receive even a new worker's first send through the old
-/// engine after `succeed_again`, along with ends for workers already in the copy.
 #[test]
 fn a_copy_that_is_told_on_takes_each_word_told_behind_a_pushs_last_step() {
     let load_limits = json!({
@@ -545,7 +516,6 @@ fn a_copy_that_is_told_on_takes_each_word_told_behind_a_pushs_last_step() {
 }
 
 /// Prefill report delays in milliseconds, `batch` first and `other` (`model-b`) second.
-/// Without delays all four load limits share one count.
 fn two_models(number: u64, delays: [Option<u32>; 2]) -> PolicySpec {
     let load_limits = json!({
         "prefill": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
@@ -575,8 +545,6 @@ fn two_models(number: u64, delays: [Option<u32>; 2]) -> PolicySpec {
     document
 }
 
-/// The first push makes one prefill copy from the other. When only the 30 s copy
-/// remains, the original count must forward late sends and ends to it directly.
 #[test]
 fn a_copy_of_a_copy_reads_on_where_a_later_push_drops_the_copy_between() {
     let engine = hosted(&two_models(1, [None, None]));
@@ -594,7 +562,6 @@ fn a_copy_of_a_copy_reads_on_where_a_later_push_drops_the_copy_between() {
         pair
     };
     let ended = both(0);
-    // Each push as an apply runs it, with the first engine left in force.
     let over = |document: &PolicySpec, stood: &AppliedSpec| {
         let mut next = applied(document);
         next.keep_from(stood);
@@ -634,13 +601,13 @@ fn a_copy_of_a_copy_reads_on_where_a_later_push_drops_the_copy_between() {
     assert_eq!(flying(), [0, 0]);
 }
 
-/// Unbound `a_other` sorts first, so choosing by position would pick its shorter delay.
 #[test]
 fn a_load_limits_count_goes_on_with_the_count_its_load_limit_read_among_those_left() {
     let mut document = counting(1, None, Some(30_000));
     let other = stock("least_load").profiles.get("least_load").cloned();
     let mut other = other.expect("the preset's profile");
     other.sent_report_delay_ms = Some(1_000);
+    // `a_other` sorts first, so a pick by position would take its shorter delay.
     document.profiles.insert("a_other".to_owned(), other);
     let engine = hosted(&document);
     let list = pool(1);
@@ -697,28 +664,24 @@ fn decodes_load_limit_stated_anew(
     read
 }
 
-/// The matching count already tracks sends and ends for both sides.
 #[test]
 fn a_load_limit_stated_anew_beside_another_reads_the_sends_in_flight() {
     let read = decodes_load_limit_stated_anew(None, None);
     assert_eq!(read, [(1.0, 100.0, 1), (1.0, 100.0, 1)]);
 }
 
-/// No count matches the new delay, but decode leaves its separate count available for reuse.
 #[test]
 fn a_load_limit_stated_anew_under_another_delay_goes_on_with_a_count_left() {
     let read = decodes_load_limit_stated_anew(Some(30_000), Some(60_000));
     assert_eq!(read, [(1.0, 100.0, 1), (1.0, 100.0, 1)]);
 }
 
-/// Prefill keeps the only count. The new decode limit treats the copied send as ended.
 #[test]
 fn a_load_limit_stated_anew_under_another_delay_starts_with_no_send() {
     let read = decodes_load_limit_stated_anew(None, Some(60_000));
     assert_eq!(read, [(1.0, 100.0, 1), (0.0, 100.0, 1)]);
 }
 
-/// The new name has no prior count. The delay changes and another profile keeps the old count.
 #[test]
 fn a_load_limit_under_an_admission_of_another_name_is_stated_anew() {
     let engine = hosted(&counting(1, None, None));
@@ -740,7 +703,6 @@ fn a_load_limit_under_an_admission_of_another_name_is_stated_anew() {
     drop(early);
 }
 
-/// The third profile keeps decode's old settings while prefill has a separate count.
 #[test]
 fn a_pairs_load_limit_goes_on_with_the_count_that_its_own_pools_load_limit_read() {
     let load_limits = json!({
@@ -780,8 +742,6 @@ fn a_pairs_load_limit_goes_on_with_the_count_that_its_own_pools_load_limit_read(
     drop(pair);
 }
 
-/// Counts miss ends while no load limit is active. Without a time limit, the
-/// returning load limit treats every send still held as ended.
 #[test]
 fn a_load_limit_stated_again_behind_a_document_with_none_reads_no_send_that_ended_meanwhile() {
     let engine = hosted(&counting(1, None, None));
@@ -811,7 +771,6 @@ fn a_load_limit_stated_again_behind_a_document_with_none_reads_no_send_that_ende
     );
 }
 
-/// Neither delay matches. The profile without a load limit sorts first but cannot claim the count.
 #[test]
 fn a_load_limits_count_goes_on_with_the_count_left_whatever_its_place() {
     let engine = hosted(&counting(1, None, None));
@@ -822,6 +781,7 @@ fn a_load_limits_count_goes_on_with_the_count_left_whatever_its_place() {
     let other = stock("least_load").profiles.get("least_load").cloned();
     let mut other = other.expect("the preset's profile");
     other.sent_report_delay_ms = Some(30_000);
+    // `a_other`, with no load limit, sorts first but cannot claim the count.
     next.profiles.insert("a_other".to_owned(), other);
     let next = applied(&next);
     engine.apply(next).expect("a number above the standing one");
@@ -840,8 +800,6 @@ fn a_load_limits_count_goes_on_with_the_count_left_whatever_its_place() {
     );
 }
 
-/// The other profile counts whole sends without a time limit in both specs.
-/// No limit reads its count, so it gets a copy even though its old count is free.
 #[test]
 fn a_count_that_no_load_limit_reads_goes_on_with_no_count_left() {
     let beside = |number: u64, delay_ms: u32| {
@@ -879,7 +837,6 @@ fn a_count_that_no_load_limit_reads_goes_on_with_no_count_left() {
     assert_eq!(load_limits_of(engine), [(0.0, 200.0, 2)], "and its end");
 }
 
-/// The report was sampled after dispatch, past the old delay but within the new one.
 #[test]
 fn a_count_that_goes_on_is_read_by_a_raised_delay() {
     let engine = hosted(&counting(1, None, None));
@@ -900,7 +857,6 @@ fn a_count_that_goes_on_is_read_by_a_raised_delay() {
     assert_eq!(load_limits_of(engine), [(0.0, 200.0, 2)], "its end");
 }
 
-/// The next report clears the send under the shorter delay, leaving its end nothing to deduct.
 #[test]
 fn a_count_that_goes_on_is_read_by_a_lowered_delay() {
     let engine = hosted(&counting(1, None, Some(60_000)));
@@ -928,8 +884,6 @@ fn a_count_that_goes_on_is_read_by_a_lowered_delay() {
     assert_eq!(load_limits_of(engine), [(0.0, 200.0, 2)]);
 }
 
-/// `a_plain` sorts first but uses the original delay, so it gets a separate count.
-/// When both profiles stay unchanged at the next push, each keeps its count.
 #[test]
 fn a_count_that_went_on_is_found_under_the_settings_it_is_read_under() {
     let engine = hosted(&counting(1, None, None));
@@ -942,6 +896,7 @@ fn a_count_that_went_on_is_found_under_the_settings_it_is_read_under() {
         let mut next = counting(number, None, Some(60_000));
         let plain = stock("least_load").profiles.get("least_load").cloned();
         let plain = plain.expect("the preset's profile");
+        // `a_plain` sorts first but has the original delay, so it gets a count of its own.
         next.profiles.insert("a_plain".to_owned(), plain);
         applied(&next)
     };
@@ -965,8 +920,6 @@ fn a_count_that_went_on_is_found_under_the_settings_it_is_read_under() {
     assert_eq!(load_limits_of(engine), [(0.0, 200.0, 2)]);
 }
 
-/// At takeover the profile without admission matches the original delay only.
-/// It copies the sends into independent rows because the existing count uses the new delay.
 #[test]
 fn a_count_under_the_settings_a_count_that_went_on_was_made_under_takes_a_copy() {
     use crate::tracking::DispatchCredit;
@@ -1005,8 +958,6 @@ fn a_count_under_the_settings_a_count_that_went_on_was_made_under_takes_a_copy()
     drop(late);
 }
 
-/// The profile credits the uncached remainder. The load limit counts each local send
-/// whole, so it needs a separate count even at the same report delay.
 fn crediting(number: u64, delay_ms: Option<u32>) -> PolicySpec {
     let mut document = stock("cache_aware");
     let profile = document.profiles.get_mut("cache_aware");
@@ -1021,7 +972,6 @@ fn crediting(number: u64, delay_ms: Option<u32>) -> PolicySpec {
     admitting(document, number, sends_alone(100))
 }
 
-/// The profile's remainder count comes first among the two counts left by the delay change.
 #[test]
 fn a_load_limits_count_goes_on_with_the_whole_count_a_push_leaves() {
     let engine = hosted(&crediting(1, None));
@@ -1045,7 +995,6 @@ fn a_load_limits_count_goes_on_with_the_whole_count_a_push_leaves() {
     );
 }
 
-/// The time limit and report delay of the whole-send count stay the same.
 #[test]
 fn a_profile_that_turns_the_uncached_credit_on_moves_no_load_limit() {
     let plain = admitting(stock("cache_aware"), 1, sends_alone(100));
@@ -1070,7 +1019,6 @@ fn a_profile_that_turns_the_uncached_credit_on_moves_no_load_limit() {
     );
 }
 
-/// The count at the new delay already tracks sends and ends under the old spec.
 #[test]
 fn a_load_limits_count_under_a_delay_that_another_count_stands_under_is_that_count() {
     let beside = |number: u64, delay_ms: Option<u32>| {

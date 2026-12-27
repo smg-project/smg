@@ -1,7 +1,3 @@
-//! How a request's string stops are resolved per wire: forwarded as stop token ids, kept for the
-//! router's decoder, or cleared; and the prefill-decode metadata injection, which leaves a request
-//! untouched when its wire is not the one its selection names.
-
 use std::sync::Arc;
 
 use llm_tokenizer::{mock::MockTokenizer, traits::Tokenizer};
@@ -10,9 +6,6 @@ use smg_grpc_client::{sglang_proto, tokenspeed_proto, vllm_proto};
 use super::{resolve_string_stops, ProtoGenerateRequest};
 
 fn mock_tokenizer() -> Arc<dyn Tokenizer> {
-    // MockTokenizer vocab: "." => 6, "Hello" => 1, "world" => 2. `encode`
-    // splits on whitespace, so "." => [6] (single) and "Hello world" =>
-    // [1, 2] (multi); unknown words encode to [].
     Arc::new(MockTokenizer::new())
 }
 
@@ -82,8 +75,6 @@ fn sglang_single_token_becomes_stop_token_id() {
 
 #[test]
 fn sglang_multi_token_relies_on_router_decoder() {
-    // "Hello world" => [1, 2]: can't be a flat stop_token_id, so it must not
-    // be forwarded (would over-eagerly stop on any subtoken).
     let mut req = sglang_request(vec!["Hello world"], vec![]);
     resolve_string_stops(&mut req, Some(&mock_tokenizer()), false);
 
@@ -132,9 +123,7 @@ fn vllm_resolved_only_over_zmq() {
     );
     assert!(params.stop_token_ids.is_empty());
 
-    // ZMQ vLLM (EngineCore sees token ids only) resolves like SGLang.
-    // EOS injection is the ZMQ client's own step, not stop resolution's
-    // (see zmq_client::fold_tokenizer_eos_backstop tests).
+    // EOS injection is the ZMQ client's own step, not stop resolution's.
     let mut zmq = vllm_request(vec!["."], vec![]);
     resolve_string_stops(&mut zmq, Some(&mock_tokenizer()), true);
     let params = vllm_params(&zmq);
@@ -153,16 +142,12 @@ fn noop_when_no_string_stops() {
 
 #[test]
 fn tokenspeed_resolved_only_over_zmq() {
-    // A gRPC TokenSpeed request is never produced, but guard the gate: the
-    // strings must survive when is_zmq is false.
     let mut grpc = tokenspeed_request(vec!["."], vec![]);
     resolve_string_stops(&mut grpc, Some(&mock_tokenizer()), false);
     let params = tokenspeed_params(&grpc);
     assert_eq!(params.stop, vec![".".to_string()], "non-zmq stop preserved");
     assert!(params.stop_token_ids.is_empty());
 
-    // Over ZMQ the token-only wire drops raw strings, so a single-token stop
-    // must ride as a stop_token_ids entry instead.
     let mut zmq = tokenspeed_request(vec!["."], vec![]);
     resolve_string_stops(&mut zmq, Some(&mock_tokenizer()), true);
     let params = tokenspeed_params(&zmq);
@@ -185,7 +170,6 @@ fn tokenspeed_zmq_does_not_fold_eos() {
 
 #[test]
 fn resolution_returns_router_obligations() {
-    // Strings stripped for the engine come back as the router's trim duty.
     let mut req = sglang_request(vec![".", "Hello world"], vec![]);
     let obligations = resolve_string_stops(&mut req, Some(&mock_tokenizer()), false);
     assert_eq!(
@@ -193,7 +177,6 @@ fn resolution_returns_router_obligations() {
         vec![".".to_string(), "Hello world".to_string()]
     );
 
-    // gRPC vLLM matches stops server-side: nothing left for the router.
     let mut req = vllm_request(vec!["."], vec![]);
     assert!(resolve_string_stops(&mut req, Some(&mock_tokenizer()), false).is_empty());
 }
@@ -205,8 +188,6 @@ fn pd_bootstrap_injection_skips_non_sglang_requests() {
     use super::{Worker, WorkerSelection};
     use crate::routers::grpc::backend_client::BasicWorkerBuilder;
 
-    // An SGLang-runtime worker selection paired with a non-SGLang proto
-    // (e.g. a misreporting backend) must skip injection, not panic.
     let worker: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("grpc://prefill:30000")
             .worker_type(WorkerType::Prefill)
@@ -235,7 +216,6 @@ fn pd_bootstrap_injection_skips_non_sglang_requests() {
 
 #[test]
 fn tokenspeed_zmq_multi_token_relies_on_router_decoder() {
-    // "Hello world" => [1, 2]: not a flat stop id, so it must not forward.
     let mut req = tokenspeed_request(vec!["Hello world"], vec![42]);
     resolve_string_stops(&mut req, Some(&mock_tokenizer()), true);
     let params = tokenspeed_params(&req);

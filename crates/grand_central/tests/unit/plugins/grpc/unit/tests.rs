@@ -13,7 +13,6 @@ fn unit() -> Unit {
     Unit::new("unit", BreakerSpec::default())
 }
 
-/// Neither side spends half the budget on its own. Together they cross the median threshold.
 #[test]
 fn the_last_close_of_a_decision_takes_its_charges_as_one_sample() {
     let unit = unit();
@@ -29,7 +28,6 @@ fn the_last_close_of_a_decision_takes_its_charges_as_one_sample() {
     assert_eq!(unit.opens(), 1, "the window's first read");
 }
 
-/// An in-process request may omit its budget. The maximum seed alone would hide a 60% frame charge.
 #[test]
 fn a_charge_is_read_against_its_frame_under_a_wider_budget() {
     let unit = unit();
@@ -42,7 +40,6 @@ fn a_charge_is_read_against_its_frame_under_a_wider_budget() {
     assert_eq!(unit.opens(), 1, "the window's first read");
 }
 
-/// Three calls at 40% of their frames still use 40% of the combined frames.
 #[test]
 fn three_calls_under_half_their_frames_are_no_slow_sample() {
     let unit = unit();
@@ -68,7 +65,6 @@ fn the_charges_of_a_decision_do_not_carry_into_the_next() {
     assert_eq!(unit.opens(), 0);
 }
 
-/// A frame may be read after its decision closed.
 #[test]
 fn a_charge_that_names_another_decision_is_dropped() {
     let unit = unit();
@@ -132,7 +128,6 @@ fn a_failure_marks_its_decision_and_a_report_marks_none() {
     assert_eq!(unit.opens(), 1);
 }
 
-/// Count at most one `Decide` failure per plugin per 100 ms pause from the last counted failure.
 #[test]
 fn the_streams_of_one_plugin_count_as_one_lane_at_any_phases() {
     // A half pause would count the second thread's retries and open the breaker at 251 ms.

@@ -5,9 +5,6 @@ use crate::engine::view::Role;
 
 mod held_runtime;
 
-/// A request that demands nothing is met by every worker, and one that
-/// demands a runtime by the workers that registered its number alone: a
-/// worker that states no runtime meets no demand for one.
 #[test]
 fn a_runtime_demand_is_met_by_the_same_number_alone() {
     let of = |runtime: u32| DemandFacts {
@@ -31,10 +28,6 @@ fn a_runtime_demand_is_met_by_the_same_number_alone() {
     );
 }
 
-/// Each media demand is a demand, and a worker is judged by the one it
-/// fails first: its runtime, then vision, then media by reference, then
-/// the pipeline that processes it. Vision is judged by the bit of the
-/// worker's row, and the rest by what it states beside it.
 #[test]
 fn a_worker_is_judged_by_the_demand_it_fails_first() {
     let worker = |vision: bool, references: bool, host_pipeline: bool| {
@@ -92,7 +85,6 @@ fn a_worker_is_judged_by_the_demand_it_fails_first() {
             plain,
             Some(UnmetDemand::References),
         ),
-        // Vision is judged before media by reference.
         (asks(true, References::Any), own, Some(UnmetDemand::Vision)),
         (asks(true, References::Caller), host, None),
     ];
@@ -101,7 +93,6 @@ fn a_worker_is_judged_by_the_demand_it_fails_first() {
         assert_eq!(judged, unmet, "{demands:?} {vision} {facts:?}");
         assert_eq!(demands.met_by(vision, facts), unmet.is_none());
     }
-    // The runtime is judged before any of them.
     let elsewhere = DemandFacts {
         runtime: 8,
         ..DemandFacts::default()
@@ -110,10 +101,6 @@ fn a_worker_is_judged_by_the_demand_it_fails_first() {
     assert_eq!(every.unmet_by(true, elsewhere), Some(UnmetDemand::Runtime));
 }
 
-/// A window demand is two bounds, the input's and the completion's, and
-/// a worker's window holds each alone: the two are not added. A worker
-/// that states no window holds a request of any size. The window is
-/// judged last, behind the pipeline of media by reference.
 #[test]
 fn a_window_holds_each_bound_alone_and_none_stated_holds_any_request() {
     let window = |window: u32| DemandFacts {
@@ -127,7 +114,6 @@ fn a_window_holds_each_bound_alone_and_none_stated_holds_any_request() {
     };
     assert!(asks(0, 0).is_none());
     assert!(!asks(1, 0).is_none() && !asks(0, 1).is_none());
-    // The request's two bounds, the worker's window, whether it holds.
     let table = [
         ((100, 0), 100, true),
         ((101, 0), 100, false),
@@ -203,10 +189,6 @@ fn each_worker_must_apply_every_requested_cache_field_before_its_window_counts()
     }
 }
 
-/// A pool is shed under the largest of the demands its workers fail
-/// first. A worker of another runtime that holds the request, beside
-/// one of the request's runtime whose window does not: the pool is
-/// shed under the window.
 #[test]
 fn a_pool_is_shed_under_the_largest_demand_its_workers_fail_first() {
     let long = Demands {
@@ -231,9 +213,6 @@ fn a_pool_is_shed_under_the_largest_demand_its_workers_fail_first() {
     assert_eq!(mix.into_iter().max(), Some(Some(UnmetDemand::Window)));
 }
 
-/// A retry's constraint is met by the workers that state its number
-/// alone: a worker that states another way, or none, meets no demand
-/// for one. It is judged last, behind the window.
 #[test]
 fn a_decided_constraint_is_met_by_the_same_number_alone() {
     let decides = |decoding: u8| DemandFacts {
@@ -265,10 +244,6 @@ fn a_decided_constraint_is_met_by_the_same_number_alone() {
     assert_eq!(long.unmet_by(false, narrow), Some(UnmetDemand::Window));
 }
 
-/// A realtime session's set-up is met by the workers that take such a
-/// session alone: a worker that states nothing meets no demand for one.
-/// It is judged last, behind the way a constraint was decided, and no
-/// role sets it down.
 #[test]
 fn a_realtime_set_up_is_met_by_the_workers_that_take_one_alone() {
     let takes = |realtime: bool| DemandFacts {
@@ -298,9 +273,6 @@ fn a_realtime_set_up_is_met_by_the_workers_that_take_one_alone() {
     }
 }
 
-/// The test of a request that demands nothing reads every field: the
-/// default demands nothing, and a request that states one demand alone
-/// demands something, whichever it is.
 #[test]
 fn a_request_that_states_one_demand_alone_demands_something() {
     let nothing = Demands::default();
@@ -365,7 +337,6 @@ fn stripping_the_decode_preserves_its_window_and_cache_partition() {
         request.unmet_by(false, worker),
         Some(UnmetDemand::References)
     );
-    // A controller built before the two fields reads neither, so it demands less.
     let older = Demands {
         references_unless_stripped: References::None,
         ..request
@@ -412,12 +383,6 @@ fn a_prefill_is_held_to_the_input_alone() {
     assert!(budget.held_by(Role::Prefill).is_none());
 }
 
-/// Where an encoder takes a request's media beside a pair, the demand
-/// is split between them. The encoder is held to neither window and to
-/// no way of deciding a constraint: it is held to the runtime and to
-/// the media's demands. A side of the pair is held to no demand of the
-/// media, and to every other as it was stated. An encode request that
-/// stands alone has no pair beside it: its role is held to all of it.
 #[test]
 fn an_encoder_and_a_pair_beside_it_split_a_requests_demand() {
     let asked = Demands {
@@ -465,7 +430,6 @@ fn an_encoder_and_a_pair_beside_it_split_a_requests_demand() {
     assert_eq!(bounds.beside_encoders(), bounds);
 }
 
-/// An encoder takes the references a pair's stripped decode would be spared.
 #[test]
 fn an_encoder_is_held_to_the_references_a_stripped_decode_is_spared() {
     let asked = Demands {
@@ -488,8 +452,6 @@ fn an_encoder_is_held_to_the_references_a_stripped_decode_is_spared() {
     );
 }
 
-/// The demands stand in the order a host answers for them, and each has
-/// the stage its pool is shed under.
 #[test]
 fn the_demands_stand_in_a_hosts_order_each_with_its_stage() {
     let order = [
@@ -518,12 +480,6 @@ fn the_demands_stand_in_a_hosts_order_each_with_its_stage() {
     );
 }
 
-/// What a list's entry keeps of its workers ([`LeastStated`]). Workers
-/// that state one thing are judged by the entry as each of them is. Where
-/// two state another runtime, another way to decide a constraint or
-/// another pipeline, the entry states none, and meets no demand for one.
-/// It keeps the narrower window, and takes images and a realtime session
-/// only where both workers do. A list of no worker states nothing.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_lists_entry_keeps_what_every_worker_of_the_list_states() {
@@ -593,8 +549,6 @@ fn a_lists_entry_keeps_what_every_worker_of_the_list_states() {
         ..none
     }));
 
-    // A worker that states no window takes a request of any size, and
-    // leaves the window of the one that states one.
     let open = DemandFacts {
         window: 0,
         ..worker
@@ -607,7 +561,6 @@ fn a_lists_entry_keeps_what_every_worker_of_the_list_states() {
     );
 }
 
-/// A uniform list's entry must also reject every demand its workers reject.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_demand_a_lists_entry_meets_is_met_by_each_worker_of_the_list() {

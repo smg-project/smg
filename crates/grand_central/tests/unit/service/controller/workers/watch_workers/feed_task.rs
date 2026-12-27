@@ -1,6 +1,3 @@
-//! After unlocking the store, a watched write wakes only the feed task. On one thread
-//! that task cannot wake the parked streams until the test yields.
-
 use super::*;
 
 #[tokio::test]
@@ -26,7 +23,6 @@ async fn a_watched_write_wakes_the_feeds_one_task_and_that_task_the_watches() {
     );
 }
 
-/// Each watch needs its own parking slot.
 #[tokio::test]
 async fn a_watched_write_wakes_every_stream_that_parked() {
     let leader = leader();
@@ -49,7 +45,6 @@ async fn a_watched_write_wakes_every_stream_that_parked() {
     }
 }
 
-/// The feed must keep one wake even if its task has yet to park.
 #[tokio::test]
 async fn a_write_before_the_feeds_task_parks_is_told_at_its_first_turn() {
     let leader = leader();
@@ -77,7 +72,6 @@ async fn a_feeds_watches_share_its_one_task_and_the_last_feed_ends_it() {
     assert_eq!(leader.feed.teller.lock().len(), 1);
     let parked = Arc::clone(&leader.feed.parked);
     drop((streams, leader));
-    // The task releases the parked list when it exits on the next turn.
     for _ in 0..10_000 {
         if Arc::strong_count(&parked) == 1 {
             return;
@@ -87,7 +81,6 @@ async fn a_feeds_watches_share_its_one_task_and_the_last_feed_ends_it() {
     panic!("{} still hold the list", Arc::strong_count(&parked) - 1);
 }
 
-/// The feed's set can still contain a task whose runtime has shut down.
 #[test]
 fn a_feed_whose_task_ended_with_its_runtime_starts_another_at_its_next_watch() {
     let leader = leader();
@@ -120,7 +113,6 @@ fn a_feed_whose_task_ended_with_its_runtime_starts_another_at_its_next_watch() {
     });
 }
 
-/// Parking must recheck the log in case the task already took the wakers for this write.
 #[tokio::test]
 async fn a_write_between_a_streams_read_and_its_park_is_told_by_that_poll() {
     let leader = leader();

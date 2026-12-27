@@ -1,23 +1,6 @@
-//! The pieces the threads of one encoder have merged, kept for all of them.
-//!
-//! A thread clears its own table of short pieces ([`ShortPieceTable`]) whole at its share, so it
-//! merges the same words again after every clear, and each thread merges what another has
-//! merged. This table is the encoder's, like the seed, and an encoder has one once enough
-//! threads call it (the parent module's `LEARNED_FROM_THREADS`).
-//!
-//! A thread that has cleared its own table asks this one, before merging, for a piece that
-//! neither its table nor the seed holds. It keeps what it finds the way it keeps a seeded piece,
-//! and writes what it had to merge. A clear of a thread does not empty this table.
-//!
-//! The table is the packed table of a thread in parts, a key in the part its hash names. A part
-//! takes entries behind a reader-writer lock, and nobody waits:
-//! - a reader that finds a writer in its part merges the piece itself;
-//! - a writer that finds its part taken leaves the piece to the next thread that merges it;
-//! - a full part takes no more and is set down once for good: from then on it is read with no
-//!   lock, and a merge of its keys writes nothing.
-//!
-//! The table therefore keeps the pieces merged first. A piece it has no room for is merged by
-//! each thread after each of its clears.
+//! Pieces merged by any thread of one encoder, shared across them; no access waits: a contended
+//! part is skipped, and a full one takes no more pieces and is read with no lock, so pieces merged
+//! first are kept.
 
 use std::{
     ops::Deref,
@@ -26,17 +9,13 @@ use std::{
 
 use super::short_pieces::{ShortPieceKey, ShortPieceTable};
 
-/// Parts: enough that two of sixteen threads seldom meet in one while it takes entries.
 const PARTS: usize = 64;
 
 struct Part {
-    /// The part while it takes entries.
     open: RwLock<ShortPieceTable>,
-    /// The part once it is full, set down once: read with no lock.
     full: OnceLock<ShortPieceTable>,
 }
 
-/// A part to probe: the full one as it stands, or the open one under its read lock.
 pub(super) enum PartRead<'a> {
     Full(&'a ShortPieceTable),
     Open(RwLockReadGuard<'a, ShortPieceTable>),
@@ -54,16 +33,12 @@ impl Deref for PartRead<'_> {
     }
 }
 
-/// The table; see the module documentation.
 pub(super) struct LearnedPieces {
     parts: Box<[Part]>,
-    /// The entries one part is sized for.
     part_bound: usize,
 }
 
 impl LearnedPieces {
-    /// An empty table for about `entries` pieces: each part is [`ShortPieceTable::slots_for`]
-    /// its share of them when full, and 64 slots until a thread writes to it.
     pub(super) fn for_entries(entries: usize) -> Self {
         Self {
             parts: (0..PARTS)
@@ -76,7 +51,6 @@ impl LearnedPieces {
         }
     }
 
-    /// The entries the table was made for.
     #[cfg(test)]
     pub(super) fn entries(&self) -> usize {
         self.part_bound * PARTS
@@ -86,8 +60,7 @@ impl LearnedPieces {
         &self.parts[key.part(PARTS)]
     }
 
-    /// The part that would hold `key`, to probe: a full part with no lock; an open one unless a
-    /// writer is in it (or died in it: a poisoned part answers nothing).
+    /// A poisoned part answers nothing.
     #[inline]
     pub(super) fn read(&self, key: ShortPieceKey) -> Option<PartRead<'_>> {
         let part = self.part(key);
@@ -108,9 +81,8 @@ impl LearnedPieces {
         }
     }
 
-    /// Keeps the ids a merge gave for `key` (1 to 15, as a thread's table takes), unless its
-    /// part is full or taken by a reader or a writer: the next thread that merges the piece
-    /// writes it. The write that finds the part at its bound sets it down as full.
+    /// Ids are 1 to 15, as a thread's table takes; skipped if the part is full or locked, and the
+    /// write that finds the part at its bound sets it down as full.
     pub(super) fn learn(&self, key: ShortPieceKey, ids: &[u32]) {
         let part = self.part(key);
         if part.full.get().is_some() {
@@ -124,9 +96,8 @@ impl LearnedPieces {
         if part.full.get().is_some() {
             return;
         }
-        // Refused at the slots of the part's bound: the part is full. (Ids a table takes at no
-        // size, none or more than 15, are refused in a part that can still grow: nothing is set
-        // down.)
+        // Refused at the slots of the part's bound means full. Ids a table takes at no size (none,
+        // or more than 15) are refused in a part that can still grow: nothing is set down.
         if !open.insert(key, ids, self.part_bound)
             && open.len() >= open.fill_bound()
             && open.slots() >= ShortPieceTable::slots_for(self.part_bound)
@@ -154,7 +125,6 @@ mod tests {
         Some(ids)
     }
 
-    /// The `i`-th of a run of distinct pieces.
     fn word(i: usize) -> Vec<u8> {
         format!("w{i}").into_bytes()
     }
@@ -182,7 +152,6 @@ mod tests {
                 taught.push((piece, i as u32 + 1));
             }
         }
-        // Every part met more pieces than it takes: each is full, lock-free, at its fill bound.
         for part in &table.parts {
             let full = part.full.get().expect("a part past its bound is set down");
             assert_eq!(full.len(), full.fill_bound());
@@ -193,7 +162,6 @@ mod tests {
         for (piece, id) in &taught {
             assert_eq!(ids_of(&table, piece), Some(vec![*id]));
         }
-        // A full part takes no more, and a reader of it shuts no writer out.
         let held = table.read(key(b"late")).unwrap();
         assert!(matches!(held, PartRead::Full(_)));
         table.learn(key(b"late"), &[9]);
@@ -208,7 +176,6 @@ mod tests {
             let open = part.open.try_read().unwrap();
             open.len() >= open.fill_bound()
         };
-        // The part at the fill bound of its first slots: it can still grow.
         for piece in (0..).map(word) {
             if at_fill_bound(part) {
                 break;
@@ -227,7 +194,6 @@ mod tests {
     fn nobody_waits_in_a_part_that_still_takes_entries() {
         let table = LearnedPieces::for_entries(PARTS * 64);
         table.learn(key(b"first"), &[1]);
-        // A writer that finds a reader in its part leaves the piece.
         let reader = table.read(key(b"second")).unwrap();
         assert!(matches!(reader, PartRead::Open(_)));
         let same_part = (0..)
@@ -237,10 +203,8 @@ mod tests {
         table.learn(key(&same_part), &[2]);
         drop(reader);
         assert_eq!(ids_of(&table, &same_part), None);
-        // The next merge of the piece writes it.
         table.learn(key(&same_part), &[2]);
         assert_eq!(ids_of(&table, &same_part), Some(vec![2]));
-        // A reader that finds a writer in its part is answered nothing.
         let part = table.part(key(&same_part));
         let writer = part.open.try_write().unwrap();
         assert!(table.read(key(&same_part)).is_none());

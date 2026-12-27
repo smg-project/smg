@@ -1,8 +1,3 @@
-//! WASM Runtime
-//!
-//! Manages WASM component execution using wasmtime with async support.
-//! Provides a thread pool for concurrent WASM execution.
-
 use std::{
     num::NonZeroUsize,
     sync::{
@@ -21,9 +16,6 @@ use wasmtime::{
 };
 use wasmtime_wasi::WasiCtx;
 
-/// Epoch increment interval in milliseconds.
-/// Epochs are used for cooperative timeout enforcement in WASM execution.
-/// A smaller interval gives finer-grained timeout control but slightly more overhead.
 const EPOCH_INTERVAL_MS: u64 = 100;
 
 use crate::{
@@ -47,11 +39,7 @@ pub struct WasmThreadPool {
 
 pub enum WasmTask {
     ExecuteComponent {
-        /// SHA256 hash of the WASM bytes, used as the cache key for compiled
-        /// components. This avoids hashing the full `Vec<u8>` on every LRU lookup.
         sha256_hash: [u8; 32],
-        /// WASM component bytes wrapped in Arc to avoid cloning the full bytes
-        /// on every request. Only read on cache miss (first compilation).
         wasm_bytes: Arc<Vec<u8>>,
         attach_point: WasmModuleAttachPoint,
         input: WasmComponentInput,
@@ -59,12 +47,8 @@ pub enum WasmTask {
     },
 }
 
-/// Held by the thread of a pool worker for as long as that worker lives.
-///
-/// The last worker to leave, at its start or later, closes the channel of the pool and drops
-/// the tasks still queued. A dropped task drops its response sender, so its caller gets an
-/// error, and a later call fails at the send: no call waits for a worker that will never take
-/// it.
+/// The last worker to leave closes the pool's channel and drops queued tasks, so their callers get
+/// an error instead of waiting forever.
 struct WorkerGuard {
     alive: Arc<AtomicUsize>,
     receiver: async_channel::Receiver<WasmTask>,
@@ -97,14 +81,16 @@ impl WasmRuntime {
         &self.config
     }
 
-    /// get available cpu count and max recommended cpu count
+    /// The available CPU count (4 when the system cannot tell) and the recommended maximum, which
+    /// is the same count.
     pub fn get_cpu_info() -> (usize, usize) {
         let cpu_count = available_cpus();
         let max_recommended = cpu_count.max(1);
         (cpu_count, max_recommended)
     }
 
-    /// Execute WASM component using WASM interface based on attach_point
+    /// Runs the component in `wasm_bytes` at `attach_point` on `input` on the runtime's thread pool
+    /// and returns its output.
     pub async fn execute_component_async(
         &self,
         sha256_hash: [u8; 32],
@@ -134,14 +120,16 @@ impl WasmRuntime {
     }
 }
 
-/// Maps a wasmtime error to a WasmError, detecting epoch interruption (timeout) traps.
-fn map_wasm_error(e: wasmtime::Error, timeout_ms: u64) -> WasmError {
-    // Use proper trap code detection instead of brittle string matching.
+fn map_wasm_error(
+    e: wasmtime::Error,
+    timeout_ms: u64,
+    fallback: fn(String) -> WasmRuntimeError,
+) -> WasmError {
     // Wasmtime uses Trap::Interrupt for epoch-based interruptions.
-    if e.downcast_ref::<wasmtime::Trap>() == Some(&wasmtime::Trap::Interrupt) {
-        WasmError::from(WasmRuntimeError::Timeout(timeout_ms))
-    } else {
-        WasmError::from(WasmRuntimeError::CallFailed(e.to_string()))
+    match e.downcast_ref::<wasmtime::Trap>() {
+        Some(wasmtime::Trap::Interrupt) => WasmError::from(WasmRuntimeError::Timeout(timeout_ms)),
+        Some(trap) => WasmError::from(fallback(format!("{trap}: {e}"))),
+        None => WasmError::from(fallback(e.to_string())),
     }
 }
 
@@ -150,7 +138,6 @@ impl WasmThreadPool {
         let (sender, receiver) = async_channel::unbounded();
 
         let mut workers = Vec::new();
-        // set thread pool size based on cpu count
         let max_workers = available_cpus().max(1);
         let num_workers = config.thread_pool_size.clamp(1, max_workers);
 
@@ -173,9 +160,8 @@ impl WasmThreadPool {
             let worker = std::thread::spawn(move || {
                 // Dropped behind the runtime of this thread, on every way the worker leaves.
                 let _guard = guard;
-                // An independent runtime for this thread. The worker loop runs on this thread
-                // itself; the runtime keeps one thread of its own for the epoch ticker, which
-                // must run while a guest holds this one. The default would keep one a core.
+                // The worker loop runs on this thread; the runtime keeps one thread for the epoch
+                // ticker, which must run while a guest holds this one.
                 let rt = match tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(1)
                     .enable_all()
@@ -223,8 +209,6 @@ impl WasmThreadPool {
         let mut pool_config = PoolingAllocationConfig::default();
         let max_memory_bytes = (config.max_memory_pages as usize) * 65536;
 
-        // Since this thread handles tasks sequentially, we don't need a large pool per thread.
-        // A pool size of 20 allows for efficient reuse without hogging memory.
         pool_config.total_core_instances(20);
         pool_config.max_memory_size(max_memory_bytes);
         pool_config.max_component_instance_size(max_memory_bytes);
@@ -267,10 +251,6 @@ impl WasmThreadPool {
             NonZeroUsize::new(config.module_cache_size).unwrap_or(default_capacity);
         let mut component_cache: LruCache<[u8; 32], Component> = LruCache::new(cache_capacity);
 
-        // Start epoch incrementer for timeout enforcement.
-        // The engine's epoch counter is incremented periodically, and each Store
-        // can set a deadline (number of epochs). When the deadline is reached,
-        // WASM execution is interrupted with a trap.
         let engine_for_epoch = engine.clone();
         #[expect(
             clippy::disallowed_methods,
@@ -344,12 +324,9 @@ impl WasmThreadPool {
         input: WasmComponentInput,
         config: &WasmRuntimeConfig,
     ) -> Result<WasmComponentOutput> {
-        // Compile component from bytes, or retrieve from cache (keyed by SHA256
-        // hash to avoid hashing the full module bytes per lookup).
         let component = if let Some(comp) = cache.get(&sha256_hash) {
             comp.clone()
         } else {
-            // Compile new component
             let comp = Component::new(engine, wasm_bytes).map_err(|e| {
                 WasmRuntimeError::CompileFailed(format!(
                     "failed to parse WebAssembly component: {e}. \
@@ -364,8 +341,6 @@ impl WasmThreadPool {
 
         let mut builder = WasiCtx::builder();
 
-        // Create memory limits from config.
-        // Use the config helper to get total bytes, then safely convert to usize.
         let memory_limit_bytes =
             usize::try_from(config.get_total_memory_bytes()).map_err(|_| {
                 WasmError::from(WasmRuntimeError::CallFailed(
@@ -387,22 +362,11 @@ impl WasmThreadPool {
             },
         );
 
-        // Apply resource limits to the store.
-        // This enforces max_memory_pages by preventing memory.grow beyond the limit.
         store.limiter(|state| &mut state.limits);
 
-        // Set epoch deadline for timeout enforcement.
-        // The deadline is the number of epoch ticks before execution is interrupted.
-        // With EPOCH_INTERVAL_MS=100ms and max_execution_time_ms=1000ms, deadline=10 epochs.
         let deadline_epochs = (config.max_execution_time_ms / EPOCH_INTERVAL_MS).max(1);
         store.set_epoch_deadline(deadline_epochs);
 
-        // When the epoch deadline is reached, trap to enforce the execution timeout.
-        store.epoch_deadline_callback(|_store| {
-            Err(wasmtime::Error::msg("execution time limit exceeded"))
-        });
-
-        // The input must be the attach point's kind before anything is instantiated.
         match (attach_point, &input) {
             (
                 WasmModuleAttachPoint::Middleware(MiddlewareAttachPoint::OnRequest),
@@ -429,25 +393,43 @@ impl WasmThreadPool {
             }
         }
 
-        // Instantiate component (must use async instantiation when async support is enabled)
-        let bindings = Smg::instantiate_async(&mut store, &component, linker)
-            .await
-            .map_err(|e| WasmError::from(WasmRuntimeError::InstanceCreateFailed(e.to_string())))?;
-        let action = match input {
-            WasmComponentInput::MiddlewareRequest(request) => {
-                bindings
-                    .smg_gateway_middleware_on_request()
-                    .call_on_request(&mut store, &request)
-                    .await
+        // Epoch deadlines interrupt guest compute; this outer timeout also bounds async WASI host
+        // calls and shares one budget across instantiation and hook execution.
+        let timeout = Duration::from_millis(config.max_execution_time_ms);
+        let action = tokio::time::timeout(timeout, async {
+            let bindings = Smg::instantiate_async(&mut store, &component, linker)
+                .await
+                .map_err(|e| {
+                    map_wasm_error(
+                        e,
+                        config.max_execution_time_ms,
+                        WasmRuntimeError::InstanceCreateFailed,
+                    )
+                })?;
+            match input {
+                WasmComponentInput::MiddlewareRequest(request) => {
+                    bindings
+                        .smg_gateway_middleware_on_request()
+                        .call_on_request(&mut store, &request)
+                        .await
+                }
+                WasmComponentInput::MiddlewareResponse(response) => {
+                    bindings
+                        .smg_gateway_middleware_on_response()
+                        .call_on_response(&mut store, &response)
+                        .await
+                }
             }
-            WasmComponentInput::MiddlewareResponse(response) => {
-                bindings
-                    .smg_gateway_middleware_on_response()
-                    .call_on_response(&mut store, &response)
-                    .await
-            }
-        }
-        .map_err(|e| map_wasm_error(e, config.max_execution_time_ms))?;
+            .map_err(|e| {
+                map_wasm_error(
+                    e,
+                    config.max_execution_time_ms,
+                    WasmRuntimeError::CallFailed,
+                )
+            })
+        })
+        .await
+        .map_err(|_| WasmError::from(WasmRuntimeError::Timeout(config.max_execution_time_ms)))??;
 
         Ok(WasmComponentOutput::MiddlewareAction(action))
     }
@@ -455,11 +437,9 @@ impl WasmThreadPool {
 
 impl Drop for WasmThreadPool {
     fn drop(&mut self) {
-        // close sender and receiver
         self.sender.close();
         self.receiver.close();
 
-        // wait for all workers to complete
         for worker in self.workers.drain(..) {
             let _ = worker.join();
         }

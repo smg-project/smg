@@ -7,7 +7,6 @@ async fn test_reconnection_logic_flow() {
     let _orchestrator = McpOrchestrator::new_test();
     let name = "test-server";
 
-    // simulate a server in the registry
     let manager = ReconnectionManager {
         base_delay: Duration::from_millis(1),
         max_retries: 3,

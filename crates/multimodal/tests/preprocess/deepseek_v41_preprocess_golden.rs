@@ -9,6 +9,7 @@
 //! bits the engine receives. This test reproduces every one of them.
 
 use llm_multimodal::{
+    encoder_inputs::EncoderDtype,
     registry::{ModelMetadata, ModelRegistry, Tokenizer},
     types::Modality,
     vision::{
@@ -204,14 +205,20 @@ fn assert_reproduces_the_golden(processor: &dyn VisionPreProcessor) {
             case.name
         );
 
-        let flat = out.encoder_input_flat();
-        let values: &[f32] = flat.as_ref();
+        let wire = processor
+            .preprocess_wire(&[&image], EncoderDtype::Float32)
+            .expect("a float32 wire")
+            .unwrap_or_else(|e| panic!("{}: preprocess_wire failed: {e}", case.name));
         assert_eq!(
-            fnv1a(values.iter().flat_map(|v| v.to_le_bytes())),
+            fnv1a(wire.encoder_input.write_as(EncoderDtype::Float32)),
             case.fnv1a_f32,
             "{}: float32 patch bytes differ from the reference",
             case.name
         );
+        // The pixel bytes as float32 are not the reference's in half the byte
+        // values; cast to bfloat16, as the engine does, they are its bits.
+        let flat = out.encoder_input_flat();
+        let values: &[f32] = flat.as_ref();
         assert_eq!(
             fnv1a(values.iter().flat_map(|v| bf16_bits(*v).to_le_bytes())),
             case.fnv1a_bf16,

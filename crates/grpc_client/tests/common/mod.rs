@@ -1,8 +1,5 @@
-//! The mock engine the client's behaviour tests drive: an in-process server
-//! of the engine's wire that records the request ids it is asked to abort,
-//! the trace header each call carried, and keeps the sender of the open
-//! generate stream for the test, which plays the engine's side of it
-//! (silence, a chunk, the end of the stream).
+//! In-process mock engine that records aborted request ids and trace headers, and hands the open
+//! generate stream's sender to the test.
 #![allow(
     dead_code,
     clippy::allow_attributes,
@@ -14,36 +11,31 @@ use std::{
     time::Duration,
 };
 
-use smg_grpc_client::{sglang_proto as sglang, vllm_proto as proto};
+use smg_grpc_client::{
+    sglang_encoder_proto as sglang_encoder, sglang_proto as sglang, vllm_proto as proto,
+};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tonic::{metadata::MetadataValue, transport::Server, Request, Response, Status};
 
 pub type GenerateTx = mpsc::Sender<Result<proto::GenerateResponse, Status>>;
 pub type SglangGenerateTx = mpsc::Sender<Result<sglang::GenerateResponse, Status>>;
+pub type TracedHeaders = (&'static str, Option<String>, Option<String>);
 
-/// The metadata key the client's trace injector writes (the W3C trace
-/// context's header), read by the mock from every call that injects it.
+/// The W3C trace context headers, written by the client's trace injector.
 pub const TRACE_HEADER: &str = "traceparent";
+pub const TRACESTATE_HEADER: &str = "tracestate";
 
 #[derive(Default)]
 pub struct MockState {
-    /// Sender feeding the currently open generate stream.
     generate_tx: Mutex<Option<GenerateTx>>,
-    /// Request ids passed to Abort.
     aborted: Mutex<Vec<String>>,
-    /// The calls served that the client injects the trace context into,
-    /// each with the `TRACE_HEADER` value it carried, in arrival order.
     traced: Mutex<Vec<(&'static str, Option<String>)>>,
-    /// The last generate request the mock decoded, whole.
+    traced_headers: Mutex<Vec<TracedHeaders>>,
     generated: Mutex<Option<proto::GenerateRequest>>,
-    /// The status every generate call fails with before its stream opens,
-    /// when set (both wires).
     generate_status: Mutex<Option<tonic::Code>>,
     ranked_logprobs_version: Mutex<Option<&'static str>>,
-    /// Sender feeding the currently open generate stream of the SGLang wire.
     generate_tx_sglang: Mutex<Option<SglangGenerateTx>>,
-    /// The last generate request the mock decoded on the SGLang wire, whole.
     generated_sglang: Mutex<Option<sglang::GenerateRequest>>,
 }
 
@@ -61,9 +53,15 @@ impl MockState {
             .clone()
     }
 
-    /// The injecting calls served so far, each with the trace header it carried.
     pub fn traced(&self) -> Vec<(&'static str, Option<String>)> {
         self.traced
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn traced_headers(&self) -> Vec<TracedHeaders> {
+        self.traced_headers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
@@ -75,7 +73,6 @@ impl MockState {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// The last generate request the mock decoded on the SGLang wire.
     pub fn last_generated_sglang(&self) -> Option<sglang::GenerateRequest> {
         self.generated_sglang
             .lock()
@@ -83,7 +80,6 @@ impl MockState {
             .clone()
     }
 
-    /// The last generate request the mock decoded.
     pub fn last_generated(&self) -> Option<proto::GenerateRequest> {
         self.generated
             .lock()
@@ -91,8 +87,6 @@ impl MockState {
             .clone()
     }
 
-    /// Every generate call from now on fails with `code` before its
-    /// stream opens.
     pub fn fail_generate_with(&self, code: tonic::Code) {
         *self
             .generate_status
@@ -107,17 +101,25 @@ impl MockState {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = version;
     }
 
-    /// Records `call` with the trace header `request` carried, if any.
     fn record_trace<T>(&self, call: &'static str, request: &Request<T>) {
         let header = request
             .metadata()
             .get(TRACE_HEADER)
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
+        let state = request
+            .metadata()
+            .get(TRACESTATE_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
         self.traced
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push((call, header));
+            .push((call, header.clone()));
+        self.traced_headers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((call, header, state));
     }
 }
 
@@ -267,9 +269,6 @@ impl proto::vllm_engine_server::VllmEngine for MockEngine {
     }
 }
 
-/// The same mock on the SGLang wire: the generate stream is fed by the
-/// test the same way, the request it decoded is recorded, the status switch
-/// is shared; every other call is unused in tests.
 #[tonic::async_trait]
 impl sglang::sglang_scheduler_server::SglangScheduler for MockEngine {
     type GenerateStream = ReceiverStream<Result<sglang::GenerateResponse, Status>>;
@@ -402,7 +401,31 @@ impl sglang::sglang_scheduler_server::SglangScheduler for MockEngine {
     }
 }
 
-/// The wire a mock serves: the gateway's clients speak one per engine.
+#[tonic::async_trait]
+impl sglang_encoder::sglang_encoder_server::SglangEncoder for MockEngine {
+    async fn encode(
+        &self,
+        request: Request<sglang_encoder::EncodeRequest>,
+    ) -> Result<Response<sglang_encoder::EncodeResponse>, Status> {
+        self.state.record_trace("Encode", &request);
+        Ok(Response::new(sglang_encoder::EncodeResponse::default()))
+    }
+
+    async fn send(
+        &self,
+        _request: Request<sglang_encoder::SendRequest>,
+    ) -> Result<Response<sglang_encoder::SendResponse>, Status> {
+        Err(Status::unimplemented("unused in tests"))
+    }
+
+    async fn scheduler_receive_url(
+        &self,
+        _request: Request<sglang_encoder::SchedulerReceiveUrlRequest>,
+    ) -> Result<Response<sglang_encoder::SchedulerReceiveUrlResponse>, Status> {
+        Err(Status::unimplemented("unused in tests"))
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum Wire {
     Vllm,
@@ -414,23 +437,17 @@ pub async fn spawn_mock(
     serve(Wire::Vllm, None).await
 }
 
-/// The mock on the SGLang wire, tonic's default decode limit.
 pub async fn spawn_sglang_mock(
 ) -> Result<(String, Arc<MockState>), Box<dyn std::error::Error + Send + Sync>> {
     serve(Wire::Sglang, None).await
 }
 
-/// The mock on the SGLang wire with its decoder's message limit raised to
-/// `max_message_bytes`.
 pub async fn spawn_sglang_mock_decoding_up_to(
     max_message_bytes: usize,
 ) -> Result<(String, Arc<MockState>), Box<dyn std::error::Error + Send + Sync>> {
     serve(Wire::Sglang, Some(max_message_bytes)).await
 }
 
-/// The mock with its decoder's message limit raised to `max_message_bytes`
-/// (tonic's default is 4 MiB; the engine servicers raise theirs for the
-/// image tensors a request carries).
 pub async fn spawn_mock_decoding_up_to(
     max_message_bytes: usize,
 ) -> Result<(String, Arc<MockState>), Box<dyn std::error::Error + Send + Sync>> {
@@ -452,11 +469,14 @@ async fn serve(
             Server::builder().add_service(service)
         }
         Wire::Sglang => {
-            let mut service = sglang::sglang_scheduler_server::SglangSchedulerServer::new(mock);
+            let mut service =
+                sglang::sglang_scheduler_server::SglangSchedulerServer::new(mock.clone());
+            let mut encoder = sglang_encoder::sglang_encoder_server::SglangEncoderServer::new(mock);
             if let Some(bytes) = max_message_bytes {
                 service = service.max_decoding_message_size(bytes);
+                encoder = encoder.max_decoding_message_size(bytes);
             }
-            Server::builder().add_service(service)
+            Server::builder().add_service(service).add_service(encoder)
         }
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -476,7 +496,6 @@ pub fn generate_request(id: &str) -> proto::GenerateRequest {
     }
 }
 
-/// Wait (bounded) until the mock has recorded at least one abort.
 pub async fn wait_for_abort(state: &MockState) -> Vec<String> {
     for _ in 0..200 {
         let ids = state.aborted_ids();

@@ -1,16 +1,5 @@
-//! These rows record `select_pair` with round robin on both sides. Each pool applies the
-//! request's filter before its policy and excludes unready workers even without a filter.
-//! Narrowing a pool gives that candidate set its own rotation. An unchanged pool shares
-//! its rotation with plain requests.
-//!
-//! Each policy starts new rotations from a shared counter. The rows give each rotation
-//! a whole number of cycles regardless of its first worker. Recordings must agree
-//! across fresh pools and policies.
-//!
-//! ```text
-//! CLASSIC_ROWS_OUT=<dir> CLASSIC_ROWS_COMMIT=<commit> \
-//!   cargo test -p smg --lib classic_pair_select_rows::classic_ruled_pair_turn_rows -- --ignored --nocapture
-//! ```
+//! Run: `CLASSIC_ROWS_OUT=<dir> CLASSIC_ROWS_COMMIT=<commit> cargo test -p smg --lib
+//! classic_pair_select_rows::classic_ruled_pair_turn_rows -- --ignored --nocapture`.
 
 use serde::Serialize;
 use smg_worker::identity::basic::Worker;
@@ -22,7 +11,6 @@ const ROUNDS: usize = 600;
 const SHOWN: usize = 12;
 const TIMES: usize = 20;
 
-/// `None` omits the filter. `Some` refuses only the listed positions, prefill then decode.
 #[derive(Clone, Serialize)]
 struct Asked {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -39,8 +27,6 @@ fn ruled(prefills: &[usize], decodes: &[usize]) -> Asked {
     }
 }
 
-/// Pool entries put prefill before decode. `first` keeps the first `SHOWN` rounds of pairs.
-/// `shares` counts rounds per request position, then by pool and worker.
 #[derive(Serialize)]
 struct Row {
     name: &'static str,
@@ -61,7 +47,6 @@ struct Turns {
 }
 
 impl Turns {
-    /// Every worker starts idle and names no transport, so every prefill pairs with every decode.
     fn cell(&self) -> Cell {
         let pool = |side: usize| {
             let down = self.down.as_ref().map_or(&[][..], |down| &down[side][..]);

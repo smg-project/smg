@@ -137,11 +137,6 @@ impl StepExecutor<WorkerWorkflowData> for CheckLocalWorkerStep {
     }
 }
 
-/// Under `--mm-processing worker`, warn without refusing registration. Skip models with a
-/// registered or incoming encode worker because that pipeline rejects media references.
-/// Forwarded references go to a capable peer. Until one registers, `/readiness` names the model
-/// and forwarding fails with `no_media_ref_capable_worker`. The warned worker may serve requests
-/// with per-item hints via the router unless all the model's media processors apply those hints.
 fn warn_about_media_processing(workers: &[Arc<dyn Worker>], registry: &WorkerRegistry) {
     for worker in workers {
         let registered = registry.get_by_model(worker.model_id());
@@ -170,7 +165,6 @@ fn warn_about_media_processing(workers: &[Arc<dyn Worker>], registry: &WorkerReg
     }
 }
 
-/// Warn at registration because only one of the conflicting formats parses correctly.
 pub(super) fn warn_on_conflicting_parser_overrides(
     card: &ModelCard,
     worker_url: &str,
@@ -212,9 +206,6 @@ pub(super) fn warn_on_conflicting_parser_overrides(
     }
 }
 
-/// The worker may supply an ID or parser names absent from the registration request.
-/// Apply the same control character check before validating Symphony parsers and templates.
-/// An unknown override would leave the model's output unparsed.
 pub(super) fn validate_parser_overrides(card: &ModelCard, worker_url: &str) -> Result<(), String> {
     if let Some(refusal) = control_character_refusal(logged_strings(card)) {
         return Err(refusal);
@@ -290,10 +281,6 @@ fn registry_reads_over_the_flags(
     ))
 }
 
-/// For gRPC and ZMQ, a mark on the incoming card or a registered card for this model takes
-/// precedence over parser names. Report names only when their source doesn't select the marked
-/// table. Check the incoming worker each time, but registered workers' names and gateway flags
-/// only on the model's first mark.
 fn mark_reads_over_the_names(
     card: &ModelCard,
     worker_url: &str,
@@ -352,9 +339,6 @@ fn mark_reads_over_the_names(
     ))
 }
 
-/// For gRPC and ZMQ, the first known alias in sorted order wins when the registry doesn't
-/// know the served name, no card marks a table and no parser name is set. Report it while
-/// no worker of the model is registered, warning about each alias naming a different table.
 fn read_by_an_alias(
     card: &ModelCard,
     connection_mode: ConnectionMode,
@@ -399,9 +383,6 @@ fn read_by_an_alias(
     Some((read, set_aside))
 }
 
-/// Reject unusable or claimed addresses here. Repeated binds may show only a transport error.
-/// An `ipc://` path hashes to a fixed handshake port unless overridden by a `tcp://` address.
-/// A `tcp://` base is itself the handshake address and takes no override.
 fn validate_zmq_handshake_address(
     registry: &WorkerRegistry,
     url: &str,

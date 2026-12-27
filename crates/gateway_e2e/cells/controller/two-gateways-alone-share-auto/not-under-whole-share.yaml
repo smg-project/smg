@@ -1,0 +1,17 @@
+# The cell's spec with a whole share for each gateway: a gateway alone hands
+# out the whole budget of ten requests a minute.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  ten:
+    share: 1
+    rate_limits:
+      - by: admission
+        requests_per_minute: 10
+        mode: enforce
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: ten

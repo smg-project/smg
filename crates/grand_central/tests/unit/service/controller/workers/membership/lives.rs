@@ -1,6 +1,3 @@
-//! A row's life counts from the run's base under a term its log leads.
-//! A call naming a life that left must leave every later life alone.
-
 use super::*;
 use crate::store::membership::{self, Incarnations};
 
@@ -80,8 +77,6 @@ fn a_providers_registration_numbers_its_life_under_the_term_the_log_leads() {
     };
     assert_eq!(hosted.found_one(&maker, URL, &state), refusal);
     assert_eq!(store.all_rows(), (0, Vec::new()));
-    // A life is asked a row at a time: once the term has moved the turn
-    // makes none, at whichever row of a registration asks it.
     let turn = hosted.turn(TERM);
     assert_eq!(
         turn.life(),
@@ -96,7 +91,6 @@ fn a_life_is_numbered_by_the_term_above_its_registration_count() {
     assert_eq!(life(7, 0), (7 << 33) | 1);
     assert_eq!(life(7, 12), (7 << 33) | 13);
     assert_eq!(membership::life(7, 5, 12), (7 << 33) | 18, "from its base");
-    // Even the highest base leaves room for this many writes.
     let highest = membership::life(7, BOUND - 1, BOUND - 1);
     assert_eq!(highest, (7 << 33) | ((1 << 33) - 1));
     assert!(
@@ -104,8 +98,6 @@ fn a_life_is_numbered_by_the_term_above_its_registration_count() {
         "a later term stands above every count of an earlier one"
     );
 
-    // Two leaders that take the same URL first number two lives: the
-    // pair read at one names no row at the other.
     let (_, earlier) = door_in(7);
     let (_, later) = door_in(8);
     let first = row_of(
@@ -149,8 +141,6 @@ fn a_life_is_minted_only_under_a_term_its_log_leads() {
             (Code::Unavailable, super::super::LEADS_NO_TERM)
         );
     };
-    // The call was admitted under a term the log has left, or one it
-    // has not entered: the two terms are compared at the mint.
     for admitted in [TERM - 1, TERM + 1] {
         let told = door.register(&operator(), under(admitted), &ask(spec(URL), Mode::Add));
         refused(told);
@@ -167,7 +157,6 @@ fn a_life_is_minted_only_under_a_term_its_log_leads() {
     refused(told);
     assert_eq!(store.epoch(), 0, "a refused registration writes nothing");
     assert!(store.by_key(URL).is_none());
-    // A take above every term the log has seen starts a lead again.
     MemoryStore::set_term(store.as_ref(), TERM + 2);
     let row = row_of(
         &door
@@ -486,15 +475,12 @@ fn two_runs_under_one_term_number_a_urls_lives_apart() {
     let (_, later, standing) = run();
     assert_ne!(removed.incarnation, standing.incarnation);
     assert_ne!(removed.id, standing.id);
-    // Inside one run the count keeps its order: a later life has the
-    // higher number.
     let next = row_of(
         &earlier
             .register(&operator(), under(1), &ask(spec(URL), Mode::Replace))
             .expect("replaced"),
     );
     assert!(next.incarnation > removed.incarnation);
-    // A removal read at the earlier run names no row of the later one.
     let removal = proto::DeregisterWorkerRequest {
         worker_id: removed.id,
         revision: removed.revision,
@@ -525,8 +511,6 @@ fn a_removal_that_arrives_twice_never_takes_the_urls_next_registration() {
     };
     door.deregister(&operator(), under(TERM), &removal)
         .expect("removed");
-    // The worker registers again before the removal's retry lands (its
-    // first answer was lost): a new row, at the revision the first had.
     let second = row_of(
         &door
             .register(&operator(), under(TERM), &ask(spec(URL), Mode::Add))
@@ -567,7 +551,6 @@ fn a_patch_under_a_registration_that_left_never_writes_the_urls_next_one() {
             .register(&operator(), under(TERM), &ask(spec(URL), Mode::Add))
             .expect("registered again"),
     );
-    // A patch its caller made of the first registration, arriving late.
     let late = proto::PatchWorkerRequest {
         worker_id: first.id,
         labels: [("lane".to_owned(), "late".to_owned())].into(),

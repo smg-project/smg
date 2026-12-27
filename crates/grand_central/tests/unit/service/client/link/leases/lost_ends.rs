@@ -1,9 +1,6 @@
-//! An end that a session's queue took and the session lost beside a ticket.
-
 use super::*;
 use crate::service::proto::completed::Class;
 
-/// A lost lease end reaches the next controller while a standing ticket withholds `resume`.
 #[tokio::test(start_paused = true)]
 async fn an_end_lost_with_a_queue_beside_a_ticket_still_reaches_the_controller() {
     let mut peer = Peer::speaking(4, PAGED);

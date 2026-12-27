@@ -1,5 +1,3 @@
-//! The store's estimate must cover each row's wire size.
-
 use super::*;
 use crate::store::HttpVersion;
 
@@ -38,7 +36,6 @@ fn a_rows_weight_is_its_bytes_on_the_wire_with_its_numbers_at_their_widest() {
         facts: facts(&spec(), None).expect("a bare row"),
         ..full()
     };
-    // A row that names a runtime and scrapes nothing tells no family.
     let idle = WorkerRow {
         facts: WorkerFacts {
             signals: Signals {
@@ -159,10 +156,8 @@ fn the_stores_measure_is_never_under_the_wires_weight() {
     // Text allowances can mask a missing vision charge in the overall bound. Check it directly.
     let charged = |facts: &WorkerFacts| facts.weight(&Registrant::Control);
     assert_eq!(charged(&seeing) - charged(&stating), WorkerFacts::VISION);
-    // The fixed charge covers the offer block for any nondefault offer.
     assert_eq!(numeric(&offering) - numeric(&seeing), WorkerFacts::ENCODE);
     assert_eq!(charged(&offering) - charged(&seeing), WorkerFacts::ENCODE);
-    // Connector and contract each cost their bytes plus one text frame.
     let on = WorkerFacts {
         encode: EncodeOffer {
             connector: Some(text(300)),
@@ -265,8 +260,6 @@ fn the_stores_measure_is_never_under_the_wires_weight() {
         }
     }
 
-    // With little padding from text fields and snapshot age included, the demand block's
-    // own charge keeps the store estimate above the wire size.
     let lean = WorkerFacts {
         key: text(2_048),
         engine: text(2_048),
@@ -307,7 +300,6 @@ fn a_page_of_rows_at_their_bound_is_half_a_frame_and_an_answer_far_less() {
     };
     // A page frames each row in four bytes.
     assert!(page.encoded_len() <= FRAME / 2 + 4 * PAGE + 2);
-    // A replacement's answer carries two rows.
     let answer = event(replaced(&fat, &fat, true), u64::MAX, u64::MAX, u64::MAX);
     assert!(answer.encoded_len() <= 2 * ROW_BYTES + 64);
 }

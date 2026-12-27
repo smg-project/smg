@@ -1,13 +1,7 @@
 // Ported from the Apache-2.0 reference `vllm-engine-core-client`
 // (vllm-project/vllm): transport.rs.
 //
-// The frontend (SMG) BINDS all sockets; engines CONNECT in. Scoped to a single
-// shared transport with no DP coordinator (coordinator lands with DP>1). The
-// reference's `expect`/`panic`/`hex`/`thiserror-ext`/`enum-as-inner` are
-// replaced with std/error-handled equivalents to satisfy `clippy -D warnings`.
-
-//! The ZMQ transport: the sockets the frontend binds, the handshake that admits each engine, the
-//! sends to one engine and the output loop that reads them all.
+// The frontend (SMG) BINDS all sockets; engines CONNECT in.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -37,8 +31,7 @@ use crate::{
     startup::{StartupBudget, StartupClock},
 };
 
-/// Single-frame sentinel Python `EngineCoreProc` emits on the output socket when
-/// the engine dies.
+/// Single-frame sentinel Python `EngineCoreProc` emits on the output socket when the engine dies.
 pub const ENGINE_CORE_DEAD_SENTINEL: &[u8] = b"ENGINE_CORE_DEAD";
 
 /// Opaque routing identity of one engine on the frontend transport.
@@ -75,9 +68,8 @@ impl EngineId {
         Some(u16::from_le_bytes([self[0], self[1]]) as u32)
     }
 
-    /// Construct an engine id from the Python-compatible engine index encoding.
-    /// The identity is two bytes, so an index above [`u16::MAX`] cannot be
-    /// represented — it would alias another rank's identity.
+    /// The identity is two bytes, so an index above [`u16::MAX`] would alias another rank's
+    /// identity.
     pub fn from_engine_index(value: u32) -> Self {
         debug_assert!(
             value <= u32::from(u16::MAX),
@@ -115,32 +107,23 @@ impl TryFrom<EngineId> for PeerIdentity {
     }
 }
 
-/// Per-engine handshake result collected while bootstrapping one shared
-/// transport.
+/// Per-engine handshake result collected while bootstrapping one shared transport.
 #[derive(Clone, Debug)]
 pub struct ConnectedEngine {
-    /// The identity of the connected engine.
     pub engine_id: EngineId,
-    /// Post-init configuration received on the input socket registration.
     pub ready_response: EngineCoreReadyResponse,
 }
 
-/// The connected shared transport plus all registered engines after a
-/// successful startup handshake.
+/// The connected shared transport plus all registered engines after a successful startup handshake.
 pub struct ConnectedTransport {
-    /// Local address of the shared input socket engines connect to for requests.
     pub input_address: String,
-    /// Local address of the shared output socket engines connect to for outputs.
     pub output_address: String,
-    /// All engines connected through the startup handshake.
     pub engines: Vec<ConnectedEngine>,
-    /// The sending half of the shared input ROUTER socket.
     pub input_send: RouterSendHalf,
     /// Reports asynchronous disconnects after local send admission.
     pub input_events: SocketEvents<SocketEvent>,
     /// Drives read-side disconnect detection after the registration handshake.
     pub input_recv: RouterRecvHalf,
-    /// The shared output PULL socket for receiving all engines' responses.
     pub output_socket: PullSocket,
 }
 
@@ -152,15 +135,11 @@ enum EngineStartupState {
 
 #[cfg(test)]
 thread_local! {
-    /// The startup states of engines this thread read: the work a unit test
-    /// counts, with the harness running each test on a thread of its own.
     static STARTUP_STATES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Pause the next send on a current-thread test runtime until the test releases it.
     pub(crate) static SEND_GATE: std::cell::Cell<Option<std::sync::Arc<tokio::sync::Barrier>>> =
         const { std::cell::Cell::new(None) };
 }
 
-/// The startup states this thread read so far.
 #[cfg(test)]
 fn startup_states_read() -> usize {
     STARTUP_STATES_READ.with(std::cell::Cell::get)
@@ -183,12 +162,9 @@ fn unexpected_handshake(message: impl Into<String>) -> Error {
 /// How many engines a handshake awaits on its sockets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EngineCount {
-    /// This many, as the caller was told.
     Exactly(usize),
-    /// As many as the first engine to speak declares in its HELLO (or READY)
-    /// `engine_count`: an attention-DP group says its size, so a frontend
-    /// that was not told the count awaits the whole group. An engine that
-    /// declares none dials alone.
+    /// As many as the first engine to speak declares in its HELLO (or READY) `engine_count`; an
+    /// engine that declares none dials alone.
     Declared,
 }
 
@@ -198,14 +174,11 @@ impl From<usize> for EngineCount {
     }
 }
 
-/// Engine count and optional leader-owned values delivered to every engine in
-/// `INIT`.
+/// Engine count and optional leader-owned values delivered to every engine in `INIT`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HandshakeConfig {
-    /// How many engines the handshake awaits.
     pub engine_count: EngineCount,
-    /// Leader-owned `ParallelConfig` fields shared with every rank in `INIT`
-    /// (empty for same-host or independent-DP launches).
+    /// Empty for same-host or independent-DP launches.
     pub parallel_config: BTreeMap<String, crate::codec::OpaqueValue>,
 }
 
@@ -218,25 +191,12 @@ impl<T: Into<EngineCount>> From<T> for HandshakeConfig {
     }
 }
 
-/// The count a handshake message settles: a declared `engine_count`, or one
-/// engine for an engine that declares none.
 fn declared_count(message: &ReadyMessage) -> usize {
     message.engine_count.unwrap_or(1).max(1)
 }
 
-/// Connect to one or more engines through the startup handshake protocol,
-/// returning the shared data-plane transport plus the registered engines.
-///
-/// The frontend binds the shared input/output sockets first, then the handshake
-/// socket, drives HELLO -> INIT -> READY per engine, and finally waits for each
-/// engine to register (its `EngineCoreReadyResponse`) on the input socket.
-///
-/// `config` carries how many engines to await ([`EngineCount`]; a plain count
-/// is [`EngineCount::Exactly`]) and any leader-owned `parallel_config` values
-/// to send in `INIT`. `startup` bounds the waits: a plain
-/// [`std::time::Duration`] is a per-message timeout; a [`StartupBudget`] lets
-/// signs of life from outside the wire extend the silence bound, under a
-/// ceiling.
+/// Connect to one or more engines through the startup handshake protocol, returning the shared
+/// data-plane transport plus the registered engines.
 pub async fn connect_handshake(
     handshake_address: &str,
     config: impl Into<HandshakeConfig>,
@@ -244,8 +204,6 @@ pub async fn connect_handshake(
     local_output_address: &str,
     startup: impl Into<StartupBudget>,
 ) -> Result<ConnectedTransport> {
-    // Settled up front when the caller says it, else by the first engine to
-    // speak.
     let config = config.into();
     let mut expected = match config.engine_count {
         EngineCount::Exactly(0) => {
@@ -282,32 +240,15 @@ pub async fn connect_handshake(
     };
     let payload = Bytes::from(encode_msgpack(&init_message)?);
 
-    // 2. Bind the shared handshake socket. All engines connect here with their
-    //    own identities; startup order does not matter.
     let mut handshake_socket = RouterSocket::new();
     handshake_socket.bind(handshake_address).await?;
 
     let mut engines: BTreeMap<EngineId, EngineStartupState> = BTreeMap::new();
-    // How many greeted engines still owe their READY. The loop asks at every
-    // message whether one is left; a count answers that without a walk of
-    // every engine's state.
     let mut ready_owed = 0_usize;
 
-    // 3. Drive HELLO -> INIT -> READY for every engine in one loop, until
-    //    every engine has said both. READY may overlap the HELLO phase, so a
-    //    HELLO is answered with INIT while engines are still missing and
-    //    refused once all are known, and a READY marks its engine whenever
-    //    it arrives.
-    //
-    //    An engine says HELLO once when it starts and READY once when its
-    //    init is done, and repeats neither; the frontend that answered its
-    //    HELLO need not be the one that hears its READY, when the frontend
-    //    restarted or bound again while the engine was loading. So a READY
-    //    from an engine no HELLO of this handshake introduced is taken as
-    //    that engine's (the INIT it holds names these same addresses), and a
-    //    second HELLO from an engine still between INIT and READY is a
-    //    restarted engine process, greeted again. Either way the engine
-    //    registers on the input socket once ready, as every engine does.
+    // An engine says HELLO and READY once each, and the frontend that answered its HELLO may not
+    // hear its READY, so an unknown READY is accepted and a second HELLO before READY is a
+    // restarted engine, greeted again.
     while expected.is_none_or(|count| engines.len() < count) || ready_owed > 0 {
         let awaiting_hello = expected.is_none_or(|count| engines.len() < count);
         let stage = if awaiting_hello { "HELLO" } else { "READY" };
@@ -398,7 +339,6 @@ pub async fn connect_handshake(
         }
     }
 
-    // 4. Wait for every engine to register on the shared input socket.
     let engines =
         wait_for_input_registrations(&mut input_socket, engines.into_keys(), &clock).await?;
     info!(engine_count = engines.len(), "engines connected");
@@ -416,8 +356,6 @@ pub async fn connect_handshake(
     })
 }
 
-/// Bind the shared input (ROUTER) and output (PULL) sockets to the given
-/// addresses (`ipc://` on the same host, `tcp://` otherwise).
 async fn bind_local_sockets(
     local_input_address: &str,
     local_output_address: &str,
@@ -431,7 +369,6 @@ async fn bind_local_sockets(
     Ok((input_address, input_socket, output_address, output_socket))
 }
 
-/// Decode a 2-frame handshake message `[engine_id, ready-payload]`.
 fn decode_handshake_message(message: ZmqMessage) -> Result<(EngineId, ReadyMessage)> {
     let frames = message.into_vec();
     let [id_frame, payload] = frames.as_slice() else {
@@ -445,10 +382,7 @@ fn decode_handshake_message(message: ZmqMessage) -> Result<(EngineId, ReadyMessa
     Ok((engine_id, handshake_message))
 }
 
-/// Send a pre-encoded INIT payload giving the engine the frontend's data-plane
-/// addresses and leader-owned `parallel_config`. The send waits under `clock`,
-/// as the handshake's receives do: a send that cannot end fails the handshake
-/// at its startup bound.
+/// The send waits under `clock`: a send that cannot end fails the handshake at its startup bound.
 async fn send_init_message(
     handshake_socket: &mut impl SocketSend,
     engine_id: &EngineId,
@@ -464,8 +398,6 @@ async fn send_init_message(
     Ok(())
 }
 
-/// Wait for each engine to connect to the shared input socket and register with
-/// `[identity, EngineCoreReadyResponse]`.
 async fn wait_for_input_registrations(
     input_socket: &mut RouterSocket,
     expected_engines: impl IntoIterator<Item = EngineId>,
@@ -525,11 +457,8 @@ async fn wait_for_input_registrations(
         .collect()
 }
 
-/// Check every connected engine's declared positional layouts against the
-/// prefixes `P`'s encoders fill ([`EngineProtocol::check_layouts`]), once,
-/// before the first request goes out: a mismatch fails the connection with
-/// the engine, the struct and the field named, rather than failing each
-/// request that engine cannot decode.
+/// Check every connected engine's declared positional layouts against what `P`'s encoders fill; a
+/// mismatch is an error naming the engine, the struct and the field.
 pub fn check_engine_layouts<P: EngineProtocol>(transport: &ConnectedTransport) -> Result<()> {
     for engine in &transport.engines {
         if let Err(error) = P::check_layouts(&engine.ready_response) {
@@ -546,7 +475,6 @@ pub fn check_engine_layouts<P: EngineProtocol>(transport: &ConnectedTransport) -
 }
 
 /// Send an encoded request to one engine over the shared input ROUTER socket.
-/// Frames: `[engine_id, request_type, payload, aux..]`.
 pub async fn send_message(
     input_send: &mut RouterSendHalf,
     engine_id: &EngineId,
@@ -574,10 +502,8 @@ pub async fn send_message(
     Ok(())
 }
 
-/// Receive engine outputs from the shared PULL socket, decode them with the
-/// engine's protocol `P`, and forward them on `tx`. Terminates on the
-/// `ENGINE_CORE_DEAD` sentinel, a transport error, or when the receiver is
-/// dropped. Decode errors are forwarded but do not stop the loop.
+/// Receive engine outputs from the shared PULL socket, decode them with the engine's protocol `P`,
+/// and forward them on `tx`.
 pub async fn run_output_loop<P: EngineProtocol>(
     output_socket: PullSocket,
     tx: mpsc::Sender<Result<EngineBatch<P::Output>>>,
@@ -590,9 +516,8 @@ pub async fn run_output_loop<P: EngineProtocol>(
     .await;
 }
 
-/// Same as [`run_output_loop`], stamping each received batch with the instant
-/// it was read from zeromq so the dispatcher can tell whether an idle snapshot
-/// arrived before or after a local abort was admitted by the input writer.
+/// Each batch is stamped with the instant it was read so the dispatcher can tell whether an idle
+/// snapshot arrived before or after a local abort was admitted.
 pub(crate) async fn run_output_loop_stamped<P: EngineProtocol>(
     output_socket: PullSocket,
     tx: mpsc::Sender<(Instant, Result<EngineBatch<P::Output>>)>,
@@ -638,8 +563,6 @@ async fn run_output_loop_with<P, F>(
         let decoded = match P::decode_batch(&frames, &layout) {
             Ok(decoded) => Ok(decoded),
             Err(error) => {
-                // Keep the loop running so a single bad message doesn't drop the
-                // engine connection.
                 warn!(%error, "failed to decode output message");
                 Err(error)
             }
@@ -676,8 +599,6 @@ mod tests {
 
     const TIMEOUT: Duration = Duration::from_secs(10);
 
-    /// A frontend whose handshake with one mock engine (index 0) is done, that
-    /// engine, and the namespace whose paths the sockets live on.
     async fn connected_frontend() -> (ConnectedTransport, MockEngine, IpcNamespace) {
         let ns = IpcNamespace::new().unwrap();
         let (handshake, input, output) = (
@@ -715,7 +636,6 @@ mod tests {
     async fn handshake_then_request_and_output_roundtrip() {
         let (transport, mut engine, _ns) = connected_frontend().await;
 
-        // Registration surfaced the engine + its post-init config.
         assert_eq!(transport.engines.len(), 1);
         assert_eq!(
             transport.engines[0].engine_id,
@@ -734,7 +654,6 @@ mod tests {
         } = transport;
         let engine_id = engines[0].engine_id.clone();
 
-        // Send an Add request; the engine receives [request_type, payload].
         let request = EngineCoreRequest {
             request_id: "req-1".to_string(),
             prompt_token_ids: Some(vec![1, 2, 3]),
@@ -757,7 +676,6 @@ mod tests {
         assert_eq!(received.request_id, "req-1");
         assert_eq!(received.prompt_token_ids, Some(vec![1, 2, 3]));
 
-        // Engine pushes a terminal output; the output loop decodes + forwards it.
         let (out_tx, mut out_rx) = mpsc::channel(4);
         #[expect(
             clippy::disallowed_methods,
@@ -820,15 +738,10 @@ mod tests {
         assert!(matches!(received, Err(Error::EngineCoreDead)));
     }
 
-    /// The INIT send waits under the startup clock, as the receives do: a
-    /// send that cannot end fails the handshake at the clock's bound.
     #[tokio::test(start_paused = true)]
     async fn the_init_send_waits_under_the_startup_clock() {
-        /// A send half whose send never ends: a peer the INIT cannot reach.
         struct StuckSendHalf;
 
-        // The one method of the send trait in its plain form, a boxed
-        // future.
         impl SocketSend for StuckSendHalf {
             fn send<'life0, 'async_trait>(
                 &'life0 mut self,
@@ -844,8 +757,6 @@ mod tests {
 
         let clock = StartupClock::new(TIMEOUT);
         let engine_id = EngineId::from_engine_index(0);
-        // A bound on the paused clock far beyond the startup budget: a send
-        // that outlives it did not end by the handshake's clock.
         let outcome = tokio::time::timeout(
             Duration::from_secs(3600),
             send_init_message(&mut StuckSendHalf, &engine_id, &Bytes::new(), &clock),
@@ -861,8 +772,6 @@ mod tests {
         );
     }
 
-    /// READY may overlap the HELLO phase: the first engine says HELLO and
-    /// READY while the second has not said HELLO yet, and both are kept.
     #[tokio::test]
     async fn a_ready_that_overlaps_the_hello_phase_is_kept() {
         let ns = IpcNamespace::new().unwrap();
@@ -878,9 +787,7 @@ mod tests {
                 default_ready_response(),
             )
             .await;
-            // The frontend, idle on its socket, has taken the first READY
-            // long before this pause ends; the second HELLO then finds one
-            // engine known and ready and one still missing.
+            // The frontend has taken the first READY long before this pause ends.
             tokio::time::sleep(Duration::from_millis(200)).await;
             let second = connect_to_frontend(
                 &handshake,
@@ -912,9 +819,6 @@ mod tests {
         );
     }
 
-    /// A handshake not told its engine count awaits the group the first
-    /// engine's HELLO declares: both ranks of a declared group of two are
-    /// connected, whichever dials first.
     #[tokio::test]
     async fn a_handshake_given_no_count_awaits_the_group_the_engines_declare() {
         let ns = IpcNamespace::new().unwrap();
@@ -946,10 +850,6 @@ mod tests {
         assert_eq!(transport.engines.len(), 2);
     }
 
-    /// A rank that declares a different group size than the handshake
-    /// awaits (the size the first rank declared, or the caller's count) is
-    /// warned about, not refused: the size already settled stands and the
-    /// handshake completes with that many ranks.
     #[tokio::test]
     async fn a_rank_declaring_another_group_size_is_warned_about_and_the_handshake_proceeds() {
         for count in [EngineCount::Declared, EngineCount::Exactly(2)] {
@@ -959,10 +859,8 @@ mod tests {
                 ns.input_endpoint(),
                 ns.output_endpoint(),
             );
-            // The first rank to speak settles the size at two; the second
-            // declares three, dialing only once the first holds its INIT (the
-            // frontend answers INIT per HELLO), so the order never depends on
-            // timing. Both READYs then run together.
+            // The second rank dials only once the first holds its INIT, so the order never depends
+            // on timing.
             let ranks = async {
                 let first =
                     hello_in_group(&handshake, EngineId::from_engine_index(0), Some(2)).await?;
@@ -983,8 +881,6 @@ mod tests {
         }
     }
 
-    /// An engine that declares no group dials alone: a handshake not told its
-    /// count connects it by itself, as a handshake told one does.
     #[tokio::test]
     async fn an_engine_that_declares_no_group_is_awaited_alone() {
         let ns = IpcNamespace::new().unwrap();
@@ -1005,8 +901,6 @@ mod tests {
         assert_eq!(transport.expect("frontend handshake").engines.len(), 1);
     }
 
-    /// Once every expected engine has said HELLO, a further HELLO is refused
-    /// with the "after INIT phase" error.
     #[tokio::test]
     async fn a_hello_after_every_engine_is_known_is_refused() {
         let ns = IpcNamespace::new().unwrap();
@@ -1021,8 +915,6 @@ mod tests {
             reason = "the mock engines are torn down when the test ends"
         )]
         let mocks = tokio::spawn(async move {
-            // The one expected engine has said HELLO and holds its INIT; a
-            // second engine's HELLO arrives while the first is not ready.
             let _first = hello(&mocks_handshake, EngineId::from_engine_index(0))
                 .await
                 .expect("first HELLO");
@@ -1039,10 +931,6 @@ mod tests {
         );
     }
 
-    /// An engine says HELLO once, so a second HELLO from an engine between
-    /// INIT and READY is a restarted engine process: it is greeted again and
-    /// connects, where refusing it would leave the new process waiting for
-    /// an INIT that never comes.
     #[tokio::test]
     async fn a_second_hello_from_an_engine_still_initialising_is_greeted_again() {
         let ns = IpcNamespace::new().unwrap();
@@ -1052,13 +940,9 @@ mod tests {
             ns.output_endpoint(),
         );
         let engine = async {
-            // The first process says HELLO, holds its INIT and dies loading;
-            // the frontend hears nothing of that.
             let first = hello(&handshake, EngineId::from_engine_index(0))
                 .await
                 .expect("first HELLO");
-            // Its replacement says HELLO under the same identity, is greeted
-            // again, loads, and says READY.
             let second = hello(&handshake, EngineId::from_engine_index(0))
                 .await
                 .expect("second HELLO");
@@ -1079,9 +963,6 @@ mod tests {
         );
     }
 
-    /// A handshake given leader-owned `parallel_config` values delivers that
-    /// exact map in `INIT` to every engine, including a restarted engine that
-    /// sends a second `HELLO` between `INIT` and `READY`.
     #[tokio::test]
     async fn parallel_config_is_sent_on_initial_and_repeated_hello() {
         let ns = IpcNamespace::new().unwrap();
@@ -1126,10 +1007,6 @@ mod tests {
         assert_eq!(transport.engines.len(), 2);
     }
 
-    /// An engine says READY once: a second READY under an identity that is
-    /// ready already is refused for as long as the handshake reads messages,
-    /// whether the other engine of the group holds its INIT or has yet to
-    /// say HELLO.
     #[tokio::test]
     async fn a_second_ready_from_a_ready_engine_is_refused() {
         let first_engine = EngineId::from_engine_index(0);
@@ -1154,9 +1031,6 @@ mod tests {
                 } else {
                     None
                 };
-                // The mock engine says READY once and hangs up, so the first
-                // engine speaks on a socket of its own: HELLO, then READY
-                // twice behind its INIT.
                 wait_for_endpoint(&handshake).await.expect("endpoint");
                 let identity = PeerIdentity::try_from(first_engine.clone()).expect("identity");
                 let mut options = SocketOptions::default();
@@ -1185,13 +1059,6 @@ mod tests {
         }
     }
 
-    /// The frontend that answered an engine's HELLO need not be the one that
-    /// hears its READY: when the frontend gave up its wait (or restarted) and
-    /// bound again while the engine was loading, the engine's one READY and
-    /// one input registration reach a handshake that never greeted it. They
-    /// are taken as that engine's: the INIT it holds names these same
-    /// addresses, and an engine says HELLO once, so waiting for another
-    /// would strand it for good.
     #[tokio::test]
     async fn a_ready_from_an_engine_an_earlier_handshake_greeted_completes_the_handshake() {
         let ns = IpcNamespace::new().unwrap();
@@ -1200,11 +1067,8 @@ mod tests {
             ns.input_endpoint(),
             ns.output_endpoint(),
         );
-        // The first handshake greets the engine and gives up its READY wait
-        // while the engine is still loading. Its 300 ms of silence run out in
-        // that wait alone: until its HELLO is answered the engine counts as
-        // alive, with a sign of life on every poll and the engine polled
-        // first, so a starved host cannot spend them on the greeting.
+        // The 300 ms of silence run out in the READY wait alone: the engine counts as alive on
+        // every poll until its HELLO is answered.
         let alive = crate::EngineLiveness::new();
         let first_startup = StartupBudget {
             silence: Duration::from_millis(300),
@@ -1229,9 +1093,6 @@ mod tests {
             "{error}"
         );
         let engine = engine.expect("HELLO/INIT with the first handshake");
-        // The dropped listeners' socket files go on their own tasks; a real
-        // frontend binds again a health probe later, the test once they are
-        // gone.
         tokio::time::timeout(TIMEOUT, async {
             while [&handshake, &input, &output].into_iter().any(|endpoint| {
                 endpoint
@@ -1244,8 +1105,6 @@ mod tests {
         .await
         .expect("the dropped listeners' socket files go");
 
-        // The frontend binds again; the engine's handshake socket reconnects,
-        // and its READY, then its registration, arrive at the new handshake.
         let (transport, engine) = tokio::join!(
             connect_handshake(&handshake, 1, &input, &output, TIMEOUT),
             async {
@@ -1269,9 +1128,6 @@ mod tests {
         );
     }
 
-    /// A handshake reads an engine's startup state once, at its READY (the
-    /// check that refuses a second one), whatever the size of the group and
-    /// the order of its READY messages: it walks the states at no message.
     #[tokio::test]
     async fn a_handshake_reads_one_startup_state_for_each_ready_at_any_group_size() {
         let mut read = Vec::new();

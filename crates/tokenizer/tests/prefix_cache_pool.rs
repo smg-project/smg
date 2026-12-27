@@ -1,10 +1,3 @@
-//! A prefix-cache miss encodes the segments of a long text on the pool and joins their ids in
-//! order. The ids it returns, and the ids its entries splice into later turns of the
-//! conversation, must equal the uncached encode's: for texts below and above the size where the
-//! pool takes over, and for a segment so long that the encoder takes the pool again inside the
-//! miss. Each case runs in its own pool of two threads: a miss takes the pool only where the
-//! pool has more than one thread.
-
 #![expect(clippy::expect_used, reason = "tests that stop on a broken setup")]
 
 mod common;
@@ -22,11 +15,8 @@ const TURN_END: &str = "<|im_end|>";
 /// a miss follows its rule (private to the crate; the cases beside the cache hold its edge).
 const POOL_MIN_BYTES: usize = 64 << 10;
 
-/// The words of a turn that alone passes [`POOL_MIN_BYTES`]: a word of
-/// [`turn`] is 16 bytes or more.
 const LONG_TURN_WORDS: u64 = 4_500;
 
-/// A small generator, so that the conversations are the same in every run.
 struct Draw(u64);
 
 impl Draw {
@@ -39,7 +29,6 @@ impl Draw {
     }
 }
 
-/// One turn of `words` words out of a few hundred, ended by the turn token.
 fn turn(draw: &mut Draw, words: u64) -> String {
     let mut text = String::new();
     for _ in 0..words {
@@ -59,14 +48,12 @@ fn ids(tokenizer: &dyn Tokenizer, text: &str) -> Vec<u32> {
         .to_vec()
 }
 
-/// A small vocabulary of the test's own, with the turn token.
 fn small_vocabulary() -> Arc<dyn Tokenizer> {
     Arc::new(HuggingFaceTokenizer::from_tokenizer(
         common::byte_level_bpe(&common::FEW_MERGES, &[TURN_END]),
     ))
 }
 
-/// An empty cache of prefixes alone over `inner`.
 fn prefix_cached(inner: &Arc<dyn Tokenizer>) -> CachedTokenizer {
     CachedTokenizer::new(
         Arc::clone(inner),
@@ -96,7 +83,6 @@ fn a_miss_and_the_turns_behind_it_return_the_uncached_ids() {
         let mut draw = Draw(0x9E37_79B9_7F4A_7C15);
         let mut largest_miss = 0;
         for conversation in 0..12_u64 {
-            // Short conversations stay under the pool's size, long ones pass it with many segments.
             let turns = 2 + draw.below(if conversation % 2 == 0 { 6 } else { 48 });
             let cached = prefix_cached(&inner);
             let mut text = String::new();
@@ -106,9 +92,6 @@ fn a_miss_and_the_turns_behind_it_return_the_uncached_ids() {
                 if at % 3 != 2 && at + 1 != turns {
                     continue;
                 }
-                // A request of the conversation so far: a miss the first
-                // time, a hit with a rest behind it later, then the same
-                // text again.
                 let request = format!("{text}the next question");
                 let uncached = ids(inner.as_ref(), &request);
                 for round in 0..2 {
@@ -120,7 +103,6 @@ fn a_miss_and_the_turns_behind_it_return_the_uncached_ids() {
                     );
                 }
             }
-            // The whole conversation as a cache's first request: a miss over every segment.
             assert_eq!(
                 ids(&prefix_cached(&inner), &text),
                 ids(inner.as_ref(), &text),
@@ -136,14 +118,11 @@ fn a_miss_and_the_turns_behind_it_return_the_uncached_ids() {
     });
 }
 
-/// Two segments, one alone over the pool size: the miss hands them to the pool, and inside that
-/// task the encoder takes the pool again, through one request and through a batch.
 #[test]
 fn a_miss_with_a_segment_of_the_pool_size_returns_the_uncached_ids() {
     on_a_pool_of_two(|| {
         let inner = small_vocabulary();
         let mut draw = Draw(0x2545_F491_4F6C_DD1D);
-        // The long segment first, as the start of the text, and last, behind a turn token.
         let long_first = format!(
             "{}{}the next question",
             turn(&mut draw, LONG_TURN_WORDS),
@@ -172,7 +151,6 @@ fn a_miss_with_a_segment_of_the_pool_size_returns_the_uncached_ids() {
                 text.len()
             );
         }
-        // A batch hands each of its texts to the pool before the miss does.
         let batch = prefix_cached(&inner)
             .encode_batch(&texts, false)
             .expect("encode");

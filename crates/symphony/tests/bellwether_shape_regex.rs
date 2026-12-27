@@ -1,30 +1,6 @@
 //! The shape matcher against Python's `regex` module, the dialect response templates are written
-//! in.
-//!
-//! bellwether's `bellwether patterns` records, with `regex` and `DOTALL` as transformers compiles
-//! a template's patterns, what `match` says about every pattern a call shape runs in the public
-//! response templates (the header after a call's marker, the text before its closing marker, a
-//! parameter's tag with its value's ends), and about a few patterns on abstract tags for what no
-//! public template writes: whether each text matches, where the match ends, what `name`, `key` and
-//! `value` capture, and which end closed a value. For a written text it also records the answer for
-//! every prefix taken as the whole text. Each pattern is lowered here by hand into a
-//! [`Pattern`] and its [`End`]s, next to the source it is lowered from, which must be the source
-//! the fixture recorded. The recordings are `patterns/regex.jsonl`, `patterns/search.jsonl` and
-//! `patterns/classes.json` of the tree `BELLWETHER_FIXTURES` names, the one `bellwether unpack`
-//! writes from the commit CI pins; without them each test prints why it skips and passes.
-//!
-//! Every text is fed at every chunking (whole, cut once at every place for a short one, a
-//! character at a time, thirty seeded plans), and the matcher's answer must be the recorded one.
-//! A verdict the matcher gives before the end of a text must be the one it gives at the end, and
-//! a verdict it gives at the edge of a prefix must be the recorded answer both for the prefix and
-//! for the whole text: a decision is taken only when no continuation can change it. The classes
-//! are built from the module's own `\w`, `\s` and `\d` tables, also recorded, and checked against
-//! the module's answer for a set of probe characters.
-//!
-//! The script also records where a region closes: for each trailer, the text before a call's
-//! closing marker, the start `search` gives for the trailer followed by the marker at the end of a
-//! text. [`Suffix`] must give that start at every chunking, and, fed a written text a character
-//! at a time, the start recorded for each prefix as it goes.
+//! in; without the fixtures named by `BELLWETHER_FIXTURES` each test prints why it skips and
+//! passes.
 
 #[expect(
     dead_code,
@@ -37,7 +13,6 @@ use std::{collections::BTreeMap, fs, path::Path};
 use serde::Deserialize;
 use symphony::shape::{Atom, Class, End, Matcher, Pattern, Slot, Suffix, Verdict};
 
-/// One pattern as the fixture recorded it.
 #[derive(Deserialize)]
 struct Recorded {
     id: String,
@@ -49,15 +24,12 @@ struct Recorded {
 #[derive(Deserialize)]
 struct Case {
     text: String,
-    /// The answer for the whole text.
     #[serde(rename = "match")]
     answer: Option<Answer>,
-    /// For a written text, the answer for each prefix of it, by its length in characters.
     #[serde(default)]
     prefixes: Option<Vec<Option<Answer>>>,
 }
 
-/// A trailer as the fixture recorded it: the marker after it, and where the region closes.
 #[derive(Deserialize)]
 struct Searched {
     id: String,
@@ -72,7 +44,6 @@ struct Search {
     text: String,
     /// Where the trailer starts when the marker comes at the end of the text.
     start: Option<usize>,
-    /// For a written text, the start for each prefix of it, by its length in characters.
     #[serde(default)]
     prefixes: Option<Vec<Option<usize>>>,
 }
@@ -87,7 +58,6 @@ struct Answer {
     ending: Option<usize>,
 }
 
-/// The module's tables, recorded with it.
 #[derive(Deserialize)]
 struct Tables {
     regex: String,
@@ -99,7 +69,6 @@ struct Tables {
     members: BTreeMap<String, String>,
 }
 
-/// The classes the patterns use, built from the tables.
 struct Classes {
     word: Class,
     space: Class,
@@ -129,7 +98,6 @@ fn tables(patterns: &Path) -> Tables {
     tables
 }
 
-/// A table's ranges, each written as its first and last character.
 #[expect(
     clippy::panic,
     reason = "a range written otherwise ends the test with the range"
@@ -157,7 +125,6 @@ impl Classes {
         }
     }
 
-    /// The class a pattern's source spells.
     #[expect(
         clippy::panic,
         reason = "a class the test has no spelling for ends it with the class"
@@ -242,7 +209,6 @@ fn end(consume: impl IntoIterator<Item = Atom>, ahead: impl IntoIterator<Item = 
     }
 }
 
-/// A pattern lowered by hand: the source it is lowered from, its atoms, and its value's ends.
 struct Lowered {
     source: &'static str,
     pattern: Pattern,
@@ -269,14 +235,9 @@ fn lowered_with_ends(
     }
 }
 
-/// Muse Glimmer's parameter tag, the longest source here.
 const MUSE_PARAMETER: &str =
     r#"<atem:parameter\b[^>]*?\bname="(?P<key>[^"]+)"[^>]*?>(?P<value>.*?)</atem:parameter>"#;
 
-/// Every recorded pattern, lowered as a compiler lowers it: consecutive characters are one
-/// literal, `(?:LIT)?` is optional, a class or a repeated class is a run (`\n?` one of at most one
-/// character), a named group around a run captures it, and a value's ends are the alternatives
-/// after its `.*?`, each split at its lookahead.
 #[expect(
     clippy::panic,
     reason = "a recorded pattern with no lowering ends the test with its id"
@@ -498,8 +459,6 @@ fn lower(id: &str, c: &Classes) -> Lowered {
     }
 }
 
-/// The ways to cut `text`: whole, once at every place for a text of at most 64 bytes, a character
-/// at a time, and thirty seeded plans of one to eight characters a piece.
 fn plans(text: &str) -> Vec<Vec<usize>> {
     let starts: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
     let mut plans = vec![Vec::new(), starts.iter().skip(1).copied().collect()];
@@ -524,7 +483,6 @@ fn plans(text: &str) -> Vec<Vec<usize>> {
     plans
 }
 
-/// The matcher's verdict in the fixture's terms; `None` for no match.
 #[expect(clippy::panic, reason = "a finished matcher always has an answer")]
 fn answer(verdict: &Verdict) -> Option<Answer> {
     match verdict {
@@ -543,7 +501,6 @@ fn answer(verdict: &Verdict) -> Option<Answer> {
     }
 }
 
-/// Feed `text` cut at `cuts`, then finish: the answer. A verdict given on the way must stay.
 fn replay(
     lowered: &Lowered,
     word: &Class,
@@ -585,7 +542,6 @@ fn every_class_holds_what_the_regex_module_says_it_holds() {
             assert_eq!(class.contains(c), member == '1', "{source} and {c:?}");
         }
     }
-    // The tables read by search are the tables as written, at every character there is.
     for table in [&tables.word, &tables.space, &tables.digit] {
         let written = ranges(table);
         let class = Class::new(written.iter().copied(), false);
@@ -678,7 +634,6 @@ fn the_matcher_answers_as_the_regex_module_does_at_every_chunking() {
     assert_eq!((patterns, texts), (24, 1_790), "the fixture as recorded");
 }
 
-/// The one character before a text, as the fixture writes it.
 #[expect(
     clippy::expect_used,
     reason = "a fixture with no character where one is written ends the test"
@@ -692,7 +647,6 @@ fn one_before(id: &str, before: Option<&str>) -> Option<char> {
     })
 }
 
-/// Feed `text` cut at `cuts` to a search, then ask where a match ending there starts.
 fn search(
     lowered: &Lowered,
     word: &Class,

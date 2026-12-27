@@ -7,8 +7,6 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-// The entry lives beside the model card in the worker crate; the path it had
-// here is kept.
 #[doc(inline)]
 pub use smg_worker::models::ModelObject;
 

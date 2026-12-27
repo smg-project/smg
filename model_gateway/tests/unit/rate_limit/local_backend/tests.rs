@@ -79,7 +79,6 @@ async fn replace_keeps_a_bucket_whose_limits_stand_with_its_fill() {
             dropped: 0
         }
     );
-    // 40 of the 100 are left: the fill carried with the bucket.
     denied(backend.reserve(reserve_request("auth:team-red", 50)).await);
     assert_eq!(
         backend.reserve(reserve_request("auth:team-red", 40)).await,
@@ -98,7 +97,6 @@ async fn replace_with_a_raised_limit_opens_headroom_at_once() {
 
     let report = backend.replace_policy(policy_set(300, 5));
     assert_eq!(report.replaced, 1);
-    // The 100 spent carry over: 200 of the 300 are open now.
     assert_eq!(
         backend.reserve(reserve_request("auth:team-red", 150)).await,
         ReserveOutcome::Admitted
@@ -119,10 +117,6 @@ async fn replace_with_a_limit_below_the_spending_admits_again_within_one_window(
     );
 
     backend.replace_policy(policy_set(10, 5));
-    // 100 spent against a capacity of 10: the counter starts empty, not
-    // 90 below zero, so the smallest ask waits for its refill and no
-    // longer than the window (the old window's spending at the new rate
-    // would be nine minutes).
     let retry_after = denied(backend.reserve(reserve_request("auth:team-red", 1)).await);
     assert!(retry_after > 0 && retry_after <= 60, "{retry_after}");
 }
@@ -133,7 +127,6 @@ async fn replace_with_a_lowered_limit_carries_the_settlement_debt_in_full() {
     let req = reserve_request("auth:team-red", 100);
     let charge_id = req.request_charge_id;
     assert_eq!(backend.reserve(req).await, ReserveOutcome::Admitted);
-    // 50 tokens of debt: the completion used more than was reserved.
     backend
         .settle_success(
             charge_id,
@@ -146,9 +139,6 @@ async fn replace_with_a_lowered_limit_carries_the_settlement_debt_in_full() {
         .await;
 
     backend.replace_policy(policy_set(10, 5));
-    // The debt is carried as it was: 50 below zero against a capacity
-    // of 10 waits longer than one window, as it would have at the old
-    // rate for a smaller bucket.
     let retry_after = denied(backend.reserve(reserve_request("auth:team-red", 1)).await);
     assert!(retry_after > 60 && retry_after < u64::MAX, "{retry_after}");
 }
@@ -170,8 +160,6 @@ async fn replace_drops_a_removed_tenant_to_the_default_policy() {
         report.replaced, 1,
         "the bucket now carries the default's limits"
     );
-    // 500 spent against the default's 100: refused until the refill;
-    // another tenant is untouched.
     denied(backend.reserve(reserve_request("auth:team-red", 1)).await);
     assert_eq!(
         backend.reserve(reserve_request("auth:team-blue", 90)).await,
@@ -214,7 +202,6 @@ async fn replace_drops_the_bucket_of_a_rule_the_policy_no_longer_has() {
         }
     );
     assert_eq!(backend.buckets.len(), 1);
-    // The model is limited by the tenant's bucket alone now: 900 are left there.
     let mut req = reserve_request("auth:team-red", 900);
     req.model_id = Some("gpt-4");
     assert_eq!(backend.reserve(req).await, ReserveOutcome::Admitted);
@@ -228,9 +215,6 @@ async fn a_reservation_open_across_a_replacement_settles_on_the_live_bucket() {
     assert_eq!(backend.reserve(req).await, ReserveOutcome::Admitted);
 
     backend.replace_policy(policy_set(200, 5));
-    // The live bucket carries the 50 reserved; the true-up of 60
-    // completion tokens reaches it through the replaced bucket's
-    // successor, so 90 of the 200 are left.
     backend
         .settle_success(
             charge_id,
@@ -259,8 +243,6 @@ async fn a_settlement_follows_two_replacements_to_the_live_bucket() {
 
     backend.replace_policy(policy_set(200, 5));
     backend.replace_policy(policy_set(300, 5));
-    // 50 reserved, carried twice; the true-up of 60 lands on the third
-    // bucket: 190 of the 300 are left.
     backend
         .settle_success(
             charge_id,
@@ -283,25 +265,20 @@ fn a_creation_that_finds_a_replacement_in_force_sends_the_reserve_back_to_the_po
     let backend = LocalRateLimitBackend::new(policy_set(100, 5));
     let tenant = TenantKey::new("auth:team-red");
     let key = ScopeKey::TenantGlobal(tenant.clone());
-    // A reserve's reading of the policy and the limits it took from it.
     let read = backend.policy.load_full();
     let limits = read.policy_for(&tenant).limits;
-    // The replacement lands between that reading and the creation: its
-    // key snapshot holds no bucket of the tenant for the walk.
     backend.replace_policy(policy_set(10, 1));
     assert!(
         backend.bucket_for(key.clone(), &read, limits).is_none(),
         "a creation from the superseded reading must insert nothing"
     );
     assert!(backend.buckets.get(&key).is_none());
-    // The reserve reads again and creates at the limits in force.
     let live = backend.policy.load_full();
     let bucket = backend
         .bucket_for(key, &live, live.policy_for(&tenant).limits)
         .expect("the live reading creates");
     assert_eq!(bucket.limits(), live.policy_for(&tenant).limits);
     assert_ne!(bucket.limits(), limits);
-    // Through the reserve: the budget of 10 tokens a minute refuses 60.
     assert!(matches!(
         backend.reserve_now(reserve_request("auth:team-red", 60)),
         ReserveOutcome::Denied { .. }
@@ -337,20 +314,14 @@ async fn repeated_reserve_with_same_charge_id_does_not_double_charge() {
     let req = reserve_request("auth:team-red", 60);
     let charge_id = req.request_charge_id;
 
-    // First attempt debits 60 of 100; the retry (same charge_id)
-    // must not debit again.
     assert_eq!(backend.reserve(req.clone()).await, ReserveOutcome::Admitted);
     assert_eq!(backend.reserve(req).await, ReserveOutcome::Admitted);
 
-    // Remaining 40 still fits -- would be denied if the retry had
-    // double-debited.
     assert_eq!(
         backend.reserve(reserve_request("auth:team-red", 40)).await,
         ReserveOutcome::Admitted
     );
 
-    // Settlement must see the original bookkeeping, not have it lost
-    // to the retry overwriting it.
     backend
         .settle_success(
             charge_id,
@@ -361,7 +332,6 @@ async fn repeated_reserve_with_same_charge_id_does_not_double_charge() {
             },
         )
         .await;
-    // 100 - 60 (settled exactly) - 40 (still open) = 0 remaining.
     assert!(matches!(
         backend.reserve(reserve_request("auth:team-red", 1)).await,
         ReserveOutcome::Denied { .. }
@@ -386,13 +356,10 @@ async fn settle_with_more_usage_than_reserved_creates_debt() {
         )
         .await;
 
-    // 100 capacity - 50 reserved - 60 extra from settlement = -10 (debt).
     let next = backend.reserve(reserve_request("auth:team-red", 1)).await;
     assert!(matches!(next, ReserveOutcome::Denied { .. }));
 }
 
-/// The cached and reasoning split of a settlement is carried, not
-/// charged: the true-up reads the input and completion counts alone.
 #[tokio::test]
 async fn settle_charges_the_counts_and_not_their_split() {
     let backend = LocalRateLimitBackend::new(policy_set(100, 5));
@@ -412,7 +379,6 @@ async fn settle_charges_the_counts_and_not_their_split() {
         )
         .await;
 
-    // 100 - 60 = 40 remain: the split neither charges twice nor refunds.
     assert_eq!(
         backend.reserve(reserve_request("auth:team-red", 40)).await,
         ReserveOutcome::Admitted
@@ -425,9 +391,6 @@ async fn settle_charges_the_counts_and_not_their_split() {
 
 #[tokio::test]
 async fn settle_refills_before_charging_so_idle_time_cannot_erase_the_charge() {
-    // Near-full bucket so a short idle period saturates the refill at
-    // settle time. Without refilling before the charge, that
-    // overshoot gets replayed later, clawing back part of the charge.
     let backend = LocalRateLimitBackend::new(policy_set(6000, 1000));
     let req = reserve_request("auth:team-red", 2);
     let charge_id = req.request_charge_id;
@@ -445,9 +408,8 @@ async fn settle_refills_before_charging_so_idle_time_cannot_erase_the_charge() {
         )
         .await;
 
-    // 6000 - 500 charged = 5500 available; the bug would admit this.
-    // Assert well above 5500 (not the exact boundary) so a few extra
-    // tokens of scheduling-jitter refill can't flip the outcome.
+    // Assert well above 5500, not the exact boundary, so a few tokens of scheduling-jitter refill
+    // cannot flip the outcome; stay under the ~5558 left if the idle refill came after the charge.
     assert!(matches!(
         backend
             .reserve(reserve_request("auth:team-red", 5530))
@@ -510,9 +472,6 @@ async fn model_rule_scope_is_independently_limited() {
     };
     assert_eq!(backend.reserve(req).await, ReserveOutcome::Admitted);
 
-    // The tenant-global budget (10,000) has plenty left, but the
-    // gpt-4 rule budget (50) is nearly exhausted — the rule scope
-    // denies even though the request has a small ask.
     let second = ReserveRequest {
         request_charge_id: Uuid::now_v7(),
         tenant_key: TenantKey::new("auth:team-red"),
@@ -524,8 +483,6 @@ async fn model_rule_scope_is_independently_limited() {
         ReserveOutcome::Denied { .. }
     ));
 
-    // A different model on the same tenant isn't affected by the rule
-    // scope, only the tenant-global one, which still has budget.
     let other_model = ReserveRequest {
         request_charge_id: Uuid::now_v7(),
         tenant_key: TenantKey::new("auth:team-red"),
@@ -535,8 +492,6 @@ async fn model_rule_scope_is_independently_limited() {
     assert_eq!(backend.reserve(other_model).await, ReserveOutcome::Admitted);
 }
 
-/// Refills a token in ~0.1ms and a request in ~1ms, so a bucket a
-/// one-token reservation drew on is full again a few milliseconds later.
 fn fast_refill_policy() -> CompiledPolicySet {
     policy_set(600_000, 60_000)
 }
@@ -550,7 +505,6 @@ async fn sweep_drops_an_idle_full_bucket_and_keeps_a_recent_one() {
     backend.close_reserved_only(charge_id).await;
 
     tokio::time::sleep(Duration::from_millis(50)).await;
-    // Full again, but touched more recently than the TTL.
     assert_eq!(backend.sweep_idle_buckets(Duration::from_secs(3600)), 0);
     assert_eq!(backend.buckets.len(), 1);
 
@@ -585,14 +539,10 @@ async fn sweep_never_drops_a_bucket_an_open_reservation_holds() {
     let charge_id = req.request_charge_id;
     assert_eq!(backend.reserve(req).await, ReserveOutcome::Admitted);
 
-    // Both scopes are idle and refilled: only the open reservation
-    // keeps them.
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(backend.sweep_idle_buckets(Duration::ZERO), 0);
     assert_eq!(backend.buckets.len(), 2);
 
-    // The settlement lands on the buckets the map still serves: twice
-    // the capacity over the reservation leaves both scopes in debt.
     backend
         .settle_success(
             charge_id,
@@ -619,8 +569,6 @@ async fn sweep_keeps_a_bucket_in_settlement_debt() {
     let req = reserve_request("ip:203.0.113.7", 1);
     let charge_id = req.request_charge_id;
     assert_eq!(backend.reserve(req).await, ReserveOutcome::Admitted);
-    // A full refill window of debt beyond capacity: dropping the bucket
-    // now would forgive it.
     backend
         .settle_success(
             charge_id,
@@ -643,8 +591,6 @@ async fn sweep_keeps_a_bucket_in_settlement_debt() {
 
 #[tokio::test]
 async fn evicted_bucket_comes_back_at_full_capacity() {
-    // 100 tokens/s: refills a one-token draw in ~10ms, but not a
-    // hundred tokens in the few milliseconds the rest of the test takes.
     let backend = LocalRateLimitBackend::new(policy_set(6000, 60_000));
     let req = reserve_request("ip:203.0.113.7", 1);
     let charge_id = req.request_charge_id;
@@ -670,21 +616,6 @@ async fn evicted_bucket_comes_back_at_full_capacity() {
     ));
 }
 
-/// A reserve racing the sweep either takes the bucket first (and so
-/// keeps the sweep off it) or finds it gone and starts a fresh one: an
-/// admitted reservation always holds the bucket the map serves for its
-/// key, never one the sweep removed out from under it.
-///
-/// In rounds, so the sweep gets its evictions on any host: the reserve
-/// threads hammer the key while the sweep passes back to back, then
-/// park past their last close, and a pass over the parked bucket must
-/// leave the map empty; the next round's reserves start it afresh
-/// under the sweep. A free-running sweep has to find the bucket free
-/// at its scan and again at its `remove_if`, which three reserve
-/// threads allow a few times in a hundred passes on a many-core host,
-/// where a pass over the map's many shards takes tens of microseconds,
-/// so a floor of a thousand evictions it must win on its own is a
-/// floor on the host's scheduling, not on the backend.
 #[test]
 fn a_reserve_racing_the_sweep_never_debits_a_removed_bucket() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -709,9 +640,6 @@ fn a_reserve_racing_the_sweep_never_debits_a_removed_bucket() {
             while !stop.load(Ordering::Relaxed) {
                 backend.sweep_idle_buckets(Duration::ZERO);
                 if parked.load(Ordering::Acquire) == RESERVE_THREADS {
-                    // Every reserve thread is past its close, so nothing
-                    // holds the bucket and it has long refilled: this
-                    // pass, if not the one just made, drops it.
                     backend.sweep_idle_buckets(Duration::ZERO);
                     assert!(
                         backend.buckets.is_empty(),
@@ -720,9 +648,8 @@ fn a_reserve_racing_the_sweep_never_debits_a_removed_bucket() {
                     parked.store(0, Ordering::Relaxed);
                     rounds.fetch_add(1, Ordering::Release);
                 }
-                // A pass, then the core: on a host with fewer cores than
-                // threads the reserve threads run between passes rather
-                // than after the sweep's whole slice.
+                // Yield the core after each pass so that on a host with fewer cores than threads
+                // the reserve threads run between passes.
                 std::thread::yield_now();
             }
         }));
@@ -756,10 +683,6 @@ fn a_reserve_racing_the_sweep_never_debits_a_removed_bucket() {
                 }
             }));
         }
-        // The rounds are a fixed amount of work with no wall bound, so a
-        // starved host takes longer and proves the same. A thread ends
-        // ahead of the stop only by a failed assert: the run stops there
-        // and the scope hands the panic on.
         let failed = || threads.iter().any(|thread| thread.is_finished());
         while rounds.load(Ordering::Relaxed) < ROUNDS && !failed() {
             std::thread::yield_now();
@@ -768,9 +691,6 @@ fn a_reserve_racing_the_sweep_never_debits_a_removed_bucket() {
     });
 }
 
-/// Force a reserve after the sweep collects an idle candidate, before
-/// its final Arc-count recheck. Held reservations must keep that bucket
-/// served; after all closes the next sweep must evict it.
 #[test]
 fn a_reserve_between_sweep_passes_never_debits_a_removed_bucket() {
     use std::sync::{
@@ -782,8 +702,6 @@ fn a_reserve_between_sweep_passes_never_debits_a_removed_bucket() {
 
     const TENANT: &str = "ip:203.0.113.7";
     const ROUNDS: usize = 128;
-    // Refills a one-token draw in nanoseconds, so the bucket is full,
-    // and sweepable, almost whenever no reserve holds it.
     let backend = LocalRateLimitBackend::new(policy_set(u32::MAX, u32::MAX));
     let key = ScopeKey::TenantGlobal(TenantKey::new(TENANT));
     let phases = Barrier::new(4);
@@ -807,8 +725,6 @@ fn a_reserve_between_sweep_passes_never_debits_a_removed_bucket() {
     std::thread::scope(|scope| {
         scope.spawn(|| {
             for _ in 0..ROUNDS {
-                // Pause the actual two-pass sweep after its count-of-one
-                // observation, then let all three reserves clone that Arc.
                 let candidates = backend.idle_bucket_candidates(Duration::ZERO);
                 if candidates.as_slice() != std::slice::from_ref(&key) {
                     bad_candidates.fetch_add(1, Ordering::Relaxed);
@@ -868,8 +784,7 @@ fn a_reserve_between_sweep_passes_never_debits_a_removed_bucket() {
         }
     });
 
-    // Assert after joining, so an invariant failure cannot strand another
-    // participant at a barrier. Each round checks both held and idle states.
+    // Assert after joining, so an invariant failure cannot strand another participant at a barrier.
     assert_eq!(bad_reserves.load(Ordering::Relaxed), 0);
     assert_eq!(bad_candidates.load(Ordering::Relaxed), 0);
     assert_eq!(
@@ -901,9 +816,6 @@ async fn started_backend_sweeps_on_its_own_and_does_not_outlive_its_owner() {
     .await
     .expect("the sweep task never dropped the idle bucket");
 
-    // The task holds only a Weak between sweeps, so the backend goes
-    // with its last owner once a sweep in flight on the blocking pool
-    // (which can outlast the emptying of the map) has returned.
     let weak = Arc::downgrade(&backend);
     drop(backend);
     tokio::time::timeout(Duration::from_secs(5), async {

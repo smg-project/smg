@@ -1,8 +1,5 @@
-//! Ingress attempts a tenant reservation at most once per logical request using
-//! preparation's exact input token count. Retries reuse the plan without repeating ingress.
-//! The router supplies one [`RateLimitCell`] per typed request and the pipeline one per
-//! Responses iteration (see [`iteration_charge`]). The cell holds the outcome for buffered
-//! settlement, streaming handoff or closing an unsettled reservation after failure.
+//! Ingress reserves at most once per logical request; retries reuse the plan without repeating
+//! ingress.
 
 use std::sync::Arc;
 
@@ -17,16 +14,14 @@ use crate::{
     routers::grpc::context::{stage_output, RequestContext},
 };
 
-/// Each Responses tool-loop iteration is a separate generation for the same tenant.
-/// Give it a fresh charge ID. The backend reserves idempotently per ID so retries
-/// reuse the reservation, and it may retain the ID after resolution.
+/// The backend reserves idempotently per charge ID, so retries reuse the reservation and it may
+/// retain the ID after resolution.
 pub(crate) fn iteration_charge(meta: &TenantRequestMeta) -> TenantRequestMeta {
     let mut iteration = meta.clone();
     iteration.request_charge_id = Uuid::now_v7();
     iteration
 }
 
-/// Skip reservation without a manager (disabled) or a cell (possible in unit tests).
 pub(crate) struct RateLimitReserveStage {
     manager: Option<Arc<RateLimitManager>>,
 }
@@ -36,7 +31,6 @@ impl RateLimitReserveStage {
         Self { manager }
     }
 
-    /// Calling this directly avoids boxing a `PipelineStage` future per request.
     pub(crate) async fn execute(&self, ctx: &mut RequestContext) -> Result<(), Response> {
         let Some(manager) = &self.manager else {
             return Ok(());
@@ -47,7 +41,6 @@ impl RateLimitReserveStage {
 
         match cell.peek() {
             Some(RateLimitOutcome::Admitted(_)) => Ok(()),
-            // A cached denial is unexpected on the single ingress pass.
             Some(RateLimitOutcome::Denied) => Err(rejection_response(0)),
             None => {
                 let Some(tenant_meta) = ctx.input.tenant_request_meta.as_ref() else {

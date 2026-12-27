@@ -1,6 +1,3 @@
-//! Catalogue checks: the metric families, the dashboard and the marker tokens agree with the sources.
-//! The checks that walk the sources share the repository root and the walk.
-
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -11,7 +8,6 @@ mod marker_tokens_test;
 mod metrics_aggregator_test;
 mod metrics_catalogue_test;
 
-/// The workspace root, two levels above the integration test crate.
 #[expect(clippy::expect_used, reason = "test helper")]
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -21,7 +17,6 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-/// Every `.rs` file under `dir`, build directories skipped.
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;

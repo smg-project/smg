@@ -1,10 +1,5 @@
-//! With tools and `tool_choice: "none"`, Kimi K3's reference prompt declares the tools in a
-//! system message before the conversation. An internal system message after it forbids calls.
-//! The vendor's service supplied the verifier fixtures' expected prompt token counts.
-//!
-//! For the count test, `SMG_KIMI_K3_TOKENIZER_DIR` names a directory with `tiktoken.model`,
-//! `tokenizer_config.json` and `config.json`. Without that override, the test fetches missing
-//! tokenizer files from the public checkpoint and skips only if the hub is unreachable.
+//! With tools and `tool_choice: "none"`, Kimi K3's reference prompt declares the tools in a system
+//! message before the conversation. An internal system message after it forbids calls.
 #![expect(
     clippy::expect_used,
     clippy::panic,
@@ -45,7 +40,6 @@ struct KitCase {
     expected_prompt_tokens: u32,
 }
 
-/// Match the HTTP layer's normalization and validation order.
 fn chat_request(mut body: Value) -> ChatCompletionRequest {
     body["model"] = Value::String("m1".to_string());
     let mut request: ChatCompletionRequest =
@@ -102,8 +96,6 @@ fn kit_case(id: &'static str) -> KitCase {
     }
 }
 
-/// The config selects K3. Its control tokens and a byte vocabulary let us read back
-/// any rendered text without downloading the checkpoint.
 fn k3_stand_in_dir() -> tempfile::TempDir {
     let model: String = (0u32..256)
         .map(|b| format!("{} {b}\n", STANDARD.encode([b as u8])))
@@ -134,7 +126,6 @@ struct Rendered {
     billed_prompt_tokens: u32,
 }
 
-/// Keep tool selection and encoding in sync with the chat preparation stage.
 fn render(tok: &dyn Tokenizer, request: &ChatCompletionRequest) -> Rendered {
     let request = request_as_rendered(request);
     let (processed, encoding) =
@@ -142,7 +133,6 @@ fn render(tok: &dyn Tokenizer, request: &ChatCompletionRequest) -> Rendered {
     billed(tok, processed, encoding)
 }
 
-/// Use the Messages preparation stage's tool selection and encoding.
 fn render_messages(tok: &dyn Tokenizer, request: &CreateMessageRequest) -> Rendered {
     let chat_tools = request.chat_tools();
     let tools = template_tools(&chat_tools, request.tool_choice.as_ref());

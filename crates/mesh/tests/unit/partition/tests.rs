@@ -5,7 +5,7 @@ use crate::service::gossip::{NodeState, NodeStatus};
 
 fn create_test_config() -> PartitionConfig {
     PartitionConfig {
-        unreachable_timeout: Duration::from_millis(100),
+        unreachable_timeout: Duration::from_secs(30),
         min_cluster_size: 3,
         quorum_threshold: 2,
     }
@@ -21,7 +21,6 @@ fn create_node_state(name: &str, address: &str, status: NodeStatus) -> NodeState
     }
 }
 
-/// Three alive nodes, `node1` to `node3`, on consecutive local ports.
 fn three_alive_nodes() -> BTreeMap<String, NodeState> {
     let mut cluster_state = BTreeMap::new();
     cluster_state.insert(
@@ -92,18 +91,15 @@ fn test_detect_partition_with_quorum() {
 
     let cluster_state = three_alive_nodes();
 
-    detector.update_last_seen("node1");
-    detector.update_last_seen("node2");
+    let t0 = Instant::now();
+    let later = t0 + Duration::from_secs(35);
+    detector.update_last_seen_at("node1", t0);
+    detector.update_last_seen_at("node2", t0);
+    detector.update_last_seen_at("node3", t0);
+    detector.update_last_seen_at("node1", later);
+    detector.update_last_seen_at("node2", later);
 
-    // A never-seen node counts as reachable, so node3 is seen once, then left to time out.
-    detector.update_last_seen("node3");
-    std::thread::sleep(Duration::from_millis(150));
-
-    // node1 and node2 are refreshed after the sleep.
-    detector.update_last_seen("node1");
-    detector.update_last_seen("node2");
-
-    let state = detector.detect_partition(&cluster_state);
+    let state = detector.detect_partition_at(&cluster_state, later);
     assert_eq!(state, PartitionState::PartitionedWithQuorum);
     assert!(detector.should_serve());
 }
@@ -116,16 +112,14 @@ fn test_detect_partition_without_quorum() {
 
     let cluster_state = three_alive_nodes();
 
-    detector.update_last_seen("node1");
-    detector.update_last_seen("node2");
-    detector.update_last_seen("node3");
+    let t0 = Instant::now();
+    let later = t0 + Duration::from_secs(35);
+    detector.update_last_seen_at("node1", t0);
+    detector.update_last_seen_at("node2", t0);
+    detector.update_last_seen_at("node3", t0);
+    detector.update_last_seen_at("node1", later);
 
-    std::thread::sleep(Duration::from_millis(150));
-
-    // Only node1 is refreshed.
-    detector.update_last_seen("node1");
-
-    let state = detector.detect_partition(&cluster_state);
+    let state = detector.detect_partition_at(&cluster_state, later);
     assert_eq!(state, PartitionState::PartitionedWithoutQuorum);
     assert!(!detector.should_serve());
 }
@@ -155,9 +149,8 @@ fn test_get_unreachable_nodes() {
     let unreachable = detector.get_unreachable_nodes(&cluster_state);
     assert!(unreachable.is_empty());
 
-    std::thread::sleep(Duration::from_millis(150));
-
-    let unreachable = detector.get_unreachable_nodes(&cluster_state);
+    let later = Instant::now() + Duration::from_secs(35);
+    let unreachable = detector.get_unreachable_nodes_at(&cluster_state, later);
     assert_eq!(unreachable.len(), 3);
     assert!(unreachable.contains(&"node1".to_string()));
     assert!(unreachable.contains(&"node2".to_string()));
@@ -179,17 +172,32 @@ fn test_get_unreachable_nodes_with_recent_updates() {
         create_node_state("node2", "127.0.0.1:8081", NodeStatus::Alive),
     );
 
-    detector.update_last_seen("node1");
-    std::thread::sleep(Duration::from_millis(50));
+    let t0 = Instant::now();
+    detector.update_last_seen_at("node1", t0);
+    detector.update_last_seen_at("node2", t0 + Duration::from_secs(15));
 
-    detector.update_last_seen("node2");
-
-    // node1 times out (seen ~110ms ago, timeout 100ms); node2 does not (~60ms).
-    std::thread::sleep(Duration::from_millis(60));
-
-    let unreachable = detector.get_unreachable_nodes(&cluster_state);
+    let unreachable =
+        detector.get_unreachable_nodes_at(&cluster_state, t0 + Duration::from_secs(35));
     assert!(unreachable.contains(&"node1".to_string()));
     assert!(!unreachable.contains(&"node2".to_string()));
+}
+
+#[test]
+fn test_update_last_seen_does_not_regress_timestamp() {
+    let config = create_test_config();
+    let detector = PartitionDetector::new(config);
+    let cluster_state = three_alive_nodes();
+
+    let t0 = Instant::now();
+    let later = t0 + Duration::from_secs(35);
+    detector.update_last_seen_at("node1", later);
+    detector.update_last_seen_at("node1", t0);
+
+    let unreachable = detector.get_unreachable_nodes_at(&cluster_state, later);
+    assert!(
+        !unreachable.contains(&"node1".to_string()),
+        "older timestamp regressed node1's last_seen: {unreachable:?}"
+    );
 }
 
 #[test]
@@ -214,7 +222,6 @@ fn test_detect_partition_ignores_non_alive_nodes() {
     detector.update_last_seen("node1");
 
     let state = detector.detect_partition(&cluster_state);
-    // Down and Suspected nodes do not count as unreachable.
     assert_eq!(state, PartitionState::Normal);
 }
 

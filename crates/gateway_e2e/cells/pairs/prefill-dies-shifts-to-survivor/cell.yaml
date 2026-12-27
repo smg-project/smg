@@ -1,0 +1,42 @@
+shows: Killing a prefill worker causes health checks to drop it from pair rotation so all pairs use the surviving prefill, and restarting it restores rotation.
+
+gateway:
+  args:
+    - --retry-max-retries
+    - "1"
+    - --health-check-interval-secs
+    - "1"
+    - --health-failure-threshold
+    - "2"
+    - --health-success-threshold
+    - "2"
+    - --health-check-timeout-secs
+    - "1"
+
+workers:
+  - name: p1
+    role: prefill
+  - name: p2
+    role: prefill
+  - name: d1
+    role: decode
+  - name: d2
+    role: decode
+
+script:
+  - send: { as: before, count: 4 }
+  # p2 has two requests before it dies: its count of 4 in `received` leaves two for `after`.
+  - until:
+      metric: { name: smg_worker_requests_total, labels: { worker: "${p2}" }, is: 2 }
+  - kill: p2
+  - until:
+      metric: { name: smg_worker_health, labels: { worker: "${p2}" }, is: 0 }
+  - send: { as: while-dead, count: 4 }
+  - restart: p2
+  - send: { as: after, count: 4 }
+
+expect:
+  - answers: { of: before, status: 200, worker: { d1: 2, d2: 2 }, in_turn: true, attempts: 2 }
+  - answers: { of: while-dead, status: 200, worker: { d1: 2, d2: 2 }, in_turn: true, attempts: 2 }
+  - answers: { of: after, status: 200, worker: { d1: 2, d2: 2 }, in_turn: true, attempts: 2 }
+  - received: { p1: 8, p2: 4, d1: 6, d2: 6 }

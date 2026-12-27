@@ -1,16 +1,5 @@
-//! Each generation's snapshot cell can be filled once with a ring over its members' URLs.
-//! The warm task keeps the last ring it filled for each model. That ring can seed
-//! [`HashRing::updated`] and serve requests while the next ring warms (see [`KeptRings::of`]).
-//!
-//! Policies must check each URL against the request's eligible workers. A URL's positions
-//! depend only on that URL, so departures are skipped immediately. The kept ring gives
-//! the same owner as the new ring unless the new owner just joined. Until the fill, such
-//! keys stay with the previous eligible owner or pass clockwise to the next eligible URL.
-//! If no kept URL qualifies, placement falls back as with no ring and can pick a new worker.
-//!
-//! The registry publishes a generation before its event. The warm task reads that generation
-//! or a newer one. It alone updates the kept ring, so earlier events cannot roll it back.
-//! Requests can fill snapshot cells but never write the kept ring.
+//! Policies must check each URL from a kept ring against the request's eligible workers; only the
+//! warm task updates the kept ring, so earlier events cannot roll it back.
 
 use std::{
     sync::{
@@ -33,18 +22,13 @@ use tracing::{debug, error};
 use super::hash_ring::HashRing;
 use crate::routers::common::snapshot::{ModelWorkerSnapshot, WorkerRegistry, WorkerRegistryExt};
 
-/// The model-less ring is keyed by [`UNKNOWN_MODEL_ID`].
 #[derive(Debug, Default)]
 pub(crate) struct KeptRings {
     kept: DashMap<Box<str>, Kept, FxBuildHasher>,
-    /// A stale task count is harmless when a request fills its own generation's ring.
     warming: Arc<AtomicUsize>,
 }
 
 impl KeptRings {
-    /// Pass the registry snapshot for `model_id`. Empty generations have no ring. Otherwise
-    /// use the generation's own ring once filled. While warming, an unfilled generation uses
-    /// the kept ring or `None` if none exists. Without a warm task the first request fills it.
     pub(crate) fn of(
         &self,
         model_id: &str,
@@ -72,9 +56,6 @@ impl KeptRings {
         Some(kept.ring)
     }
 
-    /// Tests can wait for requests to use their own generation's ring. With no warm task
-    /// this is true by construction. Otherwise check every nonempty generation through
-    /// [`Self::of`] so even those republished without events can adopt their kept rings.
     #[cfg(any(test, feature = "test-util"))]
     pub(crate) fn are_current(&self, registry: &WorkerRegistry) -> bool {
         if self.warming.load(Ordering::Relaxed) == 0 {
@@ -116,8 +97,6 @@ impl KeptRings {
         self.kept.insert(model_id.into(), Kept { ring, listed });
     }
 
-    /// The model-less ring covers all workers. A sole model's ring of the same size can
-    /// seed it to avoid hashing shared URLs twice. Otherwise start from the model's kept ring.
     fn start(
         &self,
         registry: &WorkerRegistry,
@@ -155,13 +134,6 @@ impl KeptRings {
         }
     }
 
-    /// Batch pending registrations, removals and replacements into one fill for the affected
-    /// models and the model-less ring. At startup and after lag, refresh all models and drop
-    /// rings for departed models. Hash off the runtime threads because building a large ring
-    /// from scratch can take tens of milliseconds.
-    ///
-    /// The task holds weak references between fills and ends with the registry, the rings
-    /// or the runtime. A fill panic also ends the task. See [`Self::of`] for request fallback.
     pub(crate) fn keep_warm(
         self: &Arc<Self>,
         registry: &Arc<WorkerRegistry>,

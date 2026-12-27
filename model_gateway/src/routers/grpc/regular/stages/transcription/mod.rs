@@ -1,14 +1,3 @@
-//! Transcription endpoint pipeline stages.
-//!
-//! `/v1/audio/transcriptions` served as a first-class pipeline endpoint: the
-//! preparation stage turns `(TranscriptionRequest, AudioFile)` into a
-//! chat-shaped backend request *inside* the pipeline (using the resolved
-//! model family's prompt convention), request building reuses the chat build
-//! path, and response processing extracts plain text — no tool/reasoning
-//! parsing. All model-specific knowledge lives in the family
-//! (`llm_multimodal::registry::transcription`); these stages are
-//! model-agnostic.
-
 mod preparation;
 mod request_building;
 mod response_processing;
@@ -30,10 +19,8 @@ use crate::routers::{
     grpc::spec::TranscriptionResponseFormat,
 };
 
-/// Label keys that carry model identity. Family detection through worker
-/// labels consults only these, so a family name mentioned in a free-text
-/// label (a description, lineage note, …) cannot flip a deployment into a
-/// transcription family.
+/// Family detection through worker labels consults only these, so a family name in a free-text
+/// label cannot flip a deployment into a transcription family.
 const MODEL_IDENTITY_LABEL_KEYS: &[&str] = &[
     "model",
     "model_path",
@@ -43,11 +30,6 @@ const MODEL_IDENTITY_LABEL_KEYS: &[&str] = &[
     "tokenizer_path",
 ];
 
-/// Resolve the transcription family serving `model_id`, or `None` when no
-/// family matches (the endpoint then rejects the request). Detection is the
-/// family's own identifier check against the model id and — for deployments
-/// serving under a neutral alias — the workers' model ids and model-identity
-/// label values.
 pub(crate) fn resolve_family(
     worker_registry: &WorkerRegistry,
     model_id: &str,
@@ -66,7 +48,6 @@ pub(crate) fn resolve_family(
     })
 }
 
-/// The supported family names, for the model-not-supported rejection.
 pub(crate) fn supported_families() -> String {
     FAMILIES
         .iter()
@@ -75,8 +56,6 @@ pub(crate) fn supported_families() -> String {
         .join(", ")
 }
 
-/// Parse the requested response format, rejecting the timestamp-bearing
-/// formats no chat-based transcription family produces.
 pub(crate) fn parse_response_format(
     format: Option<&str>,
 ) -> Result<TranscriptionResponseFormat, Box<Response>> {
@@ -90,7 +69,6 @@ pub(crate) fn parse_response_format(
     }
 }
 
-/// Render the final transcript in the chosen wire format.
 pub(crate) fn render(format: TranscriptionResponseFormat, text: String) -> Response {
     match format {
         TranscriptionResponseFormat::Json => json_response(&json!({ "text": text })),
@@ -100,8 +78,6 @@ pub(crate) fn render(format: TranscriptionResponseFormat, text: String) -> Respo
     }
 }
 
-/// Uploaded-audio wire format: the content type when it names one, else the
-/// file extension, else wav.
 pub(crate) fn audio_format(audio: &AudioFile) -> String {
     let content_type = audio.content_type.as_deref().unwrap_or_default();
     if content_type.eq_ignore_ascii_case("audio/mpeg")

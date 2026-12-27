@@ -1,9 +1,3 @@
-//! Without a cache estimate, the whole body starts as uncached. A successful completion splits
-//! the reported prompt between uncached and cached budgets. With no cached count it stays wholly
-//! uncached. Output debt can block the next request. Refusals name the exhausted kind.
-//! For pairs and encode requests only the decode's counts adjust these budgets and contribute
-//! to the token metrics, whatever the prefill reports.
-
 use super::{
     encode_request::{asked_encode, encode_asking, encode_bed, filed_encode},
     pair::{asked_pair, pair_asking, pair_bed, side_ended, side_sent},

@@ -9,8 +9,6 @@ use std::{
 use axum::http::header::CONTENT_TYPE;
 use openai_protocol::common::GenerationRequest;
 
-/// Typed request carrying a drop probe; tests watch the `Arc` count to
-/// observe exactly when a router frees the parsed body.
 #[derive(serde::Serialize)]
 pub(crate) struct DropProbeRequest {
     pub text: String,
@@ -32,17 +30,10 @@ impl GenerationRequest for DropProbeRequest {
     }
 }
 
-/// Loopback POST /generate stub that answers `{}` only after every probe
-/// clone outside the test is gone (or after five seconds, leaving
-/// `released` false).
 pub(crate) async fn spawn_release_gated_stub(probe: Weak<()>) -> (String, Arc<AtomicBool>) {
     spawn_release_gated_stub_with_deadline(probe, Duration::from_secs(5)).await
 }
 
-/// [`spawn_release_gated_stub`] with the stub's own answer `deadline` away
-/// instead of five seconds: far out, the stub answers only once the test
-/// lets go of the probe, so a verdict can wait for that answer under a
-/// hang guard instead of a clock.
 #[expect(
     clippy::disallowed_methods,
     reason = "test stub server lives for the duration of the test process"
@@ -76,7 +67,6 @@ pub(crate) async fn spawn_release_gated_stub_with_deadline(
     (format!("http://{addr}"), released)
 }
 
-/// Loopback POST /generate stub answering `{}` immediately.
 #[expect(
     clippy::disallowed_methods,
     reason = "test stub server lives for the duration of the test process"

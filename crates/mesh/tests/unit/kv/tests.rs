@@ -29,10 +29,6 @@ fn test_configure_crdt_prefix() {
 
 #[test]
 fn test_configs_prefix_auto_registered() {
-    // The `config:` prefix is always registered at construction;
-    // gateway code must not have to call configure_crdt_prefix for
-    // it, and a redundant call would panic per the one-configure-
-    // per-prefix rule.
     let kv = MeshKV::new("test-node".to_string());
     assert!(kv.is_prefix_configured("config:"));
     let configs = kv.configs();
@@ -54,10 +50,6 @@ fn test_configs_put_get_round_trip() {
 #[test]
 #[should_panic(expected = "already configured")]
 fn test_configure_config_prefix_twice_panics() {
-    // Application code must not try to reconfigure `config:` — the
-    // auto-registration at MeshKV::new() already owns the slot.
-    // This guards against accidental reconfiguration that would
-    // replace the merge strategy or subscriber capacity.
     let kv = MeshKV::new("test-node".to_string());
     kv.configure_crdt_prefix("config:", MergeStrategy::LastWriterWins);
 }
@@ -183,7 +175,6 @@ async fn test_crdt_subscribe_delete() {
     ns.put("worker:7", b"healthy".to_vec());
     ns.delete("worker:7");
 
-    // First event: put
     let (key, value) = tokio::time::timeout(Duration::from_millis(100), sub.receiver.recv())
         .await
         .expect("timeout")
@@ -191,7 +182,6 @@ async fn test_crdt_subscribe_delete() {
     assert_eq!(key, "worker:7");
     assert!(value.is_some());
 
-    // Second event: delete
     let (key, value) = tokio::time::timeout(Duration::from_millis(100), sub.receiver.recv())
         .await
         .expect("timeout")
@@ -221,7 +211,6 @@ fn test_targeted_backpressure_drops_oldest() {
         total_bytes <= 20,
         "buffer should be within limit, got {total_bytes}"
     );
-    // Oldest entry (m1) should have been dropped, keeping m2 and m3.
     assert_eq!(drained.len(), 2);
     assert_eq!(drained[0].1, "tree:page:m2");
     assert_eq!(drained[1].1, "tree:page:m3");
@@ -246,7 +235,6 @@ fn test_drain_targeted_buffer() {
     assert_eq!(entries[0].0, "peer-A");
     assert_eq!(entries[1].0, "peer-B");
 
-    // Buffer should be empty after drain.
     let entries2 = ns.drain_targeted_buffer();
     assert!(entries2.is_empty());
 }
@@ -268,7 +256,6 @@ fn test_collect_round_batch() {
     assert_eq!(batch.targeted_entries.len(), 1);
     assert_eq!(batch.targeted_entries[0].0, "peer-A");
 
-    // Second collect should be empty (buffers drained).
     let batch2 = kv.collect_round_batch();
     assert!(batch2.targeted_entries.is_empty());
 }
@@ -357,7 +344,6 @@ async fn test_subscribe_with_sender_delivers_remote_peer_id() {
     assert_eq!(peer2, None);
     assert_eq!(pk2, "td:m2");
 
-    // Dropped receiver must have been pruned from the registry.
     assert_eq!(
         kv.subscriber_registry
             .subscribers
@@ -379,8 +365,6 @@ fn test_register_prunes_closed_subscribers_and_empty_buckets_before_notify() {
         },
     );
 
-    // Drop the sole subscriber for `td:stale-a`, then register under another
-    // prefix via `subscribe`: stale bucket must vanish before any notification.
     let stale_plain = ns.subscribe("stale-a");
     drop(stale_plain);
     let live_a = ns.subscribe("live-a");
@@ -392,7 +376,6 @@ fn test_register_prunes_closed_subscribers_and_empty_buckets_before_notify() {
     );
     assert!(kv.subscriber_registry.subscribers.contains_key("td:live-a"));
 
-    // Repeat for `subscribe_with_sender` (`register_with_peer`).
     let stale_peer = ns.subscribe_with_sender("stale-b");
     drop(stale_peer);
     let live_b = ns.subscribe_with_sender("live-b");

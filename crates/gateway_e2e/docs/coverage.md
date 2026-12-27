@@ -59,7 +59,8 @@ when the file is not exactly that list:
   line names none, and a space before or after a path is part of the line;
 - a line stands twice, or out of that order.
 
-It exits 0 when the file is exact, and 2 when a cell or file cannot be read.
+It exits 0 when the file is exact, and 2 when a cell or file cannot be read
+or its report cannot be written.
 A unit test of the crate runs the same check over the real schema and cells,
 so `cargo test -p gateway-e2e` fails as well. A cell that uses a listed path
 removes its line. A new key of the schema adds a line, or comes with a cell.

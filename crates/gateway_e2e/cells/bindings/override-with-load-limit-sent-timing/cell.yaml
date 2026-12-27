@@ -1,0 +1,65 @@
+shows: Under an allowed override with a sent.requests load limit, a base profile setting sent_report_delay_ms for that load limit alone still allows requests naming another profile, while unknown names return 400 unknown_policy_profile.
+
+not_under:
+  - file: not-under-override-locked.yaml
+    why: A locked binding ignores x-smg-policy-profile, so named requests stay under own and unknown names are not refused.
+  - file: not-under-sent-ttl.yaml
+    why: Under sent_ttl_ms, completed sends stay on the shared load limit, so sequential requests fill the limit of two and time out with 429.
+
+workers:
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "1", --decode-per-req-ms, "0"]
+
+script:
+  # Prime the load limit so it counts worker `a`.
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        is: 1
+  - send:
+      as: named
+      count: 3
+      headers: { x-smg-policy-profile: other }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - send:
+      as: bare
+      count: 4
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - send:
+      as: unknown
+      count: 2
+      headers: { x-smg-policy-profile: missing }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+
+expect:
+  - answers: { of: prime, status: 200 }
+  - answers: { of: named, status: 200 }
+  - answers: { of: bare, status: 200 }
+  - answers:
+      of: unknown
+      status: 400
+      code: unknown_policy_profile
+      headers:
+        retry-after: { present: false }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: other }
+      is: 3
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: own }
+      is: 5
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: passed }
+      is: 7
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: held }
+      is: 0
+  - received: { a: 8 }

@@ -1,11 +1,5 @@
-//! This integration test compiles as an external crate. Where a match names every variant,
-//! removing `#[non_exhaustive]` makes the wildcard unreachable and fails the lint. One enum
-//! and one `oneof` cover the shared `service::proto` attribute in `build.rs`.
-//!
-//! External callers use `..` for open patterns and build records from constructors,
-//! constants, defaults or parsed text. Construction tests protect those entry points.
-//! Checking a record's attribute takes a lint, a compile-fail example or review where
-//! the lint is suppressed. Policy record tests live in `growing_types_cases/document.rs`.
+//! Where a match names every variant, removing `#[non_exhaustive]` makes the wildcard unreachable
+//! and fails the lint.
 
 #![deny(unreachable_patterns)]
 
@@ -74,7 +68,6 @@ fn a_match_on_an_event_names_todays_cases_and_keeps_an_arm_for_the_rest() {
         EventKind::Signal => "signal",
         _ => ANOTHER,
     };
-    // A slice keeps the type independent of the number of event kinds.
     let kinds: &[EventKind] = EventKind::ALL;
     let named = kinds.iter().all(|each| kind(*each) != ANOTHER);
     assert!(named, "a kind this file does not name");
@@ -200,7 +193,6 @@ fn an_answer_record_is_made_by_its_call_and_read_by_a_pattern_that_ends_open() {
     assert_eq!((depth, cut), (256, &boundaries[..]));
 }
 
-/// Each flag setter must change only its flag. The chain starts at the default, `Needs::NONE`.
 #[test]
 fn needs_are_written_as_one_chain_a_call_a_flag() {
     assert_eq!(Needs::NONE, Needs::default());
@@ -298,7 +290,6 @@ fn an_encode_member_is_made_by_its_call_and_read_by_a_pattern_that_ends_open() {
     assert!(std::ptr::eq(read, &offer));
 }
 
-/// The default offer states no handoff.
 #[test]
 fn an_encode_offer_starts_from_its_default_and_takes_a_field_by_assignment() {
     let mut offer = EncodeOffer::default();
@@ -325,7 +316,6 @@ fn an_encode_offer_starts_from_its_default_and_takes_a_field_by_assignment() {
     );
 }
 
-/// The default descriptor reports no pairing information.
 #[test]
 fn a_pairing_descriptor_starts_from_its_default_and_takes_a_field_by_assignment() {
     let mut descriptor = PairingDescriptor::default();
@@ -344,7 +334,6 @@ fn a_pairing_descriptor_starts_from_its_default_and_takes_a_field_by_assignment(
     assert!(kv_layout.iter().all(Option::is_none));
 }
 
-/// The default position precedes every write.
 #[test]
 fn a_position_starts_from_its_default_and_takes_a_field_by_assignment() {
     let mut position = Position::default();
@@ -438,7 +427,6 @@ fn an_elections_timing_starts_from_its_default_and_takes_a_field_by_assignment()
     );
 }
 
-/// The default lease has no holder and term zero.
 #[test]
 fn a_leases_record_starts_from_its_default_and_takes_a_field_by_assignment() {
     let mut record = LeaseRecord::default();
@@ -468,7 +456,6 @@ fn a_leases_record_starts_from_its_default_and_takes_a_field_by_assignment() {
 mod a_plugins_row {
     use smg_grand_central::plugins::shared::{BreakerSpec, Exposure, HeaderSet, Reveal};
 
-    /// By default a plugin sees tenant and session key fingerprints and no headers.
     #[test]
     fn an_exposure_starts_from_its_default_and_takes_a_field_by_assignment() {
         let mut view = Exposure::default();
@@ -608,7 +595,6 @@ mod a_controllers_start {
         );
     }
 
-    /// Hosts supply the controller ID, listeners and admin address. The rest have defaults.
     #[test]
     fn a_configuration_is_made_by_its_call_and_reads_the_crates_values_for_the_rest() {
         let listener = Listener::of(
@@ -654,7 +640,6 @@ mod a_controllers_start {
         assert!(discovery.is_none());
     }
 
-    /// The default election has one replica leading itself.
     #[test]
     fn an_elections_configuration_starts_from_its_default_and_takes_a_field_by_assignment() {
         let mut election = ElectionConfig::default();
@@ -757,7 +742,6 @@ mod a_keepers_start {
 
     #[tokio::test]
     async fn what_a_host_asks_through_is_taken_from_a_cell_and_read_by_a_pattern_that_ends_open() {
-        // An address nobody listens at: the keeper's link has no session.
         let socket = TcpSocket::new_v4().unwrap();
         socket
             .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
@@ -778,7 +762,6 @@ mod a_keepers_start {
     }
 }
 
-/// `Request::of` uses the default constraints.
 #[test]
 fn a_hosts_request_is_made_by_its_call_and_read_by_a_pattern_that_ends_open() {
     let mut facts = RequestFacts::default();
@@ -805,7 +788,6 @@ fn demands_start_from_their_default_and_take_a_field_by_assignment() {
     assert!(!demands.is_none());
 }
 
-/// `HashSeeds::PLAIN` is for requests without a cache partition.
 #[test]
 fn hash_seeds_start_from_their_constant_and_take_a_field_by_assignment() {
     let mut seeds = HashSeeds::PLAIN;
@@ -831,7 +813,6 @@ mod lent {
         registry::{Generation, WorkerRegistry},
     };
 
-    /// No worker: a list's value is never asked in these cases.
     fn nobody() -> Arc<[Arc<dyn Worker>]> {
         Arc::from(Vec::new())
     }
@@ -875,7 +856,6 @@ mod lent {
         }
     }
 
-    /// `LentList::of` supplies no worker facts.
     #[test]
     fn a_lent_list_is_made_by_its_call_and_read_by_a_pattern_that_ends_open() {
         let (workers, cell) = (nobody(), ListCell::default());
@@ -889,7 +869,6 @@ mod lent {
         assert!(facts.is_none());
     }
 
-    /// `PairLists::of` opens both sides. `EncodeLists::of` opens the encoders. Neither adds masks.
     #[test]
     fn a_pairs_lists_are_made_by_their_call_and_read_by_a_pattern_that_ends_open() {
         let (prefills, decodes) = (PublishedList::new(nobody()), PublishedList::new(nobody()));
@@ -959,7 +938,6 @@ mod lent {
         assert_eq!(Arc::strong_count(&registry), 1);
     }
 
-    /// Only the model and lists are required at construction.
     #[test]
     fn a_callers_request_is_made_by_its_call_and_read_by_a_pattern_that_ends_open() {
         let mut request = PlaceRequest::of("a model", WorkerLists::None);

@@ -1,14 +1,5 @@
-//! With separate position lists, each side gets the positions its profile would get alone.
-//! If both lists are empty the request carries no ring. Each side with positions walks the
-//! shared ring from its own start, as in `model_gateway/src/routers/common/placement.rs`.
-//! Plain rings use key text or fall back to the client value. Prefix rings use a routing
-//! header's value as the sole head, sharing one lookup across depths. Otherwise each depth
-//! uses its own prompt heads, even with a client value or request ID. Rebuilding within one
-//! ask reuses the positions.
-
 use super::*;
 
-/// `Lent` rotates the key fingerprint for a text head so the tests can distinguish the lookups.
 #[derive(Debug)]
 pub(super) struct Told {
     pub(super) ring: Lent,
@@ -46,7 +37,6 @@ fn prefix_at_128() -> ScoreStage {
     })
 }
 
-/// Two prefix forms of two depths: 256 tokens ahead of 128.
 pub(super) fn two_depths() -> PolicySpec {
     let mut document = pair("prefix_hash", "prefix_hash");
     let decode = document.profiles.get_mut("decode").expect("the side");
@@ -172,7 +162,6 @@ fn each_side_of_a_pair_of_two_ring_words_is_stated_its_own_places() {
     assert_eq!(nothing, ((false, vec![], None), told(&[])));
 }
 
-/// Mixing both forms within one profile leaves only the other side's positions here.
 #[test]
 fn a_side_that_reads_the_ring_by_two_words_itself_is_stated_nothing() {
     let key = Lent(Vec::new()).position("conv-1");
@@ -190,7 +179,6 @@ fn a_side_that_reads_the_ring_by_two_words_itself_is_stated_nothing() {
     assert_eq!(decode, ((true, vec![key], Some(vec![])), asked));
 }
 
-/// This lender rejects all heads. One probe covers both depths. Plain keys still get positions.
 #[test]
 fn a_lender_that_places_no_head_leaves_the_other_sides_place() {
     let key = Lent(Vec::new()).position("conv-1");
@@ -207,7 +195,6 @@ fn a_lender_that_places_no_head_leaves_the_other_sides_place() {
     assert_eq!(depths, ((false, vec![], None), once));
 }
 
-/// The decode walk restarts at its own position and takes the next decode past the refused one.
 #[test]
 fn a_pair_of_two_ring_words_is_placed_from_each_sides_own_place() {
     let (ringed, prefixed) = ("consistent_hashing", "prefix_hash");
@@ -248,7 +235,6 @@ fn a_pair_of_two_ring_words_is_placed_from_each_sides_own_place() {
                 (head, text)
             }
         };
-        // Either shared start changes the pair. The prefill start also changes the next decode.
         let telling = |key: &String| {
             let (prefill_at, decode_at) = places(key);
             let own = (along(prefill_at, true)[0], along(decode_at, false)[0]);

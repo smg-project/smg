@@ -1,6 +1,3 @@
-//! The link records vetoes before looking for a queue. A hello lists every active
-//! veto with its remaining time. Vetoes never wait in the line of reports.
-
 use super::*;
 
 const LIVENESS: gateway_veto::Kind = gateway_veto::Kind::Liveness;
@@ -14,7 +11,6 @@ fn veto_frame(worker: u64, kind: gateway_veto::Kind, for_micros: u32) -> gateway
     })
 }
 
-/// Positive durations clamp to 1 through `u32::MAX` microseconds. Only zero lifts a veto.
 #[tokio::test]
 async fn a_veto_rides_the_session_that_stands_and_a_zero_length_lifts_it() {
     let mut peer = Peer::new(1);
@@ -52,7 +48,6 @@ async fn a_veto_rides_the_session_that_stands_and_a_zero_length_lifts_it() {
     assert!(poll(pin!(peer.reports.next())).is_pending());
 }
 
-/// Repeating a host veto replaces its expiry for that worker and kind.
 #[tokio::test(start_paused = true)]
 async fn every_hello_lists_the_vetoes_that_stand_with_the_time_each_has_left() {
     let mut peer = Peer::new(1);
@@ -80,7 +75,6 @@ async fn every_hello_lists_the_vetoes_that_stand_with_the_time_each_has_left() {
     assert!(poll(pin!(peer.reports.next())).is_pending());
 }
 
-/// A veto queued between hello and welcome follows the hello. A failed open keeps the veto.
 #[tokio::test(start_paused = true)]
 async fn a_veto_said_ahead_of_a_welcome_follows_the_hello_and_the_next_hello_lists_it() {
     let link = Link::idle();
@@ -105,7 +99,6 @@ async fn a_veto_said_ahead_of_a_welcome_follows_the_hello_and_the_next_hello_lis
     assert_eq!(listed(first), stand);
 }
 
-/// The controller's per-gateway bound allows renewals and lifts even when the table is full.
 #[tokio::test(start_paused = true)]
 async fn the_link_holds_no_more_vetoes_than_a_controller_keeps_for_one_gateway() {
     let link = Link::idle();
@@ -139,7 +132,6 @@ async fn the_link_holds_no_more_vetoes_than_a_controller_keeps_for_one_gateway()
     assert_eq!(listed(within(frames.next()).await), stand);
 }
 
-/// A veto that hits a full frame queue ends the session just as a report would.
 #[tokio::test]
 async fn a_veto_that_meets_a_full_queue_ends_the_session_and_the_next_hello_lists_it() {
     let mut peer = Peer::patient(1);
@@ -165,7 +157,6 @@ async fn a_veto_that_meets_a_full_queue_ends_the_session_and_the_next_hello_list
     assert_eq!(stand, [(7, BREAKER)]);
 }
 
-/// Until welcome, the queue reserves `LINE` slots so waiting reports can follow the vetoes.
 #[tokio::test]
 async fn vetoes_ahead_of_a_welcome_leave_the_room_the_line_starts_with() {
     let link = Link::idle();
@@ -196,7 +187,7 @@ async fn vetoes_ahead_of_a_welcome_leave_the_room_the_line_starts_with() {
         link.veto(WorkerId(7), BREAKER, HALF_MINUTE)
             .expect("a veto the link keeps");
     }
-    assert!(!link.shared.state().is_current(seat.session()));
+    assert!(!link.shared.is_current_session(seat.session()));
     let why = link.shared.unstarted(seat.session());
     assert!(matches!(why, Error::FrameQueueFull), "{why:?}");
     drop(seat);
@@ -208,7 +199,6 @@ async fn vetoes_ahead_of_a_welcome_leave_the_room_the_line_starts_with() {
     assert_eq!(stand, [(7, BREAKER)]);
 }
 
-/// Per worker, an existing breaker veto covers window ends up to `WINDOW_GRAIN` past its end.
 #[tokio::test(start_paused = true)]
 async fn a_breakers_window_is_said_once_and_a_later_window_again() {
     let mut peer = Peer::new(1);
@@ -252,7 +242,6 @@ async fn a_breakers_window_is_said_once_and_a_later_window_again() {
     assert_eq!(said.frame, Some(veto_frame(7, BREAKER, 30_000_000)));
 }
 
-/// With breaker reporting on, seating clears even host breaker vetoes. The gateway may change.
 #[tokio::test(start_paused = true)]
 async fn a_veto_of_the_breakers_kind_ends_with_its_session_where_the_crate_says_them() {
     use crate::{document::spec::AppliedSpec, engine::InProcess};
@@ -298,7 +287,6 @@ async fn a_veto_of_the_breakers_kind_ends_with_its_session_where_the_crate_says_
     );
 }
 
-/// The link must neither store nor send a window counted under a session that no longer stands.
 #[tokio::test(start_paused = true)]
 async fn a_window_counted_under_one_session_is_not_said_under_the_next() {
     let mut peer = Peer::new(1);
@@ -333,7 +321,6 @@ async fn a_window_counted_under_one_session_is_not_said_under_the_next() {
     assert_eq!(said.frame, Some(veto_frame(7, BREAKER, 30_000_000)));
 }
 
-/// `VETO_KINDS` must follow wire order and include every specified kind so reads check them all.
 #[test]
 fn the_links_kinds_of_a_veto_are_the_contracts() {
     let named: Vec<gateway_veto::Kind> = (0..=i32::from(u8::MAX))
@@ -343,7 +330,6 @@ fn the_links_kinds_of_a_veto_are_the_contracts() {
     assert_eq!(named, VETO_KINDS);
 }
 
-/// The window write itself checks for an active veto of either kind on any worker in `beside`.
 #[tokio::test(start_paused = true)]
 async fn the_link_reads_which_workers_bear_a_veto_of_any_kind() {
     let mut peer = Peer::new(1);

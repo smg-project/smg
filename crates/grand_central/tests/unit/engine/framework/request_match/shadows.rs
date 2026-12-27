@@ -1,9 +1,5 @@
-//! When request facts select the binding, the live decision must retain its position for the
-//! shadow. A model alone cannot identify it. A canary decision skips the binding's shadow.
-
 use super::*;
 
-/// With request matching, callers supply no separate holder rows for a single-profile shadow.
 #[test]
 fn a_shadow_beside_a_request_match_is_taken_where_it_reads_no_holder() {
     let sized = r#"{"match":{"model":"m","prompt_tokens":{"min":8}},"profile":"first"}"#;
@@ -12,7 +8,6 @@ fn a_shadow_beside_a_request_match_is_taken_where_it_reads_no_holder() {
         r#"{"match":{"model":"m","prompt_tokens":{"min":8}},"profile":"first","#,
         r#""shadow":"third"},{"profile":"second"}"#
     );
-    // The host supplies tenants for canary selection.
     let built = |bindings: &str| {
         let mut document = document(bindings);
         let fourth = r#"{"filter":["healthy"],"pick":"random"}"#;
@@ -103,19 +98,18 @@ fn a_shadow_beside_a_request_match_is_taken_where_it_reads_no_holder() {
     assert_eq!(holding(by_holders), Ok(()));
 }
 
-/// All rows fail the live overload filter before key lookup. The shadow must see the current pin.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_keeping_decision_by_a_request_that_read_no_key_leaves_no_earlier_reading() {
     use crate::tracking::lease::{Lease, Side};
 
-    let text = r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk"]},
+    let text = r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk"],"routing_key":{"sources":[{"header":"x-talk"}]}},
         "profiles":{
           "guarded":{"filter":["healthy","not-overloaded"],
                      "score":["least-requests"],"pick":"best"},
           "open":{"filter":["healthy"],"score":["least-requests"],"pick":"best"},
           "rest":{"filter":["healthy"],"pick":"random"}},
-        "sessions":{"sticky":{"sticky_header":"x-talk"}},
+        "sessions":{"sticky":{}},
         "bindings":[
           {"match":{"model":"m","prompt_tokens":{"min":8}},"profile":"guarded",
            "shadow":"open","sessions":"sticky"},
@@ -161,7 +155,6 @@ fn a_keeping_decision_by_a_request_that_read_no_key_leaves_no_earlier_reading() 
     assert_eq!(first.map(|target| target.id), Some(rows[0].id));
 }
 
-/// Opens a scope over the rows as a plugin would.
 #[derive(Debug)]
 struct Shown;
 
@@ -187,7 +180,6 @@ impl Filter for Shown {
     }
 }
 
-/// A shadow shares live rows. Showing them to a plugin rules out a veto alongside those rows.
 #[test]
 fn a_shadow_that_shows_its_rows_gives_a_matched_model_its_word() {
     const SHADOW: &str = r#","shadow":"seen""#;

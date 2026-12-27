@@ -1,10 +1,3 @@
-//! The engine's server keeps tool definitions under `tool_choice: "none"` unless the operator
-//! excludes them. A template that reads the choice keyword argument may add an instruction
-//! (see `kimi_k3_tool_choice_none`).
-//!
-//! This template ignores the choice. For the same request with tools, switching between
-//! `auto` and `none` preserves the session prefix and the billed prompt token count across
-//! `/v1/chat/completions`, `/v1/messages` and its `count_tokens`.
 #![expect(
     clippy::expect_used,
     reason = "a test: a failed step panics with its message"
@@ -54,7 +47,6 @@ fn byte_level_vocab() -> Map<String, Value> {
     vocab
 }
 
-/// With no merges, each UTF-8 byte costs one token. The fixture needs no download.
 fn byte_level_tokenizer() -> (tempfile::TempDir, std::sync::Arc<dyn Tokenizer>) {
     let dir = tempfile::tempdir().expect("tempdir");
     let tokenizer = json!({
@@ -119,7 +111,6 @@ fn weather_parameters() -> Value {
     json!({"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]})
 }
 
-/// Match HTTP request preparation. With tools, an omitted `tool_choice` defaults to `auto`.
 fn chat_request(tools: bool, tool_choice: Option<&str>) -> ChatCompletionRequest {
     chat_request_for("m1", tools, tool_choice)
 }
@@ -151,7 +142,6 @@ fn chat_request_for(model: &str, tools: bool, tool_choice: Option<&str>) -> Chat
     request
 }
 
-/// The gRPC servicer and ZMQ link share chat preparation.
 fn render_chat(tok: &dyn Tokenizer, request: &ChatCompletionRequest) -> Rendered {
     let request = request_as_rendered(request);
     let (processed, encoding) =
@@ -178,7 +168,6 @@ fn messages_request_for(model: &str, tool_choice: &str) -> CreateMessageRequest 
     .expect("the Messages request")
 }
 
-/// Messages preparation and `count_tokens` share `template_tools` and `listed_tools`.
 fn render_messages(tok: &dyn Tokenizer, request: &CreateMessageRequest) -> Rendered {
     let chat_tools = request.chat_tools();
     let tools = template_tools(&chat_tools, request.tool_choice.as_ref());
@@ -234,9 +223,6 @@ fn tool_choice_none_renders_the_same_prompt_as_auto_on_the_messages_path() {
     assert_eq!(none.prompt_tokens, chat.prompt_tokens);
 }
 
-/// A DeepSeek V4 prompt lists no tool under `none`, as DeepSeek's API renders
-/// it (`ProviderProfile::prompt_tools`): the chat path, the Messages path and
-/// its `count_tokens` all render the prompt of the request without tools.
 #[test]
 fn a_deepseek_prompt_under_none_is_the_prompt_without_tools_on_every_path() {
     let (_dir, tok) = byte_level_tokenizer();

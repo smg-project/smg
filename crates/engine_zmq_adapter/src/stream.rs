@@ -1,5 +1,3 @@
-//! Shared ZMQ stream mapping, token accounting and request deadlines.
-
 use std::{
     future::Future,
     pin::Pin,
@@ -18,11 +16,8 @@ use crate::{
     trtllm::TrtllmGenerateStream, vllm::VllmGenerateStream,
 };
 
-/// One engine request per choice, using the dialect selected at connect time.
-/// Responses use the vLLM proto and carry the choice index. For `n > 1` they interleave
-/// as ready. Normal completion follows every choice's terminal `Complete`.
-/// Dropping the stream early tries to abort outstanding requests without an explicit
-/// abort or `mark_completed`. A configured request deadline can also end a waiting stream.
+/// A generate stream over one engine request per choice, merged into one stream of vLLM-proto
+/// responses.
 pub struct ZmqGenerateStream {
     subs: SubStreams,
     deadline: Option<StreamDeadline>,
@@ -32,13 +27,9 @@ enum SubStreams {
     Vllm(Subs<VllmGenerateStream>),
     TokenSpeed(Subs<TokenSpeedGenerateStream>),
     Sglang(Subs<SglangGenerateStream>),
-    /// TensorRT-LLM uses the shim's slim records.
     Trtllm(Subs<TrtllmGenerateStream>),
 }
 
-/// Poll a single stream directly to avoid `SelectAll` allocating a task node and
-/// moving the stream on each requeue. Box it once so its roughly 1 KB stays out
-/// of the merged stream and its wrappers.
 enum Subs<S> {
     One(Option<Box<S>>),
     Many(SelectAll<S>),
@@ -117,8 +108,7 @@ impl SubStreams {
     }
 }
 
-/// [Request timeout](crate::ZmqEngineClient::set_request_timeout) measured from dispatch.
-/// Messages do not reset it.
+/// Measured from dispatch; messages do not reset it.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RequestDeadline {
     at: Instant,
@@ -126,7 +116,6 @@ pub(crate) struct RequestDeadline {
 }
 
 impl RequestDeadline {
-    /// If the clock would overflow, use a one-year fallback.
     pub(crate) fn after(timeout: Duration) -> Self {
         let now = Instant::now();
         let at = now.checked_add(timeout).unwrap_or_else(|| far_future(now));
@@ -176,10 +165,8 @@ impl ZmqGenerateStream {
         }
     }
 
-    /// `None` leaves the stream unbounded. Ready messages and end-of-stream take priority
-    /// over the deadline, as with `tokio::time::timeout`. Only a pending stream times out.
-    /// On timeout, drop all open subs to request cancellation while the reader still holds
-    /// the stream. Yield `DEADLINE_EXCEEDED` once, then end.
+    /// Ready messages and end-of-stream take priority over the deadline; on timeout, drop all open
+    /// subs to request cancellation, yield `DEADLINE_EXCEEDED` once, then end.
     #[must_use]
     pub(crate) fn with_deadline(mut self, deadline: Option<RequestDeadline>) -> Self {
         self.deadline = deadline.map(|deadline| StreamDeadline {
@@ -232,8 +219,7 @@ impl ZmqGenerateStream {
     pub fn mark_completed(&mut self) {}
 }
 
-/// When requested, sampled and per-position ranked logprobs are incremental on chunks
-/// and cumulative on the terminal `Complete`.
+/// Logprobs are incremental on chunks and cumulative on the terminal `Complete`.
 #[derive(Default)]
 pub(crate) struct StreamState {
     pub(crate) output_ids: Vec<u32>,
@@ -251,7 +237,6 @@ pub(crate) struct StreamState {
 }
 
 impl StreamState {
-    /// Drain sampled and ranked logprobs together. Return `None` without sampled values.
     pub(crate) fn take_complete_logprobs(&mut self) -> Option<vllm::OutputLogProbs> {
         (!self.output_logprobs_val.is_empty()).then(|| vllm::OutputLogProbs {
             token_logprobs: std::mem::take(&mut self.output_logprobs_val),
@@ -260,9 +245,8 @@ impl StreamState {
         })
     }
 
-    /// Attach accumulated prompt logprobs, if any, to the first token-bearing chunk
-    /// and every `Complete`, including one in `pending`. Track the chunk attachment in `emitted`.
-    /// Even chunked prefill precedes the first sampled token, so the set is complete then.
+    /// Even chunked prefill precedes the first sampled token, so the prompt logprobs are complete
+    /// at the first token-bearing chunk.
     pub(crate) fn attach_input_logprobs(
         &self,
         pending: &mut Option<vllm::GenerateResponse>,
@@ -272,7 +256,6 @@ impl StreamState {
         if self.prompt_logprobs.is_empty() {
             return;
         }
-        // Build lazily to avoid cloning prompt data on every later decode tick.
         let build = || vllm::InputLogProbs {
             token_logprobs: self.prompt_logprobs.clone(),
             token_ids: self.prompt_token_ids.clone(),
@@ -299,9 +282,8 @@ impl StreamState {
         }
     }
 
-    /// Non-finish ticks emit a chunk. A finish tick returns `Complete` directly unless it
-    /// also carries tokens. In that case emit the chunk first and park `Complete` in
-    /// `pending` for the next poll, preserving the dialect's finish reason and matched stop.
+    /// A finish tick that also carries tokens emits the chunk first and parks `Complete` in
+    /// `pending` for the next poll.
     pub(crate) fn emit_tick(
         &mut self,
         index: u32,
@@ -360,9 +342,8 @@ pub(crate) fn matched_stop_of(matched: MatchedStop) -> vllm::generate_complete::
     }
 }
 
-/// Each dialect must resolve `finish` first and handle aborts without passing them here.
-/// Slim records carry cumulative completion counts. When present, output logprobs cover
-/// one tick and prompt logprobs cover one request, possibly split across prefill ticks.
+/// Each dialect must resolve `finish` first and handle aborts without passing them here; slim
+/// records carry cumulative completion counts.
 pub(crate) fn map_slim_output(
     state: &mut StreamState,
     index: u32,
@@ -439,9 +420,8 @@ pub(crate) fn map_slim_output(
 /// End one choice from the frontend. After either completion method, drop the stream
 /// to request cancellation if the engine is still running that choice.
 pub trait FrontendFinish {
-    /// Whether the engine's `Complete` is parked behind the final token chunk.
-    /// If a string stop matches that chunk, use the parked response. Synthesizing
-    /// another would lose the state already drained into it.
+    /// If a string stop matches the final chunk, use the parked response; synthesizing another
+    /// would lose the state already drained into it.
     fn has_parked_complete(&self) -> bool;
 
     /// Use the engine's parked `Complete` if present. Otherwise return the `Complete`
@@ -453,7 +433,7 @@ pub trait FrontendFinish {
     fn complete_with_matched_stop(&mut self, matched: String) -> vllm::GenerateResponse;
 }
 
-/// Public for the `finish::Parts` signature. Only the adapter can construct it.
+/// The parts of a stream's state that finishing the stream reads and writes, borrowed together.
 pub struct FinishParts<'a> {
     pub(crate) state: &'a mut StreamState,
     pub(crate) index: u32,
@@ -461,8 +441,6 @@ pub struct FinishParts<'a> {
     pub(crate) input_logprobs_emitted: &'a mut bool,
 }
 
-/// Implement `finish::Parts` to get [`FrontendFinish`]. The module keeps the blanket
-/// implementation's bound private to the crate.
 pub(crate) mod finish {
     use smg_grpc_client::vllm_proto as vllm;
 
@@ -517,14 +495,12 @@ fn complete_with_finish(
     response
 }
 
-/// A dialect supplies its wire stream and response mapping for [`poll_mapped`].
 pub(crate) trait MappedGenerateStream {
     type Output;
     type Inner: Stream<Item = Result<Self::Output, engine_zmq_client::Error>> + Unpin;
 
     fn inner(&mut self) -> &mut Self::Inner;
 
-    /// Hold a finish tick's `Complete` here until its token chunk has gone out.
     fn pending(&mut self) -> &mut Option<vllm::GenerateResponse>;
 
     fn map_output(&mut self, output: Self::Output)
@@ -715,7 +691,6 @@ mod tests {
         }
     }
 
-    /// A timeout must release in-flight accounting even while the reader holds the stream.
     #[tokio::test]
     #[expect(
         clippy::print_stderr,
@@ -787,7 +762,6 @@ mod tests {
         expect_nothing(&mut input, Duration::from_millis(200)).await;
     }
 
-    /// On timeout the dispatcher must retire even an unanswered request's pending prefill tokens.
     #[tokio::test]
     #[expect(
         clippy::print_stderr,
@@ -927,7 +901,6 @@ mod tests {
             }
             other => panic!("expected the completion, got {other:?}"),
         }
-        // The deadline passes before the reader asks for the end.
         tokio::time::sleep(TIMEOUT * 2).await;
         assert!(
             stream.next().await.is_none(),

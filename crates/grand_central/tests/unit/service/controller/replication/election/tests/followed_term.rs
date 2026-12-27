@@ -1,8 +1,5 @@
-//! If the log followed a term at or above the take, another replica led that term.
-
 use super::*;
 
-/// Capture the published holder as each release write begins, before the lease changes.
 struct SeesStanding {
     lease: MemoryLease,
     stood: watch::Receiver<ElectionObservation>,
@@ -31,8 +28,6 @@ impl LeaseBackend for SeesStanding {
     }
 }
 
-/// Following under the applier's position raises the store term too. Restarting only
-/// the log leaves the store term for the take.
 fn followed_as_a_standby(term: u64) -> Arc<MemoryStore> {
     let (store, log, _) = journaled_from(&LeasePlace::Process, 0);
     let at = Position { seq: 1, term };
@@ -44,9 +39,8 @@ fn followed_as_a_standby(term: u64) -> Arc<MemoryStore> {
     store
 }
 
-/// If a higher term fits, step down before publishing the result of this election step.
-/// Release under the greater of the acquired and followed terms. At equality, pass no
-/// term to the elector because a holder told its own term stays.
+/// Release under the greater of the acquired and followed terms. At equality, pass no term to the
+/// elector because a holder told its own term stays.
 fn a_take_under_a_followed_term_is_left(
     store: Arc<MemoryStore>,
     followed_term: u64,
@@ -64,7 +58,6 @@ fn a_take_under_a_followed_term_is_left(
     let candidate =
         Elector::new(Box::new(lease), name, brisk()).expect("the settings are in order");
     let looping = looping_over(candidate, Arc::clone(&store), standing);
-    // After stepping down, this candidate must wait one lease duration before taking again.
     until("the take above the followed term", || {
         stood.borrow().holder == name
     });
@@ -92,20 +85,17 @@ fn a_take_at_the_term_its_log_followed_is_left_with_no_term_said() {
     a_take_under_a_followed_term_is_left(followed(1), 1, None, 2);
 }
 
-/// A lower take cannot lower the store term. The log still determines which term was followed.
 #[test]
 fn a_take_under_a_term_its_store_followed_as_a_standby_is_left() {
     a_take_under_a_followed_term_is_left(followed_as_a_standby(5), 5, Some(5), 6);
 }
 
-/// Check the followed term itself. Checking its successor would rule out the last valid take.
 #[test]
 fn a_take_under_the_term_below_the_last_one_is_left_for_the_last_term() {
     let below = TERM_CEILING - 2;
     a_take_under_a_followed_term_is_left(followed(below), below, Some(below), below + 1);
 }
 
-/// A private lease has no rival, so a retry need not wait for the minute-long renewal period.
 #[test]
 fn a_replica_alone_takes_again_at_once_above_the_term_its_log_followed() {
     let name = "a@127.0.0.1:1";
@@ -145,8 +135,6 @@ fn a_replica_alone_takes_again_at_once_at_the_term_its_log_followed() {
     assert_eq!(text.matches(": leading").count(), 1, "{text}");
 }
 
-/// With no successor to the followed term, the loop keeps the lease until stop.
-/// The standing names the holder, but its log starts no term and renewals cannot open the fence.
 fn a_take_under_the_last_term_keeps_its_lease(released: Option<u64>) {
     let name = "b@127.0.0.1:2";
     let last = TERM_CEILING - 1;
@@ -200,7 +188,6 @@ fn a_followed_term_that_leaves_none_to_take_keeps_the_replica_on_its_lease() {
     a_take_under_the_last_term_keeps_its_lease(None);
 }
 
-/// Even at equality the loop must check whether any replica could retake a released lease.
 #[test]
 fn a_take_at_the_last_term_its_log_followed_keeps_the_replica_on_its_lease() {
     a_take_under_the_last_term_keeps_its_lease(Some(TERM_CEILING - 2));
@@ -258,7 +245,6 @@ fn a_hand_over_of_the_term_held_before_leaves_a_kept_lease_alone() {
     assert_eq!(tick, TickOutcome::Acquired { term: 2 });
     assert!(candidate.release().expect("a release"));
     assert_eq!(candidate.fence().term(), 2);
-    // Process the term 2 hand-over after taking term 3, which the log cannot start.
     let store = followed(TERM_CEILING - 1);
     let (standing, mut stood) = watch::channel(ElectionObservation::default());
     let words = vec![Word::HandOver(2, None)];

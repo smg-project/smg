@@ -1,8 +1,3 @@
-//! A host's side of a request that an arrival may put out: the refusal
-//! its wait ends with, and the word a placing call keeps for its thread.
-//! The cases of a whole engine stand with the hold's
-//! (`hold/put_out.rs`).
-
 use std::num::NonZeroU16;
 
 use super::*;
@@ -20,9 +15,6 @@ fn the_shed_of_a_request_put_out_reads_as_its_own_kind() {
     assert_eq!(shed.refusal(), Some(Refusal::Preempted { retry_after }));
 }
 
-/// A host keeps the wait beside its request, and may wait on one task and
-/// say the first byte on another: the value crosses threads, and borrows
-/// nothing of the request.
 #[test]
 fn the_wait_crosses_threads_and_borrows_nothing() {
     fn crosses<T: Send + Sync + 'static>() {}
@@ -38,8 +30,6 @@ fn the_word_of_a_consent_ends_with_its_call() {
     assert!(!CONSENTS.get());
 }
 
-/// A call made from inside another keeps the outer call's word: where the
-/// inner one ends, the thread consents still.
 #[test]
 fn a_consent_within_another_keeps_the_outer_calls_word() {
     let outer = Consent::given();
@@ -60,8 +50,6 @@ fn a_call_that_unwinds_clears_its_word() {
     assert!(!CONSENTS.get());
 }
 
-/// A cancelled end is put out where it states no time to a first token, and
-/// not where it states one: a byte of its answer went.
 #[cfg(feature = "controller")]
 #[test]
 fn a_cancelled_end_is_put_out_only_with_no_time_to_a_first_token() {

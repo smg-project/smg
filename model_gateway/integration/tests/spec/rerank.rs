@@ -33,7 +33,6 @@ fn test_rerank_request_serialization() {
 
 #[test]
 fn test_rerank_request_deserialization_with_defaults() {
-    // model is now required — verify defaults for other fields
     let json = r#"{
         "query": "test query",
         "documents": ["doc1", "doc2"],
@@ -50,7 +49,6 @@ fn test_rerank_request_deserialization_with_defaults() {
     assert_eq!(request.rid, None);
     assert_eq!(request.user, None);
 
-    // Verify deserialization fails without model
     let no_model = r#"{"query": "q", "documents": ["d"]}"#;
     assert!(from_str::<RerankRequest>(no_model).is_err());
 }
@@ -146,7 +144,6 @@ fn test_rerank_request_validation_top_k_greater_than_docs() {
         user: None,
     };
 
-    // This should pass but log a warning
     assert!(request.validate().is_ok());
 }
 
@@ -400,9 +397,6 @@ fn test_v1_to_rerank_request_conversion() {
     assert_eq!(request.user, None);
 }
 
-/// `/v1/rerank` carries the model, `top_n` (or the native `top_k`) and
-/// `return_documents` into the request it routes; a `top_n` of 0 means all
-/// documents, as the OpenAI-compatible servers read it.
 #[test]
 fn v1_rerank_body_carries_model_top_n_and_return_documents() {
     let request: RerankRequest = from_str::<V1RerankReqInput>(
@@ -432,9 +426,6 @@ fn v1_rerank_body_carries_model_top_n_and_return_documents() {
     assert_eq!(request.top_k, None, "0 means all documents");
 }
 
-/// A worker's answer reads in the bare-list and the `results`-object shapes,
-/// with `relevance_score`, `text` and a `{text}` document as the contracts
-/// spell them, into the gateway's results in the worker's order.
 #[test]
 fn a_worker_answer_in_any_rerank_contract_reads_into_the_gateway_results() {
     let native: RerankWorkerResponse =
@@ -483,8 +474,6 @@ fn a_worker_answer_in_any_rerank_contract_reads_into_the_gateway_results() {
     assert!(from_str::<RerankWorkerResponse>(r#"[{"index": 0}]"#).is_err());
 }
 
-/// The other spellings are read, never written: the gateway answers in its
-/// own.
 #[test]
 fn rerank_result_is_written_in_the_gateway_spelling() {
     let result: RerankResult =
@@ -618,7 +607,6 @@ fn test_rerank_response_with_usage_info() {
 
 #[test]
 fn test_full_rerank_workflow() {
-    // Create request
     let request = RerankRequest {
         query: "machine learning".to_string(),
         documents: vec![
@@ -634,10 +622,8 @@ fn test_full_rerank_workflow() {
         user: Some("user-456".to_string()),
     };
 
-    // Validate request
     assert!(request.validate().is_ok());
 
-    // Simulate reranking results (in real scenario, this would come from the model)
     let results = vec![
         RerankResult {
             score: 0.95,
@@ -665,11 +651,9 @@ fn test_full_rerank_workflow() {
         },
     ];
 
-    // Create response
     let mut response =
         RerankResponse::new(results, request.model.clone(), None, request.rid.clone());
 
-    // Apply top_k
     response.apply_top_k(request.effective_top_k());
 
     assert_eq!(response.results.len(), 2);
@@ -679,16 +663,12 @@ fn test_full_rerank_workflow() {
     assert_eq!(response.results[1].index, 1);
     assert_eq!(response.model, "rerank-model");
 
-    // Serialize and deserialize
     let serialized = to_string(&response).unwrap();
     let deserialized: RerankResponse = from_str(&serialized).unwrap();
     assert_eq!(deserialized.results.len(), 2);
     assert_eq!(deserialized.model, response.model);
 }
 
-/// A body in no rerank shape is refused in serde's own words, naming the
-/// field a server's spelling lacks, so the gateway's build-failure log says
-/// what was missing rather than that no variant matched.
 #[test]
 fn a_body_in_no_rerank_shape_names_the_missing_field() {
     let err = from_str::<RerankWorkerResponse>(r#"[{"index": 0}]"#)
@@ -715,9 +695,6 @@ fn a_body_in_no_rerank_shape_names_the_missing_field() {
     assert!(err.contains("expected a document as text"), "{err}");
 }
 
-/// The wildcard model of a model-less `/v1/rerank` body selects any worker
-/// and is left out of the body forwarded to it; a named model, `rid` and
-/// `user` are written as the client sent them.
 #[test]
 fn the_wildcard_model_is_not_written_to_the_worker() {
     let request: RerankRequest =

@@ -1,0 +1,50 @@
+shows: Two requests that the controller placed are answered in full though the controller is killed while they run, and the requests that arrive meanwhile are placed by the gateway itself.
+
+controller: { replicas: [lead] }
+
+gateway:
+  args: [--grand-central-answer-wait-ms, "50"]
+
+workers:
+  # One decode pass every 250 ms: a request of N output tokens runs N passes.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+
+script:
+  # Twelve passes: these two run three seconds, past the kill and past the
+  # two requests behind it.
+  - send:
+      as: in-flight
+      count: 2
+      open: true
+      body: { model: mock-model, max_tokens: 12, messages: [{ role: user, content: hello }] }
+  - kill: lead
+  - send:
+      as: alone
+      count: 2
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  # The gateway counts an answer once it has gone out in full: all four have.
+  - until:
+      metric:
+        name: smg_http_responses_total
+        labels: { path: /v1/chat/completions, status_code: "200" }
+        is: 4
+  - restart: lead
+
+expect:
+  # Both ended while the two of `in-flight` still ran: those two were in
+  # flight at the kill.
+  - answers:
+      of: alone
+      status: 200
+      worker: { a: 2 }
+      ended_before: in-flight
+  - received: { a: 4 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: controller }
+      is: 2
+  - metric:
+      name: smg_policy_placed_without_controller_total
+      labels: { reason: no-session }
+      is: 2

@@ -150,12 +150,10 @@ fn alias_only_stanza_preserves_builtin_default_on_both_keys() {
     let r = FormatRegistry::new();
     r.populate_from_server_config(&cfg);
 
-    // Alias key — what production session lookup hits.
     assert_eq!(
         r.lookup_by_names("alias", "web_search"),
         ResponseFormat::WebSearchCall,
     );
-    // Direct key — what direct dispatch hits.
     assert_eq!(
         r.lookup_by_names("search", "do_search"),
         ResponseFormat::WebSearchCall,
@@ -241,8 +239,6 @@ async fn lookup_tool_format_returns_passthrough_when_session_unknown() {
     let orchestrator = orchestrator_with_tool("brave", "brave_web_search").await;
     let session = McpToolSession::new(&orchestrator, binding("brave"), "test-request");
     let registry = FormatRegistry::new();
-    // `not_a_tool` was never registered with the session, so the lookup
-    // short-circuits at `qualified_name_for_exposed`.
     assert_eq!(
         lookup_tool_format(&session, &registry, "not_a_tool"),
         ResponseFormat::Passthrough
@@ -251,10 +247,6 @@ async fn lookup_tool_format_returns_passthrough_when_session_unknown() {
 
 #[tokio::test]
 async fn lookup_tool_format_returns_passthrough_for_session_known_but_registry_missing() {
-    // Asymmetric-miss branch: the session exposes the tool but the
-    // registry has no entry — production fingerprint of a server whose
-    // `populate_from_server_config` was skipped. Must dispatch as
-    // Passthrough rather than panicking or making up a hosted format.
     let orchestrator = orchestrator_with_tool("brave", "brave_web_search").await;
     let session = McpToolSession::new(&orchestrator, binding("brave"), "test-request");
     let registry = FormatRegistry::new();
@@ -266,8 +258,6 @@ async fn lookup_tool_format_returns_passthrough_for_session_known_but_registry_m
 
 #[tokio::test]
 async fn lookup_tool_format_returns_registry_value_for_session_known_and_registered() {
-    // Happy path: session knows the tool AND registry has a hosted entry —
-    // composed lookup returns the hosted format.
     let orchestrator = orchestrator_with_tool("brave", "brave_web_search").await;
     let session = McpToolSession::new(&orchestrator, binding("brave"), "test-request");
     let mut tools = HashMap::new();

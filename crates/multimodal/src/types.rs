@@ -75,18 +75,14 @@ pub enum MediaContentPart {
         text: String,
     },
     ImageUrl {
-        /// The URL or `data:` URL, shared with the request that carries it.
         url: Arc<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         detail: Option<ImageDetail>,
         #[serde(skip_serializing_if = "Option::is_none")]
         uuid: Option<String>,
-        /// MiniMax-M3 extension: cap the image's long side before preprocessing.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_long_side_pixel: Option<u32>,
     },
-    /// An image carried as base64 text with its media type (a Messages API base64 source):
-    /// the decoder reads the text in place, as a data URL's payload, without re-encoding.
     ImageBase64 {
         media_type: String,
         data: Arc<String>,
@@ -112,13 +108,10 @@ pub enum MediaContentPart {
         uuid: Option<String>,
     },
     AudioUrl {
-        /// The URL or `data:` URL, shared with the request that carries it.
         url: Arc<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         uuid: Option<String>,
     },
-    /// Audio carried as base64 text with its media type (a chat `input_audio`
-    /// part): read in place, as a data URL's payload.
     AudioBase64 {
         media_type: String,
         data: Arc<String>,
@@ -133,17 +126,13 @@ pub enum MediaContentPart {
         uuid: Option<String>,
     },
     VideoUrl {
-        /// The URL or `data:` URL, shared with the request that carries it.
         url: Arc<String>,
-        /// Optional per-clip detail hint (`auto`/`default`, `low`, or `high`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<ImageDetail>,
         #[serde(skip_serializing_if = "Option::is_none")]
         uuid: Option<String>,
-        /// MiniMax-M3 extension: frames per second to sample at.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fps: Option<f64>,
-        /// MiniMax-M3 extension: cap each sampled frame's long side.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_long_side_pixel: Option<u32>,
     },
@@ -156,7 +145,7 @@ pub enum MediaContentPart {
     },
 }
 
-/// Image source metadata (useful for hashing & tracing).
+/// Where an image's bytes came from: a URL, a data URL, inline bytes or a file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ImageSource {
@@ -166,7 +155,7 @@ pub enum ImageSource {
     File { path: PathBuf },
 }
 
-/// Audio source metadata (useful for hashing & tracing).
+/// Where an audio clip's bytes came from: a URL, a data URL, inline bytes or a file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AudioSource {
@@ -176,7 +165,7 @@ pub enum AudioSource {
     File { path: PathBuf },
 }
 
-/// Video source metadata (useful for hashing & tracing).
+/// Where a video's bytes came from: a URL, a data URL, inline bytes or a file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum VideoSource {
@@ -186,21 +175,15 @@ pub enum VideoSource {
     File { path: PathBuf },
 }
 
-/// How an image with an alpha channel becomes RGB when a frame is decoded. The serving
-/// engines' image loaders differ: one composites over opaque white before its processor runs,
-/// another drops the channel and keeps the stored colour, and a processor whose reference is
-/// handed the image as stored handles alpha itself. The gateway resolves the policy from the
-/// destination engine; a frame without one keeps the image as decoded.
+/// How an image with an alpha channel becomes RGB on decode; the serving engines' image loaders
+/// differ, so the gateway resolves the policy from the destination engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TransparencyPolicy {
-    /// The image as decoded, alpha included; the processor composites or drops it itself.
     #[default]
     KeepAlpha,
-    /// Composite over opaque white with the integer paste-through-mask blend
-    /// `(src * a + 255 * (255 - a) + 127) / 255`. A PNG with a `tRNS` colour key is composited
-    /// too, as that loader does: at 16 bits a sample, the key's low bytes are matched against
-    /// the narrowed or clipped samples.
+    /// Composite over white with `(src * a + 255 * (255 - a) + 127) / 255`; a PNG `tRNS` colour key
+    /// is composited too, at 16 bits matching the key's low bytes.
     CompositeOverWhite,
     /// Drop the alpha channel and keep each pixel's stored colour (Pillow's `convert("RGB")`);
     /// a fully transparent pixel reads as its stored colour, usually black.
@@ -218,32 +201,22 @@ impl TransparencyPolicy {
     }
 }
 
-/// Concrete image payload captured by the media connector: the encoded bytes
-/// with their identity and size, decoded on first use, so a request whose
-/// pixels are already cached never pays for the decode.
+/// One image with its bytes, hash and size; its pixels are given at construction or decoded on
+/// first use.
 #[derive(Debug, Clone)]
 pub struct ImageFrame {
     decoded: OnceCell<DynamicImage>,
-    /// Width and height the decode produces, from the header and the cap.
     size: ImageSize,
-    /// The long-side cap the decode applies; `size` already reflects it.
     max_long_side_pixel: Option<u32>,
     pub raw_bytes: bytes::Bytes,
     pub detail: ImageDetail,
     pub source: ImageSource,
-    /// Blake3 hex-digest of `raw_bytes` and the resolution cap.
     pub hash: String,
-    /// The policy the decode applies to an alpha channel: `KeepAlpha` unless
-    /// the frame was built [`with_transparency`](Self::with_transparency).
     transparency: TransparencyPolicy,
-    /// Whether the frame was built from pixels ([`new`](Self::new)), not bytes: a later policy
-    /// applies to those pixels, as there is nothing to decode again.
+    /// A later policy applies to these pixels, as there is nothing to decode again.
     from_pixels: bool,
-    /// Decode directly to the M3 source-policy dimensions in `size`.
     minimax_resize: bool,
     minimax_sglang_resize: bool,
-    /// The orientation tag the header read found, for the decode to apply
-    /// without a second parse of the header.
     pub(crate) header_orientation: Option<image::metadata::Orientation>,
 }
 
@@ -253,14 +226,12 @@ pub struct AudioClip {
     pub raw_bytes: bytes::Bytes,
     pub decoded: DecodedAudio,
     pub source: AudioSource,
-    /// Blake3 hex-digest of raw_bytes, computed at decode time.
     pub hash: String,
 }
 
 /// How the decoded frames of a clip were sampled from the source stream.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VideoSamplingInfo {
-    /// Source stream frame rate, as decoded.
     pub source_fps: f64,
     /// Source frame index behind each decoded frame, in order; one entry per decoded frame.
     pub frame_indices: Vec<usize>,
@@ -271,16 +242,12 @@ pub struct VideoSamplingInfo {
 pub struct VideoClip {
     pub frames: Vec<DynamicImage>,
     pub rgb_video: Option<DecodedRgbVideo>,
-    /// Effective frame rate after connector-side sampling and frame-count clamps.
     pub sample_fps: f64,
-    /// Source fps and sampled frame indices; `None` when the decoder could not recover them.
     pub sampling: Option<VideoSamplingInfo>,
     pub raw_bytes: bytes::Bytes,
     pub source: VideoSource,
-    /// Blake3 hex-digest of raw_bytes, computed at decode time.
     pub hash: String,
-    /// The long-side cap the caller asked for (MiniMax `max_long_side_pixel`);
-    /// decoding applies it except for native SGLang MiniMax, which defers to Pillow.
+    /// Decoding applies this cap except for native SGLang MiniMax, which defers to Pillow.
     pub max_long_side_pixel: Option<u32>,
 }
 
@@ -446,8 +413,8 @@ impl VideoClip {
         self.sampling.as_ref()
     }
 
-    /// The clip's frames: lent when the decode produced them, materialised
-    /// from the RGB video otherwise.
+    /// The clip's frames: lent when the decode produced them, materialised from the RGB video
+    /// otherwise.
     pub fn materialized_frames(&self) -> Result<Cow<'_, [DynamicImage]>, String> {
         if !self.frames.is_empty() {
             return Ok(Cow::Borrowed(&self.frames));
@@ -489,8 +456,6 @@ impl AudioClip {
 }
 
 impl Drop for ImageFrame {
-    /// The decoded pixels' buffer goes back to the pool for the next
-    /// request's decode.
     fn drop(&mut self) {
         if let Some(image) = self.decoded.take() {
             buffer_pool::recycle_image(image);
@@ -524,8 +489,8 @@ impl ImageFrame {
         }
     }
 
-    /// A frame from encoded bytes whose header gave `size` (after the cap);
-    /// the pixels are decoded, and capped, when first asked for.
+    /// A frame from encoded bytes whose header gave `size` (after the cap); the pixels are decoded,
+    /// and capped, when first asked for.
     pub fn encoded(
         raw_bytes: bytes::Bytes,
         detail: ImageDetail,
@@ -550,7 +515,6 @@ impl ImageFrame {
         }
     }
 
-    /// Hand the decode the orientation tag the header read found.
     pub(crate) fn with_header_orientation(
         mut self,
         orientation: Option<image::metadata::Orientation>,
@@ -559,20 +523,17 @@ impl ImageFrame {
         self
     }
 
-    /// Mark an encoded frame for one direct resize to its planned dimensions.
     pub(crate) fn with_minimax_resize(mut self) -> Self {
         self.minimax_resize = true;
         self
     }
 
-    /// Select Pillow's byte-exact image resize for SGLang's source geometry.
     pub(crate) fn with_minimax_sglang_resize(mut self, enabled: bool) -> Self {
         self.minimax_sglang_resize = enabled;
         self
     }
 
-    /// The decoded pixels, decoding on the first call. A body its header did
-    /// not vouch for fails here, as the caller's input.
+    /// The decoded pixels, decoding on the first call.
     pub fn image(&self) -> Result<&DynamicImage, MediaConnectorError> {
         self.decoded.get_or_try_init(|| {
             let image = decode_frame_bytes(
@@ -600,20 +561,9 @@ impl ImageFrame {
         self.transparency
     }
 
-    /// The frame decoded under `policy`. The media connector builds frames this way with a
-    /// `hash` computed for the same policy
-    /// ([`hash_image_with_transparency`](crate::hasher::hash_image_with_transparency)), so the
-    /// caches that key on the hash never serve one policy's pixels for another's; a caller
-    /// building frames itself does the same.
-    ///
-    /// The pixels always agree with [`transparency`](Self::transparency):
-    /// - a frame already decoded from its bytes drops that decode and decodes again under
-    ///   `policy` when next asked (the policy applies before the long-side cap, as in any
-    ///   decode);
-    /// - a frame built from pixels has `policy` applied to the pixels it holds (an alpha
-    ///   channel is composited over white or dropped; `KeepAlpha` leaves them as given).
-    ///
-    /// The same policy again changes nothing.
+    /// The hash must be computed for the same policy (see
+    /// [`hash_image_with_transparency`](crate::hasher::hash_image_with_transparency)) so hash-keyed
+    /// caches never serve another policy's pixels.
     pub fn with_transparency(mut self, policy: TransparencyPolicy) -> Self {
         if policy == self.transparency {
             return self;
@@ -621,20 +571,15 @@ impl ImageFrame {
         self.transparency = policy;
         if let Some(pixels) = self.decoded.take() {
             if self.from_pixels {
-                // The cell is empty after `take`, so this first `set` holds.
                 let _ = self.decoded.set(apply_transparency(pixels, &[], policy));
             } else {
-                // The decode under `policy` takes this buffer back.
                 buffer_pool::recycle_image(pixels);
             }
         }
         self
     }
-    /// Decode the pixels of every frame still encoded: in parallel on the preprocessing pool,
-    /// and one photo after another on the calling thread where the pool's queue is long enough
-    /// that the caller is done sooner (and under `Parallelism::Inline`), so a call does not
-    /// queue its photos behind other calls' while its own thread waits.
-    /// [`image`](Self::image) is a lookup for each of them afterwards.
+    /// Photos decode on the calling thread when the pool's queue is long enough that the caller
+    /// finishes sooner, so a call does not queue behind others while its thread waits.
     pub fn decode_all(frames: &[Arc<Self>]) -> Result<(), MediaConnectorError> {
         let pending = Self::undecoded(frames);
         // A photo is one whole task: its decoded size is not known before
@@ -644,8 +589,6 @@ impl ImageFrame {
             .flatten();
         // Counted as asked of the pool until this call ends, fails or unwinds.
         let Some(_counted) = counted else {
-            // Every photo is tried, as on the pool, and the first failure in
-            // their order is the answer.
             let mut first = None;
             for frame in pending {
                 if let Err(error) = frame.image() {
@@ -660,7 +603,6 @@ impl ImageFrame {
             for (frame, failure) in pending.iter().copied().zip(&failures) {
                 spawner.spawn(move |_| {
                     if let Err(error) = frame.image() {
-                        // One slot, one attempt: the cell is empty here.
                         let _ = failure.set(error);
                     }
                 });
@@ -672,9 +614,8 @@ impl ImageFrame {
             .map_or(Ok(()), Err)
     }
 
-    /// The distinct frames of `frames` that still have to be decoded. A
-    /// repeated part is the same `Arc` several times over; it decodes once,
-    /// and the repeats must not become tasks that park on its cell.
+    /// A repeated part is the same `Arc` several times; it decodes once, and repeats must not
+    /// become tasks that park on its cell.
     fn undecoded(frames: &[Arc<Self>]) -> Vec<&Self> {
         let mut seen = HashSet::with_capacity(frames.len());
         frames
@@ -699,13 +640,12 @@ impl ImageFrame {
     }
 }
 
-/// Container for all supported multimodal media objects.
+/// One fetched media item: an image, an audio clip, a video clip or embeddings.
 #[derive(Debug, Clone)]
 pub enum TrackedMedia {
     Image(Arc<ImageFrame>),
     Audio(Arc<AudioClip>),
     Video(Arc<VideoClip>),
-    /// Placeholder variants for future modalities.
     Embeddings,
 }
 
@@ -715,20 +655,13 @@ pub type MultiModalUUIDs = HashMap<Modality, Vec<Option<String>>>;
 pub type TokenId = i32;
 
 /// Declares how a multimodal tensor's first dimension maps to media items.
-///
-/// Used by [`crate::registry::ModelProcessorSpec::encoder_field_layouts_for`] to tell the backend
-/// how to split tensors for per-item scheduling (vLLM `MultiModalFieldConfig`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FieldLayout {
-    /// First dimension equals number of media items (one slice per item).
     Batched,
-    /// Variable-length slices per item. The sizes are stored in the tensor
-    /// named by `sizes_key` (e.g. `"patches_per_image"` or `"patches_per_video"`).
     Flat { sizes_key: String },
 }
 
 impl FieldLayout {
-    /// Convenience constructor for `Flat`.
     pub fn flat(sizes_key: impl Into<String>) -> Self {
         Self::Flat {
             sizes_key: sizes_key.into(),
@@ -737,10 +670,6 @@ impl FieldLayout {
 }
 
 /// Layout contract for one modality's encoder inputs.
-///
-/// The primary encoder input is transported independently from named,
-/// model-specific side tensors. Keeping its layout typed avoids leaking a
-/// vision-specific field name into audio and other modality processors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncoderFieldLayouts {
     pub encoder_input: FieldLayout,
@@ -755,10 +684,7 @@ impl EncoderFieldLayouts {
         }
     }
 
-    /// Convert the legacy HF/vLLM-shaped field map into the neutral contract.
-    ///
     /// Existing vision specs use `pixel_values` for the primary encoder input.
-    /// New specs should construct [`Self`] directly instead.
     pub(crate) fn from_legacy_fields(mut fields: HashMap<String, FieldLayout>) -> Self {
         let encoder_input = fields
             .remove("pixel_values")
@@ -796,17 +722,12 @@ pub struct PromptReplacement {
     pub modality: Modality,
     pub placeholder_token: String,
     pub tokens: Vec<TokenId>,
-    /// Feature-token ranges relative to the start of `tokens`. Most specs leave this unset and
-    /// let the gateway scan for the placeholder token id; a spec whose fill token is also a
-    /// structural token sets explicit ranges so the header is not mistaken for an encoder
-    /// position.
+    /// A spec whose fill token is also a structural token sets explicit ranges so the header is not
+    /// mistaken for an encoder position.
     pub feature_ranges: Option<Vec<PlaceholderRange>>,
-    /// Count of structural tokens the chat template emits *immediately before* this
-    /// placeholder (e.g. Qwen's leading `<|vision_start|>`) that belong to its range.
-    /// `expand_tokens` folds them into the reported [`PlaceholderRange`] without re-emitting
-    /// them. vLLM's video mrope walks each frame from `<|vision_start|>` at the range offset,
-    /// so the offset must sit on or before the first marker. 0 where the range is exactly the
-    /// replacement.
+    /// Template tokens just before the placeholder, outside `tokens`, that the reported range takes
+    /// in; vLLM's video mrope walks each frame from `<|vision_start|>` at the range offset, so the
+    /// offset must sit on or before the first marker.
     pub structural_prefix: usize,
 }
 
@@ -826,9 +747,8 @@ impl PromptReplacement {
         }
     }
 
-    /// One repeated replacement per media item, in batch order, each as long as the item's
-    /// feature-token count: the shape of a spec whose placeholder is one token repeated, which
-    /// most vision specs are.
+    /// One replacement per media item, in batch order: `token_id` repeated as many times as the
+    /// item's entry in `counts`.
     pub fn repeated_per_item(
         modality: Modality,
         placeholder_token: &str,
@@ -851,7 +771,6 @@ impl PromptReplacement {
         }
     }
 
-    /// Declare the encoder-feature ranges inside the replacement sequence.
     /// Offsets are relative to the first replacement token.
     #[must_use]
     pub fn with_feature_ranges(mut self, ranges: Vec<PlaceholderRange>) -> Self {
@@ -865,9 +784,6 @@ impl PromptReplacement {
         self.with_feature_ranges(vec![PlaceholderRange { offset, length }])
     }
 
-    /// Declare that `n` template-emitted structural tokens precede this
-    /// placeholder and should be included in its reported range. See
-    /// [`Self::structural_prefix`].
     #[must_use]
     pub(crate) fn with_structural_prefix(mut self, n: usize) -> Self {
         self.structural_prefix = n;
@@ -1007,11 +923,8 @@ mod tests {
 
         const CHILD: &str = "SMG_CAPPED_DECODE_TEST_CHILD";
         if std::env::var_os(CHILD).is_none() {
-            // Isolate the process-wide pool and bound a deadlock regression. The bound reads
-            // the child's own clock: a blocked child accrues no CPU time, while one starved of
-            // the core by other test threads accrues it slowly, and a wall clock cannot tell
-            // the two apart. No CPU across a whole quiet window is the deadlock; the wall
-            // ceiling is the last resort, and the only bound where there is no process table.
+            // The bound reads the child's CPU clock, not the wall clock: no CPU across a quiet
+            // window is the deadlock, and the wall ceiling is the last resort.
             let directory = tempfile::tempdir().expect("completion directory");
             let completed = directory.path().join("completed");
             let name = format!(
@@ -1037,17 +950,12 @@ mod tests {
                     );
                     return;
                 }
-                // The quiet window runs from just after the read that last
-                // saw progress to just before the current read, so the span
-                // it judges is never longer than the span between the two:
-                // a parent held off the core, inside a read or after it,
-                // must not turn an unobserved stretch into a deadlock.
+                // The quiet window never spans more than the gap between two reads, so a parent
+                // held off the core cannot turn an unobserved stretch into a deadlock.
                 let observed = Instant::now();
                 let blocked = match process_cpu_time(child.id()) {
                     Some(cpu) => {
                         if cpu > progressed.1 {
-                            // Stamped after the read: the child may have
-                            // accrued its last tick just before it.
                             progressed = (Instant::now(), cpu);
                         }
                         if observed.saturating_duration_since(progressed.0) >= QUIET {
@@ -1112,8 +1020,6 @@ mod tests {
                     .expect("decode and cap")
             });
             initializing_rx.recv().expect("initializer owns the cell");
-            // Independent callers can wait on the same frame even though
-            // decode_all deduplicates frames within each individual batch.
             execution::scope(|spawner| {
                 for _ in 0..2 {
                     let waiting_tx = &waiting_tx;
@@ -1132,8 +1038,6 @@ mod tests {
         .expect("record completed regression test");
     }
 
-    /// The CPU time a process has used so far, user plus system, read from the
-    /// host's process table; `None` where there is no table to read.
     fn process_cpu_time(pid: u32) -> Option<std::time::Duration> {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         // The command name sits in parentheses and may hold spaces; the
@@ -1146,7 +1050,6 @@ mod tests {
         Some(std::time::Duration::from_millis((user + system) * 10))
     }
 
-    /// A 2x1 RGBA PNG: a fully transparent black pixel, then an opaque colour.
     fn transparent_png() -> bytes::Bytes {
         let mut encoded = std::io::Cursor::new(Vec::new());
         transparent_pixels()
@@ -1248,7 +1151,6 @@ mod tests {
         let mut frames: Vec<Arc<ImageFrame>> = (0..70).map(|_| Arc::clone(&first)).collect();
         frames.push(Arc::clone(&second));
 
-        // 70 repeats of one frame plus one other: two decodes, not 71 tasks.
         let pending = ImageFrame::undecoded(&frames);
         assert_eq!(pending.len(), 2);
         assert!(std::ptr::eq(pending[0], &*first));
@@ -1279,7 +1181,6 @@ mod tests {
         assert!(good.image().is_ok());
     }
 
-    /// An encoded frame whose bytes decode to no image.
     fn undecodable(bytes: &'static [u8]) -> Arc<ImageFrame> {
         Arc::new(ImageFrame::encoded(
             bytes::Bytes::from_static(bytes),
@@ -1291,9 +1192,6 @@ mod tests {
         ))
     }
 
-    /// Two undecoded photos, one of them not an image, and what a call of
-    /// `decode_all` over them did: how many scopes its thread entered, its
-    /// answer, and whether it decoded the good photo.
     fn decode_two_counted() -> (usize, bool, bool) {
         let bad = undecodable(b"not an image");
         let good = Arc::new(encoded_fixture());
@@ -1303,11 +1201,6 @@ mod tests {
         (entered, failed, good.decoded.get().is_some())
     }
 
-    /// Run `call` while `holds` tasks that wait for a word are counted busy on a pool of
-    /// `threads`: `call` starts once every hold a thread can take has begun, and the holds are
-    /// released before this returns, so a failed assertion behind it leaves none. A hold that
-    /// does not begin, or gives up before `call` returns, fails the case: `call` then did not
-    /// run on the promised pool.
     fn while_the_pool_holds<R>(threads: usize, holds: usize, call: impl FnOnce() -> R) -> R {
         use std::sync::{
             atomic::{AtomicBool, Ordering},
@@ -1353,15 +1246,8 @@ mod tests {
         })
     }
 
-    /// How long a case of `decode_all` retries or waits before it gives up:
-    /// a bound that only ends a hang, wide enough for a loaded machine, and
-    /// never what a case asserts.
     const GIVE_UP: std::time::Duration = std::time::Duration::from_secs(60);
 
-    /// How long a hold of `while_the_pool_holds` waits for its word before
-    /// it gives up: well beyond the `GIVE_UP` a case retries for, so that a
-    /// hold ends by its word. One that gives up while its call still runs
-    /// fails the case.
     const HOLD: std::time::Duration = GIVE_UP.saturating_mul(4);
 
     #[test]
@@ -1374,9 +1260,7 @@ mod tests {
             return;
         };
         let threads = threads.get();
-        // All but one of the pool's threads are held and nothing waits: the
-        // pool takes the two photos. Other tests of the binary spawn on the
-        // pool for an instant, so the call is repeated until one finds the
+        // Other tests spawn on the pool for an instant, so the call is repeated until one finds the
         // queue that short.
         let on_the_pool = while_the_pool_holds(threads, threads - 1, || {
             let deadline = Instant::now() + GIVE_UP;
@@ -1389,8 +1273,6 @@ mod tests {
             "a pool with one thread free and no queue decodes the photos of a call"
         );
 
-        // One whole task short of two for each of the pool's threads is
-        // asked ahead: the pool still takes the two photos of a call.
         let short = execution::whole_tasks_ahead(2 * threads - 1);
         let deadline = Instant::now() + GIVE_UP;
         let behind_a_short_queue =
@@ -1403,8 +1285,6 @@ mod tests {
             "a queue one whole task short of the caller's own time leaves the photos to the pool"
         );
 
-        // Two whole tasks for each of the pool's threads are asked ahead:
-        // that queue is as long as the two decodes of a call on its caller.
         let long = execution::whole_tasks_ahead(2 * threads);
         let on_the_caller = decode_two_counted();
         drop(long);
@@ -1423,8 +1303,6 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let before = execution::whole_tasks_counted();
-        // Two photos that fail in different ways: the answer of a call over
-        // them, and the failure of the first alone.
         let answered = || {
             let first = undecodable(b"not an image");
             let second = undecodable(b"\x89PNG\r\n\x1a\nnot a picture");
@@ -1447,8 +1325,7 @@ mod tests {
                 "a call behind a long queue reports its first failure"
             );
         }
-        // A call that failed left nothing counted. Other tests' calls stand
-        // in the count for an instant, so it is read until it is back.
+        // Other tests' calls stand in the count for an instant, so it is read until it is back.
         let deadline = Instant::now() + GIVE_UP;
         while execution::whole_tasks_counted() > before && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(1));
@@ -1465,7 +1342,6 @@ mod buffer_pool_tests {
     use super::*;
     use crate::buffer_pool::{self, BufferPool};
 
-    /// A frame returns its decoded pixels to the buffer pool when it drops.
     #[test]
     fn a_dropped_frame_returns_its_decoded_pixels() {
         static MINE: BufferPool = BufferPool::new();
@@ -1489,8 +1365,6 @@ mod buffer_pool_tests {
         });
     }
 
-    /// An encoded frame of a 320x320 PNG, whose decode is the pool's 512 KiB
-    /// class with or without an alpha channel, planned at `side` pixels.
     fn square_png_frame(alpha: bool, side: u32) -> ImageFrame {
         let square = if alpha {
             DynamicImage::ImageRgba8(image::RgbaImage::from_fn(320, 320, |x, y| {
@@ -1515,8 +1389,6 @@ mod buffer_pool_tests {
         )
     }
 
-    /// A frame resized at its decode holds the resized image, so the decoder's buffer is back
-    /// in the pool once the pixels are asked for, under either resize.
     #[test]
     fn a_frame_resized_at_its_decode_returns_the_decoders_buffer() {
         static MINE: BufferPool = BufferPool::new();
@@ -1530,8 +1402,6 @@ mod buffer_pool_tests {
         });
     }
 
-    /// A decoded frame given another policy drops its pixels for the next
-    /// decode: their buffer goes back to the pool, and that decode takes it.
     #[test]
     fn a_decode_dropped_for_another_policy_returns_the_decoders_buffer() {
         static MINE: BufferPool = BufferPool::new();

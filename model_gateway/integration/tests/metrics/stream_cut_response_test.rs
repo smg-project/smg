@@ -1,14 +1,3 @@
-//! A stream the engine cut mid-way is counted as what the client read. The
-//! gateway ends such a body with the error event the clients know and then
-//! `[DONE]`, so by its frames alone the body went out in full; the response
-//! counter used to file it under the clean 200 of a stream that completed.
-//! Here an in-process realistic mock engine with its admin API arms the cut
-//! (a status after three tokens), the gateway's full HTTP stack serves a
-//! stream over it on each route the count covers (chat and text completions,
-//! Messages, the native generate route), and this binary's recorder is read
-//! before and after: the cut stream lands on the head's 200 with
-//! `stream_error`, the stream that completes on the clean row.
-
 use std::{sync::Arc, time::Duration};
 
 use axum::{
@@ -38,17 +27,9 @@ use tower::ServiceExt;
 use crate::metrics::recorder;
 
 const MODEL: &str = "stream-cut-count-test-model";
-/// The streamed routes the count covers, each with a request of its own: the
-/// chat and text completions, the Messages route and the native generate
-/// route all end a cut stream with an error event (the first three then
-/// `[DONE]`; Messages ends on its `error` event). The last flag says whether
-/// no other test writes the route's clean `200` row while this one runs: the
-/// worker request counter test sends non-streamed `/generate` requests
-/// through the same recorder, so on that route only the `stream_error` row,
-/// which no other test writes, is read. The chat cases of the dispatch wait
-/// tests answer chat requests through it too; they run under this test's
-/// `serial` key, never beside it. Their multipart case answers a
-/// transcription, a route this count leaves out, and runs under no key.
+/// The last flag says whether no other test writes the route's clean `200` row while this one runs;
+/// on `/generate` only the `stream_error` row is read, since the worker request counter test sends
+/// non-streamed requests there.
 fn routes() -> Vec<(&'static str, Value, bool, bool)> {
     let prompt = "count to twenty";
     vec![
@@ -79,8 +60,6 @@ fn routes() -> Vec<(&'static str, Value, bool, bool)> {
     ]
 }
 
-/// An in-process realistic mock engine with its admin API, both stopped
-/// when the test ends.
 pub(super) struct MockEngine {
     pub(super) port: u16,
     admin_port: u16,
@@ -102,8 +81,6 @@ impl MockEngine {
             .await
             .expect("bind the mock engine");
         let port = listener.local_addr().expect("mock engine address").port();
-        // Bound here and handed to the admin server below, as the engine's
-        // listener is: the port is never released for another test to take.
         let admin_listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind the mock engine's admin API");
@@ -141,8 +118,6 @@ impl MockEngine {
             },
         ));
         let (stop_admin, admin_stopped) = oneshot::channel();
-        // The listener is bound and queuing connections already: the first
-        // admin call needs no wait for the server to come up.
         let admin = tokio::spawn(mock_worker::admin::serve_with_listener_until(
             cfg,
             admin_listener,
@@ -155,9 +130,8 @@ impl MockEngine {
             .build()
             .expect("test client");
         let name = format!("grpc:{port}");
-        // The engine joins the process fleet when its serve task starts,
-        // which can be after the spawn above returns: until then the admin
-        // API has no engine under the name and a fault call answers 404.
+        // The engine joins the process fleet when its serve task starts, possibly after the spawn
+        // returns; until then the admin API answers a fault call with 404.
         let known = format!("http://127.0.0.1:{admin_port}/admin/fault/{name}");
         tokio::time::timeout(Duration::from_secs(10), async {
             while !client
@@ -185,7 +159,6 @@ impl MockEngine {
         }
     }
 
-    /// Arm a fault hook of the engine through its admin API.
     #[expect(
         clippy::expect_used,
         reason = "test helper: an admin API that does not answer fails the test"
@@ -220,17 +193,10 @@ impl MockEngine {
     }
 }
 
-/// The gateway's HTTP app (every layer of the edge, the metrics layer at
-/// its outside) over a gRPC regular router with the one worker at `port`,
-/// which serves `model`.
 pub(super) async fn gateway_app(port: u16, model: &str) -> axum::Router {
     gateway_app_over(grpc_router_config(), port, model).await.0
 }
 
-/// [`gateway_app`] over `config` (its mode, policy and retries are set
-/// here), with the context the app is built from. A configuration that
-/// bounds the requests in flight gets the admission queue it names, as the
-/// server builds it.
 pub(super) async fn gateway_app_over(
     config: RouterConfigBuilder,
     port: u16,
@@ -242,8 +208,6 @@ pub(super) async fn gateway_app_over(
     gateway_app_with(config, port, model, tokenizer).await
 }
 
-/// [`gateway_app_over`] with `tokenizer` as the one the gateway reads
-/// `model` with.
 #[expect(
     clippy::expect_used,
     reason = "test helper: an app that does not build fails the fixture"
@@ -307,8 +271,6 @@ pub(super) async fn gateway_app_with(
     (app, app_context)
 }
 
-/// One streamed request of `body` to `path` through `app`, read to its end:
-/// the status and the body's text.
 #[expect(clippy::expect_used, reason = "test helper")]
 async fn streamed(app: &axum::Router, path: &str, body: &Value) -> (u16, String) {
     let request = Request::builder()
@@ -327,7 +289,6 @@ async fn streamed(app: &axum::Router, path: &str, body: &Value) -> (u16, String)
     (status, String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// The value of the label `name` on a rendered sample line.
 fn label<'a>(line: &'a str, name: &str) -> Option<&'a str> {
     let key = format!("{name}=\"");
     let start = line.find(&key)? + key.len();
@@ -335,8 +296,6 @@ fn label<'a>(line: &'a str, name: &str) -> Option<&'a str> {
     Some(&line[start..end])
 }
 
-/// The `smg_http_responses_total` samples of `path` in this binary's
-/// recorder, as `(status_code, error_code, count)`, sorted.
 fn responses_of_path(path: &str) -> Vec<(String, String, u64)> {
     let rendered = recorder().render();
     let mut samples: Vec<(String, String, u64)> = rendered
@@ -357,7 +316,6 @@ fn responses_of_path(path: &str) -> Vec<(String, String, u64)> {
     samples
 }
 
-/// The count of the `(status_code, error_code)` row among `samples`.
 fn count(samples: &[(String, String, u64)], status_code: &str, error_code: &str) -> u64 {
     samples
         .iter()
@@ -374,7 +332,6 @@ async fn a_stream_the_engine_cut_counts_as_a_body_that_failed() {
     for (path, body, ends_with_done, clean_row_is_ours) in routes() {
         let before = responses_of_path(path);
 
-        // The engine cuts the next stream after three tokens.
         engine.fault("fail?status=503&after_tokens=3&count=1").await;
         let (status, text) = streamed(&app, path, &body).await;
         assert_eq!(
@@ -405,7 +362,6 @@ async fn a_stream_the_engine_cut_counts_as_a_body_that_failed() {
             );
         }
 
-        // The fault is spent: the next stream completes and counts on the clean row.
         let (status, text) = streamed(&app, path, &body).await;
         assert_eq!(status, 200, "{path}: {text}");
         assert!(

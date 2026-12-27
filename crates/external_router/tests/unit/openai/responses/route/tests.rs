@@ -46,8 +46,6 @@ fn build_request_with_mixed_content() -> ResponsesRequest {
     }
 }
 
-/// Exercises the exact `to_value_exact(&request_body)` step `route_responses`
-/// uses to build the upstream payload — see `route.rs` handler body.
 fn serialize_like_router(req: &ResponsesRequest) -> serde_json::Value {
     to_value_exact(req).expect("router serializes ResponsesRequest without error")
 }
@@ -113,10 +111,6 @@ fn router_serialization_preserves_refusal() {
 
 #[test]
 fn router_serialization_omits_empty_input_image_fields() {
-    // `file_id` / `image_url` / `detail` are all optional; the wire
-    // payload must not carry `null`s when the caller leaves them unset
-    // (the #[serde(skip_serializing_if = "Option::is_none")] attributes
-    // on ResponseContentPart guarantee this).
     let req = ResponsesRequest {
         model: "gpt-5.4".to_string(),
         input: ResponseInput::Items(vec![ResponseInputOutputItem::Message {
@@ -149,8 +143,6 @@ fn router_serialization_omits_empty_input_image_fields() {
 
 #[test]
 fn router_serialization_round_trips_typed_annotations_on_output_text() {
-    // Assistant turns replayed from storage carry `OutputText` with typed
-    // annotations. R1 must preserve the annotation union end-to-end.
     let req = ResponsesRequest {
         model: "gpt-5.4".to_string(),
         input: ResponseInput::Items(vec![ResponseInputOutputItem::Message {

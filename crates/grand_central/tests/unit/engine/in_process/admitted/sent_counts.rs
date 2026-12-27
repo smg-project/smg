@@ -1,5 +1,3 @@
-//! A send counts on its load limit once, from its send to its end, whatever ends it.
-
 use serde_json::json;
 
 use super::{
@@ -12,8 +10,6 @@ use crate::{
     tracking::lease::{Outcome, Side, TransportClass},
 };
 
-/// Two workers under `sent.requests` alone, 100 each, asked once. A test keeps one send
-/// standing on each, so a send taken twice or without being counted shows on its worker.
 fn two_workers() -> (&'static InProcess, PublishedList) {
     let load_limits =
         json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }] });

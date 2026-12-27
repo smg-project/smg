@@ -640,6 +640,23 @@ message Busy {
   uint32 retry_after_micros = 2;
 }
 
+// One custom HTTP response header added by a `refusal` block.
+message RefusalHeader {
+  // Lowercase RFC 9110 header name, excluding host-owned headers.
+  string name = 1;
+  // Printable ASCII text with no leading or trailing space.
+  string value = 2;
+}
+
+// Custom HTTP status and extra headers of a rate limit's, scheduler's, or
+// `has-capacity` filter's `refusal` block.
+message RefusalBlock {
+  // HTTP 4xx/5xx status code (400..=599).
+  uint32 status = 1;
+  // At most 64 headers, whose names and values hold at most 8192 bytes.
+  repeated RefusalHeader headers = 2;
+}
+
 // The leases it books, one outcome, the trace. The record is the outcome
 // enum with the trace inside each variant and no leases (its door files the
 // lease at the issue and hands it beside the record); the wire hoists the
@@ -662,6 +679,12 @@ message Decision {
   // and in the lifecycle's decisions. A reader takes a value it does not
   // know as none.
   LimitAmount would_refuse = 6;
+  // Custom HTTP status and headers of the refusing or queueing place (a rate
+  // limit, scheduler, or `has-capacity` filter). A controller states it on a
+  // shed or queue when that place defines a custom `refusal` block, and omits
+  // it on picks, on default refusals, from senders that predate the field, and
+  // in lifecycle events.
+  RefusalBlock refusal = 7;
 }
 
 // --- The lifecycle, for Observe and the decision log ------------------------
@@ -726,7 +749,9 @@ message Released {
     REASON_CLIENT_GONE = 3;
     // The commit refused every target (a removed worker, a lost room).
     REASON_COMMIT_FAILED = 4;
-    // The stream rule's grace passed without a Completed.
+    // The stream rule's grace passed without a Completed. Of a ticket: its
+    // longest wait passed at its host, and its controller counts that end as
+    // `waited`.
     REASON_EXPIRED = 5;
     // An immediate deregistration released the worker's leases.
     REASON_WORKER_REMOVED = 6;

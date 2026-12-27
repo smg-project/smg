@@ -1,15 +1,9 @@
-//! Shared by the integration tests: the ways an output is cut into deltas, feeding a parser, and
-//! the output bytes each event accounts for.
-
 use std::path::PathBuf;
 
 use symphony::{EngineFinish, Event, Events, Input, ParseError, Parser};
 
-/// The directory of bellwether's shape patterns in the tree `BELLWETHER_FIXTURES` names: what
-/// Python's `regex` module says about the patterns public response templates write, which
-/// `bellwether patterns` records and `bellwether unpack` writes as `patterns/` beside the models'
-/// sets. None, with the reason printed, when the variable is not set or the pinned commit does not
-/// hold them yet: a test that needs them returns then, and the run says so.
+/// None, with the reason printed, when `BELLWETHER_FIXTURES` is not set or the pinned commit lacks
+/// the patterns; a test that needs them then returns.
 #[expect(
     clippy::print_stderr,
     reason = "the skip notice is test diagnostic output"
@@ -33,8 +27,6 @@ pub fn patterns() -> Option<PathBuf> {
     Some(dir)
 }
 
-/// The number in a call id the engine minted, `call_` and 24 lowercase hex characters; `None` for
-/// an id of any other shape.
 pub fn minted_id(id: &str) -> Option<u128> {
     let hex = id.strip_prefix("call_")?;
     if hex.len() != 24
@@ -47,9 +39,8 @@ pub fn minted_id(id: &str) -> Option<u128> {
     u128::from_str_radix(hex, 16).ok()
 }
 
-/// A call id as a replay's record keeps it: a minted id by its shape alone, since the ids count
-/// from a nonce drawn per engine and two replays of one output never share one; any other id as
-/// it is.
+/// A minted id is reduced to its shape because ids count from a nonce drawn per engine, so two
+/// replays of one output never share one.
 pub fn id_shape(id: &str) -> String {
     if minted_id(id).is_some() {
         "call_<24 hex>".to_string()
@@ -58,10 +49,6 @@ pub fn id_shape(id: &str) -> String {
     }
 }
 
-/// The ways to replay `text`, each named: whole, character by character, thirty seeded plans of
-/// one to eight characters and, for a text of at most `every_split_up_to` bytes, every two-way
-/// split; every cut on a character boundary. The two-way splits are quadratic in the length, so
-/// a recorded output of any size passes a limit, and a contract test's short one `usize::MAX`.
 pub fn chunkings(text: &str, every_split_up_to: usize) -> Vec<(String, Vec<usize>)> {
     let chars = char_starts(text);
     let mut plans = vec![("whole".to_string(), vec![])];
@@ -86,12 +73,10 @@ pub fn chunkings(text: &str, every_split_up_to: usize) -> Vec<(String, Vec<usize
     plans
 }
 
-/// Where each character of `text` starts.
 fn char_starts(text: &str) -> Vec<usize> {
     text.char_indices().map(|(i, _)| i).collect()
 }
 
-/// Thirty seeded plans of one to eight characters a piece, the same for a text every time.
 fn seeded_plans(chars: &[usize]) -> Vec<Vec<usize>> {
     (1..=30u64)
         .map(|seed| {
@@ -112,7 +97,6 @@ fn seeded_plans(chars: &[usize]) -> Vec<Vec<usize>> {
         .collect()
 }
 
-/// The output bytes `event` accounts for.
 pub fn bytes_of<'a>(event: &'a Event<'_>) -> &'a str {
     match event {
         Event::Content(t) | Event::Reasoning(t) => &t.text,
@@ -124,7 +108,6 @@ pub fn bytes_of<'a>(event: &'a Event<'_>) -> &'a str {
     }
 }
 
-/// An uncounted delta of `text`.
 pub fn delta(text: &str) -> Input<'_> {
     Input::Delta {
         token_ids: &[],
@@ -133,7 +116,6 @@ pub fn delta(text: &str) -> Input<'_> {
     }
 }
 
-/// An empty prompt.
 pub fn prompt() -> Input<'static> {
     Input::Prompt {
         token_ids: &[],
@@ -141,9 +123,6 @@ pub fn prompt() -> Input<'static> {
     }
 }
 
-/// Feed `text` to `parser` cut at `cuts`, after an empty prompt, then the end with the engine's
-/// `finish`, and return the events. With `empty_between`, an empty delta comes before every piece
-/// and after the last.
 pub fn replay(
     parser: &mut dyn Parser,
     text: &str,
@@ -154,8 +133,6 @@ pub fn replay(
     replay_after(parser, "", text, cuts, finish, empty_between)
 }
 
-/// [`replay`] after a prompt whose text is `prompt_text`: the tail a template leaves before the
-/// output, such as Qwen 3.5's `<think>\n`.
 pub fn replay_after(
     parser: &mut dyn Parser,
     prompt_text: &str,

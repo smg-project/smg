@@ -1,12 +1,3 @@
-//! A decision takes its world before reading the registry list. The gateway's veto follows the
-//! worker wherever that list names it, even if the world disagrees about its models.
-//! Pass `taken_of_members` the vetoes from the decision's world. Each veto requires a row there,
-//! so the removal check cannot hold the vetoed place a second time.
-//!
-//! In `demands` and `labelled`, the veto on the sole match lasts its full duration.
-//! The controller does not read the gateway's breaker. If the breaker lets a request through early,
-//! the gateway would use the sole match locally while the controller still sheds the request.
-
 use std::rc::Rc;
 
 use super::{super::taken_of_members, leaving::inside_removal, *};
@@ -16,10 +7,8 @@ use crate::{
     worker_host::tests::JournaledReplica,
 };
 
-/// One more model, which no worker of the fleet serves at its start.
 const ADDED: &str = "model-b";
 
-/// The fleet starts with three singles of `MODEL`.
 fn singles() -> (Arc<MemoryStore>, Arc<Objects<Members>>, Vec<WorkerId>) {
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
@@ -30,7 +19,6 @@ fn singles() -> (Arc<MemoryStore>, Arc<Objects<Members>>, Vec<WorkerId>) {
     (store, objects, singles)
 }
 
-/// Collect alternates too, using the supplied world with the list lent at decision time.
 fn answered(
     store: &MemoryStore,
     world: &StoreSnapshot,
@@ -58,7 +46,6 @@ fn a_decision_in_flight_across_a_gain_holds_the_vetoed_worker_back() {
     let now = Instant::now();
     let (vetoed, beside) = (singles[0], singles[1]);
     store.gateway_veto(GATEWAY, vetoed, Some(now + Duration::from_secs(60)));
-    // Hold the veto in a world that predates both workers gaining the model.
     let held = store.snapshot();
     for worker in [beside, vetoed] {
         let mut facts = objects.read_row(worker).expect("the row").facts;
@@ -70,7 +57,6 @@ fn a_decision_in_flight_across_a_gain_holds_the_vetoed_worker_back() {
     assert_eq!(named, BTreeSet::from([beside]));
 }
 
-/// Stop after the store publishes the model change, while the registry still lists the old model.
 #[test]
 fn a_decision_inside_a_write_that_takes_a_model_off_holds_the_vetoed_worker_back() {
     let (store, objects, singles) = singles();
@@ -86,7 +72,6 @@ fn a_decision_inside_a_write_that_takes_a_model_off_holds_the_vetoed_worker_back
     assert_eq!(named, BTreeSet::from([singles[1], singles[2]]));
 }
 
-/// With no models in this row, the registry uses its `model_id` label.
 #[test]
 fn a_veto_holds_back_a_worker_whose_row_names_no_model() {
     let (store, objects, singles) = singles();
@@ -110,7 +95,6 @@ fn a_veto_holds_back_a_worker_whose_row_names_no_model() {
     assert_eq!(named, BTreeSet::from_iter(singles));
 }
 
-/// Here the overload switch updates the registry after a card refresh without writing the store.
 #[test]
 fn a_veto_holds_back_a_worker_laid_again_under_a_model_its_row_does_not_name() {
     let (store, objects, singles) = singles();
@@ -134,12 +118,10 @@ fn a_veto_holds_back_a_worker_laid_again_under_a_model_its_row_does_not_name() {
     assert_eq!(named, BTreeSet::from([beside]));
 }
 
-/// Numbers skip held places once in list order. With the first two held, zero reaches the third.
 #[test]
 fn a_named_ask_inside_the_removal_of_a_vetoed_worker_counts_past_it_once() {
     let replica = Rc::new(JournaledReplica::new());
     let (store, objects) = (&replica.store, &replica.objects);
-    // The stock hash ring's view names a target source.
     let spec = preset("consistent_hashing", 1);
     store.apply(spec).expect("above the unbound start");
     let written = |name: &str| {
@@ -190,7 +172,6 @@ fn a_named_ask_inside_the_removal_of_a_vetoed_worker_counts_past_it_once() {
     assert_eq!(reached, Some(free), "the count passes both held workers");
 }
 
-/// The returned ID belongs to the second single of `PAIRED`, which `GATEWAY` vetoes at `now`.
 fn a_vetoed_member(now: Instant) -> (Arc<MemoryStore>, Arc<Objects<Members>>, WorkerId) {
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
@@ -217,7 +198,6 @@ fn a_vetoed_member(now: Instant) -> (Arc<MemoryStore>, Arc<Objects<Members>>, Wo
     (store, objects, late)
 }
 
-/// Remove the worker after reading the last veto, before checking for departing members.
 #[test]
 fn a_removal_that_lands_among_a_decisions_reads_states_the_place_once() {
     let now = Instant::now();

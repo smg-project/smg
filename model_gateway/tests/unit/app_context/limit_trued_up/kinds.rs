@@ -1,15 +1,5 @@
-//! The initial charge is the stated size for uncached input and zero for cached input
-//! and output.
-//! When a single request placed by the controller ends, the gateway reports prompt,
-//! cached and output tokens from the gRPC answer or HTTP chat usage, including streams.
-//! The controller subtracts cached tokens from the prompt to settle uncached input.
-//! Cached input and output each count against their own budget when configured.
-//! In `count-only` mode the controller still settles usage and records `would-refuse`
-//! instead of refusing over-budget requests.
-
 use super::*;
 
-/// Pairs a limit's budget field with the amount named in refusals and metrics.
 #[derive(Clone, Copy)]
 struct Kind {
     field: &'static str,
@@ -30,12 +20,10 @@ const OUTPUT: Kind = Kind {
 };
 
 impl Kind {
-    /// `limited_by` puts the tenant limit in `enforce` mode.
     fn budgeted(self) -> PolicySpec {
         limited_by("tenant", self.field, BUDGET)
     }
 
-    /// The gateway's 429 must name the amount for which the controller found too little room.
     fn has_no_room(self, second: Answered) {
         let (refusal, said) = second;
         assert_eq!(
@@ -53,8 +41,6 @@ impl Kind {
     }
 }
 
-/// Each kind gets `BUDGET` tokens per minute. An `admission` limit shares the budgets
-/// across tenants. A `tenant` limit gives each tenant its own.
 fn budgeting(by: &str, kinds: &[Kind], mode: &str) -> PolicySpec {
     let document = PolicySpec::preset("round_robin").expect("a stock preset");
     let mut limit = serde_json::json!({ "by": by, "mode": mode });
@@ -64,8 +50,6 @@ fn budgeting(by: &str, kinds: &[Kind], mode: &str) -> PolicySpec {
     placement::hold::limited_spec(document, serde_json::json!([limit]))
 }
 
-/// The uncached part must leave room for the next request. Keeping the initial charge
-/// or counting the whole prompt would leave too little room even after `REFILL`.
 fn cached_part_leaves_room(stated: u32, prompt: u32, cached: u32) {
     assert!(stated <= BUDGET, "the first request has room: {stated}");
     assert!(
@@ -78,8 +62,6 @@ fn cached_part_leaves_room(stated: u32, prompt: u32, cached: u32) {
     );
 }
 
-/// With no cache hit, the next request must still exceed the uncached budget after
-/// `REFILL` but fit within the minute a refusal's `Retry-After` may specify.
 fn whole_prompt_keeps_the_budget(stated: u32, prompt: u32) {
     assert!(stated <= BUDGET, "the first request has room: {stated}");
     let over = (prompt + stated).saturating_sub(BUDGET);
@@ -93,8 +75,7 @@ fn whole_prompt_keeps_the_budget(stated: u32, prompt: u32) {
     );
 }
 
-/// Without the reported cached or output count the next request would fit. The debt
-/// must exceed `REFILL` but clear within the minute a refusal's `Retry-After` may specify.
+/// The debt must exceed `REFILL` but clear within the minute a refusal's `Retry-After` may specify.
 fn takes_the_budget(used: u32) {
     let debt = used.saturating_sub(BUDGET);
     assert!(debt > REFILL, "the count leaves the budget in debt: {debt}");
@@ -115,9 +96,8 @@ fn script_name(url: &str) -> String {
     format!("grpc:{port}")
 }
 
-/// Server startup clears the script for a possibly reused port. Wait for a reply before
-/// enqueueing one answer per possible request, including retries. Scripted answers count
-/// the request's actual token ids as the prompt, with `cached` of them served from cache.
+/// Server startup clears the script for a possibly reused port, so wait for a reply before
+/// enqueueing one answer per possible request, including retries.
 async fn engine_caching(cached: u32, output: u32) -> String {
     let url = engine_writing(output).await;
     let dialed = url.replacen("grpc://", "http://", 1);
@@ -144,11 +124,8 @@ fn answered_by_its_script(url: &str) {
 
 #[derive(Clone, Copy)]
 enum Engine {
-    /// Cached tokens, with two output tokens.
     Caching(u32),
-    /// Cached tokens and output tokens, respectively.
     CachingAndWriting(u32, u32),
-    /// Output tokens from the unscripted `engine_writing`.
     Writing(u32),
 }
 
@@ -197,8 +174,6 @@ async fn second_generation_beside(
 
 const CONTROLLERS: u32 = 8;
 
-/// A second tenant would have a full budget under a tenant limit. With an admission
-/// limit even a late round can spend part of the shared budget, so retry on a fresh controller.
 async fn second_generation_by_admission(
     kind: Kind,
     mode: &str,
@@ -245,8 +220,6 @@ async fn would_refuse_naming(admin: SocketAddr, kind: Kind) -> u64 {
     rows.map(count).sum()
 }
 
-/// For the single limit on `batch`, count `would-refuse` for this amount and `refused`
-/// across all amounts.
 async fn counted_naming(admin: SocketAddr, kind: Kind) -> [u64; 2] {
     let would = would_refuse_naming(admin, kind).await;
     [would, limit_counted(admin, "refused").await]
@@ -434,7 +407,6 @@ async fn a_grpc_generation_behind_a_cached_prompt_is_counted_inside_its_tenants_
     assert_eq!(refused, 0, "none is refused");
 }
 
-/// This controller decided just one round. Only its second request exceeded the shared budget.
 #[tokio::test]
 async fn a_grpc_generation_over_an_admissions_uncached_budget_is_counted_under_count_only() {
     const IDS: u32 = 45;
@@ -491,7 +463,6 @@ async fn an_http_chats_cached_prompt_leaves_its_tenants_uncached_budget_room() {
     passes(Box::pin(second).await);
 }
 
-/// Missing the stream's usage frame would leave the full charge and cause a 429 on the next chat.
 #[tokio::test]
 async fn an_http_chat_streams_cached_prompt_leaves_its_tenants_uncached_budget_room() {
     let chat = &chat_stream_of(34);

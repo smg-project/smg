@@ -1,7 +1,3 @@
-//! WorkerSelection step.
-//!
-//! Transition: SelectWorker → LoadPreviousInteraction
-
 use axum::response::Response;
 
 use crate::{
@@ -14,7 +10,6 @@ use crate::{
     worker::SelectWorkerRequest,
 };
 
-/// Select a healthy upstream worker for the requested model.
 pub(crate) async fn worker_selection(ctx: &mut RequestContext) -> Result<StepResult, Response> {
     let model = ctx
         .input

@@ -1,12 +1,3 @@
-//! Per-token cost of turning generated ids into text.
-//!
-//! `Sequence::append_token` is the gateway's streaming path (through
-//! `StopSequenceDecoder`); `decode_step` is the generic algorithm it used for
-//! every backend before byte-level vocabularies got a dedicated decoder.
-//!
-//! Set `SMG_BENCH_TOKENIZER_JSON=/path/to/tokenizer.json` to measure a real
-//! vocabulary (Qwen, Llama 3, GPT-2 style); otherwise a small synthetic
-//! byte-level BPE is built in memory.
 #![allow(clippy::expect_used)]
 
 use std::sync::Arc;
@@ -66,8 +57,6 @@ fn synthetic_byte_level() -> HfTokenizer {
     tokenizer
 }
 
-/// `SMG_BENCH_TOKENIZER_DIR` loads any vocabulary the crate's factory loads
-/// (a tiktoken model among them); `SMG_BENCH_TOKENIZER_JSON` a `tokenizer.json`.
 fn load_tokenizer() -> (Arc<dyn TokenizerTrait>, String) {
     if let Ok(dir) = std::env::var("SMG_BENCH_TOKENIZER_DIR") {
         let name = std::path::Path::new(&dir)
@@ -146,11 +135,9 @@ fn bench_decode(c: &mut Criterion) {
         );
     });
 
-    // The gateway's decoder holds the vocabulary's end-of-sequence ids as
-    // hidden stop tokens beside the request's stop strings; the ids here
-    // never hit one, so every token takes the lookups' miss path. One config
-    // for both stop-decoder benches, so the appending form (the one the
-    // gateway calls) pays the same lookups as the owned one.
+    // As in the gateway's decoder, the end-of-sequence ids are stop tokens. The ids here never hit
+    // one, so every token takes the lookups' miss path; one config serves both stop-decoder
+    // benches so the appending form pays the same lookups.
     let eos_ids: Vec<u32> = if tokenizer.eos_token_ids().is_empty() {
         tokenizer.token_to_id("<|im_end|>").into_iter().collect()
     } else {
@@ -205,13 +192,8 @@ fn bench_decode(c: &mut Criterion) {
         b.iter(|| tokenizer.decode(&ids, false).expect("decode").len());
     });
 
-    // The stream's end alone (the setup streams the ids): after the text,
-    // when nothing is held, and after a lead byte the end cuts, when the
-    // decoder holds the start of a character. A byte-level vocabulary has the
-    // byte's one-character token, which decodes alone to one replacement
-    // character; a vocabulary where that name is a complete character (the
-    // text `ð` of a tiktoken or sentencepiece-style vocabulary) or absent
-    // skips the row rather than measure a settled stream under its label.
+    // A vocabulary where the lead byte's one-character token is absent, or is a complete character
+    // such as `ð`, skips the row rather than measure a settled stream under its label.
     group.throughput(Throughput::Elements(1));
     let streamed = |ids: &[u32]| {
         let mut seq = Sequence::new(dyn_tokenizer.clone());

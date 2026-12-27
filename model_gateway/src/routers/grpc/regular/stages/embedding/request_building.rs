@@ -1,6 +1,3 @@
-//! Request building stage for embedding and classification requests: one
-//! backend request per input of the batch, in the request's order.
-
 use async_trait::async_trait;
 use axum::response::Response;
 use openai_protocol::embedding::EmbeddingRequest;
@@ -21,7 +18,6 @@ use crate::routers::{
     },
 };
 
-/// Request building stage for embedding requests
 pub(crate) struct EmbeddingRequestBuildingStage;
 
 impl EmbeddingRequestBuildingStage {
@@ -33,8 +29,6 @@ impl EmbeddingRequestBuildingStage {
 #[async_trait]
 impl BuildStage for EmbeddingRequestBuildingStage {
     async fn build(&self, ctx: &mut RequestContext) -> Result<BuildOutput, Response> {
-        // The build is the preparation's last reader: each input's text and
-        // ids move into its engine request.
         let prep_output = stage_output(
             ctx.state.preparation.take(),
             "EmbeddingRequestBuildingStage::build",
@@ -50,7 +44,6 @@ impl BuildStage for EmbeddingRequestBuildingStage {
             ));
         };
 
-        // Extract client
         let client = ctx
             .state
             .clients
@@ -86,9 +79,6 @@ impl BuildStage for EmbeddingRequestBuildingStage {
             }
         };
 
-        // One backend request per input: a single input takes the one id the
-        // single-request endpoints mint, a batch the shared id with a
-        // per-input sub id, as a batch of completion prompts does.
         let (plan, id_stamp) = match inputs.as_mut_slice() {
             [] => {
                 return Err(error::internal_error(
@@ -157,18 +147,10 @@ impl BuildStage for EmbeddingRequestBuildingStage {
     }
 }
 
-/// Whether the request asked for `encoding_format: "base64"`, the one
-/// encoding besides the float array the public API names; any other value,
-/// or none, answers the float array as it always did. Read here, where the
-/// request is at hand, and carried to the response stage on its spec.
 pub(super) fn asked_for_base64(request: &EmbeddingRequest) -> bool {
     request.encoding_format.as_deref() == Some("base64")
 }
 
-/// The backend's embed request for one input under `request_id`: its text
-/// beside its ids (the ids alone for an input the client sent as ids), on the
-/// wires that serve embeddings. The input's text and ids move into the
-/// request.
 fn build_embed_request(
     client: &BackendClient,
     request_id: String,

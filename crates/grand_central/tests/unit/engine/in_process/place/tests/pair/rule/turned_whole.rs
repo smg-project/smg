@@ -1,9 +1,5 @@
-//! A round-robin pair turns each side by the key its list made once, as the
-//! fold over every kept row turns it.
-
 use super::*;
 
-/// Places 64 requests and answers each one's prefill and decode places.
 fn placed(
     engine: &'static InProcess,
     request: &PlaceRequest<'_>,
@@ -14,7 +10,6 @@ fn placed(
         .collect()
 }
 
-/// Whether each place is the one after the place before it in `cycle`.
 fn turns(places: &[usize], cycle: &[usize]) -> bool {
     let at = |place: usize| cycle.iter().position(|&listed| listed == place);
     places.windows(2).all(|two| match (at(two[0]), at(two[1])) {
@@ -23,8 +18,6 @@ fn turns(places: &[usize], cycle: &[usize]) -> bool {
     })
 }
 
-/// Places 64 pairs under `classes` and `admits`, and asserts each side
-/// steps through its `cycle` of places one place a decision.
 fn assert_turns(
     lists: &Lists,
     classes: &PartnerClasses,

@@ -37,8 +37,6 @@ fn build_sse_response_drops_the_upstream_server_header() {
     );
 }
 
-/// Decode `bytes` through the shared `SseDecoder` and resolve each frame
-/// to `(event_type, data)` the way `consume_and_forward` does.
 fn decode_events(bytes: &[u8]) -> Vec<(String, String)> {
     let mut decoder = SseDecoder::new();
     decoder.push(bytes).unwrap();
@@ -64,7 +62,6 @@ fn test_resolve_event_basic() {
 
 #[test]
 fn test_resolve_event_no_event_type_infers() {
-    // No `event:` line -> infer the type from the payload's "type" field.
     let frame = SseFrame {
         event_type: None,
         data: Cow::Borrowed("{\"type\":\"ping\"}"),
@@ -75,7 +72,6 @@ fn test_resolve_event_no_event_type_infers() {
 
 #[test]
 fn test_resolve_event_uninferable_is_none() {
-    // No event type and no "type" field in the payload -> skipped.
     let frame = SseFrame {
         event_type: None,
         data: Cow::Borrowed("{\"foo\":1}"),
@@ -104,7 +100,6 @@ fn test_decode_events_content_block() {
 
 #[test]
 fn test_decode_events_infers_event_type() {
-    // A `data:`-only frame (no `event:` line) infers its type from the payload.
     let events = decode_events(b"data: {\"type\":\"ping\"}\n\n");
     assert_eq!(
         events,
@@ -125,7 +120,6 @@ fn test_format_sse_event() {
 
 #[test]
 fn test_decode_events_split_across_chunks() {
-    // A multi-byte-safe decoder must reassemble frames split mid-stream.
     let mut decoder = SseDecoder::new();
     decoder
         .push(b"event: content_block_delta\ndata: {\"type\":\"content_block_de")

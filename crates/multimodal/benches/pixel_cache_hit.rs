@@ -1,13 +1,4 @@
-//! Benchmark: what a pixel-cache hit copies.
-//!
-//! The gateway's pixel cache keeps processor outputs behind shared pointers. A single
-//! image is cloned into the owned response; a batch borrows the cached outputs and
-//! copies their bytes directly into the final concatenation. The rows price both
-//! paths on 512 x 512 images (1,024 patches, 256 merged tokens), as the processor's
-//! own bytes and as bfloat16/float32 wire bytes. Outputs are dropped outside the
-//! measurement; allocation counts are printed beside the timing rows.
-//!
-//! Run:  cargo bench -p llm-multimodal --bench pixel_cache_hit
+//! Run: `cargo bench -p llm-multimodal --bench pixel_cache_hit`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -44,16 +35,12 @@ fn allocations_during<T>(work: impl FnOnce() -> T) -> usize {
     CALLS.load(Ordering::Relaxed) - before
 }
 
-/// A 512 x 512 image with some variation: 32 x 32 patches of 16 px under the processor's
-/// geometry, which keeps a multiple of 32 as it is.
 fn image() -> DynamicImage {
     DynamicImage::ImageRgb8(RgbImage::from_fn(512, 512, |x, y| {
         image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
     }))
 }
 
-/// The image-side layouts of the Qwen3-VL spec, as the gateway hands them to the join: the
-/// grid and the per-image patch counts stack one row per image.
 fn layouts() -> HashMap<String, FieldLayout> {
     HashMap::from([
         ("image_grid_thw".to_string(), FieldLayout::Batched),
@@ -61,7 +48,6 @@ fn layouts() -> HashMap<String, FieldLayout> {
     ])
 }
 
-/// The cache's entry for the image in one form: the processor's own bytes, or the wire bytes.
 fn entry(processor: &Qwen3VLProcessor, wire: Option<EncoderDtype>) -> PreprocessedEncoderInputs {
     let image = image();
     let images = [&image];
@@ -92,12 +78,10 @@ fn entry(processor: &Qwen3VLProcessor, wire: Option<EncoderDtype>) -> Preprocess
     preprocessed
 }
 
-/// A single-image cache hit clones the cached item into the owned response.
 fn hit(cached: &Arc<PreprocessedEncoderInputs>) -> PreprocessedEncoderInputs {
     (**cached).clone()
 }
 
-/// Borrow each cached image and join its bytes directly into the request batch.
 fn batch(
     cached: &[Arc<PreprocessedEncoderInputs>],
     layouts: &HashMap<String, FieldLayout>,

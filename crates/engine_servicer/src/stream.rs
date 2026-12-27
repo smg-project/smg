@@ -1,7 +1,3 @@
-//! The merged response stream of one request: its choices polled together, ended early by
-//! the `Abort` RPC or by shutdown. Engine-neutral: each servicer's `Generate` builds one
-//! over its own choice streams; the cancellation semantics ([`CancelReason`]) live here.
-
 use std::{
     collections::VecDeque,
     future::Future,
@@ -17,18 +13,56 @@ use tonic::Status;
 
 use crate::{
     metrics::{ChoiceMetrics, RequestMetrics},
-    requests::{settle_shutdown, CancelReason, HeldTerminal, Registration, SHUTDOWN_MESSAGE},
+    requests::{CancelReason, Registration, SHUTDOWN_MESSAGE},
 };
 
-/// A choice of a request's stream as the `Abort` RPC sees it (shutdown sees it as
-/// [`HeldTerminal`]).
 pub(crate) trait Choice:
     HeldTerminal + Stream<Item = Result<<Self as HeldTerminal>::Response, Status>> + Unpin
 {
-    /// End this choice on the caller's abort: the terminal it was about to yield, the
-    /// engine's parked one, or a synthesized `abort` one; `None` once it has already
-    /// ended. Dropping the engine stream aborts the engine side.
-    fn abort(&mut self) -> Option<Self::Response>;
+    /// `None` once the choice has already ended; dropping the engine stream aborts the engine side.
+    fn abort(&mut self) -> Option<Result<Self::Response, Status>>;
+}
+
+/// A choice of a request's stream as a shutdown sees it: it may already hold its terminal
+/// (the engine finished it on the tick before, or a stop string matched, and the `Complete`
+/// waits for the next poll), still be open, or have ended.
+pub(crate) trait HeldTerminal {
+    type Response;
+    /// Takes the terminal this choice already holds; `None` if still open (left as it is)
+    /// or already ended.
+    fn finished(&mut self) -> Option<Result<Self::Response, Status>>;
+    /// Whether the choice is neither ended nor holding its terminal.
+    fn is_open(&self) -> bool;
+}
+
+fn collect_terminals<C: Stream + Unpin, R>(
+    choices: &mut Choices<C>,
+    mut take: impl FnMut(&mut C) -> Option<Result<R, Status>>,
+) -> (VecDeque<R>, Option<Status>) {
+    let mut responses = VecDeque::new();
+    let mut error = None;
+    for choice in choices.iter_mut() {
+        match take(choice) {
+            Some(Ok(response)) => responses.push_back(response),
+            Some(Err(status)) if error.is_none() => error = Some(status),
+            Some(Err(_)) | None => {}
+        }
+    }
+    (responses, error)
+}
+
+/// What a shutdown yields for a request's choices, in this order: every terminal a choice
+/// already holds, the first error a held terminal returned, then whether a choice was still open
+/// (only then, absent that error, does the stream end with a shutdown status), before dropping
+/// the choices. Taking the terminals first keeps the completion of a request the engine finished
+/// on the tick before.
+pub(crate) fn settle_shutdown<C: HeldTerminal + Stream + Unpin>(
+    choices: &mut Choices<C>,
+) -> (VecDeque<C::Response>, Option<Status>, bool) {
+    let (finished, error) = collect_terminals(choices, HeldTerminal::finished);
+    let cut = choices.iter().any(HeldTerminal::is_open);
+    choices.clear();
+    (finished, error, cut)
 }
 
 /// Poll the engine stream behind a choice. `Continue` carries the engine's next item;
@@ -61,14 +95,10 @@ where
     }
 }
 
-/// The choices of one request: the one choice of a request without fan-out, polled in
-/// place, or the `SelectAll` merge of an `n > 1` fan-out. The merge re-queues a choice
-/// behind every item it yields (a task node allocated, the choice moved out and back per
-/// output), which a single choice never needs; it lives inline, boxed once with the stream.
+/// A single choice is polled in place because the `SelectAll` merge allocates and re-queues per
+/// item.
 pub(crate) enum Choices<C> {
-    /// The one choice of a request without fan-out; `None` once it ended.
     One(Option<C>),
-    /// The `n > 1` fan-out, polled together and yielding as ready.
     Many(SelectAll<C>),
 }
 
@@ -142,7 +172,6 @@ impl<C: Stream + Unpin> Stream for Choices<C> {
                 };
                 let polled = Pin::new(stream).poll_next(cx);
                 if matches!(polled, Poll::Ready(None)) {
-                    // Ended: dropped, as the merge drops an ended stream.
                     *choice = None;
                 }
                 polled
@@ -152,27 +181,17 @@ impl<C: Stream + Unpin> Stream for Choices<C> {
     }
 }
 
-/// The merged response stream of one request: its choices interleaved, each tagged with
-/// its `index`. `H` is whatever else must live as long as the stream (a servicer's
-/// load-tracker guard); nothing, by default.
 pub(crate) struct RequestStream<C: Choice, H = ()> {
     choices: Choices<C>,
     cancel: oneshot::Receiver<CancelReason>,
-    /// Set once cancelled: the terminals to yield before the stream ends, one per choice not
-    /// yet ended on an abort, only those the choices already held on a shutdown.
     aborted: Option<VecDeque<C::Response>>,
-    /// The status a shutdown ends the stream with once `aborted` is drained, when it cut
-    /// a choice still open; `None` ends it plainly.
-    cut: Option<Status>,
-    /// The request's observation, recorded when the stream and its choices are gone.
+    error: Option<Status>,
     metrics: Arc<RequestMetrics>,
     _registration: Registration,
     _held: H,
 }
 
 impl<C: Choice> RequestStream<C> {
-    /// The stream over `choices`, ended early by `cancel` (the registry's handle for the
-    /// request); it keeps the request registered and its `metrics` observed while it lives.
     pub(crate) fn new(
         choices: Choices<C>,
         cancel: oneshot::Receiver<CancelReason>,
@@ -183,20 +202,19 @@ impl<C: Choice> RequestStream<C> {
             choices,
             cancel,
             aborted: None,
-            cut: None,
+            error: None,
             metrics,
             _registration: registration,
             _held: (),
         }
     }
 
-    /// The same stream, holding `held` for its lifetime.
     pub(crate) fn holding<H>(self, held: H) -> RequestStream<C, H> {
         RequestStream {
             choices: self.choices,
             cancel: self.cancel,
             aborted: self.aborted,
-            cut: self.cut,
+            error: self.error,
             metrics: self.metrics,
             _registration: self._registration,
             _held: held,
@@ -217,38 +235,32 @@ where
                 if let Some(response) = aborted.pop_front() {
                     return Poll::Ready(Some(Ok(response)));
                 }
-                // A shutdown that cut a choice still open ends the stream with its
-                // status; a plain abort just ends it.
-                return Poll::Ready(this.cut.take().map(|status| {
+                return Poll::Ready(this.error.take().map(|status| {
                     this.metrics.failed(status.code());
                     Err(status)
                 }));
             }
-            // The cancellation names its cause. An `Abort` RPC ends the request as the
-            // Python servicer does: each open choice's `Complete(finish_reason = "abort")`.
-            // A shutdown with the request still open is its engine side going away (the
-            // lifecycle owner stopped the pair after the engine exited, or a drain's grace
-            // ran out): no completion the caller could read as a short answer, so the
-            // stream ends with UNAVAILABLE, which the Router classes as the worker's failure.
-            // Either way dropping the choices aborts the engine side.
+            // An `Abort` RPC ends each open choice with `finish_reason = "abort"` as the Python
+            // servicer does; a shutdown with the request open ends with UNAVAILABLE, so the Router
+            // counts it as a worker failure.
             if let Poll::Ready(reason) = Pin::new(&mut this.cancel).poll(cx) {
                 if reason == Ok(CancelReason::Shutdown) {
-                    // A choice the engine (or a stop string) finished before this poll
-                    // keeps its completion; only a choice still open is cut, and only
-                    // then does the stream end with the status (see `settle_shutdown`).
-                    let (finished, cut) = settle_shutdown(&mut this.choices);
+                    // A choice finished before this poll keeps its completion; only a choice still
+                    // open is cut, and only then does the stream end with the status.
+                    let (finished, error, cut) = settle_shutdown(&mut this.choices);
                     this.aborted = Some(finished);
                     if cut {
                         this.metrics.cut();
                     }
-                    this.cut = cut.then(|| Status::unavailable(SHUTDOWN_MESSAGE));
+                    this.error =
+                        error.or_else(|| cut.then(|| Status::unavailable(SHUTDOWN_MESSAGE)));
                     continue;
                 }
-                // The abort, or a sender dropped without a word (the registry entry
-                // went away).
-                let aborted = this.choices.iter_mut().filter_map(C::abort).collect();
+                // A dropped sender (registry entry gone) is treated as an abort.
+                let (aborted, error) = collect_terminals(&mut this.choices, C::abort);
                 this.choices.clear();
                 this.aborted = Some(aborted);
+                this.error = error;
                 continue;
             }
             return Pin::new(&mut this.choices).poll_next(cx);

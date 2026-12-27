@@ -1,13 +1,3 @@
-//! `tokenspeed.grpc.scheduler.TokenSpeedScheduler` over the shared state:
-//! each RPC delegates to its handler module. The scheduler's control RPCs
-//! (`FlushCache`, profiling) ride the wire's control call when the
-//! scheduler's handshake declared its control reply (the control-wire
-//! revision), and answer UNIMPLEMENTED naming the gap on a scheduler whose
-//! wire carries generate and abort only. In the encode role this service is
-//! the discovery surface (health, model and server facts): `Generate` and
-//! the control RPCs are refused there by name, before the engine is asked,
-//! and the encoder service (`encode.rs`) takes the requests.
-
 use std::sync::Arc;
 
 use smg_grpc_client::{
@@ -25,10 +15,8 @@ pub(super) struct TokenSpeedService {
 }
 
 impl TokenSpeedService {
-    /// The encode role's answer to a scheduler control RPC, before the
-    /// engine is asked: UNIMPLEMENTED naming the RPC. The role's worker
-    /// lists the encode request alone, so a control frame would have no
-    /// rank to dispatch it, whatever reply layout the handshake declared.
+    /// A control frame would have no rank to dispatch it on an encode worker, whatever reply layout
+    /// the handshake declared.
     fn refuse_control_in_encode_role(&self, rpc: &str) -> Result<(), Status> {
         if self.state.encode_role.is_some() {
             return Err(Status::unimplemented(format!(
@@ -49,8 +37,6 @@ impl TokenSpeedScheduler for TokenSpeedService {
         &self,
         request: Request<ts::GenerateRequest>,
     ) -> Result<Response<Self::GenerateStream>, Status> {
-        // The encode role runs the vision tower alone: the gRPC servicer's
-        // words for its Generate, before the engine is even asked.
         if self.state.encode_role.is_some() {
             return Err(Status::failed_precondition(
                 "Generate is unavailable on TokenSpeed encode workers",
@@ -73,9 +59,8 @@ impl TokenSpeedScheduler for TokenSpeedService {
         request: Request<ts::AbortRequest>,
     ) -> Result<Response<ts::AbortResponse>, Status> {
         let request = request.into_inner();
-        // The choices of an `n > 1` request live under the one registration,
-        // so aborting the parent id ends every choice. An unknown or finished
-        // id is reported as the Python servicer reports it.
+        // The choices of an `n > 1` request live under one registration, so aborting the parent id
+        // ends every choice.
         let found = self
             .state
             .shared

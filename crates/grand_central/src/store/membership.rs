@@ -1,5 +1,3 @@
-//! Shared registration rules for controller and in-process writes.
-
 #![expect(
     clippy::exhaustive_enums,
     clippy::exhaustive_structs,
@@ -18,14 +16,11 @@ use super::workers::{identity, same_worker, MembershipChange, WorkerPatch};
 use super::workers::{Registrant, WorkerFacts, WorkerRow, WorkerStatus};
 use crate::tracking::LeaseId;
 
-/// A write of a row by a caller that did not register it.
+/// The refusal of a write to a row by a caller that did not register the row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NotRegistrant<'a> {
-    /// A control call made the row.
     Control,
-    /// The caller's own provider made the row, under another key.
     AnotherKey { provider: &'a str },
-    /// Another provider made the row, or the caller is a control call.
     Provider { provider: &'a str },
 }
 
@@ -48,10 +43,8 @@ impl fmt::Display for NotRegistrant<'_> {
 }
 
 impl WorkerRow {
-    /// A drain belongs to one registration. Registering over a draining row always
-    /// starts a new life, so a removal targeting the drained row misses its successor.
-    /// Patches and repeated drains preserve the drain. For other rows, use
-    /// [`WorkerFacts::compare_to_standing`].
+    /// Registering over a draining row always starts a new life, so a removal targeting the drained
+    /// row misses its successor.
     pub fn compare_new_facts(&self, facts: &WorkerFacts) -> WorkerFactsChange {
         if self.status == WorkerStatus::Draining {
             WorkerFactsChange::Another
@@ -81,18 +74,9 @@ impl WorkerRow {
     }
 }
 
-// Only the worker object holder writes through this rule outside tests.
 #[cfg(any(test, feature = "worker-host"))]
 impl WorkerRow {
-    /// The caller sets the incarnation in `facts`. An existing registration keeps its maker.
-    /// - A new key starts pending at revision 1 under `maker`.
-    /// - The same incarnation keeps its id, status and admission time. Its revision
-    ///   advances. A width change makes this a resize.
-    /// - Replacing the incarnation preserves the registration, with a new id at revision 1,
-    ///   admitted at `now`. [`Self::hands_on`] determines its status.
-    ///
-    /// Blank pairing values mean no report. Reuse an already normalized descriptor even
-    /// when shared. Offers follow [`EncodeOffer::normalized`](super::EncodeOffer::normalized).
+    /// The caller sets the incarnation in `facts`; blank pairing values mean no report.
     pub(crate) fn laid_over(
         mut facts: WorkerFacts,
         standing: Option<&Self>,
@@ -152,10 +136,7 @@ impl WorkerRow {
         (MembershipChange::Replaced { old, new }, row)
     }
 
-    /// Match the registry's runtime state inheritance. A replacement keeps the status
-    /// if [`same_worker`] matches and the row is not draining ([`Self::compare_new_facts`]).
-    /// Otherwise it starts pending. Image support and hard demand facts do not affect
-    /// the match.
+    /// Match the registry's runtime state inheritance.
     pub(super) fn hands_on(&self, facts: &WorkerFacts) -> WorkerStatus {
         if self.status != WorkerStatus::Draining && same_worker(&self.facts, facts) {
             self.status
@@ -167,9 +148,7 @@ impl WorkerRow {
 
 #[cfg(any(test, feature = "worker-host"))]
 impl WorkerPatch {
-    /// Only named facts change. Destructure every field so adding one requires choosing
-    /// what it changes. Labels can change pairing without touching the encode offer when
-    /// the worker host reads pairing facts such as a prepared-input contract from them.
+    /// Destructure every field so adding one requires choosing what it changes.
     pub(crate) fn laid_on(self, facts: &mut WorkerFacts) {
         let Self {
             labels,
@@ -201,8 +180,7 @@ impl WorkerFacts {
     pub const DEMAND_FACTS: usize = 22;
     /// Wire bytes for the image support bit when set.
     pub const VISION: usize = 3;
-    /// Wire bytes for a nondefault offer with all roles. Charge connector and contract
-    /// text separately like other strings.
+    /// Wire bytes for a nondefault encode offer with all roles, beside its texts.
     pub const ENCODE: usize = 11;
     /// Maximum wire bytes for a nonzero priority.
     pub const PRIORITY: usize = 7;
@@ -339,15 +317,13 @@ pub(crate) fn blank(name: &str) -> bool {
     name.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
-/// The leader's term stands above the registration count.
 const COUNT_BITS: u32 = u64::BITS - LeaseId::TERM_BITS;
 
-/// Bases in the lower half leave at least half the counts for writes.
+/// The bound a base stays below, so that it leaves at least half the counts for writes.
 pub const HALF: u64 = 1 << (COUNT_BITS - 1);
 const LAST_COUNT: u64 = (1 << COUNT_BITS) - 1;
 
-/// Runs draw their own bases in case a term recurs. Zero means a part did
-/// not fit and must not be registered.
+/// Zero means a part did not fit and must not be registered.
 pub fn life(term: u64, base: u64, used: u64) -> u64 {
     if term >= 1 << LeaseId::TERM_BITS || base >= HALF || used >= LAST_COUNT - base {
         return 0;
@@ -390,9 +366,7 @@ impl Incarnations {
     }
 }
 
-/// Each call draws a base below [`HALF`] from 32 hash bits using fresh map keys,
-/// avoiding a separate generator. Share one draw across all registration doors in
-/// a run. The engine draws once more for the term's ticket count.
+/// Share one draw across all registration doors in a run.
 pub fn base() -> u64 {
     RandomState::new().hash_one(0u8) % HALF
 }

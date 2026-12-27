@@ -1,6 +1,3 @@
-//! PD admission against mock gRPC workers. Discovery reports the decode
-//! window through `max_num_seqs`. A missing label leaves admission to the engine.
-
 use std::{sync::Arc, time::Duration};
 
 use common::{
@@ -23,10 +20,7 @@ use smg_test_harness as common;
 use smg_worker::identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerType};
 
 const MODEL: &str = "pd-admission-test-model";
-/// How long the canned mock holds each request before answering, so that a
-/// second request lands while the first still holds its decode room.
 const HOLD: Duration = Duration::from_secs(2);
-/// Head start the first request gets before the second is sent.
 const HEAD_START: Duration = Duration::from_millis(200);
 
 async fn pd_router(workers: Vec<Arc<dyn Worker>>) -> Box<dyn RouterTrait> {
@@ -95,7 +89,6 @@ fn tenant() -> TenantRequestMeta {
     TenantRequestMeta::new(TenantKey::new("pd-admission-test-tenant"))
 }
 
-/// Results in send order, even if the second request finishes first.
 async fn two_overlapping_requests(router: &dyn RouterTrait) -> [(StatusCode, String); 2] {
     let tenant = tenant();
     let request = || completion_request("Hello world", 1);
@@ -115,7 +108,6 @@ async fn two_overlapping_requests(router: &dyn RouterTrait) -> [(StatusCode, Str
     [out.swap_remove(0), out.swap_remove(0)]
 }
 
-/// The first request releases the only room when it completes.
 #[tokio::test]
 async fn a_reported_window_of_one_sheds_the_overlapping_request() {
     let (router, _) = tokenspeed_router(&[Some(1)], HOLD, []).await;
@@ -145,7 +137,6 @@ async fn a_reported_window_of_one_sheds_the_overlapping_request() {
     assert_eq!(status, StatusCode::OK, "the room is released: {body}");
 }
 
-/// Without a reported window the engine owns admission.
 #[tokio::test]
 async fn an_unreported_window_admits_overlapping_requests() {
     let (router, _) = tokenspeed_router(&[None], HOLD, []).await;
@@ -260,20 +251,15 @@ fn worker_on(mode: ConnectionMode, url: &str, role: WorkerType) -> Arc<dyn Worke
     )
 }
 
-/// The second member of a fleet whose selected pair has a decode window of four.
 #[derive(Debug, Clone, Copy)]
 enum Other {
     Nothing,
     Grpc(RuntimeType, Option<u16>),
     HttpPair,
     HttpDecodeAlone,
-    /// A regular worker on this transport.
     Regular(ConnectionMode),
 }
 
-/// A plan wider than the selected decode's window is a 400 when no decode the
-/// request can pair with could ever hold it on its runtime, else a 503 with a
-/// retry hint. The other member is never ready, so the selected pair is picked.
 #[tokio::test]
 async fn a_plan_no_pairable_decode_can_hold_is_a_400_and_any_other_a_503() {
     use openai_protocol::worker::WorkerStatus::NotReady;
@@ -282,7 +268,6 @@ async fn a_plan_no_pairable_decode_can_hold_is_a_400_and_any_other_a_503() {
     use RuntimeType::{Sglang, TokenSpeed, Vllm};
     use StatusCode as S;
 
-    // (selected runtime, other member, LoRA, prompts, n, status, rooms, window named)
     for (selected, other, lora, prompts, n, expected, rooms, window) in [
         // gRPC only, one pair: TokenSpeed posts a room per sample, vLLM one per prompt.
         (TokenSpeed, Nothing, false, 4, 1, S::OK, 4, 4),
@@ -290,7 +275,6 @@ async fn a_plan_no_pairable_decode_can_hold_is_a_400_and_any_other_a_503() {
         (TokenSpeed, Nothing, false, 2, 3, S::BAD_REQUEST, 6, 4),
         (Vllm, Nothing, false, 1, 5, S::OK, 1, 4),
         (Vllm, Nothing, false, 5, 1, S::BAD_REQUEST, 5, 4),
-        // A wider decode of the same runtime.
         (
             TokenSpeed,
             Grpc(TokenSpeed, Some(8)),
@@ -321,7 +305,6 @@ async fn a_plan_no_pairable_decode_can_hold_is_a_400_and_any_other_a_503() {
             9,
             4,
         ),
-        // A pair of another runtime, sized by that runtime's count.
         (
             TokenSpeed,
             Grpc(Vllm, Some(4)),

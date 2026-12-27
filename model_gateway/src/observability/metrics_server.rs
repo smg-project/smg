@@ -1,6 +1,3 @@
-//! HTTP server for the Prometheus metrics endpoint (default port 29000).
-//! Serves `GET /metrics` (Prometheus).
-
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{extract::State, response::IntoResponse, routing::get, Router};
@@ -19,10 +16,6 @@ use crate::{
 #[derive(Clone)]
 struct MetricsState {
     handle: PrometheusHandle,
-    /// Grand Central, where the gateway started one, and what the
-    /// scrapes so far published of its shadow counts. A scrape reads the
-    /// engine's fault counts and the size of its session table too, and
-    /// keeps nothing of them.
     engine: Option<(&'static InProcess, Arc<ShadowsPublished>)>,
 }
 
@@ -55,28 +48,8 @@ async fn bind_metrics_listener(addr: SocketAddr) -> Result<tokio::net::TcpListen
         .map_err(|e| format!("failed to bind metrics server on {addr}: {e}"))
 }
 
-/// Start the metrics HTTP/WS server. Binds eagerly so callers fail fast on
-/// port conflicts or bad addresses; port 0 binds an OS-assigned ephemeral
-/// port. Returns the bound address and the server task handle.
-///
-/// `engine` is the Grand Central the gateway started, where it started one:
-/// each scrape publishes that engine's shadow counts too
-/// (`smg_policy_shadow_decisions_total`), and the panics it held and counted
-/// (`smg_policy_faults_total`). With no engine neither family is published.
-///
-/// Each scrape sets the gauge of the classic manual cache too
-/// (`smg_manual_policy_cache_entries`), to the size of that engine's session
-/// table. With no engine a scrape writes nothing of that gauge: the classic
-/// manual policy alone writes it.
-///
-/// The engine writes the series it keeps itself, behind the page's other
-/// text (`InProcess::render_series`, whose doc lists them): under every
-/// spec `smg_policy_spec_generation`, `smg_policy_spec_apply_total` and
-/// `smg_policy_hosts`, and the others where a spec asks for them, as the
-/// `smg_policy_admission_*` families. No recorder of the gateway holds one.
-///
-/// `timeouts` bound a connection that carries no request, as on the data
-/// listener.
+/// Binds eagerly so callers fail fast on port conflicts or bad addresses; port 0 binds an
+/// OS-assigned ephemeral port.
 pub async fn start_metrics_server(
     handle: PrometheusHandle,
     host: String,
@@ -84,9 +57,8 @@ pub async fn start_metrics_server(
     engine: Option<&'static InProcess>,
     timeouts: ConnectionTimeouts,
 ) -> Result<(SocketAddr, JoinHandle<()>), String> {
-    // The same spellings as `--host` (`::` and `[::]` both bind IPv6), and a
-    // bad host is a startup error: a silent fallback to 0.0.0.0 would hide a
-    // typo and leave an IPv6-only network without metrics.
+    // A bad host is a startup error: a silent fallback to 0.0.0.0 would hide a typo and leave an
+    // IPv6-only network without metrics.
     let addr = bind_socket_addr(&host, port).map_err(|e| format!("metrics server: {e}"))?;
 
     let listener = bind_metrics_listener(addr).await?;
@@ -116,8 +88,6 @@ pub async fn start_metrics_server(
     };
 
     let app = Router::new().route("/metrics", get(prometheus_handler).with_state(prom_state));
-    // A connection that carries no request ends at the bounds of the data
-    // listener (`timeouts`), as there.
     let server = listener
         .into_std()
         .and_then(axum_server::from_tcp)

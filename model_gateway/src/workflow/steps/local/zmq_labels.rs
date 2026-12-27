@@ -18,17 +18,15 @@ use crate::{routers::grpc::zmq_client::ZmqDialect, workflow::data::WorkerWorkflo
 
 pub(crate) const ZMQ_LABELS_STEP: &str = "discover_zmq_labels";
 
-/// A worker with no model ID inherits the gateway's model if configured. A different model
-/// declared by spec or label must not inherit the gateway's sampling defaults.
+/// A different model declared by spec or label must not inherit the gateway's sampling defaults.
 fn zmq_model(router_model: Option<String>, declared_model: &str) -> Option<String> {
     router_model.filter(|path| declared_model == UNKNOWN_MODEL_ID || declared_model == path)
 }
 
-/// Unlike a servicer's `constrained_decoding_start` label, the ZMQ handshake doesn't say
-/// whether a reasoning parser gates grammars. The gateway shapes its grammars to start at
-/// the first token and close the thought before calls or a schema. It requests that start
-/// via `GenerateRequestBuildOptions::first_token_grammar` even on gated engines.
-/// Other grammars use the engine's own start.
+/// The ZMQ handshake does not say whether a reasoning parser gates grammars. Grammars the gateway
+/// shapes to start at the first token request that start via
+/// `GenerateRequestBuildOptions::first_token_grammar` even on gated engines; others use the
+/// engine's own start.
 async fn zmq_worker_labels(model: Option<&str>) -> HashMap<String, String> {
     let mut labels = zmq_model_labels(model).await;
     labels.insert(
@@ -38,9 +36,6 @@ async fn zmq_worker_labels(model: Option<&str>) -> HashMap<String, String> {
     labels
 }
 
-/// Read sampling defaults from a local model directory or the tokenizer's Hugging Face cache.
-/// A Hub cache miss may trigger a fetch. A local file, a missing non-Hub path or an unavailable
-/// `generation_config.json` yields no sampling defaults.
 async fn zmq_model_labels(model: Option<&str>) -> HashMap<String, String> {
     let Some(model) = model else {
         return HashMap::new();
@@ -67,12 +62,10 @@ async fn zmq_model_labels(model: Option<&str>) -> HashMap<String, String> {
     sampling_defaults_label(&path).await
 }
 
-/// Bound on fetching `generation_config.json` from the Hub, inside the step's
-/// own timeout so an unreachable Hub costs one wait, not the step's retries.
+/// Inside the step's own timeout, so an unreachable Hub costs one wait, not the step's retries.
 const HUB_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Limit Hub lookups to `owner/name` or legacy bare names to avoid sending paths meant
-/// for another host.
+/// Limited to `owner/name` or legacy bare names to avoid sending paths meant for another host.
 fn is_hub_repo_id(model: &str) -> bool {
     !model.starts_with(['/', '.', '~'])
         && model.matches('/').count() <= 1
@@ -100,9 +93,7 @@ async fn sampling_defaults_label(path: &std::path::Path) -> HashMap<String, Stri
     labels
 }
 
-/// Run after detection and before worker creation. Detection reads no ZMQ metadata, and the
-/// engine reports its geometry at handshake. Cache partition fields must match what
-/// the worker's dialect sends to the engine.
+/// Cache partition fields must match what the worker's dialect sends to the engine.
 pub struct DiscoverZmqLabelsStep;
 
 #[async_trait]
@@ -118,9 +109,8 @@ impl StepExecutor<WorkerWorkflowData> for DiscoverZmqLabelsStep {
         }
 
         let config = &context.data.config;
-        // The shared EngineCore handshake cannot identify the runtime. Detection honors
-        // explicit runtimes. Set the vLLM default before reading labels so it survives
-        // an interrupted attempt.
+        // The shared EngineCore handshake cannot identify the runtime; set the vLLM default before
+        // reading labels so it survives an interrupted attempt.
         if context.data.detected_runtime_type.is_none() {
             warn!(
                 worker = %Endpoint::redacted_str(&config.url),

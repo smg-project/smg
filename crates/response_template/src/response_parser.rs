@@ -40,7 +40,6 @@ pub enum Event {
     RegionClose { field: String, value: Value },
 }
 
-/// transformers: `_schema_types`, the JSON-schema types of a tool parameter.
 pub(crate) fn schema_types(schema: &Value) -> PyResult<Vec<String>> {
     let Value::Object(schema) = schema else {
         return Ok(Vec::new());
@@ -53,9 +52,8 @@ pub(crate) fn schema_types(schema: &Value) -> PyResult<Vec<String>> {
             .collect(),
         _ => Vec::new(),
     };
-    // `for choice in schema.get(union_name) or []` over "anyOf", then "oneOf":
-    // a dict yields its keys and a string its characters, neither of which
-    // has types.
+    // Python iterates `schema.get(union_name) or []`: a dict yields its keys and a string its
+    // characters, neither of which has types.
     for union_name in ["anyOf", "oneOf"] {
         match schema.get(union_name) {
             Some(Value::Array(choices)) => {
@@ -78,8 +76,7 @@ pub(crate) fn schema_types(schema: &Value) -> PyResult<Vec<String>> {
     Ok(types)
 }
 
-/// transformers: `_coerce`, cast a string argument to the first schema type
-/// it fits; failed casts keep the string.
+/// Casts to the first schema type the string fits; failed casts keep the string.
 pub(crate) fn coerce(raw: &str, types: &[String], taint: &mut Taint) -> PyResult<Value> {
     for type_name in types {
         match type_name.as_str() {
@@ -133,9 +130,6 @@ pub(crate) fn coerce(raw: &str, types: &[String], taint: &mut Taint) -> PyResult
     Ok(Value::String(raw.to_owned()))
 }
 
-/// transformers: the cast of one argument in `_coerce_tool_calls`, by the
-/// non-empty `types` of its schema: a string with `_coerce`, and each string
-/// of a list when the types hold no array.
 pub(crate) fn coerce_argument(
     argument: &mut Value,
     types: &[String],
@@ -143,8 +137,7 @@ pub(crate) fn coerce_argument(
 ) -> PyResult<()> {
     match argument {
         Value::String(s) => *argument = coerce(s, types, taint)?,
-        // Duplicate keys collected by `merge_duplicates`; a list for a
-        // parameter that can be an array is already its value.
+        // A list for a parameter that can be an array is already its value.
         Value::Array(items) if !types.iter().any(|t| t == "array") => {
             for item in items {
                 if let Value::String(s) = item {
@@ -157,20 +150,15 @@ pub(crate) fn coerce_argument(
     Ok(())
 }
 
-/// transformers: `ResponseParser`, a streaming parser with a response template.
-///
-/// Feed model output with [`feed`](Self::feed) and finish with
-/// [`finalize`](Self::finalize); each returns the region events it produced.
-/// Events from the prompt prefix are in [`initial_events`](Self::initial_events).
+/// A streaming parser that reads model output into message fields by a response template, like
+/// transformers' `ResponseParser`.
 #[derive(Debug, Clone)]
 pub struct ResponseParser {
     spec: ResponseTemplate,
-    /// Tool name to the `properties` of its parameters schema.
     tool_params: HashMap<String, Map<String, Value>>,
     buffer: String,
     pos: usize,
     output: Message,
-    /// Output fields holding a value JSON cannot represent, and why.
     tainted: HashMap<String, &'static str>,
     current: Option<usize>,
     captures: Vec<(String, String)>,
@@ -189,10 +177,8 @@ enum Kind {
 }
 
 impl ResponseParser {
-    /// transformers: `ResponseParser(template, prefix=prefix, tools=tools)`.
-    /// `prefix` is the chat prompt sent before generation; pass `""` to opt out.
-    /// A template this crate's parser does not run
-    /// ([`ResponseTemplate::unsupported`]) is `ParseError::Unsupported`.
+    /// `prefix` is the chat prompt sent before generation; pass `""` to opt out. A template the
+    /// parser does not run is `ParseError::Unsupported`.
     pub fn new(
         template: &ResponseTemplate,
         prefix: &str,
@@ -251,7 +237,6 @@ impl ResponseParser {
         }
     }
 
-    /// Consume the truncated prefix, keeping its events.
     fn prime(&mut self, truncated: &str) -> Result<(), ParseError> {
         if !truncated.is_empty() {
             let mut events = Vec::new();
@@ -266,7 +251,6 @@ impl ResponseParser {
         &self.initial_events
     }
 
-    /// transformers: `_consume_prefix`, from the truncation on.
     fn consume_prefix(
         &mut self,
         truncated: &str,
@@ -278,7 +262,6 @@ impl ResponseParser {
         taint.map_or(Ok(()), |t| Err(ParseError::Unrepresentable(t)))
     }
 
-    /// transformers: `feed`. Feed more model output; returns the events it produced.
     pub fn feed(&mut self, text: &str) -> Result<Vec<Event>, ParseError> {
         self.buffer.push_str(text);
         let mut events = Vec::new();
@@ -287,8 +270,6 @@ impl ResponseParser {
         taint.map_or(Ok(events), |t| Err(ParseError::Unrepresentable(t)))
     }
 
-    /// transformers: `finalize`. Close the stream; returns the message and the
-    /// final events. Consumes the parser: feeding or finalizing again does not compile.
     pub fn finalize(mut self) -> Result<(Message, Vec<Event>), ParseError> {
         let mut events = Vec::new();
         let mut taint = None;
@@ -319,8 +300,7 @@ impl ResponseParser {
         Ok((self.output, events))
     }
 
-    /// transformers: `_process`. No match that starts before `floor` is
-    /// waited for (every caller passes `0` today); transformers' is 0.
+    /// No match that starts before `floor` is waited for; transformers' is 0.
     fn process(
         &mut self,
         events: &mut Vec<Event>,
@@ -371,7 +351,6 @@ impl ResponseParser {
         Ok(())
     }
 
-    /// transformers: `_watchlist`.
     fn watchlist(&self) -> Vec<(Kind, usize)> {
         let fields = &self.spec.0.fields;
         if let Some(current) = self.current.filter(|&c| Some(c) != self.spec.0.implicit) {
@@ -390,7 +369,6 @@ impl ResponseParser {
         watch
     }
 
-    /// The delimiter and its pattern as the matcher runs it.
     fn delimiter(&self, kind: Kind, field: usize) -> Option<(&Delimiter, &Pattern)> {
         let field = &self.spec.0.fields[field];
         let delimiter = match kind {
@@ -400,9 +378,8 @@ impl ResponseParser {
         Some((delimiter, delimiter.pattern.as_ref()?))
     }
 
-    /// transformers: `_scan`. The earliest delimiter that can be committed now
-    /// (longest on ties, opens before closes, then by field name), and the
-    /// start of the earliest delimiter still pending.
+    /// Picks the earliest committable delimiter (longest on ties, opens before closes, then by
+    /// field name), and the start of the earliest delimiter still pending.
     fn scan(
         &self,
         watch: &[(Kind, usize)],
@@ -464,8 +441,7 @@ impl ResponseParser {
         (best, hold_start)
     }
 
-    /// transformers: `_can_grow`. Whether a complete match at the buffer edge
-    /// could still change with more input.
+    /// Whether a complete match at the buffer edge could still change with more input.
     fn can_grow(&self, delimiter: &Delimiter, m: &Match) -> bool {
         if m.end != self.buffer.len() {
             return false;
@@ -473,9 +449,7 @@ impl ResponseParser {
         m.start == m.end || !delimiter.literals || delimiter.can_extend
     }
 
-    /// transformers: `_accumulate`. Route text into the current region; the
-    /// null sink (no implicit field, no open region) drops it. `text` starts
-    /// at `pos`.
+    /// The null sink (no implicit field, no open region) drops text; `text` starts at `pos`.
     fn accumulate(&mut self, events: &mut Vec<Event>, text: String) {
         let Some(current) = self.current.filter(|_| !text.is_empty()) else {
             return;
@@ -497,7 +471,6 @@ impl ResponseParser {
         }
     }
 
-    /// transformers: `_open_explicit`.
     fn open_explicit(&mut self, events: &mut Vec<Event>, field: usize, m: &Match) {
         let spec = self.spec.clone();
         let f = &spec.0.fields[field];
@@ -518,8 +491,7 @@ impl ResponseParser {
         });
     }
 
-    /// transformers: `_close_current`. Parse and store the current region, then
-    /// return to the implicit region. An error leaves the region as it was.
+    /// An error leaves the region as it was.
     fn close_current(
         &mut self,
         events: &mut Vec<Event>,
@@ -600,8 +572,6 @@ impl ResponseParser {
         Ok((value, taint))
     }
 
-    /// transformers: `_coerce_tool_calls`. Casts string arguments of a known
-    /// tool to their schema types, in place.
     pub(crate) fn coerce_tool_calls(&self, value: &mut Value, taint: &mut Taint) -> PyResult<()> {
         if let Value::Array(items) = value {
             return items
@@ -633,7 +603,6 @@ impl ResponseParser {
         Ok(())
     }
 
-    /// transformers: `_reset_to_implicit`.
     fn reset_to_implicit(&mut self) {
         self.current = self.spec.0.implicit;
         self.captures.clear();
@@ -643,14 +612,12 @@ impl ResponseParser {
     }
 }
 
-/// `_is_empty` in `finalize`: `None`, or an empty list, dict or str.
 fn is_empty(value: &Value) -> bool {
     matches!(value, Value::Null)
         || matches!(value, Value::String(_) | Value::Array(_) | Value::Object(_))
             && !py::truthy(value)
 }
 
-/// transformers: `parse_response`. Parse a complete generation.
 pub fn parse_response(
     text: &str,
     template: &ResponseTemplate,

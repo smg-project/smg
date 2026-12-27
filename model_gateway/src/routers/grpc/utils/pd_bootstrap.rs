@@ -1,12 +1,4 @@
-//! What a disaggregated side's failure says about the rendezvous.
-//!
-//! The sides of a disaggregated request meet on the prefill's bootstrap port. A side that cannot
-//! (the port is closed, the partner never arrived, the handoff broke) is retired by its engine
-//! with a message that names the phase it died in. Those failures count under
-//! `smg_pd_rendezvous_failures_total{leg, phase}`, next to the registration probe's, so a dead
-//! port shows as a rate at the gateway and not only as late client errors. An engine whose wire
-//! carries no reason retires the side with a bare report; for a decode side the gateway then
-//! runs the registration probe on the port that side had to reach (see [`dead_rendezvous_of`]).
+//! Classes a disaggregated side's failure by the rendezvous phase its engine's message names.
 
 use std::{fmt, sync::Arc};
 
@@ -19,24 +11,17 @@ use smg_worker::{
 use super::{stream_failure::UpstreamClass, tonic_ext::is_the_engines_own_report};
 use crate::observability::metrics::metrics_labels;
 
-/// Words an engine puts on a side that never met its partner: the bootstrap (its server, its
-/// room, the bootstrapping wait) and the decode side's handshake against it.
 const BOOTSTRAP_WORDS: &[&str] = &["bootstrap", "handshake"];
 
-/// Words an engine puts on a side whose KV handoff failed after the sides met.
 const TRANSFER_WORDS: &[&str] = &["transfer failed", "kv transfer", "kvcache from prefill"];
 
-/// The phase of the rendezvous a side's failure names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RendezvousPhase {
-    /// The sides never met: a bootstrap or handshake was refused or timed out.
     Bootstrap,
-    /// The sides met and the KV handoff between them failed.
     Transfer,
 }
 
 impl RendezvousPhase {
-    /// The `phase` label value.
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Bootstrap => "bootstrap",
@@ -44,10 +29,8 @@ impl RendezvousPhase {
         }
     }
 
-    /// The phase `status` names, if it is the worker's failure (a server error or a timeout; a
-    /// request's own fault is none, whatever it mentions) and its text names one. The earliest
-    /// mention decides: an engine's verdict leads its message, and the cause it appends may belong
-    /// to the other phase.
+    /// The earliest mention decides: an engine's verdict leads its message, and the cause it
+    /// appends may belong to the other phase.
     pub(crate) fn of(status: &tonic::Status) -> Option<Self> {
         if !UpstreamClass::of(status).is_worker_failure() {
             return None;
@@ -67,22 +50,17 @@ impl RendezvousPhase {
     }
 }
 
-/// Counts `status`, the failure of the `side` of a disaggregated request, under the rendezvous
-/// family if it names a phase. Any other failure of the side is left to its own accounting.
 pub(crate) fn account_pd_side_failure(side: &'static str, status: &tonic::Status) {
     if let Some(phase) = RendezvousPhase::of(status) {
         Metrics::record_pd_rendezvous_failure(side, phase.label());
     }
 }
 
-/// A dead rendezvous port behind a decode side's failure: the prefill side's bootstrap port
-/// (see [`dead_rendezvous_of`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DeadRendezvous(pub(crate) DeadBootstrapPort);
 
 impl fmt::Display for DeadRendezvous {
-    /// The words a client reads after the engine's report. The port's address is for the
-    /// gateway's own line, not the client.
+    /// The port's address is for the gateway's own line, not the client.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
@@ -93,13 +71,8 @@ impl fmt::Display for DeadRendezvous {
     }
 }
 
-/// The rendezvous failure behind a decode side its engine failed without a reason. The engine's
-/// own report (see [`is_the_engines_own_report`]) names no phase: its wire carries none. For such
-/// a status the prefill side's bootstrap port is probed as at registration (same port decision,
-/// connection and bound). A port that does not accept the connection is counted under the
-/// `request` phase on the prefill side, whose port it is, and returned. `None` for a status that
-/// carries the engine's words (classed by [`RendezvousPhase`]), a prefill side that hands its
-/// partners no port, or a port that accepted.
+/// Probes the prefill side's bootstrap port only for a status that is the engine's own report,
+/// whose wire names no phase.
 pub(crate) async fn dead_rendezvous_of(
     prefill: Option<&Arc<dyn Worker>>,
     status: &tonic::Status,

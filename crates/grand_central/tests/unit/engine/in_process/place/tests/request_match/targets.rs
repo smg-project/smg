@@ -1,11 +1,6 @@
-//! The model or request facts select the binding that determines whether a target number
-//! applies. For uncached-token matches this lookup uses the whole prompt. A number binds
-//! only on the plain ring. Round-robin still uses the estimate even with the target header.
-
 use super::{sessions::Host, *};
 use crate::engine::{decision::TARGET_WORKER, in_process::task::tests::url};
 
-/// The header [`NUMBERED`] names as its target source.
 pub(super) const TARGET: &str = "x-smg-target-worker";
 
 pub(super) const NUMBERED: &str = concat!(
@@ -13,7 +8,6 @@ pub(super) const NUMBERED: &str = concat!(
     r#"{"header":"x-smg-target-worker","target":true}]}"#
 );
 
-/// A prompt the document's first binding takes.
 const LONG: &[u32] = &[7; 8];
 
 fn unplaced(engine: &'static InProcess, number: &str) -> Option<Unplaced> {
@@ -83,7 +77,6 @@ fn matching(matcher: &str, [first, rest]: [&str; 2]) -> (&'static InProcess, Arc
     (hosted(engine), index)
 }
 
-/// Here round-robin picks without building a request, so the placement carries no key.
 #[test]
 fn the_models_binding_decides_whether_the_number_holds_its_request() {
     let (engine, _) = matching(r#""model":"ring-model""#, ["ring", "round_robin"]);
@@ -124,7 +117,6 @@ fn asked<'a>(
     }
 }
 
-/// The uncached tokens stated ahead of a decision and in its request.
 fn stated(engine: &'static InProcess, request: &PlaceRequest<'_>) -> (u32, u32) {
     let spec = engine.standing_spec();
     let call = Call::default();
@@ -133,7 +125,6 @@ fn stated(engine: &'static InProcess, request: &PlaceRequest<'_>) -> (u32, u32) 
     (ahead, made.make(spec).facts.uncached_tokens())
 }
 
-/// The bounds separate the 1,600 tokens counted with a target from the 800 estimated without one.
 #[test]
 fn a_numbered_request_is_matched_by_its_whole_prompt_beside_an_estimate() {
     let long: Vec<u32> = (0..1_600).collect();

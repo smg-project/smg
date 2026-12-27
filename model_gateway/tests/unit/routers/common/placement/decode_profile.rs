@@ -1,7 +1,3 @@
-//! A fact of the request chooses a pair's decode profile, in a gateway: a
-//! spec whose `pd-pair` bindings name a decode profile each, taken by the
-//! gateway's own check and placed by its one pair selection.
-
 use smg_grand_central::document::{DecodePick, PolicySpec, ProfileNames};
 use smg_worker::identity::basic::WorkerType;
 
@@ -18,15 +14,6 @@ fn inputs_of(tokens: &[u32]) -> PlacementInputs<'_> {
     }
 }
 
-/// A gateway takes a spec whose `pd-pair` bindings name a decode profile
-/// each: a fact of the request chooses the profile. Here a prompt of eight
-/// tokens or more picks its decode by `turned`, a copy of the prefill's
-/// round robin, and every other request by `decode`, the fewest requests.
-/// While the first decode holds a request, two short pairs take the second
-/// decode, and two long pairs take a decode each, in turn. A long pair's
-/// decode asked again with a short prompt is decided by the short prompts'
-/// binding: it moves off the decode that holds a request, to the one that
-/// holds none.
 #[test]
 fn a_fact_of_the_request_chooses_a_pairs_decode_profile() {
     let mut document = PolicySpec::pair_presets("round_robin", "least_load").expect("presets");
@@ -87,9 +74,6 @@ fn a_fact_of_the_request_chooses_a_pairs_decode_profile() {
         )
     };
 
-    // The first decision. The first decode holds a request: the fewest
-    // requests take the second decode twice, and a rotation takes each
-    // decode once.
     named.increment_load();
     let decodes = |tokens: &[u32]| {
         let mut urls = [0, 1].map(|_| placed(tokens).decode.url().to_owned());
@@ -100,9 +84,6 @@ fn a_fact_of_the_request_chooses_a_pairs_decode_profile() {
     assert_eq!(decodes(&long), ["grpc://d:1", "grpc://d:2"]);
     named.decrement_load();
 
-    // The decode asked again, with a short prompt behind a long pair's
-    // prefill: the decode the first decision named holds a request, and
-    // the short prompts' profile takes the other.
     let pair = placed(&long);
     let first = pair.decode.url().to_owned();
     let held = worker(&first);

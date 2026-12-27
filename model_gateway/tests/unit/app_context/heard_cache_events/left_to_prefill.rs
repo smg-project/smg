@@ -1,16 +1,9 @@
-//! With four of eight blocks cached, the in-flight send costs four blocks and leaves room
-//! for another request. A cold send costs all eight, so the controller counts the next
-//! request as `would-hold` under `count-only`.
-
 use super::*;
 
-/// Per-worker limit in uncached tokens.
 const ROOM: usize = 8 * BLOCK;
 
-/// Tokens after the cached prefix.
 const MORE: usize = 4 * BLOCK;
 
-/// Output tokens requested to keep the generation in flight for the round.
 const LONG: u32 = 4_000;
 
 const ROUNDS: u32 = 8;
@@ -19,10 +12,9 @@ const JUDGED: &str = "smg_policy_admission_requests_total{";
 
 const PASSED: &[&str] = &[r#"admission="batch""#, r#"result="passed""#];
 
-const WOULD_HOLD: &[&str] = &[r#"admission="batch""#, r#"result="would-hold""#];
+const HELD_RESULT: &[&str] = &[r#"admission="batch""#, r#"result="held""#];
 
 /// Keep sends counted across cache events by delaying report credit for a minute.
-/// The least-load floor is one block.
 fn sizing_by_the_tokens_left() -> PolicySpec {
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
@@ -32,15 +24,13 @@ fn sizing_by_the_tokens_left() -> PolicySpec {
                 "pick":"best","sent_report_delay_ms":60000}}}},
             "admissions":{{"batch":{{
                 "load_limits":{{"single":[{{"limit":{ROOM},"metrics":[{{"name":"sent.uncached_tokens"}}]}}]}},
-                "scheduler":{{"mode":"count-only","retry_after_s":{{"min":3,"max":3}},
-                    "queues":[{{"priority":0,"size":8,"timeout_ms":60000}}]}}}}}},
+                "scheduler":{{"retry_after_s":{{"min":3,"max":3}},
+                    "queues":[{{"priority":0,"size":8,"timeout_ms":100}}]}}}}}},
             "bindings":[{{"match":{{"model":"*"}},"profile":"p","admission":"batch"}}]}}"#
     );
     serde_json::from_str(&text).expect("a policy spec")
 }
 
-/// Use distinct numbers below 64. Two mock token ids encode each number so the prompts
-/// share no cached block past the prefix.
 fn held_then(number: u32) -> Vec<u32> {
     let mut prompt = held_with(9, MORE);
     prompt[HELD] = 2 + number % 8;
@@ -71,12 +61,29 @@ impl Heard {
 
     async fn judged(&self) -> (u64, u64) {
         let passed = self.counted(JUDGED, PASSED).await;
-        (passed, self.counted(JUDGED, WOULD_HOLD).await)
+        (passed, self.counted(JUDGED, HELD_RESULT).await)
     }
 
-    /// Wait for the kept generation's dispatched lease alone before sending the next request.
-    /// If the gateway decides locally, the kept generation may lack a controller lease
-    /// or the next request may move neither counter. Both make the round inconclusive.
+    async fn generated_allowing_hold(&self, prompt: &[u32]) {
+        let written = serde_json::json!({ "model": MODEL, "input_ids": prompt });
+        let generation: GenerateRequest =
+            serde_json::from_value(written).expect("a generate request");
+        let tenant = RouteRequestMeta::new(TenantKey::new("auth:acme"));
+        let answer = self
+            .router
+            .route_generate(None, &tenant, generation, MODEL)
+            .await;
+        let status = answer.status();
+        let read = axum::body::to_bytes(answer.into_body(), usize::MAX).await;
+        read.expect("the answer is read to its end");
+        assert!(
+            matches!(status, StatusCode::OK | StatusCode::TOO_MANY_REQUESTS),
+            "unexpected status {status}"
+        );
+    }
+
+    /// If the gateway decides locally, the kept generation may lack a controller lease or the next
+    /// request may move neither counter; both make the round inconclusive.
     async fn judged_beside_the_kept_one(&self, number: u32) -> Option<bool> {
         let alone = |rows: &[LeaseRow]| matches!(rows, [row] if row.dispatched).then_some(());
         let what = "the kept generation's lease";
@@ -84,7 +91,7 @@ impl Heard {
         let leased = tokio::time::timeout(Duration::from_secs(2), leased).await;
         leased.ok()?;
         let (passed, held) = self.judged().await;
-        self.generated(&held_then(number)).await;
+        self.generated_allowing_hold(&held_then(number)).await;
         match self.judged().await {
             now if now == (passed + 1, held) => Some(true),
             now if now == (passed, held + 1) => Some(false),
@@ -93,7 +100,6 @@ impl Heard {
     }
 }
 
-/// A fresh cache entry can take a publication to reach the controller's lookup table.
 async fn judged_beside_a_kept_one(
     heard: &Heard,
     kept: impl Fn(u32) -> Vec<u32>,

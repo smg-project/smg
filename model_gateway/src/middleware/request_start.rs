@@ -1,10 +1,5 @@
-//! The HTTP metrics layer takes the outermost timestamp. Access log latency and in-flight age
-//! share that read and fall back to separate reads outside the scope. Tenant acceptance and the
-//! request-body deadline need their own timestamps because admission can involve a permit wait.
-//!
-//! Use [`RequestStarted::sync_scope`] for the inner service's `call` and [`RequestStarted::scope`]
-//! for its future. A task-local avoids boxing an extension per request and doubling the edge's
-//! extension table on its eighth entry.
+//! Tenant acceptance and the request-body deadline need their own timestamps, not this edge entry
+//! stamp, because admission can involve a permit wait.
 
 use std::{
     cell::Cell,
@@ -15,15 +10,14 @@ use std::{
 use tokio::task::futures::TaskLocalFuture;
 
 tokio::task_local! {
-    /// The body reader updates the upload wait within the scope.
     static STARTED: Cell<RequestStarted>;
 }
 
-/// Edge entry time and accumulated client upload wait.
+/// The time a request entered the gateway, with the time it has since spent waiting on the
+/// client's upload.
 #[derive(Clone, Copy, Debug)]
 pub struct RequestStarted {
     at: Instant,
-    /// Nanoseconds save eight bytes over `Duration` in the stamp swapped on every poll.
     upload_wait_nanos: u64,
 }
 
@@ -43,12 +37,12 @@ impl RequestStarted {
         self.at
     }
 
-    /// Make this stamp available to [`Self::current`] during `f`.
+    /// Makes this stamp the one [`Self::current`] returns while `f` runs.
     pub fn sync_scope<R>(self, f: impl FnOnce() -> R) -> R {
         STARTED.sync_scope(Cell::new(self), f)
     }
 
-    /// Make this stamp available to [`Self::current`] on each poll.
+    /// Makes this stamp the one [`Self::current`] returns while `future` is polled.
     pub fn scope<F: Future>(self, future: F) -> TaskLocalFuture<Cell<RequestStarted>, F> {
         STARTED.scope(Cell::new(self), future)
     }
@@ -58,14 +52,11 @@ impl RequestStarted {
         STARTED.try_with(|started| started.get().at).ok()
     }
 
-    /// Use [`Self::scope`] with this copy in a separate task to carry the upload wait too.
     pub(crate) fn carried() -> Option<Self> {
         STARTED.try_with(Cell::get).ok()
     }
 
-    /// Add client wait when a body read ends. The body timeout layer, the earlier WASM hook and
-    /// multipart uploads (stall limits only) share this measure. A body ready in full needs no
-    /// clock read or update for upload wait. Calls outside a scope have no effect.
+    /// Add client wait when a body read ends; calls outside a scope have no effect.
     pub(crate) fn upload_waited(waited: Duration) {
         let nanos = u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX);
         STARTED
@@ -79,7 +70,6 @@ impl RequestStarted {
             .unwrap_or_default();
     }
 
-    /// Pass dispatch wait measured from entry. A body that never waited leaves it unchanged.
     pub(crate) fn less_upload_wait(self, wait: Duration) -> Duration {
         match self.upload_wait_nanos {
             0 => wait,
@@ -87,7 +77,6 @@ impl RequestStarted {
         }
     }
 
-    /// For tests that run a pipeline without a body reader.
     #[cfg(test)]
     pub(crate) fn with_upload_wait(self, waited: Duration) -> Self {
         Self {
@@ -97,7 +86,7 @@ impl RequestStarted {
     }
 }
 
-/// Use the same runtime clock as acceptance, live in production and pausable in tests.
+/// Returns the time on Tokio's clock, which tests can pause.
 pub fn clock_now() -> Instant {
     tokio::time::Instant::now().into_std()
 }

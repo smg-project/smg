@@ -1,14 +1,6 @@
-//! The effective configuration with every secret redacted: what
-//! `GET /config` answers.
-//!
-//! Every serialized field of [`RouterConfig`] is classified here, once. A
-//! plain field is copied as the configuration serializes it. A secret-bearing
-//! field is rewritten: a key becomes its fingerprint, a worker or store URL
-//! loses its credentials, the CA bundle its bytes. A field this module does
-//! not name is left out of the view, and the test
-//! `every_serialized_field_is_classified` fails on it, so a new field cannot
-//! reach the view by omission. The TLS keys and the MCP configuration are
-//! not serialized at all (`#[serde(skip)]` on [`RouterConfig`]).
+//! The effective configuration with every secret redacted, as `GET /config` answers it. A
+//! serialized field of [`RouterConfig`] not classified here is left out, and
+//! `every_serialized_field_is_classified` fails on it.
 
 use serde_json::{json, Map, Value};
 use smg_data_connector::redacted_url;
@@ -20,8 +12,7 @@ use crate::{
     version,
 };
 
-/// The fields copied as the configuration serializes them: none carries a
-/// credential.
+/// The fields copied as the configuration serializes them: none carries a credential.
 const PLAIN: &[&str] = &[
     "connection_mode",
     "startup_worker_runtime_type",
@@ -155,6 +146,8 @@ const PLAIN: &[&str] = &[
     "grand_central_address",
     "grand_central_answer_wait_ms",
     "grand_central_ca_cert_path",
+    "grand_central_client_cert_path",
+    "grand_central_client_key_path",
     "gateway_api",
 ];
 
@@ -172,24 +165,15 @@ const REDACTED: &[&str] = &[
     "server_client_tls",
 ];
 
-/// The keys in force, as the view names them: the shared key by its
-/// fingerprint, each tenant key by its tenant and fingerprint, and how many
-/// control-plane entries are in force. The start's configuration gives the
-/// first record ([`KeysInForce::of`]); a reload of the key files gives each
-/// later one ([`crate::secrets::SecretReloader::keys_in_force`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct KeysInForce {
-    /// The shared serving key's fingerprint, if one is in force.
     pub api_key: Option<String>,
-    /// Each tenant key in force: the tenant and the key's fingerprint.
     pub tenant_api_keys: Vec<(String, String)>,
     /// The control-plane entries in force, `None` when no set is held.
     pub control_plane_entries: Option<usize>,
 }
 
 impl KeysInForce {
-    /// The record of `api_key`, `tenant_api_keys` and a control-plane set
-    /// of `control_plane_entries` entries.
     pub(crate) fn of(
         api_key: Option<&str>,
         tenant_api_keys: &[TenantApiKeyEntry],
@@ -206,9 +190,6 @@ impl KeysInForce {
     }
 }
 
-/// The view: the build identity, where this start read its secrets with the
-/// entries in force, and the configuration with its secrets redacted and
-/// its keys named by the record in force.
 pub(crate) fn effective(
     config: &RouterConfig,
     sources: &SecretSources,
@@ -221,7 +202,6 @@ pub(crate) fn effective(
     }))
 }
 
-/// The binary that answers: its version and how it was built.
 fn build_identity() -> Value {
     json!({
         "version": version::VERSION,
@@ -235,10 +215,7 @@ fn build_identity() -> Value {
     })
 }
 
-/// The sources record in the words of the start-up line: `flag`, `env`,
-/// `file` or `launcher` per secret, `null` for a secret that was not given.
-/// The entry counts are the sets in force, which a reload of the key files
-/// moves.
+/// The entry counts are the sets in force, which a reload of the key files moves.
 fn secret_sources(sources: &SecretSources, keys: &KeysInForce) -> Value {
     json!({
         "api_key": sources.api_key.map(SecretSource::as_str),
@@ -254,12 +231,8 @@ fn secret_sources(sources: &SecretSources, keys: &KeysInForce) -> Value {
     })
 }
 
-/// The configuration's serialized fields: the plain ones as they are, the
-/// secret-bearing ones rewritten (the keys by the record in force), an
-/// unclassified one left out.
 pub(crate) fn redacted(config: &RouterConfig, keys: &KeysInForce) -> serde_json::Result<Value> {
     let Value::Object(fields) = serde_json::to_value(config)? else {
-        // A struct serializes to an object; nothing else carries a field.
         return Ok(Value::Null);
     };
     let mut view = Map::with_capacity(fields.len());
@@ -294,8 +267,6 @@ pub(crate) fn redacted(config: &RouterConfig, keys: &KeysInForce) -> serde_json:
     Ok(Value::Object(view))
 }
 
-/// `store` with its `url_field` masked the way the data connector masks it in
-/// its own log lines: the userinfo password and a `password` query pair.
 fn with_masked_url(mut store: Value, url_field: &str) -> Value {
     if let Some(url) = store.get_mut(url_field) {
         if let Some(plain) = url.as_str() {
@@ -305,8 +276,6 @@ fn with_masked_url(mut store: Value, url_field: &str) -> Value {
     store
 }
 
-/// `store` without `field`: the Oracle password, which the store's own
-/// `Debug` leaves out the same way.
 fn without(mut store: Value, field: &str) -> Value {
     if let Some(fields) = store.as_object_mut() {
         fields.remove(field);

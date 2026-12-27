@@ -1,8 +1,3 @@
-//! The fetch budgets of the media connector: a video fetched by URL has a
-//! budget of its own, sized like the serving engine's own loader's (longer
-//! than an image's), and a fetch that runs out of its budget fails at the
-//! budget naming the URL and the budget, whether the headers or the body
-//! were still outstanding.
 #![allow(clippy::expect_used, clippy::print_stderr)]
 
 use std::{
@@ -20,9 +15,6 @@ use tokio::process::Command;
 
 use crate::common;
 
-/// One HTTP/1.1 response for the first connection: the headers after
-/// `header_delay`, then `first` bytes of the body, then the rest after
-/// `pause`. Returns the URL to fetch.
 fn serve_once(
     body: Vec<u8>,
     content_type: &'static str,
@@ -56,9 +48,6 @@ fn serve_once(
     format!("http://127.0.0.1:{port}/media")
 }
 
-/// A connector over `config` that may fetch from these tests' loopback
-/// origins (the address policy refuses them unless private media hosts are
-/// allowed).
 fn connector(config: MediaConnectorConfig) -> MediaConnector {
     MediaConnector::new(
         common::http_client_builder().no_proxy(),
@@ -70,7 +59,6 @@ fn connector(config: MediaConnectorConfig) -> MediaConnector {
     .expect("media connector")
 }
 
-/// A short generated clip, or `None` where ffmpeg is not on PATH.
 async fn tiny_clip() -> Option<Vec<u8>> {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("clip.mp4");
@@ -102,8 +90,6 @@ async fn tiny_clip() -> Option<Vec<u8>> {
     std::fs::read(&path).ok()
 }
 
-/// A clip whose body takes longer than the image budget still arrives: a
-/// video is fetched under its own, longer budget.
 #[tokio::test]
 async fn a_slow_video_completes_within_the_video_budget() {
     let Some(clip) = tiny_clip().await else {
@@ -128,8 +114,6 @@ async fn a_slow_video_completes_within_the_video_budget() {
         .is_empty());
 }
 
-/// A body that stalls past the budget fails at the budget, promptly, with
-/// the URL and the budget in the error.
 #[tokio::test]
 async fn a_stalled_body_fails_at_the_budget_naming_the_url() {
     let url = serve_once(
@@ -163,7 +147,6 @@ async fn a_stalled_body_fails_at_the_budget_naming_the_url() {
     );
 }
 
-/// Headers that never come fail the same way.
 #[tokio::test]
 async fn late_headers_fail_at_the_budget_naming_the_url() {
     let url = serve_once(

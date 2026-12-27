@@ -1,5 +1,3 @@
-//! Thread-safe cache of MCP capabilities across connected servers.
-
 use std::collections::HashSet;
 
 use dashmap::DashMap;
@@ -64,8 +62,7 @@ impl ToolInventory {
         self.tools_by_simple_name.contains_key(tool_name)
     }
 
-    /// `_tool_name` is for API compatibility and should match `tool.name`, the indexed name.
-    /// Collisions across servers keep both entries (see [`Self::get_tool`]).
+    /// `_tool_name` is unused and should match `tool.name`, the indexed name.
     pub fn insert_tool(&self, _tool_name: String, server_key: String, tool: Tool) {
         let entry = ToolEntry::from_server_tool(&server_key, tool);
         self.insert_entry(entry);
@@ -113,8 +110,6 @@ impl ToolInventory {
         self.tools_by_qualified.get(&qualified).map(|e| e.clone())
     }
 
-    /// Clone each entry once with its server's first index in `server_keys`. The server index
-    /// limits tool lookups to those servers without scanning the inventory or all its shards.
     pub(crate) fn entries_of_servers(&self, server_keys: &[String]) -> Vec<(usize, ToolEntry)> {
         let mut entries = Vec::new();
         for (rank, server_key) in server_keys.iter().enumerate() {
@@ -138,7 +133,7 @@ impl ToolInventory {
         entries
     }
 
-    /// Return true on atomic update, false if the entry was absent.
+    /// Applies `f` to the entry under its lock and returns true, or false when there is no entry.
     pub fn update_entry<F>(&self, server_key: &str, tool_name: &str, f: F) -> bool
     where
         F: FnOnce(&mut ToolEntry),
@@ -160,7 +155,7 @@ impl ToolInventory {
         self.aliases.get(alias_name).map(|e| e.clone())
     }
 
-    /// Resolve the alias mapping only if [`Self::get_tool`] finds no entry.
+    /// Finds a tool by name through [`Self::get_tool`], else through the alias of that name.
     pub fn get_tool_or_alias(&self, name: &str) -> Option<(String, Tool)> {
         if let Some(result) = self.get_tool(name) {
             return Some(result);
@@ -192,7 +187,6 @@ impl ToolInventory {
             .collect()
     }
 
-    /// Returns all tools. If collisions exist, all versions are included.
     pub fn list_tools(&self) -> Vec<(String, String, Tool)> {
         self.tools_by_qualified
             .iter()
@@ -256,7 +250,6 @@ impl ToolInventory {
         self.prompts.contains_key(prompt_name)
     }
 
-    /// Insert or update a prompt.
     pub fn insert_prompt(&self, prompt_name: String, server_name: String, prompt: Prompt) {
         self.prompts.insert(
             prompt_name,
@@ -293,7 +286,6 @@ impl ToolInventory {
         self.resources.contains_key(resource_uri)
     }
 
-    /// Insert or update a resource.
     pub fn insert_resource(&self, resource_uri: String, server_name: String, resource: Resource) {
         self.resources.insert(
             resource_uri,
@@ -326,16 +318,13 @@ impl ToolInventory {
         self.clear_server_resources(server_key);
     }
 
-    /// Clear the server's tools and their aliases via [`Self::retain_server_tool_entries`].
-    /// Prompts and resources stay.
+    /// Removes the server's tools and the aliases that target them; prompts and resources stay.
     pub fn clear_server_tool_entries(&self, server_key: &str) {
         self.retain_server_tool_entries(server_key, &HashSet::new());
     }
 
-    /// On refresh or reconnect, install the new listing first so tools common to both listings
-    /// stay visible. Find unlisted tools through the server index and remove them with any
-    /// aliases that still target them. Kept aliases need fresh copies of the listed tools
-    /// because their definitions may have changed.
+    /// Call after inserting the new listing so tools common to both listings stay visible; unlisted
+    /// tools are removed with aliases still targeting them.
     pub fn retain_server_tool_entries(&self, server_key: &str, listed: &HashSet<String>) {
         let dropped: Vec<QualifiedToolName> = self
             .tools_by_server

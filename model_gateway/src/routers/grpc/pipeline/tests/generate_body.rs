@@ -1,6 +1,3 @@
-//! The generate endpoint's answer body, `GenerateBody`: one object for a single prompt with one
-//! response, a list otherwise.
-
 use openai_protocol::generate::{GenerateFinishReason, GenerateFinishType, GenerateMetaInfo};
 
 use super::*;
@@ -9,6 +6,7 @@ fn response(weight_version: &str) -> GenerateResponse {
     GenerateResponse {
         text: "hi".to_string(),
         output_ids: vec![1, 2, 3],
+        prompt_token_ids: None,
         meta_info: GenerateMetaInfo {
             id: "req-1".to_string(),
             finish_reason: GenerateFinishReason::Stop {
@@ -51,11 +49,8 @@ fn n_greater_than_one_stays_a_list_even_for_a_single_prompt() {
 
 #[test]
 fn a_batch_request_stays_a_list() {
-    // `single_prompt = false` here stands in for a batch `input_ids`
-    // request. That shape is unreachable over gRPC today --
-    // `GeneratePreparationStage::resolve_generate_input` rejects
-    // `InputIds::Batch` with 400 before any response exists -- but the
-    // helper still needs to answer it correctly if that ever changes.
+    // `single_prompt = false` stands in for a batch `input_ids` request, which gRPC rejects with
+    // 400 today.
     let value = to_value(generate_response_body(
         false,
         1,
@@ -66,8 +61,6 @@ fn a_batch_request_stays_a_list() {
 
 #[test]
 fn single_prompt_with_more_than_one_response_stays_a_list() {
-    // Shouldn't happen in practice (a single prompt dispatches once),
-    // but the helper must not silently drop a response if it did.
     let value = to_value(generate_response_body(
         true,
         1,

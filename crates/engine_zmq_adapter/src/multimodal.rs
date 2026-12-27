@@ -1,12 +1,5 @@
-//! Proto multimodal inputs → EngineCore `mm_features` for the direct-ZMQ path.
-//!
-//! The gRPC servicer converts the batched proto tensors into per-item engine
-//! structures Python-side (`_build_preprocessed_mm_inputs` + the engine's
-//! `from_hf_inputs` split). The ZMQ path bypasses that process, so the same
-//! split happens here: batched keys index row `i`, flat keys slice by the
-//! cumulative sizes tensor, everything else is shared (replicated per item).
-//! Floating tensors are cast to the model dtype — the engine applies no cast
-//! on this path.
+//! The ZMQ path bypasses the servicer's per-item split of the batched proto tensors, so it happens
+//! here. Floating tensors are cast to the model dtype: the engine applies no cast on this path.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -23,7 +16,6 @@ use engine_zmq_client::{
 };
 use smg_grpc_client::{common_proto as common, vllm_proto as vllm};
 
-/// A decoded (and dtype-cast) proto tensor ready for per-item slicing.
 struct Decoded {
     dtype: String,
     shape: Vec<usize>,
@@ -41,13 +33,11 @@ impl Decoded {
         }
     }
 
-    /// Bytes per index step along dim 0.
     fn row_nbytes(&self) -> Result<usize, String> {
         let inner: usize = self.shape.iter().skip(1).product();
         Ok(inner * self.elem_size()?)
     }
 
-    /// Zero-copy view of rows `[start, stop)` along dim 0.
     fn slice_rows(&self, start: usize, stop: usize) -> Result<WireTensor, String> {
         let row = self.row_nbytes()?;
         let (lo, hi) = (start * row, stop * row);
@@ -70,7 +60,6 @@ impl Decoded {
         WireTensor::from_raw_bytes(self.dtype.clone(), self.shape.clone(), self.bytes.clone())
     }
 
-    /// Flattened values as widened i64 (sizes tensors are int64 or uint32).
     fn flat_i64(&self) -> Result<Vec<i64>, String> {
         match self.dtype.as_str() {
             "int64" => Ok((self.bytes.as_chunks::<8>().0.iter())
@@ -84,10 +73,7 @@ impl Decoded {
     }
 }
 
-/// The raw bytes behind a `TensorData`, from whichever transport carries them:
-/// inline (a view of the request's bytes, not a copy), or a `/dev/shm` file
-/// the Router wrote (read once and unlinked, as the Python servicer's
-/// `mm_shm` does). Remote handles are not implemented.
+/// A `/dev/shm` payload is read once and unlinked, as the Python servicer's `mm_shm` does.
 fn payload_bytes(name: &str, payload: Option<vllm::tensor_data::Payload>) -> Result<Bytes, String> {
     match payload {
         Some(vllm::tensor_data::Payload::Inline(data)) => Ok(data),
@@ -101,8 +87,6 @@ fn payload_bytes(name: &str, payload: Option<vllm::tensor_data::Payload>) -> Res
     }
 }
 
-/// Whether a read `/dev/shm` tensor file is unlinked afterwards (the default;
-/// `TOKENSPEED_UNLINK_MM_SHM_AFTER_READ=0` keeps it, for debugging).
 #[cfg(unix)]
 fn unlink_shm_after_read() -> bool {
     static UNLINK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -117,7 +101,6 @@ fn unlink_shm_after_read() -> bool {
     })
 }
 
-/// Reject path traversal, absolute and empty SHM names before opening.
 fn validated_shm_name(name: &str) -> Result<&str, String> {
     let name = name.trim_start_matches('/');
     if name.is_empty() || name.contains('/') || name == "." || name == ".." || name.contains('\0') {
@@ -126,9 +109,6 @@ fn validated_shm_name(name: &str) -> Result<&str, String> {
     Ok(name)
 }
 
-/// Read `nbytes` at `offset` from `/dev/shm/<name>`: the file must be a
-/// regular file reached without following a symlink at the final component,
-/// and is unlinked after the read unless disabled.
 fn read_shm_payload(tensor: &str, handle: &common::ShmHandle) -> Result<Vec<u8>, String> {
     let name = validated_shm_name(&handle.name)?;
     read_shm_file(tensor, name, handle)
@@ -155,9 +135,8 @@ fn read_shm_file(tensor: &str, name: &str, handle: &common::ShmHandle) -> Result
                 "multimodal tensor {tensor:?}: TensorData.shm is not a regular file: {name:?}"
             ));
         }
-        // The range comes off the wire: checked against the file before the
-        // buffer is sized by it (a bogus `nbytes` would otherwise abort the
-        // process at allocation, not fail the request).
+        // The range comes off the wire: checked against the file before the buffer is sized by it,
+        // or a bogus `nbytes` aborts the process at allocation.
         let file_len = u64::try_from(stat.st_size).unwrap_or(0);
         if handle
             .offset
@@ -208,9 +187,6 @@ fn read_shm_file(tensor: &str, name: &str, _handle: &common::ShmHandle) -> Resul
     ))
 }
 
-/// Little-endian float32 bytes from a floating payload of `dtype`, so every
-/// floating tensor takes the one cast to the model dtype (the engine's own
-/// frontend casts whatever dtype it is handed).
 fn to_f32_bytes(name: &str, dtype: &str, data: &[u8]) -> Result<Vec<u8>, String> {
     let elem = match dtype {
         "float16" | "bfloat16" => 2,
@@ -248,8 +224,6 @@ fn decode_tensor(
 ) -> Result<Decoded, String> {
     let shape: Vec<usize> = tensor.shape.iter().map(|&d| d as usize).collect();
     let data = payload_bytes(name, tensor.payload)?;
-    // Floating tensors are cast to the model dtype, mirroring the cast the
-    // engine's own frontend applies; one already in that dtype is forwarded.
     let floating = matches!(
         tensor.dtype.as_str(),
         "float32" | "float16" | "bfloat16" | "float64"
@@ -275,8 +249,7 @@ fn decode_tensor(
         shape,
         bytes: data,
     };
-    // Guard against a truncated or oversized inline payload: the engine would
-    // otherwise reinterpret the raw buffer against the declared shape.
+    // The engine would otherwise reinterpret the raw buffer against the declared shape.
     let expected = decoded
         .shape
         .iter()
@@ -301,22 +274,13 @@ fn mm_key(key: &str, is_video: bool) -> String {
     }
 }
 
-/// Whether a batch carries tensors the preprocessed path can use: pixels, or
-/// the grid-only form of a PD decode side. A bare identity payload (hashes
-/// only) is not, and rides `cache_salt` instead.
+/// A bare identity payload (hashes only) has no usable tensors and rides `cache_salt` instead.
 fn has_preprocessed_payload(mm: &vllm::MultimodalInputs) -> bool {
     mm.pixel_values.is_some() || !mm.model_specific_tensors.is_empty()
 }
 
-/// What the request's multimodal batches (`mm_inputs` plus `extra_mm_inputs`)
-/// become on the wire: per-item `mm_features` in prompt order, or, for a
-/// tensor-less identity payload, the media hashes that the engine's salt
-/// carries instead (`vllm_cache_salt`): same-image reuse still hits the decode
-/// prefix cache, different images behind the same text no longer alias. The
-/// rules are the Python servicer's: a pixel-less (grid-only) batch is a PD
-/// decode side's or an encoder-cache consumer's and needs a remote transfer
-/// (KV or encoder cache), or the engine would run the encoder with nothing to
-/// encode.
+/// A pixel-less (grid-only) batch needs a remote transfer (KV or encoder cache), or the engine runs
+/// the encoder with nothing to encode.
 pub(crate) fn translate_batches(
     batches: Vec<vllm::MultimodalInputs>,
     prompt_token_ids: &[u32],
@@ -350,21 +314,16 @@ pub(crate) fn translate_batches(
     Ok(((!features.is_empty()).then_some(features), Vec::new()))
 }
 
-/// Build per-item `mm_features` from batched proto multimodal inputs.
 pub(crate) fn build_mm_features(
     mm: vllm::MultimodalInputs,
     prompt_token_ids: &[u32],
     model_dtype: ModelDtype,
 ) -> Result<MmFeatures, String> {
     if !has_preprocessed_payload(&mm) {
-        // A bare identity payload carries nothing the engine can attach; its
-        // hashes ride `cache_salt` (see `translate_batches`).
         return Ok(Vec::new());
     }
     let num_items = mm.mm_placeholders.len();
     if num_items == 0 {
-        // Tensors with nowhere to attach means malformed input — surface it
-        // instead of silently building a text-only request.
         return Err("multimodal inputs carry tensors but no placeholders".to_string());
     }
     if mm.mm_hashes.len() != num_items {
@@ -376,9 +335,8 @@ pub(crate) fn build_mm_features(
     let is_video = mm.modality == common::Modality::Video as i32;
     let modality = if is_video { "video" } else { "image" };
 
-    // Decode every tensor once, applying the video key rename. The primary
-    // tensor travels in `pixel_values` but is named by the model's forward
-    // kwarg (`encoder_input_key`, e.g. DeepSeek-V4.1's `patches`).
+    // The primary tensor travels in `pixel_values` but is named by the model's forward kwarg
+    // (`encoder_input_key`).
     let primary_key = mm
         .encoder_input_key
         .clone()
@@ -411,7 +369,6 @@ pub(crate) fn build_mm_features(
         .map(|k| mm_key(k, is_video))
         .collect();
 
-    // Split every kwarg into per-item elems.
     let mut items: Vec<MmKwargsItem> = vec![MmKwargsItem::new(); num_items];
     for (key, decoded) in &tensors {
         let on_cpu = keep_on_cpu.contains(key);
@@ -428,7 +385,6 @@ pub(crate) fn build_mm_features(
         }
     }
 
-    // One feature per placeholder, in prompt-offset order.
     let mut features: MmFeatures = Vec::with_capacity(num_items);
     for ((placeholder, item), hash) in mm
         .mm_placeholders
@@ -454,7 +410,6 @@ pub(crate) fn build_mm_features(
     Ok(features)
 }
 
-/// A batched tensor: row `i` is item `i`'s value, without the leading dim.
 fn attach_batched(
     key: &str,
     decoded: &Decoded,
@@ -482,9 +437,7 @@ fn attach_batched(
     Ok(())
 }
 
-/// A flat tensor: item `i` is the run of rows between the cumulative bounds of
-/// the per-item sizes tensor; every elem carries the full per-item slice list
-/// (the engine's flat field serializes all slices).
+/// Every elem carries the full per-item slice list: the engine's flat field serializes all slices.
 fn attach_flat(
     key: &str,
     sizes_key: &str,
@@ -545,8 +498,6 @@ fn attach_flat(
     Ok(())
 }
 
-/// A shared tensor: the whole tensor on every item (the servicer's fallback
-/// for keys in neither the batched nor the flat set).
 fn attach_shared(key: &str, decoded: &Decoded, items: &mut [MmKwargsItem], keep_on_cpu: bool) {
     let batch_size = items.len();
     for item in items.iter_mut() {
@@ -563,17 +514,14 @@ fn attach_shared(key: &str, decoded: &Decoded, items: &mut [MmKwargsItem], keep_
     }
 }
 
-/// Boolean embed mask over a placeholder range: `true` where the prompt token
-/// is the image token, excluding structural tokens (vision start/end markers)
-/// from the embedding scatter. `None` when every position is an embed slot.
+/// `true` where the prompt token is the image token; `None` when every position is an embed slot.
 fn is_embed_mask(
     prompt_token_ids: &[u32],
     offset: usize,
     length: usize,
     im_token_id: Option<u32>,
 ) -> Result<Option<WireTensor>, String> {
-    // Validate the range first — it must hold regardless of whether a mask is
-    // needed, so an absent `im_token_id` can't skip the bounds check.
+    // Validated before the mask check, so an absent `im_token_id` cannot skip the bounds check.
     let end = offset
         .checked_add(length)
         .filter(|&end| end <= prompt_token_ids.len())
@@ -642,9 +590,6 @@ mod tests {
         }
     }
 
-    /// DeepSeek-V4.1 names its primary tensor `patches`: the proto's
-    /// `pixel_values` field lands under that key, sliced by the flat sizes
-    /// tensor, and no `pixel_values` kwarg is emitted.
     #[test]
     fn encoder_input_key_renames_the_primary_tensor() {
         let mut mm = base_inputs();
@@ -669,9 +614,6 @@ mod tests {
         }
     }
 
-    /// Raw pixels from a worker-side pipeline arrive as `uint8` (the engine
-    /// normalizes them on device) and are forwarded in that dtype, split per
-    /// item like any batched tensor.
     #[test]
     fn uint8_pixels_pass_through_in_their_own_dtype() {
         let mut mm = base_inputs();
@@ -685,7 +627,6 @@ mod tests {
         let item = features[1].data.as_ref().expect("item present");
         let tensor = tensor_of(&item["pixel_values"]);
         assert_eq!(tensor.dtype, "uint8");
-        // Batched tensors are handed over per item with the batch dim removed.
         assert_eq!(tensor.shape, vec![4]);
         match &tensor.data {
             WireArrayData::RawView(bytes) => assert_eq!(bytes.as_ref(), &[4, 5, 6, 7]),
@@ -712,7 +653,6 @@ mod tests {
             assert_eq!(feature.mm_hash.as_deref(), Some(format!("h{i}").as_str()));
             let item = feature.data.as_ref().expect("item present");
             let tensor = tensor_of(&item["pixel_values"]);
-            // Row i of the [2, 4] float32 batch, cast to bfloat16.
             assert_eq!(tensor.dtype, "bfloat16");
             assert_eq!(tensor.shape, vec![4]);
             assert!(matches!(
@@ -742,7 +682,6 @@ mod tests {
         assert_eq!(tensor_of(&item0["pixel_values"]).shape, vec![2, 2]);
         assert_eq!(tensor_of(&item1["pixel_values"]).shape, vec![3, 2]);
 
-        // Every elem carries the full per-item slice list.
         let expected_slices = vec![
             MmSlice::Slice(SliceSpec {
                 start: Some(0),
@@ -792,8 +731,6 @@ mod tests {
     fn is_embed_masks_structural_tokens() {
         let mut mm = base_inputs();
         mm.im_token_id = Some(7);
-        // Placeholder 0 covers tokens [7, 7, 5] (mixed); placeholder 1 covers
-        // [7, 7, 7] (all image tokens).
         let prompt = [9, 7, 7, 5, 9, 9, 7, 7, 7];
 
         let features = build_mm_features(mm, &prompt, ModelDtype::BFloat16).expect("built");
@@ -855,8 +792,6 @@ mod tests {
         }
     }
 
-    /// A `/dev/shm` payload is read at its offset, cast like an inline one,
-    /// and unlinked once read (the Python servicer's `mm_shm` contract).
     #[test]
     #[cfg(target_os = "linux")]
     fn shm_payloads_are_read_at_offset_and_unlinked() {
@@ -889,12 +824,10 @@ mod tests {
         assert_eq!(features.len(), 2);
         let item = features[1].data.as_ref().expect("item");
         let tensor = tensor_of(&item["pixel_values"]);
-        // Batched: one row per item, the batch dim removed.
         assert_eq!(tensor.shape, vec![4]);
         assert_eq!(tensor.dtype, "bfloat16");
         assert!(!path.exists(), "shm file is unlinked after the read");
 
-        // A short file is a length mismatch, not a silently padded tensor.
         std::fs::write(&path, &file_bytes[..16]).expect("write short shm file");
         let mut mm = base_inputs();
         mm.pixel_values = Some(vllm::TensorData {
@@ -911,8 +844,6 @@ mod tests {
         assert!(err.contains("exceeds"), "{err}");
         assert!(!path.exists(), "a refused payload is still unlinked");
 
-        // A range the wire claims but the file cannot hold is refused before
-        // any buffer is sized by it.
         for (offset, nbytes) in [(0, 1u64 << 50), (u64::MAX - 1, 4)] {
             std::fs::write(&path, &file_bytes).expect("write shm file");
             let mut mm = base_inputs();
@@ -932,8 +863,6 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// Floating payloads of any dtype end up in the model dtype: one already
-    /// there is forwarded, the others are converted through float32.
     #[test]
     fn half_precision_payloads_are_forwarded_or_cast() {
         let bf16_one = half::bf16::from_f32(1.0).to_le_bytes();
@@ -971,12 +900,8 @@ mod tests {
         assert_eq!(bytes.as_ref(), &expected[..], "converted through f32");
     }
 
-    /// `translate_batches` is the request-level rule set: extra modality
-    /// batches merge in prompt order, a tensor-less identity payload becomes
-    /// its media hashes, and a grid-only (pixel-less) batch needs remote KV.
     #[test]
     fn translate_batches_merges_identifies_and_gates_pixel_less_sides() {
-        // Two batches: the second one's placeholders sit before the first's.
         let mut second = base_inputs();
         second.mm_placeholders = placeholders(&[(0, 1), (12, 1)]);
         second.pixel_values = Some(inline_tensor(vec![2, 4], "float32", f32_bytes(&[1.0; 8])));
@@ -1005,7 +930,6 @@ mod tests {
             vec!["h2", "h0", "h1", "h3"]
         );
 
-        // Hashes only: nothing to attach, identity rides the cache salt.
         let batch = |hash: &str| vllm::MultimodalInputs {
             mm_hashes: vec![hash.to_string()],
             ..Default::default()
@@ -1020,7 +944,6 @@ mod tests {
         assert!(features.is_none());
         assert_eq!(identity, ["h0", "h1"]);
 
-        // Grid only (a PD decode side): refused without remote KV, built with it.
         let grid_only = || {
             let mut mm = base_inputs();
             mm.pixel_values = None;
@@ -1047,8 +970,6 @@ mod tests {
 
     #[test]
     fn rejects_tensors_without_placeholders() {
-        // A payload that carries tensors but no placeholders must not silently
-        // degrade to a text-only request.
         let mut mm = base_inputs();
         mm.mm_placeholders = placeholders(&[]);
         mm.mm_hashes = vec![];
@@ -1094,7 +1015,6 @@ mod tests {
 
     #[test]
     fn validates_placeholder_range_without_im_token() {
-        // With no im_token_id the range check must still run.
         let mut mm = base_inputs();
         mm.im_token_id = None;
         let prompt = [9, 7, 7, 5, 9]; // 5 tokens; placeholder 1 spans [6, 9)

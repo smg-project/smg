@@ -1,7 +1,3 @@
-//! Message threads on `/v1/messages` through the whole app: the create turn
-//! kept under its id, the continue turn rebuilt before the backend sees it,
-//! and the refusals in the Messages envelope with their codes.
-
 use std::sync::Arc;
 
 use axum::{
@@ -32,7 +28,6 @@ use crate::common::{
     AppTestContext,
 };
 
-/// The beta the public API requires on every request of a thread.
 const THREADS_BETA: &str = "message-threads-2026-08-12";
 
 #[expect(
@@ -82,21 +77,14 @@ async fn post_with(
     (status, serde_json::from_slice(&body).unwrap())
 }
 
-/// A request as the public SDK sends a thread turn: with the threads beta.
 async fn post(app: &Router, path: &str, payload: &Value) -> (StatusCode, Value) {
     post_with(app, path, payload, Some(THREADS_BETA)).await
 }
 
-/// A thread turn's answer as the SDK reads it, the body left as bytes: a
-/// stream's events.
 async fn post_raw(app: &Router, path: &str, payload: &Value) -> (StatusCode, axum::body::Bytes) {
     post_raw_with(app, path, payload, Some(THREADS_BETA)).await
 }
 
-/// A continue turn reaches the backend as the whole conversation: the create
-/// turn's `system` and `tools`, its messages, the stored answer and the new
-/// messages, with no `thread` field; a continue from an unknown id and one
-/// with `system`, and a count with `thread`, are refused before the backend.
 #[tokio::test]
 async fn test_v1_messages_thread_continue_rebuilds_the_conversation_for_the_backend() {
     let recorder = RequestRecorder::new();
@@ -209,9 +197,6 @@ async fn test_v1_messages_thread_continue_rebuilds_the_conversation_for_the_back
     ctx.shutdown().await;
 }
 
-/// A `thread` field without the message-threads beta header is refused with
-/// the public API's 400 before the backend; with the header the same turn is
-/// served. The header is what tells the gateway to parse the turn.
 #[tokio::test]
 async fn test_v1_messages_thread_without_the_beta_header_is_refused() {
     let recorder = RequestRecorder::new();
@@ -251,10 +236,6 @@ async fn test_v1_messages_thread_without_the_beta_header_is_refused() {
     ctx.shutdown().await;
 }
 
-/// Under the routing-key override the turns of one client lineage pin to one
-/// worker: four create turns whose `rid`s share a base, with no routing-key
-/// header, all reach the worker the first one was placed on, where round
-/// robin alone would spread them over both.
 #[tokio::test]
 async fn test_v1_messages_thread_turns_of_one_lineage_pin_to_one_worker_under_the_override() {
     let recorders = [RequestRecorder::new(), RequestRecorder::new()];
@@ -320,8 +301,6 @@ async fn test_v1_messages_thread_turns_of_one_lineage_pin_to_one_worker_under_th
     ctx.shutdown().await;
 }
 
-/// A streamed create is stored from its events: the continue from the id of
-/// its `message_start` reaches the backend with the streamed answer's text.
 #[tokio::test]
 async fn test_v1_messages_thread_streamed_create_is_continued() {
     let recorder = RequestRecorder::new();
@@ -389,11 +368,6 @@ async fn test_v1_messages_thread_streamed_create_is_continued() {
     ctx.shutdown().await;
 }
 
-/// A thread turn is buffered for the thread layer on the raw body path too:
-/// with router retries off a request streams to its worker unread at any
-/// size (the body over the buffered size here is the second guard, not the
-/// cause), while a turn under the threads beta is read here, stored under
-/// its id and continued. The body-path counter names the reason.
 #[test]
 fn test_v1_messages_thread_turn_is_buffered_on_the_raw_body_path() {
     let rendered = render_after(|| async {
@@ -482,10 +456,6 @@ fn test_v1_messages_thread_turn_is_buffered_on_the_raw_body_path() {
     );
 }
 
-/// The operator's `memory` bounds reach the thread store of a gateway built
-/// from its config: under a `max_responses` of one the create turn goes when
-/// the continue's answer is stored, so the next continue is the public 404
-/// and the client replays.
 #[tokio::test]
 async fn test_v1_messages_thread_store_follows_the_operator_memory_bounds() {
     let mut config = RouterConfig::builder()

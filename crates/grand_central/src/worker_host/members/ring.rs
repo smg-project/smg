@@ -1,15 +1,13 @@
-//! Use the gateway's ring rules to walk from a position in `RequestFacts.ring_positions`.
-//! The wire contract uses 150 points per address (`Worker::url`, the row key).
-//! Hash `address#n` with decimal `n` starting at zero and no padding. Positions use the first
-//! eight BLAKE3 bytes as a little-endian integer. The wire leaves ties unspecified. Here the
-//! worker listed first wins a tie.
-//!
-//! The first point at or after a position owns it, wrapping to the lowest point. A walk asks
-//! each worker at most once, clockwise, until accepted or exhausted.
+//! Follows the gateway's ring wire contract: 150 points per address, hash `address#n` with decimal
+//! `n` from zero, no padding; position is the first eight BLAKE3 bytes little-endian.
 
 use std::fmt;
+#[cfg(feature = "controller")]
+use std::{hash::BuildHasher, sync::Arc};
 
 use blake3::Hasher;
+#[cfg(feature = "controller")]
+use rustc_hash::FxBuildHasher;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
@@ -19,10 +17,8 @@ use crate::{
 
 const POINTS: u16 = 150;
 
-/// Larger rings allocate marks per walk.
 const MARKED_IN_PLACE: usize = 256;
 
-/// Sentinel for an old worker with no position in the new ring.
 const GONE: u32 = u32::MAX;
 
 fn position_of(hashed: &Hasher) -> u64 {
@@ -31,7 +27,6 @@ fn position_of(hashed: &Hasher) -> u64 {
     u64::from_le_bytes(first)
 }
 
-/// `number` must fit in three decimal digits.
 fn point_of(address: &str, number: u16) -> u64 {
     let digits = [number / 100, number / 10 % 10, number % 10].map(|digit| b'0' + digit as u8);
     let from = match number {
@@ -49,6 +44,8 @@ fn point_of(address: &str, number: u16) -> u64 {
 /// `moved` must map each old worker to its new index or [`GONE`]. Remapping preserves
 /// point order except at collisions, where the new list order can break ties differently.
 fn carried(before: &[(u64, u32)], moved: &[u32]) -> Vec<(u64, u32)> {
+    #[cfg(test)]
+    COUNTS.with(|c| c[0].set(c[0].get() + before.len()));
     let mut points = Vec::with_capacity(before.len());
     let mut met = false;
     for &(place, worker) in before {
@@ -65,8 +62,6 @@ fn carried(before: &[(u64, u32)], moved: &[u32]) -> Vec<(u64, u32)> {
     points
 }
 
-/// Both inputs must be in ring order. Copy runs between joiners to avoid comparing
-/// each retained point when few workers join.
 fn merged(kept: Vec<(u64, u32)>, joined: Vec<(u64, u32)>) -> Box<[(u64, u32)]> {
     if kept.is_empty() {
         return joined.into();
@@ -86,12 +81,9 @@ fn merged(kept: Vec<(u64, u32)>, joined: Vec<(u64, u32)>) -> Box<[(u64, u32)]> {
     points.into()
 }
 
-/// One ring serves all lists in the generation. A decision skips workers outside its list.
-/// [`LentRing::walk`] uses addresses. [`LentRing::walk_ids`] must use the same ids as the
-/// list records so the decision can locate each row, falling back to [`WorkerId::from_address`]
-/// when the host supplies no id.
+/// [`LentRing::walk_ids`] must use the same ids as the list records so the decision can locate each
+/// row.
 pub(crate) struct MembersRing {
-    /// Sorted pairs of ring position and index into `workers`.
     points: Box<[(u64, u32)]>,
     /// Keep addresses and ids only. A ring retained beyond its generation must not keep
     /// departed worker objects alive.
@@ -109,9 +101,8 @@ impl fmt::Debug for MembersRing {
 }
 
 impl MembersRing {
-    /// Use each address once, taking its id from the first list that contains it. Points
-    /// depend only on the address, so reuse them from `before` and hash only new addresses.
-    /// The result must match a fresh ring point for point.
+    /// Points depend only on the address, so reuse them from `before`; the result must match a
+    /// fresh ring point for point.
     pub(super) fn over<'a>(
         lists: impl Iterator<Item = LentList<'a>>,
         before: Option<&Self>,
@@ -131,6 +122,8 @@ impl MembersRing {
         let mut stays = vec![false; workers.len()];
         let kept = before.map_or_else(Vec::new, |before| before.kept_for(&workers, &mut stays));
         let joiners = stays.iter().filter(|stays| !**stays).count();
+        #[cfg(test)]
+        COUNTS.with(|c| c[1].set(c[1].get() + joiners));
         let mut joined = Vec::with_capacity(joiners * usize::from(POINTS));
         for (at, (address, _)) in (0_u32..).zip(&workers) {
             if stays[at as usize] {
@@ -145,8 +138,6 @@ impl MembersRing {
         }
     }
 
-    /// Mark retained addresses in `stays` at their new indices and return their remapped
-    /// points in ring order.
     fn kept_for(&self, workers: &[(Box<str>, WorkerId)], stays: &mut [bool]) -> Vec<(u64, u32)> {
         let places: FxHashMap<&str, u32> = (0_u32..)
             .zip(workers)
@@ -158,7 +149,6 @@ impl MembersRing {
             .iter()
             .map(|(address, _)| place_of(address).unwrap_or(GONE))
             .collect();
-        // No worker stays: a carry would read every point to keep none.
         if moved.iter().all(|&at| at == GONE) {
             return Vec::new();
         }
@@ -214,6 +204,86 @@ impl LentRing for MembersRing {
     fn walk_ids(&self, position: u64, take: &mut dyn FnMut(WorkerId) -> bool) {
         self.walk_from(position, |worker| take(self.workers[worker].1));
     }
+}
+
+#[cfg(feature = "controller")]
+impl MembersRing {
+    /// Carry from a larger ring off-thread only when the target spans at least 1/4 of it.
+    const CARRY_MAX_RATIO: usize = 4;
+    pub(crate) fn carry_within(&self, count: usize) -> bool {
+        self.workers.len() <= count.saturating_mul(Self::CARRY_MAX_RATIO)
+    }
+
+    pub(crate) fn key(&self) -> (usize, u64) {
+        Self::key_of(self.workers.iter().map(|(u, id)| (&**u, *id)))
+    }
+
+    pub(crate) fn lists_key(lists: &[LentList<'_>; 4]) -> (usize, u64) {
+        Self::key_of(Self::list_workers(lists))
+    }
+
+    pub(crate) fn carry_or_over(lists: [LentList<'_>; 4], before: Option<&Arc<Self>>) -> Arc<Self> {
+        if let Some(ring) = before.filter(|r| r.same_workers(&lists)) {
+            return Arc::clone(ring);
+        }
+        Arc::new(Self::over(lists.into_iter(), before.map(Arc::as_ref)))
+    }
+
+    pub(crate) fn same_ring(&self, other: &Self) -> bool {
+        let w = other.workers.iter().map(|(u, id)| (&**u, *id));
+        self.same_set(other.workers.len(), w)
+    }
+
+    pub(crate) fn same_workers(&self, lists: &[LentList<'_>; 4]) -> bool {
+        #[cfg(test)]
+        COUNTS.with(|c| c[2].set(c[2].get() + 1));
+        let n = lists.iter().map(|l| l.workers.len()).sum();
+        self.same_set(n, Self::list_workers(lists))
+    }
+
+    fn same_set<'a>(&self, len: usize, workers: impl Iterator<Item = (&'a str, WorkerId)>) -> bool {
+        if len != self.workers.len() {
+            return false;
+        }
+        let mut rest: Option<FxHashMap<&str, WorkerId>> = None;
+        let mut at = 0;
+        for (url, id) in workers {
+            if rest.is_none() && (&*self.workers[at].0, self.workers[at].1) == (url, id) {
+                at += 1;
+            } else if rest
+                .get_or_insert_with(|| self.workers[at..].iter().map(|(u, i)| (&**u, *i)).collect())
+                .remove(url)
+                != Some(id)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn key_of<'a>(workers: impl Iterator<Item = (&'a str, WorkerId)>) -> (usize, u64) {
+        let hash = |(n, s), p| (n + 1, u64::wrapping_add(s, FxBuildHasher.hash_one(p)));
+        workers.fold((0, 0_u64), hash)
+    }
+
+    fn list_workers<'a>(lists: &'a [LentList<'a>; 4]) -> impl Iterator<Item = (&'a str, WorkerId)> {
+        lists.iter().flat_map(|l| {
+            l.workers.iter().enumerate().map(|(i, w)| {
+                let id = l.facts.and_then(|f| f.get(i)?.id);
+                let id = id.unwrap_or_else(|| WorkerId::from_address(w.url()));
+                (w.url(), id)
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static COUNTS: [std::cell::Cell<usize>; 3] = const { [const { std::cell::Cell::new(0) }; 3] };
+}
+#[cfg(all(test, feature = "controller"))]
+pub(crate) fn take_ring_counts() -> [usize; 3] {
+    COUNTS.with(|c| c.each_ref().map(|x| x.replace(0)))
 }
 
 #[cfg(test)]

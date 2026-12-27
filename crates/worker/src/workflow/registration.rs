@@ -1,5 +1,3 @@
-//! The registration of a worker as a workflow: the steps of it that live in this crate, in order.
-
 use std::{sync::Arc, time::Duration};
 
 use wfaas::{BackoffStrategy, FailureAction, RetryPolicy, StepDefinition, WorkflowDefinition};
@@ -15,29 +13,24 @@ use super::{
 };
 use crate::settings::RegistrationSettings;
 
-/// The id of the registration workflow.
 pub const WORKER_REGISTRATION_WORKFLOW: &str = "worker_registration";
 /// The id of the step that settles how a worker is spoken to: HTTP (and which version) or gRPC.
 pub const DETECT_CONNECTION_MODE_STEP: &str = "detect_connection_mode";
 /// The id of the step that tells which runtime a worker runs.
 pub const DETECT_RUNTIME_STEP: &str = "detect_backend";
+pub(super) const DETECT_RUNTIME_TIMEOUT_SECS: u64 = 10;
 /// The id of the step that reads what a worker's engine reports about itself.
 pub const DISCOVER_METADATA_STEP: &str = "discover_metadata";
 /// The id of the step that reads a worker's data-parallel (DP) shape.
 pub const DISCOVER_DP_STEP: &str = "discover_dp_info";
 
-/// The host's steps that this crate's registration steps wait on, one field a gate. A gate
-/// names a step the host adds to the workflow; the engine refuses a definition whose gate
-/// names a step nobody added. The `creation` gate must itself wait on the DP read, directly or
-/// through the host's own steps: creation reads the DP shape, and a step beside the DP read
-/// races it for the run's data.
+/// The engine refuses a definition whose gate names a step nobody added.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RegistrationGates {
-    /// The host's step that ends before the connection detection starts, for a host that
-    /// settles something about the worker first. With none, the detection opens the workflow.
+    /// With none, the connection detection opens the workflow.
     pub detection: Option<&'static str>,
-    /// The host's step that ends before creation starts. With none, creation waits on the DP
-    /// read.
+    /// The step must itself wait on the DP read, since creation reads the DP shape and a step
+    /// beside the DP read races it for the run's data.
     pub creation: Option<&'static str>,
 }
 
@@ -56,18 +49,8 @@ pub fn startup_attempts(settings: &RegistrationSettings) -> u32 {
     ((effective_timeout / interval_secs).ceil() as u32).max(MIN_ATTEMPTS)
 }
 
-/// The worker side of a registration, in order: connection detection (polled at the startup
-/// cadence of `settings`), runtime detection (same attempt budget), the metadata read, the DP
-/// read, creation. The DP read asks the worker nothing: it takes the shape from the labels the
-/// metadata read left and from the spec. Creation waits on the DP read or the creation gate.
-///
-/// The startup delay (time a worker is left alone before its first probe) sits on the step
-/// that opens the workflow: the host's (set by the host) with `gates.detection`, else detection's.
-///
-/// The engine runs a step on a copy of the run's data and writes the whole copy back unless the
-/// step skipped. Two steps waiting on one step can run at once; the copy written last replaces
-/// the other's. So a host hangs each data-writing step of its own in this chain, never beside
-/// a step of it: ahead of creation as its gate, behind creation, or behind another of its own.
+/// The engine writes each step's whole data copy back unless the step skipped, so a host hangs each
+/// data-writing step in this chain; one beside it may touch only workers these steps skip.
 pub fn worker_registration_workflow<H: WorkflowHost>(
     settings: &RegistrationSettings,
     gates: RegistrationGates,
@@ -108,8 +91,8 @@ pub fn worker_registration_workflow<H: WorkflowHost>(
                     max: Duration::from_secs(5),
                 },
             })
-            .with_timeout(Duration::from_secs(10))
-            .with_failure_action(FailureAction::ContinueNextStep)
+            .with_timeout(Duration::from_secs(DETECT_RUNTIME_TIMEOUT_SECS))
+            .with_failure_action(FailureAction::FailWorkflow)
             .depends_on(&[DETECT_CONNECTION_MODE_STEP]),
         )
         .add_step(

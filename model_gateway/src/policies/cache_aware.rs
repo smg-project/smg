@@ -1,103 +1,5 @@
-/*
-    Cache-Aware Load Balancing Router
-
-    Routes by cache affinity. Count pressure is judged per candidate, not
-    fleet-wide: an affinity pick loaded well past the pool's mean spills to
-    LeastLoad's expected-wait winner (see "Load Balancing" below), and cache
-    affinity is abandoned fleet-wide only under backend KV pressure.
-
-    Three types of cache-aware routing (mutually exclusive, selected by
-    what a request carries and KV event availability):
-
-    1. Event-Driven (requests routed by token ids, with KV events)
-    -------------------------------------------
-    Uses the KV index's overlap scoring from KvEventMonitor. Routes based
-    on actual backend KV cache state. Selects the worker with the highest
-    overlap count; LeastLoad breaks equal-affinity ties in one call, the
-    choice and its credit together (from eight candidates up the scores are
-    read without the tally's write guard).
-    Falls back to LeastLoad when no cache overlap exists. Over a pool larger
-    than 32 workers the decision reads the holders of the request's blocks
-    and a sample of 16 others, not the pool (see `FLEET_SAMPLE`).
-
-    2. Approximate Token Tree (requests routed by token ids, no KV events)
-    -------------------------------------------
-    Maintains a TokenTree per model tracking which token prefixes were routed
-    where. If match_rate > cache_threshold, routes to the best-matching worker.
-    Otherwise routes with LeastLoad's expected-wait algorithm.
-
-    3. Approximate String Tree (requests routed by text)
-    -------------------------------------------
-    Same algorithm as (2) but operates on raw text characters instead of
-    token IDs, avoiding tokenization overhead.
-
-    Cache Namespaces (cache_salt / extra_key / LoRA)
-    -------------------------------------------
-    A request that carries cache-partition fields keys the approximate trees
-    and the hash index under a namespace marker (see cache_namespace.rs), so
-    requests the engine cannot serve from one cache never match each other.
-    Every live namespace holds its own copy of a shared prefix: max_tree_size
-    bounds the SUM across namespaces, so size it for tenants x working set,
-    and a per-request salt makes every request a unique path. The
-    event-driven mode is unpartitioned (both sides re-hash token ids), and
-    the typed gRPC/ZMQ wires stay unpartitioned until they forward the fields
-    to the engine.
-
-    Load Balancing (Expected Wait)
-    -------------------------------------------
-    The spill gate is applied per candidate (over_count_pressure_gate,
-    over_queue_gate, candidate_requires_spill): each worker's effective request
-    load is the larger of this router's in-flight count and the engine's
-    reported concurrency (running + waiting), so multi-replica routers see the
-    engine's real load while local bursts between polls still show up
-    immediately. A selected holder spills when its effective load is over
-    balance_rel_threshold times the healthy-fleet mean AND over the mean by the
-    absolute margin (balance_abs_threshold, capped at the larger of the count's
-    natural swing and the held prefix's price; see absolute_margin), OR when
-    its reported waiting queue (waiting uncached tokens, or waiting requests
-    priced at the mean prefill) exceeds the pool's least-backlogged worker by
-    more than both its held prefix and one mean prefill. A spilled request goes
-    to LeastLoad's expected-wait winner (one call,
-    the choice and its credit; see `select_expected_wait`) among the workers
-    under the same gate, and so does a request with
-    no cache match (ungated_candidates). Cache affinity is abandoned fleet-wide
-    only under backend KV pressure (is_kv_imbalanced: the KV-usage spread or
-    the overload ceiling, both read from backend token usage); without token
-    usage those triggers are inert.
-
-    Hash Index Under-Layer (cache_index = hash)
-    -------------------------------------------
-    Replaces all three tree modes with a TTL'd exact-match placement map
-    keyed on request heads at the cache_boundaries token positions; the
-    radix trees are neither consulted nor populated. Selection probes
-    boundaries deepest-first for a live holder and records the dispatched
-    worker at every applicable boundary.
-
-    Configuration Parameters:
-    ------------------------
-    cache_threshold:         Min prefix match ratio for highest-match routing (0.0-1.0)
-    balance_abs_threshold:   Absolute margin of the spill gate (requests above the fleet mean); capped at
-                             the larger of the in-flight count's natural swing at the pool's mean and
-                             the held prefix's price, never under four unless the configured value
-                             itself is lower (0: the relative part alone)
-    balance_prefix_margin_tokens: Price of a held prefix in the absolute margin: a holder's margin is at
-                             least its held tokens over this many tokens per request, up to the
-                             configured absolute threshold (0, the default: the held prefix does not
-                             count; decode picks are never priced)
-    balance_uncached_credit: Credit a pick on a holder with the prompt it still has to prefill (never
-                             under the mean prefill nor over the whole prompt) instead of the whole
-                             prompt (default off; decode picks keep the whole prompt)
-    balance_rel_threshold:   Relative margin of the spill gate (multiple of the fleet mean)
-    eviction_interval_secs:  Interval between LRU eviction / TTL sweep cycles
-    max_tree_size:           Max total size of each model's approximate tree, summed over
-                             all workers (for each worker the chars of the nodes it stands
-                             on plus 1024 for each such node, or its tokens); enforced by
-                             eviction
-    block_size:              Backend KV cache block size for event-driven routing
-    cache_index:             Under-layer: tree (radix trees) or hash (placement map)
-    cache_ttl_secs:          Seconds a hash-index placement stays routable
-    cache_boundaries:        Ascending token positions for hash-index keying
-*/
+// Routes by cache affinity; a pick loaded well past the pool's mean spills to LeastLoad's
+// expected-wait winner. max_tree_size bounds the sum across cache namespaces.
 
 use std::{
     borrow::Cow,
@@ -148,62 +50,24 @@ use crate::{
     policies::kv_index::{event_monitor::KvEventMonitor, index_backend::KvIndex},
 };
 
-/// An overlap of at most this many blocks counts as a miss for the warm-up
-/// slice: a chat template's head is this long, shared by every holder, and
-/// recomputing it costs less than keeping a returned worker idle.
 const WARMUP_MISS_BLOCKS: f64 = 4.0;
 
-/// A hit whose best overlap is at most this share of the request is a
-/// shallow one: diverting it to a thin worker recomputes little, so these go
-/// first (see [`CacheAwarePolicy::warmup_divert`]).
 const DIVERT_SHALLOW_SHARE: f64 = 0.5;
 
-/// A thin worker with requests in flight gets no second diversion sooner than
-/// this after its last one.
 const DIVERT_WINDOW_MS: u64 = 2_000;
 
-/// How many eligible workers an event-driven decision reads beside the
-/// holders of the request's blocks once the pool is larger than twice this:
-/// they are the miss path's choices, the spill targets, the rows an
-/// all-workers selection policy ranks, and the sample the count-pressure
-/// gate's fleet mean is taken from. Sixteen choices balance as a full scan
-/// does (two already do, the power of d choices), and cost the same at 128
-/// workers as at 10,000. A pool of at most twice this many workers is read
-/// whole, so nothing changes for a small fleet.
 const FLEET_SAMPLE: usize = 16;
 
-/// How long a pool table serves before a decision rebuilds it: a worker the
-/// index interned after the build gains affinity within this, and a worker
-/// that entered the warm-up window is sliced to within this. An index id
-/// that changed hands has the table rebuilt sooner ([`Rows::numbered`]).
 const POOL_TABLE_REFRESH_MS: u64 = 1_000;
 
-/// Pool tables kept at once for the lists no caller named: one per list of
-/// workers the policy is handed and index it reads; past this the oldest
-/// goes. A list its caller names ([`NamedList`]: a model's regular pool, a
-/// PD role's pool, each partner list of a PD fleet) has a table of its own
-/// for as long as the list lives, whatever part of it a request may use, and
-/// is not counted here. What stays unnamed is a retry over the untried
-/// workers and a list narrowed by a candidate filter or a wire pin: eight is
-/// room for those while a lookup reads at most eight tables.
 const POOL_TABLES_KEPT: usize = 8;
 
-/// The floor of the swing-sized absolute margin of the spill gate: with a
-/// configured `balance_abs_threshold` of at least this, a worker at most this
-/// many requests above the fleet mean is never over the gate, so a handful of
-/// requests on an otherwise idle fleet keep their cache affinity; a lower
-/// configured value lowers the margin below it (see
-/// [`CacheAwarePolicy::absolute_margin`]).
 const MIN_ABSOLUTE_MARGIN: f64 = 4.0;
 
-/// Maximum age of a backend load report read by the per-candidate spill gate.
-/// Pushed load streams refresh every 100 ms (`load_tick`) with a 1 s heartbeat
-/// that backs off to 5 s (`heartbeat_backoff`) when idle; a 6 s cutoff keeps
-/// idle peers eligible as spill baselines while rejecting 10 s HTTP polls and
-/// failed-fetch carry-over.
+/// Pushed load streams heartbeat at 1 s backing off to 5 s when idle; 6 s keeps idle peers as spill
+/// baselines while rejecting 10 s HTTP polls and failed-fetch carry-over.
 const SPILL_REPORT_MAX_AGE: Duration = Duration::from_secs(6);
 
-/// Pool-level aggregate across workers with complete fresh DP-rank reports.
 #[derive(Clone, Copy)]
 struct ReportedPoolSummary {
     avg_load: f64,
@@ -212,7 +76,6 @@ struct ReportedPoolSummary {
     all_reported: bool,
 }
 
-/// Pool-level load summary captured once per decision for the spill gate.
 #[derive(Clone, Copy)]
 struct SpillPoolContext<'a> {
     loads: Option<(&'a LoadSnapshot, Instant)>,
@@ -242,8 +105,6 @@ impl<'a> SpillPoolContext<'a> {
         self.reported.is_some_and(|r| r.all_reported)
     }
 
-    /// Fleet mean load exposed to selection policies (`RequestInputs`):
-    /// reported mean when every eligible worker reported freshly, else local.
     #[inline]
     fn summary_avg_load(self) -> f64 {
         self.reported
@@ -257,9 +118,6 @@ impl<'a> SpillPoolContext<'a> {
             .and_then(|(loads, now)| fresh_rank_load_for(loads, now, worker, false))
     }
 
-    /// Comparison mean for a candidate whose waiting requests were discounted
-    /// by deep-prefix protection, subtracting its own discount only when it
-    /// contributed to `reported.avg_load`.
     #[inline]
     fn adjusted_avg_reported_load(
         self,
@@ -283,7 +141,6 @@ impl<'a> SpillPoolContext<'a> {
     }
 }
 
-/// Incremental builder for [`SpillPoolContext`] shared by full and sampled passes.
 struct SpillAccumulator {
     local_sum: usize,
     reported_sum: usize,
@@ -336,7 +193,6 @@ impl SpillAccumulator {
     }
 }
 
-/// Per-worker fresh DP-rank aggregate used by the cache-aware spill gate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FreshRankLoad {
     running_reqs: u64,
@@ -358,10 +214,6 @@ impl FreshRankLoad {
             .map_or(0, |baseline| local.saturating_sub(baseline))
     }
 
-    /// Effective request load for the count gate: `max(local, reported + growth)`.
-    /// When a complete fresh report's entire waiting-queue token work fits within
-    /// `held_tokens`, omit those short waiting requests so `over_queue_gate`
-    /// governs queue pressure without prematurely spilling deep cached prefixes.
     #[inline]
     fn effective_load(self, local: usize, held_tokens: f64) -> usize {
         let reported = if self.all_fresh
@@ -376,8 +228,6 @@ impl FreshRankLoad {
         local.max(reported.saturating_add(self.local_growth(local)))
     }
 
-    /// Estimated waiting backlog in tokens for the pool baseline: reported
-    /// queued tokens plus unaccounted local in-flight work at `DEFAULT_MEAN_PREFILL_TOKENS`.
     #[inline]
     fn backlog(self, local: usize) -> u64 {
         let unaccounted = local
@@ -388,9 +238,8 @@ impl FreshRankLoad {
     }
 }
 
-/// Resolve queued token-work for one worker's fresh rows: positive reported
-/// `waiting_uncached_tokens` wins, else `waiting_reqs * DEFAULT_MEAN_PREFILL_TOKENS`
-/// (matching `LeastLoadPolicy::queued_tokens`).
+/// Must match `LeastLoadPolicy::queued_tokens`: positive `waiting_uncached_tokens` wins, else
+/// `waiting_reqs * DEFAULT_MEAN_PREFILL_TOKENS`.
 #[inline]
 fn resolve_worker_queued_tokens(waiting_reqs: u64, waiting_tokens: u64) -> u64 {
     if waiting_tokens > 0 {
@@ -400,14 +249,12 @@ fn resolve_worker_queued_tokens(waiting_reqs: u64, waiting_tokens: u64) -> u64 {
     }
 }
 
-/// Aggregate request and waiting-queue counts over rows sampled within
-/// `max_age` of `now`; `None` when empty, all rows are stale, or
-/// `require_complete` is set and the report is a rollup or missing/stale ranks.
 fn fresh_rank_load(
     report: &WorkerLoadResponse,
     local_at_sample: Option<usize>,
     now: Instant,
     fallback: Instant,
+    rank_fresh_at: Option<&[Option<Instant>]>,
     max_age: Duration,
     require_complete: bool,
 ) -> Option<FreshRankLoad> {
@@ -420,14 +267,16 @@ fn fresh_rank_load(
     let mut running_reqs = 0u64;
     let mut waiting_reqs = 0u64;
     let mut waiting_tokens = 0u64;
-    // Multi-worker `/loads` rollups (`!is_dp`) resolve queued tokens per
-    // downstream worker so one token-reporting worker never masks another
-    // reqs-only worker; single-engine DP reports never allocate this map.
+    // Rollups resolve queued tokens per downstream worker so one token-reporting worker never masks
+    // a reqs-only one.
     let mut per_worker: Option<rustc_hash::FxHashMap<Option<&str>, (u64, u64)>> =
         (!is_dp).then(rustc_hash::FxHashMap::default);
 
-    for rank in &report.loads {
-        let at = rank.sampled_at.unwrap_or(fallback);
+    for (i, rank) in report.loads.iter().enumerate() {
+        let at = rank_fresh_at
+            .and_then(|fresh| fresh.get(i).copied().flatten())
+            .or(rank.sampled_at)
+            .unwrap_or(fallback);
         if now.saturating_duration_since(at) > max_age {
             if require_complete {
                 return None;
@@ -472,20 +321,19 @@ fn fresh_rank_load_for(
     worker: &Arc<dyn Worker>,
     require_complete: bool,
 ) -> Option<FreshRankLoad> {
-    let (report, sampled_at, local_at_sample) = loads.report_for_worker(worker)?;
+    let (report, sampled_at, local_at_sample, rank_fresh_at) =
+        loads.report_fresh_for_worker(worker)?;
     fresh_rank_load(
         report,
         local_at_sample,
         now,
         sampled_at,
+        rank_fresh_at,
         SPILL_REPORT_MAX_AGE,
         require_complete,
     )
 }
 
-/// Whether a worker's waiting queue exceeds the reporting pool's least-backlogged
-/// worker by more than both `held_tokens` (0 for decode, misses and spill targets)
-/// and one mean prefill (`DEFAULT_MEAN_PREFILL_TOKENS`).
 #[inline]
 fn over_queue_gate(queued_tokens: u64, min_backlog: u64, held_tokens: f64) -> bool {
     queued_tokens > min_backlog
@@ -493,10 +341,6 @@ fn over_queue_gate(queued_tokens: u64, min_backlog: u64, held_tokens: f64) -> bo
             > held_tokens.max(f64::from(DEFAULT_MEAN_PREFILL_TOKENS))
 }
 
-/// What a decision's prefix lengths count: the token tree and the event
-/// index count tokens, while the string tree sizes matches in UTF-8 bytes so
-/// multi-byte scripts (such as CJK) align with [`TEXT_BYTES_PER_TOKEN`]. The
-/// spill gate prices a held prefix in tokens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PrefixUnit {
     Tokens,
@@ -514,127 +358,50 @@ impl PrefixUnit {
     }
 }
 
-/// Cache-aware routing policy
-///
-/// Routes requests by cache affinity; a pick on a worker loaded well past
-/// the pool's mean spills to LeastLoad expected-wait routing (the
-/// per-candidate count gate), and backend KV pressure abandons affinity
-/// fleet-wide.
-/// Maintains separate trees per model for multi-model support.
-/// Supports mesh synchronization of tree operations across cluster nodes.
-/// When mesh is not enabled, the policy works independently without synchronization.
-///
-/// Supports requests routed by text and requests routed by token ids:
-/// - requests routed by text use StringTree (character-based prefix matching)
-/// - requests routed by token ids use TokenTree (token-based prefix matching, page-aligned)
 #[derive(Debug)]
 pub struct CacheAwarePolicy {
     config: CacheAwareConfig,
-    /// Expected-wait selector used after cache affinity has narrowed the
-    /// candidate set. It owns backend snapshots and since-poll dispatch credit,
-    /// one call chooses and credits the final worker (see `select_expected_wait`
-    /// for what its write guard covers).
     load_scorer: LeastLoadPolicy,
-    /// Selection policy run over the per-worker inputs gathered for each
-    /// request (`cost` module); the default, the one the catalog holds,
-    /// reproduces the affinity-group decision exactly.
     selection: WorkerSelectionPolicy,
-    /// Optimistic self-accounting of dispatches the engines have not yet
-    /// reported; `None` unless `selection_accounting_ttl_ms > 0`.
     accounting: Option<OptimisticAccounting>,
-    /// The trees by model: string-based for requests routed by text,
-    /// token-based for requests routed by token ids. Shared with
-    /// the eviction task.
     trees: Arc<ModelTrees>,
     _eviction_task: Option<PeriodicTask>,
-    /// Event-driven KV cache monitor for overlap scoring (gRPC workers only).
     kv_monitor: RwLock<Option<Arc<KvEventMonitor>>>,
-    /// Whether [`Self::load_rx`] is wired, mirrored as one atomic so a dark
-    /// fleet skips the read lock on the hot path.
     has_load_rx: AtomicBool,
-    /// The worker monitor's load feed, read on the hot path for the spill
-    /// gate, the KV-usage imbalance trigger and the waiting-prefill decay;
-    /// the expected-wait scorer holds its own handle to the same feed. `None`
-    /// until wired by the registry (then the policy stays count-only).
     load_rx: RwLock<Option<LoadReceiver>>,
-    /// Misses seen by the warm-up slice; every `period`th goes to a warming
-    /// worker (see [`liveness::Warmup`]).
     warmup_misses: AtomicU64,
-    /// Hits seen since the last diversion to a thin worker, and whether a
-    /// shallow one was among them (see [`Self::warmup_divert`]).
     divert_hits: AtomicU64,
     divert_shallow_seen: AtomicBool,
-    /// The tables of the lists nobody named, at most [`POOL_TABLES_KEPT`]
-    /// (see [`PoolTable`]).
     pool_tables: ArcSwap<Vec<Arc<WorkersTable>>>,
-    /// The tables of the lists their callers named, ascending by
-    /// [`NamedTable::key`]: one a live list and index, built once a refresh
-    /// period, and again once an index id changed hands, whatever part of
-    /// the list each request may use.
     named_tables: ArcSwap<Vec<Arc<NamedTable>>>,
-    /// Holders dropped since a named table was last published because a
-    /// named list's candidate was not the list's worker at the position its
-    /// caller gave ([`PoolTable::candidate_at`]): said at the next publish,
-    /// which starts the count again.
     misplaced: AtomicU64,
-    /// Set while one decision rebuilds a pool table so the others keep
-    /// serving the one they have.
     pool_table_building: AtomicBool,
-    /// Whether the mesh adapter is attached, as one atomic for the request
-    /// path (it mirrors [`Self::mesh_tree_sync`]; both flip in
-    /// [`Self::set_mesh_tree_sync`]). While it is, every routed path is
-    /// inserted with its hash, so the tree resolves a peer's delta that
-    /// names the path, and published as a delta; detached, no hash is
-    /// computed and nothing is published. The trees own the lookup: a hash
-    /// is forgotten exactly when its node is evicted, so a delta for a path
-    /// this gateway no longer holds reads as unknown and the peer is asked.
     mesh_attached: AtomicBool,
-    /// Outbound bridge into the mesh `td:` broadcast namespace.
-    /// `Some` after [`Self::set_mesh_tree_sync`] (called by mesh wiring
-    /// at startup); `None` when mesh is disabled, in which case
-    /// `sync_local_insert` is a no-op.
     mesh_tree_sync: RwLock<Option<Arc<TreeSyncAdapter>>>,
-    /// Hash-mode placement index (`cache_index = hash`): model →
-    /// (boundary, head hash) → live holders, in the index crate's store
-    /// ([`ModelPlacements`]). Empty in tree mode. A holder is live while
-    /// its last touch is within `cache_ttl_secs`.
     placement_index: Arc<ModelPlacements>,
 }
 
-/// What the placement index reads of a partition: its two marker ids.
 impl From<CacheNamespace> for [u32; 2] {
     fn from(namespace: CacheNamespace) -> Self {
         namespace.token_marker()
     }
 }
 
-/// The hash of a token head for the placement index: the index crate's
-/// ([`kv_index::hash_token_head`]), which reads the namespace's token
-/// marker for a partitioned head.
 fn hash_token_head(namespace: Option<CacheNamespace>, head: &[u32]) -> u64 {
     kv_index::hash_token_head(namespace, head)
 }
 
-/// Total size across tenants (cached characters plus 1024 for each node)
-/// and the tenant count for one model's string tree. O(tenants): sums the
-/// tree's maintained counters.
 fn string_tree_totals(tree: &Tree) -> (usize, usize) {
     let counts = tree.get_tenant_char_count();
     (counts.values().sum(), counts.len())
 }
 
-/// Total cached tokens across tenants and the tenant count for one
-/// model's token tree. O(tenants): sums the tree's maintained counters.
 fn token_tree_totals(tree: &TokenTree) -> (usize, usize) {
     let counts = tree.get_tenant_token_counts();
     (counts.values().sum(), counts.len())
 }
 
-/// One eviction pass over every tree of `trees` at `max_tree_size`, with the
-/// per-model gauges and the log line of the tree sizes: what the eviction
-/// task runs on its interval.
 pub(super) fn evict_trees(trees: &ModelTrees, max_tree_size: usize) {
-    // Evict string trees (requests routed by text)
     let mut total_size: usize = 0;
     let mut string_hashed: usize = 0;
     trees.evict_string_trees(max_tree_size, |model_id, tree| {
@@ -649,7 +416,6 @@ pub(super) fn evict_trees(trees: &ModelTrees, max_tree_size: usize) {
             model_id, max_tree_size
         );
     });
-    // Evict token trees (requests routed by token ids)
     let mut total_tokens: usize = 0;
     let mut token_hashed: usize = 0;
     trees.evict_token_trees(max_tree_size, |model_id, tree| {
@@ -664,10 +430,7 @@ pub(super) fn evict_trees(trees: &ModelTrees, max_tree_size: usize) {
             model_id, max_tree_size
         );
     });
-    // Log tree sizes — model counts, aggregate sizes and the
-    // paths a mesh hash names, from the per-tenant counters.
-    // DO NOT call tree.snapshot() here — it clones all
-    // edge text (~170 MB) every cycle.
+    // DO NOT call tree.snapshot() here: it clones all edge text every cycle.
     tracing::info!(
         "Tree memory: string_trees={} models / {} chars with 1024 a node / {} hashed paths, \
          token_trees={} models / {} tokens / {} hashed paths",
@@ -691,12 +454,9 @@ impl CacheAwarePolicy {
         config.cache_boundaries.sort_unstable();
         config.cache_boundaries.dedup();
 
-        // Token trees sized to the backend's KV page (`block_size`): affinity
-        // below one backend page is unusable by the engine.
         let trees = Arc::new(ModelTrees::new(config.block_size));
         let placement_index = Arc::new(ModelPlacements::new());
 
-        // Start background eviction thread if configured
         let eviction_task = if config.cache_index == CacheIndexKind::Hash {
             (config.eviction_interval_secs > 0).then(|| {
                 let placement_clone = Arc::clone(&placement_index);
@@ -724,9 +484,6 @@ impl CacheAwarePolicy {
             .unwrap_or(cost::DEFAULT_POLICY);
         let selection = cost::build(selection_policy_name, config.selection_temperature)
             .unwrap_or_else(|err| {
-                // Configuration validation rejects this before a policy is built;
-                // a policy constructed outside that path still routes, with the
-                // default decision, rather than failing every request.
                 error!(%err, "Invalid selection policy; using {}", cost::DEFAULT_POLICY);
                 cost::default_policy(config.selection_temperature)
             });
@@ -757,10 +514,6 @@ impl CacheAwarePolicy {
         }
     }
 
-    /// Test-only: the mesh flag without an adapter, so tests of the hashed
-    /// inserts and of a delta's resolution need no mesh wiring; production
-    /// code goes through [`Self::set_mesh_tree_sync`], which flips both
-    /// fields together.
     #[cfg(test)]
     pub fn set_mesh_attached_for_test(&self, attached: bool) {
         self.mesh_attached.store(attached, Ordering::Relaxed);
@@ -770,18 +523,6 @@ impl CacheAwarePolicy {
         self.mesh_attached.load(Ordering::Relaxed)
     }
 
-    // ---- The four readings of a request's cache namespace ----
-    //
-    // A request in a cache namespace is keyed under the namespace's marker
-    // and an unpartitioned request under its plain key with any marker
-    // material stripped, so the two key spaces are disjoint by construction
-    // (see cache_namespace.rs). The approximate trees read the rule through
-    // `keyed_tokens` / `keyed_text`, hash mode through `placement_tokens`,
-    // the event-driven index through `event_content_hashes`.
-
-    /// The token tree's key for `tokens` and the length of the marker at its
-    /// head: the one rule ([`CacheNamespace::keyed_tokens`]) at this
-    /// policy's page.
     #[inline]
     fn keyed_tokens<'a>(
         &self,
@@ -790,40 +531,20 @@ impl CacheAwarePolicy {
     ) -> (Cow<'a, [u32]>, usize) {
         let page_size = self.config.block_size.max(1);
         if info.role == WorkerRole::Prefill {
-            if let Ok(Some(marked)) = PREFILL_IMAGE_PREFIX.try_with(|prefix| {
-                let mut marked = tokens.to_vec();
-                for (offset, marker) in prefix.iter() {
-                    marked
-                        .get_mut(*offset..*offset + marker.len())?
-                        .copy_from_slice(marker);
-                }
-                Some(marked)
+            if let Ok(Some((marked, marker_len))) = PREFILL_IMAGE_PREFIX.try_with(|prefix| {
+                keyed_prefill_tokens(info.cache_namespace, tokens, prefix, page_size)
             }) {
-                return match info.cache_namespace {
-                    Some(namespace) => (
-                        Cow::Owned(namespace.prefixed_tokens(&marked, page_size)),
-                        CacheNamespace::token_marker_len(page_size),
-                    ),
-                    None => (Cow::Owned(marked), 0),
-                };
+                return (Cow::Owned(marked), marker_len);
             }
         }
         CacheNamespace::keyed_tokens(info.cache_namespace, tokens, page_size)
     }
 
-    /// The string tree's key for `text` and the length of the marker at its
-    /// head: the one rule ([`CacheNamespace::keyed_text`]), which the
-    /// placement inputs name a request's entry in a lent string tree by.
     #[inline]
     pub(crate) fn keyed_text<'a>(info: &SelectWorkerInfo, text: &'a str) -> (Cow<'a, str>, usize) {
         CacheNamespace::keyed_text(info.cache_namespace, text)
     }
 
-    /// Hash mode's key material: a namespaced request's tokens as sent (its
-    /// head is hashed under the namespace, see `hash_token_head`); an
-    /// unpartitioned head stripped of marker material like the tree keys, so
-    /// the placement key spaces stay disjoint by construction too. `None`
-    /// for an untokenized request.
     #[inline]
     fn placement_tokens<'a>(info: &SelectWorkerInfo<'a>) -> Option<&'a [u32]> {
         match info.cache_namespace {
@@ -832,11 +553,8 @@ impl CacheAwarePolicy {
         }
     }
 
-    /// The event-driven index's block hashes for `tokens`. The engines fold
-    /// the LoRA name and cache salt into their block hashes and the monitor
-    /// recomputes stored blocks under the same seed, so a request in a
-    /// namespace is hashed under it and matches only its own blocks; a plain
-    /// request keeps the plain hash.
+    /// The engines fold the LoRA name and cache salt into their block hashes, so a namespaced
+    /// request is hashed under the same seed.
     #[inline]
     fn event_content_hashes(
         info: &SelectWorkerInfo,
@@ -851,42 +569,28 @@ impl CacheAwarePolicy {
         }
     }
 
-    /// Test-only view of the effective config so registry tests can
-    /// assert operator tunables propagated.
     #[cfg(test)]
     pub(crate) fn config_for_test(&self) -> &CacheAwareConfig {
         &self.config
     }
 
-    /// Test-only: whether a KV event monitor is attached, so registry
-    /// tests can assert injection at publication.
     #[cfg(test)]
     pub(crate) fn kv_event_monitor_is_set_for_test(&self) -> bool {
         self.kv_monitor.read().is_some()
     }
 
-    /// Test-only view onto the mesh flag so integration tests outside this
-    /// file can assert wiring flipped it. Not part of the public API.
     #[cfg(test)]
     pub fn mesh_attached_for_test(&self) -> bool {
         self.mesh_attached()
     }
 
-    /// Attach the mesh outbound bridge and raise the mesh flag in one
-    /// atomic step; pass `None` to detach and lower it. The pair moves
-    /// together because a hashed insert has no reader without the mesh (a
-    /// hash per request would be computed for nobody), and the
-    /// producer-side `sync_local_insert` calls only fire while it is on.
-    ///
-    /// Interior-mutability setter so it composes with policies stored
-    /// behind `Arc<dyn LoadBalancingPolicy>` after construction, matching
-    /// `set_kv_event_monitor` / `set_load_receiver`.
+    /// Attach the mesh outbound bridge and raise the mesh flag in one atomic step; pass `None` to
+    /// detach and lower it.
     pub fn set_mesh_tree_sync(&self, adapter: Option<Arc<TreeSyncAdapter>>) {
         let attached = adapter.is_some();
         let mut guard = self.mesh_tree_sync.write();
         *guard = adapter;
-        // Store under the guard so no observer can see the pair
-        // split (adapter attached ↔ flag on).
+        // Stored under the guard, so a reader holding the lock sees the flag match the adapter.
         self.mesh_attached.store(attached, Ordering::Relaxed);
     }
 
@@ -903,8 +607,7 @@ impl CacheAwarePolicy {
         }
     }
 
-    /// Set event-driven KV cache monitor (thread-safe, can be called after construction).
-    /// Uses interior mutability so this works on policies behind `Arc<dyn LoadBalancingPolicy>`.
+    /// Set the KV event monitor, or clear it with `None`; callable at any time after construction.
     pub fn set_kv_event_monitor(&self, monitor: Option<Arc<KvEventMonitor>>) {
         *self.kv_monitor.write() = monitor;
     }
@@ -914,9 +617,6 @@ impl CacheAwarePolicy {
         self.load_rx.read().is_some()
     }
 
-    /// Test-only: the worker URLs the string tree of `model_id` routes to,
-    /// sorted, so registry tests can assert the paths that fill and empty a
-    /// tree.
     #[cfg(test)]
     pub(crate) fn tree_tenants_for_test(&self, model_id: &str) -> Vec<String> {
         let mut tenants: Vec<String> = self
@@ -928,9 +628,6 @@ impl CacheAwarePolicy {
         tenants
     }
 
-    /// Current non-empty backend load snapshot, or `None` when no receiver is
-    /// wired or no worker has reported yet. Checks `has_load_rx` first so dark
-    /// fleets avoid taking the read lock on every request.
     fn active_load_snapshot(&self) -> Option<Arc<LoadSnapshot>> {
         if !self.has_load_rx.load(Ordering::Acquire) {
             return None;
@@ -943,49 +640,22 @@ impl CacheAwarePolicy {
         (!snapshot.is_empty()).then_some(snapshot)
     }
 
-    /// True when backend KV pressure demands abandoning cache affinity.
-    ///
-    /// Two triggers, OR'd together, both requiring a backend `token_usage`
-    /// snapshot and disabled at their `1.0` default (utilization and spread
-    /// are both `<= 1.0`, so `> 1.0` never fires):
-    ///
-    /// - **overload** (`overload_token_usage_threshold`): the hottest engine's
-    ///   KV utilization exceeds the ceiling — a critically-saturated engine,
-    ///   shed regardless of balance. Set high (e.g. 0.9) as a safety valve.
-    /// - **KV spread** (`balance_token_usage_threshold`): the hottest engine is
-    ///   materially more KV-saturated than the coldest, i.e. a cooler engine
-    ///   exists to spill toward. This is the true balance signal for long-context
-    ///   workloads, and — unlike request counts, which each gateway sees only
-    ///   locally — it is invariant to the number of gateway replicas.
-    ///
-    /// Request-count dispersion is deliberately NOT a trigger here: a global
-    /// spread check is either noise-triggered (small thresholds fire on
-    /// steady-state variance and disable affinity outright) or blind (large
-    /// thresholds admit a single deep queue sitting under them). Count
-    /// pressure is instead applied per request, to the selected candidate,
-    /// in [`Self::candidate_requires_spill`].
     fn is_kv_imbalanced(
         &self,
         workers: &[Arc<dyn Worker>],
         healthy_indices: &[usize],
         loads: Option<&LoadSnapshot>,
     ) -> bool {
-        // Both defaults are 1.0, above the maximum clamped utilization and
-        // spread. CacheAware now polls loads for LeastLoad even at defaults,
-        // so return before touching the snapshot or scanning the fleet.
         if !self.kv_pressure_gate_configured() {
             return false;
         }
 
-        // KV-based triggers — need a load snapshot; both default 1.0 = disabled.
         if let Some((min_usage, max_usage)) =
             Self::backend_token_usage_bounds(workers, healthy_indices, loads)
         {
-            // Overload: a single engine is critically saturated.
             if max_usage > f64::from(self.config.overload_token_usage_threshold) {
                 return true;
             }
-            // KV imbalance: a hot engine with a materially cooler home.
             if max_usage - min_usage > f64::from(self.config.balance_token_usage_threshold) {
                 return true;
             }
@@ -993,11 +663,6 @@ impl CacheAwarePolicy {
         false
     }
 
-    /// Min and max backend KV-cache utilization (0.0–1.0) across healthy workers
-    /// that have a `WorkerMonitor` snapshot entry, as `(min, max)`. `None` when
-    /// no receiver is wired or no healthy worker has a load entry: the KV
-    /// triggers are then inert, and the per-candidate spill gate is the only
-    /// balance.
     fn backend_token_usage_bounds(
         workers: &[Arc<dyn Worker>],
         healthy_indices: &[usize],
@@ -1017,17 +682,15 @@ impl CacheAwarePolicy {
         bounds
     }
 
-    /// Give every worker a root in the two trees of its model (the string
-    /// tree for text, the token tree for tokens), so the trees route to it
-    /// before it has served a request.
+    /// Give each worker a root in its model's string and token trees, so they route to it before
+    /// it has served a request; a no-op under the hash cache index.
     pub fn init_workers(&self, workers: &[Arc<dyn Worker>]) {
         for worker in workers {
             self.add_worker(worker.as_ref());
         }
     }
 
-    /// Give one worker its root in the two trees of its model. Hash mode
-    /// keeps no tree state.
+    /// Give one worker a root in its model's string and token trees; a no-op under the hash index.
     pub fn add_worker(&self, worker: &dyn Worker) {
         if self.config.cache_index == CacheIndexKind::Hash {
             return;
@@ -1036,29 +699,31 @@ impl CacheAwarePolicy {
         self.trees.add_tenant(tree_key, worker.url());
     }
 
-    /// Remove a worker from the trees
     pub fn remove_worker(&self, worker: &dyn Worker) {
         self.remove_worker_by_url(worker.url());
     }
 
-    /// Remove a worker by URL, purging its tenant from every model's string
-    /// and token tree. A removed worker's tenant count never grows again, so
-    /// size-based eviction alone would retain its subtree forever.
+    /// A removed worker's tenant count never grows again, so size-based eviction alone would retain
+    /// its subtree forever.
     pub fn remove_worker_by_url(&self, url: &str) {
         self.load_scorer.remove_worker(url);
+        self.clear_worker_cache(url);
+    }
+
+    pub(crate) fn clear_worker_cache(&self, url: &str) {
         let tenant: TenantId = Arc::from(url);
         self.trees.remove_tenant(&tenant);
         self.placement_index.remove_worker(url);
+        if let Some(accounting) = &self.accounting {
+            accounting.clear_predictions(url);
+        }
     }
 
-    /// `model_id`'s string tree, for tests that seed and read its tenants.
     #[cfg(test)]
     pub(crate) fn string_tree(&self, model_id: &str) -> Option<Arc<Tree>> {
         self.trees.string_tree(normalize_model_key(model_id))
     }
 
-    /// Remove several workers from one model. Tree cleanup remains precise per
-    /// tenant, while hash-placement state is scanned only once for the batch.
     pub(crate) fn remove_workers_from_model(&self, model_id: &str, worker_urls: &HashSet<String>) {
         let model_id = normalize_model_key(model_id);
         let tenants: Vec<TenantId> = worker_urls
@@ -1070,18 +735,14 @@ impl CacheAwarePolicy {
             .remove_workers_from_model(model_id, worker_urls);
     }
 
-    /// Test-only: one eviction pass over every tree at `max_size`, what the
-    /// eviction task does on its interval (without the gauges it publishes).
     #[cfg(test)]
     pub(crate) fn evict_cache(&self, max_size: usize) {
-        // Evict string trees (requests routed by text)
         self.trees.evict_string_trees(max_size, |model_id, _| {
             debug!(
                 "String tree eviction for model {}, max_size: {}",
                 model_id, max_size
             );
         });
-        // Evict token trees (requests routed by token ids)
         self.trees.evict_token_trees(max_size, |model_id, _| {
             debug!(
                 "Token tree eviction for model {}, max_size: {}",
@@ -1103,21 +764,11 @@ impl CacheAwarePolicy {
         let selected = self.select_expected_wait(workers, healthy_indices, info)?;
         let worker_url = workers[selected].url();
 
-        // Even in imbalanced mode, update the appropriate tree to maintain cache
-        // state, under the request's cache namespace so a partitioned request
-        // never seeds affinity for other partitions. Prefer the token tree for
-        // a request that carries token ids, fall back to the string tree for text.
         if let Some(tokens) = info.tokens {
             let (keyed, _marker_len) = self.keyed_tokens(info, tokens);
             let tokens: &[u32] = &keyed;
-            // Routed by token ids: update token tree
             let tree = self.trees.token_tree(model_id);
             if let Some(tree) = tree {
-                // With the mesh attached the path's hash rides on the insert, so
-                // a peer's delta that names this path resolves to its node here.
-                // The hash is of the page-aligned prefix, the path the tree
-                // stores: every sequence that ends at a node names it by the one
-                // hash a repair page's entry (an aligned path) names it by.
                 let aligned = tree.aligned_len(tokens.len());
                 if self.mesh_attached() && aligned > 0 {
                     tree.insert_tokens_with_hash(
@@ -1132,7 +783,6 @@ impl CacheAwarePolicy {
         } else if let Some(text) = info.request_text {
             let (keyed, _marker_len) = Self::keyed_text(info, text);
             let text: &str = &keyed;
-            // Routed by text: update string tree
             let tree = self.trees.string_tree(model_id);
 
             if let Some(tree) = tree {
@@ -1160,30 +810,17 @@ impl CacheAwarePolicy {
     }
 }
 
-/// Which of the two local trees a hash query targets.
+/// Which local tree, string or token, a hash query targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TreeKind {
     String,
     Token,
 }
 
-/// Handle the policy exposes so mesh-adjacent consumers can apply
-/// remote tenant inserts against the local tree without reaching
-/// into private fields. Defined here (not in the adapter) to keep
-/// the dependency direction `adapter → policy`.
+/// What the policy exposes to the mesh for applying remote tenant inserts to its local trees.
 pub trait TreeHandle: Send + Sync + std::fmt::Debug {
-    /// If the local tree holds the node that ends the path `node_hash`
-    /// names (a path this gateway inserted with its hash: a request it
-    /// routed while the mesh was attached, or a repaired entry), record
-    /// `worker_url` as a tenant of that whole path and return `true`.
-    /// Returns `false` when it does not — the path was evicted or never
-    /// seen — and the caller is expected to request repair so the path
-    /// can be reconstructed from a peer.
-    ///
-    /// This subsumes "is the hash known?" plus "apply the
-    /// insert": the adapter doesn't need separate read+write
-    /// trips, and the text never crosses the trait boundary (the
-    /// tree that owns the node owns the lookup and its eviction).
+    /// Returns `false` when the path was evicted or never seen; the caller is expected to request
+    /// repair from a peer.
     fn apply_known_remote_insert(
         &self,
         model_id: &str,
@@ -1192,27 +829,15 @@ pub trait TreeHandle: Send + Sync + std::fmt::Debug {
         worker_url: &str,
     ) -> bool;
 
-    /// Open a stream of `RepairEntry` for one `(model_id,
-    /// tree_kind)`, in the deterministic pre-order produced by
-    /// the underlying tree's `iter_entries`. Returns `None` if
-    /// no tree exists locally for that model. Paging is wire
-    /// shape and lives in the adapter, not on this trait — the
-    /// stream just yields entries one at a time.
+    /// Returns `None` if no tree exists locally for that model.
     fn open_repair_stream(
         &self,
         model_id: &str,
         tree_kind: TreeKind,
     ) -> Option<Box<dyn Iterator<Item = RepairEntry> + Send>>;
 
-    /// Apply every entry in `page` to the local `(model_id,
-    /// tree_kind)` tree, creating the tree if it doesn't yet
-    /// exist locally. Returns the number of entries successfully
-    /// applied (entries whose variant doesn't match `tree_kind`
-    /// are logged and skipped, not applied). Idempotent —
-    /// reapplying the same page is a no-op on the tree state
-    /// because the underlying radix tree's `insert_text` /
-    /// `insert_tokens` are themselves idempotent for the same
-    /// `(path, tenant)` pair.
+    /// Returns the number of entries applied (mismatched variants are skipped); idempotent for the
+    /// same page.
     fn apply_repair_page(&self, page: &TreeRepairPage) -> usize;
 }
 
@@ -1224,8 +849,7 @@ impl TreeHandle for CacheAwarePolicy {
         node_hash: u64,
         worker_url: &str,
     ) -> bool {
-        // Normalize empty → UNKNOWN_MODEL_ID so lookups match the
-        // key shape every insert site already uses.
+        // Normalize empty to UNKNOWN_MODEL_ID so lookups match the key every insert site uses.
         let model_id = normalize_model_key(model_id);
         match tree_kind {
             TreeKind::String => {
@@ -1266,9 +890,6 @@ impl TreeHandle for CacheAwarePolicy {
         let mut applied: usize = 0;
         match page.tree_kind {
             TreeKind::String => {
-                // Create the tree on first repair page if it
-                // doesn't exist yet locally — repair is the
-                // primary cold-start path for a fresh peer.
                 let tree = self.trees.string_tree_or_new(model_id);
                 for entry in &page.entries {
                     match entry {
@@ -1327,61 +948,28 @@ impl TreeHandle for CacheAwarePolicy {
     }
 }
 
-/// One positive-overlap candidate: slice index, undecayed overlap in blocks
-/// (the tree paths report matched units over the block size) and the possibly
-/// decayed score the affinity-group decision ranks on.
 struct OverlapCandidate {
     idx: usize,
     raw_score: f64,
     effective_score: f64,
-    /// The overlap the index scored and the cache group that bound it, when
-    /// the worker's group view shrank the score ([`KvIndex::cap_by_groups`]).
     group_cap: Option<(u32, u32)>,
 }
 
-/// One list of workers by their ids in one KV index, read in one pass over
-/// the list and kept for [`POOL_TABLE_REFRESH_MS`]. The rows are of the
-/// index they were read against, since an index numbers its workers in its
-/// own space. An overlap lookup's `index id -> blocks` result maps to
-/// candidates through them instead of a string lookup per healthy worker
-/// per request, and the warm-up slice reads the workers inside its window
-/// from them instead of scanning the pool on every thin miss. They are read
-/// again inside the period once the index hands a removed worker's id to
-/// another: a kept id may then be the new worker's.
 #[derive(Debug)]
 struct Rows {
-    /// Gateway clock at the build, for the refresh.
     built_ms: u64,
-    /// The index the ids below are of, as a weak handle: it keeps no index
-    /// alive, and it keeps the index's allocation, so the address is never
-    /// another index's while the rows live.
+    /// The weak handle keeps the index's allocation, so the address is never another index's while
+    /// the rows live.
     index: Weak<KvIndex>,
-    /// The index's count of ids handed out a second time, read ahead of the
-    /// ids below: they are the index's while it reads the same
-    /// ([`Self::numbered`]).
     reused: u64,
-    /// The index id of the worker at each row; `None` while it is not
-    /// interned.
     id_at: Vec<Option<u32>>,
-    /// Index id -> row.
     row_of: HashMap<u32, u32>,
-    /// The fleet's index level at the build: the upper median of the
-    /// workers' index sizes, what a thin worker is thin against.
     fleet_level: usize,
-    /// Rows of the warm-up slice's candidates at the build: the workers
-    /// thinner than the fleet (an index emptied by a resync, or never fed)
-    /// whatever their age, else the workers inside the warm-up window
-    /// (admitted within it, index still growing) unless every worker was (a
-    /// young fleet slices nothing).
     warming: Vec<u32>,
-    /// Rows of the thin workers alone, the targets of the hit diversion
-    /// (see [`CacheAwarePolicy::warmup_divert`]).
     thin: Vec<u32>,
 }
 
 impl Rows {
-    /// One pass over the list: the string lookup per worker happens here,
-    /// once per list and refresh, not per request.
     fn read(workers: &[Arc<dyn Worker>], indexer: &Arc<KvIndex>, now_ms: u64) -> Self {
         let warmup = liveness::warmup();
         // Ahead of the ids: one that changes hands under this pass leaves
@@ -1396,16 +984,11 @@ impl Rows {
             if let Some(id) = id {
                 row_of.insert(id, row as u32);
             }
-            // Index size, and its growth since the admission for the age rule
-            // (the baseline restarts when the count drops); thinness is read
-            // against the fleet's level below, whatever the growth.
             sized.push(id.map(|id| {
                 let indexed = indexer.worker_block_count(id);
                 (indexed, worker.warmup_growth(indexed))
             }));
         }
-        // The fleet's level: the upper median of the sizes, so one emptied
-        // worker does not drag it down.
         let mut sizes: Vec<usize> = sized
             .iter()
             .map(|sized| sized.map_or(0, |(indexed, _)| indexed))
@@ -1430,9 +1013,6 @@ impl Rows {
                 }
             }
         }
-        // A thin worker is a candidate whatever the fleet's age; workers
-        // warming only because they are young are candidates only when the
-        // fleet is not all young.
         let warming = if !thin.is_empty() {
             thin.clone()
         } else if young.len() < workers.len() {
@@ -1452,43 +1032,24 @@ impl Rows {
         }
     }
 
-    /// Whether the rows were read against `indexer`.
     fn of_index(&self, indexer: &Arc<KvIndex>) -> bool {
         std::ptr::eq(self.index.as_ptr(), Arc::as_ptr(indexer))
     }
 
-    /// Whether the rows are within their refresh period.
     fn fresh(&self, now_ms: u64) -> bool {
         now_ms.saturating_sub(self.built_ms) < POOL_TABLE_REFRESH_MS
     }
 
-    /// Whether the ids the rows read are still `indexer`'s: it handed none
-    /// out a second time since. The count does not say which id it handed
-    /// on: once it moved, any id of the rows may be another worker's, and
-    /// every list's rows over that index are read again. The holder lookup
-    /// tests it ([`CacheAwarePolicy::overlap_holders`]), and so does each
-    /// warm-up read of a row's block count
-    /// ([`CacheAwarePolicy::warmup_slice`],
-    /// [`CacheAwarePolicy::warmup_divert`]), behind the read: rows that
-    /// stand while another decision reads them again decide nothing by an
-    /// id that changed hands.
+    /// Once the index handed any id out a second time, any id of the rows may be another worker's.
     fn numbered(&self, indexer: &KvIndex) -> bool {
         indexer.numbers_reused() == self.reused
     }
 }
 
-/// The table of a list its caller named ([`NamedList`]): the rows of the
-/// whole list, whatever part of it a request may use, so the fleet's level
-/// and the warm-up's candidates do not move with the workers that were open
-/// at the build. A named list has one table for as long as it lives, found
-/// by the list's and the index's own addresses: the registry's slice of a
-/// model's pool, a PD role's pool whose open workers change with every
-/// request, a partner list.
 #[derive(Debug)]
 struct NamedTable {
-    /// The list, as a weak handle of the snapshot's own allocation: it
-    /// keeps no worker alive, and it keeps the allocation, so the address
-    /// is never another list's while the table lives.
+    /// The weak handle keeps the list's allocation, so the address is never another list's while
+    /// the table lives.
     list: Weak<[Arc<dyn Worker>]>,
     rows: Rows,
 }
@@ -1501,8 +1062,6 @@ impl NamedTable {
         }
     }
 
-    /// The table's place among the kept ones: the addresses of its list and
-    /// of its index, each its own while the table holds the weak handle.
     fn key(&self) -> (usize, usize) {
         (
             self.list.as_ptr().cast::<()>() as usize,
@@ -1510,21 +1069,15 @@ impl NamedTable {
         )
     }
 
-    /// Whether the list and the index both live: nothing asks for a dead
-    /// table again, so it leaves at the next publish.
     fn live(&self) -> bool {
         self.list.strong_count() > 0 && self.rows.index.strong_count() > 0
     }
 }
 
-/// The table of a list nobody named, by the worker at each position at the
-/// build: it answers for a slice that holds the same worker at every
-/// position, wherever the slice lives.
 #[derive(Debug)]
 struct WorkersTable {
-    /// The worker at each position, as weak handles: they keep no worker
-    /// alive, and they keep each worker's allocation, so an address the
-    /// table holds is never another worker's while the table lives.
+    /// The weak handles keep each worker's allocation, so an address the table holds is never
+    /// another worker's while the table lives.
     worker_at: Vec<Weak<dyn Worker>>,
     rows: Rows,
 }
@@ -1537,19 +1090,14 @@ impl WorkersTable {
         }
     }
 
-    /// Whether `worker` is the worker the table was built from at
-    /// `position`.
     fn holds(&self, position: usize, worker: &Arc<dyn Worker>) -> bool {
         self.worker_at
             .get(position)
             .is_some_and(|kept| std::ptr::addr_eq(kept.as_ptr(), Arc::as_ptr(worker)))
     }
 
-    /// Whether the table was built from `workers` against `indexer`: the
-    /// same index, and the same worker at every position, in one pass that
-    /// stops at the first difference. The slice's address says nothing: a
-    /// `Vec` built per request repeats one with another list in it, and
-    /// never repeats across threads.
+    /// The slice's address says nothing: a `Vec` built per request repeats one with another list in
+    /// it.
     fn describes(&self, workers: &[Arc<dyn Worker>], indexer: &Arc<KvIndex>) -> bool {
         self.rows.of_index(indexer)
             && self.worker_at.len() == workers.len()
@@ -1560,20 +1108,12 @@ impl WorkersTable {
     }
 }
 
-/// The table one decision reads its candidates through. A named list's
-/// table comes with the caller's name for the list, so a use of a row needs
-/// nothing else to place it: a named table without a name, or a name over a
-/// table by its workers, cannot be written.
 enum PoolTable<'a> {
-    /// The table of the whole list, the caller's word on which part of it
-    /// the candidates are, and the policy's count of the holders that word
-    /// misplaced ([`CacheAwarePolicy::misplaced`]).
     Named {
         table: Arc<NamedTable>,
         named: NamedList<'a>,
         misplaced: &'a AtomicU64,
     },
-    /// The table of exactly the candidates.
     Workers(Arc<WorkersTable>),
 }
 
@@ -1585,21 +1125,11 @@ impl PoolTable<'_> {
         }
     }
 
-    /// The candidate holding index worker `id`, when the request may use
-    /// it ([`Self::candidate_at`]).
     fn candidate(&self, id: u32, workers: &[Arc<dyn Worker>]) -> Option<usize> {
         let row = *self.rows().row_of.get(&id)? as usize;
         self.candidate_at(row, workers)
     }
 
-    /// The candidate that is the table's worker at `row`. The rows of a
-    /// table by its workers are its slice's positions, each checked against
-    /// the worker it was built from. A named table's row is a position of
-    /// the whole list: its place among the candidates comes from the
-    /// caller's positions, and the candidate there must be the list's own
-    /// worker at the row, one pointer compare. A caller whose positions do
-    /// not match its workers loses the holder, counted on the policy, and
-    /// is never handed another worker in its place.
     fn candidate_at(&self, row: usize, workers: &[Arc<dyn Worker>]) -> Option<usize> {
         match self {
             Self::Workers(table) => {
@@ -1625,54 +1155,28 @@ impl PoolTable<'_> {
     }
 }
 
-/// What the sampled decision made of a request.
 enum Sampled {
-    /// The event-driven decision over the holders and a sample of the pool:
-    /// the selection, or `None` when it declined every candidate.
     Decided(Option<usize>),
-    /// Not a request for the sampled decision: the pool is small, the request
-    /// carries no tokens or has no event index, the configuration wants the
-    /// KV-pressure gate (a reading of the whole fleet), or the sample held no
-    /// eligible worker. The scan decides.
     Scan,
 }
 
-/// Which holders a decision gathers from the overlap scores. A shared chat
-/// template puts a shallow overlap on most of a fleet, so the scores name
-/// nearly every worker; the decision must not pay per named worker.
 #[derive(Clone, Copy)]
 enum Gather {
-    /// The eligible holders of the deepest overlap only: what the exact
-    /// maximum-group decision reads (the default policy at temperature zero,
-    /// no decay in effect, no accounting). A tie wider than `cap` (a fleet
-    /// sharing a chat template's head, a prompt reaching no further) is a
-    /// uniform draw of `cap` of them: the expected-wait selector breaks the
-    /// tie among those, as a miss is placed among a sample of the pool.
     TopGroup { cap: Option<usize> },
-    /// Every eligible holder in slice order, the `cap` deepest when set.
     All { cap: Option<usize> },
 }
 
-/// Pressure-tuning inputs for [`CacheAwarePolicy::overlap_candidates_for_hashes`]: the two
-/// config knobs plus the immutable load snapshot captured from the load
-/// receiver at selection time, from which each worker's waiting-prefill
-/// backlog (queued uncached tokens, clamped non-negative) is derived at
-/// lookup. `waiting_prefill_tokens` is `None` when decay is off or no load
-/// receiver is wired; workers absent from the snapshot are never decayed.
 struct OverlapTuning<'a> {
     overlap_decay: f32,
-    /// Zero means the exact maximum-overlap group; the policy carries the
-    /// temperature for its draw, the host reads it to know which holders to
-    /// gather (see [`CacheAwarePolicy::exact_maximum_decision`]).
     selection_temperature: f32,
     waiting_prefill_tokens: Option<&'a LoadSnapshot>,
 }
 
 impl LoadBalancingPolicy for CacheAwarePolicy {
     fn select_worker(&self, workers: &[Arc<dyn Worker>], info: &SelectWorkerInfo) -> Option<usize> {
-        // The event-driven decision over a large pool reads the holders of
-        // the request's blocks and a bounded sample of the rest; every other
-        // path, and a pool the sample would cover anyway, reads the pool.
+        if super::is_pre_admitted() {
+            return self.select_worker_pre_admitted(workers, info);
+        }
         if let Sampled::Decided(selected) = self.select_worker_sampled(workers, info) {
             return selected;
         }
@@ -1698,10 +1202,6 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
         "cache_aware"
     }
 
-    /// The count-pressure gate moves a request off a holder loaded well past
-    /// the pool's mean (`candidate_requires_spill`; with a prefix price set,
-    /// the deeper the prefix it holds, the further past), so the holder of a
-    /// request's prefix keeps it until then.
     fn balances_load_against_affinity(&self) -> bool {
         true
     }
@@ -1710,16 +1210,13 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
         true // Cache-aware policy needs request text for cache affinity
     }
 
-    /// With token ids the selection never reads the text (`select_worker`
-    /// takes the ids first and the text only without them), so a tokenized
-    /// request keeps no copy of its prompt for a retry's re-selection.
+    /// With token ids the selection never reads the text (`select_worker` takes the ids first), so
+    /// a tokenized request keeps no copy of its prompt for a retry's re-selection.
     fn needs_request_text_with_tokens(&self) -> bool {
         false
     }
 
     fn set_load_receiver(&self, rx: Option<LoadReceiver>) {
-        // The scorer reads the feed for the expected wait; this policy reads
-        // it for the spill gate, KV pressure and the waiting-prefill decay.
         let has_rx = rx.is_some();
         self.load_scorer.set_load_receiver(rx.clone());
         let mut guard = self.load_rx.write();
@@ -1727,23 +1224,17 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
         self.has_load_rx.store(has_rx, Ordering::Release);
     }
 
-    /// Expected-wait selection needs backend snapshots for every CacheAware
-    /// configuration; KV pressure and overlap decay consume them as well.
     fn needs_backend_loads(&self) -> bool {
         true
     }
 
-    /// The event-driven path reads the model's KV-event index; without it
-    /// the selection falls back to the approximate token tree.
     fn needs_kv_events(&self) -> bool {
         true
     }
 
     fn remove_worker(&self, url: &str) {
-        // The CacheAware-specific removal path already prunes trees and hash
-        // placements before the registry invokes this generic load-aware
-        // hook. Keep this hook scoped to LeastLoad state so worker churn does
-        // not repeat the full all-model cache scan.
+        // The CacheAware removal path already prunes trees and hash placements; keep this hook off
+        // the trees and placements so churn does not repeat the all-model cache scan.
         self.load_scorer.remove_worker(url);
         if let Some(accounting) = &self.accounting {
             accounting.forget_worker(url);
@@ -1775,8 +1266,32 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
     }
 }
 
-/// Sparse key substitutions for gateway-processed images, in prompt order.
 pub(crate) type PrefillImagePrefix = Arc<[(usize, [u32; 4])]>;
+
+pub(crate) fn keyed_prefill_tokens(
+    namespace: Option<CacheNamespace>,
+    tokens: &[u32],
+    prefix: &PrefillImagePrefix,
+    page_size: usize,
+) -> Option<(Vec<u32>, usize)> {
+    if prefix.is_empty() {
+        return None;
+    }
+    for (offset, marker) in prefix.iter() {
+        tokens.get(*offset..offset.checked_add(marker.len())?)?;
+    }
+    let (mut keyed, marker_len) = match namespace {
+        Some(namespace) => (
+            namespace.prefixed_tokens(tokens, page_size),
+            CacheNamespace::token_marker_len(page_size),
+        ),
+        None => (tokens.to_vec(), 0),
+    };
+    for (offset, marker) in prefix.iter() {
+        keyed[marker_len + *offset..marker_len + *offset + marker.len()].copy_from_slice(marker);
+    }
+    Some((keyed, marker_len))
+}
 
 tokio::task_local! {
     static PREFILL_IMAGE_PREFIX: PrefillImagePrefix;
@@ -1792,34 +1307,18 @@ pub(crate) fn with_prefill_image_prefix<T>(
     }
 }
 
-/// The event-driven index resolved once per request for the selection.
 struct EventIndex<'a> {
     indexer: Arc<KvIndex>,
     block_size: usize,
     model_id: &'a str,
 }
 
-// Private helper methods for select_worker
 impl CacheAwarePolicy {
-    /// The decision over the whole pool: one eligibility read per worker,
-    /// then the hash, tree or event-driven path. The sampled decision covers
-    /// the event-driven path over a large pool; this is everything else.
     fn select_worker_scanned(
         &self,
         workers: &[Arc<dyn Worker>],
         info: &SelectWorkerInfo,
     ) -> Option<usize> {
-        let request_text = info.request_text;
-        let request_tokens = info.tokens;
-
-        // Single O(workers) gather: read each worker once via routing_state()
-        // (status + load + processed + overload veto under one ArcSwap guard),
-        // replacing the former separate passes whose per-worker guard traffic
-        // dominated routing CPU at scale. Collects eligible indices, the
-        // effective load sum and the minimum waiting backlog (for the
-        // per-request spill gate). Final selection and credit are delegated to
-        // one LeastLoad call after affinity is resolved
-        // (`select_expected_wait` says what its write guard covers).
         let loads = self.active_load_snapshot();
         let load_ctx = loads.as_deref().map(|s| (s, Instant::now()));
         let mut healthy_indices: Vec<usize> = Vec::with_capacity(workers.len());
@@ -1834,8 +1333,6 @@ impl CacheAwarePolicy {
                     "eligible": false,
                 }));
             }
-            // The overload veto costs nothing here: `state` is the word this
-            // pass already loaded for health, circuit breaker and load.
             if eligible {
                 healthy_indices.push(idx);
                 spill_acc.observe(worker, state.load, load_ctx);
@@ -1846,38 +1343,58 @@ impl CacheAwarePolicy {
             return None;
         }
         let spill = spill_acc.finish(healthy_indices.len(), load_ctx, Some(&healthy_indices));
+        self.select_worker_admitted(workers, info, loads.as_deref(), &healthy_indices, spill)
+    }
 
-        // Determine the model for this set of workers (router pre-filters by model)
-        // All workers should be from the same model
+    #[cold]
+    fn select_worker_pre_admitted(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo,
+    ) -> Option<usize> {
+        if workers.is_empty() {
+            return None;
+        }
+        let loads = self.active_load_snapshot();
+        let load_ctx = loads.as_deref().map(|s| (s, Instant::now()));
+        let mut healthy_indices = Vec::with_capacity(workers.len());
+        let mut spill_acc = SpillAccumulator::new();
+        for (idx, worker) in workers.iter().enumerate() {
+            healthy_indices.push(idx);
+            spill_acc.observe(worker, worker.load(), load_ctx);
+        }
+        let spill = spill_acc.finish(healthy_indices.len(), load_ctx, Some(&healthy_indices));
+        self.select_worker_admitted(workers, info, loads.as_deref(), &healthy_indices, spill)
+    }
+
+    #[inline(always)]
+    fn select_worker_admitted(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo,
+        loads: Option<&LoadSnapshot>,
+        healthy_indices: &[usize],
+        spill: SpillPoolContext<'_>,
+    ) -> Option<usize> {
+        let request_text = info.request_text;
+        let request_tokens = info.tokens;
+
         let model_id = normalize_model_key(workers[healthy_indices[0]].model_id());
 
-        // Hash mode: TTL'd exact-match placement index; the radix trees are
-        // neither consulted nor populated.
         if self.config.cache_index == CacheIndexKind::Hash {
-            return self.select_worker_hash(workers, info, &healthy_indices, spill, model_id);
+            return self.select_worker_hash(workers, info, healthy_indices, spill, model_id);
         }
 
-        // Abandon cache affinity fleet-wide only under backend KV pressure;
-        // request-count and waiting-queue pressure are applied per request to
-        // the selected candidate inside each affinity path.
-        if self.is_kv_imbalanced(workers, &healthy_indices, loads.as_deref()) {
-            return self.select_worker_fallback(workers, info, &healthy_indices, model_id);
+        if self.is_kv_imbalanced(workers, healthy_indices, loads) {
+            return self.select_worker_fallback(workers, info, healthy_indices, model_id);
         }
 
-        // Cache-aware routing when balanced — three types (mutually exclusive):
-        //   1. Event-driven: KV index overlap scoring (token ids, with KV events)
-        //   2. Approximate token tree: TokenTree prefix matching (token ids, no events)
-        //   3. Approximate string tree: Tree prefix matching (text)
         if let Some(tokens) = request_tokens {
-            // Event-driven mode re-hashes engine-reported blocks from their
-            // token ids on both sides, so it keys a namespace through the
-            // hash seed rather than a marker (see cache_namespace.rs); the
-            // approximate and hash modes below key under the marker.
             if let Some(index) = self.event_index_for(model_id) {
                 self.select_worker_event_driven(
                     workers,
                     tokens,
-                    &healthy_indices,
+                    healthy_indices,
                     spill,
                     &index,
                     info,
@@ -1886,7 +1403,7 @@ impl CacheAwarePolicy {
                 self.select_worker_with_tokens(
                     workers,
                     tokens,
-                    &healthy_indices,
+                    healthy_indices,
                     spill,
                     model_id,
                     info,
@@ -1894,22 +1411,10 @@ impl CacheAwarePolicy {
             }
         } else {
             let text = request_text.unwrap_or("");
-            self.select_worker_with_text(workers, text, &healthy_indices, spill, model_id, info)
+            self.select_worker_with_text(workers, text, healthy_indices, spill, model_id, info)
         }
     }
 
-    /// The event-driven decision for a pool larger than twice
-    /// [`FLEET_SAMPLE`]: eligibility is read for a uniform sample of the pool
-    /// (the miss path's choices, the spill targets, the count-pressure gate's
-    /// fleet mean) and for the holders the index names, never for the whole
-    /// pool. A sample without one eligible worker defers to the scan, which
-    /// finds any that remain.
-    ///
-    /// A pool is one model's workers (the router pre-filters by model), and
-    /// the scan names the model from its first healthy one. The first worker
-    /// names it here, before a worker is drawn: a model without an event
-    /// index is the scan's to decide, and no sample is drawn and read for a
-    /// decision that has no use for it.
     fn select_worker_sampled(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -1934,8 +1439,6 @@ impl CacheAwarePolicy {
         let mut sampled = 0usize;
         let mut spill_acc = SpillAccumulator::new();
         let mut rng = rand::rng();
-        // Draws with replacement, repeats dropped: above twice the sample
-        // size a repeat costs a slot and nothing else.
         for _ in 0..2 * FLEET_SAMPLE {
             if sampled == FLEET_SAMPLE {
                 break;
@@ -1957,8 +1460,6 @@ impl CacheAwarePolicy {
         let sample = &mut sample[..sampled];
         sample.sort_unstable();
         let spill = spill_acc.finish(sampled, load_ctx, Some(sample));
-        // The sample's first worker names the index the decision reads; on a
-        // pool of one model that is the pool's own.
         let model_id = normalize_model_key(workers[sample[0]].model_id());
         let index = if model_id == pool_model {
             pool_index
@@ -1973,10 +1474,6 @@ impl CacheAwarePolicy {
         )
     }
 
-    /// Whether the decision is the exact maximum-overlap group: the default
-    /// selection policy at temperature zero, no decay in effect and no
-    /// accounting. Then only the deepest holders are gathered; every other
-    /// configuration reads each holder.
     fn exact_maximum_decision(&self, tuning: &OverlapTuning<'_>) -> bool {
         self.selection.name() == cost::DEFAULT_POLICY
             && tuning.selection_temperature <= 0.0
@@ -1984,21 +1481,11 @@ impl CacheAwarePolicy {
             && (tuning.overlap_decay <= 0.0 || tuning.waiting_prefill_tokens.is_none())
     }
 
-    /// Whether the KV-pressure gate is configured: it reads the whole
-    /// fleet's token usage, so the decision reads the pool.
     fn kv_pressure_gate_configured(&self) -> bool {
         self.config.balance_token_usage_threshold < 1.0
             || self.config.overload_token_usage_threshold < 1.0
     }
 
-    /// The table of a named list under `indexer`: found among the kept ones
-    /// by the two addresses, built from the whole list, and refreshed like
-    /// any other. A publish drops the tables whose list or index died, so
-    /// the kept ones are the live lists', however many they are, and says
-    /// what the callers' positions lost since the last one. The decisions
-    /// that meet a list before its first table is published each build one,
-    /// and the last publish stays: the single flight is the rebuild's
-    /// alone.
     fn named_table(
         &self,
         list: &Arc<[Arc<dyn Worker>]>,
@@ -2035,7 +1522,6 @@ impl CacheAwarePolicy {
         });
         let misplaced = self.misplaced.swap(0, Ordering::Relaxed);
         if misplaced > 0 {
-            // The count is the policy's; the list is the one published now.
             let first = list.first();
             warn!(
                 misplaced,
@@ -2050,11 +1536,6 @@ impl CacheAwarePolicy {
         table
     }
 
-    /// The table of a list nobody named under `indexer`: the one kept when
-    /// it is fresh and its ids are still the index's ([`Rows::numbered`]),
-    /// a stale one while another decision rebuilds it, else
-    /// built here and published, the oldest leaving past
-    /// [`POOL_TABLES_KEPT`].
     fn workers_table(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -2102,13 +1583,7 @@ impl CacheAwarePolicy {
         table
     }
 
-    /// The pool table for `workers` under `indexer`. A list its caller
-    /// names has the table of the whole list ([`Self::named_table`]), read
-    /// through that name; any other is found by the workers it holds
-    /// ([`Self::workers_table`]). Either way only the rebuild of a stale
-    /// table takes the building flag, and only it gives the flag back: a
-    /// table built for a list that had none leaves a rebuild running beside
-    /// it its flag.
+    /// Only the rebuild of a stale table takes the building flag, and only it gives the flag back.
     fn pool_table<'a>(
         &'a self,
         workers: &[Arc<dyn Worker>],
@@ -2126,9 +1601,6 @@ impl CacheAwarePolicy {
         }
     }
 
-    /// The union of two ascending position lists, ascending: the eligible
-    /// workers a decision read and the holders, which a sampled decision's
-    /// list need not contain.
     fn merge_rows(eligible: &[usize], candidates: &[OverlapCandidate]) -> Vec<usize> {
         let mut rows = Vec::with_capacity(eligible.len() + candidates.len());
         let (mut i, mut j) = (0, 0);
@@ -2158,12 +1630,8 @@ impl CacheAwarePolicy {
         rows
     }
 
-    /// The event-driven index for this model: its indexer and block size.
-    /// `None` when there is no monitor or indexer, or the indexer is empty
-    /// (startup, reconnect), so routing falls through to the approximate
-    /// token tree instead of taking the event-driven path with no data and
-    /// landing on a fallback. One monitor lock and one indexer lookup serve
-    /// both this check and the selection that follows.
+    /// `None` also when the indexer is empty (startup, reconnect), so routing falls through to the
+    /// approximate token tree.
     fn event_index_for<'a>(&self, model_id: &'a str) -> Option<EventIndex<'a>> {
         let guard = self.kv_monitor.read();
         let monitor = guard.as_ref()?;
@@ -2171,7 +1639,6 @@ impl CacheAwarePolicy {
         if indexer.is_empty() {
             return None;
         }
-        // Per-model block_size: learned from events > config default
         let block_size = monitor
             .block_size(model_id)
             .unwrap_or(self.config.block_size);
@@ -2182,8 +1649,6 @@ impl CacheAwarePolicy {
         })
     }
 
-    /// How many pool tables are kept: the named lists', then the unnamed
-    /// lists'. What a test of the routers reads of them.
     #[cfg(test)]
     pub(crate) fn kept_tables(&self) -> (usize, usize) {
         (
@@ -2192,14 +1657,11 @@ impl CacheAwarePolicy {
         )
     }
 
-    /// Check if an event-driven indexer exists with data for this model.
     #[cfg(test)]
     fn has_event_indexer(&self, model_id: &str) -> bool {
         self.event_index_for(model_id).is_some()
     }
 
-    /// The shared load snapshot for waiting-prefill decay, or `None` when
-    /// decay is off or no active snapshot was captured for this decision.
     fn waiting_prefill_snapshot<'a>(
         &self,
         spill: SpillPoolContext<'a>,
@@ -2211,8 +1673,6 @@ impl CacheAwarePolicy {
         }
     }
 
-    /// Request inputs for the tree paths: units are tokens (token tree) or
-    /// chars (string tree); the trees carry no prefix hashes.
     fn tree_request(&self, units: usize, avg_load: f64) -> RequestInputs<'static> {
         let block_size = self.config.block_size.max(1);
         RequestInputs {
@@ -2224,15 +1684,9 @@ impl CacheAwarePolicy {
         }
     }
 
-    /// Select one final worker with LeastLoad's expected-wait algorithm and
-    /// credit it, in one call. Up to `HELD_GUARD_CANDIDATES` candidates (the
-    /// usual holder set) one write guard covers the scores and the credit;
-    /// above it (a spill set on most pools) the scores are read without the
-    /// tally's write guard and the credit lands under it, so every decision
-    /// in flight at once can pick the same worker before any of their
-    /// credits lands (see `select_min_expected_wait`). CacheAware must call
-    /// this exactly once per successful dispatch, after cache affinity and
-    /// spill logic have fixed the candidate set.
+    /// CacheAware must call this exactly once per successful dispatch, after affinity and spill
+    /// have fixed the candidates; above `HELD_GUARD_CANDIDATES` scores are read without the write
+    /// guard.
     fn select_expected_wait(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -2243,15 +1697,6 @@ impl CacheAwarePolicy {
             .select_min_expected_wait(workers, candidates, info, self.name())
     }
 
-    /// [`Self::select_expected_wait`] over holders of the request's prefix,
-    /// `held` giving the tokens each holds. With `balance_uncached_credit`
-    /// the winner is credited the prompt it still has to prefill, its token
-    /// count less the held tokens, never under the mean prefill nor over the
-    /// whole prompt (a miss's credit), instead of the whole prompt: a hit on
-    /// a long cached conversation is not booked as the full context's work,
-    /// so the next miss is not steered away from that worker as if it were.
-    /// Requests without token ids keep the mean-prefill credit, and decode
-    /// picks the whole prompt (a decode worker prefills nothing).
     fn select_expected_wait_on_holders(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -2283,46 +1728,11 @@ impl CacheAwarePolicy {
         )
     }
 
-    /// The count-pressure gate's comparison alone, with no trace record: a
-    /// worker holding more than `balance_rel_threshold` times the mean load
-    /// AND the absolute margin ([`Self::absolute_margin`]) above it is over
-    /// the gate. `held_tokens` is the request's prefix the worker already
-    /// holds (0 for a worker that is not a holder). The affinity path
-    /// records its decision through [`Self::candidate_requires_spill`]; the
-    /// warm-up slice checks its candidates here, so a thin-overlap miss
-    /// writes no gate entries for workers it did not pick.
     fn over_count_pressure_gate(&self, load: f64, avg_load: f64, held_tokens: f64) -> bool {
         load > avg_load * f64::from(self.config.balance_rel_threshold)
             && load > avg_load + self.absolute_margin(avg_load, held_tokens)
     }
 
-    /// The gate's absolute margin at `avg_load` for a worker holding
-    /// `held_tokens` of the request's prefix: `balance_abs_threshold`
-    /// requests above the mean, capped at the larger of the in-flight
-    /// count's natural swing at this mean (two standard deviations of a
-    /// Poisson count, `2 * sqrt(avg_load)`, rounded up to whole requests)
-    /// and the held prefix's price ([`Self::held_prefix_margin`]), and never
-    /// under [`MIN_ABSOLUTE_MARGIN`] unless the configured value is lower
-    /// still (0 leaves the relative margin to decide alone). A fixed
-    /// absolute margin sized for a large pool cannot clear in a pool whose
-    /// per-worker in-flight count stays below it (two workers at 32 in
-    /// flight: the busier one would need 80 at a margin of 64), so cache
-    /// affinity there was never balanced at all, whatever the skew. Sized to
-    /// the swing, the margin still tells steady-state variance from pressure
-    /// at every mean: a worker two standard deviations above the fleet is
-    /// not noise (a mean of 16: eight requests; a mean of 4: four), the
-    /// configured value caps it, and the floor keeps a handful of requests
-    /// on an otherwise idle fleet from counting as pressure. A spill gives
-    /// the held prefix up, and the spill target prefills it again (a long
-    /// conversation's follow-up holds nearly all of its context): with a
-    /// price set, the holder keeps the request until its excess load is
-    /// worth that recompute, so a deep prefix stays put up to the configured
-    /// margin and a shallow one balances as the swing allows. The price
-    /// counts the holder's whole match, even when the spill target holds
-    /// part of it. The margin is not tied
-    /// to the relative one, so a tight relative threshold (1.1) does not
-    /// turn one idle worker in a loaded fleet into a spill of every busy
-    /// holder.
     fn absolute_margin(&self, avg_load: f64, held_tokens: f64) -> f64 {
         let configured = self.config.balance_abs_threshold as f64;
         let swing = (2.0 * avg_load.sqrt()).ceil();
@@ -2333,9 +1743,6 @@ impl CacheAwarePolicy {
         )
     }
 
-    /// A held prefix in requests' worth of prefill: `held_tokens` over
-    /// `balance_prefix_margin_tokens`, rounded up. 0 when the price is 0 (the
-    /// default), which leaves the margin to the swing alone.
     fn held_prefix_margin(&self, held_tokens: f64) -> f64 {
         let price = self.config.balance_prefix_margin_tokens;
         if price == 0 || held_tokens <= 0.0 {
@@ -2344,10 +1751,6 @@ impl CacheAwarePolicy {
         (held_tokens / f64::from(price)).ceil()
     }
 
-    /// Count-pressure comparison using separated fresh-reporter and local-pool
-    /// baselines so an expired peer never drags the reported mean down, while
-    /// local load still spills across mixed or dark fleets without falsely
-    /// spilling balanced all-reporting multi-replica pools.
     #[inline]
     fn over_dual_count_gate(
         &self,
@@ -2370,9 +1773,6 @@ impl CacheAwarePolicy {
         reported_over || local_over
     }
 
-    /// Spill gate without tracing: trips when the worker clears the dual
-    /// count-pressure gate OR its fresh waiting queue exceeds `min_backlog` by
-    /// more than `max(held_tokens, DEFAULT_MEAN_PREFILL_TOKENS)`.
     fn over_spill_gate(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -2396,10 +1796,6 @@ impl CacheAwarePolicy {
         })
     }
 
-    /// Per-request spill predicate (dual count gate OR waiting-queue gate).
-    /// When tripped, the request spills to the expected-wait worker and affinity
-    /// paths insert for the spill target so hot prefixes replicate instead of
-    /// queueing behind one engine.
     fn candidate_requires_spill(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -2452,26 +1848,6 @@ impl CacheAwarePolicy {
         requires_spill
     }
 
-    /// The warm-up slice: one cache miss in `1 / share` goes to the
-    /// least-loaded warming worker, so a returned, new or emptied worker
-    /// builds a cache instead of idling behind the fleet's affinity (on the
-    /// real fleet a restarted worker went a minute without a request; in the
-    /// soaks a worker whose index a publisher-restart resync had emptied never
-    /// saw a request again, every prompt holding an overlap elsewhere). The
-    /// candidates are the pool table's, chosen at its build (refreshed every
-    /// second, sooner once an index id changed hands): workers thinner than
-    /// the fleet (see
-    /// [`liveness::Warmup::is_thin`]) whatever the fleet's age, else the
-    /// workers inside the warm-up window unless every worker is (a young
-    /// fleet slices nothing, a miss getting a load-balanced pick anyway); a
-    /// settled fleet pays nothing here. Each candidate is checked live before
-    /// the pick: still eligible, still warming, and under the count-pressure
-    /// gate an affinity pick obeys (`balance_rel_threshold` times the mean
-    /// in-flight and the absolute margin above it), so a thin worker that
-    /// cannot admit what it is sent (an in-transit backlog, a throttled
-    /// admission) is not fed one miss in `1 / share` while the rest of the
-    /// pool idles. The pick is credited through the expected-wait selector
-    /// like any other.
     fn warmup_slice(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -2497,13 +1873,12 @@ impl CacheAwarePolicy {
             };
             let worker = &workers[idx];
             let state = worker.routing_state();
-            if !info.admits(state) {
+            if !super::is_pre_admitted() && !info.admits(state) {
                 continue;
             }
             let indexed = table.rows().id_at[row].map(|id| indexer.worker_block_count(id));
-            // The count is this worker's while the index handed no id out
-            // again since the rows were read; behind that it may be another
-            // worker's, so nothing is sliced by it and no baseline booked.
+            // Once the index handed an id out again since the rows were read, the count may be
+            // another worker's, so nothing is sliced by it and no baseline booked.
             if !table.rows().numbered(indexer) {
                 return None;
             }
@@ -2521,9 +1896,9 @@ impl CacheAwarePolicy {
             }
             match pick {
                 Some((_, load)) if state.load > load => {}
+                // Equal loads draw uniformly, so an idle warming fleet does not send every slice to
+                // its first worker.
                 Some((_, load)) if state.load == load => {
-                    // Equal loads draw uniformly: an idle warming fleet must
-                    // not hand every slice to its lowest position.
                     tied += 1;
                     if rng.random_range(0..=tied) == 0 {
                         pick = Some((idx, state.load));
@@ -2546,32 +1921,6 @@ impl CacheAwarePolicy {
         self.select_expected_wait(workers, &[idx], info)
     }
 
-    /// The thin worker's share of hits. On a replay where every request has
-    /// a holder (the Mooncake trace: a system prompt or a chat template in
-    /// front of everything) the miss path never runs, so a worker whose
-    /// index a resync emptied gets nothing from the slice and idles for good
-    /// (the churn runs c1 and c2, the soaks s6 and s7: one worker lost per
-    /// publisher restart, for half an hour). One hit in
-    /// `Warmup::divert_every` therefore goes to the least-loaded thin worker
-    /// although another holds its prefix, the recompute accepted: shallow
-    /// overlaps first (at most [`DIVERT_SHALLOW_SHARE`] of the request), any
-    /// hit once a window of `divert_every` hits passed without a shallow
-    /// one, but a deep hit only away from a holder with more in flight than
-    /// the thin worker (the least loaded of the request's deepest holders in
-    /// `candidates`, where the request goes otherwise): recomputing a deep
-    /// overlap is worth it where the request would queue, not on an idle
-    /// fleet, where a single client's multi-turn continuations were
-    /// recomputed from scratch on every worker joining a scale-out, one
-    /// continuation in eight losing its whole context; never while the thin
-    /// worker has anything in flight unless its last diversion is older than
-    /// [`DIVERT_WINDOW_MS`] (the stamp lives on the worker, so it survives
-    /// the table's rebuilds), so a hot fleet is not disturbed; and only until
-    /// its index crosses the thinness ratio of the fleet's level. Equal loads
-    /// draw uniformly like the slice. A fleet with no thin worker returns
-    /// before any clock read or counter: this costs the steady state nothing.
-    /// Protection and the liveness vetoes apply through the routing state as
-    /// everywhere; the pick is credited through the expected-wait selector
-    /// like the slice's.
     fn warmup_divert(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -2602,9 +1951,6 @@ impl CacheAwarePolicy {
         if !due {
             return None;
         }
-        // What a deep hit's thin worker is measured against: the least
-        // loaded of the request's deepest holders, read only once a deep hit
-        // is due. A thin worker among them recomputes nothing and is exempt.
         let deepest: Vec<usize> = if shallow {
             Vec::new()
         } else {
@@ -2630,12 +1976,10 @@ impl CacheAwarePolicy {
             };
             let worker = &workers[idx];
             let state = worker.routing_state();
-            if !info.admits(state) {
+            if !super::is_pre_admitted() && !info.admits(state) {
                 continue;
             }
             let indexed = table.rows().id_at[row].map_or(0, |id| indexer.worker_block_count(id));
-            // As in the slice: a count read by an id that changed hands
-            // since the rows were read diverts no hit.
             if !table.rows().numbered(indexer) {
                 return None;
             }
@@ -2671,15 +2015,6 @@ impl CacheAwarePolicy {
         self.select_expected_wait(workers, &[idx], info)
     }
 
-    /// Resolve an affinity score group to one final worker. Each affinity
-    /// candidate comes with the tokens of the request's prefix it holds,
-    /// which its pressure gate weighs, except on a decode pick: a decode
-    /// worker prefills nothing again, so it keeps the swing's margin. Safe
-    /// affinity candidates retain
-    /// priority; only when every tied holder trips the pressure gate do we
-    /// scan the healthy fleet for non-gated spill targets. The expected-wait
-    /// selector both chooses and credits the result under one lock, so no
-    /// provisional holder is ever accounted.
     fn select_final_from_affinity(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -2711,8 +2046,6 @@ impl CacheAwarePolicy {
             }
         }
         if !safe_affinity.is_empty() {
-            // Kept only by the held prefix: the swing-sized margin alone
-            // would have spilled every safe holder.
             if all_held_by_price {
                 Metrics::record_cache_aware_prefix_margin_held();
             }
@@ -2724,19 +2057,10 @@ impl CacheAwarePolicy {
             );
         }
 
-        // A miss has no affinity candidates and is not a spill, but it goes
-        // to the expected-wait worker among the eligible workers under the
-        // same spill gate, so a burst of misses is bounded by the
-        // margins a hit spills at. Expected wait alone keeps no count bound:
-        // its queue and rate signals are a poll old, and a burst routed on
-        // them piles onto one worker while another has free slots. A true
-        // spill excludes other workers that trip the same gate, preventing a
-        // fallback from reselecting a hot holder.
         if affinity_candidates.is_empty() {
             let candidates = self.ungated_candidates(workers, healthy_indices, spill);
             return self.select_expected_wait(workers, &candidates, info);
         }
-        // A spill target gives no prefix up: its gate is the swing's.
         let spill_candidates: Vec<usize> = healthy_indices
             .iter()
             .copied()
@@ -2750,13 +2074,8 @@ impl CacheAwarePolicy {
         self.select_expected_wait(workers, candidates, info)
     }
 
-    /// The eligible workers under the spill gate at the swing's margin (a
-    /// request with no holder gives no prefix up), compared without a trace
-    /// record like the warm-up slice's check, so a miss writes no gate entries
-    /// for workers it did not pick. The lightest worker never clears the
-    /// snapshot mean, but the pool mean and per-worker load re-read can
-    /// disagree under concurrent dispatch, so the guard keeps a selection from
-    /// returning no worker.
+    /// The pool mean and the per-worker re-read can disagree under concurrent dispatch, so the
+    /// fallback keeps a selection from returning no worker.
     fn ungated_candidates(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -2775,25 +2094,6 @@ impl CacheAwarePolicy {
         }
     }
 
-    /// Run the selection policy over this request's inputs and resolve its
-    /// pick with the host's gate, expected-wait selector and credit.
-    ///
-    /// `candidates` are the positive-overlap workers with their decayed
-    /// scores. Policies that also want cold workers or backend loads declare
-    /// it in their `Needs`; the default policy declares neither, so with no
-    /// accounting its hot path gathers exactly what the affinity-group
-    /// decision did and reaches the same `select_final_from_affinity` call.
-    ///
-    /// - `Pick::Group`: the affinity group, resolved as before (pressure
-    ///   gate, then expected wait, which credits the result).
-    /// - `Pick::None`: the miss path (expected wait over the eligible workers
-    ///   under the count-pressure gate).
-    /// - `Pick::Final`: that worker, credited the whole prompt through the
-    ///   expected-wait selector; the policy owns the load trade-off, so the
-    ///   count-pressure gate does not apply.
-    ///
-    /// `unit` is what the request's lengths count (tokens, or the string
-    /// tree's characters); the gate prices each holder's prefix in tokens.
     #[expect(clippy::too_many_arguments, reason = "hot-path plumbing, not state")]
     fn resolve_selection(
         &self,
@@ -2812,11 +2112,6 @@ impl CacheAwarePolicy {
             return self.select_final_from_affinity(workers, &[], healthy_indices, spill, info);
         }
 
-        // With `all_workers` the rows are the eligible workers the decision
-        // read merged with the holders, in slice order (a sampled decision
-        // reads eligibility for a bounded sample of the pool beside the
-        // holders, so the two lists differ); otherwise the candidates are
-        // the rows and no list is built.
         let all_rows: Vec<usize> = if wants_all {
             Self::merge_rows(healthy_indices, candidates)
         } else {
@@ -2832,9 +2127,6 @@ impl CacheAwarePolicy {
                 .iter()
                 .find(|(predicted_url, _)| &**predicted_url == url)
                 .map_or(0.0, |(_, blocks)| *blocks);
-            // A prediction deeper than the index's view stands in for both
-            // scores: the blocks are expected to be resident by the time the
-            // request lands, so no decay is applied to them.
             let (device_blocks, effective_score) = if predicted_blocks > raw {
                 (predicted_blocks, predicted_blocks)
             } else {
@@ -2848,8 +2140,6 @@ impl CacheAwarePolicy {
             }
         };
         let inputs: Vec<CandidateInputs<'_>> = if wants_all {
-            // Rows and candidates are both in slice order, so one merge pass
-            // pairs them.
             let mut next = candidates.iter().peekable();
             all_rows
                 .iter()
@@ -2879,8 +2169,6 @@ impl CacheAwarePolicy {
                 cache_trace::mark_truncated();
             }
             for candidate in inputs.iter().take(32) {
-                // The candidate's address stays whole for the policies that
-                // match on it; the row names the worker masked.
                 cache_trace::score(serde_json::json!({
                     "source": "policy_affinity", "worker": workers[candidate.idx].redacted_url(),
                     "device_blocks": candidate.device_blocks, "effective_score": candidate.effective_score,
@@ -2894,7 +2182,6 @@ impl CacheAwarePolicy {
                 self.select_final_from_affinity(workers, &[], healthy_indices, spill, info)
             }
             Pick::Group(rows) => {
-                // Each holder with the prefix it holds, in tokens.
                 let group: Vec<(usize, f64)> = rows
                     .iter()
                     .map(|&row| {
@@ -2927,15 +2214,6 @@ impl CacheAwarePolicy {
         Some(selected)
     }
 
-    /// Pick an effective-affinity score group while preserving temperature.
-    /// At temperature zero this is the exact maximum. With temperature, the
-    /// existing softmax samples one worker; expanding that draw back to every
-    /// equal-score worker preserves each score group's aggregate probability,
-    /// then LeastLoad breaks the tie inside the sampled group.
-    ///
-    /// Kept as the reference for the default selection policy, which must
-    /// reproduce it (see the pin tests); production goes through
-    /// `resolve_selection`.
     #[cfg(test)]
     fn affinity_score_group(
         candidates: &[OverlapCandidate],
@@ -2964,11 +2242,6 @@ impl CacheAwarePolicy {
             .collect()
     }
 
-    /// Pressure-select among the tenants holding the matched prefix.
-    ///
-    /// Every matched tenant serves the same prefix, so raw overlap cannot
-    /// discriminate; waiting-prefill decay can split affinity score bands,
-    /// then LeastLoad resolves only the selected equal-score group.
     #[expect(clippy::too_many_arguments, reason = "hot-path plumbing, not state")]
     fn select_matched_candidate(
         &self,
@@ -3036,11 +2309,6 @@ impl CacheAwarePolicy {
         )
     }
 
-    /// Event-driven routing: KV index overlap scoring (Type 1).
-    ///
-    /// Self-contained — when overlap is found, selects the worker with the best
-    /// cache match. When no overlap (cold start, novel tokens, short request),
-    /// falls back to expected wait. Does NOT fall back to approximate token tree.
     fn select_worker_event_driven(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -3066,10 +2334,6 @@ impl CacheAwarePolicy {
 
         let content_hashes = Self::event_content_hashes(info, tokens, block_size);
         let table = self.pool_table(workers, info.named.as_ref(), indexer, liveness::now_ms());
-        // Over a sampled pool the candidates read are bounded as the pool
-        // is: a tie among the deepest holders is drawn from, and an
-        // all-workers policy ranks the sample and the deepest holders; a
-        // shallow shared prefix is not a reason to read a thousand workers.
         let cap = (workers.len() > 2 * FLEET_SAMPLE).then_some(FLEET_SAMPLE);
         let gather = if self.exact_maximum_decision(&tuning) {
             Gather::TopGroup { cap }
@@ -3079,9 +2343,6 @@ impl CacheAwarePolicy {
                 cap: cap.filter(|_| wants_all),
             }
         };
-        // Only an uncapped `All` reads each holder's own depth: under any
-        // other gather a worker read at no overlap may still hold a shorter
-        // prefix than the deepest.
         let every_holder_read = matches!(gather, Gather::All { cap: None });
         let candidates = Self::overlap_candidates_for_hashes(
             workers,
@@ -3093,8 +2354,6 @@ impl CacheAwarePolicy {
             gather,
             info,
         );
-        // Chain hashes are computed only for policies (or accounting) keyed
-        // on prefixes; the default decision never pays for them.
         let prefix_hashes: Vec<u64> =
             if self.selection.needs().prefix_hashes || self.accounting.is_some() {
                 request_prefix_hashes(&content_hashes)
@@ -3111,21 +2370,11 @@ impl CacheAwarePolicy {
             avg_load: spill.summary_avg_load(),
             prefix_hashes: (!prefix_hashes.is_empty()).then_some(prefix_hashes.as_slice()),
         };
-        // A miss for the warm-up slice is no overlap or a thin one: chat requests
-        // share their template's head with every holder, which is affinity in
-        // name only. Thin is at most the tree-mode `cache_threshold` share of
-        // the request, or a few blocks outright when they are under half of
-        // it (the head of a short request; a short request cached whole is a
-        // hit and stays with its holder).
         let best_overlap = candidates
             .iter()
             .map(|candidate| candidate.raw_score)
             .fold(0.0_f64, f64::max);
         let request_blocks = request.request_blocks as f64;
-        // The chosen worker's undecayed overlap in blocks is the predicted
-        // overlap of a decision, observed at every exit (the warm-up
-        // placements included, where it is thin or nothing) so the
-        // histogram's count is the count of event-driven decisions.
         let overlap_of = |idx: usize| {
             candidates
                 .iter()
@@ -3136,9 +2385,6 @@ impl CacheAwarePolicy {
         let observe = |overlap: f64| {
             Metrics::record_cache_aware_match_ratio(selection, overlap / request_blocks);
         };
-        // The pick's class against the deepest holder the decision read, by
-        // the index's own view: a prediction of the selection's accounting
-        // that a worker will hold more is not counted as held.
         let note = |idx: usize, held: f64| {
             let outcome = selection_tag::outcome(held, best_overlap, every_holder_read);
             self.note_pick(info, &workers[idx], outcome);
@@ -3190,9 +2436,6 @@ impl CacheAwarePolicy {
             spill,
             info,
         )?;
-        // `overlap_blocks` is the chosen worker's undecayed overlap, so a
-        // per-decision join against the engine's `cached_tokens` compares
-        // blocks and not only the branch.
         let overlap = overlap_of(idx);
         let overlap_blocks = overlap as u64;
         let branch = if !had_overlap {
@@ -3219,9 +2462,6 @@ impl CacheAwarePolicy {
                 "source": "event_index_overlap", "branch": branch,
                 "overlap_blocks": overlap_blocks, "request_blocks": content_hashes.len(), "block_size": block_size,
             });
-            // The index's overlap before the chosen worker's cache groups
-            // bounded it, and the group that did: what a join against the
-            // engine's cached tokens reads on a hybrid model.
             let group_cap = candidates
                 .iter()
                 .find(|candidate| candidate.idx == idx)
@@ -3235,16 +2475,6 @@ impl CacheAwarePolicy {
         Some(idx)
     }
 
-    /// Build positive-overlap candidates for event-driven routing.
-    ///
-    /// Returns each eligible worker with a positive, optionally decayed
-    /// overlap score. This helper neither selects nor credits a worker:
-    /// `affinity_score_group` chooses the effective-score group (exact maximum
-    /// at temperature zero; a softmax-sampled group otherwise), and
-    /// `select_final_from_affinity` uses LeastLoad to choose and credit one
-    /// final worker from that group. An empty result means no full-block
-    /// overlap, or rows read before an index id changed hands. The tests
-    /// name the eligible set themselves.
     #[cfg(test)]
     fn overlap_candidates(
         workers: &[Arc<dyn Worker>],
@@ -3282,7 +2512,6 @@ impl CacheAwarePolicy {
         candidates
     }
 
-    /// `overlap_candidates` over already-computed block hashes.
     #[expect(
         clippy::too_many_arguments,
         reason = "the holder gather threads the selection's inputs through"
@@ -3321,13 +2550,6 @@ impl CacheAwarePolicy {
         candidates
     }
 
-    /// The eligible holders of the request's blocks with their undecayed
-    /// overlap, in slice order: the index names them by id, the pool table
-    /// places them, and eligibility is read for them alone, so the cost
-    /// follows the holders gathered and not the pool. A holder with a group
-    /// view (a hybrid model's worker) is scored at what its cache groups can
-    /// serve of the index's overlap, the engine's own rule, before the
-    /// holders are gathered ([`KvIndex::cap_by_groups`]).
     fn overlap_holders(
         workers: &[Arc<dyn Worker>],
         content_hashes: &[ContentHash],
@@ -3348,9 +2570,8 @@ impl CacheAwarePolicy {
             return Vec::new();
         }
         let caps = indexer.cap_by_groups(content_hashes, block_size, &mut overlap);
-        // An id handed on since the rows were read holds its new worker's
-        // blocks and group view: such a lookup names nobody. The count is
-        // read behind both reads of the index by id.
+        // The reuse count is read after both reads of the index by id: an id handed on since the
+        // rows were read holds its new worker's blocks.
         if overlap.scores.is_empty() || !table.rows().numbered(indexer) {
             return Vec::new();
         }
@@ -3373,12 +2594,8 @@ impl CacheAwarePolicy {
         candidates
     }
 
-    /// The eligible holders of the deepest overlap: one pass over the
-    /// scores for the depth, one to place and read those holders. When none
-    /// of them is in this pool and routable (a PD role's pool sharing the
-    /// model's index with the other role, a holder down), the full gather
-    /// decides, so the result is always the deepest group a scan of the pool
-    /// would have found.
+    /// When no deepest holder is in this pool and routable (a PD role's pool sharing the model's
+    /// index, a holder down), the full gather decides.
     fn top_group(
         workers: &[Arc<dyn Worker>],
         table: &PoolTable<'_>,
@@ -3404,8 +2621,6 @@ impl CacheAwarePolicy {
         all
     }
 
-    /// The eligible holders in this pool whose overlap is exactly `depth`
-    /// blocks; `cap` of the tied holders, drawn uniformly, when they are more.
     fn holders_at(
         workers: &[Arc<dyn Worker>],
         table: &PoolTable<'_>,
@@ -3426,7 +2641,7 @@ impl CacheAwarePolicy {
             let Some(idx) = table.candidate(id, workers) else {
                 continue;
             };
-            if !info.admits(workers[idx].routing_state()) {
+            if !super::is_pre_admitted() && !info.admits(workers[idx].routing_state()) {
                 continue;
             }
             group.push(OverlapCandidate {
@@ -3439,7 +2654,6 @@ impl CacheAwarePolicy {
         group
     }
 
-    /// Keep a uniform draw of `cap` items when there are more.
     fn draw<T>(items: &mut Vec<T>, cap: Option<usize>) {
         let Some(cap) = cap else {
             return;
@@ -3455,8 +2669,6 @@ impl CacheAwarePolicy {
         items.truncate(cap);
     }
 
-    /// Every eligible holder in this pool with a positive overlap; the `cap`
-    /// deepest of them when set.
     fn all_holders(
         workers: &[Arc<dyn Worker>],
         table: &PoolTable<'_>,
@@ -3472,7 +2684,7 @@ impl CacheAwarePolicy {
             let Some(idx) = table.candidate(id, workers) else {
                 continue;
             };
-            if !info.admits(workers[idx].routing_state()) {
+            if !super::is_pre_admitted() && !info.admits(workers[idx].routing_state()) {
                 continue;
             }
             candidates.push(OverlapCandidate {
@@ -3492,14 +2704,6 @@ impl CacheAwarePolicy {
         candidates
     }
 
-    /// Anti-hotspot decay: divide each candidate's overlap score by
-    /// `1 + overlap_decay * x`, where `x` is the candidate's waiting-prefill
-    /// backlog in blocks, in excess of the minimum among candidates WITH load
-    /// data, normalized by the request's own block count ("how many of *this*
-    /// request's prefills is the worker already behind by"). The rational form
-    /// keeps the multiplier in (0, 1] with no clamping: exactly 1 at the
-    /// fleet floor, asymptotic to 0 under extreme backlog. Candidates without
-    /// a load entry are never decayed — missing data must not punish.
     fn apply_overlap_decay(
         workers: &[Arc<dyn Worker>],
         candidates: &mut [OverlapCandidate],
@@ -3531,13 +2735,6 @@ impl CacheAwarePolicy {
         }
     }
 
-    /// Softmax selection over min-max normalized effective scores. The
-    /// normalization makes temperature scale-free: only a candidate's
-    /// relative position within the current score spread matters, so one
-    /// temperature setting behaves the same whether overlaps span 2 blocks
-    /// or 2000. The best candidate's exponent is exactly 0 (overflow-safe);
-    /// a degenerate spread (all equal) is a uniform draw. Inverse-CDF
-    /// sampling with a last-row fallback against floating-point drift.
     #[cfg(test)]
     fn sample_by_temperature(candidates: &[OverlapCandidate], temperature: f32) -> Option<usize> {
         let first = candidates.first()?;
@@ -3565,9 +2762,6 @@ impl CacheAwarePolicy {
         candidates.last().map(|c| c.idx)
     }
 
-    /// Note a prefill or single-worker pick of a tree or event decision: its
-    /// class is counted and becomes the request's selection tag. A decode
-    /// pick follows its prefill and notes nothing.
     fn note_pick(&self, info: &SelectWorkerInfo, worker: &Arc<dyn Worker>, outcome: &'static str) {
         if info.role == WorkerRole::Decode {
             return;
@@ -3580,10 +2774,6 @@ impl CacheAwarePolicy {
         selection_tag::note(worker, class);
     }
 
-    /// [`Self::note_pick`] for a tree decision. The tree names the tenants of
-    /// the deepest match alone, so a pick outside them reads no depth of its
-    /// own. `matched_units` is in the unit [`Self::log_tree_decision`] read,
-    /// and `holds` is what it found: the pick is a tenant of that match.
     fn note_tree_pick(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -3609,10 +2799,6 @@ impl CacheAwarePolicy {
         );
     }
 
-    /// One decision per tree-routed request: the branch counter and match
-    /// ratio histogram always, the debug line when enabled. `selected_url ==
-    /// None` means the caller fell back to `fallback_url` (first healthy).
-    /// Returns whether the selected worker is a tenant of the match.
     fn log_tree_decision(
         &self,
         selected_url: Option<&str>,
@@ -3622,9 +2808,8 @@ impl CacheAwarePolicy {
         matched_tenants: &[TenantId],
         model_id: &str,
     ) -> bool {
-        // The branch mirrors the selection's f32 arithmetic; the histogram
-        // divides in f64 so exact deciles stay in their bucket (widening the
-        // f32 ratio would turn 1/10 into 0.100000001 > 0.1).
+        // The branch mirrors the selection's f32 arithmetic; the histogram divides in f64 so exact
+        // deciles stay in their bucket.
         let (matched_ratio, histogram_ratio) = if input_units == 0 {
             (0.0, 0.0)
         } else {
@@ -3644,10 +2829,6 @@ impl CacheAwarePolicy {
         let selection = self.selection.name();
         Metrics::record_worker_cache_aware_policy_branch(selection, branch);
         Metrics::record_cache_aware_match_ratio(selection, histogram_ratio);
-        // `credited_units` is what the served worker is expected to have
-        // cached: the matched prefix only when it serves the request. On the
-        // fallback and spill branches the match belongs to another tenant, so
-        // a join against the engine's cached tokens must not count it.
         let credited_units = if branch == "tree_match" {
             matched_units
         } else {
@@ -3678,9 +2859,6 @@ impl CacheAwarePolicy {
         holds
     }
 
-    /// One decision line per hash-mode selection. `level` is the matched
-    /// boundary (0 for the fallback branches), `worker` the selected worker's
-    /// masked address.
     fn log_hash_decision(branch: &'static str, level: usize, worker: &str, model_id: &str) {
         if cache_trace::enabled() {
             cache_trace::prediction(serde_json::json!({
@@ -3693,9 +2871,6 @@ impl CacheAwarePolicy {
         );
     }
 
-    /// Hash-mode selection: probe the placement index deepest-boundary-first
-    /// for a live holder of this request's head, then record the dispatch at
-    /// every applicable boundary.
     fn select_worker_hash(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -3706,7 +2881,6 @@ impl CacheAwarePolicy {
     ) -> Option<usize> {
         let now = Instant::now();
 
-        // Hash mode keys on token ids; untokenized requests stay load-balanced.
         let tokens: &[u32] = Self::placement_tokens(info).unwrap_or(&[]);
         let applicable_end = self
             .config
@@ -3714,8 +2888,6 @@ impl CacheAwarePolicy {
             .partition_point(|&p| p <= tokens.len());
         let applicable = &self.config.cache_boundaries[..applicable_end];
 
-        // Backend KV pressure sheds fleet-wide ahead of any spill gate, as the
-        // tree path does for every request it routes.
         if self.is_kv_imbalanced(workers, healthy_indices, spill.snapshot()) {
             return self.hash_expected_wait(
                 workers,
@@ -3729,8 +2901,6 @@ impl CacheAwarePolicy {
             );
         }
 
-        // Untokenized or head-only traffic has no holder to find: it stays
-        // load-balanced, bounded by the spill gate like a tree miss.
         if applicable.is_empty() {
             let candidates = self.ungated_candidates(workers, healthy_indices, spill);
             let branch = if tokens.is_empty() {
@@ -3760,7 +2930,6 @@ impl CacheAwarePolicy {
             if holder_candidates.is_empty() {
                 continue;
             }
-            // A holder of this boundary holds `boundary` tokens of the prompt.
             let holders: Vec<(usize, f64)> = holder_candidates
                 .iter()
                 .map(|&idx| (idx, boundary as f64))
@@ -3784,8 +2953,6 @@ impl CacheAwarePolicy {
             return Some(selected);
         }
 
-        // No live holder at any boundary: bounded by the spill gate
-        // like a tree miss.
         let candidates = self.ungated_candidates(workers, healthy_indices, spill);
         self.hash_expected_wait(
             workers,
@@ -3799,8 +2966,6 @@ impl CacheAwarePolicy {
         )
     }
 
-    /// Expected-wait dispatch over `candidates` for hash-path fallback
-    /// branches; records only the final worker when boundaries apply.
     #[expect(clippy::too_many_arguments, reason = "hot-path plumbing, not state")]
     fn hash_expected_wait(
         &self,
@@ -3828,8 +2993,6 @@ impl CacheAwarePolicy {
         Some(idx)
     }
 
-    /// URL → healthy worker indices. Duplicate URLs represent equal-affinity
-    /// candidates and remain available to LeastLoad's expected-wait tie-break.
     fn healthy_url_index<'a>(
         workers: &'a [Arc<dyn Worker>],
         healthy_indices: &[usize],
@@ -3842,9 +3005,6 @@ impl CacheAwarePolicy {
         url_to_idx
     }
 
-    /// Every healthy worker whose URL is a live holder of `key`.
-    /// Expired holders are pruned in place (lazy expiry on read). Guarded
-    /// work is O(holder cap): resolution goes through `url_to_idx`.
     fn live_holder_candidates(
         &self,
         url_to_idx: &HashMap<&str, Vec<usize>>,
@@ -3865,8 +3025,6 @@ impl CacheAwarePolicy {
             .unwrap_or_default()
     }
 
-    /// Record/touch `worker_url` at every applicable boundary of this
-    /// request; above the holder cap the stalest holder is evicted.
     fn record_placement(
         &self,
         model_id: &str,
@@ -3882,9 +3040,6 @@ impl CacheAwarePolicy {
         );
     }
 
-    /// Drop expired holders and empty keys; refresh the per-model entry
-    /// gauge. Returns total live entries across models. The owner of the
-    /// maps Grand Central is lent sweeps them by this call too.
     pub(super) fn sweep_placement_index(
         index: &ModelPlacements,
         ttl: Duration,
@@ -3893,7 +3048,6 @@ impl CacheAwarePolicy {
         index.sweep(ttl, now, Metrics::set_cache_placement_entries)
     }
 
-    /// Select worker using token-based tree (requests routed by token ids)
     fn select_worker_with_tokens(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -3905,25 +3059,15 @@ impl CacheAwarePolicy {
     ) -> Option<usize> {
         let tree = self.trees.token_tree_or_new(model_id);
 
-        // The namespaced key (see `keyed_tokens`); a match count read from
-        // the tree has `marker_len` subtracted.
         let (keyed, marker_len) = self.keyed_tokens(info, tokens);
         let keyed: &[u32] = &keyed;
 
-        // With the mesh attached the path's hash rides on the insert (the tree
-        // remembers the node that ends this path, so a peer's delta naming the
-        // hash resolves there) and on the delta published below. The hash is of
-        // the page-aligned prefix, the path the tree stores, so every prompt
-        // that ends at a node names it by the one hash a repair page's entry
-        // (an aligned path) names it by; a prompt under one page is never
-        // inserted, so there is no node to name and no delta.
+        // The hash is of the page-aligned prefix, the path the tree stores, so it matches the hash
+        // a repair page's entry names it by.
         let aligned = tree.aligned_len(keyed.len());
         let path_hash = (self.mesh_attached() && aligned > 0)
             .then(|| kv_index::hash_token_path(&keyed[..aligned]));
 
-        // One fused descent: match first, choose and credit the final worker
-        // from the affinity/spill candidate set in one LeastLoad call, then
-        // insert only that worker before the closure returns.
         let mut selected_idx: Option<usize> = None;
         let result = tree.match_and_insert_with_hash(keyed, path_hash, |result| {
             let matched = result.matched_token_count.saturating_sub(marker_len);
@@ -3992,7 +3136,6 @@ impl CacheAwarePolicy {
         Some(idx)
     }
 
-    /// Select worker using string-based tree (requests routed by text)
     fn select_worker_with_text(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -4004,13 +3147,9 @@ impl CacheAwarePolicy {
     ) -> Option<usize> {
         let tree = self.trees.string_tree_or_new(model_id);
 
-        // Same partition rule as the token tree, in chars.
         let (keyed, marker_len) = Self::keyed_text(info, text);
         let keyed: &str = &keyed;
 
-        // The hash rides on the insert and the delta while the mesh is
-        // attached (see `select_worker_with_tokens`); the empty text ends at
-        // the root, which no hash names.
         let path_hash =
             (self.mesh_attached() && !keyed.is_empty()).then(|| kv_index::hash_node_path(keyed));
 
@@ -4022,7 +3161,6 @@ impl CacheAwarePolicy {
         let mut selected_idx: Option<usize> = None;
         let result = tree.match_and_insert_with_hash(keyed, path_hash, |result| {
             let matched_chars = result.matched_char_count.saturating_sub(marker_len);
-            // Fast paths avoid scanning `body` on misses, full hits, and pure-ASCII inputs.
             let matched = if matched_chars == 0 {
                 0
             } else if result.matched_char_count == result.input_char_count {
@@ -4073,7 +3211,6 @@ impl CacheAwarePolicy {
             &result.matched_tenants,
             model_id,
         );
-        // In UTF-8 bytes, the unit the decision line above read.
         self.note_tree_pick(
             workers,
             selected_idx,

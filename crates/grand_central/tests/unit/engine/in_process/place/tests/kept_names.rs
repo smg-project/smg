@@ -1,11 +1,7 @@
-//! Header lookup by parsed name and by text. A routing header listed in the view must keep
-//! its full text there even when the key drops a lineage suffix.
-
 use super::*;
 
 const KEY: &str = "x-conversation";
 
-/// Implements only `header` to exercise the default lookup by text.
 struct Noted<'a> {
     carried: &'a [(&'a str, &'a [u8])],
     asked: RefCell<Vec<String>>,
@@ -46,7 +42,6 @@ fn shown(strip_lineage: bool) -> InProcess {
     engine_of(&document)
 }
 
-/// Plain routing key, client key and header values indexed by position in the view.
 type MadeAs = (Option<String>, u64, Vec<(u8, String)>);
 
 fn made_as(engine: &InProcess, headers: &dyn HeaderRead) -> MadeAs {
@@ -62,7 +57,6 @@ fn made_as(engine: &InProcess, headers: &dyn HeaderRead) -> MadeAs {
     (key, facts.client_key, shown.collect())
 }
 
-/// An intact key supplies its view entry even when `states_session_key` ran first.
 #[test]
 fn the_header_a_routing_value_came_from_is_read_once_a_request() {
     let engine = shown(false);
@@ -94,7 +88,6 @@ fn the_header_a_routing_value_came_from_is_read_once_a_request() {
     }
 }
 
-/// The view rereads the header after stripping. Non-text values supply neither key nor entry.
 #[test]
 fn the_views_entry_of_the_keys_header_is_the_headers_value() {
     let (whole, cut) = (shown(false), shown(true));
@@ -119,7 +112,6 @@ fn the_views_entry_of_the_keys_header_is_the_headers_value() {
     }
 }
 
-/// Text-only readers must agree with `HeaderMap`, including for the stock ring's worker header.
 #[test]
 fn a_reader_that_answers_by_text_alone_is_asked_as_the_document_writes() {
     let engine = shown(false);
@@ -172,7 +164,6 @@ fn a_reader_that_answers_by_text_alone_is_asked_as_the_document_writes() {
     assert_eq!(headers.reads(target::TARGET), 1);
 }
 
-/// A spec may contain a name too long for `HeaderName`, so lookup needs a text fallback.
 #[test]
 fn a_name_no_map_of_headers_holds_is_read_by_its_text() {
     let long = "x".repeat(usize::from(u16::MAX) + 1);

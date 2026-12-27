@@ -1,8 +1,6 @@
-//! A video for the GLM 5 family costs what it costs on the serving engine's own server: the
-//! frames its own video loader picks (`trunc(duration x 2)` of them, at most 2,048, from a walk
-//! at twice the rate re-spread evenly over the clip; a longer clip is not cut to the generic
-//! loader's 32), its serving cap on the clip's vision tokens (30,000), and the stamp of each
-//! temporal group taken from the sampled frames.
+//! A video for the GLM 5 family costs what it costs on the serving engine's own server: its own
+//! frame sampling (`trunc(duration x 2)`, at most 2,048), a 30,000 vision-token cap, and stamps
+//! taken from the sampled frames.
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
 use llm_multimodal::{
@@ -16,7 +14,6 @@ const IMAGE_ID: u32 = 154854;
 const BEGIN_ID: u32 = 154830;
 const END_ID: u32 = 154831;
 
-/// Knows the family's media markers; encodes any other text byte by byte.
 struct MarkerTokenizer;
 
 impl Tokenizer for MarkerTokenizer {
@@ -43,7 +40,6 @@ impl Tokenizer for MarkerTokenizer {
     }
 }
 
-/// The video processor config the family's checkpoint ships.
 fn video_config() -> PreProcessorConfig {
     PreProcessorConfig::from_json(
         r#"{"do_rescale":true,"video_processor_type":"Glm5NextVideoProcessor","patch_expand_factor":1,
@@ -65,7 +61,6 @@ fn grid(output: &llm_multimodal::PreprocessedEncoderInputs) -> Vec<i64> {
     }
 }
 
-/// The family's sampling under its checkpoint's video processor config.
 fn family_sampling(spec: &dyn ModelProcessorSpec, config: &PreProcessorConfig) -> VideoFetchConfig {
     let sampling = spec.video_frame_sampling_with(config);
     assert_eq!(
@@ -86,8 +81,6 @@ fn family_sampling(spec: &dyn ModelProcessorSpec, config: &PreProcessorConfig) -
     }
 }
 
-/// The prompt a clip becomes: one temporal group per entry of `stamps`,
-/// `tokens` image tokens each, followed by its stamp.
 fn stamped_prompt(tokenizer: &MarkerTokenizer, stamps: &[&str], tokens: usize) -> Vec<TokenId> {
     stamps
         .iter()
@@ -107,7 +100,6 @@ fn stamped_prompt(tokenizer: &MarkerTokenizer, stamps: &[&str], tokens: usize) -
         .collect()
 }
 
-/// The metadata the family's prompt replacements read.
 fn family<'a>(
     tokenizer: &'a MarkerTokenizer,
     model_config: &'a serde_json::Value,
@@ -119,9 +111,6 @@ fn family<'a>(
     }
 }
 
-/// `picks` frames of `width` x `height` grey pixels through the family's processor, then its
-/// prompt replacement for a clip at `fps` whose decoder reported those picks. Returns the grid,
-/// the image token counts and the stamped prompt, to compare with the engine's own numbers.
 fn clip_through_the_family(
     picks: &[usize],
     fps: f64,
@@ -151,6 +140,7 @@ fn clip_through_the_family(
             source_fps: fps,
             frame_indices: picks.to_vec(),
         }),
+        ..MediaItemInfo::default()
     }];
     let replacement = spec
         .prompt_replacements_with_media(&metadata, &output, Modality::Video, &media, &config)
@@ -173,8 +163,6 @@ fn picks_for(total_frames: usize, fps: f64) -> Vec<usize> {
     sampled_frame_indices(total_frames, fps, family_sampling(spec, &video_config()))
 }
 
-/// 278 frames at 30 fps take the engine's own 18 frames: nine groups, 20,313 image tokens (the
-/// generic 32-frame rule cost 29,920), each stamped with its first frame's whole second.
 #[test]
 fn a_clip_costs_what_it_costs_on_the_engines_own_server() {
     let picks = picks_for(278, 30.0);
@@ -191,8 +179,6 @@ fn a_clip_costs_what_it_costs_on_the_engines_own_server() {
     assert_eq!(prompt, stamped_prompt(&MarkerTokenizer, &stamps, 37 * 61));
 }
 
-/// 32 frames at 8 fps take the engine's own eight frames, not the generic rule's every fourth
-/// (same count and cost, five different frames); four groups, 9,028 image tokens.
 #[test]
 fn a_short_clip_takes_the_engines_own_frames() {
     let picks = picks_for(32, 8.0);
@@ -206,8 +192,6 @@ fn a_short_clip_takes_the_engines_own_frames() {
     );
 }
 
-/// The engine's two measured clips (50 frames at 10 fps; 36 at 12 fps) keep its frame count: 1,495
-/// and 3,588 image tokens (engine prompts 1,546 and 3,627; the generic rule's 4,901 and 19,253).
 #[test]
 fn clips_longer_than_the_generic_loader_budget_keep_the_engines_count() {
     let picks = picks_for(50, 10.0);
@@ -235,10 +219,8 @@ fn clips_longer_than_the_generic_loader_budget_keep_the_engines_count() {
     );
 }
 
-/// The samplers compute a non-dyadic rate (0.3) in double precision: the generic rule picks
-/// `[0, 11]` of 20 frames at 3 fps as the reference's `sample_frames` does, not binary32's
-/// `[0, 10]`; at that rate the family's rule picks `[0, 19]`. The config's rate never reaches
-/// the family's loader, which samples at its own 2 fps.
+/// The samplers compute a non-dyadic rate (0.3) in double precision, as the reference's
+/// `sample_frames` does, not binary32.
 #[test]
 fn the_samplers_compute_a_non_dyadic_rate_in_double_precision() {
     let tokenizer = MarkerTokenizer;

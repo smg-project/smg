@@ -27,7 +27,6 @@ use smg_grand_central::{
     tracking::{Lease, Membership},
 };
 
-/// Repeat removals well within the ten-second fence.
 const RETOLD: Duration = Duration::from_secs(1);
 
 fn decide(c: &mut Criterion) {
@@ -40,10 +39,6 @@ fn decide(c: &mut Criterion) {
     group.finish();
 }
 
-/// At one booking per millisecond, the five-second window holds about 5,000 bookings.
-/// Once full, one expires per decision. Each interval ends with a cut check. After the
-/// first cut, this fixed fleet keeps its ranges while the token share per worker stays
-/// within a factor of two of the last cut. Prompt sizes span the ranges to vary the owner.
 fn bucket_prefill(group: &mut BenchmarkGroup<'_, WallTime>) {
     for &n in &SIZES {
         let engine = engine_of("bucket");
@@ -78,9 +73,6 @@ fn bucket_prefill(group: &mut BenchmarkGroup<'_, WallTime>) {
     }
 }
 
-/// The first decision lists the fleet. After removal the stale view still passes that
-/// worker through the filters. While fenced, it stays unlisted and only the other
-/// survivors get seats.
 fn bucket_prefill_stale(group: &mut BenchmarkGroup<'_, WallTime>) {
     for &n in &SIZES {
         let engine = engine_of("bucket");
@@ -97,7 +89,6 @@ fn bucket_prefill_stale(group: &mut BenchmarkGroup<'_, WallTime>) {
         listing.phase = Phase::Prefill;
         listing.now_micros = 1_000_000;
         black_box(engine.decide(&listing, &pool, &view, &cx, &mut scratch));
-        // Leave about half the view after the removed row.
         let gone = view[n / 2..]
             .iter()
             .find(|row| row.health.healthy)
@@ -132,9 +123,6 @@ fn bucket_prefill_stale(group: &mut BenchmarkGroup<'_, WallTime>) {
     }
 }
 
-/// Separate fleets measure what more models add to placement. Decisions find partitions
-/// by model name, but leases name no model. A booking takes one guard at a time for
-/// every partition listing its worker, all 64 once the shared fleet is fully listed.
 fn bucket_prefill_models(group: &mut BenchmarkGroup<'_, WallTime>) {
     const MODELS: usize = 64;
     let n = 8;
@@ -146,7 +134,6 @@ fn bucket_prefill_models(group: &mut BenchmarkGroup<'_, WallTime>) {
         let fleet = fleet(MODELS * n);
         let mut rows = Vec::with_capacity(MODELS * n);
         build_view(&fleet, &mut rows);
-        // Positions are local to each model's view.
         let views: Vec<(String, Vec<_>)> = rows
             .chunks(n)
             .enumerate()
@@ -191,8 +178,6 @@ fn bucket_prefill_models(group: &mut BenchmarkGroup<'_, WallTime>) {
     }
 }
 
-/// A join in the middle or two ranks per worker break the listing order. After the
-/// first mismatch, placement must find workers by ID without scanning the listing.
 fn bucket_prefill_parted(group: &mut BenchmarkGroup<'_, WallTime>) {
     let fleet = fleet(512);
     let mut whole = Vec::with_capacity(512);
@@ -235,7 +220,6 @@ fn bucket_prefill_parted(group: &mut BenchmarkGroup<'_, WallTime>) {
             pool_facts.generation = 1;
             pool_facts
         };
-        // One decision lists the model's workers in the order of `listed`.
         black_box(engine.decide(
             &facts_of(0, 0, 1_000_000),
             &pool_of(listed.len()),

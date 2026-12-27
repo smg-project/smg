@@ -1,24 +1,5 @@
-//! Pair placement when the first decision sheds or the route refuses its picks.
-//! `ROWS` gives the expected shed and rule call count with overload shedding enabled
-//! and no hold ahead. Round robin can check the rule before the first decision instead.
-//!
-//! Each list gives workers in order. Append `+` for accepted or `-` for refused.
-//! An optional `x` excludes all partners. Every other prefill pairs with every
-//! decode without `x`. Except for `u`, workers start ready.
-//! - `o` is under its thresholds, `v` over them and `u` unready.
-//! - `s` and `w` have a worker liveness doubt, under and over thresholds respectively.
-//! - `m` is under its thresholds with a host veto for liveness.
-//! - `h` and `k` have a host hold, under and over thresholds respectively. No rule
-//!   lifts a hold. It excludes the worker from ready counts before thresholds apply.
-//!
-//! For these rows the expected reason matches the classic gateway's refusal.
-//! On a miss after filtering, `pair_pass` judges prefills if no accepted prefill
-//! can take the request, otherwise decodes. Only prefills with partners count.
-//! It judges the accepted workers on that side, or the whole list if none qualify.
-//! A liveness doubt counts as ready for overload but prevents taking the request
-//! before fallback. An open breaker excludes the worker from the ready count.
-//! With shedding enabled, a nonempty ready set entirely over its thresholds yields
-//! overload (`Saturated`). Otherwise the miss means no worker (`NoEndpoints`).
+//! Worker tokens: o under thresholds, v over, u unready, s/w liveness doubt (under/over), m host
+//! veto, h/k host hold (under/over). Suffix + accepted, - refused, x excludes all partners.
 
 use smg_worker::runtime::StallReason;
 
@@ -27,36 +8,19 @@ use crate::engine::in_process::pair::BUFFERS;
 
 mod demands;
 
-/// A shed's reason and the stage it names.
 pub(in super::super) type Answer = (ShedReason, &'static str);
 
 pub(in super::super) const SATURATED: Answer = (ShedReason::Saturated, "not-overloaded");
-/// The rule takes no worker of a list.
 pub(in super::super) const ADMITS: Answer = (ShedReason::NoEndpoints, "admits");
-/// The pass has no ready worker, or the worker with room has an unresolved liveness doubt.
 pub(in super::super) const HEALTHY: Answer = (ShedReason::NoEndpoints, "healthy");
-/// No prefill can pair at the stated places, or the worker with room has no viable partner.
 pub(in super::super) const PARTNERED: Answer = (ShedReason::NoEndpoints, "partnered");
 
-/// When the rule leaves a side empty in `ROWS`, a first saturation shed can stand
-/// only if the decision identified a list. Ignore prefills without partners.
-/// With no accepted prefill left, only a prefill shed stands. With an accepted
-/// prefill but no accepted decode, check the accepted prefills in order.
-/// If one can take the request, only a decode shed stands. Otherwise either shed
-/// stands for prefill if at least one is ready and all ready ones are overloaded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in super::super) enum Kind {
-    /// The first saturation shed stands for the side the gateway would judge.
     Stands,
-    /// With one side empty, a failed pick or lapsed saturation shed leaves `ADMITS`
-    /// unless the extra decision finds saturation (`Judged`).
     Told,
-    /// With one side empty, the first `NoEndpoints` stage survives unless `Judged` applies.
     Keeps,
-    /// The decision among accepted workers answers when both lists have candidates.
     Among,
-    /// After a refused pick or `NoEndpoints`, the rule takes only overloaded prefills
-    /// and no decode. One extra decision finds prefill saturation.
     Judged,
     Unruled,
 }
@@ -212,7 +176,6 @@ pub(in super::super) const ROWS: [Row; 58] = [
         ADMITS,
         3,
     ),
-    // Both lists are over their thresholds: the shed is the prefills'.
     row(
         "both over; no prefill taken",
         "v-",
@@ -245,7 +208,6 @@ pub(in super::super) const ROWS: [Row; 58] = [
         SATURATED,
         0,
     ),
-    // An idle decode counts against saturation even when no prefill pairs with it.
     row(
         "the partners over beside an idle decode apart; no rule",
         "o+",
@@ -326,8 +288,6 @@ pub(in super::super) const ROWS: [Row; 58] = [
         HEALTHY,
         2,
     ),
-    // Accepting only unpaired prefills counts as accepting none for saturation.
-    // After a prefill saturation shed this also skips the decode checks.
     row(
         "the one prefill over pairs with no decode; no prefill taken",
         "u- v-x",
@@ -520,7 +480,6 @@ pub(in super::super) const ROWS: [Row; 58] = [
         SATURATED,
         5,
     ),
-    // The rule can leave a wholly overloaded list even after an initial `NoEndpoints`.
     row(
         "the one decode is not ready; one of each taken",
         "o+",
@@ -571,7 +530,6 @@ pub(in super::super) struct Stated {
 }
 
 impl Stated {
-    /// The host supplies vetoes and holds alongside the list via `masked` and `holds`.
     pub(in super::super) fn set(self, worker: &dyn Worker) {
         if matches!(self.state, 'v' | 'w' | 'k') {
             worker.set_overloaded(true);
@@ -627,7 +585,6 @@ pub(in super::super) fn holds(list: &[Stated]) -> Vec<u32> {
     held.map(|(place, _)| place).collect()
 }
 
-/// Both sides draw two rows. Neither picker nor scorer holds the pair ahead.
 fn in_no_order(sheds: bool) -> &'static InProcess {
     stock("power_of_two", sheds)
 }
@@ -636,7 +593,6 @@ fn round_robin(sheds: bool) -> &'static InProcess {
     stock("round_robin", sheds)
 }
 
-/// If all ready workers are overloaded, `sheds` selects shedding over steering.
 fn stock(picks: &str, sheds: bool) -> &'static InProcess {
     let mut document = PolicySpec::pair_presets(picks, picks).expect("presets");
     document.generation = 1;
@@ -686,8 +642,6 @@ fn answered_lending(
     answered_by(engine, prefills, decodes, ruled, None, &Open, cell)
 }
 
-/// `no_place` supplies an empty set of places for one side while retaining its workers.
-/// Return the placement indices or full error, plus the number of rule calls.
 fn answered_by(
     engine: &'static InProcess,
     prefills: &str,
@@ -771,8 +725,6 @@ fn held(kind: Kind) {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
-/// Both pickers must agree on the entire error, including side. When steering
-/// succeeds they may choose different pairs.
 #[test]
 fn every_row_is_answered_alike_where_the_rule_is_asked_ahead() {
     for sheds in [true, false] {
@@ -786,7 +738,6 @@ fn every_row_is_answered_alike_where_the_rule_is_asked_ahead() {
     }
 }
 
-/// The lists are rebuilt on every call. Reusing the cell requires stable accepted places.
 #[test]
 fn every_row_is_answered_alike_with_a_cell_lent() {
     for sheds in [true, false] {
@@ -804,8 +755,6 @@ fn every_row_is_answered_alike_with_a_cell_lent() {
     }
 }
 
-/// Here the early pass checks decodes only if an accepted prefill pairs.
-/// If a side is empty, the hold fails and the first shed triggers another pass.
 #[test]
 fn the_hold_asks_each_list_ahead_and_a_held_calls_shed_asks_no_more() {
     let engine = round_robin(true);
@@ -817,8 +766,6 @@ fn the_hold_asks_each_list_ahead_and_a_held_calls_shed_asks_no_more() {
     assert_eq!(ahead("v+ v-", "o+"), (SATURATED, 3));
 }
 
-/// Accepting everyone still counts as a hold. On reuse, only the debug check
-/// asks both lists again for these held sheds.
 #[test]
 fn a_held_call_that_lends_a_cell_keeps_its_first_shed() {
     let engine = round_robin(true);
@@ -840,8 +787,6 @@ fn a_saturated_shed_stands_where_the_rule_takes_no_worker_of_a_list() {
     held(Kind::Stands);
 }
 
-/// In `TURNED` the decision judged decodes, but the only accepted prefill is
-/// overloaded. The shed therefore names prefills only when the rule applies.
 #[test]
 fn a_shed_that_stands_names_the_side_of_the_list_it_stands_for() {
     const FOR_THE_DECODES: [&str; 4] = [
@@ -880,8 +825,6 @@ fn a_shed_that_stands_names_the_side_of_the_list_it_stands_for() {
     assert_eq!(named, 6, "each row named here is a row that stands");
 }
 
-/// A lone accepted prefill that is unready or stalled below threshold cannot
-/// sustain saturation here when the rule accepts no decode.
 #[test]
 fn a_rule_that_takes_no_worker_of_a_list_is_told_where_no_shed_stands() {
     held(Kind::Told);
@@ -892,8 +835,6 @@ fn a_shed_with_no_endpoint_stands_where_the_rule_takes_no_worker_of_a_list() {
     held(Kind::Keeps);
 }
 
-/// No filter can create a pair. The gateway checks for empty prefills first, then
-/// empty decodes, then no possible pair. The last two failures name the decode side.
 #[test]
 fn a_shed_made_where_no_prefill_pairs_answers_ahead_of_the_rule() {
     const LISTS: [(&str, &str, PairSide); 8] = [
@@ -930,7 +871,6 @@ fn a_shed_made_where_no_prefill_pairs_answers_ahead_of_the_rule() {
     }
 }
 
-/// The classes deliberately describe a decode absent from the borrowed list.
 #[test]
 fn an_empty_decode_list_answers_ahead_of_the_rule_whatever_its_classes_say() {
     let engines = [
@@ -968,7 +908,6 @@ fn an_empty_decode_list_answers_ahead_of_the_rule_whatever_its_classes_say() {
     }
 }
 
-/// The extra decision judges the accepted prefills without asking the rule again.
 #[test]
 fn a_rule_of_prefills_over_their_thresholds_alone_is_judged_by_one_decision_more() {
     held(Kind::Judged);
@@ -983,8 +922,6 @@ fn a_rule_of_prefills_over_their_thresholds_alone_is_judged_by_one_decision_more
     }
 }
 
-/// In the `Judged` cases, steering leaves the rule's shed after a refused pick
-/// and the original stage after `NoEndpoints`.
 #[test]
 fn a_rule_of_prefills_over_their_thresholds_alone_keeps_its_answer_under_a_binding_that_steers() {
     let engine = in_no_order(false);
@@ -1002,8 +939,6 @@ fn a_pair_with_no_rule_keeps_the_shed_of_its_first_decision() {
     held(Kind::Unruled);
 }
 
-/// An idle unpaired decode prevents a veto of the entire list. Excluding it lets
-/// the engine and gateway fall back to the sole partner despite its liveness doubt.
 #[test]
 fn a_rule_asked_behind_a_shed_with_no_endpoint_pairs_across_a_doubt() {
     let engine = in_no_order(true);
@@ -1012,8 +947,6 @@ fn a_rule_asked_behind_a_shed_with_no_endpoint_pairs_across_a_doubt() {
     assert_eq!(asked_under(engine, "o+", "s+ o-x", false), (HEALTHY, 0));
 }
 
-/// The gateway code likewise checks prefill capacity after fallback finds the pair.
-/// That comparison is inferred from `pair_pass` and `relaxed_pair`.
 #[test]
 fn a_rule_asked_behind_a_shed_with_no_endpoint_may_find_its_prefills_full() {
     let engine = in_no_order(true);
@@ -1050,8 +983,6 @@ fn a_rule_asked_behind_a_shed_with_no_endpoint_may_find_its_prefills_full() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// Steering records no saturated list. The overloaded prefill could take the request
-/// but has no ready partner, so `partnered` explains the miss.
 #[test]
 fn a_binding_that_steers_sheds_no_pair_as_saturated() {
     assert_eq!(
@@ -1064,7 +995,6 @@ fn a_binding_that_steers_sheds_no_pair_as_saturated() {
     );
 }
 
-/// Reusing the first call's prefill result would preserve the second call's decode shed.
 #[test]
 fn a_decisions_word_of_its_shed_is_not_read_by_the_next_call() {
     let engine = in_no_order(true);
@@ -1072,7 +1002,6 @@ fn a_decisions_word_of_its_shed_is_not_read_by_the_next_call() {
     assert_eq!(asked_under(engine, "o-", "v+", true), (ADMITS, 1));
 }
 
-/// The rule can place another pair on this thread and overwrite which list saturated.
 #[test]
 fn the_decisions_word_is_read_ahead_of_the_rule() {
     let engine = in_no_order(true);
@@ -1104,8 +1033,6 @@ fn the_decisions_word_is_read_ahead_of_the_rule() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// With no accepted decode, recheck accepted prefills after the rule. If one opens
-/// here, the gateway would judge decodes, which the first decision never counted.
 #[test]
 fn a_prefill_that_comes_free_behind_the_decision_keeps_no_shed_over_the_prefills() {
     let engine = in_no_order(true);
@@ -1132,8 +1059,6 @@ fn a_prefill_that_comes_free_behind_the_decision_keeps_no_shed_over_the_prefills
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// The rule frees but rejects the prefill. Round robin sees it free before deciding.
-/// The gateway filters first too, so its code implies no worker where `in_no_order` sees overload.
 #[test]
 fn the_decisions_count_of_a_list_is_not_read_again_behind_the_rule() {
     for (engine, said) in [(in_no_order(true), SATURATED), (round_robin(true), ADMITS)] {
@@ -1157,17 +1082,11 @@ fn the_decisions_count_of_a_list_is_not_read_again_behind_the_rule() {
     }
 }
 
-/// Empty stated places prevent a hold on the pair, though `Ahead` can narrow the
-/// other list. Both pickers recheck after a shed. The gateway supplies no places.
 #[test]
 fn a_list_held_to_no_place_is_one_the_rule_takes_no_worker_of() {
     const PREFILLS: PairSide = PairSide::Prefill;
     const DECODES: PairSide = PairSide::Decode;
-    // No stage emptied a list its host holds to no place.
     let none: Answer = (ShedReason::NoEndpoints, "none");
-    // Expected shed and call count, round robin first. `NoEndpoints` loses its side here
-    // and saturation gives way to `ADMITS`. In the last row only round robin excludes
-    // the open prefill before deciding, so only it sees saturation.
     let states = [
         ("o+", "o+", PREFILLS, false, (none, 1), (none, 0)),
         ("o+", "v+ o-", PREFILLS, false, (none, 2), (none, 0)),
@@ -1213,9 +1132,7 @@ fn the_rules_fourth_prefill_lets_the_shed_stand() {
     assert_eq!(asked("u+ u+ u+ o-"), (ADMITS, 5));
 }
 
-/// When recording a prompt's destination, `cache_aware` calls the rule inside the
-/// decision at least once. A true flag means the thread's buffers were already
-/// borrowed when the rule called `inner`.
+/// A true flag means the thread's buffers were already borrowed when the rule called `inner`.
 pub(in super::super) fn asked_inside<T>(inner: impl Fn() -> T) -> Vec<(bool, T)> {
     let mut document = PolicySpec::pair_presets("cache_aware", "cache_aware").expect("presets");
     document.generation = 1;
@@ -1250,7 +1167,6 @@ pub(in super::super) fn asked_inside<T>(inner: impl Fn() -> T) -> Vec<(bool, T)>
     inside
 }
 
-/// A nested decision needs its own buffers and must preserve which list it shed over.
 #[test]
 fn a_decision_inside_another_keeps_its_word_of_a_shed() {
     let inner = in_no_order(true);
@@ -1259,5 +1175,107 @@ fn a_decision_inside_another_keeps_its_word_of_a_shed() {
     }
     for (lent, answered) in asked_inside(|| asked_under(inner, "o+", "v-", true)) {
         assert_eq!(answered, (SATURATED, 2), "the decodes; inside: {lent}");
+    }
+}
+
+#[test]
+fn a_reentrant_explain_id_header_read_during_sampling_keeps_outer_pair_shed_over() {
+    struct ExplainRead<'a>(&'a dyn Fn());
+
+    impl HeaderRead for ExplainRead<'_> {
+        fn header(&self, name: &str) -> Option<&[u8]> {
+            if name == "x-explain-id" {
+                (self.0)();
+                return Some(b"outer-explain");
+            }
+            None
+        }
+    }
+
+    let mut document = PolicySpec::pair_presets("power_of_two", "power_of_two").expect("presets");
+    document.generation = 1;
+    document.bindings[0].overload = Some(OverloadSpec {
+        shed_when_all_vetoed: true,
+        ..OverloadSpec::default()
+    });
+    document.explain.sample = 1;
+    let engine = hosted(engine_of(&document));
+    let inner = Lists::of(1, 1);
+    let inner_classes = inner.every();
+
+    let run = |prefills: &str, decodes: &str, panics: bool| {
+        let (prefills, decodes) = (stated(prefills), stated(decodes));
+        let lists = Lists::of(prefills.len(), decodes.len());
+        let classes = partners(&prefills, &decodes);
+        let mut taken = Vec::new();
+        for (at, worker) in prefills.iter().enumerate() {
+            worker.set(lists.prefills[at].as_ref());
+            if worker.taken {
+                taken.push(lists.prefill_id(at));
+            }
+        }
+        for (at, worker) in decodes.iter().enumerate() {
+            worker.set(lists.decodes[at].as_ref());
+            if worker.taken {
+                taken.push(lists.decode_id(at));
+            }
+        }
+        let admits = |worker: &dyn Worker| taken.contains(&worker_id(worker));
+        let fired = Cell::new(0_u32);
+        let nested = || {
+            fired.set(fired.get() + 1);
+            let req =
+                PlaceRequest::of(MODEL, WorkerLists::Pair(inner.under(&inner_classes, &Open)));
+            let placed = engine.place(&req).expect("nested pair placement");
+            assert_eq!(inner.places(&placed), (0, 0));
+            assert!(!panics, "explain-id header callback unwind");
+        };
+        let headers = ExplainRead(&nested);
+        let before_faults = engine.faults();
+        let request = PlaceRequest {
+            headers: &headers,
+            explain_id_header: Some("x-explain-id"),
+            admits: Some(&admits),
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        };
+        let err = engine.place(&request).expect_err("outer pair sheds");
+        assert!(fired.get() >= 1, "explain-id header callback ran");
+        let expected_faults = before_faults + u64::from(panics) * u64::from(fired.get());
+        assert_eq!(engine.faults(), expected_faults);
+        if !panics {
+            assert!(engine.explained(b"outer-explain").is_some());
+        }
+        match err {
+            Unplaced::Shed {
+                reason,
+                emptied_by,
+                side,
+                ..
+            } => ((reason, emptied_by), side),
+            other => panic!("expected shed, got {other:?}"),
+        }
+    };
+
+    assert_eq!(
+        run("v- v-", "o+", false),
+        (SATURATED, Some(PairSide::Prefill)),
+        "outer prefill saturation shed"
+    );
+    assert_eq!(
+        run("o+", "v-", false),
+        (SATURATED, Some(PairSide::Decode)),
+        "outer decode saturation shed"
+    );
+    assert_eq!(
+        run("v- v-", "o+", true),
+        (SATURATED, Some(PairSide::Prefill)),
+        "outer prefill saturation shed after callback panic"
+    );
+    for (lent, answered) in asked_inside(|| run("v- v-", "o+", false)) {
+        assert_eq!(
+            answered,
+            (SATURATED, Some(PairSide::Prefill)),
+            "nested inside borrowed buffers: {lent}"
+        );
     }
 }

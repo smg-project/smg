@@ -1,6 +1,3 @@
-//! [`EngineLoad`] favors an idle data-parallel engine over an idle rank on a busy one.
-//! Add the scorer to the spec with [`decided_by_engine_load`] and validate against [`stages`].
-
 use std::cell::RefCell;
 
 use smg_grand_central::{
@@ -11,14 +8,12 @@ use smg_grand_central::{
 
 pub const ENGINE_LOAD: &str = "engine-load";
 
-/// Each candidate represents one rank. Even filtered ranks still load their engine,
-/// so sum all requests in flight by [`Candidate::engine`] and favor lower totals.
-/// Idle engines score `1`. The busiest engine among kept ranks scores `0` unless all are idle.
+/// Filtered ranks still load their engine, so in-flight requests are summed per
+/// [`Candidate::engine`]; idle engines score `1`, the busiest kept one `0` unless all are idle.
 #[derive(Debug)]
 pub struct EngineLoad;
 
 thread_local! {
-    /// Each thread reuses the sums without allocating while the engine indices fit.
     static HELD: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -56,17 +51,13 @@ impl Scorer for EngineLoad {
 }
 
 /// The built-in stages plus [`EngineLoad`].
-///
-/// # Errors
-///
-/// The catalog holds the scorer's name already.
 pub fn stages() -> Result<StageRegistry, StageRegistryError> {
     let mut stages = StageRegistry::builtin();
     stages.scorer(ENGINE_LOAD, || Box::new(EngineLoad))?;
     Ok(stages)
 }
 
-/// Append the scorer to every profile and select `best`, preserving the filters.
+/// Appends the [`EngineLoad`] scorer to every profile of `document` and picks `best`; filters stay.
 pub fn decided_by_engine_load(document: &mut PolicySpec) {
     for profile in document.profiles.values_mut() {
         profile.score.push(ScoreSpec::from(ENGINE_LOAD));

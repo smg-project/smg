@@ -1,7 +1,6 @@
 apiVersion: smg.policy/v1
 view:
   labels: [max_model_len=65536, max_model_len=32768]
-  max_report_age_ms: 5000
 profiles:
   to_old:
     pick: round-robin
@@ -12,7 +11,6 @@ admissions:
         - limit: 2
           metrics: [{ name: load.running }, { name: sent.requests }]
     scheduler:
-      mode: enforce
       retry_after_s: { min: 1, max: 5 }
       queues:
         - size: 4

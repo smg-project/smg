@@ -1,5 +1,4 @@
 //! Each in-process `PolicyPlugin` has its own runtime so the test thread can make decisions.
-//! Change the [`Script`] between decisions and inspect received messages in [`Seen`].
 
 use std::{
     net::SocketAddr,
@@ -32,8 +31,6 @@ pub const ALL: u32 = FILTER | SCORE | PICK;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Behaviour {
-    /// Filter for health, score lower as in-flight counts rise and pick the least busy survivor.
-    /// For pick alone, take the lowest nonnegative combined score to differ from the native picker.
     #[default]
     Honest,
     /// Keep and pick only row 0, the busiest here. With all stages native, the least busy row wins.
@@ -78,7 +75,6 @@ pub enum Behaviour {
     EndStream,
 }
 
-/// Hold hello acks so the test controls which stream settles first, even under load.
 #[derive(Clone, Debug)]
 pub struct Gate(Arc<Semaphore>);
 
@@ -89,7 +85,6 @@ impl Default for Gate {
 }
 
 impl Gate {
-    /// Every ack that waits here goes, and a later one does not wait.
     pub fn open(&self) {
         self.0.close();
     }
@@ -103,22 +98,17 @@ impl Gate {
 #[derive(Clone, Debug)]
 pub struct Script {
     pub behaviour: Behaviour,
-    /// Delay before a decision reply or `EndStream`.
     pub delay: Duration,
-    /// Delay before the hello ack, followed by any wait on `hello_gate`.
     pub hello_delay: Duration,
     pub hello_gate: Option<Gate>,
     pub ack_ok: bool,
     pub ack_error: String,
     pub ack_protocol: u32,
     pub implements: u32,
-    /// Counter increments every answer carries.
     pub counters: Vec<(u32, u64)>,
     /// Skip frames and events in `Seen` but keep hellos. Benchmarks can send millions of frames.
     pub forget: bool,
-    /// With `EndStream`, send this error on `Decide` if nonempty, else end cleanly.
     pub end_status: String,
-    /// If nonempty, return these words in the `Observe` Ack on the next message.
     pub observe_ack: String,
 }
 
@@ -147,9 +137,7 @@ pub struct Seen {
     pub frames: Vec<proto::PluginDecide>,
     pub observe_hellos: Vec<proto::PluginHello>,
     pub events: Vec<proto::LifecycleEvent>,
-    /// `Decide` tasks that exit the loop, excluding the early return for `EndStream`.
     pub ended_streams: u32,
-    /// `Observe` calls acknowledged at end of input, excluding early error Acks.
     pub acked_observes: u32,
 }
 
@@ -157,7 +145,6 @@ pub struct Seen {
 struct Shared {
     script: Arc<Mutex<Script>>,
     seen: Arc<Mutex<Seen>>,
-    /// One task per `Decide` stream, gone with the served plugin.
     streams: Arc<Mutex<JoinSet<()>>>,
 }
 
@@ -406,7 +393,6 @@ impl PolicyPlugin for Shared {
                             lock(&shared.seen).frames.push(frame);
                         }
                         if script.behaviour == Behaviour::EndStream {
-                            // Dropping the sender ends the response stream.
                             pause(script.delay).await;
                             if !script.end_status.is_empty() {
                                 let status = Status::internal(script.end_status);
@@ -477,18 +463,14 @@ impl PolicyPlugin for Shared {
     }
 }
 
-/// Server identity and the CA that signs client certificates, all in PEM.
 pub struct ServerTls {
     pub cert_pem: String,
     pub key_pem: String,
     pub client_ca_pem: String,
 }
 
-/// One served plugin; dropped, its server and every stream go.
 pub struct TestPlugin {
-    /// The Unix socket's path (empty for the TLS server).
     pub socket: PathBuf,
-    /// The TLS server's address.
     pub address: Option<SocketAddr>,
     shared: Shared,
     _dir: tempfile::TempDir,
@@ -504,7 +486,6 @@ impl TestPlugin {
             .expect("the test plugin's runtime")
     }
 
-    /// Serves a plugin on a Unix socket in a fresh directory.
     pub fn serve() -> Self {
         let dir = tempfile::tempdir().expect("a directory for the socket");
         let socket = dir.path().join("plugin.sock");
@@ -530,9 +511,7 @@ impl TestPlugin {
         }
     }
 
-    /// Serves a plugin on a loopback port under mutual TLS.
     pub fn serve_tls(tls: &ServerTls) -> Self {
-        // The process TLS provider, as a served plugin installs its own.
         let _ = ring::default_provider().install_default();
         let dir = tempfile::tempdir().expect("a directory");
         let runtime = Self::runtime();
@@ -562,7 +541,6 @@ impl TestPlugin {
         }
     }
 
-    /// Changes how the plugin answers from the next frame on.
     pub fn script(&self, change: impl FnOnce(&mut Script)) {
         change(&mut lock(&self.shared.script));
     }
@@ -579,7 +557,6 @@ impl TestPlugin {
         self.seen().frames.len()
     }
 
-    /// Stops the server: every stream ends and the socket refuses.
     pub fn stop(&mut self) {
         if let Some(runtime) = self.runtime.take() {
             runtime.shutdown_background();

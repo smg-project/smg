@@ -1,12 +1,3 @@
-//! A toy fleet simulation that checks each policy does what it claims, before any engine is
-//! involved: it beats a load-blind baseline when prefixes repeat (cache awareness) and it does not
-//! collapse onto one worker under a hot prefix (load awareness). Only orderings are asserted; the
-//! numbers are printed so a `--nocapture` run reports the relative TTFTs.
-//!
-//! The model: `N` workers, each with a FIFO block cache of `cache_blocks` and a prefill queue that
-//! drains `drain_tokens_per_tick` per tick. A request's TTFT, in ticks, is the queue ahead of it
-//! plus its own uncached tokens, over the drain rate. Dispatching inserts the prompt's blocks and
-//! queues its uncached tokens. One tick is one simulated second for the policies' time parameters.
 #![expect(
     clippy::print_stderr,
     reason = "the simulation reports its numbers under --nocapture"
@@ -25,7 +16,6 @@ struct SimWorker {
     cache: VecDeque<u64>,
     cached: HashSet<u64>,
     cache_blocks: usize,
-    /// Prefill tokens queued, oldest first; each entry is one request.
     queue: VecDeque<f64>,
 }
 
@@ -54,7 +44,6 @@ impl SimWorker {
         }
     }
 
-    /// Drain the queue by `tokens`; returns how many requests completed.
     fn drain(&mut self, mut tokens: f64) -> usize {
         let mut completed = 0;
         while tokens > 0.0 {
@@ -84,7 +73,6 @@ struct Scenario {
     prefix_blocks: usize,
     suffix_blocks: usize,
     arrivals_per_tick: usize,
-    /// Share of requests that go to session 0.
     hot_share: f64,
     requests: usize,
 }
@@ -229,7 +217,6 @@ fn run(scenario: Scenario, chooser: Chooser<'_>, seed: u64) -> Outcome {
     }
 }
 
-/// Policies under test: the product's default.
 fn policies() -> Vec<(&'static str, WorkerSelectionPolicy)> {
     vec![(
         "cache-aware-default",
@@ -303,9 +290,8 @@ fn every_policy_spreads_a_hot_prefix() {
             "{}: {name} mean {:.2} p99 {:.2}",
             HOT_PREFIX.name, outcome.mean_ttft, outcome.p99_ttft
         );
-        // The cache-aware default is the sticky baseline by construction: its
-        // load relief is the host's spill gate and expected-wait selector,
-        // which this simulation does not model.
+        // The cache-aware default is the sticky baseline by construction: its load relief is the
+        // host's spill gate and expected-wait selector, which this simulation does not model.
         if name != "cache-aware-default" {
             assert!(
                 outcome.p99_ttft < sticky.p99_ttft,

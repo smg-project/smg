@@ -1,12 +1,5 @@
-//! One budget covers the whole call, as for pairs and single requests. When timing starts
-//! at the first ask, that decision gets the full budget. Later asks get the remainder even
-//! if only an encoder failed. An ask with no time left sheds under `budget` without naming
-//! a side or making another decision.
-
 use super::*;
 
-/// The picker's millisecond counts against the request, making the next decision's
-/// smaller budget observable.
 #[derive(Debug)]
 struct Noting(Budgets);
 
@@ -27,6 +20,7 @@ impl Picker for Noting {
         out: &mut Targets,
     ) {
         self.0.lock().push(facts.budget_micros);
+        // This millisecond counts against the request, so the next decision gets less.
         thread::sleep(Duration::from_millis(1));
         push_drawn(candidates, kept, out);
     }
@@ -55,9 +49,6 @@ const SPENT: Unplaced = Unplaced::Shed {
     side: None,
 };
 
-/// Split the picks evenly between the two decisions in these cases. Allow up to 10% of
-/// ten seconds to elapse, but require at least the first pick's millisecond. Return the
-/// number of picks per decision.
 fn one_decisions(given: &[u32]) -> usize {
     assert_eq!(given.len() % 2, 0, "two decisions: {given:?}");
     let (first, second) = given.split_at(given.len() / 2);
@@ -125,7 +116,6 @@ fn an_ask_behind_one_given_up_for_an_encoder_alone_is_given_what_the_call_has_le
     let given = std::mem::take(&mut *budgets.lock());
     let first = one_decisions(&given);
 
-    // Separate the asks to distinguish an encoder miss from the subsequent deadline refusal.
     let short = PlaceRequest {
         budget_micros: 500,
         ..asking(lists, items)
@@ -216,8 +206,6 @@ fn an_encode_requests_first_ask_keeps_its_instant_for_a_request_that_states_a_bu
     );
 }
 
-/// Here the route rule runs on both workers after the initial wait decision. If it spends
-/// the remaining budget, the call must shed before waiting on `PrefillsFull`.
 #[test]
 fn a_spent_budget_answers_behind_an_encode_requests_wait_once_its_rule_was_asked() {
     let engine = hearing(fewest(DecodePick::default())).0;

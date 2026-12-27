@@ -1,8 +1,3 @@
-//! Bit-identity guard for resize_bicubic_pil. The fingerprints below pin the
-//! EXACT byte output of the Pillow-exact BICUBIC resize. Any change to the
-//! resize (e.g. parallelization for speed) MUST keep these identical — the
-//! resize feeds vision-encoder input, so its output must stay bit-for-bit
-//! stable to preserve vLLM/PIL parity (accuracy).
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -14,7 +9,6 @@ use llm_multimodal::vision::transforms::resize_bicubic_pil;
 
 use super::make_seeded_image;
 
-/// The binary's seeded pattern at seed 0: what the fingerprints below were taken on.
 fn make(w: u32, h: u32) -> DynamicImage {
     make_seeded_image(w, h, 0)
 }

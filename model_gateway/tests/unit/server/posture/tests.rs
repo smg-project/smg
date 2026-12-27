@@ -58,8 +58,6 @@ fn an_unkeyed_start_names_every_open_surface_and_its_flag() {
     }
 }
 
-/// With an admin listener, the open control plane is named with the
-/// listener's address: that is the address to fence.
 #[test]
 fn an_admin_listener_is_named_with_the_open_control_plane() {
     let open = OpenSurfaces::judge(&unkeyed(), &unkeyed(), false, None);
@@ -125,8 +123,6 @@ fn a_shared_key_closes_both_planes() {
     assert_eq!(open_posture_warning(open, Some(&listener()), None), None);
 }
 
-/// Tenant keys gate the serving routes, and without a shared key the
-/// admin routes deny every request: closed, not open.
 #[test]
 fn tenant_keys_alone_close_both_planes() {
     let serving = AuthConfig::with_tenant_keys(
@@ -164,8 +160,6 @@ fn mesh(mtls: Option<smg_mesh::MTLSConfig>) -> MeshServerConfig {
     }
 }
 
-/// A mesh without TLS is an open control-plane surface even on a keyed
-/// start; with mTLS configured it is not named.
 #[test]
 fn a_mesh_listener_without_tls_is_named_in_the_control_plane() {
     let open = OpenSurfaces::judge(&keyed(), &keyed(), true, Some(&mesh(None)));
@@ -230,9 +224,6 @@ fn a_keyed_start_logs_nothing() {
     assert!(!logs.contain("SECURITY POSTURE"));
 }
 
-/// The sources record names where each secret came from and how many
-/// entries a tenant source held; a secret that was not given has no
-/// field. The record never sees a value, so it cannot carry one.
 #[test]
 fn the_sources_record_names_sources_alone() {
     use crate::observability::logging::test_support::every_line;
@@ -257,16 +248,12 @@ fn the_sources_record_names_sources_alone() {
     assert!(!logs.contain("redis_url="));
 }
 
-/// The launcher's word in the record, beside the command line's three.
 #[test]
 fn a_launcher_given_secret_reads_launcher() {
     assert_eq!(SecretSource::Launcher.as_str(), "launcher");
     assert_eq!(SecretSource::Flag.as_str(), "flag");
 }
 
-/// The gated-routes record says whether the routes are mounted and
-/// names them in both states, with the flags that mount them when
-/// they are off.
 #[traced_test]
 #[test]
 fn the_gated_routes_record_names_the_routes_in_both_states() {

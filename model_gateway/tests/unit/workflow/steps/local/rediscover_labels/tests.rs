@@ -36,8 +36,6 @@ fn context(worker: Arc<dyn Worker>, refresh: bool) -> WorkflowContext<WorkerUpda
     WorkflowContext::new(WorkflowInstanceId::new(), data)
 }
 
-/// A ZMQ worker whose link is not up has nothing to re-read yet: the
-/// labels stay, and the next transition into service refreshes again.
 #[tokio::test]
 async fn a_zmq_worker_without_its_link_is_skipped() {
     let worker: Arc<dyn Worker> = Arc::new(
@@ -54,9 +52,6 @@ async fn a_zmq_worker_without_its_link_is_skipped() {
     assert!(ctx.data.fresh_engine_labels.is_none());
 }
 
-/// A ZMQ worker's refresh reads the window its link learned at the
-/// handshake and keeps what registration read from the model's files.
-/// It also keeps the cache partition fields that registration wrote.
 #[tokio::test]
 async fn a_zmq_worker_reads_its_handshake_window() {
     use std::time::Duration;
@@ -154,8 +149,6 @@ async fn without_a_refresh_request_the_step_is_skipped() {
     assert!(ctx.data.fresh_engine_labels.is_none());
 }
 
-/// A read that fails leaves nothing for the update step: the worker keeps
-/// its labels, and the step reports a retryable error.
 #[tokio::test]
 async fn a_failed_read_leaves_the_worker_unchanged() {
     let worker: Arc<dyn Worker> = Arc::new(

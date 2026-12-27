@@ -7,7 +7,6 @@ use tracing_test::traced_test;
 
 use super::*;
 
-/// The membership table of a gateway the tests' pods are not.
 fn members(state: &ClusterState) -> MemberTable {
     MemberTable::new(Arc::clone(state), "this-gateway")
 }
@@ -54,12 +53,6 @@ fn test_apply_router_event_apply_then_delete() {
     );
 }
 
-/// A membership change the discovery watcher makes writes the same
-/// transition line as the gossip loop and the probe handler, once per
-/// change and naming the status held before: a ready pod that joins, a
-/// ready pod at another address (the address held before is named), a
-/// deleted pod, a replacement pod at another address after a delete. A ready pod seen
-/// again at its address changes nothing and writes no second line.
 #[test]
 fn a_pod_event_that_changes_the_membership_writes_the_transition_line() {
     use crate::observability::logging::test_support::every_line;
@@ -142,8 +135,6 @@ fn test_apply_router_event_terminating_marks_down() {
     );
 }
 
-/// A pod not ready suspects an `Alive` member at its name, whatever its
-/// address, at the event, as main does; a suspicion or a leave stands.
 #[test]
 fn a_pod_not_ready_suspects_its_live_member() {
     let (config, pod) = router_config_and_pod();
@@ -586,8 +577,6 @@ fn a_list_of_no_router_pod_is_said_in_a_warning() {
     ));
 }
 
-/// A member's word at its pod's address stands while its pod is ready: a
-/// gateway named for its pod, as the chart names it, keeps its entry.
 #[test]
 fn a_members_word_at_its_pods_address_stands_whatever_its_pod_does() {
     let (config, pod) = router_config_and_pod();
@@ -620,7 +609,6 @@ fn a_members_word_at_its_pods_address_stands_whatever_its_pod_does() {
     assert!(moved.is_empty(), "{moved:?}");
 }
 
-/// A relist can find a replacement without seeing the old pod's deletion.
 #[test]
 fn a_first_ready_pod_replaces_only_a_down_member() {
     let (config, pod) = router_config_and_pod();
@@ -661,9 +649,6 @@ fn a_first_ready_pod_replaces_only_a_down_member() {
     }
 }
 
-/// The watch writes nothing over this gateway's own entry, nor a pod at its
-/// address: its pod ready at another address than the one it advertises,
-/// or under another name at its address, leaves the table as it was.
 #[test]
 fn a_ready_pod_leaves_this_gateways_own_entry() {
     let (config, pod) = router_config_and_pod();
@@ -685,8 +670,6 @@ fn a_ready_pod_leaves_this_gateways_own_entry() {
     }
 }
 
-/// A deleted or terminating pod ends the member at its name at the event,
-/// whoever wrote the entry and whatever address it advertises, as main does.
 #[test]
 fn a_deleted_pod_ends_the_member_at_its_name_whatever_its_address() {
     let (config, pod) = router_config_and_pod();
@@ -726,7 +709,6 @@ fn a_deleted_pod_ends_the_member_at_its_name_whatever_its_address() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// Termination and removal void peer probes; seeing a terminating pod again does not.
 #[test]
 fn a_terminating_pod_seen_again_keeps_the_peer_probe_report() {
     let (config, pod) = router_config_and_pod();
@@ -766,9 +748,6 @@ fn a_terminating_pod_seen_again_keeps_the_peer_probe_report() {
     assert_ne!(report(), terminating, "the removal voids probes again");
 }
 
-/// A relist that finds the pod replaced by a new pod already terminating
-/// voids the old pod's probes at once, and keeps the new pod until its
-/// removal is seen.
 #[test]
 fn a_terminating_replacement_in_a_relist_voids_the_old_pods_probes() {
     let (config, pod) = router_config_and_pod();
@@ -836,8 +815,6 @@ fn terminating(mut pod: Pod) -> Pod {
     pod
 }
 
-/// A cluster-wide watch writes a pod under its own name, the name the chart
-/// gives its gateway, so the pod's end reaches its member wherever it advertises.
 #[test]
 fn a_cluster_wide_watch_withdraws_the_member_named_for_its_pod() {
     use NodeStatus::{Alive, Down, Suspected};
@@ -877,8 +854,6 @@ fn a_cluster_wide_watch_withdraws_the_member_named_for_its_pod() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// While a pod holds its name, a namesake in another namespace writes nothing,
-/// at its own socket or at the holder's.
 #[traced_test]
 #[test]
 fn a_namesake_in_another_namespace_writes_nothing_while_the_first_pod_holds_the_name() {
@@ -942,7 +917,6 @@ fn a_namesake_in_another_namespace_writes_nothing_while_the_first_pod_holds_the_
     ));
 }
 
-/// A waiting namesake needs no event of its own to take the freed name.
 #[test]
 fn a_waiting_namesake_takes_the_name_at_its_latest_sight_once_the_holder_is_gone() {
     use Event::{Apply, Delete, Init, InitApply, InitDone};
@@ -1039,7 +1013,6 @@ fn a_waiting_namesake_takes_the_name_at_its_latest_sight_once_the_holder_is_gone
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// A handover leaves a peer's newer discovery at a socket neither pod was seen at.
 #[test]
 fn a_handover_leaves_a_peers_discovery_at_another_socket() {
     use Event::{Apply, Delete};
@@ -1065,8 +1038,6 @@ fn a_handover_leaves_a_peers_discovery_at_another_socket() {
     assert_eq!(state.read()["r1"], discovery);
 }
 
-/// A namesake takes the name with what it did while waiting: a peer's discovery at its
-/// first socket ends when it replaces its pod there, or when it goes after a port change.
 #[test]
 fn a_namesake_takes_the_name_with_each_sight_it_had_while_waiting() {
     use Event::{Apply, Delete};
@@ -1116,8 +1087,6 @@ fn a_namesake_takes_the_name_with_each_sight_it_had_while_waiting() {
     }
 }
 
-/// A waiting namespace takes the name with its latest pod's readiness: a pod that pod
-/// replaced has ended already, and a sight with no socket merges into the next.
 #[test]
 fn a_namesake_takes_the_name_with_its_latest_pods_readiness_only() {
     use Event::{Apply, Delete, Init, InitApply, InitDone};
@@ -1212,8 +1181,6 @@ fn a_namesake_takes_the_name_with_its_latest_pods_readiness_only() {
     }
 }
 
-/// A relist that finds the holder replaced at a waiting namesake's socket and the
-/// namesake gone leaves the replacement there.
 #[test]
 fn a_namesakes_end_spares_the_socket_its_holder_has_taken() {
     use Event::{Apply, Init, InitApply, InitDone};
@@ -1241,8 +1208,6 @@ fn a_namesakes_end_spares_the_socket_its_holder_has_taken() {
     );
 }
 
-/// The holder's pod taking a waiting pod's socket ends that pod there first, so a probe
-/// sent there before is void.
 #[test]
 fn a_holder_taking_a_waiting_pods_socket_voids_the_probes_sent_there() {
     use Event::{Apply, Init, InitApply, InitDone};
@@ -1265,9 +1230,6 @@ fn a_holder_taking_a_waiting_pods_socket_voids_the_probes_sent_there() {
     assert_eq!(status_of(&state.read()["r1"]), NodeStatus::Alive);
 }
 
-/// A pod a relist finds at the socket of a pod waiting for its name ends that pod there
-/// before it takes the name, in either order of the list, so a probe sent there before
-/// is void.
 #[test]
 fn a_relisted_pod_taking_an_unlisted_waiting_pods_socket_voids_the_probes_sent_there() {
     use Event::{Apply, Init, InitApply, InitDone};
@@ -1297,8 +1259,6 @@ fn a_relisted_pod_taking_an_unlisted_waiting_pods_socket_voids_the_probes_sent_t
     }
 }
 
-/// A pod that terminated while it waited and that a relist finds again takes the name
-/// with no second end, so a probe sent there since stands until its removal.
 #[test]
 fn a_relisted_terminating_pod_that_waited_takes_the_name_without_ending_again() {
     use Event::{Apply, Delete, Init, InitApply};
@@ -1331,8 +1291,6 @@ fn a_relisted_terminating_pod_that_waited_takes_the_name_without_ending_again() 
     assert_ne!(probe_report(&state), before, "its removal");
 }
 
-/// A terminating pod that took the name is replaced as a holder is: a member confirmed
-/// under the name elsewhere stands.
 #[test]
 fn a_terminating_pod_that_took_the_name_is_replaced_past_its_live_member() {
     use Event::{Apply, Delete};
@@ -1367,8 +1325,6 @@ fn a_terminating_pod_that_took_the_name_is_replaced_past_its_live_member() {
     );
 }
 
-/// A waiting pod that terminated ended at its socket then, so taking the name ends it
-/// there again only at its removal.
 #[test]
 fn a_terminating_pod_taking_the_name_ends_at_its_socket_again_only_when_removed() {
     use Event::{Apply, Delete};
@@ -1392,8 +1348,6 @@ fn a_terminating_pod_taking_the_name_ends_at_its_socket_again_only_when_removed(
     assert_ne!(probe_report(&state), before, "its removal");
 }
 
-/// A waiting pod that terminated takes the name with its live member, which ends then
-/// whichever of the two a relist lists first.
 #[test]
 fn a_terminating_pod_taking_the_name_ends_its_live_member_in_either_list_order() {
     use Event::{Apply, Init, InitApply};
@@ -1437,7 +1391,6 @@ fn a_terminating_pod_taking_the_name_ends_its_live_member_in_either_list_order()
 
 const GREEN_SOCKET: &str = "10.1.0.2:7100";
 
-/// Writes this gateway's report of a peer's probe at `address`, as gossip would.
 fn report_probe_at(state: &ClusterState, address: &str) {
     state
         .write()
@@ -1452,8 +1405,6 @@ fn probe_report(state: &ClusterState) -> Vec<u8> {
     state.read()["this-gateway"].metadata["probe-peer:r2"].clone()
 }
 
-/// A namesake's earlier sight is replayed in its latest state, so a handover to a ready
-/// pod suspects no live member at its latest socket.
 #[test]
 fn a_handover_to_a_ready_namesake_leaves_its_live_member_alive() {
     use Event::Apply;
@@ -1487,7 +1438,6 @@ fn a_handover_to_a_ready_namesake_leaves_its_live_member_alive() {
     );
 }
 
-/// A relist that hands the name on publishes no namesake it has not listed yet.
 #[test]
 fn a_handover_during_a_relist_publishes_no_namesake_it_has_not_listed() {
     use Event::{Apply, Init, InitApply, InitDone};
@@ -1514,7 +1464,6 @@ fn a_handover_during_a_relist_publishes_no_namesake_it_has_not_listed() {
     );
 }
 
-/// A holder replaced by a pod at this gateway's socket hands its name on.
 #[test]
 fn a_holder_replaced_at_this_gateways_socket_hands_on_its_name() {
     use Event::Apply;
@@ -1536,7 +1485,6 @@ fn a_holder_replaced_at_this_gateways_socket_hands_on_its_name() {
     );
 }
 
-/// A peer's ready discovery of `r1` at `address`.
 fn discover_r1(state: &ClusterState, address: &str) {
     let discovery = NodeState {
         name: "r1".into(),
@@ -1548,7 +1496,6 @@ fn discover_r1(state: &ClusterState, address: &str) {
     state.write().insert(discovery.name.clone(), discovery);
 }
 
-/// A waiting pod ends when its replacement is seen, so the handover voids no later probe.
 #[test]
 fn a_waiting_pods_replacement_ends_it_at_once_and_the_handover_voids_nothing_more() {
     use Event::{Apply, Delete};
@@ -1591,7 +1538,6 @@ fn a_waiting_pods_replacement_ends_it_at_once_and_the_handover_voids_nothing_mor
     );
 }
 
-/// A pod that terminates before it has a socket ends at the one it is seen at next.
 #[test]
 fn a_terminating_pods_end_reaches_a_socket_first_seen_while_it_terminates() {
     let (config, blue, _) = router_namesakes();
@@ -1612,8 +1558,6 @@ fn a_terminating_pods_end_reaches_a_socket_first_seen_while_it_terminates() {
     );
 }
 
-/// This gateway's own pod is never written, so it holds no name a namesake waits for,
-/// also when first listed before it has an IP.
 #[test]
 fn this_gateways_own_pod_leaves_its_name_to_a_namesake() {
     use Event::{Apply, Delete};
@@ -1666,8 +1610,6 @@ fn this_gateways_own_pod_leaves_its_name_to_a_namesake() {
     }
 }
 
-/// A waiting pod that a relist hands the name to takes what it answered as at its socket
-/// while it waited, so its end ends that too.
 #[test]
 fn a_waiting_pod_that_takes_the_name_in_a_relist_ends_what_it_answered_as() {
     use Event::{Apply, Delete, Init, InitApply, InitDone};
@@ -1682,7 +1624,6 @@ fn a_waiting_pod_that_takes_the_name_in_a_relist_ends_what_it_answered_as() {
     let mut routers = RouterPods::default();
     routers.apply_router_event(&Apply(without_ip), &config, &table, 7000);
     routers.apply_router_event(&Apply(green.clone()), &config, &table, 7000);
-    // The mesh's record of `g` answering at green's socket for discovery `r1` without a followed pod.
     let claim = encode_claim(MemberTable::claim_mark(), "10.1.0.2:7100", "r1", &[]);
     state
         .write()
@@ -1719,8 +1660,6 @@ fn table_with_this_gateway_at(address: &str) -> ClusterState {
     state
 }
 
-/// A holder whose socket turns into this gateway's own is followed there as anywhere:
-/// moving ends nothing, termination ends its member, deletion hands its name on.
 #[test]
 fn a_holder_seen_at_this_gateways_own_socket_ends_only_as_it_would_anywhere() {
     use Event::{Apply, Delete};
@@ -1769,7 +1708,6 @@ fn a_holder_seen_at_this_gateways_own_socket_ends_only_as_it_would_anywhere() {
     }
 }
 
-/// An alias at a waiting namesake's socket names an earlier pod, so it ends when the name is handed on.
 #[test]
 fn a_namesake_that_takes_the_name_is_written_past_an_alias_at_its_socket() {
     use Event::{Apply, Delete, Init, InitApply, InitDone};
@@ -1844,8 +1782,6 @@ fn a_namesake_that_takes_the_name_is_written_past_an_alias_at_its_socket() {
     }
 }
 
-/// A waiting pod ends at the socket seen last, also when seen next with none, and at one
-/// its delete carries.
 #[test]
 fn a_waiting_pod_ends_at_its_last_socket_and_at_its_deletes() {
     use Event::{Apply, Delete};
@@ -1880,8 +1816,6 @@ fn a_waiting_pod_ends_at_its_last_socket_and_at_its_deletes() {
     }
 }
 
-/// A handover ends no pod that keeps waiting: one already ended, or one a relist under
-/// way lists next.
 #[test]
 fn a_handover_ends_no_pod_that_keeps_waiting() {
     use Event::{Apply, Delete, Init, InitApply, InitDone};
@@ -1942,8 +1876,6 @@ fn a_handover_ends_no_pod_that_keeps_waiting() {
     }
 }
 
-/// A pod a relist has not listed yet waits even when no pod holds its name. It ends at
-/// its socket when the relist lists it replaced or moved, or completes without it.
 #[test]
 fn a_waiting_pod_a_relist_has_not_listed_ends_only_when_the_list_completes() {
     use Event::{Apply, Init, InitApply, InitDone};
@@ -2009,8 +1941,6 @@ fn a_waiting_pod_a_relist_has_not_listed_ends_only_when_the_list_completes() {
     }
 }
 
-/// A holder replaced by a pod at this gateway's own socket is gone with its UID, so its
-/// late delete leaves the member standing.
 #[test]
 fn a_late_delete_of_a_holder_replaced_at_this_gateways_socket_ends_nothing() {
     use Event::{Apply, Delete};
@@ -2037,8 +1967,6 @@ fn a_late_delete_of_a_holder_replaced_at_this_gateways_socket_ends_nothing() {
     assert_eq!(state.read()["r1"], member);
 }
 
-/// A namesake's late delete after its namespace's pod moved to this gateway's own socket
-/// leaves a newer discovery at its old socket standing.
 #[test]
 fn a_late_delete_of_a_pod_replaced_at_this_gateways_socket_ends_nothing_under_a_namesake() {
     use Event::{Apply, Delete};
@@ -2065,7 +1993,6 @@ fn a_late_delete_of_a_pod_replaced_at_this_gateways_socket_ends_nothing_under_a_
     assert_eq!(state.read()["r1"], newer);
 }
 
-/// This gateway's own pod, seen later with no IP, still takes no name from a namesake.
 #[test]
 fn this_gateways_pod_seen_with_no_ip_leaves_the_name_to_a_namesake() {
     use Event::Apply;
@@ -2110,8 +2037,6 @@ fn report_probe_for(state: &ClusterState, key: &str, address: &str) {
         });
 }
 
-/// A waiting pod that starts terminating without an IP keeps its last known socket through
-/// termination and final removal, so a join sent in between is voided when it is deleted.
 #[test]
 fn a_waiting_pod_terminating_without_an_ip_retains_its_socket_for_removal() {
     use Event::{Apply, Delete};
@@ -2166,8 +2091,6 @@ fn a_waiting_pod_terminating_without_an_ip_retains_its_socket_for_removal() {
     );
 }
 
-/// A waiting pod terminating without IP or port annotation keeps its last full socket and
-/// does not retire an unrelated discovery on the default port.
 #[test]
 fn a_waiting_pod_terminating_without_ip_or_port_keeps_its_last_port() {
     use Event::{Apply, Delete};
@@ -2187,8 +2110,6 @@ fn a_waiting_pod_terminating_without_ip_or_port_keeps_its_last_port() {
     assert_eq!(status_of(&state.read()["r1"]), NodeStatus::Alive);
 }
 
-/// A waiting pod that terminates without an IP and is relisted terminating without an IP
-/// takes the name without ending again, keeping a fresh probe standing until removal.
 #[test]
 fn a_relisted_terminating_pod_without_ip_takes_the_name_without_ending_again() {
     use Event::{Apply, Delete, Init, InitApply};
@@ -2215,8 +2136,6 @@ fn a_relisted_terminating_pod_without_ip_takes_the_name_without_ending_again() {
     assert_ne!(probe_report(&state), before, "its removal");
 }
 
-/// A socketless waiting pod that acquires its first IP during a deferred relist handoff
-/// adopts its previously confirmed alias, so deleting it voids that alias's probes.
 #[test]
 fn a_socketless_waiting_pod_acquiring_an_ip_in_a_relist_adopts_its_alias() {
     use Event::{Apply, Delete, Init, InitApply, InitDone};
@@ -2263,8 +2182,6 @@ fn a_socketless_waiting_pod_acquiring_an_ip_in_a_relist_adopts_its_alias() {
     );
 }
 
-/// A waiting pod that is newly terminating during a deferred relist handoff adopts its
-/// alias before recording termination, so a pending probe of that alias is voided at once.
 #[test]
 fn a_relisted_newly_terminating_namesake_adopts_its_alias_before_ending() {
     use Event::{Apply, Init, InitApply};
@@ -2299,8 +2216,6 @@ fn a_relisted_newly_terminating_namesake_adopts_its_alias_before_ending() {
     );
 }
 
-/// Green, waiting with no IP, takes the name before it has a socket; at its first one it
-/// adopts what was answered there while it waited, so its deletion ends `g`.
 #[test]
 fn a_waiting_pod_that_takes_the_name_before_its_first_ip_ends_what_was_answered_there() {
     use Event::{Apply, Delete};
@@ -2329,8 +2244,6 @@ fn a_waiting_pod_that_takes_the_name_before_its_first_ip_ends_what_was_answered_
     assert!(!own.metadata.contains_key("name-of:g"));
 }
 
-/// A socketless waiter queued after an earlier UID ended and left an alias detached does
-/// not inherit that alias when it later receives that socket.
 #[test]
 fn a_socketless_waiter_does_not_inherit_an_alias_ended_before_it_waited() {
     use Event::{Apply, Delete};
@@ -2372,8 +2285,6 @@ fn a_socketless_waiter_does_not_inherit_an_alias_ended_before_it_waited() {
     );
 }
 
-/// A socketless waiter does not take an alias answered before it waited, though the
-/// holder credited with it ends after, and a later waiter at its socket does not end it.
 #[test]
 fn a_socketless_waiter_does_not_inherit_an_alias_answered_before_it_waited() {
     use Event::{Apply, Delete};

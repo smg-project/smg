@@ -1,19 +1,5 @@
-//! A band's queue orders that choose among the tickets that fit, in a
-//! gateway: one case an order for a `single` request. The cases of `fifo`
-//! and `first-fit` stand in the family's root, and these file their
-//! requests as those do: a load limit of ten tokens on one worker, a queue
-//! of two tickets, and requests that state their size by their tokens. The
-//! case of `tenant-fair` files three requests of two tenants, so its queue
-//! takes three tickets, and each request states its tenant.
-//!
-//! Four more cases file pairs, on a `pd-pair` binding whose load limit
-//! reads the prefill workers: one each of `first-fit`, `best-fit` and
-//! `tenant-fair`, and one of a queue's threshold, where a band's starved
-//! pair goes ahead of a higher band's.
-
 use super::*;
 
-/// Releasing the second placement leaves five tokens on a single worker.
 fn two_behind_a_full_worker(
     registry: &WorkerRegistry,
     policies: &PolicyRegistry,
@@ -50,14 +36,10 @@ async fn under_best_fit_the_request_that_leaves_the_least_room_goes_first() {
     assert!(waits, "under first-fit the later request waits on");
 }
 
-/// The tenant whose two requests come first in the case of `tenant-fair`.
 const ONE: &str = "auth:one";
 
-/// The tenant whose one request comes behind them.
 const OTHER: &str = "auth:other";
 
-/// [`ordered_spec`] on three tickets: the queue of the band -100 takes
-/// three, and so does the scheduler's cap over every queue.
 fn ordered_spec_on_three(order: &str) -> PolicySpec {
     let mut text = serde_json::to_value(ordered_spec(order)).expect("the spec's text");
     let scheduler = &mut text["admissions"]["batch"]["scheduler"];
@@ -66,13 +48,10 @@ fn ordered_spec_on_three(order: &str) -> PolicySpec {
     serde_json::from_value(text).expect("a spec whose queue takes three tickets")
 }
 
-/// [`single_under`] the spec of [`ordered_spec_on_three`] with `order`.
 fn ordered_on_three(order: &str) -> (Arc<WorkerRegistry>, PolicyRegistry) {
     single_under(&ordered_spec_on_three(order))
 }
 
-/// One ask of the gateway's engine for a request of the tenant `tenant` in
-/// the band -100 whose prompt is two tokens, with `hold` lent.
 fn ask_two_as(
     registry: &WorkerRegistry,
     policies: &PolicyRegistry,
@@ -88,7 +67,6 @@ fn ask_two_as(
     select_single(registry, policies, MODEL, POOL, None, inputs, stated)
 }
 
-/// Four free tokens let two tenants place one request each.
 fn two_tenants_behind_a_full_worker(
     registry: &WorkerRegistry,
     policies: &PolicyRegistry,
@@ -136,8 +114,6 @@ async fn under_tenant_fair_another_tenants_request_goes_ahead_of_a_tenants_secon
     assert!(waits, "under first-fit the other tenant's request waits on");
 }
 
-/// `document` on a `pd-pair` binding: its bindings are the pair's of
-/// [`holding_spec`], and its load limit reads the prefill workers.
 fn on_a_pair(mut document: PolicySpec) -> PolicySpec {
     document.bindings = holding_spec(60_000, true).bindings;
     let batch = document.admissions.get_mut("batch");
@@ -147,8 +123,6 @@ fn on_a_pair(mut document: PolicySpec) -> PolicySpec {
     document
 }
 
-/// A gateway's one prefill and one decode, its policies under `document`
-/// on a `pd-pair` binding ([`on_a_pair`]), and the index of its pairs.
 fn pair_under(document: PolicySpec) -> (Arc<WorkerRegistry>, PolicyRegistry, Arc<PdPairIndex>) {
     let registry = Arc::new(one_pair());
     let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
@@ -157,9 +131,6 @@ fn pair_under(document: PolicySpec) -> (Arc<WorkerRegistry>, PolicyRegistry, Arc
     (registry, policies, pairs)
 }
 
-/// One ask of the gateway's engine for a pair of the tenant `tenant` in
-/// the band -100 whose prompt is `size` tokens, with `hold` lent. An empty
-/// `tenant` states none.
 fn ask_pair_sized(
     registry: &WorkerRegistry,
     policies: &PolicyRegistry,
@@ -178,7 +149,6 @@ fn ask_pair_sized(
     )
 }
 
-/// Fill one prefill worker. Releasing the second pair returns four tokens.
 fn pairs_behind_a_full_worker<const N: usize>(
     registry: &WorkerRegistry,
     policies: &PolicyRegistry,
@@ -262,9 +232,7 @@ async fn a_starved_pair_of_a_band_is_tried_first_past_its_threshold() {
     let placed = ask(0, &hold).expect("the higher band is placed at its turn");
 
     let mut next = held(0);
-    // A second past the threshold: under a paused clock a ticket's age
-    // reads a moment short of the time slept.
-    tokio::time::sleep(Duration::from_secs(11)).await;
+    until_aged(Duration::from_secs(11)).await;
     drop(placed);
     let hold = low.await.expect("the starved pair's turn comes");
     let waits = futures::poll!(&mut next).is_pending();

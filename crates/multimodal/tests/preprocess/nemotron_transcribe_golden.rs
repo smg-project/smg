@@ -1,8 +1,3 @@
-//! Full-waveform parity with the pinned native vLLM Nemotron Transcribe processor.
-//!
-//! The generator executes the original native processor and audio parser. These
-//! tests use the public processor entry point, including the production decoder
-//! for stereo arrays and PCM WAVs, and compare every row of a native batch.
 #![allow(clippy::expect_used, clippy::panic)]
 
 use std::{
@@ -237,7 +232,6 @@ fn parse_fixture(source: &str) -> Golden {
             &case.length_dtype,
             &case.length_device,
         );
-        // Check the complete expected vector before any zipped element comparison.
         assert_eq!(
             expected_samples(case).len(),
             case.expected_length,
@@ -320,8 +314,6 @@ fn expected_samples(case: &Case) -> Vec<f32> {
     }
 }
 
-/// Encode the two reference array layouts as lossless float WAV, so channel
-/// reduction is performed by the public production decoder.
 fn stereo_wav(samples: &[Vec<f32>], rate: usize) -> Vec<u8> {
     assert!(!samples.is_empty(), "stereo input must contain frames");
     let interleaved: Vec<f32> = if samples.len() == 2 {
@@ -407,8 +399,6 @@ async fn clip(case: &Case) -> Arc<AudioClip> {
 }
 
 fn assert_lengths(output: &PreprocessedEncoderInputs, expected: &[usize], name: &str) {
-    // The concrete variant gates signed i64 storage, rather than coercing a
-    // differently typed output through a float conversion.
     match output.model_specific.get(NEMOTRON_AUDIO_LENGTH_KEY) {
         Some(ModelSpecificValue::IntTensor { data, shape }) => {
             assert_eq!(shape, &[expected.len()], "{name}: length shape");

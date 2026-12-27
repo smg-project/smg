@@ -1,21 +1,5 @@
-//! The gateway narrows the pool before estimating load. The least-load scorer uses only
-//! the two draws or the workers tied for fewest requests in flight to fill in missing rates
-//! and give unreported workers a starting point from the best reporting peer. Pickers
-//! comparing waits use the scorer's 1 µs tie band.
-//!
-//! Reference counts come from gateway revision `058a0c016`, with a fresh policy for each
-//! of 6,000 decisions per case on the same pool. Compare shares with `one_distribution`.
-//! The gateway's regular workers in that sample used `live_rate`. Prefill reproduces that
-//! drain here because `Single` uses `default_throughput`.
-//!
-//! Two rules differ from the gateway.
-//!
-//! - For `LeastRequests`, the gateway keeps workers within 1 µs of the running minimum
-//!   when considered. We use the final minimum so pool order cannot change eligibility.
-//!   The rules can diverge when three or more waits chain across more than 1 µs.
-//! - Beyond about 16 s of wait or span across the compared set, `f32` scores lose
-//!   microsecond resolution. Equal rounded scores tie, otherwise the lesser wins.
-//!   None of these pools reaches that range.
+//! Two rules differ from the gateway: LeastRequests uses the final minimum, not the running one,
+//! and `f32` scores lose microsecond resolution beyond about 16 s of wait.
 #![expect(clippy::expect_used, reason = "tests that stop on a broken setup")]
 
 use smg_grand_central::{
@@ -58,7 +42,6 @@ fn form(metric: PowerOfTwoMetric) -> Engine {
         .expect("the form validates")
 }
 
-/// Nothing is dispatched, so no decision carries credit into the next.
 fn counts(metric: PowerOfTwoMetric, workers: &[Worker], prompt_tokens: u32) -> Vec<u32> {
     let engine = form(metric);
     let clock = 1_000;
@@ -107,8 +90,6 @@ fn counts(metric: PowerOfTwoMetric, workers: &[Worker], prompt_tokens: u32) -> V
     counts
 }
 
-/// The replay requires matching zeros. Other shares may differ by up to four standard
-/// deviations of the difference between two samples of `DRAWS` decisions.
 fn one_distribution(here: &[u32], recorded: &[u32]) -> bool {
     let share = |count: u32| f64::from(count) / f64::from(DRAWS);
     here.len() == recorded.len()
@@ -138,7 +119,6 @@ fn hold(
     assert!(parted.is_empty(), "{pool}:\n{}", parted.join("\n"));
 }
 
-/// When the two workers with one request compete on wait, the one without a report loses.
 #[test]
 fn a_fast_worker_passed_over_lifts_no_worker_without_a_report() {
     let workers = [
@@ -183,7 +163,6 @@ fn a_slow_worker_passed_over_changes_nothing_either() {
     );
 }
 
-/// The two workers with one request tie when compared together because they use the same rate.
 #[test]
 fn a_missing_rate_stands_in_from_the_workers_compared() {
     let workers = [reporting(1, 0), reporting(1, 100), reporting(5, 100_000)];
@@ -199,7 +178,6 @@ fn a_missing_rate_stands_in_from_the_workers_compared() {
     );
 }
 
-/// An exact comparison would give the faster worker every decision in all three forms.
 #[test]
 fn waits_within_a_microsecond_are_one_tie_and_drawn() {
     let workers = [reporting(1, 100_000), reporting(1, 100_001)];
@@ -230,8 +208,6 @@ fn waits_further_apart_are_no_tie() {
     );
 }
 
-/// With 0.4 µs steps only the extremes fall outside the tie band as a pair. For `LeastRequests`,
-/// the gateway includes the slowest in this order, recording `[1511, 1459, 1524, 1506]`.
 #[test]
 fn a_chain_of_waits_is_drawn_within_a_microsecond_of_the_least() {
     let workers = [

@@ -1,17 +1,3 @@
-//! Integration tests for the mesh stream chunking transport.
-//!
-//! The sender and receiver halves run through their public call seams without a gRPC loop,
-//! so a failure points at the chunking, assembler or dispatch code.
-//!
-//! - Round trips: a small value takes the single-chunk fast path with no assembler state;
-//!   an oversized value is split by `chunk_value`, reassembled by `ChunkAssembler` and
-//!   delivered as fragments.
-//! - A timed-out partial assembly is GC'd and the subscriber never fires.
-//! - Overlapping publishes to one key resolve to the newer generation.
-//! - Parallel publishes to distinct keys, and from two senders under one key, do not mix.
-//! - `tree:page:*` values are bounded by the repair-page size contract, so they take the
-//!   single-chunk fast path in `dispatch_stream_batch` without touching the assembler.
-
 use std::{sync::Arc, time::Duration};
 
 use bytes::Bytes;
@@ -27,11 +13,8 @@ use crate::{
     },
 };
 
-/// Chunk size for tests, smaller than production; callers must stay below whatever cap is
-/// set. Tests that force a chunk count size their payload against it.
 const TEST_MAX_CHUNK_BYTES: usize = 1024;
 
-/// Test helper wrapping [`dispatch_stream_batch`] with a `&str` peer name.
 fn dispatch_from_peer(
     mesh_kv: &MeshKV,
     peer_id: &str,
@@ -41,8 +24,6 @@ fn dispatch_from_peer(
     dispatch_stream_batch(mesh_kv, source_peer.as_ref(), entries);
 }
 
-/// Feed the sender's `StreamBatch`es to the receiver's dispatch path, one call per batch.
-/// Stands in for the wire: the entries bypass prost.
 fn deliver_batches(mesh_kv: &MeshKV, peer_id: &str, entries: Vec<StreamEntry>) {
     let source_peer = (!peer_id.is_empty()).then(|| Arc::<str>::from(peer_id));
     for batch in build_stream_batches(
@@ -54,13 +35,10 @@ fn deliver_batches(mesh_kv: &MeshKV, peer_id: &str, entries: Vec<StreamEntry>) {
     }
 }
 
-/// Concatenate a fragmented subscriber payload into one `Vec<u8>` for comparison.
 fn flatten_payload(fragments: &[Bytes]) -> Vec<u8> {
     fragments.iter().flat_map(|b| b.iter().copied()).collect()
 }
 
-/// A receiver with the `td:` prefix configured as a 64 KiB broadcast stream:
-/// where the round-trip tests start.
 fn receiver_with_td_stream() -> (MeshKV, Arc<StreamNamespace>) {
     let mesh_kv = MeshKV::new("receiver".to_string());
     let ns = mesh_kv.configure_stream_prefix(
@@ -122,7 +100,6 @@ async fn round_trip_multi_chunk_reassembles_in_fragments() {
     let (mesh_kv, ns) = receiver_with_td_stream();
     let mut sub = ns.subscribe("model-big");
 
-    // Three full chunks plus a short tail.
     let payload: Vec<u8> = (0u8..=255)
         .cycle()
         .take(3 * TEST_MAX_CHUNK_BYTES + 7)
@@ -170,7 +147,6 @@ async fn partial_assembly_times_out_and_is_gcd() {
     );
     assert_eq!(all_entries.len(), 2);
 
-    // Only the first chunk is delivered.
     let first = vec![all_entries[0].clone()];
     deliver_batches(&mesh_kv, "sender", first);
     assert_eq!(
@@ -188,7 +164,6 @@ async fn partial_assembly_times_out_and_is_gcd() {
         "stale partial should be evicted by gc"
     );
 
-    // The value never completed, so the subscriber never fires.
     match sub.receiver.try_recv() {
         Err(TryRecvError::Empty) => {}
         other => panic!("no event expected for GC'd partial, got {other:?}"),
@@ -228,7 +203,6 @@ async fn concurrent_generations_newer_wins_older_dropped() {
         TEST_MAX_CHUNK_BYTES,
     );
 
-    // Reordered delivery from one peer: old[0], new[0], old[1], new[1].
     deliver_batches(
         &mesh_kv,
         "sender",
@@ -289,7 +263,6 @@ async fn multi_key_parallel_reassembly_isolates_per_key() {
         TEST_MAX_CHUNK_BYTES,
     );
 
-    // Interleaved, so neither value finishes before the other starts.
     deliver_batches(
         &mesh_kv,
         "sender",
@@ -326,8 +299,6 @@ async fn same_key_from_two_peers_reassembles_independently() {
     let mut sub = ns.subscribe("shared-key");
     let mut peer_sub = ns.subscribe_with_sender("shared-key");
 
-    // Different payloads under the same key: the assembler scopes in-flight state by
-    // (peer_id, key), so neither sender's chunks land in the other's slot.
     let value_from_a: Vec<u8> = (0u8..=127).cycle().take(2 * TEST_MAX_CHUNK_BYTES).collect();
     let value_from_b: Vec<u8> = (128u8..=255)
         .cycle()
@@ -352,7 +323,6 @@ async fn same_key_from_two_peers_reassembles_independently() {
     dispatch_from_peer(&mesh_kv, "peer-A", [a_entries[1].clone()]);
     dispatch_from_peer(&mesh_kv, "peer-B", [b_entries[1].clone()]);
 
-    // One fire per (peer, key) assembly.
     let mut payloads: Vec<Vec<u8>> = Vec::new();
     for _ in 0..2 {
         let (_k, frag) = sub.receiver.recv().await.expect("both peers complete");
@@ -366,7 +336,6 @@ async fn same_key_from_two_peers_reassembles_independently() {
         "both payloads delivered without collision"
     );
 
-    // The sender-attributed subscriber pairs each payload with its sender peer.
     let mut attributed: Vec<(Option<String>, Vec<u8>)> = Vec::new();
     for _ in 0..2 {
         let (peer, _k, frag) = peer_sub
@@ -402,7 +371,6 @@ async fn tree_page_takes_single_chunk_fast_path_no_assembler_state() {
     );
     let mut sub = ns.subscribe("model-x");
 
-    // A ~256 KB tree page, under the chunk bound, so `chunk_value` returns a single entry.
     let page: Vec<u8> = (0u8..=255).cycle().take(256 * 1024).collect();
     let entries = chunk_value(
         "tree:page:model-x:0".to_string(),

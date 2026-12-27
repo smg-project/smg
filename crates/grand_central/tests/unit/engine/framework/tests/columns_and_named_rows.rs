@@ -1,8 +1,5 @@
 use super::*;
 
-/// A scorer for the affinity column's cases: each kept row scores the
-/// overlap its own entry of the column holds, and declares that it reads
-/// the column.
 #[derive(Debug)]
 struct ByOverlap;
 
@@ -34,8 +31,6 @@ impl Scorer for ByOverlap {
     }
 }
 
-/// One profile that keeps the healthy rows and leads with the deepest
-/// overlap, under `binding`.
 fn overlap_engine(binding: Binding) -> Engine {
     let profile = Profile {
         name: "overlap".into(),
@@ -78,11 +73,8 @@ fn a_column_of_another_length_is_refused_at_the_regular_entry() {
             &mut Scratch::new(),
         )
     };
-    // One entry a candidate: the holder of the deepest overlap leads.
     assert_eq!(lead(&decide("m", &held(&[10, 90, 20]))), Some(1));
-    // An empty column decides too: nothing held, every row alike.
     assert!(decide("m", &[]).pick().is_some());
-    // Shorter or longer: refused, under the column's own stage name.
     for column in [held(&[10, 90]), held(&[10, 90, 20, 30])] {
         let decision = decide("m", &column);
         assert!(
@@ -92,10 +84,6 @@ fn a_column_of_another_length_is_refused_at_the_regular_entry() {
         );
         assert_eq!(decision.trace().made_under(), None);
     }
-    // A decision's inputs are checked before anything is resolved from
-    // them: a model no binding covers is refused for its column when the
-    // column is another pool's, and for its binding only beside a column
-    // that fits.
     assert!(refused_for_its_column(&decide("unbound", &held(&[10, 90]))));
     assert!(matches!(
         decide("unbound", &held(&[10, 90, 20])),
@@ -103,9 +91,6 @@ fn a_column_of_another_length_is_refused_at_the_regular_entry() {
     ));
 }
 
-/// A holder a host named in the column's place leads as the deepest
-/// overlap of a column does, and a request that names nothing reads its
-/// column.
 #[test]
 fn a_holder_a_host_named_leads_as_the_deepest_overlap_of_a_column_does() {
     use crate::engine::{AffinityHolder, AffinityRows};
@@ -146,17 +131,11 @@ fn a_holder_a_host_named_leads_as_the_deepest_overlap_of_a_column_does() {
         ..AffinityRows::default()
     };
     assert_eq!(lead(&decide(&[], Some(named))), Some(1));
-    // Nobody named decides too.
     assert!(decide(&[], Some(AffinityRows::default())).pick().is_some());
-    // A request that names nothing reads its column.
     assert_eq!(lead(&decide(&held(&[10, 90, 20]), None)), Some(1));
 }
 
-/// The regular entry takes the named rows under an assertion, as it
-/// takes the rows' positions: a debug build stops at a list out of
-/// order, at a row named twice, at a row past the pool and at rows
-/// named beside a column, each by the assertion's own words. A release
-/// build does not check, so the case is a debug build's alone.
+/// A release build does not check, so the case is a debug build's alone.
 #[cfg(debug_assertions)]
 #[test]
 fn rows_named_out_of_order_past_the_pool_or_beside_a_column_stop_a_debug_build() {
@@ -223,10 +202,6 @@ fn rows_named_out_of_order_past_the_pool_or_beside_a_column_stop_a_debug_build()
     }
 }
 
-/// The regular entry takes its rows under the assertion the pair entry
-/// takes each side's under: a debug build stops at a row whose position
-/// is not its index, the second one here. A release build does not
-/// check, so the case is a debug build's alone.
 #[cfg(debug_assertions)]
 #[test]
 #[should_panic(expected = "a row's position is its index")]
@@ -244,10 +219,6 @@ fn a_misplaced_row_stops_a_debug_build_at_the_regular_entry() {
     panic!("a misplaced row answered {decision:?}");
 }
 
-/// A scorer asked through a run's buffers is handed scores that its caller
-/// sized to the rows kept: a debug build stops a call whose scores are not
-/// as many, here one row kept beside no score. A release build does not
-/// check, so the case is a debug build's alone.
 #[cfg(debug_assertions)]
 #[test]
 #[should_panic(expected = "a score for every row kept")]
@@ -259,11 +230,7 @@ fn a_scorer_asked_over_scores_not_sized_to_the_rows_kept_stops_a_debug_build() {
     panic!("a scorer handed no score answered {band:?}");
 }
 
-/// `keep_rows`, `keep_among` and `open` write behind the rows that stand
-/// and empty nothing: a pass empties the list ahead of them. Each is asked
-/// here over a list that holds rows, which no pass hands it: over an empty
-/// list, an operation that emptied it again would answer the same. The
-/// last opening's places name the pool's end, which is no row of it.
+/// The last opening's places name the pool's end, which is no row of it.
 #[test]
 fn the_operations_that_write_kept_rows_write_behind_the_rows_that_stand() {
     let mut buf = Buffers::default();
@@ -288,8 +255,6 @@ fn the_operations_that_write_kept_rows_write_behind_the_rows_that_stand() {
     assert!(buf.is_empty(), "the one operation of the four that empties");
 }
 
-/// The pair entry of the cases below: `prefills` and `decodes` beside the
-/// two columns as the call hands them.
 fn decide_pair_beside(
     engine: &Engine,
     prefills: &[Candidate],
@@ -331,18 +296,13 @@ fn a_column_of_another_length_is_refused_at_each_side_of_the_pair_entry() {
             decode_affinity,
         ))
     };
-    // Each pool beside its own column, or beside none, is decided.
     assert!(!refused(&two, &three));
     assert!(!refused(&[], &[]));
     assert!(!refused(&two, &[]));
-    // The prefills beside a column of the decodes' length, then the
-    // decodes beside one of the prefills': each side is refused alone.
     assert!(refused(&three, &three));
     assert!(refused(&two, &two));
 }
 
-/// A pair's columns ride its pools. A column on the request itself names
-/// neither pool, whatever its length: refused, never dropped in silence.
 #[test]
 fn a_column_on_the_request_is_refused_at_the_pair_entry() {
     let engine = overlap_engine(pair_binding());
@@ -367,12 +327,9 @@ fn a_column_on_the_request_is_refused_at_the_pair_entry() {
         )
     };
     assert!(decide(&[]).pick().is_some());
-    // As long as either pool: its length fits both, and it is refused.
     assert!(refused_for_its_column(&decide(&held(&[10, 90]))));
 }
 
-/// Rows named on a pair's request name neither pool, as a column on it
-/// does: refused.
 #[test]
 fn rows_named_on_the_request_are_refused_at_the_pair_entry() {
     let engine = overlap_engine(pair_binding());
@@ -397,8 +354,6 @@ fn rows_named_on_the_request_are_refused_at_the_pair_entry() {
     assert!(refused_for_its_column(&decision), "{decision:?}");
 }
 
-/// A pair's side carries no rows named, whatever its request carries:
-/// named rows index neither pool.
 #[test]
 fn a_pair_side_reads_no_rows_named_on_the_request() {
     let (prefills, decodes) = (paired(2), paired(2));
@@ -426,12 +381,6 @@ fn a_pair_side_reads_no_rows_named_on_the_request() {
     }
 }
 
-/// Each side of a pair reads its own places on a lent ring in the one
-/// list a stage reads: the decode side's own where its request states
-/// them apart, else the request's one list. Neither side's facts carry
-/// the decode side's list on, so no stage is shown the other side's. A
-/// decode side stated an empty list reads none: its stage's own ring
-/// places it.
 #[test]
 fn each_side_of_a_pair_reads_its_own_places_on_a_lent_ring() {
     let (prefills, decodes) = (paired(2), paired(2));
@@ -458,8 +407,6 @@ fn each_side_of_a_pair_reads_its_own_places_on_a_lent_ring() {
     assert_eq!(read(Some(&[])), [vec![7], vec![]]);
 }
 
-/// Each side of a pair reads its own pool's column: with the two columns
-/// swapped between pools of equal length, the pair moves.
 #[test]
 fn each_side_of_a_pair_reads_its_own_pools_column() {
     let engine = overlap_engine(pair_binding());
@@ -486,9 +433,6 @@ fn each_side_of_a_pair_reads_its_own_pools_column() {
     assert_eq!(pair(&falling, &rising), (0, 1));
 }
 
-/// One index, one worker: a pool whose filters drop its FIRST candidates
-/// reads each survivor's own entry of the column, not the entry at the
-/// survivor's place among the kept.
 #[test]
 fn a_narrowed_pool_reads_each_survivors_own_entry_of_the_column() {
     let engine = overlap_engine(single_binding());
@@ -516,11 +460,6 @@ fn a_narrowed_pool_reads_each_survivors_own_entry_of_the_column() {
     assert_eq!(lead(&decision), Some(3));
 }
 
-/// A profile says by the decision's one lookup whether a stage of it
-/// may refuse by what its gateways report of leases. A stage that
-/// says nothing is taken as one that may, and is no plugin's by
-/// that: its profile shows no plugin its rows. A profile of this
-/// crate's stages says it holds none.
 #[test]
 fn a_profile_whose_stage_may_refuse_by_reports_says_so_at_the_lookup() {
     #[derive(Debug)]
@@ -560,8 +499,6 @@ fn a_profile_whose_stage_may_refuse_by_reports_says_so_at_the_lookup() {
 
     let engine_of =
         |profile| Engine::new(vec![profile], vec![single_binding()], 1, Needs::default());
-    // The lookup's last word. The word asked alone answers alike
-    // ([`Engine::refuses_by_reports`]): a served decision asks that one.
     let word = |engine: &Engine, phase| {
         let (_, _, word) = engine.reads_for("m", phase);
         assert_eq!(engine.refuses_by_reports("m", phase), word, "{phase:?}");
@@ -569,9 +506,6 @@ fn a_profile_whose_stage_may_refuse_by_reports_says_so_at_the_lookup() {
     };
     let plain = engine_of(least_requests_profile());
     assert!(!word(&plain, Phase::Single));
-    // A filter that says nothing, and a scorer that says nothing: each
-    // is taken as a stage that may refuse, and its word is the
-    // profile's.
     let filtered = || Profile {
         filters: vec![Box::new(Counted)],
         ..least_requests_profile()
@@ -588,7 +522,6 @@ fn a_profile_whose_stage_may_refuse_by_reports_says_so_at_the_lookup() {
     assert!(!shown, "no plugin is shown its rows");
     let scored = word(&engine_of(scored), Phase::Single);
     assert!(scored, "the scorer's word is the profile's");
-    // A decode request under a single plan reads its profile's word.
     assert!(word(&engine_of(filtered()), Phase::Decode));
     let ahead = Engine::new(
         vec![least_requests_profile(), filtered()],
@@ -601,7 +534,6 @@ fn a_profile_whose_stage_may_refuse_by_reports_says_so_at_the_lookup() {
     );
     assert!(!word(&ahead, Phase::Prefill));
     assert!(word(&ahead, Phase::Decode));
-    // The encode side reads the encode profile's word.
     let behind = |plan: Plan| {
         let pair = Binding {
             plan,
@@ -618,9 +550,6 @@ fn a_profile_whose_stage_may_refuse_by_reports_says_so_at_the_lookup() {
     assert!(word(&three, Phase::Encode));
     assert!(!word(&three, Phase::Decode));
     assert!(!word(&behind(Plan::PdPair), Phase::Encode));
-    // A shadow's stage refuses no request: under a shadow of either word,
-    // a single's or a side's of a pair, the binding's word is its live
-    // profile's, asked either way.
     let under = |live: Profile, shadow: Profile, binding: Binding| {
         Engine::new(vec![live, shadow], vec![binding], 1, Needs::default())
     };
@@ -645,9 +574,6 @@ fn a_profile_whose_stage_may_refuse_by_reports_says_so_at_the_lookup() {
     }
 }
 
-/// A profile that shows its rows to a plugin says so by the engine's one
-/// lookup, and its decision over rows that carry a mask beside them is
-/// declined under a name of its own, in every build.
 #[test]
 fn a_profile_that_shows_its_rows_is_told_and_declines_rows_not_written_for_it() {
     #[derive(Debug)]
@@ -707,7 +633,6 @@ fn a_profile_that_shows_its_rows_is_told_and_declines_rows_not_written_for_it() 
         (ShedReason::PolicyDeclined, WRITTEN_ROWS)
     );
     assert_eq!(shed.trace.made_under(), Some(0));
-    // A profile that shows nothing reads the mask.
     assert!(lead(&plain.decide(
         &facts,
         &PoolFacts::default(),
@@ -716,8 +641,6 @@ fn a_profile_that_shows_its_rows_is_told_and_declines_rows_not_written_for_it() 
         &mut Scratch::new()
     ))
     .is_some());
-    // Under a pair binding the word is the phase's own profile's: the
-    // decode side shows its rows here, and the prefill side does not.
     let pair = Engine::new(
         vec![
             least_requests_profile(),
@@ -737,15 +660,8 @@ fn a_profile_that_shows_its_rows_is_told_and_declines_rows_not_written_for_it() 
     assert!(pair.reads_for("m", Phase::Decode).1);
 }
 
-/// The pair entry declines as the single entry does. A side whose
-/// profile shows its rows is handed rows written for the decision: a
-/// mask beside that side's rows is declined before either scope opens,
-/// and rows that carry the veto in their own field are shown with it. A
-/// mask beside a side that shows nothing is read by that side's filters.
-/// The host also sees which sides show their rows.
 #[test]
 fn a_pair_side_that_shows_its_rows_declines_a_mask_beside_them() {
-    /// The scopes opened, and the rows they were shown stalled.
     #[derive(Debug)]
     struct Shown(Arc<Mutex<(u32, u32)>>);
 
@@ -818,24 +734,18 @@ fn a_pair_side_that_shows_its_rows_declines_a_mask_beside_them() {
         matches!(decision, Decision::Shed(shed)
                 if (shed.reason, shed.emptied_by) == (ShedReason::PolicyDeclined, WRITTEN_ROWS))
     };
-    // The decode side shows its rows, the prefill side shows nothing.
     let engine = pair_of(least_requests_profile(), shows());
     assert!(lead(&decide(&engine, &decodes, [&written, &written])).is_some());
     assert_eq!(read(), (1, 0));
-    // A mask beside the decode side's rows: declined, and no scope opens.
     let decision = decide(&engine, &decodes, [&written, &masked]);
     assert!(declined(&decision), "{decision:?}");
     assert_eq!(decision.trace().made_under(), Some(1));
     assert_eq!(read(), (1, 0), "no scope opens for a declined decision");
-    // A mask beside the prefill side, which shows nothing: its filters
-    // read it, and the masked prefill is passed over.
     assert_eq!(
         lead(&decide(&engine, &decodes, [&masked, &written])),
         Some(1)
     );
     assert_eq!(read(), (2, 0));
-    // Rows written for the decision carry the veto in their own field:
-    // the plugin is shown it, and the built-in filter reads it there.
     decodes[0].health.stalled = true;
     let decision = decide(&engine, &decodes, [&written, &written]);
     let decode = decision
@@ -849,7 +759,6 @@ fn a_pair_side_that_shows_its_rows_declines_a_mask_beside_them() {
     assert_eq!(read(), (3, 1));
     decodes[0].health.stalled = false;
 
-    // The other way round: the prefill side shows its rows.
     let turned = pair_of(shows(), least_requests_profile());
     let decision = decide(&turned, &decodes, [&masked, &written]);
     assert!(declined(&decision), "{decision:?}");
@@ -864,7 +773,6 @@ fn a_pair_side_that_shows_its_rows_declines_a_mask_beside_them() {
     );
     assert!(!engine.reads_for("m", Phase::Prefill).1);
     assert!(engine.reads_for("m", Phase::Decode).1);
-    // An encode profile can show its rows too.
     let encoders = Engine::new(
         vec![least_requests_profile(), shows()],
         vec![Binding {

@@ -1,10 +1,5 @@
-//! The plugins slice: what each plugin a catalog was handed shows an
-//! operator.
-
 use super::*;
 
-/// The slice alone, `limit` rows of it at most. The request names a
-/// model: models name no plugin.
 fn plugins(limit: usize) -> SnapshotQuery {
     SnapshotQuery {
         workers: false,
@@ -17,15 +12,10 @@ fn plugins(limit: usize) -> SnapshotQuery {
     }
 }
 
-/// The names the rows tell, in their order.
 fn told(rows: &[proto::PluginState]) -> Vec<&str> {
     rows.iter().map(|row| row.plugin.as_str()).collect()
 }
 
-/// A plugin's row with a digest and every number at its widest, under a
-/// name of 63 bytes, measures 182 bytes in the answer: 720 such rows are
-/// under the slice's bytes. The digest is written as the spec's is, and
-/// the row holds no dump.
 #[test]
 fn a_plugin_row_at_its_widest_measures_182_bytes_under_a_name_of_63() {
     const WIDEST: usize = 182;
@@ -47,8 +37,6 @@ fn a_plugin_row_at_its_widest_measures_182_bytes_under_a_name_of_63() {
     assert!(row.state.is_empty() && !row.state_truncated, "no dump");
 }
 
-/// A plugin that shows nothing, one of no kind this crate reads, is told
-/// by its name alone: no digest, and every count zero.
 #[test]
 fn a_plugin_that_shows_nothing_is_told_by_its_name_alone() {
     let named = proto::PluginState {
@@ -58,10 +46,6 @@ fn a_plugin_that_shows_nothing_is_told_by_its_name_alone() {
     assert_eq!(plugin_row("quiet", None), named);
 }
 
-/// The rows come in the order the plugins are shown, their host's order
-/// of hand-over and no order of names, whatever models are asked. The
-/// caller's limit keeps the first of that order, and the answer says a
-/// plugin was left out only where one was.
 #[test]
 fn the_plugin_rows_keep_the_hosts_order_under_the_callers_limit() {
     const HANDED: [&str; 3] = ["second-by-name", "a-first-by-name", "third"];
@@ -82,9 +66,6 @@ fn the_plugin_rows_keep_the_hosts_order_under_the_callers_limit() {
     assert!(cut);
 }
 
-/// Names of a thousand bytes stop the rows short of the slice's bytes,
-/// and the answer says a plugin was left out. No rule bounds a plugin's
-/// name: the bound holds whatever a name measures.
 #[test]
 fn long_names_stop_the_plugin_rows_at_their_bytes() {
     let name = "n".repeat(1_000);
@@ -98,8 +79,6 @@ fn long_names_stop_the_plugin_rows_at_their_bytes() {
     );
 }
 
-/// A catalog that was handed no plugin, the stock controller's, tells an
-/// empty slice, and says no bound cut it. The slice reads no worker row.
 #[test]
 fn a_catalog_with_no_plugin_tells_an_empty_slice() {
     let store = Arc::new(MemoryStore::new());

@@ -1,7 +1,5 @@
 use super::*;
 
-// ── Default config ────────────────────────────────────────────────────
-
 #[test]
 fn default_config_matches_hardcoded_names() {
     let cfg = SchemaConfig::default();
@@ -19,8 +17,6 @@ fn default_config_validates_successfully() {
         .expect("default config should be valid");
 }
 
-// ── col() ─────────────────────────────────────────────────────────────
-
 #[test]
 fn col_returns_field_name_when_no_override() {
     let tc = TableConfig::with_table("t");
@@ -34,11 +30,8 @@ fn col_returns_override_when_configured() {
     tc.columns
         .insert("id".to_string(), "CONVERSATION_ID".to_string());
     assert_eq!(tc.col("id"), "CONVERSATION_ID");
-    // Non-overridden field still returns itself
     assert_eq!(tc.col("created_at"), "created_at");
 }
-
-// ── qualified_table() ─────────────────────────────────────────────────
 
 #[test]
 fn qualified_table_without_owner() {
@@ -51,8 +44,6 @@ fn qualified_table_with_owner() {
     let tc = TableConfig::with_table("CONVERSATIONS");
     assert_eq!(tc.qualified_table(Some("ADMIN")), "ADMIN.\"CONVERSATIONS\"");
 }
-
-// ── uppercase_for_oracle() ──────────────────────────────────────────
 
 #[test]
 fn uppercase_for_oracle_converts_defaults() {
@@ -76,8 +67,6 @@ fn uppercase_for_oracle_converts_custom_table_and_columns() {
     assert_eq!(cfg.conversations.table, "MY_CONVOS");
     assert_eq!(cfg.conversations.col("id"), "CONV_ID");
 }
-
-// ── validate() ────────────────────────────────────────────────────────
 
 #[test]
 fn validate_accepts_valid_identifiers() {
@@ -161,8 +150,6 @@ fn validate_rejects_invalid_column_override_value() {
     );
 }
 
-// ── Serde roundtrip ───────────────────────────────────────────────────
-
 #[test]
 fn serde_roundtrip_default() {
     let cfg = SchemaConfig::default();
@@ -192,8 +179,6 @@ fn serde_deserialize_empty_object_uses_defaults() {
     let cfg: SchemaConfig = serde_json::from_str("{}").expect("deserialize empty");
     assert_eq!(cfg, SchemaConfig::default());
 }
-
-// ── version / auto_migrate serde ────────────────────────────────────
 
 #[test]
 fn serde_roundtrip_with_version_and_auto_migrate() {
@@ -225,8 +210,6 @@ fn serde_version_none_is_omitted_from_json() {
     );
 }
 
-// ── is_skipped() ─────────────────────────────────────────────────────
-
 #[test]
 fn is_skipped_returns_false_by_default() {
     let tc = TableConfig::with_table("t");
@@ -243,8 +226,6 @@ fn is_skipped_returns_true_for_configured_fields() {
     assert!(tc.is_skipped("raw_response"));
     assert!(!tc.is_skipped("id"));
 }
-
-// ── extra_columns ────────────────────────────────────────────────────
 
 #[test]
 fn extra_columns_default_is_empty() {
@@ -330,11 +311,6 @@ fn validate_rejects_skip_id() {
     );
 }
 
-/// Each table's own key is refused, not `id` everywhere: the links table
-/// has no `id`, its key is (`conversation_id`, `item_id`), and a skip of
-/// either is a configuration error at start-up instead of passing
-/// validation and being ignored by every backend, which build the links
-/// statements from those columns unconditionally.
 #[test]
 fn validate_rejects_skip_of_each_tables_own_key_columns() {
     for (table, key) in [
@@ -358,7 +334,6 @@ fn validate_rejects_skip_of_each_tables_own_key_columns() {
         );
     }
 
-    // `id` is not a column of the links table at all: unknown, not a key.
     let mut cfg = SchemaConfig::default();
     cfg.conversation_item_links
         .skip_columns
@@ -367,11 +342,6 @@ fn validate_rejects_skip_of_each_tables_own_key_columns() {
     assert!(err.contains("not a recognized column"), "unexpected: {err}");
 }
 
-/// The links table has no skippable column: `added_at` is in its DDL,
-/// its insert, its index and its listing order on every backend, so a
-/// skip of it passed validation and changed nothing; it is refused at
-/// start-up now, while a skip of a column the other tables' statements
-/// consult still passes.
 #[test]
 fn validate_rejects_every_skip_on_the_links_table() {
     let mut cfg = SchemaConfig::default();
@@ -392,8 +362,6 @@ fn validate_rejects_every_skip_on_the_links_table() {
     cfg.validate()
         .expect("a skip the items statements consult still passes");
 }
-
-// ── validate_sql_type ─────────────────────────────────────────────────
 
 #[test]
 fn validate_accepts_valid_sql_types() {
@@ -453,8 +421,6 @@ fn validate_rejects_overly_long_sql_type() {
     );
 }
 
-// ── uppercase_for_oracle with extra_columns ──────────────────────────
-
 #[test]
 fn uppercase_for_oracle_converts_extra_column_keys() {
     let mut cfg = SchemaConfig::default();
@@ -481,8 +447,6 @@ fn uppercase_for_oracle_preserves_skip_column_names_lowercase() {
     assert!(cfg.responses.skip_columns.contains("safety_identifier"));
     assert!(!cfg.responses.skip_columns.contains("SAFETY_IDENTIFIER"));
 }
-
-// ── Serde roundtrip with extra_columns and skip_columns ──────────────
 
 #[test]
 fn serde_roundtrip_with_extra_and_skip() {
@@ -516,7 +480,6 @@ fn validate_rejects_extra_column_shadowing_core_column() {
     let err = cfg.validate().unwrap_err();
     assert!(err.contains("shadows a core column"), "unexpected: {err}");
 
-    // Also check a conversation core column
     let mut cfg2 = SchemaConfig::default();
     cfg2.conversations.extra_columns.insert(
         "metadata".to_string(),
@@ -560,5 +523,72 @@ fn validate_rejects_case_colliding_extra_columns() {
     assert!(
         err.contains("case-insensitive collision"),
         "unexpected: {err}"
+    );
+}
+
+#[test]
+fn uppercase_for_oracle_preserves_colliding_extra_columns_for_validate() {
+    let mut cfg = SchemaConfig::default();
+    let lower_def = ColumnDef {
+        sql_type: "VARCHAR2(64)".to_string(),
+        default_value: Some(Value::String("a".to_string())),
+    };
+    let mixed_def = ColumnDef {
+        sql_type: "VARCHAR2(128)".to_string(),
+        default_value: Some(Value::String("b".to_string())),
+    };
+    let distinct_def = ColumnDef {
+        sql_type: "VARCHAR2(32)".to_string(),
+        default_value: None,
+    };
+    cfg.conversations
+        .extra_columns
+        .insert("tenant_id".to_string(), lower_def.clone());
+    cfg.conversations
+        .extra_columns
+        .insert("Tenant_Id".to_string(), mixed_def.clone());
+    cfg.conversations
+        .extra_columns
+        .insert("region".to_string(), distinct_def.clone());
+
+    cfg.uppercase_for_oracle();
+
+    assert_eq!(cfg.conversations.extra_columns.len(), 3);
+    assert_eq!(
+        cfg.conversations.extra_columns.get("tenant_id"),
+        Some(&lower_def)
+    );
+    assert_eq!(
+        cfg.conversations.extra_columns.get("Tenant_Id"),
+        Some(&mixed_def)
+    );
+    assert_eq!(
+        cfg.conversations.extra_columns.get("REGION"),
+        Some(&distinct_def)
+    );
+    assert!(!cfg.conversations.extra_columns.contains_key("region"));
+    let err = cfg.validate().unwrap_err();
+    assert!(
+        err.contains("conversations.extra_columns") && err.contains("case-insensitive collision"),
+        "unexpected: {err}"
+    );
+
+    let mut cfg2 = SchemaConfig::default();
+    cfg2.responses
+        .extra_columns
+        .insert("tag".to_string(), lower_def.clone());
+    cfg2.responses
+        .extra_columns
+        .insert("TAG".to_string(), mixed_def.clone());
+
+    cfg2.uppercase_for_oracle();
+
+    assert_eq!(cfg2.responses.extra_columns.len(), 2);
+    assert_eq!(cfg2.responses.extra_columns.get("tag"), Some(&lower_def));
+    assert_eq!(cfg2.responses.extra_columns.get("TAG"), Some(&mixed_def));
+    let err2 = cfg2.validate().unwrap_err();
+    assert!(
+        err2.contains("responses.extra_columns") && err2.contains("case-insensitive collision"),
+        "unexpected: {err2}"
     );
 }

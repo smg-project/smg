@@ -1,9 +1,5 @@
-//! Kubernetes watcher for SMG router Pods.
-//!
-//! Membership follows pod names, the gateway count follows Ready pod UIDs.
-//! Only a completed list can tell the mesh which pods disappeared between watches.
-//! A pod name seen in two namespaces follows the pod seen first; once it is gone,
-//! the next namesake takes the name at its latest sight.
+//! Kubernetes watcher for SMG router Pods. Membership follows pod names, the gateway count follows
+//! Ready pod UIDs.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -40,7 +36,6 @@ pub struct MeshDiscoveryConfig {
     pub namespace: Option<String>,
     /// Label selector identifying router Pods. Empty means disabled.
     pub router_selector: HashMap<String, String>,
-    /// Pod annotation carrying the router's mesh port.
     pub router_mesh_port_annotation: String,
 }
 
@@ -55,9 +50,8 @@ impl Default for MeshDiscoveryConfig {
 }
 
 impl MeshDiscoveryConfig {
-    /// Router discovery as configured today: inside Kubernetes worker
-    /// discovery, so it runs only alongside it. `None` without a router
-    /// selector, and under any other worker provider.
+    /// Returns the router-discovery settings of a Kubernetes discovery config, or `None` when the
+    /// discovery is not Kubernetes or names no router selector.
     pub fn from_discovery(discovery: &DiscoveryConfig) -> Option<Self> {
         let DiscoveryConfig::Kubernetes(kubernetes) = discovery else {
             return None;
@@ -70,15 +64,12 @@ impl MeshDiscoveryConfig {
         .filter(Self::is_enabled)
     }
 
-    /// Router discovery only runs with a selector; without one there is no way
-    /// to tell a router Pod from any other Pod in the namespace.
+    /// Returns whether a router selector is set; without one no router Pod can be told from other
+    /// Pods.
     pub fn is_enabled(&self) -> bool {
         !self.router_selector.is_empty()
     }
 
-    /// Build a label selector string for router Pod list/watch calls. Empty
-    /// when unset, in which case the watcher lists without server-side
-    /// label filtering.
     fn label_selector(&self) -> String {
         selector_string(&self.router_selector)
     }
@@ -120,9 +111,7 @@ fn pod_socket(
 #[derive(Clone)]
 struct WaitingPod {
     pod: Pod,
-    /// The latest socket seen for this waiting pod's UID, kept across IP-less updates.
     socket: Option<SocketAddr>,
-    /// Claim mark when this waiting UID was first seen, bounding deferred adoption.
     queued_at: u64,
 }
 
@@ -130,16 +119,10 @@ struct WatchedPod {
     uid: String,
     namespace: Option<String>,
     listed: bool,
-    /// Seen with a deletion timestamp, and already reported deleted once.
     terminating: bool,
-    /// The latest socket seen since its UID was first seen.
     socket: Option<SocketAddr>,
-    /// Claim mark from a waiting pod promoted before it had a socket, adopted at its first one.
     takes_name_since: Option<u64>,
-    /// The latest sight of each pod of this name waiting in another namespace, in the
-    /// order they came.
     namesakes: Vec<WaitingPod>,
-    /// Namespaces of `namesakes` that a relist has not listed yet.
     unlisted_namesakes: Vec<Option<String>>,
 }
 
@@ -157,7 +140,6 @@ impl WatchedPod {
         }
     }
 
-    /// Tells the mesh the pod took its name at `socket` if promoted before it had one.
     fn take_name_at_first(
         &mut self,
         socket: Option<SocketAddr>,
@@ -170,10 +152,6 @@ impl WatchedPod {
         }
     }
 
-    /// Ends the waiting pods `ended` picks out, at their sockets and at `carried`, one the
-    /// event that ends them carries. A waiting pod holds no name, so its end reaches the
-    /// mesh when the watch sees it, at its sockets alone, but for one the holder's pod has
-    /// since taken.
     fn end_namesakes(
         &mut self,
         ended: impl Fn(&WaitingPod) -> bool,
@@ -191,8 +169,6 @@ impl WatchedPod {
         self.end_namesake_at(sockets, false, name, members);
     }
 
-    /// Moves the holder's pod to `socket`. A waiting pod seen there has left it, so it ends
-    /// there first, as later ends of waiting pods spare the holder's socket.
     fn take_socket(&mut self, socket: Option<SocketAddr>, name: &str, members: &MemberTable) {
         let vacated =
             socket.filter(|&at| Some(at) != self.socket && waiting_at(at, &self.namesakes));
@@ -202,8 +178,6 @@ impl WatchedPod {
         self.socket = socket.or(self.socket);
     }
 
-    /// Ends a waiting pod, `terminating` or gone, at `sockets`, but for the one the
-    /// holder's pod has since taken.
     fn end_namesake_at(
         &self,
         sockets: impl IntoIterator<Item = SocketAddr>,
@@ -231,8 +205,6 @@ impl WatchedPod {
 #[derive(Default)]
 struct RouterPods {
     by_name: HashMap<String, WatchedPod>,
-    /// Pods waiting for a name no pod holds, in the order they came, until a relist under
-    /// way lists them or completes without them.
     unlisted_waiting: HashMap<String, Vec<WaitingPod>>,
     /// The namespace and UID of the pod of each name last seen at this gateway's own
     /// socket, which holds no name: a delete of an earlier pod there ends nothing.
@@ -243,9 +215,8 @@ struct RouterPods {
 }
 
 impl RouterPods {
-    /// The count of gateways where it changed, never under 1, and none
-    /// inside a list. A pod counts while Ready with no deletion timestamp:
-    /// a terminating pod stays Ready until its probes fail.
+    /// A pod counts while Ready with no deletion timestamp: a terminating pod stays Ready until its
+    /// probes fail.
     fn heard(&mut self, event: &Event<Pod>, config: &MeshDiscoveryConfig) -> Option<NonZeroU32> {
         match event {
             Event::Init => {
@@ -355,9 +326,6 @@ impl RouterPods {
             let seen = (namespace.clone(), uid.clone());
             self.pods_at_this_gateway.insert(name.to_owned(), seen);
         }
-        // A sight of a pod while unlisted pods wait for its name ends its earlier sight's
-        // socket if it moved or replaced that UID, and ends there a waiting pod seen at its
-        // socket. It takes the name if it can, and the others wait behind it.
         if let Some(waiting) = self.unlisted_waiting.remove(name) {
             let (own, others): (Vec<WaitingPod>, Vec<WaitingPod>) = waiting
                 .into_iter()
@@ -411,8 +379,6 @@ impl RouterPods {
                 })
                 .map(|seen| (socket.or(seen.socket), seen.queued_at));
             let adopt_at = adopt.and_then(|(at, _)| at);
-            // A pod that terminated while it waited ended then, so it takes the name as such,
-            // unless it is now listed at this gateway's own socket.
             let ended_waiting = same_waiting.filter(|seen| {
                 !deleted && !at_this_gateway && seen.pod.metadata.deletion_timestamp.is_some()
             });
@@ -486,8 +452,6 @@ impl RouterPods {
                 .namesakes
                 .iter()
                 .any(|seen| seen.pod.metadata.uid.as_ref() == Some(uid) && seen.socket.is_some());
-            // First seen at this gateway's socket, the pod waits for no name, as below,
-            // and its namespace's earlier sights go with it.
             if at_this_gateway && !seen_elsewhere {
                 holder.namesakes.retain(|seen| !waits(seen));
                 return;
@@ -498,8 +462,6 @@ impl RouterPods {
                 namespace.as_deref().unwrap_or_default(),
                 holder.namespace.as_deref().unwrap_or_default()
             );
-            // The pod ends at a socket it leaves for another and where it starts to
-            // terminate, retaining its full last known socket across IP-less updates.
             let seen = holder.namesakes.iter().position(waits);
             let (seen_at, was_ending, queued_at) = seen.map_or_else(
                 || (None, false, MemberTable::claim_mark()),
@@ -531,9 +493,6 @@ impl RouterPods {
         }
         let held = self.by_name.get(name);
         let replaced = held.is_some_and(|old| old.uid != *uid);
-        // A pod first seen at this gateway's own socket, such as this gateway's own, takes
-        // no name and waits for none. It hands on a name it took before it had a socket,
-        // as does a pod it replaced. A pod seen first at another socket is followed there.
         if at_this_gateway && !held.is_some_and(|held| !replaced && held.socket.is_some()) {
             if held.is_some() && !(replaced && deleted) {
                 members.pod_replaced(name);
@@ -541,13 +500,10 @@ impl RouterPods {
             }
             return;
         }
-        // A pod's end is reported when it starts to terminate, at each new
-        // socket seen while it terminates, and when a delete or a complete list
-        // confirms it gone. Each report voids the probes sent before it, so the
-        // mesh ends a terminating pod at a socket once, however often it is seen there.
+        // Each end report voids the probes sent before it, so the mesh ends a terminating pod at a
+        // socket once, however often it is seen there.
         if deleted {
             if !replaced && !(held.is_none() && replaced_here) {
-                // A socket first seen at the delete is reported too, so the end reaches it.
                 let unseen = socket.filter(|&at| held.is_none_or(|held| held.socket != Some(at)));
                 if let Some(socket) = unseen {
                     if let Some(held) = self.by_name.get_mut(name) {
@@ -562,9 +518,6 @@ impl RouterPods {
             }
             return;
         }
-        // A terminating pod under a new UID is tracked in place of the old
-        // one, so its first sight voids the old pod's probes and its removal
-        // is still seen.
         if pod.metadata.deletion_timestamp.is_some() {
             if replaced {
                 members.pod_replaced(name);
@@ -579,7 +532,6 @@ impl RouterPods {
                 ending.socket = None;
                 ending.takes_name_since = None;
             }
-            // A socket first seen while it terminates is reported too, so its end reaches it.
             let moved = socket.is_some() && socket != ending.socket;
             ending.take_socket(socket, name, members);
             ending.take_name_at_first(socket, name, members);
@@ -613,8 +565,7 @@ impl RouterPods {
         log_pod_change(name, written);
     }
 
-    /// Whether the pod is at this gateway's own socket or, with no socket, its UID was
-    /// last seen there: this gateway's own pod keeps no name while its IP is unknown.
+    /// This gateway's own pod keeps no name while its IP is unknown.
     fn at_this_gateway(
         &self,
         name: &str,
@@ -632,15 +583,12 @@ impl RouterPods {
         }
     }
 
-    /// Whether another UID of the pod `name` in `namespace` was seen at this gateway's
-    /// socket since: a late delete of this one ends nothing.
     fn replaced_at_this_gateway(&self, name: &str, namespace: Option<&str>, uid: &str) -> bool {
         self.pods_at_this_gateway
             .get(name)
             .is_some_and(|(seen_in, seen)| seen_in.as_deref() == namespace && seen != uid)
     }
 
-    /// Ends the deleted pod that holds `name` and hands the name on.
     fn withdraw(
         &mut self,
         name: &str,
@@ -652,9 +600,6 @@ impl RouterPods {
         self.hand_on(name, config, members, default_mesh_port);
     }
 
-    /// Hands `name` to the waiting pod `waiting`, with what it answered as at its socket
-    /// while it waited. One that terminated while it waited ended at its socket then, so the
-    /// mesh is told where it is, not that it ends again.
     fn promote(
         &mut self,
         name: &str,
@@ -694,8 +639,6 @@ impl RouterPods {
         self.took_name(name, pod_uid.as_deref(), socket, queued_at, members);
     }
 
-    /// Tells the mesh that the waiting pod `uid` took `name` at `socket`, or remembers its
-    /// queue mark for its first socket if it has none yet.
     fn took_name(
         &mut self,
         name: &str,
@@ -717,10 +660,7 @@ impl RouterPods {
         }
     }
 
-    /// Stops following the pod that holds `name`. Its namesakes are seen again in order
-    /// until one takes the name as a new pod of that name. The others wait behind it as
-    /// they were seen, so nothing they reported is reported again. A relist under way
-    /// hands the name to no pod it has not listed: those wait for it.
+    /// A relist under way hands the name to no pod it has not listed: those wait for it.
     fn hand_on(
         &mut self,
         name: &str,
@@ -738,7 +678,6 @@ impl RouterPods {
                 break;
             };
             let waiting = namesakes.remove(next);
-            // The pod taking the name takes its socket from a pod that waits behind it.
             let taken = waiting.socket.filter(|&at| waiting_at(at, &namesakes));
             if let Some(at) = taken {
                 log_pod_change(name, members.namesake_ended(name, vec![at.to_string()]));
@@ -787,8 +726,6 @@ fn log_pod_change(name: &str, written: Option<Written>) {
     }
 }
 
-/// The `was` clause of a transition line: the status held before, when the
-/// member was in the table, and the address held before, when it moved.
 fn was(held: Option<&NodeState>, address: &str) -> String {
     match held {
         None => String::new(),
@@ -797,15 +734,8 @@ fn was(held: Option<&NodeState>, address: &str) -> String {
     }
 }
 
-/// Start Kubernetes router-peer discovery against the default in-cluster or
-/// kubeconfig client.
-///
-/// Errors when the config is disabled. Without a selector the watcher would
-/// LIST/WATCH every Pod in scope — cluster-wide when no namespace is set — and
-/// then discard all of them, so refusing is safer than starting a watch that
-/// can never produce a router.
-/// `hosts` takes each count of gateways; with no `members` no member is
-/// written.
+/// Errors when the config is disabled: without a selector the watcher would LIST/WATCH every Pod in
+/// scope and discard all of them.
 pub async fn start_mesh_discovery(
     config: MeshDiscoveryConfig,
     members: Option<MemberTable>,
@@ -829,12 +759,8 @@ pub async fn start_mesh_discovery(
     start_mesh_discovery_on(inferred, config, members, default_mesh_port, hosts)
 }
 
-/// Run router discovery on the client configuration `inferred`, for a config
-/// that names a router selector: the one start of the watch, so nothing runs
-/// it on a client with the client library's defaults. The module exports it
-/// only under `test-util`, for this crate's own integration tests: they hand
-/// it the configuration of a scripted API server, and the watch they start
-/// runs on the client a served gateway's watch runs on.
+/// Spawns the router-discovery watch on the client configuration `inferred`; `config` must name a
+/// router selector.
 pub fn start_mesh_discovery_on(
     inferred: kube::Config,
     config: MeshDiscoveryConfig,

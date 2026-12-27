@@ -1,6 +1,3 @@
-//! One placement map per model: the workers each head of a prompt was sent
-//! to.
-
 use std::{
     collections::HashSet,
     sync::Arc,
@@ -14,29 +11,21 @@ use rustc_hash::FxBuildHasher;
 /// to that boundary) → workers recently routed that exact head.
 pub type PlacementMap = DashMap<(usize, u64), Vec<PlacementHolder>>;
 
-/// One worker's most recent dispatch of a head; live while `last_touch` is
-/// within the lifetime its reader states.
+/// One worker's most recent dispatch of a head; live while `last_touch` is within the lifetime its
+/// reader states.
 #[derive(Debug, Clone)]
 pub struct PlacementHolder {
-    /// The worker, by the name its router sends to.
     pub worker_url: String,
-    /// When the head was last sent to the worker.
     pub last_touch: Instant,
 }
 
-/// Max workers remembered per (boundary, head) key; recording a fourth
-/// evicts the stalest.
+/// Max workers remembered per (boundary, head) key; recording a fourth evicts the stalest.
 pub const PLACEMENT_HOLDER_CAP: usize = 3;
 
-/// The hash of a token head, the second half of a [`PlacementMap`] key.
-/// `marker` is the request's partition, if it has one: anything that gives the
-/// two token ids the caller states for the partition. Those ids are read for a
-/// partitioned head alone and hashed ahead of the head, so one head keys apart
-/// under two partitions.
+/// The marker's ids are hashed ahead of the head, so one head keys apart under two partitions.
 pub fn hash_token_head(marker: Option<impl Into<[u32; 2]>>, head: &[u32]) -> u64 {
     match marker {
         None => xxhash_rust::xxh3::xxh3_64(bytemuck::cast_slice(head)),
-        // marker ‖ head; the placement map has no pages, so the bare marker suffices.
         Some(marker) => {
             let marker: [u32; 2] = marker.into();
             let mut hasher = xxhash_rust::xxh3::Xxh3::new();
@@ -47,17 +36,8 @@ pub fn hash_token_head(marker: Option<impl Into<[u32; 2]>>, head: &[u32]) -> u64
     }
 }
 
-/// Hands `with` the live holders of `key` in one model's `map`: those
-/// touched within `ttl` of `now`. Expired holders are pruned in place (lazy
-/// expiry on read). `None` where the map has no such key.
-///
-/// `with` runs under the key's guard, over the holders the store's writes left
-/// (the cap at most). This function's own lines allocate nothing.
-///
-/// `with` must not read or write any model's map: that can wait forever on a
-/// guard a caller holds, its own or another's.
-///
-/// Inlined: [`ModelPlacements::live_holders`] is this body, with no call between.
+/// `with` runs under the key's guard and must not read or write any model's map: that can wait
+/// forever on a guard a caller holds.
 #[inline(always)]
 pub fn live_holders_in<R>(
     map: &PlacementMap,
@@ -71,18 +51,7 @@ pub fn live_holders_in<R>(
     Some(with(&holders))
 }
 
-/// Record/touch `worker_url` in one model's `map` at every boundary of
-/// `boundaries` for the request of `tokens`; above the holder cap the
-/// stalest holder is evicted. `marker` is the request's partition
-/// ([`hash_token_head`]).
-///
-/// # Panics
-///
-/// Where a boundary lies past the request's end: the caller hands the
-/// boundaries the request reaches. Those ahead of it in `boundaries` are
-/// written by then.
-///
-/// Inlined: [`ModelPlacements::record`] is this body, with no call between.
+/// Panics: where a boundary lies past the request's end.
 #[inline(always)]
 pub fn record_in(
     map: &PlacementMap,
@@ -118,18 +87,9 @@ pub fn record_in(
     }
 }
 
-/// The placement maps of one router, by model. A model's map is made at the
-/// model's first write ([`Self::record`]) or when its owner calls
-/// [`Self::get_or_new`], and is never removed. So a handle on it stays the
-/// model's map, and a walk of it holds no guard of this store.
-///
-/// The owner states a holder's lifetime at each call. It bounds the maps by
-/// its sweep ([`Self::sweep`]) and removes a worker that left
-/// ([`Self::remove_worker`], [`Self::remove_workers_from_model`]).
+/// The placement maps of one router, by model.
 #[derive(Debug, Default)]
 pub struct ModelPlacements {
-    /// Keyed by the operator's model ids; every call that names a model looks
-    /// it up here, so the Fx hasher.
     maps: DashMap<String, Arc<PlacementMap>, FxBuildHasher>,
 }
 
@@ -146,9 +106,8 @@ impl ModelPlacements {
             .map(|entry| Arc::clone(entry.value()))
     }
 
-    /// `model_id`'s map, made if the model has none, for its owner to lend.
-    /// Only the owner calls this; a write makes a missing map
-    /// ([`Self::record`]), and a read makes none.
+    /// Only the owner calls this; a write makes a missing map ([`Self::record`]), and a read makes
+    /// none.
     pub fn get_or_new(&self, model_id: &str) -> Arc<PlacementMap> {
         self.get(model_id).unwrap_or_else(|| {
             Arc::clone(self.maps.entry(model_id.to_string()).or_default().value())
@@ -160,9 +119,8 @@ impl ModelPlacements {
         self.maps.is_empty()
     }
 
-    /// Hands `with` the live holders of `key` in `model_id`'s map
-    /// ([`live_holders_in`], including what `with` must not do). `None` where
-    /// the model has no map, or its map no such key.
+    /// Hands `with` the live holders of `key` in `model_id`'s map ([`live_holders_in`], including
+    /// what `with` must not do).
     pub fn live_holders<R>(
         &self,
         model_id: &str,
@@ -174,13 +132,8 @@ impl ModelPlacements {
         live_holders_in(&*self.get(model_id)?, key, now, ttl, with)
     }
 
-    /// Record/touch `worker_url` in `model_id`'s map at every boundary of
-    /// `boundaries` ([`record_in`]). The model's map is made if absent, before
-    /// the first boundary, so a write of no boundary makes it too.
-    ///
-    /// # Panics
-    ///
-    /// As [`record_in`]: where a boundary lies past the request's end.
+    /// Record/touch `worker_url` in `model_id`'s map at every boundary of `boundaries`
+    /// ([`record_in`]).
     #[expect(
         clippy::too_many_arguments,
         reason = "what the caller holds at the call, no state of the store"
@@ -203,8 +156,8 @@ impl ModelPlacements {
         record_in(&model, marker, tokens, boundaries, worker_url, now, ttl);
     }
 
-    /// Drops expired holders and empty keys, and hands `each` every model
-    /// with the keys its map keeps. Returns the keys kept across models.
+    /// Drops expired holders and empty keys, and hands `each` every model with the keys its map
+    /// keeps.
     pub fn sweep(&self, ttl: Duration, now: Instant, mut each: impl FnMut(&str, usize)) -> usize {
         let models: Vec<(String, Arc<PlacementMap>)> = self
             .maps
@@ -226,6 +179,23 @@ impl ModelPlacements {
 
     /// Takes `worker_url` out of every model's map.
     pub fn remove_worker(&self, worker_url: &str) {
+        self.retain_workers(|url| url != worker_url);
+    }
+
+    /// Takes every URL in `worker_urls` out of every model's map in one scan per map.
+    pub fn remove_workers<S: AsRef<str>>(&self, worker_urls: &[S]) {
+        match worker_urls {
+            [] => {}
+            [only] => self.remove_worker(only.as_ref()),
+            many => {
+                let removed: HashSet<&str, FxBuildHasher> =
+                    many.iter().map(AsRef::as_ref).collect();
+                self.retain_workers(|url| !removed.contains(url));
+            }
+        }
+    }
+
+    fn retain_workers(&self, keep: impl Fn(&str) -> bool) {
         let placement_maps: Vec<Arc<PlacementMap>> = self
             .maps
             .iter()
@@ -233,14 +203,13 @@ impl ModelPlacements {
             .collect();
         for placements in placement_maps {
             placements.retain(|_, holders| {
-                holders.retain(|h| h.worker_url != worker_url);
+                holders.retain(|h| keep(&h.worker_url));
                 !holders.is_empty()
             });
         }
     }
 
-    /// Takes `worker_urls` out of `model_id`'s map in one scan of it, and
-    /// out of no other model's.
+    /// Takes `worker_urls` out of `model_id`'s map in one scan of it, and out of no other model's.
     pub fn remove_workers_from_model(&self, model_id: &str, worker_urls: &HashSet<String>) {
         if let Some(placements) = self.get(model_id) {
             placements.retain(|_, holders| {

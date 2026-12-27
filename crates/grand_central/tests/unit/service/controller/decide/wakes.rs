@@ -1,6 +1,3 @@
-//! After a send, skip a pending side if it registered a waker and has not woken the stream.
-//! A budget refusal can prevent registration. Retry on the next poll even before the wake.
-
 use super::*;
 
 fn slept_under_two<S: Stream + Unpin>(stream: &mut S) -> Arc<Woken> {
@@ -30,7 +27,6 @@ async fn an_end_wakes_a_stream_under_the_waker_it_was_last_polled_under() {
     assert_eq!(second.wakes(), 1);
 }
 
-/// Use a separate no-op waker to exhaust the task budget before polling the stream.
 fn refused_by_the_budget<S: Stream + Unpin>(stream: &mut S, waker: &Waker) {
     let mut spent = pin!(async {
         for _ in 0..1_024 {
@@ -44,7 +40,6 @@ fn refused_by_the_budget<S: Stream + Unpin>(stream: &mut S, waker: &Waker) {
     assert!(Pin::new(&mut *stream).poll_next(&mut cx).is_pending());
 }
 
-/// Yield as the runtime would after the task exhausts its budget.
 async fn polled_with_no_budget<S: Stream + Unpin>(stream: &mut S, waker: &Waker) {
     poll_fn(|_| {
         refused_by_the_budget(&mut *stream, waker);
@@ -70,7 +65,6 @@ async fn next_ahead_of_the_runtimes_wake<S: Stream + Unpin>(
     .await
 }
 
-/// Reuse the waker across the yield so the next poll can register it.
 async fn slept_with_no_budget<S: Stream + Unpin>(stream: &mut S) -> Arc<Woken> {
     let (woken, waker) = Woken::waker();
     polled_with_no_budget(stream, &waker).await;
@@ -79,7 +73,6 @@ async fn slept_with_no_budget<S: Stream + Unpin>(stream: &mut S) -> Arc<Woken> {
     woken
 }
 
-/// Both end waits run outside the task budget so they can register their wakers.
 #[tokio::test]
 async fn an_end_wakes_a_stream_that_slept_with_its_tasks_budget_spent() {
     let bed = bed().await;
@@ -99,7 +92,6 @@ async fn an_end_wakes_a_stream_that_slept_with_its_tasks_budget_spent() {
     assert_eq!(woken.wakes(), before + 1);
 }
 
-/// The stream answers a zero-budget request in the poll that reads it.
 fn no_budget(id: u8) -> proto::DecideRequest {
     let mut none = frame(id, u64::from(id));
     none.facts
@@ -131,7 +123,6 @@ async fn an_answer_wakes_a_stream_under_the_waker_it_was_last_polled_under() {
     let bed = bed_with((1, 8), None, [step]).await;
     let _seat = bed.welcomed(NAME, 1);
     let (frames, mut stream) = by_hand(&bed);
-    // Hold the decider at its first read until the stream has slept under both wakers.
     assert!(frames.try_send(Ok(frame(1, 1))).is_ok());
     let wakers = [Woken::waker(), Woken::waker()];
     for (_, waker) in &wakers {
@@ -181,7 +172,6 @@ async fn an_answer_wakes_a_stream_whose_request_a_spent_budget_held_back() {
     let _seat = bed.welcomed(NAME, 1);
     let (frames, mut stream) = by_hand(&bed);
     assert!(frames.try_send(Ok(frame(1, 1))).is_ok());
-    // The spent budget defers submission until the second poll.
     let woken = slept_with_no_budget(&mut stream).await;
     held(at_read).await;
     let before = woken.wakes();
@@ -214,7 +204,6 @@ impl<S: Stream + Unpin> Stream for Counted<S> {
     }
 }
 
-/// A local reply can leave another frame ready without an intervening wake.
 #[tokio::test]
 async fn a_stream_polled_again_asks_no_side_that_woke_nothing() {
     let bed = bed().await;
@@ -246,14 +235,12 @@ async fn a_stream_polled_again_asks_no_side_that_woke_nothing() {
     assert_eq!(asked(), 4);
 }
 
-/// A read of either side with the budget spent would trigger a runtime wake.
 #[tokio::test]
 async fn a_sleeping_stream_polled_with_its_tasks_budget_spent_asks_neither_side() {
     let bed = bed().await;
     let _seat = bed.welcomed(NAME, 1);
     let (_frames, mut stream) = by_hand(&bed);
     let (woken, waker) = Woken::waker();
-    // Both reads first hit the budget limit. The next poll registers their wakers.
     polled_with_no_budget(&mut stream, &waker).await;
     let mut cx = Context::from_waker(&waker);
     assert!(Pin::new(&mut stream).poll_next(&mut cx).is_pending());
@@ -308,7 +295,6 @@ async fn a_decision_a_spent_budget_hid_leaves_at_the_next_poll_ahead_of_the_runt
     }
 }
 
-/// The first answer takes the queue's waker, so a second queued answer cannot rely on another wake.
 #[tokio::test]
 async fn a_second_answer_in_the_queue_leaves_at_the_next_poll_with_no_wake_between() {
     let (step, at_read, release) = hold();
@@ -323,7 +309,6 @@ async fn a_second_answer_in_the_queue_leaves_at_the_next_poll_with_no_wake_betwe
         Ok(stream) => stream,
         Err(status) => panic!("a present gateway's stream opens: {status:?}"),
     };
-    // Hold the decider at its first read until one poll has submitted both requests.
     assert!(frames.try_send(Ok(frame(1, 1))).is_ok());
     assert!(frames.try_send(Ok(frame(2, 2))).is_ok());
     let (woken, waker) = Woken::waker();

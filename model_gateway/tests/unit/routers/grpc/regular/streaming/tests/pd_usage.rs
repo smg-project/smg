@@ -1,8 +1,5 @@
-//! Through a prefill/decode pair the client's `cached_tokens` is the prefill
-//! side's prefix-cache hit. The decode side receives the prompt's KV from the
-//! prefill side and reports what it loaded as cached (the prompt less one
-//! token) whatever the cache held, so a deployment reading its hit rate from
-//! the decode side's number saw a full hit on every request.
+//! Through a prefill/decode pair the decode side reports the prompt less one token as cached
+//! whatever the cache held, so the client's `cached_tokens` must be the prefill side's hit.
 use std::time::Instant;
 
 use openai_protocol::chat::ChatCompletionRequest;
@@ -20,8 +17,6 @@ use crate::routers::grpc::{
     proto_wrapper::{PrefillCachedTokens, ProtoGenerateComplete},
 };
 
-/// The prompt's length; the decode side reports all but its last token as
-/// cached, the prefill side the cache's real hit.
 const PROMPT_TOKENS: u32 = 2_081;
 const PREFILL_HIT: u32 = 1_000;
 const DECODE_VIEW: u32 = PROMPT_TOKENS - 1;
@@ -44,8 +39,6 @@ fn pd_timing() -> context::PdTiming {
     }
 }
 
-/// A side's terminal frame reporting `cached` of the prompt's tokens as a
-/// prefix-cache hit.
 fn complete_with_cached(cached: u32) -> proto::GenerateResponse {
     let mut response = complete_with_prompt(0, "stop", PROMPT_TOKENS);
     if let Some(GenerationEvent::Complete(complete)) = &mut response.response {
@@ -54,7 +47,6 @@ fn complete_with_cached(cached: u32) -> proto::GenerateResponse {
     response
 }
 
-/// A decode-side chunk that, like the engine's, repeats the side's own counts.
 fn chunk_with_cached(text: &str, cached: u32) -> proto::GenerateResponse {
     let mut response = chunk(0, text);
     if let Some(GenerationEvent::Chunk(chunk)) = &mut response.response {
@@ -74,8 +66,6 @@ fn spec(continuous_usage: bool) -> ChatResponseSpec {
     )
 }
 
-/// Stream a disaggregated chat answer from the two sides and return its SSE
-/// events; the processor must succeed.
 async fn stream_pd(
     prefill: ProtoStream,
     decode: ProtoStream,
@@ -107,8 +97,6 @@ fn cached_tokens_of(usage: &Value) -> &Value {
     &usage["prompt_tokens_details"]["cached_tokens"]
 }
 
-/// The parallel protocol: the prefill side's completion reaches the streaming
-/// layer, which drains it before it reads the decode side.
 #[tokio::test]
 async fn a_streamed_pd_answer_reports_the_prefill_sides_cache_hit() {
     for continuous_usage in [false, true] {
@@ -140,9 +128,6 @@ async fn a_streamed_pd_answer_reports_the_prefill_sides_cache_hit() {
     }
 }
 
-/// The sequential protocol: the execution stage drains the prefill side itself
-/// and hands the streaming layer an exhausted prefill stream and a decode side
-/// stamped with the prefill's hit (`ProtoStream::decode_side`).
 #[tokio::test]
 async fn a_decode_side_stamped_by_the_execution_stage_reports_the_prefill_sides_cache_hit() {
     let (prefill, prefill_server) = scripted_stream(vec![], "0").await;
@@ -175,9 +160,6 @@ async fn a_decode_side_stamped_by_the_execution_stage_reports_the_prefill_sides_
     assert_eq!(usage["prompt_tokens"], PROMPT_TOKENS, "{usage}");
 }
 
-/// The unary path: `collect_responses` drains the prefill side and collects
-/// the decode side's completions, which every non-streamed chat, completion,
-/// generate and Responses answer builds its usage from.
 #[tokio::test]
 async fn a_unary_pd_answer_reports_the_prefill_sides_cache_hit() {
     let (prefill, prefill_server) =
@@ -202,7 +184,6 @@ async fn a_unary_pd_answer_reports_the_prefill_sides_cache_hit() {
     assert_eq!(completes[0].cached_tokens(), PREFILL_HIT);
 }
 
-/// A single engine's answer keeps its own cache hit: the control.
 #[tokio::test]
 async fn a_single_engines_answer_keeps_its_own_cache_hit() {
     let (stream, server) = scripted_stream(
@@ -235,9 +216,6 @@ async fn a_single_engines_answer_keeps_its_own_cache_hit() {
     assert_eq!(cached_tokens_of(usage), PREFILL_HIT, "{usage}");
 }
 
-/// A prefill that completed once (one completion for the whole request)
-/// covers every sample; one that completed per sample covers each by its
-/// index only.
 #[test]
 fn a_prefill_that_completed_once_covers_every_sample_of_its_request() {
     let complete = |index: u32, cached_tokens: u32| {

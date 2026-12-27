@@ -1,0 +1,865 @@
+{
+  "family": "messages",
+  "spec": "Anthropic Messages",
+  "read_on": "2026-12-18",
+  "reference_pages": [
+    "https://docs.anthropic.com/en/api/messages",
+    "https://docs.anthropic.com/en/api/messages-count-tokens"
+  ],
+  "note": "All request cases drive ValidatedJson directly, and refusal cases assert its extractor rejection envelope (status, error.type, error.code, error.param). In the gateway, MessagesErrorEnvelopeLayer rewrites /v1/messages and /v1/messages/count_tokens error bodies into Anthropic's {\"type\":\"error\",\"error\":{\"type\",\"message\"},\"request_id\"} shape, omitting code and param from JSON. The outer HTTP metrics layer exposes the extractor's rejection code in the x-smg-error-code header. Gateway outcomes can also differ after extraction: the /v1/messages handler applies validate_with_betas, and HTTP relays refuse max_tokens 0 (refuse_max_tokens_zero in model_gateway/src/routers/http/mod.rs). On gRPC routes, convert_system_message refuses an image block in a system turn with 400 process_messages_failed (model_gateway/src/routers/grpc/utils/message_utils.rs, PromptError::answer in model_gateway/src/routers/grpc/utils/chat_utils.rs). A /v1/messages body the HTTP router streams reaches no extractor and is forwarded without body validation.",
+  "departures": [
+    {
+      "id": "sampling_params_accepted",
+      "field": "temperature, top_p, top_k",
+      "today": "The entry check accepts in-range temperature (0.0..=1.0), top_p ((0, 1] with f32 lower bound and f64 upper bound), and top_k (1..=i32::MAX); MessagesHeaders::check_version checks that any supplied anthropic-version is a valid YYYY-MM-DD calendar date in 2023 or later and selects no version.",
+      "documented": "API version 2026-10-21 removes temperature, top_p, and top_k and returns 400 on every model (see https://platform.claude.com/docs/en/api/versioning and https://platform.claude.com/docs/en/api/migration-2026-10-21). API version 2023-06-01 accepted them on models supporting them, but the live Messages page no longer lists these parameters.",
+      "kind": "undecided",
+      "source": "https://docs.anthropic.com/en/api/messages",
+      "reason": "Accepted by the entry check in crates/protocols/src/messages_validation.rs while MessagesHeaders::check_version in model_gateway/src/endpoints/messages.rs selects no version. Kept until whether the gateway should refuse sampling parameters under API version 2026-10-21 is decided.",
+      "case_ids": [
+        "request_temperature_in_range_accepted",
+        "request_top_p_in_range_accepted",
+        "request_top_k_in_range_accepted"
+      ]
+    },
+    {
+      "id": "system_role_in_messages_kept",
+      "field": "messages[].role, messages[].content",
+      "today": "The entry check accepts a system role inside messages in any position (including first) and with any InputContent. On gRPC routes, convert_system_message refuses an image block in a system turn with 400 process_messages_failed (model_gateway/src/routers/grpc/utils/message_utils.rs, PromptError::answer in model_gateway/src/routers/grpc/utils/chat_utils.rs).",
+      "documented": "The messages prose describes user and assistant turns with top-level system prompts, while MessageParam includes SystemMessageParam (string or text blocks) for mid-conversation system messages. Per https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages, a system message carrying content cannot be the first entry and returns 400 if placement rules fail. It must directly follow a user turn or an assistant turn ending in a server tool result. It must also precede an assistant turn or end the array, and not sit between a tool_use block and its tool_result.",
+      "kind": "by_design",
+      "source": "https://docs.anthropic.com/en/api/messages",
+      "reason": "Accepted by design in the entry check for clients that send a system role inside messages. InputMessage shares InputContent across roles in crates/protocols/src/messages.rs, and validate_message_contents and validate_tool_pairing skip Role::System in crates/protocols/src/messages_validation.rs.",
+      "case_ids": [
+        "request_system_role_in_messages_kept",
+        "request_system_role_image_content_kept"
+      ]
+    },
+    {
+      "id": "unknown_fields_forwarded",
+      "field": "*",
+      "today": "The entry check accepts unknown top-level request fields and preserves them in the flattened other map.",
+      "documented": "The Messages page lists only its documented top-level body parameters with no extension fields, and POST /v1/messages/count_tokens lists no max_tokens (see https://platform.claude.com/docs/en/api/messages/count_tokens). Neither page states a general rule for unknown top-level fields.",
+      "kind": "by_design",
+      "source": "https://docs.anthropic.com/en/api/messages",
+      "reason": "Accepted by design in the entry check so callers can pass provider- and backend-specific extension fields on JSON-forwarding routes.",
+      "case_ids": [
+        "request_unknown_top_level_field_forwarded",
+        "count_tokens_max_tokens_forwarded"
+      ]
+    },
+    {
+      "id": "metadata_user_id_length_unchecked",
+      "field": "metadata.user_id",
+      "today": "The entry check accepts a metadata.user_id string of any length.",
+      "documented": "user_id is a string of at most 512 characters.",
+      "kind": "undecided",
+      "source": "https://docs.anthropic.com/en/api/messages",
+      "reason": "Accepted by the entry check today (crates/protocols/src/messages.rs) while the published reference bounds metadata.user_id to 512 characters; kept until whether to reject longer values is decided.",
+      "case_ids": [
+        "request_metadata_user_id_over_512_accepted"
+      ]
+    },
+    {
+      "id": "image_media_type_unchecked",
+      "field": "messages[].content[].source.media_type",
+      "today": "The entry check accepts a base64 image source of any media_type string.",
+      "documented": "media_type is one of image/jpeg, image/png, image/gif, or image/webp.",
+      "kind": "undecided",
+      "source": "https://docs.anthropic.com/en/api/messages",
+      "reason": "Accepted by the entry check today (crates/protocols/src/messages.rs) while the published reference lists only image/jpeg, image/png, image/gif, and image/webp; kept until whether to reject other media types is decided.",
+      "case_ids": [
+        "request_image_media_type_bmp_accepted"
+      ]
+    },
+    {
+      "id": "unused_nullable_response_keys_omitted",
+      "field": "content[].citations, usage.server_tool_use, usage.output_tokens_details, diagnostics, usage.speed",
+      "today": "Message and messages::Usage serialization omits content[].citations, usage.server_tool_use, and usage.output_tokens_details when None, and neither type defines diagnostics or usage.speed.",
+      "documented": "The Messages Returns section lists each as a non-optional nullable key (citations: array of TextCitation or null, server_tool_use: ServerToolUsage or null, output_tokens_details: OutputTokensDetails or null, diagnostics: Diagnostics or null, speed: \"standard\" or \"fast\" or null), and its 200 example writes all five.",
+      "kind": "undecided",
+      "source": "https://docs.anthropic.com/en/api/messages",
+      "reason": "Usage documents omitting None server_tool_use and output_tokens_details by design in crates/protocols/src/messages.rs; ContentBlock::Text skips None citations, and Message and Usage do not define diagnostics or speed. Kept undecided until whether to serialize those keys is decided.",
+      "case_ids": [
+        "response_unary_text_shape"
+      ]
+    }
+  ],
+  "request_cases": [
+    {
+      "id": "request_minimal_accepted",
+      "page": "https://docs.anthropic.com/en/api/messages",
+      "read_on": "2026-12-18",
+      "field": "model, max_tokens, messages",
+      "body": {
+        "model": "m",
+        "max_tokens": 16,
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ]
+      },
+      "expect": {
+        "outcome": "accept",
+        "re_serialized": {
+          "/model": "m",
+          "/max_tokens": 16,
+          "/messages/0/role": "user",
+          "/messages/0/content": "Hi"
+        }
+      }
+    },
+    {
+      "id": "request_max_tokens_missing_refused",
+      "page": "https://docs.anthropic.com/en/api/messages",
+      "read_on": "2026-12-18",
+      "field": "max_tokens",
+      "body": {
+        "model": "m",
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ]
+      },
+      "expect": {
+        "outcome": "refuse",
+        "status": 400,
+        "error_type": "invalid_request_error",
+        "code": "missing_required_parameter",
+        "param": "max_tokens"
+      }
+    },
+    {
+      "id": "request_messages_empty_refused",
+      "page": "https://docs.anthropic.com/en/api/messages",
+      "read_on": "2026-12-18",
+      "field": "messages",
+      "body": {
+        "model": "m",
+        "max_tokens": 16,
+        "messages": []
+      },
+      "expect": {
+        "outcome": "refuse",
+        "status": 400,
+        "error_type": "invalid_request_error",
+        "code": "empty_array",
+        "param": "messages"
+      }
+    },
+    {
+      "id": "request_temperature_above_one_refused",
+      "page": "https://docs.anthropic.com/en/api/messages",
+      "read_on": "2026-12-18",
+      "field": "temperature",
+      "body": {
+        "model": "m",
+        "max_tokens": 16,
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "temperature": 1.5
+      },
+      "expect": {
+        "outcome": "refuse",
+        "status": 400,
+        "error_type": "invalid_request_error",
+        "code": "value_out_of_range",
+        "param": null
+      },
+      "note": "API version 2026-10-21 removes temperature and returns 400 on every model (see https://platform.claude.com/docs/en/api/versioning and https://platform.claude.com/docs/en/api/migration-2026-10-21). API version 2023-06-01 accepted temperature on models supporting it, but the live Messages page no longer lists it. The entry check enforces 0.0..=1.0 (crates/protocols/src/messages_validation.rs)."
+    },
+    {
+      "id": "request_temperature_negative_refused",
+      "page": "https://docs.anthropic.com/en/api/messages",
+      "read_on": "2026-12-18",
+      "field": "temperature",
+      "body": {
+        "model": "m",
+        "max_tokens": 16,
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "temperature": -0.1
+      },
+      "expect": {
+        "outcome": "refuse",
+        "status": 400,
+        "error_type": "invalid_request_error",
+        "code": "value_out_of_range",
+        "param": null
+      },
+      "note": "API version 2026-10-21 removes temperature and returns 400 on every model (see https://platform.claude.com/docs/en/api/versioning and https://platform.claude.com/docs/en/api/migration-2026-10-21). API version 2023-06-01 accepted temperature on models supporting it, but the live Messages page no longer lists it. The entry check enforces 0.0..=1.0 (crates/protocols/src/messages_validation.rs)."
+    },
+    {
+      "id": "request_top_p_zero_refused",
+      "page": "https://docs.anthropic.com/en/api/messages",
+      "read_on": "2026-12-18",
+      "field": "top_p",
+      "body": {
+        "model": "m",
+        "max_tokens": 16,
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "top_p": 0.0
+      },
+      "expect": {
+        "outcome": "refuse",
+        "status": 400,
+        "error_type": "invalid_request_error",
+        "code": "value_out_of_range",
+        "param": null
+      },
+      "note": "The entry check refuses top_p at 0 by design (validate_sampling in crates/protocols/src/messages_validation.rs): like Chat and Responses, the lower bound uses f32 precision, while the upper bound v <= 1.0 is judged in f64. API version 2026-10-21 also returns 400 for any top_p (see https://platform.claude.com/docs/en/api/versioning)."
+    },
+    {
+      "id": "request_top_k_zero_refused",
+      "page": "https://docs.anthropic.com/en/api/messages",
+      "read_on": "2026-12-18",
+      "field": "top_k",
+      "body": {
+        "model": "m",
+        "max_tokens": 16,
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "top_k": 0
+      },
+      "expect": {
+        "outcome": "refuse",
+        "status": 400,
+        "error_type": "invalid_request_error",
+        "code": "value_out_of_range",
+        "param": null
+      },
+      "note": "The entry check enforces 1..=i32::MAX by design (validate_sampling in crates/protocols/src/messages_validation.rs). Chat and Responses share this positive bound and accept signed -1 as disabled. Messages top_k is unsigned u32, so -1 fails deserialization with integer_below_min_value. API version 2026-10-21 also returns 400 for any top_k (see https://platform.claude.com/docs/en/api/versioning)."
+    },
+    {
+      "id": "request_temperature_in_range_accepted",
+      "page": "https://docs.anthropic.com/en/api/messages",
+      "read_on": "2026-12-19",
+      "field": "temperature",
+      "departure": "sampling_params_accepted",
+      "body": {
+        "model": "m",
+        "max_tokens": 16,
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "temperature": 0.5
+      },
+      "expect": {
+        "outcome": "accept",
+        "re_serialized": {
+          "/temperature": 0.5
+        }
+      }
+    },
+    {
+      "id": "request_top_p_in_range_accepted",
+      "page": "https://docs.anthropic.com/en/api/messages",
+      "read_on": "2026-12-19",
+      "field": "top_p",
+      "departure": "sampling_params_accepted",
+      "body": {
+        "model": "m",
+        "max_tokens": 16,
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "top_p": 0.5
+      },
+      "expect": {
+        "outcome": "accept",
+        "re_serialized": {
+          "/top_p": 0.5
+        }
+      }
+    },
+    {
+      "id": "request_top_k_in_range_accepted",
+      "page": "https://docs.anthropic.com/en/api/messages",
+      "read_on": "2026-12-19",
+      "field": "top_k",
+      "departure": "sampling_params_accepted",
+      "body": {
+        "model": "m",
+        "max_tokens": 16,
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "top_k": 40
+      },
+      "expect": {
+        "outcome": "accept",
+        "re_serialized": {
+          "/top_k": 40
+        }
+      }
+    },
+    {
+      "id": "request_service_tier_unknown_refused",
+      "page": "https://docs.anthropic.com/en/api/messages",
+      "read_on": "2026-12-18",
+      "field": "service_tier",
+      "body": {
+        "model": "m",
+        "max_tokens": 16,
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "service_tier": "priority"
+      },
+      "expect": {
+        "outcome": "refuse",
+        "status": 400,
+        "error_type": "invalid_request_error",
+        "code": "invalid_value",
+        "param": "service_tier"
+      },
+      "note": "The reference page lists auto and standard_only."
+    },
+    {
+      "id": "request_service_tier_auto_accepted",
+      "page": "https://docs.anthropic.com/en/api/messages",
+      "read_on": "2026-12-19",
+      "field": "service_tier",
+      "body": {
+        "model": "m",
+        "max_tokens": 16,
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "service_tier": "auto"
+      },
+      "expect": {
+        "outcome": "accept",
+        "re_serialized": {
+          "/service_tier": "auto"
+        }
+      }
+    },
+    {
+      "id": "request_service_tier_standard_only_accepted",
+      "page": "https://docs.anthropic.com/en/api/messages",
+      "read_on": "2026-12-19",
+      "field": "service_tier",
+      "body": {
+        "model": "m",
+        "max_tokens": 16,
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "service_tier": "standard_only"
+      },
+      "expect": {
+        "outcome": "accept",
+        "re_serialized": {
+          "/service_tier": "standard_only"
+        }
+      }
+    },
+    {
+      "id": "request_thinking_budget_under_1024_refused",
+      "page": "https://docs.anthropic.com/en/api/messages",
+      "read_on": "2026-12-18",
+      "field": "thinking.budget_tokens",
+      "body": {
+        "model": "m",
+        "max_tokens": 2048,
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "thinking": {
+          "type": "enabled",
+          "budget_tokens": 512
+        }
+      },
+      "expect": {
+        "outcome": "refuse",
+        "status": 400,
+        "error_type": "invalid_request_error",
+        "code": "thinking_budget_too_small",
+        "param": null
+      }
+    },
+    {
+      "id": "request_tool_name_outside_pattern_refused",
+      "page": "https://docs.anthropic.com/en/api/messages",
+      "read_on": "2026-12-18",
+      "field": "tools[].name",
+      "body": {
+        "model": "m",
+        "max_tokens": 16,
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "tools": [
+          {
+            "type": "custom",
+            "name": "get weather",
+            "input_schema": {
+              "type": "object"
+            }
+          }
+        ]
+      },
+      "expect": {
+        "outcome": "refuse",
+        "status": 400,
+        "error_type": "invalid_request_error",
+        "code": "invalid_tool_name",
+        "param": null
+      }
+    },
+    {
+      "id": "request_tool_custom_typed_accepted",
+      "page": "https://docs.anthropic.com/en/api/messages",
+      "read_on": "2026-12-19",
+      "field": "tools[].type, tools[].name, tools[].input_schema",
+      "body": {
+        "model": "m",
+        "max_tokens": 16,
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "tools": [
+          {
+            "type": "custom",
+            "name": "get_weather",
+            "input_schema": {
+              "type": "object"
+            }
+          }
+        ]
+      },
+      "expect": {
+        "outcome": "accept",
+        "re_serialized": {
+          "/tools/0/type": "custom",
+          "/tools/0/name": "get_weather",
+          "/tools/0/input_schema/type": "object"
+        }
+      }
+    },
+    {
+      "id": "request_tool_choice_without_tools_refused",
+      "page": "https://docs.anthropic.com/en/api/messages",
+      "read_on": "2026-12-18",
+      "field": "tool_choice",
+      "body": {
+        "model": "m",
+        "max_tokens": 16,
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "tool_choice": {
+          "type": "any"
+        }
+      },
+      "expect": {
+        "outcome": "refuse",
+        "status": 400,
+        "error_type": "invalid_request_error",
+        "code": "tool_choice_requires_tools",
+        "param": null
+      }
+    },
+    {
+      "id": "request_stop_sequences_not_array_refused",
+      "page": "https://docs.anthropic.com/en/api/messages",
+      "read_on": "2026-12-18",
+      "field": "stop_sequences",
+      "body": {
+        "model": "m",
+        "max_tokens": 16,
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "stop_sequences": "END"
+      },
+      "expect": {
+        "outcome": "refuse",
+        "status": 400,
+        "error_type": "invalid_request_error",
+        "code": "invalid_type",
+        "param": "stop_sequences"
+      }
+    },
+    {
+      "id": "request_system_role_in_messages_kept",
+      "page": "https://docs.anthropic.com/en/api/messages",
+      "read_on": "2026-12-18",
+      "field": "messages[].role",
+      "departure": "system_role_in_messages_kept",
+      "body": {
+        "model": "m",
+        "max_tokens": 16,
+        "messages": [
+          {
+            "role": "system",
+            "content": "x"
+          },
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ]
+      },
+      "expect": {
+        "outcome": "accept",
+        "re_serialized": {
+          "/messages/0/role": "system",
+          "/messages/0/content": "x",
+          "/messages/1/role": "user"
+        }
+      }
+    },
+    {
+      "id": "request_system_role_image_content_kept",
+      "page": "https://docs.anthropic.com/en/api/messages",
+      "read_on": "2026-12-19",
+      "field": "messages[].content",
+      "departure": "system_role_in_messages_kept",
+      "body": {
+        "model": "m",
+        "max_tokens": 16,
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          },
+          {
+            "role": "system",
+            "content": [
+              {
+                "type": "image",
+                "source": {
+                  "type": "base64",
+                  "media_type": "image/png",
+                  "data": "iVBORw0KGgo="
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "outcome": "accept",
+        "re_serialized": {
+          "/messages/1/role": "system",
+          "/messages/1/content/0/type": "image",
+          "/messages/1/content/0/source/type": "base64",
+          "/messages/1/content/0/source/media_type": "image/png",
+          "/messages/1/content/0/source/data": "iVBORw0KGgo="
+        }
+      },
+      "note": "Placement follows a user turn and ends the array, which mid-conversation system message rules allow, so this case isolates entry-check non-text content acceptance (gRPC routers refuse an image block in a system turn via convert_system_message)."
+    },
+    {
+      "id": "request_unknown_top_level_field_forwarded",
+      "page": "https://docs.anthropic.com/en/api/messages",
+      "read_on": "2026-12-18",
+      "field": "*",
+      "departure": "unknown_fields_forwarded",
+      "body": {
+        "model": "m",
+        "max_tokens": 16,
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "not_a_field": 1
+      },
+      "expect": {
+        "outcome": "accept",
+        "passthrough_keys": [
+          "not_a_field"
+        ]
+      }
+    },
+    {
+      "id": "request_metadata_user_id_over_512_accepted",
+      "page": "https://docs.anthropic.com/en/api/messages",
+      "read_on": "2026-12-18",
+      "field": "metadata.user_id",
+      "departure": "metadata_user_id_length_unchecked",
+      "body": {
+        "model": "m",
+        "max_tokens": 16,
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "metadata": {
+          "user_id": "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu"
+        }
+      },
+      "expect": {
+        "outcome": "accept",
+        "re_serialized": {
+          "/metadata/user_id": "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu"
+        }
+      }
+    },
+    {
+      "id": "request_metadata_user_id_not_string_refused",
+      "page": "https://docs.anthropic.com/en/api/messages",
+      "read_on": "2026-12-19",
+      "field": "metadata.user_id",
+      "body": {
+        "model": "m",
+        "max_tokens": 16,
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "metadata": {
+          "user_id": 123
+        }
+      },
+      "expect": {
+        "outcome": "refuse",
+        "status": 400,
+        "error_type": "invalid_request_error",
+        "code": "invalid_type",
+        "param": "metadata.user_id"
+      }
+    },
+    {
+      "id": "request_image_media_type_bmp_accepted",
+      "page": "https://docs.anthropic.com/en/api/messages",
+      "read_on": "2026-12-18",
+      "field": "messages[].content[].source.media_type",
+      "departure": "image_media_type_unchecked",
+      "body": {
+        "model": "m",
+        "max_tokens": 16,
+        "messages": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "image",
+                "source": {
+                  "type": "base64",
+                  "media_type": "image/bmp",
+                  "data": "Qk0="
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "outcome": "accept",
+        "re_serialized": {
+          "/messages/0/content/0/type": "image",
+          "/messages/0/content/0/source/type": "base64",
+          "/messages/0/content/0/source/media_type": "image/bmp",
+          "/messages/0/content/0/source/data": "Qk0="
+        }
+      }
+    },
+    {
+      "id": "count_tokens_minimal_accepted",
+      "page": "https://docs.anthropic.com/en/api/messages-count-tokens",
+      "read_on": "2026-12-18",
+      "field": "model, messages",
+      "endpoint": "count_tokens",
+      "body": {
+        "model": "m",
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ]
+      },
+      "expect": {
+        "outcome": "accept",
+        "re_serialized": {
+          "/model": "m",
+          "/messages/0/role": "user",
+          "/messages/0/content": "Hi"
+        }
+      },
+      "note": "POST /v1/messages/count_tokens requires model and messages; max_tokens is not listed (in the entry check, a supplied max_tokens is preserved in other; see count_tokens_max_tokens_forwarded)."
+    },
+    {
+      "id": "count_tokens_max_tokens_forwarded",
+      "page": "https://docs.anthropic.com/en/api/messages-count-tokens",
+      "read_on": "2026-12-18",
+      "field": "max_tokens",
+      "endpoint": "count_tokens",
+      "departure": "unknown_fields_forwarded",
+      "body": {
+        "model": "m",
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "max_tokens": 16
+      },
+      "expect": {
+        "outcome": "accept",
+        "passthrough_keys": [
+          "max_tokens"
+        ]
+      },
+      "note": "CountMessageTokensRequest defines no max_tokens field and collects unknown keys in its flattened other map; its schema validator refuses only thread."
+    },
+    {
+      "id": "count_tokens_missing_model_refused",
+      "page": "https://docs.anthropic.com/en/api/messages-count-tokens",
+      "read_on": "2026-12-20",
+      "field": "model",
+      "endpoint": "count_tokens",
+      "body": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ]
+      },
+      "expect": {
+        "outcome": "refuse",
+        "status": 400,
+        "error_type": "invalid_request_error",
+        "code": "missing_required_parameter",
+        "param": "model"
+      }
+    },
+    {
+      "id": "count_tokens_missing_messages_refused",
+      "page": "https://docs.anthropic.com/en/api/messages-count-tokens",
+      "read_on": "2026-12-20",
+      "field": "messages",
+      "endpoint": "count_tokens",
+      "body": {
+        "model": "m"
+      },
+      "expect": {
+        "outcome": "refuse",
+        "status": 400,
+        "error_type": "invalid_request_error",
+        "code": "missing_required_parameter",
+        "param": "messages"
+      }
+    }
+  ],
+  "response_cases": [
+    {
+      "id": "response_unary_text_shape",
+      "page": "https://docs.anthropic.com/en/api/messages",
+      "read_on": "2026-12-18",
+      "fixture": "unary_text",
+      "departure": "unused_nullable_response_keys_omitted",
+      "required_kinds": {
+        "/id": "string",
+        "/type": "string",
+        "/role": "string",
+        "/model": "string",
+        "/content": "array",
+        "/content/0/type": "string",
+        "/content/0/text": "string",
+        "/stop_reason": "string",
+        "/stop_sequence": "null",
+        "/stop_details": "null",
+        "/container": "null",
+        "/usage": "object",
+        "/usage/input_tokens": "integer",
+        "/usage/output_tokens": "integer",
+        "/usage/cache_creation_input_tokens": "integer",
+        "/usage/cache_read_input_tokens": "integer",
+        "/usage/cache_creation": "object",
+        "/usage/cache_creation/ephemeral_5m_input_tokens": "integer",
+        "/usage/cache_creation/ephemeral_1h_input_tokens": "integer",
+        "/usage/service_tier": "string",
+        "/usage/inference_geo": "string"
+      },
+      "exact_values": {
+        "/type": "message",
+        "/role": "assistant",
+        "/content/0/type": "text",
+        "/stop_reason": "end_turn",
+        "/usage/input_tokens": 5,
+        "/usage/output_tokens": 2,
+        "/usage/cache_creation_input_tokens": 0,
+        "/usage/cache_read_input_tokens": 0,
+        "/usage/cache_creation/ephemeral_5m_input_tokens": 0,
+        "/usage/cache_creation/ephemeral_1h_input_tokens": 0,
+        "/usage/service_tier": "standard",
+        "/usage/inference_geo": "not_available"
+      },
+      "absent_pointers": [
+        "/content/0/citations",
+        "/diagnostics",
+        "/usage/server_tool_use",
+        "/usage/output_tokens_details",
+        "/usage/speed"
+      ],
+      "note": "Pins how Message and messages::Usage::from_counts serialize a unary text response (always-written null stop_sequence, stop_details, and container; exact input_tokens and output_tokens counts; zero cache counters; standard service_tier; not_available inference_geo; citations, server_tool_use, output_tokens_details, diagnostics, and usage.speed absent under unused_nullable_response_keys_omitted)."
+    }
+  ],
+  "stream_cases": []
+}

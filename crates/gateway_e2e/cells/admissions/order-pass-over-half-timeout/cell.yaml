@@ -1,0 +1,99 @@
+shows: A smallest-first queue without starvation_threshold_ms validates, lets small-1 pass large before half of timeout_ms, and stops small-2 from passing large once large reaches half of timeout_ms.
+
+not_under:
+  - file: not-under-long-timeout.yaml
+    why: With timeout_ms at 60000 (half 30000 ms), large has not reached half its timeout when small-1 ends, so small-2 passes large and ends before it.
+
+workers:
+  # Prefill gives the first output token; each later one takes a 250 ms decode pass.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+
+script:
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        is: 1
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  # `ahead` occupies worker `a` for ~2.0 s (< 7.0 s half-timeout).
+  - send:
+      as: ahead
+      open: true
+      body: { model: mock-model, max_tokens: 9, messages: [{ role: user, content: hello }] }
+  - until:
+      report_read: { worker: a, running: 1 }
+  # Hold `large` (16 tokens), then `small-1` (4 tokens, runs ~7.0 s), then `small-2` (4 tokens).
+  - send:
+      as: large
+      open: true
+      held: true
+      headers: { x-smg-routing-tokens: "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16" }
+      body: { model: mock-model, max_tokens: 5, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_requests_total
+        labels: { admission: gate, band: "0", result: held }
+        is: 1
+  - send:
+      as: small-1
+      open: true
+      held: true
+      headers: { x-cell-request: small-1, x-smg-routing-tokens: "1,2,3,4" }
+      body: { model: mock-model, max_tokens: 29, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_requests_total
+        labels: { admission: gate, band: "0", result: held }
+        is: 2
+  # `ahead` ends at ~2.0 s (< 7.0 s half-timeout): `small-1` passes `large` and runs ~7.0 s.
+  - until:
+      metric:
+        name: smg_worker_selection_total
+        labels: { policy: small-1 }
+        is: 1
+      within_ms: 15000
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
+        is: 1
+  # While `small-1` occupies worker `a`, `small-2` is held behind `large`.
+  # When `small-1` ends (~9.0 s), `large` has waited >= 7.0 s (half of 14000 ms), so `large` goes first.
+  - send:
+      as: small-2
+      headers: { x-smg-routing-tokens: "1,2,3,4" }
+      body: { model: mock-model, max_tokens: 5, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
+        is: 3
+      within_ms: 20000
+  - until:
+      metric:
+        name: smg_http_responses_total
+        labels: { path: /v1/chat/completions, status_code: "200", error_code: "" }
+        is: 5
+      within_ms: 15000
+
+expect:
+  - answers:
+      of: prime
+      status: 200
+  - answers:
+      of: small-2
+      status: 200
+      ended_after: large
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: held }
+      is: 3

@@ -1,0 +1,12 @@
+# The binding's label holds both the prefill and decode sides to workers with context length 65536.
+apiVersion: smg.policy/v1
+view:
+  labels: [max_model_len=65536, max_model_len=32768]
+profiles:
+  rr:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    plan: pd-pair
+    labels: [max_model_len=65536]
+    profile: { prefill: rr, decode: rr }

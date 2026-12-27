@@ -1,16 +1,5 @@
-//! MiniMax M3: reasoning between `<mm:think>` and `</mm:think>`, the calls of one turn between
-//! `<tool_call>` and `</tool_call>`, each call between `<invoke name="…">` and `</invoke>` as an
-//! XML tree of arguments, everything else content, and the separator token `]<]minimax[>[` before
-//! every tag, dropped wherever it stands. As recorded for `MiniMaxAI/MiniMax-M3`;
-//! `MiniMax-M3.1-Flash` reads with it (the same tokenizer and wire; its template differs only
-//! outside the wire, as `docs/tables.md` notes).
-//!
-//! A JSON answer's whitespace is bounded to runs of thirty-two characters, as the LFM2.5 table's
-//! is (`formats/lfm2_5.rs`): held to a schema's JSON, the model can drift into whitespace between
-//! two tokens until the budget ends; the bound ends the run and leaves pretty-printing its room.
-//! The figure is that table's, not one measured on this model.
-//!
-//! Notes on this table, and on what it leaves open: `docs/tables.md`.
+//! MiniMax M3: reasoning in `<mm:think>`, calls as `<invoke>` XML trees in `<tool_call>`, and the
+//! separator `]<]minimax[>[` before every tag, dropped wherever it stands.
 
 use crate::{
     format::{CallSyntax, Emits, Format},
@@ -20,12 +9,8 @@ use crate::{
 /// The separator token the template writes before every tag, dropped wherever it stands.
 pub const SEPARATOR: &str = "]<]minimax[>[";
 
-/// The MiniMax M3 table. With reasoning separation, closers before substantive content are
-/// ignored. Under the default content policy, surrounding whitespace belongs to the answer
-/// when text follows, and to the template otherwise. Closers after text or calls stay literal,
-/// but for a call block's two closers, `</invoke>` and `</tool_call>`, with the separator right
-/// before them: the template's markup outside a block, dropped with the separator, the text
-/// around them kept.
+/// Closers after text or calls stay literal, except `</invoke>` and `</tool_call>` with the
+/// separator right before them: template markup, dropped with the separator.
 pub fn minimax_m3() -> Format {
     Format::new("minimax_m3")
         .terminal("think_open", "<mm:think>")
@@ -79,8 +64,6 @@ mod tests {
         Declared,
     };
 
-    /// A recorded output, separators and all: an empty thought, one invoke with a string and a
-    /// nested object.
     const OUTPUT: &str = concat!(
         "</mm:think>]<]minimax[>[<tool_call>\n]<]minimax[>[<invoke name=\"ChaDri_change_drink\">",
         "]<]minimax[>[<drink_id>latte]<]minimax[>[</drink_id>]<]minimax[>[<new_preferences>",
@@ -122,7 +105,6 @@ mod tests {
         drive(&mut Engine::new(minimax_m3(), declared), prompt, pieces)
     }
 
-    /// One function with `parameters`, as a request declares it.
     fn declared(name: &str, parameters: serde_json::Value) -> Declared {
         Declared::of(&[Tool {
             tool_type: "function".to_string(),
@@ -136,12 +118,10 @@ mod tests {
         }])
     }
 
-    /// The arguments of the first call, parsed, so a test compares values and not separators.
     fn arguments(events: &[Event]) -> serde_json::Value {
         serde_json::from_str(&arguments_of(events, 0)).expect("the arguments are JSON")
     }
 
-    /// `body` with the template's separator before every tag, as the template writes it.
     fn separated(body: &str) -> String {
         body.replace('<', "]<]minimax[>[<")
     }
@@ -169,7 +149,6 @@ mod tests {
             .count()
     }
 
-    /// A `get_weather` tool declared with one argument, the city, a string.
     fn get_weather() -> Declared {
         declared(
             "get_weather",
@@ -177,12 +156,10 @@ mod tests {
         )
     }
 
-    /// The chat message's content, as the adapter gives the whole response.
     fn shown(events: &[Event]) -> Option<String> {
         chat::message(0, events).message.content
     }
 
-    /// The stream's content deltas, joined.
     fn streamed(events: &[Event]) -> String {
         chat::deltas(0, events)
             .into_iter()
@@ -190,7 +167,6 @@ mod tests {
             .collect()
     }
 
-    /// The `Malformed` events' bytes with their reasons, in order.
     fn malformed(events: &[Event]) -> Vec<(String, MalformedReason)> {
         events
             .iter()
@@ -201,17 +177,10 @@ mod tests {
             .collect()
     }
 
-    /// `inner` wrapped `times` times in objects under the key `d`.
     fn wrapped(inner: serde_json::Value, times: usize) -> serde_json::Value {
         (0..times).fold(inner, |value, _| value!({ "d": value }))
     }
 
-    /// Prose where the invoke has tags, before its first child or after its last: refused word by
-    /// word, each word with the whitespace before it, under one counted `Malformed` event of no
-    /// bytes per word, the newline after the tag the syntax read dropped as the template's; the
-    /// call keeps the member it read and gets no close, since the syntax refused bytes in it; the
-    /// chat message's content and the stream's deltas never carry the words, at every cut and one
-    /// character at a time alike, and the refused bytes joined are the model's prose, whole.
     #[test]
     fn text_where_the_syntax_has_tags_keeps_the_models_whitespace_between_its_words() {
         let prose = "please note this and that";
@@ -259,7 +228,6 @@ mod tests {
             assert!(!dropped(&whole).contains(&" ".to_string()), "{output:?}");
             assert_eq!(shown(&whole), None, "{output:?}");
             assert_eq!(streamed(&whole), "", "{output:?}");
-            // A word a delta boundary cuts leaves in two pieces: the same bytes refused, joined.
             let joined = |events: &[Event]| -> String {
                 for (word, why) in malformed(events) {
                     assert_eq!(why, MalformedReason::TextBetweenTags);
@@ -283,7 +251,6 @@ mod tests {
             assert_eq!(joined(&events), prose);
             assert_eq!(streamed(&events), "");
         }
-        // The template's separator inside the prose keeps its place and the words their spaces.
         let output = "<tool_call><invoke name=\"get_weather\">please ]<]minimax[>[note this<city>Paris</city></invoke></tool_call>";
         let events = run_with(get_weather(), "", &[output]);
         assert_eq!(bytes(&events), output);
@@ -292,10 +259,6 @@ mod tests {
         assert_eq!(arguments_of(&events, 0), r#"{"city": "Paris""#);
     }
 
-    /// Prose between two invokes, where the block's template only wraps: the chat message's
-    /// content and the stream's deltas are the model's words with the spaces between them, whole,
-    /// at every cut and one character at a time alike; both invokes are calls, and the newline
-    /// after the first invoke's close and the one before the next invoke are the template's.
     #[test]
     fn prose_between_two_invokes_reaches_the_client_as_the_model_wrote_it() {
         let output = concat!(
@@ -349,8 +312,6 @@ mod tests {
         assert_eq!(ends(&events), 1);
         assert_eq!(content(&events), "");
         assert!(!events.iter().any(|e| matches!(e, Event::ReasoningStart)));
-        // Every separator is dropped, and the one after `latte` stays in the fragment that holds
-        // the value, so the bytes keep their order.
         assert!(events.contains(&dropped(SEPARATOR)));
         let held = format!("<drink_id>latte{SEPARATOR}</drink_id>");
         assert!(events.iter().any(|event| matches!(
@@ -387,9 +348,6 @@ mod tests {
                 r#""meta": {"deep": [1, null]}}"#
             )
         );
-        // Without the tools every leaf is inferred, a top-level empty element is an empty string,
-        // and an element whose first child is an `<item>` is a list: the order's `<item>` member
-        // makes the order a list, in which the member is a leaf and `quantity` a second item.
         let events = run("", &[output]);
         assert_eq!(
             arguments_of(&events, 0),
@@ -442,9 +400,6 @@ mod tests {
         }
     }
 
-    /// An element's first text is held while it is whitespace alone. Each piece of it is asked
-    /// once whether substance came: the bytes asked are the bytes of that text, however many
-    /// deltas bring it.
     #[test]
     fn each_piece_of_an_elements_first_text_is_asked_once_whether_substance_came() {
         use crate::tagged::xml::ASKED;
@@ -470,9 +425,6 @@ mod tests {
         );
     }
 
-    /// What the tools declare at an element is asked once, at its opening tag, and kept while
-    /// the element is open: a container's first child tag, its opening fragment and an empty
-    /// element's close read the kind kept, however the output is cut.
     #[test]
     fn each_elements_declared_kind_is_asked_once() {
         use crate::declared::KINDS_ASKED;
@@ -520,7 +472,6 @@ mod tests {
         assert!(events.contains(&dropped("</mm:think>")));
         assert!(!events.iter().any(|e| matches!(e, Event::ReasoningStart)));
 
-        // Later in the content both markers are text, and a separator anywhere is dropped.
         let events = run(
             "",
             &["</mm:think>Say <mm:think>x</mm:think>", SEPARATOR, " done"],
@@ -528,13 +479,10 @@ mod tests {
         assert_eq!(content(&events), "Say <mm:think>x</mm:think> done");
         assert!(events.contains(&dropped(SEPARATOR)));
 
-        // No marker at all: content.
         let events = run("", &["Hello."]);
         assert_eq!(content(&events), "Hello.");
     }
 
-    /// The legacy parser removes only boundary closers, preserving whitespace and literal
-    /// markers after content begins. Whole responses and every streaming cut must agree.
     #[test]
     fn repeated_boundary_closers_preserve_content_at_every_chunk_boundary() {
         for (prompt, output, thought, answer) in [
@@ -573,7 +521,6 @@ mod tests {
                 "",
                 "</mm:think>后续",
             ),
-            // A whitespace-only stay retains the existing empty-content convention.
             ("", "</mm:think> \n</mm:think>\t", "", ""),
         ] {
             let check = |pieces: &[&str]| {
@@ -599,7 +546,6 @@ mod tests {
         }
     }
 
-    /// Tool-call tails and requests without reasoning separation preserve literal closers.
     #[test]
     fn boundary_closers_do_not_strip_markers_after_calls_or_without_reasoning() {
         let output = concat!(
@@ -621,7 +567,6 @@ mod tests {
         assert_eq!(reasoning(&events), "");
     }
 
-    /// Parser-only rows preserve byte order and literal tails under format policies.
     #[test]
     fn boundary_closers_respect_content_policies_and_structural_tails() {
         for (format, output, answer) in [
@@ -713,7 +658,6 @@ mod tests {
     #[test]
     fn a_stream_cut_inside_an_invoke_ends_the_call_with_its_arguments_cut() {
         let output = "</mm:think><tool_call>\n<invoke name=\"alert\"><name>Par";
-        // The model's own end of output there closes the string and the object, and says so.
         let stopped = run_with(tools(), "", &[output]);
         assert_eq!(bytes(&stopped), output);
         assert_eq!(
@@ -724,7 +668,6 @@ mod tests {
             event,
             Event::Malformed { text, why: MalformedReason::OpenAtTheStop } if text.text.is_empty()
         )));
-        // Cut by the token limit, nothing closes.
         let events = drive_to(
             &mut Engine::new(minimax_m3(), tools()),
             "",
@@ -734,8 +677,6 @@ mod tests {
         assert_eq!(bytes(&events), output);
         assert_eq!(fragments_of(&events, 0), [r#"{"name": ""#, "Par"]);
         assert_eq!(ends(&events), 1);
-        // The arguments are no whole value and nothing is made up: one `Malformed` event of no
-        // bytes says so, right before the call's end.
         let ended = events
             .iter()
             .position(|event| matches!(event, Event::ToolCallEnd { .. }))
@@ -765,13 +706,6 @@ mod tests {
         ));
     }
 
-    /// A call block's closer the template's separator stands right before, outside a block, is
-    /// the template's markup and no text the model meant: dropped in its place with the
-    /// separator, the text around it kept, nothing counted malformed. Before a block, after
-    /// one, and `</tool_call>` as `</invoke>`. Without the separator right before it a closer is
-    /// the answer's text, as before, and so is any other marker; inside the thought a closer is
-    /// the thought's text. Read whole, one character at a time and at every two-way cut, each
-    /// output says the same.
     #[test]
     fn a_closer_behind_the_separator_outside_a_block_is_dropped_and_the_text_kept() {
         let sep = SEPARATOR;
@@ -784,7 +718,6 @@ mod tests {
             "get_weather".to_string(),
             r#"{"city": "Seattle"}"#.to_string(),
         )];
-        // The output around the stray closer, the closer, the content and the calls said.
         for (before, stray, after, said_content, calls) in [
             (
                 "</mm:think>Hello ".to_string(),
@@ -800,7 +733,6 @@ mod tests {
                 "Hello world",
                 vec![],
             ),
-            // Behind a thought's close held between separators.
             (
                 format!("</mm:think>{sep}</mm:think>{sep}{sep}"),
                 "</invoke>",
@@ -808,7 +740,6 @@ mod tests {
                 "world",
                 vec![],
             ),
-            // The pair again after a dropped one, behind a run of separators.
             (
                 format!("</mm:think>Hello {sep}</invoke>{sep}{sep}"),
                 "</invoke>",
@@ -816,7 +747,6 @@ mod tests {
                 "Hello world",
                 vec![],
             ),
-            // A run of separators before the closer: the last one stands right before it.
             (
                 format!("</mm:think>Hello {sep}{sep}"),
                 "</invoke>",
@@ -857,8 +787,6 @@ mod tests {
                 "{output:?}: every byte in one event"
             );
             assert_eq!(malformed(&events), [], "{output:?}: nothing counted");
-            // The stray closer leaves as wrapping: one such event more than the same output
-            // without it gives.
             let wrapped = |events: &[Event]| {
                 events
                     .iter()
@@ -876,12 +804,9 @@ mod tests {
                 "{output:?}: the closer leaves as wrapping"
             );
         }
-        // Before any thought's close, the turn's first state is content too.
         let said =
             crate::testing::the_same_at_every_cut(read, &format!("Hello {sep}</invoke>world"));
         assert_eq!(said.content, "Hello world");
-        // A request that shows call markup (no tools, `tool_choice: none`) keeps the closer as
-        // the model wrote it, and a thought the request made content keeps it as its text.
         for (format, output, said_content) in [
             (
                 minimax_m3().without_calls(),
@@ -901,9 +826,6 @@ mod tests {
             assert_eq!(said.content, said_content, "{output:?}");
             assert_eq!(bytes(&read(&[&output])), output, "{output:?}");
         }
-        // Without the separator right before it, the closer is the answer's text, counted as a
-        // marker out of place; so is the separator with a space between, and a marker that is
-        // no closer of the block.
         for (output, said_content) in [
             (
                 "</mm:think>Hello </invoke>world".to_string(),
@@ -927,14 +849,12 @@ mod tests {
                 "{output:?}"
             );
         }
-        // Inside the thought a closer is the thought's text.
         let thought = format!("<mm:think>Plan {sep}</invoke> more</mm:think>Answer");
         let said = crate::testing::the_same_at_every_cut(read, &thought);
         assert_eq!(said.reasoning, "Plan </invoke> more");
         assert_eq!(said.content, "Answer");
     }
 
-    /// The bytes dropped as a malformed call's, in order.
     fn refused_bytes(events: &[Event]) -> Vec<String> {
         events
             .iter()
@@ -948,19 +868,12 @@ mod tests {
             .collect()
     }
 
-    /// One `get_weather` invoke for Paris in a block, whole.
     const WHOLE: &str = concat!(
         "<tool_call>\n<invoke name=\"get_weather\">\n<city>Paris</city>\n</invoke>\n",
         "</tool_call>"
     );
-    /// The same block, ended inside the city's value.
     const OPEN: &str = "<tool_call>\n<invoke name=\"get_weather\">\n<city>Par";
 
-    /// Every invoke's end says who ended it. The model ends an invoke with its closing tag,
-    /// with the next invoke's opener, with the block's close, or with its own stop once every
-    /// element it opened is closed; the model's own stop inside an element finds one open,
-    /// whatever the syntax closes for it; the token limit and an abort cut one. Only the invoke
-    /// the output's end found open ends as stopped or cut.
     #[test]
     fn an_invokes_end_says_who_ended_it() {
         let read = |output: &str, finish: EngineFinish| {
@@ -975,7 +888,6 @@ mod tests {
             let events = read(WHOLE, finish);
             assert_eq!(endings(&events), [(0, CallEnd::Closed)]);
         }
-        // The next invoke's opener ends the first, the block's close the second.
         let events = read(
             concat!(
                 "<tool_call>\n<invoke name=\"get_weather\"><city>Paris</city>",
@@ -987,8 +899,6 @@ mod tests {
             endings(&events),
             [(0, CallEnd::Closed), (1, CallEnd::Closed)]
         );
-        // The model's own stop inside the value: the string and the object are closed for it,
-        // which is said as a repair, and the end says that the stop found the invoke open.
         let stopped = read(OPEN, EngineFinish::Stop);
         assert_eq!(endings(&stopped), [(0, CallEnd::Stop)]);
         assert_eq!(arguments_of(&stopped, 0), r#"{"city": "Par"}"#);
@@ -996,8 +906,6 @@ mod tests {
             malformed(&stopped),
             [(String::new(), MalformedReason::OpenAtTheStop)]
         );
-        // The stop between two elements, every element closed: the model ended the call, and
-        // only its closing tag, which carries no argument, is missing.
         let between = read(
             "<tool_call>\n<invoke name=\"get_weather\">\n<city>Paris</city>\n",
             EngineFinish::Stop,
@@ -1009,7 +917,6 @@ mod tests {
             assert_eq!(endings(&cut), [(0, CallEnd::Cut)]);
             assert_eq!(arguments_of(&cut, 0), r#"{"city": "Par"#);
         }
-        // The invoke before the one the limit cut closed at its own tag.
         let two = format!(
             "{}\n<invoke name=\"get_weather\">\n<city>Ro",
             WHOLE.trim_end_matches("</tool_call>").trim_end()
@@ -1018,13 +925,6 @@ mod tests {
         assert_eq!(endings(&events), [(0, CallEnd::Closed), (1, CallEnd::Cut)]);
     }
 
-    /// The model's own stop after the last parameter's closing tag ends the call: the
-    /// arguments are whole, and only `</invoke></tool_call>`, which carry nothing of them, are
-    /// missing. Nothing the stream sent before the stop changes; the stop only adds the call's
-    /// end, the separator before the absent close and a stray closing tag, which costs the call
-    /// nothing, included. A stop inside a parameter, a container left open, a tag begun or bytes
-    /// refused that cost the call still find the call open, and the token limit still cuts it.
-    /// Read whole and one character at a time, every output ends its call the same way.
     #[test]
     fn the_models_stop_after_every_parameter_closed_ends_the_call() {
         let sep = SEPARATOR;
@@ -1049,9 +949,7 @@ mod tests {
         let block = format!("</mm:think>{sep}<tool_call>\n{sep}<invoke name=\"get_weather\">");
         let whole = format!("{block}{sep}<city>Seattle{sep}</city>{sep}<days>3{sep}</days>");
         for (output, finish, ended, arguments) in [
-            // No parameter yet: the model may have stopped before the first.
             (block.clone(), EngineFinish::Stop, CallEnd::Stop, "{}"),
-            // Every parameter closed: the stop is the call's end.
             (
                 whole.clone(),
                 EngineFinish::Stop,
@@ -1064,8 +962,6 @@ mod tests {
                 CallEnd::Closed,
                 r#"{"city": "Seattle", "days": 3}"#,
             ),
-            // The separator the template writes before the invoke's close, and a nested object
-            // the model closed: the stop is the call's end.
             (
                 format!("{whole}{sep}"),
                 EngineFinish::Stop,
@@ -1078,49 +974,42 @@ mod tests {
                 CallEnd::Closed,
                 r#"{"options": {"units": "metric"}}"#,
             ),
-            // A stray closing tag carries no member, and is refused at no cost to the call.
             (
                 format!("{whole}{sep}</units>"),
                 EngineFinish::Stop,
                 CallEnd::Closed,
                 r#"{"city": "Seattle", "days": 3}"#,
             ),
-            // Part of a separator is text between tags, refused: no whole call.
             (
                 format!("{whole}]<]mini"),
                 EngineFinish::Stop,
                 CallEnd::Stop,
                 r#"{"city": "Seattle", "days": 3"#,
             ),
-            // The container around the last parameter left open: the model did not end it.
             (
                 format!("{block}{sep}<options>{sep}<units>metric{sep}</units>"),
                 EngineFinish::Stop,
                 CallEnd::Stop,
                 r#"{"options": {"units": "metric"}}"#,
             ),
-            // Inside a string: the string closes for it, and the stop found the call open.
             (
                 format!("{block}{sep}<city>Seattle"),
                 EngineFinish::Stop,
                 CallEnd::Stop,
                 r#"{"city": "Seattle"}"#,
             ),
-            // A tag begun after the last parameter: the member the model began is lost.
             (
                 format!("{whole}{sep}<un"),
                 EngineFinish::Stop,
                 CallEnd::Stop,
                 r#"{"city": "Seattle", "days": 3"#,
             ),
-            // Text the syntax refused: no whole call.
             (
                 format!("{whole} and"),
                 EngineFinish::Stop,
                 CallEnd::Stop,
                 r#"{"city": "Seattle", "days": 3"#,
             ),
-            // The token limit cuts the call, whole or not.
             (
                 whole.clone(),
                 EngineFinish::Length,
@@ -1151,8 +1040,6 @@ mod tests {
                 "{output:?} {finish:?}: one character at a time reads as whole"
             );
         }
-        // The stop that ends the call still says that the closing tag was missing, and the
-        // call is delivered as one the model made.
         let events = read(&[&whole], EngineFinish::Stop);
         assert_eq!(
             malformed(&events),
@@ -1167,15 +1054,6 @@ mod tests {
         );
     }
 
-    /// The model's stop ends a call whole but for its close only where the call holds every
-    /// parameter its function's schema lists as `required`: a stop before one finds the call
-    /// open, `Stop`, as a stop before the first parameter does, with the same bytes and the same
-    /// arguments. A required name counts only as a parameter of the arguments object, not as a
-    /// key inside a value. A schema with no `required` list, or an empty one, and a function no
-    /// tool declares, have nothing to miss: the stop ends the call as before. A request that
-    /// forces the function changes nothing here, and the invoke's own closing tag ends a call
-    /// whatever it holds. Read whole and one character at a time, every output ends its call the
-    /// same way.
     #[test]
     fn the_models_stop_ends_a_call_only_with_every_required_parameter_written() {
         let sep = SEPARATOR;
@@ -1208,7 +1086,6 @@ mod tests {
         let units = format!("{sep}<units>metric{sep}</units>");
         let nested = format!("{sep}<options>{sep}<city>Seattle{sep}</city>{sep}</options>");
         for (declared, output, ended, arguments) in [
-            // Every required parameter written, in either order, with an optional one or not.
             (
                 required(),
                 invoke("get_weather", &format!("{city}{days}")),
@@ -1221,7 +1098,6 @@ mod tests {
                 CallEnd::Closed,
                 r#"{"days": 3, "units": "metric", "city": "Seattle"}"#,
             ),
-            // One required parameter missing: the model may have stopped before it.
             (
                 required(),
                 invoke("get_weather", &city),
@@ -1234,14 +1110,12 @@ mod tests {
                 CallEnd::Stop,
                 r#"{"days": 3, "units": "metric"}"#,
             ),
-            // A required name inside a value is no parameter of the call.
             (
                 required(),
                 invoke("get_weather", &format!("{days}{nested}")),
                 CallEnd::Stop,
                 r#"{"days": 3, "options": {"city": "Seattle"}}"#,
             ),
-            // No `required` list, or an empty one: nothing to miss.
             (
                 parameters(None),
                 invoke("get_weather", &city),
@@ -1254,14 +1128,12 @@ mod tests {
                 CallEnd::Closed,
                 r#"{"city": "Seattle"}"#,
             ),
-            // A function no tool declares has no schema to read: the stop ends it as before.
             (
                 required(),
                 invoke("get_time", &city),
                 CallEnd::Closed,
                 r#"{"city": "Seattle"}"#,
             ),
-            // The request forces the function: the same reading.
             (
                 required().forcing("get_weather"),
                 invoke("get_weather", &city),
@@ -1274,7 +1146,6 @@ mod tests {
                 CallEnd::Closed,
                 r#"{"city": "Seattle", "days": 3}"#,
             ),
-            // The invoke's own close ends the call, whatever it holds.
             (
                 required(),
                 invoke("get_weather", &format!("{city}{sep}</invoke>")),
@@ -1305,9 +1176,6 @@ mod tests {
                 "{output:?}: one character at a time reads as whole"
             );
         }
-        // A stop before a required parameter differs from one with nothing required only in the
-        // end's word: every other event is the same, bytes and arguments alike (the call's id
-        // is drawn anew for each read).
         let missing = read(required(), &[&invoke("get_weather", &city)]);
         let unlisted = read(parameters(None), &[&invoke("get_weather", &city)]);
         let without_end = |events: &[Event]| -> Vec<String> {
@@ -1330,11 +1198,6 @@ mod tests {
         assert_eq!(endings(&unlisted), [(0, CallEnd::Closed)]);
     }
 
-    /// A block the syntax could not read ends only the calls it started. Inside an invoke the
-    /// model closed, the invoke's end is the model's, whatever the syntax refused of its
-    /// bytes; an invoke that named no call has no end at all, at its closing tag or at the
-    /// output's end. A function the request did not declare, and a value the invoke's close
-    /// found open, are calls the model ended.
     #[test]
     fn a_block_the_syntax_could_not_read_ends_only_the_calls_it_started() {
         let read = |output: &str, finish: EngineFinish| {
@@ -1345,7 +1208,6 @@ mod tests {
                 finish,
             )
         };
-        // Prose where the invoke has tags.
         let events = read(
             "<tool_call>\n<invoke name=\"get_weather\">\nParis\n</invoke>\n</tool_call>",
             EngineFinish::Stop,
@@ -1353,7 +1215,6 @@ mod tests {
         assert_eq!(endings(&events), [(0, CallEnd::Closed)]);
         assert_eq!(refused_bytes(&events), ["Paris"]);
         assert_eq!(arguments_of(&events, 0), "");
-        // An invoke without a name starts no call and ends none.
         let events = read(
             "<tool_call>\n<invoke name=\"\"><city>Paris</city></invoke>\n</tool_call>",
             EngineFinish::Stop,
@@ -1361,21 +1222,17 @@ mod tests {
         assert_eq!(endings(&events), []);
         assert_eq!(names(&events), [] as [&str; 0]);
         assert!(!refused_bytes(&events).is_empty());
-        // An invoke the output ended inside before its name closed: no call, no end, and the
-        // bytes refused in the output's last step, cut or stopped.
         let cut = read("<tool_call>\n<invoke name=\"get_wea", EngineFinish::Length);
         assert_eq!(endings(&cut), []);
         assert_eq!(refused_bytes(&cut), ["get_wea"]);
         let stopped = read("<tool_call>\n<invoke name=\"get_wea", EngineFinish::Stop);
         assert_eq!(endings(&stopped), []);
         assert_eq!(refused_bytes(&stopped), ["get_wea"]);
-        // Prose in the block where an invoke should be.
         let events = read(
             "<tool_call>\nget_weather Paris\n</tool_call>",
             EngineFinish::Stop,
         );
         assert_eq!(endings(&events), []);
-        // The function is not one the request declares, and the call goes out.
         let events = read(
             "<tool_call>\n<invoke name=\"other\"><city>Paris</city></invoke>\n</tool_call>",
             EngineFinish::Stop,
@@ -1385,7 +1242,6 @@ mod tests {
             malformed(&events),
             [(String::new(), MalformedReason::UnknownTool)]
         );
-        // The invoke's close found the value open, and the value is whole.
         let events = read(
             "<tool_call>\n<invoke name=\"get_weather\"><city>Paris</invoke>\n</tool_call>",
             EngineFinish::Stop,
@@ -1406,7 +1262,6 @@ mod tests {
         );
         let events = run("", &[output]);
         assert_eq!(bytes(&events), output);
-        // The word between tags is refused, so the call gets no close after the members it read.
         assert_eq!(
             arguments_of(&events, 0),
             r#"{"expr": "a < b and c > d", "n": 1, "q": "a <b> c""#
@@ -1430,9 +1285,6 @@ mod tests {
 
     #[test]
     fn a_separator_inside_the_invoke_tag_is_carried_and_never_splits_a_character() {
-        // The separator arriving between the name's quote and the `>`, after a multi-byte
-        // character: the tail is refused around it, counted once, its bytes in order around the
-        // separator's own event, and the call starts (smg #2850, claude[bot]).
         let output = concat!(
             "</mm:think><tool_call>\n<invoke name=\"add\" ñ]<]minimax[>[x><a>1</a></invoke>\n",
             "</tool_call>"
@@ -1440,7 +1292,6 @@ mod tests {
         let events = run("", &[output]);
         assert_eq!(bytes(&events), output);
         assert_eq!(names(&events), ["add"]);
-        // The tail is refused, so the call gets no close after the member it read.
         assert_eq!(arguments_of(&events, 0), r#"{"a": 1"#);
         let malformed_bytes: Vec<&str> = events
             .iter()
@@ -1492,7 +1343,6 @@ mod tests {
         );
         assert!(events.contains(&dropped("</tool_call>")));
         assert_eq!(content(&events), "Done.");
-        // An invoke that named no call is refused whole with whichever terminal ended it.
         let output = "<tool_call>\n<invoke name=\"</tool_call>";
         let events = run("", &[output]);
         assert!(events.iter().any(|event| matches!(
@@ -1505,11 +1355,6 @@ mod tests {
         ));
     }
 
-    /// The invoke's close inside a streamed string, by its own closing tag, the block's close or
-    /// the next invoke: the model ended the call, so the value's bytes are the value whole. The
-    /// string is closed, the start of a tag held there its text since no tag followed, under one
-    /// `Malformed { OpenAtTheMarker }` event of no bytes right before the closing quote; the
-    /// containers above it and the object close, and the arguments read as JSON.
     #[test]
     fn the_invokes_close_inside_a_string_closes_it_there_and_says_so() {
         for (output, value) in [
@@ -1572,8 +1417,6 @@ mod tests {
         ));
     }
 
-    /// The review's probes (smg #2850), each rendered offline by MiniMax M3's template at
-    /// f0e1c1e0 from the reference arguments.
     #[test]
     fn a_declared_string_that_starts_with_a_tag_is_its_text() {
         let vue = concat!(
@@ -1684,9 +1527,7 @@ mod tests {
     #[test]
     fn a_leaf_below_a_nullable_list_or_object_keeps_its_declared_type() {
         // Pydantic writes `Optional[List[str]]` as an `anyOf` around the inline array and
-        // `Optional[Model]` as an `anyOf` around a `$ref` into `$defs`; the declared types reach
-        // the leaves below both, so `1234` under a list of strings stays the string it is (main
-        // made it the number).
+        // `Optional[Model]` as an `anyOf` around a `$ref` into `$defs`.
         let output = concat!(
             "</mm:think>]<]minimax[>[<tool_call>\n]<]minimax[>[<invoke name=\"f\">",
             "]<]minimax[>[<tags>]<]minimax[>[<item>1234]<]minimax[>[</item>]<]minimax[>[</tags>",
@@ -1707,20 +1548,10 @@ mod tests {
         );
     }
 
-    /// A call whose elements nest past the bound the JSON reader applies to every syntax
-    /// (`PartialJson::DEFAULT_MAX_DEPTH` containers, the arguments object counted) is refused
-    /// from the element that would cross it: nothing of that member is written, the bytes from
-    /// its own tag to the call's end are dropped as a malformed call's behind one counted
-    /// `Malformed { InvalidArguments }` of no bytes, and nothing closes after it, since a call
-    /// the syntax refused bytes in is no whole call: the containers read stand open, a prefix the
-    /// reader takes and no whole value, and every byte is accounted for, whole and at every cut.
-    /// Nesting up to the bound reads as before, for an object's members and a list's items alike.
     #[test]
     fn nesting_past_the_json_readers_bound_is_refused_from_the_element_that_crosses_it() {
         use crate::{json::PartialJson, testing::the_same_at_every_cut};
         let deepest = PartialJson::DEFAULT_MAX_DEPTH;
-        // `levels` elements nested under the arguments object, the innermost a leaf, the
-        // template's separator before every tag.
         let chain = |tag: &str, levels: usize| {
             let body = format!(
                 "{}1{}",
@@ -1733,7 +1564,6 @@ mod tests {
                 separated(&body)
             )
         };
-        // `inner` wrapped `times` times: in objects under the key, or in lists.
         let wrapped = |tag: &str, inner: serde_json::Value, times: usize| {
             (0..times).fold(inner, |value, _| {
                 if tag == "item" {
@@ -1762,9 +1592,6 @@ mod tests {
             );
             assert!(malformed(&events).is_empty(), "{tag}: {events:?}");
 
-            // One element more: the element below the deepest container would make it the
-            // container past the bound, and is refused from its own tag to the call's end; no
-            // container closes after it, the call being no whole call.
             let past = chain(tag, deepest + 1);
             let events = run("", &[&past]);
             assert_eq!(bytes(&events), past, "{tag}");
@@ -1787,9 +1614,6 @@ mod tests {
                 serde_json::from_str::<serde_json::Value>(&json).is_err(),
                 "{tag}: {json} reads as a whole value"
             );
-            // Counted once, with no bytes of its own; the bytes from the tag of the element
-            // that would cross the bound (the `deepest`-th) to the last closing tag are
-            // dropped as the call's, the separators among them as the wrapper's.
             assert_eq!(
                 malformed(&events),
                 [(String::new(), MalformedReason::InvalidArguments)],
@@ -1803,14 +1627,10 @@ mod tests {
             assert_eq!(refused(&events), tail, "{tag}");
             assert_eq!(content(&events), "", "{tag}");
             assert_eq!(ends(&events), 1, "{tag}");
-            // The same at every cut.
             the_same_at_every_cut(|pieces| run("", pieces), &past);
         }
     }
 
-    /// A leaf's own JSON counts toward the same bound: a list under the deepest container the
-    /// reader takes would be the container past it, and is refused from the leaf's own tag to
-    /// the call's end, exactly as a tag there would be; one level up it is read.
     #[test]
     fn a_leafs_own_nesting_counts_toward_the_bound() {
         use crate::{json::PartialJson, testing::the_same_at_every_cut};
@@ -1823,8 +1643,6 @@ mod tests {
                 separated(&body)
             )
         };
-        // `deepest - 1` elements: `deepest - 2` containers below the arguments object and a
-        // leaf; its list is the last container the reader takes.
         let within = chain(deepest - 1, "[1]");
         let events = run("", &[&within]);
         assert_eq!(bytes(&events), within);
@@ -1836,8 +1654,6 @@ mod tests {
         );
         assert!(malformed(&events).is_empty(), "{events:?}");
 
-        // One element more: the leaf's list would be the container past the bound; the leaf is
-        // refused from its own tag, and no container closes after it.
         let past = chain(deepest, "[1]");
         let events = run("", &[&past]);
         assert_eq!(bytes(&events), past);
@@ -1865,7 +1681,6 @@ mod tests {
         assert_eq!(ends(&events), 1);
         the_same_at_every_cut(|pieces| run("", pieces), &past);
 
-        // The same leaf at the same depth as a scalar is read: only a container uses the depth.
         let scalar = chain(deepest, "1");
         let events = run("", &[&scalar]);
         assert!(malformed(&events).is_empty(), "{events:?}");
@@ -1875,15 +1690,10 @@ mod tests {
         );
     }
 
-    /// An empty element the tool declares a container is written as `[]` or `{}`: at the bound
-    /// that would be the container past it, so the element is refused from its own tag as a
-    /// leaf there would be; one level up it is written.
     #[test]
     fn an_empty_element_declared_a_container_at_the_bound_is_refused() {
         use crate::json::PartialJson;
         let deepest = PartialJson::DEFAULT_MAX_DEPTH;
-        // `levels` nested `<d>` elements, the innermost empty; the tool declares an object at
-        // every level but the innermost, an array there.
         let output = |levels: usize| {
             let body = format!("{}{}", "<d>".repeat(levels), "</d>".repeat(levels));
             format!(
@@ -1903,7 +1713,6 @@ mod tests {
                 value!({"type": "object", "properties": {"d": nested}}),
             )
         };
-        // `deepest - 1` elements: the empty array is the last container the reader takes.
         let within = output(deepest - 1);
         let events = run_with(schema(deepest - 1), "", &[&within]);
         assert_eq!(bytes(&events), within);
@@ -1915,7 +1724,6 @@ mod tests {
         );
         assert!(malformed(&events).is_empty(), "{events:?}");
 
-        // One element more: the empty array would be the container past the bound.
         let past = output(deepest);
         let events = run_with(schema(deepest), "", &[&past]);
         assert_eq!(bytes(&events), past);
@@ -1940,13 +1748,6 @@ mod tests {
         assert_eq!(ends(&events), 1);
     }
 
-    /// A refused run inside an invoke that read an element before it and one after it: the
-    /// members stand as the call's fragments, and nothing is made up for the call's close at
-    /// `</invoke>`, so the arguments are a strict JSON prefix and no whole value (a client that
-    /// reads them as JSON is told the call failed, where it read a closed object with the word
-    /// missing before); the word is counted and never content; whole, one character at a time
-    /// and at every cut. The stop makes nothing up for such a call either, nor for a leaf it
-    /// found held for its close, so it announces no close; a call read whole announces its close.
     #[test]
     fn a_call_the_syntax_refused_bytes_inside_keeps_its_members_and_gets_no_close() {
         use crate::{json::Prefix, testing::the_same_at_every_cut};
@@ -1982,13 +1783,10 @@ mod tests {
         );
         assert_eq!(refused(&events), "junk");
         assert_eq!(ends(&events), 1);
-        // The same invoke read whole closes its object.
         let clean = output.replace("junk", "");
         let events = read(&[&clean]);
         assert_eq!(arguments(&events), value!({"name": "x", "count": 3}));
 
-        // The stop: a leaf held for its close or a word the syntax refused leaves the call no
-        // whole call, so nothing closes and the stop announces no close.
         for output in [
             "</mm:think><tool_call>\n<invoke name=\"alert\"><count>3",
             "</mm:think><tool_call>\n<invoke name=\"alert\"><name>x</name>junk",
@@ -2026,7 +1824,6 @@ mod tests {
         )));
     }
 
-    /// The reasons of the `Malformed` events of no bytes, in order: the refusals counted.
     fn reported(events: &[Event]) -> Vec<MalformedReason> {
         events
             .iter()
@@ -2037,7 +1834,6 @@ mod tests {
             .collect()
     }
 
-    /// The bytes refused as a malformed call's, concatenated.
     fn refused(events: &[Event]) -> String {
         events
             .iter()
@@ -2051,12 +1847,6 @@ mod tests {
             .collect()
     }
 
-    /// A stray closing tag between elements, one that names nothing open, is ignored: counted
-    /// by one `Malformed { StrayClosingTag }` event of no bytes, its bytes refused, and it
-    /// costs the call nothing, since it carries no member the client could lose, so the call
-    /// closes whole. A tag the invoke's end cut short between elements is a member the
-    /// model had begun: refused as cut short, the call gets no close, and the stop announces
-    /// none for it.
     #[test]
     fn a_stray_close_between_elements_costs_the_call_nothing_and_a_cut_tag_its_close() {
         use crate::testing::the_same_at_every_cut;
@@ -2149,7 +1939,6 @@ mod tests {
                 value!({"o": {"k": "v", "q": 3}}),
                 true,
             ),
-            // In an object that is a list's item, the sibling is found through the list.
             (
                 format!(
                     "{sep}<days>{sep}<item>{sep}<name>Mon{sep}<count>3{sep}</count>{sep}</item>\
@@ -2158,7 +1947,6 @@ mod tests {
                 value!({"days": [{"name": "Mon", "count": 3}]}),
                 true,
             ),
-            // A nullable string is ended the same way, as text or as the null it spells.
             (
                 format!("{sep}<note>nu{sep}<path>p{sep}</path>"),
                 value!({"note": "nu", "path": "p"}),
@@ -2169,25 +1957,21 @@ mod tests {
                 value!({"note": null, "path": "p"}),
                 true,
             ),
-            // A string that is a list's item has no siblings: any tag in it is its text.
             (
                 format!("{sep}<tags>{sep}<item>a{sep}<b>c{sep}</item>{sep}</tags>"),
                 value!({"tags": ["a<b>c"]}),
                 false,
             ),
-            // A tag that names nothing declared beside the string is its text.
             (
                 format!("{sep}<path>a {sep}<br> b{sep}</path>"),
                 value!({"path": "a <br> b"}),
                 false,
             ),
-            // So is a declared parameter's tag with no separator before it.
             (
                 format!("{sep}<path>a<content>hi</content>{sep}</path>"),
                 value!({"path": "a<content>hi</content>"}),
                 false,
             ),
-            // And a tag in a string with no text yet.
             (
                 format!("{sep}<path>{sep}<content>hi{sep}</content>{sep}</path>"),
                 value!({"path": "<content>hi</content>"}),
@@ -2258,8 +2042,6 @@ mod tests {
         );
     }
 
-    /// One function whose `days` is a list of objects, each with a string, an integer, a list
-    /// of objects and an object.
     fn plan() -> Declared {
         declared(
             "plan",
@@ -2276,7 +2058,6 @@ mod tests {
         )
     }
 
-    /// One `plan` invoke with `body` as its elements, the template's separator before every tag.
     fn plan_call(body: &str) -> String {
         format!(
             "</mm:think>]<]minimax[>[<tool_call>\n]<]minimax[>[<invoke name=\"plan\">{}\
@@ -2285,8 +2066,6 @@ mod tests {
         )
     }
 
-    /// The events of a call with `levels` nested `<d>` elements and an empty `<e>`, declared a
-    /// list, in the innermost, which the first `</d>` cuts short.
     fn an_empty_list_under(levels: usize) -> Vec<Event<'static>> {
         let innermost = value!({"type": "object", "properties": {"e": {"type": "array"}}});
         let schema = (1..levels).fold(
@@ -2508,10 +2287,6 @@ mod tests {
         assert_eq!(ends(&events), 1);
     }
 
-    /// A closing tag between a block's invokes names nothing open, since no invoke is: it is
-    /// ignored, counted by one `Malformed { StrayClosingTag }` event of no bytes, its bytes
-    /// dropped as a malformed call's and never content. The call before it is whole, and one
-    /// after it is read. Other text between invokes is still text where a call should be.
     #[test]
     fn a_closing_tag_between_a_blocks_invokes_is_ignored() {
         use crate::testing::the_same_at_every_cut;
@@ -2569,10 +2344,6 @@ mod tests {
         );
     }
 
-    /// A closing tag in prose between a block's invokes is the prose's: once the model has
-    /// written text there, a closing tag after it stands where the model wrote it, in the
-    /// content the client reads, whole and at every cut. Only a closing tag with no text before
-    /// it since the last invoke is ignored. The prose is still text where a call should be.
     #[test]
     fn a_closing_tag_in_prose_between_a_blocks_invokes_stays_in_the_prose() {
         let call = "<invoke name=\"get_weather\"><city>Seattle</city></invoke>";
@@ -2631,10 +2402,6 @@ mod tests {
         }
     }
 
-    /// Whether a closing tag between a block's invokes stands in prose is asked of each byte of a
-    /// piece once, however many tags follow: a piece of spaces, a word and as many closing tags,
-    /// fed whole, costs work in proportion to its length, where asking the run before each tag
-    /// would cost the square of it. The tags are the prose's, as the model wrote them.
     #[test]
     fn prose_before_the_tags_between_invokes_is_asked_of_each_byte_once() {
         let n = 2_000;
@@ -2653,10 +2420,6 @@ mod tests {
         assert_eq!(shown(&events).as_deref(), Some(piece.trim_start()));
     }
 
-    /// A closing tag between a block's invokes is held while it is read, up to 128 bytes: a
-    /// longer run that has not closed is no tag's name, and is the stay's text from there,
-    /// released as it arrives. Fed a byte at a time, the bytes no event has accounted for stay
-    /// within that bound, and the output reads the same as in one piece.
     #[test]
     fn a_tag_read_between_a_blocks_invokes_is_held_within_a_bound() {
         let call = "<invoke name=\"get_weather\"><city>Seattle</city></invoke>";
@@ -2700,20 +2463,11 @@ mod tests {
             assert_eq!(bytes(&events), output);
             let whole = run_with(get_weather(), "", &[&output]);
             assert_eq!(crate::testing::said(&events), crate::testing::said(&whole));
-            // A tag within the bound is read as one, and ignored; a longer one is text.
             let ignored = reported(&whole) == [MalformedReason::StrayClosingTag];
             assert_eq!(ignored, tail.len() < 200 && tail.ends_with("</tool_call>"));
         }
     }
 
-    /// The draw a fleet verifier once saw on the attributed syntax, on this one: an invoke that
-    /// names the tool and writes its arguments as text where the syntax has elements, so it read
-    /// no member. The call used to close as `{}`, a well-formed call under `tool_calls` with
-    /// nothing on the wire saying it had failed. Now it is no whole call: the syntax writes no
-    /// close for it, so its arguments are no JSON value, which a chat client's own reader
-    /// refuses and the Responses item says (`incomplete`); the refused bytes are counted and
-    /// never content; the Messages block keeps the `{}` a cut call's has, as the adapter's notes
-    /// say.
     #[test]
     fn a_call_whose_every_argument_the_syntax_refused_is_no_whole_call_to_any_client() {
         use crate::{adapt, testing::the_same_at_every_cut};
@@ -2739,7 +2493,6 @@ mod tests {
             "{refused:?}"
         );
 
-        // Chat Completions: the call, under `tool_calls`, with arguments a strict reader refuses.
         let choice = chat::message(0, &events);
         assert_eq!(choice.finish_reason.as_deref(), Some("tool_calls"));
         assert_eq!(choice.message.content, None);
@@ -2752,7 +2505,6 @@ mod tests {
             "{arguments:?} reads as a whole value"
         );
 
-        // Responses: the item says the call is incomplete.
         let output = adapt::responses::output("resp", &events);
         let items = serde_json::to_value(&output.items).expect("wire");
         assert_eq!(items.as_array().map(Vec::len), Some(1), "{items}");
@@ -2760,7 +2512,6 @@ mod tests {
         assert_eq!(items[0]["name"], "add_integers", "{items}");
         assert_eq!(items[0]["status"], "incomplete", "{items}");
 
-        // Messages: the block carries `{}`, as a cut call's does; the call is not refused.
         let message = adapt::messages::output(&events);
         assert!(message.refused.is_empty(), "{:?}", message.refused);
         let blocks = serde_json::to_value(&message.content).expect("wire");
@@ -2768,13 +2519,6 @@ mod tests {
         assert_eq!(blocks[0]["input"], serde_json::json!({}), "{blocks}");
     }
 
-    /// A parameter the model writes again keeps its first value: the first was streamed when
-    /// the second's tag came, so the second is never written, and the arguments stay a JSON
-    /// object with one value per key. One `Malformed { KeyWrittenTwice }` event of no bytes says
-    /// so at that tag, the second value's bytes leave dropped, and the call is whole. A member
-    /// after it is written, a third value is dropped as the second, and an object nested in the
-    /// arguments keeps its first value the same way; a list's items are no keys and all stay.
-    /// Read whole, one character at a time and at every two-way cut, each output says the same.
     #[test]
     fn a_parameter_written_again_keeps_its_first_value() {
         let sep = SEPARATOR;
@@ -2819,13 +2563,11 @@ mod tests {
                 value!({"list": ["x", "y"]}),
                 0,
             ),
-            // An object's keys are its own: a nested object may hold its parent's key.
             (
                 "<city>A</city><o><city>B</city><k>x</k><city>C</city></o><k>y</k>",
                 value!({"city": "A", "o": {"city": "B", "k": "x"}, "k": "y"}),
                 1,
             ),
-            // Left open at the invoke's close, the second value is dropped all the same.
             ("<city>A</city><city>B", value!({"city": "A"}), 1),
         ] {
             let output = call(body);
@@ -2854,7 +2596,6 @@ mod tests {
                 "{body}: one character at a time"
             );
         }
-        // The first value streamed as it came: the second's tag adds nothing after it.
         let events = read(&[&call("<city>Seattle</city><city>NYC</city>")]);
         assert_eq!(
             fragments_of(&events, 0),
@@ -2862,9 +2603,6 @@ mod tests {
         );
     }
 
-    /// An object of more members than a list is walked for keeps finding a key written again:
-    /// past 64 keys its keys are in a set, an object nested in it keeps its own, and the set
-    /// stands after the nested object closes.
     #[test]
     fn a_key_written_again_is_found_in_an_object_of_many_members() {
         let sep = SEPARATOR;
@@ -2888,9 +2626,8 @@ mod tests {
         let written = arguments_of(&events, 0);
         assert_eq!(written.matches("\"k0\"").count(), 1, "{written}");
         assert_eq!(written.matches("\"a\"").count(), 1, "{written}");
-        // An object nested after five keys, past the four kept in place, moves its own run to a
-        // set at its 65th key and leaves the parent's run as it was; so does one nested after two
-        // keys, its run starting under the four.
+        // Four keys are kept in place before a set; a nested object moves its own run to a set at
+        // its 65th key and leaves the parent's run as it was.
         for lead in [2, 5] {
             let mut body: String = (0..lead).map(|at| format!("<t{at}>{at}</t{at}>")).collect();
             body.push_str("<o>");
@@ -3092,8 +2829,6 @@ mod tests {
                 .collect();
             assert_eq!(malformed(&events), reasons, "{output}");
         }
-        // A streamed string the stop finds open in the second value drops quietly, and the stop
-        // still says once that it ended the call, as it closes the string without the repeat.
         let tools = declared(
             "f",
             value!({"type": "object", "properties": {"city": {"type": "string"}}}),
@@ -3120,10 +2855,6 @@ mod tests {
         );
     }
 
-    /// A tool whose parameters are declared as a list, not an object, declares no parameter by
-    /// name: the arguments of a call are an object, so an `<item>` element inside a parameter
-    /// read as a string stays text of that string, never a parameter of its own that ends it,
-    /// and every element is kept, tags and all.
     #[test]
     fn a_tool_whose_parameters_are_a_list_keeps_every_item_as_text() {
         let sep = SEPARATOR;

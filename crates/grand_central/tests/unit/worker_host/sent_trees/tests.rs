@@ -1,5 +1,3 @@
-//! Each page counts as one spec block regardless of request size. Allow at least one page.
-
 use super::*;
 use crate::document::spec::PolicySpec;
 
@@ -47,7 +45,6 @@ fn a_models_tree_is_made_once_with_a_page_of_two_ids() {
     assert_eq!(trees.models(), 2);
 }
 
-/// `left` queues the address. A tick with no trees drains the queue without starting a pass.
 #[test]
 fn a_pass_takes_a_worker_that_left_out_of_every_tree() {
     let trees = SentTrees::default();
@@ -71,7 +68,6 @@ fn a_pass_takes_a_worker_that_left_out_of_every_tree() {
     assert!(trees.due(&spec, now).is_none(), "told once");
 }
 
-/// An updated index entry applies to the existing tree on its next pass.
 #[test]
 fn a_tree_is_held_to_its_own_models_index_entry() {
     let trees = SentTrees::default();
@@ -95,7 +91,6 @@ fn a_tree_is_held_to_its_own_models_index_entry() {
         .due(&halved, made + 2 * second)
         .expect("the next")
         .run();
-    // A prompt leaves whole: the four ids that stood are one prompt's.
     assert_eq!((m.total_token_size(), n.total_token_size()), (0, 8));
     assert!(Arc::ptr_eq(&m, &trees.token_tree("m")));
     trees
@@ -105,7 +100,6 @@ fn a_tree_is_held_to_its_own_models_index_entry() {
     assert_eq!(n.total_token_size(), 8, "under its entry's size");
 }
 
-/// The engine's tree index uses the registered block size if available, with a one-page minimum.
 #[test]
 fn a_trees_size_is_its_bound_in_tokens_over_the_documents_block_size() {
     let spec = |max_size: u64, block: u32| {
@@ -133,7 +127,6 @@ fn a_trees_size_is_its_bound_in_tokens_over_the_documents_block_size() {
     assert_eq!(left(u64::MAX, 1), 10);
 }
 
-/// `u32::MAX` disables size enforcement even after that many seconds.
 #[test]
 fn a_cadence_at_its_longest_starts_no_pass() {
     let trees = SentTrees::default();
@@ -145,7 +138,6 @@ fn a_cadence_at_its_longest_starts_no_pass() {
     assert_eq!(m.total_token_size(), 8);
 }
 
-/// Departures during a pass wait for the next tick after it finishes.
 #[test]
 fn a_tick_that_finds_a_pass_running_starts_none_and_keeps_who_left() {
     let trees = SentTrees::default();
@@ -161,9 +153,110 @@ fn a_tick_that_finds_a_pass_running_starts_none_and_keeps_who_left() {
     assert_eq!((held(&m, A), held(&m, B)), (0, 4));
     trees.due(&spec, now).expect("the second's turn").run();
     assert_eq!(held(&m, B), 0);
-    // A pass that never ran lets the next tick start one all the same.
     trees.left(A);
     drop(trees.due(&spec, now).expect("a pass"));
     trees.left(A);
     assert!(trees.due(&spec, now).is_some());
+}
+
+#[test]
+fn forget_workers_and_forget_all_purge_synchronously_with_optional_model_scope() {
+    let trees = SentTrees::default();
+    let (m, n) = (trees.token_tree("m"), trees.token_tree("n"));
+    filled(&m);
+    filled(&n);
+
+    trees.forget_workers(&[A], Some("m"));
+    assert_eq!((held(&m, A), held(&m, B)), (0, 4));
+    assert_eq!((held(&n, A), held(&n, B)), (4, 4));
+
+    trees.forget_workers(&[A], None);
+    assert_eq!((held(&n, A), held(&n, B)), (0, 4));
+
+    trees.forget_all(Some("m"));
+    assert_eq!(m.total_token_size(), 0);
+    assert_eq!(held(&n, B), 4);
+
+    trees.forget_all(None);
+    assert_eq!(n.total_token_size(), 0);
+}
+
+#[test]
+fn reset_swaps_generation_and_reclaims_old_trees_off_thread() {
+    let trees = SentTrees::default();
+    let spec = sized(1 << 20, u32::MAX);
+    let before = trees.token_tree("m");
+    filled(&before);
+    assert_eq!(trees.generation(), 0);
+    trees.reset();
+    assert_eq!(trees.generation(), 1);
+
+    let after = trees.token_tree("m");
+    assert!(!Arc::ptr_eq(&before, &after));
+    assert_eq!(after.total_token_size(), 0);
+    assert_eq!(held(&before, A), 4);
+
+    let weak = Arc::downgrade(&before);
+    drop(before);
+    assert_eq!(
+        weak.strong_count(),
+        1,
+        "detached tree stays pinned in retired until the sweep pass runs"
+    );
+    let pass = trees
+        .due(&spec, Instant::now())
+        .expect("retired tree schedules a sweep pass");
+    std::thread::spawn(move || pass.run())
+        .join()
+        .expect("sweep pass finishes");
+    assert_eq!(weak.strong_count(), 0);
+}
+
+#[test]
+fn reset_retires_trees_for_sweep_pass_and_reclaims_cached_contents_off_thread() {
+    let trees = SentTrees::default();
+    let spec = sized(1 << 20, u32::MAX);
+    let now = Instant::now();
+
+    let sole = trees.token_tree("sole");
+    filled(&sole);
+    let sole_weak = Arc::downgrade(&sole);
+    drop(sole);
+
+    let cached = trees.token_tree("cached");
+    filled(&cached);
+
+    trees.reset();
+    assert_eq!(
+        sole_weak.strong_count(),
+        1,
+        "reset must retain detached trees for the sweep worker instead of spawning or dropping inline"
+    );
+    assert_eq!(
+        cached.total_token_size(),
+        8,
+        "reset must not synchronously walk detached trees on the caller thread"
+    );
+
+    let pass = trees
+        .due(&spec, now)
+        .expect("retired trees must schedule a sweep pass even when no model is live");
+    std::thread::spawn(move || pass.run())
+        .join()
+        .expect("sweep pass finishes");
+
+    assert_eq!(
+        sole_weak.strong_count(),
+        0,
+        "sweep pass must free exclusively owned detached trees off-thread"
+    );
+    assert_eq!(
+        cached.total_token_size(),
+        0,
+        "sweep pass must evict detached tree contents even while an idle table still holds an Arc"
+    );
+    assert!(
+        trees.due(&spec, now).is_none(),
+        "retired trees are drained once"
+    );
 }

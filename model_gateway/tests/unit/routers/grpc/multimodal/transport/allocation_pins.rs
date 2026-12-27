@@ -1,7 +1,3 @@
-//! Borrow cached dtype names so per-item defaults and overrides allocate nothing. A copy can
-//! hide in benchmark noise, so `bytes_allocated_during` reads the executable allocator's
-//! per-thread counter.
-
 use std::sync::Arc;
 
 use llm_multimodal::{EncoderDtype, Modality};
@@ -44,7 +40,6 @@ fn selection(url: &str, labels: &[(&str, &str)]) -> WorkerSelection {
     }
 }
 
-/// TokenSpeed copies the label once per assembly unless overridden. SGLang parses it in place.
 #[test]
 fn resolving_a_media_items_dtype_allocates_nothing_on_the_default_path() {
     let plain = selection("grpc://plain:8000", &[]);
@@ -56,7 +51,6 @@ fn resolving_a_media_items_dtype_allocates_nothing_on_the_default_path() {
     let _ = mm_encoder_input_dtype(Modality::Image, Some(&plain));
     let _ = mm_vllm_encoder_input_dtype(Some(&plain));
     let _ = mm_sglang_encoder_input_dtype(Some(&plain));
-    // Match inherited overrides using the resolvers' own cells.
     let overrides = DtypeOverrides::from_env();
     let tokenspeed_override = overrides.image.or(overrides.default);
     // Measure the allocator's size class. The length check catches a stalled counter
@@ -123,7 +117,6 @@ fn resolving_a_media_items_dtype_allocates_nothing_on_the_default_path() {
     );
 }
 
-/// Measure the in-place walk after the first read builds snapshots for the changed membership.
 #[test]
 fn the_pools_one_pass_dtype_read_allocates_nothing() {
     let registry = WorkerRegistry::new();
@@ -144,6 +137,7 @@ fn the_pools_one_pass_dtype_read_allocates_nothing() {
     let pools = Mode::Regular.multimodal_wire_pools();
     let plain = DtypeOverrides::default();
     let walk = || image_wire_facts_over(&registry, "qwen3-vl", pools, Some(&plain), &|| false);
+    // The first read after the membership change builds its snapshots; only the next is measured.
     assert_eq!(walk().dtype, Some(EncoderDtype::BFloat16));
     let bytes = bytes_allocated_during(|| {
         assert_eq!(walk().dtype, Some(EncoderDtype::BFloat16));

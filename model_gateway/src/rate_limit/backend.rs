@@ -1,5 +1,3 @@
-//! A distributed HTTP backend can implement the same trait as the in-memory backend.
-
 use async_trait::async_trait;
 use uuid::Uuid;
 
@@ -9,7 +7,6 @@ use crate::tenant::TenantKey;
 pub struct ReserveRequest<'a> {
     pub request_charge_id: Uuid,
     pub tenant_key: TenantKey,
-    /// Borrowed from the request for `reserve`. `None` skips the tenant's model rules.
     pub model_id: Option<&'a str>,
     pub estimated_input_tokens: u32,
 }
@@ -20,23 +17,18 @@ pub enum ReserveOutcome {
     Denied { retry_after_secs: u64 },
 }
 
-/// On success with reported usage, adjust the reservation by
-/// `actual_input_tokens + completion_tokens - estimated_input_tokens`.
-/// The engine's prefix cache and reasoning counts are for pricing and reporting.
-/// Both are already in the totals. Do not add them again.
-/// Use zero for a split the engine omits, even if the gateway parser inferred reasoning tokens.
+/// Adjust by `actual_input_tokens + completion_tokens - estimated_input_tokens`; cached and
+/// reasoning counts are already in the totals, so do not add them again.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct UsageSettlement {
     pub actual_input_tokens: u32,
     pub completion_tokens: u32,
-    /// Of `actual_input_tokens`, the tokens served from the engine's cache.
     pub cached_input_tokens: u32,
-    /// Of `completion_tokens`, the tokens the engine counted as reasoning.
     pub reasoning_tokens: u32,
 }
 
-/// One reservation per logical request, including retries. Its key is `request_charge_id`,
-/// distinct from the ID clients can correlate. Only the first settle, close or abandon counts.
+/// Reserves and settles a request's rate-limit charge: one reservation per logical request,
+/// retries included.
 #[async_trait]
 pub trait RateLimitBackend: Send + Sync {
     async fn reserve(&self, request: ReserveRequest<'_>) -> ReserveOutcome;

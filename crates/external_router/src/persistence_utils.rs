@@ -1,5 +1,3 @@
-//! Utilities for persisting responses and conversation items across router implementations.
-
 use std::{borrow::Cow, sync::Arc};
 
 use chrono::{DateTime, Utc};
@@ -18,11 +16,7 @@ use tracing::{debug, info, warn};
 
 use super::openai_bridge;
 
-// ============================================================================
-// Constants
-// ============================================================================
-
-/// Field mappings for item types that store data in content
+/// Per item type, the fields of its stored `content` that `item_to_json` returns.
 pub const ITEM_TYPE_FIELDS: &[(&str, &[&str])] = &[
     (
         "mcp_call",
@@ -35,10 +29,6 @@ pub const ITEM_TYPE_FIELDS: &[(&str, &[&str])] = &[
             "error",
         ],
     ),
-    // T11: `error` is optional per spec (openai-responses-api-spec.md §McpListTools
-    // L253-255) and symmetric with `mcp_call.error` above; keep it in the
-    // persistence whitelist so failed list-tools items round-trip through
-    // conversation storage without losing the failure reason.
     ("mcp_list_tools", &["tools", "server_label", "error"]),
     (
         "function_call",
@@ -57,18 +47,8 @@ pub const ITEM_TYPE_FIELDS: &[(&str, &[&str])] = &[
     ),
 ];
 
-// ============================================================================
-// JSON Serialization
-// ============================================================================
-
-/// The object the Conversations API answers for a stored item: its id, type
-/// and role, then the fields of its stored content by the item's type (the
-/// listed fields of a tool item; a message's content with its phase hoisted; the
-/// fields of an item stored whole, hoisted back; the legacy `content` wrap of a
-/// row written before whole items were stored), then its status. The item is
-/// taken by value: every caller answers an item it owns (a page of a
-/// conversation's items, an item just created, referenced or looked up), so its
-/// content moves into the object instead of being copied part by part.
+/// The object the Conversations API returns for a stored item: id, type, role, the content fields,
+/// then status.
 pub fn item_to_json(item: ConversationItem) -> Value {
     let ConversationItem {
         id,
@@ -79,7 +59,6 @@ pub fn item_to_json(item: ConversationItem) -> Value {
         ..
     } = item;
 
-    // Find field mappings for this item type
     let fields = ITEM_TYPE_FIELDS
         .iter()
         .find(|(t, _)| *t == item_type)
@@ -95,7 +74,6 @@ pub fn item_to_json(item: ConversationItem) -> Value {
     }
 
     if let Some(fields) = fields {
-        // Extract specific fields from content
         if let Value::Object(mut content_obj) = content {
             for field in fields {
                 if let Some(value) = content_obj.remove(*field) {
@@ -104,10 +82,6 @@ pub fn item_to_json(item: ConversationItem) -> Value {
             }
         }
     } else if is_message {
-        // Message items may store either a bare content array (legacy) or an
-        // object `{content: [...], phase: "..."}` when the message carried a
-        // phase label (P3). Either way, expose `content` and hoist `phase`
-        // back to the message level so round-trip is transparent to callers.
         let (content_value, phase) = split_stored_message_content(content);
         obj.insert("content".to_string(), content_value);
         if let Some(phase) = phase {
@@ -116,12 +90,8 @@ pub fn item_to_json(item: ConversationItem) -> Value {
             }
         }
     } else if let Value::Object(content_obj) = content {
-        // Whole-item store path (`store_whole_item` in
-        // `item_to_new_conversation_item`): `content` is the original item
-        // value with its fields at the top level. Hoist them back rather
-        // than wrapping them under `content`, otherwise replayed structural
-        // items come back as `{"type":"…","content":{"type":"…",…}}` and
-        // lose `revised_prompt`/`status`/etc. on the wire.
+        // Stored whole by `item_to_new_conversation_item`: hoist its fields back, or a replayed
+        // item loses `revised_prompt`, `status`, etc. on the wire.
         for (k, v) in content_obj {
             if matches!(k.as_str(), "id" | "type" | "role" | "status") {
                 continue;
@@ -129,9 +99,6 @@ pub fn item_to_json(item: ConversationItem) -> Value {
             obj.insert(k, v);
         }
     } else {
-        // Pre-fix rows for non-listed types stored `[]` instead of the
-        // whole item; preserve the legacy `{"content": …}` wrapping so we
-        // don't drop data that came in under the old write path.
         obj.insert("content".to_string(), content);
     }
 
@@ -142,17 +109,12 @@ pub fn item_to_json(item: ConversationItem) -> Value {
     Value::Object(obj)
 }
 
-/// Split stored message content into (content_parts_value, phase).
-///
-/// Legacy messages were stored with their `content` field directly (an array of
-/// content parts). When a message carries a `phase` label (P3), persistence
-/// wraps it as `{"content": [...], "phase": "..."}`. This helper accepts both
-/// shapes so callers can round-trip phase without breaking existing rows.
+/// Split stored message content `{content, phase}` into `(content parts, phase)`; any other value
+/// comes back whole with no phase.
 pub fn split_stored_message_content(raw: Value) -> (Value, Option<MessagePhase>) {
     if let Value::Object(mut map) = raw {
-        // Only treat objects with an explicit `content` key as the wrapped
-        // shape; any other object is either malformed or a future extension
-        // and is returned unchanged so the caller's error path surfaces it.
+        // Only an object with a `content` key is the wrapped shape; any other object (malformed or
+        // a future extension) is returned unchanged so the caller's error path surfaces it.
         if map.contains_key("content") {
             let content = map.remove("content").unwrap_or(Value::Array(Vec::new()));
             let phase = map
@@ -166,19 +128,8 @@ pub fn split_stored_message_content(raw: Value) -> (Value, Option<MessagePhase>)
     (raw, None)
 }
 
-// ============================================================================
-// Item Creation Helper
-// ============================================================================
-
-/// Create a conversation item and optionally link it to a conversation.
-/// Sets default "completed" status if not provided. An item the store
-/// already holds under the id (a turn whose input echoes an item of an
-/// earlier response, with the id it came with) is the stored item, linked at
-/// its new place; every backend answers it so. The stored item is linked
-/// only when the caller's tenant may read it: an id held by another tenant
-/// is refused before the link, as an item referenced by id is.
-/// `added_at` stamps the link; a caller linking several items takes the stamps from one
-/// [`AddedAtSequence`], so the conversation lists them in the order they were linked.
+/// An id the store already holds yields the stored item, linked only when the caller's tenant may
+/// read it; `added_at` stamps from one [`AddedAtSequence`] keep link order.
 pub async fn create_and_link_item(
     item_storage: &Arc<dyn ConversationItemStorage>,
     conv_id_opt: Option<&ConversationId>,
@@ -196,9 +147,8 @@ pub async fn create_and_link_item(
         .map_err(|e| format!("Failed to create item: {e}"))?;
 
     if let Some(conv_id) = conv_id_opt {
-        // The item under an echoed id may be another tenant's: linked here, it
-        // would be read through this conversation. The one rule of tenant scope
-        // decides before the link, as it does for an item referenced by id.
+        // The item under an echoed id may be another tenant's: linked here, it would be read
+        // through this conversation. Tenant scope decides before the link, as for a referenced id.
         if !created.is_visible_to(tenant.as_deref()) {
             return Err(format!(
                 "Failed to link item {}: the item under this id is held by another tenant",
@@ -227,35 +177,24 @@ pub async fn create_and_link_item(
     Ok(())
 }
 
-// ============================================================================
-// Response Persistence
-// ============================================================================
-
-/// Extract a string field from JSON, returning owned String
 fn get_string(json: &Value, key: &str) -> Option<String> {
     json.get(key).and_then(|v| v.as_str()).map(String::from)
 }
 
-/// Build a StoredResponse from response JSON and original request.
-///
-/// Takes `response_json` by value so it can be moved into `raw_response`
-/// without an extra clone — the persistence path passes a freshly-compacted
-/// JSON object that has no other live references.
+/// The [`StoredResponse`] for a response's JSON, with gaps such as the model filled from the
+/// original request.
 pub fn build_stored_response(
     response_json: Value,
     original_body: &ResponsesRequest,
 ) -> StoredResponse {
     let mut stored = StoredResponse::new(None);
 
-    // Initialize empty array - will be populated by persist_conversation_items
     stored.input = Value::Array(vec![]);
 
     stored.model =
         get_string(&response_json, "model").or_else(|| Some(original_body.model.clone()));
 
     stored.safety_identifier.clone_from(&original_body.user);
-    // `StoredResponse.conversation_id` is `Option<String>`; flatten the
-    // request's `Option<ConversationRef>` union down to its underlying id.
     stored.conversation_id = original_body
         .conversation
         .as_ref()
@@ -278,11 +217,10 @@ pub fn build_stored_response(
     stored
 }
 
-/// Extract and normalize input items from ResponseInput
+/// Normalize `input` into item JSON values; each item gets an id (generated if missing).
 pub fn extract_input_items(input: &ResponseInput) -> Result<Vec<Value>, String> {
     let items = match input {
         ResponseInput::Text(text) => {
-            // Convert simple text to message item
             vec![json!({
                 "id": generate_id("msg"),
                 "type": "message",
@@ -292,7 +230,6 @@ pub fn extract_input_items(input: &ResponseInput) -> Result<Vec<Value>, String> 
             })]
         }
         ResponseInput::Items(items) => {
-            // Process all item types and ensure IDs
             items
                 .iter()
                 .map(|item| {
@@ -303,7 +240,6 @@ pub fn extract_input_items(input: &ResponseInput) -> Result<Vec<Value>, String> 
                             phase,
                             ..
                         } => {
-                            // Convert SimpleInputMessage to standard message format with ID
                             let content_json = match content {
                                 StringOrContentParts::String(s) => {
                                     json!([{"type": "input_text", "text": s}])
@@ -321,8 +257,6 @@ pub fn extract_input_items(input: &ResponseInput) -> Result<Vec<Value>, String> 
                                 "content": content_json,
                                 "status": "completed"
                             });
-                            // Preserve phase so it round-trips through
-                            // conversation storage (P3).
                             if let Some(phase) = phase {
                                 if let (Some(obj), Ok(phase_val)) =
                                     (msg.as_object_mut(), serde_json::to_value(phase))
@@ -333,11 +267,9 @@ pub fn extract_input_items(input: &ResponseInput) -> Result<Vec<Value>, String> 
                             Ok(msg)
                         }
                         _ => {
-                            // For other item types, serialize and ensure ID
                             let mut value = serde_json::to_value(item)
                                 .map_err(|e| format!("Failed to serialize item: {e}"))?;
 
-                            // Ensure ID exists - generate if missing
                             if let Some(obj) = value.as_object_mut() {
                                 if !obj.contains_key("id")
                                     || obj
@@ -346,7 +278,6 @@ pub fn extract_input_items(input: &ResponseInput) -> Result<Vec<Value>, String> 
                                         .map(|s| s.is_empty())
                                         .unwrap_or(true)
                                 {
-                                    // Generate ID with appropriate prefix based on type
                                     let item_type =
                                         obj.get("type").and_then(|v| v.as_str()).unwrap_or("item");
                                     let prefix = match item_type {
@@ -358,9 +289,8 @@ pub fn extract_input_items(input: &ResponseInput) -> Result<Vec<Value>, String> 
                                 }
                             }
 
-                            // Strip image_generation_call.result base64 from
-                            // historical replayed items before persistence —
-                            // a no-op for non-image item types.
+                            // Strip `image_generation_call.result` base64 from replayed items
+                            // before persistence (a no-op for other item types).
                             openai_bridge::compact_image_generation_outputs_json(
                                 std::slice::from_mut(&mut value),
                             );
@@ -376,13 +306,6 @@ pub fn extract_input_items(input: &ResponseInput) -> Result<Vec<Value>, String> 
     Ok(items)
 }
 
-/// The record one of a turn's items is stored under, from the item by value:
-/// the item is the persist's own (the response record took its copy of the
-/// input before, and the output array is the persist's copy of the response's),
-/// so its content moves into the record instead of being copied once more.
-///
-/// For input items: function_call/function_call_output store whole item as content
-/// For output items: message extracts content field, others store whole item
 fn item_to_new_conversation_item(
     item_value: Value,
     response_id: Option<String>,
@@ -407,10 +330,8 @@ fn item_to_new_conversation_item(
         .and_then(|v| v.as_str())
         .map(String::from);
 
-    // Non-message items carry their fields at the top level (no `content`
-    // field on the wire), so reading `content` on the input side would
-    // collapse replayed structural items (`image_generation_call`,
-    // `web_search_call`, …) to `[]`.
+    // Non-message items carry their fields at the top level, so reading `content` would collapse
+    // replayed items to `[]`.
     let store_whole_item = item_type != "message";
 
     let content = if store_whole_item {
@@ -422,9 +343,6 @@ fn item_to_new_conversation_item(
         };
         let content = content.unwrap_or_else(|| json!([]));
         match phase {
-            // Message carries a phase label: wrap the content array alongside
-            // `phase` so multi-turn retrieval preserves it (P3). `item_to_json`
-            // and the history load paths both recognize this shape.
             Some(phase) if !phase.is_null() => {
                 let mut wrapped = serde_json::Map::new();
                 wrapped.insert("content".to_string(), content);
@@ -446,9 +364,6 @@ fn item_to_new_conversation_item(
     }
 }
 
-/// Link all input and output items to a conversation; the items carry the
-/// caller's `tenant`. The two vectors are the turn's own: each item moves into
-/// the record it is stored under.
 async fn link_items_to_conversation(
     item_storage: &Arc<dyn ConversationItemStorage>,
     conv_id: &ConversationId,
@@ -458,8 +373,6 @@ async fn link_items_to_conversation(
     tenant: Option<&str>,
 ) -> Result<(), String> {
     let response_id_opt = Some(response_id.to_string());
-    // The inputs, then the outputs, each stamped later than the one before: the conversation
-    // lists this response's turns in the order they were exchanged.
     let mut stamps = AddedAtSequence::new();
 
     for item in input_items {
@@ -487,13 +400,8 @@ async fn link_items_to_conversation(
     Ok(())
 }
 
-/// Persist conversation items to storage
-///
-/// This function:
-/// 1. Extracts and normalizes input items from the request
-/// 2. Extracts output items from the response
-/// 3. Stores ALL items in response storage (always)
-/// 4. If conversation provided, also links items to conversation
+/// Persist the response record, which holds all the turn's items, and link the items to the
+/// request's conversation if it names one that exists and is visible to `tenant`.
 pub async fn persist_conversation_items(
     conversation_storage: Arc<dyn ConversationStorage>,
     item_storage: Arc<dyn ConversationItemStorage>,
@@ -519,8 +427,7 @@ pub async fn persist_conversation_items(
     .map(|_| ())
 }
 
-/// [`persist_conversation_items`] for a caller that is done with the
-/// response: the tree is taken, where the borrowing entry copies it first.
+/// [`persist_conversation_items`] taking the response JSON by value, so it is not copied.
 pub async fn persist_conversation_items_owned(
     conversation_storage: Arc<dyn ConversationStorage>,
     item_storage: Arc<dyn ConversationItemStorage>,
@@ -546,14 +453,8 @@ pub async fn persist_conversation_items_owned(
     .map(|_| ())
 }
 
-/// [`persist_conversation_items`] for a response whose record may have been
-/// closed while it ran (a background response: cancelled on any gateway
-/// sharing the store): the response is stored with
-/// one conditional write, refused once the record is closed or gone, and
-/// nothing is linked then. `Ok(true)` when it was stored, or when the record
-/// already held this persist's object (the same status and output items: an
-/// earlier attempt's write that landed while its answer was lost): the items
-/// are linked then.
+/// `Ok(true)` when stored, or when the record already held this persist's object (an earlier write
+/// whose answer was lost); the items are linked then.
 pub async fn persist_conversation_items_if_open(
     conversation_storage: Arc<dyn ConversationStorage>,
     item_storage: Arc<dyn ConversationItemStorage>,
@@ -578,27 +479,19 @@ pub async fn persist_conversation_items_if_open(
     }
 }
 
-/// The step of a persist that failed. Only a failed write of the response
-/// record leaves nothing stored: the conversation lookup and the linking of the
-/// turn's items run after it, once, and a caller that retries the whole persist
-/// after they failed would store the record again and link the items twice.
+/// Only a `ConversationLookup` or `Linking` failure leaves the record stored; retrying the whole
+/// persist then stores it again and may link the items twice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PersistStep {
-    /// The request's input or the response could not be turned into a record.
     Input,
     /// The response record itself; nothing is stored when it fails.
     ResponseRecord,
-    /// The lookup of the conversation to link into; the record is stored.
     ConversationLookup,
-    /// The linking of the turn's items into the conversation; the record is stored.
     Linking,
 }
 
-/// A failed persist: the step that failed, whether the same persist can
-/// succeed later and the message. Retryable is a record write that failed
-/// because the store is not available (`is_unavailable`: unreachable or past
-/// its bound); a refusal the store or a storage hook answered, and a record the
-/// input itself makes unstorable (no id, no output), are not retried.
+/// Retryable only when the record write failed because the store is unavailable (`is_unavailable`);
+/// refusals and unstorable records are not retried.
 #[derive(Debug, Clone)]
 pub struct PersistError {
     pub step: PersistStep,
@@ -624,18 +517,12 @@ impl std::fmt::Display for PersistError {
 
 impl std::error::Error for PersistError {}
 
-/// Whether `status` is a result the run that produced the response writes at
-/// its end (whole or truncated). The runner's status watch reads a record in
-/// one of these as the work's own terminal write, and the persist's check for
-/// its own earlier write accepts a record in one of these without output
-/// items. The run writes its own `failed` object through the persist too, so
-/// the status alone does not tell a write of this run from a close elsewhere;
-/// the output items do.
+/// The run also writes its own `failed` object through the persist, so status alone does not tell a
+/// write of this run from a close elsewhere; the output items do.
 pub fn is_result_status(status: &str) -> bool {
     matches!(status, "completed" | "incomplete")
 }
 
-/// The ids of `output`'s items, in order (items without an id are left out).
 fn output_item_ids(output: &[Value]) -> Vec<String> {
     output
         .iter()
@@ -644,15 +531,8 @@ fn output_item_ids(output: &[Value]) -> Vec<String> {
         .collect()
 }
 
-/// Whether a closed record's object `current` is the one this persist writes
-/// (`status`, the ids of its output items): an earlier attempt's write that
-/// landed while its answer was lost. Only the run itself produces its output
-/// items, so a record closed with the same status and the same items holds
-/// this run's own write, not a close from elsewhere (a cancel, or a `failed`
-/// written over the record's earlier, empty output). A record without output
-/// items is this run's own only when its status is a result
-/// ([`is_result_status`]): a `failed` object without output cannot be told
-/// from a failure written elsewhere and stays refused.
+/// Same status and output ids mean this run's own earlier write; without output items only a result
+/// status counts, since a bare `failed` may be a failure written elsewhere.
 fn holds_this_write(current: &Value, status: Option<&str>, output_ids: &[String]) -> bool {
     let Some(status) = status else {
         return false;
@@ -667,9 +547,6 @@ fn holds_this_write(current: &Value, status: Option<&str>, output_ids: &[String]
     current_ids == output_ids && (!output_ids.is_empty() || is_result_status(status))
 }
 
-/// `tenant` is the caller's tenant: the stored response is scoped to it, and
-/// the response's items are linked into the request's conversation only when
-/// that conversation is visible to it.
 async fn persist_conversation_items_inner(
     conversation_storage: Arc<dyn ConversationStorage>,
     item_storage: Arc<dyn ConversationItemStorage>,
@@ -679,25 +556,20 @@ async fn persist_conversation_items_inner(
     tenant: Option<&str>,
     if_open: bool,
 ) -> Result<bool, PersistError> {
-    // Respect store=false: skip persistence entirely (matches official API behavior)
     if !original_body.store.unwrap_or(true) {
         return Ok(false);
     }
 
-    // Own the tree, then strip multi-MB base64 from any `image_generation_call`
-    // items before they reach storage. Replay only references images by `id`,
-    // so storing the bytes per turn would balloon the response chain.
+    // Own the tree, then strip multi-MB base64 from `image_generation_call` items before storage:
+    // replay references images by `id`, so storing the bytes per turn would balloon the chain.
     let mut response_json = response_json.into_owned();
     if let Some(outputs) = response_json
         .get_mut("output")
         .and_then(|v| v.as_array_mut())
     {
         openai_bridge::compact_image_generation_outputs_json(outputs);
-        // The record keeps this array: drop the room a caller's filter left
-        // (at most one move of its slots, where the copy moved every node).
         outputs.shrink_to_fit();
     }
-    // The tool relay filters `tools` too (its hidden tools): drop that room as well.
     if let Some(tools) = response_json
         .get_mut("tools")
         .and_then(|v| v.as_array_mut())
@@ -705,10 +577,8 @@ async fn persist_conversation_items_inner(
         tools.shrink_to_fit();
     }
 
-    // Extract the response ID and read the (already-compacted) output array
-    // in place before handing `response_json` to `build_stored_response`,
-    // which moves the value into `raw_response` without re-cloning the full
-    // response tree.
+    // Read the id and the (already-compacted) output array in place before `build_stored_response`
+    // moves `response_json` into `raw_response`.
     let response_id_str = response_json
         .get("id")
         .and_then(|v| v.as_str())
@@ -716,7 +586,6 @@ async fn persist_conversation_items_inner(
         .to_string();
     let response_id = ResponseId::from(response_id_str.as_str());
 
-    // Parse and normalize input items from request
     let input_items = extract_input_items(&original_body.input)
         .map_err(|e| PersistError::new(PersistStep::Input, false, e))?;
 
@@ -726,23 +595,17 @@ async fn persist_conversation_items_inner(
         .ok_or_else(|| {
             PersistError::new(PersistStep::Input, false, "No output array in response")
         })?;
-    // What tells this persist's object apart once it is stored (see
-    // [`holds_this_write`]).
     let written_status = response_json
         .get("status")
         .and_then(Value::as_str)
         .map(str::to_string);
     let written_output_ids = output_item_ids(output_items);
     let (input_count, output_count) = (input_items.len(), output_items.len());
-    // Only a request that names a conversation links its items, so only that
-    // one copies the two lists: a deep copy of each item, smaller only by the
-    // base64 image payloads stripped above.
     let to_link = original_body
         .conversation
         .is_some()
         .then(|| (input_items.clone(), output_items.clone()));
 
-    // Build and store response (consumes `response_json`).
     let mut stored_response = build_stored_response(response_json, original_body);
     stored_response.id = response_id.clone();
     stored_response.input = Value::Array(input_items);
@@ -769,12 +632,6 @@ async fn persist_conversation_items_inner(
                     written_status.as_deref(),
                     &written_output_ids,
                 ) {
-                    // The record already holds this run's object: an earlier
-                    // attempt's write landed while its answer was lost (a
-                    // call that ran out of its bound after the store had
-                    // taken the write, a failure past the write). This is no
-                    // close from elsewhere, and the items still wait for
-                    // their linking.
                     debug!(
                         response_id = %response_id.0,
                         status = closed_with,
@@ -804,7 +661,6 @@ async fn persist_conversation_items_inner(
             .map_err(store_error)?;
     }
 
-    // Check if conversation is provided and validate it exists
     let conv_id_opt = if let Some(conv_ref) = &original_body.conversation {
         let conv_id = ConversationId::from(conv_ref.as_id());
         match conversation_storage.get_conversation(&conv_id).await {
@@ -829,7 +685,6 @@ async fn persist_conversation_items_inner(
         None
     };
 
-    // If conversation exists, link items to it (the items move into their records)
     if let (Some(conv_id), Some((input_items, output_items))) = (conv_id_opt, to_link) {
         link_items_to_conversation(
             &item_storage,

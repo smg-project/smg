@@ -1,0 +1,13 @@
+# Both sides rotate through healthy workers in turn.
+apiVersion: smg.policy/v1
+profiles:
+  prefill_rr:
+    filter: [healthy]
+    pick: round-robin
+  decode_rr:
+    filter: [healthy]
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    plan: pd-pair
+    profile: { prefill: prefill_rr, decode: decode_rr }

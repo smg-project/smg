@@ -1,5 +1,3 @@
-//! Adding a second model at the same address starts a new life with a new ID.
-
 use std::{iter, sync::Arc, time::Instant};
 
 use smg_worker::{
@@ -48,7 +46,6 @@ impl Bed {
     }
 
     /// The registry must announce the pending replacement before any status change.
-    /// With health checks off, the door's connect signal makes it ready after the write.
     fn next_life(&self, name: &str, id: WorkerId) -> WorkerId {
         let cards = [MODEL, SECOND].map(|model| ModelCard::new(model).with_context_length(1_024));
         let again = <BasicWorkerBuilder>::new(address(name))
@@ -97,7 +94,6 @@ impl Bed {
     }
 }
 
-/// Readiness puts the inherited open breaker on trial. One failed trial reopens it.
 #[test]
 fn an_open_breaker_is_kept_and_goes_on_trial_behind_a_next_life() {
     type Told = (&'static str, Option<(ObjectStatus, ObjectStatus)>);

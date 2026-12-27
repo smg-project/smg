@@ -1,18 +1,10 @@
-//! The registry judges probes on the object under its mutation lock. `Objects::tell_status`
-//! takes that lock again to report the current status. Readers may see a probe's move between
-//! turns even if it is rolled back. Registry subscribers hear both moves in that case.
-//!
-//! A refused status write makes the outcome stale. Under the same lock, restore the object's
-//! status from the row at its build revision because a new leader may have changed that status.
-//! Without such a row, restore the previous status only if the object still holds the probe's
-//! change. A missing or replaced object cannot be rolled back here. See `Objects::status_under`.
-//!
-//! The store checks row id and revision. Hosts must give successive lives at the same key
-//! distinct incarnations to keep a previous object's status out of a new row.
+//! Hosts must give successive lives at the same key distinct incarnations to keep a previous
+//! object's status out of a new row.
 
 use std::sync::Arc;
 
 use smg_worker::{
+    connection::http_client::LazyHttpClient,
     health::port::{HealthSink, ProbeAnswer},
     registry::{Generation, WorkerId as ObjectId},
     worker::WorkerStatus as ObjectStatus,
@@ -21,12 +13,8 @@ use smg_worker::{
 use super::{Lead, Objects};
 use crate::store::MemoryStore;
 
-/// A replica's health sink. An accepted connect makes the object ready unless already ready
-/// or draining. A passing probe may refresh the KV transfer engine id after recovery. Write
-/// a changed, nonempty id under the term before judging the probe on the rebuilt object. Followers
-/// must see that id before any status from the probe. If leadership ends between writes,
-/// the id stands without the probe's status. If the id write fails, the outcome is stale
-/// and the next passing probe retries.
+/// A passing probe writes a changed, nonempty KV engine id under the term before it is judged:
+/// followers must see the id before any status from the probe.
 pub struct HealthAdapter<G> {
     objects: Arc<Objects<G>>,
     store: Arc<MemoryStore>,
@@ -112,6 +100,12 @@ impl<G: Generation> HealthSink for HealthAdapter<G> {
         let leads = || self.leads();
         self.objects
             .connect(&self.store, worker_id, revision, &leads)
+    }
+
+    fn http2_probe_client(&self, worker_id: &ObjectId) -> Option<Arc<LazyHttpClient>> {
+        self.leads()
+            .then(|| self.objects.http2_probe_client(worker_id))
+            .flatten()
     }
 }
 

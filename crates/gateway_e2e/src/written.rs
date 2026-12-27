@@ -1,5 +1,3 @@
-//! What a cell file writes: a key written as `null`, and a map's names once each.
-
 use std::{collections::BTreeMap, fmt, marker::PhantomData};
 
 use serde::{de, Deserialize, Deserializer};

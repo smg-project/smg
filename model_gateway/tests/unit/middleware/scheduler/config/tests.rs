@@ -61,8 +61,6 @@ fn test_runtime_config_preserves_can_preempt_flag() {
     assert!(!bulk.can_preempt);
 }
 
-// ── PrioritySchedulerYaml serde ───────────────────────────────────
-
 #[test]
 fn test_yaml_empty_document_yields_default() {
     let parsed: PrioritySchedulerYaml = serde_yaml::from_str("").unwrap();
@@ -87,7 +85,6 @@ classes:
         .get(&Class::Interactive)
         .expect("interactive present");
     assert_eq!(interactive.reserved_floor, 200);
-    // Only one class entry — others are absent (settings layer fills defaults).
     assert_eq!(parsed.classes.len(), 1);
     assert!(parsed.tenant_policies.is_empty());
 }
@@ -174,8 +171,6 @@ fn test_yaml_class_name_serializes_as_lowercase() {
     );
 }
 
-// ── SchedulerSettings::from_cli_and_yaml ─────────────────────────
-
 use crate::tenant::{TenantKey, MAX_TENANT_ID_LEN};
 
 #[test]
@@ -202,7 +197,6 @@ fn test_settings_yaml_partial_override_merges_with_defaults() {
     };
     let s = SchedulerSettings::from_cli_and_yaml(true, Class::Default, 32, Some(&yaml)).unwrap();
     assert_eq!(s.class_config(Class::Interactive).reserved_floor, 64);
-    // Bulk untouched — still equal to built-in default.
     assert_eq!(
         s.class_config(Class::Bulk),
         &ClassConfig::default_for(Class::Bulk)

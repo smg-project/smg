@@ -4,6 +4,9 @@
 apiVersion: smg.policy/v1
 view:
   headers: [x-pin, x-session-id]
+  routing_key:
+    sources:
+      - header: x-session-id
   labels: [max_model_len=65536, max_model_len=32768]
 profiles:
   default:
@@ -12,7 +15,6 @@ profiles:
     pick: best
 sessions:
   sticky:
-    sticky_header: x-session-id
     ttl_s: 1
     sweep_s: 1
 bindings:

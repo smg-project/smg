@@ -1,11 +1,3 @@
-//! The Conversations routes answer a path parameter axum cannot decode (a
-//! percent-encoded id that is not UTF-8) in the gateway's error envelope,
-//! `400 invalid_value` with `param` the segment's name, through
-//! openai-protocol's `ValidatedPath`. The sibling `query_path_refusals_test.rs`
-//! covers the conversation id of one GET route; these cover what it does not:
-//! the item id of the tuple route, the path refused before the body extractor
-//! runs, and the 404 envelope of a missing conversation staying as it was.
-//! Storage-backed: no worker is needed.
 use axum::{
     body::Body,
     extract::Request,
@@ -37,8 +29,6 @@ async fn app_over_no_workers() -> (AppTestContext, axum::Router) {
     (ctx, app)
 }
 
-/// One call of the app with `body` as given, under `content_type` when one
-/// is named: the status, the content type and the body as text.
 #[expect(clippy::unwrap_used, reason = "test helper: failures should panic")]
 async fn call_raw(
     app: &axum::Router,
@@ -73,8 +63,6 @@ async fn call_raw(
     )
 }
 
-/// One call of the app with a JSON `body` (a null `body` sends none): the
-/// status, the content type and the body as text.
 #[expect(clippy::unwrap_used, reason = "test helper: failures should panic")]
 async fn call(
     app: &axum::Router,
@@ -97,7 +85,6 @@ async fn call(
     }
 }
 
-/// The envelope's `error.code`, `error.param` and `error.message` of a JSON body.
 fn error_of(body: &str) -> (String, String, String) {
     let json: Value = serde_json::from_str(body).unwrap_or(Value::Null);
     let error = &json["error"];
@@ -135,9 +122,8 @@ async fn an_item_id_that_is_not_utf8_is_refused_in_the_envelope() {
 #[tokio::test]
 async fn the_path_is_refused_before_the_body_is_read() {
     let (_ctx, app) = app_over_no_workers().await;
-    // A body the body extractor refuses (not JSON, no content type): were the
-    // body read first, axum's plain `Json` rejection would answer instead of
-    // the path's envelope.
+    // A body the body extractor refuses (not JSON, no content type): were the body read first,
+    // axum's plain `Json` rejection would answer instead of the path's envelope.
     let (status, content_type, body) = call_raw(
         &app,
         Method::POST,

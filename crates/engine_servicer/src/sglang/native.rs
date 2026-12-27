@@ -1,7 +1,5 @@
-//! Prepared-input admission and native ownership until the scheduler acknowledges completion.
-
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     pin::Pin,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -11,13 +9,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use engine_zmq_adapter::{ManagedExternalEncode, ZmqEngineClient};
+use engine_zmq_adapter::{ManagedDecodeInput, ManagedExternalEncode, ZmqEngineClient};
 use futures::{Stream, StreamExt};
 use prost::Message;
 use smg_grpc_client::{
     sglang_managed::{
-        normalized_capabilities, proto, validate_binding, validate_capabilities,
-        validate_encode_plan, validate_manifest, validate_prepared_request, Limits, VERSION,
+        copy_unpadded_ids_into, normalized_capabilities, proto, validate_binding,
+        validate_capabilities, validate_encode_plan, validate_manifest, validate_prepared_request,
+        Limits, VERSION,
     },
     sglang_proto as sg,
 };
@@ -33,7 +32,8 @@ use crate::{
 
 const DEFAULT_ABORT_GRACE: Duration = Duration::from_secs(30);
 
-/// Explicit managed-only launch configuration; legacy launch has no such value.
+/// The settings of a managed-mode servicer: the capabilities it advertises, its metadata endpoint
+/// and its registry's bounds.
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct ManagedConfig {
     #[serde(flatten)]
@@ -46,7 +46,8 @@ pub struct ManagedConfig {
 }
 
 impl ManagedConfig {
-    /// Validate before binding any listener or launching a scheduler.
+    /// Checks the bounds, capabilities and role (prefill with an `ipc://` metadata endpoint, decode
+    /// with none); call it before binding any listener or launching a scheduler.
     pub fn validate(&self) -> Result<(), Status> {
         if self.max_duration_ms == 0 || self.max_records == 0 {
             return Err(Status::invalid_argument(
@@ -70,8 +71,7 @@ impl ManagedConfig {
         Ok(())
     }
 
-    /// Advertise the managed contract; readiness is checked per query.
-    /// Return normalized managed capabilities stamped with live worker `ready` status.
+    /// The configured capabilities to advertise, normalized and marked with `ready`.
     pub fn capabilities(&self, ready: bool) -> proto::Capabilities {
         normalized_capabilities(self.capabilities.clone(), ready)
     }
@@ -82,6 +82,7 @@ impl ManagedConfig {
 pub(super) fn generate(
     state: &Arc<State>,
     mut request: sg::GenerateRequest,
+    trace_headers: Option<BTreeMap<String, String>>,
 ) -> Result<BoxStream<sg::GenerateResponse>, Status> {
     let (registration, cancel) = state.shared.registry.register(&request.request_id)?;
     let config = state
@@ -131,19 +132,30 @@ pub(super) fn generate(
         if request.request_id != binding.decode_rid || request.prepared_input.is_empty() {
             return Err(Status::invalid_argument("invalid prepared decode request"));
         }
-        let manifest = proto::PreparedDecodeInput::decode(request.prepared_input.as_slice())
+        let manifest_bytes = std::mem::take(&mut request.prepared_input);
+        let manifest = proto::PreparedDecodeInput::decode(manifest_bytes.as_slice())
             .map_err(|_| Status::invalid_argument("malformed prepared input"))?;
         runtime.validate_layout(&manifest, &binding)?;
-        (None, Some(Box::new(manifest)))
+        let unpadded_ids = if manifest.unpadded_ids_le.is_empty() {
+            manifest.unpadded_ids
+        } else {
+            let mut ids = Vec::new();
+            copy_unpadded_ids_into(&manifest, &mut ids);
+            ids
+        };
+        (
+            None,
+            Some(ManagedDecodeInput::new(unpadded_ids, manifest_bytes)),
+        )
     };
     request.prepared_control.clear();
-    request.prepared_input.clear();
     runtime.submit(
         PreparedRequest {
             request,
             binding,
             external,
             manifest,
+            trace_headers,
             deadline,
         },
         registration,
@@ -151,9 +163,6 @@ pub(super) fn generate(
     )
 }
 
-/// Bound the media items of a `PrefillStart`, hold its encode plan to the
-/// client crate's `validate_encode_plan`, and take its encoder endpoints and
-/// per-encoder modality counts.
 fn parse_external_encode(
     control: &proto::PrefillStart,
     limits: Limits,
@@ -177,12 +186,12 @@ fn parse_external_encode(
     })
 }
 
-/// Validated request passed from prepared admission to its independent native owner.
 pub(crate) struct PreparedRequest {
     pub(crate) request: sg::GenerateRequest,
     pub(crate) binding: proto::InputBinding,
     pub(crate) external: Option<ManagedExternalEncode>,
-    pub(crate) manifest: Option<Box<proto::PreparedDecodeInput>>,
+    pub(crate) manifest: Option<ManagedDecodeInput>,
+    pub(crate) trace_headers: Option<BTreeMap<String, String>>,
     pub(crate) deadline: Instant,
 }
 
@@ -195,7 +204,6 @@ struct Entry {
     _registration: Registration,
 }
 
-/// Each native task owns its stream independently of the lifetime of a control RPC.
 pub struct ManagedNativeRuntime {
     client: Arc<dyn Fn() -> Option<ZmqEngineClient> + Send + Sync>,
     entries: Mutex<HashMap<String, Entry>>,
@@ -290,7 +298,6 @@ impl ManagedNativeRuntime {
             .map_or(0, |tx| tx.max_capacity() - tx.capacity())
     }
 
-    /// Validate a prepared decode manifest against the request binding and capability policy.
     pub(crate) fn validate_layout(
         &self,
         manifest: &proto::PreparedDecodeInput,
@@ -346,7 +353,6 @@ impl ManagedNativeRuntime {
         })
     }
 
-    /// Reserve output and cancellation ownership before native Generate is sent.
     pub(crate) fn submit(
         self: &Arc<Self>,
         input: PreparedRequest,
@@ -433,7 +439,8 @@ impl ManagedNativeRuntime {
         }))
     }
 
-    /// A connected engine cannot serve prepared inputs while quarantined or after permanent failure.
+    /// Whether the runtime can serve: its engine client connected and alive, no metadata failure
+    /// and nothing quarantined.
     pub fn ready(&self) -> bool {
         !self.metadata_failed.load(Ordering::Acquire)
             && self.quarantined.load(Ordering::Acquire) == 0
@@ -495,7 +502,6 @@ impl Stream for PreparedOutputStream {
     }
 }
 
-/// Deliver a terminal error over `output`, falling back to `terminal_error` when full.
 pub(crate) fn push_terminal_error(
     output: &mpsc::Sender<Result<sg::GenerateResponse, Status>>,
     terminal_error: &Mutex<Option<Status>>,
@@ -513,10 +519,8 @@ pub(crate) fn push_terminal_error(
     }
 }
 
-/// Preserve Generate->Abort ordering while retaining the native output registration.
-///
-/// The prepared `deadline` bounds P (encode/layout/prefill) and D admission; once D is
-/// submitted to the scheduler, total generation duration follows `--grpc-request-timeout-secs`.
+/// The prepared `deadline` bounds P and D admission; once D is submitted, generation duration
+/// follows `--grpc-request-timeout-secs`.
 #[expect(clippy::too_many_arguments)]
 async fn run_native(
     client: ZmqEngineClient,
@@ -533,6 +537,7 @@ async fn run_native(
         binding,
         external,
         manifest,
+        trace_headers,
         deadline,
     } = input;
     if *cancel.borrow() || output.is_closed() {
@@ -547,7 +552,13 @@ async fn run_native(
         return (true, false);
     }
     let mut native = match client
-        .generate_sglang_managed(request, &binding, external.as_ref(), manifest.as_deref())
+        .generate_sglang_managed_with_trace(
+            request,
+            &binding,
+            external.as_ref(),
+            manifest,
+            trace_headers,
+        )
         .await
     {
         Ok(stream) => stream,
@@ -680,7 +691,6 @@ async fn run_native(
     }
 }
 
-/// Reserve a slot on `output` and send `event` unless cancelled or past `deadline`.
 async fn send_owned_event(
     output: &mpsc::Sender<Result<sg::GenerateResponse, Status>>,
     event: sg::GenerateResponse,

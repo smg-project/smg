@@ -1,5 +1,3 @@
-//! Prefill picks both sides of a pair. A later decode call needs the prefill's lease.
-
 use std::time::Instant;
 
 use openai_protocol::worker::RuntimeType;
@@ -70,8 +68,6 @@ fn at_prefill(n: u64) -> DecideRequest {
     ask
 }
 
-/// Return prefill then decode. Releasing their shared ID must clear both leases before the
-/// next request reads the rows.
 async fn paired(harness: &mut Harness, ask: DecideRequest) -> Result<(Picked, Picked), String> {
     let before = harness.leases(GATEWAY);
     let answer = harness.client().decide(ask).await;
@@ -163,14 +159,11 @@ async fn a_pair_plan_answers_its_prefill_for_both_sides_by_the_loads_their_engin
         .await
         .expect("the loads follow on both sides");
 
-        // Check one monitor snapshot for samples from all four engines since the pool checks.
         let told = Instant::now();
         monitored(&harness, &engines, told)
             .await
             .expect("the monitor's reports follow");
 
-        // If a side ignores load, 64 fair draws between two engines miss the busy one
-        // less than once in 10^19 runs.
         let document = serde_json::from_str(PAIR_PLAN).expect("a well-formed document");
         harness
             .apply_document(document)
@@ -195,7 +188,6 @@ async fn a_pair_plan_answers_its_prefill_for_both_sides_by_the_loads_their_engin
         .expect("the case ends inside its outer bound");
 }
 
-/// With `decode_later`, only prefill gets a lease up front. Decode dispatch books that side.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_handle_over_a_link_asks_its_decode_again_of_a_served_controller() {
     use smg_grand_central::{

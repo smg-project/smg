@@ -2,11 +2,9 @@
 
 use super::*;
 
-/// Builds that digest a document differently still agree on a limit they both run.
 #[tokio::test(start_paused = true)]
 async fn a_standby_whose_document_differs_beside_the_limits_takes_their_copies() {
     let leader = Leader::leading();
-    // Limits applied past the door the replication sends from: no document to send.
     policies(&leader.store)
         .apply(POLICY.into(), Format::Yaml)
         .expect("the rate limits");

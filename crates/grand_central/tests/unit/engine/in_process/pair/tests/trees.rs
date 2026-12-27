@@ -1,14 +1,3 @@
-//! For token prompts, the gateway's `cache_aware` policies each walk their own tree once
-//! when asked and store the prompt for the selected worker. Prefill runs before decode.
-//! Here a side walking its tree bypasses the sent-prefix record. With token-block hashes,
-//! the first side needing a key asks once per decision, with or without a lease.
-//! A side reading sent prefixes without a usable tree falls back to the record. This includes
-//! a side whose page size differs from the one used to request the key.
-//! A block in the model's cache-event index also rules out tree walks for the pair, even
-//! when a phase reading sent prefixes alone would use its tree if asked separately.
-//! The gateway makes no second decode decision. Here the later decision and its shadow read
-//! only the decode pool. Only the first decision reports prefill overlap.
-
 use std::{
     borrow::Cow,
     sync::{
@@ -30,7 +19,6 @@ use crate::engine::{
 
 const NOBODY: [Vec<String>; 2] = [Vec::new(), Vec::new()];
 
-/// Like `EngineCaches::token_tree`, lend each tree only for its own phase.
 struct SideTrees {
     trees: [Option<Arc<TokenTree>>; 2],
     index: Option<Arc<ChainIndex>>,
@@ -64,6 +52,8 @@ impl overlap::CacheIndexes for SideTrees {
 struct Entered<'a> {
     asks: Asks<'a>,
     tokens: &'a [u32],
+    prefill_tokens: Option<Vec<u32>>,
+    event_seed: u64,
     marker: usize,
     unit: u32,
     named: bool,
@@ -87,6 +77,17 @@ impl RequestMaker for Entered<'_> {
         self.named.then_some(key)
     }
 
+    fn prefill_token_key(&self, _: usize) -> Option<TokenKey<'_>> {
+        let tokens = self.prefill_tokens.as_deref()?;
+        let mut key = TokenKey::of(Cow::Borrowed(tokens), self.marker);
+        key.page_tokens = self.unit;
+        self.named.then_some(key)
+    }
+
+    fn event_seed(&self) -> u64 {
+        self.event_seed
+    }
+
     fn sends_to(&self, _: &Target) -> bool {
         self.sends
     }
@@ -98,7 +99,6 @@ impl LendsLists for Entered<'_> {
     }
 }
 
-/// Blocks contain sixteen tokens.
 fn tokens(first: u32, blocks: u32) -> Vec<u32> {
     (first..first + 16 * blocks).collect()
 }
@@ -107,7 +107,6 @@ fn aware() -> PolicySpec {
     PolicySpec::pair_presets("cache_aware", "cache_aware").expect("the pair presets")
 }
 
-/// Trees and worker pairs are in prefill, decode order.
 struct Lent {
     host: Host,
     trees: [Option<Arc<TokenTree>>; 2],
@@ -115,7 +114,6 @@ struct Lent {
 }
 
 impl Lent {
-    /// `pages` gives IDs per page, prefill first. No cache-event index is installed.
     fn of(pages: [Option<usize>; 2]) -> Self {
         Self::under(aware(), pages, None)
     }
@@ -142,7 +140,6 @@ impl Lent {
         }
     }
 
-    /// Returns the answer and the page sizes requested by the engine.
     fn asked<R>(
         &self,
         tokens: &[u32],
@@ -156,7 +153,6 @@ impl Lent {
         self.asked_of(&hashes, tokens, seed, turn, ask)
     }
 
-    /// The host may hash text even when the maker has IDs.
     fn asked_of<R>(
         &self,
         hashes: &PromptHashes,
@@ -167,7 +163,6 @@ impl Lent {
     ) -> (R, Vec<usize>) {
         let classes = every(self.host.prefills.len(), self.host.decodes.len() as u32);
         let mut asks = self.host.asks(&classes, false);
-        // The prompt's own size, as its hashing counts it.
         asks.0.facts = RequestFacts {
             seed,
             prompt_tokens: 0,
@@ -177,6 +172,8 @@ impl Lent {
         let mut maker = Entered {
             asks,
             tokens,
+            prefill_tokens: None,
+            event_seed: HashSeeds::PLAIN.event,
             marker: 0,
             unit: 0,
             named: true,
@@ -192,7 +189,6 @@ impl Lent {
         self.asked(tokens, seed, |_| {}, alone)
     }
 
-    /// Only full matches count. A missing tree has no holders.
     fn holders(&self, tokens: &[u32]) -> [Vec<String>; 2] {
         self.trees.each_ref().map(|tree| {
             let found = tree
@@ -205,7 +201,6 @@ impl Lent {
         })
     }
 
-    /// Worker IDs in the engine's sent-prefix record.
     fn recorded(&self) -> Vec<WorkerId> {
         let held = self.host.engine.affinity().held();
         let mut held: Vec<WorkerId> = held.into_iter().flat_map(|(_, workers)| workers).collect();
@@ -262,7 +257,6 @@ fn a_prefill_side_walks_its_tree_where_its_requests_binding_reads_holders() {
     assert_eq!(lent.decide(&long, 1).1, [16]);
 }
 
-/// With a full match in both trees here, any draw returns to the same pair.
 #[test]
 fn a_prompt_sent_to_a_pair_is_kept_in_each_sides_own_tree() {
     let lent = Lent::of([Some(16); 2]);
@@ -276,7 +270,6 @@ fn a_prompt_sent_to_a_pair_is_kept_in_each_sides_own_tree() {
         assert_eq!((again, pages.as_slice()), (first, &[16][..]), "seed {seed}");
     }
     assert_eq!(lent.recorded(), [], "a side in its tree writes no record");
-    // The pick reports prefill overlap in request blocks, just as without a tree.
     let (stated, _) = lent.asked(
         &sent,
         34,
@@ -297,7 +290,6 @@ fn a_prompt_sent_to_a_pair_is_kept_in_each_sides_own_tree() {
     assert!(fresh.len() > 1, "{fresh:?}");
 }
 
-/// Marker IDs belong to the key but do not count toward the prompt hash, size or overlap.
 #[test]
 fn a_sides_match_is_counted_behind_its_keys_marker() {
     let lent = Lent::of([Some(16); 2]);
@@ -320,12 +312,10 @@ fn a_sides_match_is_counted_behind_its_keys_marker() {
     assert_eq!((next.blocks, next.of), (4, 8));
 }
 
-/// Here two IDs represent sixteen tokens. Without `page_tokens`, eight IDs span no full block.
 #[test]
 fn a_sides_match_is_counted_by_the_unit_its_key_states() {
     let lent = Lent::of([Some(2); 2]);
     let spec = lent.host.engine.spec();
-    // One page of a partition, then a page a block.
     let paged = |blocks: u32| -> Vec<u32> { (9_000..9_002 + 2 * blocks).collect() };
     let stated = |blocks: u32, seed| {
         let (prompt, seeds) = (tokens(1_000, blocks), HashSeeds::PLAIN);
@@ -345,13 +335,11 @@ fn a_sides_match_is_counted_by_the_unit_its_key_states() {
     assert_eq!((next.blocks, next.of), (4, 8));
 }
 
-/// Even when this profile gets its whole column, the list still requests the side's tree.
 #[test]
 fn a_side_whose_profile_is_named_no_row_walks_its_tree_too() {
     use crate::document::spec::{ScoreStage, WarmupSliceParams};
 
     let mut document = aware();
-    // Two warm-up windows prevent a single rule from identifying the warming rows.
     for profile in document.profiles.values_mut() {
         let stage = WarmupSliceParams {
             weight: 1.0,
@@ -373,7 +361,6 @@ fn a_side_whose_profile_is_named_no_row_walks_its_tree_too() {
     assert_eq!(lent.recorded(), []);
 }
 
-/// For text, gateway `cache_aware` uses string trees. Here both sides use the record without a key.
 #[test]
 fn a_pairs_request_of_text_reads_the_record_on_both_sides() {
     let lent = Lent::of([Some(16); 2]);
@@ -393,10 +380,10 @@ fn a_pairs_request_of_text_reads_the_record_on_both_sides() {
     }
 }
 
-/// The record stops at 256 hashes by default. Both trees match all 1,024 blocks, as in the gateway.
+/// The record stops at 4,096 hashes by default. Both trees match all 14,000 blocks, as in the gateway.
 #[test]
 fn a_long_conversation_returns_to_its_pair_inside_its_sides_trees() {
-    let long = tokens(1_000, 1_024);
+    let long = tokens(1_000, 14_000);
     let lent = Lent::of([Some(16); 2]);
     let first = lent.decide(&long, 1).0;
     for seed in 2..18 {
@@ -445,7 +432,6 @@ fn a_request_that_names_no_entry_reads_the_record_on_both_sides() {
     for seed in 2..18 {
         assert_eq!(unnamed(seed).0, first, "seed {seed}");
     }
-    // Without a key, lending trees must leave both fresh and repeat picks unchanged for each seed.
     let (lends, unlent) = (Lent::of([Some(16); 2]), Lent::of([None; 2]));
     for at in 0..32_u32 {
         let fresh = tokens(100_000 + 1_000 * at, 4);
@@ -459,7 +445,6 @@ fn a_request_that_names_no_entry_reads_the_record_on_both_sides() {
     }
 }
 
-/// A late tree is used one decision after its table finds it. The gateway starts with its trees.
 #[test]
 fn a_tree_lent_late_is_walked_behind_the_table_that_finds_it() {
     let lent = Lent::of([Some(16); 2]);
@@ -489,7 +474,6 @@ fn a_tree_lent_late_is_walked_behind_the_table_that_finds_it() {
     assert_eq!(lent.holders(&sent), [vec![prefill], vec![decode]]);
 }
 
-/// The index holds a block for neither list, so the record supplies every worker match here.
 #[test]
 fn a_side_under_an_index_that_holds_a_block_walks_no_tree() {
     use crate::document::spec::{AffinitySource, ScoreSpec, ScoreStage};
@@ -514,9 +498,7 @@ fn a_side_under_an_index_that_holds_a_block_walks_no_tree() {
     }
 }
 
-/// An index of cache events that holds a block for a worker of no list.
-fn another_workers_block() -> Arc<ChainIndex> {
-    let index = Arc::new(ChainIndex::new());
+fn store_another_workers_block(index: &ChainIndex) {
     let number = index.intern_worker("grpc://elsewhere:9000");
     let content_hash = ContentHash(7);
     let blocks: Vec<StoredBlock> = request_prefix_hashes(&[content_hash])
@@ -533,10 +515,14 @@ fn another_workers_block() -> Arc<ChainIndex> {
         &mut ChainBlockMap::new(),
     );
     stored.expect("the block is stored");
+}
+
+fn another_workers_block() -> Arc<ChainIndex> {
+    let index = Arc::new(ChainIndex::new());
+    store_another_workers_block(&index);
     index
 }
 
-/// The gateway policy stores at selection, even if admission then refuses the prefill.
 #[test]
 fn a_request_sent_to_no_target_is_stored_in_no_tree() {
     let lent = Lent::of([Some(16); 2]);
@@ -547,7 +533,6 @@ fn a_request_sent_to_no_target_is_stored_in_no_tree() {
     assert_eq!(lent.recorded(), []);
 }
 
-/// With no open partner the gateway skips both policies, so neither tree stores the prompt.
 #[test]
 fn a_request_that_is_shed_is_stored_in_no_tree() {
     let lent = Lent::of([Some(16); 2]);
@@ -566,7 +551,6 @@ fn a_request_that_is_shed_is_stored_in_no_tree() {
     assert_eq!(lent.recorded(), []);
 }
 
-/// The default `Told` lets each tree record a pin hit. Gateway sticky hits bypass both policies.
 #[test]
 fn a_side_the_sessions_rule_keeps_from_the_profile_is_stored_in_no_tree() {
     for kept in [RulePlaced::Untold, RulePlaced::Told] {
@@ -621,7 +605,6 @@ fn the_decode_asked_again_walks_the_decodes_tree_alone() {
     assert_eq!(lent.recorded(), []);
 }
 
-/// Prefill asks first. Without a prefill tree, decode can request its own page size.
 #[test]
 fn of_two_trees_of_two_pages_the_side_asked_first_walks() {
     let sent = tokens(1_000, 4);
@@ -669,8 +652,6 @@ fn the_leasing_entries_walk_the_sides_trees_too() {
 
 type Owner = LentTrees<TreesHost>;
 
-/// Like the gateway, this fixture creates `LentTrees` because the spec reads sent prefixes.
-/// `EngineCaches` supplies the trees without a cache-event index here. `Lent` starts empty.
 fn owned(document: PolicySpec) -> (Lent, Arc<Owner>, Arc<dyn overlap::CacheIndexes>) {
     let host = host_of(document.clone(), 4, 4);
     let spec = host.engine.spec();
@@ -699,7 +680,6 @@ fn owned(document: PolicySpec) -> (Lent, Arc<Owner>, Arc<dyn overlap::CacheIndex
     (lent, owner, caches)
 }
 
-/// In this `cache_aware` pair spec only the sides read sent prefixes. Their maps are lazy.
 #[test]
 fn the_crates_own_owner_lends_each_side_of_a_pair_its_tree() {
     let (mut lent, owner, caches) = owned(aware());
@@ -724,7 +704,6 @@ fn the_crates_own_owner_lends_each_side_of_a_pair_its_tree() {
     assert_eq!(owner.side_maps(), 2, "the two maps stand");
 }
 
-/// The single-request profile alone needs the owner in this two-family routing plan.
 #[test]
 fn a_pair_whose_sides_read_no_sent_prefix_is_made_no_sides_map() {
     let pair = PolicySpec::pair_presets("round_robin", "round_robin");
@@ -742,4 +721,299 @@ fn a_pair_whose_sides_read_no_sent_prefix_is_made_no_sides_map() {
         assert!(pages.is_empty(), "no entry is asked for: {pages:?}");
     }
     assert_eq!(owner.side_maps(), 0, "no side asked for a tree");
+}
+
+#[test]
+fn a_prefill_token_key_overrides_the_prefill_tree_alone() {
+    let lent = Lent::of([Some(16); 2]);
+    let raw = tokens(1_000, 4);
+    let red = tokens(2_000, 4);
+    let blue = tokens(3_000, 4);
+
+    let (first, pages) = lent.asked(&raw, 1, |m| m.prefill_tokens = Some(red.clone()), alone);
+    assert_eq!(pages, [16], "decode still asks token_key once");
+    let [(prefill_red, _), (decode_url, _)] = lent.workers(first);
+    assert_eq!(lent.holders(&red), [vec![prefill_red.clone()], vec![]]);
+    assert_eq!(lent.holders(&raw), [vec![], vec![decode_url.clone()]]);
+
+    for _ in 0..3 {
+        lent.host.prefills[first.0].increment_load();
+    }
+    for seed in 2..18 {
+        let (again, _) = lent.asked(&raw, seed, |m| m.prefill_tokens = Some(red.clone()), alone);
+        assert_eq!(again, first, "same prefill key hits the warmed pair");
+    }
+
+    let ((blue_p, blue_d), _) =
+        lent.asked(&raw, 1, |m| m.prefill_tokens = Some(blue.clone()), alone);
+    assert_ne!(
+        blue_p, first.0,
+        "distinct prefill key must miss loaded holder of red"
+    );
+    assert_eq!(blue_d, first.1, "decode stays pinned to raw token key");
+    let [(prefill_blue, _), _] = lent.workers((blue_p, blue_d));
+    assert_eq!(lent.holders(&blue), [vec![prefill_blue], vec![]]);
+    assert_eq!(lent.holders(&red), [vec![prefill_red], vec![]]);
+    assert_eq!(lent.holders(&raw), [vec![], vec![decode_url]]);
+}
+
+fn assert_prefill_predictor_distinguishes_images(lent: &Lent) {
+    let raw = tokens(1_000, 4);
+    let red = tokens(2_000, 4);
+    let blue = tokens(3_000, 4);
+
+    let (first, pages) = lent.asked(&raw, 1, |m| m.prefill_tokens = Some(red.clone()), alone);
+    assert!(pages.is_empty(), "column path asks no shared tree entry");
+    assert_eq!(lent.holders(&red), NOBODY);
+    assert_eq!(lent.holders(&raw), NOBODY);
+    let [(_, prefill_red_id), (_, decode_id)] = lent.workers(first);
+    let mut expected = vec![prefill_red_id, decode_id];
+    expected.sort_unstable();
+    assert_eq!(lent.recorded(), expected);
+
+    for _ in 0..3 {
+        lent.host.prefills[first.0].increment_load();
+        lent.host.decodes[first.1].increment_load();
+    }
+    for seed in 2..18 {
+        let (again, _) = lent.asked(&raw, seed, |m| m.prefill_tokens = Some(red.clone()), alone);
+        assert_eq!(again, first, "same prefill key hits warmed predictor pair");
+    }
+
+    let ((blue_p, blue_d), _) =
+        lent.asked(&raw, 1, |m| m.prefill_tokens = Some(blue.clone()), alone);
+    assert_ne!(
+        blue_p, first.0,
+        "distinct prefill key must miss loaded predictor holder of red"
+    );
+    assert_eq!(
+        blue_d, first.1,
+        "decode predictor stays pinned to raw hashes"
+    );
+
+    for _ in 0..3 {
+        lent.host.prefills[blue_p].increment_load();
+    }
+    for seed in 2..18 {
+        let ((again_p, again_d), _) =
+            lent.asked(&raw, seed, |m| m.prefill_tokens = Some(blue.clone()), alone);
+        assert_eq!(
+            again_p, blue_p,
+            "blue repeat must hit predictor written for blue"
+        );
+        assert_eq!(again_d, first.1, "decode stays pinned to raw hashes");
+    }
+}
+
+#[test]
+fn a_prefill_token_key_distinguishes_images_in_the_prefill_predictor_under_an_indexed_block() {
+    let index = Arc::new(ChainIndex::new());
+    let lent = Lent::under(aware(), [Some(16); 2], Some(Arc::clone(&index)));
+    let (_, pages) = lent.decide(&tokens(90_000, 4), 1);
+    assert_eq!(pages, [16], "initial decision latches lent trees");
+    store_another_workers_block(&index);
+    assert_prefill_predictor_distinguishes_images(&lent);
+}
+
+#[test]
+fn a_prefill_token_key_distinguishes_images_in_decide_by_columns() {
+    let lent = Lent::under(aware(), [None, None], None);
+    assert_prefill_predictor_distinguishes_images(&lent);
+}
+
+#[test]
+fn a_page_encoded_prefill_token_key_skips_the_predictor_without_falling_back_to_raw_hashes() {
+    let raw = tokens(1_000, 4);
+    let paged_red: Vec<u32> = (9_000..9_010).collect();
+    let paged_blue: Vec<u32> = (9_100..9_110).collect();
+
+    for indexed in [false, true] {
+        let index = indexed.then(|| Arc::new(ChainIndex::new()));
+        let pages = if indexed { [Some(2); 2] } else { [None, None] };
+        let lent = Lent::under(aware(), pages, index.clone());
+        if let Some(index) = &index {
+            let _ = lent.asked(
+                &tokens(90_000, 4),
+                1,
+                |m| (m.marker, m.unit) = (2, 16),
+                alone,
+            );
+            store_another_workers_block(index);
+        }
+
+        let (first, _) = lent.asked(
+            &raw,
+            1,
+            |m| {
+                m.prefill_tokens = Some(paged_red.clone());
+                (m.marker, m.unit) = (2, 16);
+            },
+            alone,
+        );
+        let [(_, _), (_, decode_id)] = lent.workers(first);
+        assert_eq!(
+            lent.recorded(),
+            [decode_id],
+            "page-encoded prefill override must not write unmarked raw hashes into prefill predictor (indexed={indexed})"
+        );
+
+        let (unmarked, _) = lent.decide(&raw, 1);
+        for _ in 0..3 {
+            lent.host.prefills[unmarked.0].increment_load();
+            lent.host.decodes[unmarked.1].increment_load();
+        }
+        for seed in 1..17 {
+            let ((blue_p, blue_d), _) = lent.asked(
+                &raw,
+                seed,
+                |m| {
+                    m.prefill_tokens = Some(paged_blue.clone());
+                    (m.marker, m.unit) = (2, 16);
+                },
+                alone,
+            );
+            assert_ne!(
+                blue_p, unmarked.0,
+                "page-encoded prefill override must not fall back to unmarked predictor hashes (indexed={indexed}, seed={seed})"
+            );
+            assert_eq!(
+                blue_d, unmarked.1,
+                "decode predictor stays pinned to unmarked raw hashes (indexed={indexed}, seed={seed})"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_salted_direct_request_shares_unchanged_prefix_blocks_with_prefill_token_key() {
+    let lent = Lent::under(aware(), [None, None], None);
+    let spec = lent.host.engine.spec();
+    let mut seeds = HashSeeds::PLAIN;
+    seeds.event = 0x9e37_79b9_7f4a_7c15;
+    seeds.partition = 0x517c_c1b7_2722_0a95;
+
+    let unmarked = tokens(1_000, 4);
+    let mut marked = tokens(1_000, 2);
+    marked.extend(tokens(2_000, 2));
+    let other = tokens(3_000, 4);
+    let hashes = PromptHashes::under_document(&spec, Some(16), Some(&unmarked), None, seeds);
+
+    let decide = |host: &Host, maker: &Entered<'_>| {
+        let decision = host
+            .engine
+            .decide_at(maker, Instant::now)
+            .expect("a decision")
+            .whole()
+            .expect("pair")
+            .0
+            .decision;
+        let overlap = decision.pick().expect("a pick").overlap();
+        (host.picked(&decision), overlap)
+    };
+
+    let ((first, _), _) = lent.asked_of(&hashes, &unmarked, 1, |_| {}, decide);
+    for _ in 0..3 {
+        lent.host.prefills[first.0].increment_load();
+        lent.host.decodes[first.1].increment_load();
+    }
+
+    for seed in 2..18 {
+        let ((picked, overlap), _) = lent.asked_of(
+            &hashes,
+            &unmarked,
+            seed,
+            |m| {
+                m.prefill_tokens = Some(marked.clone());
+                m.event_seed = seeds.event;
+                m.sends = false;
+            },
+            decide,
+        );
+        assert_eq!(
+            (picked, overlap.blocks),
+            (first, 2),
+            "marked request must match unchanged salted prefix blocks via decide_at (seed={seed})"
+        );
+    }
+
+    let (unleased, _) = lent.asked_of(
+        &hashes,
+        &unmarked,
+        2,
+        |m| {
+            m.prefill_tokens = Some(marked.clone());
+            m.event_seed = seeds.event;
+            m.sends = false;
+        },
+        alone,
+    );
+    assert_eq!(
+        unleased, first,
+        "marked request must match unchanged salted prefix blocks via decide_without_lease"
+    );
+
+    let ((other_picked, other_overlap), _) = lent.asked_of(
+        &hashes,
+        &unmarked,
+        1,
+        |m| {
+            m.prefill_tokens = Some(other.clone());
+            m.event_seed = seeds.event;
+        },
+        decide,
+    );
+    assert_ne!(
+        other_picked.0, first.0,
+        "distinct salted prefill key must miss loaded holder"
+    );
+    assert_eq!(other_overlap.blocks, 0);
+}
+
+#[test]
+fn a_prefill_token_key_preserves_unmarked_event_index_overlap_on_prefill() {
+    let raw = tokens(1_000, 4);
+    let blue = tokens(3_000, 4);
+    let index = Arc::new(ChainIndex::new());
+    let lent = Lent::under(aware(), [Some(16); 2], Some(Arc::clone(&index)));
+    let indexed_prefill = 2;
+    let url = lent.host.prefills[indexed_prefill].url();
+    let number = index.intern_worker(url).expect("worker number");
+    let content_hashes =
+        kv_index::salt::request_content_hashes_with_seed(&raw, 16, kv_index::XXH3_SEED);
+    let blocks: Vec<StoredBlock> = request_prefix_hashes(&content_hashes)
+        .into_iter()
+        .zip(content_hashes)
+        .map(|(seq_hash, content_hash)| StoredBlock {
+            seq_hash,
+            content_hash,
+        })
+        .collect();
+    index
+        .apply_stored(number, &blocks, None, &mut ChainBlockMap::new())
+        .expect("store raw blocks");
+
+    for _ in 0..3 {
+        lent.host.prefills[indexed_prefill].increment_load();
+    }
+    for seed in 1..17 {
+        let ((picked_p, _), _) =
+            lent.asked(&raw, seed, |m| m.prefill_tokens = Some(blue.clone()), alone);
+        assert_eq!(
+            picked_p, indexed_prefill,
+            "event index lookup must keep unmarked hashes despite prefill_token_key"
+        );
+        let ((paged_p, _), _) = lent.asked(
+            &raw,
+            seed,
+            |m| {
+                m.prefill_tokens = Some((9_000..9_010).collect());
+                (m.marker, m.unit) = (2, 16);
+            },
+            alone,
+        );
+        assert_eq!(
+            paged_p, indexed_prefill,
+            "event index lookup must keep unmarked hashes despite page-encoded prefill_token_key"
+        );
+    }
 }

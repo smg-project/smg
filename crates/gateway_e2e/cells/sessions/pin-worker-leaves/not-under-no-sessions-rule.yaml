@@ -1,0 +1,10 @@
+# As spec.yaml, with no sessions rule: the profile alone places each request.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-session-id]
+profiles:
+  rr:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: rr

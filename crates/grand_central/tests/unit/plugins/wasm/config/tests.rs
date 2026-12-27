@@ -4,7 +4,6 @@ use super::{Abi, PluginSpec};
 fn the_abi_range_is_one_major_from_the_floor_to_the_supported_minor() {
     assert!(Abi::V1_3.accepted());
     assert!(!Abi { major: 2, minor: 2 }.accepted());
-    // Under the floor: the minors a shape was changed in place after.
     assert!(!Abi { major: 1, minor: 0 }.accepted());
     assert!(!Abi::V1_1.accepted());
     assert!(!Abi::V1_2.accepted());

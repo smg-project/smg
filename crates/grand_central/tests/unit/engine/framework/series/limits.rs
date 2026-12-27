@@ -1,6 +1,5 @@
-//! Check scrape names and labels against the rate limit design. `rate_limit` is the zero-based
-//! index within the admission. Only `refused` and `would-refuse` carry `amount`, in refusal
-//! order. Include zeroes for stated amounts and omit amounts neither stated nor counted.
+//! `rate_limit` is the zero-based index within the admission. Only `refused` and `would-refuse`
+//! carry `amount`, in refusal order.
 
 use super::Text;
 use crate::engine::framework::limits::Counts;
@@ -80,7 +79,6 @@ smg_policy_admission_rate_limit_counters{admission="batch",rate_limit="1"} 65536
     assert_eq!(told, expected);
 }
 
-/// Only limits by kind report token totals from charged requests at their ends.
 #[test]
 fn a_limit_by_kind_has_a_row_for_each_amount_and_a_row_of_tokens_for_each_kind() {
     let by_kind = Counts {

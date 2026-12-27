@@ -30,8 +30,6 @@ use crate::routers::{
     },
 };
 
-/// A stream that is already at EOF, as sequential PD hands to the
-/// streaming layer after draining prefill in the execution stage.
 struct ExhaustedStream;
 
 impl FanoutChild for ExhaustedStream {
@@ -46,7 +44,6 @@ impl FanoutChild for ExhaustedStream {
     }
 }
 
-/// A stream the engine ends with `status` before any response.
 struct FailingStream(Option<tonic::Status>);
 
 impl FanoutChild for FailingStream {
@@ -61,8 +58,6 @@ impl FanoutChild for FailingStream {
     }
 }
 
-/// A stream that yields one chunk (nothing a collected answer keeps),
-/// then the engine's report.
 struct ChunkThenFailing(Option<tonic::Status>, bool);
 
 impl FanoutChild for ChunkThenFailing {
@@ -88,7 +83,6 @@ impl FanoutChild for ChunkThenFailing {
     }
 }
 
-/// A stream that yields one `Complete`, then the engine's report.
 struct CompleteThenFailing(Option<tonic::Status>, bool);
 
 impl FanoutChild for CompleteThenFailing {
@@ -174,7 +168,6 @@ async fn a_worker_credential_refusal_in_trailers_is_safe_in_collected_and_stream
     }
 }
 
-/// A prefill side on the loopback host whose partners are handed `port`.
 fn prefill_on(port: u16) -> Arc<dyn Worker> {
     Arc::new(
         BasicWorkerBuilder::new("grpc://127.0.0.1:30000")
@@ -221,11 +214,6 @@ async fn a_prefill_side_retired_at_its_rendezvous_is_counted_while_draining() {
     );
 }
 
-/// The decode side of a non-streamed request (every unary chat,
-/// completion and generate request collects it here) that the
-/// engine retired at its handshake is counted, as the streaming path's
-/// decode side is; a single worker's stream ending the same way is not a
-/// rendezvous failure.
 #[tokio::test]
 async fn a_decode_side_retired_at_its_handshake_is_counted_while_collecting() {
     let status = tonic::Status::internal(
@@ -264,10 +252,6 @@ async fn a_decode_side_retired_at_its_handshake_is_counted_while_collecting() {
     );
 }
 
-/// The engine's reasonless report after a `Complete` already came from
-/// the decode stream (a later choice of an `n > 1` request) is the
-/// engine's report alone: the sides met, so the port is not probed and
-/// nothing is counted under the request phase, dead port or not.
 #[tokio::test]
 async fn a_decode_leg_failed_after_a_response_came_keeps_the_engines_report() {
     let refused = RefusedAddress::reserve();
@@ -302,9 +286,6 @@ async fn a_decode_leg_failed_after_a_response_came_keeps_the_engines_report() {
     );
 }
 
-/// A chunk the decode stream handed before the engine's reasonless report
-/// means the sides met as much as a `Complete` does, though a collected
-/// answer keeps nothing of it: the port is not probed, dead or not.
 #[tokio::test]
 async fn a_decode_side_failed_after_a_chunk_came_keeps_the_engines_report() {
     let refused = RefusedAddress::reserve();
@@ -339,12 +320,6 @@ async fn a_decode_side_failed_after_a_chunk_came_keeps_the_engines_report() {
     );
 }
 
-/// A decode side the engine failed without a reason, behind a prefill side
-/// whose bootstrap port nothing listens on: the non-streamed answer
-/// names the rendezvous in its code and its message (the status's own
-/// HTTP class kept), and the rendezvous family counts it under the
-/// request phase on the prefill side. Behind a port that accepts, the
-/// answer is the decode side's stream failure, as on the HTTP router.
 #[tokio::test]
 async fn a_decode_leg_the_engine_failed_without_a_reason_names_the_dead_rendezvous_port() {
     let report = || tonic::Status::internal(ENGINE_ERROR_MESSAGE);
@@ -421,10 +396,6 @@ async fn a_decode_leg_the_engine_failed_without_a_reason_names_the_dead_rendezvo
     );
 }
 
-/// The dead-rendezvous error line names the prefill side by the address
-/// a log may carry: a side registered with userinfo and a query is
-/// written with the userinfo masked and the query cut, never as
-/// registered.
 #[tokio::test]
 async fn the_dead_rendezvous_line_masks_the_prefill_sides_userinfo_and_query() {
     use crate::observability::logging::test_support::every_line;
@@ -465,9 +436,6 @@ async fn the_dead_rendezvous_line_masks_the_prefill_sides_userinfo_and_query() {
     );
 }
 
-/// A stream a worker's message above the receive bound ended, a single
-/// worker's or a side's: a 502 under the code each failure has, and
-/// never replayed, since another worker's answer would be as large.
 #[test]
 fn a_stream_the_receive_bound_ended_is_an_upstream_fault_and_final() {
     let code = |response: &Response| {
@@ -492,9 +460,6 @@ fn a_stream_the_receive_bound_ended_is_an_upstream_fault_and_final() {
     }
 }
 
-/// A side's stream the request timeout cut is answered as on every other
-/// path: under the timeout's code, and never replayed. A worker's own
-/// deadline is still the side's failure: its code, and a replay.
 #[test]
 fn a_side_stream_the_request_timeout_cut_is_the_timeouts_answer_and_final() {
     let code = |response: &Response| {
@@ -516,8 +481,6 @@ fn a_side_stream_the_request_timeout_cut_is_the_timeouts_answer_and_final() {
     }
 }
 
-/// A side's stream failure read into a non-streamed answer is counted
-/// under the side's own labels, and only when it is the worker's failure.
 #[test]
 fn a_collected_side_failure_counts_against_the_sides_worker_when_it_is_the_workers_failure() {
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
@@ -538,7 +501,6 @@ fn a_collected_side_failure_counts_against_the_sides_worker_when_it_is_the_worke
             decode.as_ref(),
             &tonic::Status::unavailable("gone"),
         );
-        // Capacity pushback and the request's own fault are not the worker's.
         UpstreamClass::account_collected_failure(
             decode.as_ref(),
             &tonic::Status::resource_exhausted("full"),
@@ -567,9 +529,6 @@ fn a_collected_side_failure_counts_against_the_sides_worker_when_it_is_the_worke
     }
 }
 
-/// Two attempts of one request each lose the prefill side's stream while
-/// it is drained: the failures are that request's one word on the prefill
-/// worker, so a breaker set to two stays closed.
 #[tokio::test]
 async fn the_prefill_streams_one_request_loses_charge_one_breaker_failure() {
     let prefill: Arc<dyn Worker> = Arc::new(
@@ -584,7 +543,6 @@ async fn the_prefill_streams_one_request_loses_charge_one_breaker_failure() {
     );
     let ledger = AttemptLedger::default();
     for _attempt in 0..2 {
-        // The stream opens and ends UNAVAILABLE before any response.
         let (stream, _server) = scripted_stream(Vec::new(), "14").await;
         let Err(failure) = collect_prefill_decode(
             stream.tracked_prefill_side_booked(Arc::clone(&prefill), None),
@@ -596,15 +554,12 @@ async fn the_prefill_streams_one_request_loses_charge_one_breaker_failure() {
         else {
             panic!("the prefill stream failed");
         };
-        // The dispatch loop charges an attempt's failure before its retry.
         ledger.charge_pending(&failure);
     }
     assert!(
         prefill.circuit_breaker_can_execute(),
         "one request charges the prefill worker once, however many attempts lost its stream"
     );
-    // ...and it did charge it: the next request's failure is the second
-    // one the breaker counts, and opens it.
     AttemptLedger::default().record_outcome(prefill.as_ref(), 503);
     assert!(
         !prefill.circuit_breaker_can_execute(),
@@ -612,10 +567,6 @@ async fn the_prefill_streams_one_request_loses_charge_one_breaker_failure() {
     );
 }
 
-/// The engine's own report (a `Complete` finished with reason `error`)
-/// that ends the prefill side's stream charges no breaker, as on the
-/// decode side: a breaker set to one stays closed, whichever dispatch
-/// shape drains the side, unless the answer streams.
 #[tokio::test]
 async fn the_engines_own_report_on_the_prefill_stream_charges_no_breaker() {
     let prefill: Arc<dyn Worker> = Arc::new(
@@ -645,8 +596,6 @@ async fn the_engines_own_report_on_the_prefill_stream_charges_no_breaker() {
         "the engine's own report on the prefill stream charges no breaker"
     );
 
-    // The sequential shape drains the side in its execution stage; there
-    // a streamed answer charges the report.
     let workers = WorkerSelection::Disaggregated {
         encode_assignments: None,
         prefill: Arc::clone(&prefill),
@@ -675,19 +624,10 @@ async fn the_engines_own_report_on_the_prefill_stream_charges_no_breaker() {
     }
 }
 
-/// A prefill stream that fails under its reader tells Grand Central
-/// what the circuit breaker samples of it there, through the load its
-/// reader holds. A collected answer does not charge the engine's own
-/// report and tells nothing of it. A streamed answer charges it and
-/// tells it. Both tell a failure that is not the engine's own report. A
-/// stream read to its end tells nothing here: the prefill's good answer
-/// was its dispatch's to tell.
 #[tokio::test]
 async fn a_prefill_stream_that_fails_under_its_reader_is_told_as_that_reader_samples_it() {
     const UNTOLD: &str = "completed Cancelled";
     const LOST: &str = "completed ServerError 503";
-    /// What the stage hears of the end of a prefill load whose stream
-    /// `reader` drains to `failure`, or to its end.
     async fn heard_under(reader: impl PrefillReader, failure: Option<tonic::Status>) -> String {
         let (heard, guard, end) = heard_request();
         drop(end);
@@ -712,10 +652,6 @@ async fn a_prefill_stream_that_fails_under_its_reader_is_told_as_that_reader_sam
     assert_eq!(heard_under(StreamedAnswer, None).await, UNTOLD);
 }
 
-/// A collected answer's failed prefill stream is one charge of its
-/// request on the worker's breaker, however many attempts lost the
-/// stream. Grand Central hears each attempt's failure: each attempt
-/// is a placement of its own.
 #[tokio::test]
 async fn each_attempt_that_loses_its_prefill_stream_is_told_its_own_failure() {
     let prefill: Arc<dyn Worker> = Arc::new(
@@ -733,7 +669,6 @@ async fn each_attempt_that_loses_its_prefill_stream_is_told_its_own_failure() {
         let (heard, guard, end) = heard_request();
         drop(end);
         let load = PrefillLoadGuard::Unbounded { _guard: guard };
-        // The stream opens and ends UNAVAILABLE before any response.
         let (stream, _server) = scripted_stream(Vec::new(), "14").await;
         let Err(failure) = collect_prefill_decode(
             stream.tracked_prefill_side_booked(Arc::clone(&prefill), None),
@@ -758,9 +693,6 @@ async fn each_attempt_that_loses_its_prefill_stream_is_told_its_own_failure() {
     );
 }
 
-/// A prefill message above the receive bound ends the sequential drain
-/// as it ends the collector's: a 502 that is never replayed, since
-/// another prefill worker's answer would be as large.
 #[tokio::test]
 async fn a_prefill_message_above_the_receive_bound_ends_the_sequential_drain_for_good() {
     let prefill: Arc<dyn Worker> = Arc::new(
@@ -796,7 +728,6 @@ async fn a_prefill_message_above_the_receive_bound_ends_the_sequential_drain_for
     assert!(!is_retryable_response(&failure));
 }
 
-/// A collected stream's constraint refusal is a 400 in the worker's words, on any side.
 #[tokio::test]
 async fn a_collected_constraint_refusal_is_the_requests_400_in_the_workers_words() {
     let why = "Invalid structured outputs: Invalid range: minimum greater than maximum";
@@ -818,7 +749,6 @@ async fn a_collected_constraint_refusal_is_the_requests_400_in_the_workers_words
     }
 }
 
-/// A constraint refusal on the sequential prefill drain is the request's 400, charging no breaker.
 #[tokio::test]
 async fn a_constraint_refusal_on_the_sequential_prefill_drain_is_the_requests_400() {
     let why = "Invalid structured outputs: Invalid range: minimum greater than maximum";
@@ -841,9 +771,9 @@ async fn a_constraint_refusal_on_the_sequential_prefill_drain_is_the_requests_40
     let request = ProtoGenerateRequest::Vllm(Box::default());
     for streaming in [false, true] {
         let refusal = smg_grpc_client::constraint_refused_status(why);
-        // The drain samples the breaker only for a status that has a sample:
-        // a refusal has none. (A 400 is no breaker failure under the default
-        // retryable codes, so the breaker's state alone would not show it.)
+        // The drain samples the breaker only for a status that has a sample, and a refusal has
+        // none. A 400 is no breaker failure under the default retryable codes, so the breaker's
+        // state alone would not show it.
         assert_eq!(refusal.breaker_status(), None, "{streaming}");
         let (stream, _server) = status_stream(&refusal).await;
         let ledger = AttemptLedger::default();
@@ -876,8 +806,6 @@ async fn a_constraint_refusal_on_the_sequential_prefill_drain_is_the_requests_40
 
 #[tokio::test]
 async fn drain_prefill_accepts_exhausted_stream_with_released_guard() {
-    // Sequential PD releases the prefill guard in the execution stage, so
-    // the streaming layer receives an exhausted stream with `vec![None]`.
     let mut stream = ExhaustedStream;
     let completions = AtomicUsize::new(0);
     let result = drain_prefill(&mut stream, vec![None], true, StreamedAnswer, |_complete| {
@@ -888,9 +816,6 @@ async fn drain_prefill_accepts_exhausted_stream_with_released_guard() {
     assert_eq!(completions.load(Ordering::SeqCst), 0);
 }
 
-/// A prefill answer's prompt logprobs, scored once for the whole
-/// request, land on every collected decode answer; a prefill that
-/// scored nothing leaves the decode answers as the engine sent them.
 #[test]
 fn prefill_prompt_logprobs_land_on_every_decode_answer() {
     let prompt_logprobs = sglang::InputLogProbs {
@@ -947,10 +872,6 @@ fn prefill_prompt_logprobs_land_on_every_decode_answer() {
     }
 }
 
-/// The last decode answer takes the prefill answer's prompt logprobs as
-/// they are: its list keeps the heap address the prefill answer's had,
-/// which a copy made while the original lives cannot. So the only answer
-/// of a request costs no copy, and of several each other one takes a copy.
 #[test]
 fn the_last_decode_answer_takes_the_prefill_prompt_logprobs_without_a_copy() {
     let scored = |tokens: u32| {
@@ -1000,10 +921,6 @@ fn the_last_decode_answer_takes_the_prefill_prompt_logprobs_without_a_copy() {
     }
 }
 
-/// Whatever the two sides hold, the merge leaves the decode answers the
-/// copying merge left: the first prefill answer alone gives, an answer of
-/// another engine's variant neither gives nor takes, and a prefill that
-/// scored nothing leaves what the engine sent.
 #[test]
 fn the_merge_reads_every_shape_as_the_copying_merge() {
     fn copying_merge(prefill: &[ProtoGenerateComplete], decodes: &mut [ProtoGenerateComplete]) {

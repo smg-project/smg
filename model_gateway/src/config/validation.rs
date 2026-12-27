@@ -11,6 +11,7 @@ use smg_worker::identity::url_door::listed_worker_url_refusal;
 use smg_worker::{
     identity::{basic::ConnectionMode, endpoint::Endpoint, url_door::worker_url_refusal},
     load::monitor::LEAST_POLL_INTERVAL,
+    settings::DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
 };
 use tokio::sync::Semaphore;
 
@@ -32,8 +33,7 @@ const DENIED_HEADERS: [&str; 7] = [
     "x-goog-api-key",
 ];
 
-/// Pass `(field, flag, port)` in configuration order. Report the first collision under the
-/// later field with both flags, before a partial startup can expose the first listener.
+/// Report the first collision before a partial startup can expose the first listener.
 fn validate_distinct_listener_ports(listeners: &[(&str, &str, u16)]) -> ConfigResult<()> {
     for (i, (field, flag, port)) in listeners.iter().enumerate() {
         if let Some((_, other_flag, _)) = listeners[..i].iter().find(|(_, _, p)| p == port) {
@@ -69,7 +69,6 @@ pub fn validate_mesh_listener_port(
     validate_distinct_listener_ports(&listeners)
 }
 
-/// Hub IDs have the form `owner/name`. An existing local path takes precedence.
 fn names_a_local_path(source: &str) -> bool {
     source.starts_with('/')
         || source.starts_with("./")
@@ -79,9 +78,8 @@ fn names_a_local_path(source: &str) -> bool {
         || Path::new(source).exists()
 }
 
-/// The connection mode reflects startup URLs alone. IGW may accept a `grpc://` URL
-/// via `POST /workers`, and discovery may add bare `host:port` addresses whose mode
-/// is probed at registration.
+/// The connection mode reflects startup URLs alone; IGW may accept a `grpc://` URL via `POST
+/// /workers`, and discovery addresses have their mode probed at registration.
 fn a_grpc_worker_may_register(config: &RouterConfig) -> bool {
     if config.connection_mode == ConnectionMode::Grpc
         || config.enable_igw
@@ -104,7 +102,6 @@ fn a_grpc_worker_may_register(config: &RouterConfig) -> bool {
         } => {
             prefill_urls.iter().any(|(url, _)| grpc(url)) || decode_urls.iter().any(|url| grpc(url))
         }
-        // External providers: no worker of ours registers.
         RoutingMode::OpenAI { .. } | RoutingMode::Anthropic { .. } | RoutingMode::Gemini { .. } => {
             false
         }
@@ -232,10 +229,8 @@ pub fn validate_worker_url(url: &str) -> ConfigResult<()> {
     }
 }
 
-/// Return a masked warning only for a parseable `grpc://` URL with userinfo. HTTP sends
-/// userinfo as basic auth, but gRPC uses only the host and port. Otherwise valid URLs stay
-/// accepted. Log once after startup installs the subscriber (validation runs earlier) or
-/// when the add-worker route registers the worker.
+/// gRPC uses only the host and port, not userinfo. Log once after startup installs the subscriber
+/// (validation runs earlier) or when the add-worker route registers the worker.
 pub fn unused_credentials_warning(url: &str) -> Option<String> {
     let endpoint = Endpoint::parse(url).ok()?;
     (url.starts_with("grpc://") && endpoint.has_credentials()).then(|| {
@@ -280,8 +275,7 @@ pub fn unused_credentials_warnings(mode: &RoutingMode) -> Vec<String> {
         .collect()
 }
 
-/// The validator checks encode policies in EPD mode. The Python binding uses the
-/// same list even for an encode policy supplied outside EPD.
+/// Accepts an encode policy only when it is random, round-robin or consistent hashing.
 pub fn validate_encode_policy(policy: &PolicyConfig) -> ConfigResult<()> {
     match policy {
         PolicyConfig::Random | PolicyConfig::RoundRobin | PolicyConfig::ConsistentHashing => Ok(()),
@@ -293,8 +287,7 @@ pub fn validate_encode_policy(policy: &PolicyConfig) -> ConfigResult<()> {
     }
 }
 
-/// HTTP, metrics, probe, admin and mesh listeners share this rule. Bind to an IP literal,
-/// with optional brackets around IPv6. Hostnames are invalid.
+/// Parses a listener's bind host as an IP address, bare or in square brackets.
 pub fn parse_bind_host(host: &str) -> Result<IpAddr, String> {
     let bare = host
         .strip_prefix('[')
@@ -308,14 +301,11 @@ pub fn parse_bind_host(host: &str) -> Result<IpAddr, String> {
     })
 }
 
-/// Accepts the same host spellings as [`parse_bind_host`].
+/// The socket address of `host`, parsed by [`parse_bind_host`], and `port`.
 pub fn bind_socket_addr(host: &str, port: u16) -> Result<SocketAddr, String> {
     parse_bind_host(host).map(|ip| SocketAddr::new(ip, port))
 }
 
-/// Workers connect directly to the RDMA metadata address (`--rdma-listen-ip` or
-/// `SMG_RDMA_LISTEN_IP`). Apart from surrounding whitespace, it must be a bare
-/// IPv4 or IPv6 literal without brackets or a port.
 pub(crate) fn parse_listen_ip(value: &str) -> Result<IpAddr, String> {
     value.trim().parse::<IpAddr>().map_err(|_| {
         format!("invalid listen IP '{value}': expected an IP address such as 10.0.0.7 or fd00::1")
@@ -326,12 +316,10 @@ pub(crate) fn parse_listen_ip(value: &str) -> Result<IpAddr, String> {
 /// It allows for large hosts and stays the same under cgroup CPU quotas.
 pub const RUNTIME_WORKER_THREADS_CEILING: usize = 4096;
 
-/// Warn above this many threads per available CPU. Blocking handlers can justify
-/// oversubscription, so a host's CPU quota must not veto an explicit count.
+/// The most `runtime_worker_threads` per available CPU that draw no warning.
 pub const RUNTIME_WORKER_THREADS_PER_CPU: usize = 4;
 
-/// Warn when an explicit count exceeds [`RUNTIME_WORKER_THREADS_PER_CPU`] times
-/// the available CPUs. Count at least one CPU, as [`available_cpus`] does on failure.
+/// A warning when `threads` exceeds [`RUNTIME_WORKER_THREADS_PER_CPU`] times `cpus`, else `None`.
 pub fn runtime_worker_threads_oversubscription(threads: usize, cpus: usize) -> Option<String> {
     let advised = cpus.max(1).saturating_mul(RUNTIME_WORKER_THREADS_PER_CPU);
     (threads > advised).then(|| {
@@ -362,14 +350,42 @@ pub fn dp_minimum_tokens_scheduler_scope_warning(
     })
 }
 
-/// Match the runtime's default parallelism, including CPU affinity and cgroup quotas.
-/// Fall back to one CPU if the count is unavailable.
+/// The CPUs this process may use, counting CPU affinity and cgroup quotas; 1 when unknown.
 pub fn available_cpus() -> usize {
     std::thread::available_parallelism().map_or(1, usize::from)
 }
 
-/// Check `RouterConfig` uniformly across CLI, file, binding and library inputs.
-/// Leave checks for CLI values outside `RouterConfig` to the CLI.
+fn has_zmq_worker_url(mode: &RoutingMode) -> bool {
+    mode.urls()
+        .any(|url| ConnectionMode::from_url(url) == Some(ConnectionMode::Zmq))
+}
+
+fn zmq_config_setting(
+    config: &RouterConfig,
+    supplied_worker_urls: &[String],
+    explicit_zmq_startup_timeout: bool,
+) -> Option<&'static str> {
+    if has_zmq_worker_url(&config.mode)
+        || supplied_worker_urls
+            .iter()
+            .any(|url| ConnectionMode::from_url(url) == Some(ConnectionMode::Zmq))
+    {
+        Some("ipc:// or tcp:// worker URL")
+    } else if config.connection_mode == ConnectionMode::Zmq {
+        Some("connection_mode = zmq")
+    } else if config.zmq_engine_count.is_some() {
+        Some("--zmq-engine-count")
+    } else if config.decode_zmq_engine_count.is_some() {
+        Some("--decode-zmq-engine-count")
+    } else if explicit_zmq_startup_timeout
+        || config.zmq_startup_timeout_secs != DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS
+    {
+        Some("--zmq-startup-timeout-secs")
+    } else {
+        None
+    }
+}
+
 pub(crate) struct ConfigValidator;
 impl ConfigValidator {
     fn validate_routing_shapes(config: &RouterConfig) -> ConfigResult<()> {
@@ -405,7 +421,6 @@ impl ConfigValidator {
         Self::validate_cache_boundaries(&config.cache_boundaries)
     }
 
-    /// Match the CLI bounds. Both overload checks use `>=`, so zero would exclude every worker.
     fn validate_overload_thresholds(config: &RouterConfig) -> ConfigResult<()> {
         if config.worker_overload_waiting_requests == Some(0) {
             return Err(ConfigError::invalid_value(
@@ -426,22 +441,47 @@ impl ConfigValidator {
         Ok(())
     }
 
-    /// Run these checks first in [`Self::validate`] and alone for `--print-policy-spec` on
-    /// a routing-only configuration. They read no files. Startup checks the Consul address
-    /// and environment when it resolves discovery settings.
+    #[cfg(test)]
     pub(crate) fn validate_routing(config: &RouterConfig) -> ConfigResult<()> {
+        Self::validate_routing_with_inputs(config, &[], false)
+    }
+
+    /// Run these checks first in [`Self::validate_with_inputs`] and alone for
+    /// `--print-policy-spec` on a routing-only configuration. They read no files. Startup checks
+    /// the Consul address and environment when it resolves discovery settings.
+    pub(crate) fn validate_routing_with_inputs(
+        config: &RouterConfig,
+        supplied_worker_urls: &[String],
+        explicit_zmq_startup_timeout: bool,
+    ) -> ConfigResult<()> {
         Self::validate_routing_shapes(config)?;
         Self::validate_overload_thresholds(config)?;
         Self::validate_tenant_resolution(config)?;
         if let Some(discovery) = &config.discovery {
             Self::validate_discovery(discovery, &config.mode)?;
         }
-        Self::validate_compatibility(config)
+        Self::validate_compatibility_with_inputs(
+            config,
+            supplied_worker_urls,
+            explicit_zmq_startup_timeout,
+        )
     }
 
     pub(crate) fn validate(config: &RouterConfig) -> ConfigResult<()> {
+        Self::validate_with_inputs(config, &[], false)
+    }
+
+    pub(crate) fn validate_with_inputs(
+        config: &RouterConfig,
+        supplied_worker_urls: &[String],
+        explicit_zmq_startup_timeout: bool,
+    ) -> ConfigResult<()> {
         // Refuses an unloaded spec path before validate_scheduler_beside_a_waiting_pair reads it.
-        Self::validate_routing(config)?;
+        Self::validate_routing_with_inputs(
+            config,
+            supplied_worker_urls,
+            explicit_zmq_startup_timeout,
+        )?;
         Self::validate_server_settings(config)?;
         Self::validate_server_tls(config)?;
         Self::validate_cors_allowed_origins(config)?;
@@ -461,6 +501,7 @@ impl ConfigValidator {
         })?;
         Self::validate_scheduler_beside_a_waiting_pair(config)?;
         Self::validate_rl(config)?;
+        Self::validate_prefill_admission_beside_a_spec(config)?;
         Self::validate_prefill_admission(config)?;
         Self::validate_priority_scheduler(config)?;
 
@@ -496,9 +537,6 @@ impl ConfigValidator {
                 Self::validate_oracle(oracle)?;
             }
         }
-        // Bindings and direct callers can bypass CLI pool and timeout checks. Zero days of Redis
-        // retention would expire records on write. Leave socket paths and key=value strings to
-        // the drivers here. The CLI keeps its URL check.
         if config.history_backend == HistoryBackend::Redis {
             if let Some(redis) = &config.redis {
                 redis
@@ -553,17 +591,7 @@ impl ConfigValidator {
         Ok(())
     }
 
-    /// The priority scheduler already queues requests by class, so `RouterConfig::stage_table`
-    /// rules out policy holds. Reject the scheduler here if Grand Central plans a pair from
-    /// gateway flags (PD, EPD or IGW) and the pair can wait. This check reads no files.
-    /// A prefill cap can queue a pair. Decode admission can hold a dispatch over gRPC or ZMQ,
-    /// or in IGW, unless disabled or the wait is zero. At zero it refuses dispatch immediately
-    /// when the window is full.
-    /// A loaded spec or controller address bypasses this check. Decode admission still follows
-    /// the flags in either case, so a request may wait twice. A path alone leaves the flags in
-    /// force, but [`Self::validate_policy_document`] rejects an unloaded path during validation.
     /// Run this before `validate_prefill_admission` so the pair conflict takes precedence.
-    /// With Grand Central off, the separate prefill check still rejects a cap with the scheduler.
     pub(crate) fn validate_scheduler_beside_a_waiting_pair(
         config: &RouterConfig,
     ) -> ConfigResult<()> {
@@ -582,9 +610,6 @@ impl ConfigValidator {
             && config.pd_admission_wait_secs > 0
             && (config.enable_igw || config.connection_mode != ConnectionMode::Http);
         let capped = config.prefill_max_inflight_requests_per_worker > 0;
-        // Startup builds the cap's queue in every mode, and IGW pair routers can use it.
-        // Outside pair mode, name a waiting decode first because prefill admission
-        // independently rejects the cap there.
         let waits = if capped && (pair_mode || !decodes_wait) {
             "--prefill-max-inflight-requests-per-worker sets a prefill cap"
         } else if decodes_wait {
@@ -597,6 +622,32 @@ impl ConfigValidator {
             true,
             format!(
                 "--priority-scheduler-enabled is refused together with --grand-central on where this gateway's flags make a pair wait, and here {waits}. A request waits in one hold alone. Switch the scheduler off; or set no prefill cap and state --disable-pd-admission or --pd-admission-wait-secs 0; or write a policy spec (--policy-spec) whose admission holds requests by priority in its `queues`, in the scheduler's place"
+            ),
+        ))
+    }
+
+    pub(crate) fn validate_prefill_admission_beside_a_spec(
+        config: &RouterConfig,
+    ) -> ConfigResult<()> {
+        if config.policy_spec.is_none() {
+            return Ok(());
+        }
+        let cap = config.prefill_max_inflight_requests_per_worker;
+        let (field, value) = if cap > 0 {
+            ("prefill_max_inflight_requests_per_worker", cap.to_string())
+        } else if let Some(size) = config.prefill_queue_size {
+            ("prefill_queue_size", size.to_string())
+        } else if let Some(secs) = config.prefill_queue_timeout_secs {
+            ("prefill_queue_timeout_secs", secs.to_string())
+        } else {
+            return Ok(());
+        };
+        let flag = field.replace('_', "-");
+        Err(ConfigError::invalid_value(
+            field,
+            value,
+            format!(
+                "--{flag} is refused beside a policy spec (--policy-spec). A request waits in one place only, the queue of an admission's scheduler, and the gateway's own prefill admission would be a second place. Remove --prefill-max-inflight-requests-per-worker, --prefill-queue-size and --prefill-queue-timeout-secs; in the spec, write the cap as a load limit of the `prefill` role on `candidate.in_flight`, and the wait as a queue of that admission's `scheduler`. That load limit counts a request from its pick until its prefill ends. A gateway under --grand-central-address refuses it: there write `sent.requests`, which counts a send only until its worker's report states it. Requests that arrive at the same instant can pass either limit together: where none may, keep the three flags and state no --policy-spec"
             ),
         ))
     }
@@ -640,10 +691,6 @@ impl ConfigValidator {
         Ok(())
     }
 
-    /// When enabled, require one of the four classes as the default maximum and readable,
-    /// valid YAML if supplied. Reject unknown YAML keys. As with `tenant_rate_limit_config`,
-    /// report the invalid field at startup to avoid applying a different policy or falling
-    /// back to legacy admission. With the scheduler off, read neither setting.
     fn validate_priority_scheduler(config: &RouterConfig) -> ConfigResult<()> {
         if !config.priority_scheduler_enabled {
             return Ok(());
@@ -774,9 +821,8 @@ impl ConfigValidator {
         Ok(())
     }
 
-    /// A thread turn sends its client lineage under the first configured name. Provider
-    /// paths forward request `Authorization` over the worker key, so using a credential
-    /// header can send lineage as a credential and cause the upstream to reject the turn.
+    /// Provider paths forward request `Authorization` over the worker key, so a credential header
+    /// could send lineage as a credential.
     fn validate_routing_key_headers(config: &RouterConfig) -> ConfigResult<()> {
         for name in &config.routing_key_override.headers {
             HeaderName::try_from(name.as_str()).map_err(|e| ConfigError::ValidationFailed {
@@ -798,7 +844,6 @@ impl ConfigValidator {
         Ok(())
     }
 
-    /// The memory history backend's bounds: at least one record of each kind.
     fn validate_memory_history(config: &RouterConfig) -> ConfigResult<()> {
         if let Some(memory) = &config.memory {
             memory
@@ -808,7 +853,6 @@ impl ConfigValidator {
         Ok(())
     }
 
-    /// Each optional field has one column, so a duplicate indicates a configuration mistake.
     fn validate_access_log_fields(config: &RouterConfig) -> ConfigResult<()> {
         let mut seen: Vec<AccessLogField> = Vec::with_capacity(config.access_log_fields.len());
         for field in &config.access_log_fields {
@@ -845,13 +889,6 @@ impl ConfigValidator {
         Self::tenant_credentials(config.api_key.as_deref(), &config.tenant_api_keys)
     }
 
-    /// At startup or reload, check the entire set of keys about to take effect. Each tenant
-    /// entry needs a nonempty ID and key without padding. The ID must fit the storage column.
-    /// Compare secrets by hash only, including the shared key, and keep raw keys out of
-    /// errors. Duplicate secrets could attribute requests to the wrong tenant.
-    /// The CLI trims IDs and keys, but config files and bindings can supply untrimmed
-    /// `TenantApiKeyEntry` values directly. The ID goes into `auth:<tenant_id>` verbatim.
-    /// Padding a key changes its hash and can hide a duplicate.
     pub(crate) fn tenant_credentials(
         api_key: Option<&str>,
         entries: &[TenantApiKeyEntry],
@@ -1082,7 +1119,6 @@ impl ConfigValidator {
             } => {
                 Self::validate_cache_boundaries(cache_boundaries)?;
 
-                // Build here so bad names or parameters fail before routing.
                 let selection_policy_name = selection_policy
                     .as_deref()
                     .unwrap_or(selection_cost::DEFAULT_POLICY);
@@ -1124,7 +1160,6 @@ impl ConfigValidator {
 
                 require_positive("block_size", *block_size)?;
 
-                // A sign check misses NaN and positive infinity. Use finite values >= 1 to disable.
                 if !balance_token_usage_threshold.is_finite()
                     || *balance_token_usage_threshold <= 0.0
                 {
@@ -1263,8 +1298,6 @@ impl ConfigValidator {
             ));
         }
 
-        // Configured probes need a stable port. Tests can still pass zero directly to
-        // `start_probe_listener` for an ephemeral port.
         if config.health_check_port == Some(0) {
             return Err(ConfigError::invalid_value(
                 "health_check_port",
@@ -1502,7 +1535,6 @@ impl ConfigValidator {
             ConfigError::invalid_value("cors_allowed_origins", origin, reason)
         };
         for origin in &config.cors_allowed_origins {
-            // The CORS layer cannot combine a wildcard with exact origins.
             if origin == "*" {
                 if config.cors_allowed_origins.len() == 1 {
                     continue;
@@ -1538,10 +1570,8 @@ impl ConfigValidator {
         Ok(())
     }
 
-    /// Check writability before binding. An existing file can make the appender panic,
-    /// and a directory it cannot create can leave the gateway without logs. Logging startup
-    /// creates missing directories under the nearest existing ancestor. Validation alone
-    /// must leave no directory behind for callers that only build or check a configuration.
+    /// Validation alone must leave no directory behind for callers that only build or check a
+    /// configuration.
     fn validate_log_dir(config: &RouterConfig) -> ConfigResult<()> {
         let Some(log_dir) = config.log_dir.as_deref() else {
             return Ok(());
@@ -1567,7 +1597,6 @@ impl ConfigValidator {
             }
             Err(error) => return Err(invalid(format!("cannot be read: {error}"))),
         };
-        // An unnamed temporary file tests write access without leaving a file behind.
         tempfile::tempfile_in(probed).map(drop).map_err(|error| {
             if missing {
                 invalid(format!(
@@ -1768,9 +1797,8 @@ impl ConfigValidator {
         Ok(())
     }
 
-    /// Intervals and timeouts are whole seconds. Thresholds count consecutive probes.
-    /// Even with probing disabled, the checker sleeps between connect signals, so the
-    /// interval must stay positive.
+    /// Even with probing disabled, the checker sleeps between connect signals, so the interval must
+    /// stay positive.
     fn validate_health_check(health_check: &HealthCheckConfig) -> ConfigResult<()> {
         if !health_check.endpoint.starts_with('/') {
             return Err(ConfigError::invalid_value(
@@ -1842,11 +1870,8 @@ impl ConfigValidator {
         Ok(())
     }
 
-    /// With autoload off, skip these paths. Otherwise, check any supplied `chat_template` and
-    /// the local tokenizer source before binding. Use `tokenizer_path` if set, else `model_path`.
-    /// Hub IDs load lazily. The source may exist only on worker hosts, so allow a missing
-    /// local source only if a gRPC worker may register. Background loading at startup or
-    /// registration can use the first worker bundle that installs.
+    /// The source may exist only on worker hosts, so allow a missing local source only if a gRPC
+    /// worker may register.
     fn validate_tokenizer_sources(config: &RouterConfig) -> ConfigResult<()> {
         if config.disable_tokenizer_autoload {
             return Ok(());
@@ -1891,10 +1916,6 @@ impl ConfigValidator {
         Ok(())
     }
 
-    /// Startup can check unvalidated configurations here. With Grand Central off, a launcher
-    /// path or host-supplied policy would be ignored and classic policies would serve.
-    /// `RouterConfig` serializes the path but skips the document. Bypassing the builder can
-    /// leave a path unloaded, so the gateway would use the routing settings instead.
     pub(crate) fn validate_policy_document(config: &RouterConfig) -> ConfigResult<()> {
         if !config.engine_decides()
             && (config.policy_spec_path.is_some() || config.policy_spec.is_some())
@@ -1918,12 +1939,15 @@ impl ConfigValidator {
         Ok(())
     }
 
-    /// Check every `--grand-central-address` entry even when startup skips full validation.
-    /// The gateway needs Grand Central and a routing policy to place requests itself over the
-    /// controller's list. That list replaces worker URLs and discovery. Tests for this mode
-    /// start a controller, which builds only on Linux and macOS. The root file supplied with
-    /// `--grand-central-ca-cert-path` verifies the controller's certificate and needs an address.
     pub(crate) fn validate_grand_central_address(config: &RouterConfig) -> ConfigResult<()> {
+        Self::validate_grand_central_address_with_inputs(config, &[], false)
+    }
+
+    fn validate_grand_central_address_with_inputs(
+        config: &RouterConfig,
+        supplied_worker_urls: &[String],
+        explicit_zmq_startup_timeout: bool,
+    ) -> ConfigResult<()> {
         if !bounds::CONTROLLER_ANSWER_WAIT_MS.contains(&config.grand_central_answer_wait_ms) {
             return Err(ConfigError::invalid_value(
                 "grand_central_answer_wait_ms",
@@ -1931,15 +1955,25 @@ impl ConfigValidator {
                 bounds::ANSWER_WAIT_REQUIREMENT,
             ));
         }
+        const CERT: &str = "grand_central_client_cert_path";
+        const KEY: &str = "grand_central_client_key_path";
+        let tls_paths = (
+            config.grand_central_ca_cert_path.as_deref(),
+            config.grand_central_client_cert_path.as_deref(),
+            config.grand_central_client_key_path.as_deref(),
+        );
         let Some(address) = &config.grand_central_address else {
-            return match &config.grand_central_ca_cert_path {
-                Some(path) => Err(ConfigError::invalid_value(
-                    "grand_central_ca_cert_path",
-                    path,
-                    "the file proves a controller's certificate: set --grand-central-address",
-                )),
-                None => Ok(()),
+            let (field, path) = match tls_paths {
+                (Some(p), _, _) => ("grand_central_ca_cert_path", p),
+                (_, Some(p), _) => (CERT, p),
+                (_, _, Some(p)) => (KEY, p),
+                (None, None, None) => return Ok(()),
             };
+            return Err(ConfigError::invalid_value(
+                field,
+                path,
+                "controller TLS requires --grand-central-address",
+            ));
         };
         let refuse = |reason: &str| {
             Err(ConfigError::invalid_value(
@@ -1977,7 +2011,17 @@ impl ConfigValidator {
                 return refuse(&format!("the address is {shape}"));
             }
         }
-        if config.mode.worker_count() != 0 {
+        if let Some(setting) =
+            zmq_config_setting(config, supplied_worker_urls, explicit_zmq_startup_timeout)
+        {
+            return refuse(&format!(
+                "a controller does not serve host-local ZMQ workers ({setting}): \
+                 remove --grand-central-address to run ZMQ workers on a standalone gateway \
+                 with --grand-central on, or remove ZMQ settings and register HTTP or gRPC \
+                 workers at the controller"
+            ));
+        }
+        if config.mode.worker_count() != 0 || !supplied_worker_urls.is_empty() {
             return refuse(
                 "the controller supplies the workers: remove --worker-urls, --encode, --prefill and --decode",
             );
@@ -1987,13 +2031,19 @@ impl ConfigValidator {
                 "the controller supplies the workers: remove --service-discovery and --discovery-provider",
             );
         }
-        Ok(())
+        let (field, val, req) = match tls_paths {
+            (_, Some(c), None) => (CERT, c, "--grand-central-client-key-path"),
+            (_, None, Some(k)) => (KEY, k, "--grand-central-client-cert-path"),
+            (None, Some(c), Some(_)) => (CERT, c, "--grand-central-ca-cert-path"),
+            _ => return Ok(()),
+        };
+        Err(ConfigError::invalid_value(
+            field,
+            val,
+            format!("requires {req}"),
+        ))
     }
 
-    /// Under a controller, warn about nondefault settings that reach no followed worker.
-    /// The answer wait and breaker settings (including the off switch) still apply. Prefill
-    /// and decode use `worker_wedge_secs`. Neither the gateway's client certificate nor its key
-    /// reaches followed workers. Omit `api_key` from the list because it guards local routes.
     pub(crate) fn grand_central_address_scope_warning(config: &RouterConfig) -> Option<String> {
         macro_rules! stated {
             ($said:ident, $stock:ident: $($($field:ident).+)*) => {
@@ -2023,9 +2073,22 @@ impl ConfigValidator {
         })
     }
 
+    #[cfg(test)]
     fn validate_compatibility(config: &RouterConfig) -> ConfigResult<()> {
+        Self::validate_compatibility_with_inputs(config, &[], false)
+    }
+
+    fn validate_compatibility_with_inputs(
+        config: &RouterConfig,
+        supplied_worker_urls: &[String],
+        explicit_zmq_startup_timeout: bool,
+    ) -> ConfigResult<()> {
         Self::validate_policy_document(config)?;
-        Self::validate_grand_central_address(config)?;
+        Self::validate_grand_central_address_with_inputs(
+            config,
+            supplied_worker_urls,
+            explicit_zmq_startup_timeout,
+        )?;
 
         let has_service_discovery = config.discovery.is_some();
         let invalid_decode_policy = match &config.mode {
@@ -2046,13 +2109,10 @@ impl ConfigValidator {
             });
         }
 
-        // IGW can receive workers dynamically, so only mode-level compatibility applies here.
         if config.enable_igw {
             return Ok(());
         }
 
-        // Startup cannot infer worker counts from URLs. One URL can register a worker per
-        // data-parallel rank. A policy that compares two workers can pick a lone worker.
         Self::validate_mtls(config)
     }
 
@@ -2071,6 +2131,10 @@ mod tests;
 #[cfg(test)]
 #[path = "../../tests/unit/config/validation/scheduler_beside_a_waiting_pair.rs"]
 mod scheduler_beside_a_waiting_pair;
+
+#[cfg(test)]
+#[path = "../../tests/unit/config/validation/prefill_admission_beside_a_spec.rs"]
+mod prefill_admission_beside_a_spec;
 
 #[cfg(test)]
 #[path = "../../tests/unit/config/validation/grand_central_address.rs"]

@@ -4,8 +4,6 @@ use smg_worker::test_support::BasicWorkerBuilder;
 
 use super::{desired_state_of, drop_foreign_addresses, key, published, DiscoveryKind, TestHost};
 
-/// `InferencePool` discovery meets another maker's row by host and port,
-/// whatever scheme either states, and only the free address stays to register.
 #[test]
 fn a_listed_address_meets_another_makers_row_under_either_wire() {
     let (host, _jobs) = TestHost::applying();

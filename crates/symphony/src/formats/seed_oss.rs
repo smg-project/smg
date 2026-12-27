@@ -1,29 +1,11 @@
-//! Seed-OSS: the Qwen tagged syntax under its own markers. Reasoning between `<seed:think>` and
-//! `</seed:think>`, the calls between `<seed:tool_call>` and `</seed:tool_call>`, each a
-//! `<function=NAME>` block of `<parameter=KEY>` tags (one block per pair of markers as the
-//! template writes it, several in one as the model writes a parallel answer), typed by the
-//! request's tools (which reach the engine with the request), every value written with Python's
-//! `str` where Qwen writes an object or a list as JSON and between the tags directly where Qwen
-//! 3.5 puts it on a line of its own, everything else content. The same five rows as
-//! [`qwen3()`](crate::formats::qwen3()), with the spellings ByteDance-Seed/Seed-OSS-36B-Instruct
-//! writes; a plain `<tool_call>` is text here. The template is not ChatML: a turn opens with
-//! `<seed:bos>assistant`, so the prompt's replay starts there.
-//!
-//! The table carries the one part of its chat template's layout the tags write: after the
-//! thought's close the template writes a newline before every call and before the answer
-//! (`"\n" + <seed:tool_call>`), so a forced call written where the close left the engine begins
-//! on its own line, as the template writes it, and the call's marker is not the grammar's first
-//! text ([`Format::grammar_for`]). Nothing stands before the thought's opener: the template's
-//! newline there is the one the generation prompt ends with. The thought the model opens and
-//! closes itself: a `<seed:tool_call>` inside it is thought text (the model rehearses the format
-//! there), as the template reads it.
+//! Seed-OSS: Qwen's tagged calls between `<seed:tool_call>` markers, values written with Python's
+//! `str`; a plain `<tool_call>` is text. A `<seed:tool_call>` inside the thought is thought text.
 
 use crate::{
     format::{CallSyntax, Emits, Format},
     tagged::{Placement, Spelling},
 };
 
-/// The Seed-OSS table.
 pub fn seed_oss() -> Format {
     Format::new("seed_oss")
         .terminal("think_open", "<seed:think>")
@@ -58,7 +40,6 @@ mod tests {
         Declared,
     };
 
-    /// A call as the template writes it: the value between the parameter tags directly.
     const CALL: &str = concat!(
         "<seed:tool_call>\n<function=get_weather>\n<parameter=city>Paris</parameter>\n",
         "</function>\n</seed:tool_call>"
@@ -66,8 +47,6 @@ mod tests {
 
     #[test]
     fn the_prompt_is_replayed_from_seeds_own_turn_opener() {
-        // A stray `<seed:think>` in the user's turn: the replay starts at `<seed:bos>assistant`,
-        // so the answer is content (smg #2841, Alex's probe).
         let prompt = "<seed:bos>user\nWhy did you print <seed:think> there?<seed:eos>\
                       <seed:bos>assistant\n";
         let mut parser = Engine::new(seed_oss(), Declared::default());
@@ -157,8 +136,6 @@ mod tests {
         assert_eq!(content, "Sure.\n<tool_call>x</tool_call>");
     }
 
-    /// A `submit_patch` tool whose `patch` is a declared string, as bellwether's swebench call
-    /// cases declare it.
     fn submit_patch() -> Declared {
         use openai_protocol::common::{Function, Tool};
         use serde_json::json as value;
@@ -178,11 +155,6 @@ mod tests {
 
     #[test]
     fn a_value_keeps_the_newline_it_ends_with_since_the_template_writes_none_of_its_own() {
-        // Seed-OSS writes `<parameter=KEY>`, the value and `</parameter>` with no newline between
-        // them, so a newline the value ends with is the value's: bellwether's
-        // seed-oss-36b-instruct/parse/swebench-*-call-* cases, whose patch ends in one, came back
-        // a byte short (smg-lab #110). A value of spaces, of one newline and of nothing, the same,
-        // whole and at every cut.
         for value in [
             "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-x\n+y\n",
             "  two spaces  ",
@@ -247,7 +219,6 @@ mod tests {
         CallIds::from_nonce("0123456789abcdef00000000").expect("24 hex")
     }
 
-    /// The tools of the recorded parallel answers below, typed as their requests declared them.
     fn recorded_tools() -> Declared {
         use openai_protocol::common::{Function, Tool};
         use serde_json::{json as value, Value};
@@ -298,22 +269,16 @@ mod tests {
         ])
     }
 
-    /// What a client learns from an output: each call's index, id, name and arguments, the
-    /// content, the reasoning, the malformed text by reason (adjacent runs of one reason joined)
-    /// and the finish.
     #[derive(Debug, PartialEq)]
     struct Reading {
         calls: Vec<(u32, String, String, String)>,
         content: String,
         reasoning: String,
         malformed: Vec<(String, MalformedReason)>,
-        /// The bytes refused as a malformed call's, joined.
         refused: String,
         finish: Option<(FinishReason, u32)>,
     }
 
-    /// The reading of `pieces` fed one by one after an empty prompt and ended by a stop, with
-    /// the call ids counting from one nonce so that two readings compare.
     fn read(pieces: &[&str]) -> Reading {
         let mut parser = Engine::with_call_ids(Arc::new(seed_oss()), recorded_tools(), ids());
         let events = drive(&mut parser, "", pieces);
@@ -329,8 +294,6 @@ mod tests {
                 Event::ToolCallArguments { json, .. } => {
                     calls.last_mut().expect("a call started").3.push_str(json);
                 }
-                // Runs of one reason joined, as the contract joins them: a cut inside a word
-                // splits its report, not what is reported.
                 Event::Malformed { text, why } => match malformed.last_mut() {
                     Some((joined, last)) if last == why => joined.push_str(&text.text),
                     _ => malformed.push((text.text.to_string(), *why)),
@@ -355,8 +318,6 @@ mod tests {
         }
     }
 
-    /// Every way of cutting `output` into deltas: whole, at every two-way split, and character
-    /// by character.
     fn cuts(output: &str) -> Vec<Vec<&str>> {
         let mut cuts = vec![vec![output]];
         cuts.extend(
@@ -385,10 +346,6 @@ mod tests {
 
     #[test]
     fn several_function_blocks_in_one_region_are_as_many_calls_whole_and_at_every_cut() {
-        // Recorded from parallel answers: the model writes its calls one after another between
-        // one pair of `<seed:tool_call>` markers, where the template writes a pair per call, the
-        // tags on one line or one per line. The engine's own parser returned every block as a
-        // call where the table returned the first and showed the rest as text in the content.
         const THREE_ON_ONE_LINE: &str = concat!(
             "<seed:tool_call><function=locate_tallest_mountains><parameter=location>Tokyo",
             "</parameter><parameter=radius>200</parameter><parameter=amount>5</parameter>",
@@ -523,10 +480,6 @@ mod tests {
         }
     }
 
-    /// The thought's tail of a recorded forced answer (`tool_choice` naming the function), as the
-    /// engine wrote it when its reasoning gate took the call marker the model rehearsed inside its
-    /// thought for the thought's end and started the forced tag there: the marker written twice,
-    /// the call, and the end of the output with no `</seed:think>` (smg-lab #845).
     const FORCED_IN_THE_THOUGHT: &str = "Let me check the parameters again: location is required \
         (str), days required (int), details required (list). All boxes ticked. Now, format the \
         function call correctly. The user wants the assistant to call the tool, so I need to use \
@@ -535,8 +488,6 @@ mod tests {
         <parameter=details>['high_temperature', 'low_temperature', 'humidity', 'precipitation']\
         </parameter>\n</function>\n</seed:tool_call>";
 
-    /// The same, where the model thought on after the forced tag, closed its thought and wrote the
-    /// call again (the recorded fourth case).
     const FORCED_THEN_THOUGHT_ON: &str =
         "Let me structure the function call correctly. The format \
         is <seed:tool_call><seed:tool_call>\n<function=metropolitan_museum_get_top_artworks>\n\
@@ -545,8 +496,6 @@ mod tests {
         default? The user asked to sort by popularity, so even though it's the default, including \
         it is okay. It doesn't hurt. So yes, include both parameters.";
 
-    /// The thought as the model writes it when the marker cannot end it: the rehearsal spelled out
-    /// once, as the hundred-odd recorded answers under no constraint have it.
     const REHEARSED: &str =
         "Now, format the function call correctly. The user wants the assistant \
         to call the tool, so I need to use the proper format with <seed:tool_call>\n\
@@ -555,8 +504,6 @@ mod tests {
         'low_temperature', 'humidity', 'precipitation']</parameter>\n</function>\n\
         </seed:tool_call>. That should do it.";
 
-    /// The forced call as the tag writes it after the thought's close: the template's newline,
-    /// then the call.
     const FORCED_AFTER_THE_CLOSE: &str =
         "\n<seed:tool_call>\n<function=detailed_weather_forecast>\n\
         <parameter=location>London, United Kingdom</parameter>\n<parameter=days>3</parameter>\n\
@@ -582,7 +529,6 @@ mod tests {
         }])
     }
 
-    /// The events of `output` after the turn's opener, fed in `pieces`, with the forecast tool.
     fn read_forecast(pieces: &[&str]) -> Vec<Event<'static>> {
         let mut parser = Engine::new(seed_oss(), forecast_tools());
         let mut out = Events::new();
@@ -618,7 +564,6 @@ mod tests {
         out.into_owned().drain()
     }
 
-    /// `output` read whole and at every two-way cut says the same.
     fn the_same_at_every_cut(output: &str) -> Vec<Event<'static>> {
         let whole = read_forecast(&[output]);
         let expected = said(&whole);
@@ -635,9 +580,6 @@ mod tests {
     #[test]
     fn a_forced_call_written_after_the_thoughts_close_reads_as_the_call_with_the_rehearsal_as_thought(
     ) {
-        // The tag's shape on an engine whose grammar starts after the thought's close: the thought
-        // with the format rehearsed inside it, its close, the template's newline and the call. The
-        // rehearsal is thought text, the newline the template's, the call the call.
         let output = format!("<seed:think>{REHEARSED}</seed:think>{FORCED_AFTER_THE_CLOSE}");
         let events = the_same_at_every_cut(&output);
         let Said {
@@ -662,11 +604,6 @@ mod tests {
 
     #[test]
     fn a_forced_call_the_engine_started_inside_the_thought_stays_thought_text() {
-        // What the recorded answers hold: an engine whose reasoning gate took the rehearsed marker
-        // for the thought's end wrote the forced call inside the thought, which the table reads as
-        // the template does: thought text, no call, `stop`. The tag no longer lets such an engine
-        // start there (its first text is the newline, not the marker); the reading of what an
-        // older engine still writes is pinned here, whole and at every cut.
         let output = format!("<seed:think>{FORCED_IN_THE_THOUGHT}");
         let events = the_same_at_every_cut(&output);
         let Said {
@@ -679,7 +616,6 @@ mod tests {
         assert_eq!(finish, Some((FinishReason::Stop, 0)));
         assert_eq!(content, "");
         assert_eq!(reasoning, FORCED_IN_THE_THOUGHT);
-        // The model that thought on, closed its thought and wrote the call again: one call.
         let output = format!(
             "<seed:think>{FORCED_THEN_THOUGHT_ON}</seed:think>\n<seed:tool_call>\n\
              <function=metropolitan_museum_get_top_artworks>\n<parameter=number>5</parameter>\n\

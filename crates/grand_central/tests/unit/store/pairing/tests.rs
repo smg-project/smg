@@ -1,6 +1,3 @@
-//! Names are opaque and compared for equality. An empty runtime means unknown.
-//! `worker` defaults to the runtime-specific side with no reported pairing facts.
-
 use super::{
     key, mismatch, runtime_specific, wire_mismatch, Member, Mismatch, Numbering, PairClasses,
     PairingDescriptor, LAYOUT_FACTS,
@@ -57,7 +54,6 @@ impl Worker {
         self
     }
 
-    /// Report the layout fact a key spells `short` as `value`.
     fn layout(mut self, short: &str, value: &str) -> Self {
         let at = LAYOUT_FACTS
             .iter()
@@ -81,7 +77,6 @@ fn verdict(prefill: &Worker, decode: &Worker, mode: Pairing) -> Option<Mismatch>
     mismatch(&prefill.member(1), &decode.member(2), mode)
 }
 
-/// What the wire's fact and then the rule say of the two.
 fn wire_verdict(prefill: &Worker, decode: &Worker, mode: Pairing) -> Option<Mismatch> {
     wire_mismatch(&prefill.member(1), &decode.member(2), mode)
 }
@@ -113,7 +108,6 @@ fn table_of(classes: &PairClasses) -> Vec<Vec<u32>> {
         .collect()
 }
 
-/// Include every worker when reading the classes as the engine does.
 fn by_place(classes: &PairClasses) -> PartnerClasses {
     let every = |side: &[(WorkerId, u32)]| vec![true; side.len()];
     let (prefills, decodes) = (every(classes.prefills()), every(classes.decodes()));
@@ -172,7 +166,6 @@ fn a_prepared_input_contract_is_judged_ahead_of_what_a_mode_judges() {
         let said = verdict(&prefill, &decode, mode);
         assert_eq!(said, Some(Mismatch::PreparedInput), "{mode:?}");
     }
-    // Equal contracts settle nothing else: the mode judges the handoff.
     let prefill = worker("rt-a").transport("tx-a").contract("c-a");
     let decode = worker("rt-a").transport("tx-b").contract("c-a");
     for mode in COMPARING {
@@ -189,7 +182,6 @@ fn the_wire_fact_is_judged_ahead_of_a_prepared_input_contract() {
     for mode in MODES {
         let said = wire_verdict(&prefill, &decode, mode);
         assert_eq!(said, Some(Mismatch::Runtime), "{mode:?}");
-        // The plain side has no such fact: the contracts are judged first.
         let said = wire_verdict(&plain(&prefill), &plain(&decode), mode);
         assert_eq!(said, Some(Mismatch::PreparedInput), "{mode:?}");
     }
@@ -351,7 +343,6 @@ fn two_set_protocols_are_compared_whole_and_settle_the_pair() {
             "{mode:?}"
         );
     }
-    // The runtime is read before the protocols.
     let elsewhere = Worker {
         runtime: "rt-b",
         ..same.clone()
@@ -360,7 +351,6 @@ fn two_set_protocols_are_compared_whole_and_settle_the_pair() {
         verdict(&prefill, &elsewhere, Pairing::Lenient),
         Some(Mismatch::Runtime)
     );
-    // A protocol on one side alone: lenient falls through to the facts.
     let unset = worker("rt-a").transport("tx-b");
     assert_eq!(
         verdict(&prefill, &unset, Pairing::Lenient),
@@ -388,7 +378,6 @@ fn the_version_counts_under_strict_alone_and_only_when_both_sides_report_one() {
     let silent = worker("rt-a").transport("tx-a");
     assert_eq!(verdict(&at("1"), &silent, Pairing::Strict), None);
     assert_eq!(verdict(&silent, &at("1"), Pairing::Strict), None);
-    // Every hard fact is read before it.
     assert_eq!(
         verdict(
             &at("1").layout("model", "a"),
@@ -419,7 +408,6 @@ fn a_key_names_the_group_a_worker_pairs_in() {
         .layout("page", "16")
         .layout("dtype", "f16")
         .version("9");
-    // The layout facts in their own order, and no version.
     assert_eq!(key(&named.member(1)), "rt-a/tx-a/dtype=f16,page=16");
     assert_eq!(
         key(&worker("rt-a").transport("tx-a").member(1)),
@@ -429,7 +417,6 @@ fn a_key_names_the_group_a_worker_pairs_in() {
     let bare = Member::new(WorkerId(1), WireModes::GRPC, "rt-a", None);
     assert_eq!(key(&bare), "rt-a/?/?");
     assert_eq!(mismatch(&bare, &named.member(2), Pairing::Lenient), None);
-    // Without a prepared-input contract, a stated protocol is the entire key.
     assert_eq!(key(&named.protocol("x").member(1)), "x");
 }
 
@@ -447,7 +434,6 @@ fn a_key_names_a_prepared_input_contract_by_its_first_twelve_bytes() {
     let wide = worker("rt-a").contract("a\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}");
     let cut = "rt-a/?/?+prepared=a\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}";
     assert_eq!(key(&wide.member(1)), cut);
-    // Two contracts that share twelve bytes print alike and do not pair.
     let other = worker("rt-a")
         .transport("tx-a")
         .contract("abcdefghijkl-two");
@@ -490,7 +476,6 @@ fn a_normalized_descriptor_holds_no_blank_value() {
     assert!(PairingDescriptor::default().is_normalized());
 }
 
-/// Bypass normalization to exercise the rule's debug assertions.
 #[cfg(debug_assertions)]
 fn as_written(transport: &str) -> PairingDescriptor {
     PairingDescriptor {
@@ -553,14 +538,12 @@ fn two_known_runtimes_never_pair_on_the_runtime_specific_side_whatever_the_mode(
             "{mode:?}"
         );
     }
-    // An unknown runtime is not a different one: it pairs as the mode says.
     assert_eq!(wire_verdict(&one, &unknown, Pairing::Off), None);
     assert_eq!(wire_verdict(&unknown, &other, Pairing::Lenient), None);
     assert_eq!(
         wire_verdict(&one, &unknown, Pairing::Strict),
         Some(Mismatch::Unknown("runtime"))
     );
-    // On HTTP alone, differing runtimes are left to the mode.
     let (one, other) = (one.wires(WireModes::HTTP), other.wires(WireModes::HTTP));
     assert_eq!(wire_verdict(&one, &other, Pairing::Off), None);
     assert_eq!(
@@ -582,7 +565,6 @@ fn prefills_of_one_offer_share_a_class_and_a_class_is_numbered_as_its_first_pref
     assert_eq!(classes.classes(), 2);
     assert_eq!(classes.list(1), [1]);
     assert_eq!(classes.list(2), [0, 2]);
-    // The two pools number classes independently in order of first occurrence.
     assert_eq!(
         classes.decodes(),
         [(WorkerId(101), 1), (WorkerId(102), 2), (WorkerId(103), 1)]
@@ -602,7 +584,6 @@ fn prefills_of_one_offer_share_a_class_and_a_class_is_numbered_as_its_first_pref
 
 #[test]
 fn two_descriptors_with_one_partner_list_are_one_class() {
-    // Only versions differ here, so lenient gives each pool one class.
     let at = |version: &str| worker("rt-a").transport("tx-a").version(version);
     let prefills = [at("1"), at("2")];
     let decodes = [at("1"), at("2"), at("1")];
@@ -652,7 +633,6 @@ fn decodes_that_pair_with_the_same_prefills_share_a_class_whatever_else_tells_th
     ];
     let classes = derived(&prefills, &decodes, Pairing::Lenient);
     assert_eq!(decode_class_of(&classes), [1, 1, 2, 3, 3]);
-    // Seven pairs take four entries because the table stores class relationships.
     assert_eq!(classes.pairs(), 7);
     assert_eq!(table_of(&classes), [[1, 3], [2, 3]]);
 }
@@ -673,7 +653,6 @@ fn a_worker_nobody_pairs_with_is_class_zero_and_takes_no_number() {
 
 #[test]
 fn off_is_one_class_on_the_plain_side_and_one_a_known_runtime_on_the_other() {
-    // None of these HTTP-only workers states a prepared-input contract.
     let plain = |runtime: &'static str, transport: &str| {
         worker(runtime).transport(transport).wires(WireModes::HTTP)
     };
@@ -695,7 +674,6 @@ fn off_is_one_class_on_the_plain_side_and_one_a_known_runtime_on_the_other() {
     assert_eq!(first_of(&off), [[0u32; 0]]);
 
     // Even with pairing off, the wire rule rejects different known runtimes here.
-    // With no contracts, an unknown runtime can pair with either known runtime.
     let on = |runtime: &'static str, transport: &str| worker(runtime).transport(transport);
     let prefills = [
         on("rt-a", "tx-a"),
@@ -716,7 +694,6 @@ fn off_is_one_class_on_the_plain_side_and_one_a_known_runtime_on_the_other() {
 
 #[test]
 fn a_pair_of_one_known_runtime_goes_first_on_the_runtime_specific_side() {
-    // First partners must be whole classes, even when all decodes have the same partners.
     let (known, unknown) = (worker("rt-a"), worker(""));
     let decodes = [unknown.clone(), known.clone(), unknown];
     for mode in [Pairing::Off, Pairing::Lenient] {
@@ -739,7 +716,6 @@ fn a_pair_of_one_known_runtime_goes_first_on_the_runtime_specific_side() {
 
 #[test]
 fn a_prefill_of_a_known_runtime_stands_apart_from_one_of_none_with_the_same_partners() {
-    // Different first partners separate classes even when their full partner lists match.
     let both = [worker("rt-a"), worker("")];
     let classes = derived(&both, &both, Pairing::Lenient);
     assert_eq!(class_of(&classes), [1, 2]);
@@ -760,7 +736,6 @@ fn a_prefill_of_a_known_runtime_stands_apart_from_one_of_none_with_the_same_part
 
 #[test]
 fn a_pair_of_the_plain_side_goes_first_beside_one_of_unknown_runtime() {
-    // Only the runtime-specific pair with an unknown decode runtime goes behind here.
     let (known, unknown) = (worker("rt-a"), worker(""));
     let plain = worker("").wires(WireModes::HTTP);
     let prefills = [known.clone(), plain.clone()];
@@ -824,7 +799,6 @@ fn the_classes_of_two_fleets_that_pair_nobody_say_nothing_of_why() {
     assert_eq!(classes, derived(&prefill, &on_runtime, Pairing::Lenient));
 }
 
-/// A side pairs nobody only when both pools are present there and all its prefills have class 0.
 fn pairs_nobody(
     side: bool,
     classes: &PairClasses,
@@ -858,7 +832,6 @@ fn a_side_of_the_wire_fact_that_makes_no_pair_stands_beside_one_that_does() {
     assert_eq!(read(&prefills[1..2], apart), (vec![0], false, true));
 }
 
-/// A small range of facts lets offers repeat within a seeded fleet.
 fn fleet(seed: u64, workers: usize) -> Vec<Worker> {
     let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     let mut draw = |of: u64| {
@@ -913,7 +886,6 @@ fn rule_pairs_nobody(
     there.peek().is_some() && decodes.iter().any(|decode| on(&decode)) && !there.any(made)
 }
 
-/// Check classes against individual pairs and return whether first partners are stored.
 fn holds_worker_by_worker(prefills: &[Member<'_>], decodes: &[Member<'_>], mode: Pairing) -> bool {
     let classes = PairClasses::derive(prefills, decodes, mode);
     assert_eq!(classes.prefills().len(), prefills.len());
@@ -937,7 +909,6 @@ fn holds_worker_by_worker(prefills: &[Member<'_>], decodes: &[Member<'_>], mode:
     for (decode, &(id, _)) in decodes.iter().zip(classes.decodes()) {
         assert_eq!(id, decode.id);
     }
-    // The engine assigns one class per distinct combination of partners and first partners.
     let both = lists.iter().map(|[list, first]| (&list[..], &first[..]));
     let numbered = PartnerClasses::number_first(decodes.len(), both);
     let read = by_place(&classes);
@@ -984,7 +955,6 @@ fn holds_worker_by_worker(prefills: &[Member<'_>], decodes: &[Member<'_>], mode:
 
 #[test]
 fn the_classes_hold_exactly_the_pairs_the_rule_makes_worker_by_worker() {
-    // Small fleets often leave a side unpaired. Larger fleets exercise repeated offers.
     let (mut unpaired, mut by_rule, mut kept) = (0, 0, 0);
     for (prefills, decodes) in [(1, 1), (2, 3), (5, 4), (12, 17), (40, 60)] {
         for seed in 0..40 {

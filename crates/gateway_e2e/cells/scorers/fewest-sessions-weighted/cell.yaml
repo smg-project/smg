@@ -1,5 +1,9 @@
 shows: Where fewest-sessions at weight three and least-requests at weight one disagree, the gateway sends each request to the worker with fewer sessions in flight.
 
+not_under:
+  - file: not-under-least-requests-heavier.yaml
+    why: With least-requests outweighing fewest-sessions, a wins.
+
 workers:
   # One decode pass every 100 ms: a request of N output tokens runs N passes.
   - name: a

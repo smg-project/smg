@@ -1,6 +1,3 @@
-//! Hard demands on frames without a named worker. See `super::named` for explicit targets.
-//! Demands also apply to alternates. A demand that empties a list here sheds under its own stage.
-
 use std::{
     collections::BTreeSet,
     sync::Arc,
@@ -42,7 +39,6 @@ fn every(prefills: &[WorkerId], decodes: &[WorkerId]) -> BTreeSet<(WorkerId, Wor
     pairs.collect()
 }
 
-/// Runtime applies to both sides. Only decodes need to support the requested constraint.
 #[test]
 fn a_pairs_frame_that_states_a_demand_is_answered_workers_that_meet_it_on_each_side() {
     let store = Arc::new(MemoryStore::new());
@@ -96,7 +92,6 @@ fn a_pairs_frame_that_states_a_demand_is_answered_workers_that_meet_it_on_each_s
     assert_eq!(answered(other), Err(Some(unmet("decoding"))));
 }
 
-/// `vision` requires both sides to take images. `prefill_vision` alone applies only to prefills.
 #[test]
 fn a_pairs_frame_that_demands_vision_is_answered_workers_that_take_images_on_each_side() {
     let (prefill, decode) = (Role::Prefill, Role::Decode);
@@ -150,7 +145,6 @@ fn a_pairs_frame_that_demands_vision_is_answered_workers_that_take_images_on_eac
     }
 }
 
-/// The held prefill already ran. The call checks only the demands that apply to decodes.
 #[test]
 fn a_decode_call_that_states_a_demand_is_answered_a_decode_that_meets_it() {
     use proto::demands::References;
@@ -219,7 +213,6 @@ fn a_decode_call_that_states_a_demand_is_answered_a_decode_that_meets_it() {
     assert_eq!(answered(partition), Err(Some(unmet("cache-partition"))));
 }
 
-/// Here prefill checks only the input window. Decode also checks the output window and constraint.
 #[test]
 fn a_frame_that_stands_alone_and_states_a_demand_is_held_as_its_phases_role_is() {
     let store = Arc::new(MemoryStore::new());
@@ -295,7 +288,6 @@ fn a_frame_that_stands_alone_and_states_a_demand_is_held_as_its_phases_role_is()
     );
 }
 
-/// `healthy` applies the veto after the demand leaves one decode. See `vetoes` for breaker timing.
 #[test]
 fn a_veto_sheds_the_frame_its_worker_alone_can_take_until_the_veto_ends() {
     let store = Arc::new(MemoryStore::new());

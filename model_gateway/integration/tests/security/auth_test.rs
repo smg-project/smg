@@ -1,7 +1,3 @@
-//! Authentication and authorization integration tests
-//!
-//! Tests for API key enforcement and access control.
-
 use axum::{
     body::Body,
     extract::Request,
@@ -19,7 +15,6 @@ const AUTH_HEADER: &str = "Authorization";
 mod auth_tests {
     use super::*;
 
-    /// Test request without API key when auth is not required
     #[tokio::test]
     async fn test_no_auth_required() {
         let config = TestRouterConfig::round_robin(4300);
@@ -29,7 +24,6 @@ mod auth_tests {
 
         let app = ctx.create_app();
 
-        // Request without auth header should succeed when no auth required
         let payload = json!({
             "text": "Test without auth",
             "stream": false
@@ -52,7 +46,6 @@ mod auth_tests {
         ctx.shutdown().await;
     }
 
-    /// Test request with valid API key format
     #[tokio::test]
     async fn test_with_api_key_header() {
         let config = TestRouterConfig::round_robin(4301);
@@ -62,7 +55,6 @@ mod auth_tests {
 
         let app = ctx.create_app();
 
-        // Request with Bearer token header
         let payload = json!({
             "text": "Test with auth header",
             "stream": false
@@ -77,7 +69,6 @@ mod auth_tests {
             .unwrap();
 
         let resp = app.oneshot(req).await.unwrap();
-        // Without auth enforcement, request should succeed
         assert_eq!(
             resp.status(),
             StatusCode::OK,
@@ -87,7 +78,6 @@ mod auth_tests {
         ctx.shutdown().await;
     }
 
-    /// Test health endpoint doesn't require authentication
     #[tokio::test]
     async fn test_health_endpoint_no_auth() {
         let config = TestRouterConfig::round_robin(4302);
@@ -97,7 +87,6 @@ mod auth_tests {
 
         let app = ctx.create_app();
 
-        // Health endpoint should be accessible without auth
         let req = Request::builder()
             .method("GET")
             .uri("/health")
@@ -114,7 +103,6 @@ mod auth_tests {
         ctx.shutdown().await;
     }
 
-    /// Test OpenAI-compatible API key header (X-API-Key)
     #[tokio::test]
     async fn test_openai_api_key_header() {
         let config = TestRouterConfig::round_robin(4303);
@@ -124,7 +112,6 @@ mod auth_tests {
 
         let app = ctx.create_app();
 
-        // Request with X-API-Key header (OpenAI style)
         let payload = json!({
             "text": "Test with X-API-Key",
             "stream": false
@@ -148,7 +135,6 @@ mod auth_tests {
         ctx.shutdown().await;
     }
 
-    /// Test multiple concurrent authenticated requests
     #[tokio::test]
     #[expect(clippy::disallowed_methods)]
     async fn test_concurrent_authenticated_requests() {
@@ -206,10 +192,6 @@ mod auth_tests {
         ctx.shutdown().await;
     }
 
-    /// A tenant key must authenticate `/generate` but not admin routes.
-    /// Configures a shared key too, so there's a real admin credential to
-    /// test against. Tenant-only deployments deny admin routes outright;
-    /// see `test_tenant_only_deployment_denies_admin_routes`.
     #[tokio::test]
     async fn test_tenant_key_cannot_access_admin_routes() {
         let mut config = TestRouterConfig::round_robin(4306);
@@ -243,7 +225,6 @@ mod auth_tests {
                 .unwrap()
         };
 
-        // Tenant key: serving route ok, admin route rejected.
         assert_eq!(
             app.clone()
                 .oneshot(generate_req("team-red-secret"))
@@ -263,7 +244,6 @@ mod auth_tests {
             "Tenant key must not authenticate admin/worker-management routes"
         );
 
-        // Shared key: both serving and admin routes still accept it.
         assert_eq!(
             app.clone()
                 .oneshot(generate_req("shared-secret"))
@@ -285,8 +265,6 @@ mod auth_tests {
         ctx.shutdown().await;
     }
 
-    /// Tenant-only deployment (no shared `--api-key`, no control-plane auth):
-    /// admin routes must be denied outright, not fall back to open.
     #[tokio::test]
     async fn test_tenant_only_deployment_denies_admin_routes() {
         let mut config = TestRouterConfig::round_robin(4307);
@@ -349,12 +327,8 @@ mod auth_tests {
 mod mtls_tests {
     use super::*;
 
-    /// Test that TLS configuration options exist
-    /// Note: Actual mTLS testing would require certificate setup
     #[tokio::test]
     async fn test_tls_config_available() {
-        // This test verifies the config builder accepts TLS-related options
-        // Actual mTLS testing requires certificate infrastructure
         let config = TestRouterConfig::round_robin(4305);
 
         let ctx =
@@ -362,7 +336,6 @@ mod mtls_tests {
 
         let app = ctx.create_app();
 
-        // Basic request should work (no TLS in test mode)
         let payload = json!({
             "text": "TLS config test",
             "stream": false
@@ -382,7 +355,6 @@ mod mtls_tests {
     }
 }
 
-/// Failed JWT setup must not select build_app's shared-key/open fallback.
 #[tokio::test]
 async fn failed_jwt_initialization_keeps_admin_routes_protected() {
     use smg_auth::{ApiKeyEntry, ControlPlaneAuthConfig, ControlPlaneAuthState, JwtConfig, Role};
@@ -438,8 +410,6 @@ async fn failed_jwt_initialization_keeps_admin_routes_protected() {
                     );
                 }
             }
-            // With the keys the admin key passes, the user key reads but may
-            // not mutate; without them every key is rejected.
             let denied = StatusCode::UNAUTHORIZED;
             for (token, method, path, status) in [
                 ("cp-admin-key", "GET", "/workers", StatusCode::OK),

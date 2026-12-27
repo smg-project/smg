@@ -1,0 +1,32 @@
+shows: Under a controller over HTTP workers, each placed request leaves one worker receipt by id and each refused request leaves none, all decided by the controller.
+
+controller: { replicas: [lead] }
+
+gateway:
+  args: [--grand-central-answer-wait-ms, "50"]
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  - send: { as: placed, count: 4 }
+  - send: { as: refused, count: 2 }
+
+expect:
+  - answers:
+      of: placed
+      status: 200
+      worker: { a: 2, b: 2 }
+      in_turn: true
+      attempts: 1
+  - answers:
+      of: refused
+      status: 429
+      code: policy_rate_limit_exceeded
+      attempts: 0
+  - received: { a: 2, b: 2 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: controller }
+      is: 4

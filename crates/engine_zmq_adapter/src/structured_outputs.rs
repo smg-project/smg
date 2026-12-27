@@ -1,7 +1,5 @@
-//! Reject unenforceable constraints as caller errors across wires. Otherwise xgrammar may
-//! drop keywords and return off-schema output with HTTP 200. A disabled backend can lead
-//! to an abort after admission, with a reason if the engine declares status columns
-//! or a bare INTERNAL error without them.
+//! Reject unenforceable constraints as caller errors, otherwise xgrammar may drop keywords and
+//! return off-schema output with HTTP 200.
 
 use std::borrow::Cow;
 
@@ -9,28 +7,21 @@ use engine_zmq_client::protocol::vllm::structured_outputs::{
     xgrammar_refusal_in_text, StructuredOutputBackend, XgrammarRefusal, XgrammarUnsupportedFeature,
 };
 
-/// Controls [`refuse_unenforceable_constraint`] and vLLM's `_backend` stamp.
-/// A single-backend engine keeps its first structured request's backend for life.
-/// Its own frontend may route a schema with unsupported xgrammar features to guidance.
-/// If that pins guidance first, later triggered tags fail. Only xgrammar compiles that format,
-/// so the adapter pins it under `Auto` and refuses such schemas as the frontend does
-/// under explicit xgrammar.
+/// A single-backend engine keeps its first structured request's backend for life, so the adapter
+/// pins xgrammar under `Auto` to keep triggered tags compiling.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum StructuredOutputsBackendConfig {
     /// The engine's default. The vLLM wire stamps every constraint with xgrammar.
     #[default]
     Auto,
-    /// An explicit backend, pinned on every request as configured.
     Pinned(StructuredOutputBackend),
     /// An unrecognized backend, such as a plugin. Leave backend-specific checks to the engine.
     Other,
-    /// No grammar backend is running (e.g. `--grammar-backend none`). Refuse all constraints.
     Disabled,
 }
 
 impl StructuredOutputsBackendConfig {
-    /// Return the pinned backend or the default. The vLLM servicer chooses `Auto` or `Pinned`.
-    /// `Other` and `Disabled` read as the default here. Disabled constraints fail before stamping.
+    /// Return the pinned backend or the default.
     pub fn backend(self) -> StructuredOutputBackend {
         match self {
             Self::Pinned(backend) => backend,
@@ -57,22 +48,19 @@ impl StructuredOutputsBackendConfig {
     }
 }
 
-/// Kinds the backend can compile. Reject unsupported kinds before admission to avoid
-/// a grammar compilation failure in the engine.
+/// Kinds the backend can compile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConstraintKinds {
     pub json_schema: bool,
-    /// A backend may compile schemas without supporting bare JSON objects.
     pub json_object: bool,
     pub regex: bool,
     pub ebnf: bool,
-    /// A backend may compile literal choices without supporting EBNF.
     pub choice: bool,
     pub structural_tag: bool,
 }
 
 impl ConstraintKinds {
-    /// Also used when the adapter leaves all kinds to the engine.
+    /// Every constraint kind; also the set used when the adapter leaves the kinds to the engine.
     pub const ALL: Self = Self {
         json_schema: true,
         json_object: true,
@@ -122,10 +110,8 @@ impl ConstraintKinds {
     }
 }
 
-/// The launching servicer sets the engine's configured support with
-/// `ZmqEngineClient::set_structured_outputs_support`. The type defaults to `Auto` with
-/// all kinds. Unconfigured connections use that default for vLLM and `Other` with
-/// all kinds for the other dialects (see `client::default_structured_outputs_support`).
+/// The structured-outputs backend of an engine and the constraint kinds it compiles, set by the
+/// launching servicer with `ZmqEngineClient::set_structured_outputs_support`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StructuredOutputsSupport {
     pub backend: StructuredOutputsBackendConfig,
@@ -164,15 +150,11 @@ impl From<StructuredOutputsBackendConfig> for StructuredOutputsSupport {
 /// A borrowed view of the wire's constraint or guided decoding parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConstraintRef<'a> {
-    /// A `response_format` schema or forced tool parameters on a parser without structural tags.
     JsonSchema(&'a str),
     Regex(&'a str),
     Ebnf(&'a str),
-    /// JSON describing constrained tool parameters or an answer schema between template tags.
     StructuralTag(&'a str),
-    /// A bare JSON object (`json_object`): the backend's builtin JSON schema.
     JsonObject,
-    /// A choice among literal strings.
     Choice,
 }
 
@@ -196,13 +178,9 @@ impl ConstraintRef<'_> {
     }
 }
 
-/// Before [`refuse_unenforceable_constraint`], each wire checks for a replacement schema.
-/// Use it only if the backend is enabled, accepts schemas and either lacks tag support
-/// or is pinned to a backend other than xgrammar. `None` leaves the constraint unchanged.
-/// Only unwrap a tag whose `format` is a `json_schema` node with absent or `json` style
-/// and no nonempty `excludes` array. Tool calls and wrapped schemas stay tagged.
-/// The schema loses any tag-specific whitespace bound but keeps key order because grammars
-/// emit object properties in that order.
+/// Call before [`refuse_unenforceable_constraint`], which would refuse a tag this replaces. The
+/// schema loses any tag-specific whitespace bound but keeps key order because grammars emit object
+/// properties in that order.
 pub(crate) fn answer_schema_in_place_of_tag(
     constraint: Option<ConstraintRef<'_>>,
     support: StructuredOutputsSupport,
@@ -238,18 +216,8 @@ pub(crate) fn answer_schema_in_place_of_tag(
     Some(schema)
 }
 
-/// Check the constraint each wire will send, using the connection's configured support.
-/// An unconstrained request passes. Refuse all constraints if disabled. Otherwise reject
-/// kinds outside [`ConstraintKinds`]. For structural tags, pinned guidance also requires
-/// top-level `structures` and `triggers`.
-/// Only xgrammar (`Auto` or pinned) checks standalone and tagged schemas with
-/// [`xgrammar_refusal_in_text`]. Reject detected keywords the converter drops and bounds
-/// that prevent compilation, including conflicting numeric bounds (also exclusive)
-/// and integer `minItems` above `maxItems` on arrays.
-/// Refusals identify the source and reason. xgrammar diagnostics give the keyword or bound
-/// pair with values, location and enclosing tags' `begin` strings, which may name tools.
-/// Send errors as [`smg_grpc_client::constraint_refused_status`] so the router maps
-/// the trailer to HTTP 400.
+/// Send errors as [`smg_grpc_client::constraint_refused_status`] so the router maps the trailer to
+/// HTTP 400.
 pub fn refuse_unenforceable_constraint(
     constraint: Option<ConstraintRef<'_>>,
     support: StructuredOutputsSupport,
@@ -328,7 +296,6 @@ fn xgrammar_cannot_compile(source: &str, bounds: &XgrammarUnsupportedFeature) ->
     )
 }
 
-/// List enclosing tags outermost first.
 fn place_and_tags(feature: &XgrammarUnsupportedFeature) -> (Cow<'static, str>, String) {
     let place = if feature.pointer.is_empty() {
         Cow::Borrowed("its root")

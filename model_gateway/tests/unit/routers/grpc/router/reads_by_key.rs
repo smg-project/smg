@@ -32,7 +32,6 @@ fn grpc_worker(port: usize, card: ModelCard, pool: Option<&str>) -> BasicWorker 
     builder.build()
 }
 
-/// The scoped worker stands last, behind the model's unscoped ones.
 #[cfg(feature = "gateway-api")]
 #[tokio::test]
 async fn an_inference_pool_check_reads_no_worker_at_any_fleet_size() {
@@ -62,10 +61,12 @@ async fn an_inference_pool_check_reads_no_worker_at_any_fleet_size() {
         let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
         reads.store(0, Ordering::Relaxed);
         assert!(router
-            .check_inference_pool_scope(&scoped("pool-a"), "m")
+            .pipeline
+            .check_inference_pool_scope(Some(&scoped("pool-a")), "m")
             .is_ok());
         assert!(router
-            .check_inference_pool_scope(&scoped("pool-empty"), "m")
+            .pipeline
+            .check_inference_pool_scope(Some(&scoped("pool-empty")), "m")
             .is_err());
         assert_eq!(reads.load(Ordering::Relaxed), 0, "{unscoped} unscoped");
     }
@@ -87,7 +88,6 @@ async fn a_count_by_an_alias_keeps_the_models_labels_under_its_canonical_id() {
         .expect("register");
     let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
 
-    // A tool with no description asks the model's labels.
     let body = serde_json::from_value(json!({
         "model": "m-alias",
         "messages": [{"role": "user", "content": "hi"}],

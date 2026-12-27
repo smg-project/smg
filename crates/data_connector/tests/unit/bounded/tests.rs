@@ -8,8 +8,6 @@ use serde_json::json;
 use super::*;
 use crate::{core::StorageFailure, memory::MemoryConversationItemStorage};
 
-/// A response store whose reads never answer and whose writes answer at
-/// once (the shape of a store that froze after the connection was made).
 struct Stalled;
 
 #[async_trait]
@@ -84,9 +82,6 @@ async fn a_call_the_store_never_answers_fails_at_the_bound_as_a_timeout() {
     );
 }
 
-/// The sweep of unstored records and the expiry of one reach the inner
-/// store through the wrapper: left to the trait's defaults, a deployment
-/// built through the factory swept nothing and expired nothing.
 #[tokio::test]
 async fn the_sweep_and_the_expiry_reach_the_inner_store() {
     struct Sweeps {
@@ -162,8 +157,6 @@ async fn the_sweep_and_the_expiry_reach_the_inner_store() {
     );
 }
 
-/// A batch link is forwarded as one call, so a backend that links the
-/// batch in one round trip keeps doing so behind the bound.
 #[tokio::test]
 async fn a_batch_link_is_forwarded_as_one_call() {
     struct CountingLinks {
@@ -265,8 +258,6 @@ async fn a_batch_link_is_forwarded_as_one_call() {
         .unwrap());
 }
 
-/// A page read reaches the inner store's own page read: a store that answers it by a
-/// rule of its own is not read by the trait's rule over its list read.
 #[tokio::test]
 async fn a_page_read_is_the_inner_stores_page_read() {
     let inner = crate::test_support::NeverSaysEnded(MemoryConversationItemStorage::new());

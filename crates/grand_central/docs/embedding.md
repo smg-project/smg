@@ -218,6 +218,9 @@ A host that keeps one `InProcess` for its life gives it a later spec with `InPro
 
 - A decision made with a `SpecHandle` taken before the call still runs under the handle's spec.
 
+- Publish each worker list again with a fresh `ListCell` after `InProcess::apply`, as the gateway and controller do with `WorkerRegistry::publish_again`.
+  Without republishing, each apply appends a value to the cell's chain that stays allocated and walked past until the list is published again.
+
 **What stands across the call.**
 
 - The session table stands.
@@ -397,7 +400,6 @@ The last column names the crate's own features that a feature turns on directly.
 | `fs-watch` | The file system's change notices wake the watch of a spec file. It brings the discovery crate's watch on a directory, with no provider. | `operator`, `in-process` |
 | `controller` | The service, its command line and the gRPC plugin host. | `operator`, `worker-host`, `in-process`, `fs-watch`, `protocol` |
 | `follower` | The reference client, the link, the watcher and the worker follower. It builds no part of the service. | `operator`, `worker-host`, `in-process`, `fs-watch`, `protocol` |
-| `client` | `follower` and `controller` together: what it built before `follower` stood. | `follower`, `controller` |
 | `discovery` | A worker discovery provider that the controller runs. See [Worker discovery](service.md#worker-discovery). | `controller` |
 | `kubernetes` | The namespaced Lease backend. | |
 | `test-util` | Support for the crate's tests and benches. | |
@@ -555,7 +557,7 @@ A call that lends none is decided over no worker, and the guard keeps the decode
 - A lease the sweep took off its file stays known to `MemoryStore::dispatched` for 120 seconds, the last 4,096 such leases of its file at most.
   A dispatch in that time files it again, books each side that waited and answers `true`.
 
-- A pair takes its prefill's dispatch for that, or its decode's where the prefill had ended.
+- A pair takes its prefill's dispatch for that, or its decode's whether the prefill still waits or had ended.
   A pair with a side in flight stays on file and is kept too: a dispatch of the side the sweep ended takes that side up again there.
 
 - Where the side in flight ends first, the lease is kept as it left the file.
@@ -584,7 +586,7 @@ A placement made by a controller's answer asks that decode again over the link i
 
 ## A request an admission holds
 
-An admission under `mode: enforce` can make a request of a held band wait.
+An admission with a `scheduler` can make a request of a held band wait.
 A host is handed such a spec only where its catalog says `StageRegistry::holding_requests`.
 That word promises the four steps below.
 A load limit that reads a `load.` name is fed by the engine's own task: a host that holds requests under such a load limit spawns it.
@@ -638,7 +640,7 @@ An answer that comes behind its ask's wait is not taken: a pick's lease is given
 So for a request that states its ticket the asked call waits as long as the ticket has left, where the host's wait is shorter and not zero.
 A pick that comes more than a lease's dispatch deadline behind its ask is not placed all the same.
 
-The first ask of a band that the host's own spec holds under `enforce` is kept behind the host's wait, while it is out.
+The first ask of a band that the host's own spec holds is kept behind the host's wait, while it is out.
 Its frame states its band's longest wait, and the call still returns at the host's wait, with the host's own ticket.
 That ticket's turn comes at once: its ask waits for the kept frame's answer, or sends a new frame where none is out.
 So the controller's limits charge such a request once, and a request that leaves gives a later answer back.
@@ -727,19 +729,17 @@ The lists below take the rows in that order.
 - It also takes the load records on a worker's stream, and asks no load of a worker whose records are fresh.
 
 - Its decisions read those reports.
-  A spec that holds a stage that keeps reports is given none yet.
+  Under a spec that holds a stage that keeps reports, the controller's load task delivers new reports to those stages first, then keeps that snapshot for decisions.
 
 - The store holds no load row, and a report's fields depend on its reporter.
 
-- A worker whose load call fails keeps its last report, where that report states a running or waiting request.
+- A worker whose load call fails keeps its last report, where that report states a running or waiting request sampled within the last 30 seconds.
   The report stays as old as its sample.
 
 - That report stands until the worker's load call answers again, a load record comes on its stream or the worker leaves.
 
-- It stands no further than the first load poll that finds the sample 30 seconds old.
+- It stands no further than the first load poll that finds the report or that work 30 seconds old.
   Past that poll the worker has no report.
-
-- Use `view.max_report_age_ms` to age out reports for the affected scorers and KV gates.
 
 - Overload is a separate latched verdict.
 
@@ -816,8 +816,7 @@ The lists below take the rows in that order.
 
 - A native stage that resolved a signal's column reads them.
 
-- In a standalone controller's decision that snapshot is the one its load monitor last published.
-  No snapshot is given under a spec that holds a stage that keeps reports.
+- In a standalone controller's decision that snapshot is the one its load monitor last published, or the snapshot kept after the controller's load task tells stages that keep reports.
 
 - No plugin contract carries them, and a standby does not follow them.
 
@@ -1000,7 +999,7 @@ These calls belong to a host's own code, not to a spec.
 
 - The host resolves a key and supplies it as `RequestFacts::session_key`, or as `facts.session_key` on the wire.
 
-- The host reads `view.routing_key` for every binding, or the binding's sessions headers where the view names no key.
+- The host reads `view.routing_key` for every binding.
   Sending the header in a `DecideRequest` alone creates no key.
 
 - A host reads a binding's sources with `AppliedSpec::key_sources_for` and derives a request's key with `KeySources::derive`.
@@ -1108,10 +1107,11 @@ These calls belong to a host's own code, not to a spec.
 
 - That target is the first decision's own.
   One rebuilt from ids by `Target::paired` or `Pair::of` says no canary's bit, and reads as a pair its canary left.
-  A host that keeps ids alone asks by `Engine::decide_decode_held`.
+  A host that keeps ids alone asks by `Engine::decide_decode_held`, passing any prefill position hint.
 
-- The engine's own two entries take worker ids and hold no pair: they ask the canary again, of the later call's request.
-  A host on them hands the first decision's seed to `Engine::decide_decode_held`.
+- The engine's own two entries take `(WorkerId, u32)` and hold no pair: they ask the canary again, of the later call's request.
+  The `u32` is the prefill's `Target::position`, a hint; on a miss, lookup uses the id.
+  A host on them hands the first seed to `Engine::decide_decode_held`.
 
 - `Engine::decide_decode` is handed no first decision.
   A pair with no key under `percent` is decided there by the binding's own decode profile, so a host on it does not say the word.

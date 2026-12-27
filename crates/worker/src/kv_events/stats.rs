@@ -1,5 +1,3 @@
-//! Per-worker KV event counters read by hosts that render their own metrics recorder.
-
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use super::port::ResyncReason;
@@ -192,7 +190,6 @@ pub struct KvEventTotals {
     pub stream_errors: [u64; 17],
 }
 
-/// Lock-free per-worker KV event counters owned by `WorkerRuntime`.
 #[derive(Debug, Default)]
 pub(crate) struct KvEventStats {
     events_subscribed: AtomicBool,

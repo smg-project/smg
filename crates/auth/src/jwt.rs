@@ -1,6 +1,3 @@
-//! Control plane JWT validation with optional replay protection.
-//! The JWKS provider checks endpoint URLs for SSRF.
-
 use std::{
     collections::HashMap,
     num::NonZeroUsize,
@@ -16,10 +13,10 @@ use tracing::{debug, warn};
 
 use crate::{
     config::{JwtConfig, Role},
-    jwks::{self, JwksError, JwksProvider},
+    error::JwtValidatorError,
+    jwks::{self, JwksProvider},
 };
 
-/// Default size for JTI cache (number of tokens to track)
 const DEFAULT_JTI_CACHE_SIZE: usize = 10_000;
 
 /// Decode each token with its key's algorithm alone.
@@ -31,48 +28,10 @@ const SUPPORTED_ALGORITHMS: [Algorithm; 5] = [
     Algorithm::ES384,
 ];
 
-#[derive(Debug, thiserror::Error)]
-pub enum JwtValidatorError {
-    #[error("Invalid token format")]
-    InvalidFormat,
-
-    #[error("Token header missing 'kid' claim")]
-    MissingKid,
-
-    #[error("Failed to get signing key: {0}")]
-    KeyError(#[from] JwksError),
-
-    #[error("Unsupported algorithm: {0:?}")]
-    UnsupportedAlgorithm(Algorithm),
-
-    #[error("Token validation failed: {0}")]
-    ValidationFailed(String),
-
-    #[error("Failed to decode token: {0}")]
-    DecodeFailed(#[from] jsonwebtoken::errors::Error),
-
-    #[error("Failed to extract role from claims")]
-    RoleExtractionFailed,
-
-    #[error("No role mapping found for: {0}")]
-    NoRoleMapping(String),
-
-    #[error("Algorithm mismatch: token uses {token_alg:?} but key requires {key_alg:?}")]
-    AlgorithmMismatch {
-        token_alg: Algorithm,
-        key_alg: Algorithm,
-    },
-
-    #[error("Token replay detected: JTI '{0}' has already been used")]
-    TokenReplay(String),
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct StandardClaims {
-    /// Subject (user ID)
     pub sub: Option<String>,
 
-    /// Issuer
     pub iss: Option<String>,
 
     #[serde(default)]
@@ -81,20 +40,16 @@ pub(crate) struct StandardClaims {
     /// Expiration in Unix seconds.
     pub exp: Option<u64>,
 
-    /// Issued at
     pub iat: Option<u64>,
 
-    /// Not before
     pub nbf: Option<u64>,
 
-    /// JWT ID
     pub jti: Option<String>,
 
     pub email: Option<String>,
 
     pub name: Option<String>,
 
-    /// Preferred username (OIDC claim)
     pub preferred_username: Option<String>,
 
     #[serde(flatten)]
@@ -129,7 +84,6 @@ impl Audience {
 
 #[derive(Debug, Clone)]
 pub struct ValidatedToken {
-    /// Uses `sub`, then email, then preferred username, falling back to `unknown`.
     pub subject: String,
 
     pub issuer: String,
@@ -138,7 +92,6 @@ pub struct ValidatedToken {
 
     pub email: Option<String>,
 
-    /// Display name if present
     pub name: Option<String>,
 }
 
@@ -151,10 +104,8 @@ pub struct JwtValidator {
 
     config: JwtConfig,
 
-    /// Build settings once per algorithm so validation can borrow them without copying.
     validations: Vec<(Algorithm, Validation)>,
 
-    /// Maps JWT IDs to cache entry expiration times for replay protection.
     jti_cache: Option<Mutex<LruCache<String, JtiCacheEntry>>>,
 
     enable_jti_check: bool,
@@ -207,12 +158,14 @@ impl JwtValidator {
         }
     }
 
-    /// Disables replay checks. Uses OIDC discovery unless `jwks_uri` is set.
+    /// Build a validator without replay checks that takes keys from `jwks_uri` when set and finds
+    /// them by OIDC discovery otherwise.
     pub async fn from_config(config: JwtConfig) -> Result<Self, JwtValidatorError> {
         Self::from_config_with_options(config, false).await
     }
 
-    /// Enable replay protection with `enable_jti_check` for tokens carrying a `jti`.
+    /// Build a validator from `config`; `enable_jti_check` turns on replay protection for tokens
+    /// carrying a `jti`.
     pub async fn from_config_with_options(
         config: JwtConfig,
         enable_jti_check: bool,
@@ -356,7 +309,6 @@ impl JwtValidator {
         Ok(())
     }
 
-    /// See [`JwtConfig::role_claim`] for when alternate claims apply.
     fn extract_role(&self, claims: &StandardClaims) -> Role {
         let role_value = claims.extra.get(&self.config.role_claim);
 
@@ -412,7 +364,6 @@ impl JwtValidator {
     }
 }
 
-/// Loopback JWKS and signed tokens shared by validator and middleware tests.
 #[cfg(test)]
 #[path = "../tests/unit/jwt/test_support.rs"]
 pub(crate) mod test_support;

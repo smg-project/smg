@@ -1,11 +1,6 @@
-//! Rows retain the registered spelling. Pairing and engine family counts use the worker
-//! crate's interpretation of the runtime name, just as object construction does.
-
 use super::*;
 use crate::worker_host::{Members, Objects};
 
-/// No task follows the store here. Both writers share the door's turn and apply drains
-/// to the object first, so decisions can use the holder's list as soon as the call returns.
 #[tokio::test]
 async fn a_decision_behind_an_acknowledged_call_reads_the_fleet_the_call_left() {
     use std::collections::BTreeSet;
@@ -94,7 +89,6 @@ fn a_call_builds_a_rows_object_at_its_write_and_its_status_follows() {
     };
     door.register(&operator(), under(TERM), &ask(ranks, Mode::Add))
         .expect("two ranks");
-    // Each rank's signal precedes the next rank's registration.
     assert_eq!(told(), ["registered", "status", "registered", "status"]);
     let hosted = ReplicaMembershipWriter::new(Arc::clone(&door), operator(), under(TERM));
     let own = "grpc://own:8000";
@@ -175,7 +169,6 @@ fn held_door() -> (Arc<MemoryStore>, MembershipCalls, Arc<Objects<Members>>) {
     (store, door, objects)
 }
 
-/// Counts outside the current generation's lists, engine families first and zones second.
 fn outside(store: &MemoryStore, objects: &Objects<Members>) -> [u32; 2] {
     store.deciding(|world| objects.outside(world.spec().lists()))
 }
@@ -202,8 +195,6 @@ fn outside_engines(listed: &[&str], names: &[&str]) -> u32 {
     outside(&store, &objects)[0]
 }
 
-/// In release, subtract Callgrind totals varying only walks in `OUTSIDE_WALK=<rows>:<walks>`.
-/// Use `OUTSIDE_HOLD` with the same format to isolate the part under the holder's read lock.
 #[test]
 #[ignore = "a measurement for the Numbers table, run by name"]
 fn measure_a_scrapes_walk() {
@@ -257,8 +248,6 @@ fn two_registrations_that_spell_a_listed_runtime_two_ways_stand_inside_its_list(
     assert_eq!(outside_engines(&["another"], &[spelled, name]), 2);
 }
 
-/// A nonempty family list must name known runtimes canonically. Unknown names match literally.
-/// The worker crate's value for no runtime never counts as outside.
 #[test]
 fn the_count_outside_a_list_reads_every_other_name_as_the_holder_does() {
     use smg_worker::worker::RuntimeType;
@@ -275,7 +264,6 @@ fn the_count_outside_a_list_reads_every_other_name_as_the_holder_does() {
     assert_eq!(outside_engines(&["made-up"], &["MADE-UP"]), 1);
 }
 
-/// Each scrape uses the current rows and lists, including in-place updates.
 #[test]
 fn a_later_list_and_a_row_written_again_are_counted_by_the_same_reading() {
     use smg_worker::worker::RuntimeType;
@@ -333,7 +321,6 @@ fn viewing(
     AppliedSpec::validate(&document).expect("the document validates")
 }
 
-/// Label selectors alone leave no rows outside. Family and zone counts are independent.
 #[test]
 fn the_count_outside_the_lists_follows_each_write_and_each_generation() {
     let (store, _door, objects) = held_door();

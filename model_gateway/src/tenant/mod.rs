@@ -1,5 +1,3 @@
-//! Canonical tenant identity and per-request metadata for serving paths.
-
 use std::{
     fmt::{self, Write as _},
     net::{IpAddr, Ipv4Addr},
@@ -23,8 +21,7 @@ pub enum TenantIdentity {
 }
 
 impl TenantIdentity {
-    /// Serving IDs need one allocation for a prefixed key. Anonymous and explicit keys reuse
-    /// shared text.
+    /// The tenant key for this identity: its id prefixed by its kind, or an explicit key as given.
     #[must_use]
     pub fn into_key(self) -> TenantKey {
         match self {
@@ -40,8 +37,6 @@ impl TenantIdentity {
 
 static ANONYMOUS_TENANT_KEY: LazyLock<TenantKey> = LazyLock::new(|| TenantKey::new("anonymous"));
 
-/// Serving IDs up to [`MAX_TENANT_ID_LEN`] bytes fit on the stack with their prefix.
-/// Longer text that overflows the buffer falls back to a `String`.
 fn prefixed_key(prefix: &str, id: &dyn fmt::Display) -> TenantKey {
     let mut text = StackText::<256>::default();
     if write!(text, "{prefix}{id}").is_ok() {
@@ -54,8 +49,6 @@ fn prefixed_key(prefix: &str, id: &dyn fmt::Display) -> TenantKey {
 
 const IPV4_KEY_LEN: usize = "ip:255.255.255.255".len();
 
-/// Match [`prefixed_key`] for `ip:<a.b.c.d>` without paying formatting costs on the common
-/// path for requests with no named tenant.
 fn ipv4_key(addr: Ipv4Addr) -> TenantKey {
     let mut text = [0u8; IPV4_KEY_LEN];
     text[..3].copy_from_slice(b"ip:");
@@ -82,7 +75,6 @@ fn ipv4_key(addr: Ipv4Addr) -> TenantKey {
     }
 }
 
-/// `write_str` copies whole UTF-8 strings and fails on overflow without changing the buffer.
 struct StackText<const N: usize> {
     bytes: [u8; N],
     len: usize,
@@ -152,9 +144,8 @@ impl DataPlaneCaller {
     }
 }
 
-/// [`RouteRequestMeta`] carries this configured ID only for callers authenticated through
-/// `tenant_api_keys`, keeping tenant metrics bounded. Shared `--api-key`, header, IP and
-/// anonymous callers have no such extension.
+/// Carried only for callers authenticated through `tenant_api_keys`, keeping tenant metrics
+/// bounded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthenticatedTenantId(Arc<str>);
 
@@ -186,8 +177,6 @@ pub fn canonical_tenant_key(identity: TenantIdentity) -> TenantKey {
     identity.into_key()
 }
 
-/// Whether `key` has a serving request's form (`auth:<id>`, `header:<value>`,
-/// `ip:<address>` or `anonymous`). Only admin routes take explicit keys.
 /// Callers must check header trust separately.
 #[must_use]
 pub fn is_canonical_serving_tenant_key(key: &str) -> bool {

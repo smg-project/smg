@@ -1,37 +1,11 @@
 //! Keyed arguments: the events of one call written as its name and then `<arg_key>` and
-//! `<arg_value>` pairs, from its bytes.
+//! `<arg_value>` pairs (GLM, Hy4, Hy V3, Ling, IQuest, LongCat), each family with its own
+//! spellings ([`Tags`]) and newlines ([`Newlines`]). The engine's table owns the call markers: it
+//! enters this assembler after the opening marker and hands over the closing one as the call's end.
 //!
-//! GLM, Hy4, Hy V3, Ling, IQuest and LongCat write a call as
-//!
-//! ```text
-//! <tool_call>get_weather
-//! <arg_key>city</arg_key>
-//! <arg_value>Paris</arg_value><arg_key>days</arg_key>
-//! <arg_value>3</arg_value>
-//! </tool_call>
-//! ```
-//!
-//! each with its own spellings of the four tags ([`Tags`]) and its own newlines around them (Ling
-//! writes one after the name, after each `</arg_key>` and before the close, GLM 4.5 and 4.6 one
-//! after the name, after each `</arg_key>` and after each `</arg_value>`, K2-Horizon the same under
-//! `ifm|`-prefixed tags with the block's own around its calls, LongCat the same under
-//! `longcat_`-prefixed tags with no block, Hy V3 K2-Horizon's under the plain tags with
-//! `<tool_sep>` after the name ([`Tags::name_end`]), Hy4 and IQuest none; [`Newlines`]). The
-//! engine's table
-//! owns the call markers: it enters this assembler after the opening marker and leaves it at the
-//! closing one, which it hands over as the call's end. Between the two the assembler reads the
-//! name and the tags itself.
-//!
-//! What the assembler cannot read as the call is never content: the block's markers and tags are
-//! the format's own tokens, and the text between them where the syntax has no place for text is
-//! the model's failed call, which the families' own parsers drop whole. Such bytes are refused
-//! ([`refuse`]): a `Malformed` event of no bytes with the reason counts the failure
-//! where it stands, the bytes leave as `Dropped { MalformedCall }`, and a call that started keeps
-//! the pairs it read and gets no close, since it is no whole call ([`Assembler::close`]); a bare
-//! closing tag between pairs is the one refusal that costs the call nothing, since it carries no
-//! member the client could lose.
-//!
-//! Notes on what this module decides, and on what it leaves open: `docs/assemblers.md`.
+//! Bytes the syntax has no place for are refused ([`refuse`]), never content, and a started call
+//! that refused any gets no close ([`Assembler::close`]); a bare closing tag between pairs is
+//! refused too but costs the call nothing, since it carries no member the client could lose.
 
 use std::borrow::Cow;
 
@@ -52,8 +26,6 @@ const KEY_CLOSE: usize = 1;
 const VALUE_OPEN: usize = 2;
 const VALUE_CLOSE: usize = 3;
 
-/// Whether `text` can be a function's name: no whitespace, quote, brace, bracket, parenthesis or
-/// angle bracket, the delimiters of prose, a string, JSON, a list, a pythonic call and a tag.
 fn is_name(text: &str) -> bool {
     !text.chars().any(|c| {
         c.is_whitespace()
@@ -73,36 +45,28 @@ pub struct Tags {
     pub key_close: &'static str,
     pub value_open: &'static str,
     pub value_close: &'static str,
-    /// What the template writes after the call's name, before the newline and the first pair or
-    /// the close: Hy V3's `<tool_sep>`; nothing for the other families. The assembler takes it
-    /// off the name ([`Assembler`]); the grammar spells it after the name.
+    /// Hy V3's `<tool_sep>` after the call's name, empty for other families; the assembler takes it
+    /// off the name and the grammar spells it.
     pub name_end: &'static str,
     pub newlines: Newlines,
 }
 
 /// Where a template writes a newline around a call's keyed arguments: each field is the text it
-/// writes at that place, a newline or nothing. What the recorded calls show, place by place, is
-/// in the constants.
+/// writes at that place, a newline or nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Newlines {
-    /// After the call's name.
     pub after_name: &'static str,
-    /// Between `</arg_key>` and `<arg_value>`.
     pub after_key: &'static str,
-    /// After `</arg_value>`, whether or not a pair follows.
     pub after_value: &'static str,
-    /// Before the call's close, whether or not a pair came.
     pub before_close: &'static str,
-    /// Inside a block of calls, before each call's opener. The block's two places are the
-    /// grammar's alone: the table owns the block's markers, and the assembler never sees the
-    /// bytes between them.
+    /// The block's two places are the grammar's alone: the table owns the block's markers and the
+    /// assembler never sees the bytes between them.
     pub block_before_call: &'static str,
-    /// Inside a block of calls, before the block's close.
     pub block_before_close: &'static str,
 }
 
 impl Newlines {
-    /// Nothing anywhere: GLM 4.7 and later, IQuest, Hy4.
+    /// No newline at any place: GLM 4.7 and later, IQuest and Hy4.
     pub const NONE: Self = Self {
         after_name: "",
         after_key: "",
@@ -112,10 +76,8 @@ impl Newlines {
         block_before_close: "",
     };
 
-    /// Ling's: after the name, after each `</arg_key>` and before the close, nothing between
-    /// pairs, so a call without arguments reads `<tool_call>NAME\n\n</tool_call>` (every one of
-    /// the 259 in ling-3.0-flash's recorded parse sets) and two pairs read
-    /// `</arg_value><arg_key>`.
+    /// Ling's: a newline after the name, after each `</arg_key>` and before the close, none between
+    /// pairs, so a call without arguments reads `<tool_call>NAME\n\n</tool_call>`.
     pub const LING: Self = Self {
         after_name: "\n",
         after_key: "\n",
@@ -125,11 +87,8 @@ impl Newlines {
         block_before_close: "",
     };
 
-    /// GLM 4.5 and 4.6's: after the name, after each `</arg_key>` and after each `</arg_value>`,
-    /// nothing of its own before the close, so a call without arguments reads
-    /// `<tool_call>NAME\n</tool_call>` (280 of 280 in glm-4.6's recorded parse sets), two pairs
-    /// read `</arg_value>\n<arg_key>` (23,167 of 23,167) and the close follows the last pair's
-    /// newline (19,254 of 19,254).
+    /// GLM 4.5 and 4.6's: a newline after the name, after each `</arg_key>` and after each
+    /// `</arg_value>`, and none of its own before the close.
     pub const GLM4: Self = Self {
         after_name: "\n",
         after_key: "\n",
@@ -139,11 +98,8 @@ impl Newlines {
         block_before_close: "",
     };
 
-    /// K2-Horizon's: GLM 4.5 and 4.6's places, and the block's own newline before each call and
-    /// before the block's close, so a turn's calls read
-    /// `<ifm|tool_calls>\n<ifm|tool_call>NAME\n…</ifm|tool_call>\n</ifm|tool_calls>` (in
-    /// k2-horizon-36b's recorded shapes set: 4 of 4 zero-argument calls `NAME\n</ifm|tool_call>`,
-    /// 2,667 pairs followed by `\n<ifm|arg_key>`, 1,588 last pairs by `\n</ifm|tool_call>`).
+    /// K2-Horizon's: the newlines of [`Self::GLM4`], and a newline before each call in the block
+    /// and before the block's close.
     pub const K2_HORIZON: Self = Self {
         block_before_call: "\n",
         block_before_close: "\n",
@@ -152,7 +108,7 @@ impl Newlines {
 }
 
 impl Tags {
-    /// The plain tags with nothing between them: GLM 4.7 and later, IQuest.
+    /// The tags `<arg_key>` and `<arg_value>` with no newlines: GLM 4.7 and later, IQuest.
     pub const PLAIN: Self = Self {
         key_open: "<arg_key>",
         key_close: "</arg_key>",
@@ -162,13 +118,13 @@ impl Tags {
         newlines: Newlines::NONE,
     };
 
-    /// The plain tags with Ling's newlines.
+    /// The tags of [`Self::PLAIN`] with Ling's newlines.
     pub const LING: Self = Self {
         newlines: Newlines::LING,
         ..Self::PLAIN
     };
 
-    /// The plain tags with GLM 4.5 and 4.6's newlines.
+    /// The tags of [`Self::PLAIN`] with GLM 4.5 and 4.6's newlines.
     pub const GLM4: Self = Self {
         newlines: Newlines::GLM4,
         ..Self::PLAIN
@@ -194,20 +150,15 @@ impl Tags {
         newlines: Newlines::NONE,
     };
 
-    /// Hy V3's spelling: the plain tags with K2-Horizon's newlines, and `<tool_sep>` after the
-    /// name (every one of the 18 calls in hy-memory-30b-a3b's recorded parse sets reads
-    /// `<tool_call>NAME<tool_sep>\n`, the one without arguments
-    /// `<tool_call>NAME<tool_sep>\n</tool_call>`).
+    /// Hy V3's spelling: the tags of [`Self::PLAIN`] with K2-Horizon's newlines, and `<tool_sep>`
+    /// after the call's name.
     pub const HY_V3: Self = Self {
         name_end: "<tool_sep>",
         newlines: Newlines::K2_HORIZON,
         ..Self::PLAIN
     };
 
-    /// LongCat's spelling, every tag prefixed `longcat_`, with GLM 4.5 and 4.6's newlines (in
-    /// longcat-2.5's recorded parse sets, 18 of 18 calls read `<longcat_tool_call>NAME\n`,
-    /// 28 of 28 pairs `</longcat_arg_key>\n<longcat_arg_value>` and `</longcat_arg_value>\n`, the
-    /// one without arguments `<longcat_tool_call>NAME\n</longcat_tool_call>`).
+    /// LongCat's spelling, every tag prefixed `longcat_`, with GLM 4.5 and 4.6's newlines.
     pub const LONGCAT: Self = Self {
         key_open: "<longcat_arg_key>",
         key_close: "</longcat_arg_key>",
@@ -233,10 +184,8 @@ pub struct Assembler {
     id: String,
     tags: Tags,
     scanner: Scanner,
-    /// The arguments object as it is written, with the bytes carried for the next event's source.
     object: Object,
     stage: Stage,
-    /// The function's name once `ToolCallStart` was pushed.
     function: Option<String>,
     /// Whether the syntax refused bytes inside the started call (text where it has tags, a tag
     /// out of its place or cut short, an empty key, a key or a value held for its close that the
@@ -245,8 +194,6 @@ pub struct Assembler {
     /// nothing is made up for its close ([`Self::close`]).
     refused: bool,
     done: bool,
-    /// The buffer the events of a piece the scanner held fill before they go out owned
-    /// (`take_owned`): kept between pieces with its room.
     scratch: Events<'static>,
 }
 
@@ -268,14 +215,13 @@ enum Stage {
 struct ValueState {
     key: String,
     kind: Option<Kind>,
-    /// Where the value's text starts in `carried`, while it is held.
     start: usize,
     mode: Mode,
 }
 
 impl Assembler {
-    /// An assembler for the call at `index` with the id the format minted for it, positioned
-    /// just after the call's opening marker.
+    /// An assembler for the call at `index` with the id the format minted for it, positioned just
+    /// after the call's opening marker.
     pub fn new(index: u32, id: impl Into<String>, tags: Tags) -> Self {
         Self {
             id: id.into(),
@@ -300,22 +246,8 @@ impl Assembler {
         self.function.is_some()
     }
 
-    /// The call's end: `terminal` is the closing marker the engine read (its bytes go into
-    /// `ToolCallEnd`), or nothing when the block ended another way. A call that has not been
-    /// named yet is named from the text so far; after the last value the object is closed, when
-    /// the syntax read the call whole; inside a key or a value held for its close what was held
-    /// is refused and its member is never written, as is a tag the end cut short between pairs,
-    /// the member the model had begun; inside a streamed string the string is closed
-    /// first ([`Self::close_open_string`]): the model ended the call, so the value's bytes are the
-    /// value whole, and one `Malformed { OpenAtTheMarker }` event of no bytes before the closing
-    /// quote says the marker closed it; a block with no name at all has its bytes, the marker's
-    /// included, refused. A call inside which the syntax refused bytes, here or earlier
-    /// (`refused`), gets no close: the model put something in the call that the client will not
-    /// get, so its arguments stay the strict JSON prefix the fragments wrote and no whole value,
-    /// which is how a client that reads them as JSON is told, as a cut call tells it. (The
-    /// families' own parsers hand such a call out whole with the pairs their reader matched, `{}`
-    /// when none; a client read a well-formed call with no word that the model's call had
-    /// failed.)
+    /// A call inside which the syntax refused bytes gets no close, so its arguments stay a strict
+    /// JSON prefix and no whole value.
     pub fn close(mut self, terminal: &str, out: &mut Events) {
         if self.done {
             return;
@@ -344,10 +276,6 @@ impl Assembler {
             _ => self.report(MalformedReason::TagCutShort, out),
         }
         if self.refused {
-            // No close for a call the syntax refused bytes in: the fragments stand, a strict JSON
-            // prefix and no whole value, and the refusal's own event of no bytes stands inside the
-            // call, as the contract asks of a call that ends without whole arguments. The
-            // whitespace carried since the last tag is the template's, dropped as its wrapping.
             self.object.drop_carried(out);
         } else {
             let source = Text::uncounted(std::mem::take(&mut self.object.carried));
@@ -362,24 +290,7 @@ impl Assembler {
     }
 
     /// The stream was cut: nothing is closed, so arguments cut short never look complete to a
-    /// client, and the call's bytes stay the call's. A streamed string's open fragment stays open,
-    /// the bytes the scanner held as a start of a tag its text, since no tag followed; a value held
-    /// for its close leaves as the call's own fragment, its key and its bytes as the model wrote
-    /// them (`, "prefs": {"size": "large", "temp`) where they are a strict prefix of a JSON value
-    /// and as the opening of a string holding them where they are not ([`cut_json`]), since a
-    /// client reads the prefix as written under `length`, the member is never lost and every
-    /// fragment keeps the arguments a strict JSON prefix; a start of a tag held behind the value is
-    /// its text too where the two together are still such a prefix (`{"q": "a <`) or where the
-    /// value opens as a string anyway (`hel<`), and leaves after the call's end as the syntax's
-    /// wrapping where the text alone is a JSON prefix or a complete Python literal (`12</arg_v`,
-    /// `True</arg_v`); a string whose key came and no byte of it opens, `{"key": "`; a key whose
-    /// two tags came and whose value tag did not opens its member, `"key": `, and a start of the
-    /// value tag leaves after the call's end as the syntax's wrapping; a key tag the cut found open
-    /// and the template's whitespace between pairs leave as wrapping too ([`DropReason::Wrapper`]).
-    /// A call that started still ends, with no bytes of its own, as every assembler ends one, after
-    /// the one `Malformed { UnterminatedRegion }` event of no bytes that says that its arguments
-    /// are no whole value ([`end_cut_call`]); what a block that named no call held is refused as
-    /// `UnterminatedRegion`.
+    /// client; a value held for its close leaves as a strict JSON prefix ([`cut_json`]).
     pub fn finish(mut self, out: &mut Events) {
         if self.done {
             return;
@@ -410,12 +321,9 @@ impl Assembler {
                     }
                     Mode::Whole | Mode::Undecided => {
                         let text = held_text(&self.object.carried, start, None);
-                        // A start of a tag held behind the value is the value's own text where
-                        // the two together are still a strict prefix of a JSON value
-                        // (`{"q": "a <`) and where the value opens as a string anyway (`hel<`),
-                        // as it is in a streamed string; where the text alone is a JSON prefix
-                        // or a complete Python literal (`12</arg_v`, `True</arg_v`) the tail
-                        // leaves after the call's end as wrapping.
+                        // A held tag start is the value's text where the two together are still a
+                        // JSON prefix or the value opens as a string; after a JSON prefix or Python
+                        // literal it leaves as wrapping.
                         let joined = format!("{text}{tail}");
                         let kept =
                             !tail.is_empty() && (json_prefix(&joined) || cut_opens_a_string(text));
@@ -450,9 +358,6 @@ impl Assembler {
         self.end_cut(cut_tag.unwrap_or_default(), out);
     }
 
-    /// The cut call's end ([`Self::finish`]): the one `Malformed { UnterminatedRegion }` event of
-    /// no bytes and `ToolCallEnd`, then `tag`, a start of a tag the cut left short behind a value
-    /// or a key, as the syntax's wrapping, so that every byte keeps its place.
     fn end_cut(&mut self, tag: String, out: &mut Events) {
         end_cut_call(self.object.index, String::new(), "", out);
         if !tag.is_empty() {
@@ -464,18 +369,9 @@ impl Assembler {
         self.done = true;
     }
 
-    /// The stream's stop inside the call: the model's own end of output, not a cut. The call ends
-    /// as its closing marker would end it, with no bytes for the end ([`Self::close`]): a call
-    /// not yet named is named from its text, a key or a value held for its close, or a tag between
-    /// pairs, that the stop found open is refused and the call gets no close, as any call the
-    /// syntax refused bytes in
-    /// (`refused`), a block with no name has its bytes refused. A streamed string still open is
-    /// closed first ([`Self::close_open_string`]), under the stop's word. One `Malformed {
-    /// OpenAtTheStop }` event of no bytes stands before the fragment that closes what was open,
-    /// so that the shape is counted ([`open_at_the_stop`](super::open_at_the_stop)): for a string
-    /// the stop closed under any table, and for the call itself where the table has no stop row
-    /// (`as_marker`), since there the template writes the marker the model skipped, and only for
-    /// a call read whole: a call that gets no close has none to announce.
+    /// The model's own end of output, not a cut: the call ends as its closing marker would;
+    /// `as_marker` means the table's stop row closes the call, so the stop stands for its marker;
+    /// without it a whole call is announced open at the stop.
     pub fn stop(mut self, as_marker: bool, out: &mut Events) {
         if self.done {
             return;
@@ -485,9 +381,6 @@ impl Assembler {
             self.object.carried.push_str(&held);
             self.name_call(out);
         }
-        // A key or a value held for its close, or a tag between pairs, that the stop found open is
-        // refused by the close below, and a call the syntax refused bytes in gets no close:
-        // nothing to announce.
         let whole =
             !self.refused && matches!(self.stage, Stage::Between) && self.scanner.held().is_empty();
         let string_closed = self.close_open_string(MalformedReason::OpenAtTheStop, out);
@@ -497,12 +390,6 @@ impl Assembler {
         self.close("", out);
     }
 
-    /// A streamed string still open when the call ends, at its closing marker or at the stream's
-    /// stop: the model wrote nothing more of the value after the call's end, so its bytes are the
-    /// value whole, and the bytes the scanner held as the start of a tag are its text too, since
-    /// no tag followed. The string is closed: the one word of no bytes (`why`: the end that closed
-    /// it, [`left_open`](super::left_open)), then the closing quote, and the call goes on to close
-    /// as after a value's own tag. Says whether a string was open; nothing happens otherwise.
     fn close_open_string(&mut self, why: MalformedReason, out: &mut Events) -> bool {
         if !matches!(
             self.stage,
@@ -525,8 +412,6 @@ impl Assembler {
         let bytes = self.tags.text(tag);
         match &self.stage {
             Stage::Name => {
-                // The first tag ends the name; the call starts here, and the tag is read as
-                // between keys.
                 self.name_call(out);
                 if self.started() {
                     self.tag_between(tag, out);
@@ -551,7 +436,6 @@ impl Assembler {
                 self.open_value(key, declared);
             }
             Stage::Value(_) if tag == VALUE_CLOSE => self.close_value(bytes, out),
-            // Inside a value, the other tags are the value's text.
             Stage::Value(_) => self.text(bytes, out),
             // A tag cuts a key short, or stands where the syntax has another: the bytes so far
             // are refused, and the tag is read as between keys.
@@ -563,11 +447,6 @@ impl Assembler {
         }
     }
 
-    /// A tag between keys: `<arg_key>` opens one, once the call has started; the other three, and
-    /// any tag in a block that named no call, have no place here and are refused: `<arg_value>`
-    /// opens a value with no key, a member the client will not get, so the call is then no whole
-    /// call ([`Self::release`]); a bare closing tag costs it nothing
-    /// ([`Self::release_stray_close`]).
     fn tag_between(&mut self, tag: usize, out: &mut Events) {
         let bytes = self.tags.text(tag);
         if tag == KEY_OPEN && self.started() {
@@ -590,7 +469,6 @@ impl Assembler {
         }
     }
 
-    /// Text where the syntax has tags: whitespace is the template's, anything else is refused.
     fn text_between(&mut self, text: &str, out: &mut Events) {
         for (run, space) in runs(text) {
             if space {
@@ -621,9 +499,6 @@ impl Assembler {
         refuse(bytes.to_string(), MalformedReason::TagOutOfPlace, out);
     }
 
-    /// The carried bytes refused with `why` ([`Object::refuse`]: the counted event of no bytes,
-    /// the bytes as `Dropped { MalformedCall }`); nothing when none. Inside a started call the
-    /// call is then no whole call ([`Self::close`]).
     fn report(&mut self, why: MalformedReason, out: &mut Events) {
         if self.object.carried.is_empty() {
             return;
@@ -632,10 +507,6 @@ impl Assembler {
         self.refused |= self.started();
     }
 
-    /// The text so far is the call's name, less the whitespace around it and the text the
-    /// spelling writes after the name ([`Tags::name_end`], Hy V3's `<tool_sep>`): the call
-    /// starts, and the whitespace after the name is carried into the next source. Text that is
-    /// no name is refused, and no call starts.
     fn name_call(&mut self, out: &mut Events) {
         let text = self.object.carried.trim();
         let name = text
@@ -644,9 +515,8 @@ impl Assembler {
             .trim_end()
             .to_string();
         if name.is_empty() {
-            // The spelling's text after the name with no name before it (`<tool_call><tool_sep>`):
-            // no call starts, and the bytes are the nameless call's, refused with what follows
-            // them rather than dropped as the template's spacing.
+            // The separator with no name before it is refused with the nameless call rather than
+            // dropped as the template's spacing.
             if !text.is_empty() {
                 self.object.refuse(MalformedReason::CallWithoutName, out);
             }
@@ -654,8 +524,6 @@ impl Assembler {
             return;
         }
         if !is_name(&name) {
-            // Text where the name should be, a JSON call inside a code fence or prose: refused,
-            // and no call starts.
             self.object
                 .refuse(MalformedReason::TextWhereTheNameShouldBe, out);
             self.stage = Stage::Between;
@@ -674,7 +542,6 @@ impl Assembler {
         self.stage = Stage::Between;
     }
 
-    /// `<arg_value>` after a key: the value begins, typed by what the tool declares for it.
     fn open_value(&mut self, key: String, declared: &Declared) {
         let function = self.function.as_deref().unwrap_or_default();
         let kind = declared.kind(function, &key);
@@ -699,14 +566,12 @@ impl Assembler {
             .value_bytes(&value.key, value.start, &mut value.mode, text, out);
     }
 
-    /// `</arg_value>`: a streamed string gets its closing quote, any other value is written whole.
     fn close_value(&mut self, tag: &str, out: &mut Events) {
         let Stage::Value(value) = &self.stage else {
             return;
         };
         let fragment = match value.mode {
             Mode::Streaming { opened: true } => "\"".to_string(),
-            // An empty string: its opening and closing quotes come together.
             Mode::Streaming { opened: false } => self.object.member(&value.key, "\"\""),
             Mode::Whole | Mode::Undecided => {
                 let written = json(
@@ -796,12 +661,10 @@ mod tests {
         }])
     }
 
-    /// The events of one block fed in `pieces`, closed by the call's marker or cut.
     fn run<'p>(pieces: &[&'p str], cut: bool) -> Vec<Event<'p>> {
         run_with(Tags::PLAIN, pieces, cut)
     }
 
-    /// [`run`] under a family's spelling of the tags.
     fn run_with<'p>(tags: Tags, pieces: &[&'p str], cut: bool) -> Vec<Event<'p>> {
         let mut assembler = Assembler::new(0, "call_0", tags);
         let mut out = Events::new();
@@ -817,8 +680,6 @@ mod tests {
         out.drain()
     }
 
-    /// The events of one block fed in `pieces`, then the stream's stop under a table with no stop
-    /// row.
     fn stopped<'p>(pieces: &[&'p str]) -> Vec<Event<'p>> {
         let mut assembler = Assembler::new(0, "call_0", Tags::PLAIN);
         let mut out = Events::new();
@@ -854,7 +715,6 @@ mod tests {
             .collect()
     }
 
-    /// The text of a refused call block, in order: the `Dropped { MalformedCall }` events.
     fn refused<'a>(events: &'a [Event<'_>]) -> Vec<&'a str> {
         events
             .iter()
@@ -868,8 +728,6 @@ mod tests {
             .collect()
     }
 
-    /// The malformed events' reasons, each run of one reason once, so that a cut inside a run of
-    /// text (two events for one) reads as the whole does.
     fn reasons(events: &[Event]) -> Vec<MalformedReason> {
         let mut reasons: Vec<MalformedReason> = Vec::new();
         for (_, why) in malformed(events) {
@@ -921,11 +779,6 @@ mod tests {
         );
     }
 
-    /// A value nested past the bound the crate's JSON reader puts on a call's arguments, the
-    /// arguments object counted, is a string holding its text, at its closing tag and at a cut
-    /// alike, as any text that reader does not take is, so that the fragments stay a prefix it
-    /// takes (the fuzz campaign's `json-prefix` class on this syntax); one level shallower reads
-    /// as the JSON it is.
     #[test]
     fn a_value_nested_past_the_json_readers_bound_is_a_string_whole_and_cut() {
         let past = PartialJson::DEFAULT_MAX_DEPTH;
@@ -945,9 +798,8 @@ mod tests {
         let cut = run(&[&opened], true);
         assert_eq!(fragments(&cut), [format!("{{\"x\": \"{open}")]);
         assert_eq!(malformed(&cut), [("", MalformedReason::UnterminatedRegion)]);
-        // A value cut right after a `\u` escape short of its digits: a strict reader reads four
-        // bytes past the text's end rather than refuse the quote, the crate's own judge refuses
-        // the escape, and the value opens a string holding its text, which both take.
+        // A strict reader reads four bytes past the text's end after a short `\u` escape; the
+        // crate's judge refuses it, so the value opens a string.
         let short = "[\"\\u1\"]";
         let shortened = format!("f<arg_key>x</arg_key><arg_value>{short}");
         let cut = run(&[&shortened], true);
@@ -956,8 +808,6 @@ mod tests {
 
     #[test]
     fn a_block_that_names_no_call_starts_none_and_has_every_byte_refused() {
-        // Two pairs: the second once reached `Stage::Key` and wrote arguments for a call that
-        // never started (smg #2842, claude[bot]).
         let output = concat!(
             "<arg_key>a</arg_key><arg_value>1</arg_value>",
             "<arg_key>b</arg_key><arg_value>2</arg_value>"
@@ -970,17 +820,12 @@ mod tests {
         assert!(malformed(&events)
             .iter()
             .any(|(text, why)| text.is_empty() && *why == MalformedReason::TagOutOfPlace));
-        // Every byte of the block, the closing marker included, is refused: none of it is an
-        // event a client reads as content.
         assert_eq!(refused(&events).concat(), format!("{output}{CLOSE}"));
         assert!(malformed(&events).iter().all(|(text, _)| text.is_empty()));
     }
 
     #[test]
     fn text_that_is_not_a_name_starts_no_call() {
-        // A JSON call quoted in a code fence (bellwether's probe), prose, a pythonic call written
-        // where the name goes (whole with a string, a number or nothing, or cut by the first
-        // tag), and a subscript.
         for text in [
             "\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n",
             "get weather<arg_key>n</arg_key><arg_value>1</arg_value>",
@@ -1001,7 +846,6 @@ mod tests {
                 "{text:?}"
             );
             assert_eq!(bytes(&events), format!("{text}{CLOSE}"));
-            // The block is refused whole, the marker that closed it included.
             assert_eq!(
                 refused(&events).concat(),
                 format!("{text}{CLOSE}"),
@@ -1016,9 +860,6 @@ mod tests {
 
     #[test]
     fn hy_v3s_separator_ends_the_name_and_is_the_calls_text() {
-        // Hy V3 writes `<tool_sep>` after the name: whole, cut inside the separator, and on a
-        // call without pairs, the name is the text before it and the separator is in the call's
-        // source, not in the name.
         let text = "f<tool_sep>\n<arg_key>s</arg_key>\n<arg_value>x</arg_value>\n";
         for pieces in [
             vec![text],
@@ -1041,8 +882,6 @@ mod tests {
         assert_eq!(starts(&events), 1);
         assert_eq!(arguments(&events), "{}");
         assert!(malformed(&events).is_empty());
-        // Text after the separator where the first tag should be is no name: refused, as under
-        // every spelling.
         let events = run_with(
             Tags::HY_V3,
             &["f<tool_sep>prose<arg_key>s</arg_key>\n<arg_value>x</arg_value>\n"],
@@ -1052,15 +891,10 @@ mod tests {
         assert!(malformed(&events)
             .iter()
             .any(|(_, why)| *why == MalformedReason::TextWhereTheNameShouldBe));
-        // The separator with no name before it: no call starts, and every byte of the block is
-        // refused with the nameless call, the separator among them (not dropped as the
-        // template's spacing).
         let text = "<tool_sep>\n<arg_key>s</arg_key>\n<arg_value>x</arg_value>\n";
         let events = run_with(Tags::HY_V3, &[text], false);
         assert_eq!(starts(&events), 0);
         assert!(fragments(&events).is_empty());
-        // The separator leaves refused, first of the block's bytes; what the syntax drops as
-        // the template's spacing is whitespace alone.
         assert_eq!(refused(&events).first().copied(), Some("<tool_sep>\n"));
         assert!(events.iter().all(|event| !matches!(
             event,
@@ -1071,8 +905,6 @@ mod tests {
             .any(|(_, why)| *why == MalformedReason::CallWithoutName));
         assert!(malformed(&events).iter().all(|(text, _)| text.is_empty()));
         assert_eq!(bytes(&events), format!("{text}{CLOSE}"));
-        // The separator alone before the close: the separator refused first, then the close on
-        // its own, two nameless calls, every byte in one event, no call started.
         let text = "<tool_sep>\n";
         let events = run_with(Tags::HY_V3, &[text], false);
         assert_eq!(starts(&events), 0);
@@ -1092,12 +924,10 @@ mod tests {
             )],
             false,
         );
-        // The pair the syntax read stands; the call refused the empty pair, so it gets no close.
         assert_eq!(arguments(&events), r#"{"n": 1"#);
         assert!(malformed(&events)
             .iter()
             .any(|(_, why)| *why == MalformedReason::EmptyKey));
-        // The empty pair's tags, and the value that followed with no key before it, are refused.
         assert_eq!(
             refused(&events),
             ["<arg_key></arg_key>", "<arg_value>", "x", "</arg_value>"]
@@ -1110,7 +940,6 @@ mod tests {
             &["f<arg_key>na<arg_key>n</arg_key><arg_value>1</arg_value>"],
             false,
         );
-        // The pair the syntax read stands; the call refused the cut key, so it gets no close.
         assert_eq!(arguments(&events), r#"{"n": 1"#);
         assert!(malformed(&events)
             .iter()
@@ -1132,7 +961,6 @@ mod tests {
             ],
             false,
         );
-        // The held `nu` and the piece that ruled null out go out together.
         assert_eq!(fragments(&events), [r#"{"ns": ""#, "number one", "\"", "}"]);
         let events = run(&["f<arg_key>ns</arg_key><arg_value></arg_value>"], false);
         assert_eq!(arguments(&events), r#"{"ns": ""}"#);
@@ -1150,8 +978,6 @@ mod tests {
         assert_eq!(starts(&events), 1);
         assert_eq!(fragments(&events), [r#"{"s": ""#, "Pa"]);
         assert_eq!(ends(&events), [""]);
-        // The arguments are no whole value: one `Malformed` event says so before the end, of no
-        // bytes since nothing was held at the cut.
         assert_eq!(
             malformed(&events),
             [("", MalformedReason::UnterminatedRegion)]
@@ -1161,8 +987,6 @@ mod tests {
             [Event::Malformed { .. }, Event::ToolCallEnd { .. }]
         ));
         assert_eq!(bytes(&events), "f<arg_key>s</arg_key><arg_value>Pa");
-        // A value held for its close is the call's own fragment, its key and its bytes as
-        // written; nothing of the block is refused, and the one event has no bytes.
         let events = run(&["f<arg_key>n</arg_key><arg_value>12"], true);
         assert_eq!(fragments(&events), [r#"{"n": 12"#]);
         assert_eq!(
@@ -1172,8 +996,6 @@ mod tests {
         assert!(refused(&events).is_empty(), "{events:?}");
         assert_eq!(ends(&events), [""]);
         assert_eq!(bytes(&events), "f<arg_key>n</arg_key><arg_value>12");
-        // A block with no name at all, cut: the tag before any name and the text after it are
-        // refused as they arrive, nothing is held at the cut, and no call started.
         let events = run(&["<arg_key>a"], true);
         assert_eq!(starts(&events), 0);
         assert!(ends(&events).is_empty());
@@ -1187,19 +1009,9 @@ mod tests {
         assert_eq!(refused(&events), ["<arg_key>", "a"]);
     }
 
-    /// A call the end of the stream cut inside a value held for its close, inside a streamed
-    /// string, after a key's tags, inside a key tag or between pairs: the member leaves as the
-    /// call's own fragment, its key and its bytes as written (an object, an integer, a string
-    /// that may still be null, an undeclared key's text, the start of a tag held inside the
-    /// value included), a string whose key came opens, a key whose value tag never came opens
-    /// its member, a key tag cut short and the template's whitespace leave as wrapping, nothing
-    /// is refused and nothing reaches a chat client as content, and the one `Malformed` event of
-    /// no bytes still says that the arguments are no whole value before the call's end; whole
-    /// and one character at a time.
     #[test]
     fn a_value_the_stream_end_cuts_leaves_as_the_calls_own_bytes_and_nothing_is_lost() {
         let cases: [(&str, &str, &[&str]); 21] = [
-            // A declared string: streamed as it came, a held start of a tag its text.
             ("f<arg_key>s</arg_key><arg_value>Pa", r#"{"s": "Pa"#, &[]),
             ("f<arg_key>s</arg_key><arg_value>Pa<", r#"{"s": "Pa<"#, &[]),
             (
@@ -1207,12 +1019,7 @@ mod tests {
                 r#"{"s": "Pa</arg_v"#,
                 &[],
             ),
-            // The key of a string came and no byte of it: the string opens.
             ("f<arg_key>s</arg_key><arg_value>", r#"{"s": ""#, &[]),
-            // A value held for its close: as written where that is a JSON prefix, a start of a
-            // tag held behind it its text where the two are still one and leaving after the
-            // call's end where the text alone is one; a word that is no literal is the opening
-            // of the string it would be written as, a held tag start inside it.
             ("f<arg_key>n</arg_key><arg_value>12", r#"{"n": 12"#, &[]),
             (
                 "f<arg_key>n</arg_key><arg_value>12</arg_v",
@@ -1255,11 +1062,8 @@ mod tests {
             ),
             ("f<arg_key>ns</arg_key><arg_value>nu", r#"{"ns": nu"#, &[]),
             ("f<arg_key>x</arg_key><arg_value>tr", r#"{"x": tr"#, &[]),
-            // The key's two tags came and the value tag did not: the member opens; a start of
-            // the value tag leaves after the call's end.
             ("f<arg_key>n</arg_key>", r#"{"n": "#, &[]),
             ("f<arg_key>n</arg_key>\n<arg_v", r#"{"n": "#, &["<arg_v"]),
-            // Inside a key tag, and between pairs with a start of the next key tag: wrapping.
             ("f<arg_key>n", "", &["<arg_key>n"]),
             (
                 "f<arg_key>s</arg_key><arg_value>Paris</arg_value>\n<arg_k",
@@ -1281,8 +1085,6 @@ mod tests {
                 let events = run(&pieces, true);
                 assert_eq!(bytes(&events), call, "{call:?} {how}");
                 assert_eq!(arguments(&events), expected, "{call:?} {how}: {events:?}");
-                // The contract of every fragment: the arguments so far are a strict prefix of a
-                // JSON value, one `serde_json` reads whole or stops reading only at its end.
                 let strict_prefix = match serde_json::from_str::<serde_json::Value>(expected) {
                     Ok(_) => true,
                     Err(error) => error.is_eof(),
@@ -1329,11 +1131,6 @@ mod tests {
         }
     }
 
-    /// The call's closing marker inside a streamed string: the model ended the call, so the
-    /// value's bytes are the value whole. The string is closed, what was held (`<` could begin
-    /// `<arg_key>`, but no tag followed) is its text, and one `Malformed { OpenAtTheMarker }` event
-    /// of no bytes stands before the closing quote; the object closes, the marker's bytes are the
-    /// call's end, and the arguments read as JSON.
     #[test]
     fn the_calls_end_inside_a_streamed_string_closes_it_there_and_says_so() {
         let events = run(&["f<arg_key>s</arg_key><arg_value>a <"], false);
@@ -1354,7 +1151,6 @@ mod tests {
             bytes(&events),
             format!("f<arg_key>s</arg_key><arg_value>a <{CLOSE}")
         );
-        // Nothing held: the value is the text as it came.
         let events = run(&["f<arg_key>s</arg_key><arg_value>Par"], false);
         assert_eq!(arguments(&events), r#"{"s": "Par"}"#);
         assert_eq!(malformed(&events), [("", MalformedReason::OpenAtTheMarker)]);
@@ -1363,7 +1159,6 @@ mod tests {
             bytes(&events),
             format!("f<arg_key>s</arg_key><arg_value>Par{CLOSE}")
         );
-        // A string its tag closed is whole: no word, however the block ended.
         let events = run(
             &["f<arg_key>s</arg_key><arg_value>Paris</arg_value>"],
             false,
@@ -1378,14 +1173,11 @@ mod tests {
             &["f\n<arg_key>n</arg_key>\n junk \n<arg_value>1</arg_value>\n"],
             false,
         );
-        // The pair the syntax read stands; the call refused the word, so it gets no close.
         assert_eq!(arguments(&events), r#"{"n": 1"#);
         assert!(malformed(&events)
             .iter()
             .any(|(text, why)| text.is_empty() && *why == MalformedReason::TextBetweenTags));
         assert_eq!(refused(&events), ["junk"]);
-        // The whitespace before the text is the template's; the key's tags carried before it go
-        // out with it, since nothing before the text can take them.
         assert!(events.iter().any(|e| matches!(
             e,
             Event::Dropped { text, why: DropReason::Wrapper } if text.text.ends_with("\n ")
@@ -1403,17 +1195,9 @@ mod tests {
         assert_eq!(read["q\"k"], "say \"hi\" \\ then\nnew");
     }
 
-    /// Every malformed shape of the module, whole and at every two-way cut: no event the
-    /// assembler pushes carries bytes a client reads as content, the bytes are refused behind an
-    /// event of no bytes, and a cut changes nothing but where a run of text splits.
     #[test]
     fn what_the_syntax_cannot_read_is_refused_never_carried_by_the_event() {
         for (output, cut) in [
-            // The shapes of a live cell's botched blocks: a name with a space, a key tag that
-            // never opened, a key a value close cut short, a value close written twice, a call
-            // written as Python with tags inside, an empty key; and the cut ones (a value held
-            // for its close that the stream's end cuts is the call's own, not a refusal: see the
-            // cut tests).
             (
                 "probability_dice roll<arg_key>n</arg_key><arg_value>2</arg_value>",
                 false,
@@ -1492,13 +1276,6 @@ mod tests {
         }
     }
 
-    /// A refused run inside a call that read a pair before it and one after it, in four
-    /// spellings of the tags: the pairs stand as the call's fragments, and nothing is made up for
-    /// the call's close, so the arguments are a strict JSON prefix and no whole value (what the
-    /// fragments promise until a call's own end says it is whole: a client that reads them as
-    /// JSON is told the call failed, where it read a closed object with the word missing before);
-    /// the word is counted and never content; whole and at every cut. A call the syntax read
-    /// whole still closes its object.
     #[test]
     fn a_call_the_syntax_refused_bytes_inside_keeps_its_pairs_and_gets_no_close() {
         for tags in [Tags::PLAIN, Tags::K2_HORIZON, Tags::HY4, Tags::LONGCAT] {
@@ -1529,7 +1306,6 @@ mod tests {
                     serde_json::from_str::<serde_json::Value>(&written).is_err(),
                     "{tags:?} {pieces:?}: {written:?} reads as a whole value"
                 );
-                // A cut inside the word splits its report in two; every report is of no bytes.
                 let reported = malformed(&events);
                 assert!(
                     !reported.is_empty()
@@ -1549,11 +1325,6 @@ mod tests {
         }
     }
 
-    /// A call whose every pair the syntax refused (the values written without their tag, as a
-    /// model once wrote both of a call's parameters) is no whole call: no fragment and no close,
-    /// where `{}` closed before. The stop makes nothing up for such a call either, nor for a value
-    /// it found held for its close, so it announces no close; a call read whole announces its
-    /// close as before.
     #[test]
     fn a_call_whose_every_pair_the_syntax_refused_gets_no_close_at_the_marker_or_the_stop() {
         let events = run(
@@ -1595,11 +1366,6 @@ mod tests {
         assert_eq!(malformed(&whole), [("", MalformedReason::OpenAtTheStop)]);
     }
 
-    /// A stray closing tag between pairs (`</arg_value>` written twice after the last value, a
-    /// recorded shape) is refused and counted but costs the call nothing: it carries no member
-    /// the client could lose, so the call closes whole. A tag the block's end cut short between
-    /// pairs is a member the model had begun: refused as cut short, the call gets no close, and
-    /// the stop announces none for it.
     #[test]
     fn a_stray_close_between_pairs_costs_the_call_nothing_and_a_cut_tag_its_close() {
         for stray in ["</arg_value>", "</arg_key>"] {

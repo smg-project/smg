@@ -1,10 +1,4 @@
-//! Track absolute regressions in Qwen3 resampling and Whisper-compatible log-mel extraction.
-//! Run `cargo bench -p llm-multimodal --bench audio_preprocess -- --save-baseline <name>`.
-//! Use `--baseline <name>` on a later run. Pin to one core (`taskset -c 0`) on a shared host.
-//!
-//! Avoid comparing implementations by Criterion ID. Sequential runs can fold changes in host
-//! load or memory bandwidth into the ratio. Instead, interleave samples in one process and
-//! report the distribution of paired ratios.
+//! Run: `cargo bench -p llm-multimodal --bench audio_preprocess -- --save-baseline <name>`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -13,7 +7,6 @@ use std::time::Duration;
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use llm_multimodal::audio::{DecodedAudio, Qwen3AudioProcessor};
 
-/// Fixed-seed noise spreads energy across mel bins while keeping inputs identical across runs.
 fn waveform(sample_rate: usize, seconds: usize) -> Vec<f32> {
     let n = sample_rate * seconds;
     let mut state = 0x243f_6a88_u32;
@@ -28,7 +21,6 @@ fn waveform(sample_rate: usize, seconds: usize) -> Vec<f32> {
         .collect()
 }
 
-/// Matching the processor's sample rate skips resampling to isolate STFT and mel projection.
 fn bench_log_mel(c: &mut Criterion) {
     let processor = Qwen3AudioProcessor::new();
     let rate = processor.params().sample_rate;
@@ -55,7 +47,6 @@ fn bench_log_mel(c: &mut Criterion) {
     group.finish();
 }
 
-/// At equal duration, the gap from `qwen3_audio_log_mel_16khz` estimates resampling cost.
 fn bench_resample_and_log_mel(c: &mut Criterion) {
     let processor = Qwen3AudioProcessor::new();
     let mut group = c.benchmark_group("qwen3_audio_resample_and_log_mel");
@@ -81,7 +72,6 @@ fn bench_resample_and_log_mel(c: &mut Criterion) {
     group.finish();
 }
 
-/// Each clip contributes its own frames even though the batch is as wide as the longest clip.
 fn bench_ragged_batch(c: &mut Criterion) {
     let processor = Qwen3AudioProcessor::new();
     let rate = processor.params().sample_rate;

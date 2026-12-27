@@ -1,6 +1,3 @@
-//! Hard demands use published facts. Each excluded worker fails at its first unmet demand.
-//! If demands empty the pool, the latest such failure in the host's order names the shed.
-
 use super::*;
 
 fn places_named(
@@ -79,7 +76,6 @@ fn a_request_that_states_a_demand_is_decided_among_the_workers_that_meet_it() {
         ..Demands::default()
     };
     assert_eq!(asked(&said, stays), Ok(BTreeSet::from([0, 1, 2])));
-    // As on a classic gateway retry, each candidate must meet the demand and the place restriction.
     let among = |places| places_named_among(&engine, &said, pixels, Some(places));
     assert_eq!(among(&[0, 1, 2]), Ok(BTreeSet::from([1])));
     assert_eq!(among(&[1, 3]), Ok(BTreeSet::from([1, 3])));
@@ -109,7 +105,6 @@ fn a_request_that_states_a_demand_is_decided_among_the_workers_that_meet_it() {
     assert_eq!(asked(&silent, pixels), blind);
 }
 
-/// Draw shortcuts step aside for requests restricted to particular places.
 #[test]
 fn a_demand_holds_under_a_pick_that_draws_over_a_long_list() {
     for name in [
@@ -129,7 +124,6 @@ fn a_demand_holds_under_a_pick_that_draws_over_a_long_list() {
         for seed in 0..64 {
             let mut stated = request();
             stated.facts.seed = seed;
-            // The ring places a request by its key.
             if name == "consistent_hashing" {
                 stated.facts.session_key = Identity::hashed(seed + 1);
             }
@@ -150,7 +144,6 @@ fn a_demand_holds_under_a_pick_that_draws_over_a_long_list() {
     }
 }
 
-/// As in the classic gateway, look for pins among eligible workers and repick if none qualify.
 #[test]
 fn a_demand_under_a_pinned_key_is_decided_among_the_workers_that_meet_it() {
     let engine = preset("manual");

@@ -1,5 +1,3 @@
-//! An HTTP worker's load through the load source the host's connector keeps.
-
 use std::{
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -45,7 +43,6 @@ fn queue_age() -> NamedValue {
     }
 }
 
-/// The host's own service: the load of the one worker it knows.
 struct HostLoads;
 
 #[async_trait]
@@ -65,8 +62,6 @@ impl LoadSource for HostLoads {
     }
 }
 
-/// The host keeps the load of one HTTP address and delegates every engine
-/// to the stock connector.
 #[derive(Debug, Default)]
 struct HostConnector {
     asked: AtomicUsize,
@@ -100,7 +95,6 @@ impl EngineConnector for HostConnector {
     }
 }
 
-/// An HTTP worker the gateway's own steps build and register.
 async fn register_http(app: &Arc<AppContext>) -> Arc<dyn Worker> {
     let mut spec = WorkerSpec::new(HTTP_URL);
     spec.health.disable_health_check = Some(true);
@@ -119,10 +113,6 @@ async fn register_http(app: &Arc<AppContext>) -> Arc<dyn Worker> {
     app.worker_registry.get_by_url(HTTP_URL).unwrap()
 }
 
-/// The load port publishes an HTTP worker's report from the host's load
-/// source, named values and all. The worker's address has no listener, so
-/// a load request sent to it would have published nothing. The connector
-/// is asked for the source once.
 #[tokio::test]
 async fn the_load_port_publishes_an_http_workers_report_from_the_hosts_source() {
     let connector = Arc::new(HostConnector::default());

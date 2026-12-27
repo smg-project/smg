@@ -60,3 +60,40 @@ fn only_a_timeout_or_an_unavailable_store_is_unavailable() {
             .is_unavailable()
     );
 }
+
+#[test]
+fn describe_error_prints_the_sources_once() {
+    #[derive(Debug)]
+    struct Layer(&'static str, Option<Box<Layer>>, bool);
+    impl Display for Layer {
+        fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+            match (&self.1, self.2) {
+                (Some(inner), true) => write!(f, "{}: {inner}", self.0),
+                _ => f.write_str(self.0),
+            }
+        }
+    }
+    impl std::error::Error for Layer {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.1
+                .as_deref()
+                .map(|inner| inner as &(dyn std::error::Error + 'static))
+        }
+    }
+    let server = Layer("ERROR: relation \"responses\" already exists", None, false);
+    let driver = Layer("db error", Some(Box::new(server)), false);
+    assert_eq!(
+        describe_error(&driver),
+        "db error: ERROR: relation \"responses\" already exists"
+    );
+    let server = Layer("timed out", None, false);
+    let pool = Layer(
+        "Error occurred while creating a new object",
+        Some(Box::new(server)),
+        true,
+    );
+    assert_eq!(
+        describe_error(&pool),
+        "Error occurred while creating a new object: timed out"
+    );
+}

@@ -1,16 +1,5 @@
-//! Compare one and eight threads sharing an engine and view. Use the slowest thread's
-//! wall time per decision. `passthrough` takes no stage lock and serves as the control.
-//! The separate target keeps the `decision` gate single-threaded.
-//!
-//! Booking each pick keeps writes at the pace of reads. Bookings postdate every sample
-//! to model credits held between reports under load.
-//!
-//! - `round_robin_hits` rotates one exclusion to spread hits across survivor sets
-//!   after the first claim for each set.
-//! - `round_robin_churn` draws three exclusions. Most sets have been forgotten,
-//!   so claims exercise the shared count.
-//! - `least_load_rising` interleaves timestamps across lanes. Past the rank's bound,
-//!   folding takes the oldest across lanes, whereas tied timestamps drain one lane.
+//! Use the slowest thread's wall time per decision. `passthrough` takes no stage lock and serves as
+//! the control.
 #![expect(
     clippy::expect_used,
     reason = "a bench's setup has no caller to answer; a preset that fails to validate is a bug the unit tests catch"
@@ -42,12 +31,10 @@ const PRESETS: [&str; 6] = [
     "passthrough",
 ];
 
-/// The golden-ratio multiplier mixes the seed for the last two exclusions.
 const DRAW_MIX: u64 = 0x9E37_79B9_7F4A_7C15;
 const THREADS: [usize; 2] = [1, 8];
 const SIZES: [usize; 2] = [64, 512];
 
-/// The rising rows' clock: every booking of every thread a later instant.
 static CLOCK: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy)]
@@ -56,7 +43,6 @@ struct Shape {
     rising: bool,
 }
 
-/// Each thread warms its own scratch outside the timed interval and uses a separate seed range.
 fn decide_and_book(
     engine: &Engine,
     view: &[Candidate],

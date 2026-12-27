@@ -1,15 +1,5 @@
-//! The Unigram section of a tokenizer file, read with the scores the reference reads.
-//!
-//! A Unigram model splits text where its pieces' scores add up highest. A long run of one
-//! character has many splits whose sums are equal or one bit apart, so the winner rests on the
-//! last bit of every score: on how the decimal text of a score becomes a float. The `tokenizers`
-//! crate leaves that to `serde_json`, and the reference's own builds take `serde_json` as it
-//! comes: the digits of a number as one integer, scaled by one power of ten, which lands one bit
-//! beside the nearest float for many 17-digit scores. Built with `float_roundtrip`, which this
-//! crate asks for so that a tool call's numbers render exactly, the same parser reads the nearest
-//! float, ties fall another way, and ids differ from the reference's. So this crate reads the
-//! section itself: every score by the plain parser's rule, whatever features the build's parser
-//! has.
+//! Reads a Unigram section's scores as `serde_json` does without `float_roundtrip`, since ties
+//! between equal-sum splits rest on the last bit of each score and the reference reads them so.
 
 use std::fmt;
 
@@ -22,12 +12,8 @@ use serde::{
 use serde_json::{value::RawValue, Value};
 use tokenizers::models::{unigram::Unigram, ModelWrapper};
 
-/// Reads a Unigram section from the entries of `map`: what the caller read of the section before
-/// it knew the kind, put back in front, then the rest. `vocab` is the vocabulary when the caller
-/// has read it already ([`VocabShape`]). The entries are those the `tokenizers` crate's reader
-/// takes (`unk_id`, `vocab`, `byte_fallback`; any other is skipped), handed to the crate's own
-/// builder, so the model is the one that crate builds from the same file when its parser has no
-/// `float_roundtrip`.
+/// `map` must yield what the caller read of the section before it knew the kind, put back in front,
+/// then the rest; `vocab` is the vocabulary when the caller has read it already.
 pub(crate) fn section<'de, A: MapAccess<'de>>(
     mut vocab: Option<Vec<(String, Score)>>,
     mut map: A,
@@ -60,10 +46,8 @@ pub(crate) fn section<'de, A: MapAccess<'de>>(
         .map_err(A::Error::custom)
 }
 
-/// The Unigram model of a tokenizer file, its section read by [`section`]
-/// whatever the order of its keys. It is for a file whose section the
-/// `tokenizers` crate's reader took, which reads the scores by its own rule:
-/// the loader asks for the section once more, from the text of the file.
+/// The `tokenizers` crate's reader reads scores by its own rule, so the loader reads the section
+/// again from the file's text.
 pub(crate) fn of_file(content: &str) -> serde_json::Result<ModelWrapper> {
     struct Model(ModelWrapper);
 
@@ -95,16 +79,11 @@ pub(crate) fn of_file(content: &str) -> serde_json::Result<ModelWrapper> {
     serde_json::from_str::<File>(content).map(|file| file.model.0)
 }
 
-/// The value of a `vocab` entry read before the section's kind is known.
 pub(crate) enum Vocab {
-    /// A list of pieces with their scores: a Unigram section's, each score
-    /// read by [`read`].
     Scored(Vec<(String, Score)>),
-    /// Any other vocabulary, kept for the crate's reader.
     Other(Value),
 }
 
-/// Reads a `vocab` entry by its shape (see [`Vocab`]).
 pub(crate) struct VocabShape;
 
 impl<'de> DeserializeSeed<'de> for VocabShape {
@@ -131,7 +110,6 @@ impl<'de> Visitor<'de> for VocabShape {
     }
 }
 
-/// One score of the vocabulary, read from its text by [`read`].
 pub(crate) struct Score(f64);
 
 impl<'de> Deserialize<'de> for Score {
@@ -146,11 +124,8 @@ impl<'de> Deserialize<'de> for Score {
     }
 }
 
-/// A JSON number as `serde_json` reads it without `float_roundtrip` (its `parse_integer`,
-/// `parse_decimal`, `parse_exponent` and `f64_from_parts`, step for step): the digits gathered
-/// into one `u64` while they fit, the rest dropped, scaled by one power of ten (a multiplication
-/// or division that rounds a second time). `None` is a text that parser refuses: no number, or
-/// out of an `f64`'s range.
+/// Mirrors `serde_json`'s parse without `float_roundtrip` step for step, rounding twice; `None` is
+/// a text that parser refuses (no number, or out of an `f64`'s range).
 fn read(text: &str) -> Option<f64> {
     let (negative, text) = match text.strip_prefix('-') {
         Some(rest) => (true, rest),
@@ -174,8 +149,6 @@ fn read(text: &str) -> Option<f64> {
     for (at, digit) in whole.bytes().enumerate() {
         match gathered(significand, digit) {
             Some(more) => significand = more,
-            // A whole part too long for the integer: this digit and every
-            // one after it only scale the number.
             None => {
                 exponent = i32::try_from(whole.len() - at).ok()?;
                 break;
@@ -188,7 +161,6 @@ fn read(text: &str) -> Option<f64> {
                 significand = more;
                 exponent -= 1;
             }
-            // The first digit that does not fit ends the fraction.
             None => break,
         }
     }
@@ -207,8 +179,6 @@ fn read(text: &str) -> Option<f64> {
                 .and_then(|by| by.checked_add(i32::from(digit - b'0')));
             match more {
                 Some(more) => by = more,
-                // An exponent too long for its integer: zero for a number
-                // that is zero or shrinks, out of range for one that grows.
                 None if significand == 0 || !grows => return Some(signed(negative, 0.0)),
                 None => return None,
             }
@@ -234,8 +204,6 @@ fn read(text: &str) -> Option<f64> {
                 value /= power;
                 break;
             }
-            // Beyond the table: zero stays zero, a growing number is out
-            // of range, a shrinking one is divided down in steps.
             None if value == 0.0 => break,
             None if exponent >= 0 => return None,
             None => {
@@ -247,12 +215,10 @@ fn read(text: &str) -> Option<f64> {
     Some(signed(negative, value))
 }
 
-/// Whether the text is one or more ASCII digits.
 fn digits_only(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-/// The integer with one more digit, `None` when it no longer fits.
 fn gathered(significand: u64, digit: u8) -> Option<u64> {
     significand
         .checked_mul(10)?
@@ -267,8 +233,6 @@ fn signed(negative: bool, value: f64) -> f64 {
     }
 }
 
-/// The powers of ten an `f64` holds, each the float nearest to it: the
-/// scale of [`read`].
 #[rustfmt::skip]
 const POWERS_OF_TEN: [f64; 309] = [
     1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9,
@@ -311,10 +275,8 @@ mod tests {
     use super::read;
     use crate::{huggingface::HuggingFaceTokenizer, traits::Encoder, word_cache::LateBoundModel};
 
-    /// Each text with the float `serde_json` reads from it without `float_roundtrip`, as bits
-    /// (`None`: refused), read off a build of the `tokenizers` crate that has it so. The twelfth
-    /// is one bit beside the nearest float; the fifteenth takes a fraction digit after it dropped
-    /// a whole one.
+    /// The twelfth is one bit beside the nearest float; the fifteenth takes a fraction digit after
+    /// it dropped a whole one.
     const READ: &[(&str, Option<u64>)] = &[
         ("0", Some(0x0000_0000_0000_0000)),
         ("-0", Some(0x8000_0000_0000_0000)),
@@ -346,15 +308,12 @@ mod tests {
         ("-1.5e-400", Some(0x8000_0000_0000_0000)),
     ];
 
-    /// "a" twice scores exactly what "aa" scores under the plain rule: the second literal is
-    /// twice the float the first reads as. The nearest float to the first literal is one bit
-    /// closer to zero, and read that way "a" twice scores higher.
+    /// The second literal is exactly twice the first as read by the plain rule; the nearest float
+    /// to the first is one bit closer to zero and would break the tie.
     const TIED: &str = r#"{"type":"Unigram","unk_id":0,"vocab":[["<unk>",0.0],["a",-1.1695698339729451],["aa",-2.3391396679458905]],"byte_fallback":false}"#;
 
-    /// The same section as a file written before the `tokenizers` crate named the kind: no `type`.
     const TIED_OLD: &str = r#"{"unk_id":0,"vocab":[["<unk>",0.0],["a",-1.1695698339729451],["aa",-2.3391396679458905]]}"#;
 
-    /// Loads a tokenizer file that holds nothing but the model section.
     fn load(model: &str) -> Result<HuggingFaceTokenizer, String> {
         let dir = tempfile::tempdir().expect("a temporary directory");
         let path = dir.path().join("tokenizer.json");
@@ -415,7 +374,6 @@ mod tests {
     fn a_tie_under_the_plain_rule_stays_a_tie() {
         for section in [TIED, TIED_OLD] {
             let tokenizer = load(section).expect("the file loads");
-            // The model keeps the longer piece on a tie, as the reference does.
             assert_eq!(ids(&tokenizer, "aa"), [2], "{section}");
             assert_eq!(ids(&tokenizer, "aaa"), [1, 2], "{section}");
         }
@@ -467,8 +425,6 @@ mod tests {
 
     #[test]
     fn merges_in_front_of_type_leave_the_scores_of_a_unigram_section() {
-        // The merges hand the section to the `tokenizers` reader: behind a key of another kind,
-        // and alone.
         for section in [
             TIED.replacen('{', r#"{"dropout":null,"merges":[],"#, 1),
             TIED.replacen('{', r#"{"merges":[["a","a"]],"#, 1),
@@ -481,8 +437,6 @@ mod tests {
 
     #[test]
     fn a_vocabulary_in_front_of_type_leaves_the_scores_of_a_unigram_section() {
-        // Behind a key of another kind the vocabulary hands the section to the `tokenizers`
-        // reader: with `type` behind the vocabulary, and with no `type` at all.
         let vocab = ENTRIES[2];
         for section in [
             format!(r#"{{"unk_token":"<unk>","unk_id":0,{vocab},"type":"Unigram"}}"#),
@@ -494,7 +448,6 @@ mod tests {
         }
     }
 
-    /// The entries of [`TIED`], one by one.
     const ENTRIES: [&str; 4] = [
         r#""type":"Unigram""#,
         r#""unk_id":0"#,
@@ -502,7 +455,6 @@ mod tests {
         r#""byte_fallback":false"#,
     ];
 
-    /// The section made of `entries`, once in each of their orders.
     fn orders(entries: &[&str]) -> Vec<String> {
         fn extend(order: &mut Vec<usize>, entries: usize, all: &mut Vec<Vec<usize>>) {
             if order.len() == entries {
@@ -529,8 +481,6 @@ mod tests {
 
     #[test]
     fn a_section_in_any_key_order_has_the_same_scores() {
-        // The four entries of a section, then the three and the two of a file written before the
-        // kind was named.
         let named = orders(&ENTRIES);
         let unnamed = orders(&ENTRIES[1..]);
         let oldest = orders(&ENTRIES[1..3]);

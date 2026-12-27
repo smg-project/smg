@@ -43,10 +43,6 @@ fn kind(
     )
 }
 
-/// What the kept floors of a snapshot's pools leave of a demand:
-/// nothing where every window of every pool holds it; the demand whole
-/// where a window of one pool refuses it, and where a floor was kept for
-/// another spelling of the model id.
 #[test]
 fn a_demand_is_left_whole_unless_every_pools_floor_holds_it() {
     let registry = WorkerRegistry::new();
@@ -82,27 +78,19 @@ fn a_demand_is_left_whole_unless_every_pools_floor_holds_it() {
     let nothing = ContextRequirements::default();
     let (prefill, decode) = (RoutingPool::GrpcPrefill, RoutingPool::GrpcDecode);
 
-    // Both floors hold it: the prefill window the input, the decode
-    // window the input and the budget.
     let held = demand(64, 256);
     assert_eq!(held.left_by(&snapshot, &[prefill, decode], MODEL), nothing);
-    // The prefill window refuses the input, which the decode window holds.
     let long = demand(65, 256);
     assert_eq!(long.left_by(&snapshot, &[prefill, decode], MODEL), long);
     assert_eq!(long.left_by(&snapshot, &[decode, prefill], MODEL), long);
     assert_eq!(long.left_by(&snapshot, &[decode], MODEL), nothing);
-    // The decode window refuses the budget, which binds no prefill worker.
     let wide = demand(64, 257);
     assert_eq!(wide.left_by(&snapshot, &[prefill, decode], MODEL), wide);
     assert_eq!(wide.left_by(&snapshot, &[prefill], MODEL), nothing);
-    // A floor kept for another spelling answers nothing: the workers
-    // are asked.
     assert_eq!(
         held.left_by(&snapshot, &[prefill, decode], "ctx-test-alias"),
         held
     );
-    // A pool with no worker binds nothing, and a demand that binds
-    // nobody is left as it is.
     assert_eq!(
         long.left_by(&snapshot, &[RoutingPool::GrpcEncode], MODEL),
         nothing
@@ -195,8 +183,6 @@ fn embedding() -> RequestType {
     ))
 }
 
-/// Selection shares both the budget bound and the overflow-safe scoring
-/// boundary with the existing post-selection checks.
 #[test]
 fn context_requirements_preserve_budget_and_scoring_boundaries() {
     let mut demands = Demands::default();
@@ -230,8 +216,6 @@ fn context_requirements_preserve_budget_and_scoring_boundaries() {
     assert!(requirement.enforce(17, MODEL).is_ok());
 }
 
-/// A budget the window could never hold is refused whatever the model's
-/// provider profile: the check the z.ai profile had is every profile's.
 #[test]
 fn a_budget_beyond_the_window_is_a_400_context_length_exceeded() {
     for model in [
@@ -254,7 +238,6 @@ fn a_budget_beyond_the_window_is_a_400_context_length_exceeded() {
     }
 }
 
-/// An omitted Flash budget leaves a smaller worker window available.
 #[test]
 fn glm53_flash_chat_omitted_budget_preserves_the_worker_window() {
     let mut request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
@@ -287,12 +270,8 @@ fn a_budget_within_the_window_or_without_a_window_passes() {
     }
 }
 
-/// A route's request with the budget it names.
 type Budgeted = fn(u32) -> RequestType;
 
-/// Every route that names a completion budget is bounded by the window
-/// (the budget alone: the input's share stays with the engine); a route
-/// without one names nothing to bound.
 #[test]
 fn every_route_that_names_a_budget_is_bounded_by_the_window() {
     let routes: [(&str, Budgeted); 3] = [
@@ -341,9 +320,8 @@ fn input_within_the_window_passes() {
     assert!(enforce_context_length(&input(8), &single(Some(16)), MODEL).is_ok());
 }
 
-/// The window is a capacity, not a strict bound: a prompt that exactly
-/// fills it is not "longer than" it, and whether the engine can still
-/// generate from it is the engine's call (embeddings, for one, can).
+/// The window is a capacity, not a strict bound: a prompt that exactly fills it is not "longer
+/// than" it, and whether the engine can still generate from it is the engine's call.
 #[test]
 fn input_exactly_at_the_window_passes() {
     assert!(enforce_context_length(&input(16), &single(Some(16)), MODEL).is_ok());
@@ -372,15 +350,12 @@ async fn rejection_body_names_the_limit_and_the_actual_count() {
     );
 }
 
-/// No advertised window means no gateway opinion: the engine keeps
-/// enforcing its own limit exactly as before this check existed.
 #[test]
 fn unknown_window_is_not_enforced() {
     assert!(enforce_context_length(&input(1_000_000), &single(None), MODEL).is_ok());
     assert!(enforce_context_length(&input(1_000_000), &pd(None, None), MODEL).is_ok());
 }
 
-/// A disaggregated prompt has to fit both engines; the tighter one wins.
 #[test]
 fn disaggregated_uses_the_tighter_side() {
     assert!(enforce_context_length(&input(10), &pd(Some(16), Some(16)), MODEL).is_ok());
@@ -411,9 +386,6 @@ fn disaggregated_with_one_unknown_side_uses_the_known_one() {
     ));
 }
 
-/// Each batched prompt is its own engine request: a batch of short prompts
-/// whose *sum* exceeds the window is fine, one long prompt anywhere in the
-/// batch is not.
 #[test]
 fn batched_completion_is_bounded_per_item() {
     let batch = |lens: &[usize]| PreparationOutput::Completion {
@@ -434,8 +406,6 @@ fn batched_completion_is_bounded_per_item() {
     ));
 }
 
-/// The window is looked up for the model actually requested, so a worker
-/// serving several cards with different windows is bounded by the right one.
 #[test]
 fn window_is_resolved_for_the_requested_model_card() {
     let worker: Arc<dyn Worker> = Arc::new(
@@ -458,14 +428,9 @@ fn window_is_resolved_for_the_requested_model_card() {
     };
     assert!(enforce_context_length(&input(10), &selection, "wide").is_ok());
     assert_rejected(enforce_context_length(&input(10), &selection, "narrow"));
-    // An id no card matches falls back to the primary (first) card.
     assert!(enforce_context_length(&input(10), &selection, "unlisted").is_ok());
 }
 
-/// A prefill worker is held to the input alone: its decode partner holds
-/// the completion budget. The same budget on a regular or a decode worker
-/// with the same window is refused, and the input still binds the
-/// prefill side.
 #[test]
 fn a_prefill_worker_is_held_to_the_input_alone() {
     let requirements = ContextRequirements::new(&input(1024), &completion(8192));
@@ -480,8 +445,6 @@ fn a_prefill_worker_is_held_to_the_input_alone() {
     );
 }
 
-/// On a disaggregated pair the budget is bound by the decode side's
-/// window and the input by the tighter of the two.
 #[test]
 fn the_pair_budget_is_bound_by_the_decode_window() {
     let pair = pd(Some(4096), Some(32768));
@@ -489,7 +452,6 @@ fn the_pair_budget_is_bound_by_the_decode_window() {
     assert_rejected(enforce_output_budget(&completion(40000), &pair, MODEL));
     assert!(enforce_context_length(&input(1024), &pair, MODEL).is_ok());
     assert_rejected(enforce_context_length(&input(5000), &pair, MODEL));
-    // The selection-time refusal of a pair nothing fits names the same windows.
     assert_rejected(
         ContextRequirements::new(&input(1024), &completion(40000)).enforce_for_pair(
             Some(4096),
@@ -511,15 +473,6 @@ fn the_pair_budget_is_bound_by_the_decode_window() {
 
 #[test]
 fn a_lists_floor_answers_as_its_workers_do() {
-    // Every kind of worker the rule tells apart, alone, in pairs (a
-    // minimum over a class is decided between two) and in triples of
-    // the two classes, against every demand around the windows' edges:
-    // each worker answers as the rule spelled out below, and the
-    // floor's answer is the workers' own, both ways.
-    //
-    // The rule: only a gRPC worker with a known window can refuse. It
-    // refuses an input that does not fit, and a budget above its
-    // window unless it is a prefill worker.
     let refuses = |demand: &ContextRequirements, worker: &dyn Worker| {
         let Some(window) = worker.context_length(MODEL) else {
             return false;
@@ -563,8 +516,6 @@ fn a_lists_floor_answers_as_its_workers_do() {
             pools.push(vec![Arc::clone(first), Arc::clone(second)]);
         }
     }
-    // Three workers: a floor that kept the last one alone would pass
-    // some pairs. The gRPC kinds of both classes, in every order.
     let bound: Vec<Arc<dyn Worker>> = [None, Some(32), Some(64), Some(257)]
         .into_iter()
         .flat_map(|window| {
@@ -633,7 +584,6 @@ fn a_lists_floor_answers_as_its_workers_do() {
             }
         }
     }
-    // The cross product reaches both answers many times over.
     assert!(
         held > 1_000 && refused > 1_000,
         "{held} held, {refused} refused"

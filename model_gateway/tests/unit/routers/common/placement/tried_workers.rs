@@ -1,8 +1,3 @@
-//! A retry under Grand Central: each attempt states the workers its
-//! request already tried, `not-tried` steps them aside while another
-//! remains, and a rate limit judges the first attempt alone. The HTTP
-//! route's own retry states them too.
-
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::http::{header::CONTENT_TYPE, StatusCode};
@@ -23,8 +18,6 @@ use crate::{
 
 const URLS: [&str; 2] = ["http://w:1", "http://w:2"];
 
-/// A gateway of two workers whose engine draws at random among the workers
-/// that `healthy` and `not-tried` keep, under `limits` where some are given.
 fn drawing(limits: Option<serde_json::Value>) -> (WorkerRegistry, PolicyRegistry) {
     let registry = pd_registry(&URLS.map(|url| (url, WorkerType::Regular, None)));
     let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
@@ -48,8 +41,6 @@ fn drawing(limits: Option<serde_json::Value>) -> (WorkerRegistry, PolicyRegistry
     (registry, policies)
 }
 
-/// The worker one attempt of a request that tried `tried` is placed on,
-/// or what the route answers.
 fn attempt(
     gateway: &(WorkerRegistry, PolicyRegistry),
     tried: &[&str],
@@ -74,7 +65,6 @@ fn attempt(
     .map_err(|miss| Box::new(single_failure(registry, MODEL, pool, None, miss)))
 }
 
-/// A retry goes to the worker its request has not tried, whatever the draw.
 #[test]
 fn a_retry_steps_aside_from_the_worker_it_tried() {
     let gateway = drawing(None);
@@ -86,7 +76,6 @@ fn a_retry_steps_aside_from_the_worker_it_tried() {
     }
 }
 
-/// `not-tried` is soft: a retry that tried every worker is still placed.
 #[test]
 fn a_retry_that_tried_every_worker_is_placed_on_one_of_them() {
     let gateway = drawing(None);
@@ -94,8 +83,6 @@ fn a_retry_that_tried_every_worker_is_placed_on_one_of_them() {
     assert!(URLS.contains(&placed.as_str()), "{placed}");
 }
 
-/// One request a minute passes: its retry is placed, unjudged by the
-/// limit, and the next request is answered the limit's 429.
 #[test]
 fn a_retry_is_not_refused_by_the_limit_its_first_attempt_passed() {
     let limits = serde_json::json!([
@@ -113,8 +100,6 @@ fn a_retry_is_not_refused_by_the_limit_its_first_attempt_passed() {
     }
 }
 
-/// A loopback worker that answers its first request 503 and every later
-/// one 200, and counts the requests it saw.
 #[expect(
     clippy::disallowed_methods,
     reason = "the stub serves for the rest of the test process"
@@ -137,9 +122,6 @@ async fn failing_once() -> (String, Arc<AtomicUsize>) {
     (format!("http://{address}"), hits)
 }
 
-/// Over two workers that each fail their first request, the route's
-/// second attempt goes to the worker the first did not try, and its third,
-/// every worker tried, is placed all the same.
 #[tokio::test]
 async fn the_routes_retry_tries_each_worker_before_either_again() {
     let (first, first_hits) = failing_once().await;

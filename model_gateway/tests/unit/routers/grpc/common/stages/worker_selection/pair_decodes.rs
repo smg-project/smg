@@ -1,9 +1,3 @@
-//! A pair's decode under a controller, in the stage's encode mode.
-//!
-//! A gateway that starts again under its name gives the decodes' load limit
-//! back a decode that a sessions rule kept from its profile, as it does in
-//! the pair mode.
-
 use super::*;
 
 #[tokio::test]
