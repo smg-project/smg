@@ -25,7 +25,7 @@ use tower::{Layer, Service};
 use tracing::{debug, warn};
 
 use super::{
-    body_timeout::discard_refused_body,
+    body_timeout::RequestBodyTimeouts,
     edge_body::{BodyDuties, Permit},
     tenant_resolution::restamp_accepted_at,
     token_bucket::TokenBucket,
@@ -40,11 +40,12 @@ use crate::{
 
 async fn shed(
     request: Request<Body>,
+    timeouts: RequestBodyTimeouts,
     status: StatusCode,
     code: &'static str,
     message: &'static str,
 ) -> Result<Response, Infallible> {
-    discard_refused_body(request).await;
+    timeouts.discard_refused(request).await;
     let mut response = create_error(status, code, message);
     response
         .headers_mut()
@@ -184,12 +185,14 @@ where
                 permit: Some(permit),
             };
         }
+        let timeouts = RequestBodyTimeouts::from_config(&self.app_state.context.router_config);
         let Some(queue) = &self.app_state.admission_queue else {
             warn!("No tokens available and queuing is disabled, returning 429");
             Metrics::record_http_rate_limit(metrics_labels::RATE_LIMIT_REJECTED);
             return ConcurrencyLimitFuture::Shed {
                 inner: Box::pin(shed(
                     request,
+                    timeouts,
                     ADMISSION_QUEUE_FULL_STATUS,
                     ADMISSION_QUEUE_FULL_CODE,
                     "concurrency limit reached and queuing is disabled",
@@ -203,6 +206,7 @@ where
             return ConcurrencyLimitFuture::Shed {
                 inner: Box::pin(shed(
                     request,
+                    timeouts,
                     ADMISSION_QUEUE_FULL_STATUS,
                     ADMISSION_QUEUE_FULL_CODE,
                     "admission queue is at capacity",
@@ -219,6 +223,7 @@ where
                 slot,
                 Arc::clone(token_bucket),
                 queue.queue_timeout,
+                timeouts,
             )),
         }
     }
@@ -231,6 +236,7 @@ async fn admit_from_queue<S>(
     slot: OwnedSemaphorePermit,
     token_bucket: Arc<TokenBucket>,
     queue_timeout: Duration,
+    timeouts: RequestBodyTimeouts,
 ) -> Result<Response, Infallible>
 where
     S: Service<Request<Body>, Response = Response, Error = Infallible>,
@@ -258,6 +264,7 @@ where
             Metrics::record_admission_rejected(metrics_labels::ADMISSION_REJECTED_TIMEOUT);
             shed(
                 request,
+                timeouts,
                 ADMISSION_QUEUE_TIMEOUT_STATUS,
                 ADMISSION_QUEUE_TIMEOUT_CODE,
                 "timed out waiting for an admission slot",

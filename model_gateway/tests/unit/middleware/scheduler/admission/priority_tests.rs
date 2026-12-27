@@ -3,9 +3,17 @@ use std::sync::Arc;
 use smg_external_router::metrics::BoundedLabels;
 
 use super::*;
-use crate::middleware::scheduler::{
-    PriorityScheduler, SchedulerSettings, StaticTenantPolicyResolver,
+use crate::{
+    config::types::RouterConfig,
+    middleware::{
+        body_timeout::RequestBodyTimeouts,
+        scheduler::{PriorityScheduler, SchedulerSettings, StaticTenantPolicyResolver},
+    },
 };
+
+fn refused_body() -> RequestBodyTimeouts {
+    RequestBodyTimeouts::from_config(&RouterConfig::default())
+}
 
 #[test]
 fn admission_resolves_the_headers_class_under_the_tenants_highest() {
@@ -26,6 +34,7 @@ fn admission_resolves_the_headers_class_under_the_tenants_highest() {
             resolver: Arc::new(StaticTenantPolicyResolver::with_default(max_class)),
             rate_limiter: None,
             tenant_labels: BoundedLabels::new(4),
+            refused_body: refused_body(),
         };
         let mut request = Request::builder();
         if let Some(word) = header {
@@ -57,6 +66,7 @@ fn a_request_the_policy_spec_put_out_counts_as_preempted_in_the_admit_bucket() {
         resolver: Arc::new(StaticTenantPolicyResolver::with_default(Class::Default)),
         rate_limiter: None,
         tenant_labels: BoundedLabels::new(4),
+        refused_body: refused_body(),
     });
     let put_out = || async { placement::preempted(Some(NonZeroU16::MIN)) };
     let app = Router::new()
@@ -113,6 +123,7 @@ async fn a_refused_request_is_answered_after_its_body() {
             resolver: Arc::new(StaticTenantPolicyResolver::with_default(Class::Default)),
             rate_limiter,
             tenant_labels: BoundedLabels::new(4),
+            refused_body: refused_body(),
         });
         let app = Router::new()
             .route("/v1/chat/completions", post(|| async {}))

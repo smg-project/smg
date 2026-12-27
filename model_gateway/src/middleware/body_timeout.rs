@@ -19,7 +19,10 @@ use bytes::Bytes;
 use http_body::Frame;
 use http_body_util::BodyExt;
 use pin_project_lite::pin_project;
-use tokio::time::{timeout, Sleep};
+use tokio::{
+    sync::Semaphore,
+    time::{timeout, Sleep},
+};
 use tower::{Layer, Service};
 use tracing::warn;
 
@@ -51,19 +54,8 @@ pub(crate) fn request_body_stalled_response(timeout_secs: u64) -> Response {
 /// How long a refusal waits for the rest of the request it refuses.
 const REFUSED_BODY_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Reads the rest of a request that admission refuses, and throws it away.
-///
-/// hyper closes an HTTP/1 connection whose request it could not read to the end. A client that is
-/// still sending then gets a reset, often before it reads the refusal.
-pub(crate) async fn discard_refused_body(request: Request<Body>) {
-    // An HTTP/2 stream ends alone. Under `Expect`, a body read makes hyper send `100 Continue`.
-    if request.version() > Version::HTTP_11 || request.headers().contains_key(EXPECT) {
-        return;
-    }
-    let mut body = request.into_body();
-    let rest = async { while let Some(Ok(_)) = body.frame().await {} };
-    let _ = timeout(REFUSED_BODY_TIMEOUT, rest).await;
-}
+/// At most this many refusals read a body at once; one more answers without reading.
+static REFUSED_BODY_READS: Semaphore = Semaphore::const_new(256);
 
 const READING: u8 = 0;
 const STALLED: u8 = 1;
@@ -80,6 +72,29 @@ pub struct RequestBodyTimeouts {
 }
 
 impl RequestBodyTimeouts {
+    /// Reads the rest of a request that admission refuses, and throws it away.
+    ///
+    /// hyper closes an HTTP/1 connection whose request it could not read to the end. A client that is
+    /// still sending then gets a reset, often before it reads the refusal. The read can last
+    /// `REFUSED_BODY_TIMEOUT`: a caller drops any permit or queue slot before awaiting it.
+    pub(crate) async fn discard_refused(self, request: Request<Body>) {
+        self.discard_within(&REFUSED_BODY_READS, request).await;
+    }
+
+    async fn discard_within(self, reads: &Semaphore, request: Request<Body>) {
+        // An HTTP/2 stream ends alone. Under `Expect`, a body read makes hyper send `100 Continue`.
+        if request.version() > Version::HTTP_11 || request.headers().contains_key(EXPECT) {
+            return;
+        }
+        let Ok(_read) = reads.try_acquire() else {
+            return;
+        };
+        let mut body = request.into_body();
+        let stall = self.stall.unwrap_or(Duration::MAX);
+        let rest = async { while let Ok(Some(Ok(_))) = timeout(stall, body.frame()).await {} };
+        let _ = timeout(self.total.min(REFUSED_BODY_TIMEOUT), rest).await;
+    }
+
     pub fn from_config(config: &RouterConfig) -> Self {
         Self {
             stall: match config.stream_body_stall_timeout_secs {

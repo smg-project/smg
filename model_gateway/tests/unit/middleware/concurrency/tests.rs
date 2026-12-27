@@ -560,15 +560,27 @@ async fn send_slowly(client: &mut TcpStream, body_len: usize) -> String {
             .expect("the gateway closed the connection on the upload");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    // The refusal's body is one JSON object.
-    let mut answer = Vec::new();
-    while !answer.ends_with(b"}") {
+    // The answer ends where its `content-length` says.
+    let mut answer = String::new();
+    loop {
         let mut part = [0; 4096];
-        let read = client.read(&mut part).await.unwrap();
+        let read = tokio::time::timeout(Duration::from_secs(10), client.read(&mut part))
+            .await
+            .expect("the gateway did not answer")
+            .unwrap();
         assert_ne!(read, 0, "the gateway closed the connection");
-        answer.extend_from_slice(&part[..read]);
+        answer.push_str(&String::from_utf8_lossy(&part[..read]));
+        let Some((head, body)) = answer.split_once("\r\n\r\n") else {
+            continue;
+        };
+        let length = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length: "))
+            .expect("the refusal declares its length");
+        if body.len() >= length.parse::<usize>().unwrap() {
+            return answer;
+        }
     }
-    String::from_utf8_lossy(&answer).into_owned()
 }
 
 #[tokio::test]
