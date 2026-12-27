@@ -327,7 +327,10 @@ pub(crate) async fn prepare_chat_like(
                 ) == Some(false)
             },
             request.stream,
-            &processed_messages.text,
+            ctx.state
+                .replay_turn
+                .as_deref()
+                .unwrap_or(&processed_messages.text),
             !matches!(tool_call_constraint, Ok(symphony::Prepared::None))
                 || own_format_constrains(request),
             &stop_decoder,
