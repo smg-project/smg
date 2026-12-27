@@ -186,6 +186,7 @@ impl NativeEncoderLink {
         self.state.sequence.fetch_add(1, Ordering::Relaxed)
     }
 
+    /// `header` must embed `sequence`, drawn from `Self::next_sequence`; replies route by it.
     async fn enqueue(
         &self,
         sequence: u64,
@@ -1070,9 +1071,8 @@ impl EncoderRuntime {
         }
     }
 
-    /// Serialize one `execute` command with `sequence` and optional `trace_headers` in a single
-    /// pass, trimming `tracestate` then `trace_headers` only when the exact wire bytes exceed
-    /// `max_control_bytes`.
+    /// Serialize one `execute` command with `sequence` and optional `trace_headers`, trimming
+    /// `tracestate` then `trace_headers` while the wire bytes exceed `max_control_bytes`.
     fn frame_execute_command(
         &self,
         rid: &str,

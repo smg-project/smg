@@ -782,8 +782,12 @@ async fn nodelay_incoming_enables_tcp_nodelay_on_accepted_connections() {
     let addr = listener.local_addr().expect("listener local addr");
     let mut incoming = std::pin::pin!(nodelay_incoming(listener));
 
-    let (_client, accepted) = tokio::join!(TcpStream::connect(addr), incoming.next());
-    let server_stream = accepted
+    let _client = TcpStream::connect(addr)
+        .await
+        .expect("connect loopback client");
+    let server_stream = tokio::time::timeout(Duration::from_secs(2), incoming.next())
+        .await
+        .expect("accept loopback client within timeout")
         .expect("incoming yields accepted stream")
         .expect("accept succeeds");
     assert!(

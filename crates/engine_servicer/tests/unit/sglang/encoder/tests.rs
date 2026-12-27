@@ -3228,31 +3228,40 @@ async fn frame_execute_command_enforces_exact_wire_limit_and_embeds_sequence() {
         .expect("trace_headers must drop completely when even traceparent exceeds budget");
     assert_eq!(dropped.as_ref(), exact_bytes.as_slice());
 
+    let expect_not_sent = |err: NativeCallError| match err {
+        NativeCallError::NotSent(status) => status,
+        NativeCallError::Ambiguous(status) => {
+            panic!("framing failure must be NotSent so encoder is not quarantined: {status}")
+        }
+    };
+
     let mut tight_cfg = test_config();
     tight_cfg.max_control_bytes = exact_bytes.len() - 1;
     let tight_h =
         EncoderHarness::start_with_config(tight_cfg, true, CANCEL_RECEIPT_GRACE, None).await;
-    let oversize_err = tight_h
-        .runtime
-        .frame_execute_command("exact-wire", base_cmd(), 7, None)
-        .unwrap_err()
-        .into_status();
+    let oversize_err = expect_not_sent(
+        tight_h
+            .runtime
+            .frame_execute_command("exact-wire", base_cmd(), 7, None)
+            .unwrap_err(),
+    );
     assert_eq!(oversize_err.code(), tonic::Code::InvalidArgument);
     assert!(oversize_err.message().contains("max_control_bytes"));
 
     let tracestate_only = BTreeMap::from([("tracestate".to_string(), "vendor=a".to_string())]);
-    let oversize_trace_err = tight_h
-        .runtime
-        .frame_execute_command("exact-wire", base_cmd(), 7, Some(&tracestate_only))
-        .unwrap_err()
-        .into_status();
+    let oversize_trace_err = expect_not_sent(
+        tight_h
+            .runtime
+            .frame_execute_command("exact-wire", base_cmd(), 7, Some(&tracestate_only))
+            .unwrap_err(),
+    );
     assert_eq!(oversize_trace_err.code(), tonic::Code::InvalidArgument);
 
-    let non_obj_err = h
-        .runtime
-        .frame_execute_command("exact-wire", json!([]), 7, None)
-        .unwrap_err()
-        .into_status();
+    let non_obj_err = expect_not_sent(
+        h.runtime
+            .frame_execute_command("exact-wire", json!([]), 7, None)
+            .unwrap_err(),
+    );
     assert_eq!(non_obj_err.code(), tonic::Code::Internal);
 }
 
