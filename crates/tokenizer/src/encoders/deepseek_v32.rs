@@ -2736,9 +2736,10 @@ pub(crate) mod tests {
                 )
                 .unwrap();
             assert_eq!(with_fresh, uncached, "{label} cold prepared mismatch");
-            assert!(
-                !fresh.has_native_tools_text(NativeToolsFormat::DeepseekSchemas),
-                "{label} must not consult or fill DeepseekSchemas slot"
+            assert_eq!(
+                fresh.native_builds(),
+                usize::from(label == "kimi-k3"),
+                "{label} must consult or fill no slot but Kimi K3's own"
             );
             assert_eq!(
                 fresh.has_native_tools_text(NativeToolsFormat::KimiK3Declare),

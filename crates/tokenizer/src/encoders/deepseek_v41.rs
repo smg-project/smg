@@ -1065,7 +1065,7 @@ pub fn encode_messages(
 
 struct PreparedMessages<'a> {
     full_messages: Cow<'a, [Value]>,
-    /// Caller's raw unstripped tools; only rendered via `resolve_request_tools_schemas`.
+    /// Caller's raw unstripped tools; only rendered via `resolve_request_v4_tool_lines`.
     request_tools: Option<&'a [Value]>,
     carrier_rank: usize,
     last_user_idx: Option<usize>,
