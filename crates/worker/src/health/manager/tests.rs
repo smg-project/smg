@@ -1648,17 +1648,18 @@ async fn a_ready_zmq_reconnect_submits_a_label_refresh() {
     .await;
     assert!(job_queue.get_status(worker.url()).is_some());
 
-    let base = "ipc:///tmp/fast-group.ipc";
+    let other_base = "ipc:///tmp/s";
+    let base = "ipc:///tmp/s@1";
     let mut rev1 = 0;
-    for rank in 0..2 {
+    for (group, rank) in [(other_base, 0), (other_base, 1), (base, 0), (base, 1)] {
         let ranked: Arc<dyn Worker> = Arc::new(
-            BasicWorkerBuilder::new(base)
+            BasicWorkerBuilder::new(group)
                 .connection_mode(ConnectionMode::Zmq)
                 .dp_config(rank, 2)
                 .build(),
         );
         ranked.set_status(WorkerStatus::Ready);
-        if rank == 1 {
+        if group == base && rank == 1 {
             rev1 = ranked.revision();
         }
         registry.register(ranked).unwrap();
@@ -1675,13 +1676,10 @@ async fn a_ready_zmq_reconnect_submits_a_label_refresh() {
         Some(&*job_queue),
     )
     .await;
-    assert!(job_queue.get_status(base).is_some());
-    assert!(job_queue.get_status(&format!("{base}@1")).is_none());
-    #[cfg(feature = "workflow")]
-    assert_eq!(
-        crate::workflow::find_workers_by_url(&registry, base).len(),
-        2
-    );
+    assert!(job_queue.get_status(&format!("{base}@0")).is_some());
+    assert!(job_queue.get_status(&format!("{base}@1")).is_some());
+    assert!(job_queue.get_status(&format!("{other_base}@1")).is_none());
+    assert!(job_queue.get_status(&format!("{other_base}@0")).is_none());
 }
 
 /// A connect signal during the registration job keeps its label refresh behind that job and runs it

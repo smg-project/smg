@@ -1859,21 +1859,45 @@ async fn apply_connect_signal_and_refresh<G: Generation>(
         }
     }
     let (url, revision) = (connected.url.clone(), connected.revision);
-    let target =
-        apply_connect_signal(registry, sink, connected, next_check, config).or_else(|| {
-            let worker_id = registry.get_id_by_url(&url)?;
-            let worker = registry.get(&worker_id)?;
-            (*worker.connection_mode() == ConnectionMode::Zmq
-                && worker.revision() == revision
-                && worker.status() == WorkerStatus::Ready)
-                .then_some((worker_id, worker))
-        });
-    let Some((worker_id, worker)) = target else {
+    let promoted = apply_connect_signal(registry, sink, connected, next_check, config);
+    let Some(jq) = job_queue else {
         return;
     };
-    if let Some(jq) = job_queue {
-        if labels_follow_the_engine(registry, &worker_id, &worker) {
-            submit_label_refresh(&worker, jq).await;
+    let mut targets = Vec::new();
+    let reconnected = promoted.or_else(|| {
+        let worker_id = registry.get_id_by_url(&url)?;
+        let worker = registry.get(&worker_id)?;
+        (*worker.connection_mode() == ConnectionMode::Zmq
+            && worker.revision() == revision
+            && worker.status() == WorkerStatus::Ready)
+            .then_some((worker_id, worker))
+    });
+    let Some((worker_id, worker)) = reconnected else {
+        return;
+    };
+    let base = (*worker.connection_mode() == ConnectionMode::Zmq)
+        .then(|| worker.metadata().spec.dp_base_url.as_deref())
+        .flatten();
+    if let Some(base) = base {
+        for sibling in registry.get_all() {
+            let spec = &sibling.metadata().spec;
+            let same_group = spec.dp_base_url.as_deref() == Some(base)
+                && spec.dp_rank.is_some()
+                && *sibling.connection_mode() == ConnectionMode::Zmq;
+            if same_group
+                && (sibling.url() == worker.url() || sibling.status() == WorkerStatus::Ready)
+            {
+                if let Some(id) = registry.get_id_by_url(sibling.url()) {
+                    targets.push((id, sibling));
+                }
+            }
+        }
+    } else {
+        targets.push((worker_id, worker));
+    }
+    for (id, target) in targets {
+        if labels_follow_the_engine(registry, &id, &target) {
+            submit_label_refresh(&target, jq).await;
         }
     }
 }
@@ -2061,10 +2085,7 @@ fn labels_follow_the_engine<G: Generation>(
 }
 
 async fn submit_label_refresh(worker: &Arc<dyn Worker>, job_queue: &dyn WorkerJobs) {
-    let base = (*worker.connection_mode() == ConnectionMode::Zmq)
-        .then(|| worker.metadata().spec.dp_base_url.as_deref())
-        .flatten();
-    let url = base.unwrap_or_else(|| worker.url()).to_string();
+    let url = worker.url().to_string();
     let handed = job_queue
         .refresh_worker_labels(url.clone(), WorkerJobAsker::Health)
         .await;
