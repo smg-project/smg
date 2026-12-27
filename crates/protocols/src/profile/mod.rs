@@ -888,8 +888,8 @@ impl ProviderProfile {
     }
 
     /// Shape the request for dispatch under this profile: the provider's own
-    /// normalization first (MiniMax merges the root messages into one leading
-    /// root), then every message drops any foreign extension struct so it never
+    /// normalization (MiniMax merges the root messages into one leading root),
+    /// and every message drops any foreign extension struct so it never
     /// reaches a backend or chat template. Runs from `Normalizable::normalize`;
     /// `ValidatedJson` calls the mirroring `normalize_generic_chat_and_check_root`
     /// and `normalize_non_generic_chat` helpers, so every buffered request is
@@ -1204,6 +1204,7 @@ fn normalize_kimi_chat(req: &mut ChatCompletionRequest) {
 
 #[inline(never)]
 fn normalize_deepseek_chat(req: &mut ChatCompletionRequest) {
+    // First: turning a developer message into a system one drops its `tools` without a warning.
     strip_foreign_chat_extensions(req, ProviderProfile::DeepSeek);
     deepseek::normalize_chat(req);
 }
@@ -3746,12 +3747,30 @@ mod tests {
         .expect("deserializes");
         ProviderProfile::Generic.normalize_chat(&mut user_only);
 
+        let developer = |model: &str| -> ChatCompletionRequest {
+            serde_json::from_value(serde_json::json!({
+                "model": model,
+                "messages": [{"role": "developer", "content": "d", "tools": tool}]
+            }))
+            .expect("deserializes")
+        };
+        ProviderProfile::DeepSeek.normalize_chat(&mut developer("deepseek-v4-pro"));
+        ProviderProfile::DeepSeek
+            .prepare_resolved_chat(
+                &mut developer("kimi-k3"),
+                "kimi-k3",
+                Some("deepseek-v4-pro"),
+            )
+            .expect("resolves");
+
         let recorded = events.lock().expect("events lock");
         assert_eq!(
             recorded.as_slice(),
             &[
                 (Some(4), Some("assistant,developer,system,user".to_string())),
                 (Some(1), Some("user".to_string())),
+                (Some(1), Some("developer".to_string())),
+                (Some(1), Some("developer".to_string())),
             ]
         );
     }

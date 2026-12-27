@@ -245,6 +245,10 @@ fn deepseek_reads_a_developer_message_as_a_system_message_as_its_api_does() {
         );
         req.normalize();
         assert_eq!(serde_json::to_value(&req).unwrap(), normalized, "{model}");
+        let resolved = ProviderProfile::for_resolved_model(model, None)
+            .prepare_resolved_chat(&mut req, model, None);
+        assert!(resolved.is_ok(), "{model}: {resolved:?}");
+        assert_eq!(serde_json::to_value(&req).unwrap(), normalized, "{model}");
     }
     for model in ["deepseek-ai/DeepSeek-V3.2", "m"] {
         let req = request(json!({"model": model, "messages": messages}));
