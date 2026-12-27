@@ -86,7 +86,9 @@ impl PreparedInputCapability {
     }
 
     /// Stable PD pairing key for [`PAIRING_KEY_LABEL`] so managed and unmanaged workers never mix
-    /// even when pairing is off; `"mooncake"` normalizes the topology slot to `"single-host"`.
+    /// even when pairing is off. Mooncake transfers KV across differing single-host TP sizes so
+    /// its topology slot is normalized, and `supported_layouts` stays out so v1/v2 workers pair
+    /// during rolling upgrades.
     pub fn pairing_key(&self) -> String {
         let topology = if self.kv_backend == "mooncake" {
             "single-host"
@@ -459,7 +461,7 @@ mod tests {
                 c.layout_contract = LAYOUT_COMPACT.into();
             }),
             ("embedding dtype", |c| c.embedding_dtype = "float32".into()),
-            ("kv backend", |c| c.kv_backend = "mooncake".into()),
+            ("kv backend", |c| c.kv_backend = "backend-b".into()),
             ("topology contract", |c| {
                 c.topology_contract = "single-host-tp2".into();
             }),
