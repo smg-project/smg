@@ -422,7 +422,7 @@ pub mod bench_support {
         };
         let worker = placed.ok()?;
         let shed =
-            overload::shed_if_worker_overloaded(&*worker, model, registry.overload_shed_enabled());
+            overload::shed_if_worker_overloaded(&*worker, model, policies.dispatch_shed(registry));
         if shed.is_some() {
             return None;
         }

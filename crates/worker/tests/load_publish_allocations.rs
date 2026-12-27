@@ -4,6 +4,7 @@
     reason = "count allocation calls and bytes through the test allocator"
 )]
 #![expect(clippy::print_stderr, reason = "report the measured publish costs")]
+#![expect(clippy::expect_used, reason = "test assertions")]
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -143,7 +144,7 @@ fn build_fleet(size: usize) -> (Arc<WorkerMonitor>, Vec<Arc<dyn Worker>>) {
 
 fn measure_single_publish(size: usize, rounds: usize) -> (f64, f64) {
     let (monitor, workers) = build_fleet(size);
-    let now = Instant::now();
+    let mut now = Instant::now() + Duration::from_millis(50);
     let mut held = monitor.load_snapshot();
 
     let warm = SampleRecord { waiting_tokens: 2 };
@@ -157,6 +158,16 @@ fn measure_single_publish(size: usize, rounds: usize) -> (f64, f64) {
     let mut total_bytes = 0usize;
     for round in 0..rounds {
         let worker = &workers[round % size];
+        let prev_load = worker.load();
+        let expected_old_load = u32::try_from(prev_load).expect("small load");
+        let expected_new_load = if prev_load == 0 {
+            worker.increment_load();
+            1
+        } else {
+            worker.decrement_load();
+            0
+        };
+        now = (now + Duration::from_millis(1)).max(Instant::now() + Duration::from_millis(50));
         let record = SampleRecord {
             waiting_tokens: (round as i32) + 3,
         };
@@ -168,6 +179,25 @@ fn measure_single_publish(size: usize, rounds: usize) -> (f64, f64) {
         let next = monitor.load_snapshot();
         total_calls += CALLS.with(Cell::get) - before_calls;
         total_bytes += BYTES.with(Cell::get) - before_bytes;
+        let next_slot = next
+            .scored_with_baseline_for(worker.as_ref())
+            .and_then(|s| s.baseline_slot)
+            .expect("steady-state push must populate a baseline slot");
+        let held_slot = held
+            .scored_with_baseline_for(worker.as_ref())
+            .and_then(|s| s.baseline_slot)
+            .expect("held snapshot must retain baseline slot");
+        assert_eq!(next_slot, held_slot);
+        assert_eq!(
+            next.local_baseline(next_slot).map(|b| b.local_at_sample),
+            Some(expected_new_load),
+            "steady-state push must update local baseline count"
+        );
+        assert_eq!(
+            held.local_baseline(held_slot).map(|b| b.local_at_sample),
+            Some(expected_old_load),
+            "held snapshot must preserve previous local baseline count"
+        );
 
         assert_eq!(
             next.get(worker.url())

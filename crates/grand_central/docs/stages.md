@@ -217,6 +217,11 @@ Other roles without a live rate drain at the eligible compared peers' mean rate,
 On `single` workers, each reported running request, and each in-flight request when unreported beside reporting peers, counts at a quarter of `mean_prefill_tokens`.
 Queued requests of unknown size, unsized sends, unaccounted in-flight requests and the other roles count all of `mean_prefill_tokens`.
 
+When active KV pricing is enabled for a decode pool, unaccounted decode requests count at the compared decoders' mean active KV per request, floored at `mean_prefill_tokens`.
+That mean uses only clean samples (`local <= reported`) when any exist, and falls back to `reported.max(local)` across reporting decoders otherwise.
+Under `power_of_two` forms that draw two workers (`LeastRequests` uses `count-first` instead), the mean covers only those two decoders.
+Excess active KV already allocated for pre-enqueue transfers is absorbed before charging them, keeping `mean_prefill_tokens` as the floor.
+
 ### `prefix-affinity`
 
 - A hit the index names counts at any depth.
@@ -541,9 +546,7 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
 These rules hold for the reports:
 
 - A standalone controller's decision is given its load monitor's newest snapshot, and a send ends at a report there too.
-
-- Such a controller gives none yet to a document that holds a stage that keeps reports.
-  There no report ends a send: the other events of the list above do.
+  Under a document that holds a stage that keeps reports, a decision reads the snapshot kept after those stages hear its new reports.
 
 - A `least-cost` that names a `sent.` term asks the host for load reports even where no term reads one, because a report ends sends.
 

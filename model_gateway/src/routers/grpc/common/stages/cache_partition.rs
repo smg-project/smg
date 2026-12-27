@@ -1,7 +1,5 @@
 //! A salt can be a secret: no log line or error text here holds a value, only the field name.
 
-use std::time::Duration;
-
 use axum::response::Response;
 use openai_protocol::common::{CachePartition, GenerationRequest};
 use serde_json::{Map, Value};
@@ -25,7 +23,7 @@ const EXTRA_KEY: &str = "extra_key";
 
 static REFUSAL_LOG: KeyedLogThrottle = KeyedLogThrottle::new(
     placement::REFUSAL_LINES_PER_SECOND,
-    Duration::from_secs(1),
+    placement::REFUSAL_LOG_WINDOW,
     placement::REFUSAL_LOG_MODELS,
 );
 

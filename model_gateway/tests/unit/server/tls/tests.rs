@@ -1308,9 +1308,9 @@ async fn mtls_http2_add_only_rotation_stays_open_and_revocation_returns_421_and_
         .identity(reqwest::Identity::from_pem(&identity_pem).expect("client1 identity"))
         .build()
         .expect("reqwest h2 mTLS client");
-    let url = format!("https://localhost:{}/whoami", addr.port());
-    let stream_url = format!("https://localhost:{}/stream", addr.port());
-    let empty_url = format!("https://localhost:{}/empty", addr.port());
+    let url = format!("https://{addr}/whoami");
+    let stream_url = format!("https://{addr}/stream");
+    let empty_url = format!("https://{addr}/empty");
 
     let resp1 = client.get(&url).send().await.expect("h2 req 1");
     assert_eq!(resp1.status(), StatusCode::OK);

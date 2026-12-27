@@ -1,7 +1,7 @@
 //! The sent prefill is a worker object; another registration at the same address may have different
 //! partners even though the engine finds it by the same id.
 
-use std::{num::NonZeroU16, panic::resume_unwind, sync::Arc, time::Instant};
+use std::{cell::RefCell, num::NonZeroU16, panic::resume_unwind, sync::Arc, time::Instant};
 
 use smg_worker::identity::basic::Worker;
 
@@ -10,11 +10,12 @@ use crate::{
     engine::{
         decision::{PairSide, ShedReason, Target, PREFILL_GONE, PROFILE_OVERRIDE},
         decision_engine::{DecideOutcome, DecisionRefused, DecodeRefused, HeldDecision},
-        framework::admission::booked::BookingKey,
         in_process::{
-            encode::EncodeLists, hold, lists::LentList, single, InProcess, LendsLists, WorkerLists,
+            document::{AtEntry, InForce},
+            encode::EncodeLists,
+            lists::LentList,
+            pair, single, InProcess, LendsLists, WorkerLists,
         },
-        lease_events,
         records::worker_id,
     },
     tracking::DecisionGuard,
@@ -23,6 +24,13 @@ use crate::{
 fn stands_at(list: LentList<'_>, place: u32, object: &Arc<dyn Worker>) -> bool {
     let held = |lent: &Arc<dyn Worker>| Arc::ptr_eq(lent, object);
     list.workers.get(place as usize).is_some_and(held)
+}
+
+fn decided_doc(doc: &InForce, binding: Option<u32>, named: Option<NonZeroU16>) -> &InForce {
+    binding
+        .zip(named)
+        .and_then(|(b, n)| doc.kept(b, n).ok().flatten())
+        .unwrap_or(doc)
 }
 
 impl InProcess {
@@ -34,6 +42,7 @@ impl InProcess {
         prefill: &Arc<dyn Worker>,
         named: Option<NonZeroU16>,
         counted: Option<u64>,
+        encode_overload: bool,
     ) -> Result<(Arc<dyn Worker>, Option<&'a str>), Unplaced> {
         // A linked guard must ask again over its link.
         let Some(&engine) = held.door() else {
@@ -53,6 +62,7 @@ impl InProcess {
             WorkerLists::None | WorkerLists::Single(_) => (None, None),
         };
         let mut taken = None;
+        let pending = RefCell::new(None);
         let now = Instant::now();
         let decide = |door: &Self, _, lease: &HeldDecision<'_>| {
             let (first, sent) = (lease.target, prefill);
@@ -63,11 +73,20 @@ impl InProcess {
                 }
             }
             let held = (lease, counted);
+            let mut used = None;
             let answer = match named {
-                None => door.decode_decided(&door.in_force(), &made, held, now),
-                Some(named) => door.decode_named(named, request, &made, held, now),
-            }?;
-            door.decode_listed(&answer);
+                None => {
+                    let doc = door.in_force_for(lease.lease.generation);
+                    let answer = door.decode_decided::<true>(&doc, &made, held, now)?;
+                    used = Some((doc, None));
+                    answer
+                }
+                Some(named) => door.decode_named(named, request, &made, held, now, &mut used)?,
+            };
+            if let (Some((doc, binding)), true) = (used, answer.lease.is_some()) {
+                let copy = DecideOutcome { ..answer };
+                *pending.borrow_mut() = Some((doc, binding, *lease.decision, *lease.lease, copy));
+            }
             Ok(answer)
         };
         let walk = |target: &Target| {
@@ -86,14 +105,13 @@ impl InProcess {
             taken = worker.filter(sends).cloned();
             taken.is_some()
         };
-        let stands_again = |held: &HeldDecision<'_>| {
-            if let Some(key) = lease_events::booked(held.decision, held.lease) {
-                engine.decode_stands_again((held.lease.generation, key));
+        let stands_again = |unsent: &HeldDecision<'_>| {
+            if let Some((doc, binding, ..)) = pending.borrow_mut().take() {
+                pair::release_decode(engine.under(decided_doc(&doc, binding, named)), unsent);
             }
-            engine.listings.decode_stands_again(held.lease.id.0);
         };
         let first = held.decision().trace().lifted;
-        let placed = held.decode_placed_under(now, decide, walk, stands_again);
+        let placed = held.decode_placed_under(decide, walk, stands_again);
         // If the route rule panicked during the decision, let the walk reject every decode
         // and the guard recover before propagating the panic.
         if let Some(panic) = made.panicked.take() {
@@ -102,21 +120,16 @@ impl InProcess {
         match placed.map_err(Unplaced::Refused)? {
             None => {
                 let decode = taken.ok_or(Unplaced::NoWorkers)?;
-                request.note_decode(first, held.decision().trace().lifted);
+                if let Some((doc, binding, first_dec, first_lease, answer)) = pending.into_inner() {
+                    let own = engine.under(decided_doc(&doc, binding, named));
+                    let at = engine.clock.micros(now);
+                    pair::commit_decode(own, &answer, (&first_dec, &first_lease), at);
+                }
+                request.note_decode(first, encode_overload, held.decision().trace().lifted);
                 Ok((decode, made.key()))
             }
             Some(unplaced) => Err(picked(&unplaced).err().unwrap_or(Unplaced::NoWorkers)),
         }
-    }
-
-    /// Restore the booking in the pair's own document.
-    #[cold]
-    #[inline(never)]
-    fn decode_stands_again(&self, key: BookingKey) {
-        // A thread's kept document can trail the cell between an apply's two stores, and the
-        // pair's booking may stand in the newer one.
-        let document = self.document.load_full();
-        hold::decode_stands_again(self.under(&document), key);
     }
 
     /// Reading the records may build them, so stay inside the engine's catch.
@@ -152,8 +165,9 @@ impl InProcess {
         maker: &Made<'_, '_>,
         held: (&HeldDecision<'_>, Option<u64>),
         now: Instant,
+        used: &mut Option<(AtEntry, Option<u32>)>,
     ) -> Result<DecideOutcome, DecisionRefused> {
-        let document = self.in_force();
+        let document = self.in_force_for(held.0.lease.generation);
         let engine = document.spec.engine();
         let binding = match engine.binding_position(request.model, request.phase()) {
             None if engine.names_any() && engine.matches_requests() => {
@@ -173,9 +187,15 @@ impl InProcess {
                     WorkerLists::None | WorkerLists::Single(_) => None,
                 };
                 self.in_force_first(&document, sides.into_iter().flatten())?;
-                self.decode_decided(kept, maker, held, now)
+                let answer = self.decode_decided::<true>(kept, maker, held, now)?;
+                *used = Some((document, binding));
+                Ok(answer)
             }
-            Some(Ok(None)) | None => self.decode_decided(&document, maker, held, now),
+            Some(Ok(None)) | None => {
+                let answer = self.decode_decided::<true>(&document, maker, held, now)?;
+                *used = Some((document, None));
+                Ok(answer)
+            }
             Some(Err(_)) => {
                 let own = self.under(&document);
                 self.caught(|| {

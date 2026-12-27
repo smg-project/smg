@@ -2,8 +2,8 @@
 //! generation's shape holds a whole document or does not exist.
 
 #![cfg_attr(
-    not(any(test, feature = "controller")),
-    expect(dead_code, reason = "Only a host with a spec store opens a directory.")
+    not(test),
+    expect(dead_code, reason = "Only unit tests open a spec store directory.")
 )]
 
 use std::{
@@ -40,7 +40,7 @@ const DIGITS: usize = 20;
 /// Why a spec store did not become a controller's source.
 #[derive(Debug, Eq, PartialEq, thiserror::Error)]
 #[non_exhaustive]
-pub enum StoreRefused {
+pub(crate) enum StoreRefused {
     #[error("the path leads to no directory")]
     NotADirectory,
     #[error("not read: {0}")]
@@ -67,11 +67,6 @@ pub enum StoreRefused {
         #[source]
         source: SpecRejected,
     },
-    #[error(
-        "another replica can take this controller's lease, and a standby follows a file's generations alone in this build: keep the lease in the process, or hand the spec as a file"
-    )]
-    #[cfg(feature = "controller")]
-    BesideASharedLease,
     #[error("the controller has a spec source already")]
     SecondSource,
 }

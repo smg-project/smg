@@ -17,6 +17,8 @@ from smg.smg_rs import (
 )
 from smg.smg_rs import Router as _Router
 
+PROVIDER_BACKENDS = (BackendType.Openai, BackendType.Anthropic, BackendType.Gemini)
+
 
 def _is_set(value: object) -> bool:
     """Whether a discovery field was given: an empty string was, so Rust's
@@ -516,28 +518,39 @@ class Router:
         for field in _DISCOVERY_FIELDS:
             del args_dict[field]
         args_dict.update(_discovery_arguments(args))
-        if args.pd_disaggregation or args.epd_disaggregation:
+        backend = backend_from_str(args_dict.get("backend"))
+        args_dict["backend"] = backend
+        is_provider = backend in PROVIDER_BACKENDS
+        keep_for_controller = args.grand_central_address is not None
+        if (
+            not keep_for_controller
+            and not is_provider
+            and (args.pd_disaggregation or args.epd_disaggregation)
+        ):
             args_dict["worker_urls"] = []
         args_dict["policy"] = policy_from_str(args_dict["policy"])
         args_dict["encode_urls"] = (
-            args_dict["encode_urls"] if args_dict["epd_disaggregation"] else None
+            args_dict["encode_urls"]
+            if args_dict["epd_disaggregation"] or (keep_for_controller and args_dict["encode_urls"])
+            else None
         )
         args_dict["prefill_urls"] = (
             args_dict["prefill_urls"]
-            if args_dict["pd_disaggregation"] or args_dict["epd_disaggregation"]
+            if args_dict["pd_disaggregation"]
+            or args_dict["epd_disaggregation"]
+            or (keep_for_controller and args_dict["prefill_urls"])
             else None
         )
         args_dict["decode_urls"] = (
             args_dict["decode_urls"]
-            if args_dict["pd_disaggregation"] or args_dict["epd_disaggregation"]
+            if args_dict["pd_disaggregation"]
+            or args_dict["epd_disaggregation"]
+            or (keep_for_controller and args_dict["decode_urls"])
             else None
         )
         args_dict["encode_policy"] = policy_from_str(args_dict["encode_policy"])
         args_dict["prefill_policy"] = policy_from_str(args_dict["prefill_policy"])
         args_dict["decode_policy"] = policy_from_str(args_dict["decode_policy"])
-
-        # Convert backend
-        args_dict["backend"] = backend_from_str(args_dict.get("backend"))
 
         # Convert history_backend to enum first
         history_backend_raw = args_dict.get("history_backend", "memory")

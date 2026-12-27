@@ -28,11 +28,12 @@ pub(crate) async fn prepare_rendered_prompt(
     ctx: &mut RequestContext,
     tokenizer: &Arc<dyn Tokenizer>,
     text: &mut String,
-    prompt_encoding: PromptEncoding,
+    mut prompt_encoding: PromptEncoding,
     media: Option<MediaContext>,
     wire_pools: &'static [RoutingPool],
     stage: &'static str,
 ) -> Result<RenderedPrompt, Response> {
+    ctx.state.replay_turn = prompt_encoding.take_replay();
     let encoding =
         match utils::encode_prompt_blocking(tokenizer.clone(), text, prompt_encoding).await {
             Ok(encoding) => encoding,

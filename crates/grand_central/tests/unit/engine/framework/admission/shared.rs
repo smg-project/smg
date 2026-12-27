@@ -272,6 +272,7 @@ const fn sized(tokens: u32) -> Part {
     Part {
         tokens,
         uncached: 0,
+        output: 0,
     }
 }
 
@@ -618,7 +619,7 @@ fn resized_dispatch_behind_an_ended_send_is_not_double_counted() {
     tally.dispatched(&lease, &target, Side::Single, 0, || true);
     assert!(room.admitted.sent_booked(
         (0, Key::Seed(1)),
-        (FIRST, false),
+        FIRST,
         (room.ids[0], 0),
         (sized(60), None)
     ));

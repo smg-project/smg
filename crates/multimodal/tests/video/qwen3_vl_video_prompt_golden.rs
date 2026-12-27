@@ -182,6 +182,7 @@ fn a_video_prompt_is_laid_out_as_the_reference_processor_lays_it_out() {
                 source_fps: case.fps,
                 frame_indices: indices,
             }),
+            ..MediaItemInfo::default()
         }];
         let replacements = spec
             .prompt_replacements_with_media(

@@ -187,6 +187,45 @@ async fn an_encode_request_states_its_later_decode_as_its_pair_does() {
         !sent.decode_later,
         "a decode held to images is asked with its prefill"
     );
+
+    let ring = "consistent_hashing";
+    let mut matched = PolicySpec::epd_presets("round_robin", ring, ring).expect("the presets");
+    matched.generation = 1;
+    matched.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    let rest = matched.bindings[0].clone();
+    matched.bindings[0].matcher.prompt_tokens = Some(Bounds {
+        min: Some(8),
+        max: None,
+    });
+    matched.bindings.push(rest);
+    let catalog = StageRegistry::builtin().keying_by_binding();
+    let applied = AppliedSpec::validate_in(&matched, &catalog, &[]).expect("validates");
+    let mut peer = Peer::speaking(2, 2);
+    peer.read_hello().await;
+    let pair = PairHost::of(InProcess::new(applied), 2, 2, &peer);
+    let three = EncodeLists::of(
+        pair.lists(&Open),
+        pair.encoders.lent(),
+        &[HANDS; 2],
+        &[1, 1],
+    );
+    let headers = [(target::TARGET, "1")];
+    let named = PlaceRequest {
+        request_id: Some("\u{3}"),
+        headers: &headers,
+        decode_again: true,
+        encode: Some(items),
+        prompt: Prompt {
+            tokens: Some(&[7; 8]),
+            ..Prompt::NONE
+        },
+        ..PlaceRequest::of(MODEL, WorkerLists::Encode(three))
+    };
+    let sent = pair.host.frame(&mut peer, &named);
+    assert_eq!(
+        (sent.named_worker, sent.encode.is_some(), sent.decode_later),
+        (Some(1), true, false)
+    );
 }
 
 fn released_decode(reason: Reason) -> Frame {

@@ -30,7 +30,7 @@ fn token_stage(wait_ms: u32, tickets: u32) -> (WorkerSelectionStage, Arc<WorkerR
                         "metrics":[{{"name":"sent.uncached_tokens"}}]
                     }}]
                 }},
-                "scheduler":{{"mode":"enforce","retry_after_s":{{"min":3,"max":3}},
+                "scheduler":{{"retry_after_s":{{"min":3,"max":3}},
                     "queues":[{{"priority":0,"size":{tickets},
                         "timeout_ms":{wait_ms}}}]}}}}}},
             "bindings":[{{"match":{{"model":"*"}},"plan":"pd-pair",

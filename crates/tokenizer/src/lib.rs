@@ -17,6 +17,7 @@ mod native;
 pub mod python_chat;
 pub mod registry;
 pub mod sequence;
+pub(crate) mod small_map;
 pub mod stop;
 pub mod stream;
 mod token_text;

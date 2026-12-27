@@ -141,7 +141,19 @@ pub(super) fn server_info(state: &State) -> sg::GetServerInfoResponse {
     let mut server_args = struct_from_json(&model.server_args_json);
     if let Some(config) = &state.managed_config {
         let managed_ready = state.prepared.get().is_some_and(|runtime| runtime.ready());
-        let capability = config.capabilities(managed_ready);
+        let mut capability = config.capabilities(managed_ready);
+        capability.supported_layouts = if state
+            .shared
+            .engine()
+            .is_ok_and(|client| client.ranks_support_compact_managed_layout())
+        {
+            vec![
+                smg_grpc_client::sglang_managed::LAYOUT.into(),
+                smg_grpc_client::sglang_managed::LAYOUT_COMPACT.into(),
+            ]
+        } else {
+            Vec::new()
+        };
         for (key, value) in [
             (
                 "sglang_prepared",
@@ -222,6 +234,9 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<sg::GetLoadsR
         |load, figures| reported_entry(state, load, figures),
         |dp_rank, max_total_num_tokens| unreported_entry(state, dp_rank, max_total_num_tokens),
     );
+    if !client.is_alive() {
+        return Err(Status::unavailable("engine is not alive"));
+    }
     let aggregate = sg::AggregateMetrics {
         total_running_reqs: aggregate.running,
         total_waiting_reqs: aggregate.waiting,
@@ -247,7 +262,7 @@ pub(super) fn rank_load_with_status(
     state: &State,
     dp_rank: Option<i32>,
 ) -> Option<(sg::SchedulerLoad, Sample)> {
-    let client = state.shared.engine().ok()?;
+    let client = state.shared.live_engine().ok()?;
     let ranks = crate::kv_events::RankLoads::managed_ranks(state);
     rank_entry_with_status(
         |index| crate::load_report::client_sample(client, index),

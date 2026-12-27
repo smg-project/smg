@@ -22,8 +22,8 @@ use symphony::{
 use super::{
     super::*,
     eof::{
-        chat_spec, chat_text, chunk, chunk_with_logprobs, collect_events, complete, dispatch,
-        logprob_carriers, processor, scripted_stream, CharacterTokenizer,
+        chat_spec, chat_text, chunk, chunk_of_ids, chunk_with_logprobs, collect_events, complete,
+        dispatch, logprob_carriers, processor, scripted_stream, CharacterTokenizer,
     },
 };
 use crate::routers::grpc::{
@@ -87,12 +87,14 @@ async fn stream_events_by(
 ) -> (Result<(), utils::StreamFailure>, Vec<Value>) {
     let (stream, server) = scripted_stream(responses, "0").await;
     let (tx, rx) = sse_channel();
+    let stop = spec.stop.clone();
+    let ignore_eos = spec.ignore_eos;
     let result = processor
         .process_streaming_chunks(
             stream,
             dispatch(),
             tokenizer,
-            (None, None, false, false, false),
+            (stop, None, false, false, ignore_eos),
             spec,
             &tx,
             None,
@@ -3262,5 +3264,213 @@ async fn a_forced_call_on_workers_that_do_not_say_reads_the_call_for_every_tool_
                 }
             }
         }
+    }
+}
+
+struct StopTokenTokenizer {
+    inner: CharacterTokenizer,
+    eos: Vec<u32>,
+}
+
+impl StopTokenTokenizer {
+    const EOT: u32 = 0x100;
+    const RETURN: u32 = 0x101;
+
+    fn new(eos: Vec<u32>) -> Self {
+        Self {
+            inner: CharacterTokenizer::default(),
+            eos,
+        }
+    }
+
+    fn ids_for(text: &str) -> Vec<u32> {
+        let mut ids = Vec::new();
+        let mut rest = text;
+        while !rest.is_empty() {
+            if let Some(after) = rest.strip_prefix("<|eot|>") {
+                ids.push(Self::EOT);
+                rest = after;
+            } else if let Some(after) = rest.strip_prefix("<|return|>") {
+                ids.push(Self::RETURN);
+                rest = after;
+            } else {
+                let mut chars = rest.chars();
+                if let Some(c) = chars.next() {
+                    ids.push(u32::from(c));
+                }
+                rest = chars.as_str();
+            }
+        }
+        ids
+    }
+}
+
+impl llm_tokenizer::traits::Encoder for StopTokenTokenizer {
+    fn encode(
+        &self,
+        text: &str,
+        _add_special_tokens: bool,
+    ) -> anyhow::Result<llm_tokenizer::traits::Encoding> {
+        Ok(llm_tokenizer::traits::Encoding::Plain(Self::ids_for(text)))
+    }
+
+    fn encode_batch(
+        &self,
+        texts: &[&str],
+        add_special_tokens: bool,
+    ) -> anyhow::Result<Vec<llm_tokenizer::traits::Encoding>> {
+        texts
+            .iter()
+            .map(|text| self.encode(text, add_special_tokens))
+            .collect()
+    }
+}
+
+impl llm_tokenizer::traits::Decoder for StopTokenTokenizer {
+    fn decode(&self, ids: &[u32], _skip_special_tokens: bool) -> anyhow::Result<String> {
+        let mut out = String::new();
+        for &id in ids {
+            match id {
+                Self::EOT => out.push_str("<|eot|>"),
+                Self::RETURN => out.push_str("<|return|>"),
+                other => out.push(
+                    char::from_u32(other)
+                        .ok_or_else(|| anyhow::anyhow!("invalid token id {other}"))?,
+                ),
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl Tokenizer for StopTokenTokenizer {
+    fn vocab_size(&self) -> usize {
+        0x102
+    }
+
+    fn get_special_tokens(&self) -> &llm_tokenizer::SpecialTokens {
+        self.inner.get_special_tokens()
+    }
+
+    fn eos_token_ids(&self) -> &[u32] {
+        &self.eos
+    }
+
+    fn token_to_id(&self, token: &str) -> Option<u32> {
+        match token {
+            "<|eot|>" => Some(Self::EOT),
+            "<|return|>" => Some(Self::RETURN),
+            other => self.inner.token_to_id(other),
+        }
+    }
+
+    fn id_to_token(&self, id: u32) -> Option<String> {
+        match id {
+            Self::EOT => Some("<|eot|>".to_string()),
+            Self::RETURN => Some("<|return|>".to_string()),
+            other => self.inner.id_to_token(other),
+        }
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// A streamed chat spec for `table` whose request set `ignore_eos`.
+fn past_the_end(table: Table) -> ChatResponseSpec {
+    let mut spec = assigned(
+        chat_spec(true),
+        (*table.shared()).clone(),
+        "<|start|>assistant",
+    );
+    spec.ignore_eos = true;
+    spec.symphony.past_the_end = true;
+    spec
+}
+
+#[tokio::test]
+async fn ignore_eos_streams_the_text_after_muse_sparks_eot_as_content() {
+    let tokenizer: Arc<dyn Tokenizer> =
+        Arc::new(StopTokenTokenizer::new(vec![StopTokenTokenizer::EOT]));
+    let responses = vec![
+        chunk_of_ids(
+            0,
+            StopTokenTokenizer::ids_for(" to=self<|message|>Plan.<|eom|>"),
+        ),
+        chunk_of_ids(
+            0,
+            StopTokenTokenizer::ids_for("<|start|>assistant to=user<|message|>Sunny.<|eot|>"),
+        ),
+        chunk_of_ids(
+            0,
+            StopTokenTokenizer::ids_for("<|start|>user<|message|>More"),
+        ),
+        chunk_of_ids(0, StopTokenTokenizer::ids_for(" tokens after eot")),
+        complete(0, "length"),
+    ];
+    let (result, events) =
+        stream_events_through(tokenizer, responses, past_the_end(Table::MuseSpark)).await;
+    assert!(result.is_ok(), "{result:?}");
+
+    assert_eq!(chat_text(&events, 0, "reasoning_content"), "Plan.");
+    assert_eq!(
+        chat_text(&events, 0, "content"),
+        "Sunny.<|start|>user<|message|>More tokens after eot"
+    );
+    let content_chunks = events
+        .iter()
+        .filter(|event| event["choices"][0]["delta"]["content"].is_string())
+        .count();
+    assert!(content_chunks >= 3, "{content_chunks} content chunks");
+    let finish = events
+        .iter()
+        .find_map(|event| event["choices"][0]["finish_reason"].as_str());
+    assert_eq!(finish, Some("length"));
+}
+
+#[tokio::test]
+async fn ignore_eos_streams_the_text_after_a_muse_spark_call_as_content() {
+    let tokenizer: Arc<dyn Tokenizer> =
+        Arc::new(StopTokenTokenizer::new(vec![StopTokenTokenizer::EOT]));
+    let call = concat!(
+        " to=get_weather<|message|><atem:function_calls>\n",
+        "<atem:invoke name=\"get_weather\">\n",
+        "<atem:parameter name=\"city\">Paris</atem:parameter>\n",
+        "</atem:invoke>\n</atem:function_calls>"
+    );
+    let responses = vec![
+        chunk_of_ids(0, StopTokenTokenizer::ids_for(call)),
+        chunk_of_ids(0, vec![StopTokenTokenizer::EOT]),
+        chunk_of_ids(0, StopTokenTokenizer::ids_for("tail")),
+        complete(0, "length"),
+    ];
+    let (result, events) =
+        stream_events_through(tokenizer, responses, past_the_end(Table::MuseSpark)).await;
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(chat_text(&events, 0, "content"), "tail");
+}
+
+#[tokio::test]
+async fn ignore_eos_streams_the_text_after_gpt_oss_return_as_content() {
+    // `<|return|>` is no terminal of the table, so its text marks the stop. A string stop that
+    // begins with it holds it in the stop decoder until the next text arrives.
+    for stop in [None, Some("<|return|>X")] {
+        let mut spec = past_the_end(Table::GptOss);
+        spec.stop = stop.map(|text| openai_protocol::common::StringOrArray::String(text.into()));
+        let tokenizer: Arc<dyn Tokenizer> =
+            Arc::new(StopTokenTokenizer::new(vec![StopTokenTokenizer::RETURN]));
+        let responses = vec![
+            chunk_of_ids(
+                0,
+                StopTokenTokenizer::ids_for("<|channel|>final<|message|>OK<|end|>"),
+            ),
+            chunk_of_ids(0, vec![StopTokenTokenizer::RETURN]),
+            chunk_of_ids(0, StopTokenTokenizer::ids_for("tail")),
+            complete(0, "length"),
+        ];
+        let (result, events) = stream_events_through(tokenizer, responses, spec).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(chat_text(&events, 0, "content"), "OKtail", "stop {stop:?}");
     }
 }

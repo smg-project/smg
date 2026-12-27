@@ -1142,7 +1142,6 @@ fn a_decode_call_preserves_the_prefills_dispatch_overlap_only_from_target_zero()
     let later = later_request();
     let rejected = rolled_back
         .decode_placed_under(
-            now,
             |door, gateway, held| door.decide_decode_under(gateway, &later, held, now),
             |_| false,
             |_| {},
@@ -1190,7 +1189,6 @@ fn a_pair_dispatch_records_its_prefill_target_index_on_the_held_lease() {
     let req = later_request();
     let rolled = later
         .decode_placed_under(
-            now,
             |door, gateway, held| door.decide_decode_under(gateway, &req, held, now),
             |_| false,
             |_| {},

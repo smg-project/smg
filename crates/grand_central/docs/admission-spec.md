@@ -10,12 +10,10 @@ The design still turns these words of [The spec](#the-spec), which stand below a
 
 | Here, as main has it | In the target design |
 |---|---|
-| `scheduler.mode` | Removed: a scheduler that is written holds requests. |
 | Under `share: auto`, a gateway running its own spec counts Ready, non-terminating pods under `--router-selector`, otherwise live mesh members once per address. With neither, it takes the whole. | A gateway takes one part in as many as there are gateways. A number still states the part. |
-| [Rate limits](rate-limit.md#the-spec) keep six amounts and their own `mode`. A named tenant may override any amount that its limit states. | Named tenants may override any of the six amounts. Requests with no tenant share one budget. |
-| The two example specs | Their filter `not-overloaded` and their `mode` are main's. |
+| [Rate limits](rate-limit.md#the-spec) keep six amounts and their own `mode`. A named tenant may override any amount that its limit states; no-tenant requests and tenants past 65,536 each share one default-sized fallback budget. | Named tenants may override any of the six amounts. Requests with no tenant share one budget. |
+| The two example specs | Their filter `not-overloaded` is main's. |
 
-The target design also adds a block `refusal` and a queue's `preemptible`.
 Each queue below reads the request's [priority after its tenant's cap](policy-spec.md#tenants).
 
 ## The spec
@@ -30,26 +28,26 @@ An admission's fields:
 | `load_limits` | Each role has its own limits. Every binding that names this admission must serve those roles. | At least one limit per listed role, at most six in all. | None |
 | `load_limits.<role>[].limit` | The most for one worker, in the units of `metrics`. | A number from 1e-12 to 1e12, `signal.<name>` (read from 1e-12 to 1e12), or `load.max_running` for the worker's own running window. A worker that states no window always has capacity. | Required |
 | `load_limits.<role>[].metrics` | The worker values measured against the limit, summed as in `has-room`. | A list of one metric or more. One worker's sum reads at most 1e27, over every ceiling. | Required |
-| `load_limits.<role>[].metrics[].name` | A `load.` or `sent.` name, or `signal.<name>`. One name is a load limit's own, `sent.uncached_tokens`. | No `request.` or `candidate.` name. No name twice in one load limit. | Required |
+| `load_limits.<role>[].metrics[].name` | A `load.` or `sent.` name, `candidate.in_flight` (`single` or `prefill`), `sent.uncached_tokens`, `signal.<name>`, `request.prompt_tokens`, or `request.max_output_tokens`. | No other `candidate.` or `request.` name. No name twice in one load limit; request metrics need a worker metric or signal limit. | Required |
 | `load_limits.<role>[].metrics[].multiplier` | What one unit of the value counts. | Above 0, at most 1e15. | 1 |
 | `load_limits.<role>[].headroom_percent` | The percent of the limit kept free: what is left is the worker's ceiling. | A whole number from 0 to 99. | 0 |
 | `load_limits.<role>[].reopen_at_percent` | The percent of its ceiling at which an overloaded worker has capacity again. | A whole number from 1 to 100. | 90 |
-| `scheduler` | Queues for limits that count sends. | Optional; when written, each non-`encode` role under `load_limits` needs a `sent.` metric. | None |
-| `scheduler.mode` | `count-only` judges and counts. `enforce` also holds. | The two words. | `count-only` |
+| `scheduler` | Queues for limits that count sends or requests in flight; always enforces when written. | Optional; when written, each non-`encode` role under `load_limits` needs a `sent.` metric, or `candidate.in_flight` on `single` or `prefill`. | None |
 | `scheduler.retry_after_s` | The range a refusal's retry hint is drawn from: `min` and `max`. | 1 to 65535 seconds, `min` at or under `max`. | Required |
 | `scheduler.size` | The most tickets the scheduler holds in one host, over all its queues. | 1 to 65535. | The sum of the queues' sizes, 65535 at the most |
 | `scheduler.queues` | A request's priority picks a queue with its own size and longest wait. [A scheduler by band](admission.md#a-scheduler-by-band) lists a queue's words. | 1 to 8. | Required |
-| `share` | The part of each worker's ceiling one host may use, where several hosts decide alone. Below 1, or where `auto` follows a count, a `count-only` pass stays booked. | Above 0, at most 1, or `auto`: one part of as many as the host counts, and the whole in a host that states no count. | `auto` |
+| `scheduler.refusal` | Custom status and headers for requests refused by a full queue or queue timeout, locally and under a controller. | `status` 400 to 599; up to 64 lowercase non-reserved `headers`, 8192 bytes total; see [`refusal`](spec-field-reference.md#refusal). | Status 429 and no header |
+| `share` | The part of each worker's ceiling one host may use, where several hosts decide alone. | Above 0, at most 1, or `auto`: one part of as many as the host counts, and the whole in a host that states no count. | `auto` |
 | `rate_limits` | Each [limit](rate-limit.md#the-spec) gives each tenant a budget per minute. Set `shared: true` for one budget across the admission. | At most 4. | None |
 
 **An admission states `load_limits`, `rate_limits` or both.**
 The filter `has-capacity` checks each worker against every limit for its role, at every priority.
-A limit with a `sent.` metric also controls the queue, even if it reads a report too.
+A limit with a `sent.` metric or `candidate.in_flight` also controls the queue, even if it reads a report too.
 With only reports or signals, omit `scheduler`.
 
 For example, a `single` limit of 3 on `load.queued` steers requests away from workers with three queued requests.
 A failed HTTP poll keeps the last sample.
-A withdrawn sample adds no queue capacity, and no limit that reads a report vetoes the worker until it reports again.
+A withdrawn worker treats absent report metrics as zero: no report-only limit vetoes it until it reports again, while a limit with sends vetoes and holds it on its local sends wherever a ceiling is known.
 
 **A binding's `admission` takes a name of that section, and an admission that a binding names is on.**
 One that no binding names is checked for its shape and does nothing: no series, no judging and no cost.
@@ -59,14 +57,15 @@ It also refuses these:
 
 | Path | What is refused |
 |---|---|
-| `admissions.NAME.scheduler.mode` | `enforce` under a host whose catalog does not say that it holds requests. |
-| `admissions.NAME.load_limits` | An unknown role, a seventh limit across roles, or a scheduler with no role naming a `sent.` metric. |
-| `admissions.NAME.load_limits.ROLE` | A role that lists no load limit, or under a scheduler a non-`encode` role whose limits name no `sent.` metric. |
+| `admissions.NAME.scheduler` | A written scheduler under a host whose catalog does not say that it holds requests. |
+| `admissions.NAME.load_limits` | An unknown role, a seventh limit across roles, or a scheduler with no role naming a `sent.` metric, or `candidate.in_flight` on `single` or `prefill`. |
+| `admissions.NAME.load_limits.ROLE` | A role that lists no load limit, or under a scheduler a non-`encode` role whose limits name no `sent.` metric (or `candidate.in_flight` on `single` or `prefill`). |
 | `admissions.NAME.load_limits.ROLE[N].metrics[M].name` | A name that the load limit states twice. |
 | `admissions.NAME.scheduler` | A scheduler without load limits. |
 | `admissions.NAME.scheduler.queues` | No queue, or more than eight queues. |
 | `admissions.NAME.scheduler.queues[N].priority` | A priority that an earlier queue states, or no priority beside another queue. |
 | `admissions.NAME.scheduler.size` | Left out where the queues' sizes sum over 65535. |
+| `admissions.NAME.rate_limits[N].refusal`, `admissions.NAME.scheduler.refusal` | A `refusal` block in an active admission on a host that does not declare `answering_refusal_blocks`. A rate limit's block is named before the scheduler's. |
 | The six words of the old layout | Each where it is written, in a text that names its new place: [the field reference](spec-field-reference.md#the-six-words-of-the-old-layout) lists them, and a seventh of a `has-room` rule. |
 | `admissions.NAME` | An admission that is on with no load limit and no rate limit. |
 | `admissions.NAME.rate_limits` | A fifth limit, and a limit of an admission that is on in a build that counts none: one without the `in-process` feature. |
@@ -131,7 +130,6 @@ admissions:
             - name: load.queued
             - name: sent.requests
     scheduler:
-      mode: enforce
       retry_after_s: { min: 10, max: 30 }
       queues:
         - priority: -1
@@ -175,7 +173,6 @@ admissions:
               multiplier: 10
           reopen_at_percent: 95
     scheduler:
-      mode: enforce
       retry_after_s: { min: 20, max: 60 }
       queues:
         - priority: -1
@@ -213,7 +210,7 @@ Higher bands skip the queue and still use both worker verdicts.
   Each read ahead of the push let sends go by the old delay, and a decision still running under the spec before still does.
   The tally that goes on keeps none of them, and neither does a copy.
 
-- **The load limit reads low by those sends**, and under `enforce` a worker can take as many requests past its ceiling.
+- **The load limit reads low by those sends**, so a worker can take as many requests past its ceiling.
   They were made between a report's sample less the new delay and that sample less the old one.
 
 - **The low read lasts until they end**, or to a report sampled at least the difference in delays later.
@@ -252,7 +249,7 @@ Higher bands skip the queue and still use both worker verdicts.
 
 - **Such a load limit reads low by each send made ahead of the push**, until that send ends or to its worker's next report.
   That report is sampled at least `sent_report_delay_ms` behind the oldest of them.
-  Until then, under `enforce`, a worker can fill to its ceiling beside them.
+  Until then a worker can fill to its ceiling beside them.
 
 - **Nobody knows which of those sends ended**: no end is told under no load limit or a time limit, and none reaches the load limit's copy.
   Kept, a send whose end was missed would count until a report, or for good with none.

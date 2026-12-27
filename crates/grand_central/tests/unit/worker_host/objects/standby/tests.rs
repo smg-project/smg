@@ -7,6 +7,7 @@ use std::{
 };
 
 use smg_worker::{
+    health::circuit_breaker::{CircuitBreakerConfig, CircuitState},
     identity::basic::Worker,
     kv_events::port::BatchOutcome,
     load::inflight::WorkerLoadGuard,
@@ -909,13 +910,42 @@ fn a_cut_that_names_an_id_twice_lays_its_last_row_alone() {
             ..first
         };
         cut.rows.push(again.clone());
-        assert!(lay(&standby.objects, &standby.store, cut), "{name}");
+        assert!(lay(&standby.objects, &standby.store, cut.clone()), "{name}");
         let registry = standby.objects.registry();
         assert!(registry.get_by_url(A).is_none(), "{name}: the first row");
         let object = standby.object(B).expect("the last row's object");
-        assert_eq!(standby.objects.row_of(&object), Some(again), "{name}");
+        assert_eq!(
+            standby.objects.row_of(&object),
+            Some(again.clone()),
+            "{name}"
+        );
         assert_eq!(registry.len(), 1, "{name}: one object an id");
         assert_eq!(standby.objects.object(id), Some(object), "{name}");
+
+        let replay = StoreCheckpoint {
+            at: Position {
+                seq: cut.at.seq + 1,
+                term: cut.at.term,
+            },
+            epoch: cut.epoch + 1,
+            rows: cut.rows,
+        };
+        assert!(
+            lay(&standby.objects, &standby.store, replay),
+            "{name}: replay"
+        );
+        assert!(
+            registry.get_by_url(A).is_none(),
+            "{name}: replay keeps A absent"
+        );
+        let object = standby.object(B).expect("replay keeps B");
+        assert_eq!(
+            standby.objects.row_of(&object),
+            Some(again),
+            "{name}: replay"
+        );
+        assert_eq!(registry.len(), 1, "{name}: replay keeps one object");
+        assert_eq!(standby.objects.object(id), Some(object), "{name}: replay");
         let left = MembershipChange::Removed { id };
         assert!(hand(&standby, 1, left, None), "{name}: the removal");
         assert!(registry.is_empty(), "{name}: no object with no row");
@@ -1620,5 +1650,491 @@ fn a_holders_store_keeps_no_row_behind_a_build_a_cut_and_a_change() {
         follow(&follower, &leader);
         assert_eq!(follower.one_row(A).facts, facts(1, name), "{name}");
         no_row(name, &follower);
+    }
+}
+
+#[test]
+fn a_watch_propagates_published_overload_and_keeps_a_controller_standbys_objects_clear() {
+    use smg_worker::health::overload::OverloadThresholds;
+
+    use crate::store::Overload;
+
+    let defaults = OverloadThresholds {
+        waiting_requests: Some(8),
+        token_usage: Some(0.8),
+    };
+    let own = Overload {
+        waiting_requests: Some(4),
+        kv_usage_permille: Some(800),
+    };
+    let leader = Replica::new();
+    leader.upsert(facts(1, "gold"));
+    leader.upsert(WorkerFacts {
+        key: B.to_owned(),
+        engine: B.to_owned(),
+        overload: own,
+        ..facts(1, "gold")
+    });
+    let mut cut = leader.objects.checkpoint(&leader.store);
+    for row in &mut cut.rows {
+        row.status = WorkerStatus::Ready;
+        row.overloaded = true;
+    }
+    let a = cut
+        .rows
+        .iter()
+        .find(|r| r.facts.key == A)
+        .expect("row A")
+        .id;
+    let b = cut
+        .rows
+        .iter()
+        .find(|r| r.facts.key == B)
+        .expect("row B")
+        .id;
+
+    let standby_reg = Arc::new(WorkerRegistry::<Members>::new());
+    let standby = Objects::new(Arc::clone(&standby_reg)).with_overload_thresholds(defaults);
+    let standby_store = MemoryStore::new();
+    assert!(standby.restore_from(&standby_store, cut.clone()));
+    assert_eq!(
+        standby_store.told().health(a),
+        Some((WorkerStatus::Ready, true))
+    );
+    assert!(!standby.object_of(a).expect("standby A").is_overloaded());
+    assert!(!standby.object_of(b).expect("standby B").is_overloaded());
+
+    let watcher = Replica::new();
+    let (store, objects) = (&watcher.store, &watcher.objects);
+    assert!(objects.watch_from(store, cut));
+    let obj_a = objects.object_of(a).expect("watched A");
+    let obj_b = objects.object_of(b).expect("watched B");
+    assert!(
+        obj_a.is_overloaded(),
+        "snapshot sets default-judged overload"
+    );
+    assert!(
+        obj_b.is_overloaded(),
+        "snapshot sets own-threshold overload"
+    );
+    assert_eq!(objects.registry().overloaded_worker_count("m"), 2);
+
+    assert_eq!(objects.state_overload_switch(store, false, &|| false), 0);
+    assert!(Arc::ptr_eq(&obj_a, &objects.object_of(a).expect("kept A")));
+    assert!(
+        !obj_a.is_overloaded(),
+        "switch off clears default-judged row"
+    );
+    assert!(obj_b.is_overloaded(), "switch off keeps own-threshold row");
+    assert_eq!(objects.registry().overloaded_worker_count("m"), 1);
+    assert_eq!(store.told().health(a), Some((WorkerStatus::Ready, true)));
+
+    let raise_a = MembershipChange::StatusChanged {
+        id: a,
+        from: WorkerStatus::Ready,
+        to: WorkerStatus::Ready,
+        overloaded: true,
+    };
+    assert!(hand(&watcher, 1, raise_a, None));
+    assert!(!obj_a.is_overloaded(), "switch off suppresses default veto");
+
+    assert_eq!(objects.state_overload_switch(store, true, &|| false), 0);
+    assert!(obj_a.is_overloaded(), "switch on restores stored veto");
+    assert_eq!(objects.registry().overloaded_worker_count("m"), 2);
+
+    let clear_a = MembershipChange::StatusChanged {
+        id: a,
+        from: WorkerStatus::Ready,
+        to: WorkerStatus::Ready,
+        overloaded: false,
+    };
+    assert!(hand(&watcher, 1, clear_a, None));
+    assert!(!obj_a.is_overloaded(), "clear status lowers watched veto");
+    assert_eq!(objects.registry().overloaded_worker_count("m"), 1);
+
+    let mut relabel_b = objects.told_row(store, b).expect("row B");
+    relabel_b
+        .facts
+        .labels
+        .insert("tier".to_owned(), "iron".to_owned());
+    relabel_b.revision += 1;
+    let relabel = MembershipChange::Relabelled { id: b };
+    assert!(hand(&watcher, 1, relabel, Some(relabel_b)));
+    let next_b = objects.object_of(b).expect("relabelled B");
+    assert!(!Arc::ptr_eq(&obj_b, &next_b));
+    assert!(next_b.is_overloaded(), "relabel carries published overload");
+    assert_eq!(objects.registry().overloaded_worker_count("m"), 1);
+
+    let replaced_b = WorkerRow {
+        id: crate::store::identity(B, 2),
+        facts: WorkerFacts {
+            key: B.to_owned(),
+            engine: B.to_owned(),
+            overload: own,
+            ..facts(2, "iron")
+        },
+        status: WorkerStatus::Ready,
+        overloaded: false,
+        revision: 1,
+        admitted_at: Instant::now(),
+        maker: crate::store::Registrant::Control,
+    };
+    let next_id = replaced_b.id;
+    let replace = MembershipChange::Replaced {
+        old: b,
+        new: next_id,
+    };
+    assert!(hand(&watcher, 1, replace, Some(replaced_b)));
+    assert!(!objects
+        .object_of(next_id)
+        .expect("replaced B")
+        .is_overloaded());
+    assert_eq!(objects.registry().overloaded_worker_count("m"), 0);
+}
+
+#[test]
+fn a_resnapshot_installs_veto_on_a_newly_discovered_overloaded_worker_before_publication() {
+    let leader = Replica::new();
+    leader.upsert(facts(1, "gold"));
+    let mut cut = leader.objects.checkpoint(&leader.store);
+    cut.rows[0].status = WorkerStatus::Ready;
+    cut.rows[0].overloaded = true;
+    let id = cut.rows[0].id;
+
+    let watcher = Replica::new();
+    let (store, objects) = (&watcher.store, &watcher.objects);
+    objects.follow_overload();
+    assert!(store.watch_handed(cut.clone(), Vec::new()));
+    objects.reconcile(&cut.rows, Vec::new(), OldLife::HandsOn);
+    let mid = objects.object_of(id).expect("registered object");
+    assert_eq!(mid.status(), ObjectStatus::Ready);
+    assert!(mid.is_overloaded());
+    assert!(
+        !mid.is_available(),
+        "new overloaded worker must be vetoed before copy_status_dated"
+    );
+    assert_eq!(objects.registry().overloaded_worker_count("m"), 1);
+
+    objects.copy_status_dated(store, id, Since::anew);
+    assert_eq!(mid.status(), ObjectStatus::Ready);
+    assert!(mid.is_overloaded());
+    assert_eq!(objects.registry().overloaded_worker_count("m"), 1);
+
+    let mut replaced = cut;
+    replaced.at.seq += 1;
+    replaced.epoch += 1;
+    replaced.rows[0].id = crate::store::identity(A, 2);
+    replaced.rows[0].facts.incarnation = 2;
+    let new_id = replaced.rows[0].id;
+    assert!(objects.watch_from(store, replaced));
+    let next = objects.object_of(new_id).expect("replaced object");
+    assert_eq!(next.status(), ObjectStatus::Ready);
+    assert!(next.is_overloaded());
+    assert_eq!(objects.registry().overloaded_worker_count("m"), 1);
+}
+
+#[test]
+fn pausing_followed_overload_clears_vetoes_and_a_resumed_event_restores_all_rows() {
+    let leader = Replica::new();
+    leader.upsert(facts(1, "gold"));
+    leader.upsert(WorkerFacts {
+        key: B.to_owned(),
+        engine: B.to_owned(),
+        ..facts(1, "gold")
+    });
+    let mut cut = leader.objects.checkpoint(&leader.store);
+    for row in &mut cut.rows {
+        row.status = WorkerStatus::Ready;
+        row.overloaded = row.facts.key == A;
+    }
+    let a = cut.rows.iter().find(|r| r.facts.key == A).expect("A").id;
+    let b = cut.rows.iter().find(|r| r.facts.key == B).expect("B").id;
+
+    let watcher = Replica::new();
+    let (store, objects) = (&watcher.store, &watcher.objects);
+    assert!(objects.watch_from(store, cut));
+    assert!(objects.object_of(a).expect("A").is_overloaded());
+    assert!(!objects.object_of(b).expect("B").is_overloaded());
+    assert_eq!(objects.registry().overloaded_worker_count("m"), 1);
+
+    objects.pause_followed_overload();
+    assert!(!objects.object_of(a).expect("A").is_overloaded());
+    assert_eq!(objects.registry().overloaded_worker_count("m"), 0);
+
+    assert_eq!(objects.state_overload_switch(store, false, &|| false), 0);
+    assert_eq!(objects.state_overload_switch(store, true, &|| false), 0);
+    assert!(
+        !objects.object_of(a).expect("A").is_overloaded(),
+        "switch toggles while paused must not restore stale vetoes"
+    );
+
+    let touch_b = MembershipChange::StatusChanged {
+        id: b,
+        from: WorkerStatus::Ready,
+        to: WorkerStatus::Ready,
+        overloaded: false,
+    };
+    assert!(hand(&watcher, 1, touch_b, None));
+    assert!(
+        objects.object_of(a).expect("A").is_overloaded(),
+        "first resumed tail event restores stored overload on all rows"
+    );
+    assert!(!objects.object_of(b).expect("B").is_overloaded());
+    assert_eq!(objects.registry().overloaded_worker_count("m"), 1);
+}
+
+#[test]
+fn a_resnapshot_with_a_clear_same_url_predecessor_installs_veto_without_readmitting_open_breaker() {
+    let leader = Replica::new();
+    leader.upsert(facts(1, "gold"));
+    let mut clear_cut = leader.objects.checkpoint(&leader.store);
+    clear_cut.rows[0].status = WorkerStatus::Ready;
+    clear_cut.rows[0].overloaded = false;
+    let old_id = clear_cut.rows[0].id;
+
+    let watcher = Replica::new();
+    let (store, objects) = (&watcher.store, &watcher.objects);
+    assert!(objects.watch_from(store, clear_cut.clone()));
+    let before = objects.object_of(old_id).expect("initial clear worker");
+    assert_eq!(before.status(), ObjectStatus::Ready);
+    assert!(!before.is_overloaded());
+    for _ in 0..CircuitBreakerConfig::default().failure_threshold {
+        before.record_circuit_breaker_outcome(false);
+    }
+    assert_eq!(before.circuit_breaker_state(), CircuitState::Open);
+
+    let mut replaced = clear_cut;
+    replaced.at.seq += 1;
+    replaced.epoch += 1;
+    replaced.rows[0].id = crate::store::identity(A, 2);
+    replaced.rows[0].facts.incarnation = 2;
+    replaced.rows[0].status = WorkerStatus::Ready;
+    replaced.rows[0].overloaded = true;
+    let new_id = replaced.rows[0].id;
+
+    let dropped = vec![objects.row_before(old_id).expect("old row")];
+    assert!(store.watch_handed(replaced.clone(), dropped));
+    objects.reconcile(&replaced.rows, vec![old_id], OldLife::HandsOn);
+    let mid = objects.object_of(new_id).expect("replaced object");
+    assert_eq!(mid.status(), ObjectStatus::Ready);
+    assert!(mid.is_overloaded());
+    assert!(!mid.is_available());
+    assert_eq!(mid.circuit_breaker_state(), CircuitState::Open);
+    assert_eq!(objects.registry().overloaded_worker_count("m"), 1);
+
+    objects.copy_status_dated(store, new_id, Since::anew);
+    assert_eq!(mid.status(), ObjectStatus::Ready);
+    assert!(mid.is_overloaded());
+    assert_eq!(mid.circuit_breaker_state(), CircuitState::Open);
+    assert_eq!(objects.registry().overloaded_worker_count("m"), 1);
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn a_resumed_relabel_installs_veto_on_inherited_runtime_and_leaks_no_pending_state_metric() {
+    let leader = Replica::new();
+    leader.upsert(facts(1, "gold"));
+    let mut cut = leader.objects.checkpoint(&leader.store);
+    cut.rows[0].status = WorkerStatus::Ready;
+    cut.rows[0].overloaded = true;
+    let a = cut.rows[0].id;
+
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    metrics::with_local_recorder(&recorder, || {
+        let watcher = Replica::new();
+        let (store, objects) = (&watcher.store, &watcher.objects);
+        assert!(objects.watch_from(store, cut));
+        objects.pause_followed_overload();
+        let before = objects.object_of(a).expect("A");
+        assert_eq!(before.status(), ObjectStatus::Ready);
+        assert!(!before.is_overloaded());
+        for _ in 0..CircuitBreakerConfig::default().failure_threshold {
+            before.record_circuit_breaker_outcome(false);
+        }
+        assert_eq!(before.circuit_breaker_state(), CircuitState::Open);
+
+        let mut relabel_a = objects.told_row(store, a).expect("row A");
+        relabel_a
+            .facts
+            .labels
+            .insert("tier".to_owned(), "iron".to_owned());
+        relabel_a.revision += 1;
+        let mut before = objects.row_before(a);
+        let next_epoch = store.epoch() + 1;
+        assert!(store.follow_landed(
+            at(1),
+            next_epoch,
+            MembershipChange::Relabelled { id: a },
+            Some(relabel_a.clone()),
+            before.as_mut(),
+        ));
+        assert!(objects.mark_followed_live());
+        let built = objects.build(&relabel_a);
+        objects.put(&relabel_a, built, OldLife::Ends);
+
+        let mid = objects.object_of(a).expect("relabelled A");
+        assert_eq!(mid.status(), ObjectStatus::Ready);
+        assert!(mid.is_overloaded());
+        assert!(!mid.is_available());
+        assert_eq!(mid.circuit_breaker_state(), CircuitState::Open);
+        assert_eq!(objects.registry().overloaded_worker_count("m"), 1);
+
+        objects.reconcile_followed_overload(store, true);
+        assert_eq!(mid.status(), ObjectStatus::Ready);
+        assert!(mid.is_overloaded());
+        assert_eq!(mid.circuit_breaker_state(), CircuitState::Open);
+        assert_eq!(objects.registry().overloaded_worker_count("m"), 1);
+
+        let rendered = handle.render();
+        let state_of = |reason: &str| {
+            rendered.lines().find(|line| {
+                line.starts_with("smg_worker_state{")
+                    && line.contains(A)
+                    && line.contains(&format!("reason=\"{reason}\""))
+            })
+        };
+        assert!(
+            state_of("pending").is_none_or(|line| line.ends_with(" 0")),
+            "pending state gauge must not stay at 1 after resumed relabel:\n{rendered}"
+        );
+        assert!(
+            state_of("overloaded").is_some_and(|line| line.ends_with(" 1")),
+            "overloaded state gauge must read 1:\n{rendered}"
+        );
+    });
+}
+
+#[test]
+fn a_resumed_relabel_keeps_an_open_circuit_breaker_open_while_installing_veto() {
+    let leader = Replica::new();
+    leader.upsert(facts(1, "gold"));
+    let mut cut = leader.objects.checkpoint(&leader.store);
+    cut.rows[0].status = WorkerStatus::Ready;
+    cut.rows[0].overloaded = true;
+    let a = cut.rows[0].id;
+
+    let watcher = Replica::new();
+    let (store, objects) = (&watcher.store, &watcher.objects);
+    assert!(objects.watch_from(store, cut));
+    objects.pause_followed_overload();
+
+    let before = objects.object_of(a).expect("A");
+    assert_eq!(before.status(), ObjectStatus::Ready);
+    assert!(!before.is_overloaded());
+    for _ in 0..CircuitBreakerConfig::default().failure_threshold {
+        before.record_circuit_breaker_outcome(false);
+    }
+    assert_eq!(before.circuit_breaker_state(), CircuitState::Open);
+
+    let mut relabel_a = objects.told_row(store, a).expect("row A");
+    relabel_a
+        .facts
+        .labels
+        .insert("tier".to_owned(), "iron".to_owned());
+    relabel_a.revision += 1;
+    assert!(hand(
+        &watcher,
+        1,
+        MembershipChange::Relabelled { id: a },
+        Some(relabel_a)
+    ));
+
+    let after = objects.object_of(a).expect("relabelled A");
+    assert_eq!(after.status(), ObjectStatus::Ready);
+    assert!(after.is_overloaded());
+    assert!(!after.is_available());
+    assert_eq!(objects.registry().overloaded_worker_count("m"), 1);
+    assert_eq!(
+        after.circuit_breaker_state(),
+        CircuitState::Open,
+        "resumed relabel must not synthesize a Pending->Ready transition that readmits an open breaker"
+    );
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn single_address_move_in_reconcile_publishes_atomically() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    for (name, lay) in LAYS {
+        let leader = Replica::new();
+        leader.upsert(facts(1, "gold"));
+        leader.upsert(WorkerFacts {
+            key: B.to_owned(),
+            engine: B.to_owned(),
+            ..facts(1, "gold")
+        });
+        let base_cut = leader.objects.checkpoint(&leader.store);
+
+        let standby = Arc::new(Replica::new());
+        assert!(
+            lay(&standby.objects, &standby.store, base_cut.clone()),
+            "{name}"
+        );
+        let moved_row = base_cut
+            .rows
+            .iter()
+            .find(|r| r.facts.key == B)
+            .expect("row B")
+            .clone();
+        let moved_id = moved_row.id;
+        let old_b = standby.objects.object_of(moved_id).expect("old B");
+        let keep_a = standby
+            .objects
+            .object_of(
+                base_cut
+                    .rows
+                    .iter()
+                    .find(|r| r.facts.key == A)
+                    .expect("row A")
+                    .id,
+            )
+            .expect("keep A");
+
+        let moved_url = "http://moved-worker:8080";
+        let mut next_rows = base_cut.rows.clone();
+        for row in &mut next_rows {
+            if row.id == moved_id {
+                row.revision += 1;
+                row.facts.key = moved_url.to_owned();
+                row.facts.engine = moved_url.to_owned();
+            }
+        }
+        let move_cut = StoreCheckpoint {
+            at: Position {
+                seq: base_cut.at.seq + 1,
+                term: base_cut.at.term,
+            },
+            epoch: base_cut.epoch + 1,
+            rows: next_rows,
+        };
+
+        let hook_ran = Arc::new(AtomicBool::new(false));
+        let hook_ran_copy = Arc::clone(&hook_ran);
+        let standby_in_hook = Arc::clone(&standby);
+        let keep_a_copy = Arc::clone(&keep_a);
+        let old_b_copy = Arc::clone(&old_b);
+        let _hook = Objects::<Members>::on_after_end_for_test(move |ended_id| {
+            if ended_id != moved_id {
+                return;
+            }
+            hook_ran_copy.store(true, Ordering::SeqCst);
+            let fleet = standby_in_hook.objects.registry().global_generation();
+            assert_eq!(
+                fleet.members().len(),
+                2,
+                "{name}: address move must not publish an intermediate fleet missing the moved worker"
+            );
+            assert!(fleet.members().iter().any(|w| Arc::ptr_eq(w, &keep_a_copy)));
+            assert!(fleet.members().iter().any(|w| Arc::ptr_eq(w, &old_b_copy)));
+        });
+
+        assert!(lay(&standby.objects, &standby.store, move_cut), "{name}");
+        assert!(hook_ran.load(Ordering::SeqCst), "{name}: end hook must run");
+        let after = standby.objects.registry().global_generation();
+        assert_eq!(after.members().len(), 2, "{name}: final fleet");
+        assert!(after.members().iter().any(|w| w.url() == A));
+        assert!(after.members().iter().any(|w| w.url() == moved_url));
     }
 }

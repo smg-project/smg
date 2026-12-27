@@ -1,3 +1,5 @@
+#[cfg(feature = "controller")]
+use std::time::Duration;
 use std::{mem, time::Instant};
 
 use crate::{
@@ -48,13 +50,31 @@ impl LeaseState {
     }
 }
 
+/// A record's stated overlap, or a decode side's issue/re-issue in µs after its record's (capped
+/// at `u32::MAX`, which only dates its end earlier). One slot holds all three: only a record
+/// states an overlap, and a decode issued via `issue_decode` never replays via its prefill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PickExtra {
+    Stated(Overlap),
+    #[cfg(feature = "controller")]
+    After([u8; 4]),
+    #[cfg(feature = "controller")]
+    Reissued([u8; 4]),
+}
+
+impl Default for PickExtra {
+    fn default() -> Self {
+        Self::Stated(Overlap::NONE)
+    }
+}
+
 /// Kept inline: a record is filed inside a decision's clock.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PickRecord {
     /// `WorkerId(0)` is no target.
     rest: [WorkerId; MAX_TARGETS - 1],
     ranks: [u16; MAX_TARGETS],
-    stated: Overlap,
+    stated: PickExtra,
     /// The marks are a bit each, in one byte, so the record stays 40 bytes.
     #[cfg(feature = "controller")]
     marks: u8,
@@ -67,6 +87,8 @@ impl PickRecord {
     const UNTAKEN: u8 = 1 << 1;
     #[cfg(feature = "controller")]
     const ISSUE_COUNTED: u8 = 1 << 2;
+    #[cfg(feature = "controller")]
+    const REPLAYED: u8 = 1 << 3;
 
     /// What a record keeps of the pick `targets`.
     pub fn of(targets: &Targets) -> Self {
@@ -136,7 +158,7 @@ impl PickRecord {
     #[cfg(feature = "controller")]
     #[must_use]
     pub(crate) fn stating(mut self, stated: Overlap) -> Self {
-        self.stated = stated;
+        self.stated = PickExtra::Stated(stated);
         self
     }
 
@@ -151,6 +173,52 @@ impl PickRecord {
         (id != WorkerId(0)).then_some((id, rank))
     }
 }
+
+#[cfg(feature = "controller")]
+impl PickRecord {
+    const RESTORED: u8 = 1 << 4;
+
+    pub(crate) const fn restored(&self) -> bool {
+        self.marks & Self::RESTORED != 0
+    }
+
+    #[must_use]
+    pub(crate) const fn as_restored(mut self) -> Self {
+        self.marks |= Self::RESTORED;
+        self
+    }
+
+    pub(crate) const fn issued_after(&self) -> u64 {
+        match self.stated {
+            PickExtra::After(bytes) => u32::from_le_bytes(bytes) as u64,
+            PickExtra::Stated(_) | PickExtra::Reissued(_) => 0,
+        }
+    }
+
+    pub(crate) fn set_issued_after(&mut self, from: Instant, at: Instant) {
+        let micros = at.saturating_duration_since(from).as_micros();
+        if micros != 0 {
+            self.stated = PickExtra::After(u32::try_from(micros).unwrap_or(u32::MAX).to_le_bytes());
+        }
+    }
+}
+
+#[cfg(feature = "controller")]
+const _: () = {
+    const MARKS: [u8; 5] = [
+        PickRecord::BOOKED,
+        PickRecord::UNTAKEN,
+        PickRecord::ISSUE_COUNTED,
+        PickRecord::REPLAYED,
+        PickRecord::RESTORED,
+    ];
+    let (mut seen, mut at) = (0_u8, 0);
+    while at < MARKS.len() {
+        assert!(MARKS[at].is_power_of_two() && seen & MARKS[at] == 0);
+        seen |= MARKS[at];
+        at += 1;
+    }
+};
 
 /// Closed like [`LeaseRecord`]: a store's door takes one whole, and each writer states every field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,6 +249,46 @@ impl DecodeSide {
         if self.target_at(index).is_none() {
             self.picked.leave_untaken();
         }
+    }
+
+    /// A told, issued decode filed again by its own dispatch to the pick's first target, or by its
+    /// prefill's dispatch, ends the send that `lease_words::issued_again` counted at that dispatch.
+    #[cfg(feature = "controller")]
+    pub(crate) fn replayed(mut self, side: Side, index: u8, from: Instant, at: Instant) -> Self {
+        if self.untold || !self.state.is_issued() {
+            return self;
+        }
+        if side == Side::Decode && index == 0 {
+            self.picked.marks |= PickRecord::REPLAYED;
+        } else if side == Side::Prefill {
+            if let Some(elapsed) = at.checked_duration_since(from) {
+                let bytes = u32::try_from(elapsed.as_micros())
+                    .unwrap_or(u32::MAX)
+                    .to_le_bytes();
+                self.picked.stated = PickExtra::Reissued(bytes);
+            }
+        }
+        self
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn replayed_at(self) -> Option<Instant> {
+        if let LeaseState::Dispatched { at } = self.state {
+            return (self.picked.marks & PickRecord::REPLAYED != 0).then_some(at);
+        }
+        None
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn reissued_at(self, issued_at: Instant) -> Option<Instant> {
+        if self.target_index != 0 {
+            return None;
+        }
+        let PickExtra::Reissued(bytes) = self.picked.stated else {
+            return None;
+        };
+        let micros = u64::from(u32::from_le_bytes(bytes));
+        issued_at.checked_add(Duration::from_micros(micros))
     }
 
     /// A dispatch on the side settles its session's claim by the side's own verdict, never the
@@ -274,13 +382,17 @@ impl Sides {
 
     #[cfg(feature = "controller")]
     pub(crate) fn place_of(&self, page: &Self, side: Side) -> Option<u8> {
-        let own = match page.decode {
+        let index = |sides: &Self| match sides.decode {
             Some(decode) if side == Side::Decode => decode.target_index,
-            _ => page.record.lease.target_index,
+            _ => sides.record.lease.target_index,
         };
-        let named = page.target_of(side, own)?;
-        let mut places = (0..).map_while(|at| Some((at, self.target_of(side, at)?)));
-        places.find_map(|(at, held)| (held == named).then_some(at))
+        let named = page.target_of(side, index(page))?;
+        let held = index(self);
+        if self.target_of(side, held) == Some(named) {
+            return Some(held);
+        }
+        let mut places = 0..u8::try_from(MAX_TARGETS).unwrap_or(u8::MAX);
+        places.find(|&at| self.target_of(side, at) == Some(named))
     }
 
     /// The lease on `side` and that side's state; a pair's lease answers `None` for a side other
@@ -305,7 +417,10 @@ impl Sides {
         };
         let abandoned = |state| state == LeaseState::Released(ReleaseReason::Abandoned);
         let named = match (dispatch.side, self.decode) {
-            (Side::Decode, Some(decode)) => abandoned(decode.state),
+            (Side::Decode, Some(decode)) => {
+                abandoned(decode.state)
+                    || (decode.state.is_chosen() && abandoned(self.record.state))
+            }
             (Side::Prefill, _) | (_, None) => abandoned(self.record.state),
             _ => false,
         };
@@ -448,16 +563,20 @@ impl Sides {
             SessionVerdict::Claimed(first) => first,
             _ => decode.target,
         };
+        let issued_at = decode
+            .target_at(0)
+            .filter(|&(id, _)| id == issued_on)
+            .unwrap_or((issued_on, 0));
         let (untold, empty, placing) = self.words(decode);
         let verdict = DecodeVerdict::of(decode.session_verdict);
-        let first_alone = |first: WorkerId| {
-            let verdict = if first == issued_on {
+        let first_alone = |first: (WorkerId, u16)| {
+            let verdict = if first.0 == issued_on {
                 verdict
             } else {
                 DecodeVerdict::NONE
             };
             let mut targets = targets_under(untold);
-            targets.push(pair_target(prefill, Some((first, 0)), verdict, placing));
+            targets.push(pair_target(prefill, Some(first), verdict, placing));
             lent_pick(targets, lease.generation)
         };
         let named = match said {
@@ -476,7 +595,7 @@ impl Sides {
                         lend(&pick, index, target, said);
                     }
                     Side::Decode if paired.is_some() => {
-                        lend(&first_alone(issued_on), index, target, said);
+                        lend(&first_alone(issued_at), index, target, said);
                     }
                     _ => {}
                 }
@@ -496,13 +615,13 @@ impl Sides {
         let ends_decode = ends(Side::Decode) && (decode.state.is_live() || named_chosen);
         if ends_prefill && ends_decode {
             // Lent once, as said: the session table then hears both sides ahead of any stage.
-            let pick = first_alone(decode.target);
+            let pick = first_alone(stands);
             lend(&pick, lease.target_index, target, said);
             return;
         }
         if ends_prefill {
             let leaves = side.chosen && matches!(said, Said::Released(..));
-            let pick = leaves.then(|| first_alone(decode.target));
+            let pick = leaves.then(|| first_alone(stands));
             let pick = pick.as_ref().unwrap_or(empty);
             lend(pick, lease.target_index, target, of(Side::Prefill));
         }
@@ -510,8 +629,8 @@ impl Sides {
             // A release names the worker the side stands on, so behind a move it states no claim; a
             // completion names the decode the side was issued on and states the claim.
             let first = match said {
-                Said::Released(..) => decode.target,
-                _ => issued_on,
+                Said::Released(..) => stands,
+                _ => issued_at,
             };
             let pick = first_alone(first);
             lend(&pick, decode.target_index, target, of(Side::Decode));
@@ -520,7 +639,13 @@ impl Sides {
 
     #[inline]
     fn stating(&self, said: Said) -> Option<Decision> {
-        let stated = self.record.picked.stated;
+        #[cfg(feature = "controller")]
+        let stated = match self.record.picked.stated {
+            PickExtra::Stated(stated) => stated,
+            PickExtra::After(_) | PickExtra::Reissued(_) => Overlap::NONE,
+        };
+        #[cfg(not(feature = "controller"))]
+        let PickExtra::Stated(stated) = self.record.picked.stated;
         let holds = stated.blocks != 0 && !self.record.untold;
         let reads = holds
             && (matches!(said, Said::Dispatched(..))

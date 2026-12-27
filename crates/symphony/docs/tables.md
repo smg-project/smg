@@ -135,6 +135,18 @@ What this table says beyond the Qwen ones:
   marker where the blank line stands and holds a newline that may begin it. The bare tag still
   opens a block written without the blank line, as it did; what precedes it is content. The V4
   and V3.2 tables spell their openers the same way.
+- **A tag the model quotes is text** (`reads_markers_by_token`). `<think>`, `</think>` and the
+  sentinel `｜DSML｜` are one token each where the model writes a tag, and several ordinary tokens
+  where it writes about one, as the family's reference encoder renders a message that quotes them.
+  So a thought about the call format goes on past the tags it names, and a block the model writes
+  in a thought it left open still ends it. Without the token ids (the parse endpoint, a stop
+  sequence that contains one of the tokens, a token that decodes to other text) the spelling
+  decides. So it does for a request held to a grammar, which may end the thought or a call at a
+  tag's text; where the engine starts the grammar after the thought instead, a closing tag quoted
+  there still cuts the thought short. The spelling also decides where a streamed request's stop
+  sequences apply: they rest in a thought, a closing tag or the block's opener quoted there ends
+  that rest, and an opening tag quoted in the answer starts one. A parameter's own tags always go
+  by their spelling: the attributed assembler reads them, not the scanner.
 
 ## DeepSeek V4 (`deepseek_v4`)
 
@@ -183,8 +195,11 @@ V4.1's, and the registry reads each checkpoint with its own. Beyond that:
   the blank-line spelling too), as it is to the engines' machines, whitespace after the call is the
   template's, prose after it is text between calls (`Malformed { TextBetweenCalls }`, shown as
   content by the chat adapter where the engines drop it), and the model's end of output there
-  closes nothing. The structural tag is unchanged: the grammar takes the block from a row into the
-  invoke from the wrapping state alone, so a forced call is still written as the block.
+  closes nothing. The structural tag of a call the request owes is still written as the block: the
+  grammar takes the block from a row into the invoke from the wrapping state alone. Where no call is
+  owed, the invoke's opener starts a call outside the block too, held to the same tools. Where the
+  engine may start the tag inside an open thought, the text cannot write that opener at all: the
+  table reads it as thought text before the close and as a call after it.
 - **An invoke's arguments may be one JSON object** in place of the parameter tags
   (`Tags::DSML_V4.json_arguments`; `docs/assemblers.md`, the attributed assembler), as one serving
   engine's own parser for the family reads it: that parser takes the object as the call's
@@ -1212,8 +1227,9 @@ What the table says:
 - **The text between the messages is framing.** The turn's own state (`message`) holds the
   headers, the block around a call, `<|start|>assistant` between messages, and whatever the model
   writes outside a message; the template's reader drops all of it, and so does the table
-  (`Format::framing`): dropped as wrapping, never malformed, never content. An output with no
-  message at all is dropped whole, as the reader gives nothing for it.
+  (`Format::framing`): dropped as wrapping, never malformed, never content (except after a stop
+  token under `Engine::past_the_end`). An output with no message at all is dropped whole, as the
+  reader gives nothing for it.
 - **A call is the invoke, wherever its message put it.** `<atem:invoke` opens a call given as data
   ([`CallSyntax::Shaped`]) from the turn's own state only: its header skips other attributes
   (`id="1"`) and names the tool, and an invoke without a name is framing. Inside the thought or an

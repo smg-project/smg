@@ -7,8 +7,10 @@ use std::{
 
 use rustc_hash::FxHashMap;
 
-use super::{smallest_first::BySize, tenant_fair::Rings, Asked, Room, Stands, Ticket};
-use crate::engine::framework::admission::Part;
+use super::{
+    put_back, smallest_first::BySize, tenant_fair::Rings, Asked, Room, SpareHeld, Stands, Ticket,
+};
+use crate::{document::spec::QueueOrder, engine::framework::admission::Part};
 
 pub(super) type Key = (Reverse<i32>, u64);
 
@@ -21,7 +23,7 @@ pub(super) type Asks = (i32, Instant, Duration);
 #[derive(Clone, Copy)]
 pub(super) struct Starved {
     all: bool,
-    /// `None` where the clock holds no time that early: no ticket is starved.
+    /// `None` where the clock holds no time that early: no ticket waited the age.
     by: Option<Instant>,
 }
 
@@ -84,7 +86,7 @@ impl Order {
     /// it minted itself, and counts its age from that filing: such a
     /// ticket waited less than the ones behind it. In a line it would
     /// stand as the band's earliest ticket that the ring's pass asks its
-    /// age ([`super::File::pass`]), and a tenant would pass a starved
+    /// age ([`super::File::pass`]), and a tenant would pass an older
     /// ticket behind it. It joins none, and the ring gives no turn while
     /// it is the band's earliest. So every ticket behind a band's
     /// earliest one that stands in a line waited no longer than it.
@@ -205,10 +207,10 @@ impl Order {
                 continue;
             };
             let earliest = behind.filter(|(band, _)| *band == key.0).map(|(_, at)| at);
-            if earliest.is_some_and(|at| at < ticket.issued) {
+            if earliest.is_some_and(|at| at < ticket.ordered) {
                 rings.leave(key.0 .0, key.1);
             }
-            let at = earliest.map_or(ticket.issued, |at| at.min(ticket.issued));
+            let at = earliest.map_or(ticket.ordered, |at| at.min(ticket.ordered));
             behind = Some((key.0, at));
         }
     }
@@ -262,15 +264,80 @@ impl Order {
         )
     }
 
-    pub(super) fn any_behind(&self, key: &Key) -> bool {
+    pub(super) fn behind_of(&self, key: &Key) -> Option<&Key> {
         let behind = (Bound::Excluded(*key), Bound::Included((key.0, u64::MAX)));
-        self.arrivals.range(behind).next().is_some()
+        self.arrivals.range(behind).next()
+    }
+
+    pub(super) fn any_behind(&self, key: &Key) -> bool {
+        self.behind_of(key).is_some()
+    }
+
+    pub(super) fn rejoin(
+        &mut self,
+        key: Key,
+        ticket: &Ticket,
+        (tenant, by): (u64, QueueOrder),
+        tickets: &FxHashMap<u64, Ticket>,
+        spare: &mut SpareHeld,
+    ) {
+        if self.keeps_aside() {
+            for &(band, id) in self.arrivals.range((key.0, u64::MIN)..key).rev() {
+                let Some(ahead) = tickets.get(&id).filter(|t| t.ordered > ticket.ordered) else {
+                    break;
+                };
+                if let Some(r) = self.tenants.as_deref_mut() {
+                    r.leave(band.0, id);
+                }
+                if let Some(s) = self.by_size.as_deref_mut() {
+                    s.taken_out(band, id, Some(ahead));
+                }
+            }
+            self.tenants.take_if(|r| r.is_empty());
+            self.by_size.take_if(|s| s.is_empty());
+        }
+        if put_back(key.1) {
+            return;
+        }
+        let next = self.behind_of(&key).copied();
+        let older = |id| tickets.get(&id).filter(|t| t.ordered >= ticket.ordered);
+        match by {
+            QueueOrder::TenantFair
+                if next.is_none_or(|b| older(b.1).is_some() && self.in_line(&b)) =>
+            {
+                let rings = self
+                    .tenants
+                    .get_or_insert_with(|| spare.rings.take().unwrap_or_default());
+                rings.file(key.0 .0, key.1, tenant);
+                debug_assert!(rings.len() <= self.arrivals.len());
+            }
+            QueueOrder::SmallestFirst
+                if next.is_none_or(|b| {
+                    older(b.1)
+                        .zip(self.by_size.as_deref())
+                        .is_some_and(|(t, s)| s.holds(b.0, t.part, b.1))
+                }) =>
+            {
+                self.sized(key, ticket.part, &mut spare.by_size);
+            }
+            _ => {}
+        }
     }
 
     /// The ticket of its band that stands just ahead of the ticket of
     /// `key`: one search.
     pub(super) fn ahead_of(&self, key: &Key) -> Option<&Key> {
         self.arrivals.range((key.0, u64::MIN)..*key).next_back()
+    }
+
+    #[inline(always)]
+    pub(super) fn in_line(&self, key: &Key) -> bool {
+        let rings = self.tenants.as_deref();
+        rings.is_some_and(|r| r.lined(key.1))
+    }
+
+    pub(super) fn lined_ahead(&self, key: &Key) -> Option<u64> {
+        self.tenants.as_deref()?.ahead_of(key.0 .0, key.1)
     }
 
     pub(super) fn sized_again(
@@ -300,6 +367,11 @@ impl Order {
         self.by_size.as_deref()
     }
 
+    #[inline(always)]
+    pub(super) fn by_size_mut(&mut self) -> Option<&mut BySize> {
+        self.by_size.as_deref_mut()
+    }
+
     pub(super) fn first_by_size(&self, tickets: &FxHashMap<u64, Ticket>) -> bool {
         let Some(by_size) = self.by_size.as_deref() else {
             return false;
@@ -314,6 +386,12 @@ impl Order {
     #[inline(always)]
     pub(super) fn first(&self) -> Option<&Key> {
         self.arrivals.first()
+    }
+
+    #[inline(always)]
+    pub(super) fn first_behind(&self, band: i32, behind: Option<&Key>) -> Option<&Key> {
+        let first = self.arrivals.first().filter(|at| at.0 == Reverse(band));
+        first.filter(|at| behind.is_none_or(|went| *at > went))
     }
 
     #[inline(always)]
@@ -344,6 +422,11 @@ pub(super) trait Chooses: Sized {
 
     /// It is read ahead of the pass's turns: a turn takes its key out of the order.
     fn start(order: &Order, band: i32) -> Self;
+
+    #[inline(always)]
+    fn held_back(_: &Order, _: &FxHashMap<u64, Ticket>, _: i32, _: Option<&Key>) -> bool {
+        false
+    }
 
     /// Each look must consume at least one ticket of the order's reach: the pass asks again behind
     /// every answer but [`Look::End`], with no bound of its own, under the file's lock.

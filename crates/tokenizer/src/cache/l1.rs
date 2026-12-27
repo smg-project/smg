@@ -1169,69 +1169,51 @@ mod tests {
     fn test_concurrent_access() {
         use std::{sync::Arc, thread};
 
+        const START: &str = "<|im_start|>";
+
         let cache = Arc::new(L1Cache::new(1024 * 1024));
-        let special_tokens_owned: Vec<String> =
-            vec!["<|im_start|>".to_string(), "<|im_end|>".to_string()];
-        let special_tokens_arc = Arc::new(special_tokens_owned);
+        // Admission uses try_lock, so a racing writer can skip every insert.
+        // Seed the shared start token so even those readers have a known hit.
+        cache
+            .insert_at_boundaries("<|im_start|>system", &bos_tokenizer(), &SPECIALS, false)
+            .unwrap();
+        let before = cache.stats();
 
         let mut handles = vec![];
 
         for i in 0..10 {
             let cache_clone = cache.clone();
-            let st_clone = special_tokens_arc.clone();
             handles.push(thread::spawn(move || {
                 let tokenizer = bos_tokenizer();
-                let special_tokens: Vec<&str> = st_clone.iter().map(|s| s.as_str()).collect();
-
                 let input = format!(
                     "<|im_start|>system\nYou are assistant number {i}.<|im_end|>\
                      <|im_start|>user\nThread {i} says hello world test token.<|im_end|>"
                 );
 
                 cache_clone
-                    .insert_at_boundaries(&input, &tokenizer, &special_tokens, false)
+                    .insert_at_boundaries(&input, &tokenizer, &SPECIALS, false)
                     .unwrap();
 
-                let result = cache_clone.longest_prefix_match(&input, &special_tokens, false);
-                assert!(
-                    result.is_some(),
-                    "Thread {i} expected a prefix match after insertion"
-                );
-
-                let (tokens, offset) = result.unwrap();
-                assert!(
-                    !tokens.is_empty(),
-                    "Thread {i} expected non-empty cached tokens"
-                );
-                assert!(offset > 0, "Thread {i} expected positive byte offset");
-                assert!(
-                    offset <= input.len(),
-                    "Thread {i}: offset {offset} exceeds input length {}",
-                    input.len()
-                );
+                let (tokens, offset) = cache_clone
+                    .longest_prefix_match(&input, &SPECIALS, false)
+                    .expect("the shared start token should always be cached");
+                assert!(offset >= START.len());
+                let expected = tokenizer.encode(&input[..offset], false).unwrap();
+                assert_eq!(tokens.as_ref(), expected.token_ids());
+                offset
             }));
         }
 
+        let mut longest = 0;
         for handle in handles {
-            handle.join().unwrap();
+            longest = longest.max(handle.join().unwrap());
         }
-
-        assert!(!cache.is_empty());
+        assert!(longest > START.len(), "no reader saw a newly cached prefix");
 
         let stats = cache.stats();
-        assert!(
-            stats.memory_bytes > 0,
-            "Expected non-zero memory tracking after concurrent inserts"
-        );
-        assert!(
-            stats.entries > 0,
-            "Expected non-zero cache entries after concurrent inserts"
-        );
-        assert!(
-            stats.hits >= 10,
-            "Expected at least 10 cache hits, got {}",
-            stats.hits
-        );
+        assert!(stats.entries > before.entries);
+        assert!(stats.memory_bytes > before.memory_bytes);
+        assert_eq!(stats.hits, 10);
     }
 
     fn keys_of(input: &str, flag: bool) -> Vec<(usize, super::Blake3Hash)> {

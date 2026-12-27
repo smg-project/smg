@@ -21,6 +21,7 @@ impl Entry {
         match &self.expectation {
             Expectation::Answers(_) => "answers",
             Expectation::Received(_) => "received",
+            Expectation::Calls(_) => "calls",
             Expectation::Peak(_) => "peak",
             Expectation::Metric(_) => "metric",
         }
@@ -34,7 +35,7 @@ impl Entry {
         beside.or_else(|| match &self.expectation {
             Expectation::Answers(answers) => answers.unsupported(),
             Expectation::Received(counts) => counts.unsupported(),
-            Expectation::Metric(_) | Expectation::Peak(_) => None,
+            Expectation::Calls(_) | Expectation::Metric(_) | Expectation::Peak(_) => None,
         })
     }
 }
@@ -43,6 +44,7 @@ impl Entry {
 pub enum Expectation {
     Answers(Answers),
     Received(WorkerCounts),
+    Calls(CallCounts),
     Peak(WorkerCounts),
     Metric(Metric),
 }
@@ -54,6 +56,8 @@ struct EntryFile {
     answers: Written<Answers>,
     #[serde(default, deserialize_with = "key_written")]
     received: Written<WorkerCounts>,
+    #[serde(default, deserialize_with = "key_written")]
+    calls: Written<CallCounts>,
     #[serde(default, deserialize_with = "key_written")]
     peak: Written<WorkerCounts>,
     #[serde(default, deserialize_with = "key_written")]
@@ -71,6 +75,7 @@ impl TryFrom<EntryFile> for Entry {
         let EntryFile {
             answers,
             received,
+            calls,
             peak,
             metric,
             under,
@@ -80,10 +85,11 @@ impl TryFrom<EntryFile> for Entry {
             [
                 kind(answers, Expectation::Answers),
                 kind(received, Expectation::Received),
+                kind(calls, Expectation::Calls),
                 kind(metric, Expectation::Metric),
             ],
             [("peak", kind(peak, Expectation::Peak))],
-            "an expectation is one of `answers`, `received`, `peak` and `metric`",
+            "an expectation is one of `answers`, `received`, `calls`, `peak` and `metric`",
         )?;
         Ok(Self {
             expectation,
@@ -91,6 +97,45 @@ impl TryFrom<EntryFile> for Entry {
             why,
         })
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallMethod {
+    GetLoads,
+    GetTokenizer,
+    GetModelInfo,
+    GetServerInfo,
+    Health,
+    SubscribeKvEvents,
+    HttpHealth,
+    HttpLoad,
+    HttpServerInfo,
+    HttpModelInfo,
+}
+
+impl CallMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::GetLoads => "get_loads",
+            Self::GetTokenizer => "get_tokenizer",
+            Self::GetModelInfo => "get_model_info",
+            Self::GetServerInfo => "get_server_info",
+            Self::Health => "health",
+            Self::SubscribeKvEvents => "subscribe_kv_events",
+            Self::HttpHealth => "http_health",
+            Self::HttpLoad => "http_load",
+            Self::HttpServerInfo => "http_server_info",
+            Self::HttpModelInfo => "http_model_info",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallCounts {
+    pub method: CallMethod,
+    pub worker: BTreeMap<String, Bound>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -161,10 +206,7 @@ fn header_rules<'de, D: Deserializer<'de>>(
 
 impl Answers {
     fn unsupported(&self) -> Option<&'static str> {
-        first_written([
-            (self.stream.is_some(), "`answers.stream`"),
-            (self.still_open.is_some(), "`answers.still_open`"),
-        ])
+        first_written([(self.still_open.is_some(), "`answers.still_open`")])
     }
 }
 
@@ -173,6 +215,7 @@ impl Answers {
 pub struct StreamRead {
     pub events: Option<Bound>,
     pub done: Option<bool>,
+    pub usage: Option<bool>,
     pub error: Option<bool>,
 }
 

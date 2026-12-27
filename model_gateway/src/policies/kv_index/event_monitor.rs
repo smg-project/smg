@@ -39,7 +39,7 @@ pub(crate) struct KvBlockSize {
     pub(crate) from_events: bool,
 }
 
-/// Manages per-worker KV cache event subscriptions: one tokio task per gRPC worker feeds the
+/// Manages KV cache event subscriptions: one tokio task per gRPC engine feeds the
 /// backend's KV cache event stream into a [`KvIndex`] shared by the workers of a `model_id`.
 pub struct KvEventMonitor {
     /// `Arc` so the stats task shares the map without the monitor: `PeriodicTask` joins its thread
@@ -54,7 +54,6 @@ struct IndexHost {
     indexers: Arc<DashMap<String, Arc<KvIndex>>>,
     block_sizes: Arc<DashMap<String, KvBlockSize>>,
     sink: Arc<IndexSink>,
-    /// Stays `false` until shared engine streams (#12782) enroll DP siblings as members.
     shared_engines: bool,
 }
 
@@ -107,7 +106,10 @@ impl KvEventHost for IndexHost {
     ) -> Option<KvEventFeed<OpenRow>> {
         let (url, rank) = (worker.url(), worker.dp_rank());
         let Enrolled { index, pending } = ticket;
-        match self.sink.open(index, model, url, rank, pending) {
+        match self
+            .sink
+            .open_with_worker(index, model, url, rank, Arc::clone(worker), pending)
+        {
             Ok(row) => Some(row.into_feed()),
             Err(e) => {
                 warn!(
@@ -134,7 +136,8 @@ impl KvEventHost for IndexHost {
     }
 
     fn enroll_member(&self, engine: &str, worker: &Arc<dyn Worker>, model: &str) -> bool {
-        self.enroll_member_checked(engine, worker, model) == MemberEnroll::Resync
+        let _ = self.enroll_member_checked(engine, worker, model);
+        false
     }
 
     fn enroll_member_checked(
@@ -147,8 +150,12 @@ impl KvEventHost for IndexHost {
             self.sink
                 .set_block_size(model, u32::try_from(bs).unwrap_or(u32::MAX));
         }
-        self.sink
-            .enroll_member_checked(engine, worker.url(), worker.dp_rank())
+        self.sink.enroll_member_with_worker(
+            engine,
+            worker.url(),
+            worker.dp_rank(),
+            Arc::clone(worker),
+        )
     }
 
     fn take_refused_members(&self, engine: &str) -> Vec<String> {
@@ -179,7 +186,7 @@ impl KvEventMonitor {
             indexers: Arc::clone(&indexers),
             sink: Arc::new(IndexSink::new(Arc::clone(&block_sizes))),
             block_sizes: Arc::clone(&block_sizes),
-            shared_engines: false,
+            shared_engines: true,
         });
         Self {
             indexers,

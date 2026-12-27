@@ -2078,6 +2078,7 @@ name = "engine-servicer"
 version = "3.0.0"
 dependencies = [
  "axum",
+ "base64 0.23.1",
  "blake3",
  "bytes",
  "chrono",
@@ -2096,6 +2097,7 @@ dependencies = [
  "prost-types",
  "rmp-serde",
  "rmpv",
+ "rustc-hash",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -2116,6 +2118,7 @@ dependencies = [
 name = "engine-zmq-adapter"
 version = "0.6.0"
 dependencies = [
+ "base64 0.23.1",
  "bytes",
  "engine-zmq-client",
  "futures",
@@ -4228,6 +4231,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "smg-grpc-client",
  "tempfile",
  "tokio",
@@ -4237,6 +4241,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "zeromq",
+ "zip",
 ]
 
 [[package]]

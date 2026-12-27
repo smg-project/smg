@@ -13,7 +13,7 @@ use image::DynamicImage;
 use crate::vision::scratch;
 
 /// The shortest buffer the pool serves from a class; a shorter one is allocated directly, except
-/// that `take_kept` and `take_kept_plain` round it up to this length.
+/// that `take_kept`, `take_kept_plain`, and non-zero `try_take_kept_at_least` round it up here.
 pub const SMALLEST: usize = 256 << 10;
 /// The longest buffer the pool serves; a longer one is allocated directly.
 pub const LARGEST: usize = 128 << 20;
@@ -91,8 +91,8 @@ fn class_capacity(len: usize) -> Option<usize> {
         .then(|| len.next_power_of_two())
 }
 
-/// The capacity a buffer of `len` bytes will retain. A kept take under [`SMALLEST`] (`take_kept`,
-/// `take_kept_plain`) is the exception: it retains [`SMALLEST`], not the `len` this returns.
+/// The capacity a buffer of `len` bytes will retain. Kept takes under [`SMALLEST`] (`take_kept`,
+/// `take_kept_plain`, and non-zero `try_take_kept_at_least`) retain [`SMALLEST`] instead.
 pub fn allocation_capacity(len: usize) -> usize {
     class_capacity(len).unwrap_or(len)
 }
@@ -154,6 +154,39 @@ impl BufferPool {
     pub(crate) fn take_kept_plain(&self, len: usize) -> Vec<u8> {
         let class = class_capacity(len.max(SMALLEST));
         self.infallible(len, class, Vec::with_capacity)
+    }
+
+    /// A pooled buffer of at least `min_len` initialized bytes, its capacity the class of
+    /// `min_len.max(SMALLEST)` (`0` for `min_len == 0`) and its length kept when a warm buffer is
+    /// longer; its bytes are a previous request's (the debug sentinel over the whole returned
+    /// length), so only a producer that writes every byte it reads may call it.
+    pub(crate) fn try_take_kept_at_least(
+        &self,
+        min_len: usize,
+    ) -> Result<Vec<u8>, TryReserveError> {
+        if min_len == 0 {
+            return Ok(Vec::new());
+        }
+        let class = class_capacity(min_len.max(SMALLEST));
+        let mut buf = match self.kept_for(min_len, class) {
+            Some(buf) => buf,
+            None => {
+                let mut fresh = Vec::new();
+                if let Err(refused) = fresh.try_reserve_exact(class.unwrap_or(min_len)) {
+                    if min_len > LARGEST {
+                        self.refused_over();
+                    }
+                    return Err(refused);
+                }
+                fresh
+            }
+        };
+        if buf.len() < min_len {
+            buf.resize(min_len, 0);
+        }
+        #[cfg(debug_assertions)]
+        buf.fill(SENTINEL);
+        Ok(buf)
     }
 
     fn infallible(
@@ -373,6 +406,10 @@ pub(crate) fn take_kept(len: usize) -> Vec<u8> {
 
 pub(crate) fn take_kept_plain(len: usize) -> Vec<u8> {
     shared().take_kept_plain(len)
+}
+
+pub(crate) fn try_take_kept_at_least(min_len: usize) -> Result<Vec<u8>, TryReserveError> {
+    shared().try_take_kept_at_least(min_len)
 }
 
 pub(crate) fn try_take(len: usize) -> Result<Vec<u8>, TryReserveError> {
@@ -654,6 +691,7 @@ mod tests {
         let out = pool.take(len);
         assert!(pool.try_take(usize::MAX).is_err());
         assert!(pool.take_empty(usize::MAX).is_err());
+        assert!(pool.try_take_kept_at_least(usize::MAX).is_err());
         pool.recycle(out);
         assert_eq!(pool.held(), 0);
         let out = pool.take(len);
@@ -913,5 +951,101 @@ mod tests {
         assert_eq!((again.len(), again.as_ptr()), (100_000, address));
         assert_eq!(pool.held(), 0);
         assert_eq!(pool.take_kept(SMALLEST + 1).capacity(), 2 * SMALLEST);
+    }
+
+    #[test]
+    fn kept_at_least_preserves_high_water_length_across_class_thresholds() {
+        let pool = BufferPool::new();
+        assert_eq!(pool.try_take_kept_at_least(0).unwrap().capacity(), 0);
+        assert_eq!(pool.held(), 0);
+
+        let full = pool.try_take_kept_at_least(SMALLEST).unwrap();
+        assert_eq!((full.len(), full.capacity()), (SMALLEST, SMALLEST));
+        let ptr = full.as_ptr();
+        pool.recycle(full);
+        assert_eq!(pool.held(), SMALLEST);
+
+        let below = pool.try_take_kept_at_least(SMALLEST - 1).unwrap();
+        assert_eq!(
+            (below.len(), below.capacity(), below.as_ptr()),
+            (SMALLEST, SMALLEST, ptr)
+        );
+        pool.recycle(below);
+
+        let one = pool.try_take_kept_at_least(1).unwrap();
+        assert_eq!(
+            (one.len(), one.capacity(), one.as_ptr()),
+            (SMALLEST, SMALLEST, ptr)
+        );
+        pool.recycle(one);
+
+        let above = pool.try_take_kept_at_least(SMALLEST + 1).unwrap();
+        assert_eq!(
+            (above.len(), above.capacity()),
+            (SMALLEST + 1, 2 * SMALLEST)
+        );
+        let above_ptr = above.as_ptr();
+        pool.recycle(above);
+
+        let grown = pool.try_take_kept_at_least(2 * SMALLEST).unwrap();
+        assert_eq!(
+            (grown.len(), grown.capacity(), grown.as_ptr()),
+            (2 * SMALLEST, 2 * SMALLEST, above_ptr)
+        );
+        pool.recycle(grown);
+        assert_eq!(pool.held(), 3 * SMALLEST);
+
+        assert!(pool.try_take_kept_at_least(usize::MAX).is_err());
+        let _ = pool.trim_if_quiet();
+        assert_eq!(pool.trim_if_quiet(), 3 * SMALLEST);
+        assert_eq!(pool.held(), 0);
+
+        // Warm high-water reuse above LARGEST (kept in `over` while another over-class buffer is out).
+        let peer = pool.take(LARGEST + 1);
+        let big = pool.try_take_kept_at_least(LARGEST + 2).unwrap();
+        assert_eq!(big.len(), LARGEST + 2);
+        let big_ptr = big.as_ptr();
+        pool.recycle(big);
+        assert_eq!(pool.held(), LARGEST + 2);
+        let reused_big = pool.try_take_kept_at_least(LARGEST + 1).unwrap();
+        assert_eq!(
+            (reused_big.len(), reused_big.as_ptr()),
+            (LARGEST + 2, big_ptr)
+        );
+        pool.recycle(reused_big);
+        pool.recycle(peer);
+        assert_eq!(pool.held(), 0);
+    }
+
+    #[test]
+    fn kept_at_least_cold_sub_floor_take_returns_exact_min_len_and_smallest_capacity() {
+        let pool = BufferPool::new();
+        let cold = pool.try_take_kept_at_least(1).unwrap();
+        assert_eq!((cold.len(), cold.capacity()), (1, SMALLEST));
+        pool.recycle(cold);
+        assert_eq!(pool.held(), SMALLEST);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn kept_at_least_fills_past_min_len_with_sentinel_in_debug() {
+        let pool = BufferPool::new();
+        let mut full = pool.try_take_kept_at_least(SMALLEST).unwrap();
+        full.fill(0x11);
+        let ptr = full.as_ptr();
+        pool.recycle(full);
+
+        let min_len = 64;
+        let shorter = pool.try_take_kept_at_least(min_len).unwrap();
+        assert_eq!(shorter.as_ptr(), ptr);
+        assert_eq!(shorter.len(), SMALLEST);
+        assert!(
+            shorter[..min_len].iter().all(|&b| b == SENTINEL),
+            "bytes in 0..min_len must hold SENTINEL in debug"
+        );
+        assert!(
+            shorter[min_len..].iter().all(|&b| b == SENTINEL),
+            "bytes in min_len..len must also hold SENTINEL in debug"
+        );
     }
 }

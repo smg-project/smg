@@ -340,6 +340,7 @@ fn a_step_that_reads_a_term_and_then_a_holder_restored_under_it_names_nobody() {
     let seen = run_loop(
         &mut elector,
         &Arc::new(MemoryStore::new()),
+        None,
         &standing,
         &heard,
         &StepFailures::default(),

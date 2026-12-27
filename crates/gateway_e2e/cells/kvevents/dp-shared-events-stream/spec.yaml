@@ -1,0 +1,19 @@
+# Prefix affinity enables KV event streams; x-spread round-robins across every DP rank.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-spread]
+profiles:
+  cache:
+    filter: [healthy]
+    score:
+      - prefix-affinity: { weight: 4 }
+      - least-load
+    pick: best
+  spread:
+    filter: [healthy]
+    pick: round-robin
+bindings:
+  - match: { model: "*", header: { name: x-spread, values: ["1"] } }
+    profile: spread
+  - match: { model: "*" }
+    profile: cache

@@ -185,6 +185,8 @@ A host builds one with the list at hand.
 One built with facts reads its workers there.
 So a host whose registry makes a generation's value under its own guard builds it behind the guard, at the list's first lending, in a once-cell of that value, and a lending reads that one cell.
 The controller's holder keeps each role's list so.
+To let a nonempty list stand (rest, drawn picks, and counted states), the host passes a `PoolRoutingSummary` over exactly its workers to `PublishedList::with_summary` or `PublishedList::stating_with_summary`; a list published with no summary is read object by object.
+The host builds those summaries with the generation, under its guard, by `PoolRoutingSummary::by_worker_type`, which blocks on nothing, so no request builds one.
 
 The fill makes the list's records.
 
@@ -256,11 +258,11 @@ It keeps each list of a pair's decision and of an encode request's the same way.
 Rows written ready stand as they are for the next decision that writes them ready, which reads no worker and copies no row.
 A draw, the one held prefill of a decode decided again and a decode its host counts the request on leave no rows standing.
 The load report comes from the load snapshot, a kept report included (decision 12), and is as old as its sample.
-A snapshot's reports are converted once for a list and cached.
-Until the list holds them, a record written alone takes its report by one read of the snapshot, which gives a kept report too: a drawn worker's, a worker's that a routing key names, and the held prefill's of a decode decided again.
+A snapshot's reports are converted once for a list and cached for whole-list writes, widened draws and signal cells.
+A draw that keeps its pick never converts the whole list: it takes the list's converted row where one stands or reads only the workers it draws by key from the snapshot, and a single-record read does the same.
 A record's `report_age_ms` is its report's age at the decision: a plugin's view shows it, and a stage of a host's own reads its row whole.
-The stock stages read the sample's instant, so a decision of `InProcess` under the stock stage table stamps no age on a row it takes from the list's reported rows.
-A table that holds a stage of a host's own or a plugin keeps the stamp, and so do a caller's own write (`PoolRecords::write`) and a record looked up alone.
+The stock stages read the sample's instant, so a decision of `InProcess` under the stock stage table stamps no age on a row it takes from the list's reported rows or from a draw's snapshot lookup.
+A table that holds a stage of a host's own or a plugin keeps the stamp, and so do a caller's own write (`PoolRecords::write`) and a record looked up alone (`PoolRecords::read`).
 
 A pair's decision and an encode request's fill their records with no read of a worker object where every worker of their lists has published that it is available and nothing the decision runs reads a count: the records are written ready (`PoolRecords::stands`).
 That answer is the binding's own (`Engine::rows_stand_under`): the profiles of its pair's two sides and the shadow each names, its rule's placing assignment, and the encode side's profile too for a request that side lays its pass for.
@@ -272,9 +274,8 @@ So does a ring's profile on an encode side: the encode pass holds a key to the e
 A `bucket` profile on an encode side is held to a read with it.
 A scorer on a side the decision does not run, or under another binding, costs it no read.
 A stage that reads a count of a session's requests holds every binding of its document.
-The first decision behind a change of any published state asks each worker of its lists once, and a host's admission reads its workers as it did.
-A list its host published with its routing summary (`PublishedList::with_summary` or `PublishedList::stating_with_summary`) asks no worker: that decision reads the summary once.
-The summary must be the one built over that list's workers: a build with debug assertions checks its length, and no build checks more.
+Availability is read in constant time from `smg-worker`'s per-pool routing summary (`PoolRoutingSummary`), with no per-worker scan after unrelated publications, and a host's admission reads its workers as it did.
+A host must attach the summary built over that list's workers (`PublishedList::with_summary` or `PublishedList::stating_with_summary`): a build with debug assertions checks its length, and a nonempty list with no summary never stands.
 
 An encode request that states several items is read from the worker objects all the same where an encoder of its list hands a prepared input on.
 The spread takes the encoders by their count of requests under every profile, and a record written ready states no count.
@@ -283,8 +284,8 @@ A decision whose records do not rest reads no worker object's routing state eith
 The list keeps the handle of each worker's own state from its making (`Worker::runtime_state`).
 The record is written ready, and its count of requests in flight is one load of that state (`PoolRecords::counted`).
 Where no stage of the document reads a count of sessions, a write from those states over rows that stand names no worker object for its records.
-A list that holds a worker of a host's own type, or a worker under a published veto, is read object by object.
-The decision reads the process's word of published states once, ahead of its records: a state published behind that read is read by the next decision.
+A list published with no summary, holding a worker of a host's own type, or holding a worker under a published veto is read object by object.
+The decision reads the pool's routing summary once, ahead of its records: a state published behind that read is read by the next decision.
 A read of one record reads its own worker's object, as before, and asks no worker of the list.
 
 The field `engine` numbers the list's data-parallel engines: records that state one number are ranks of one engine.
@@ -472,7 +473,7 @@ pub struct Trace {
 }
 ```
 
-`Queue` (the request waits) is answered by the engine over worker lists under an admission in `enforce`, where its host holds requests ([the admission step](admission.md)).
+`Queue` (the request waits) is answered by the engine over worker lists under an admission with a written `scheduler`, where its host holds requests ([the admission step](admission.md)).
 No built-in stage issues one.
 
 A pair's refusal names the side it is for (`Shed::side`): the role the gateway's own pair selection names in the same refusal, for which a host answers.
@@ -652,15 +653,11 @@ Only a session key can use `session_key_keeps_overloaded_owner`.
    The request takes no turn of the whole list, as under classic.
    The rule is asked of the pick all the same, and where it refuses the pick the call decides again among the workers it took.
 
-   Over a list every worker of which publishes its state available, none of them is read for the pick of a rule that takes a third of the list's workers or more.
+   Over a list published with its routing summary every worker of which publishes its state available, none of them is read for the pick of a rule regardless of how many workers the rule takes.
    The set of the workers the rule takes is named by the list's own records, and the pick is that set's turn: the same rotation, stepped once.
-   A list with a worker that publishes a veto or no state keeps the read of each.
+   A list with no summary, or with a worker that publishes a veto or no state, keeps the read of each.
 
-   A rule of that share asks the list whether it rests: one load where no published state moved, and one question of every worker behind a state that did.
-   Behind a state that moved, a list published with its routing summary reads the summary once and asks no worker.
-   From that share on the question costs a request less than the reads it saves.
-   A rule that takes fewer asks the list nothing and reads its own workers, as before.
-   It takes no answer another decision left either: the look costs every such request, and it pays only where an answer stands.
+   Every such rule asks the list whether it rests via its O(1) routing summary, so even a narrow rule skips the pass at rest and falls back to scanning only its own workers when a veto holds.
 
    It is still one pick, and step 2 holds for it.
    Where none of the workers it takes is eligible, the request takes the full path among them.
@@ -1043,7 +1040,7 @@ The one call (`InProcess::place`) allocates once more for the pick it places, wh
 Its placement keeps the guard behind a pointer and frees it at the request's end (section 8.2).
 A pick that owes its send under no lease (section 6) costs one allocation as well: the room behind the pointer of its placement's encoders keeps the send.
 
-A draw that looked up load reports counts them toward its list's conversion where it takes the list's claim, which it tries and never waits for.
+A draw converts its list only when it widens, and then only where it takes the list's claim, which it tries and never waits for.
 
 ### 5.7 One engine **[partly]**
 

@@ -1,4 +1,6 @@
-use crate::{registry::WorkerId, worker::WorkerStatus};
+use std::sync::Arc;
+
+use crate::{connection::http_client::LazyHttpClient, registry::WorkerId, worker::WorkerStatus};
 
 /// What a probe's outcome did to the worker's status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,4 +37,10 @@ pub trait HealthSink: Send + Sync {
     /// The call carries no reading: a sink that keeps the veto elsewhere reads it on the worker
     /// object at its own write, so of two calls the later read stands.
     fn liveness_moved(&self, _worker_id: &WorkerId, _revision: u64) {}
+
+    /// An HTTP/2 prior-knowledge client for revalidating clear-text HTTP/2 reachability on a
+    /// `Ready` worker whose primary health probe runs over HTTP/1.1.
+    fn http2_probe_client(&self, _worker_id: &WorkerId) -> Option<Arc<LazyHttpClient>> {
+        None
+    }
 }

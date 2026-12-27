@@ -1,8 +1,13 @@
 use std::fmt::Display;
 
 use axum::{http::StatusCode, response::Response};
+use smg_worker::identity::{basic::Worker, endpoint::Endpoint};
+use tracing::warn;
 
-use crate::{observability::metrics::metrics_labels, routers::error};
+use crate::{
+    observability::metrics::metrics_labels,
+    routers::{error, grpc::utils::mark_error_reason},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PdSide {
@@ -69,6 +74,21 @@ impl PdSide {
             format!("{}: {detail}", self.description(phase)),
         )
     }
+}
+
+pub(crate) fn deregistered_decode_response(decode: &dyn Worker) -> Response {
+    warn!(
+        worker = Endpoint::redacted_str(decode.url()),
+        "Selected decode worker is no longer the live registered instance; \
+         aborting sequential decode dispatch"
+    );
+    let mut response = PdSide::Decode.answer(
+        SidePhase::Start,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "selected decode worker was deregistered or replaced",
+    );
+    mark_error_reason(&mut response, metrics_labels::REASON_NO_AVAILABLE_WORKERS);
+    response
 }
 
 #[cfg(test)]

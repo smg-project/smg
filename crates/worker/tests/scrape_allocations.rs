@@ -168,7 +168,7 @@ fn allocation_calls_of_a_scrape_by_the_count_of_workers() {
         drop(scrape(&handle));
         drop(scrape(&handle));
         // All workers share one pool-size gauge.
-        let series = 41 * count + 1;
+        let series = 42 * count + 1;
         let mut counted = Vec::new();
         for lag in [0.002, 0.004] {
             for worker in &workers {

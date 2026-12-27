@@ -1,0 +1,82 @@
+shows: A request put out ahead of its first byte answers 503 policy_preempted and records an unavailable overload_shed router error, not backend_error or internal.
+
+not_under:
+  - file: not-under-never.yaml
+    why: Without preemption nobody is put out, so high waits out ahead and no preemption error is recorded.
+
+workers:
+  # One decode pass every 250 ms: a request of 24 output tokens runs 6 seconds.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+
+script:
+  # Until the load limit counts the worker: see the README (#11676).
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        is: 1
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  # The bulk band runs 6 seconds with no byte sent before its end; `high` puts
+  # it out ahead of its head with 503 `policy_preempted`.
+  - send:
+      as: ahead
+      open: true
+      ends: [{ status: 503, code: policy_preempted }]
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, max_tokens: 24, messages: [{ role: user, content: hello }] }
+  - until:
+      report_read: { worker: a, running: 1 }
+  # Interactive is band 100 in the upper queue: it puts `ahead` out and takes the room.
+  - send:
+      as: high
+      headers: { x-smg-priority: interactive }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 0 }
+
+expect:
+  - answers:
+      of: prime
+      status: 200
+  # Served once `ahead` is put out, well before its 6-second run.
+  - answers:
+      of: high
+      status: 200
+      worker: { a: 1 }
+      took_ms: { max: 3000 }
+  - received: { a: 3 }
+  - metric:
+      name: smg_policy_admission_preempted_total
+      labels: { admission: gate, band: "-100", by_band: "100" }
+      is: 1
+  - metric:
+      name: smg_http_responses_total
+      labels: { path: /v1/chat/completions, status_code: "503", error_code: policy_preempted }
+      is: 1
+  - metric:
+      name: smg_router_request_errors_total
+      labels:
+        router_type: http
+        backend_type: regular
+        connection_mode: http
+        model: mock-model
+        endpoint: chat
+        error_type: unavailable
+        reason: overload_shed
+      is: 1
+  - metric:
+      name: smg_router_request_errors_total
+      is: 1
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered, reason: policy_needs_text }
+      is: 3
