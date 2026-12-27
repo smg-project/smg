@@ -192,10 +192,6 @@ pub trait StopContext: Send + Sync {
     fn advance(&mut self, text: &str) -> Result<Option<bool>>;
     /// Restore the prompt's state.
     fn reset(&mut self);
-    /// Markers besides the close that may end the inside region; `advance` reads through each.
-    fn ends(&self) -> &[Arc<str>] {
-        &[]
-    }
 }
 
 struct Rest {
@@ -211,18 +207,6 @@ struct Rest {
     matched_at: Option<usize>,
     min_tokens: usize,
     bytes_before_min: usize,
-}
-
-/// The marker that ends first in `text`, as its start and end, and the longest beginning of one
-/// that `text` ends with.
-fn first_marker(text: &str, marker: &str, others: &[Arc<str>]) -> (Option<(usize, usize)>, usize) {
-    let others = others.iter().map(|other| &**other);
-    let markers = std::iter::once(marker).chain(others.filter(|other| !other.is_empty()));
-    markers.fold((None, 0), |(first, partial), marker| {
-        let found = text.find(marker).map(|at| (at, at + marker.len()));
-        let first = first.into_iter().chain(found).min_by_key(|&(_, end)| end);
-        (first, partial.max(partial_marker(text, marker)))
-    })
 }
 
 fn partial_marker(text: &str, marker: &str) -> usize {
@@ -597,18 +581,12 @@ impl StopSequenceDecoder {
         let mut text = rest.pending.as_str();
         loop {
             let marker: &str = if rest.inside { &rest.close } else { &rest.open };
-            // A thought also ends at each marker its parser names, as at its close.
-            let others = match &rest.context {
-                Some(context) if rest.inside => context.ends(),
-                _ => &[],
-            };
-            let (found, partial) = first_marker(text, marker, others);
+            let found = text.find(marker);
             let end = match found {
-                Some((_, end)) => end,
+                Some(at) => at + marker.len(),
                 None if finish => text.len(),
-                None => text.len() - partial,
+                None => text.len() - partial_marker(text, marker),
             };
-            let found = found.map(|(at, _)| at);
             let piece = &text[..end];
             let inside_after = match &mut rest.context {
                 Some(context) if !piece.is_empty() => {
@@ -889,9 +867,6 @@ mod tests {
             ("<|close|>Hello", 5007),
             ("<", 5008),
             ("Hi<", 5009),
-            ("Hi!", 5010),
-            ("Hi<|open|>Hello", 5011),
-            ("Hi<|close|>", 5012),
         ]);
         StopSequenceDecoder::new(Arc::new(tokenizer), config, false)
     }

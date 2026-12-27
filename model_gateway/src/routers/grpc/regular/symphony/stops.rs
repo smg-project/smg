@@ -12,7 +12,6 @@ pub(crate) struct StopRest {
     prompt: Arc<str>,
     open: Arc<str>,
     close: Arc<str>,
-    ends: Arc<[Arc<str>]>,
     inside: bool,
 }
 
@@ -42,7 +41,7 @@ impl StopRest {
         let stops = decoder.preserved_string_stops(&[open, close])?;
         if stops
             .iter()
-            .any(|stop| stop.contains(open) || format.thought_ends().any(|end| stop.contains(end)))
+            .any(|stop| stop.contains(open) || stop.contains(close))
         {
             return None;
         }
@@ -51,11 +50,6 @@ impl StopRest {
             prompt: format.replay(prompt).into(),
             open: open.into(),
             close: close.into(),
-            ends: format
-                .thought_ends()
-                .filter(|end| *end != close)
-                .map(Arc::from)
-                .collect(),
             inside: prompt_thought.is_some_and(|thought| thought.open),
         }))
     }
@@ -70,7 +64,6 @@ impl StopRest {
             format: asked(Arc::clone(&self.format), tools.is_none(), false),
             prompt: Arc::clone(&self.prompt),
             declared: Declared::shared(tools.unwrap_or_default()),
-            ends: Arc::clone(&self.ends),
             engine: None,
             events: Events::new(),
         };
@@ -90,7 +83,6 @@ struct ThoughtContext {
     format: Arc<Format>,
     prompt: Arc<str>,
     declared: Declared,
-    ends: Arc<[Arc<str>]>,
     engine: Option<Engine>,
     events: Events<'static>,
 }
@@ -132,9 +124,5 @@ impl StopContext for ThoughtContext {
 
     fn reset(&mut self) {
         self.engine = None;
-    }
-
-    fn ends(&self) -> &[Arc<str>] {
-        &self.ends
     }
 }
