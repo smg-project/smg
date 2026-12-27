@@ -1577,7 +1577,12 @@ async fn backend_open_append_commit_errors_and_inbound_status_and_overflow() {
         Some(1),
     ));
     s1.append(1, 0, CHUNK_BYTES);
-    s1.expect_err(ErrorCode::EngineFailure, false).await;
+    assert_eq!(
+        s1.expect_err(ErrorCode::EngineFailure, false)
+            .await
+            .utterance_generation,
+        None
+    );
     assert_eq!(h.driver.accounting().snapshot().buffered_bytes, 0);
 
     lock(&mh.commit_err).push_back(RealtimeBackendError::non_fatal(
@@ -2605,4 +2610,211 @@ async fn typed_stash_and_terminal_slack_preserve_controls_and_bounded_close() {
     s14.close(CloseReason::ClientRequested, "done");
     s14.expect_closed(CloseReason::ClientRequested).await;
     wait_zero(h14.driver.accounting()).await;
+
+    // 15. Stale Append(2) and Commit(2) recover stashed Final(1) and deferred Error(2).
+    for (id, use_commit) in [("stale-append", false), ("stale-commit", true)] {
+        let h15 = Harness::new(
+            MockBackend::new(caps(1)),
+            RealtimeDriverConfig {
+                outbound_capacity: 1,
+                outbound_control_capacity: 2,
+                close_flush_timeout: Duration::from_millis(20),
+                ..Default::default()
+            },
+        );
+        let mut s15 = Session::start(&h15.driver);
+        s15.open(id).await;
+        let mh15 = h15.backend.wait_handle(id).await;
+        s15.append(1, 0, CHUNK_BYTES);
+        s15.commit(1, "i1", CHUNK_SAMPLES);
+        s15.append(2, 0, CHUNK_BYTES);
+        wait_until(|| lock(&mh15.appends).len() == 2).await;
+        mh15.try_emit(final_ev(1, "i1", "ok-1"));
+        mh15.try_emit(RealtimeBackendEvent::Error(
+            RealtimeBackendError::non_fatal(ErrorCode::ContextLengthExceeded, "e2", Some(2)),
+        ));
+        if use_commit {
+            s15.commit(2, "i2", CHUNK_SAMPLES);
+        } else {
+            s15.append(2, CHUNK_SAMPLES, CHUNK_BYTES);
+        }
+        wait_zero(h15.driver.accounting()).await;
+        assert!(matches!(
+            s15.recv().await.payload,
+            Some(server_frame::Payload::Committed(c)) if c.utterance_generation == 1
+        ));
+        assert!(matches!(
+            s15.recv().await.payload,
+            Some(server_frame::Payload::Final(f)) if f.utterance_generation == 1 && f.text == "ok-1"
+        ));
+        assert_eq!(
+            s15.expect_err(ErrorCode::ContextLengthExceeded, false)
+                .await
+                .utterance_generation,
+            Some(2)
+        );
+        s15.expect_err(ErrorCode::StaleGeneration, true).await;
+        assert!(matches!(
+            s15.recv().await.payload,
+            Some(server_frame::Payload::Closed(c))
+                if c.reason == CloseReason::ProtocolError as i32
+                    && c.last_completed_generation == Some(1)
+        ));
+    }
+
+    // 16. Half-close drops uncommitted active partials instead of overflowing the stash.
+    let h16 = Harness::new(
+        MockBackend::new(caps(1)),
+        RealtimeDriverConfig {
+            outbound_capacity: 1,
+            outbound_control_capacity: 2,
+            backend_event_capacity: 1,
+            close_flush_timeout: Duration::from_millis(20),
+            ..Default::default()
+        },
+    );
+    let mut s16 = Session::start(&h16.driver);
+    s16.open("eof-partial-drop").await;
+    let mh16 = h16.backend.wait_handle("eof-partial-drop").await;
+    s16.append(1, 0, CHUNK_BYTES);
+    s16.commit(1, "i1", CHUNK_SAMPLES);
+    wait_until(|| lock(&mh16.commits).len() == 1).await;
+    for i in 0..6 {
+        s16.append(2, (i as u64) * CHUNK_SAMPLES, CHUNK_BYTES);
+        wait_until(|| lock(&mh16.appends).len() == i + 2).await;
+        mh16.try_emit(partial(2, PartialKind::StableDelta, &format!("p{i}")));
+    }
+    s16.half_close();
+    wait_until(|| lock(&mh16.cancels).as_slice() == [2]).await;
+    assert!(matches!(
+        s16.recv().await.payload,
+        Some(server_frame::Payload::Committed(c)) if c.utterance_generation == 1
+    ));
+    mh16.emit(final_ev(1, "i1", "survived")).await;
+    assert!(matches!(
+        s16.recv().await.payload,
+        Some(server_frame::Payload::Final(f))
+            if f.utterance_generation == 1 && f.text == "survived"
+    ));
+    assert!(matches!(
+        s16.recv().await.payload,
+        Some(server_frame::Payload::Closed(c))
+            if c.reason == CloseReason::ClientHalfClose as i32
+                && c.last_completed_generation == Some(1)
+    ));
+    wait_zero(h16.driver.accounting()).await;
+
+    // 17. Active-gen Error(4) + pending Error(2) + drop preserve both plus fatal pair at cap 1/2.
+    let h17 = Harness::new(
+        MockBackend::new(caps(1)),
+        RealtimeDriverConfig {
+            outbound_capacity: 1,
+            outbound_control_capacity: 2,
+            close_flush_timeout: Duration::from_millis(20),
+            ..Default::default()
+        },
+    );
+    let mut s17 = Session::start(&h17.driver);
+    s17.open("active-err-disconnect").await;
+    let mh17 = h17.backend.wait_handle("active-err-disconnect").await;
+    for gen in 1..=3 {
+        s17.append(gen, 0, CHUNK_BYTES);
+        s17.commit(gen, &format!("i{gen}"), CHUNK_SAMPLES);
+    }
+    s17.append(4, 0, CHUNK_BYTES);
+    wait_until(|| lock(&mh17.appends).len() == 4).await;
+    mh17.try_emit(RealtimeBackendEvent::Error(
+        RealtimeBackendError::non_fatal(ErrorCode::ContextLengthExceeded, "e4", Some(4)),
+    ));
+    mh17.try_emit(RealtimeBackendEvent::Error(
+        RealtimeBackendError::non_fatal(ErrorCode::ContextLengthExceeded, "e2", Some(2)),
+    ));
+    mh17.drop_events();
+    wait_zero(h17.driver.accounting()).await;
+    for gen in 1..=3 {
+        assert!(matches!(
+            s17.recv().await.payload,
+            Some(server_frame::Payload::Committed(c)) if c.utterance_generation == gen
+        ));
+    }
+    assert_eq!(
+        s17.expect_err(ErrorCode::ContextLengthExceeded, false)
+            .await
+            .utterance_generation,
+        Some(4)
+    );
+    assert_eq!(
+        s17.expect_err(ErrorCode::ContextLengthExceeded, false)
+            .await
+            .utterance_generation,
+        Some(2)
+    );
+    assert_eq!(
+        s17.expect_err(ErrorCode::EngineFailure, true)
+            .await
+            .utterance_generation,
+        Some(1)
+    );
+    s17.expect_closed(CloseReason::EngineError).await;
+
+    // 18. Sync commit rejection queues behind deferred Error(4) without ResourceExhausted.
+    let h18 = Harness::new(
+        MockBackend::new(caps(1)),
+        RealtimeDriverConfig {
+            outbound_capacity: 1,
+            outbound_control_capacity: 2,
+            ..Default::default()
+        },
+    );
+    let mut s18 = Session::start(&h18.driver);
+    s18.open("sync-commit-reject-queue").await;
+    let mh18 = h18.backend.wait_handle("sync-commit-reject-queue").await;
+    for gen in 1..=4 {
+        s18.append(gen, 0, CHUNK_BYTES);
+        s18.commit(gen, &format!("i{gen}"), CHUNK_SAMPLES);
+        let _ = s18.recv().await;
+    }
+    s18.append(5, 0, CHUNK_BYTES);
+    wait_until(|| lock(&mh18.appends).len() == 5).await;
+    lock(&mh18.commit_err).push_back(RealtimeBackendError::non_fatal(
+        ErrorCode::EngineFailure,
+        "c5",
+        Some(5),
+    ));
+    mh18.try_emit(final_ev(1, "i1", "ok-1"));
+    for gen in 2..=4 {
+        mh18.try_emit(RealtimeBackendEvent::Error(
+            RealtimeBackendError::non_fatal(
+                ErrorCode::ContextLengthExceeded,
+                format!("e{gen}"),
+                Some(gen),
+            ),
+        ));
+    }
+    s18.commit(5, "i5", CHUNK_SAMPLES);
+    let mut saw_final18 = false;
+    let mut saw_committed5 = false;
+    let mut err_gens18 = Vec::new();
+    while !(saw_final18 && saw_committed5 && err_gens18.len() == 4) {
+        match s18.recv().await.payload {
+            Some(server_frame::Payload::Final(f)) if f.utterance_generation == 1 => {
+                saw_final18 = true;
+            }
+            Some(server_frame::Payload::Committed(c)) if c.utterance_generation == 5 => {
+                saw_committed5 = true;
+            }
+            Some(server_frame::Payload::Error(e)) if !e.fatal => {
+                let gen = e.utterance_generation.unwrap();
+                if gen == 5 {
+                    assert!(saw_committed5);
+                }
+                err_gens18.push(gen);
+            }
+            other => panic!("unexpected frame during sync-commit-reject-queue: {other:?}"),
+        }
+    }
+    assert_eq!(err_gens18, vec![2, 3, 4, 5]);
+    s18.close(CloseReason::ClientRequested, "done");
+    s18.expect_closed(CloseReason::ClientRequested).await;
+    wait_zero(h18.driver.accounting()).await;
 }

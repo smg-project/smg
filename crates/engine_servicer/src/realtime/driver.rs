@@ -354,6 +354,7 @@ impl RealtimeDriver {
         let (out, stream, disconnect_rx) = OutboundQueue::pair(
             self.inner.config.outbound_capacity,
             self.inner.config.outbound_control_capacity,
+            failed_error_cap(&self.inner.config).saturating_add(1),
         );
         // Subscribe before spawning so a `cancel_all()` before the first poll is not missed.
         let shutdown_watch = self.inner.registry.shutdown_receiver();
@@ -1223,9 +1224,6 @@ where
                 message,
                 generation,
             }) => {
-                if matches!(self.flush_failed_commit_errors(0).await, Step::Exit) {
-                    return Step::Exit;
-                }
                 self.finish_fatal_with_reason(
                     code,
                     reason,
@@ -1241,12 +1239,7 @@ where
                 reason: None,
                 message,
                 generation,
-            }) => {
-                if matches!(self.flush_failed_commit_errors(0).await, Step::Exit) {
-                    return Step::Exit;
-                }
-                self.fatal(code, message, Some(generation)).await
-            }
+            }) => self.fatal(code, message, Some(generation)).await,
             Err(AppendReject::Backend(error)) => self.handle_post_open_backend_error(error).await,
             Err(AppendReject::FatalStashed) => self.finish_if_fatal_stashed().await,
             Err(AppendReject::EventStreamClosed) => self.finish_event_stream_closed().await,
@@ -1376,8 +1369,12 @@ where
                 self.inner.metrics.realtime_audio_bytes(chunk_bytes);
                 Ok(())
             }
-            Err(error) => {
+            Err(mut error) => {
                 self.uncommitted.buffered.release(chunk_bytes, delta_ms);
+                // Omit `utterance_generation` on chunk rejections so `Some(gen)` stays terminal.
+                if !error.fatal {
+                    error.utterance_generation = None;
+                }
                 Err(AppendReject::Backend(error))
             }
         }
@@ -1446,9 +1443,6 @@ where
             }
         }
         if generation != self.active_gen {
-            if matches!(self.flush_failed_commit_errors(0).await, Step::Exit) {
-                return Step::Exit;
-            }
             return self
                 .fatal(
                     ErrorCode::StaleGeneration,
@@ -1560,7 +1554,15 @@ where
                     if error.utterance_generation.is_none() {
                         error.utterance_generation = Some(generation);
                     }
-                    if matches!(self.handle_post_open_backend_error(error).await, Step::Exit) {
+                    if error.fatal {
+                        self.fatal_error.get_or_insert(error);
+                        return self.finish_if_fatal_stashed().await;
+                    }
+                    self.push_failed_commit_error(error);
+                    if matches!(self.finish_if_stream_dead().await, Step::Exit) {
+                        return Step::Exit;
+                    }
+                    if matches!(self.flush_failed_commit_errors(0).await, Step::Exit) {
                         return Step::Exit;
                     }
                 }
@@ -1571,11 +1573,7 @@ where
             if matches!(self.finish_if_stream_dead().await, Step::Exit) {
                 return Step::Exit;
             }
-            let deadline = Instant::now() + self.inner.config.close_flush_timeout;
-            if matches!(
-                self.flush_failed_commit_errors_bounded(deadline).await,
-                Step::Exit
-            ) {
+            if matches!(self.flush_failed_commit_errors_terminal().await, Step::Exit) {
                 return Step::Exit;
             }
             close_backend(
@@ -1830,7 +1828,15 @@ where
     async fn handle_client_eof(&mut self, idle_deadline: &mut Option<Instant>) -> Step {
         self.client_eof = true;
         *idle_deadline = None;
+        self.drop_stashed_for_generation(self.active_gen);
         self.drain_ready_backend_events();
+        if self.out.is_peer_closed() {
+            self.abort_for_disconnect().await;
+            return Step::Exit;
+        }
+        if matches!(self.finish_if_fatal_stashed().await, Step::Exit) {
+            return Step::Exit;
+        }
         if self.uncommitted.has_appended {
             let uncommitted_gen = self.active_gen;
             let handle = Arc::clone(&self.handle);
@@ -1877,11 +1883,7 @@ where
             if matches!(self.finish_if_stream_dead().await, Step::Exit) {
                 return Step::Exit;
             }
-            let deadline = Instant::now() + self.inner.config.close_flush_timeout;
-            if matches!(
-                self.flush_failed_commit_errors_bounded(deadline).await,
-                Step::Exit
-            ) {
+            if matches!(self.flush_failed_commit_errors_terminal().await, Step::Exit) {
                 return Step::Exit;
             }
             close_backend(
@@ -2060,7 +2062,7 @@ where
                 });
                 // Use the control/slack slot so a completed final survives terminal discard_all_data().
                 if recovered_terminal {
-                    self.out.push_recovered_terminal(payload)
+                    self.out.push_terminal_slack(payload)
                 } else {
                     self.out.push_control(payload)
                 }
@@ -2101,7 +2103,7 @@ where
                     engine_request_id: error.engine_request_id,
                 });
                 if recovered_terminal {
-                    self.out.push_recovered_terminal(payload)
+                    self.out.push_terminal_slack(payload)
                 } else {
                     self.out.push_control(payload)
                 }
@@ -2260,10 +2262,9 @@ where
             } => self.apply_audio_consumed(utterance_generation, bytes, audio_ms),
             RealtimeBackendEvent::Warning(mut error) => {
                 error.fatal = false;
-                if error
-                    .utterance_generation
-                    .is_some_and(|gen| !self.is_live_generation(gen))
-                {
+                if error.utterance_generation.is_some_and(|gen| {
+                    !self.is_live_generation(gen) || (self.client_eof && gen == self.active_gen)
+                }) {
                     self.inner.metrics.realtime_stale_event_dropped();
                     return;
                 }
@@ -2273,7 +2274,9 @@ where
                 self.fatal_error.get_or_insert(error);
             }
             RealtimeBackendEvent::Partial(partial) => {
-                if !self.is_live_generation(partial.utterance_generation) {
+                if !self.is_live_generation(partial.utterance_generation)
+                    || (self.client_eof && partial.utterance_generation == self.active_gen)
+                {
                     self.inner.metrics.realtime_stale_event_dropped();
                     return;
                 }
@@ -2364,12 +2367,7 @@ where
     }
 
     fn push_failed_commit_error(&mut self, error: RealtimeBackendError) {
-        let cap = self
-            .inner
-            .config
-            .max_pending_commits
-            .saturating_add(self.inner.config.outbound_control_capacity);
-        if self.failed_commit_errors.len() >= cap {
+        if self.failed_commit_errors.len() >= failed_error_cap(&self.inner.config) {
             self.record_stash_overflow();
             return;
         }
@@ -2432,12 +2430,6 @@ where
         let Some(error) = self.fatal_error.take() else {
             return Step::Continue;
         };
-        if matches!(self.recover_in_flight_terminal().await, Step::Exit) {
-            return Step::Exit;
-        }
-        if matches!(self.flush_failed_commit_errors(0).await, Step::Exit) {
-            return Step::Exit;
-        }
         self.finish_fatal(
             error.code,
             error.message,
@@ -2490,24 +2482,16 @@ where
         }
     }
 
-    async fn wait_control_room(&mut self, deadline: Instant) -> Step {
-        loop {
-            let flush = self.out.try_flush_pending();
-            if matches!(self.handle_push(flush).await, Step::Exit) {
-                return Step::Exit;
-            }
-            if self.out.has_control_room() {
-                return Step::Continue;
-            }
-            match self.wait_outbound_slot(deadline).await {
-                WaitSlot::Ready => {}
-                WaitSlot::Timeout => {
-                    self.abort_for_protocol_limit().await;
-                    return Step::Exit;
-                }
-                WaitSlot::Exited => return Step::Exit,
-            }
-        }
+    fn non_fatal_payload(error: RealtimeBackendError) -> server_frame::Payload {
+        server_frame::Payload::Error(SessionError {
+            code: error.code as i32,
+            message: error.message,
+            fatal: false,
+            retryable: false,
+            retry_after_ms: None,
+            utterance_generation: error.utterance_generation,
+            engine_request_id: error.engine_request_id,
+        })
     }
 
     async fn flush_failed_commit_errors(&mut self, reserve_slots: usize) -> Step {
@@ -2525,22 +2509,18 @@ where
             let Some(error) = self.failed_commit_errors.pop_front() else {
                 break;
             };
-            if matches!(self.handle_post_open_backend_error(error).await, Step::Exit) {
+            let outcome = self.out.push_control(Self::non_fatal_payload(error));
+            if matches!(self.handle_push(outcome).await, Step::Exit) {
                 return Step::Exit;
             }
         }
         Step::Continue
     }
 
-    async fn flush_failed_commit_errors_bounded(&mut self, deadline: Instant) -> Step {
-        while !self.failed_commit_errors.is_empty() {
-            if matches!(self.wait_control_room(deadline).await, Step::Exit) {
-                return Step::Exit;
-            }
-            let Some(error) = self.failed_commit_errors.pop_front() else {
-                break;
-            };
-            if matches!(self.handle_post_open_backend_error(error).await, Step::Exit) {
+    async fn flush_failed_commit_errors_terminal(&mut self) -> Step {
+        while let Some(error) = self.failed_commit_errors.pop_front() {
+            let outcome = self.out.push_terminal_slack(Self::non_fatal_payload(error));
+            if matches!(self.handle_push(outcome).await, Step::Exit) {
                 return Step::Exit;
             }
         }
@@ -2574,13 +2554,8 @@ where
                 WaitSlot::Exited => return Step::Exit,
             }
         }
+        // Clear `in_flight` before `fatal_event_stream_closed` reads it; failed errors flush inside `finish_fatal_with_reason`.
         if matches!(self.recover_in_flight_terminal().await, Step::Exit) {
-            return Step::Exit;
-        }
-        if matches!(
-            self.flush_failed_commit_errors_bounded(deadline).await,
-            Step::Exit
-        ) {
             return Step::Exit;
         }
         self.fatal_event_stream_closed().await;
@@ -2679,6 +2654,12 @@ where
         engine_request_id: String,
     ) {
         let message = message.into();
+        if matches!(self.recover_in_flight_terminal().await, Step::Exit) {
+            return;
+        }
+        if matches!(self.flush_failed_commit_errors_terminal().await, Step::Exit) {
+            return;
+        }
         self.cancel_all_work(RealtimeUtteranceOutcome::Error).await;
         close_backend(
             &self.handle,
@@ -2850,6 +2831,13 @@ where
             .metrics
             .realtime_session_closed(label, Some(self.opened_at.elapsed()));
     }
+}
+
+const fn failed_error_cap(config: &RealtimeDriverConfig) -> usize {
+    config
+        .max_pending_commits
+        .saturating_add(config.outbound_control_capacity)
+        .saturating_add(1)
 }
 
 pub(super) fn drive_select_flags(

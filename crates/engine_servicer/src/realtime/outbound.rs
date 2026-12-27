@@ -94,7 +94,8 @@ pub(super) struct OutboundQueue {
     max_pending: usize,
     next_seq: Option<u64>,
     peer_closed: bool,
-    recovered_terminal_queued: bool,
+    terminal_slack_used: usize,
+    max_terminal_slack: usize,
     terminal_queued: bool,
 }
 
@@ -109,6 +110,7 @@ impl OutboundQueue {
     pub(super) fn pair(
         capacity: usize,
         control_capacity: usize,
+        max_terminal_slack: usize,
     ) -> (Self, RealtimeSessionStream, oneshot::Receiver<()>) {
         let (tx, rx) = mpsc::channel(capacity);
         let (disconnect_tx, disconnect_rx) = oneshot::channel();
@@ -120,7 +122,8 @@ impl OutboundQueue {
             max_pending: control_capacity.saturating_add(1),
             next_seq: Some(1),
             peer_closed: false,
-            recovered_terminal_queued: false,
+            terminal_slack_used: 0,
+            max_terminal_slack,
             terminal_queued: false,
         };
         let stream = RealtimeSessionStream {
@@ -145,10 +148,6 @@ impl OutboundQueue {
 
     pub(super) fn control_room(&self) -> usize {
         self.max_pending.saturating_sub(self.counted_pending())
-    }
-
-    pub(super) fn has_control_room(&self) -> bool {
-        self.control_room() > 0
     }
 
     pub(super) const fn is_peer_closed(&self) -> bool {
@@ -198,18 +197,16 @@ impl OutboundQueue {
         self.push_payload(payload, None, true)
     }
 
-    /// Queue at most one recovered terminal in-flight frame in dedicated 1-frame slack.
-    pub(super) fn push_recovered_terminal(
-        &mut self,
-        payload: server_frame::Payload,
-    ) -> PushOutcome {
+    /// Queue a terminal-exit frame (recovered terminal or deferred failed-commit error) into
+    /// bounded slack so closing does not overflow the live control queue.
+    pub(super) fn push_terminal_slack(&mut self, payload: server_frame::Payload) -> PushOutcome {
         if self.peer_closed {
             return PushOutcome::PeerClosed;
         }
-        if self.terminal_queued || self.recovered_terminal_queued {
+        if self.terminal_queued || self.terminal_slack_used >= self.max_terminal_slack {
             return PushOutcome::Overflow;
         }
-        self.recovered_terminal_queued = true;
+        self.terminal_slack_used += 1;
         self.push_payload(payload, None, false)
     }
 

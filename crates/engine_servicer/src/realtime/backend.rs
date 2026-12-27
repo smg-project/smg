@@ -450,6 +450,9 @@ impl RealtimeEventSender {
 /// await `events.send`, keep `events` alive while healthy, and never log PCM or transcript text.
 pub trait RealtimeSessionHandle: Send + Sync + 'static {
     /// Accept one validated raw PCM chunk for `chunk.utterance_generation` without blocking.
+    ///
+    /// Returning a non-fatal `Err` rejects only this chunk (emitted with
+    /// `utterance_generation = None`), leaving the generation active at its prior `sample_offset`.
     fn append_audio(&self, chunk: RealtimeAudioChunk) -> Result<(), RealtimeBackendError>;
 
     /// Schedule finalization for `request.utterance_generation` without blocking (at most one
