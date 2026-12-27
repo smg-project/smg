@@ -1840,7 +1840,11 @@ where
             let uncommitted_gen = self.active_gen;
             let handle = Arc::clone(&self.handle);
             let outcome = self
-                .call_backend_control(handle.cancel_utterance(uncommitted_gen))
+                .call_backend_control(
+                    handle.cancel_utterance(uncommitted_gen),
+                    uncommitted_gen,
+                    false,
+                )
                 .await;
             match outcome {
                 ControlResult::Done(Ok(())) => {
@@ -1855,6 +1859,7 @@ where
                 }
                 ControlResult::Done(Err(error)) => {
                     self.uncommitted.has_appended = false;
+                    self.drop_fenced_control_outputs(uncommitted_gen, false);
                     self.finish_fatal(
                         error.code,
                         error.message,
@@ -1866,6 +1871,7 @@ where
                 }
                 ControlResult::Timeout => {
                     self.uncommitted.has_appended = false;
+                    self.drop_fenced_control_outputs(uncommitted_gen, false);
                     return self
                         .fatal(
                             ErrorCode::EngineFailure,
@@ -1908,10 +1914,13 @@ where
     where
         F: Future<Output = Result<(), RealtimeBackendError>>,
     {
-        match self.call_backend_control(fut).await {
+        match self
+            .call_backend_control(fut, target_gen, include_prior)
+            .await
+        {
             ControlResult::Done(Ok(())) => Step::Continue,
             ControlResult::Done(Err(error)) => {
-                self.drop_targeted_stashed_terminals(target_gen, include_prior);
+                self.drop_fenced_control_outputs(target_gen, include_prior);
                 self.finish_fatal(
                     error.code,
                     error.message,
@@ -1922,7 +1931,7 @@ where
                 Step::Exit
             }
             ControlResult::Timeout => {
-                self.drop_targeted_stashed_terminals(target_gen, include_prior);
+                self.drop_fenced_control_outputs(target_gen, include_prior);
                 self.fatal(ErrorCode::EngineFailure, timeout_msg, Some(target_gen))
                     .await
             }
@@ -1930,7 +1939,7 @@ where
         }
     }
 
-    fn drop_targeted_stashed_terminals(&mut self, target_gen: u64, include_prior: bool) {
+    fn drop_fenced_control_outputs(&mut self, target_gen: u64, include_prior: bool) {
         let targeted = |gen: u64| {
             if include_prior {
                 gen <= target_gen
@@ -1938,18 +1947,28 @@ where
                 gen == target_gen
             }
         };
-        let before = self.stashed_events.len();
+        let before_stashed = self.stashed_events.len();
         self.stashed_events.retain(|ev| match ev {
             StashedEvent::Final(final_ev) => !targeted(final_ev.utterance_generation),
             StashedEvent::InFlightError(err) => !err.utterance_generation.is_some_and(targeted),
             StashedEvent::Partial(_) | StashedEvent::AdvisoryError(_) => true,
         });
-        for _ in 0..before.saturating_sub(self.stashed_events.len()) {
+        let before_failed = self.failed_commit_errors.len();
+        self.failed_commit_errors
+            .retain(|err| !err.utterance_generation.is_some_and(targeted));
+        let dropped = before_stashed.saturating_sub(self.stashed_events.len())
+            + before_failed.saturating_sub(self.failed_commit_errors.len());
+        for _ in 0..dropped {
             self.inner.metrics.realtime_stale_event_dropped();
         }
     }
 
-    async fn call_backend_control<F>(&mut self, fut: F) -> ControlResult
+    async fn call_backend_control<F>(
+        &mut self,
+        fut: F,
+        target_gen: u64,
+        include_prior: bool,
+    ) -> ControlResult
     where
         F: Future<Output = Result<(), RealtimeBackendError>>,
     {
@@ -1989,6 +2008,7 @@ where
                 ControlResult::Exited
             }
             Outcome::Shutdown => {
+                self.drop_fenced_control_outputs(target_gen, include_prior);
                 self.abort_for_shutdown().await;
                 ControlResult::Exited
             }
@@ -2365,6 +2385,9 @@ where
 
     fn fail_active_generation(&mut self, gen: u64, error: RealtimeBackendError) {
         let _ = self.uncommitted.reset();
+        self.inner
+            .metrics
+            .realtime_utterance(RealtimeUtteranceOutcome::Error, None);
         self.out.discard_generation(gen);
         self.drop_stashed_for_generation(gen);
         match gen.checked_add(1) {

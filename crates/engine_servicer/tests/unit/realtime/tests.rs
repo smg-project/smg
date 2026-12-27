@@ -2874,70 +2874,139 @@ async fn typed_stash_and_terminal_slack_preserve_controls_and_bounded_close() {
         }
         s19.expect_closed(reason).await;
     }
+}
 
-    // 20. Failed/timed-out Clear or Cancel suppresses targeted stashed finals, keeping others.
+#[tokio::test(start_paused = true)]
+async fn pending_control_fences_terminals_and_deferred_errors_on_failure_and_shutdown() {
+    let default_cap = RealtimeDriverConfig::default().backend_event_capacity;
+
+    // 1. Failed/timed-out Clear or Cancel suppresses targeted stashed finals, keeping others.
     for (id, is_clear, target_gen, return_err, expect_final) in [
         ("ctl-clear1-to", true, 1, false, false),
         ("ctl-clear2-err", true, 2, true, false),
         ("ctl-cancel1-to", false, 1, false, false),
         ("ctl-cancel2-to", false, 2, false, true),
     ] {
-        let h20 = Harness::new(
+        let h = Harness::new(
             MockBackend::new(caps(1)),
             RealtimeDriverConfig {
-                backend_close_timeout: Duration::from_millis(50),
+                backend_close_timeout: Duration::from_millis(500),
                 close_flush_timeout: Duration::from_millis(20),
                 ..Default::default()
             },
         );
-        let mut s20 = Session::start(&h20.driver);
-        s20.open(id).await;
-        let mh20 = h20.backend.wait_handle(id).await;
+        let mut s = Session::start(&h.driver);
+        s.open(id).await;
+        let mh = h.backend.wait_handle(id).await;
         for gen in 1..=2 {
-            s20.append(gen, 0, CHUNK_BYTES);
-            s20.commit(gen, &format!("i{gen}"), CHUNK_SAMPLES);
-            let _ = s20.recv().await;
+            s.append(gen, 0, CHUNK_BYTES);
+            s.commit(gen, &format!("i{gen}"), CHUNK_SAMPLES);
+            let _ = s.recv().await;
         }
         let gate = Arc::new(Notify::new());
         if is_clear {
-            *lock(&mh20.clear_gate) = Some(Arc::clone(&gate));
+            *lock(&mh.clear_gate) = Some(Arc::clone(&gate));
             if return_err {
-                lock(&mh20.clear_err).push_back(RealtimeBackendError::non_fatal(
+                lock(&mh.clear_err).push_back(RealtimeBackendError::non_fatal(
                     ErrorCode::EngineFailure,
                     "clear fail",
                     Some(target_gen),
                 ));
             }
-            s20.clear(target_gen);
-            wait_until(|| lock(&mh20.clears).as_slice() == [target_gen]).await;
+            s.clear(target_gen);
+            wait_until(|| lock(&mh.clears).as_slice() == [target_gen]).await;
         } else {
-            *lock(&mh20.cancel_gate) = Some(Arc::clone(&gate));
-            s20.cancel(target_gen, "stop");
-            wait_until(|| lock(&mh20.cancels).as_slice() == [target_gen]).await;
+            *lock(&mh.cancel_gate) = Some(Arc::clone(&gate));
+            s.cancel(target_gen, "stop");
+            wait_until(|| lock(&mh.cancels).as_slice() == [target_gen]).await;
         }
-        mh20.try_emit(final_ev(1, "i1", "late-1"));
-        wait_until(|| {
-            mh20.sender().capacity() == RealtimeDriverConfig::default().backend_event_capacity
-        })
-        .await;
+        mh.try_emit(final_ev(1, "i1", "late-1"));
+        wait_until(|| mh.sender().capacity() == default_cap).await;
         if return_err {
             gate.notify_waiters();
+        } else {
+            tokio::time::advance(Duration::from_millis(500)).await;
         }
-        wait_zero(h20.driver.accounting()).await;
+        wait_zero(h.driver.accounting()).await;
         gate.notify_waiters();
         if expect_final {
             assert!(matches!(
-                s20.recv().await.payload,
+                s.recv().await.payload,
                 Some(server_frame::Payload::Final(f))
                     if f.utterance_generation == 1 && f.text == "late-1"
             ));
         }
-        s20.expect_err(ErrorCode::EngineFailure, true).await;
+        let err = s.expect_err(ErrorCode::EngineFailure, true).await;
+        if return_err {
+            assert_eq!(err.message, "clear fail");
+        } else {
+            assert!(err.message.contains("timed out"), "got: {}", err.message);
+        }
         assert!(matches!(
-            s20.recv().await.payload,
+            s.recv().await.payload,
             Some(server_frame::Payload::Closed(c))
                 if c.reason == CloseReason::EngineError as i32
                     && c.last_completed_generation == expect_final.then_some(1)
         ));
+    }
+
+    // 2. Pending Clear/Cancel drops fenced deferred errors on shutdown and timeout, keeping gen 3.
+    for (id, is_clear, shutdown) in [
+        ("fence-clear-shutdown", true, true),
+        ("fence-cancel-shutdown", false, true),
+        ("fence-clear-timeout", true, false),
+    ] {
+        let h = Harness::new(
+            MockBackend::new(caps(1)),
+            RealtimeDriverConfig {
+                backend_close_timeout: Duration::from_millis(500),
+                close_flush_timeout: Duration::from_millis(20),
+                ..Default::default()
+            },
+        );
+        let mut s = Session::start(&h.driver);
+        s.open(id).await;
+        let mh = h.backend.wait_handle(id).await;
+        for gen in 1..=3 {
+            s.append(gen, 0, CHUNK_BYTES);
+            s.commit(gen, &format!("i{gen}"), CHUNK_SAMPLES);
+            let _ = s.recv().await;
+        }
+        let gate = Arc::new(Notify::new());
+        if is_clear {
+            *lock(&mh.clear_gate) = Some(Arc::clone(&gate));
+            s.clear(2);
+            wait_until(|| lock(&mh.clears).as_slice() == [2]).await;
+        } else {
+            *lock(&mh.cancel_gate) = Some(Arc::clone(&gate));
+            s.cancel(2, "stop");
+            wait_until(|| lock(&mh.cancels).as_slice() == [2]).await;
+        }
+        mh.try_emit(RealtimeBackendEvent::Error(
+            RealtimeBackendError::non_fatal(ErrorCode::Cancelled, "c2", Some(2)),
+        ));
+        mh.try_emit(RealtimeBackendEvent::Error(
+            RealtimeBackendError::non_fatal(ErrorCode::ContextLengthExceeded, "e3", Some(3)),
+        ));
+        wait_until(|| mh.sender().capacity() == default_cap).await;
+        if shutdown {
+            h.registry.cancel_all().expect("cancel_all");
+        } else {
+            tokio::time::advance(Duration::from_millis(500)).await;
+        }
+        wait_zero(h.driver.accounting()).await;
+        gate.notify_waiters();
+        assert_eq!(
+            s.expect_err(ErrorCode::ContextLengthExceeded, false)
+                .await
+                .utterance_generation,
+            Some(3)
+        );
+        if shutdown {
+            s.expect_closed(CloseReason::ServerShutdown).await;
+        } else {
+            s.expect_err(ErrorCode::EngineFailure, true).await;
+            s.expect_closed(CloseReason::EngineError).await;
+        }
     }
 }
