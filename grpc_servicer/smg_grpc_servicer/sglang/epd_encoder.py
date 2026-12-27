@@ -48,6 +48,54 @@ _PINNED_UNCONFIRMED_COPY_REFS_LOCK = threading.RLock()
 _PINNED_UNCONFIRMED_COPY_REFS = []
 
 
+@contextmanager
+def _encoder_trace_span(rid, modality, trace_headers):
+    """Join the caller's W3C trace for one native encode when OpenTelemetry is configured."""
+    if not isinstance(trace_headers, dict) or not trace_headers:
+        yield
+        return
+    span_cm = None
+    try:
+        from smg_grpc_servicer.trace_context import skip_request_trace
+
+        if not skip_request_trace(trace_headers):
+            from opentelemetry import propagate, trace
+
+            provider = trace.get_tracer_provider()
+            is_noop = isinstance(provider, getattr(trace, "NoOpTracerProvider", ())) or (
+                isinstance(provider, getattr(trace, "ProxyTracerProvider", ()))
+                and getattr(provider, "_real_tracer_provider", None) is None
+            )
+            if not is_noop:
+                parent = propagate.extract(trace_headers)
+                tracer = trace.get_tracer(__name__)
+                candidate = tracer.start_as_current_span(
+                    "sglang.encoder.execute",
+                    context=parent,
+                    kind=trace.SpanKind.SERVER,
+                    attributes={"sglang.req_id": rid, "sglang.modality": modality},
+                )
+                candidate.__enter__()
+                span_cm = candidate
+    except Exception:
+        logger.debug("encoder trace: skipping span setup for %s", rid, exc_info=True)
+        span_cm = None
+    if span_cm is None:
+        yield
+        return
+    exc_info = (None, None, None)
+    try:
+        yield
+    except BaseException:
+        exc_info = sys.exc_info()
+        raise
+    finally:
+        try:
+            span_cm.__exit__(*exc_info)
+        except Exception:
+            logger.debug("encoder trace: ignoring span close error for %s", rid, exc_info=True)
+
+
 def _pin_unconfirmed_copy_refs(refs, *, encoder=None, batch_rids=()):
     """Retain buffers/reservations whose in-flight device copy could not be confirmed."""
     with _PINNED_UNCONFIRMED_COPY_REFS_LOCK:
@@ -3568,47 +3616,48 @@ class NativeEncoder:
         error = None
         resource_exhausted = False
         try:
-            tokens = command["embedding_tokens"]
-            require(type(tokens) is int and tokens > 0, "invalid embedding token count")
-            require(type(item_count) is int and item_count > 0, "invalid native item count")
-            entry.staging_memory = self._reserve_cpu_staging(modality, tokens, artifact_v2)
-            first_item = (
-                {ARTIFACT_V2_KEY: artifact_v2}
-                if isinstance(artifact_v2, dict)
-                else {ARTIFACT_KEY: artifact}
-            )
-            native = {
-                "req_id": rid,
-                "num_parts": num_parts,
-                "part_idx": part_idx,
-                "modality": modality_str,
-                "mm_items": [first_item, *([None] * (item_count - 1))],
-            }
-            send_sockets = getattr(self.backend, "send_sockets", None)
-            pipeline_kwargs = {"send_sockets": send_sockets} if send_sockets is not None else {}
-            with entry.retain():
-                try:
-                    await execute_encode_pipeline(
-                        self.backend.encoder, self.submitter, native, **pipeline_kwargs
-                    )
-                finally:
-                    # A native scheduler may retain its last PendingRequest while idle.
-                    native.pop("mm_items", None)
-            if self.backend.encoder.transfer_backend == "mooncake":
-                try:
-                    await self._receiver_control(
-                        entry,
-                        asyncio.wait_for(
-                            entry.delivered.wait(),
-                            max(0, entry.deadline - time.monotonic()),
-                        ),
-                    )
-                except asyncio.TimeoutError as exc:  # noqa: UP041 - Python 3.10
-                    raise Rejected(
-                        grpc.StatusCode.DEADLINE_EXCEEDED,
-                        f"native embedding delivery expired for {rid}",
-                    ) from exc
-            require(not entry.abort_requested, "native operation cancelled")
+            with _encoder_trace_span(rid, modality_str, command.get("trace_headers")):
+                tokens = command["embedding_tokens"]
+                require(type(tokens) is int and tokens > 0, "invalid embedding token count")
+                require(type(item_count) is int and item_count > 0, "invalid native item count")
+                entry.staging_memory = self._reserve_cpu_staging(modality, tokens, artifact_v2)
+                first_item = (
+                    {ARTIFACT_V2_KEY: artifact_v2}
+                    if isinstance(artifact_v2, dict)
+                    else {ARTIFACT_KEY: artifact}
+                )
+                native = {
+                    "req_id": rid,
+                    "num_parts": num_parts,
+                    "part_idx": part_idx,
+                    "modality": modality_str,
+                    "mm_items": [first_item, *([None] * (item_count - 1))],
+                }
+                send_sockets = getattr(self.backend, "send_sockets", None)
+                pipeline_kwargs = {"send_sockets": send_sockets} if send_sockets is not None else {}
+                with entry.retain():
+                    try:
+                        await execute_encode_pipeline(
+                            self.backend.encoder, self.submitter, native, **pipeline_kwargs
+                        )
+                    finally:
+                        # A native scheduler may retain its last PendingRequest while idle.
+                        native.pop("mm_items", None)
+                if self.backend.encoder.transfer_backend == "mooncake":
+                    try:
+                        await self._receiver_control(
+                            entry,
+                            asyncio.wait_for(
+                                entry.delivered.wait(),
+                                max(0, entry.deadline - time.monotonic()),
+                            ),
+                        )
+                    except asyncio.TimeoutError as exc:  # noqa: UP041 - Python 3.10
+                        raise Rejected(
+                            grpc.StatusCode.DEADLINE_EXCEEDED,
+                            f"native embedding delivery expired for {rid}",
+                        ) from exc
+                require(not entry.abort_requested, "native operation cancelled")
         except (Exception, asyncio.CancelledError) as exc:
             resource_exhausted = (
                 isinstance(exc, Rejected) and exc.code == grpc.StatusCode.RESOURCE_EXHAUSTED

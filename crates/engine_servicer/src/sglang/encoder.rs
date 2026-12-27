@@ -689,6 +689,40 @@ pub struct EncoderConfig {
     pub capabilities: Capabilities,
 }
 
+fn trace_headers_retained_bytes(headers: &BTreeMap<String, String>) -> usize {
+    headers.iter().fold(0usize, |acc, (key, value)| {
+        acc.saturating_add(key.len()).saturating_add(value.len())
+    })
+}
+
+fn fit_trace_headers(
+    headers: Option<BTreeMap<String, String>>,
+    budget: usize,
+    rid: &str,
+) -> Option<BTreeMap<String, String>> {
+    let mut headers = headers.filter(|headers| !headers.is_empty())?;
+    if trace_headers_retained_bytes(&headers) <= budget {
+        return Some(headers);
+    }
+    if headers.remove("tracestate").is_some()
+        && !headers.is_empty()
+        && trace_headers_retained_bytes(&headers) <= budget
+    {
+        tracing::debug!(
+            rid,
+            budget,
+            "trimmed tracestate from queued encoder trace headers to fit control budget"
+        );
+        return Some(headers);
+    }
+    tracing::debug!(
+        rid,
+        budget,
+        "dropped queued encoder trace headers to fit control budget"
+    );
+    None
+}
+
 struct EncodeOwner {
     deadline: Instant,
     cancel: watch::Sender<bool>,
@@ -834,7 +868,8 @@ impl EncoderRuntime {
             self.forget_unowned(&request.req_id);
             return Err(Status::unavailable("encoder is not ready"));
         }
-        let (owner, modality) = match self.admit(&request, remaining) {
+        let (owner, modality, trace_headers) = match self.admit(&request, remaining, trace_headers)
+        {
             Ok(admitted) => admitted,
             Err(status) => {
                 self.forget_unowned(&request.req_id);
@@ -843,26 +878,15 @@ impl EncoderRuntime {
         };
         let runtime = self.clone();
         let execution_owner = owner.clone();
-        let span = tracing::debug_span!(
-            "sglang_encoder_execute",
-            rid = %request.req_id,
-            traceparent = trace_headers
-                .as_ref()
-                .and_then(|headers| headers.get("traceparent"))
-                .map(String::as_str),
-        );
         #[expect(
             clippy::disallowed_methods,
             reason = "registry owns preprocessing/native work independently of RPC observers"
         )]
-        tokio::spawn(tracing::Instrument::instrument(
-            async move {
-                runtime
-                    .execute(request, modality, execution_owner, trace_headers)
-                    .await;
-            },
-            span,
-        ));
+        tokio::spawn(async move {
+            runtime
+                .execute(request, modality, execution_owner, trace_headers)
+                .await;
+        });
         let _observer = CancelOnDrop(owner.cancel.clone());
         let mut result = owner.result.subscribe();
         loop {
@@ -877,11 +901,23 @@ impl EncoderRuntime {
     }
 
     /// Validate request framing, effective image count limits, and admission budgets before queuing.
+    #[expect(
+        clippy::type_complexity,
+        reason = "internal admission tuple pairs owner, modality, and bounded trace headers"
+    )]
     fn admit(
         &self,
         request: &EncodeRequest,
         remaining: Duration,
-    ) -> Result<(Arc<EncodeOwner>, EncoderModality), Status> {
+        trace_headers: Option<BTreeMap<String, String>>,
+    ) -> Result<
+        (
+            Arc<EncodeOwner>,
+            EncoderModality,
+            Option<BTreeMap<String, String>>,
+        ),
+        Status,
+    > {
         let modality = EncoderModality::from_proto(&request.modality)?;
         let control_bytes = request.encoded_len();
         if remaining.is_zero()
@@ -921,13 +957,6 @@ impl EncoderRuntime {
                 }
             }
         }
-        let owner = Arc::new(EncodeOwner {
-            deadline: Instant::now() + remaining,
-            cancel: watch::channel(false).0,
-            result: watch::channel(None).0,
-            running: AtomicBool::new(false),
-            queued_control_bytes: AtomicUsize::new(control_bytes),
-        });
         let mut ledger = self
             .owners
             .lock()
@@ -944,9 +973,31 @@ impl EncoderRuntime {
                 "encoder queued control memory full",
             ));
         }
-        ledger.queued_control_bytes = ledger.queued_control_bytes.saturating_add(control_bytes);
+        let queue_headroom = self
+            .max_queued_control_bytes
+            .saturating_sub(ledger.queued_control_bytes.saturating_add(control_bytes));
+        let trace_headers = fit_trace_headers(
+            trace_headers,
+            queue_headroom.min(self.config.max_control_bytes),
+            &request.req_id,
+        );
+        let total_control_bytes = control_bytes.saturating_add(
+            trace_headers
+                .as_ref()
+                .map_or(0, trace_headers_retained_bytes),
+        );
+        let owner = Arc::new(EncodeOwner {
+            deadline: Instant::now() + remaining,
+            cancel: watch::channel(false).0,
+            result: watch::channel(None).0,
+            running: AtomicBool::new(false),
+            queued_control_bytes: AtomicUsize::new(total_control_bytes),
+        });
+        ledger.queued_control_bytes = ledger
+            .queued_control_bytes
+            .saturating_add(total_control_bytes);
         ledger.owners.insert(request.req_id.clone(), owner.clone());
-        Ok((owner, modality))
+        Ok((owner, modality, trace_headers))
     }
 
     fn release_queued_control(&self, owner: &EncodeOwner) {
@@ -1039,12 +1090,45 @@ impl EncoderRuntime {
             .map(|bytes| bytes.len().saturating_add(32))
             .unwrap_or(usize::MAX);
         if header_bytes > self.config.max_control_bytes && has_trace {
-            if let Some(fields) = command.as_object_mut() {
-                fields.remove("trace_headers");
+            let dropped_tracestate = command
+                .as_object_mut()
+                .and_then(|fields| fields.get_mut("trace_headers"))
+                .and_then(Value::as_object_mut)
+                .is_some_and(|trace| trace.remove("tracestate").is_some());
+            if dropped_tracestate {
+                if command
+                    .get("trace_headers")
+                    .and_then(Value::as_object)
+                    .is_some_and(serde_json::Map::is_empty)
+                {
+                    if let Some(fields) = command.as_object_mut() {
+                        fields.remove("trace_headers");
+                    }
+                }
+                header_bytes = serde_json::to_vec(&command)
+                    .map(|bytes| bytes.len().saturating_add(32))
+                    .unwrap_or(usize::MAX);
+                if header_bytes <= self.config.max_control_bytes {
+                    tracing::debug!(
+                        rid,
+                        max_control_bytes = self.config.max_control_bytes,
+                        "trimmed tracestate from native encoder command to fit max_control_bytes"
+                    );
+                }
             }
-            header_bytes = serde_json::to_vec(&command)
-                .map(|bytes| bytes.len().saturating_add(32))
-                .unwrap_or(usize::MAX);
+            if header_bytes > self.config.max_control_bytes {
+                if let Some(fields) = command.as_object_mut() {
+                    fields.remove("trace_headers");
+                }
+                tracing::debug!(
+                    rid,
+                    max_control_bytes = self.config.max_control_bytes,
+                    "dropped trace_headers from native encoder command to fit max_control_bytes"
+                );
+                header_bytes = serde_json::to_vec(&command)
+                    .map(|bytes| bytes.len().saturating_add(32))
+                    .unwrap_or(usize::MAX);
+            }
         }
         if header_bytes > self.config.max_control_bytes {
             return (
