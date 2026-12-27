@@ -973,14 +973,25 @@ async fn stalled_consumer_allows_cancel_close_and_fatal_during_cancel_not_masked
     gate.notify_waiters();
     s.close(CloseReason::ClientRequested, "bye");
 
-    // Committed(1) was already in tx; fatal Error + Closed(EngineError) arrive via terminal_tail.
+    // Wait for close_flush_timeout teardown before reading so fatal frames prove terminal_tail.
+    wait_zero(h.driver.accounting()).await;
+    let c = s.recv().await;
     assert!(matches!(
-        s.recv().await.payload,
+        c.payload,
         Some(server_frame::Payload::Committed(_))
     ));
-    s.expect_err(ErrorCode::EngineFailure, true).await;
-    s.expect_closed(CloseReason::EngineError).await;
-    wait_zero(h.driver.accounting()).await;
+    let e = s.recv().await;
+    assert_eq!(e.seq, c.seq + 1);
+    assert!(matches!(
+        e.payload,
+        Some(server_frame::Payload::Error(ref err)) if err.code == ErrorCode::EngineFailure as i32 && err.fatal
+    ));
+    let cl = s.recv().await;
+    assert_eq!(cl.seq, e.seq + 1);
+    assert!(matches!(
+        cl.payload,
+        Some(server_frame::Payload::Closed(ref closed)) if closed.reason == CloseReason::EngineError as i32
+    ));
 }
 
 #[tokio::test]
@@ -1071,15 +1082,22 @@ async fn buffer_caps_duration_and_audio_credits_sideband_wakeup() {
     assert!(mha.credits.record(1, CHUNK_BYTES as u64, 20));
     wait_until(|| h.driver.accounting().snapshot().buffered_bytes == 0).await;
 
-    b.append(1, 0, CHUNK_BYTES);
-    b.append(1, CHUNK_SAMPLES, CHUNK_BYTES); // exceeds session & aggregate 640 B cap
+    // Hold 320 B in both `a` and `b` (aggregate = 640 B); +2 B on `b` hits aggregate cap only.
+    let half_bytes = CHUNK_BYTES / 2;
+    let half_samples = CHUNK_SAMPLES / 2;
+    a.append(1, CHUNK_SAMPLES, half_bytes);
+    b.append(1, 0, half_bytes);
+    wait_until(|| h.driver.accounting().snapshot().buffered_bytes == CHUNK_BYTES as u64).await;
+    b.append(1, half_samples, 2);
     b.expect_err(ErrorCode::BufferExceeded, true).await;
+    b.expect_closed(CloseReason::SessionLimitExceeded).await;
+    wait_until(|| h.driver.accounting().snapshot().buffered_bytes == half_bytes as u64).await;
 
     // `a` can append once more (40 ms total), then exceeds max_utterance_duration_ms.
-    assert!(mha.credits.record(1, CHUNK_BYTES as u64, 20));
-    a.append(1, CHUNK_SAMPLES, CHUNK_BYTES);
-    wait_until(|| lock(&mha.appends).len() == 2).await;
-    assert!(mha.credits.record(1, CHUNK_BYTES as u64, 20));
+    assert!(mha.credits.record(1, half_bytes as u64, 10));
+    a.append(1, CHUNK_SAMPLES + half_samples, half_bytes);
+    wait_until(|| lock(&mha.appends).len() == 3).await;
+    assert!(mha.credits.record(1, half_bytes as u64, 10));
     a.append(1, CHUNK_SAMPLES * 2, CHUNK_BYTES);
     // Drain the two earlier partials first.
     let _ = a.recv().await;
@@ -1608,4 +1626,91 @@ async fn backend_open_append_commit_errors_and_inbound_status_and_overflow() {
     }
     assert!(saw_resource_exhausted);
     wait_zero(h.driver.accounting()).await;
+}
+
+#[tokio::test]
+async fn closed_events_with_stashed_partial_blocks_queued_commit_and_flushes_before_overflow() {
+    // 1. Stashed Partial(2) + closed event stream during Cancel(1) must not commit gen 2.
+    let h1 = Harness::new(
+        MockBackend::new(caps(1)),
+        RealtimeDriverConfig {
+            outbound_capacity: 1,
+            outbound_control_capacity: 4,
+            backend_event_capacity: 4,
+            max_pending_commits: 4,
+            close_flush_timeout: Duration::from_millis(5),
+            ..Default::default()
+        },
+    );
+    let mut s1 = Session::start(&h1.driver);
+    s1.open("dead-stash").await;
+    let mh1 = h1.backend.wait_handle("dead-stash").await;
+    s1.append(1, 0, CHUNK_BYTES);
+    s1.commit(1, "i1", CHUNK_SAMPLES);
+    wait_until(|| lock(&mh1.commits).len() == 1).await;
+    s1.append(2, 0, CHUNK_BYTES);
+    s1.commit(2, "i2", CHUNK_SAMPLES);
+    let gate = Arc::new(Notify::new());
+    *lock(&mh1.cancel_gate) = Some(Arc::clone(&gate));
+    s1.cancel(1, "stop");
+    mh1.cancel_entered.notified().bounded().await;
+    mh1.try_emit(partial(2, PartialKind::StableDelta, "late"));
+    mh1.drop_events();
+    gate.notify_waiters();
+    wait_zero(h1.driver.accounting()).await;
+    assert_eq!(lock(&mh1.commits).len(), 1, "gen 2 must not be committed");
+
+    // 2. Drained tx slots during blocked Cancel(1) must flush pending controls before overflow.
+    let h2 = Harness::new(
+        MockBackend::new(caps(1)),
+        RealtimeDriverConfig {
+            outbound_capacity: 2,
+            outbound_control_capacity: 2,
+            max_pending_commits: 4,
+            ..Default::default()
+        },
+    );
+    let mut s2 = Session::start(&h2.driver);
+    s2.open("flush-ovf").await;
+    let mh2 = h2.backend.wait_handle("flush-ovf").await;
+    for gen in 1..=4 {
+        s2.append(gen, 0, CHUNK_BYTES);
+        s2.commit(gen, &format!("i{gen}"), CHUNK_SAMPLES);
+    }
+    wait_until(|| lock(&mh2.commits).len() == 1).await;
+    lock(&mh2.commit_err).push_back(RealtimeBackendError::non_fatal(
+        ErrorCode::EngineFailure,
+        "bad-2",
+        Some(2),
+    ));
+    let gate2 = Arc::new(Notify::new());
+    *lock(&mh2.cancel_gate) = Some(Arc::clone(&gate2));
+    s2.cancel(1, "stop");
+    mh2.cancel_entered.notified().bounded().await;
+    // Drain Committed(1) and Committed(2) so tx has 2 free slots while pending holds 3 & 4.
+    assert!(matches!(
+        s2.recv().await.payload,
+        Some(server_frame::Payload::Committed(_))
+    ));
+    assert!(matches!(
+        s2.recv().await.payload,
+        Some(server_frame::Payload::Committed(_))
+    ));
+    gate2.notify_waiters();
+    // Committed(3), Committed(4), Cancelled(1), non-fatal Error(2) arrive without overflow.
+    let mut non_fatal_2 = false;
+    for _ in 0..4 {
+        let frame = s2.recv().await;
+        if matches!(
+            frame.payload,
+            Some(server_frame::Payload::Error(ref e))
+                if !e.fatal && e.utterance_generation == Some(2)
+        ) {
+            non_fatal_2 = true;
+        }
+    }
+    assert!(non_fatal_2, "expected non-fatal Error(2) without overflow");
+    s2.close(CloseReason::ClientRequested, "done");
+    s2.expect_closed(CloseReason::ClientRequested).await;
+    wait_zero(h2.driver.accounting()).await;
 }

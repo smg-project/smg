@@ -182,6 +182,12 @@ impl OutboundQueue {
         if self.peer_closed {
             return PushOutcome::PeerClosed;
         }
+        if !self.pending.is_empty() {
+            let outcome = self.try_flush_pending();
+            if !matches!(outcome, PushOutcome::Ok) {
+                return outcome;
+            }
+        }
         if self.pending.is_empty() {
             match self.tx.try_reserve() {
                 Ok(permit) => {
@@ -342,7 +348,7 @@ impl OutboundQueue {
     }
 
     pub(super) fn queue_terminal_status(&mut self, status: Status) {
-        if self.peer_closed {
+        if self.peer_closed || !matches!(self.try_flush_pending(), PushOutcome::Ok) {
             return;
         }
         self.make_room(1);

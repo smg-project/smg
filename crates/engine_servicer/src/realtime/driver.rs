@@ -919,6 +919,27 @@ enum Step {
     Exit,
 }
 
+enum AppendReject {
+    Fatal {
+        code: ErrorCode,
+        reason: Option<CloseReason>,
+        message: String,
+        generation: u64,
+    },
+    Backend(RealtimeBackendError),
+}
+
+impl AppendReject {
+    fn fatal(code: ErrorCode, message: impl Into<String>, generation: u64) -> Self {
+        Self::Fatal {
+            code,
+            reason: None,
+            message: message.into(),
+            generation,
+        }
+    }
+}
+
 enum ControlResult {
     Done(Result<(), RealtimeBackendError>),
     Timeout,
@@ -1147,15 +1168,43 @@ where
     }
 
     async fn handle_append(&mut self, append: AudioAppend) -> Step {
-        let generation = append.utterance_generation;
-        if generation != self.active_gen {
-            return self
-                .fatal(
-                    ErrorCode::StaleGeneration,
-                    format!("expected generation {}, got {generation}", self.active_gen),
+        // Validate and hand off synchronously so unreserved PCM drops before any teardown `.await`.
+        match self.try_accept_append(append) {
+            Ok(()) => Step::Continue,
+            Err(AppendReject::Fatal {
+                code,
+                reason: Some(reason),
+                message,
+                generation,
+            }) => {
+                self.finish_fatal_with_reason(
+                    code,
+                    reason,
+                    message,
                     Some(generation),
+                    String::new(),
                 )
                 .await;
+                Step::Exit
+            }
+            Err(AppendReject::Fatal {
+                code,
+                reason: None,
+                message,
+                generation,
+            }) => self.fatal(code, message, Some(generation)).await,
+            Err(AppendReject::Backend(error)) => self.handle_post_open_backend_error(error).await,
+        }
+    }
+
+    fn try_accept_append(&mut self, append: AudioAppend) -> Result<(), AppendReject> {
+        let generation = append.utterance_generation;
+        if generation != self.active_gen {
+            return Err(AppendReject::fatal(
+                ErrorCode::StaleGeneration,
+                format!("expected generation {}, got {generation}", self.active_gen),
+                generation,
+            ));
         }
         let samples = match validate_pcm_chunk(
             &append.pcm,
@@ -1169,30 +1218,26 @@ where
                 } else {
                     ErrorCode::InvalidAudioData
                 };
-                return self.fatal(code, msg, Some(generation)).await;
+                return Err(AppendReject::fatal(code, msg, generation));
             }
         };
         let current_samples = self.uncommitted.samples;
         if append.sample_offset != current_samples {
-            return self
-                .fatal(
-                    ErrorCode::InvalidAudioData,
-                    format!(
-                        "sample_offset mismatch: expected {current_samples}, got {}",
-                        append.sample_offset
-                    ),
-                    Some(generation),
-                )
-                .await;
+            return Err(AppendReject::fatal(
+                ErrorCode::InvalidAudioData,
+                format!(
+                    "sample_offset mismatch: expected {current_samples}, got {}",
+                    append.sample_offset
+                ),
+                generation,
+            ));
         }
         let Some(new_samples) = current_samples.checked_add(samples) else {
-            return self
-                .fatal(
-                    ErrorCode::UtteranceTooLong,
-                    "utterance sample count overflow",
-                    Some(generation),
-                )
-                .await;
+            return Err(AppendReject::fatal(
+                ErrorCode::UtteranceTooLong,
+                "utterance sample count overflow",
+                generation,
+            ));
         };
         if self.limits.max_utterance_duration_ms > 0
             && exceeds_duration_ms(
@@ -1201,18 +1246,16 @@ where
                 self.limits.max_utterance_duration_ms,
             )
         {
-            return self
-                .fatal(
-                    ErrorCode::UtteranceTooLong,
-                    "utterance exceeds max_utterance_duration_ms",
-                    Some(generation),
-                )
-                .await;
+            return Err(AppendReject::fatal(
+                ErrorCode::UtteranceTooLong,
+                "utterance exceeds max_utterance_duration_ms",
+                generation,
+            ));
         }
 
         // Apply ready AudioConsumed credits and surface backend death before enforcing buffer limits.
-        if matches!(self.finish_if_backend_failed(true).await, Step::Exit) {
-            return Step::Exit;
+        if let Some(error) = self.take_backend_failure(true) {
+            return Err(AppendReject::Backend(error));
         }
 
         let chunk_bytes = append.pcm.len() as u64;
@@ -1227,28 +1270,23 @@ where
                     )
             });
         if session_exceeded {
-            return self
-                .fatal(
-                    ErrorCode::BufferExceeded,
-                    "session audio buffer limit exceeded",
-                    Some(generation),
-                )
-                .await;
+            return Err(AppendReject::fatal(
+                ErrorCode::BufferExceeded,
+                "session audio buffer limit exceeded",
+                generation,
+            ));
         }
 
         let delta_ms = samples_to_ms(new_samples, self.proto_fmt.sample_rate_hz).saturating_sub(
             samples_to_ms(current_samples, self.proto_fmt.sample_rate_hz),
         );
         if !self.uncommitted.buffered.try_reserve(chunk_bytes, delta_ms) {
-            self.finish_fatal_with_reason(
-                ErrorCode::BufferExceeded,
-                CloseReason::SessionLimitExceeded,
-                "worker aggregate realtime audio buffer budget exceeded",
-                Some(generation),
-                String::new(),
-            )
-            .await;
-            return Step::Exit;
+            return Err(AppendReject::Fatal {
+                code: ErrorCode::BufferExceeded,
+                reason: Some(CloseReason::SessionLimitExceeded),
+                message: "worker aggregate realtime audio buffer budget exceeded".to_string(),
+                generation,
+            });
         }
 
         let chunk = RealtimeAudioChunk {
@@ -1262,11 +1300,11 @@ where
                 self.uncommitted.samples = new_samples;
                 self.uncommitted.has_appended = true;
                 self.inner.metrics.realtime_audio_bytes(chunk_bytes);
-                Step::Continue
+                Ok(())
             }
             Err(error) => {
                 self.uncommitted.buffered.release(chunk_bytes, delta_ms);
-                self.handle_post_open_backend_error(error).await
+                Err(AppendReject::Backend(error))
             }
         }
     }
@@ -1374,11 +1412,7 @@ where
 
     async fn dispatch_next_commit(&mut self, idle_deadline: &mut Option<Instant>) -> Step {
         while self.in_flight.is_none() {
-            if matches!(
-                self.finish_if_backend_failed(self.stashed_events.is_empty())
-                    .await,
-                Step::Exit
-            ) {
+            if matches!(self.finish_if_backend_failed(true).await, Step::Exit) {
                 return Step::Exit;
             }
             let Some(next) = self.pending_commits.pop_front() else {
@@ -1537,8 +1571,10 @@ where
         }
         self.drain_fenced_backend_events();
         if matches!(
-            self.finish_if_backend_failed(self.stashed_events.is_empty())
-                .await,
+            self.finish_if_backend_failed(
+                self.stashed_events.is_empty() || self.in_flight.is_none()
+            )
+            .await,
             Step::Exit
         ) {
             return Step::Exit;
@@ -1633,8 +1669,10 @@ where
         self.out.discard_generation(target_gen);
         self.drain_fenced_backend_events();
         if matches!(
-            self.finish_if_backend_failed(self.stashed_events.is_empty())
-                .await,
+            self.finish_if_backend_failed(
+                self.stashed_events.is_empty() || self.in_flight.is_none()
+            )
+            .await,
             Step::Exit
         ) {
             return Step::Exit;
@@ -2094,13 +2132,34 @@ where
         Step::Continue
     }
 
-    async fn finish_if_backend_failed(&mut self, treat_closed_as_fatal: bool) -> Step {
+    fn take_backend_failure(
+        &mut self,
+        treat_closed_as_fatal: bool,
+    ) -> Option<RealtimeBackendError> {
         self.drain_ready_backend_events();
-        if matches!(self.finish_if_fatal_stashed().await, Step::Exit) {
-            return Step::Exit;
+        if let Some(error) = self.take_fatal_stashed() {
+            return Some(error);
         }
         if treat_closed_as_fatal && self.event_rx_closed {
-            self.fatal_event_stream_closed().await;
+            let mut error = RealtimeBackendError::fatal(
+                ErrorCode::EngineFailure,
+                "backend closed realtime event stream",
+            );
+            error.utterance_generation = self.in_flight.as_ref().map(|flight| flight.generation);
+            return Some(error);
+        }
+        None
+    }
+
+    async fn finish_if_backend_failed(&mut self, treat_closed_as_fatal: bool) -> Step {
+        if let Some(error) = self.take_backend_failure(treat_closed_as_fatal) {
+            self.finish_fatal(
+                error.code,
+                error.message,
+                error.utterance_generation,
+                error.engine_request_id,
+            )
+            .await;
             return Step::Exit;
         }
         Step::Continue
