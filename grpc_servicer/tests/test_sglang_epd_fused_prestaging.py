@@ -1178,16 +1178,20 @@ async def test_fused_lifecycle_gc_metrics_error_and_stage_rollback(monkeypatch, 
                     and tok_after in epd_encoder._PINNED_UNCONFIRMED_COPY_REFS
                 )
 
-                # Fallback helper itself latches _smg_unconfirmed_all if comparison/lookup fails.
+                # Fallback recording itself latches _smg_unconfirmed_all if comparison/lookup fails.
                 class _BadEqTuple(tuple):
                     def __ne__(self, _other):
                         raise MemoryError("fallback compare OOM")
 
                 enc_9d_err = SimpleNamespace(
+                    _smg_unconfirmed_rids=_FailAddSet(),
                     _smg_unconfirmed_fallback_rids=_BadEqTuple(("prev",)),
                     _smg_unconfirmed_all=False,
                 )
-                epd_encoder._record_unconfirmed_fallback(enc_9d_err, ("next",))
+                with pytest.raises(MemoryError, match="unconfirmed_rids add OOM"):
+                    epd_encoder._pin_unconfirmed_copy_refs(
+                        object(), encoder=enc_9d_err, batch_rids=("next",)
+                    )
                 assert enc_9d_err._smg_unconfirmed_all is True
 
                 # Pin-list OOM across two batch rollbacks with working set bookkeeping must NOT

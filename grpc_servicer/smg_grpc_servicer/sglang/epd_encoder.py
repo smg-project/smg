@@ -104,50 +104,36 @@ def _encoder_trace_span(rid, modality, trace_headers):
 _UNCONFIRMED_RID_TYPES = (str, tuple)
 
 
-def _record_unconfirmed_fallback(encoder, rids):
-    """Record affected request IDs without allocation when set bookkeeping fails."""
-    if not rids:
-        return
-    try:
-        cur = getattr(encoder, "_smg_unconfirmed_fallback_rids", None)
-        if cur is None and isinstance(rids, _UNCONFIRMED_RID_TYPES):
-            encoder._smg_unconfirmed_fallback_rids = rids
-        elif cur is not rids and cur != rids:
-            encoder._smg_unconfirmed_all = True
-    except Exception:
-        try:
-            encoder._smg_unconfirmed_all = True
-        except Exception:
-            pass
-
-
-def _mark_unconfirmed_rids(encoder, rids):
-    """Record affected request IDs, using zero-alloc fallback if set updates fail."""
-    if encoder is None or not rids:
-        return None
-    try:
-        unconfirmed_rids = getattr(encoder, "_smg_unconfirmed_rids", None)
-        if not isinstance(unconfirmed_rids, set):
-            unconfirmed_rids = set()
-            encoder._smg_unconfirmed_rids = unconfirmed_rids
-        for rid in rids:
-            if isinstance(rid, str) and rid:
-                unconfirmed_rids.add(rid)
-        return None
-    except BaseException as err:
-        _record_unconfirmed_fallback(encoder, rids)
-        return err
-
-
 def _pin_unconfirmed_copy_refs(refs, *, encoder=None, batch_rids=(), reason="device sync failure"):
     """Retain buffers/reservations whose device copy or MR release could not be confirmed."""
-    pin_err = None
+    pin_err = id_err = None
     try:
         with _PINNED_UNCONFIRMED_COPY_REFS_LOCK:
             _PINNED_UNCONFIRMED_COPY_REFS.append(refs)
     except BaseException as err:
         pin_err = err
-    id_err = _mark_unconfirmed_rids(encoder, batch_rids)
+    if encoder is not None and batch_rids:
+        try:
+            unconfirmed_rids = getattr(encoder, "_smg_unconfirmed_rids", None)
+            if not isinstance(unconfirmed_rids, set):
+                unconfirmed_rids = set()
+                encoder._smg_unconfirmed_rids = unconfirmed_rids
+            for rid in batch_rids:
+                if isinstance(rid, str) and rid:
+                    unconfirmed_rids.add(rid)
+        except BaseException as err:
+            id_err = err
+            try:
+                cur = getattr(encoder, "_smg_unconfirmed_fallback_rids", None)
+                if cur is None and isinstance(batch_rids, _UNCONFIRMED_RID_TYPES):
+                    encoder._smg_unconfirmed_fallback_rids = batch_rids
+                elif cur is not batch_rids and cur != batch_rids:
+                    encoder._smg_unconfirmed_all = True
+            except Exception:
+                try:
+                    encoder._smg_unconfirmed_all = True
+                except Exception:
+                    pass
     if pin_err is not None:
         raise pin_err
     if id_err is not None:
@@ -3437,11 +3423,21 @@ def _install_mooncake_staging_pool(encoder):
                 if has_event:
                     return True
                 if had_mr_ptr or getattr(mm_data, "_mr_ptr", None) is not None:
-                    try:
-                        if isinstance(rid, str) and rid:
+                    if isinstance(rid, str) and rid:
+                        try:
                             encoder._smg_unconfirmed_rids.add(rid)
-                    except Exception:
-                        _record_unconfirmed_fallback(encoder, rid)
+                        except Exception:
+                            try:
+                                cur = getattr(encoder, "_smg_unconfirmed_fallback_rids", None)
+                                if cur is None:
+                                    encoder._smg_unconfirmed_fallback_rids = rid
+                                elif cur is not rid and cur != rid:
+                                    encoder._smg_unconfirmed_all = True
+                            except Exception:
+                                try:
+                                    encoder._smg_unconfirmed_all = True
+                                except Exception:
+                                    pass
                     try:
                         _pin_unconfirmed_copy_refs(
                             (mm_data, emb),
@@ -3521,20 +3517,42 @@ def _install_mooncake_staging_pool(encoder):
                     idx -= 1
                 if pinned_slots:
                     slab = getattr(pool, "_buffer", None)
-                    _mark_unconfirmed_rids(encoder, batch.rids)
                     try:
                         _pin_unconfirmed_copy_refs((batch.slots, slab))
                     except Exception:
                         quarantine_chain[n_reqs] = batch.slots
                         if slab is not None:
                             quarantine_chain[-2] = slab
+                        if quarantine_chain[-1] is _UNLINKED:
+                            quarantine_chain[-1] = encoder._smg_quarantine_head
+                            encoder._smg_quarantine_head = quarantine_chain
+                        if slab is not None:
                             try:
                                 pool._quarantine_slab(slab)
                             except Exception:
                                 pass
-                        if quarantine_chain[-1] is _UNLINKED:
-                            quarantine_chain[-1] = encoder._smg_quarantine_head
-                            encoder._smg_quarantine_head = quarantine_chain
+                    try:
+                        unconfirmed_rids = encoder._smg_unconfirmed_rids
+                        rids = batch.rids
+                        r_idx = 0
+                        n_rids = len(rids)
+                        while r_idx < n_rids:
+                            rid = rids[r_idx]
+                            if isinstance(rid, str) and rid:
+                                unconfirmed_rids.add(rid)
+                            r_idx += 1
+                    except Exception:
+                        try:
+                            cur = getattr(encoder, "_smg_unconfirmed_fallback_rids", None)
+                            if cur is None and isinstance(batch.rids, _UNCONFIRMED_RID_TYPES):
+                                encoder._smg_unconfirmed_fallback_rids = batch.rids
+                            elif cur is not batch.rids and cur != batch.rids:
+                                encoder._smg_unconfirmed_all = True
+                        except Exception:
+                            try:
+                                encoder._smg_unconfirmed_all = True
+                            except Exception:
+                                pass
                 raise
 
         def _stage_or_delegate(ctx, args, kwargs):
