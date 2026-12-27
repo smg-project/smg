@@ -1,5 +1,7 @@
 use std::time::Duration;
 
+use tokio::{task::coop, time::Instant};
+
 use super::*;
 
 #[test]
@@ -352,6 +354,62 @@ async fn test_subscribe_with_sender_delivers_remote_peer_id() {
         Some(2),
         "closed subscription sender must be pruned on notify"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_page_subscribers_recover_with_no_cooperative_budget() {
+    let kv = MeshKV::new("receiver".into());
+    let (tx, mut plain) = mpsc::channel(1);
+    let (peer_tx, mut attributed) = mpsc::channel(1);
+    kv.subscriber_registry.register("tree:page:", tx);
+    kv.subscriber_registry
+        .register_with_peer("tree:page:", peer_tx);
+    kv.notify_subscribers_from(None, "tree:page:full", None);
+    kv.notify_repair_page(None, "tree:page:blocked", vec![], Instant::now())
+        .await;
+    plain.try_recv().unwrap();
+    attributed.try_recv().unwrap();
+
+    let peer = Arc::from("sender");
+    let delivery = kv.notify_repair_page(Some(&peer), "tree:page:next", vec![], Instant::now());
+    let spend = async {
+        for _ in 0..1_024 {
+            coop::consume_budget().await;
+        }
+    };
+    tokio::pin!(spend, delivery);
+    assert!(futures::poll!(&mut spend).is_pending());
+    assert!(!coop::has_budget_remaining());
+    assert!(futures::poll!(&mut delivery).is_ready());
+    assert_eq!(plain.try_recv().unwrap().0, "tree:page:next");
+    let (source, key, _) = attributed.try_recv().unwrap();
+    assert_eq!(source.as_deref(), Some("sender"));
+    assert_eq!(key, "tree:page:next");
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_page_timeout_does_not_override_a_concurrent_delivery() {
+    let kv = MeshKV::new("receiver".into());
+    let (tx, mut pages) = mpsc::channel(1);
+    kv.subscriber_registry.register("tree:page:", tx);
+    let send =
+        |key| kv.notify_repair_page(None, key, vec![], Instant::now() + Duration::from_secs(1));
+    send("tree:page:full").await;
+    let first = send("tree:page:first");
+    let late = send("tree:page:late");
+    tokio::pin!(first, late);
+    assert!(futures::poll!(&mut first).is_pending());
+    assert!(futures::poll!(&mut late).is_pending());
+    pages.try_recv().unwrap();
+    first.await;
+    late.await;
+
+    let next = send("tree:page:next");
+    tokio::pin!(next);
+    assert!(futures::poll!(&mut next).is_pending());
+    assert_eq!(pages.try_recv().unwrap().0, "tree:page:first");
+    next.await;
+    assert_eq!(pages.try_recv().unwrap().0, "tree:page:next");
 }
 
 #[test]

@@ -4,16 +4,15 @@
 use std::{
     collections::{HashSet, VecDeque},
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
 };
 
 use bytes::Bytes;
 use dashmap::{mapref::entry::Entry as DashMapEntry, DashMap};
-use futures::FutureExt;
 use parking_lot::RwLock;
-use tokio::sync::mpsc;
+use tokio::sync::mpsc::{self, error::TrySendError};
 
 use crate::{
     crdt_kv::{CrdtOrMap, MergeStrategy, Operation, OperationLog},
@@ -82,9 +81,44 @@ impl SubscriberTx {
     }
 }
 
+const PAGE_STALLED: u64 = 1;
+
 struct Subscriber {
     tx: SubscriberTx,
-    page_stalled: AtomicBool,
+    // The low bit marks a stall. Each delivery advances the generation to invalidate older timeouts.
+    page_state: AtomicU64,
+}
+
+impl Subscriber {
+    fn mark_stalled(&self, snapshot: u64) {
+        if snapshot & PAGE_STALLED == 0
+            && self
+                .page_state
+                .compare_exchange(
+                    snapshot,
+                    snapshot | PAGE_STALLED,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+        {
+            tracing::warn!("repair page subscriber timed out, dropping pages until it drains");
+        }
+    }
+}
+
+async fn reserve_page<T>(
+    tx: &mpsc::Sender<T>,
+    stalled: bool,
+    deadline: tokio::time::Instant,
+) -> Result<mpsc::Permit<'_, T>, TrySendError<()>> {
+    if stalled {
+        return tx.try_reserve();
+    }
+    tokio::time::timeout_at(deadline, tx.reserve())
+        .await
+        .map_err(|_| TrySendError::Full(()))?
+        .map_err(|_| TrySendError::Closed(()))
 }
 
 struct SubscriberRegistry {
@@ -120,7 +154,7 @@ impl SubscriberRegistry {
             .or_default()
             .push(Arc::new(Subscriber {
                 tx,
-                page_stalled: AtomicBool::new(false),
+                page_state: AtomicU64::new(0),
             }));
     }
 
@@ -143,7 +177,7 @@ impl SubscriberRegistry {
                     let closed = match tx {
                         SubscriberTx::Plain(tx) => matches!(
                             tx.try_send((key.to_string(), value.clone())),
-                            Err(mpsc::error::TrySendError::Closed(_))
+                            Err(TrySendError::Closed(_))
                         ),
                         SubscriberTx::WithPeer(tx) => matches!(
                             tx.try_send((
@@ -151,7 +185,7 @@ impl SubscriberRegistry {
                                 key.to_string(),
                                 value.clone(),
                             )),
-                            Err(mpsc::error::TrySendError::Closed(_))
+                            Err(TrySendError::Closed(_))
                         ),
                     };
                     if closed {
@@ -483,36 +517,32 @@ impl MeshKV {
         }
         let mut saw_closed = false;
         for subscriber in senders {
-            let send = async {
-                match &subscriber.tx {
-                    SubscriberTx::Plain(tx) => tx
-                        .reserve()
-                        .await
-                        .map(|permit| permit.send((key.to_owned(), Some(fragments.clone())))),
-                    SubscriberTx::WithPeer(tx) => tx.reserve().await.map(|permit| {
+            let snapshot = subscriber.page_state.load(Ordering::Relaxed);
+            let stalled = snapshot & PAGE_STALLED != 0;
+            let result = match &subscriber.tx {
+                SubscriberTx::Plain(tx) => reserve_page(tx, stalled, deadline)
+                    .await
+                    .map(|permit| permit.send((key.to_owned(), Some(fragments.clone())))),
+                SubscriberTx::WithPeer(tx) => {
+                    reserve_page(tx, stalled, deadline).await.map(|permit| {
                         permit.send((
                             source_peer.cloned(),
                             key.to_owned(),
                             Some(fragments.clone()),
                         ));
-                    }),
+                    })
                 }
-            };
-            // A stalled subscriber must drain before it can delay another frame.
-            let result = if subscriber.page_stalled.load(Ordering::Relaxed) {
-                send.now_or_never()
-            } else {
-                tokio::time::timeout_at(deadline, send).await.ok()
             };
             match result {
-                Some(Ok(())) => subscriber.page_stalled.store(false, Ordering::Relaxed),
-                Some(Err(_)) => saw_closed = true,
-                None if !subscriber.page_stalled.swap(true, Ordering::Relaxed) => {
-                    tracing::warn!(
-                        "repair page subscriber timed out, dropping pages until it drains"
-                    );
+                Ok(()) => {
+                    subscriber
+                        .page_state
+                        .update(Ordering::Relaxed, Ordering::Relaxed, |state| {
+                            state.wrapping_add(2) & !PAGE_STALLED
+                        });
                 }
-                None => {}
+                Err(TrySendError::Closed(())) => saw_closed = true,
+                Err(TrySendError::Full(())) => subscriber.mark_stalled(snapshot),
             }
         }
         if saw_closed {
