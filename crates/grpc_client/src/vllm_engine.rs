@@ -128,8 +128,11 @@ impl VllmEngineClient {
         original_text: Option<String>,
         token_ids: Vec<u32>,
     ) -> Result<proto::GenerateRequest, String> {
-        let sampling_params =
+        let mut sampling_params =
             Self::build_sampling_params_from_plain(body.sampling_params.as_ref())?;
+        if body.return_logprob.unwrap_or(false) {
+            sampling_params.logprobs = Some(body.top_logprobs_num.unwrap_or(0));
+        }
 
         Ok(Self::tokenized_request(
             request_id,
@@ -563,6 +566,25 @@ mod tests {
             request_ids: vec!["req-456".to_string(), "req-789".to_string()],
         };
         assert_eq!(abort_req.request_ids, vec!["req-456", "req-789"]);
+    }
+
+    #[test]
+    fn plain_generate_requests_output_logprobs_only_when_enabled() {
+        let mut body: GenerateRequest =
+            serde_json::from_str(r#"{"text":"hi","sampling_params":{"max_new_tokens":4}}"#)
+                .unwrap();
+        for (enabled, top, expected) in [
+            (true, None, Some(0)),
+            (true, Some(5), Some(5)),
+            (false, Some(5), None),
+        ] {
+            body.return_logprob = Some(enabled);
+            body.top_logprobs_num = top;
+            let request =
+                VllmEngineClient::build_plain_generate_request("r".into(), &body, None, vec![1])
+                    .unwrap();
+            assert_eq!(request.sampling_params.unwrap().logprobs, expected);
+        }
     }
 
     #[test]
