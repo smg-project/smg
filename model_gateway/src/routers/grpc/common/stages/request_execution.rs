@@ -5035,7 +5035,10 @@ pub(crate) mod tests {
         };
         use smg_worker::worker::EngineDial;
 
-        use crate::routers::grpc::test_engine::serve_on_loopback;
+        use crate::{
+            observability::logging::test_support::TestSubscriber,
+            routers::grpc::test_engine::serve_on_loopback,
+        };
 
         const TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
 
@@ -5095,7 +5098,7 @@ pub(crate) mod tests {
             }
         }
 
-        let _subscriber = tracing::subscriber::set_default(tracing_subscriber::registry());
+        let _subscriber = TestSubscriber::install(tracing_subscriber::registry());
         let span = tracing::info_span!("grpc_execute");
         let expected_span = span.id().expect("registry assigns span id");
 

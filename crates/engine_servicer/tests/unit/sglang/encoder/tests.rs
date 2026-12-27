@@ -1920,6 +1920,59 @@ async fn encoder_service_forwards_trace_headers_across_paths_and_drops_oversized
         0
     );
 
+    // Ample queue headroom with a tight command budget keeps trace_headers through admit(),
+    // then exercises send_and_await_execute's full-drop fallback when even traceparent cannot fit.
+    let mut untraced_cmd = plain_cmd.clone();
+    untraced_cmd.as_object_mut().unwrap().remove("sequence");
+    let untraced_cmd_len = serde_json::to_vec(&untraced_cmd).unwrap().len();
+    let mut tight_cmd_cfg = test_config();
+    tight_cmd_cfg.max_control_bytes = untraced_cmd_len + 32 + 24;
+    tight_cmd_cfg.max_queued_control_bytes = 8192;
+    let mut tight_cmd_h = EncoderHarness::start_with_config(
+        tight_cmd_cfg.clone(),
+        true,
+        CANCEL_RECEIPT_GRACE,
+        Some(counting_compact_processor(Arc::new(AtomicUsize::new(0)))),
+    )
+    .await;
+    tight_cmd_h.mark_ready().await;
+
+    let cmd_drop_headers = BTreeMap::from([
+        ("traceparent".to_string(), TRACEPARENT.to_string()),
+        ("tracestate".to_string(), "vendor=a".to_string()),
+    ]);
+    assert!(
+        trace_headers_retained_bytes(&cmd_drop_headers) <= tight_cmd_cfg.max_control_bytes,
+        "trace_headers must fit admission budget so send_and_await_execute performs the full drop"
+    );
+    let cmd_drop_req = encode_request("cmd-budget");
+    let cmd_drop_task = tokio::spawn({
+        let rt = tight_cmd_h.runtime.clone();
+        async move {
+            rt.encode_with_trace(cmd_drop_req, Duration::from_secs(5), Some(cmd_drop_headers))
+                .await
+        }
+    });
+    let cmd_drop_cmd = recv_cmd(tight_cmd_h.pull.as_mut().unwrap()).await;
+    assert_eq!(cmd_drop_cmd["rid"], "cmd-budget");
+    assert!(
+        cmd_drop_cmd.get("trace_headers").is_none(),
+        "send_and_await_execute must drop trace_headers completely when even traceparent overflows max_control_bytes"
+    );
+    tight_cmd_h
+        .send_reply(json!({"sequence": cmd_drop_cmd["sequence"], "result": {"released": true}}))
+        .await;
+    cmd_drop_task.await.unwrap().unwrap();
+    assert_eq!(
+        tight_cmd_h
+            .runtime
+            .owners
+            .lock()
+            .unwrap()
+            .queued_control_bytes,
+        0
+    );
+
     // 3. All-hit, partial-hit, and race-eviction fallback preserve trace_headers.
     let mut cfg = test_config();
     cfg.max_control_bytes = 4096;

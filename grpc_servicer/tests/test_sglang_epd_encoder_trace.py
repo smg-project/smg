@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import gc
 import sys
+import weakref
 from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
 from smg_grpc_servicer import trace_context
-from smg_grpc_servicer.sglang import epd_encoder
+from smg_grpc_servicer.sglang import epd_encoder, epd_launcher
 
 TRACE_ID_HEX = "4bf92f3577b34da6a3ce929d0e0e4736"
 PARENT_SPAN_HEX = "00f067aa0ba902b7"
@@ -90,8 +92,7 @@ def _install_stub_otel(monkeypatch, *, provider_kind="active", extract_raises=Fa
         pass
 
     class _ProxyTracerProvider:
-        def __init__(self, real=None):
-            self._real_tracer_provider = real
+        pass
 
     class _ActiveProvider:
         pass
@@ -117,7 +118,7 @@ def _install_stub_otel(monkeypatch, *, provider_kind="active", extract_raises=Fa
     if provider_kind == "noop":
         active_provider = _NoOpTracerProvider()
     elif provider_kind == "unset_proxy":
-        active_provider = _ProxyTracerProvider(real=None)
+        active_provider = _ProxyTracerProvider()
     else:
         active_provider = _ActiveProvider()
 
@@ -172,9 +173,12 @@ async def test_native_encoder_execute_joins_w3c_trace_span(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_native_encoder_execute_closes_span_and_preserves_error_on_failure(monkeypatch):
-    """Pipeline exceptions close the trace span and still produce the error receipt."""
+    """Pipeline exceptions close the trace span, preserve the error, and free buffers at once."""
     events = _install_stub_otel(monkeypatch)
     monkeypatch.setattr(trace_context, "skip_request_trace", lambda _h: False)
+
+    class _TrackedBuffer(bytearray):
+        pass
 
     async def failing_pipeline(encoder, submitter, native, **kwargs):
         raise RuntimeError("encoder boom")
@@ -182,7 +186,19 @@ async def test_native_encoder_execute_closes_span_and_preserves_error_on_failure
     _install_fake_sglang(monkeypatch, failing_pipeline)
     owner = _make_owner()
 
-    receipt = await owner.execute(_execute_command("traced-err", TRACE_HEADERS), b"artifact")
+    buf = _TrackedBuffer(b"pixel-payload")
+    buf_ref = weakref.ref(buf)
+    was_gc_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        receipt = await owner.execute(_execute_command("traced-err", TRACE_HEADERS), buf)
+        del buf
+        assert buf_ref() is None, (
+            "failed traced encode must release pixel buffer without gc.collect"
+        )
+    finally:
+        if was_gc_enabled:
+            gc.enable()
     assert receipt["released"] is True
     assert "encoder boom" in receipt["error"]
     assert ("error", "sglang.encoder.execute", "RuntimeError") in events
@@ -253,3 +269,59 @@ async def test_native_encoder_execute_records_real_otel_child_span(monkeypatch):
     assert span.parent.span_id == int(PARENT_SPAN_HEX, 16)
     assert span.attributes["sglang.req_id"] == "real-otel"
     assert span.attributes["sglang.modality"] == "image"
+
+
+@pytest.mark.parametrize(
+    ("already_enabled", "enable_trace", "init_raises", "expected_return", "expected_init_calls"),
+    [
+        (False, True, False, True, 1),
+        (True, True, False, True, 0),
+        (False, False, False, False, 0),
+        (False, True, True, False, 1),
+    ],
+)
+def test_init_encoder_tracing_follows_sglang_enable_trace(
+    monkeypatch,
+    already_enabled,
+    enable_trace,
+    init_raises,
+    expected_return,
+    expected_init_calls,
+):
+    """Managed encoder launcher initializes SGLang OTel tracing iff --enable-trace is enabled."""
+    init_calls = []
+    thread_labels = []
+
+    def fake_init(endpoint, service_name, *, trace_modules=None):
+        init_calls.append((endpoint, service_name, trace_modules))
+        if init_raises:
+            raise RuntimeError("collector unavailable")
+
+    trace_mod = SimpleNamespace(
+        get_global_tracing_enabled=lambda: already_enabled,
+        process_tracing_init=fake_init,
+        trace_set_thread_info=thread_labels.append,
+    )
+    observability = SimpleNamespace(
+        enable_trace=enable_trace,
+        otlp_traces_endpoint="localhost:4317",
+        otlp_service_name="sglang-encoder",
+        trace_modules=["encoder"],
+    )
+    runtime_ctx_mod = SimpleNamespace(get_observability=lambda: observability)
+    for name, mod in [
+        ("sglang", SimpleNamespace()),
+        ("sglang.srt", SimpleNamespace()),
+        ("sglang.srt.observability", SimpleNamespace(trace=trace_mod)),
+        ("sglang.srt.observability.trace", trace_mod),
+        ("sglang.srt.runtime_context", runtime_ctx_mod),
+    ]:
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    assert epd_launcher._init_encoder_tracing() is expected_return
+    assert len(init_calls) == expected_init_calls
+    if expected_return and expected_init_calls:
+        assert init_calls == [("localhost:4317", "sglang-encoder", ["encoder"])]
+        assert thread_labels == ["Encoder"]
+    else:
+        assert thread_labels == []

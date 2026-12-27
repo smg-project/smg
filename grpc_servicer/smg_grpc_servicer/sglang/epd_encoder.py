@@ -62,11 +62,12 @@ def _encoder_trace_span(rid, modality, trace_headers):
             from opentelemetry import propagate, trace
 
             provider = trace.get_tracer_provider()
-            is_noop = isinstance(provider, getattr(trace, "NoOpTracerProvider", ())) or (
-                isinstance(provider, getattr(trace, "ProxyTracerProvider", ()))
-                and getattr(provider, "_real_tracer_provider", None) is None
+            noop_types = tuple(
+                cls
+                for name in ("NoOpTracerProvider", "ProxyTracerProvider")
+                if isinstance(cls := getattr(trace, name, None), type)
             )
-            if not is_noop:
+            if not (noop_types and isinstance(provider, noop_types)):
                 parent = propagate.extract(trace_headers)
                 tracer = trace.get_tracer(__name__)
                 candidate = tracer.start_as_current_span(
@@ -94,6 +95,8 @@ def _encoder_trace_span(rid, modality, trace_headers):
             span_cm.__exit__(*exc_info)
         except Exception:
             logger.debug("encoder trace: ignoring span close error for %s", rid, exc_info=True)
+        finally:
+            del exc_info, span_cm
 
 
 def _pin_unconfirmed_copy_refs(refs, *, encoder=None, batch_rids=()):

@@ -957,6 +957,7 @@ impl EncoderRuntime {
                 }
             }
         }
+        let deadline = Instant::now() + remaining;
         let mut ledger = self
             .owners
             .lock()
@@ -987,7 +988,7 @@ impl EncoderRuntime {
                 .map_or(0, trace_headers_retained_bytes),
         );
         let owner = Arc::new(EncodeOwner {
-            deadline: Instant::now() + remaining,
+            deadline,
             cancel: watch::channel(false).0,
             result: watch::channel(None).0,
             running: AtomicBool::new(false),
