@@ -1388,6 +1388,10 @@ impl ZmqEngineClient {
                 "Generate is unavailable on TokenSpeed encode workers",
             ));
         }
+        // The hint is advice: unlike a cache session, one the engine does not read is left out.
+        if !declared.takes_peer_holder {
+            req.peer_prefix_hint = None;
+        }
         if let Some(sp) = req.sampling_params.as_mut() {
             let support = self.structured_outputs_support();
             tokenspeed_send_answer_tag_as_schema(sp, support);
