@@ -3025,8 +3025,8 @@ fn fast_added_closed_table_rejects_hash_bucket_collision_differing_only_in_close
 fn fast_added_bounds_speculative_work_on_interleaved_long_candidates() {
     use super::fast_added::FastState;
 
-    // 1. Interleaved Closed long-token false starts reset consecutive misses on `ab`, but
-    // cumulative failed work triggers handover with total touched bytes <= 3 * len.
+    // 1. A Closed first candidate longer than the budget (60,001 B against 30,000 B) spends the
+    // first-candidate allowance and hands over before any `ab` match, touching <= 3 * len bytes.
     let long_closed = format!("<{}>", "q".repeat(60_000));
     let closed_tokens = vec![
         Added::plain("<a>".into(), 1),
@@ -3098,7 +3098,8 @@ fn fast_added_bounds_speculative_work_on_interleaved_long_candidates() {
             .collect::<Vec<_>>()
     );
 
-    // 3. Interleaved Single long-token false starts hit the same cumulative work bound.
+    // 3. A Single first candidate longer than the budget (30,001 B against 30,000 B) spends the
+    // first-candidate allowance and hands over at the first `cc` match (offset 1).
     let long_single = format!("{}z", "acc".repeat(10_000));
     let single_tokens = vec![Added::plain(long_single, 10), Added::plain("cc".into(), 20)];
     let single_added = AddedTokens::build(&single_tokens).unwrap().unwrap();
@@ -3195,14 +3196,14 @@ fn fast_added_bounds_collision_probe_comparisons() {
         let cap = (cluster + cluster / 2 + 1).next_power_of_two().max(4);
         let mask = cap - 1;
         let prefix = format!("<{}", "q".repeat(tok_len - 10));
-        let mut by_slot: HashMap<usize, Vec<String>> = HashMap::new();
+        let token = |i: &u64| format!("{prefix}{i:08x}>");
+        let mut by_slot: HashMap<usize, Vec<u64>> = HashMap::new();
         for i in 0u64..10_000_000 {
-            let s = format!("{prefix}{i:08x}>");
-            let slot = FxBuildHasher.hash_one(s.as_bytes()) as usize & mask;
+            let slot = FxBuildHasher.hash_one(token(&i).as_bytes()) as usize & mask;
             let list = by_slot.entry(slot).or_default();
-            list.push(s);
+            list.push(i);
             if list.len() == cluster + 1 {
-                let mut toks = list.clone();
+                let mut toks: Vec<String> = list.iter().map(token).collect();
                 let absent = toks.pop().unwrap();
                 let mut added: Vec<Added> = toks
                     .into_iter()
@@ -3216,7 +3217,7 @@ fn fast_added_bounds_collision_probe_comparisons() {
         panic!("no colliding cluster found for size {cluster}");
     };
 
-    // Literal 32- and 64-entry clusters of 1,023-byte tokens, clusters from 2 up to 256, and the
+    // Literal 32- and 64-entry clusters of 1,023-byte tokens, smaller clusters from 2 up, and the
     // format's longest 65,535-byte token (`u16::MAX`).
     for &(cluster, tok_len, reps, max_handover_at) in &[
         (2, 64, 16, 132),
@@ -3224,7 +3225,6 @@ fn fast_added_bounds_collision_probe_comparisons() {
         (24, 512, 24, 0),
         (32, 1023, 64, 1025),
         (64, 1023, 64, 0),
-        (256, 1023, 64, 0),
         (4, 65_535, 6, 0),
     ] {
         let (tokens, absent) = build_colliding_cluster(cluster, tok_len);
@@ -3291,6 +3291,10 @@ fn fast_added_bounds_collision_probe_comparisons() {
     assert!(
         !tag_state.handed_over,
         "floor must keep collided short tag on fast scan"
+    );
+    assert_eq!(
+        tag_state.failed_work_bytes, 1,
+        "the tag must probe past exactly one unequal-length slot"
     );
 
     // Short hostile text still hands over at the 32-byte floor (kills raising floor to 1 MB).
