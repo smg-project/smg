@@ -1121,7 +1121,8 @@ struct PreparedMessages<'a> {
     /// The request's `continue_final_message`; only an assistant turn reads it.
     suppress_eos: bool,
     continued_final_message: bool,
-    /// The generation header follows the last turn.
+    /// Whether `render_prepared` writes the generation header after the last turn;
+    /// false where the last turn's transition writes it, as after a final user turn.
     closing_header: bool,
     effective_drop_thinking: bool,
     needs_marked: bool,
@@ -1303,9 +1304,9 @@ fn render_prepared<S: PromptSink>(
     Ok(())
 }
 
-/// Charges user-turn overhead per message plus thinking-prefix bounds to cover
-/// plain chat and thinking history without role scans, and the header of an opening
-/// assistant message and the closing one; tool schemas and blocks grow on demand.
+/// Charges user-turn overhead per message plus thinking-prefix bounds to cover plain chat and
+/// thinking history, and the headers that overhead leaves out: an assistant message's at the
+/// start or after another one, and the closing one. Tool schemas and blocks grow on demand.
 fn base_span_capacity(
     messages: &[Value],
     thinking_mode: ThinkingMode,
@@ -1321,15 +1322,18 @@ fn base_span_capacity(
     const SYSTEM_BYTES: usize = SYSTEM.len() - WRAP;
     let effort_prefix =
         usize::from(!messages.is_empty() && thinking_mode == ThinkingMode::Thinking);
-    let content_bytes = messages.iter().fold(0usize, |acc, m| {
-        acc.saturating_add(text(m, "content").len())
-            .saturating_add(TURN_BYTES)
-    });
+    let mut headers = usize::from(closing_header);
+    let mut writes_own_header = true;
+    let mut content_bytes = 0usize;
+    for m in messages {
+        let assistant = text(m, "role") == "assistant";
+        headers += usize::from(assistant && writes_own_header);
+        writes_own_header = assistant;
+        content_bytes = content_bytes
+            .saturating_add(text(m, "content").len())
+            .saturating_add(TURN_BYTES);
+    }
     let add_bos = usize::from(params.add_default_bos_token);
-    let opens_on_assistant = messages
-        .first()
-        .is_some_and(|m| text(m, "role") == "assistant");
-    let headers = usize::from(opens_on_assistant) + usize::from(closing_header);
     let bytes = prefix_reserve
         .saturating_add(add_bos * BOS_TOKEN.len())
         .saturating_add(headers * HEADER_BYTES)
