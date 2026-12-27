@@ -28,9 +28,10 @@ use tokio::{
     time::Instant,
 };
 use tonic::{Request, Response, Status};
+use tonic_health::pb::health_server::HealthServer;
 use zeromq::{PullSocket, PushSocket, Socket, SocketRecv, SocketSend, ZmqMessage};
 
-use crate::{BoxStream, ServerThread, ServicerError};
+use crate::{health::HealthReporter, BoxStream, ServerThread, ServicerError};
 
 const CANCEL_RECEIPT_GRACE: Duration = Duration::from_secs(30);
 
@@ -2032,6 +2033,11 @@ impl EncoderServer {
                 ready
                     .send((runtime.clone(), tokio::runtime::Handle::current()))
                     .map_err(|error| error.to_string())?;
+                let health_runtime = runtime.clone();
+                let health = HealthReporter::new(
+                    &["", super::SERVICE_NAME, super::ENCODER_SERVICE_NAME],
+                    Arc::new(move || health_runtime.ready()),
+                );
                 let draining = shutdown.clone().map(move |_| runtime.drain()).shared();
                 let grpc = tonic::transport::Server::builder()
                     .add_service(
@@ -2041,6 +2047,7 @@ impl EncoderServer {
                     .add_service(sg::sglang_scheduler_server::SglangSchedulerServer::new(
                         service,
                     ))
+                    .add_service(HealthServer::new(health))
                     .serve_with_incoming_shutdown(
                         tokio_stream::wrappers::TcpListenerStream::new(listener),
                         draining,

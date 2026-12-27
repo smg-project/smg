@@ -2625,3 +2625,153 @@ async fn partial_pre_decode_hit_is_gated_by_partial_cache_hit_capability() {
         .await;
     mixed.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn encoder_server_exposes_standard_grpc_health_service() {
+    use tonic::server::NamedService;
+    use tonic_health::pb::{
+        health_check_response::ServingStatus, health_client::HealthClient, HealthCheckRequest,
+    };
+
+    assert_eq!(
+        super::super::SERVICE_NAME,
+        sg::sglang_scheduler_server::SglangSchedulerServer::<EncoderService>::NAME
+    );
+    assert_eq!(
+        super::super::ENCODER_SERVICE_NAME,
+        ep::sglang_encoder_server::SglangEncoderServer::<EncoderService>::NAME
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let commands = format!("ipc://{}/commands.sock", dir.path().display());
+    let events = format!("ipc://{}/events.sock", dir.path().display());
+    let config = EncoderConfig {
+        control_listen: "127.0.0.1:0".into(),
+        native_commands: commands,
+        native_events: events.clone(),
+        ..test_config()
+    };
+    let processor = counting_compact_processor(Arc::new(AtomicUsize::new(0)));
+    let server = EncoderServer::start(config, processor).unwrap();
+    let address = server.thread.address().to_string();
+    let mut client = HealthClient::new(crate::testing::grpc_channel(address.clone()).await);
+    let services = [
+        "",
+        super::super::SERVICE_NAME,
+        super::super::ENCODER_SERVICE_NAME,
+    ];
+
+    for service in services {
+        let status = client
+            .check(HealthCheckRequest {
+                service: service.into(),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .status;
+        assert_eq!(
+            status,
+            ServingStatus::NotServing as i32,
+            "before ready handshake, {service:?} must be NOT_SERVING"
+        );
+    }
+
+    let err = client
+        .check(HealthCheckRequest {
+            service: "unknown.Service".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::NotFound);
+
+    let probe_channel = smg_grpc_client::connect_channel(&format!("grpc://{address}"))
+        .await
+        .unwrap();
+    let instance_id = probe_channel
+        .probe_instance_id()
+        .await
+        .unwrap()
+        .expect("health check must carry smg-instance-id");
+    assert_eq!(instance_id.len(), 32);
+
+    let mut push = PushSocket::new();
+    push.connect(&events).await.unwrap();
+    push.send(ZmqMessage::from(Bytes::from(
+        serde_json::to_vec(&json!({"ready": true})).unwrap(),
+    )))
+    .await
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !server.runtime.ready() {
+        assert!(
+            Instant::now() < deadline,
+            "encoder runtime did not become ready"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    for service in services {
+        let status = client
+            .check(HealthCheckRequest {
+                service: service.into(),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .status;
+        assert_eq!(
+            status,
+            ServingStatus::Serving as i32,
+            "once ready, {service:?} must be SERVING"
+        );
+    }
+    assert_eq!(
+        probe_channel.probe_instance_id().await.unwrap().as_deref(),
+        Some(instance_id.as_str()),
+        "smg-instance-id must stay stable across readiness transitions"
+    );
+    drop(probe_channel);
+
+    let mut watch = client
+        .watch(HealthCheckRequest {
+            service: String::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let initial = tokio::time::timeout(Duration::from_secs(2), watch.message())
+        .await
+        .expect("timed out waiting for initial watch update")
+        .unwrap()
+        .expect("initial watch message");
+    assert_eq!(initial.status, ServingStatus::Serving as i32);
+
+    server.drain();
+    let drained = tokio::time::timeout(Duration::from_secs(2), watch.message())
+        .await
+        .expect("timed out waiting for NOT_SERVING watch update")
+        .unwrap()
+        .expect("drained watch message");
+    assert_eq!(drained.status, ServingStatus::NotServing as i32);
+    drop(watch);
+
+    for service in services {
+        let status = client
+            .check(HealthCheckRequest {
+                service: service.into(),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .status;
+        assert_eq!(
+            status,
+            ServingStatus::NotServing as i32,
+            "while draining, {service:?} must return NOT_SERVING"
+        );
+    }
+
+    server.stop(Duration::from_secs(2)).unwrap();
+}
