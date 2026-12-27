@@ -1075,7 +1075,7 @@ impl PoolRecords {
         self.demand_facts.as_deref().unwrap_or_default()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "controller"))]
     pub(crate) fn kind_count(&self) -> usize {
         self.kinds.as_ref().map_or(0, Kinds::count)
     }
