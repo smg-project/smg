@@ -41,17 +41,20 @@ impl Format {
         Some((open, close))
     }
 
-    /// Whether `text` holds a marker that ends a thought: its close, or the opening of a call.
-    pub fn holds_a_thought_end(&self, text: &str) -> bool {
-        self.terminal_texts().enumerate().any(|(on, marker)| {
-            text.contains(marker)
-                && (0..self.states()).any(|from| {
-                    self.emits(from) == Emits::Reasoning
-                        && self
-                            .next_after_text(from, on, false)
-                            .is_some_and(|to| self.emits(to) != Emits::Reasoning)
-                })
-        })
+    /// The markers that end a thought: its close, and the opening of a call.
+    pub fn thought_ends(&self) -> impl Iterator<Item = &str> {
+        self.terminal_texts()
+            .enumerate()
+            .filter_map(|(on, marker)| {
+                (0..self.states())
+                    .any(|from| {
+                        self.emits(from) == Emits::Reasoning
+                            && self
+                                .next_after_text(from, on, false)
+                                .is_some_and(|to| self.emits(to) != Emits::Reasoning)
+                    })
+                    .then_some(marker)
+            })
     }
 
     pub(super) fn thought_from_the_turn_start(&self) -> Option<(&str, &str)> {

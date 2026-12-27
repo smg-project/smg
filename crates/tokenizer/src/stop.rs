@@ -192,6 +192,10 @@ pub trait StopContext: Send + Sync {
     fn advance(&mut self, text: &str) -> Result<Option<bool>>;
     /// Restore the prompt's state.
     fn reset(&mut self);
+    /// Markers besides the close that may end the inside region; `advance` reads through each.
+    fn ends(&self) -> &[Arc<str>] {
+        &[]
+    }
 }
 
 struct Rest {
@@ -209,8 +213,16 @@ struct Rest {
     bytes_before_min: usize,
 }
 
-fn begins_a_stop(starts: &[u64; 4], byte: u8) -> bool {
-    (starts[usize::from(byte >> 6)] >> (byte & 63)) & 1 == 1
+/// The marker that ends first in `text`, as its start and end, and the longest beginning of one
+/// that `text` ends with.
+fn first_marker(text: &str, marker: &str, others: &[Arc<str>]) -> (Option<(usize, usize)>, usize) {
+    let others = others.iter().map(|other| &**other);
+    let markers = std::iter::once(marker).chain(others.filter(|other| !other.is_empty()));
+    markers.fold((None, 0), |(first, partial), marker| {
+        let found = text.find(marker).map(|at| (at, at + marker.len()));
+        let first = first.into_iter().chain(found).min_by_key(|&(_, end)| end);
+        (first, partial.max(partial_marker(text, marker)))
+    })
 }
 
 fn partial_marker(text: &str, marker: &str) -> usize {
@@ -543,7 +555,7 @@ impl StopSequenceDecoder {
                 Some(matcher) => (matcher.patterns.as_slice(), &matcher.starts),
                 None => (&[][..], &[0; 4]),
             };
-            let starts = |byte: &u8| begins_a_stop(bitmap, *byte);
+            let starts = |byte: &u8| (bitmap[usize::from(byte >> 6)] >> (byte & 63)) & 1 == 1;
             let may_stop = text.iter().position(starts).is_some_and(|first| {
                 (first..text.len()).any(|at| {
                     starts(&text[at])
@@ -606,27 +618,18 @@ impl StopSequenceDecoder {
         let mut text = rest.pending.as_str();
         loop {
             let marker: &str = if rest.inside { &rest.close } else { &rest.open };
-            let mut found = text.find(marker);
-            let mut end = match found {
-                Some(at) => at + marker.len(),
+            // A thought also ends at each marker its parser names, as at its close.
+            let others = match &rest.context {
+                Some(context) if rest.inside => context.ends(),
+                _ => &[],
+            };
+            let (found, partial) = first_marker(text, marker, others);
+            let end = match found {
+                Some((_, end)) => end,
                 None if finish => text.len(),
-                None => text.len() - partial_marker(text, marker),
+                None => text.len() - partial,
             };
-            // The parser may end a thought anywhere in a piece, so in a thought a piece ends before
-            // the next byte that can begin a stop, and that byte is matched if the thought ended.
-            // Never before a byte already sent, nor before the first: the loop must advance.
-            let cut = match (&rest.context, &self.rules.matcher) {
-                (Some(_), Some(matcher)) if rest.inside => text.as_bytes()[..found.unwrap_or(end)]
-                    .iter()
-                    .enumerate()
-                    .skip(sent.max(1))
-                    .find_map(|(at, &byte)| begins_a_stop(&matcher.starts, byte).then_some(at)),
-                _ => None,
-            };
-            if let Some(cut) = cut {
-                (found, end) = (None, cut);
-            }
-            let more = found.is_some() || cut.is_some();
+            let found = found.map(|(at, _)| at);
             let piece = &text[..end];
             let inside_after = match &mut rest.context {
                 Some(context) if !piece.is_empty() => {
@@ -636,13 +639,9 @@ impl StopSequenceDecoder {
                 _ => rest.inside,
             };
             if rest.inside {
-                // While the thought lasts, even an incomplete close belongs to it.
-                // Give its bytes to the reader on their own token for correct counts.
-                let through = if more || !inside_after {
-                    end
-                } else {
-                    text.len()
-                };
+                // Even an incomplete close belongs to the thought. Give its
+                // bytes to the reader on their own token for correct counts.
+                let through = if found.is_some() { end } else { text.len() };
                 out.push_str(&text[sent..through]);
                 sent = 0;
             } else {
@@ -673,7 +672,7 @@ impl StopSequenceDecoder {
             }
             rest.inside = inside_after;
             text = &text[end..];
-            if !more || text.is_empty() {
+            if found.is_none() || text.is_empty() {
                 break;
             }
         }
@@ -912,7 +911,8 @@ mod tests {
             ("<", 5008),
             ("Hi<", 5009),
             ("Hi!", 5010),
-            ("<|", 5011),
+            ("Hi<|open|>Hello", 5011),
+            ("Hi<|close|>", 5012),
         ]);
         StopSequenceDecoder::new(Arc::new(tokenizer), config, false)
     }
