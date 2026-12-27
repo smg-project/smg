@@ -9,11 +9,17 @@ use std::{
     time::Duration,
 };
 
-use axum::{body::Body, extract::Request, http::StatusCode, response::Response};
+use axum::{
+    body::Body,
+    extract::Request,
+    http::{header::EXPECT, StatusCode, Version},
+    response::Response,
+};
 use bytes::Bytes;
 use http_body::Frame;
+use http_body_util::BodyExt;
 use pin_project_lite::pin_project;
-use tokio::time::Sleep;
+use tokio::time::{timeout, Sleep};
 use tower::{Layer, Service};
 use tracing::warn;
 
@@ -40,6 +46,23 @@ pub(crate) fn request_body_stalled_response(timeout_secs: u64) -> Response {
         REQUEST_BODY_STALLED,
         format!("No request body bytes arrived from the client for {timeout_secs} seconds"),
     )
+}
+
+/// How long a refusal waits for the rest of the request it refuses.
+const REFUSED_BODY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Reads the rest of a request that admission refuses, and throws it away.
+///
+/// hyper closes an HTTP/1 connection whose request it could not read to the end. A client that is
+/// still sending then gets a reset, often before it reads the refusal.
+pub(crate) async fn discard_refused_body(request: Request<Body>) {
+    // An HTTP/2 stream ends alone. Under `Expect`, a body read makes hyper send `100 Continue`.
+    if request.version() > Version::HTTP_11 || request.headers().contains_key(EXPECT) {
+        return;
+    }
+    let mut body = request.into_body();
+    let rest = async { while let Some(Ok(_)) = body.frame().await {} };
+    let _ = timeout(REFUSED_BODY_TIMEOUT, rest).await;
 }
 
 const READING: u8 = 0;

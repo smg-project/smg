@@ -22,7 +22,10 @@ use super::{
     SchedulerError, SchedulerPermit, HEADER_X_SMG_PREEMPTED, PRIORITY_HEADER,
 };
 use crate::{
-    middleware::{edge_body::BodyDuties, tenant_resolution::restamp_accepted_at, RouteRequestMeta},
+    middleware::{
+        body_timeout::discard_refused_body, edge_body::BodyDuties,
+        tenant_resolution::restamp_accepted_at, RouteRequestMeta,
+    },
     observability::metrics::{metrics_labels, Metrics},
     tenant::TenantKey,
 };
@@ -99,6 +102,7 @@ pub async fn priority_admission_middleware(
         if bucket.try_take(1.0).is_err() {
             // Counted as a rate-limit refusal only, not as a scheduler rejection.
             Metrics::record_http_rate_limit(metrics_labels::RATE_LIMIT_REJECTED);
+            discard_refused_body(req).await;
             return SchedulerError::QueueFull.into_response();
         }
     }
@@ -142,6 +146,7 @@ pub async fn priority_admission_middleware(
                 scheduler.admit_outcome = outcome,
                 "scheduler admission decision"
             );
+            discard_refused_body(req).await;
             SchedulerError::from(reason).into_response()
         }
     }

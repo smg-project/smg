@@ -1,6 +1,6 @@
 use std::convert::Infallible;
 
-use axum::{body::to_bytes, Router};
+use axum::{body::to_bytes, http::HeaderValue, Router};
 use futures::{stream, StreamExt};
 use tokio::time::Instant;
 use tower::ServiceExt;
@@ -291,4 +291,25 @@ async fn another_failed_read_keeps_the_handlers_answer() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_body_is_read_to_its_end_for_a_limited_time() {
+    async fn waited(request: Request<Body>) -> Duration {
+        let started = Instant::now();
+        discard_refused_body(request).await;
+        started.elapsed()
+    }
+    let upload = |frames| echo_request(trickle(frames, Duration::from_secs(1)));
+    assert_eq!(waited(upload(10)).await, Duration::from_secs(10));
+    assert_eq!(waited(upload(100)).await, REFUSED_BODY_TIMEOUT);
+
+    let mut expecting = upload(10);
+    expecting
+        .headers_mut()
+        .insert(EXPECT, HeaderValue::from_static("100-continue"));
+    assert_eq!(waited(expecting).await, Duration::ZERO);
+    let mut stream = upload(10);
+    *stream.version_mut() = Version::HTTP_2;
+    assert_eq!(waited(stream).await, Duration::ZERO);
 }

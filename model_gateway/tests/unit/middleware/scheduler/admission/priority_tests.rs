@@ -81,3 +81,52 @@ fn a_request_the_policy_spec_put_out_counts_as_preempted_in_the_admit_bucket() {
     let admitted = "smg_scheduler_admit_total{class=\"default\",outcome=\"admitted\"}";
     assert!(!rendered.contains(admitted), "{rendered}");
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_request_is_answered_after_its_body() {
+    use std::{convert::Infallible, time::Duration};
+
+    use axum::{middleware::from_fn_with_state, routing::post, Router};
+    use bytes::Bytes;
+    use futures::{stream, FutureExt};
+    use tower::ServiceExt;
+
+    use crate::middleware::TokenBucket;
+
+    let settings = SchedulerSettings::from_cli_and_yaml(true, Class::Default, 32, None).unwrap();
+    let queue_timeout =
+        Duration::from_secs(settings.class_config(Class::Default).queue_timeout_secs);
+    let empty = Arc::new(TokenBucket::new(1, 0));
+    empty.try_take(1.0).unwrap();
+    // The rate limit refuses at once; a scheduler without slots refuses after the queue timeout.
+    for (rate_limiter, slots, waited, status) in [
+        (
+            Some(empty),
+            256,
+            Duration::ZERO,
+            StatusCode::TOO_MANY_REQUESTS,
+        ),
+        (None, 0, queue_timeout, StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let state = Arc::new(SchedulerState {
+            scheduler: PriorityScheduler::new(&settings, slots).unwrap(),
+            resolver: Arc::new(StaticTenantPolicyResolver::with_default(Class::Default)),
+            rate_limiter,
+            tenant_labels: BoundedLabels::new(4),
+        });
+        let app = Router::new()
+            .route("/v1/chat/completions", post(|| async {}))
+            .layer(from_fn_with_state(state, priority_admission_middleware));
+        let upload = async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            Ok::<_, Infallible>(Bytes::from_static(b"{}"))
+        };
+        let request = Request::post("/v1/chat/completions")
+            .body(Body::from_stream(stream::once(upload)))
+            .unwrap();
+        let started = tokio::time::Instant::now();
+        let answer = app.oneshot(request).map(Result::unwrap).await;
+        assert_eq!(answer.status(), status);
+        assert_eq!(started.elapsed(), waited + Duration::from_secs(3));
+    }
+}
