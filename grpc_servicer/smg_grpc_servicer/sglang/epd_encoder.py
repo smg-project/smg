@@ -3790,16 +3790,21 @@ async def _start_http_facade(owner, config):
     if _encoder_metrics_enabled(config):
         metrics_slots = threading.Semaphore(_MAX_CONCURRENT_METRICS_SCRAPES)
 
-        def _finish_scrape(fut):
+        def _run_scrape():
             try:
-                if not fut.cancelled():
-                    exc = fut.exception()
-                    if isinstance(exc, (ValueError, OSError)):
-                        logger.warning("Failed to collect encoder metrics: %s", str(exc))
-                    elif exc is not None:
-                        logger.warning("Failed to render encoder metrics: %s", exc, exc_info=exc)
+                return _render_encoder_metrics()
+            except (ValueError, OSError) as exc:
+                logger.warning("Failed to collect encoder metrics: %s", str(exc))
+                raise
+            except Exception as exc:
+                logger.warning("Failed to render encoder metrics: %s", exc, exc_info=exc)
+                raise
             finally:
                 metrics_slots.release()
+
+        def _consume_scrape_exception(fut):
+            if not fut.cancelled():
+                fut.exception()
 
         async def handle_metrics(_request):
             if not metrics_slots.acquire(blocking=False):
@@ -3810,11 +3815,11 @@ async def _start_http_facade(owner, config):
                 )
             loop = asyncio.get_running_loop()
             try:
-                scrape_future = loop.run_in_executor(None, _render_encoder_metrics)
+                scrape_future = loop.run_in_executor(None, _run_scrape)
             except BaseException:
                 metrics_slots.release()
                 raise
-            scrape_future.add_done_callback(_finish_scrape)
+            scrape_future.add_done_callback(_consume_scrape_exception)
             try:
                 body, content_type = await asyncio.shield(scrape_future)
             except (ValueError, OSError):
