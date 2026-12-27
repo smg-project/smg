@@ -43,7 +43,7 @@ use serde_json::Value;
 use crate::{
     chat::{ChatCompletionRequest, ChatMessage, ThinkingType},
     common::{invalid, Tool, ToolChoice, ToolChoiceValue},
-    ext::kimi::KimiSystemExt,
+    ext::kimi::{KimiDeveloperExt, KimiSystemExt},
 };
 
 const V41_MODELS: [&str; 3] = [
@@ -149,21 +149,34 @@ pub(super) fn normalize_thinking(req: &mut ChatCompletionRequest) {
         .insert("thinking".into(), Value::Bool(enabled));
 }
 
-/// The vendor's API reads a `developer` message as a `system` message in its
-/// place: its own request conversion parses the role that way (deepseek-recipe
-/// 0.2.3). The checkpoints' encoders write a developer turn as a user turn,
-/// refuse an empty one, and leave one before the last user turn out of a
-/// thinking prompt without tools.
+/// The vendor's API reads a `developer` message as a `system` message in its place, as its own
+/// request conversion does (deepseek-recipe 0.2.3). The checkpoints' encoders write one as a
+/// user turn or leave it out, and refuse an empty one.
 pub(super) fn developer_as_system(req: &mut ChatCompletionRequest) {
-    for message in &mut req.messages {
-        if let ChatMessage::Developer { content, name, ext } = message {
+    for (at, message) in req.messages.iter_mut().enumerate() {
+        if let ChatMessage::Developer { content, name, .. } = message {
             *message = ChatMessage::System {
                 content: mem::take(content),
                 name: name.take(),
-                // Only the role changes: a `tools` declaration moves along.
-                ext: KimiSystemExt {
-                    tools: ext.tools.take(),
-                },
+                ext: KimiSystemExt::default(),
+            };
+            let rewrites = req.profile_rewrites.get_or_insert_default();
+            rewrites.developer_positions.push(at);
+        }
+    }
+}
+
+/// Undoes [`developer_as_system`] where an alias resolves to another vendor's model.
+pub(super) fn restore_developer(messages: &mut [ChatMessage], positions: &[usize]) {
+    for &at in positions {
+        let Some(message) = messages.get_mut(at) else {
+            continue;
+        };
+        if let ChatMessage::System { content, name, .. } = message {
+            *message = ChatMessage::Developer {
+                content: mem::take(content),
+                name: name.take(),
+                ext: KimiDeveloperExt::default(),
             };
         }
     }

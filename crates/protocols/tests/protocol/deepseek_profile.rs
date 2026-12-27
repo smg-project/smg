@@ -205,14 +205,9 @@ fn deepseek_reads_adaptive_thinking_as_enabled_as_its_api_does() {
 }
 
 /// A `developer` message reads as a `system` message in its place, with its
-/// content and name, as DeepSeek's API reads it on both versions (measured
-/// 2026-12-15/16 on deepseek-flash and deepseek-v4-pro). Before, the
-/// checkpoint's encoder got a developer turn: a user turn, or nothing before
-/// the last user turn in thinking mode without tools. An empty one, which
-/// that encoder refused, becomes an empty system message here. The API drops
-/// it: the request counts the prompt tokens of the request without it
-/// (measured 2026-12-16). Dropping an empty system message is a rule of its
-/// own, not this one. DeepSeek V3.x and other models keep the role.
+/// content and name, as DeepSeek's API reads it on both versions. An empty one
+/// becomes an empty system message: dropping that is a rule of its own.
+/// DeepSeek V3.x and other models keep the role.
 #[test]
 fn deepseek_reads_a_developer_message_as_a_system_message_as_its_api_does() {
     let messages = json!([
@@ -242,7 +237,6 @@ fn deepseek_reads_a_developer_message_as_a_system_message_as_its_api_does() {
         assert!(req.validate().is_ok(), "{model}");
         let normalized = serde_json::to_value(&req).unwrap();
         assert_eq!(normalized["messages"], as_system, "{model}");
-        // The request the client would have sent with system messages.
         let system = request(json!({"model": model, "messages": as_system}));
         assert_eq!(
             normalized,
@@ -262,9 +256,7 @@ fn deepseek_reads_a_developer_message_as_a_system_message_as_its_api_does() {
     }
 }
 
-/// Behind a model alias, the rule runs once the gateway resolves the alias to
-/// a DeepSeek worker. A `tools` declaration stays on the message there, as it
-/// does on a system message.
+/// `tools` on a message go: under this profile the response reader looks for no call to them.
 #[test]
 fn deepseek_reads_a_developer_message_as_a_system_message_behind_an_alias() {
     let tool = json!({"type": "function", "function": {"name": "f", "parameters": {}}});
@@ -277,7 +269,12 @@ fn deepseek_reads_a_developer_message_as_a_system_message_behind_an_alias() {
         (
             "kimi-k3",
             json!({"role": "developer", "content": "", "tools": [tool]}),
+            json!({"role": "system", "content": ""}),
+        ),
+        (
+            "kimi-k3",
             json!({"role": "system", "content": "", "tools": [tool]}),
+            json!({"role": "system", "content": ""}),
         ),
     ] {
         for target in [
@@ -295,6 +292,42 @@ fn deepseek_reads_a_developer_message_as_a_system_message_behind_an_alias() {
                 "{alias} -> {target}"
             );
         }
+    }
+}
+
+#[test]
+fn a_deepseek_alias_served_by_another_model_keeps_its_developer_messages() {
+    const ALIAS: &str = "developer-roles/fast";
+    ProviderProfile::register_model_aliases([(ALIAS, "developer-roles/deepseek-v4-pro")]);
+    assert_eq!(ProviderProfile::for_model(ALIAS), ProviderProfile::DeepSeek);
+    let messages = json!([
+        {"role": "system", "content": "Be brief."},
+        {"role": "user", "content": "Colour of the sky?"},
+        {"role": "assistant", "content": "Blue."},
+        {"role": "developer", "content": "Now in French.", "name": "ops"},
+        {"role": "developer", "content": [{"type": "text", "text": "One word."}]},
+        {"role": "user", "content": "And at night?"},
+    ]);
+    for (target, profile) in [
+        ("developer-roles/kimi-k3", ProviderProfile::Kimi),
+        ("developer-roles/glm-5.3", ProviderProfile::Zai),
+        ("developer-roles/MiniMax-M3", ProviderProfile::Minimax),
+        ("developer-roles/opaque", ProviderProfile::Generic),
+    ] {
+        assert_eq!(
+            ProviderProfile::for_resolved_model(ALIAS, Some(target)),
+            profile,
+            "{target}"
+        );
+        let mut req = request(json!({"model": ALIAS, "messages": messages}));
+        req.normalize();
+        let resolved = profile.prepare_resolved_chat(&mut req, ALIAS, Some(target));
+        assert!(resolved.is_ok(), "{target}: {resolved:?}");
+        assert_eq!(
+            serde_json::to_value(&req).unwrap()["messages"],
+            messages,
+            "{target}"
+        );
     }
 }
 
