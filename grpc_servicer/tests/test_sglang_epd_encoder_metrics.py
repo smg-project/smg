@@ -182,7 +182,8 @@ async def test_launcher_propagates_enable_metrics_to_http_facade(
 ):
     """``epd_launcher.complete`` and ``serve`` forward ``args.enable_metrics`` into facade config."""
     monkeypatch.setitem(sys.modules, _SERVER_MODULE, None)
-    monkeypatch.setenv("SMG_SGLANG_WARMUP", "off")
+    monkeypatch.setenv(epd_launcher.WARMUP_ENV, "off")
+    monkeypatch.setattr(epd_launcher, "resolve_max_context_bytes", lambda: 1024**3)
     args = SimpleNamespace(
         nnodes=1,
         pp_size=1,

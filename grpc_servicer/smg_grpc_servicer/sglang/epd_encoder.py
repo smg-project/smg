@@ -3797,7 +3797,7 @@ async def _start_http_facade(owner, config):
                     if isinstance(exc, (ValueError, OSError)):
                         logger.warning("Failed to collect encoder metrics: %s", str(exc))
                     elif exc is not None:
-                        logger.warning("Failed to render encoder metrics: %s", str(exc))
+                        logger.warning("Failed to render encoder metrics: %s", exc, exc_info=exc)
             finally:
                 metrics_slots.release()
 
