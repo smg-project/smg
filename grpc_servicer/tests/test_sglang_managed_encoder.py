@@ -1377,6 +1377,7 @@ async def test_follower_discards_consumed_input_without_masking_native_results()
 
 def test_plugin_registers_item_cache_hook_on_encoder(monkeypatch):
     registered = []
+    monkeypatch.setitem(sys.modules, "sglang.srt.server_args", None)
     monkeypatch.setitem(
         sys.modules,
         "sglang.srt.plugins.hook_registry",
@@ -1932,6 +1933,7 @@ async def test_early_cache_hit_mixed_batch_and_eviction_race(monkeypatch):
 
 def test_plugin_registers_feature_hash_reuse_hook(monkeypatch):
     registered = []
+    monkeypatch.setitem(sys.modules, "sglang.srt.server_args", None)
     monkeypatch.setitem(
         sys.modules,
         "sglang.srt.plugins.hook_registry",

@@ -106,30 +106,20 @@ def test_preserve_encoder_vlm_cache_env_ignores_sglang_hopper_override_on_encode
 
     def simulate_hopper_override(_server_args):
         if epd_plugin.SGLANG_VLM_CACHE_MB_ENV not in os.environ:
-            os.environ[epd_plugin.SGLANG_VLM_CACHE_MB_ENV] = "0"
+            monkeypatch.setenv(epd_plugin.SGLANG_VLM_CACHE_MB_ENV, "0")
         return "ok"
 
-    encoder_args = SimpleNamespace(encoder_only=True)
+    encoder_args = SimpleNamespace(encoder_only=True, rl_on_policy_target=None)
     result = epd_plugin.preserve_encoder_vlm_cache_env(simulate_hopper_override, encoder_args)
     assert result == "ok"
     assert epd_plugin.SGLANG_VLM_CACHE_MB_ENV not in os.environ
-    assert epd_encoder._item_cache_budget_bytes() == 16384 * 1024 * 1024
-
-    # Blank operator env is restored to blank rather than overwritten with "0".
-    monkeypatch.setenv(epd_plugin.SGLANG_VLM_CACHE_MB_ENV, "")
-
-    def overwrite_blank(_server_args):
-        os.environ[epd_plugin.SGLANG_VLM_CACHE_MB_ENV] = "0"
-
-    epd_plugin.preserve_encoder_vlm_cache_env(overwrite_blank, encoder_args)
-    assert os.environ.get(epd_plugin.SGLANG_VLM_CACHE_MB_ENV) == ""
     assert epd_encoder._item_cache_budget_bytes() == 16384 * 1024 * 1024
 
     # Restoration also runs if ServerArgs.__post_init__ raises after mutating the env.
     monkeypatch.delenv(epd_plugin.SGLANG_VLM_CACHE_MB_ENV, raising=False)
 
     def mutate_then_fail(_server_args):
-        os.environ[epd_plugin.SGLANG_VLM_CACHE_MB_ENV] = "0"
+        monkeypatch.setenv(epd_plugin.SGLANG_VLM_CACHE_MB_ENV, "0")
         raise ValueError("invalid arg")
 
     with pytest.raises(ValueError, match="invalid arg"):
@@ -137,33 +127,61 @@ def test_preserve_encoder_vlm_cache_env_ignores_sglang_hopper_override_on_encode
     assert epd_plugin.SGLANG_VLM_CACHE_MB_ENV not in os.environ
 
 
-def test_preserve_encoder_vlm_cache_env_honors_explicit_operator_settings(monkeypatch):
-    """Explicit operator SGLANG_VLM_CACHE_SIZE_MB and SMG_SGLANG_ENCODER_ITEM_CACHE_MB win."""
+def test_preserve_encoder_vlm_cache_env_honors_explicit_operator_and_rl_settings(monkeypatch):
+    """Explicit operator settings and SGLang's rl_on_policy_target guard are preserved."""
     monkeypatch.setenv(epd_plugin.ENABLE_ENV, "1")
     monkeypatch.delenv(epd_encoder.ITEM_CACHE_MB_ENV, raising=False)
     monkeypatch.setattr(epd_launcher, "available_memory_bytes", lambda: 256 * 1024**3)
-    encoder_args = SimpleNamespace(encoder_only=True)
+    encoder_args = SimpleNamespace(encoder_only=True, rl_on_policy_target=None)
+
+    def hopper_default_if_unset(_server_args):
+        if epd_plugin.SGLANG_VLM_CACHE_MB_ENV not in os.environ:
+            monkeypatch.setenv(epd_plugin.SGLANG_VLM_CACHE_MB_ENV, "0")
+
+    def rl_deterministic_disable(_server_args):
+        monkeypatch.setenv(epd_plugin.SGLANG_VLM_CACHE_MB_ENV, "0")
 
     # Explicit operator SGLANG_VLM_CACHE_SIZE_MB="0" stays disabled.
     monkeypatch.setenv(epd_plugin.SGLANG_VLM_CACHE_MB_ENV, "0")
-    epd_plugin.preserve_encoder_vlm_cache_env(lambda _a: None, encoder_args)
+    epd_plugin.preserve_encoder_vlm_cache_env(hopper_default_if_unset, encoder_args)
     assert os.environ.get(epd_plugin.SGLANG_VLM_CACHE_MB_ENV) == "0"
     assert epd_encoder._item_cache_budget_bytes() == 0
 
-    # Explicit operator SGLANG_VLM_CACHE_SIZE_MB="256" survives an internal SGLang reset to "0".
+    # Explicit operator SGLANG_VLM_CACHE_SIZE_MB="256" is kept when Hopper override checks is_set().
     monkeypatch.setenv(epd_plugin.SGLANG_VLM_CACHE_MB_ENV, "256")
-
-    def clobber_to_zero(_server_args):
-        os.environ[epd_plugin.SGLANG_VLM_CACHE_MB_ENV] = "0"
-
-    epd_plugin.preserve_encoder_vlm_cache_env(clobber_to_zero, encoder_args)
+    epd_plugin.preserve_encoder_vlm_cache_env(hopper_default_if_unset, encoder_args)
     assert os.environ.get(epd_plugin.SGLANG_VLM_CACHE_MB_ENV) == "256"
     assert epd_encoder._item_cache_budget_bytes() == 256 * 1024 * 1024
+
+    # SGLang's rl_on_policy_target determinism guard unconditionally sets "0" and must stick.
+    rl_encoder_args = SimpleNamespace(encoder_only=True, rl_on_policy_target="sglang")
+    monkeypatch.delenv(epd_plugin.SGLANG_VLM_CACHE_MB_ENV, raising=False)
+    epd_plugin.preserve_encoder_vlm_cache_env(rl_deterministic_disable, rl_encoder_args)
+    assert os.environ.get(epd_plugin.SGLANG_VLM_CACHE_MB_ENV) == "0"
+    assert epd_encoder._item_cache_budget_bytes() == 0
+
+    monkeypatch.setenv(epd_plugin.SGLANG_VLM_CACHE_MB_ENV, "256")
+    epd_plugin.preserve_encoder_vlm_cache_env(rl_deterministic_disable, rl_encoder_args)
+    assert os.environ.get(epd_plugin.SGLANG_VLM_CACHE_MB_ENV) == "0"
+    assert epd_encoder._item_cache_budget_bytes() == 0
+
+    # prepare_server_args_preserving_cache_env also honors rl_on_policy_target.
+    def prepare_rl_args(_argv):
+        monkeypatch.setenv(epd_plugin.SGLANG_VLM_CACHE_MB_ENV, "0")
+        return rl_encoder_args
+
+    monkeypatch.delenv(epd_plugin.SGLANG_VLM_CACHE_MB_ENV, raising=False)
+    epd_plugin.prepare_server_args_preserving_cache_env(
+        prepare_rl_args,
+        ["--model-path", "Qwen/Qwen3-VL-30B-A3B-Instruct", "--encoder-only"],
+    )
+    assert os.environ.get(epd_plugin.SGLANG_VLM_CACHE_MB_ENV) == "0"
+    assert epd_encoder._item_cache_budget_bytes() == 0
 
     # Explicit SMG_SGLANG_ENCODER_ITEM_CACHE_MB always takes top precedence.
     monkeypatch.delenv(epd_plugin.SGLANG_VLM_CACHE_MB_ENV, raising=False)
     monkeypatch.setenv(epd_encoder.ITEM_CACHE_MB_ENV, "0")
-    epd_plugin.preserve_encoder_vlm_cache_env(clobber_to_zero, encoder_args)
+    epd_plugin.preserve_encoder_vlm_cache_env(hopper_default_if_unset, encoder_args)
     assert epd_plugin.SGLANG_VLM_CACHE_MB_ENV not in os.environ
     assert epd_encoder._item_cache_budget_bytes() == 0
 
@@ -177,7 +195,7 @@ def test_preserve_encoder_vlm_cache_env_leaves_prefill_decode_and_legacy_untouch
     """Non-encoder roles and non-EPD launches keep SGLang's ServerArgs env mutation intact."""
 
     def set_zero(_server_args):
-        os.environ[epd_plugin.SGLANG_VLM_CACHE_MB_ENV] = "0"
+        monkeypatch.setenv(epd_plugin.SGLANG_VLM_CACHE_MB_ENV, "0")
 
     # Managed prefill/decode (encoder_only=False) must keep SGLang's override.
     monkeypatch.setenv(epd_plugin.ENABLE_ENV, "1")
@@ -197,6 +215,37 @@ def test_preserve_encoder_vlm_cache_env_leaves_prefill_decode_and_legacy_untouch
         assert os.environ.get(epd_plugin.SGLANG_VLM_CACHE_MB_ENV) == "0"
 
 
+def test_prepare_server_args_failed_parse_restores_env_for_retry(monkeypatch):
+    """A failed standalone prepare_server_args restores env so an in-process retry succeeds."""
+    monkeypatch.setenv(epd_plugin.ENABLE_ENV, "1")
+    monkeypatch.delenv(epd_plugin.ROLE_ENV, raising=False)
+    monkeypatch.delenv(epd_encoder.ITEM_CACHE_MB_ENV, raising=False)
+    monkeypatch.delenv(epd_plugin.SGLANG_VLM_CACHE_MB_ENV, raising=False)
+    monkeypatch.setattr(epd_launcher, "available_memory_bytes", lambda: 256 * 1024**3)
+
+    attempts = 0
+
+    def flaky_prepare(_argv):
+        nonlocal attempts
+        attempts += 1
+        if epd_plugin.SGLANG_VLM_CACHE_MB_ENV not in os.environ:
+            monkeypatch.setenv(epd_plugin.SGLANG_VLM_CACHE_MB_ENV, "0")
+        if attempts == 1:
+            raise ValueError("bad flag")
+        return SimpleNamespace(encoder_only=True, rl_on_policy_target=None)
+
+    with pytest.raises(ValueError, match="bad flag"):
+        epd_plugin.prepare_server_args_preserving_cache_env(flaky_prepare, ["--bad"])
+    assert epd_plugin.SGLANG_VLM_CACHE_MB_ENV not in os.environ
+
+    server_args = epd_plugin.prepare_server_args_preserving_cache_env(
+        flaky_prepare, ["--encoder-only"]
+    )
+    assert server_args.encoder_only is True
+    assert epd_plugin.SGLANG_VLM_CACHE_MB_ENV not in os.environ
+    assert epd_encoder._item_cache_budget_bytes() == 16384 * 1024 * 1024
+
+
 def test_deferred_resolve_once_after_prepare_server_args_preserves_cache_budget(monkeypatch):
     """SGLang v0.5.23+ deferred resolve_once() mutation after prepare_server_args() is undone."""
     monkeypatch.setenv(epd_plugin.ENABLE_ENV, "1")
@@ -212,7 +261,7 @@ def test_deferred_resolve_once_after_prepare_server_args_preserves_cache_budget(
 
         def resolve_once(self):
             if epd_plugin.SGLANG_VLM_CACHE_MB_ENV not in os.environ:
-                os.environ[epd_plugin.SGLANG_VLM_CACHE_MB_ENV] = "0"
+                monkeypatch.setenv(epd_plugin.SGLANG_VLM_CACHE_MB_ENV, "0")
             self.resolved = True
             return self
 
@@ -286,7 +335,7 @@ def test_cli_main_preserves_vlm_cache_env_without_plugin_hook(
 
     def fake_prepare_server_args(_argv):
         if epd_plugin.SGLANG_VLM_CACHE_MB_ENV not in os.environ:
-            os.environ[epd_plugin.SGLANG_VLM_CACHE_MB_ENV] = "0"
+            monkeypatch.setenv(epd_plugin.SGLANG_VLM_CACHE_MB_ENV, "0")
         return sentinel_args
 
     def fake_run_server(_args):

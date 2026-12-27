@@ -8,7 +8,6 @@ import importlib
 import logging
 import os
 import sys
-import types
 from array import array
 
 from . import prepared_input as native
@@ -47,19 +46,12 @@ def _resolve_mm_inputs_release_target() -> str:
 
 def _server_args_init_targets() -> tuple[str, ...]:
     """Resolve existing ``ServerArgs`` initialization hooks across SGLang versions."""
-    module = sys.modules.get("sglang.srt.server_args")
-    if module is None:
-        if "sglang.srt.server_args" in sys.modules:
-            return (f"{_SERVER_ARGS}.__post_init__", f"{_SERVER_ARGS}.resolve_once")
-        hook_mod = sys.modules.get("sglang.srt.plugins.hook_registry")
-        if hook_mod is not None and not isinstance(hook_mod, types.ModuleType):
-            return (f"{_SERVER_ARGS}.__post_init__", f"{_SERVER_ARGS}.resolve_once")
-        try:
-            module = importlib.import_module("sglang.srt.server_args")
-        except ModuleNotFoundError as exc:
-            if exc.name not in ("sglang", "sglang.srt", "sglang.srt.server_args"):
-                raise
-            return (f"{_SERVER_ARGS}.__post_init__", f"{_SERVER_ARGS}.resolve_once")
+    try:
+        module = importlib.import_module("sglang.srt.server_args")
+    except ModuleNotFoundError as exc:
+        if exc.name not in ("sglang", "sglang.srt", "sglang.srt.server_args"):
+            raise
+        return (f"{_SERVER_ARGS}.__post_init__", f"{_SERVER_ARGS}.resolve_once")
     server_args_cls = getattr(module, "ServerArgs", None)
     if not isinstance(server_args_cls, type):
         return (f"{_SERVER_ARGS}.__post_init__",)
@@ -170,49 +162,73 @@ def register():
     _registered_role = role
 
 
-def _restore_vlm_cache_env(had_env: bool, prior_raw: str | None) -> None:
+def _is_managed_encoder_env() -> bool:
+    """Return whether the process environment selects managed EPD or encoder mode."""
+    return os.environ.get(ENABLE_ENV, "0") == "1" or os.environ.get(ROLE_ENV) == "encoder"
+
+
+def _should_restore_vlm_cache_env(server_args, prior_raw: str | None) -> bool:
+    """Return whether a ``ServerArgs`` write to ``SGLANG_VLM_CACHE_SIZE_MB`` should be undone.
+
+    Only reverts when the variable was unset before ``ServerArgs`` ran (matching SGLang's
+    Hopper Qwen3-VL serving override) and ``rl_on_policy_target`` is unset so SGLang's
+    deterministic-inference RL guard remains intact.
+    """
+    return (
+        _is_managed_encoder_env()
+        and bool(getattr(server_args, "encoder_only", False))
+        and getattr(server_args, "rl_on_policy_target", None) is None
+        and prior_raw is None
+    )
+
+
+def _restore_vlm_cache_env(prior_raw: str | None, *, log: bool = True) -> None:
     """Restore ``SGLANG_VLM_CACHE_SIZE_MB`` to its pre-``ServerArgs`` operator state."""
     current = os.environ.get(SGLANG_VLM_CACHE_MB_ENV)
     if current == prior_raw:
         return
-    if had_env and prior_raw is not None:
-        os.environ[SGLANG_VLM_CACHE_MB_ENV] = prior_raw
-    else:
+    if prior_raw is None:
         os.environ.pop(SGLANG_VLM_CACHE_MB_ENV, None)
-    logging.getLogger(__name__).info(
-        "Preserved operator %s=%r for managed encoder (ignored SGLang ServerArgs override %r)",
-        SGLANG_VLM_CACHE_MB_ENV,
-        prior_raw,
-        current,
-    )
+    else:
+        os.environ[SGLANG_VLM_CACHE_MB_ENV] = prior_raw
+    if log:
+        logging.getLogger(__name__).info(
+            "Preserved operator %s=%r for managed encoder (ignored SGLang ServerArgs override %r)",
+            SGLANG_VLM_CACHE_MB_ENV,
+            prior_raw,
+            current,
+        )
 
 
 def preserve_encoder_vlm_cache_env(original, server_args, *args, **kwargs):
-    """Undo SGLang ``ServerArgs`` mutations of ``SGLANG_VLM_CACHE_SIZE_MB`` on managed encoders.
+    """Undo SGLang's Hopper ``SGLANG_VLM_CACHE_SIZE_MB`` default on managed encoders.
 
-    SGLang's Hopper Qwen3-VL serving override sets ``SGLANG_VLM_CACHE_SIZE_MB="0"`` inside
-    ``ServerArgs.resolve_once`` (or ``__post_init__`` on older releases) to steer monolithic
-    prefill onto ``cuda_ipc``. That transport is inactive under ``--encoder-only``, yet the
-    mutated env var would otherwise disable SMG's managed ``PerItemEmbeddingCache``.
+    SGLang's Hopper Qwen3-VL serving override sets ``SGLANG_VLM_CACHE_SIZE_MB="0"`` when
+    unset inside ``ServerArgs.resolve_once`` (or ``__post_init__`` on older releases) to
+    steer monolithic prefill onto ``cuda_ipc``. That transport is inactive under
+    ``--encoder-only``, yet the mutated env var would otherwise disable SMG's managed
+    ``PerItemEmbeddingCache``. Deterministic RL mode (``rl_on_policy_target``) is left
+    untouched.
     """
-    had_env = SGLANG_VLM_CACHE_MB_ENV in os.environ
     prior_raw = os.environ.get(SGLANG_VLM_CACHE_MB_ENV)
     try:
         return original(server_args, *args, **kwargs)
     finally:
-        if (
-            os.environ.get(ENABLE_ENV, "0") == "1" or os.environ.get(ROLE_ENV) == "encoder"
-        ) and getattr(server_args, "encoder_only", False):
-            _restore_vlm_cache_env(had_env, prior_raw)
+        if _should_restore_vlm_cache_env(server_args, prior_raw):
+            _restore_vlm_cache_env(prior_raw)
 
 
 def prepare_server_args_preserving_cache_env(prepare_fn, argv):
-    """Run ``prepare_fn(argv)`` while preserving operator ``SGLANG_VLM_CACHE_SIZE_MB`` on encoders."""
-    had_env = SGLANG_VLM_CACHE_MB_ENV in os.environ
+    """Run ``prepare_fn(argv)`` while preserving unset ``SGLANG_VLM_CACHE_SIZE_MB`` on encoders."""
     prior_raw = os.environ.get(SGLANG_VLM_CACHE_MB_ENV)
-    server_args = prepare_fn(argv)
-    if os.environ.get(ENABLE_ENV, "0") == "1" and getattr(server_args, "encoder_only", False):
-        _restore_vlm_cache_env(had_env, prior_raw)
+    try:
+        server_args = prepare_fn(argv)
+    except BaseException:
+        if _is_managed_encoder_env():
+            _restore_vlm_cache_env(prior_raw, log=False)
+        raise
+    if _should_restore_vlm_cache_env(server_args, prior_raw):
+        _restore_vlm_cache_env(prior_raw)
     return server_args
 
 
