@@ -2079,3 +2079,148 @@ fn incremental_local_exclusions_advances_cursor_and_resets_on_release() {
         Ok(PoolAction::ClearAndContinue)
     ));
 }
+
+#[test]
+fn fleet_swap_reconciles_mid_replacement_reservation_and_stale_overloaded_exclusion_recovers() {
+    let (workers, policies, placer) = make_placer();
+    let wa = register(
+        &workers,
+        native_worker(A, 1).model(ModelCard::new("model-a")).label(
+            REALTIME_NATIVE_CAPABILITIES_LABEL,
+            caps("model-a", 1, 1, vec![0]),
+        ),
+    );
+    let wb: Arc<dyn Worker> = Arc::new(
+        native_worker(A, 1)
+            .model(ModelCard::new("model-b"))
+            .label(
+                REALTIME_NATIVE_CAPABILITIES_LABEL,
+                caps("model-b", 1, 1, vec![0]),
+            )
+            .build(),
+    );
+    wb.set_status(WorkerStatus::Ready);
+
+    // Publish model-b's aggregate before the fleet swaps; reserve model-a in the gap.
+    let snap_b = Arc::new(RoutingSnapshot::of_model(
+        "model-b",
+        Arc::from([Arc::clone(&wb)]),
+    ));
+    placer.tracker.on_generation("model-b", Some(&snap_b));
+    let held_a = placer
+        .tracker
+        .try_reserve_pending(wa.as_ref(), 1)
+        .expect("reserve model-a before fleet swap");
+    let cap_b = placer
+        .tracker
+        .lookup_model_capacity("model-b", &snap_b)
+        .expect("cap_b");
+    assert_eq!(
+        cap_b.agg.try_read_with_sequence().map(|g| g.available),
+        Some(0)
+    );
+
+    // Publishing the incoming fleet reconciles model-a's active reservation into model-b.
+    let new_fleet = Arc::new(RoutingSnapshot::of_fleet(Arc::from([wb])));
+    placer
+        .tracker
+        .on_generation(UNKNOWN_MODEL_ID, Some(&new_fleet));
+    assert_eq!(
+        cap_b.agg.try_read_with_sequence().map(|g| g.available),
+        Some(1)
+    );
+    drop(held_a);
+    assert_eq!(
+        cap_b.agg.try_read_with_sequence().map(|g| g.available),
+        Some(0)
+    );
+
+    // Sole overloaded listener: once excluded and then freed, classifier clears the exclusion.
+    let spec: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "profiles":{"p":{"filter":["healthy","not-tried"],"score":["least-requests"],"pick":"best"}},
+        "bindings":[{"match":{"model":"*"},"profile":"p"}]}"#,
+    )
+    .expect("valid spec");
+    let config = RouterConfig::default();
+    engine_on(
+        &policies,
+        config
+            .hosted_policy(&spec, &config.stage_table(None))
+            .expect("policy"),
+    );
+    let solo = register(&workers, native_worker(B, 1));
+    solo.set_overloaded(true);
+    let snap_solo = workers.get_routing_snapshot(MODEL);
+    let filter = RealtimeRouteFilter::native_grpc(RealtimeOperation::Transcription);
+    let held_solo = placer
+        .tracker
+        .try_reserve_pending(solo.as_ref(), 1)
+        .expect("occupy solo overloaded");
+    let mut local = LocalExclusions::from_slices(&[B.to_owned()], &[]);
+    assert!(matches!(
+        placer.classify_native_pool_outcome(
+            MODEL,
+            &snap_solo,
+            MODEL,
+            filter,
+            &[],
+            &mut local,
+            false
+        ),
+        Ok(PoolAction::WaitForSlot)
+    ));
+    drop(held_solo);
+    assert!(matches!(
+        placer.classify_native_pool_outcome(
+            MODEL,
+            &snap_solo,
+            MODEL,
+            filter,
+            &[],
+            &mut local,
+            false
+        ),
+        Ok(PoolAction::ClearAndContinue)
+    ));
+}
+
+#[test]
+fn unavailable_to_overloaded_transition_wakes_available_waker() {
+    #[derive(Debug, Default)]
+    struct Counter(AtomicUsize);
+    impl AvailableWaker for Counter {
+        fn wake_available(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let (workers, _, _placer) = make_placer();
+    let w = register(&workers, native_worker(A, 1));
+    let snap = workers.get_routing_snapshot(MODEL);
+    let summary = snap
+        .routing()
+        .native_realtime_view(MODEL)
+        .and_then(NativeRealtimeView::summary)
+        .expect("gated summary");
+    let counter = Arc::new(Counter::default());
+    let waker: Arc<dyn AvailableWaker> = Arc::clone(&counter) as _;
+    assert!(summary.add_available_waker(&waker));
+
+    w.set_overloaded(true);
+    assert_eq!(counter.0.load(Ordering::SeqCst), 0);
+    w.set_status(WorkerStatus::NotReady);
+    assert_eq!(counter.0.load(Ordering::SeqCst), 0);
+    w.set_status(WorkerStatus::Ready);
+    assert_eq!(
+        counter.0.load(Ordering::SeqCst),
+        1,
+        "Unavailable -> Overloaded must wake waiters"
+    );
+    w.set_overloaded(false);
+    assert_eq!(
+        counter.0.load(Ordering::SeqCst),
+        2,
+        "Overloaded -> Available must wake waiters"
+    );
+}

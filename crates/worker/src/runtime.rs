@@ -457,7 +457,8 @@ pub struct GatedCounts {
     pub seq: u64,
 }
 
-/// Weak observer woken whenever a gated [`PoolRoutingSummary`] member enters `Available`.
+/// Weak observer woken whenever a gated [`PoolRoutingSummary`] member enters `Available` or
+/// becomes routable via `Overloaded` (e.g. half-open circuit breaker recovery).
 pub trait AvailableWaker: fmt::Debug + Send + Sync + 'static {
     fn wake_available(&self);
 }
@@ -792,7 +793,8 @@ impl PoolRoutingSummary {
         true
     }
 
-    /// Register a weak waker notified whenever a member transitions into `Available`.
+    /// Register a weak waker notified whenever a member enters `Available` or becomes routable
+    /// via `Overloaded`.
     pub fn add_available_waker(&self, waker: &Arc<dyn AvailableWaker>) -> bool {
         let Some(gates) = &self.gates else {
             return false;
@@ -1096,7 +1098,11 @@ impl RoutingSummaries {
         let over_sign = isize::from(after as usize == OVERLOADED_BUCKET)
             - isize::from(before as usize == OVERLOADED_BUCKET);
         if avail_sign != 0 || over_sign != 0 {
-            let wake = avail_sign > 0;
+            let was_routable =
+                before as usize == AVAILABLE_BUCKET || before as usize == OVERLOADED_BUCKET;
+            let is_routable =
+                after as usize == AVAILABLE_BUCKET || after as usize == OVERLOADED_BUCKET;
+            let wake = avail_sign > 0 || (!was_routable && is_routable);
             for (s, w) in live() {
                 if s.gates.is_some() {
                     if let Ok(weight) = isize::try_from(*w) {
@@ -2266,7 +2272,7 @@ impl WorkerRuntime {
                     let d_avail = isize::from(state as usize == AVAILABLE_BUCKET);
                     let d_over = isize::from(state as usize == OVERLOADED_BUCKET);
                     if d_avail != 0 || d_over != 0 {
-                        summary.adjust_gated_counts(d_avail, d_over, d_avail > 0);
+                        summary.adjust_gated_counts(d_avail, d_over, true);
                     }
                 }
                 summary.complete_init_step();

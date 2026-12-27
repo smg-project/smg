@@ -1797,3 +1797,98 @@ async fn remote_all_twenty_five_full_listeners_wait_instead_of_returning_503() {
     drop(held);
     assert_eq!(app.realtime_placer.tracker.entries.len(), 0);
 }
+
+#[tokio::test]
+async fn remote_twenty_five_full_plus_overloaded_spare_waits_instead_of_returning_503() {
+    let mut rows = Vec::new();
+    for id in 60..86_u64 {
+        let mut row = scripted_native_row(id, &format!("grpc://satov-{id}:50051"), 1, vec![0]);
+        row.labels.insert(
+            REALTIME_NATIVE_CAPABILITIES_LABEL.to_owned(),
+            native_label(1, 1, vec![0]),
+        );
+        rows.push(row);
+    }
+    // Stub sends no Credit frames; 32 covers 2x6 retry asks plus the post-wake ask.
+    let mut ctrl = ScriptedController::start_with_workers(32, Some(ROUND_ROBIN_JSON), rows).await;
+    let app = gateway(ctrl.address, 30_125, 26).await;
+    let pushed = serde_json::from_str::<PolicySpec>(ROUND_ROBIN_JSON)
+        .expect("policy spec")
+        .digest()
+        .expect("digest");
+    let engine = app.policy_registry.engine().expect("engine runs");
+    until("scripted spec applied", || {
+        engine.spec().digest() == Some(pushed)
+    })
+    .await;
+
+    let mut held = Vec::new();
+    for id in 60..85_u64 {
+        let w = app
+            .worker_registry
+            .get_by_url(&format!("grpc://satov-{id}:50051"))
+            .expect("worker");
+        held.push(
+            app.realtime_placer
+                .tracker
+                .try_reserve_pending(w.as_ref(), 1)
+                .expect("occupy listener"),
+        );
+    }
+    app.worker_registry
+        .get_by_url("grpc://satov-85:50051")
+        .expect("spare")
+        .set_overloaded(true);
+
+    let placing = tokio::spawn({
+        let placer = Arc::clone(&app.realtime_placer);
+        async move {
+            placement::controller_answers_within(
+                Duration::from_secs(1),
+                placer.place(&RealtimePlacementRequest {
+                    setup_timeout: Duration::from_secs(5),
+                    ..RealtimePlacementRequest::native_grpc(MODEL, RealtimeOperation::Transcription)
+                }),
+            )
+            .await
+        }
+    });
+    for round in 0..6_u64 {
+        let req = ctrl.next_request().await;
+        let base = 60 + round * 4;
+        ctrl.send_pick_targets(
+            &req,
+            1,
+            &[(base, 0), (base + 1, 0), (base + 2, 0), (base + 3, 0)],
+            40 + round,
+        );
+    }
+    // Waiter subscribes on first WaitForSlot and performs one re-check cycle of 6 asks, then parks.
+    for round in 0..6_u64 {
+        let req = ctrl.next_request().await;
+        let base = 60 + round * 4;
+        ctrl.send_pick_targets(
+            &req,
+            1,
+            &[(base, 0), (base + 1, 0), (base + 2, 0), (base + 3, 0)],
+            50 + round,
+        );
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), ctrl.next_request())
+            .await
+            .is_err(),
+        "must park in WaitForSlot instead of returning 503"
+    );
+    assert!(!placing.is_finished(), "waiter must stay parked");
+
+    drop(held.remove(0));
+    let woke = tokio::time::timeout(Duration::from_millis(500), ctrl.next_request())
+        .await
+        .expect("release must wake parked waiter");
+    ctrl.send_pick(&woke, 1, 60, 0, 99);
+    let placed = placing.await.expect("join").expect("placed after release");
+    assert_eq!(placed.worker.url(), "grpc://satov-60:50051");
+    drop(placed);
+    drop(held);
+}
