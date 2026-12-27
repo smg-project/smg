@@ -883,7 +883,8 @@ class ShardTableTests(unittest.TestCase):
             py_stub = stubs / "python3"
             py_stub.write_text(
                 "#!/usr/bin/env bash\n"
-                'if [ "${1:-}" = "-c" ] && [[ "${2:-}" == *"smg-gateway-benches"* ]]; then\n'
+                'if [ "${1:-}" = "-c" ] && [[ "${2:-}" == *"json.load(sys.stdin)"* ]] '
+                '&& [[ "${2:-}" == *"smg-gateway-benches"* ]]; then\n'
                 "    exit 77\n"
                 "fi\n"
                 'exec "$REAL_PYTHON" "$@"\n'

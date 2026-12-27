@@ -1663,9 +1663,10 @@ def sources_note(sources: dict | None) -> str:
         ]
         if absent_manifests:
             missing = ", ".join(f"`{path}`" for path in absent_manifests)
-            why = (
-                f" The base checkout lacks {missing}, so the base binary was built from a "
-                "legacy package manifest with a different dependency graph."
+            return (
+                f"{named} {listed} {verb} between the two binaries. The base checkout lacks "
+                f"{missing}, so the base binary was built from a legacy package manifest with a "
+                "different dependency graph."
             )
     return (
         f"{named} {listed} {verb} between the two binaries.{why} A gated row that moves "

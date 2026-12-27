@@ -700,6 +700,7 @@ def test_run_names_the_bench_sources_the_two_binaries_carry(mod, tmp_path, monke
         "binaries. The base checkout lacks `benches/Cargo.toml`, so the base binary was built "
         "from a legacy package manifest with a different dependency graph." in text
     )
+    assert "inlining of a neighbour" not in text
     # a binary without a record (a local build) says nothing
     mod.sources_record_path(base).unlink()
     assert mod.main([*args, str(tmp_path / "none")]) == 1
