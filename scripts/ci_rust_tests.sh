@@ -259,7 +259,10 @@ lint() {
     )
     case "$1" in
         all-features)
-            (set -x; cargo clippy "${cfg[@]}" --all-targets --all-features -- -D warnings)
+            # Keep smg-grand-central's unit-test clippy pass separate from the rest of
+            # the workspace so it does not overlap smg's targets in peak memory.
+            (set -x; cargo clippy "${cfg[@]}" --workspace --exclude smg-grand-central --all-targets --all-features -- -D warnings)
+            (set -x; cargo clippy "${cfg[@]}" -p smg-grand-central --all-targets --all-features -- -D warnings)
             # Grand Central's docs with its private items: a link in a private item's page is read here alone.
             (set -x; RUSTDOCFLAGS='-D warnings' cargo doc "${cfg[@]}" -p smg-grand-central --no-deps --all-features --document-private-items)
             # The workspace's public documentation, every feature on, builds without a warning,
