@@ -86,7 +86,7 @@ def main(argv: list[str] | None = None) -> None:
     from smg_grpc_servicer.sglang import epd_plugin
 
     load_plugins()
-    server_args = prepare_server_args(argv)
+    server_args = epd_plugin.prepare_server_args_preserving_cache_env(prepare_server_args, argv)
     if (
         getattr(server_args, "tokenizer_path", None) is None
         and getattr(server_args, "model_path", None) is not None

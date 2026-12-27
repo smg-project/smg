@@ -8,6 +8,7 @@ import importlib
 import logging
 import os
 import sys
+import types
 from array import array
 
 from . import prepared_input as native
@@ -16,6 +17,8 @@ ENVELOPE = "__smg_managed_epd_v1"
 ENABLE_ENV = "SMG_SGLANG_EPD"
 ROLE_ENV = "SMG_SGLANG_MANAGED_EPD_ROLE"
 EVENTS_ENV = "SMG_SGLANG_MANAGED_EPD_EVENTS"
+SGLANG_VLM_CACHE_MB_ENV = "SGLANG_VLM_CACHE_SIZE_MB"
+_SERVER_ARGS = "sglang.srt.server_args.ServerArgs"
 _SCHEDULER = "sglang.srt.managers.scheduler.Scheduler"
 _MM_INPUTS_MODULES = (
     "sglang.srt.managers.req_types",
@@ -42,6 +45,38 @@ def _resolve_mm_inputs_release_target() -> str:
     raise ValueError("managed EPD missing MultimodalInputs.release_features")
 
 
+def _server_args_init_targets() -> tuple[str, ...]:
+    """Resolve existing ``ServerArgs`` initialization hooks across SGLang versions."""
+    module = sys.modules.get("sglang.srt.server_args")
+    if module is None:
+        if "sglang.srt.server_args" in sys.modules:
+            return (f"{_SERVER_ARGS}.__post_init__", f"{_SERVER_ARGS}.resolve_once")
+        hook_mod = sys.modules.get("sglang.srt.plugins.hook_registry")
+        if hook_mod is not None and not isinstance(hook_mod, types.ModuleType):
+            return (f"{_SERVER_ARGS}.__post_init__", f"{_SERVER_ARGS}.resolve_once")
+        try:
+            module = importlib.import_module("sglang.srt.server_args")
+        except ModuleNotFoundError as exc:
+            if exc.name not in ("sglang", "sglang.srt", "sglang.srt.server_args"):
+                raise
+            return (f"{_SERVER_ARGS}.__post_init__", f"{_SERVER_ARGS}.resolve_once")
+    server_args_cls = getattr(module, "ServerArgs", None)
+    if not isinstance(server_args_cls, type):
+        return (f"{_SERVER_ARGS}.__post_init__",)
+    targets = tuple(
+        f"{_SERVER_ARGS}.{method}"
+        for method in ("__post_init__", "resolve_once")
+        if callable(getattr(server_args_cls, method, None))
+    )
+    return targets or (f"{_SERVER_ARGS}.__post_init__",)
+
+
+def _register_server_args_cache_hooks(hook_registry, hook_type) -> None:
+    """Wrap ``ServerArgs`` initialization entry points to preserve operator VLM cache env."""
+    for target in _server_args_init_targets():
+        hook_registry.register(target, preserve_encoder_vlm_cache_env, hook_type.AROUND)
+
+
 def register():
     """Opt into native launch dispatch, or install hooks for an already configured role."""
     global _registered_role
@@ -57,6 +92,7 @@ def register():
                 else "sglang.launch_server"
             )
             HookRegistry.register(f"{module}.run_server", native_launch, HookType.AROUND)
+            _register_server_args_cache_hooks(HookRegistry, HookType)
         return
     if _registered_role == role:
         return
@@ -74,6 +110,10 @@ def register():
             ),
             (f"{_ENCODER}._compute_direct_embedding", cached_direct_embedding, HookType.AROUND),
             (f"{_ENCODER}._compute_embedding", await_encoder_forward, HookType.AROUND),
+            *(
+                (target, preserve_encoder_vlm_cache_env, HookType.AROUND)
+                for target in _server_args_init_targets()
+            ),
         ]
     else:
         hooks = [
@@ -128,6 +168,52 @@ def register():
     for target, callback, kind in hooks:
         HookRegistry.register(target, callback, kind)
     _registered_role = role
+
+
+def _restore_vlm_cache_env(had_env: bool, prior_raw: str | None) -> None:
+    """Restore ``SGLANG_VLM_CACHE_SIZE_MB`` to its pre-``ServerArgs`` operator state."""
+    current = os.environ.get(SGLANG_VLM_CACHE_MB_ENV)
+    if current == prior_raw:
+        return
+    if had_env and prior_raw is not None:
+        os.environ[SGLANG_VLM_CACHE_MB_ENV] = prior_raw
+    else:
+        os.environ.pop(SGLANG_VLM_CACHE_MB_ENV, None)
+    logging.getLogger(__name__).info(
+        "Preserved operator %s=%r for managed encoder (ignored SGLang ServerArgs override %r)",
+        SGLANG_VLM_CACHE_MB_ENV,
+        prior_raw,
+        current,
+    )
+
+
+def preserve_encoder_vlm_cache_env(original, server_args, *args, **kwargs):
+    """Undo SGLang ``ServerArgs`` mutations of ``SGLANG_VLM_CACHE_SIZE_MB`` on managed encoders.
+
+    SGLang's Hopper Qwen3-VL serving override sets ``SGLANG_VLM_CACHE_SIZE_MB="0"`` inside
+    ``ServerArgs.resolve_once`` (or ``__post_init__`` on older releases) to steer monolithic
+    prefill onto ``cuda_ipc``. That transport is inactive under ``--encoder-only``, yet the
+    mutated env var would otherwise disable SMG's managed ``PerItemEmbeddingCache``.
+    """
+    had_env = SGLANG_VLM_CACHE_MB_ENV in os.environ
+    prior_raw = os.environ.get(SGLANG_VLM_CACHE_MB_ENV)
+    try:
+        return original(server_args, *args, **kwargs)
+    finally:
+        if (
+            os.environ.get(ENABLE_ENV, "0") == "1" or os.environ.get(ROLE_ENV) == "encoder"
+        ) and getattr(server_args, "encoder_only", False):
+            _restore_vlm_cache_env(had_env, prior_raw)
+
+
+def prepare_server_args_preserving_cache_env(prepare_fn, argv):
+    """Run ``prepare_fn(argv)`` while preserving operator ``SGLANG_VLM_CACHE_SIZE_MB`` on encoders."""
+    had_env = SGLANG_VLM_CACHE_MB_ENV in os.environ
+    prior_raw = os.environ.get(SGLANG_VLM_CACHE_MB_ENV)
+    server_args = prepare_fn(argv)
+    if os.environ.get(ENABLE_ENV, "0") == "1" and getattr(server_args, "encoder_only", False):
+        _restore_vlm_cache_env(had_env, prior_raw)
+    return server_args
 
 
 def native_launch(original, server_args):
