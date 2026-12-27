@@ -112,11 +112,16 @@ jobs:
           source "$HOME/.cargo/env"
           head=$(git rev-parse HEAD)
           git -c advice.detachedHead=false checkout --quiet "$(git rev-parse HEAD^1)"
-          base_pkg=smg-gateway-benches
-          [ -f model_gateway/benches/Cargo.toml ] || base_pkg=smg
-          python3 "$RUNNER_TEMP/bench-gate/bench_gate.py" build --gates "$RUNNER_TEMP/bench-gate/request-processing.toml" \
-            --sources-from "$head" --out "$RUNNER_TEMP/bench-gate/base" -- \
-            cargo bench -p "$base_pkg" --bench request_processing --no-run
+          if [ -f model_gateway/benches/Cargo.toml ]; then
+            python3 "$RUNNER_TEMP/bench-gate/bench_gate.py" build --gates "$RUNNER_TEMP/bench-gate/request-processing.toml" \
+              --sources-from "$head" --out "$RUNNER_TEMP/bench-gate/base" -- \
+              cargo bench -p smg-gateway-benches --bench request_processing --no-run
+          else
+            echo "::notice::Base checkout lacks model_gateway/benches/Cargo.toml; building legacy smg package (dev-dependencies differ from smg-gateway-benches)."
+            python3 "$RUNNER_TEMP/bench-gate/bench_gate.py" build --gates "$RUNNER_TEMP/bench-gate/request-processing.toml" \
+              --out "$RUNNER_TEMP/bench-gate/base" -- \
+              cargo bench -p smg --bench request_processing --no-run
+          fi
           git checkout --quiet "$head"
 
       - name: Run the benchmark gate

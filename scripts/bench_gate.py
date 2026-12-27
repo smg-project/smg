@@ -1655,6 +1655,18 @@ def sources_note(sources: dict | None) -> str:
     if sources["base"].get("applied") is False:
         reason = sources["base"].get("reason", "the pull request's were not applied")
         why = f" {reason}, so the base's binary carries its own."
+    else:
+        absent_manifests = [
+            path
+            for path in differing
+            if base.get(path) is None and pr.get(path) is not None and path.endswith("Cargo.toml")
+        ]
+        if absent_manifests:
+            missing = ", ".join(f"`{path}`" for path in absent_manifests)
+            why = (
+                f" The base checkout lacks {missing}, so the base binary was built from a "
+                "legacy package manifest with a different dependency graph."
+            )
     return (
         f"{named} {listed} {verb} between the two binaries.{why} A gated row that moves "
         "without a change to what it measures is the binary's inlining of a neighbour: a row "

@@ -268,13 +268,14 @@ lint() {
             # The workspace's public documentation, every feature on, builds without a warning,
             # so a moved or renamed item cannot leave a dangling or private link behind.
             (set -x; RUSTDOCFLAGS='-D warnings' cargo doc "${cfg[@]}" --workspace --no-deps --all-features) ;;
-        # Meaningful only because `smg-gateway-tests` and `smg-test-harness` disable
-        # `smg`'s default features; see model_gateway/integration/Cargo.toml.
+        # Meaningful only because `smg-gateway-tests`, `smg-gateway-benches`, and
+        # `smg-test-harness` disable `smg`'s default features; see
+        # model_gateway/integration/Cargo.toml and model_gateway/benches/Cargo.toml.
         # Both subsets share one target directory so the second pass reuses
         # compiled dependencies instead of spinning up a second cold runner.
         provider-subsets)
-            (set -x; cargo clippy "${cfg[@]}" -p smg -p smg-gateway-tests -p smg-external-router --no-default-features --features smg/grpc-client,smg/jemalloc-stats,smg-gateway-tests/grpc-client,smg-gateway-tests/jemalloc-stats --all-targets -- -D warnings)
-            (set -x; cargo clippy "${cfg[@]}" -p smg -p smg-gateway-tests -p smg-external-router --no-default-features --features smg/grpc-client,smg/jemalloc-stats,smg/provider-anthropic,smg-gateway-tests/grpc-client,smg-gateway-tests/jemalloc-stats,smg-gateway-tests/provider-anthropic --all-targets -- -D warnings) ;;
+            (set -x; cargo clippy "${cfg[@]}" -p smg -p smg-gateway-tests -p smg-gateway-benches -p smg-external-router --no-default-features --features smg/grpc-client,smg/jemalloc-stats,smg-gateway-tests/grpc-client,smg-gateway-tests/jemalloc-stats,smg-gateway-benches/grpc-client,smg-gateway-benches/jemalloc-stats --all-targets -- -D warnings)
+            (set -x; cargo clippy "${cfg[@]}" -p smg -p smg-gateway-tests -p smg-gateway-benches -p smg-external-router --no-default-features --features smg/grpc-client,smg/jemalloc-stats,smg/provider-anthropic,smg-gateway-tests/grpc-client,smg-gateway-tests/jemalloc-stats,smg-gateway-tests/provider-anthropic,smg-gateway-benches/grpc-client,smg-gateway-benches/jemalloc-stats,smg-gateway-benches/provider-anthropic --all-targets -- -D warnings) ;;
         # The default feature set needs no OpenCV: run where the OpenCV libraries are not installed.
         default-build)
             (set -x; cargo check "${cfg[@]}" -p llm-multimodal)
@@ -318,28 +319,35 @@ print(json.dumps(rows, separators=(",", ":")))
 
 check() {
     local shard status=0 members gateway smg_tests smg_benches bench_only_non_benches
-    {
-        # Assigned before use, so a failed read fails the check instead of emptying a list.
-        members=$(metadata | python3 -c 'import json,sys; print(" ".join(sorted(p["name"] for p in json.load(sys.stdin)["packages"])))')
-        gateway=$(test_targets smg-gateway-tests | tr '\n' ' ')
-        smg_tests=$(test_targets smg | tr '\n' ' ')
-        smg_benches=$(metadata | python3 -c '
+    # Query metadata before the pipeline below: `... || status=$?` disables
+    # errexit inside a pipeline, so a failing reader there would print empty
+    # output and could let a bad target slip past the check.
+    members=$(metadata | python3 -c 'import json,sys; print(" ".join(sorted(p["name"] for p in json.load(sys.stdin)["packages"])))') || return $?
+    gateway=$(test_targets smg-gateway-tests | tr '\n' ' ') || return $?
+    smg_tests=$(test_targets smg | tr '\n' ' ') || return $?
+    smg_benches=$(metadata | python3 -c '
 import json, sys
 for p in json.load(sys.stdin)["packages"]:
     if p["name"] == "smg":
         print(" ".join(sorted(t["name"] for t in p["targets"] if "bench" in t["kind"])))
-')
-        bench_only_non_benches=$(metadata | python3 -c '
+') || return $?
+    bench_only_non_benches=$(metadata | python3 -c '
 import json, sys
 for p in json.load(sys.stdin)["packages"]:
     if p["name"] == "smg-gateway-benches":
         bad = sorted(
-            t["name"] + "(" + ",".join(t["kind"]) + ")"
+            t["name"]
+            + "("
+            + ",".join(t["kind"])
+            + (",test" if t.get("test") else "")
+            + (",doctest" if t.get("doctest") else "")
+            + ")"
             for t in p["targets"]
-            if t["kind"] != ["bench"]
+            if t["kind"] != ["bench"] or t.get("test") or t.get("doctest")
         )
         print(" ".join(bad))
-')
+') || return $?
+    {
         echo "members $members"
         echo "gateway-targets $gateway"
         echo "smg-targets $smg_tests"

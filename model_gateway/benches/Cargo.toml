@@ -22,9 +22,9 @@ provider-openai = ["smg/provider-openai"]
 provider-anthropic = ["smg/provider-anthropic"]
 provider-gemini = ["smg/provider-gemini"]
 providers = ["smg/providers", "provider-openai", "provider-anthropic", "provider-gemini"]
-test-util = ["smg/test-util", "smg-worker/test-util", "smg-grand-central/test-util"]
+test-util = ["smg/test-util", "smg-worker/test-util"]
 # Opt-in heavy dependencies needed only by `kv_index_decision` (mock engine streams)
-# and `decision_paths` (Grand Central controller), kept off default bench builds.
+# and `decision_paths` (Grand Central controller on Linux/macOS), kept off default bench builds.
 kv-index-bench = [
     "test-util",
     "tokio/test-util",
@@ -33,7 +33,7 @@ kv-index-bench = [
     "dep:engine-zmq-client",
     "dep:rmp-serde",
 ]
-decision-paths-bench = ["test-util", "smg-grand-central/controller"]
+decision-paths-bench = ["test-util", "dep:smg-grand-central"]
 
 [dependencies]
 # `default-features = false` so callers selecting non-default feature sets on
@@ -62,7 +62,6 @@ kv-index.workspace = true
 llm-tokenizer.workspace = true
 openai-protocol = { workspace = true, features = ["axum"] }
 smg-auth.workspace = true
-smg-grand-central = { workspace = true, features = ["in-process", "operator", "follower"] }
 smg-grpc-client.workspace = true
 smg-worker = { workspace = true, features = ["axum", "metrics", "runtime", "workflow"] }
 
@@ -86,6 +85,12 @@ rmp-serde = { workspace = true, optional = true }
 
 [target.'cfg(all(not(target_env = "msvc"), not(target_env = "musl")))'.dependencies]
 tikv-jemallocator = { workspace = true }
+
+# Grand Central's controller builds on Linux and macOS alone (matching
+# `model_gateway/Cargo.toml`); `decision_paths` guards controller code by OS,
+# so other platforms still build its classic routing paths with this feature.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+smg-grand-central = { workspace = true, features = ["controller"], optional = true }
 
 [[bench]]
 name = "wasm_middleware_latency"

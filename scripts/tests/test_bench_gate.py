@@ -690,6 +690,16 @@ def test_run_names_the_bench_sources_the_two_binaries_carry(mod, tmp_path, monke
     saved = json.loads((tmp_path / "differ" / "results.json").read_text())
     assert saved["sources"]["base"]["applied"] is False
     assert saved["sources"]["pr"]["files"] == {"benches/a.rs": "aa"}
+    # legacy base lacks the split benchmark manifest: the report discloses the package mismatch
+    record(pr, {"benches/a.rs": "aa", "benches/Cargo.toml": "cc"})
+    record(base, {"benches/a.rs": "aa", "benches/Cargo.toml": None})
+    assert mod.main([*args, str(tmp_path / "legacy")]) == 1
+    text = (tmp_path / "legacy" / "gate.md").read_text()
+    assert (
+        "Bench sources (2 named by the gate file): `benches/Cargo.toml` differs between the two "
+        "binaries. The base checkout lacks `benches/Cargo.toml`, so the base binary was built "
+        "from a legacy package manifest with a different dependency graph." in text
+    )
     # a binary without a record (a local build) says nothing
     mod.sources_record_path(base).unlink()
     assert mod.main([*args, str(tmp_path / "none")]) == 1

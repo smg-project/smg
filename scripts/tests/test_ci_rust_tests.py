@@ -205,6 +205,11 @@ class ShardTableTests(unittest.TestCase):
             manifest = info["manifest"]
             crate = REPO / info["dir"]
             self.assertTrue(manifest.get("bench"), f"{name} must declare [[bench]] targets")
+            for target in manifest.get("bench", []):
+                self.assertFalse(
+                    target.get("test", False),
+                    f"{name} bench {target.get('name')} must not set test = true",
+                )
             for forbidden in ("lib", "bin", "test", "example"):
                 self.assertNotIn(forbidden, manifest, f"{name} must stay bench-only")
             for subdir in ("src", "tests", "examples"):
@@ -807,6 +812,96 @@ class ShardTableTests(unittest.TestCase):
         out = script("check")
         self.assertIn(": OK", out.strip().splitlines()[-1])
 
+    @unittest.skipUnless(shutil.which("cargo"), "needs cargo for the workspace metadata")
+    def test_check_rejects_bench_only_package_with_test_true_bench_target(self):
+        meta = json.loads(
+            subprocess.run(
+                ["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"],
+                check=True,
+                capture_output=True,
+                text=True,
+                cwd=REPO,
+            ).stdout
+        )
+        for pkg in meta["packages"]:
+            if pkg["name"] == "smg-gateway-benches":
+                pkg["targets"][0]["test"] = True
+                break
+        with tempfile.TemporaryDirectory() as tmp:
+            stubs = Path(tmp) / "bin"
+            stubs.mkdir()
+            meta_file = Path(tmp) / "metadata.json"
+            meta_file.write_text(json.dumps(meta))
+            stub = stubs / "cargo"
+            stub.write_text('#!/usr/bin/env bash\ncat "$FAKE_METADATA"\n')
+            stub.chmod(0o755)
+            done = subprocess.run(
+                ["bash", str(SCRIPT), "check"],
+                capture_output=True,
+                text=True,
+                cwd=REPO,
+                env={
+                    "PATH": f"{stubs}:{os.environ['PATH']}",
+                    "FAKE_METADATA": str(meta_file),
+                },
+            )
+            self.assertNotEqual(done.returncode, 0, done.stdout)
+            self.assertIn("smg-gateway-benches has non-bench targets", done.stdout)
+            self.assertIn("(bench,test)", done.stdout)
+
+    @unittest.skipUnless(shutil.which("cargo"), "needs cargo for the workspace metadata")
+    def test_check_fails_when_bench_metadata_query_fails(self):
+        meta = json.loads(
+            subprocess.run(
+                ["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"],
+                check=True,
+                capture_output=True,
+                text=True,
+                cwd=REPO,
+            ).stdout
+        )
+        for pkg in meta["packages"]:
+            if pkg["name"] == "smg-gateway-benches":
+                pkg["targets"].append(
+                    {
+                        "name": "smg_gateway_benches",
+                        "kind": ["lib"],
+                        "test": True,
+                        "doctest": True,
+                    }
+                )
+                break
+        real_python = shutil.which("python3")
+        with tempfile.TemporaryDirectory() as tmp:
+            stubs = Path(tmp) / "bin"
+            stubs.mkdir()
+            meta_file = Path(tmp) / "metadata.json"
+            meta_file.write_text(json.dumps(meta))
+            cargo_stub = stubs / "cargo"
+            cargo_stub.write_text('#!/usr/bin/env bash\ncat "$FAKE_METADATA"\n')
+            cargo_stub.chmod(0o755)
+            py_stub = stubs / "python3"
+            py_stub.write_text(
+                "#!/usr/bin/env bash\n"
+                'if [ "${1:-}" = "-c" ] && [[ "${2:-}" == *"smg-gateway-benches"* ]]; then\n'
+                "    exit 77\n"
+                "fi\n"
+                'exec "$REAL_PYTHON" "$@"\n'
+            )
+            py_stub.chmod(0o755)
+            done = subprocess.run(
+                ["bash", str(SCRIPT), "check"],
+                capture_output=True,
+                text=True,
+                cwd=REPO,
+                env={
+                    "PATH": f"{stubs}:{os.environ['PATH']}",
+                    "FAKE_METADATA": str(meta_file),
+                    "REAL_PYTHON": real_python,
+                },
+            )
+            self.assertEqual(done.returncode, 77, done.stdout + done.stderr)
+
 
 class RunModeTests(unittest.TestCase):
     """`run <shard>` runs every invocation of the shard and fails at the end if any did."""
@@ -1010,13 +1105,17 @@ class LintModeTests(unittest.TestCase):
         self.assertEqual(
             subset_calls,
             [
-                "clippy -p smg -p smg-gateway-tests -p smg-external-router --no-default-features "
-                "--features smg/grpc-client,smg/jemalloc-stats,smg-gateway-tests/grpc-client,"
-                "smg-gateway-tests/jemalloc-stats --all-targets -- -D warnings",
-                "clippy -p smg -p smg-gateway-tests -p smg-external-router --no-default-features "
-                "--features smg/grpc-client,smg/jemalloc-stats,smg/provider-anthropic,"
+                "clippy -p smg -p smg-gateway-tests -p smg-gateway-benches -p smg-external-router "
+                "--no-default-features --features smg/grpc-client,smg/jemalloc-stats,"
                 "smg-gateway-tests/grpc-client,smg-gateway-tests/jemalloc-stats,"
-                "smg-gateway-tests/provider-anthropic --all-targets -- -D warnings",
+                "smg-gateway-benches/grpc-client,smg-gateway-benches/jemalloc-stats "
+                "--all-targets -- -D warnings",
+                "clippy -p smg -p smg-gateway-tests -p smg-gateway-benches -p smg-external-router "
+                "--no-default-features --features smg/grpc-client,smg/jemalloc-stats,"
+                "smg/provider-anthropic,smg-gateway-tests/grpc-client,"
+                "smg-gateway-tests/jemalloc-stats,smg-gateway-tests/provider-anthropic,"
+                "smg-gateway-benches/grpc-client,smg-gateway-benches/jemalloc-stats,"
+                "smg-gateway-benches/provider-anthropic --all-targets -- -D warnings",
             ],
         )
 
