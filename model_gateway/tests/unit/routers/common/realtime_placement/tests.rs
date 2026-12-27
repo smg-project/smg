@@ -775,6 +775,16 @@ fn error_helpers_and_display_cover_all_variants() {
             true,
         ),
         (
+            RealtimePlacementError::AllEligibleExcluded {
+                model: MODEL.to_owned(),
+                retry_after_secs: 1,
+            },
+            StatusCode::SERVICE_UNAVAILABLE,
+            placement::NO_AVAILABLE_WORKERS_CODE,
+            Some(1),
+            false,
+        ),
+        (
             RealtimePlacementError::CapacityExhausted {
                 model: MODEL.to_owned(),
                 retry_after_secs: 1,
@@ -1554,4 +1564,165 @@ fn classify_native_pool_uses_indexed_native_subset_and_short_circuits() {
         .is_none(),
         "first ready worker with room short-circuits to None (Proceed)"
     );
+}
+
+#[tokio::test]
+async fn lease_finish_with_and_add_tokens_report_outcomes_to_grand_central() {
+    let (workers, policies, placer) = make_placer();
+    let a = register(&workers, native_worker(A, 4));
+    let heard = hearing_engine_on(&policies);
+
+    let pending = placer
+        .place(&native_req(MODEL, Duration::ZERO))
+        .await
+        .expect("pending");
+    pending.lease.add_tokens(10, 5, 2);
+    pending.lease.finish_with(Some((200, true)));
+    let events = std::mem::take(&mut *heard.lock().expect("lock"));
+    assert!(
+        events.iter().any(|e| e.starts_with("released"))
+            && !events.iter().any(|e| e.starts_with("completed")),
+        "{events:?}"
+    );
+
+    let mut completed = placer
+        .place(&native_req(MODEL, Duration::ZERO))
+        .await
+        .expect("completed");
+    completed.lease.mark_live(0).expect("live");
+    completed.lease.add_tokens(100, 20, 40);
+    completed.lease.add_tokens(50, 10, 10);
+    completed.lease.finish_with(Some((200, true)));
+    let events = std::mem::take(&mut *heard.lock().expect("lock"));
+    assert!(
+        events
+            .iter()
+            .any(|e| e == "completed Ok 200 in 150 out 30 cached 50"),
+        "{events:?}"
+    );
+
+    let mut failed_live = placer
+        .place(&native_req(MODEL, Duration::ZERO))
+        .await
+        .expect("failed_live");
+    failed_live.lease.mark_live(0).expect("live");
+    failed_live.lease.add_tokens(12, 3, 0);
+    failed_live.lease.finish_with(Some((502, true)));
+    let events = std::mem::take(&mut *heard.lock().expect("lock"));
+    assert!(
+        events
+            .iter()
+            .any(|e| e == "completed ServerError 502 in 12 out 3"),
+        "{events:?}"
+    );
+
+    let mut failed_dispatched = placer
+        .place(&native_req(MODEL, Duration::ZERO))
+        .await
+        .expect("failed_dispatched");
+    failed_dispatched.lease.mark_dispatched().expect("dispatch");
+    failed_dispatched.lease.finish_with(Some((502, false)));
+    let events = std::mem::take(&mut *heard.lock().expect("lock"));
+    assert!(
+        events.iter().any(|e| e == "completed ConnectFailed 502"),
+        "{events:?}"
+    );
+
+    let mut cancelled_with_tokens = placer
+        .place(&native_req(MODEL, Duration::ZERO))
+        .await
+        .expect("cancelled_with_tokens");
+    cancelled_with_tokens.lease.mark_live(0).expect("live");
+    cancelled_with_tokens.lease.add_tokens(7, 2, 1);
+    cancelled_with_tokens.lease.finish_with(None);
+    let events = std::mem::take(&mut *heard.lock().expect("lock"));
+    assert!(
+        events
+            .iter()
+            .any(|e| e == "completed Cancelled in 7 out 2 cached 1"),
+        "{events:?}"
+    );
+
+    let mut dropped = placer
+        .place(&native_req(MODEL, Duration::ZERO))
+        .await
+        .expect("dropped");
+    dropped.lease.mark_live(0).expect("live");
+    drop(dropped);
+    let events = std::mem::take(&mut *heard.lock().expect("lock"));
+    assert!(
+        events.iter().any(|e| e == "completed Cancelled"),
+        "{events:?}"
+    );
+    assert_eq!(a.load(), 0);
+    assert_eq!(
+        placer.worker_counts(a.as_ref()),
+        RealtimeWorkerSlotCounts::default()
+    );
+
+    let (classic_workers, _, classic_placer) = make_placer();
+    let classic_a = register(&classic_workers, native_worker(A, 1));
+    let mut classic = classic_placer
+        .place(&native_req(MODEL, Duration::ZERO))
+        .await
+        .expect("classic");
+    classic.lease.mark_live(0).expect("live");
+    classic.lease.add_tokens(9, 4, 1);
+    classic.lease.finish_with(Some((200, true)));
+    assert_eq!(classic_a.load(), 0);
+}
+
+#[tokio::test]
+async fn all_eligible_excluded_and_policy_refused_map_accurately() {
+    use axum::body::to_bytes;
+
+    use crate::routers::common::realtime_native::map_placement_error;
+
+    let (workers, _, placer) = make_placer();
+    let a = register(&workers, native_worker(A, 2));
+    let excluded = [a.url().to_owned()];
+    let err = placer
+        .place(&RealtimePlacementRequest {
+            exclude_workers: &excluded,
+            setup_timeout: Duration::ZERO,
+            ..RealtimePlacementRequest::native_grpc(MODEL, RealtimeOperation::Transcription)
+        })
+        .await
+        .expect_err("sole worker excluded");
+    assert!(matches!(
+        err,
+        RealtimePlacementError::AllEligibleExcluded { .. }
+    ));
+    let mapped_excluded = map_placement_error(err);
+    assert_eq!(mapped_excluded.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!mapped_excluded.retryable);
+    assert_eq!(mapped_excluded.code, placement::NO_AVAILABLE_WORKERS_CODE);
+    assert_eq!(mapped_excluded.retry_after_secs(), Some(1));
+
+    let mut resp = error::create_error(
+        StatusCode::TOO_MANY_REQUESTS,
+        "rate_limit_exceeded",
+        "custom detailed limit",
+    );
+    resp.headers_mut()
+        .insert(RETRY_AFTER, HeaderValue::from_static("7"));
+    resp.headers_mut()
+        .insert("x-smg-preempted", HeaderValue::from_static("1"));
+    resp.headers_mut()
+        .insert("x-refusal-detail", HeaderValue::from_static("custom-quota"));
+    let mapped = map_placement_error(RealtimePlacementError::PolicyRefused(Box::new(resp)));
+    assert_eq!(mapped.ws_close_code(), 1013);
+    assert_eq!(
+        mapped.to_realtime_error(Some("e1".to_owned())).code,
+        Some("rate_limit_exceeded".to_owned())
+    );
+    let raw = mapped.into_http_response();
+    assert_eq!(raw.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(raw.headers()["x-smg-preempted"], "1");
+    assert_eq!(raw.headers()["x-refusal-detail"], "custom-quota");
+    assert_eq!(raw.headers()[RETRY_AFTER], "7");
+    let bytes = to_bytes(raw.into_body(), 4096).await.expect("body");
+    let body_json: serde_json::Value = serde_json::from_slice(&bytes).expect("json body");
+    assert_eq!(body_json["error"]["code"], "rate_limit_exceeded");
+    assert_eq!(body_json["error"]["message"], "custom detailed limit");
 }

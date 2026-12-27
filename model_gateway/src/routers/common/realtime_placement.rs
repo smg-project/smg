@@ -235,6 +235,10 @@ pub enum RealtimePlacementError {
         model: String,
         retry_after_secs: u32,
     },
+    AllEligibleExcluded {
+        model: String,
+        retry_after_secs: u32,
+    },
     CapacityExhausted {
         model: String,
         retry_after_secs: u32,
@@ -279,6 +283,16 @@ impl RealtimePlacementError {
                 error::service_unavailable(
                     placement::NO_AVAILABLE_WORKERS_CODE,
                     format!("All eligible realtime workers for model '{model}' are unavailable"),
+                ),
+                retry_after_secs,
+            ),
+            Self::AllEligibleExcluded {
+                model,
+                retry_after_secs,
+            } => retry_after_response(
+                error::service_unavailable(
+                    placement::NO_AVAILABLE_WORKERS_CODE,
+                    format!("All eligible realtime workers for model '{model}' were already tried"),
                 ),
                 retry_after_secs,
             ),
@@ -340,9 +354,9 @@ impl RealtimePlacementError {
     pub fn error_code(&self) -> &str {
         match self {
             Self::ModelNotFound { .. } => placement::MODEL_NOT_FOUND_CODE,
-            Self::NoEligibleWorker { .. } | Self::WorkersUnavailable { .. } => {
-                placement::NO_AVAILABLE_WORKERS_CODE
-            }
+            Self::NoEligibleWorker { .. }
+            | Self::WorkersUnavailable { .. }
+            | Self::AllEligibleExcluded { .. } => placement::NO_AVAILABLE_WORKERS_CODE,
             Self::CapacityExhausted { .. } => REALTIME_CAPACITY_EXHAUSTED_CODE,
             Self::SetupTimeout { .. } => placement::HOLD_TIMEOUT_CODE,
             Self::ControllerUnavailable { .. } => REALTIME_CONTROLLER_UNAVAILABLE_CODE,
@@ -357,6 +371,9 @@ impl RealtimePlacementError {
     pub fn retry_after_secs(&self) -> Option<u32> {
         match self {
             Self::WorkersUnavailable {
+                retry_after_secs, ..
+            }
+            | Self::AllEligibleExcluded {
                 retry_after_secs, ..
             }
             | Self::CapacityExhausted {
@@ -391,6 +408,7 @@ impl RealtimePlacementError {
             }
             Self::ModelNotFound { .. }
             | Self::NoEligibleWorker { .. }
+            | Self::AllEligibleExcluded { .. }
             | Self::ConnectFailed { .. } => false,
         }
     }
@@ -410,6 +428,12 @@ impl fmt::Display for RealtimePlacementError {
                 write!(
                     f,
                     "all eligible realtime workers for '{model}' are unavailable"
+                )
+            }
+            Self::AllEligibleExcluded { model, .. } => {
+                write!(
+                    f,
+                    "all eligible realtime workers for '{model}' were already tried"
                 )
             }
             Self::CapacityExhausted { model, .. } => {
@@ -1198,6 +1222,42 @@ impl RealtimeLeaseGuard {
         }
     }
 
+    /// Accumulate session token usage onto the dispatched or live Grand Central end handle.
+    pub fn add_tokens(&self, tokens_in: u32, tokens_out: u32, tokens_cached: u32) {
+        if !matches!(
+            self.phase,
+            RealtimeLeasePhase::Dispatched | RealtimeLeasePhase::Live
+        ) {
+            return;
+        }
+        let Some(guard) = &self.load_guard else {
+            return;
+        };
+        let end = placement::RequestEnd::of(guard);
+        if end.is_empty() {
+            return;
+        }
+        if tokens_in != 0 || tokens_out != 0 {
+            end.add_tokens(tokens_in, tokens_out);
+        }
+        if tokens_cached != 0 {
+            end.add_cached_tokens(tokens_cached);
+        }
+    }
+
+    /// Report an optional terminal `(status, answered)` outcome once, then release the lease.
+    pub fn finish_with(mut self, outcome: Option<(u16, bool)>) {
+        if let (Some((status, answered)), Some(guard)) = (outcome, &self.load_guard) {
+            if matches!(
+                self.phase,
+                RealtimeLeasePhase::Dispatched | RealtimeLeasePhase::Live
+            ) {
+                placement::RequestEnd::of(guard).report(status, || answered);
+            }
+        }
+        self.release_inner();
+    }
+
     /// Explicitly release the reservation and lease early (equivalent to `drop`).
     pub fn release(mut self) {
         self.release_inner();
@@ -1752,7 +1812,7 @@ impl GatewayRealtimePlacer {
             });
         }
         if stats.eligible_caller_unexcluded == 0 {
-            return Err(RealtimePlacementError::CapacityExhausted {
+            return Err(RealtimePlacementError::AllEligibleExcluded {
                 model: requested_model.to_owned(),
                 retry_after_secs: 1,
             });

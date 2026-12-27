@@ -114,7 +114,15 @@ use crate::{
         runtime_metrics,
     },
     routers::{
-        common::{placement, realtime::ws::RealtimeQueryParams, worker_selection::WorkerSelector},
+        common::{
+            placement,
+            realtime::ws::RealtimeQueryParams,
+            realtime_native::{
+                parse_realtime_ws_intent, RealtimeAllowedOrigins, RealtimeWsQueryParams,
+                REALTIME_INTENT_TRANSCRIPTION,
+            },
+            worker_selection::WorkerSelector,
+        },
         error as route_error,
         gateway::Gateway,
         grpc::common::responses::spawn_unstored_sweeper,
@@ -718,17 +726,21 @@ async fn v1_realtime_webrtc(
 
 async fn v1_realtime_ws(
     State(state): State<Arc<AppState>>,
-    ValidatedQuery(params): ValidatedQuery<RealtimeQueryParams>,
+    ValidatedQuery(params): ValidatedQuery<RealtimeWsQueryParams>,
     req: Request,
 ) -> Response {
-    let model = match params.model {
-        Some(m) if !m.trim().is_empty() => m,
+    let intent = match parse_realtime_ws_intent(params.intent.as_deref()) {
+        Ok(intent) => intent,
+        Err(msg) => return route_error::bad_request("unsupported_intent", msg),
+    };
+    let model = match params.model.as_deref().map(str::trim) {
+        Some(m) if !m.is_empty() => m.to_owned(),
+        _ if intent == Some(REALTIME_INTENT_TRANSCRIPTION) => String::new(),
         _ => {
-            return (
-                StatusCode::BAD_REQUEST,
+            return route_error::bad_request(
+                "missing_model",
                 "Missing required 'model' query parameter",
-            )
-                .into_response();
+            );
         }
     };
     state.router.route_realtime_ws(req, &model).await
@@ -1519,6 +1531,9 @@ pub fn build_apps(
     let realtime_routes = Router::new()
         .route("/v1/realtime", get(v1_realtime_ws))
         .route("/v1/realtime/calls", post(v1_realtime_webrtc))
+        .layer(Extension(RealtimeAllowedOrigins(
+            cors_allowed_origins.clone().into(),
+        )))
         .route_layer(
             tower::ServiceBuilder::new()
                 .layer(InertLayer(serving_auth_layer.clone()))

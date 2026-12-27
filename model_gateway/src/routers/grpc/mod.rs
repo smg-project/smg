@@ -13,8 +13,11 @@ pub(crate) mod pipeline;
 pub(crate) mod proto_wrapper;
 #[cfg(any(test, feature = "test-util"))]
 pub use proto_wrapper::dispatch_ticket_life;
+pub mod realtime;
 pub(crate) mod regular;
 pub(crate) mod router;
+#[cfg(any(test, feature = "test-util"))]
+pub use router::GrpcRouter;
 pub(crate) mod sequential_pd;
 pub(crate) mod spec;
 #[cfg(test)]

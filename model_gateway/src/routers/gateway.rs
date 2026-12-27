@@ -14,7 +14,10 @@ use async_trait::async_trait;
 use axum::{
     body::Body,
     extract::Request,
-    http::{header::CONTENT_TYPE, HeaderMap, HeaderValue, StatusCode},
+    http::{
+        header::{CONTENT_TYPE, RETRY_AFTER},
+        HeaderMap, HeaderValue, StatusCode,
+    },
     response::{IntoResponse, Response},
 };
 use openai_protocol::{
@@ -58,6 +61,7 @@ use crate::{
             lora,
             pair_index::PdWire,
             placement,
+            realtime_native::{intent_from_query, REALTIME_INTENT_TRANSCRIPTION},
             realtime_placement::RealtimeRouteFilter,
             snapshot::{ModelWorkerSnapshot, RoutingPool, WorkerRegistry, WorkerRegistryExt},
         },
@@ -520,7 +524,7 @@ impl Gateway {
     }
 
     /// Selects a WebSocket Realtime router in IGW mode, keeping HTTP relay ahead of native gRPC
-    /// until the native WebSocket handler lands.
+    /// when no `intent=transcription` is passed.
     fn select_realtime_ws_router(&self, model: &str) -> Option<Arc<dyn RouterTrait>> {
         self.select_realtime_router(Some(model), &RealtimeRouteFilter::http_relay())
             .or_else(|| {
@@ -529,6 +533,24 @@ impl Gateway {
                     &RealtimeRouteFilter::native_grpc(RealtimeOperation::Transcription),
                 )
             })
+    }
+
+    fn select_realtime_ws_router_for_intent(
+        &self,
+        model: &str,
+        intent: Option<&str>,
+    ) -> Option<Arc<dyn RouterTrait>> {
+        if intent == Some(REALTIME_INTENT_TRANSCRIPTION) {
+            return self
+                .select_realtime_router(
+                    Some(model),
+                    &RealtimeRouteFilter::native_grpc(RealtimeOperation::Transcription),
+                )
+                .or_else(|| {
+                    self.select_realtime_router(Some(model), &RealtimeRouteFilter::http_relay())
+                });
+        }
+        self.select_realtime_ws_router(model)
     }
 
     /// A named model's first external worker requires its provider's router; a missing provider
@@ -1686,13 +1708,74 @@ impl RouterTrait for Gateway {
                 "Realtime WebSocket is not supported for InferencePool {scope}"
             ));
         }
+        let intent = match intent_from_query(req.uri().query()) {
+            Ok(intent) => intent,
+            Err(msg) => return route_error::bad_request("unsupported_intent", msg),
+        };
         let miss = || {
             route_error::not_found(
                 "no_router",
                 "No router available for realtime WebSocket request",
             )
         };
-        let router = self.select_realtime_ws_router(model);
+        let trimmed = model.trim();
+        if trimmed.is_empty() {
+            if intent != Some(REALTIME_INTENT_TRANSCRIPTION) {
+                return route_error::bad_request(
+                    "missing_model",
+                    "Missing required 'model' query parameter",
+                );
+            }
+            let router = if self.enable_igw {
+                let routers = self.routers.load();
+                let Some(grpc_router) = routers.get(&router_ids::GRPC_REGULAR).cloned() else {
+                    return route_error::not_implemented(
+                        "realtime_websocket_not_implemented",
+                        "Deferred-model transcription requires a regular gRPC router",
+                    );
+                };
+                if !self
+                    .worker_registry
+                    .global_generation()
+                    .routing()
+                    .realtime_summary()
+                    .has_native_realtime
+                {
+                    let mut resp = route_error::service_unavailable(
+                        "no_available_workers",
+                        "No native Realtime gRPC worker is registered for transcription",
+                    );
+                    resp.headers_mut()
+                        .insert(RETRY_AFTER, HeaderValue::from_static("2"));
+                    return resp;
+                }
+                Some(grpc_router)
+            } else {
+                self.select_router_for_request(None)
+            };
+            return match router {
+                Some(router) => router.route_realtime_ws(req, "").await,
+                None => route_error::not_implemented(
+                    "realtime_websocket_not_implemented",
+                    "Deferred-model transcription requires a regular gRPC router",
+                ),
+            };
+        }
+        let router = self.select_realtime_ws_router_for_intent(trimmed, intent);
+        if router.is_none() && self.enable_igw {
+            let canonical = self.worker_registry.resolve_model_alias(trimmed);
+            let lookup = canonical.as_deref().unwrap_or(trimmed);
+            let snapshot = self.worker_registry.get_routing_snapshot(lookup);
+            if !snapshot.pool(RoutingPool::GrpcPipelineRegular).is_empty()
+                && snapshot.pool(RoutingPool::HttpRegular).is_empty()
+                && snapshot.pool(RoutingPool::External).is_empty()
+            {
+                return route_error::not_implemented(
+                    "realtime_native_not_supported",
+                    format!("Model '{lookup}' has no gRPC worker advertising native Realtime"),
+                );
+            }
+        }
         Self::dispatch_to(router, miss, |router| async move {
             router.route_realtime_ws(req, model).await
         })

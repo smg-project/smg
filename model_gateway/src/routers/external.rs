@@ -498,6 +498,12 @@ impl RouterTrait for ExternalRouterAdapter {
                 "External provider routers do not serve InferencePool {scope}"
             ));
         }
+        if model_id.trim().is_empty() {
+            return smg_external_router::error::not_implemented(
+                "realtime_websocket_not_implemented",
+                "Deferred-model transcription requires a native gRPC realtime worker",
+            );
+        }
         self.inner.route_realtime_ws(req, model_id).await
     }
 
