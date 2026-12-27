@@ -1962,3 +1962,295 @@ async fn closed_events_with_stashed_partial_blocks_queued_commit_and_flushes_bef
     wait_zero(h5.driver.accounting()).await;
     assert_eq!(lock(&mh5.commits).len(), 1, "gen 2 must not be committed");
 }
+
+#[tokio::test]
+async fn typed_stash_and_terminal_slack_preserve_controls_and_bounded_close() {
+    // 1. Pre-commit warning on uncommitted gen 2 under backpressure stays advisory after Commit(2).
+    let h1 = Harness::new(
+        MockBackend::new(caps(1)),
+        RealtimeDriverConfig {
+            outbound_capacity: 1,
+            outbound_control_capacity: 4,
+            backend_event_capacity: 2,
+            ..Default::default()
+        },
+    );
+    let mut s1 = Session::start(&h1.driver);
+    s1.open("pre-warn").await;
+    let mh1 = h1.backend.wait_handle("pre-warn").await;
+    s1.append(1, 0, CHUNK_BYTES);
+    s1.commit(1, "i1", CHUNK_SAMPLES);
+    wait_until(|| lock(&mh1.commits).len() == 1).await;
+    s1.append(2, 0, CHUNK_BYTES);
+    wait_until(|| lock(&mh1.appends).len() == 2).await;
+    mh1.try_emit(RealtimeBackendEvent::Error(
+        RealtimeBackendError::non_fatal(ErrorCode::InvalidAudioData, "warn-2", Some(2)),
+    ));
+    s1.commit(2, "i2", CHUNK_SAMPLES);
+    s1.cancel(1, "stop-1");
+    wait_until(|| lock(&mh1.commits).len() == 2).await;
+    assert_eq!(lock(&mh1.commits)[1].utterance_generation, 2);
+    assert!(matches!(
+        s1.recv().await.payload,
+        Some(server_frame::Payload::Committed(c)) if c.utterance_generation == 1
+    ));
+    assert!(matches!(
+        s1.recv().await.payload,
+        Some(server_frame::Payload::Committed(c)) if c.utterance_generation == 2
+    ));
+    assert!(matches!(
+        s1.recv().await.payload,
+        Some(server_frame::Payload::Error(e))
+            if !e.fatal && e.code == ErrorCode::Cancelled as i32 && e.utterance_generation == Some(1)
+    ));
+    assert!(matches!(
+        s1.recv().await.payload,
+        Some(server_frame::Payload::Error(e))
+            if !e.fatal
+                && e.code == ErrorCode::InvalidAudioData as i32
+                && e.utterance_generation == Some(2)
+    ));
+    mh1.emit(final_ev(2, "i2", "ok-2")).await;
+    assert!(matches!(
+        s1.recv().await.payload,
+        Some(server_frame::Payload::Final(f)) if f.utterance_generation == 2 && f.text == "ok-2"
+    ));
+    s1.close(CloseReason::ClientRequested, "done");
+    s1.expect_closed(CloseReason::ClientRequested).await;
+    wait_zero(h1.driver.accounting()).await;
+
+    // 2. Terminal pair does not evict Error(2) when outbound_control_capacity is 2.
+    let h2 = Harness::new(
+        MockBackend::new(caps(1)),
+        RealtimeDriverConfig {
+            outbound_capacity: 1,
+            outbound_control_capacity: 2,
+            max_pending_commits: 4,
+            close_flush_timeout: Duration::from_millis(20),
+            ..Default::default()
+        },
+    );
+    let mut s2 = Session::start(&h2.driver);
+    s2.open("no-evict").await;
+    let mh2 = h2.backend.wait_handle("no-evict").await;
+    for gen in 1..=4 {
+        s2.append(gen, 0, CHUNK_BYTES);
+        s2.commit(gen, &format!("i{gen}"), CHUNK_SAMPLES);
+    }
+    for gen in 1..=4 {
+        assert!(matches!(
+            s2.recv().await.payload,
+            Some(server_frame::Payload::Committed(c)) if c.utterance_generation == gen
+        ));
+    }
+    mh2.emit(final_ev(1, "i1", "ok-1")).await;
+    mh2.emit(RealtimeBackendEvent::Error(
+        RealtimeBackendError::non_fatal(ErrorCode::ContextLengthExceeded, "e2", Some(2)),
+    ))
+    .await;
+    mh2.emit(RealtimeBackendEvent::Error(
+        RealtimeBackendError::non_fatal(ErrorCode::ContextLengthExceeded, "e4", Some(4)),
+    ))
+    .await;
+    mh2.drop_events();
+    assert!(matches!(
+        s2.recv().await.payload,
+        Some(server_frame::Payload::Final(f)) if f.utterance_generation == 1 && f.text == "ok-1"
+    ));
+    assert!(matches!(
+        s2.recv().await.payload,
+        Some(server_frame::Payload::Error(e))
+            if !e.fatal
+                && e.code == ErrorCode::ContextLengthExceeded as i32
+                && e.utterance_generation == Some(2)
+    ));
+    assert!(matches!(
+        s2.recv().await.payload,
+        Some(server_frame::Payload::Error(e))
+            if !e.fatal
+                && e.code == ErrorCode::ContextLengthExceeded as i32
+                && e.utterance_generation == Some(4)
+    ));
+    s2.expect_err(ErrorCode::EngineFailure, true).await;
+    s2.expect_closed(CloseReason::EngineError).await;
+    assert!(s2.recv_raw().await.is_none());
+    wait_zero(h2.driver.accounting()).await;
+
+    // 3. Leading advisory warning flushes alongside deltas when outbound is empty.
+    let h3 = Harness::new(
+        MockBackend::new(caps(1)),
+        RealtimeDriverConfig {
+            outbound_capacity: 4,
+            backend_event_capacity: 1,
+            ..Default::default()
+        },
+    );
+    let mut s3 = Session::start(&h3.driver);
+    s3.open("warn-burst").await;
+    let mh3 = h3.backend.wait_handle("warn-burst").await;
+    s3.append(1, 0, CHUNK_BYTES);
+    s3.commit(1, "i1", CHUNK_SAMPLES);
+    let _ = s3.recv().await;
+    s3.append(2, 0, CHUNK_BYTES);
+    wait_until(|| lock(&mh3.appends).len() == 2).await;
+    let gate3 = Arc::new(Notify::new());
+    *lock(&mh3.cancel_gate) = Some(Arc::clone(&gate3));
+    s3.cancel(1, "stop-1");
+    mh3.cancel_entered.notified().bounded().await;
+    mh3.emit(RealtimeBackendEvent::Error(
+        RealtimeBackendError::non_fatal(ErrorCode::InvalidAudioData, "warn-2", Some(2)),
+    ))
+    .await;
+    for i in 0..4 {
+        mh3.emit(partial(2, PartialKind::StableDelta, &format!("d{i}")))
+            .await;
+    }
+    gate3.notify_waiters();
+    let mut deltas = Vec::new();
+    let mut saw_warn = false;
+    let mut saw_cancel = false;
+    while !(deltas.len() == 4 && saw_warn && saw_cancel) {
+        match s3.recv().await.payload {
+            Some(server_frame::Payload::Partial(p)) => deltas.push(p.text),
+            Some(server_frame::Payload::Error(e))
+                if !e.fatal && e.code == ErrorCode::InvalidAudioData as i32 =>
+            {
+                saw_warn = true;
+            }
+            Some(server_frame::Payload::Error(e))
+                if !e.fatal && e.code == ErrorCode::Cancelled as i32 =>
+            {
+                saw_cancel = true;
+            }
+            other => panic!("unexpected frame during warn-burst: {other:?}"),
+        }
+    }
+    assert_eq!(deltas, vec!["d0", "d1", "d2", "d3"]);
+    s3.close(CloseReason::ClientRequested, "done");
+    s3.expect_closed(CloseReason::ClientRequested).await;
+    wait_zero(h3.driver.accounting()).await;
+
+    // 4. Disconnect during Cancel(2) with full outbound and gen 1 in flight closes without stalling.
+    let h4 = Harness::new(
+        MockBackend::new(caps(1)),
+        RealtimeDriverConfig {
+            outbound_capacity: 1,
+            outbound_control_capacity: 6,
+            backend_event_capacity: 1,
+            max_pending_commits: 4,
+            close_flush_timeout: Duration::from_millis(20),
+            ..Default::default()
+        },
+    );
+    let mut s4 = Session::start(&h4.driver);
+    s4.open("no-strand").await;
+    let mh4 = h4.backend.wait_handle("no-strand").await;
+    for gen in 1..=3 {
+        s4.append(gen, 0, CHUNK_BYTES);
+        s4.commit(gen, &format!("i{gen}"), CHUNK_SAMPLES);
+    }
+    wait_until(|| lock(&mh4.commits).len() == 1).await;
+    let gate4 = Arc::new(Notify::new());
+    *lock(&mh4.cancel_gate) = Some(Arc::clone(&gate4));
+    s4.cancel(2, "stop-2");
+    mh4.cancel_entered.notified().bounded().await;
+    mh4.emit(partial(3, PartialKind::StableDelta, "drop-3"))
+        .await;
+    mh4.emit(partial(1, PartialKind::StableDelta, "stay-1"))
+        .await;
+    mh4.emit(RealtimeBackendEvent::Error(
+        RealtimeBackendError::non_fatal(ErrorCode::ContextLengthExceeded, "e3", Some(3)),
+    ))
+    .await;
+    mh4.drop_events();
+    gate4.notify_waiters();
+    wait_zero(h4.driver.accounting()).await;
+    let mut saw_e3 = false;
+    let mut saw_fatal = false;
+    let mut saw_closed = false;
+    while let Some(item) = s4.recv_raw().await {
+        match item.unwrap().payload {
+            Some(server_frame::Payload::Partial(p)) => {
+                assert_ne!(p.utterance_generation, 3, "failed gen 3 partial must drop");
+            }
+            Some(server_frame::Payload::Error(e))
+                if !e.fatal
+                    && e.code == ErrorCode::ContextLengthExceeded as i32
+                    && e.utterance_generation == Some(3) =>
+            {
+                saw_e3 = true;
+            }
+            Some(server_frame::Payload::Error(e))
+                if e.fatal && e.code == ErrorCode::EngineFailure as i32 =>
+            {
+                saw_fatal = true;
+            }
+            Some(server_frame::Payload::Closed(c))
+                if c.reason == CloseReason::EngineError as i32 =>
+            {
+                saw_closed = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_e3 && saw_fatal && saw_closed);
+
+    // 5. Four generation-less warnings cannot crowd out ContextLengthExceeded(2).
+    let h5 = Harness::new(
+        MockBackend::new(caps(1)),
+        RealtimeDriverConfig {
+            outbound_capacity: 1,
+            outbound_control_capacity: 6,
+            backend_event_capacity: 1,
+            max_pending_commits: 4,
+            close_flush_timeout: Duration::from_millis(20),
+            ..Default::default()
+        },
+    );
+    let mut s5 = Session::start(&h5.driver);
+    s5.open("no-crowd").await;
+    let mh5 = h5.backend.wait_handle("no-crowd").await;
+    for gen in 1..=2 {
+        s5.append(gen, 0, CHUNK_BYTES);
+        s5.commit(gen, &format!("i{gen}"), CHUNK_SAMPLES);
+    }
+    wait_until(|| lock(&mh5.commits).len() == 1).await;
+    let gate5 = Arc::new(Notify::new());
+    *lock(&mh5.cancel_gate) = Some(Arc::clone(&gate5));
+    s5.cancel(1, "stop-1");
+    mh5.cancel_entered.notified().bounded().await;
+    for i in 0..4 {
+        mh5.emit(RealtimeBackendEvent::Error(
+            RealtimeBackendError::non_fatal(ErrorCode::EngineFailure, format!("w{i}"), None),
+        ))
+        .await;
+    }
+    mh5.emit(RealtimeBackendEvent::Error(
+        RealtimeBackendError::non_fatal(ErrorCode::ContextLengthExceeded, "e2", Some(2)),
+    ))
+    .await;
+    mh5.drop_events();
+    gate5.notify_waiters();
+    wait_zero(h5.driver.accounting()).await;
+    assert_eq!(lock(&mh5.commits).len(), 1, "gen 2 must not be committed");
+    let mut saw_e2 = false;
+    let mut saw_fatal5 = false;
+    while let Some(item) = s5.recv_raw().await {
+        match item.unwrap().payload {
+            Some(server_frame::Payload::Error(e))
+                if !e.fatal
+                    && e.code == ErrorCode::ContextLengthExceeded as i32
+                    && e.utterance_generation == Some(2) =>
+            {
+                saw_e2 = true;
+            }
+            Some(server_frame::Payload::Error(e))
+                if e.fatal && e.code == ErrorCode::EngineFailure as i32 =>
+            {
+                saw_fatal5 = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_e2 && saw_fatal5);
+}

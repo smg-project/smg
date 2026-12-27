@@ -51,8 +51,8 @@ use crate::{
         accounting::{AudioReservation, ProcessingGuard, RealtimeAccounting, SlotGuard},
         backend::{
             RealtimeAudioChunk, RealtimeAudioCredits, RealtimeBackendError, RealtimeBackendEvent,
-            RealtimeCommitRequest, RealtimeOffload, RealtimeOpenRequest, RealtimeSessionBackend,
-            RealtimeSessionHandle,
+            RealtimeCommitRequest, RealtimeFinalEvent, RealtimeOffload, RealtimeOpenRequest,
+            RealtimePartialEvent, RealtimeSessionBackend, RealtimeSessionHandle,
         },
         outbound::{OutboundQueue, PushOutcome, RealtimeSessionStream},
     },
@@ -433,6 +433,17 @@ struct PendingCommit {
     committed_at: Instant,
     partial_seq: u64,
     buffered: AudioReservation,
+    /// Non-fatal failure received after this generation was committed (never set pre-commit).
+    failed: Option<RealtimeBackendError>,
+}
+
+enum StashedEvent {
+    Partial(RealtimePartialEvent),
+    Final(RealtimeFinalEvent),
+    /// Non-fatal notification received for uncommitted `active_gen` or with no generation.
+    AdvisoryError(RealtimeBackendError),
+    /// Non-fatal failure received for the currently `in_flight` utterance.
+    InFlightError(RealtimeBackendError),
 }
 
 struct InFlightUtterance {
@@ -846,12 +857,9 @@ async fn run_session<S>(
         return;
     }
 
-    let max_stashed_events = pre
-        .inner
-        .config
-        .backend_event_capacity
-        .saturating_mul(2)
-        .max(4);
+    let control_poll_cap = pre.inner.config.backend_event_capacity.max(4);
+    let max_stashed_events =
+        control_poll_cap.saturating_add(pre.inner.config.backend_event_capacity);
     let uncommitted = UncommittedAudio::new(&pre.inner.accounting);
     let mut active = ActiveSession {
         handle,
@@ -879,6 +887,7 @@ async fn run_session<S>(
         event_rx_closed: false,
         audio_credits,
         stashed_events: VecDeque::new(),
+        fatal_error: None,
         max_stashed_events,
     };
     active.drive().await;
@@ -910,7 +919,8 @@ struct ActiveSession<S> {
     event_rx: mpsc::Receiver<RealtimeBackendEvent>,
     event_rx_closed: bool,
     audio_credits: RealtimeAudioCredits,
-    stashed_events: VecDeque<RealtimeBackendEvent>,
+    stashed_events: VecDeque<StashedEvent>,
+    fatal_error: Option<RealtimeBackendError>,
     max_stashed_events: usize,
 }
 
@@ -927,6 +937,8 @@ enum AppendReject {
         generation: u64,
     },
     Backend(RealtimeBackendError),
+    EventStreamClosed,
+    PeerClosed,
 }
 
 impl AppendReject {
@@ -938,6 +950,12 @@ impl AppendReject {
             generation,
         }
     }
+}
+
+enum WaitSlot {
+    Ready,
+    Timeout,
+    Exited,
 }
 
 enum ControlResult {
@@ -1005,6 +1023,14 @@ where
             if matches!(self.finish_if_fatal_stashed().await, Step::Exit) {
                 return;
             }
+            self.try_flush_stashed_to_outbound();
+            if self.out.is_peer_closed() {
+                self.abort_for_disconnect().await;
+                return;
+            }
+            if matches!(self.finish_if_fatal_stashed().await, Step::Exit) {
+                return;
+            }
             if self.in_flight.is_none() && (!self.pending_commits.is_empty() || self.client_eof) {
                 if matches!(
                     self.dispatch_next_commit(&mut idle_deadline).await,
@@ -1014,28 +1040,16 @@ where
                 }
                 continue;
             }
-            // Snapshot `tx_capacity` once so stashed-event draining and `select!` agree.
-            let tx_capacity = self.out.tx_capacity();
-            let can_accept =
-                !self.out.has_pending() && self.out.can_accept_backend_event(tx_capacity);
-            if can_accept {
-                if let Some(event) = self.stashed_events.pop_front() {
-                    if matches!(
-                        self.handle_backend_event(event, &mut idle_deadline).await,
-                        Step::Exit
-                    ) {
-                        return;
-                    }
-                    continue;
-                }
-            }
-            if self.event_rx_closed && self.stashed_events.is_empty() {
-                self.fatal_event_stream_closed().await;
+            if self.event_rx_closed {
+                self.finish_event_stream_closed().await;
                 return;
             }
             if idle_deadline.is_none() {
                 idle_deadline = self.next_idle_deadline();
             }
+            let tx_capacity = self.out.tx_capacity();
+            let can_accept =
+                !self.out.has_pending() && self.out.can_accept_backend_event(tx_capacity);
             let (await_capacity, poll_events) = drive_select_flags(
                 self.out.is_peer_closed(),
                 self.out.has_pending(),
@@ -1086,7 +1100,12 @@ where
                 },
                 event = self.event_rx.recv(), if poll_events => match event {
                     Some(event) => {
-                        if matches!(self.handle_backend_event(event, &mut idle_deadline).await, Step::Exit) {
+                        self.ingest_backend_event(event, true);
+                        if self.out.is_peer_closed() {
+                            self.abort_for_disconnect().await;
+                            return;
+                        }
+                        if matches!(self.finish_if_fatal_stashed().await, Step::Exit) {
                             return;
                         }
                     }
@@ -1194,6 +1213,11 @@ where
                 generation,
             }) => self.fatal(code, message, Some(generation)).await,
             Err(AppendReject::Backend(error)) => self.handle_post_open_backend_error(error).await,
+            Err(AppendReject::EventStreamClosed) => self.finish_event_stream_closed().await,
+            Err(AppendReject::PeerClosed) => {
+                self.abort_for_disconnect().await;
+                Step::Exit
+            }
         }
     }
 
@@ -1254,8 +1278,15 @@ where
         }
 
         // Apply ready AudioConsumed credits and surface backend death before enforcing buffer limits.
-        if let Some(error) = self.take_backend_failure(true) {
+        self.drain_ready_backend_events();
+        if self.out.is_peer_closed() {
+            return Err(AppendReject::PeerClosed);
+        }
+        if let Some(error) = self.fatal_error.take() {
             return Err(AppendReject::Backend(error));
+        }
+        if self.event_rx_closed {
+            return Err(AppendReject::EventStreamClosed);
         }
 
         let chunk_bytes = append.pcm.len() as u64;
@@ -1377,6 +1408,11 @@ where
                 .await;
         };
 
+        // Drain prior backend events before committing so pre-commit warnings stay advisory.
+        self.drain_ready_backend_events();
+        if matches!(self.finish_if_stream_dead().await, Step::Exit) {
+            return Step::Exit;
+        }
         let duration_ms = samples_to_ms(samples, self.proto_fmt.sample_rate_hz);
         let moved = std::mem::replace(
             &mut self.uncommitted,
@@ -1390,6 +1426,7 @@ where
             committed_at: Instant::now(),
             partial_seq: moved.partial_seq,
             buffered: moved.buffered,
+            failed: None,
         });
         self.active_gen = next_gen;
         *idle_deadline = None;
@@ -1429,37 +1466,24 @@ where
 
     async fn dispatch_next_commit(&mut self, idle_deadline: &mut Option<Instant>) -> Step {
         while self.in_flight.is_none() {
-            if matches!(self.finish_if_backend_failed(false).await, Step::Exit) {
+            self.drain_ready_backend_events();
+            if matches!(self.finish_if_stream_dead().await, Step::Exit) {
                 return Step::Exit;
             }
-            if let Some(front_gen) = self.pending_commits.front().map(|commit| commit.generation) {
-                if let Some(error) = self.take_stashed_error_for(front_gen) {
-                    let Some(next) = self.pending_commits.pop_front() else {
-                        break;
-                    };
+            if self
+                .pending_commits
+                .front()
+                .is_some_and(|commit| commit.failed.is_some())
+            {
+                let Some(mut next) = self.pending_commits.pop_front() else {
+                    break;
+                };
+                if let Some(error) = next.failed.take() {
                     if matches!(self.fail_pending_commit(next, error).await, Step::Exit) {
                         return Step::Exit;
                     }
-                    continue;
                 }
-            }
-            if self.event_rx_closed {
-                while let Some(pos) = self
-                    .pending_commits
-                    .iter()
-                    .position(|commit| self.has_stashed_error_for(commit.generation))
-                {
-                    let Some(failed) = self.pending_commits.remove(pos) else {
-                        break;
-                    };
-                    if let Some(error) = self.take_stashed_error_for(failed.generation) {
-                        if matches!(self.fail_pending_commit(failed, error).await, Step::Exit) {
-                            return Step::Exit;
-                        }
-                    }
-                }
-                self.fatal_event_stream_closed().await;
-                return Step::Exit;
+                continue;
             }
             let Some(next) = self.pending_commits.pop_front() else {
                 break;
@@ -1506,7 +1530,8 @@ where
             }
         }
         if !self.has_committed_work() && self.client_eof {
-            if matches!(self.finish_if_backend_failed(true).await, Step::Exit) {
+            self.drain_ready_backend_events();
+            if matches!(self.finish_if_stream_dead().await, Step::Exit) {
                 return Step::Exit;
             }
             close_backend(
@@ -1604,13 +1629,15 @@ where
             self.active_gen = next_active;
         }
         self.drain_fenced_backend_events();
-        let treat_closed = self.stashed_events.is_empty()
-            || (self.in_flight.is_none() && !self.has_stashed_error_for_any_pending());
-        if matches!(
-            self.finish_if_backend_failed(treat_closed).await,
-            Step::Exit
-        ) {
+        if self.out.is_peer_closed() {
+            self.abort_for_disconnect().await;
             return Step::Exit;
+        }
+        if matches!(self.finish_if_fatal_stashed().await, Step::Exit) {
+            return Step::Exit;
+        }
+        if self.event_rx_closed && self.stashed_events.is_empty() && !self.has_failed_pending() {
+            return self.finish_event_stream_closed().await;
         }
 
         let cleared = server_frame::Payload::Cleared(UtteranceCleared {
@@ -1620,6 +1647,9 @@ where
         });
         if matches!(self.push_control(cleared).await, Step::Exit) {
             return Step::Exit;
+        }
+        if self.event_rx_closed {
+            return self.finish_event_stream_closed().await;
         }
         if self.in_flight.is_none() {
             return self.dispatch_next_commit(idle_deadline).await;
@@ -1701,13 +1731,15 @@ where
         }
         self.out.discard_generation(target_gen);
         self.drain_fenced_backend_events();
-        let treat_closed = self.stashed_events.is_empty()
-            || (self.in_flight.is_none() && !self.has_stashed_error_for_any_pending());
-        if matches!(
-            self.finish_if_backend_failed(treat_closed).await,
-            Step::Exit
-        ) {
+        if self.out.is_peer_closed() {
+            self.abort_for_disconnect().await;
             return Step::Exit;
+        }
+        if matches!(self.finish_if_fatal_stashed().await, Step::Exit) {
+            return Step::Exit;
+        }
+        if self.event_rx_closed && self.stashed_events.is_empty() && !self.has_failed_pending() {
+            return self.finish_event_stream_closed().await;
         }
 
         if matches!(
@@ -1721,6 +1753,9 @@ where
             Step::Exit
         ) {
             return Step::Exit;
+        }
+        if self.event_rx_closed {
+            return self.finish_event_stream_closed().await;
         }
         if self.in_flight.is_none() {
             return self.dispatch_next_commit(idle_deadline).await;
@@ -1772,7 +1807,8 @@ where
             }
         }
         if !self.has_committed_work() {
-            if matches!(self.finish_if_backend_failed(true).await, Step::Exit) {
+            self.drain_ready_backend_events();
+            if matches!(self.finish_if_stream_dead().await, Step::Exit) {
                 return Step::Exit;
             }
             close_backend(
@@ -1830,8 +1866,8 @@ where
             tokio::pin!(sleep);
             loop {
                 let poll_events = !self.event_rx_closed
-                    && !self.has_fatal_stashed()
-                    && self.stashed_partial_count() < self.max_stashed_events;
+                    && self.fatal_error.is_none()
+                    && self.stashed_events.len() < self.inner.config.backend_event_capacity.max(4);
                 tokio::select! {
                     biased;
                     _ = &mut self.disconnect_rx => break Outcome::Disconnect,
@@ -1840,7 +1876,7 @@ where
                     () = &mut sleep => break Outcome::Timeout,
                     () = self.audio_credits.notified() => self.drain_audio_credits(),
                     event = self.event_rx.recv(), if poll_events => match event {
-                        Some(event) => self.ingest_backend_event(event),
+                        Some(event) => self.ingest_backend_event(event, false),
                         None => self.event_rx_closed = true,
                     },
                 }
@@ -1878,33 +1914,28 @@ where
         }
     }
 
-    async fn handle_backend_event(
-        &mut self,
-        event: RealtimeBackendEvent,
-        idle_deadline: &mut Option<Instant>,
-    ) -> Step {
+    fn apply_stashed_event_sync(&mut self, event: StashedEvent) -> PushOutcome {
         match event {
-            RealtimeBackendEvent::Partial(partial) => {
-                if partial.kind == PartialKind::Unspecified
-                    || (!self.include_provisional && partial.kind != PartialKind::StableDelta)
-                {
-                    return Step::Continue;
-                }
+            StashedEvent::Partial(partial) => {
                 let generation = partial.utterance_generation;
-                let partial_seq = self.next_partial_seq(generation);
-                let Some(partial_seq) = partial_seq else {
-                    self.inner.metrics.realtime_stale_event_dropped();
-                    return Step::Continue;
-                };
-                let Ok(partial_seq) = partial_seq else {
-                    self.finish_fatal(
-                        ErrorCode::ProtocolViolation,
-                        "partial_seq counter overflow",
-                        Some(generation),
-                        partial.engine_request_id,
-                    )
-                    .await;
-                    return Step::Exit;
+                let partial_seq = match self.next_partial_seq(generation) {
+                    Some(Ok(seq)) => seq,
+                    Some(Err(())) => {
+                        if self.fatal_error.is_none() {
+                            let mut err = RealtimeBackendError::fatal(
+                                ErrorCode::ProtocolViolation,
+                                "partial_seq counter overflow",
+                            );
+                            err.utterance_generation = Some(generation);
+                            err.engine_request_id = partial.engine_request_id;
+                            self.fatal_error = Some(err);
+                        }
+                        return PushOutcome::Ok;
+                    }
+                    None => {
+                        self.inner.metrics.realtime_stale_event_dropped();
+                        return PushOutcome::Ok;
+                    }
                 };
                 let payload = server_frame::Payload::Partial(TranscriptPartial {
                     utterance_generation: generation,
@@ -1916,16 +1947,15 @@ where
                     audio_end_ms: partial.audio_end_ms,
                     token_count: partial.token_count,
                 });
-                let outcome = self.out.push_data(payload, generation);
-                self.handle_push(outcome).await
+                self.out.push_data(payload, generation)
             }
-            RealtimeBackendEvent::Final(mut final_ev) => {
+            StashedEvent::Final(mut final_ev) => {
                 let Some(flight) = self
                     .in_flight
                     .take_if(|flight| flight.generation == final_ev.utterance_generation)
                 else {
                     self.inner.metrics.realtime_stale_event_dropped();
-                    return Step::Continue;
+                    return PushOutcome::Ok;
                 };
                 let elapsed = flight.committed_at.elapsed();
                 let item_id = if final_ev.item_id.is_empty() {
@@ -1951,67 +1981,44 @@ where
                     usage: Some(final_ev.usage),
                     detected_language: final_ev.detected_language,
                 });
-                let outcome = self.out.push_data(payload, generation);
-                if matches!(self.handle_push(outcome).await, Step::Exit) {
-                    return Step::Exit;
-                }
-                if !self.has_committed_work() && idle_deadline.is_none() {
-                    *idle_deadline = self.next_idle_deadline();
-                }
-                Step::Continue
+                self.out.push_data(payload, generation)
             }
-            RealtimeBackendEvent::AudioConsumed {
-                utterance_generation,
-                bytes,
-                audio_ms,
-            } => {
-                self.apply_audio_consumed(utterance_generation, bytes, audio_ms);
-                Step::Continue
+            StashedEvent::AdvisoryError(error) => {
+                self.out
+                    .push_control(server_frame::Payload::Error(SessionError {
+                        code: error.code as i32,
+                        message: error.message,
+                        fatal: false,
+                        retryable: false,
+                        utterance_generation: error.utterance_generation,
+                        retry_after_ms: None,
+                        engine_request_id: error.engine_request_id,
+                    }))
             }
-            RealtimeBackendEvent::Error(error) if !error.fatal => {
-                if let Some(generation) = error.utterance_generation {
-                    if let Some(flight) = self
-                        .in_flight
-                        .take_if(|flight| flight.generation == generation)
-                    {
-                        self.inner.metrics.realtime_utterance(
-                            RealtimeUtteranceOutcome::Error,
-                            Some(flight.committed_at.elapsed()),
-                        );
-                    } else if let Some(pos) = self
-                        .pending_commits
-                        .iter()
-                        .position(|commit| commit.generation == generation)
-                    {
-                        if let Some(commit) = self.pending_commits.remove(pos) {
-                            self.inner.metrics.realtime_utterance(
-                                RealtimeUtteranceOutcome::Error,
-                                Some(commit.committed_at.elapsed()),
-                            );
-                        }
-                    } else if generation != self.active_gen {
-                        self.inner.metrics.realtime_stale_event_dropped();
-                        return Step::Continue;
-                    }
-                }
-                let step = self
-                    .emit_non_fatal(
-                        error.code,
-                        error.message,
-                        error.utterance_generation,
-                        error.engine_request_id,
-                    )
-                    .await;
-                // Only arm when unset so non-fatal backend errors cannot extend idle time.
-                if matches!(step, Step::Continue)
-                    && !self.has_committed_work()
-                    && idle_deadline.is_none()
-                {
-                    *idle_deadline = self.next_idle_deadline();
-                }
-                step
+            StashedEvent::InFlightError(error) => {
+                let Some(flight) = error
+                    .utterance_generation
+                    .and_then(|gen| self.in_flight.take_if(|flight| flight.generation == gen))
+                else {
+                    self.inner.metrics.realtime_stale_event_dropped();
+                    return PushOutcome::Ok;
+                };
+                self.inner.metrics.realtime_utterance(
+                    RealtimeUtteranceOutcome::Error,
+                    Some(flight.committed_at.elapsed()),
+                );
+                drop(flight);
+                self.out
+                    .push_control(server_frame::Payload::Error(SessionError {
+                        code: error.code as i32,
+                        message: error.message,
+                        fatal: false,
+                        retryable: false,
+                        utterance_generation: error.utterance_generation,
+                        retry_after_ms: None,
+                        engine_request_id: error.engine_request_id,
+                    }))
             }
-            RealtimeBackendEvent::Error(error) => self.handle_post_open_backend_error(error).await,
         }
     }
 
@@ -2052,138 +2059,76 @@ where
                 .any(|commit| commit.generation == generation)
     }
 
-    fn is_fenced_event(&self, event: &RealtimeBackendEvent) -> bool {
+    fn is_live_unfailed_generation(&self, generation: u64) -> bool {
+        generation == self.active_gen
+            || self
+                .in_flight
+                .as_ref()
+                .is_some_and(|flight| flight.generation == generation)
+            || self
+                .pending_commits
+                .iter()
+                .any(|commit| commit.generation == generation && commit.failed.is_none())
+    }
+
+    fn is_fenced_stashed(&self, event: &StashedEvent) -> bool {
         match event {
-            RealtimeBackendEvent::Partial(partial) => {
-                !self.is_live_generation(partial.utterance_generation)
+            StashedEvent::Partial(partial) => {
+                !self.is_live_unfailed_generation(partial.utterance_generation)
             }
-            RealtimeBackendEvent::Final(final_ev) => !self
+            StashedEvent::Final(final_ev) => !self
                 .in_flight
                 .as_ref()
                 .is_some_and(|flight| flight.generation == final_ev.utterance_generation),
-            RealtimeBackendEvent::AudioConsumed {
-                utterance_generation,
-                ..
-            } => !self.is_live_generation(*utterance_generation),
-            RealtimeBackendEvent::Error(error) => {
-                !error.fatal
-                    && error
-                        .utterance_generation
-                        .is_some_and(|gen| !self.is_live_generation(gen))
-            }
+            StashedEvent::InFlightError(error) => !error.utterance_generation.is_some_and(|gen| {
+                self.in_flight
+                    .as_ref()
+                    .is_some_and(|flight| flight.generation == gen)
+            }),
+            StashedEvent::AdvisoryError(error) => error
+                .utterance_generation
+                .is_some_and(|gen| !self.is_live_generation(gen)),
         }
     }
 
-    fn stashed_partial_count(&self) -> usize {
-        self.stashed_events
+    fn has_failed_pending(&self) -> bool {
+        self.pending_commits
             .iter()
-            .filter(|event| matches!(event, RealtimeBackendEvent::Partial(_)))
-            .count()
+            .any(|commit| commit.failed.is_some())
     }
 
-    fn stashed_nonfatal_error_count(&self) -> usize {
-        self.stashed_events
-            .iter()
-            .filter(|event| matches!(event, RealtimeBackendEvent::Error(error) if !error.fatal))
-            .count()
-    }
-
-    fn has_fatal_stashed(&self) -> bool {
-        self.stashed_events
-            .iter()
-            .any(|event| matches!(event, RealtimeBackendEvent::Error(error) if error.fatal))
-    }
-
-    fn has_stashed_error_for(&self, generation: u64) -> bool {
+    fn has_stashed_in_flight_terminal(&self) -> bool {
         self.stashed_events.iter().any(|event| {
             matches!(
                 event,
-                RealtimeBackendEvent::Error(error)
-                    if !error.fatal && error.utterance_generation == Some(generation)
+                StashedEvent::Final(_) | StashedEvent::InFlightError(_)
             )
         })
     }
 
-    fn has_stashed_error_for_any_pending(&self) -> bool {
-        self.pending_commits
+    fn stashed_bounded_count(&self) -> usize {
+        self.stashed_events
             .iter()
-            .any(|commit| self.has_stashed_error_for(commit.generation))
+            .filter(|event| {
+                matches!(
+                    event,
+                    StashedEvent::Partial(_) | StashedEvent::AdvisoryError(_)
+                )
+            })
+            .count()
     }
 
-    fn try_flush_one_stashed_partial(&mut self) -> bool {
-        match self.out.try_flush_pending() {
-            PushOutcome::Ok => {}
-            PushOutcome::PeerClosed => return false,
-            PushOutcome::SeqOverflow => {
-                self.out.mark_peer_closed();
-                return false;
-            }
-            PushOutcome::Overflow => {
-                self.record_stash_overflow();
-                return false;
-            }
-        }
-        let tx_capacity = self.out.tx_capacity();
-        if self.out.has_pending() || !self.out.can_accept_backend_event(tx_capacity) {
-            return false;
-        }
-        let pos = self.stashed_events.iter().enumerate().find_map(|(i, ev)| {
-            let RealtimeBackendEvent::Partial(partial) = ev else {
-                return None;
-            };
-            let generation = partial.utterance_generation;
-            let blocked = self
-                .stashed_events
-                .iter()
-                .take(i)
-                .any(|earlier| match earlier {
-                    RealtimeBackendEvent::Final(_) => true,
-                    RealtimeBackendEvent::Error(err) => {
-                        err.utterance_generation.is_none()
-                            || err.utterance_generation == Some(generation)
-                    }
-                    _ => false,
-                });
-            (!blocked).then_some(i)
+    fn record_stash_overflow(&mut self) {
+        self.fatal_error.get_or_insert_with(|| {
+            RealtimeBackendError::fatal(
+                ErrorCode::EngineFailure,
+                "backend event stash overflow while outbound stream is full",
+            )
         });
-        let Some(pos) = pos else {
-            return false;
-        };
-        let Some(RealtimeBackendEvent::Partial(partial)) = self.stashed_events.remove(pos) else {
-            return false;
-        };
-        let generation = partial.utterance_generation;
-        let partial_seq = match self.next_partial_seq(generation) {
-            Some(Ok(seq)) => seq,
-            Some(Err(())) => {
-                if !self.has_fatal_stashed() {
-                    let mut err = RealtimeBackendError::fatal(
-                        ErrorCode::ProtocolViolation,
-                        "partial_seq counter overflow",
-                    );
-                    err.utterance_generation = Some(generation);
-                    err.engine_request_id = partial.engine_request_id;
-                    self.stashed_events
-                        .push_back(RealtimeBackendEvent::Error(err));
-                }
-                return false;
-            }
-            None => {
-                self.inner.metrics.realtime_stale_event_dropped();
-                return true;
-            }
-        };
-        let payload = server_frame::Payload::Partial(TranscriptPartial {
-            utterance_generation: generation,
-            partial_seq,
-            kind: partial.kind as i32,
-            text: partial.text,
-            engine_request_id: partial.engine_request_id,
-            submission_ordinal: partial.submission_ordinal,
-            audio_end_ms: partial.audio_end_ms,
-            token_count: partial.token_count,
-        });
-        match self.out.push_data(payload, generation) {
+    }
+
+    fn handle_sync_push(&mut self, outcome: PushOutcome) -> bool {
+        match outcome {
             PushOutcome::Ok => true,
             PushOutcome::PeerClosed => false,
             PushOutcome::SeqOverflow => {
@@ -2197,79 +2142,111 @@ where
         }
     }
 
-    fn record_stash_overflow(&mut self) {
-        if !self.has_fatal_stashed() {
-            self.stashed_events.push_back(RealtimeBackendEvent::Error(
-                RealtimeBackendError::fatal(
-                    ErrorCode::EngineFailure,
-                    "backend event stash overflow while outbound stream is full",
-                ),
-            ));
+    fn try_flush_stashed_to_outbound(&mut self) {
+        while !self.stashed_events.is_empty() && self.fatal_error.is_none() {
+            let flush = self.out.try_flush_pending();
+            if !self.handle_sync_push(flush) {
+                break;
+            }
+            let tx_capacity = self.out.tx_capacity();
+            if self.out.has_pending() || !self.out.can_accept_backend_event(tx_capacity) {
+                break;
+            }
+            let Some(event) = self.stashed_events.pop_front() else {
+                break;
+            };
+            let outcome = self.apply_stashed_event_sync(event);
+            if !self.handle_sync_push(outcome) {
+                break;
+            }
         }
     }
 
-    fn ingest_backend_event(&mut self, event: RealtimeBackendEvent) {
-        if let RealtimeBackendEvent::AudioConsumed {
-            utterance_generation,
-            bytes,
-            audio_ms,
-        } = event
-        {
-            self.apply_audio_consumed(utterance_generation, bytes, audio_ms);
-            return;
+    fn push_stashed_bounded(&mut self, event: StashedEvent, allow_flush: bool) {
+        if self.stashed_bounded_count() >= self.max_stashed_events {
+            if allow_flush {
+                self.try_flush_stashed_to_outbound();
+                if self.out.is_peer_closed() || self.fatal_error.is_some() {
+                    return;
+                }
+            }
+            if self.stashed_bounded_count() >= self.max_stashed_events {
+                self.record_stash_overflow();
+                return;
+            }
         }
-        if self.is_fenced_event(&event) {
-            self.inner.metrics.realtime_stale_event_dropped();
-            return;
-        }
-        match &event {
+        self.stashed_events.push_back(event);
+    }
+
+    fn ingest_backend_event(&mut self, event: RealtimeBackendEvent, allow_flush: bool) {
+        match event {
+            RealtimeBackendEvent::AudioConsumed {
+                utterance_generation,
+                bytes,
+                audio_ms,
+            } => self.apply_audio_consumed(utterance_generation, bytes, audio_ms),
+            RealtimeBackendEvent::Error(error) if error.fatal => {
+                self.fatal_error.get_or_insert(error);
+            }
             RealtimeBackendEvent::Partial(partial) => {
+                if !self.is_live_unfailed_generation(partial.utterance_generation) {
+                    self.inner.metrics.realtime_stale_event_dropped();
+                    return;
+                }
                 if partial.kind == PartialKind::Unspecified
                     || (!self.include_provisional && partial.kind != PartialKind::StableDelta)
                 {
                     return;
                 }
-                if self.stashed_partial_count() >= self.max_stashed_events {
-                    while self.try_flush_one_stashed_partial() {}
-                    if self.out.is_peer_closed() || self.has_fatal_stashed() {
-                        return;
-                    }
-                    if self.stashed_partial_count() >= self.max_stashed_events {
-                        self.record_stash_overflow();
-                        return;
-                    }
-                }
+                self.push_stashed_bounded(StashedEvent::Partial(partial), allow_flush);
             }
             RealtimeBackendEvent::Final(final_ev) => {
-                let duplicate = self.stashed_events.iter().any(|existing| {
-                    matches!(
-                        existing,
-                        RealtimeBackendEvent::Final(f)
-                            if f.utterance_generation == final_ev.utterance_generation
-                    )
-                });
-                if duplicate {
+                let matches_flight = self
+                    .in_flight
+                    .as_ref()
+                    .is_some_and(|flight| flight.generation == final_ev.utterance_generation);
+                if !matches_flight || self.has_stashed_in_flight_terminal() {
                     self.inner.metrics.realtime_stale_event_dropped();
                     return;
                 }
+                self.stashed_events.push_back(StashedEvent::Final(final_ev));
             }
-            RealtimeBackendEvent::Error(error) if error.fatal => {
-                if self.has_fatal_stashed() {
+            RealtimeBackendEvent::Error(error) => {
+                let Some(gen) = error.utterance_generation else {
+                    self.push_stashed_bounded(StashedEvent::AdvisoryError(error), allow_flush);
                     return;
+                };
+                if self
+                    .in_flight
+                    .as_ref()
+                    .is_some_and(|flight| flight.generation == gen)
+                {
+                    if self.has_stashed_in_flight_terminal() {
+                        self.inner.metrics.realtime_stale_event_dropped();
+                    } else {
+                        self.stashed_events
+                            .push_back(StashedEvent::InFlightError(error));
+                    }
+                } else if let Some(commit) = self
+                    .pending_commits
+                    .iter_mut()
+                    .find(|commit| commit.generation == gen)
+                {
+                    commit.failed.get_or_insert(error);
+                    let before = self.stashed_events.len();
+                    self.stashed_events.retain(|ev| {
+                        !matches!(ev, StashedEvent::Partial(p) if p.utterance_generation == gen)
+                    });
+                    for _ in 0..before.saturating_sub(self.stashed_events.len()) {
+                        self.inner.metrics.realtime_stale_event_dropped();
+                    }
+                } else if gen == self.active_gen {
+                    self.push_stashed_bounded(StashedEvent::AdvisoryError(error), allow_flush);
+                } else {
+                    self.inner.metrics.realtime_stale_event_dropped();
                 }
             }
-            RealtimeBackendEvent::Error(_) => {
-                let cap = self
-                    .max_stashed_events
-                    .max(self.pending_commits.len().saturating_add(2));
-                if self.stashed_nonfatal_error_count() >= cap {
-                    self.record_stash_overflow();
-                    return;
-                }
-            }
-            RealtimeBackendEvent::AudioConsumed { .. } => return,
         }
-        self.stashed_events.push_back(event);
     }
 
     fn drain_audio_credits(&mut self) {
@@ -2280,9 +2257,9 @@ where
 
     fn drain_ready_backend_events(&mut self) {
         self.drain_audio_credits();
-        while !self.event_rx_closed && !self.has_fatal_stashed() && !self.out.is_peer_closed() {
+        while !self.event_rx_closed && self.fatal_error.is_none() && !self.out.is_peer_closed() {
             match self.event_rx.try_recv() {
-                Ok(event) => self.ingest_backend_event(event),
+                Ok(event) => self.ingest_backend_event(event, true),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     self.event_rx_closed = true;
@@ -2295,10 +2272,8 @@ where
     fn drain_fenced_backend_events(&mut self) {
         let mut kept = VecDeque::with_capacity(self.stashed_events.len());
         while let Some(event) = self.stashed_events.pop_front() {
-            if self.is_fenced_event(&event) {
-                if !matches!(event, RealtimeBackendEvent::AudioConsumed { .. }) {
-                    self.inner.metrics.realtime_stale_event_dropped();
-                }
+            if self.is_fenced_stashed(&event) {
+                self.inner.metrics.realtime_stale_event_dropped();
             } else {
                 kept.push_back(event);
             }
@@ -2307,76 +2282,143 @@ where
         self.drain_ready_backend_events();
     }
 
-    fn take_fatal_stashed(&mut self) -> Option<RealtimeBackendError> {
-        let pos = self
+    async fn finish_if_fatal_stashed(&mut self) -> Step {
+        if let Some(error) = self.fatal_error.take() {
+            self.finish_fatal(
+                error.code,
+                error.message,
+                error.utterance_generation,
+                error.engine_request_id,
+            )
+            .await;
+            return Step::Exit;
+        }
+        Step::Continue
+    }
+
+    async fn finish_if_stream_dead(&mut self) -> Step {
+        if self.out.is_peer_closed() {
+            self.abort_for_disconnect().await;
+            return Step::Exit;
+        }
+        if matches!(self.finish_if_fatal_stashed().await, Step::Exit) {
+            return Step::Exit;
+        }
+        if self.event_rx_closed {
+            return self.finish_event_stream_closed().await;
+        }
+        Step::Continue
+    }
+
+    async fn wait_outbound_slot(&mut self, deadline: Instant) -> WaitSlot {
+        let reserve = self.out.reserve_owned();
+        tokio::select! {
+            biased;
+            _ = &mut self.disconnect_rx => {
+                self.abort_for_disconnect().await;
+                WaitSlot::Exited
+            }
+            _ = &mut self.cancel_rx => {
+                self.abort_for_shutdown().await;
+                WaitSlot::Exited
+            }
+            () = tokio::time::sleep_until(deadline) => WaitSlot::Timeout,
+            permit = reserve => {
+                if self.out.has_pending() {
+                    let outcome = self.out.flush_one_owned(permit);
+                    if matches!(self.handle_push(outcome).await, Step::Exit) {
+                        return WaitSlot::Exited;
+                    }
+                } else if permit.is_err() {
+                    self.abort_for_disconnect().await;
+                    return WaitSlot::Exited;
+                }
+                WaitSlot::Ready
+            }
+        }
+    }
+
+    async fn wait_control_room(&mut self, deadline: Instant) -> Step {
+        loop {
+            let flush = self.out.try_flush_pending();
+            if matches!(self.handle_push(flush).await, Step::Exit) {
+                return Step::Exit;
+            }
+            if self.out.has_control_room() {
+                return Step::Continue;
+            }
+            match self.wait_outbound_slot(deadline).await {
+                WaitSlot::Ready => {}
+                WaitSlot::Timeout => {
+                    self.abort_for_protocol_limit().await;
+                    return Step::Exit;
+                }
+                WaitSlot::Exited => return Step::Exit,
+            }
+        }
+    }
+
+    async fn finish_event_stream_closed(&mut self) -> Step {
+        if self.out.is_peer_closed() {
+            self.abort_for_disconnect().await;
+            return Step::Exit;
+        }
+        if matches!(self.finish_if_fatal_stashed().await, Step::Exit) {
+            return Step::Exit;
+        }
+        let deadline = Instant::now() + self.inner.config.close_flush_timeout;
+        while !self.stashed_events.is_empty() {
+            self.try_flush_stashed_to_outbound();
+            if self.out.is_peer_closed() {
+                self.abort_for_disconnect().await;
+                return Step::Exit;
+            }
+            if matches!(self.finish_if_fatal_stashed().await, Step::Exit) {
+                return Step::Exit;
+            }
+            if self.stashed_events.is_empty() {
+                break;
+            }
+            match self.wait_outbound_slot(deadline).await {
+                WaitSlot::Ready => {}
+                WaitSlot::Timeout => break,
+                WaitSlot::Exited => return Step::Exit,
+            }
+        }
+        if let Some(pos) = self
             .stashed_events
             .iter()
-            .position(|event| matches!(event, RealtimeBackendEvent::Error(error) if error.fatal))?;
-        match self.stashed_events.remove(pos) {
-            Some(RealtimeBackendEvent::Error(error)) => Some(error),
-            _ => None,
+            .position(|event| matches!(event, StashedEvent::InFlightError(_)))
+        {
+            if matches!(self.wait_control_room(deadline).await, Step::Exit) {
+                return Step::Exit;
+            }
+            if let Some(event) = self.stashed_events.remove(pos) {
+                let outcome = self.apply_stashed_event_sync(event);
+                if matches!(self.handle_push(outcome).await, Step::Exit) {
+                    return Step::Exit;
+                }
+            }
         }
-    }
-
-    fn take_stashed_error_for(&mut self, generation: u64) -> Option<RealtimeBackendError> {
-        let pos = self.stashed_events.iter().position(|event| {
-            matches!(
-                event,
-                RealtimeBackendEvent::Error(error)
-                    if !error.fatal && error.utterance_generation == Some(generation)
-            )
-        })?;
-        match self.stashed_events.remove(pos) {
-            Some(RealtimeBackendEvent::Error(error)) => Some(error),
-            _ => None,
+        while let Some(pos) = self
+            .pending_commits
+            .iter()
+            .position(|commit| commit.failed.is_some())
+        {
+            if matches!(self.wait_control_room(deadline).await, Step::Exit) {
+                return Step::Exit;
+            }
+            let Some(mut failed) = self.pending_commits.remove(pos) else {
+                break;
+            };
+            if let Some(error) = failed.failed.take() {
+                if matches!(self.fail_pending_commit(failed, error).await, Step::Exit) {
+                    return Step::Exit;
+                }
+            }
         }
-    }
-
-    async fn finish_if_fatal_stashed(&mut self) -> Step {
-        if let Some(error) = self.take_fatal_stashed() {
-            self.finish_fatal(
-                error.code,
-                error.message,
-                error.utterance_generation,
-                error.engine_request_id,
-            )
-            .await;
-            return Step::Exit;
-        }
-        Step::Continue
-    }
-
-    fn take_backend_failure(
-        &mut self,
-        treat_closed_as_fatal: bool,
-    ) -> Option<RealtimeBackendError> {
-        self.drain_ready_backend_events();
-        if let Some(error) = self.take_fatal_stashed() {
-            return Some(error);
-        }
-        if treat_closed_as_fatal && self.event_rx_closed {
-            let mut error = RealtimeBackendError::fatal(
-                ErrorCode::EngineFailure,
-                "backend closed realtime event stream",
-            );
-            error.utterance_generation = self.in_flight.as_ref().map(|flight| flight.generation);
-            return Some(error);
-        }
-        None
-    }
-
-    async fn finish_if_backend_failed(&mut self, treat_closed_as_fatal: bool) -> Step {
-        if let Some(error) = self.take_backend_failure(treat_closed_as_fatal) {
-            self.finish_fatal(
-                error.code,
-                error.message,
-                error.utterance_generation,
-                error.engine_request_id,
-            )
-            .await;
-            return Step::Exit;
-        }
-        Step::Continue
+        self.fatal_event_stream_closed().await;
+        Step::Exit
     }
 
     async fn fatal_event_stream_closed(&mut self) {

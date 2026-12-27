@@ -81,6 +81,7 @@ pub(super) struct OutboundQueue {
     max_pending: usize,
     next_seq: Option<u64>,
     peer_closed: bool,
+    terminal_queued: bool,
 }
 
 impl Drop for OutboundQueue {
@@ -105,6 +106,7 @@ impl OutboundQueue {
             max_pending: control_capacity.saturating_add(1),
             next_seq: Some(1),
             peer_closed: false,
+            terminal_queued: false,
         };
         let stream = RealtimeSessionStream {
             rx,
@@ -117,6 +119,10 @@ impl OutboundQueue {
 
     pub(super) fn is_tx_closed(&self) -> bool {
         self.tx.is_closed()
+    }
+
+    pub(super) fn has_control_room(&self) -> bool {
+        self.pending.len() < self.max_pending
     }
 
     pub(super) const fn is_peer_closed(&self) -> bool {
@@ -224,7 +230,7 @@ impl OutboundQueue {
         });
     }
 
-    fn make_room(&mut self, needed: usize) {
+    fn discard_all_data(&mut self) {
         self.pending.retain(|item| {
             !matches!(
                 item,
@@ -234,11 +240,6 @@ impl OutboundQueue {
                 }
             )
         });
-        while self.pending.len().saturating_add(needed) > self.max_pending {
-            if self.pending.pop_front().is_none() {
-                break;
-            }
-        }
     }
 
     pub(super) fn try_flush_pending(&mut self) -> PushOutcome {
@@ -313,12 +314,17 @@ impl OutboundQueue {
         payloads: &[server_frame::Payload],
         discard_data: bool,
     ) {
-        if self.peer_closed || !matches!(self.try_flush_pending(), PushOutcome::Ok) {
+        if self.peer_closed
+            || self.terminal_queued
+            || !matches!(self.try_flush_pending(), PushOutcome::Ok)
+        {
             return;
         }
+        self.terminal_queued = true;
         if discard_data {
-            self.make_room(payloads.len());
+            self.discard_all_data();
         }
+        // Append the terminal pair into reserved slack (at most 2 frames) without evicting controls.
         for payload in payloads {
             if self.pending.is_empty() {
                 match self.tx.try_reserve() {
@@ -337,9 +343,6 @@ impl OutboundQueue {
                     Err(TrySendError::Full(())) => {}
                 }
             }
-            if discard_data && self.pending.len() >= self.max_pending {
-                break;
-            }
             self.pending.push_back(QueuedItem::Payload {
                 payload: payload.clone(),
                 data_generation: None,
@@ -348,10 +351,14 @@ impl OutboundQueue {
     }
 
     pub(super) fn queue_terminal_status(&mut self, status: Status) {
-        if self.peer_closed || !matches!(self.try_flush_pending(), PushOutcome::Ok) {
+        if self.peer_closed
+            || self.terminal_queued
+            || !matches!(self.try_flush_pending(), PushOutcome::Ok)
+        {
             return;
         }
-        self.make_room(1);
+        self.terminal_queued = true;
+        self.discard_all_data();
         if self.pending.is_empty() {
             match self.tx.try_reserve() {
                 Ok(permit) => {
@@ -365,9 +372,7 @@ impl OutboundQueue {
                 Err(TrySendError::Full(())) => {}
             }
         }
-        if self.pending.len() < self.max_pending {
-            self.pending.push_back(QueuedItem::Status(status));
-        }
+        self.pending.push_back(QueuedItem::Status(status));
     }
 
     fn move_pending_to_tail(&mut self) {
