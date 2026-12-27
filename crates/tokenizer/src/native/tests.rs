@@ -3315,6 +3315,22 @@ fn fast_added_bounds_collision_probe_comparisons() {
             .matches_automaton_from(&short_hostile, 0)
             .collect::<Vec<_>>()
     );
+
+    // Colliding hits must retain prior failed probe bytes so repeated deep hits still hand over.
+    let hit_input = short_tokens[2].content.repeat(8);
+    let mut hit_state = FastState::default();
+    assert_eq!(
+        short_fast.next_match(&hit_input, &mut hit_state),
+        Some((0..12, 2))
+    );
+    assert_eq!(hit_state.failed_work_bytes, 24);
+    assert_eq!(short_fast.next_match(&hit_input, &mut hit_state), None);
+    assert!(hit_state.handed_over);
+    assert_eq!(hit_state.at, 12);
+    assert_eq!(hit_state.failed_work_bytes, 48);
+    let hit_got: Vec<_> = short_added.matches(&hit_input).collect();
+    let hit_want: Vec<_> = (0..8).map(|i| (i * 12..(i + 1) * 12, 2)).collect();
+    assert_eq!(hit_got, hit_want);
 }
 
 #[test]
