@@ -3790,16 +3790,6 @@ async def _start_http_facade(owner, config):
     if _encoder_metrics_enabled(config):
         metrics_slots = threading.BoundedSemaphore(_MAX_CONCURRENT_METRICS_SCRAPES)
 
-        def _run_scrape():
-            try:
-                return _render_encoder_metrics()
-            except (ValueError, OSError) as exc:
-                logger.warning("Failed to collect encoder metrics: %s", str(exc))
-                raise
-            except Exception as exc:
-                logger.warning("Failed to render encoder metrics: %s", exc, exc_info=exc)
-                raise
-
         def _finish_scrape(fut):
             try:
                 if not fut.cancelled():
@@ -3815,21 +3805,44 @@ async def _start_http_facade(owner, config):
                     headers={"Retry-After": "1"},
                 )
             loop = asyncio.get_running_loop()
+            loop_thread = threading.get_ident()
+            gate = threading.Event()
+            aborted = False
+
+            def _run_scrape():
+                if threading.get_ident() != loop_thread:
+                    gate.wait()
+                if aborted:
+                    return (500, None, None)
+                try:
+                    body, content_type = _render_encoder_metrics()
+                except (ValueError, OSError) as exc:
+                    logger.warning("Failed to collect encoder metrics: %s", str(exc))
+                    return (503, None, None)
+                except Exception as exc:
+                    logger.warning("Failed to render encoder metrics: %s", exc, exc_info=exc)
+                    return (500, None, None)
+                if body is None:
+                    return (501, None, None)
+                return (200, body, content_type)
+
             try:
                 scrape_future = loop.run_in_executor(None, _run_scrape)
             except BaseException:
+                aborted = True
+                gate.set()
                 metrics_slots.release()
                 raise
             scrape_future.add_done_callback(_finish_scrape)
-            try:
-                body, content_type = await asyncio.shield(scrape_future)
-            except (ValueError, OSError):
-                return web.Response(text="encoder metrics unavailable\n", status=503)
-            except Exception:
-                return web.Response(text="failed to render encoder metrics\n", status=500)
-            if body is None:
+            gate.set()
+            status, body, content_type = await asyncio.shield(scrape_future)
+            if status == 200:
+                return web.Response(body=body, headers={"Content-Type": content_type})
+            if status == 501:
                 return web.Response(text="prometheus_client is not installed\n", status=501)
-            return web.Response(body=body, headers={"Content-Type": content_type})
+            if status == 503:
+                return web.Response(text="encoder metrics unavailable\n", status=503)
+            return web.Response(text="failed to render encoder metrics\n", status=500)
 
         app.router.add_get("/metrics", handle_metrics)
     runner = web.AppRunner(app, access_log=None)

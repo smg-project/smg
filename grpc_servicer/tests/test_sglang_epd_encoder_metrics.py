@@ -335,6 +335,22 @@ async def test_metrics_errors_map_to_503_and_500_without_breaking_receiver(monke
     assert resp_500.status == 500
     assert any("Failed to render encoder metrics" in r.getMessage() for r in caplog.records)
 
+    # StopIteration inside the worker must return 500 and release permits instead of hanging.
+    _install_fake_prometheus(
+        monkeypatch, generate_fn=lambda _reg: (_ for _ in ()).throw(StopIteration("done"))
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        for _ in range(epd_encoder._MAX_CONCURRENT_METRICS_SCRAPES):
+            resp_stop = await asyncio.wait_for(
+                captured["get"]["/metrics"](SimpleNamespace()), timeout=2.0
+            )
+            assert resp_stop.status == 500
+    assert any("Failed to render encoder metrics" in r.getMessage() for r in caplog.records)
+    _install_fake_prometheus(monkeypatch, generate_fn=lambda _reg: b"recovered_stop 1.0\n")
+    resp_ok = await asyncio.wait_for(captured["get"]["/metrics"](SimpleNamespace()), timeout=2.0)
+    assert resp_ok.status == 200 and resp_ok.body == b"recovered_stop 1.0\n"
+
     send_resp = await captured["post"]["/{route}"](_PostRequest("send", {"req_id": "r-ok"}))
     assert send_resp.status == 200
 
@@ -443,7 +459,7 @@ async def test_metrics_scrape_is_off_loop_bounded_and_holds_slot_on_client_cance
 
 @pytest.mark.asyncio
 async def test_metrics_scrape_thread_start_failure_keeps_concurrency_cap(monkeypatch):
-    """A failed executor thread start after queueing must not widen the two-scrape limit."""
+    """A failed executor thread start must not render orphaned work or exceed the two-scrape cap."""
     from concurrent.futures import ThreadPoolExecutor
 
     captured = _install_stub_aiohttp(monkeypatch)
@@ -454,34 +470,25 @@ async def test_metrics_scrape_thread_start_failure_keeps_concurrency_cap(monkeyp
     monkeypatch.delenv("prometheus_multiproc_dir", raising=False)
 
     loop = asyncio.get_running_loop()
-    release_all = threading.Event()
-    blocked_entered = []
-    entered_events = [asyncio.Event(), asyncio.Event()]
+    entered_events = [asyncio.Event(), asyncio.Event(), asyncio.Event()]
+    release_events = [threading.Event(), threading.Event(), threading.Event()]
     active_lock = threading.Lock()
     active_renders = 0
     max_active_renders = 0
-    recovered_renders = 0
-    both_recovered = asyncio.Event()
-    block_renders = False
+    total_renders = 0
 
     def controlled_generate(_registry):
-        nonlocal active_renders, max_active_renders, recovered_renders
-        if not block_renders:
-            with active_lock:
-                recovered_renders += 1
-                if recovered_renders >= 2:
-                    loop.call_soon_threadsafe(both_recovered.set)
-            return b"recovered 1.0\n"
+        nonlocal active_renders, max_active_renders, total_renders
         with active_lock:
+            idx = total_renders
+            total_renders += 1
             active_renders += 1
             max_active_renders = max(max_active_renders, active_renders)
-            idx = len(blocked_entered)
-            blocked_entered.append(idx)
         try:
             if idx < len(entered_events):
                 loop.call_soon_threadsafe(entered_events[idx].set)
-            assert release_all.wait(5), "blocked scrape was not released"
-            return b"blocked 1.0\n"
+                assert release_events[idx].wait(5), f"scrape {idx} was not released"
+            return f"render_{idx} 1.0\n".encode()
         finally:
             with active_lock:
                 active_renders -= 1
@@ -494,48 +501,61 @@ async def test_metrics_scrape_thread_start_failure_keeps_concurrency_cap(monkeyp
     # Reproduce CPython's ThreadPoolExecutor.submit ordering: work is enqueued before Thread.start().
     executor = ThreadPoolExecutor(max_workers=4)
     orig_run_in_executor = loop.run_in_executor
-    fail_once = [True]
+    fail_next_start = [False]
     orig_thread_start = threading.Thread.start
 
-    def fail_first_thread_start(self):
-        if fail_once[0]:
-            fail_once[0] = False
+    def maybe_fail_thread_start(self):
+        if fail_next_start[0]:
+            fail_next_start[0] = False
             raise RuntimeError("can't start new thread")
         return orig_thread_start(self)
 
     monkeypatch.setattr(
         loop, "run_in_executor", lambda _ex, fn, *a: orig_run_in_executor(executor, fn, *a)
     )
-    monkeypatch.setattr(threading.Thread, "start", fail_first_thread_start)
+    monkeypatch.setattr(threading.Thread, "start", maybe_fail_thread_start)
 
     tasks = []
     try:
+        # 1. Occupy worker thread #1 and permit #1.
+        t1 = asyncio.create_task(handle_metrics(SimpleNamespace()))
+        tasks.append(t1)
+        await asyncio.wait_for(entered_events[0].wait(), timeout=2.0)
+
+        # 2. Fail Thread.start() on a second submission after CPython enqueues the job.
+        fail_next_start[0] = True
         with pytest.raises(RuntimeError, match="can't start new thread"):
             await handle_metrics(SimpleNamespace())
 
-        # Let a subsequent thread start and prove BOTH the orphaned queued item and recovery ran.
-        recovery = await asyncio.wait_for(handle_metrics(SimpleNamespace()), timeout=2.0)
-        assert recovery.status == 200
-        await asyncio.wait_for(both_recovered.wait(), timeout=2.0)
-        assert recovered_renders == 2
-
-        # Now start 3 concurrent blocked scrapes: strictly 2 are admitted and the 3rd gets 429.
-        block_renders = True
-        tasks = [
-            asyncio.create_task(handle_metrics(SimpleNamespace())),
-            asyncio.create_task(handle_metrics(SimpleNamespace())),
-        ]
-        await asyncio.wait_for(entered_events[0].wait(), timeout=2.0)
+        # 3. Start a replacement scrape on permit #2 while t1 still blocks thread #1.
+        t2 = asyncio.create_task(handle_metrics(SimpleNamespace()))
+        tasks.append(t2)
         await asyncio.wait_for(entered_events[1].wait(), timeout=2.0)
-        third = await asyncio.wait_for(handle_metrics(SimpleNamespace()), timeout=2.0)
-        assert third.status == 429
-        assert third.headers.get("Retry-After") == "1"
+        shed = await asyncio.wait_for(handle_metrics(SimpleNamespace()), timeout=2.0)
+        assert shed.status == 429 and shed.headers.get("Retry-After") == "1"
+
+        # 4. Release t1 so thread #1 drains the orphaned queue item while t2 stays blocked,
+        #    then submit t3 concurrently and verify peak active renders never exceed 2.
+        release_events[0].set()
+        resp1 = await asyncio.wait_for(t1, timeout=2.0)
+        assert resp1.status == 200
+        t3 = asyncio.create_task(handle_metrics(SimpleNamespace()))
+        tasks.append(t3)
+        await asyncio.wait_for(entered_events[2].wait(), timeout=2.0)
+        shed2 = await asyncio.wait_for(handle_metrics(SimpleNamespace()), timeout=2.0)
+        assert shed2.status == 429 and shed2.headers.get("Retry-After") == "1"
+
+        release_events[1].set()
+        release_events[2].set()
+        resp2, resp3 = await asyncio.wait_for(asyncio.gather(t2, t3), timeout=2.0)
+        assert resp2.status == 200 and resp3.status == 200
         assert max_active_renders == 2
+        assert total_renders == 3, "rejected submission must not execute _render_encoder_metrics"
     finally:
-        release_all.set()
+        for ev in release_events:
+            ev.set()
         if tasks:
-            results = await asyncio.gather(*tasks, return_exceptions=True)
-            assert all(not isinstance(r, BaseException) and r.status == 200 for r in results)
+            await asyncio.gather(*tasks, return_exceptions=True)
         executor.shutdown(wait=True)
 
 
