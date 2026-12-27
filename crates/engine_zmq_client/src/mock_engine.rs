@@ -108,6 +108,8 @@ pub fn default_ready_response() -> EngineCoreReadyResponse {
         video_token_id: None,
         vision_patch_size: None,
         vision_downsample_ratio: None,
+        peer_prefix_endpoint: None,
+        peer_prefix_identity: None,
     }
 }
 

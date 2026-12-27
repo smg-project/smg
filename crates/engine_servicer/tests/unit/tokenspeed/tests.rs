@@ -1319,7 +1319,12 @@ async fn server_info_reports_the_engines_constrained_decoding_policy() {
 
 #[tokio::test]
 async fn info_rpcs_report_the_launcher_facts_and_the_handshake() {
-    let mut h = harness(model_info(), None).await;
+    let ready = EngineCoreReadyResponse {
+        peer_prefix_endpoint: Some("10.0.0.5:7100".to_string()),
+        peer_prefix_identity: Some("0a1b".to_string()),
+        ..default_ready_response()
+    };
+    let mut h = harness_with_ready(model_info(), None, ready).await;
     let model = h
         .client
         .get_model_info(ts::GetModelInfoRequest {})
@@ -1367,6 +1372,18 @@ async fn info_rpcs_report_the_launcher_facts_and_the_handshake() {
                 kind: Some(Kind::StringValue("capture-epoch".to_string()))
             }]
         }))
+    );
+    assert_eq!(
+        scheduler_info.fields["peer_prefix_endpoints"].kind,
+        Some(Kind::ListValue(prost_types::ListValue {
+            values: vec![prost_types::Value {
+                kind: Some(Kind::StringValue("10.0.0.5:7100".to_string()))
+            }]
+        }))
+    );
+    assert_eq!(
+        scheduler_info.fields["peer_prefix_identity"].kind,
+        Some(Kind::StringValue("0a1b".to_string()))
     );
     assert_eq!(
         scheduler_info.fields["shm_namespace_id"].kind,
