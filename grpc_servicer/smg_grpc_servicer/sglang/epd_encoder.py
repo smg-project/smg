@@ -103,6 +103,12 @@ def _encoder_trace_span(rid, modality, trace_headers):
 
 def _pin_unconfirmed_copy_refs(refs, *, encoder=None, batch_rids=(), reason="device sync failure"):
     """Retain buffers/reservations whose device copy or MR release could not be confirmed."""
+    pin_err = None
+    try:
+        with _PINNED_UNCONFIRMED_COPY_REFS_LOCK:
+            _PINNED_UNCONFIRMED_COPY_REFS.append(refs)
+    except BaseException as err:
+        pin_err = err
     if encoder is not None and batch_rids:
         unconfirmed_rids = getattr(encoder, "_smg_unconfirmed_rids", None)
         if not isinstance(unconfirmed_rids, set):
@@ -111,8 +117,8 @@ def _pin_unconfirmed_copy_refs(refs, *, encoder=None, batch_rids=(), reason="dev
         for rid in batch_rids:
             if isinstance(rid, str) and rid:
                 unconfirmed_rids.add(rid)
-    with _PINNED_UNCONFIRMED_COPY_REFS_LOCK:
-        _PINNED_UNCONFIRMED_COPY_REFS.append(refs)
+    if pin_err is not None:
+        raise pin_err
     logger.warning("Pinned unconfirmed encoder copy buffers/reservations after %s", reason)
 
 
@@ -3420,12 +3426,12 @@ def _install_mooncake_staging_pool(encoder):
                         emb,
                         **req_aux,
                     )
+                    results[count] = (emb.nbytes, emb.shape[0], emb.shape[1], None, None)
                     pending = mm_data
                     encoder._register_shared_mr(mm_data, emb)
                     staged[count] = mm_data
-                    pending = None
-                    results[count] = (emb.nbytes, emb.shape[0], emb.shape[1], None, None)
                     count += 1
+                    pending = None
                     off = end
                 encoder._stage_embedding_batch(staged)
                 return results
@@ -3436,10 +3442,16 @@ def _install_mooncake_staging_pool(encoder):
                     or getattr(pending, "_mr_ptr", None) is not None
                     or getattr(pending, "_smg_staging_event", None) is not None
                 ):
-                    pinned_slots |= _rollback_staged_item(pending, quarantine_chain, count)
+                    try:
+                        pinned_slots |= _rollback_staged_item(pending, quarantine_chain, count)
+                    except Exception:
+                        pinned_slots = True
                 idx = count - 1
                 while idx >= 0:
-                    pinned_slots |= _rollback_staged_item(staged[idx], quarantine_chain, idx)
+                    try:
+                        pinned_slots |= _rollback_staged_item(staged[idx], quarantine_chain, idx)
+                    except Exception:
+                        pinned_slots = True
                     idx -= 1
                 if pinned_slots:
                     try:
@@ -3449,7 +3461,7 @@ def _install_mooncake_staging_pool(encoder):
                     except Exception:
                         quarantine_chain[n_reqs] = batch.slots
                         if quarantine_chain[-1] is _UNLINKED:
-                            quarantine_chain[-1] = getattr(encoder, "_smg_quarantine_head", None)
+                            quarantine_chain[-1] = encoder._smg_quarantine_head
                             encoder._smg_quarantine_head = quarantine_chain
                 raise
 
@@ -3531,6 +3543,10 @@ def _install_mooncake_staging_pool(encoder):
     encoder._deregister_shared_mr = deregister_shared_mr
     encoder._smg_mooncake_staging_pool = pool
     encoder._smg_fused_prestaging_enabled = fused_prestaging_enabled
+    if not hasattr(encoder, "_smg_quarantine_head"):
+        encoder._smg_quarantine_head = None
+    if not isinstance(getattr(encoder, "_smg_unconfirmed_rids", None), set):
+        encoder._smg_unconfirmed_rids = set()
     return pool
 
 
@@ -4584,7 +4600,9 @@ class NativeEncoder:
         if isinstance(unconfirmed_rids, set) and rid in unconfirmed_rids:
             unconfirmed_rids.discard(rid)
             if entry.staging_memory is not None:
-                _pin_unconfirmed_copy_refs(entry.staging_memory)
+                _pin_unconfirmed_copy_refs(
+                    entry.staging_memory, reason="unconfirmed request release"
+                )
             entry.sends.clear()
             entry.staging_memory = None
             del self.entries[rid]
