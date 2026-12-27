@@ -31,6 +31,7 @@ ARTIFACT_V2_KEY = "__smg_rust_encoder_artifact_v2"
 _EPD_SHM_PREFIX = "smg-epd-"
 _EPD_SHM_DIR = "/dev/shm"
 MAX_RECEIVER_HTTP_BODY_BYTES = 256 * 1024
+_MAX_CONCURRENT_METRICS_SCRAPES = 2
 MAX_ABANDONED_RIDS = 4096
 ABANDONED_TTL_SECONDS = 125.0
 _DEFAULT_ITEM_CACHE_MB = 16384
@@ -3703,8 +3704,47 @@ class NativeEncoder:
         raise ValueError("unknown native encoder operation")
 
 
+def _encoder_metrics_enabled(config):
+    """Return True when native encoder metrics were initialized or enabled in config."""
+    explicit = config.get("enable_metrics")
+    if explicit is not None:
+        return bool(explicit)
+    srv_mod = sys.modules.get("sglang.srt.disaggregation.encoder.server")
+    return getattr(srv_mod, "encoder_metrics_collector", None) is not None
+
+
+def _render_encoder_metrics():
+    """Serialize encoder Prometheus metrics off the asyncio event loop.
+
+    Lazy-imports ``prometheus_client`` so importing this module never pins
+    Prometheus storage mode before SGLang sets ``PROMETHEUS_MULTIPROC_DIR``.
+    """
+    try:
+        from prometheus_client import (
+            CONTENT_TYPE_LATEST,
+            REGISTRY,
+            CollectorRegistry,
+            generate_latest,
+            multiprocess,
+        )
+    except ModuleNotFoundError as exc:
+        if exc.name == "prometheus_client":
+            return None, None
+        raise
+
+    multiproc_dir = os.environ.get("PROMETHEUS_MULTIPROC_DIR") or os.environ.get(
+        "prometheus_multiproc_dir"
+    )
+    if multiproc_dir:
+        registry = CollectorRegistry()
+        multiprocess.MultiProcessCollector(registry)
+    else:
+        registry = REGISTRY
+    return generate_latest(registry), CONTENT_TYPE_LATEST
+
+
 async def _start_http_facade(owner, config):
-    """Serve P->E receiver HTTP routes directly on the native asyncio loop."""
+    """Serve P->E receiver HTTP routes and optional Prometheus ``/metrics`` on the native loop."""
     from aiohttp import web
 
     host, port_str = config["http_listen"].rsplit(":", 1)
@@ -3747,6 +3787,64 @@ async def _start_http_facade(owner, config):
 
     app = web.Application(client_max_size=max_body + 1024)
     app.router.add_post("/{route}", handle_route)
+    if _encoder_metrics_enabled(config):
+        metrics_slots = threading.BoundedSemaphore(_MAX_CONCURRENT_METRICS_SCRAPES)
+
+        def _finish_scrape(fut):
+            try:
+                if not fut.cancelled():
+                    fut.exception()
+            finally:
+                metrics_slots.release()
+
+        async def handle_metrics(_request):
+            if not metrics_slots.acquire(blocking=False):
+                return web.Response(
+                    text="metrics scrape capacity full\n",
+                    status=429,
+                    headers={"Retry-After": "1"},
+                )
+            loop = asyncio.get_running_loop()
+            loop_thread = threading.get_ident()
+            gate = threading.Event()
+            aborted = False
+
+            def _run_scrape():
+                if threading.get_ident() != loop_thread:
+                    gate.wait()
+                if aborted:
+                    return (500, None, None)
+                try:
+                    body, content_type = _render_encoder_metrics()
+                except (ValueError, OSError) as exc:
+                    logger.warning("Failed to collect encoder metrics: %s", str(exc))
+                    return (503, None, None)
+                except Exception as exc:
+                    logger.warning("Failed to render encoder metrics: %s", exc, exc_info=exc)
+                    return (500, None, None)
+                if body is None:
+                    return (501, None, None)
+                return (200, body, content_type)
+
+            try:
+                scrape_future = loop.run_in_executor(None, _run_scrape)
+            except BaseException:
+                aborted = True
+                gate.set()
+                metrics_slots.release()
+                raise
+            scrape_future.add_done_callback(_finish_scrape)
+            gate.set()
+            status, body, content_type = await asyncio.shield(scrape_future)
+            if status == 200:
+                return web.Response(body=body, headers={"Content-Type": content_type})
+            if status == 501:
+                return web.Response(text="prometheus_client is not installed\n", status=501)
+            if status == 503:
+                return web.Response(text="encoder metrics unavailable\n", status=503)
+            return web.Response(text="failed to render encoder metrics\n", status=500)
+
+        app.router.add_get("/metrics", handle_metrics)
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     await web.TCPSite(runner, host, int(port_str)).start()

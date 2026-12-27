@@ -259,6 +259,8 @@ def complete(args, role):
             },
             shutdown_timeout_seconds=env_float(DRAIN_SECS_ENV, DEFAULT_DRAIN_SECS, positive=True),
         )
+        if getattr(args, "enable_metrics", None) is not None:
+            config["enable_metrics"] = bool(args.enable_metrics)
     else:
         config.update(max_records=16384, max_duration_ms=122000)
     return config
@@ -445,6 +447,8 @@ async def serve(config, args):
             model_type=hf_config.model_type,
             http_listen=host_port(args.host or "0.0.0.0", args.port),
         )
+        if getattr(args, "enable_metrics", None) is not None:
+            config["enable_metrics"] = bool(args.enable_metrics)
         socket_dir = prepare_socket_dir(default_socket_dir())
         with tempfile.TemporaryDirectory(prefix="smg-encoder-", dir=socket_dir) as directory:
             config["native_commands"] = f"ipc://{directory}/commands.sock"
