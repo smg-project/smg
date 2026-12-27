@@ -1816,4 +1816,149 @@ async fn closed_events_with_stashed_partial_blocks_queued_commit_and_flushes_bef
     s2.close(CloseReason::ClientRequested, "done");
     s2.expect_closed(CloseReason::ClientRequested).await;
     wait_zero(h2.driver.accounting()).await;
+
+    // 3. Burst of 5 live gen-1 deltas during blocked Cancel(2) with empty outbound must not fail.
+    let h3 = Harness::new(
+        MockBackend::new(caps(1)),
+        RealtimeDriverConfig {
+            outbound_capacity: 4,
+            backend_event_capacity: 1,
+            max_pending_commits: 4,
+            ..Default::default()
+        },
+    );
+    let mut s3 = Session::start(&h3.driver);
+    s3.open("burst-5").await;
+    let mh3 = h3.backend.wait_handle("burst-5").await;
+    s3.append(1, 0, CHUNK_BYTES);
+    s3.commit(1, "i1", CHUNK_SAMPLES);
+    assert!(matches!(
+        s3.recv().await.payload,
+        Some(server_frame::Payload::Committed(c)) if c.utterance_generation == 1
+    ));
+    s3.append(2, 0, CHUNK_BYTES);
+    s3.commit(2, "i2", CHUNK_SAMPLES);
+    assert!(matches!(
+        s3.recv().await.payload,
+        Some(server_frame::Payload::Committed(c)) if c.utterance_generation == 2
+    ));
+    let gate3 = Arc::new(Notify::new());
+    *lock(&mh3.cancel_gate) = Some(Arc::clone(&gate3));
+    s3.cancel(2, "drop-2");
+    mh3.cancel_entered.notified().bounded().await;
+    for i in 0..5 {
+        mh3.emit(partial(1, PartialKind::StableDelta, &format!("d{i}")))
+            .await;
+    }
+    gate3.notify_waiters();
+    let mut got_deltas = Vec::new();
+    while got_deltas.len() < 5 {
+        match s3.recv().await.payload {
+            Some(server_frame::Payload::Partial(p)) => got_deltas.push(p.text),
+            Some(server_frame::Payload::Error(e))
+                if !e.fatal && e.code == ErrorCode::Cancelled as i32 => {}
+            other => panic!("unexpected frame during burst-5: {other:?}"),
+        }
+    }
+    assert_eq!(got_deltas, vec!["d0", "d1", "d2", "d3", "d4"]);
+    s3.close(CloseReason::ClientRequested, "done");
+    s3.expect_closed(CloseReason::ClientRequested).await;
+    wait_zero(h3.driver.accounting()).await;
+
+    // 4. Non-fatal Error(2) on uncommitted gen 2 keeps gen-2 deltas intact in FIFO order.
+    let h4 = Harness::new(MockBackend::new(caps(1)), Default::default());
+    let mut s4 = Session::start(&h4.driver);
+    s4.open("active-err").await;
+    let mh4 = h4.backend.wait_handle("active-err").await;
+    s4.append(1, 0, CHUNK_BYTES);
+    s4.commit(1, "i1", CHUNK_SAMPLES);
+    let _ = s4.recv().await;
+    s4.append(2, 0, CHUNK_BYTES);
+    let gate4 = Arc::new(Notify::new());
+    *lock(&mh4.cancel_gate) = Some(Arc::clone(&gate4));
+    s4.cancel(1, "stop-1");
+    mh4.cancel_entered.notified().bounded().await;
+    mh4.emit(partial(2, PartialKind::StableDelta, "before"))
+        .await;
+    mh4.emit(RealtimeBackendEvent::Error(
+        RealtimeBackendError::non_fatal(ErrorCode::InvalidAudioData, "warn", Some(2)),
+    ))
+    .await;
+    mh4.emit(partial(2, PartialKind::StableDelta, "after"))
+        .await;
+    gate4.notify_waiters();
+    assert!(matches!(
+        s4.recv().await.payload,
+        Some(server_frame::Payload::Error(e))
+            if !e.fatal && e.code == ErrorCode::Cancelled as i32
+    ));
+    assert!(matches!(
+        s4.recv().await.payload,
+        Some(server_frame::Payload::Partial(p)) if p.utterance_generation == 2 && p.text == "before"
+    ));
+    assert!(matches!(
+        s4.recv().await.payload,
+        Some(server_frame::Payload::Error(e))
+            if !e.fatal && e.code == ErrorCode::InvalidAudioData as i32 && e.utterance_generation == Some(2)
+    ));
+    assert!(matches!(
+        s4.recv().await.payload,
+        Some(server_frame::Payload::Partial(p)) if p.utterance_generation == 2 && p.text == "after"
+    ));
+    s4.close(CloseReason::ClientRequested, "done");
+    s4.expect_closed(CloseReason::ClientRequested).await;
+    wait_zero(h4.driver.accounting()).await;
+
+    // 5. Pending gens [2, 3] with Error(3) + close during Cancel(1) preserves Error(3) without committing 2.
+    let h5 = Harness::new(
+        MockBackend::new(caps(1)),
+        RealtimeDriverConfig {
+            outbound_capacity: 4,
+            outbound_control_capacity: 8,
+            backend_event_capacity: 4,
+            max_pending_commits: 4,
+            ..Default::default()
+        },
+    );
+    let mut s5 = Session::start(&h5.driver);
+    s5.open("err-3").await;
+    let mh5 = h5.backend.wait_handle("err-3").await;
+    for gen in 1..=3 {
+        s5.append(gen, 0, CHUNK_BYTES);
+        s5.commit(gen, &format!("i{gen}"), CHUNK_SAMPLES);
+    }
+    wait_until(|| lock(&mh5.commits).len() == 1).await;
+    let gate5 = Arc::new(Notify::new());
+    *lock(&mh5.cancel_gate) = Some(Arc::clone(&gate5));
+    s5.cancel(1, "stop-1");
+    mh5.cancel_entered.notified().bounded().await;
+    let mut err3 =
+        RealtimeBackendError::non_fatal(ErrorCode::ContextLengthExceeded, "gen3 too long", Some(3));
+    err3.engine_request_id = "r-ctx-3".to_string();
+    mh5.emit(RealtimeBackendEvent::Error(err3)).await;
+    mh5.drop_events();
+    gate5.notify_waiters();
+    for gen in 1..=3 {
+        assert!(matches!(
+            s5.recv().await.payload,
+            Some(server_frame::Payload::Committed(c)) if c.utterance_generation == gen
+        ));
+    }
+    assert!(matches!(
+        s5.recv().await.payload,
+        Some(server_frame::Payload::Error(e))
+            if !e.fatal && e.code == ErrorCode::Cancelled as i32 && e.utterance_generation == Some(1)
+    ));
+    assert!(matches!(
+        s5.recv().await.payload,
+        Some(server_frame::Payload::Error(e))
+            if !e.fatal
+                && e.code == ErrorCode::ContextLengthExceeded as i32
+                && e.utterance_generation == Some(3)
+                && e.engine_request_id == "r-ctx-3"
+    ));
+    s5.expect_err(ErrorCode::EngineFailure, true).await;
+    s5.expect_closed(CloseReason::EngineError).await;
+    wait_zero(h5.driver.accounting()).await;
+    assert_eq!(lock(&mh5.commits).len(), 1, "gen 2 must not be committed");
 }
