@@ -143,8 +143,12 @@ impl OutboundQueue {
             .count()
     }
 
+    pub(super) fn control_room(&self) -> usize {
+        self.max_pending.saturating_sub(self.counted_pending())
+    }
+
     pub(super) fn has_control_room(&self) -> bool {
-        self.counted_pending() < self.max_pending
+        self.control_room() > 0
     }
 
     pub(super) const fn is_peer_closed(&self) -> bool {

@@ -22,8 +22,8 @@ pub use accounting::{
 };
 pub use backend::{
     RealtimeAudioChunk, RealtimeAudioCredits, RealtimeBackendError, RealtimeBackendEvent,
-    RealtimeCommitRequest, RealtimeFinalEvent, RealtimeOffload, RealtimeOpenRequest,
-    RealtimePartialEvent, RealtimeSessionBackend, RealtimeSessionHandle,
+    RealtimeCommitRequest, RealtimeEventSender, RealtimeFinalEvent, RealtimeOffload,
+    RealtimeOpenRequest, RealtimePartialEvent, RealtimeSessionBackend, RealtimeSessionHandle,
 };
 pub use driver::{RealtimeDriver, RealtimeDriverConfig, RealtimeMount};
 pub use outbound::RealtimeSessionStream;

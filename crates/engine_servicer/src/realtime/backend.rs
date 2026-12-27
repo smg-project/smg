@@ -380,13 +380,67 @@ pub enum RealtimeBackendEvent {
         bytes: u64,
         audio_ms: u32,
     },
-    /// Advisory non-fatal notification; leaves any named utterance and its PCM reservation intact
-    /// even if a `CommitUtterance` arrives concurrently.
+    /// Advisory non-fatal notification (emitted on the wire with `utterance_generation = None` so
+    /// clients never mistake it for a terminal utterance failure). Optional `utterance_generation`
+    /// fences stale warnings on clear/cancel; leaves the utterance and its PCM reservation intact.
     Warning(RealtimeBackendError),
     /// Terminal session error (`fatal = true`) or terminal utterance failure (`fatal = false` with
     /// `utterance_generation = Some(gen)`), guaranteeing the backend has already discarded `gen`'s
     /// buffered PCM. Use [`Self::Warning`] when buffered PCM remains owned by the backend.
     Error(RealtimeBackendError),
+}
+
+/// Bounded backend-to-driver event sender that wakes the driver as soon as all clones drop,
+/// even while event polling is paused under outbound backpressure.
+#[derive(Clone, Debug)]
+pub struct RealtimeEventSender {
+    tx: mpsc::Sender<RealtimeBackendEvent>,
+    _alive: mpsc::Sender<()>,
+}
+
+impl RealtimeEventSender {
+    pub(crate) fn channel(
+        capacity: usize,
+    ) -> (
+        Self,
+        mpsc::Receiver<RealtimeBackendEvent>,
+        mpsc::Receiver<()>,
+    ) {
+        let (tx, rx) = mpsc::channel(capacity);
+        let (alive_tx, alive_rx) = mpsc::channel(1);
+        (
+            Self {
+                tx,
+                _alive: alive_tx,
+            },
+            rx,
+            alive_rx,
+        )
+    }
+
+    pub fn try_send(
+        &self,
+        event: RealtimeBackendEvent,
+    ) -> Result<(), Box<mpsc::error::TrySendError<RealtimeBackendEvent>>> {
+        self.tx.try_send(event).map_err(Box::new)
+    }
+
+    pub async fn send(
+        &self,
+        event: RealtimeBackendEvent,
+    ) -> Result<(), Box<mpsc::error::SendError<RealtimeBackendEvent>>> {
+        self.tx.send(event).await.map_err(Box::new)
+    }
+
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.tx.capacity()
+    }
 }
 
 /// Per-session backend handle driven by one `RealtimeDriver` (at most one commit in flight).
@@ -445,6 +499,6 @@ pub trait RealtimeSessionBackend: Send + Sync + 'static {
     fn open_session(
         &self,
         request: RealtimeOpenRequest,
-        events: mpsc::Sender<RealtimeBackendEvent>,
+        events: RealtimeEventSender,
     ) -> BoxFuture<'_, Result<Arc<dyn RealtimeSessionHandle>, RealtimeBackendError>>;
 }
