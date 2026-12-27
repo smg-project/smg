@@ -1388,7 +1388,7 @@ impl ZmqEngineClient {
                 "Generate is unavailable on TokenSpeed encode workers",
             ));
         }
-        // The hint is advice: unlike a cache session, one the engine cannot read is left out.
+        // The hint is advice: unlike a cache session, one the engine does not read is left out.
         if !declared.takes_peer_holder {
             req.peer_prefix_hint = None;
         }

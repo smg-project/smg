@@ -699,7 +699,10 @@ impl TokenSpeedHandshakes {
         };
         Self {
             can_tag_sessions: every_engine(TokenSpeedProtocol::supports_cache_session_id),
-            takes_peer_holder: every_engine(TokenSpeedProtocol::supports_peer_holder),
+            // A decode engine reads from no peer, and a pair sends it a copy of the prefill's
+            // request, hint and all.
+            takes_peer_holder: !ranks.is_decode()
+                && every_engine(TokenSpeedProtocol::supports_peer_holder),
             takes_generate: engines
                 .iter()
                 .any(|engine| engine.ready_response.takes_generate()),
@@ -1312,9 +1315,14 @@ pub(crate) mod tests {
             }),
             ..ts_tokenized_req(Default::default())
         };
+        let decode_ready = EngineCoreReadyResponse {
+            disaggregation_mode: Some("decode".into()),
+            ..peer_ready.clone()
+        };
         for (ready, holder, arity) in [
             (peer_ready.clone(), "10.0.0.2:7100", 30),
             (peer_ready, "", 11),
+            (decode_ready, "10.0.0.2:7100", 11),
             (cache_ready(), "10.0.0.2:7100", 11),
             (default_ready_response(), "10.0.0.2:7100", 11),
         ] {
