@@ -1106,6 +1106,26 @@ impl ZmqEngineClient {
         epochs
     }
 
+    /// Each rank's peer endpoint, in rank order, and the cache identity the ranks share; `None`
+    /// unless every connected engine declared an endpoint and all of them the same identity.
+    pub fn peer_prefix(&self) -> Option<(Vec<String>, String)> {
+        let mut ranks: Vec<_> = self
+            .engines()
+            .iter()
+            .map(|engine| &engine.ready_response)
+            .collect();
+        ranks.sort_by_key(|ready| ready.data_parallel_rank);
+        let identity = ranks.first()?.peer_prefix_identity.as_ref()?;
+        let endpoints = ranks
+            .iter()
+            .map(|ready| {
+                (ready.peer_prefix_identity.as_ref() == Some(identity))
+                    .then(|| ready.peer_prefix_endpoint.clone())?
+            })
+            .collect::<Option<_>>()?;
+        Some((endpoints, identity.clone()))
+    }
+
     /// [`Self::generate_vllm`] with one unmerged stream per choice of the `n > 1` fan-out, each
     /// tagged with its proto `index`, so a caller can end one choice without the others.
     pub async fn generate_vllm_streams(
@@ -4925,6 +4945,31 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (client, _engines) = connected_ranks(dir.path(), 2).await;
         assert_eq!(client.cache_trace_epochs(), vec!["capture-0", "capture-1"]);
+    }
+
+    #[tokio::test]
+    async fn a_client_names_its_ranks_peer_endpoints_only_where_all_share_an_identity() {
+        let stated = |said: [(&'static str, &'static str); 2]| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let given = |text: &str| (!text.is_empty()).then(|| text.to_string());
+            let ready =
+                (0u32..)
+                    .zip(said)
+                    .map(|(rank, (endpoint, identity))| EngineCoreReadyResponse {
+                        data_parallel_rank: rank,
+                        peer_prefix_endpoint: given(endpoint),
+                        peer_prefix_identity: given(identity),
+                        ..default_ready_response()
+                    });
+            let client = tokenspeed_ranks(dir.path(), ready.collect()).await;
+            client.peer_prefix()
+        };
+        let both = stated([("10.0.0.2:7100", "aa"), ("10.0.0.2:7100/1", "aa")]).await;
+        let endpoints = ["10.0.0.2:7100", "10.0.0.2:7100/1"].map(str::to_string);
+        assert_eq!(both, Some((endpoints.to_vec(), "aa".to_string())));
+        assert_eq!(stated([("a:1", "aa"), ("a:1/1", "bb")]).await, None);
+        assert_eq!(stated([("a:1", "aa"), ("", "aa")]).await, None);
+        assert_eq!(stated([("a:1", ""), ("a:1/1", "")]).await, None);
     }
 
     fn vllm_request(

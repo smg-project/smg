@@ -61,6 +61,38 @@ pub fn cache_partition_support(worker: &dyn Worker) -> (bool, bool) {
     (passes("cache_salt"), passes("extra_key"))
 }
 
+/// A JSON array: the peer endpoint of each attention-DP rank of the worker's engine, in rank order.
+pub const PEER_PREFIX_ENDPOINTS_LABEL: &str = "peer_prefix_endpoints";
+/// The label carries the digest an engine compares before it reads a prefix from a peer.
+pub const PEER_PREFIX_IDENTITY_LABEL: &str = "peer_prefix_identity";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerPrefix {
+    /// The name a request gives this worker as the holder to read from.
+    pub endpoint: String,
+    /// Two workers read from each other only where their identities are equal.
+    pub identity: String,
+}
+
+/// `None` for a worker that states no peer endpoint, and for one that stands for several ranks: a
+/// request could not name the rank that holds its prefix.
+#[cfg(feature = "runtime")]
+pub fn peer_prefix(worker: &dyn Worker) -> Option<PeerPrefix> {
+    let labels = &worker.metadata().spec.labels;
+    let identity = labels.get(PEER_PREFIX_IDENTITY_LABEL)?;
+    let listed = labels.get(PEER_PREFIX_ENDPOINTS_LABEL)?;
+    let mut endpoints: Vec<String> = serde_json::from_str(listed).ok()?;
+    let rank = match (worker.dp_rank(), endpoints.len()) {
+        (Some(rank), ranks) if rank < ranks => rank,
+        (None, 1) => 0,
+        _ => return None,
+    };
+    Some(PeerPrefix {
+        endpoint: endpoints.swap_remove(rank),
+        identity: identity.clone(),
+    })
+}
+
 /// The label carries the media processor a worker advertises (`GetServerInfo.mm_processor`); a
 /// worker with no such label processes none.
 pub const MM_PROCESSOR_LABEL: &str = "mm_processor";
@@ -228,7 +260,7 @@ mod tests {
 
     use super::flat_labels;
     #[cfg(feature = "runtime")]
-    use super::{accepts_media_refs, runs_gateway_pipeline};
+    use super::{accepts_media_refs, peer_prefix, runs_gateway_pipeline};
     #[cfg(feature = "runtime")]
     use crate::{
         identity::builder::BasicWorkerBuilder,
@@ -277,6 +309,40 @@ mod tests {
                 (processes, pipeline),
                 "{runtime:?} on {wire:?} under {says:?}"
             );
+        }
+    }
+
+    #[cfg(feature = "runtime")]
+    #[test]
+    fn a_worker_is_a_peer_only_where_a_request_can_name_its_rank() {
+        let two = r#"["10.0.0.2:7100","10.0.0.2:7100/1"]"#;
+        let one = r#"["10.0.0.2:7100"]"#;
+        let rows = [
+            (Some(one), Some("aa"), None, Some("10.0.0.2:7100")),
+            (Some(two), Some("aa"), Some(1), Some("10.0.0.2:7100/1")),
+            (Some(two), Some("aa"), None, None),
+            (Some(two), Some("aa"), Some(2), None),
+            (Some(one), None, None, None),
+            (None, Some("aa"), None, None),
+            (Some("10.0.0.2:7100"), Some("aa"), None, None),
+        ];
+        for (endpoints, identity, rank, named) in rows {
+            let mut built = <BasicWorkerBuilder>::new("grpc://worker:9000");
+            for (key, value) in [
+                ("peer_prefix_endpoints", endpoints),
+                ("peer_prefix_identity", identity),
+            ] {
+                if let Some(value) = value {
+                    built = built.label(key, value);
+                }
+            }
+            if let Some(rank) = rank {
+                built = built.dp_config(rank, 2);
+            }
+            let peer = peer_prefix(&built.build());
+            let endpoint = peer.as_ref().map(|peer| peer.endpoint.as_str());
+            assert_eq!(endpoint, named, "{endpoints:?} at rank {rank:?}");
+            assert!(peer.is_none_or(|peer| peer.identity == "aa"));
         }
     }
 
