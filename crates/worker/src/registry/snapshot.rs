@@ -509,6 +509,71 @@ struct NativeRealtimeIndex {
     high_version_ranges: Vec<(u32, u32)>,
     listeners: FxHashMap<Box<str>, NativeListenerMeta>,
     models_by_base_url: FxHashMap<Box<str>, Vec<Arc<str>>>,
+    is_fleet: bool,
+    // Indexed projection of wildcard-capable workers on fleet snapshots (`UNKNOWN_MODEL_ID`).
+    wildcard: Option<Box<Self>>,
+}
+
+/// Borrowed view over a single model's (or wildcard `unknown`'s) indexed native Realtime workers.
+#[derive(Clone, Copy, Debug)]
+pub struct NativeRealtimeView<'a>(&'a NativeRealtimeIndex);
+
+impl<'a> NativeRealtimeView<'a> {
+    /// Whether any indexed worker matches the operation and protocol version bits (O(1)).
+    #[must_use]
+    pub fn matches(self, operation: Option<RealtimeOperation>, protocol_version: u32) -> bool {
+        self.0.matches(operation, protocol_version)
+    }
+
+    /// Gated O(1) routing-state summary over indexed native Realtime workers.
+    #[must_use]
+    pub fn summary(self) -> Option<&'a PoolRoutingSummary> {
+        self.0.summary.as_deref()
+    }
+
+    /// Indexed regular gRPC workers eligible for this view (O(1)).
+    #[must_use]
+    pub fn workers(self) -> &'a [Arc<dyn Worker>] {
+        self.0.workers.as_ref()
+    }
+
+    /// URL-fingerprint member index covering [`Self::workers`].
+    #[must_use]
+    pub fn member_index(self) -> Option<&'a PoolMemberIndex> {
+        self.0.member_index.as_deref()
+    }
+
+    /// Count of distinct worker entries in this view (O(1)).
+    #[must_use]
+    pub fn worker_count(self) -> usize {
+        self.workers().len()
+    }
+
+    /// Count of distinct listener `base_url`s in this view (O(1)).
+    #[must_use]
+    pub fn listener_count(self) -> usize {
+        self.0.listeners.len()
+    }
+
+    /// Advertised `max_sessions` for a listener `base_url` (O(1)).
+    #[must_use]
+    pub fn listener_max_sessions(self, base_url: &str) -> Option<u32> {
+        self.0.listeners.get(base_url).map(|meta| meta.max_sessions)
+    }
+
+    /// Gated O(1) routing-state summary over the indexed ranks at `base_url`.
+    #[must_use]
+    pub fn listener_summary(self, base_url: &str) -> Option<&'a PoolRoutingSummary> {
+        self.0
+            .listeners
+            .get(base_url)
+            .and_then(|meta| meta.summary.as_deref())
+    }
+
+    /// Distinct listener `base_url`s in this view.
+    pub fn listener_base_urls(self) -> impl Iterator<Item = &'a str> {
+        self.0.listeners.keys().map(Box::as_ref)
+    }
 }
 
 impl Default for NativeRealtimeIndex {
@@ -522,6 +587,8 @@ impl Default for NativeRealtimeIndex {
             high_version_ranges: Vec::new(),
             listeners: FxHashMap::default(),
             models_by_base_url: FxHashMap::default(),
+            is_fleet: false,
+            wildcard: None,
         }
     }
 }
@@ -666,6 +733,9 @@ impl RoutingSnapshot {
         let mut native_realtime: Option<Box<NativeRealtimeIndex>> = None;
         let mut native_workers: Vec<&Arc<dyn Worker>> = Vec::new();
         let mut native_by_base: FxHashMap<&str, Vec<Arc<dyn Worker>>> = FxHashMap::default();
+        let mut wildcard_realtime: Option<Box<NativeRealtimeIndex>> = None;
+        let mut wildcard_workers: Vec<&Arc<dyn Worker>> = Vec::new();
+        let mut wildcard_by_base: FxHashMap<&str, Vec<Arc<dyn Worker>>> = FxHashMap::default();
         for worker in members.iter() {
             let spec = &worker.metadata().spec;
             let pool = RoutingPool::of(worker.as_ref(), spec.runtime_type);
@@ -694,6 +764,15 @@ impl RoutingSnapshot {
                         .entry(worker.base_url())
                         .or_default()
                         .push(Arc::clone(worker));
+                } else if worker.supports_model(UNKNOWN_MODEL_ID) {
+                    wildcard_workers.push(worker);
+                    wildcard_by_base
+                        .entry(worker.base_url())
+                        .or_default()
+                        .push(Arc::clone(worker));
+                    wildcard_realtime
+                        .get_or_insert_with(Default::default)
+                        .record(worker, false);
                 }
                 native_realtime
                     .get_or_insert_with(Default::default)
@@ -764,41 +843,51 @@ impl RoutingSnapshot {
         if let Some(index) = native_realtime.as_deref_mut() {
             let grpc_idx = RoutingPool::GrpcPipelineRegular.index();
             let grpc_pool = &pools[grpc_idx];
-            index.workers = part_of(native_workers, grpc_pool);
-            let same_as_grpc = Arc::ptr_eq(grpc_pool, &index.workers)
-                || (grpc_pool.len() == index.workers.len()
-                    && grpc_pool
-                        .iter()
-                        .zip(index.workers.iter())
-                        .all(|(a, b)| Arc::ptr_eq(a, b)));
-            if model_id.is_some() {
-                index.member_index = if same_as_grpc {
-                    pool_member_indexes[grpc_idx].clone()
-                } else {
-                    Some(PoolMemberIndex::from_workers(&index.workers))
-                };
-                for (base, listener_workers) in native_by_base {
-                    if let Some(meta) = index.listeners.get_mut(base) {
-                        meta.summary = PoolRoutingSummary::from_workers_gated(&listener_workers);
+            let grpc_summary = pool_summaries[grpc_idx].as_ref();
+            let grpc_member_index = pool_member_indexes[grpc_idx].as_ref();
+            let finalize = |target: &mut NativeRealtimeIndex,
+                            refs: Vec<&Arc<dyn Worker>>,
+                            by_base: FxHashMap<&str, Vec<Arc<dyn Worker>>>,
+                            indexed: bool| {
+                target.workers = part_of(refs, grpc_pool);
+                let same_as_grpc = Arc::ptr_eq(grpc_pool, &target.workers)
+                    || (grpc_pool.len() == target.workers.len()
+                        && grpc_pool
+                            .iter()
+                            .zip(target.workers.iter())
+                            .all(|(a, b)| Arc::ptr_eq(a, b)));
+                if indexed {
+                    target.member_index = if same_as_grpc {
+                        grpc_member_index.cloned()
+                    } else {
+                        Some(PoolMemberIndex::from_workers(&target.workers))
+                    };
+                    for (base, listener_workers) in by_base {
+                        if let Some(meta) = target.listeners.get_mut(base) {
+                            meta.summary =
+                                PoolRoutingSummary::from_workers_gated(&listener_workers);
+                        }
                     }
-                }
-                if index.listeners.len() == 1 {
-                    index.summary = index
-                        .listeners
-                        .values()
-                        .next()
-                        .and_then(|meta| meta.summary.clone());
+                    target.summary = if target.listeners.len() == 1 {
+                        target
+                            .listeners
+                            .values()
+                            .next()
+                            .and_then(|meta| meta.summary.clone())
+                    } else {
+                        PoolRoutingSummary::from_workers_gated(&target.workers)
+                    };
                 } else if same_as_grpc {
-                    index.summary.clone_from(&pool_summaries[grpc_idx]);
+                    target.summary = grpc_summary.cloned();
                 } else {
-                    index.summary = PoolRoutingSummary::from_workers(&index.workers);
+                    target.summary = PoolRoutingSummary::from_workers(&target.workers);
                 }
-            } else {
-                index.summary = if same_as_grpc {
-                    pool_summaries[grpc_idx].clone()
-                } else {
-                    PoolRoutingSummary::from_workers(&index.workers)
-                };
+            };
+            index.is_fleet = model_id.is_none();
+            finalize(index, native_workers, native_by_base, model_id.is_some());
+            if let Some(wild) = wildcard_realtime.as_deref_mut() {
+                finalize(wild, wildcard_workers, wildcard_by_base, true);
+                index.wildcard = wildcard_realtime;
             }
         }
         let grpc_decode_windows = build_grpc_decode_windows(
@@ -1124,6 +1213,18 @@ impl RoutingSnapshot {
             .as_deref()
             .into_iter()
             .flat_map(|index| index.listeners.keys().map(Box::as_ref))
+    }
+
+    /// Indexed native Realtime projection for `model_id` (returns the wildcard-only projection
+    /// when `model_id` is `unknown` on a fleet snapshot).
+    #[must_use]
+    pub fn native_realtime_view(&self, model_id: &str) -> Option<NativeRealtimeView<'_>> {
+        let index = self.native_realtime.as_deref()?;
+        if model_id == UNKNOWN_MODEL_ID && index.is_fleet {
+            index.wildcard.as_deref().map(NativeRealtimeView)
+        } else {
+            Some(NativeRealtimeView(index))
+        }
     }
 
     /// Canonical native Realtime model IDs (plus `unknown` for wildcard listeners) currently
@@ -3655,10 +3756,23 @@ mod tests {
             .native_realtime_listener_summary("grpc://wild-dp:50051")
             .expect("gated listener summary");
         let agg = Arc::new(AvailableAggregate::default());
-        assert!(lsum.set_available_gate(&agg, true));
-        assert_eq!(agg.try_read_with_sequence().map(|(n, _)| n), Some(1));
+        assert!(lsum.set_available_gate(&agg, 1, true));
+        assert_eq!(agg.try_read_with_sequence().map(|g| g.available), Some(1));
         assert!(lsum.is_gated_by(&agg));
-        assert!(lsum.set_available_gate(&agg, false));
-        assert_eq!(agg.try_read_with_sequence().map(|(n, _)| n), Some(0));
+        assert!(lsum.set_available_gate(&agg, 2, true));
+        // Stale owner 1 cannot detach replacement owner 2's gate.
+        assert!(lsum.set_available_gate(&agg, 1, false));
+        assert_eq!(agg.try_read_with_sequence().map(|g| g.available), Some(1));
+        assert!(lsum.set_available_gate(&agg, 2, false));
+        assert_eq!(agg.try_read_with_sequence().map(|g| g.available), Some(0));
+
+        // Fleet snapshot exposes an indexed wildcard-only view for UNKNOWN_MODEL_ID.
+        let fleet_wild = wild_fleet
+            .native_realtime_view(UNKNOWN_MODEL_ID)
+            .expect("fleet wildcard view");
+        assert!(fleet_wild.member_index().is_some());
+        assert!(fleet_wild
+            .listener_summary("grpc://wild-dp:50051")
+            .is_some());
     }
 }

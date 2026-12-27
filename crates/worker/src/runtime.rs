@@ -295,6 +295,7 @@ pub enum PublishedRouting {
 
 const SUMMARY_BUCKETS: usize = 6;
 const AVAILABLE_BUCKET: usize = classify_summary_bucket(AVAILABLE_CODE) as usize;
+const OVERLOADED_BUCKET: usize = classify_summary_bucket(OVERLOADED_CODE) as usize;
 
 #[inline]
 const fn classify_summary_bucket(code: u8) -> u8 {
@@ -447,11 +448,28 @@ impl DecodeMembers {
 }
 
 /// Coherent aggregate of [`PublishedRouting::Available`] counts across a dynamic subset of gated
+/// Coherent snapshot of an [`AvailableAggregate`], paired with its release and mutation stamps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GatedCounts {
+    pub available: usize,
+    pub overloaded: usize,
+    pub release_seq: u64,
+    pub seq: u64,
+}
+
+/// Weak observer woken whenever a gated [`PoolRoutingSummary`] member enters `Available`.
+pub trait AvailableWaker: fmt::Debug + Send + Sync + 'static {
+    fn wake_available(&self);
+}
+
+/// Coherent aggregate of `Available` and `Overloaded` counts across a dynamic subset of gated
 /// [`PoolRoutingSummary`] instances, guarded by a sequence stamp for lock-free O(1) reads.
 #[derive(Debug, Default)]
 pub struct AvailableAggregate {
     available: AtomicUsize,
+    overloaded: AtomicUsize,
     pending: AtomicUsize,
+    release_seq: AtomicU64,
     seq: AtomicU64,
 }
 
@@ -468,17 +486,24 @@ impl AvailableAggregate {
     }
 
     #[inline]
-    fn apply_delta(&self, delta: isize) {
-        if delta == 0 {
+    fn apply_deltas(&self, d_avail: isize, d_over: isize) {
+        if d_avail == 0 && d_over == 0 {
             return;
         }
         self.begin_write();
-        if delta > 0 {
+        if d_avail > 0 {
             self.available
-                .fetch_add(delta.unsigned_abs(), Ordering::Relaxed);
-        } else {
+                .fetch_add(d_avail.unsigned_abs(), Ordering::Relaxed);
+        } else if d_avail < 0 {
             self.available
-                .fetch_sub(delta.unsigned_abs(), Ordering::Relaxed);
+                .fetch_sub(d_avail.unsigned_abs(), Ordering::Relaxed);
+        }
+        if d_over > 0 {
+            self.overloaded
+                .fetch_add(d_over.unsigned_abs(), Ordering::Relaxed);
+        } else if d_over < 0 {
+            self.overloaded
+                .fetch_sub(d_over.unsigned_abs(), Ordering::Relaxed);
         }
         self.end_write();
     }
@@ -490,18 +515,25 @@ impl AvailableAggregate {
         self.end_write();
     }
 
-    /// Read the aggregate count paired with its quiescent sequence stamp, or `None` while any
-    /// gated summary is still attaching or a writer is in flight.
+    /// Read the aggregate counts paired with quiescent release and sequence stamps, or `None`
+    /// while any gated summary is still attaching or a writer is in flight.
     #[inline]
     #[must_use]
-    pub fn try_read_with_sequence(&self) -> Option<(usize, u64)> {
+    pub fn try_read_with_sequence(&self) -> Option<GatedCounts> {
         let seq = self.seq.load(Ordering::Acquire);
         if seq & IN_FLIGHT_MASK != 0 || self.pending.load(Ordering::Relaxed) != 0 {
             return None;
         }
         let available = self.available.load(Ordering::Relaxed);
+        let overloaded = self.overloaded.load(Ordering::Relaxed);
+        let release_seq = self.release_seq.load(Ordering::Relaxed);
         fence(Ordering::Acquire);
-        (self.seq.load(Ordering::Relaxed) == seq).then_some((available, seq))
+        (self.seq.load(Ordering::Relaxed) == seq).then_some(GatedCounts {
+            available,
+            overloaded,
+            release_seq,
+            seq,
+        })
     }
 
     /// Whether `seq` still matches with no update started or completed since the read.
@@ -516,6 +548,7 @@ impl AvailableAggregate {
 #[derive(Debug)]
 struct GateEntry {
     agg: Weak<AvailableAggregate>,
+    owner: u64,
     counted_pending: bool,
 }
 
@@ -524,7 +557,9 @@ struct SummaryGates {
     ready: bool,
     // Signed while pre-`finish_initial` notifications can briefly decrement before initial credit.
     avail: isize,
+    overloaded: isize,
     entries: Vec<GateEntry>,
+    wakers: Vec<Weak<dyn AvailableWaker>>,
 }
 
 /// Writers run three passes, each over every live summary attached to the runtime: add
@@ -554,7 +589,9 @@ impl PoolRoutingSummary {
                 Box::new(Mutex::new(SummaryGates {
                     ready: len == 0,
                     avail: 0,
+                    overloaded: 0,
                     entries: Vec::new(),
+                    wakers: Vec::new(),
                 }))
             }),
         })
@@ -569,19 +606,38 @@ impl PoolRoutingSummary {
 
     #[cold]
     #[inline(never)]
-    fn adjust_gated_available(&self, delta: isize) {
+    fn adjust_gated_counts(&self, d_avail: isize, d_over: isize, wake: bool) {
         let Some(gates) = &self.gates else {
             return;
         };
-        let mut gates = gates.lock();
-        gates.avail += delta;
-        gates.entries.retain(|entry| {
-            let Some(agg) = entry.agg.upgrade() else {
-                return false;
-            };
-            agg.apply_delta(delta);
-            true
-        });
+        let to_wake = {
+            let mut gates = gates.lock();
+            gates.avail += d_avail;
+            gates.overloaded += d_over;
+            gates.entries.retain(|entry| {
+                let Some(agg) = entry.agg.upgrade() else {
+                    return false;
+                };
+                agg.apply_deltas(d_avail, d_over);
+                true
+            });
+            if wake && !gates.wakers.is_empty() {
+                let mut live = Vec::with_capacity(gates.wakers.len());
+                gates.wakers.retain(|weak| {
+                    let Some(waker) = weak.upgrade() else {
+                        return false;
+                    };
+                    live.push(waker);
+                    true
+                });
+                live
+            } else {
+                Vec::new()
+            }
+        };
+        for waker in to_wake {
+            waker.wake_available();
+        }
     }
 
     fn complete_init_step(&self) {
@@ -611,10 +667,12 @@ impl PoolRoutingSummary {
         for (bucket, count) in initial.into_iter().enumerate().filter(|&(_, c)| c != 0) {
             self.counts[bucket].fetch_add(count, Ordering::AcqRel);
         }
-        if self.gates.is_some() && initial[AVAILABLE_BUCKET] != 0 {
-            if let Ok(delta) = isize::try_from(initial[AVAILABLE_BUCKET]) {
-                self.adjust_gated_available(delta);
-            }
+        if self.gates.is_some()
+            && (initial[AVAILABLE_BUCKET] != 0 || initial[OVERLOADED_BUCKET] != 0)
+        {
+            let d_avail = isize::try_from(initial[AVAILABLE_BUCKET]).unwrap_or(0);
+            let d_over = isize::try_from(initial[OVERLOADED_BUCKET]).unwrap_or(0);
+            self.adjust_gated_counts(d_avail, d_over, false);
         }
         self.complete_init_step();
     }
@@ -671,9 +729,14 @@ impl PoolRoutingSummary {
     }
 
     /// Include (`active = true`) or exclude (`active = false`) this summary's live `Available`
-    /// count in `aggregate`. Returns `false` if this summary was not built with
-    /// [`Self::from_workers_gated`].
-    pub fn set_available_gate(&self, aggregate: &Arc<AvailableAggregate>, active: bool) -> bool {
+    /// and `Overloaded` counts in `aggregate`. `owner` is a strictly monotonic token; a stale
+    /// `owner` cannot downgrade a newer attachment or detach a gate owned by a different token.
+    pub fn set_available_gate(
+        &self,
+        aggregate: &Arc<AvailableAggregate>,
+        owner: u64,
+        active: bool,
+    ) -> bool {
         let Some(gates) = &self.gates else {
             return false;
         };
@@ -685,6 +748,7 @@ impl PoolRoutingSummary {
             .iter()
             .position(|entry| std::ptr::eq(entry.agg.as_ptr(), target));
         let avail = usize::try_from(gates.avail).unwrap_or(0);
+        let over = usize::try_from(gates.overloaded).unwrap_or(0);
         match (existing, active) {
             (None, true) => {
                 let counted_pending = !gates.ready;
@@ -695,13 +759,20 @@ impl PoolRoutingSummary {
                 if avail != 0 {
                     aggregate.available.fetch_add(avail, Ordering::Relaxed);
                 }
+                if over != 0 {
+                    aggregate.overloaded.fetch_add(over, Ordering::Relaxed);
+                }
                 gates.entries.push(GateEntry {
                     agg: Arc::downgrade(aggregate),
+                    owner,
                     counted_pending,
                 });
                 aggregate.end_write();
             }
-            (Some(idx), false) => {
+            (Some(idx), true) => {
+                gates.entries[idx].owner = gates.entries[idx].owner.max(owner);
+            }
+            (Some(idx), false) if gates.entries[idx].owner == owner => {
                 aggregate.begin_write();
                 let removed = gates.entries.swap_remove(idx);
                 if removed.counted_pending {
@@ -710,9 +781,31 @@ impl PoolRoutingSummary {
                 if avail != 0 {
                     aggregate.available.fetch_sub(avail, Ordering::Relaxed);
                 }
+                if over != 0 {
+                    aggregate.overloaded.fetch_sub(over, Ordering::Relaxed);
+                }
+                aggregate.release_seq.fetch_add(1, Ordering::Relaxed);
                 aggregate.end_write();
             }
             _ => {}
+        }
+        true
+    }
+
+    /// Register a weak waker notified whenever a member transitions into `Available`.
+    pub fn add_available_waker(&self, waker: &Arc<dyn AvailableWaker>) -> bool {
+        let Some(gates) = &self.gates else {
+            return false;
+        };
+        let target = Arc::as_ptr(waker);
+        let mut gates = gates.lock();
+        gates.wakers.retain(|weak| weak.strong_count() > 0);
+        if !gates
+            .wakers
+            .iter()
+            .any(|weak| std::ptr::addr_eq(weak.as_ptr(), target))
+        {
+            gates.wakers.push(Arc::downgrade(waker));
         }
         true
     }
@@ -998,16 +1091,16 @@ impl RoutingSummaries {
             s.counts[after as usize].fetch_add(*w, Ordering::Release);
             summary_hook(11);
         }
-        if (before as usize == AVAILABLE_BUCKET) != (after as usize == AVAILABLE_BUCKET) {
-            let sign: isize = if after as usize == AVAILABLE_BUCKET {
-                1
-            } else {
-                -1
-            };
+        let avail_sign = isize::from(after as usize == AVAILABLE_BUCKET)
+            - isize::from(before as usize == AVAILABLE_BUCKET);
+        let over_sign = isize::from(after as usize == OVERLOADED_BUCKET)
+            - isize::from(before as usize == OVERLOADED_BUCKET);
+        if avail_sign != 0 || over_sign != 0 {
+            let wake = avail_sign > 0;
             for (s, w) in live() {
                 if s.gates.is_some() {
                     if let Ok(weight) = isize::try_from(*w) {
-                        s.adjust_gated_available(sign * weight);
+                        s.adjust_gated_counts(avail_sign * weight, over_sign * weight, wake);
                     }
                 }
             }
@@ -2169,8 +2262,12 @@ impl WorkerRuntime {
             if let Some(summary) = node.observer.upgrade() {
                 let _ = summaries.push(&summary);
                 summary.counts[state as usize].fetch_add(1, Ordering::AcqRel);
-                if summary.gates.is_some() && state as usize == AVAILABLE_BUCKET {
-                    summary.adjust_gated_available(1);
+                if summary.gates.is_some() {
+                    let d_avail = isize::from(state as usize == AVAILABLE_BUCKET);
+                    let d_over = isize::from(state as usize == OVERLOADED_BUCKET);
+                    if d_avail != 0 || d_over != 0 {
+                        summary.adjust_gated_counts(d_avail, d_over, d_avail > 0);
+                    }
                 }
                 summary.complete_init_step();
             }

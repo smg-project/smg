@@ -1590,7 +1590,15 @@ async fn excluded_healthy_plus_unavailable_sibling_returns_retryable_unavailable
     let filter = RealtimeRouteFilter::native_grpc(RealtimeOperation::Transcription);
     let snap = workers.get_routing_snapshot(MODEL);
     assert!(matches!(
-        placer.classify_native_pool_outcome(MODEL, &snap, MODEL, filter, &excluded, &[], &[]),
+        placer.classify_native_pool_outcome(
+            MODEL,
+            &snap,
+            MODEL,
+            filter,
+            &excluded,
+            &mut LocalExclusions::default(),
+            false,
+        ),
         Err(RealtimePlacementError::WorkersUnavailable { .. })
     ));
     let stats = classify_native_pool_slow(
@@ -1723,7 +1731,15 @@ fn classify_retries_when_excluded_worker_recovers_after_snapshot() {
     let excluded = [A.to_owned(), "grpc://removed:50051".to_owned()];
     let filter = RealtimeRouteFilter::native_grpc(RealtimeOperation::Transcription);
     assert!(matches!(
-        placer.classify_native_pool_outcome(MODEL, &snap, MODEL, filter, &excluded, &[], &[]),
+        placer.classify_native_pool_outcome(
+            MODEL,
+            &snap,
+            MODEL,
+            filter,
+            &excluded,
+            &mut LocalExclusions::default(),
+            false,
+        ),
         Ok(PoolAction::Proceed)
     ));
     assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -1755,32 +1771,311 @@ fn classify_full_dp_listener_tracks_availability_and_capacity_transitions() {
         .try_reserve_pending(spare.as_ref(), 1)
         .expect("occupy spare");
     assert!(matches!(
-        placer.classify_native_pool_outcome(MODEL, &snap, MODEL, filter, &[], &[], &[]),
+        placer.classify_native_pool_outcome(
+            MODEL,
+            &snap,
+            MODEL,
+            filter,
+            &[],
+            &mut LocalExclusions::default(),
+            false,
+        ),
         Ok(PoolAction::WaitForSlot)
     ));
     drop(hold_b);
     let excl_a0 = [dp[0].url().to_owned()];
     assert!(matches!(
-        placer.classify_native_pool_outcome(MODEL, &snap, MODEL, filter, &excl_a0, &[], &[]),
+        placer.classify_native_pool_outcome(
+            MODEL,
+            &snap,
+            MODEL,
+            filter,
+            &excl_a0,
+            &mut LocalExclusions::default(),
+            false,
+        ),
         Ok(PoolAction::Proceed)
     ));
     let excl_b = [spare.url().to_owned()];
     assert!(matches!(
-        placer.classify_native_pool_outcome(MODEL, &snap, MODEL, filter, &excl_b, &[], &[]),
+        placer.classify_native_pool_outcome(
+            MODEL,
+            &snap,
+            MODEL,
+            filter,
+            &excl_b,
+            &mut LocalExclusions::default(),
+            false,
+        ),
         Ok(PoolAction::WaitForSlot)
     ));
     for w in &dp {
         w.set_status(WorkerStatus::NotReady);
     }
     assert!(matches!(
-        placer.classify_native_pool_outcome(MODEL, &snap, MODEL, filter, &excl_b, &[], &[]),
+        placer.classify_native_pool_outcome(
+            MODEL,
+            &snap,
+            MODEL,
+            filter,
+            &excl_b,
+            &mut LocalExclusions::default(),
+            false,
+        ),
         Err(RealtimePlacementError::WorkersUnavailable { .. })
     ));
     dp[0].set_status(WorkerStatus::Ready);
     drop(hold_a);
     let local_a = [A.to_owned()];
     assert!(matches!(
-        placer.classify_native_pool_outcome(MODEL, &snap, MODEL, filter, &[], &local_a, &[]),
+        placer.classify_native_pool_outcome(
+            MODEL,
+            &snap,
+            MODEL,
+            filter,
+            &[],
+            &mut LocalExclusions::from_slices(&local_a, &[]),
+            false,
+        ),
+        Ok(PoolAction::ClearAndContinue)
+    ));
+}
+
+#[test]
+fn stale_release_owner_cannot_detach_replacement_gate_and_retired_models_evict() {
+    let (workers, _, placer) = make_placer();
+    let a = register(&workers, native_worker(A, 1));
+    assert!(
+        placer.tracker.model_capacities.contains_key(MODEL),
+        "capacity aggregate initialized during publication before any request"
+    );
+    let snap = workers.get_routing_snapshot(MODEL);
+    let mut h1 = placer
+        .tracker
+        .try_reserve_pending(a.as_ref(), 1)
+        .expect("h1");
+    let proc_guard = h1.begin_processing();
+    let old_entry = Arc::clone(&h1.entry);
+    assert!(old_entry.release_pending());
+    h1.state = SlotState::Released;
+    placer.tracker.total_pending.fetch_sub(1, Ordering::AcqRel);
+    drop(proc_guard);
+    assert!(!placer.tracker.entries.contains_key(A));
+
+    let h2 = placer
+        .tracker
+        .try_reserve_pending(a.as_ref(), 1)
+        .expect("h2");
+    assert!(h2.entry.owner > old_entry.owner);
+    old_entry.sync_existing_gates();
+    let cap = placer
+        .tracker
+        .lookup_model_capacity(MODEL, snap.routing())
+        .expect("cap");
+    assert_eq!(
+        cap.agg.try_read_with_sequence().map(|g| g.available),
+        Some(1)
+    );
+    drop(h2);
+    assert_eq!(
+        cap.agg.try_read_with_sequence().map(|g| g.available),
+        Some(0)
+    );
+    drop(cap);
+    drop(snap);
+
+    workers.remove_by_url(A);
+    assert!(
+        !placer.tracker.model_capacities.contains_key(MODEL),
+        "retired model evicted without subsequent traffic"
+    );
+}
+
+#[test]
+fn registry_wildcard_lookup_uses_indexed_projection_excluding_carded_models() {
+    let (workers, _, placer) = make_placer();
+    register(
+        &workers,
+        native_worker(A, 1).model(ModelCard::new("other")).label(
+            REALTIME_NATIVE_CAPABILITIES_LABEL,
+            caps("other", 1, 1, vec![0]),
+        ),
+    );
+    let wild = register(
+        &workers,
+        BasicWorkerBuilder::new(B)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .health_config(no_health_check())
+            .label(
+                REALTIME_NATIVE_CAPABILITIES_LABEL,
+                caps(MODEL, 1, 1, vec![0]),
+            ),
+    );
+    let snap = workers.get_routing_snapshot(UNKNOWN_MODEL_ID);
+    let view = snap
+        .routing()
+        .native_realtime_view(UNKNOWN_MODEL_ID)
+        .expect("indexed wildcard view from registry fleet snapshot");
+    assert_eq!(view.worker_count(), 1);
+    assert_eq!(view.workers()[0].url(), B);
+    assert!(view.member_index().is_some());
+    assert!(view.listener_summary(B).is_some());
+    assert!(placer
+        .tracker
+        .model_capacities
+        .contains_key(UNKNOWN_MODEL_ID));
+
+    let held = placer
+        .tracker
+        .try_reserve_pending(wild.as_ref(), 1)
+        .expect("occupy wildcard listener");
+    let filter = RealtimeRouteFilter::native_grpc(RealtimeOperation::Transcription);
+    assert!(matches!(
+        placer.classify_native_pool_outcome(
+            UNKNOWN_MODEL_ID,
+            &snap,
+            UNKNOWN_MODEL_ID,
+            filter,
+            &[],
+            &mut LocalExclusions::default(),
+            false,
+        ),
+        Ok(PoolAction::WaitForSlot)
+    ));
+    drop(held);
+    workers.remove_by_url(B);
+    assert!(!placer
+        .tracker
+        .model_capacities
+        .contains_key(UNKNOWN_MODEL_ID));
+}
+
+#[tokio::test]
+async fn embedded_overloaded_sibling_evaluated_before_parking_and_clearing_overload_wakes_waiter() {
+    let (workers, policies, placer) = make_placer();
+    let a = register(&workers, native_worker(A, 1));
+    let b = register(&workers, native_worker(B, 1));
+    let spec: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "profiles":{"p":{"filter":["healthy","not-tried"],"score":["least-requests"],"pick":"best"}},
+        "bindings":[{"match":{"model":"*"},"profile":"p"}]}"#,
+    )
+    .expect("valid spec");
+    let config = RouterConfig::default();
+    let applied = config
+        .hosted_policy(&spec, &config.stage_table(None))
+        .expect("valid policy");
+    engine_on(&policies, applied);
+    let _busy_b = WorkerLoadGuard::with_key(Arc::clone(&b), None);
+    let _held_a = placer
+        .tracker
+        .try_reserve_pending(a.as_ref(), 1)
+        .expect("occupy a");
+    b.set_overloaded(true);
+    let snap = workers.get_routing_snapshot(MODEL);
+    let filter = RealtimeRouteFilter::native_grpc(RealtimeOperation::Transcription);
+    assert!(matches!(
+        placer.classify_native_pool_outcome(
+            MODEL,
+            &snap,
+            MODEL,
+            filter,
+            &[],
+            &mut LocalExclusions::default(),
+            false,
+        ),
+        Ok(PoolAction::Proceed)
+    ));
+    assert!(matches!(
+        placer.classify_native_pool_outcome(
+            MODEL,
+            &snap,
+            MODEL,
+            filter,
+            &[],
+            &mut LocalExclusions::default(),
+            true,
+        ),
+        Ok(PoolAction::WaitForSlot)
+    ));
+    let placed = placer
+        .place(&native_req(MODEL, Duration::ZERO))
+        .await
+        .expect("policy evaluates overloaded sibling instead of parking");
+    assert_eq!(placed.worker.url(), B);
+    drop(placed);
+
+    // Clearing overload wakes a parked classic-mode waiter without any registry event.
+    let (cw, _, classic) = make_placer();
+    let classic = Arc::new(classic);
+    let ca = register(&cw, native_worker(A, 1));
+    let cb = register(&cw, native_worker(B, 1));
+    let _held_ca = classic
+        .tracker
+        .try_reserve_pending(ca.as_ref(), 1)
+        .expect("occupy ca");
+    cb.set_overloaded(true);
+    let waiter = tokio::spawn({
+        let classic = Arc::clone(&classic);
+        async move {
+            classic
+                .place(&native_req(MODEL, Duration::from_secs(5)))
+                .await
+        }
+    });
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    cb.set_overloaded(false);
+    let woke = tokio::time::timeout(Duration::from_millis(200), waiter)
+        .await
+        .expect("clearing overload must wake parked waiter")
+        .expect("join")
+        .expect("placed on recovered cb");
+    assert_eq!(woke.worker.url(), B);
+}
+
+#[test]
+fn incremental_local_exclusions_advances_cursor_and_resets_on_release() {
+    let (workers, _, placer) = make_placer();
+    let mut held = Vec::new();
+    for i in 0..16 {
+        let w = register(&workers, native_worker(&format!("grpc://inc-{i}:50051"), 1));
+        if i < 15 {
+            held.push(
+                placer
+                    .tracker
+                    .try_reserve_pending(w.as_ref(), 1)
+                    .expect("occupy"),
+            );
+        }
+    }
+    let snap = workers.get_routing_snapshot(MODEL);
+    let filter = RealtimeRouteFilter::native_grpc(RealtimeOperation::Transcription);
+    let mut local = LocalExclusions::default();
+    for i in 0..15 {
+        assert!(local.insert_listener(format!("grpc://inc-{i}:50051")));
+        assert!(!local.insert_listener(format!("grpc://inc-{i}:50051")));
+        assert!(matches!(
+            placer.classify_native_pool_outcome(
+                MODEL,
+                &snap,
+                MODEL,
+                filter,
+                &[],
+                &mut local,
+                false
+            ),
+            Ok(PoolAction::Proceed)
+        ));
+        assert_eq!(local.checked_listener_count, i + 1);
+        assert!(local.ungated_listeners.is_empty());
+    }
+    drop(held.remove(0));
+    assert!(matches!(
+        placer.classify_native_pool_outcome(MODEL, &snap, MODEL, filter, &[], &mut local, false),
         Ok(PoolAction::ClearAndContinue)
     ));
 }

@@ -515,6 +515,15 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         self.is_healthy() && !self.is_overloaded() && self.stall_reason().is_none()
     }
 
+    /// Whether this worker's published routing state is [`crate::runtime::PublishedRouting::Overloaded`].
+    fn is_published_overloaded(&self) -> bool {
+        !self.is_available()
+            && self.is_healthy()
+            && self.is_overloaded()
+            && self.stall_reason().is_none()
+            && self.circuit_breaker_can_execute()
+    }
+
     /// Publish the series this worker carries while it is registered: its health, its HTTP/2 flag
     /// and its circuit breaker's state.
     fn publish_series(&self) {
@@ -2194,6 +2203,11 @@ impl Worker for BasicWorker {
     fn is_healthy_and_eligible(&self) -> bool {
         let rt = self.runtime.load();
         rt.status() == WorkerStatus::Ready && !rt.is_overloaded() && rt.stall_reason().is_none()
+    }
+
+    fn is_published_overloaded(&self) -> bool {
+        use crate::runtime::PublishedRouting;
+        self.runtime.load().published_routing() == PublishedRouting::Overloaded
     }
 
     fn completion_sink(&self) -> Option<Arc<dyn RequestCompletionSink>> {
