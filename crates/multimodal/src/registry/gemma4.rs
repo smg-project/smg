@@ -531,6 +531,7 @@ mod tests {
                 source_fps: 8.0,
                 frame_indices: (0..16).collect(),
             }),
+            ..MediaItemInfo::default()
         }];
         let replacement = Gemma4Spec
             .prompt_replacements_with_media(
@@ -602,6 +603,7 @@ mod tests {
                 source_fps: 30.0,
                 frame_indices: vec![0, 30, 60],
             }),
+            ..MediaItemInfo::default()
         }];
         let sampled = Gemma4Spec
             .prompt_replacements_with_media(

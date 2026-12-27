@@ -18,11 +18,14 @@ the prefill/decode workers via ``stop_workers``. The function-scoped
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import time
+from collections.abc import Sequence
 
 import anthropic
+import httpx
 import openai
 import pytest
 from infra import (
@@ -45,14 +48,21 @@ from infra import (
 from infra.cloud_credentials import resolve_cloud_credentials
 from infra.constants import (
     ENV_STARTUP_PROFILE,
+    get_mock_wire,
     get_startup_profile,
+    host_port,
     startup_profile_definition,
     vllm_kv_backend,
     zmq_backend,
 )
 from infra.model_specs import get_model_spec
 from infra.process_utils import ProcessExitedError
-from infra.worker import stop_workers, validate_startup_profile_worker, worker_startup_timeout
+from infra.worker import (
+    Worker,
+    stop_workers,
+    validate_startup_profile_worker,
+    worker_startup_timeout,
+)
 from infra.worker_pool import get_pool
 
 from .hooks import FINALIZED_ZMQ_GATEWAY_KEY, SERVING_CLASS_FAILED_KEY
@@ -856,6 +866,84 @@ def _setup_pd(
 # EPD (encode-prefill-decode) disaggregation backend
 # ---------------------------------------------------------------------------
 
+_SGLANG_PREPARED_ROLES = {
+    WorkerType.ENCODE: "encoder",
+    WorkerType.PREFILL: "prefill",
+    WorkerType.DECODE: "decode",
+}
+
+
+def _effective_mock_wire(extra_engine_args: Sequence[str] | None) -> str | None:
+    """Resolve the effective mock gRPC scheduler wire (class override beats lane env).
+
+    Matches ``mock-worker``'s two-token ``--grpc-wire VALUE`` CLI parser.
+    """
+    args = list(extra_engine_args or ())
+    override: str | None = None
+    index = 0
+    while index < len(args):
+        if args[index] == "--grpc-wire" and index + 1 < len(args):
+            override = args[index + 1]
+            index += 2
+            continue
+        index += 1
+    return override if override else get_mock_wire()
+
+
+def _has_cli_flag(args: Sequence[str] | None, flag: str) -> bool:
+    prefix = f"{flag}="
+    return any(arg == flag or arg.startswith(prefix) for arg in (args or ()))
+
+
+def _sglang_prepared_info_patch(worker: Worker) -> dict[str, object]:
+    """Server-info patch advertising SGLang managed prepared-input EPD capability."""
+    role = _SGLANG_PREPARED_ROLES.get(worker.worker_type)
+    if role is None:
+        raise ValueError(f"unsupported SGLang EPD worker type: {worker.worker_type}")
+    capability: dict[str, object] = {
+        "version": 1,
+        "role": role,
+        "model_revision": "mock-prepared-weights",
+        "processor_contract": "mock-prepared-processor",
+        "layout_contract": "sglang_native_manifest_v1",
+        "embedding_dtype": "bfloat16",
+        "kv_backend": "mooncake",
+        "embedding_backend": "mooncake",
+        "topology_contract": "single-host-tp1",
+        "tp_size": 1,
+        "ready": True,
+    }
+    if worker.worker_type == WorkerType.ENCODE:
+        receive_port = worker.bootstrap_port if worker.bootstrap_port is not None else worker.port
+        capability["receive_endpoint"] = f"http://{host_port(worker.host, receive_port)}"
+    if worker.bootstrap_port is not None:
+        capability["bootstrap_host"] = worker.host
+        capability["bootstrap_port"] = worker.bootstrap_port
+
+    patch: dict[str, object] = {
+        "sglang_prepared": json.dumps(capability),
+        "supports_vision": True,
+    }
+    if worker.worker_type == WorkerType.ENCODE:
+        patch["mm_processor"] = "smg"
+        patch["mm_media_ref_schemes"] = "http,https,data"
+    else:
+        patch["sglang_prepared_key"] = "mock-prepared-contract"
+    return patch
+
+
+def _configure_mock_sglang_epd(workers: Sequence[Worker]) -> None:
+    """Advertise SGLang managed EPD capabilities on mock workers before registration."""
+    for worker in workers:
+        if worker.admin_url is None:
+            raise RuntimeError(f"mock EPD worker on port {worker.port} has no admin_url")
+        response = httpx.post(
+            f"{worker.admin_url}/admin/info/{worker.port}",
+            json=_sglang_prepared_info_patch(worker),
+            timeout=10.0,
+        )
+        response.raise_for_status()
+
 
 def _setup_epd(
     model_id,
@@ -936,6 +1024,21 @@ def _setup_epd(
         # engine (the fixture picks the decode side's) and for a test that
         # reads one worker's own admin API.
         set_class_workers(all_workers)
+        if (
+            engine == Runtime.MOCK
+            and connection_mode == ConnectionMode.GRPC
+            and _effective_mock_wire(extra_engine_args) == "sglang"
+        ):
+            _configure_mock_sglang_epd(all_workers)
+            extra_gw_args = list(gateway_config.get("extra_args") or [])
+            if not (
+                _has_cli_flag(extra_gw_args, "--backend")
+                or _has_cli_flag(extra_gw_args, "--runtime")
+            ):
+                gateway_config = {
+                    **gateway_config,
+                    "extra_args": [*extra_gw_args, "--backend", "sglang"],
+                }
         # The same floor as the prefill-decode launch above.
         gateway_config = {
             **gateway_config,

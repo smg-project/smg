@@ -20,6 +20,11 @@ static STRING_EPOCH_LOCK: Mutex<()> = Mutex::new(());
 
 // `Tree::match_prefix_with_counts` refreshes the leaf epoch when `epoch & 0x7 == 0`.
 const STRING_MATCH_SAMPLE_PERIOD: usize = 8;
+const STRING_NODE_WEIGHT: usize = 1024;
+
+fn tenant(name: &str) -> TenantId {
+    Arc::from(name)
+}
 
 fn lock_unpoisoned(lock: &'static Mutex<()>) -> MutexGuard<'static, ()> {
     lock.lock()
@@ -1407,5 +1412,256 @@ fn string_tree_from_snapshot_skips_empty_edge_subtree_and_its_descendants() {
     assert_eq!(
         restored.get_tenant_char_count(),
         restored.get_used_size_per_tenant(),
+    );
+}
+
+#[test]
+fn string_tree_merge_tree_advances_local_lru_epoch_when_remote_is_newer() {
+    let _guard = lock_unpoisoned(&STRING_EPOCH_LOCK);
+    let local = Tree::new();
+    let remote = Tree::new();
+
+    local.insert_text("alpha", "t1");
+    local.insert_text("beta!", "t1");
+    remote.insert_text("alpha", "t1");
+
+    local.merge_tree(&remote);
+
+    let before = local.total_char_size();
+    let one_leaf = 5 + STRING_NODE_WEIGHT;
+    assert_eq!(before, 2 * one_leaf);
+    local.evict_tenant_by_size(one_leaf);
+
+    let alpha = local.match_prefix_with_counts("alpha");
+    let beta = local.match_prefix_with_counts("beta!");
+    assert_eq!(alpha.matched_char_count, 5);
+    assert_eq!(alpha.tenant.as_ref(), "t1");
+    assert_eq!(beta.matched_char_count, 0);
+    assert_eq!(local.total_char_size(), one_leaf);
+}
+
+#[test]
+fn string_tree_merge_tree_preserves_local_lru_epoch_when_remote_is_older() {
+    let _guard = lock_unpoisoned(&STRING_EPOCH_LOCK);
+    let local = Tree::new();
+    let remote = Tree::new();
+
+    remote.insert_text("alpha", "t1");
+    local.insert_text("beta!", "t1");
+    local.insert_text("alpha", "t1");
+
+    local.merge_tree(&remote);
+
+    let before = local.total_char_size();
+    let one_leaf = 5 + STRING_NODE_WEIGHT;
+    assert_eq!(before, 2 * one_leaf);
+    local.evict_tenant_by_size(one_leaf);
+
+    let alpha = local.match_prefix_with_counts("alpha");
+    let beta = local.match_prefix_with_counts("beta!");
+    assert_eq!(alpha.matched_char_count, 5);
+    assert_eq!(alpha.tenant.as_ref(), "t1");
+    assert_eq!(beta.matched_char_count, 0);
+    assert_eq!(local.total_char_size(), one_leaf);
+}
+
+#[test]
+fn string_tree_merge_tree_preserves_remote_lru_epoch_without_stamping_fresh() {
+    let _guard = lock_unpoisoned(&STRING_EPOCH_LOCK);
+    let local = Tree::new();
+    let remote = Tree::new();
+
+    local.insert_text("alpha", "t1");
+    remote.insert_text("alpha", "t1");
+    local.insert_text("beta!", "t1");
+
+    local.merge_tree(&remote);
+
+    let before = local.total_char_size();
+    let one_leaf = 5 + STRING_NODE_WEIGHT;
+    assert_eq!(before, 2 * one_leaf);
+    local.evict_tenant_by_size(one_leaf);
+
+    let alpha = local.match_prefix_with_counts("alpha");
+    let beta = local.match_prefix_with_counts("beta!");
+    assert_eq!(alpha.matched_char_count, 0);
+    assert_eq!(beta.matched_char_count, 5);
+    assert_eq!(beta.tenant.as_ref(), "t1");
+    assert_eq!(local.total_char_size(), one_leaf);
+}
+
+#[test]
+fn string_tree_merge_snapshot_respects_newer_epoch_in_both_directions() {
+    let _guard = lock_unpoisoned(&STRING_EPOCH_LOCK);
+    let local_older = Tree::new();
+    let remote_newer = Tree::new();
+    local_older.insert_text("prefix/alpha", "t1");
+    local_older.insert_text("prefix/bravo", "t1");
+    remote_newer.insert_text("prefix/alpha", "t1");
+
+    local_older.merge_snapshot(&remote_newer.snapshot());
+    local_older.evict_tenant_by_size(local_older.total_char_size() - 1);
+
+    assert_eq!(
+        local_older
+            .match_prefix_with_counts("prefix/alpha")
+            .matched_char_count,
+        12
+    );
+    assert_eq!(
+        local_older
+            .match_prefix_with_counts("prefix/bravo")
+            .matched_char_count,
+        7
+    );
+
+    let remote_older = Tree::new();
+    let local_newer = Tree::new();
+    remote_older.insert_text("prefix/alpha", "t1");
+    local_newer.insert_text("prefix/bravo", "t1");
+    local_newer.insert_text("prefix/alpha", "t1");
+
+    local_newer.merge_snapshot(&remote_older.snapshot());
+    local_newer.evict_tenant_by_size(local_newer.total_char_size() - 1);
+
+    assert_eq!(
+        local_newer
+            .match_prefix_with_counts("prefix/alpha")
+            .matched_char_count,
+        12
+    );
+    assert_eq!(
+        local_newer
+            .match_prefix_with_counts("prefix/bravo")
+            .matched_char_count,
+        7
+    );
+}
+
+#[test]
+fn string_tree_radix_tree_insert_populates_prefix_match_and_tenant_size() {
+    let _guard = lock_unpoisoned(&STRING_EPOCH_LOCK);
+    let tree = Tree::new();
+    let t1 = tenant("tenant-a");
+
+    <Tree as RadixTree>::insert(&tree, "hello world", "tenant-a");
+
+    assert_eq!(
+        <Tree as RadixTree>::prefix_match(&tree, "hello world"),
+        Some(Arc::clone(&t1))
+    );
+    assert_eq!(
+        <Tree as RadixTree>::prefix_match(&tree, "hello there"),
+        Some(Arc::clone(&t1))
+    );
+
+    let counts = <Tree as RadixTree>::prefix_match_with_counts(&tree, "hello there");
+    assert_match_result(&counts, "tenant-a", 6, 11);
+    assert_eq!(
+        <Tree as RadixTree>::tenant_size(&tree, &t1),
+        11 + STRING_NODE_WEIGHT
+    );
+}
+
+#[test]
+fn string_tree_radix_tree_prefix_match_returns_none_on_zero_char_miss() {
+    let _guard = lock_unpoisoned(&STRING_EPOCH_LOCK);
+    let tree = Tree::new();
+    assert_eq!(<Tree as RadixTree>::prefix_match(&tree, "anything"), None);
+    assert_eq!(<Tree as RadixTree>::prefix_match(&tree, ""), None);
+
+    <Tree as RadixTree>::insert(&tree, "alpha", "tenant-a");
+    <Tree as RadixTree>::insert(&tree, "beta", "tenant-b");
+
+    assert_eq!(<Tree as RadixTree>::prefix_match(&tree, "zebra"), None);
+    assert_eq!(<Tree as RadixTree>::prefix_match(&tree, ""), None);
+    assert_eq!(
+        <Tree as RadixTree>::prefix_match(&tree, "albatross"),
+        Some(tenant("tenant-a"))
+    );
+    assert_eq!(
+        <Tree as RadixTree>::prefix_match(&tree, "bet"),
+        Some(tenant("tenant-b"))
+    );
+}
+
+#[test]
+fn string_tree_radix_tree_tenant_size_reports_exact_counts_and_zero_for_unknown() {
+    let _guard = lock_unpoisoned(&STRING_EPOCH_LOCK);
+    let tree = Tree::new();
+    let t1 = tenant("tenant-a");
+    let t2 = tenant("tenant-b");
+    let unknown = tenant("tenant-unknown");
+
+    assert_eq!(<Tree as RadixTree>::tenant_size(&tree, &unknown), 0);
+
+    <Tree as RadixTree>::insert(&tree, "alpha", "tenant-a");
+    assert_eq!(
+        <Tree as RadixTree>::tenant_size(&tree, &t1),
+        5 + STRING_NODE_WEIGHT
+    );
+
+    <Tree as RadixTree>::insert(&tree, "bravo!", "tenant-a");
+    <Tree as RadixTree>::insert(&tree, "charlie", "tenant-b");
+
+    let expected_t1 = 5 + 6 + 2 * STRING_NODE_WEIGHT;
+    let expected_t2 = 7 + STRING_NODE_WEIGHT;
+    assert_eq!(<Tree as RadixTree>::tenant_size(&tree, &t1), expected_t1);
+    assert_eq!(<Tree as RadixTree>::tenant_size(&tree, &t2), expected_t2);
+    assert_eq!(<Tree as RadixTree>::tenant_size(&tree, &unknown), 0);
+    assert_eq!(tree.tenant_char_size(&t1), expected_t1);
+    assert_eq!(tree.tenant_char_size(&t2), expected_t2);
+    assert_eq!(tree.total_char_size(), expected_t1 + expected_t2);
+
+    <Tree as RadixTree>::evict(&tree, &t1, 6 + STRING_NODE_WEIGHT);
+    assert_eq!(
+        <Tree as RadixTree>::tenant_size(&tree, &t1),
+        6 + STRING_NODE_WEIGHT
+    );
+    assert_eq!(<Tree as RadixTree>::tenant_size(&tree, &t2), expected_t2);
+    assert!(tree.prefix_match_tenant("alpha", "tenant-a").is_empty());
+    assert_eq!(tree.prefix_match_tenant("bravo!", "tenant-a"), "bravo!");
+    assert_eq!(
+        <Tree as RadixTree>::prefix_match(&tree, "bravo!"),
+        Some(Arc::clone(&t1))
+    );
+}
+
+#[test]
+fn string_tree_radix_tree_reset_clears_all_entries_and_tenant_sizes() {
+    let _guard = lock_unpoisoned(&STRING_EPOCH_LOCK);
+    let tree = Tree::new();
+    let t1 = tenant("tenant-a");
+    let t2 = tenant("tenant-b");
+
+    <Tree as RadixTree>::insert(&tree, "alpha", "tenant-a");
+    <Tree as RadixTree>::insert(&tree, "beta", "tenant-b");
+    assert_eq!(
+        <Tree as RadixTree>::tenant_size(&tree, &t1),
+        5 + STRING_NODE_WEIGHT
+    );
+    assert_eq!(
+        <Tree as RadixTree>::tenant_size(&tree, &t2),
+        4 + STRING_NODE_WEIGHT
+    );
+
+    <Tree as RadixTree>::reset(&tree);
+
+    assert!(tree.iter_entries().next().is_none());
+    assert!(tree.get_tenant_char_count().is_empty());
+    assert_eq!(<Tree as RadixTree>::prefix_match(&tree, "alpha"), None);
+    assert_eq!(<Tree as RadixTree>::prefix_match(&tree, "beta"), None);
+    assert_eq!(<Tree as RadixTree>::tenant_size(&tree, &t1), 0);
+    assert_eq!(<Tree as RadixTree>::tenant_size(&tree, &t2), 0);
+    assert_eq!(tree.total_char_size(), 0);
+
+    <Tree as RadixTree>::insert(&tree, "gamma", "tenant-a");
+    assert_eq!(
+        <Tree as RadixTree>::prefix_match(&tree, "gamma"),
+        Some(Arc::clone(&t1))
+    );
+    assert_eq!(
+        <Tree as RadixTree>::tenant_size(&tree, &t1),
+        5 + STRING_NODE_WEIGHT
     );
 }

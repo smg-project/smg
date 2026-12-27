@@ -95,10 +95,9 @@ Every word here is one the crate's own pages use.
 | wires | The protocols a worker serves: HTTP, gRPC or the host-local ZMQ; a worker registers at the service with HTTP or gRPC. The pages also say wire and wire modes. | On the wire, or over the wire: in the messages between a gateway and the service. |
 | row | The service's record of one worker. | In the cache stages, one worker's entry in the data given to a decision: what that worker holds of the request's prefix. |
 | discovery | A program looking for its workers by itself, through Kubernetes, a file, Slurm or Consul: the gateway does it, and so does a service built with the `discovery` feature. | |
-| `--spec-file` | The service flag that names the policy spec as a file that the service watches: it applies a changed file. A service runs with this flag or `--spec-store`, never both. | The gateway's `--policy-spec`, which names the spec file of a gateway that runs Grand Central itself. |
-| spec store | A directory in which the service keeps its policy spec, usually the newest eight files; the service's spec calls change it. | |
+| `--spec-file` | The service flag that names the policy spec as a file that the service watches: it applies a changed file. | The gateway's `--policy-spec`, which names the spec file of a gateway that runs Grand Central itself. |
 | push | The service sending its policy spec to a gateway that follows it; the gateway then runs that spec. | |
-| `DRY_RUN`, `ENFORCE`, `AUDIT` | The three modes of the call `ApplyPolicySpec`: check the spec only, make it the running spec, or run it as shadows of the running one. | |
+| `DRY_RUN`, `ENFORCE`, `AUDIT` | The wire modes of `ApplyPolicySpec`: the controller serves `DRY_RUN` only and returns `UNIMPLEMENTED` for `ENFORCE` and `AUDIT`. | |
 | `--identity-as-told` | The service flag that lists the listeners which accept one `x-smg-principal` value as the caller's identity. | |
 
 ## Writing a spec
@@ -189,9 +188,8 @@ Every word here is one the crate's own pages use.
 | `reopen_at_percent` | The percent of a worker's ceiling at which an overloaded worker has capacity again; 90 by default. | |
 | ticket | A held request's place in the queue. | |
 | turn | The moment a held request may go on to its profile. | A step of a `round-robin` rotation, and a suffix that `strip_lineage` takes off a key. |
-| `count-only` | The mode of a scheduler or of a rate limit that judges and counts, and holds or refuses nothing; no log line comes at a request. | |
-| `enforce` | The mode in which a scheduler also holds, and a rate limit also refuses. | The apply mode `ENFORCE`. |
-| `would-hold` | A count under `count-only`: a request of a held band that the load limits would hold. | |
+| `count-only` | The mode of a rate limit that judges and counts, and refuses nothing; no log line comes at a request. | |
+| `enforce` | The mode in which a rate limit also refuses. | The apply mode `ENFORCE`. |
 | `share` | The part of each worker's ceiling and of a rate limit's budget that one host may use. | The `share` of `warmup-slice`, its part of the cache misses, and a canary's share of a binding's requests. |
 
 ## Rate limits

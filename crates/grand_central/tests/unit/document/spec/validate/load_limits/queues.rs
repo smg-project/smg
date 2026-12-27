@@ -36,7 +36,7 @@ fn hold(queue_timeout_ms: u32, queue_size: u16, entries: BandEntries) -> Hold {
 fn one_queue_of_its_required_words_alone_is_a_hold_with_no_entry() {
     let queue = json!({ "priority": -1, "size": 8, "timeout_ms": 1000 });
     let retry = json!({ "min": 1, "max": 5 });
-    let written = json!({ "mode": "enforce", "retry_after_s": retry, "queues": [queue] });
+    let written = json!({ "retry_after_s": retry, "queues": [queue] });
     let (bands, built) = hold_of(&scheduler(written.clone()), 1.0);
     assert_eq!(bands, (i32::MIN, -1));
     assert!(built.entries.is_empty());
@@ -54,7 +54,7 @@ fn a_queue_that_says_more_than_the_holds_own_words_is_an_entry() {
     let retry = json!({ "min": 1, "max": 5 });
     let of = |size: Value, queue: Value| {
         let written = json!({
-            "mode": "enforce", "retry_after_s": retry, "size": size, "queues": [queue],
+            "retry_after_s": retry, "size": size, "queues": [queue],
         });
         hold_of(&scheduler(written), 1.0).1
     };
@@ -72,11 +72,11 @@ fn a_queue_that_says_more_than_the_holds_own_words_is_an_entry() {
     assert_eq!(of(json!(8), ages), hold(1000, 8, one(aged)));
 
     let fits = json!({
-        "size": 8, "timeout_ms": 1000, "starvation_threshold_ms": 400, "order": "first-fit",
+        "size": 8, "timeout_ms": 1000, "order": "first-fit",
     });
     let first_fit = BandTerms {
         queue_order: QueueOrder::FirstFit,
-        ..aged
+        ..entry(every, 8, 1000)
     };
     assert_eq!(of(json!(8), fits), hold(1000, 8, one(first_fit)));
 }
@@ -86,7 +86,7 @@ fn a_queues_own_ceiling_is_a_level_and_asks_no_entry() {
     let retry = json!({ "min": 1, "max": 5 });
     let of = |queues: Value| {
         let written = json!({
-            "mode": "enforce", "retry_after_s": retry, "size": 8, "queues": queues,
+            "retry_after_s": retry, "size": 8, "queues": queues,
         });
         hold_of(&scheduler(written), 1.0).1
     };
@@ -131,7 +131,6 @@ fn a_queues_own_ceiling_is_a_level_and_asks_no_entry() {
 #[test]
 fn a_queue_beside_an_entry_reads_the_holds_own_words() {
     let written = json!({
-        "mode": "enforce",
         "retry_after_s": { "min": 1, "max": 5 },
         "size": 256,
         "queues": [
@@ -163,14 +162,14 @@ fn a_queue_beside_an_entry_reads_the_holds_own_words() {
 
 #[test]
 fn a_queues_word_of_its_own_requests_gives_an_entry_only_where_a_put_out_reaches_it() {
-    let of = |mode: &str, can_preempt: bool| {
+    let of = |can_preempt: bool| {
         let upper = json!({ "size": 8, "timeout_ms": 1000, "can_preempt": can_preempt });
         let lower = json!({
             "priority": -1, "size": 8, "timeout_ms": 1000, "preemptible": "before_first_byte",
         });
         let retry = json!({ "min": 1, "max": 5 });
         let written = json!({
-            "mode": mode, "retry_after_s": retry, "size": 8, "queues": [upper, lower],
+            "retry_after_s": retry, "size": 8, "queues": [upper, lower],
         });
         hold_of(&scheduler(written), 1.0).1
     };
@@ -178,31 +177,19 @@ fn a_queues_word_of_its_own_requests_gives_an_entry_only_where_a_put_out_reaches
     let upper = entry((0, i32::MAX), 8, 1000);
     let lower = entry((i32::MIN, -1), 8, 1000);
 
-    assert_eq!(
-        of("enforce", false),
-        hold(1000, 8, BandEntries::NONE.over(tops))
-    );
+    assert_eq!(of(false), hold(1000, 8, BandEntries::NONE.over(tops)));
 
     let reached = BandEntries::of([upper, lower]).over(tops);
     let reached = reached.putting_out([
         (true, QueuePreemptible::Never),
         (false, QueuePreemptible::BeforeFirstByte),
     ]);
-    assert_eq!(of("enforce", true), hold(1000, 8, reached));
-
-    let counted = BandEntries::of([upper]).over(tops);
-    let counted = counted.putting_out([(false, QueuePreemptible::Never)]);
-    let counted = Hold {
-        enforce: false,
-        ..hold(1000, 8, counted)
-    };
-    assert_eq!(of("count-only", true), counted);
+    assert_eq!(of(true), hold(1000, 8, reached));
 }
 
 #[test]
 fn the_holds_own_wait_is_the_longest_among_the_queues_that_say_no_more() {
     let written = json!({
-        "mode": "enforce",
         "retry_after_s": { "min": 1, "max": 5 },
         "size": 8,
         "queues": [
@@ -228,13 +215,12 @@ fn the_cap_is_the_sum_of_the_sizes_where_none_is_written() {
     });
     let (_, built) = hold_of(&scheduler(written), 0.5);
     let entries = BandEntries::of([entry((0, 100), 4, 500), entry((i32::MIN, -1), 6, 1000)]);
-    let counted = Hold {
-        enforce: false,
+    let expected = Hold {
         share: 0.5,
         retry_after_s: (2, 2),
         ..hold(1000, 10, entries.over([100, -1]))
     };
-    assert_eq!(built, counted);
+    assert_eq!(built, expected);
 }
 
 #[test]
@@ -261,7 +247,6 @@ fn a_number_goes_to_the_lowest_queue_at_or_over_it() {
     let lower = json!({ "priority": 0, "size": 8, "timeout_ms": 1000 });
     for queues in [json!([upper.clone(), lower.clone()]), json!([lower, upper])] {
         let written = json!({
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 5 },
             "size": 8,
             "queues": queues,
@@ -278,7 +263,6 @@ fn a_number_goes_to_the_lowest_queue_at_or_over_it() {
         assert_eq!(queue_of(i32::MIN), 0);
     }
     let every = json!({
-        "mode": "enforce",
         "retry_after_s": { "min": 1, "max": 5 },
         "queues": [{ "size": 8, "timeout_ms": 1000 }],
     });

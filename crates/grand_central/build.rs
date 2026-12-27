@@ -21,6 +21,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build_client(true)
         .boxed(".smg.policy.v1.ReplicationSnapshot.generation")
         .boxed(".smg.policy.v1.ReplicationSnapshot.rate_limits")
+        .boxed(".smg.policy.v1.Decision.refusal")
         // proto3 `optional` needs the flag below protoc 3.15, the oldest the
         // repository's build scripts run under.
         .protoc_arg("--experimental_allow_proto3_optional")

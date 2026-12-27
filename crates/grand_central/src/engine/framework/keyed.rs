@@ -171,7 +171,7 @@ impl Engine {
             .iter()
             .filter(|pin| **pin != WorkerId(0))
             .filter_map(|pin| rows.read(rows.place_of(*pin)?))
-            .find(|row| test.keeps(row))?;
+            .find(|row| test.keeps_pin(row))?;
         if Self::at_cap(rule, &pinned) {
             return None;
         }

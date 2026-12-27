@@ -49,7 +49,7 @@ use openai_protocol::{
 use pyo3::{
     exceptions::{PyFileNotFoundError, PyRuntimeError, PyValueError},
     prelude::*,
-    types::PyDict,
+    types::{PyBytes, PyDict},
 };
 use rayon::{prelude::*, ThreadPool, ThreadPoolBuilder};
 use serde_json::Value;
@@ -1141,6 +1141,12 @@ impl PyTokenizer {
 
     fn id_to_token(&self, token_id: u32) -> Option<String> {
         self.inner.id_to_token(token_id)
+    }
+
+    fn token_bytes<'py>(&self, py: Python<'py>, token_id: u32) -> Option<Bound<'py, PyBytes>> {
+        self.inner
+            .token_bytes(token_id)
+            .map(|bytes| PyBytes::new(py, &bytes))
     }
 
     fn encode(&self, py: Python<'_>, text: &str, add_special_tokens: bool) -> PyResult<Vec<u32>> {

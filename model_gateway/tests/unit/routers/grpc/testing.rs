@@ -151,6 +151,36 @@ pub(crate) fn output_assignment(
     .expect("known response format")
 }
 
+/// A Jinja checkpoint that omits developer media only when a tools block is visible.
+pub(crate) fn tools_message_tokenizer() -> Arc<dyn Tokenizer> {
+    use llm_tokenizer::HuggingFaceTokenizer;
+
+    const TOOLS_MESSAGE_TEMPLATE: &str = "{% if not thinking is defined %}{% set thinking = false %}{% endif %}{% for message in messages %}<|{{ message['role'] }}|>{% if message['content'] is string %}{{ message['content'] }}{% else %}{% for part in message['content'] %}{% if part['type'] == 'text' %}{{ part['text'] }}{% else %}<IMG>{% endif %}{% endfor %}{% endif %}{% endfor %}{% if add_generation_prompt %}<|assistant|>{% if not thinking %}</think>{% else %}<think>{% endif %}{% endif %}";
+
+    let checkpoint = tempfile::tempdir().unwrap();
+    let tokenizer_path = checkpoint.path().join("tokenizer.json");
+    std::fs::write(
+        &tokenizer_path,
+        r#"{"version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+            "normalizer": null, "pre_tokenizer": {"type": "Whitespace"},
+            "post_processor": null, "decoder": null,
+            "model": {"type": "BPE", "vocab": {"hello": 0}, "merges": []}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        checkpoint.path().join("config.json"),
+        r#"{"architectures": ["DeepseekV3ForCausalLM"], "model_type": "deepseek_v3"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        checkpoint.path().join("tokenizer_config.json"),
+        json!({"chat_template": TOOLS_MESSAGE_TEMPLATE}).to_string(),
+    )
+    .unwrap();
+    let tokenizer = HuggingFaceTokenizer::from_file(tokenizer_path.to_str().unwrap()).unwrap();
+    Arc::new(tokenizer)
+}
+
 pub(crate) fn tool(name: &str) -> Value {
     json!({
         "type": "function",

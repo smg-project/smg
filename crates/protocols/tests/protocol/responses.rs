@@ -6712,6 +6712,204 @@ fn responses_direct_serialize_preserves_serde_data_model_events() {
         events(&msg_mixed),
         r#"struct(ResponseOutputItem,5) | f(type)= | str("message") | f(id)= | str("m4") | f(role)= | str("assistant") | f(content)= | seq(Some(2)) | struct(ResponseContentPart,3) | f(type)= | str("output_text") | f(text)= | str("a") | f(annotations)= | seq(Some(0)) | end_seq | skip(logprobs) | end_struct | struct(ResponseContentPart,2) | f(type)= | str("refusal") | f(refusal)= | str("no") | end_struct | end_seq | f(status)= | str("completed") | skip(phase) | end_struct"#
     );
+
+    thread_local! {
+        static ZST_LOG: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    struct ZstRec<const HR: bool>;
+    struct ZstStruct<const HR: bool>;
+    impl<const HR: bool> ser::SerializeStruct for ZstStruct<HR> {
+        type Ok = ();
+        type Error = RecErr;
+        fn serialize_field<T: ?Sized + Serialize>(
+            &mut self,
+            k: &'static str,
+            v: &T,
+        ) -> Result<(), RecErr> {
+            ZST_LOG.with_borrow_mut(|log| {
+                log.push(format!("f({k})="));
+                v.serialize(&mut RecRef(log, HR))
+            })
+        }
+        fn skip_field(&mut self, k: &'static str) -> Result<(), RecErr> {
+            ZST_LOG.with_borrow_mut(|log| log.push(format!("skip({k})")));
+            Ok(())
+        }
+        fn end(self) -> Result<(), RecErr> {
+            ZST_LOG.with_borrow_mut(|log| log.push("end_struct".into()));
+            Ok(())
+        }
+    }
+    impl<const HR: bool> Serializer for ZstRec<HR> {
+        type Ok = ();
+        type Error = RecErr;
+        type SerializeSeq = ser::Impossible<(), RecErr>;
+        type SerializeTuple = ser::Impossible<(), RecErr>;
+        type SerializeTupleStruct = ser::Impossible<(), RecErr>;
+        type SerializeTupleVariant = ser::Impossible<(), RecErr>;
+        type SerializeMap = ser::Impossible<(), RecErr>;
+        type SerializeStruct = ZstStruct<HR>;
+        type SerializeStructVariant = ser::Impossible<(), RecErr>;
+        fn serialize_bool(self, _: bool) -> Result<(), RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_i8(self, _: i8) -> Result<(), RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_i16(self, _: i16) -> Result<(), RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_i32(self, _: i32) -> Result<(), RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_i64(self, _: i64) -> Result<(), RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_u8(self, _: u8) -> Result<(), RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_u16(self, _: u16) -> Result<(), RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_u32(self, _: u32) -> Result<(), RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_u64(self, _: u64) -> Result<(), RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_f32(self, _: f32) -> Result<(), RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_f64(self, _: f64) -> Result<(), RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_char(self, _: char) -> Result<(), RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_str(self, _: &str) -> Result<(), RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_bytes(self, _: &[u8]) -> Result<(), RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_none(self) -> Result<(), RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<(), RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_unit(self) -> Result<(), RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_unit_struct(self, _: &'static str) -> Result<(), RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_unit_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+        ) -> Result<(), RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_newtype_struct<T: ?Sized + Serialize>(
+            self,
+            _: &'static str,
+            _: &T,
+        ) -> Result<(), RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_newtype_variant<T: ?Sized + Serialize>(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: &T,
+        ) -> Result<(), RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_tuple_struct(
+            self,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeTupleStruct, RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_tuple_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeTupleVariant, RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn serialize_struct(self, n: &'static str, len: usize) -> Result<ZstStruct<HR>, RecErr> {
+            ZST_LOG.with_borrow_mut(|log| log.push(format!("struct({n},{len})")));
+            Ok(ZstStruct)
+        }
+        fn serialize_struct_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeStructVariant, RecErr> {
+            Err(RecErr("unexpected non-struct".into()))
+        }
+        fn is_human_readable(&self) -> bool {
+            HR
+        }
+    }
+    assert_eq!(size_of::<ZstRec<true>>(), 0);
+    let zst_events = |r: &ResponsesResponse| -> String {
+        ZST_LOG.with_borrow_mut(Vec::clear);
+        r.serialize(ZstRec::<true>).unwrap();
+        let hr = ZST_LOG.with_borrow(|log| log.join(" | "));
+        ZST_LOG.with_borrow_mut(Vec::clear);
+        r.serialize(ZstRec::<false>).unwrap();
+        let bin = ZST_LOG.with_borrow(|log| log.join(" | "));
+        assert_eq!(hr, bin, "zst hr vs bin Serde events diverged");
+        hr
+    };
+
+    let response_cases = [
+        r#"{"id":"r0","created_at":1,"status":"queued","model":"m"}"#,
+        r#"{"id":"r1","created_at":1,"status":"in_progress","model":"m","tool_choice":"none"}"#,
+        r#"{"id":"r2","created_at":1,"completed_at":2,"background":true,"conversation":{"id":"conv_9"},"status":"completed","error":{"code":"server_error","message":"boom"},"incomplete_details":{"reason":"max_output_tokens"},"instructions":"Be concise","max_output_tokens":512,"max_tool_calls":3,"model":"m","output":[{"type":"message","id":"m1","role":"assistant","status":"completed","phase":"final_answer","content":[{"type":"output_text","text":"one","annotations":[]}]},{"type":"message","id":"m2","role":"assistant","status":"completed","content":[{"type":"output_text","text":"a","annotations":[]},{"type":"output_text","text":"b","annotations":[]}]},{"type":"reasoning","id":"rs1","summary":[{"type":"summary_text","text":"s1"}],"encrypted_content":"enc","status":"completed"},{"type":"reasoning","id":"rs2","summary":[{"type":"summary_text","text":"x"},{"type":"summary_text","text":"y"}]},{"type":"function_call","id":"fc1","call_id":"c1","name":"lookup","namespace":"ns","arguments":"{}","output":"ok","status":"completed"}],"parallel_tool_calls":false,"previous_response_id":"r_prev","prompt_cache_key":"pk","prompt_cache_retention":"24h","reasoning":{"effort":"high","summary":"auto","mode":"m","context":"c","generate_summary":"g"},"service_tier":"default","store":false,"temperature":0.5,"text":{"format":{"type":"json_schema","name":"out","description":"d","strict":true,"schema":{"a":{"b":{"c":{"d":{"e":[1,true,null,"z"]}}}}}},"verbosity":"high"},"tool_choice":"required","tools":[{"type":"function","name":"f1","description":"desc","parameters":{"type":"object","properties":{"x":{"type":"integer"}}},"strict":true},{"type":"function","name":"f2","parameters":null}],"top_logprobs":2,"top_p":0.75,"truncation":"auto","usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15,"input_tokens_details":{"cached_tokens":3},"output_tokens_details":{"reasoning_tokens":2}},"user":"u1","safety_identifier":"sid","frequency_penalty":0.25,"presence_penalty":0.125,"metadata":{"k1":"v1","k2":42}}"#,
+        r#"{"id":"r3","created_at":1,"status":"incomplete","model":"m","text":{"format":{"type":"text"}},"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,"prompt_tokens_details":{"cached_tokens":2},"completion_tokens_details":{"reasoning_tokens":1}}}"#,
+        r#"{"id":"r4","created_at":1,"status":"failed","model":"m","text":{"format":{"type":"json_object"}},"reasoning":{}}"#,
+        r#"{"id":"r5","created_at":1,"status":"cancelled","model":"m","text":{"format":{"type":"json_schema","name":"bare","schema":{}}}}"#,
+        r#"{"id":"r6","created_at":1,"status":"completed","model":"m","tool_choice":{"type":"function","name":"f1"},"tools":[{"type":"function","name":"f1","parameters":null,"defer_loading":true},{"type":"computer"}]}"#,
+        r#"{"id":"r7","created_at":1,"status":"completed","model":"m","output":[{"type":"message","id":"m1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"hi","annotations":[{"type":"url_citation","url":"https://e","title":"E","start_index":0,"end_index":2}]}]},{"type":"reasoning","id":"rs3","summary":[],"content":[{"type":"reasoning_text","text":"raw"}]},{"type":"computer_call_output","call_id":"c1","output":{"type":"computer_screenshot","image_url":"https://e"}}]}"#,
+    ];
+    for raw in response_cases {
+        let resp: ResponsesResponse = serde_json::from_str(raw).unwrap();
+        assert_eq!(
+            events(&resp),
+            zst_events(&resp),
+            "staged vs zst Serde events diverged for {raw}"
+        );
+        let s = serde_json::to_string(&resp).unwrap();
+        assert_eq!(s.as_bytes(), serde_json::to_vec(&resp).unwrap().as_slice());
+        let val = serde_json::to_value(&resp).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&s).unwrap(), val);
+        let mut pretty = Vec::new();
+        serde_json::to_writer_pretty(&mut pretty, &resp).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&pretty).unwrap(),
+            val
+        );
+    }
 }
 
 #[test]

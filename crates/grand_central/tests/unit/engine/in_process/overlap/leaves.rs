@@ -43,7 +43,7 @@ fn a_worker_that_left_is_given_no_place_in_a_record_made_anew() {
         let read = read.expect("the record speaks for the list");
         bed.column(&other, Phase::Single);
         if let_go {
-            bed.affinity.let_go(&bed.affinity.unstated(|_| false));
+            bed.affinity.let_go(&bed.affinity.unstated());
         } else {
             bed.affinity.sweep();
         }

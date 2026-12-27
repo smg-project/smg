@@ -36,6 +36,8 @@ use crate::{
 
 /// The gRPC service name, as the health service reports it.
 pub const SERVICE_NAME: &str = "sglang.grpc.scheduler.SglangScheduler";
+/// The gRPC service name health reports for the managed encoder service.
+pub const ENCODER_SERVICE_NAME: &str = "sglang.grpc.encoder.SglangEncoder";
 const WIRE: &str = "sglang";
 /// The same knob the Python servicer reads its health probe's bound from, in seconds.
 const HEALTH_CHECK_TIMEOUT_ENV: &str = "SGLANG_HEALTH_CHECK_TIMEOUT";
@@ -366,6 +368,7 @@ impl SglangServicerServer {
                 matches_string_stops: false,
                 // Native SGLang stage timing is emitted by its processor.
                 processes_media: false,
+                reports_cache_hits: false,
             },
             config.servicer.metrics_bind_address.is_some(),
         )?;
@@ -408,7 +411,8 @@ impl SglangServicerServer {
             })
             .max_decoding_message_size(usize::MAX)
             .max_encoding_message_size(usize::MAX),
-        );
+        )
+        .add_service(crate::realtime::unsupported_server("sglang", "SGLang"));
         let mut metadata = None;
         if let Some(config) = managed_config {
             let native_state = Arc::downgrade(&state);

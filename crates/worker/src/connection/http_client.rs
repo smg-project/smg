@@ -581,6 +581,21 @@ impl WorkerHttpClientCache {
     }
 }
 
+/// A gRPC server answers an unserved path with HTTP 200 and states its refusal in these headers, so
+/// the HTTP status alone reads its port as an HTTP worker's.
+pub(crate) fn answers_grpc(headers: &reqwest::header::HeaderMap) -> bool {
+    const GRPC_CONTENT_TYPE: &[u8] = b"application/grpc";
+    headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .is_some_and(|content| {
+            content
+                .as_bytes()
+                .get(..GRPC_CONTENT_TYPE.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(GRPC_CONTENT_TYPE))
+        })
+        || headers.contains_key("grpc-status")
+}
+
 /// Build a `reqwest` client, tolerating a host without a native CA root store when the gateway has
 /// no TLS configuration of its own.
 pub fn build_client(

@@ -224,7 +224,7 @@ fn resolve_programs_only_looks_for_binaries_selected_cases_need() -> Result<()> 
     assert!(res.controller.is_none());
     assert!(res.mock_worker.is_none());
 
-    let ctl = load(&["controller/refusal-block".to_owned()])?;
+    let ctl = load(&["controller/candidate-in-flight".to_owned()])?;
     let err = resolve_programs(&programs, &ctl)
         .err()
         .context("absent controller should fail")?;

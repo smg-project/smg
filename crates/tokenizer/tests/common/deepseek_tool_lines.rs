@@ -6,7 +6,7 @@ use std::{collections::HashMap, fmt::Write as _};
 
 use serde_json::value::RawValue;
 
-/// `text` with each tools-section line as the API writes it (`push_tool_line`),
+/// `text` with each tools-section line as the API writes it (`v4_tool_line`),
 /// values spelled as recorded; a line that is not a JSON object stays as is.
 pub fn with_the_apis_tool_lines(text: &str) -> String {
     const SECTION: &str = "### Available Tool Schemas\n\n";

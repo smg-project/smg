@@ -276,7 +276,6 @@ fn sending(document: &PolicySpec, term: &str) -> PolicySpec {
     let mut written = serde_json::to_value(document).expect("the document serializes");
     let load_limit = serde_json::json!({ "limit": ROOM, "metrics": [{ "name": term }] });
     let scheduler = serde_json::json!({
-        "mode": "enforce",
         "retry_after_s": { "min": 1, "max": 2 },
         "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
     });

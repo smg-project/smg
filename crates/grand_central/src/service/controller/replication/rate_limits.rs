@@ -4,7 +4,7 @@ mod receive;
 mod send;
 
 pub(super) use receive::{Incoming, Progress};
-pub(super) use send::{Pages, Samples};
+pub(super) use send::{table_changed, Miss, Pages, Samples};
 
 use crate::{
     document::spec::{AppliedSpec, RateLimitBy},

@@ -54,6 +54,10 @@ impl<G: Generation> CacheIndexes for EventIndexes<G> {
     fn token_tree(&self, model: &str, phase: Phase) -> Option<Arc<TokenTree>> {
         (phase == Phase::Single).then(|| self.trees.token_tree(model))
     }
+
+    fn tree_generation(&self) -> u64 {
+        self.trees.generation()
+    }
 }
 
 struct EventIndex<G> {

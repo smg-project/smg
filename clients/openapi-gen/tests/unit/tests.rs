@@ -562,6 +562,31 @@ fn flush_cache_responses_match_wire_shapes_for_200_206_and_500() {
             .unwrap_or_else(|err| panic!("valid {label} body rejected: {err}"));
     }
 
+    for (label, schema, base) in [
+        ("200 unsupported controller_cache", ok_schema, &ok_body),
+        (
+            "206 unsupported controller_cache",
+            partial_schema,
+            &partial_body,
+        ),
+        (
+            "500 unsupported controller_cache",
+            err_schema,
+            &err_all_ok_body,
+        ),
+    ] {
+        let mut with_unsupported = base.clone();
+        with_unsupported["controller_cache"] = json!("unsupported");
+        validate_against_schema(&doc, schema, &with_unsupported, label)
+            .unwrap_or_else(|err| panic!("valid {label} body rejected: {err}"));
+
+        let mut with_invalid = base.clone();
+        with_invalid["controller_cache"] = json!("other");
+        assert!(validate_against_schema(&doc, schema, &with_invalid, label)
+            .unwrap_err()
+            .contains("not in enum"));
+    }
+
     let mut ok_with_extra = ok_body.clone();
     ok_with_extra["successful"] = json!([]);
     assert!(

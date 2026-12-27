@@ -38,7 +38,7 @@ use smg_worker::metrics::{
 use crate::{
     config::{ConfigError, ConfigResult},
     policies::selection_tag::PickClass,
-    routers::grpc::regular::symphony::telemetry as symphony_telemetry,
+    routers::{common::placement, grpc::regular::symphony::telemetry as symphony_telemetry},
 };
 
 mod handles {
@@ -1044,9 +1044,10 @@ pub(crate) fn init_metrics() {
 /// Call after recorder installation (see [`start_prometheus`]).
 pub fn init_startup_series() {
     use metrics_labels::{
-        ENDPOINT_AUDIO_TRANSCRIPTIONS, ENDPOINT_CHAT, ENDPOINT_COMPLETIONS, ENDPOINT_DECISIONS,
-        ENDPOINT_GENERATE, ENDPOINT_MESSAGES, ENDPOINT_RERANK, ENDPOINT_RESPONSES,
-        ENDPOINT_SYSTEMONE, WORKER_DECODE, WORKER_PREFILL, WORKER_REGULAR,
+        ENDPOINT_AUDIO_TRANSCRIPTIONS, ENDPOINT_CHAT, ENDPOINT_CLASSIFY, ENDPOINT_COMPLETIONS,
+        ENDPOINT_DECISIONS, ENDPOINT_EMBEDDINGS, ENDPOINT_GENERATE, ENDPOINT_MESSAGES,
+        ENDPOINT_RERANK, ENDPOINT_RESPONSES, ENDPOINT_SYSTEMONE, WORKER_DECODE, WORKER_PREFILL,
+        WORKER_REGULAR,
     };
     use smg_worker::health::overload::{STAGE_DISPATCH, STAGE_PD_ADMISSION, STAGE_SELECTION};
 
@@ -1064,6 +1065,8 @@ pub fn init_startup_series() {
             ENDPOINT_GENERATE,
             ENDPOINT_COMPLETIONS,
             ENDPOINT_RERANK,
+            ENDPOINT_EMBEDDINGS,
+            ENDPOINT_CLASSIFY,
             ENDPOINT_RESPONSES,
             ENDPOINT_DECISIONS,
             ENDPOINT_SYSTEMONE,
@@ -1342,6 +1345,8 @@ pub struct StreamingMetricsParams<'a> {
 }
 
 impl Metrics {
+    /// Records a router request and notes its labels for the preemption watch, which counts a put-out
+    /// once. Must be called on the watched task itself, not in a spawned one.
     pub fn record_router_request(
         router_type: &'static str,
         backend_type: &'static str,
@@ -1350,6 +1355,13 @@ impl Metrics {
         endpoint: &'static str,
         streaming: &'static str,
     ) {
+        placement::note_router_request(
+            router_type,
+            backend_type,
+            connection_mode,
+            model_id,
+            endpoint,
+        );
         RouterMetrics::record_router_request(
             router_type,
             backend_type,
@@ -1359,6 +1371,9 @@ impl Metrics {
             streaming,
         );
     }
+    /// Records a terminal router duration. Inside a preemption watch it waits for the watch to
+    /// pick the answer, in one slot with the request's error and under the labels that
+    /// `record_router_request` noted: the last outcome recorded counts, and a put-out replaces it.
     pub fn record_router_duration(
         router_type: &'static str,
         backend_type: &'static str,
@@ -1367,6 +1382,9 @@ impl Metrics {
         endpoint: &'static str,
         duration: Duration,
     ) {
+        if placement::defer_router_duration(duration) {
+            return;
+        }
         RouterMetrics::record_router_duration(
             router_type,
             backend_type,
@@ -1376,6 +1394,9 @@ impl Metrics {
             duration,
         );
     }
+    /// Records a terminal router error. Inside a preemption watch it waits for the watch to
+    /// pick the answer, in one slot with the request's duration and under the labels that
+    /// `record_router_request` noted: the last outcome recorded counts, and a put-out replaces it.
     pub fn record_router_error(
         router_type: &'static str,
         backend_type: &'static str,
@@ -1385,6 +1406,9 @@ impl Metrics {
         error_type: &'static str,
         reason: &'static str,
     ) {
+        if placement::defer_router_error(error_type, reason) {
+            return;
+        }
         RouterMetrics::record_router_error(
             router_type,
             backend_type,

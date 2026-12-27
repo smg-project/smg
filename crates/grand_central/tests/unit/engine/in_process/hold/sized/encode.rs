@@ -214,50 +214,40 @@ fn an_encode_request_whose_prefill_profile_reads_no_holder_is_sized_whole() {
 }
 
 #[test]
-fn an_encode_request_counts_at_its_estimate_under_count_only_as_under_enforce() {
-    let presets = || keyed_by_block(encode_presets());
-    let limits = || pair_limits_of(TRACED);
-    let enforced = hosted(&holding(presets(), 1, limits(), 8));
-    let logged = log_hosted(&logging(presets(), 1, limits(), 1.0));
+fn an_encode_request_counts_at_its_estimate() {
+    let presets = keyed_by_block(encode_presets());
+    let engine = hosted(&holding(presets, 1, pair_limits_of(TRACED), 8));
     let whole = f64::from(PROMPT);
-    for (engine, over) in [
-        (enforced, AdmissionResult::Held),
-        (logged, AdmissionResult::WouldHold),
-    ] {
-        let three = Three::one_prefill();
-        let place = |priority: i32, tokens: &[u32]| {
-            let entry = Entry(tokens);
-            let asked = encoding(priority, None, &three, &entry, Some(item()));
-            engine.place(&asked).map(Placement::kept)
-        };
-        let (seen, other, unseen) = (prompt(0), prompt(1_000_000), prompt(2_000_000));
-        let mut sent = Vec::new();
-        for (priority, tokens) in [(0, &seen), (-100, &other), (-100, &seen)] {
-            let mut request = place(priority, tokens).expect("room");
-            request.sent(Side::Prefill);
-            sent.push(request);
-        }
-        assert_eq!(held(engine).0[0], 2.0 * whole + FLOOR, "{over:?}");
-        assert_eq!(counted(engine, AdmissionResult::Passed), 2, "{over:?}");
-
-        let mut fits = place(-100, &seen).expect("the prefill has room");
-        assert_eq!(counted(engine, AdmissionResult::Passed), 3, "{over:?}");
-        fits.sent(Side::Prefill);
-        assert_eq!(held(engine).0[0], f64::from(TRACED), "{over:?}");
-
-        let last = place(-100, &unseen).map(|_| ());
-        assert_eq!(
-            counted(engine, over),
-            1,
-            "{over:?}: the prefill has no room"
-        );
-        assert_eq!(counted(engine, AdmissionResult::Passed), 3, "{over:?}");
-        match over {
-            AdmissionResult::Held => assert!(matches!(last, Err(Unplaced::Held(_))), "{last:?}"),
-            _ => assert!(last.is_ok(), "placed at once: {last:?}"),
-        }
-        drop((sent, fits));
+    let three = Three::one_prefill();
+    let place = |priority: i32, tokens: &[u32]| {
+        let entry = Entry(tokens);
+        let asked = encoding(priority, None, &three, &entry, Some(item()));
+        engine.place(&asked).map(Placement::kept)
+    };
+    let (seen, other, unseen) = (prompt(0), prompt(1_000_000), prompt(2_000_000));
+    let mut sent = Vec::new();
+    for (priority, tokens) in [(0, &seen), (-100, &other), (-100, &seen)] {
+        let mut request = place(priority, tokens).expect("room");
+        request.sent(Side::Prefill);
+        sent.push(request);
     }
+    assert_eq!(held(engine).0[0], 2.0 * whole + FLOOR);
+    assert_eq!(counted(engine, AdmissionResult::Passed), 2);
+
+    let mut fits = place(-100, &seen).expect("the prefill has room");
+    assert_eq!(counted(engine, AdmissionResult::Passed), 3);
+    fits.sent(Side::Prefill);
+    assert_eq!(held(engine).0[0], f64::from(TRACED));
+
+    let last = place(-100, &unseen).map(|_| ());
+    assert_eq!(
+        counted(engine, AdmissionResult::Held),
+        1,
+        "the prefill has no room"
+    );
+    assert_eq!(counted(engine, AdmissionResult::Passed), 3);
+    assert!(matches!(last, Err(Unplaced::Held(_))), "{last:?}");
+    drop((sent, fits));
 }
 
 fn decided_by_the_lists(engine: &InProcess, three: &Three, tokens: &[u32]) -> (Decision, usize) {
@@ -271,62 +261,6 @@ fn decided_by_the_lists(engine: &InProcess, three: &Three, tokens: &[u32]) -> (D
     let now = Instant::now();
     let decision = lists.decide(engine, None, now, &mut request, item(), &mut placed);
     (decision, placed.encoders().len())
-}
-
-#[test]
-fn the_lists_own_decision_judges_an_encode_request_as_the_placing_call_does_under_count_only() {
-    let (seen, unseen) = (prompt(0), prompt(1_000_000));
-    let whole = f64::from(PROMPT);
-    for (share, limit) in [(1.0, HOSTS_PART), (0.75, 2 * PROMPT)] {
-        let presets = keyed_by_block(encode_presets());
-        let engine = log_hosted(&logging(presets, 1, pair_limits_of(limit), share));
-        let three = Three::one_prefill();
-        let mut sent = Vec::new();
-        let mut send = |priority: i32| {
-            let entry = Entry(&seen);
-            let asked = encoding(priority, None, &three, &entry, Some(item()));
-            let placed = engine.place(&asked).map(Placement::kept);
-            let mut request = placed.expect("the prefill has room");
-            request.sent(Side::Prefill);
-            sent.push(request);
-        };
-        send(0);
-        send(-100);
-        assert_eq!(
-            loads(engine),
-            [whole + FLOOR],
-            "share {share}: a floor under this host's part"
-        );
-        let (before, passed) = (stood(engine), counted(engine, AdmissionResult::Passed));
-
-        let decide = |tokens: &[u32]| {
-            let (decision, encoders) = decided_by_the_lists(engine, &three, tokens);
-            assert!(decision.pick().is_some(), "share {share}: {decision:?}");
-            assert_eq!(encoders, 1, "share {share}: the item's encoder");
-        };
-        (0..3).for_each(|_| decide(&seen));
-        assert_eq!(
-            counted(engine, AdmissionResult::Passed),
-            passed + 3,
-            "share {share}: the prefill has room"
-        );
-        assert_eq!(
-            stood(engine),
-            before,
-            "share {share}: nothing stays on the prefill, and no turn is out"
-        );
-
-        send(-100);
-        decide(&seen);
-        decide(&unseen);
-        assert_eq!(
-            counted(engine, AdmissionResult::WouldHold),
-            2,
-            "share {share}: the prefill has no room"
-        );
-        let passes = counted(engine, AdmissionResult::Passed);
-        assert_eq!(passes, passed + 4, "share {share}: the one send more");
-    }
 }
 
 #[test]
@@ -576,7 +510,6 @@ fn a_lists_first_ask_says_whether_sized_load_limits_may_hold_its_requests() {
             "prefill": [{ "limit": 1000, "metrics": [{ "name": "sent.requests" }] }],
         },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
         },

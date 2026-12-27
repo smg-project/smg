@@ -66,6 +66,7 @@ fn image_intermediate(hash: &str) -> MultimodalIntermediate {
         field_layouts: EncoderFieldLayouts::default(),
         keep_on_cpu_keys: vec![],
         encoder_input_key: None,
+        video_timestamps: None,
     }])
     .expect("valid image intermediate")
 }

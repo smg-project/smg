@@ -26,7 +26,7 @@ use super::{
         after_last_user, at_or_after_last_user, drop_thinking_messages, encode_arguments_to_dsml,
         find_last_user_index, merge_tool_messages, push_tools_and_response_format,
         render_system_message, render_v4_tools_template, sort_tool_results_by_call_order,
-        task_sp_token, to_json, DsmlTags, IncomingBlocks, Turn, KEPT_ROLES,
+        task_sp_token, to_json, v4_tool_lines, DsmlTags, IncomingBlocks, Turn, KEPT_ROLES,
     },
     RendererProfile,
 };
@@ -146,7 +146,7 @@ const REASONING_EFFORT_BEYOND_MAXIMUM: &str = "Reasoning Effort: Beyond maximum 
 /// Mirrors V4's `TOOLS_TEMPLATE`: the V4 family's text with this dialect's
 /// block name (`tool_calls`, not `function_calls` like V3.2) and bare tags.
 fn render_tools(tools: &[&Value]) -> String {
-    render_v4_tools_template(TOOL_CALLS_BLOCK_NAME, &DSML_TAGS, tools)
+    render_v4_tools_template(TOOL_CALLS_BLOCK_NAME, &DSML_TAGS, &v4_tool_lines(tools))
 }
 
 // ---------------------------------------------------------------------------

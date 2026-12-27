@@ -20,6 +20,7 @@ use crate::{
     common_proto::{FlushCacheResponse, KvEventBatch, ProfileResponse, StartProfileRequest},
     engine_labels::{ModelInfo, ServerInfo},
     engine_load::LOAD_SECTIONS,
+    realtime::RealtimeClient,
     trtllm_service, MlxEngineClient, NoopTraceInjector, SglangSchedulerClient,
     TokenSpeedSchedulerClient, TrtllmServiceClient, VllmEngineClient,
 };
@@ -57,6 +58,14 @@ fn profiled(answer: ProfileResponse) -> AdminAnswer {
 /// The answer of a call the family's wire lacks.
 fn lacks(call: &str) -> Status {
     Status::unimplemented(format!("{call} RPC not supported for this backend"))
+}
+
+async fn probe_realtime(
+    channel: &Channel,
+) -> Result<Option<smg_worker::realtime::NativeRealtimeCapabilities>, Status> {
+    RealtimeClient::from_channel(channel.clone(), Arc::new(NoopTraceInjector))
+        .probe_capabilities()
+        .await
 }
 
 /// The words the gateway's dispatch answers on MLX's wire, which streams neither events nor load
@@ -106,6 +115,22 @@ pub async fn connect_with(
 }
 
 type Conn = Result<Arc<dyn EngineConnection>, String>;
+type Build = fn(Channel, crate::BoxedTraceInjector) -> Arc<dyn EngineConnection>;
+
+fn client_for(runtime: RuntimeType) -> Result<Build, String> {
+    match runtime {
+        RuntimeType::Sglang => Ok(|c, t| Arc::new(SglangSchedulerClient::from_channel(c, t))),
+        RuntimeType::Vllm => Ok(|c, t| Arc::new(VllmEngineClient::from_channel(c, t))),
+        RuntimeType::Trtllm => Ok(|c, t| Arc::new(TrtllmServiceClient::from_channel(c, t))),
+        RuntimeType::Mlx => Ok(|c, t| Arc::new(MlxEngineClient::from_channel(c, t))),
+        RuntimeType::TokenSpeed => {
+            Ok(|c, t| Arc::new(TokenSpeedSchedulerClient::from_channel(c, t)))
+        }
+        RuntimeType::Unspecified | RuntimeType::Generic | RuntimeType::External => {
+            Err(format!("Unknown runtime type: {runtime}"))
+        }
+    }
+}
 
 /// [`connect_with`] using optional TLS/mTLS settings for `grpcs://` endpoints.
 pub async fn connect_with_tls(
@@ -114,21 +139,18 @@ pub async fn connect_with_tls(
     dial: &EngineDial,
     tls: Option<GrpcTlsConfig>,
 ) -> Conn {
-    let build: fn(Channel, crate::BoxedTraceInjector) -> Arc<dyn EngineConnection> = match runtime {
-        RuntimeType::Sglang => |c, t| Arc::new(SglangSchedulerClient::from_channel(c, t)),
-        RuntimeType::Vllm => |c, t| Arc::new(VllmEngineClient::from_channel(c, t)),
-        RuntimeType::Trtllm => |c, t| Arc::new(TrtllmServiceClient::from_channel(c, t)),
-        RuntimeType::Mlx => |c, t| Arc::new(MlxEngineClient::from_channel(c, t)),
-        RuntimeType::TokenSpeed => |c, t| Arc::new(TokenSpeedSchedulerClient::from_channel(c, t)),
-        RuntimeType::Unspecified | RuntimeType::Generic | RuntimeType::External => {
-            return Err(format!("Unknown runtime type: {runtime}"));
-        }
-    };
+    let build = client_for(runtime)?;
     let ch = connect_channel_with_tls(url, DEFAULT_CONNECT_TIMEOUT, dial, tls)
         .await
         .map_err(|e| e.to_string())?;
     tracing::debug!("Connected to {runtime} gRPC server at {}", ch.peer());
     Ok(build(ch, Arc::new(NoopTraceInjector)))
+}
+
+/// Wrap an existing channel in the engine client for `runtime`.
+#[cfg(feature = "test-util")]
+pub fn from_channel(ch: Channel, runtime: RuntimeType) -> Conn {
+    client_for(runtime).map(|build| build(ch, Arc::new(NoopTraceInjector)))
 }
 
 /// What [`GrpcConnector`] answers a worker of the host-local wire.
@@ -175,6 +197,10 @@ impl EngineConnector for TlsGrpcConnector {
     fn supports_tls(&self) -> bool {
         true
     }
+
+    fn is_key_independent_connect_failure(&self, reason: &str) -> bool {
+        crate::channel::is_key_independent_connect_failure(reason)
+    }
 }
 
 #[async_trait]
@@ -205,6 +231,10 @@ impl EngineConnector for GrpcConnector {
             .await
             .map(drop)
             .map_err(|e| e.to_string())
+    }
+
+    fn is_key_independent_connect_failure(&self, reason: &str) -> bool {
+        crate::channel::is_key_independent_connect_failure(reason)
     }
 }
 
@@ -252,8 +282,23 @@ impl EngineConnection for SglangSchedulerClient {
         Ok(ServerInfo::Sglang(Box::new(self.get_server_info().await?)).to_labels())
     }
 
+    async fn realtime_capabilities(
+        &self,
+    ) -> Result<Option<smg_worker::realtime::NativeRealtimeCapabilities>, Status> {
+        probe_realtime(self.channel()).await
+    }
+
     async fn subscribe_kv_events(&self, start_seq: u64) -> Result<Streaming<KvEventBatch>, Status> {
         self.subscribe_kv_events_with_load_records(start_seq).await
+    }
+
+    async fn subscribe_kv_events_at(
+        &self,
+        start_seq: u64,
+        publisher_incarnation: u64,
+    ) -> Result<Streaming<KvEventBatch>, Status> {
+        self.subscribe_kv_events_with_load_records_at(start_seq, publisher_incarnation)
+            .await
     }
 
     async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
@@ -307,8 +352,23 @@ impl EngineConnection for VllmEngineClient {
         Ok(ServerInfo::Vllm(Box::new(self.get_server_info().await?)).to_labels())
     }
 
+    async fn realtime_capabilities(
+        &self,
+    ) -> Result<Option<smg_worker::realtime::NativeRealtimeCapabilities>, Status> {
+        probe_realtime(self.channel()).await
+    }
+
     async fn subscribe_kv_events(&self, start_seq: u64) -> Result<Streaming<KvEventBatch>, Status> {
         self.subscribe_kv_events_with_load_records(start_seq).await
+    }
+
+    async fn subscribe_kv_events_at(
+        &self,
+        start_seq: u64,
+        publisher_incarnation: u64,
+    ) -> Result<Streaming<KvEventBatch>, Status> {
+        self.subscribe_kv_events_with_load_records_at(start_seq, publisher_incarnation)
+            .await
     }
 
     async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
@@ -360,8 +420,23 @@ impl EngineConnection for TrtllmServiceClient {
         Ok(ServerInfo::Trtllm(self.get_server_info().await?).to_labels())
     }
 
+    async fn realtime_capabilities(
+        &self,
+    ) -> Result<Option<smg_worker::realtime::NativeRealtimeCapabilities>, Status> {
+        probe_realtime(self.channel()).await
+    }
+
     async fn subscribe_kv_events(&self, start_seq: u64) -> Result<Streaming<KvEventBatch>, Status> {
         self.subscribe_kv_events_with_load_records(start_seq).await
+    }
+
+    async fn subscribe_kv_events_at(
+        &self,
+        start_seq: u64,
+        publisher_incarnation: u64,
+    ) -> Result<Streaming<KvEventBatch>, Status> {
+        self.subscribe_kv_events_with_load_records_at(start_seq, publisher_incarnation)
+            .await
     }
 
     async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
@@ -411,6 +486,12 @@ impl EngineConnection for MlxEngineClient {
 
     async fn server_labels(&self) -> Result<HashMap<String, String>, Status> {
         Ok(ServerInfo::Mlx(self.get_server_info().await?).to_labels())
+    }
+
+    async fn realtime_capabilities(
+        &self,
+    ) -> Result<Option<smg_worker::realtime::NativeRealtimeCapabilities>, Status> {
+        probe_realtime(self.channel()).await
     }
 
     async fn subscribe_kv_events(
@@ -469,8 +550,23 @@ impl EngineConnection for TokenSpeedSchedulerClient {
         Ok(ServerInfo::TokenSpeed(Box::new(self.get_server_info().await?)).to_labels())
     }
 
+    async fn realtime_capabilities(
+        &self,
+    ) -> Result<Option<smg_worker::realtime::NativeRealtimeCapabilities>, Status> {
+        probe_realtime(self.channel()).await
+    }
+
     async fn subscribe_kv_events(&self, start_seq: u64) -> Result<Streaming<KvEventBatch>, Status> {
         self.subscribe_kv_events_with_load_records(start_seq).await
+    }
+
+    async fn subscribe_kv_events_at(
+        &self,
+        start_seq: u64,
+        publisher_incarnation: u64,
+    ) -> Result<Streaming<KvEventBatch>, Status> {
+        self.subscribe_kv_events_with_load_records_at(start_seq, publisher_incarnation)
+            .await
     }
 
     async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {

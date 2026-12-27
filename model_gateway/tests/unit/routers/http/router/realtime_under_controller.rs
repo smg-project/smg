@@ -94,10 +94,7 @@ async fn under_a_controller_behind<Cases: Future<Output = ()>>(
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let stop = Arc::new(Notify::new());
-    let stopped = Arc::clone(&stop);
-    let serving = controller.serve(async move {
-        stopped.notified().await;
-    });
+    let serving = controller.serve(stop.notified());
     let run = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         let served = Served {

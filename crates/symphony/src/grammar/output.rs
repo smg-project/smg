@@ -3,18 +3,19 @@
 
 mod build;
 mod strict;
-mod values;
 
 use openai_protocol::common::Tool;
 use serde_json::{Map, Value};
 
-use self::{
-    build::{Build, Json, Length, Tree},
-    values::{Kind, Root, Source, ValueOption},
-};
+use self::build::{Build, Json, Length, Tree};
 #[cfg(test)]
 use super::schema::REQUIRED_COMPARED;
-use super::{json_len, schema::Required, Bound, Grammar};
+use super::{
+    json_len,
+    schema::Required,
+    values::{self, Kind, Root, Source, ValueOption},
+    Bound, Grammar,
+};
 use crate::{
     format::{CallSyntax, Emits, Format, Whitespace},
     markers::Piece,

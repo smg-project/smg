@@ -329,6 +329,12 @@ async fn a_named_step_down_names_the_successor_at_the_end_of_each_standbys_strea
     } = told_under_a_shared_lease(brief());
     let _running = shared.elect(elector, standing).expect("a thread");
     let term = led_by_its_thread(&shared);
+    let acquired = shared
+        .lead
+        .fence()
+        .take_under(term, Instant::now())
+        .expect("acquired take on fence");
+    assert_eq!(shared.log.place_with_take().1.as_ref(), Some(&acquired));
     let mut teller = JoinSet::new();
     teller.spawn({
         let shared = Arc::clone(&shared);
@@ -354,6 +360,11 @@ async fn a_named_step_down_names_the_successor_at_the_end_of_each_standbys_strea
         proto::Ack::default()
     );
     assert_ne!(shared.leading(Instant::now()), Some(term));
+    assert_eq!(
+        shared.log.place_with_take().1.as_ref(),
+        Some(&acquired),
+        "leader take must remain recorded in Log after stepping down"
+    );
     for stream in &mut streams {
         let status = end_of(stream);
         assert_eq!(status.code(), Code::Aborted);

@@ -19,13 +19,12 @@ _spec = importlib.util.spec_from_file_location(
 )
 ci_node_health = sys.modules[_spec.name] = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(ci_node_health)
-pytestmark = pytest.mark.skipif(
-    shutil.which("ruby") is None, reason="Ruby is required by the trigger"
-)
 
 
 @pytest.fixture
 def trigger():
+    if shutil.which("ruby") is None:
+        pytest.skip("Ruby is required by the trigger")
     cron = next(d for d in yaml.safe_load_all(MANIFEST.read_text()) if d["kind"] == "CronJob")
     code = cron["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]["args"][0]
 
@@ -277,4 +276,31 @@ def test_snapshots_reach_the_monitor_in_the_order_they_were_collected():
     cron = next(d for d in yaml.safe_load_all(MANIFEST.read_text()) if d["kind"] == "CronJob")
     workflow = yaml.safe_load(WORKFLOW.read_text())
     assert cron["spec"]["concurrencyPolicy"] == "Forbid"
-    assert workflow["concurrency"] == {"group": "ci-node-health", "cancel-in-progress": False}
+    assert "concurrency" not in workflow
+
+    jobs = workflow["jobs"]
+    github_job = jobs["ci-node-health-github"]
+    prom_job = jobs["ci-node-health-prometheus"]
+
+    assert github_job["runs-on"] == "ubuntu-24.04"
+    assert github_job["timeout-minutes"] == 15
+    assert github_job["concurrency"] == {
+        "group": "ci-node-health-github",
+        "cancel-in-progress": False,
+    }
+    github_eval = github_job["steps"][-1]
+    assert "--scope github-and-runners" in github_eval["run"]
+    assert github_eval["env"]["RUNNER_FAILURES_JSON"] == "${{ inputs.runner_failures_json }}"
+    assert "PROM_URL" not in github_eval["env"]
+
+    assert prom_job["runs-on"] == "${{ vars.SMG_RUNNER_CPU || 'k8s-runner-cpu' }}"
+    assert prom_job["timeout-minutes"] == 20
+    assert prom_job["concurrency"] == {
+        "group": "ci-node-health-prometheus",
+        "cancel-in-progress": False,
+    }
+    assert "actions" not in prom_job["permissions"]
+    prom_eval = prom_job["steps"][-1]
+    assert "--scope prometheus" in prom_eval["run"]
+    assert "PROM_URL" in prom_eval["env"]
+    assert "RUNNER_FAILURES_JSON" not in prom_eval["env"]

@@ -319,18 +319,18 @@ impl Replica {
         object.is_overloaded()
     }
 
-    fn push(&self, url: &str, waiting: u32) {
-        self.push_rank(url, 0, waiting);
+    fn push(&self, url: &str, waiting: u32, at: Instant) {
+        self.push_rank(url, 0, waiting, at);
     }
 
-    fn push_rank(&self, url: &str, rank: i32, waiting: u32) {
+    fn push_rank(&self, url: &str, rank: i32, waiting: u32, at: Instant) {
         let registry = self.workers.objects().registry();
         let object = registry.get_by_url(url).expect("the row's object");
         let record = EngineLoad {
             waiting_requests: waiting,
             ..EngineLoad::default()
         };
-        Arc::clone(&self.pushed).push_load(&object, rank, &record, Instant::now());
+        Arc::clone(&self.pushed).push_load(&object, rank, &record, at);
     }
 
     fn pushes(&self, url: &str) -> bool {
@@ -407,9 +407,9 @@ async fn a_poll_counts_only_if_a_polled_rank_survives_the_push() {
         time::timeout(EVERY, replica.engine.asked.notified())
             .await
             .expect("rank zero's poll started");
-        replica.push_rank(A, rank, 9);
+        replica.push_rank(A, rank, 9, time::Instant::now().into_std());
         assert!(replica.overloaded(A));
-        replica.push_rank(A, rank, 0);
+        replica.push_rank(A, rank, 0, time::Instant::now().into_std());
         assert!(!replica.overloaded(A));
         let raised = replica.log.head();
         // The paused clock moves on only once the poll's answer, due after 100 ms, is merged.
@@ -425,7 +425,7 @@ async fn a_poll_counts_only_if_a_polled_rank_survives_the_push() {
         );
         if rank == 0 {
             assert_eq!(replica.log.head(), raised);
-            replica.push(A, 0);
+            replica.push(A, 0, time::Instant::now().into_std());
             assert!(!holder.checkpoint(&replica.store).rows[0].overloaded);
         }
         assert!(replica.stopped().await);
@@ -461,7 +461,7 @@ async fn a_poll_can_publish_a_veto_only_under_the_term_and_generation_that_asked
         replica.poll_queue(Some(9)).await;
         let accepted = !new_term && !new_policy;
         assert_eq!(replica.overloaded(A), accepted);
-        replica.push_rank(A, 1, 0);
+        replica.push_rank(A, 1, 0, time::Instant::now().into_std());
         assert_eq!(
             holder.checkpoint(&replica.store).rows[0].overloaded,
             accepted,
@@ -469,7 +469,7 @@ async fn a_poll_can_publish_a_veto_only_under_the_term_and_generation_that_asked
         );
         assert_eq!(replica.overloaded(A), accepted);
         assert_eq!(replica.log.head().seq, before.seq + u64::from(accepted));
-        replica.push(A, 9);
+        replica.push(A, 9, time::Instant::now().into_std());
         assert!(holder.checkpoint(&replica.store).rows[0].overloaded);
         assert!(replica.stopped().await);
     }
@@ -588,7 +588,7 @@ async fn an_older_reading_cannot_erase_a_newer_push_of_the_same_rank() {
             push_during(&replica, 0, current);
         }
         assert!(!replica.overloaded(A));
-        replica.push_rank(A, 1, 4);
+        replica.push_rank(A, 1, 4, time::Instant::now().into_std());
         assert!(
             replica.overloaded(A),
             "both current ranks have four waiting"
@@ -642,7 +642,7 @@ async fn only_ranks_from_the_same_term_and_policy_can_contribute_to_a_veto() {
             "new term {new_term}, new policy {new_policy}, queues {first} and {second}, pressure {pressure}"
         );
         assert_eq!(cut.at.seq, start.seq + u64::from(expected));
-        replica.push_rank(A, 0, 9);
+        replica.push_rank(A, 0, 9, time::Instant::now().into_std());
         assert!(holder.checkpoint(&replica.store).rows[0].overloaded);
         assert!(replica.stopped().await);
     }
@@ -670,9 +670,9 @@ async fn a_clear_push_belongs_to_the_term_and_policy_that_received_it() {
         assert_eq!(replica.overloaded(A), changed);
         let published = || holder.checkpoint(&replica.store).rows[0].overloaded;
         assert!(published());
-        replica.push(A, 0);
+        replica.push(A, 0, time::Instant::now().into_std());
         assert_eq!(published(), changed);
-        replica.push(A, 0);
+        replica.push(A, 0, time::Instant::now().into_std());
         assert!(!published());
         assert!(replica.stopped().await);
     }
@@ -805,7 +805,7 @@ async fn clear_readings_belong_to_one_policy_generation_and_worker_incarnation()
         replica.register(facts(B));
         replica.role.send_replace(Some(1));
         replica.poll_queue(Some(9)).await;
-        replica.push(B, 9);
+        replica.push(B, 9, time::Instant::now().into_std());
         let holder = replica.workers.holder();
         let before = holder.checkpoint(&replica.store);
         let old = holder
@@ -815,8 +815,8 @@ async fn clear_readings_belong_to_one_policy_generation_and_worker_incarnation()
             let cut = holder.checkpoint(&replica.store);
             (cut.rows[0].overloaded, cut.rows[1].overloaded)
         };
-        replica.push(A, 0);
-        replica.push(B, 0);
+        replica.push(A, 0, time::Instant::now().into_std());
+        replica.push(B, 0, time::Instant::now().into_std());
         assert_eq!(published(), (true, true));
         if change_policy {
             replica.apply_policy();
@@ -829,7 +829,7 @@ async fn clear_readings_belong_to_one_policy_generation_and_worker_incarnation()
             let replaced = holder.checkpoint(&replica.store);
             assert_ne!(replaced.rows[0].id, before.rows[0].id);
             assert!(!replaced.rows[0].overloaded);
-            replica.push(A, 9);
+            replica.push(A, 9, time::Instant::now().into_std());
             let record = EngineLoad::default();
             Arc::clone(&replica.pushed).push_load(
                 &old,
@@ -838,16 +838,16 @@ async fn clear_readings_belong_to_one_policy_generation_and_worker_incarnation()
                 time::Instant::now().into_std(),
             );
         }
-        replica.push(A, 0);
+        replica.push(A, 0, time::Instant::now().into_std());
         replica.register(WorkerFacts {
             priority: 1,
             ..facts(B)
         });
         assert!(!replica.overloaded(B), "a relabel restores no veto");
-        replica.push(B, 0);
+        replica.push(B, 0, time::Instant::now().into_std());
         assert_eq!(published(), expected);
-        replica.push(A, 0);
-        replica.push(B, 0);
+        replica.push(A, 0, time::Instant::now().into_std());
+        replica.push(B, 0, time::Instant::now().into_std());
         assert_eq!(published(), (false, false));
         assert!(replica.stopped().await);
     }
@@ -860,7 +860,7 @@ async fn a_rejected_withdrawal_preserves_the_first_clear_across_a_relabel() {
         replica.register(facts(A));
         replica.role.send_replace(Some(1));
         replica.poll_queue(Some(9)).await;
-        replica.push(A, 0);
+        replica.push(A, 0, time::Instant::now().into_std());
         let holder = replica.workers.holder();
         let before = holder.checkpoint(&replica.store);
         let row = &before.rows[0];
@@ -882,7 +882,7 @@ async fn a_rejected_withdrawal_preserves_the_first_clear_across_a_relabel() {
         let after = holder.checkpoint(&replica.store);
         assert_eq!(after.rows[0].revision, row.revision + 1);
         assert!(after.rows[0].overloaded);
-        replica.push(A, 0);
+        replica.push(A, 0, time::Instant::now().into_std());
         assert!(!holder.checkpoint(&replica.store).rows[0].overloaded);
         assert!(replica.stopped().await);
     }
@@ -934,9 +934,9 @@ async fn a_relabel_is_no_clear_reading_and_disabling_the_last_threshold_lifts_th
     assert!(published());
 
     for (clears, expected) in [(0, (true, true)), (1, (false, true)), (2, (false, false))] {
-        replica.push(A, 9);
+        replica.push(A, 9, time::Instant::now().into_std());
         for _ in 0..clears {
-            replica.push(A, 0);
+            replica.push(A, 0, time::Instant::now().into_std());
         }
         let before = replica.log.head();
         replica.register(WorkerFacts {
@@ -954,10 +954,10 @@ async fn a_relabel_is_no_clear_reading_and_disabling_the_last_threshold_lifts_th
             "the model counts the leader's veto"
         );
         assert_eq!(replica.log.head().seq, before.seq + 1, "only the relabel");
-        replica.push(A, 0);
+        replica.push(A, 0, time::Instant::now().into_std());
         assert_eq!(published(), clears == 0, "the next clear after {clears}");
     }
-    replica.push(A, 9);
+    replica.push(A, 9, time::Instant::now().into_std());
     assert!(published());
     assert_eq!(
         holder.state_overload_switch(&replica.store, false, &|| true),
@@ -992,7 +992,7 @@ async fn a_leader_keeps_vetoes_only_for_workers_it_can_judge() {
         leader.register(facts(B));
         leader.role.send_replace(Some(2));
         leader.poll_queue(Some(0)).await;
-        leader.push(A, 9);
+        leader.push(A, 9, time::Instant::now().into_std());
         let holder = leader.workers.holder();
         let cut = holder.checkpoint(&leader.store);
         assert!(cut.rows[0].overloaded);
@@ -1015,7 +1015,7 @@ async fn a_leader_keeps_vetoes_only_for_workers_it_can_judge() {
         assert_eq!(leader.log.head().seq, start.seq + 1 + u64::from(!keep));
         if !keep {
             let cleared = leader.log.head();
-            leader.push(A, 9);
+            leader.push(A, 9, time::Instant::now().into_std());
             assert!(!leader.overloaded(A));
             assert_eq!(leader.log.head(), cleared);
         }
@@ -1102,8 +1102,8 @@ async fn a_new_term_needs_its_own_two_clear_readings() {
     replica.role.send_replace(Some(1));
     replica.poll_queue(Some(9)).await;
     for (term, relabel) in [(2, false), (3, true)] {
-        replica.push(A, 9);
-        replica.push(A, 0);
+        replica.push(A, 9, time::Instant::now().into_std());
+        replica.push(A, 0, time::Instant::now().into_std());
         assert!(!replica.overloaded(A));
         replica.store.set_term(term);
         replica.role.send_replace(Some(term));
@@ -1115,10 +1115,10 @@ async fn a_new_term_needs_its_own_two_clear_readings() {
             assert!(!replica.overloaded(A), "a relabel restores no veto");
         }
         let start = replica.log.head();
-        replica.push(A, 0);
+        replica.push(A, 0, time::Instant::now().into_std());
         assert_eq!(replica.log.head(), start);
         assert!(replica.workers.holder().checkpoint(&replica.store).rows[0].overloaded);
-        replica.push(A, 0);
+        replica.push(A, 0, time::Instant::now().into_std());
         assert_eq!(replica.log.head().seq, start.seq + 1);
     }
     assert!(replica.stopped().await);
@@ -1132,14 +1132,14 @@ async fn only_a_clear_in_the_new_term_overrides_an_inherited_veto() {
         replica.role.send_replace(Some(1));
         replica.poll_queue(Some(9)).await;
         let polls = replica.polls();
-        replica.push(A, 0);
+        replica.push(A, 0, time::Instant::now().into_std());
         assert!(!replica.overloaded(A));
 
         replica.store.set_term(2);
         let taken = replica.log.head();
         replica.role.send_replace(Some(2));
         if early_clear {
-            replica.push(A, 0);
+            replica.push(A, 0, time::Instant::now().into_std());
         }
         replica.poll_queue(Some(0)).await;
         assert_eq!(replica.polls(), polls, "only the queued push was published");
@@ -1147,7 +1147,7 @@ async fn only_a_clear_in_the_new_term_overrides_an_inherited_veto() {
         assert_eq!(replica.log.head(), taken);
         let holder = replica.workers.holder();
         assert!(holder.checkpoint(&replica.store).rows[0].overloaded);
-        replica.push(A, 0);
+        replica.push(A, 0, time::Instant::now().into_std());
         assert_eq!(
             holder.checkpoint(&replica.store).rows[0].overloaded,
             !early_clear
@@ -1188,7 +1188,7 @@ async fn a_drain_keeps_the_published_veto_after_one_clear_reading() {
     replica.register(facts(A));
     replica.role.send_replace(Some(1));
     replica.poll_queue(Some(9)).await;
-    replica.push(A, 0);
+    replica.push(A, 0, time::Instant::now().into_std());
     let holder = replica.workers.holder();
     let worker = holder.read_row_under(A).expect("the worker");
     assert!(!worker.overloaded);
@@ -1267,7 +1267,7 @@ async fn a_followed_veto_stays_on_the_row_until_the_new_leaders_two_clear_readin
     standby.poll_queue(Some(0)).await;
     assert!(!standby.overloaded(A), "the new leader can use the worker");
     assert!(holder.checkpoint(&standby.store).rows[0].overloaded);
-    standby.push(A, 0);
+    standby.push(A, 0, time::Instant::now().into_std());
     assert!(!holder.checkpoint(&standby.store).rows[0].overloaded);
     assert!(standby.stopped().await);
     assert!(leader.stopped().await);
@@ -1285,7 +1285,7 @@ async fn a_veto_pushed_ahead_of_a_policy_rebuild_ends_with_the_thresholds_that_r
     replica.role.send_replace(Some(1));
     replica.poll_queue(Some(0)).await;
     replica.apply_policy();
-    replica.push(A, 9);
+    replica.push(A, 9, time::Instant::now().into_std());
     let holder = replica.workers.holder();
     assert!(holder.checkpoint(&replica.store).rows[0].overloaded);
     assert_eq!(
@@ -1436,7 +1436,7 @@ async fn a_standby_drops_a_pushed_load_record() {
     replica.register(facts(A));
 
     // Nine wait: over the eight of the program's default.
-    replica.push(A, 9);
+    replica.push(A, 9, time::Instant::now().into_std());
     time::sleep(EVERY).await;
     assert_eq!(replica.waiting(A), None, "a standby published a report");
     assert!(!replica.overloaded(A), "a standby wrote a verdict");
@@ -1461,7 +1461,7 @@ async fn a_leader_takes_a_pushed_load_record_as_a_poll() {
 
     // Nine wait: over the eight of the program's default. The engine
     // still answers a poll with none.
-    replica.push(A, 9);
+    replica.push(A, 9, time::Instant::now().into_std());
     assert!(replica.overloaded(A), "the record is judged at once");
     assert!(replica.pushes(A), "the monitor took the record");
     assert!(
@@ -1498,7 +1498,7 @@ async fn a_pushed_load_record_lands_behind_no_stop() {
     // task yields: nine wait, over the eight of the program's default.
     replica.role.send_replace(None);
     for _ in 0..64 {
-        replica.push(A, 9);
+        replica.push(A, 9, time::Instant::now().into_std());
         tokio::task::yield_now().await;
     }
     time::sleep(EVERY).await;
@@ -1537,7 +1537,7 @@ async fn a_load_record_inside_the_stop_is_dropped() {
             waiting_requests: 9,
             ..EngineLoad::default()
         };
-        Arc::clone(&pushed).push_load(&object, 0, &record, Instant::now());
+        Arc::clone(&pushed).push_load(&object, 0, &record, time::Instant::now().into_std());
         let state = object.runtime_state();
         *at_record.lock() = Some(state.is_some_and(|state| state.pushes_load_records()));
     })));
@@ -1567,13 +1567,13 @@ async fn a_report_filed_under_one_lead_is_published_under_no_later_one() {
         "the take's poll"
     );
 
-    replica.push_rank(B, 1, 5);
+    replica.push_rank(B, 1, 5, time::Instant::now().into_std());
     assert!(
         comes(|| replica.waiting(B) == Some(5)).await,
         "the window publishes B's rank 1"
     );
     assert_eq!(replica.ranks(B), vec![1], "the record's rank");
-    replica.push(A, 9);
+    replica.push(A, 9, time::Instant::now().into_std());
     replica.role.send_replace(None);
     assert!(
         comes(|| replica.waiting(A).is_none() && replica.waiting(B).is_none()).await,
@@ -1591,7 +1591,7 @@ async fn a_report_filed_under_one_lead_is_published_under_no_later_one() {
         comes(|| replica.polls() > polled).await,
         "the take's poll is in flight"
     );
-    replica.push(B, 1);
+    replica.push(B, 1, time::Instant::now().into_std());
     assert!(
         comes(|| replica.waiting(B).is_some()).await,
         "the window publishes B's record"
@@ -1867,4 +1867,37 @@ async fn pushed_records_forwards_stream_connected_to_clear_verification() {
     assert!(report.dp_rank_count_unverified);
     assert_eq!(report.verified_dp_rank_count(), None);
     assert!(replica.stopped().await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn pushed_records_forwards_stream_retired_to_withdraw_pushed_load() {
+    let mut replica = Replica::new();
+    replica.register(facts(A));
+    replica.role.send_replace(Some(1));
+    assert!(comes(|| replica.polls() == 1).await);
+
+    let worker = replica
+        .workers
+        .holder()
+        .registry()
+        .get_by_url(A)
+        .expect("worker");
+    let pushed = EngineLoad {
+        running_requests: 3,
+        load_only: true,
+        ..Default::default()
+    };
+    let now = time::Instant::now().into_std();
+    Arc::clone(&replica.pushed).push_load(&worker, 0, &pushed, now);
+    replica.pushed.monitor.flush_pushed_for_test();
+    assert!(replica.loads.borrow().report(A).is_some());
+
+    replica.pushed.stream_retired(&worker);
+    assert!(
+        replica.loads.borrow().report(A).is_none(),
+        "PushedRecords must forward stream_retired while leading"
+    );
+
+    assert!(replica.stopped().await);
+    replica.pushed.stream_retired(&worker);
 }

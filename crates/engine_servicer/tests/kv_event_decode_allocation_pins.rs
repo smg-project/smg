@@ -66,5 +66,76 @@ fn a_key_of_a_tagged_map_event_allocates_nothing() {
             keyed_calls, bare_calls,
             "six more keys an event allocate nothing: one call a key with owned keys"
         );
+        assert_eq!(
+            full_calls, bare_calls,
+            "interned medium and kv_cache_spec_kind allocate nothing during decode"
+        );
+        assert_eq!(
+            bare_calls,
+            1 + 2 * events,
+            "exactly one events vec plus one block_hashes vec and one token_ids vec per event"
+        );
+    }
+
+    let hashes: Vec<i64> = (1..=64).collect();
+    let tokens: Vec<u32> = (0..1024).collect();
+    let map_batch = json!([
+        1_700_000_000.0,
+        [
+            {
+                "type": "BlockStored",
+                "block_hashes": hashes,
+                "parent_block_hash": null,
+                "token_ids": tokens,
+                "block_size": 16,
+                "lora_id": null,
+                "medium": "GPU",
+                "lora_name": null,
+                "group_idx": 0,
+                "kv_cache_spec_kind": "full_attention",
+                "locality": "LOCAL",
+            },
+            {
+                "type": "BlockRemoved",
+                "block_hashes": hashes,
+                "medium": "GPU",
+                "group_idx": 0,
+                "locality": "LOCAL",
+            }
+        ],
+        0
+    ]);
+    let pos_batch = json!([
+        1_700_000_000.0,
+        [
+            [
+                "BlockStored",
+                hashes,
+                null,
+                tokens,
+                16,
+                null,
+                "GPU",
+                null,
+                null,
+                0,
+                "full_attention",
+                null,
+                "LOCAL"
+            ],
+            ["BlockRemoved", hashes, "GPU", 0, "LOCAL"]
+        ],
+        0
+    ]);
+    for (label, value) in [("map", map_batch), ("positional", pos_batch)] {
+        let bytes = rmp_serde::to_vec_named(&value).expect("encodes");
+        let before = counting_alloc::total_calls();
+        let batch: WireBatch = rmp_serde::from_slice(&bytes).expect("decodes");
+        let calls = counting_alloc::total_calls() - before;
+        assert_eq!(batch.events.len(), 2);
+        assert_eq!(
+            calls, 4,
+            "{label}: expected 4 exact allocations (events, stored hashes, tokens, removed hashes), got {calls}"
+        );
     }
 }

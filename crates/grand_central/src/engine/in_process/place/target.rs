@@ -253,7 +253,7 @@ fn number_on(
         Ok(takers.map(|takers| {
             let headers = takers
                 .reads_headers()
-                .then(|| shown(spec, request.headers, |_| None));
+                .then(|| shown(spec, request.headers, None));
             let slice = headers.as_ref().map_or(&[][..], |h| h.as_slice());
             request.match_single(spec, takers, slice).0
         }))
@@ -386,15 +386,6 @@ fn sides_reading(
         None => bindings.names_worker_on(request.model),
         Some(at) => bindings.names_worker_at(at),
     }
-}
-
-#[cfg(feature = "follower")]
-pub(super) fn a_side_reads(
-    engine: Loaded<'static, '_>,
-    request: &PlaceRequest<'_>,
-    taken: Option<u32>,
-) -> bool {
-    sides_reading(engine, request, taken) != [false; 2]
 }
 
 pub(crate) type SidePlaces<'a> = (Option<&'a [u32]>, &'a [u32]);
@@ -626,7 +617,7 @@ impl<'a> Beside<'a> for Three<'_, '_> {
             call.spent.set(1);
         }
         // A text that is no number reaches no decode, where a decision counts.
-        call.named_decode = Some(named.unwrap_or(u32::MAX));
+        call.named_decode.set(named.unwrap_or(u32::MAX));
         let held_to = EncodeLists {
             pair: PairLists {
                 prefill_places: prefills.as_deref().or(stated),
@@ -864,7 +855,7 @@ fn decode_alone<'a>(
         call.spent.set(1);
     }
     // A text that is no number reaches no decode, where a decision counts.
-    call.named_decode = Some(named.unwrap_or(u32::MAX));
+    call.named_decode.set(named.unwrap_or(u32::MAX));
     let held_to = PairLists {
         prefill_places: prefills.as_deref().or(stated),
         decode_places: Some(&decodes),

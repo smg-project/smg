@@ -653,6 +653,7 @@ pub(crate) async fn check_invariants_and_trace(
             .iter()
             .map(|(name, page)| (name.as_str(), page.as_slice()))
             .collect(),
+        None if gateway_names.is_empty() => Vec::new(),
         None if seen.gateways.is_empty() => vec![(first_gateway, seen.metrics.as_slice())],
         None => seen
             .gateways
@@ -660,8 +661,9 @@ pub(crate) async fn check_invariants_and_trace(
             .filter_map(|name| seen.page(name).map(|page| (name.as_str(), page)))
             .collect(),
     };
-    let m = &seen.mark_metrics;
-    let (trace, trace_findings) = trace::check(cell, &seen.receipts, bed, client, &pages, m).await;
+    let (r, s, m) = (&seen.receipts, &seen.stopped_gateways, &seen.mark_metrics);
+    let (trace, trace_findings) =
+        trace::check_with_stopped(cell, r, s, bed, client, &pages, m).await;
     findings.extend(trace_findings);
     if trace.is_some() {
         seen.trace = trace;

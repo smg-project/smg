@@ -472,9 +472,8 @@
         },
         "spec": { "type": ["object", "null"] },
         "specStoreClaim": {
-          "type": ["string", "null"],
-          "maxLength": 253,
-          "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+          "description": "Removed: accepted as string or null so helm upgrade --reuse-values from charts 1.16.0-1.17.1 validates. Non-empty claims are refused at render: migrate the enforced base policy into grandCentral.spec (or rename reserved audit/ profiles and their shadow references if the last write was an audit).",
+          "type": ["string", "null"]
         },
         "ports": {
           "type": ["object", "null"],

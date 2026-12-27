@@ -2473,6 +2473,7 @@ fn added_tokens_are_found_where_the_unanchored_search_finds_them() {
     all.push((declined, true));
     all.push((calls.iter().map(String::as_str).collect(), true));
     let mut state = 0x2545_F491_4F6C_DD1Du64;
+    let mut fast_sets = 0usize;
     for (tokens, by_prefixes) in &all {
         let list: Vec<Added> = tokens
             .iter()
@@ -2483,6 +2484,10 @@ fn added_tokens_are_found_where_the_unanchored_search_finds_them() {
             .expect("the tokens form an automaton")
             .expect("a non-empty set");
         assert_eq!(added.prefixes.is_some(), *by_prefixes, "{tokens:?}");
+        let matcher = ControlMatcher::build(&list)
+            .expect("the tokens form an automaton")
+            .expect("a non-empty set");
+        let fast_before = RANGES_EQUAL_FAST_CALLS.with(Cell::get);
         let reference = AhoCorasick::builder()
             .match_kind(MatchKind::LeftmostLongest)
             .build(tokens)
@@ -2506,8 +2511,33 @@ fn added_tokens_are_found_where_the_unanchored_search_finds_them() {
                     .eq(expected.iter().map(|(range, _)| range.clone())),
                 "{tokens:?} on {text:?}"
             );
+            let spans: Vec<Range<usize>> =
+                expected.iter().map(|(range, _)| range.clone()).collect();
+            assert!(
+                matcher.ranges_equal(&text, &spans),
+                "{tokens:?} on {text:?}"
+            );
+            for skip in 0..spans.len() {
+                let mut fewer = spans.clone();
+                fewer.remove(skip);
+                assert!(
+                    !matcher.ranges_equal(&text, &fewer),
+                    "{tokens:?} on {text:?} without {skip}"
+                );
+            }
+        }
+        if matcher.fast.is_some() {
+            assert!(
+                RANGES_EQUAL_FAST_CALLS.with(Cell::get) >= fast_before + 3000,
+                "{tokens:?} must exercise ranges_equal fast path"
+            );
+            fast_sets += 1;
         }
     }
+    assert!(
+        fast_sets >= 2,
+        "seeded loop must cover fast-path vocabularies"
+    );
 }
 
 fn bar_fenced_calls() -> Vec<String> {
@@ -2555,6 +2585,353 @@ fn the_added_tokens_prefixes_fit_the_narrow_searcher_where_they_stay_long() {
         .map(|i| format!("{}{}ing", letter(i % 26), letter(i / 26)))
         .collect();
     assert_eq!(chosen(words), None);
+}
+
+thread_local! {
+    pub(super) static FIRST_BYTES_FALLBACK_CALLS: Cell<usize> = const { Cell::new(0) };
+    pub(super) static RANGES_EQUAL_FAST_CALLS: Cell<usize> = const { Cell::new(0) };
+    pub(super) static RANGES_EQUAL_FALLBACK_CALLS: Cell<usize> = const { Cell::new(0) };
+    pub(super) static RANGES_EQUAL_PREFIX_NFA_CALLS: Cell<usize> = const { Cell::new(0) };
+}
+
+fn deepseek_shaped_added(extra: &[&str]) -> Vec<Added> {
+    let base = [
+        "<｜begin▁of▁sentence｜>",
+        "<｜User｜>",
+        "<｜Assistant｜>",
+        "<think>",
+        "</think>",
+        "｜DSML｜",
+    ];
+    base.into_iter()
+        .chain(extra.iter().copied())
+        .enumerate()
+        .map(|(i, s)| Added::plain(s.to_owned(), 1000 + i as u32))
+        .collect()
+}
+
+#[test]
+fn non_ascii_two_byte_first_bytes_and_max_inner_boundary() {
+    let tokens = deepseek_shaped_added(&[]);
+    let matcher = ControlMatcher::build(&tokens)
+        .expect("build")
+        .expect("non-empty");
+    assert!(matches!(
+        matcher.added.prefixes,
+        Some(Prefixes {
+            searcher: Search::Packed(_)
+        })
+    ));
+    let fast = matcher.fast.as_ref().expect("control fast path");
+    assert_eq!(fast.first_bytes.bytes, [0x3C, 0xEF, 0xEF]);
+
+    let text = "a，。？！｜b｜DSML｜c<think>d";
+    let dsml_start = text.find("｜DSML｜").expect("dsml");
+    let think_start = text.find("<think>").expect("think");
+    let two_spans = [
+        dsml_start..dsml_start + "｜DSML｜".len(),
+        think_start..think_start + "<think>".len(),
+    ];
+    assert!(matcher.ranges_equal(text, &two_spans));
+    assert!(!matcher.ranges_equal(text, &two_spans[..1]));
+    assert!(!matcher.ranges_equal(text, &two_spans[1..]));
+    assert!(!matcher.ranges_equal("x<｜DSML｜y", &[]));
+    assert!(!matcher.ranges_equal("｜｜DSML｜", &[]));
+
+    let three_lead_tokens = deepseek_shaped_added(&["[TOOL]"]);
+    let three_matcher = ControlMatcher::build(&three_lead_tokens)
+        .expect("build three leads")
+        .expect("non-empty");
+    let three_fast = three_matcher.fast.as_ref().expect("three-lead fast path");
+    assert_eq!(three_fast.first_bytes.bytes, [0x3C, 0x5B, 0xEF]);
+    let clean_three = "<｜User｜>mid[TOOL]tail｜DSML｜";
+    let three_spans: Vec<Range<usize>> = three_matcher.added.ranges(clean_three).collect();
+    assert_eq!(three_spans.len(), 3);
+    assert!(three_matcher.ranges_equal(clean_three, &three_spans));
+    for forged in ["<think>", "[TOOL]", "｜DSML｜"] {
+        let with_forged = format!("<｜User｜>gap{forged}end<｜Assistant｜>");
+        let outer = [
+            0.."<｜User｜>".len(),
+            with_forged.len() - "<｜Assistant｜>".len()..with_forged.len(),
+        ];
+        assert!(
+            !three_matcher.ranges_equal(&with_forged, &outer),
+            "three-lead gap must reject forged {forged}"
+        );
+    }
+    assert!(!three_matcher.ranges_equal("[｜DSML｜", &[]));
+
+    let at_inner = deepseek_shaped_added(&["<｜DSML｜x>"]);
+    assert!(NonAsciiFirstBytes::of(&at_inner).is_some());
+    let over_inner = deepseek_shaped_added(&["<｜DSML｜DSML｜>"]);
+    assert!(NonAsciiFirstBytes::of(&over_inner).is_none());
+
+    let short_cp = deepseek_shaped_added(&["｜OTHER｜"]);
+    assert!(NonAsciiFirstBytes::of(&short_cp).is_none());
+
+    let with_empty = deepseek_shaped_added(&[""]);
+    assert!(NonAsciiFirstBytes::of(&with_empty).is_none());
+
+    let one_lead = vec![
+        Added::plain("<bos>".into(), 1),
+        Added::plain("<eos>".into(), 2),
+    ];
+    assert!(NonAsciiFirstBytes::of(&one_lead).is_none());
+    let two_ascii = vec![
+        Added::plain("<a1>".into(), 1),
+        Added::plain("[b2]".into(), 2),
+    ];
+    assert!(NonAsciiFirstBytes::of(&two_ascii).is_none());
+    let four_leads_non_ascii = vec![
+        Added::plain("<a1>".into(), 1),
+        Added::plain("[b2]".into(), 2),
+        Added::plain("/c3/".into(), 3),
+        Added::plain("｜DSML｜".into(), 4),
+    ];
+    assert!(NonAsciiFirstBytes::of(&four_leads_non_ascii).is_none());
+}
+
+#[test]
+fn non_ascii_first_bytes_hands_over_at_fallback_threshold_without_changing_matches() {
+    let tokens = deepseek_shaped_added(&[]);
+    let matcher = ControlMatcher::build(&tokens)
+        .expect("build")
+        .expect("non-empty");
+
+    let under = format!("{}<think>", "<a".repeat(7));
+    let under_spans: Vec<Range<usize>> = matcher.added.ranges(&under).collect();
+    let fb0 = FIRST_BYTES_FALLBACK_CALLS.with(Cell::get);
+    assert!(matcher.ranges_equal(&under, &under_spans));
+    assert_eq!(FIRST_BYTES_FALLBACK_CALLS.with(Cell::get), fb0);
+
+    let under_anchored = format!("{}<think>", "<t".repeat(7));
+    let under_anc_spans: Vec<Range<usize>> = matcher.added.ranges(&under_anchored).collect();
+    let fb1 = FIRST_BYTES_FALLBACK_CALLS.with(Cell::get);
+    assert!(matcher.ranges_equal(&under_anchored, &under_anc_spans));
+    assert_eq!(FIRST_BYTES_FALLBACK_CALLS.with(Cell::get), fb1);
+
+    for (label, case) in [
+        ("8_lt_a", format!("{}<think>tail", "<a".repeat(8))),
+        ("8_lt_run", format!("{}<｜User｜>", "<".repeat(8))),
+        ("8_anchored_gap", format!("{}<think>", "<t".repeat(8))),
+        (
+            "8_anchored_trailing",
+            format!("<think>{}end", "<t".repeat(8)),
+        ),
+        ("8_non_ascii", format!("{}｜DSML｜", "｜x".repeat(8))),
+        ("8_eof_lt", format!("{}<", "<a".repeat(8))),
+        (
+            "4_plus_4_across_gaps",
+            format!(
+                "{}<｜User｜>{}<｜Assistant｜>",
+                "<t".repeat(4),
+                "<t".repeat(4)
+            ),
+        ),
+    ] {
+        let true_spans: Vec<Range<usize>> = matcher.added.ranges(&case).collect();
+        let fb_before = FIRST_BYTES_FALLBACK_CALLS.with(Cell::get);
+        assert!(
+            matcher.ranges_equal(&case, &true_spans),
+            "{label}: true spans must pass"
+        );
+        assert!(
+            FIRST_BYTES_FALLBACK_CALLS.with(Cell::get) > fb_before,
+            "{label}: 8 misses must hand over to Packed fallback"
+        );
+        if !true_spans.is_empty() {
+            assert!(
+                !matcher.ranges_equal(&case, &true_spans[..true_spans.len() - 1]),
+                "{label}: dropped span after handover must fail"
+            );
+        }
+    }
+}
+
+#[test]
+fn ranges_equal_verifies_controls_gaps_prefixes_and_invalid_spans() {
+    let tokens = deepseek_shaped_added(&[
+        "<｜DSML｜",
+        "<｜DSML｜call>",
+        "<x",
+        "<x<think>",
+        "<a<｜User｜>",
+    ]);
+    let matcher = ControlMatcher::build(&tokens)
+        .expect("build")
+        .expect("non-empty");
+    assert!(matcher.fast.is_some());
+
+    let fast_before = RANGES_EQUAL_FAST_CALLS.with(Cell::get);
+    let fb_before = RANGES_EQUAL_FALLBACK_CALLS.with(Cell::get);
+    let pfx_before = RANGES_EQUAL_PREFIX_NFA_CALLS.with(Cell::get);
+
+    let clean = "<｜User｜>hello<｜Assistant｜><think>";
+    let true_spans: Vec<Range<usize>> = matcher.added.ranges(clean).collect();
+    assert_eq!(true_spans.len(), 3);
+    assert!(matcher.ranges_equal(clean, &true_spans));
+    assert!(!matcher.ranges_equal(clean, &true_spans[..2]));
+    let mut extra = true_spans.clone();
+    extra.push(clean.len()..clean.len());
+    assert!(!matcher.ranges_equal(clean, &extra));
+    let mut shifted = true_spans.clone();
+    shifted[1] = (shifted[1].start + 1)..shifted[1].end;
+    assert!(!matcher.ranges_equal(clean, &shifted));
+    assert!(!matcher.ranges_equal(clean, &[true_spans[1].clone(), true_spans[0].clone()]));
+    assert!(!matcher.ranges_equal(clean, &[0..true_spans[0].end, 0..true_spans[0].end]));
+    assert!(!matcher.ranges_equal("<think>", &[0..7, 0..7]));
+    assert!(!matcher.ranges_equal(clean, std::slice::from_ref(&(0..clean.len() + 1))));
+    // Byte 2 lies inside the 3-byte UTF-8 '｜' in `<｜User｜>`.
+    assert!(!matcher.ranges_equal(clean, std::slice::from_ref(&(0..2))));
+
+    let forged_mid = "<｜User｜>a<think>b<｜Assistant｜>";
+    let outer = vec![
+        0.."<｜User｜>".len(),
+        forged_mid.len() - "<｜Assistant｜>".len()..forged_mid.len(),
+    ];
+    assert!(!matcher.ranges_equal(forged_mid, &outer));
+    let forged_tail = "<｜User｜>ok｜DSML｜";
+    assert!(!matcher.ranges_equal(forged_tail, std::slice::from_ref(&(0.."<｜User｜>".len()))));
+
+    let cross = "x<a<｜User｜>";
+    let user_start = cross.find("<｜User｜>").expect("user");
+    assert!(!matcher.ranges_equal(cross, std::slice::from_ref(&(user_start..cross.len()))));
+
+    let pfx_ok = "<｜DSML｜plain";
+    assert!(matcher.ranges_equal(pfx_ok, std::slice::from_ref(&(0.."<｜DSML｜".len()))));
+    let pfx_long = "<｜DSML｜call>";
+    assert!(!matcher.ranges_equal(pfx_long, std::slice::from_ref(&(0.."<｜DSML｜".len()))));
+    assert!(matcher.ranges_equal(pfx_long, std::slice::from_ref(&(0..pfx_long.len()))));
+    let adj_text = "<x<think>";
+    let adj_split = [0.."<x".len(), "<x".len()..adj_text.len()];
+    assert!(!matcher.ranges_equal(adj_text, &adj_split));
+
+    assert_eq!(RANGES_EQUAL_FAST_CALLS.with(Cell::get), fast_before + 16);
+    assert_eq!(RANGES_EQUAL_FALLBACK_CALLS.with(Cell::get), fb_before);
+    assert_eq!(
+        RANGES_EQUAL_PREFIX_NFA_CALLS.with(Cell::get),
+        pfx_before + 3
+    );
+}
+
+#[test]
+fn exact_controls_handles_collisions_wraparound_prefixes_and_extensions() {
+    let mut tokens: Vec<Added> = (0..1000u32)
+        .map(|i| Added::plain(format!("<｜place▁holder▁no▁{i}｜>"), 1000 + i))
+        .collect();
+    tokens.push(Added::plain("<｜place▁holder▁no▁0｜>ext".to_owned(), 2000));
+    let cap = (tokens.len() + 2)
+        .checked_mul(2)
+        .unwrap()
+        .next_power_of_two();
+    let mask = cap - 1;
+    let mut wrap_keys = 0u32;
+    let mut probe = 0u32;
+    while wrap_keys < 2 {
+        let s = format!("<｜wrap_{probe}｜>");
+        if FxBuildHasher.hash_one(s.as_bytes()) as usize & mask == mask {
+            tokens.push(Added::plain(s, 3000 + wrap_keys));
+            wrap_keys += 1;
+        }
+        probe += 1;
+    }
+    let exact = ExactControls::build(&tokens).expect("exact table");
+    assert_eq!(exact.buckets.len(), cap);
+    let mut collisions = 0usize;
+    let mut wraparounds = 0usize;
+    for token in &tokens {
+        let key = token.content.as_bytes();
+        let home = FxBuildHasher.hash_one(key) as usize & mask;
+        let mut slot = home;
+        let mut steps = 0usize;
+        loop {
+            let entry = exact.buckets[slot];
+            assert_ne!(entry, ExactControls::EMPTY, "missing {token:?}");
+            let (start, packed) = exact.spans[entry as usize];
+            let len = (packed & !ExactControls::NON_PREFIX_BIT) as usize;
+            if &exact.bytes[start as usize..start as usize + len] == key {
+                break;
+            }
+            steps += 1;
+            let next = (slot + 1) & mask;
+            if next < slot {
+                wraparounds += 1;
+            }
+            slot = next;
+        }
+        if steps > 0 {
+            collisions += 1;
+        }
+        let expected_non_prefix = token.content != "<｜place▁holder▁no▁0｜>";
+        assert_eq!(
+            exact.get(key),
+            Some(expected_non_prefix),
+            "{}",
+            token.content
+        );
+        assert_eq!(
+            exact.get(&key[..key.len() - 1]),
+            None,
+            "prefix of {}",
+            token.content
+        );
+        let ext = format!("{}x", token.content);
+        assert_eq!(
+            exact.get(ext.as_bytes()),
+            None,
+            "extension of {}",
+            token.content
+        );
+    }
+    assert!(collisions > 0, "1003 keys must exercise collision probing");
+    assert!(
+        wraparounds > 0,
+        "two keys hashing to mask must wrap around bucket 0"
+    );
+}
+
+#[test]
+fn ranges_equal_falls_back_for_flagged_and_non_first_bytes_vocabularies() {
+    let mut lstrip_tokens = deepseek_shaped_added(&[]);
+    lstrip_tokens[1].lstrip = true;
+    let lstrip_matcher = ControlMatcher::build(&lstrip_tokens)
+        .expect("build")
+        .expect("non-empty");
+    assert!(lstrip_matcher.fast.is_none());
+
+    let mut rstrip_tokens = deepseek_shaped_added(&[]);
+    rstrip_tokens[1].rstrip = true;
+    let rstrip_matcher = ControlMatcher::build(&rstrip_tokens)
+        .expect("build")
+        .expect("non-empty");
+    assert!(rstrip_matcher.fast.is_none());
+
+    let one_lead = ControlMatcher::build(&[
+        Added::plain("<bos>".into(), 1),
+        Added::plain("<eos>".into(), 2),
+    ])
+    .expect("build")
+    .expect("non-empty");
+    assert!(one_lead.fast.is_none());
+
+    let fast_before = RANGES_EQUAL_FAST_CALLS.with(Cell::get);
+    let fb_before = RANGES_EQUAL_FALLBACK_CALLS.with(Cell::get);
+
+    let ltext = " <｜User｜>";
+    let ltrue: Vec<Range<usize>> = lstrip_matcher.added.ranges(ltext).collect();
+    assert_eq!(ltrue, vec![0..ltext.len()]);
+    assert!(lstrip_matcher.ranges_equal(ltext, &ltrue));
+    assert!(!lstrip_matcher.ranges_equal(ltext, std::slice::from_ref(&(1..ltext.len()))));
+
+    let rtext = "<｜User｜> ";
+    let rtrue: Vec<Range<usize>> = rstrip_matcher.added.ranges(rtext).collect();
+    assert_eq!(rtrue, vec![0..rtext.len()]);
+    assert!(rstrip_matcher.ranges_equal(rtext, &rtrue));
+
+    assert!(one_lead.ranges_equal("<bos>hi<eos>", &[0..5, 7..12]));
+
+    assert_eq!(RANGES_EQUAL_FAST_CALLS.with(Cell::get), fast_before);
+    assert_eq!(RANGES_EQUAL_FALLBACK_CALLS.with(Cell::get), fb_before + 4);
 }
 
 #[test]
@@ -9085,6 +9462,398 @@ fn which_walks_ask_by_the_folded_forms() {
                 "only the chain walk takes in_window_split (walk {walk}): {total:?}"
             );
         }
+    }
+}
+
+#[test]
+fn cased_ascii_lean_road_gates_and_handoff_at_512_bytes() {
+    let mut state = 0x5C0F_E000_0000_0042u64;
+    let cased_shape = Shape {
+        name: "cased-single",
+        normalizer: Normalizer::None,
+        pre_tokenizers: vec![
+            split(CASED, SplitDelimiterBehavior::Isolated, false),
+            byte_level(false),
+        ],
+        ignore_merges: false,
+        special: &["<|endoftext|>"],
+        added: &[],
+        stripped: &[],
+    };
+    let uncased_shape = shapes()
+        .into_iter()
+        .find(|s| s.name == "cl100k-ignore-merges")
+        .expect("cl100k shape");
+
+    let cased_tok = tokenizer_of(&cased_shape, &mut state);
+    let cased_nat = seeded(&cased_tok);
+    let uncased_tok = tokenizer_of(&uncased_shape, &mut state);
+    let uncased_nat = seeded(&uncased_tok);
+
+    let run = |label: &str, tok: &tokenizers::Tokenizer, nat: &NativeEncoder, text: &str| {
+        let want = tok
+            .encode(text, false)
+            .expect("reference encode")
+            .get_ids()
+            .to_vec();
+        Walks::reset();
+        CASED_ASCII_UNITS.with(|n| n.set(0));
+        CASED_GENERAL_UNITS.with(|n| n.set(0));
+        let got = nat
+            .encode_with(Some(tok.get_model()), text, false, false)
+            .expect("native encode");
+        assert_eq!(got, want, "ids diverged on {label} (len={})", text.len());
+        (
+            CASED_ASCII_UNITS.with(Cell::get),
+            CASED_GENERAL_UNITS.with(Cell::get),
+            Walks::counted(),
+        )
+    };
+
+    let (ascii_units, general_units, walks) = run("empty", &cased_tok, &cased_nat, "");
+    assert_eq!(ascii_units, 0, "empty input must emit no units");
+    assert_eq!(general_units, 0, "empty input must emit no general units");
+    assert_eq!(walks.units[Walks::CASED_BLOCKS], 0);
+    assert_eq!(walks.units[Walks::CASED_ASKED_AHEAD], 0);
+
+    let base_ascii = "Hello, world! It's 123 and we're testing. ".repeat(16);
+    let len_511 = &base_ascii[..block::MIN_BYTES - 1];
+    let len_512 = &base_ascii[..block::MIN_BYTES];
+    let len_513 = &base_ascii[..block::MIN_BYTES + 1];
+
+    let (u511, g511, w511) = run("ascii_511", &cased_tok, &cased_nat, len_511);
+    assert_eq!(u511, 1, "511-byte ASCII cased unit must take lean path");
+    assert_eq!(g511, 0, "511-byte ASCII cased unit must not enter general");
+    assert_eq!(w511.units[Walks::CASED_BLOCKS], 0);
+    assert_eq!(w511.units[Walks::CASED_ASKED_AHEAD], 0);
+
+    for (len, s) in [(512, len_512), (513, len_513)] {
+        let (u, g, w) = run(&format!("ascii_{len}"), &cased_tok, &cased_nat, s);
+        assert_eq!(u, 0, "{len}-byte ASCII cased unit must hand off to blocks");
+        assert_eq!(g, 0, "{len}-byte ASCII cased unit must not enter general");
+        assert_eq!(
+            w.units[Walks::CASED_BLOCKS],
+            1,
+            "{len}-byte ASCII cased unit must run cased block road"
+        );
+        assert_eq!(
+            w.units[Walks::CASED_ASKED_AHEAD],
+            0,
+            "{len}-byte ASCII cased unit must not run asked-ahead road"
+        );
+    }
+
+    let non_ascii_stretched = format!("{}é", "a".repeat(block::MIN_BYTES));
+    let (u_str, g_str, w_str) = run(
+        "non_ascii_ge_512_with_stretch",
+        &cased_tok,
+        &cased_nat,
+        &non_ascii_stretched,
+    );
+    assert_eq!(
+        u_str, 0,
+        ">=512-byte stretched non-ASCII unit must never take cased ASCII lean path"
+    );
+    assert_eq!(
+        g_str, 0,
+        ">=512-byte stretched non-ASCII unit hands off to cased blocks"
+    );
+    assert_eq!(w_str.units[Walks::CASED_BLOCKS], 1);
+    assert_eq!(w_str.units[Walks::CASED_ASKED_AHEAD], 0);
+    assert_eq!(w_str.units[Walks::SINGLE_STAGE], 0);
+
+    let non_ascii_no_stretch = "aé".repeat(200);
+    let (u_ns, g_ns, w_ns) = run(
+        "non_ascii_ge_512_without_stretch",
+        &cased_tok,
+        &cased_nat,
+        &non_ascii_no_stretch,
+    );
+    assert_eq!(
+        u_ns, 0,
+        ">=512-byte unstretched non-ASCII unit must never take cased ASCII lean path"
+    );
+    assert_eq!(
+        g_ns, 1,
+        ">=512-byte unstretched non-ASCII unit must enter general cased matcher"
+    );
+    assert_eq!(w_ns.units[Walks::CASED_BLOCKS], 0);
+    assert_eq!(w_ns.units[Walks::CASED_ASKED_AHEAD], 0);
+    assert_eq!(w_ns.units[Walks::SINGLE_STAGE], 1);
+
+    for non_ascii in ["\u{0080}", "é", "中"] {
+        for sample in [
+            format!("{non_ascii}hello world 123"),
+            format!("hello {non_ascii} world 123"),
+            format!("hello world 123{non_ascii}"),
+        ] {
+            let (u, g, w) = run(&sample, &cased_tok, &cased_nat, &sample);
+            assert_eq!(
+                u, 0,
+                "non-ASCII sample {sample:?} must never take cased ASCII lean path"
+            );
+            assert_eq!(
+                g, 1,
+                "non-ASCII sample {sample:?} must enter general cased matcher"
+            );
+            assert_eq!(
+                w.units[Walks::SINGLE_STAGE],
+                1,
+                "non-ASCII sample {sample:?} must run single-stage general path"
+            );
+        }
+    }
+
+    let adjacent = "Hello world!<|endoftext|>H\u{00e9}llo world!<|endoftext|>we're ok";
+    let (u_adj, g_adj, w_adj) = run("adjacent_mixed", &cased_tok, &cased_nat, adjacent);
+    assert_eq!(
+        u_adj, 2,
+        "only the two pure-ASCII units around added tokens may take cased ASCII lean path"
+    );
+    assert_eq!(
+        g_adj, 1,
+        "the non-ASCII unit between added tokens must enter general cased matcher"
+    );
+    assert_eq!(w_adj.units[Walks::SINGLE_STAGE], 3);
+
+    let (u_unc, g_unc, w_unc) = run("uncased_511", &uncased_tok, &uncased_nat, len_511);
+    assert_eq!(
+        u_unc, 0,
+        "uncased family must never take cased ASCII lean path"
+    );
+    assert_eq!(g_unc, 0, "uncased family must never enter cased matcher");
+    assert_eq!(w_unc.units[Walks::SINGLE_STAGE], 1);
+
+    let kimi_shape = Shape {
+        name: "kimi-run-single",
+        normalizer: Normalizer::None,
+        pre_tokenizers: vec![
+            split(KIMI_K2_PATTERN, SplitDelimiterBehavior::Isolated, false),
+            byte_level(false),
+        ],
+        ignore_merges: false,
+        special: &["<|endoftext|>"],
+        added: &[],
+        stripped: &[],
+    };
+    let kimi_tok = tokenizer_of(&kimi_shape, &mut state);
+    let kimi_nat = seeded(&kimi_tok);
+    let (uk_a, gk_a, _) = run("kimi_ascii", &kimi_tok, &kimi_nat, "Hello, it's 123");
+    assert_eq!(
+        uk_a, 1,
+        "pure-ASCII Kimi unit must take cased ASCII lean path"
+    );
+    assert_eq!(
+        gk_a, 0,
+        "pure-ASCII Kimi unit must not enter general matcher"
+    );
+    for (label, sample) in [
+        (
+            "kimi_han",
+            "人工智能技术在自然语言处理与大规模语言模型推理领域取得了显著进展。",
+        ),
+        (
+            "kimi_mixed",
+            "Hello 人工智能 inference 12345 — don't stop, it's fast.",
+        ),
+    ] {
+        let (u, g, w) = run(label, &kimi_tok, &kimi_nat, sample);
+        assert_eq!(u, 0, "Kimi {label} must never take cased ASCII lean path");
+        assert_eq!(
+            g, 1,
+            "Kimi {label} with Role::Run must enter the unchanged general cased matcher"
+        );
+        assert_eq!(w.units[Walks::SINGLE_STAGE], 1, "Kimi {label} single-stage");
+    }
+    let kimi_adj = "人工智能<|endoftext|>Hello world!<|endoftext|>模型推理";
+    let (uk_adj, gk_adj, wk_adj) = run("kimi_adjacent", &kimi_tok, &kimi_nat, kimi_adj);
+    assert_eq!(
+        uk_adj, 1,
+        "only pure-ASCII unit in Kimi adjacent takes lean path"
+    );
+    assert_eq!(
+        gk_adj, 2,
+        "both Han units in Kimi adjacent enter general matcher"
+    );
+    assert_eq!(wk_adj.units[Walks::SINGLE_STAGE], 3);
+
+    let non_tiling_pat = CASED
+        .replace(r"[^\r\n\p{L}\p{N}]?", r"[^\r\n\p{L}\p{N}_]?")
+        .replace(r"[^\s\p{L}\p{N}]+", r"[^\s\p{L}\p{N}_]+");
+    let non_tiling_shape = Shape {
+        name: "cased-non-tiling",
+        normalizer: Normalizer::None,
+        pre_tokenizers: vec![
+            split(&non_tiling_pat, SplitDelimiterBehavior::Isolated, false),
+            byte_level(false),
+        ],
+        ignore_merges: false,
+        special: &["<|endoftext|>"],
+        added: &[],
+        stripped: &[],
+    };
+    let nt_tok = tokenizer_of(&non_tiling_shape, &mut state);
+    let nt_nat = seeded(&nt_tok);
+    for sample in ["_hello_world_", "___lead", "tail___", "___"] {
+        let (u, g, _) = run(sample, &nt_tok, &nt_nat, sample);
+        assert_eq!(
+            u, 1,
+            "non-tiling ASCII cased sample {sample:?} must take cased ASCII lean path"
+        );
+        assert_eq!(
+            g, 0,
+            "non-tiling ASCII sample must not enter general matcher"
+        );
+    }
+    for (len, s) in [(511, len_511), (512, len_512), (513, len_513)] {
+        let (u, g, w) = run(&format!("non_blocks_ascii_{len}"), &nt_tok, &nt_nat, s);
+        assert_eq!(
+            u, 1,
+            "{len}-byte ASCII unit without blocks must stay on cased ASCII lean path"
+        );
+        assert_eq!(
+            g, 0,
+            "{len}-byte ASCII unit without blocks must not enter general matcher"
+        );
+        assert_eq!(w.units[Walks::CASED_BLOCKS], 0);
+        assert_eq!(w.units[Walks::CASED_ASKED_AHEAD], 0);
+        assert_eq!(w.units[Walks::SINGLE_STAGE], 1);
+    }
+}
+
+#[test]
+fn cased_ascii_lean_reports_piece_declined_on_match_gap_and_tail() {
+    let mut state = 0x5C0F_E000_0000_0077u64;
+    let table = bytes_char();
+    let without_byte = |drop_byte: u8| {
+        let mut vocab = Vocab::default();
+        for ch in table
+            .iter()
+            .filter(|&&ch| ch != table[usize::from(drop_byte)])
+        {
+            let id = vocab.len() as u32;
+            vocab.insert(ch.to_string(), id);
+        }
+        let mut bpe = BPE::builder()
+            .vocab_and_merges(vocab, Merges::new())
+            .build()
+            .expect("bpe");
+        bpe.unk_token = Some("<unk>".to_owned());
+        bpe
+    };
+
+    let cased_shape = Shape {
+        name: "cased-declined",
+        normalizer: Normalizer::None,
+        pre_tokenizers: vec![
+            split(CASED, SplitDelimiterBehavior::Isolated, false),
+            byte_level(false),
+        ],
+        ignore_merges: false,
+        special: &["<|endoftext|>"],
+        added: &[],
+        stripped: &[],
+    };
+    let mut cased_tok = tokenizer_of(&cased_shape, &mut state);
+    cased_tok.with_model(without_byte(0x7F));
+    let cased_nat = NativeEncoder::from_tokenizer(&cased_tok).expect("native path");
+
+    CASED_ASCII_UNITS.with(|n| n.set(0));
+    CASED_GENERAL_UNITS.with(|n| n.set(0));
+    let ok_ids = cased_nat
+        .encode(Some(cased_tok.get_model()), "plain text", false)
+        .expect("ASCII without missing byte succeeds");
+    assert_eq!(
+        ok_ids,
+        cased_tok
+            .encode("plain text", false)
+            .expect("reference encode")
+            .get_ids()
+    );
+    assert_eq!(CASED_ASCII_UNITS.with(Cell::get), 1);
+    assert_eq!(CASED_GENERAL_UNITS.with(Cell::get), 0);
+
+    CASED_ASCII_UNITS.with(|n| n.set(0));
+    CASED_GENERAL_UNITS.with(|n| n.set(0));
+    assert_eq!(
+        cased_nat.encode(Some(cased_tok.get_model()), "plain text\u{7F}", false),
+        Err(Fallback::PieceDeclined),
+        "declined piece on cased ASCII lean path must return PieceDeclined"
+    );
+    assert_eq!(CASED_ASCII_UNITS.with(Cell::get), 1);
+    assert_eq!(CASED_GENERAL_UNITS.with(Cell::get), 0);
+    assert!(cased_tok.encode("plain text\u{7F}", false).is_err());
+
+    CASED_ASCII_UNITS.with(|n| n.set(0));
+    CASED_GENERAL_UNITS.with(|n| n.set(0));
+    assert_eq!(
+        cased_nat.encode(Some(cased_tok.get_model()), "plain text\u{7F}é", false),
+        Err(Fallback::PieceDeclined),
+        "general path must also return PieceDeclined for missing byte"
+    );
+    assert_eq!(CASED_ASCII_UNITS.with(Cell::get), 0);
+    assert_eq!(CASED_GENERAL_UNITS.with(Cell::get), 1);
+
+    let non_tiling_pat = CASED
+        .replace(r"[^\r\n\p{L}\p{N}]?", r"[^\r\n\p{L}\p{N}_]?")
+        .replace(r"[^\s\p{L}\p{N}]+", r"[^\s\p{L}\p{N}_]+");
+    let gap_shape = Shape {
+        name: "cased-non-tiling-declined",
+        normalizer: Normalizer::None,
+        pre_tokenizers: vec![
+            split(&non_tiling_pat, SplitDelimiterBehavior::Isolated, false),
+            byte_level(false),
+        ],
+        ignore_merges: false,
+        special: &["<|endoftext|>"],
+        added: &[],
+        stripped: &[],
+    };
+    let mut gap_tok = tokenizer_of(&gap_shape, &mut state);
+    gap_tok.with_model(without_byte(b'_'));
+    let gap_nat = NativeEncoder::from_tokenizer(&gap_tok).expect("native gap path");
+
+    for (label, sample) in [("interior_gap", "a_b"), ("trailing_gap", "ab_")] {
+        CASED_ASCII_UNITS.with(|n| n.set(0));
+        CASED_GENERAL_UNITS.with(|n| n.set(0));
+        assert_eq!(
+            gap_nat.encode(Some(gap_tok.get_model()), sample, false),
+            Err(Fallback::PieceDeclined),
+            "{label} ({sample:?}) must report PieceDeclined on cased ASCII lean path"
+        );
+        assert_eq!(CASED_ASCII_UNITS.with(Cell::get), 1);
+        assert_eq!(CASED_GENERAL_UNITS.with(Cell::get), 0);
+        assert!(gap_tok.encode(sample, false).is_err());
+    }
+
+    let removed_gap_shape = Shape {
+        name: "cased-non-tiling-removed",
+        normalizer: Normalizer::None,
+        pre_tokenizers: vec![
+            split(&non_tiling_pat, SplitDelimiterBehavior::Removed, true),
+            byte_level(false),
+        ],
+        ignore_merges: false,
+        special: &["<|endoftext|>"],
+        added: &[],
+        stripped: &[],
+    };
+    let rem_tok = tokenizer_of(&removed_gap_shape, &mut state);
+    let rem_nat = seeded(&rem_tok);
+    for sample in ["a_b", "_a_b_", "ab_"] {
+        CASED_ASCII_UNITS.with(|n| n.set(0));
+        CASED_GENERAL_UNITS.with(|n| n.set(0));
+        let got = rem_nat
+            .encode_with(Some(rem_tok.get_model()), sample, false, false)
+            .expect("removed-gap ASCII encode");
+        let want = rem_tok
+            .encode(sample, false)
+            .expect("reference removed-gap encode")
+            .get_ids()
+            .to_vec();
+        assert_eq!(got, want, "removed-gap ids diverged on {sample:?}");
+        assert_eq!(CASED_ASCII_UNITS.with(Cell::get), 1);
+        assert_eq!(CASED_GENERAL_UNITS.with(Cell::get), 0);
     }
 }
 

@@ -1,5 +1,7 @@
 use std::fmt;
 
+#[cfg(any(feature = "controller", test))]
+use crate::engine::view::{HashKind, TEXT_BYTES_PER_TOKEN};
 use crate::{
     document::spec::{
         BoundedLoadParams, ConsistentHashParams, KeySourceSpec, ProfileSpec, ScoreStage,
@@ -153,6 +155,44 @@ impl HeadRule<'_> {
             }
             _ => {}
         }
+    }
+
+    /// Whether `self` and `other` (ascending `boundaries`) emit the same [`Self::heads`] for an
+    /// unkeyed prompt of wire size `size` (`kind`) that stated `positions` ring places.
+    #[cfg(any(feature = "controller", test))]
+    pub(crate) fn cuts_alike(
+        self,
+        other: Self,
+        size: u32,
+        kind: HashKind,
+        positions: usize,
+    ) -> bool {
+        if self == other {
+            return true;
+        }
+        let (text, size) = (kind == HashKind::Text, u64::from(size));
+        let (chars, bytes) = (CHARS_PER_TOKEN as u64, u64::from(TEXT_BYTES_PER_TOKEN));
+        let max_chars = (size + 1) * bytes - 1;
+        let cap = if text { max_chars / chars } else { size };
+        let end = |list: &[u32]| list.partition_point(|&at| u64::from(at) <= cap);
+        let self_b = &self.boundaries[..end(self.boundaries)];
+        let other_b = &other.boundaries[..end(other.boundaries)];
+        if positions == 0 || (!text && size == 0) || self_b != other_b {
+            return false;
+        }
+        let shallow = u64::from(self.depth.min(other.depth));
+        // UTF-8 chars are at most 4 bytes, so text holds at least `size * bytes / 4` chars.
+        let min_tokens = size * bytes / (4 * chars);
+        let same = match self_b.first() {
+            Some(&first) => {
+                !text
+                    || (positions > 1 && self_b.len() > 1)
+                    || u64::from(first) <= shallow.max(min_tokens)
+            }
+            None if text => max_chars <= shallow * chars,
+            None => size <= shallow,
+        };
+        self.depth == other.depth || same
     }
 }
 

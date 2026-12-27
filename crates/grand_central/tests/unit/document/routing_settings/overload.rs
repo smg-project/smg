@@ -17,9 +17,9 @@ fn limits_of(document: &PolicySpec, plan: &str) -> Value {
     serde_json::to_value(admission).expect("an admission serializes")
 }
 
-/// A flag's threshold reopens as soon as the load drops below it.
+/// A flag's threshold uses the default 90% reopen mark, which serialization omits.
 fn limit(name: &str, limit: u32) -> Value {
-    json!({ "limit": f64::from(limit), "metrics": [{ "name": name }], "reopen_at_percent": 100.0 })
+    json!({ "limit": f64::from(limit), "metrics": [{ "name": name }] })
 }
 
 #[test]
@@ -38,7 +38,13 @@ fn the_default_thresholds_are_two_single_load_limits() {
     );
     let said = RoutingSettings::default().policy_document();
     assert_eq!(said, Ok(expected));
-    assert_eq!(validated(&said.expect("the document")).err(), None);
+    let document = said.expect("the document");
+    let percents: Vec<f64> = document.admissions["worker_load_single"].load_limits["single"]
+        .iter()
+        .map(|entry| entry.reopen_at_percent)
+        .collect();
+    assert_eq!(percents, [90.0, 90.0]);
+    assert_eq!(validated(&document).err(), None);
 }
 
 #[cfg(feature = "in-process")]

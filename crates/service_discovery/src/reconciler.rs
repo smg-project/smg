@@ -308,7 +308,26 @@ pub(super) async fn reconcile(
     started_at: time::Instant,
 ) {
     let registered = owned_workers(host, kind);
-    let actions = compute_actions(desired, &registered);
+    let mut actions = compute_actions(desired, &registered);
+    if let Some(jobs) = host.jobs() {
+        let mut present: HashSet<_> = registered.iter().map(|w| w.endpoint.key()).collect();
+        for target in &actions.remove {
+            present.remove(&target.endpoint.key());
+        }
+        for w in registered.iter().filter(|w| w.drain == Drain::Final) {
+            present.remove(&w.endpoint.key());
+        }
+        let added: HashSet<_> = actions.add.iter().map(|w| w.endpoint.key()).collect();
+        for (key, d) in &desired.workers {
+            if present.contains(key)
+                && !jobs.job_in_flight(&d.endpoint.render())
+                && host.take_refresh(key, &d.discovery_id)
+                && !added.contains(key)
+            {
+                actions.add.push(d.clone());
+            }
+        }
+    }
 
     let desired_count = desired.workers.len();
     if actions.add.is_empty() && actions.remove.is_empty() {

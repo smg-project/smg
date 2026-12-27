@@ -38,6 +38,7 @@ fn state_with_metrics() -> (Arc<FakeState>, Arc<ServicerMetrics>) {
             max_model_len: 100,
             matches_string_stops: true,
             processes_media: false,
+            reports_cache_hits: false,
         },
         true,
     )

@@ -38,8 +38,9 @@ pub use media::{
     VideoFetchConfig,
 };
 pub use registry::{
-    EncoderInputFormat, MediaItemInfo, MediaPartOrder, ModelMetadata, ModelProcessorSpec,
-    ModelRegistry, Tokenizer, DEEPSEEK_V41_IMAGE_PLACEHOLDER,
+    mistral3_config_from_tekken_file, mistral3_config_from_tekken_json, EncoderInputFormat,
+    MediaItemInfo, MediaPartOrder, ModelMetadata, ModelProcessorSpec, ModelRegistry, Tokenizer,
+    DEEPSEEK_V41_IMAGE_PLACEHOLDER,
 };
 pub use tracker::{
     sample_fps_in_range, AsyncMultiModalTracker, FetchObserver, FetchOutcome, FetchReport,

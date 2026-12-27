@@ -324,10 +324,10 @@ The KV event collector keeps one task a stream (`KvEventCollector`). A host
 adds a worker with the `SubscriptionKind` it wants and removes it. The
 collector starts the worker's stream, restarts it when the worker is
 registered again under its address, and ends it. The rank workers of a
-data-parallel gRPC engine that ask for its load records alone
-(`SubscriptionKind::Loads`) share one stream, which carries every rank's
-record. A rank joins that stream while it runs. A rank that leaves, or is
-registered again, ends it, and a stream starts for the ranks that are left.
+data-parallel gRPC engine share one stream for both KV events and load
+records, carrying every rank's batches. A rank joins that stream while it
+runs; a leaving non-carrier events rank clears its sink state off-path under
+the removal permit bound so sibling ranks' batches keep landing.
 
 The collector is built over a `KvEventHost`, which says what an events
 subscription feeds: `enroll` when the subscription is added, `open` when its
@@ -428,6 +428,7 @@ is always there.
 | `load` | `runtime` | A worker's requests in flight, the load monitor, the snapshots it publishes, the fleet's capacity and the merge of scraped metrics. |
 | `pd` | | The prepared-input capability a worker reports and its pair rule, and what a worker's runtime and labels state of its end of the encode handoff. With `runtime`: what a prefill or decode worker says of its side of a pair, and the rules over workers that carry the capability. |
 | `periodic_task` | `runtime` | A task on a thread of its own. |
+| `realtime` | | The native gRPC Realtime capability descriptor, protocol version, transport kind and label encoding. |
 | `registry` | `runtime` | The registry and its events. |
 | `runtime` | `runtime` | A worker's shared runtime state: what a replacement at the same address inherits. |
 | `test_support` | `runtime`, `test-util` | What a test builds its workers with. |

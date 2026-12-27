@@ -4,9 +4,9 @@ scripts/ci_rust_tests.sh holds the shard table and the rust-* path filters of
 detect-changes (pr-test-rust.yml) select the shards a pull request runs. These
 tests pin what keeps that split a faithful partition of `cargo test` over the
 workspace: every workspace package is tested by exactly one shard, a shard's
-filter covers every crate its packages depend on (transitively, every
-dependency kind) plus the build infrastructure, and the matrix step maps the
-matched filters to the shards.
+filter covers every crate its packages depend on (each tested package's own
+dev-dependencies plus every transitive normal/build dependency) plus the build
+infrastructure, and the matrix step maps the matched filters to the shards.
 """
 
 from __future__ import annotations
@@ -110,6 +110,12 @@ def filter_matches(patterns: list[str], path: str) -> bool:
     )
 
 
+def shards_for_path(path: str) -> list[str]:
+    """Run the PR matrix selection with the workflow filters matched by one file."""
+    matched = [name for name, patterns in path_filters().items() if filter_matches(patterns, path)]
+    return [row["shard"] for row in json.loads(script("matrix", json.dumps(matched), "false"))]
+
+
 def workspace() -> dict[str, dict]:
     """Every workspace member: its directory and the member names it depends on through a path."""
     root = tomllib.loads((REPO / "Cargo.toml").read_text())
@@ -119,9 +125,10 @@ def workspace() -> dict[str, dict]:
         manifest = tomllib.loads((REPO / member / "Cargo.toml").read_text())
         members[manifest["package"]["name"]] = {"dir": member, "manifest": manifest}
         by_dir[(REPO / member).resolve()] = manifest["package"]["name"]
-    for name, info in members.items():
+
+    def path_deps(info: dict, kinds: tuple[str, ...]) -> set[str]:
         deps = set()
-        for dep_name, spec in table_items(info["manifest"]):
+        for dep_name, spec in table_items(info["manifest"], kinds):
             if not isinstance(spec, dict):
                 continue
             if "path" in spec:
@@ -131,20 +138,37 @@ def workspace() -> dict[str, dict]:
                 ws = root["workspace"]["dependencies"].get(dep_name)
                 if isinstance(ws, dict) and "path" in ws:
                     deps.add(by_dir[(REPO / ws["path"]).resolve()])
-        info["deps"] = deps - {name}
+        return deps
+
+    for name, info in members.items():
+        info["deps"] = path_deps(info, ("dependencies", "build-dependencies")) - {name}
+        info["dev_deps"] = path_deps(info, ("dev-dependencies",)) - {name}
     return members
 
 
-def table_items(manifest: dict):
-    for k in ("dependencies", "dev-dependencies", "build-dependencies"):
+def table_items(manifest: dict, kinds: tuple[str, ...]):
+    for k in kinds:
         yield from manifest.get(k, {}).items()
     for target in manifest.get("target", {}).values():
-        for k in ("dependencies", "dev-dependencies", "build-dependencies"):
+        for k in kinds:
             yield from target.get(k, {}).items()
 
 
 def closure(members: dict[str, dict], names: list[str]) -> set[str]:
-    seen, todo = set(), list(names)
+    """Workspace members built when testing ``names``.
+
+    Cargo compiles a tested package's own ``dev-dependencies`` (depth 0) plus
+    the transitive ``dependencies`` and ``build-dependencies`` of every member
+    in that set. A dependency's own ``dev-dependencies`` are not compiled when
+    it is consumed as a library.
+    """
+    seen: set[str] = set()
+    todo: list[str] = []
+    for name in names:
+        if name not in seen:
+            seen.add(name)
+            todo.extend(members[name]["deps"])
+            todo.extend(members[name]["dev_deps"])
     while todo:
         name = todo.pop()
         if name in seen:
@@ -225,23 +249,66 @@ class ShardTableTests(unittest.TestCase):
         missing = sorted(set(filters["rust-infra"]) - set(filters["rust-ci"]))
         self.assertEqual(missing, [], f"rust-ci misses rust-infra patterns: {missing}")
 
+    def test_nextest_config_selects_the_shards_that_use_it(self):
+        selected = [row["shard"] for row in shard_table() if "nextest" in row["needs"].split(",")]
+        self.assertEqual(
+            selected,
+            [
+                "gateway-integration",
+                "tokenizer",
+                "multimodal",
+                "symphony",
+                "engine",
+                "kv",
+                "grand-central",
+            ],
+        )
+        self.assertEqual(shards_for_path(".config/nextest.toml"), selected)
+
     def test_shard_filters_exclude_unrelated_crates(self):
         filters = path_filters()
         self.assertFalse(filter_matches(filters["rust-tokenizer"], "model_gateway/src/lib.rs"))
         self.assertFalse(filter_matches(filters["rust-multimodal"], "crates/tokenizer/src/lib.rs"))
         self.assertFalse(filter_matches(filters["rust-gateway"], "docs/README.md"))
 
-    def test_the_kv_filter_covers_the_source_the_grand_central_crates_test_reads(self):
-        # Grand Central's binary test holds its allocator settings to
-        # the gateway's constant, read from this file by path: a change there
-        # can change its result, so it runs the kv shard.
-        path = "model_gateway/src/observability/metrics.rs"
-        test = REPO / "crates" / "grand_central" / "tests" / "binary.rs"
-        self.assertIn(f'"/../../{path}"', test.read_text())
+    def test_closure_only_follows_dev_dependencies_at_depth_zero(self):
+        members = workspace()
+        gc_closure = closure(members, ["smg-grand-central"])
+        # Direct dev-dependency of smg-grand-central is built when testing it.
+        self.assertIn("mock-worker", gc_closure)
+        # mock-worker's own dev-dependency is not built when mock-worker is consumed as a library.
+        self.assertIn("engine-servicer", members["mock-worker"]["dev_deps"])
+        self.assertNotIn("engine-servicer", members["mock-worker"]["deps"])
+        self.assertNotIn("engine-servicer", gc_closure)
+        for shard in ("kv", "grand-central", "grand-central-example"):
+            self.assertNotIn(shard, shards_for_path("crates/engine_servicer/src/lib.rs"))
+        # Splitting kv from grand-central isolates their path filters.
+        self.assertNotIn("kv", shards_for_path("crates/grand_central/src/lib.rs"))
+        self.assertIn("grand-central", shards_for_path("crates/grand_central/src/lib.rs"))
+        self.assertIn("grand-central-example", shards_for_path("crates/grand_central/src/lib.rs"))
+        self.assertIn("kv", shards_for_path("crates/mesh/src/lib.rs"))
+        self.assertNotIn("grand-central", shards_for_path("crates/mesh/src/lib.rs"))
+        self.assertNotIn("grand-central-example", shards_for_path("crates/mesh/src/lib.rs"))
+
+    def test_the_grand_central_filter_covers_the_sources_its_binary_test_reads(self):
+        # Grand Central's binary test holds its allocator settings to the
+        # gateway's constant and the example controller's copy, read from these
+        # files by path: a change there can change its result, so it runs the
+        # grand-central shard.
+        test = (REPO / "crates" / "grand_central" / "tests" / "binary.rs").read_text()
         filters = path_filters()
-        self.assertTrue(filter_matches(filters["rust-kv"], path), path)
-        # Only that file: the rest of the gateway changes no test of the shard.
-        self.assertFalse(filter_matches(filters["rust-kv"], "model_gateway/src/lib.rs"))
+        for path in (
+            "model_gateway/src/observability/metrics.rs",
+            "examples/grand-central/src/main.rs",
+        ):
+            self.assertIn(f'"/../../{path}"', test)
+            self.assertTrue(filter_matches(filters["rust-grand-central"], path), path)
+            self.assertFalse(filter_matches(filters["rust-kv"], path), path)
+        # Only those files: the rest of the gateway or example changes no test of the shard.
+        self.assertFalse(filter_matches(filters["rust-grand-central"], "model_gateway/src/lib.rs"))
+        self.assertFalse(
+            filter_matches(filters["rust-grand-central"], "examples/grand-central/policy.yaml")
+        )
 
     def test_the_engine_filter_covers_the_schema_the_harness_coverage_test_reads(self):
         # The harness's coverage test holds its known gaps file to Grand
@@ -256,10 +323,10 @@ class ShardTableTests(unittest.TestCase):
         source = "crates/grand_central/src/lib.rs"
         self.assertFalse(filter_matches(filters["rust-engine"], source))
 
-    def test_the_kv_filter_covers_the_gate_files_the_grand_central_crates_page_test_reads(self):
+    def test_the_grand_central_filter_covers_the_gate_files_its_page_test_reads(self):
         # Grand Central's page test holds its benchmarks page's table of
         # gates to the gate files, read from this folder by path: a change
-        # there can change its result, so it runs the kv shard.
+        # there can change its result, so it runs the grand-central shard.
         folder = ".github/bench-gates"
         case = REPO / "crates" / "grand_central" / "tests" / "readme_cases" / "benchmarks.rs"
         self.assertIn(f'"../../{folder}"', case.read_text())
@@ -268,23 +335,23 @@ class ShardTableTests(unittest.TestCase):
         self.assertTrue(gates, folder)
         for gate in gates:
             path = f"{folder}/{gate.name}"
-            self.assertTrue(filter_matches(filters["rust-kv"], path), path)
+            self.assertTrue(filter_matches(filters["rust-grand-central"], path), path)
+            self.assertFalse(filter_matches(filters["rust-kv"], path), path)
         # Only that folder: a benchmark workflow's change runs no test of the shard.
         workflow = ".github/workflows/benchmark-policy-store.yml"
-        self.assertFalse(filter_matches(filters["rust-kv"], workflow))
+        self.assertFalse(filter_matches(filters["rust-grand-central"], workflow))
 
     def test_the_gateway_filter_covers_the_sources_its_integration_tests_read(self):
         # The metrics catalogue test walks these roots for recorder and family
         # names, and the dashboard test reads the chart: a change there can
         # change their result, so it runs the gateway shards.
-        filters = path_filters()
         for path in (
             "bindings/python/src/lib.rs",
             "clients/rust/src/lib.rs",
             "examples/wasm/wasm-guest-storage-hook-passthrough/src/lib.rs",
             "deploy/helm/smg/templates/grafana-dashboard.yaml",
         ):
-            self.assertTrue(filter_matches(filters["rust-gateway"], path), path)
+            self.assertIn("gateway-integration", shards_for_path(path), path)
         # Only the Rust sources under those roots: a Python client, a Java
         # client or a README there changes no Rust test's result.
         for path in (
@@ -294,14 +361,14 @@ class ShardTableTests(unittest.TestCase):
             "examples/rl/refit_from_disk.py",
             "examples/wasm/README.md",
         ):
-            self.assertFalse(filter_matches(filters["rust-gateway"], path), path)
+            self.assertNotIn("gateway-integration", shards_for_path(path), path)
 
-    def test_the_kv_shard_builds_the_example_policy_plugin_and_requires_it(self):
+    def test_the_grand_central_shard_builds_the_example_policy_plugin_and_requires_it(self):
         # The Grand Central crate's tests load the example plugin as its own build
         # line wrote it: the shard that runs them builds it first, requires
         # it, and runs on a change to the example or to the tool's installer.
-        row = next(r for r in shard_table() if r["shard"] == "kv")
-        self.assertEqual(row["needs"], "policy-guest,policy-import")
+        row = next(r for r in shard_table() if r["shard"] == "grand-central")
+        self.assertEqual(row["needs"], "policy-guest,nextest")
         workflow = WORKFLOW.read_text()
         # The step: the pinned tool, the line a user runs, then, inside the
         # guest's directory, the repository's formatter (nightly) and the
@@ -328,38 +395,106 @@ class ShardTableTests(unittest.TestCase):
             "examples/wasm/wasm-guest-policy/build.sh",
             "scripts/ci_install_wasm_tools.sh",
         ):
-            self.assertTrue(filter_matches(filters["rust-kv"], path), path)
+            self.assertTrue(filter_matches(filters["rust-grand-central"], path), path)
+            self.assertFalse(filter_matches(filters["rust-kv"], path), path)
+            self.assertFalse(filter_matches(filters["rust-grand-central-example"], path), path)
         # The other guests are the agentic shard's: they do not run this one.
         self.assertFalse(
-            filter_matches(filters["rust-kv"], "examples/wasm/wasm-guest-storage-hook/src/lib.rs")
+            filter_matches(
+                filters["rust-grand-central"],
+                "examples/wasm/wasm-guest-storage-hook/src/lib.rs",
+            )
         )
 
-    def test_the_kv_shard_turns_on_every_feature_a_policy_test_target_requires(self):
+    def test_the_grand_central_shard_turns_on_every_feature_a_policy_test_target_requires(self):
         # cargo skips a test target whose required features are off, in
-        # silence: the shard's line turns each of them on.
+        # silence: the shard's first line turns each of them on (plus discovery).
         manifest = tomllib.loads((REPO / "crates/grand_central/Cargo.toml").read_text())
         package = manifest["package"]["name"]
-        line = next(
-            text
-            for text in SCRIPT.read_text().splitlines()
-            if f"-p {package} " in text and "--features" in text
-        )
+        line = script("commands", "grand-central").splitlines()[0]
+        match = re.search(r"--features (\S+)", line)
+        self.assertIsNotNone(match, f"the grand-central shard command lacks --features: {line}")
         todo = ["default"] + [
             feature.split("/", 1)[1]
-            for feature in re.search(r"--features ([^\s\"]+)", line).group(1).split(",")
+            for feature in match.group(1).split(",")
             if feature.startswith(f"{package}/")
         ]
         on = feature_closure(manifest, todo)
+        self.assertIn("discovery", on, "grand-central Build 1 must enable discovery")
         for target in manifest.get("test", []):
             for need in target.get("required-features", []):
-                self.assertIn(need, on, f"the kv shard would skip tests/{target['name']}.rs")
+                self.assertIn(
+                    need, on, f"the grand-central shard would skip tests/{target['name']}.rs"
+                )
 
-    def test_the_kv_shard_builds_the_example_controller_outside_the_workspace(self):
+    def test_the_grand_central_shard_runs_every_not_discovery_test(self):
+        # Build 1 enables `discovery` so all discovery unit and integration tests
+        # run once without duplicating the library suite. Build 2 compiles the
+        # library without `discovery` and runs every `not(feature = "discovery")`
+        # test explicitly; fail here if another such test or test module is added
+        # or renamed.
+        gc_root = REPO / "crates" / "grand_central"
+        cfg_pattern = re.compile(r'#\[cfg\([^]]*not\(feature\s*=\s*"discovery"\)[^]]*\)\]')
+        test_cfgs = [
+            rs.relative_to(gc_root)
+            for rs in sorted((gc_root / "tests").rglob("*.rs"))
+            for _ in cfg_pattern.finditer(rs.read_text())
+        ]
+        self.assertEqual(
+            test_cfgs,
+            [Path("tests/unit/service/controller/run/tests.rs")],
+            "update grand-central Build 2 filter when adding not(discovery) test items",
+        )
+        run_tests = (gc_root / "tests/unit/service/controller/run/tests.rs").read_text()
+        self.assertRegex(
+            run_tests,
+            r'#\[cfg\(not\(feature = "discovery"\)\)\]\s*#\[test\]\s*'
+            r"fn a_build_without_discovery_refuses_its_flags\(",
+        )
+        commands = script("commands", "grand-central").splitlines()
+        build2 = commands[1]
+        self.assertIn("--lib", build2)
+        self.assertIn("smg-grand-central/controller", build2)
+        self.assertNotIn("discovery", build2.split(" :: ", 1)[0])
+        self.assertIn(
+            ":: --exact service::controller::run::tests::a_build_without_discovery_refuses_its_flags",
+            build2,
+        )
+
+    def _assert_engine_shard_enables_test_target_features(self, manifest_rel: str) -> None:
+        manifest = tomllib.loads((REPO / manifest_rel).read_text())
+        package = manifest["package"]["name"]
+        commands = script("commands", "engine").splitlines()
+        line = next(text for text in commands if f"-p {package} " in text and "--features" in text)
+        match = re.search(r"--features (\S+)", line)
+        self.assertIsNotNone(match, f"the engine shard command for {package} lacks --features")
+        todo = ["default"] + [
+            feature.split("/", 1)[1]
+            for feature in match.group(1).split(",")
+            if feature.startswith(f"{package}/")
+        ]
+        on = feature_closure(manifest, todo)
+        required = [
+            (target["name"], need)
+            for target in manifest.get("test", [])
+            for need in target.get("required-features", [])
+        ]
+        self.assertTrue(required, f"{manifest_rel} has no [[test]] target with required-features")
+        for target_name, need in required:
+            self.assertIn(need, on, f"the engine shard would skip tests/{target_name}.rs")
+
+    def test_the_engine_shard_turns_on_every_feature_a_grpc_client_test_target_requires(self):
+        self._assert_engine_shard_enables_test_target_features("crates/grpc_client/Cargo.toml")
+
+    def test_the_engine_shard_turns_on_every_feature_an_engine_servicer_test_target_requires(self):
+        self._assert_engine_shard_enables_test_target_features("crates/engine_servicer/Cargo.toml")
+
+    def test_the_grand_central_example_shard_builds_outside_the_workspace(self):
         # The example controller is also built where a user stands: its own
         # script writes it outside the workspace with the crate named by
         # git from a snapshot of the checkout, and its cases run there.
-        row = next(r for r in shard_table() if r["shard"] == "kv")
-        self.assertIn("policy-import", row["needs"].split(","))
+        row = next(r for r in shard_table() if r["shard"] == "grand-central-example")
+        self.assertEqual(row["needs"], "policy-import")
         workflow = WORKFLOW.read_text()
         step = workflow.split("- name: Build the example controller outside the workspace", 1)[1]
         step = step.split("\n      - name:", 1)[0]
@@ -377,7 +512,15 @@ class ShardTableTests(unittest.TestCase):
             "examples/grand-central/src/main.rs",
             "crates/grand_central/build.rs",
         ):
-            self.assertTrue(filter_matches(filters["rust-kv"], path), path)
+            self.assertTrue(filter_matches(filters["rust-grand-central-example"], path), path)
+        self.assertFalse(
+            filter_matches(filters["rust-kv"], "examples/grand-central/own-repository.sh")
+        )
+        self.assertFalse(
+            filter_matches(
+                filters["rust-grand-central"], "examples/grand-central/own-repository.sh"
+            )
+        )
 
     def test_the_example_controllers_script_writes_a_repository_of_its_own(self):
         example = REPO / "examples" / "grand-central"
@@ -599,10 +742,9 @@ class ShardTableTests(unittest.TestCase):
             script("packages", "gateway-integration").split(),
             ["smg", "smg-gateway-tests", "smg-test-harness"],
         )
-        # The plain run sets SMG_REQUIRE_* according to the tools the shard
-        # installs. A tool-free shard keeps both runs on the same setup,
-        # with SMG_TEST_GRAND_CENTRAL as the sole difference.
-        self.assertEqual(gateway[1]["needs"], "-")
+        # Both runs inherit the same runner. No extra tools should enable
+        # SMG_REQUIRE_* checks on the plain run alone.
+        self.assertEqual(gateway[1]["needs"], "nextest")
 
     def test_matrix_maps_matched_filters_to_shards(self):
         rows = shard_table()
@@ -612,9 +754,8 @@ class ShardTableTests(unittest.TestCase):
         self.assertEqual(json.loads(script("matrix", '["docs","common"]', "false")), [])
         tokenizer = json.loads(script("matrix", '["rust-tokenizer","docs"]', "false"))
         self.assertEqual([r["shard"] for r in tokenizer], ["tokenizer"])
-        gateway = json.loads(script("matrix", '["rust-gateway","rust-bindings"]', "false"))
         self.assertEqual(
-            [r["shard"] for r in gateway],
+            shards_for_path("model_gateway/src/lib.rs"),
             ["gateway-unit", "gateway-integration", "bindings"],
         )
         multimodal = json.loads(script("matrix", '["rust-multimodal"]', "false"))
@@ -624,7 +765,7 @@ class ShardTableTests(unittest.TestCase):
                 {
                     "shard": "multimodal",
                     "filter": "rust-multimodal",
-                    "needs": "golden,ffmpeg,turbojpeg",
+                    "needs": "golden,ffmpeg,turbojpeg,nextest",
                     "test_timeout": 20,
                 }
             ],
@@ -647,10 +788,10 @@ class ShardTableTests(unittest.TestCase):
 class RunModeTests(unittest.TestCase):
     """`run <shard>` runs every invocation of the shard and fails at the end if any did."""
 
-    def run_tokenizer(
-        self, failing_calls: set[int]
+    def run_shard(
+        self, failing_calls: set[int], shard: str = "tokenizer", **env: str
     ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
-        """The tokenizer shard (two invocations, no metadata read) under a cargo stub on PATH that
+        """Run a shard without metadata reads under a cargo stub on PATH that
         records each call's arguments and exits 101 on the calls numbered in ``failing_calls``."""
         with tempfile.TemporaryDirectory() as tmp:
             stubs = Path(tmp) / "bin"
@@ -667,7 +808,7 @@ class RunModeTests(unittest.TestCase):
             )
             stub.chmod(0o755)
             done = subprocess.run(
-                ["bash", str(SCRIPT), "run", "tokenizer"],
+                ["bash", str(SCRIPT), "run", shard],
                 capture_output=True,
                 text=True,
                 cwd=REPO,
@@ -675,12 +816,13 @@ class RunModeTests(unittest.TestCase):
                     "PATH": f"{stubs}:/usr/bin:/bin",
                     "CARGO_STUB_CALLS": str(calls),
                     "CARGO_STUB_FAIL": " ".join(str(n) for n in sorted(failing_calls)),
+                    **env,
                 },
             )
             return done, calls.read_text().splitlines()
 
     def test_a_red_invocation_does_not_stop_the_ones_after_it_and_the_shard_still_fails(self):
-        done, calls = self.run_tokenizer(failing_calls={1})
+        done, calls = self.run_shard(failing_calls={1})
         self.assertEqual(
             calls,
             [
@@ -690,10 +832,53 @@ class RunModeTests(unittest.TestCase):
         )
         self.assertEqual(done.returncode, 101, done.stderr)
 
-    def test_a_shard_whose_invocations_all_pass_exits_0(self):
-        done, calls = self.run_tokenizer(failing_calls=set())
-        self.assertEqual(len(calls), 2, done.stderr)
-        self.assertEqual(done.returncode, 0, done.stderr)
+    def test_unselected_shards_keep_cargo_even_when_nextest_is_available(self):
+        for shard in ("protocols", "grand-central-example"):
+            with self.subTest(shard=shard):
+                done, calls = self.run_shard(set(), shard, SMG_CI_NEXTEST="1")
+                self.assertEqual(done.returncode, 0, done.stderr)
+                args = script("commands", shard).splitlines()
+                self.assertEqual(calls, [f"test --no-fail-fast {line}" for line in args])
+
+    def test_grand_central_keeps_its_single_binary_runs_on_cargo(self):
+        first, *single = script("commands", "grand-central").splitlines()
+        done, calls = self.run_shard(
+            {1}, "grand-central", SMG_CI_NEXTEST="1", RUST_TEST_THREADS="4"
+        )
+        self.assertEqual(done.returncode, 101, done.stderr)
+
+        def expected_cargo_call(line: str) -> str:
+            if " :: " in line:
+                cargo_args, test_args = line.split(" :: ", 1)
+                return f"test --no-fail-fast {cargo_args} -- {test_args}"
+            return f"test --no-fail-fast {line}"
+
+        self.assertEqual(
+            calls,
+            [
+                f"nextest run --no-fail-fast --test-threads=4 {first}",
+                f"test --no-fail-fast --doc {first}",
+                *(expected_cargo_call(line) for line in single),
+            ],
+        )
+
+    def test_implicit_doctests_run_even_if_nextest_fails(self):
+        for shard in ("tokenizer", "multimodal", "symphony", "engine", "kv"):
+            with self.subTest(shard=shard):
+                args = script("commands", shard).splitlines()
+                done, calls = self.run_shard(set(), shard)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual(calls, [f"test --no-fail-fast {line}" for line in args])
+                expected = []
+                for line in args:
+                    expected.append(f"nextest run --no-fail-fast --test-threads=4 {line}")
+                    expected.append(f"test --no-fail-fast --doc {line}")
+                for failing in ({1}, {2}):
+                    done, calls = self.run_shard(
+                        failing, shard, SMG_CI_NEXTEST="1", RUST_TEST_THREADS="4"
+                    )
+                    self.assertEqual(calls, expected)
+                    self.assertEqual(done.returncode, 101, done.stderr)
 
     @unittest.skipUnless(shutil.which("cargo"), "needs cargo for the workspace metadata")
     def test_grand_central_rerun_skips_doctests(self):
@@ -712,51 +897,57 @@ class RunModeTests(unittest.TestCase):
             )
             stub.chmod(0o755)
             base_env = {
-                **{k: v for k, v in os.environ.items() if k != "SMG_TEST_GRAND_CENTRAL"},
+                **os.environ,
                 "PATH": f"{stubs}:{os.environ['PATH']}",
                 "REAL_CARGO": real_cargo,
+                "RUST_TEST_THREADS": "4",
                 "CARGO_STUB_CALLS": str(calls),
             }
-            plain = subprocess.run(
-                ["bash", str(SCRIPT), "run", "gateway-integration"],
-                capture_output=True,
-                text=True,
-                cwd=REPO,
-                env=base_env,
-            )
-            self.assertEqual(plain.returncode, 0, plain.stderr)
-            plain_calls = calls.read_text().splitlines()
-            self.assertTrue(any(" --doc " in f" {c} " for c in plain_calls), plain_calls)
-
-            calls.write_text("")
-            gc_off = subprocess.run(
-                ["bash", str(SCRIPT), "run", "gateway-integration"],
-                capture_output=True,
-                text=True,
-                cwd=REPO,
-                env={**base_env, "SMG_TEST_GRAND_CENTRAL": "off"},
-            )
-            self.assertEqual(gc_off.returncode, 0, gc_off.stderr)
-            self.assertEqual(calls.read_text().splitlines(), plain_calls)
-
-            calls.write_text("")
-            gc = subprocess.run(
-                ["bash", str(SCRIPT), "run", "gateway-integration"],
-                capture_output=True,
-                text=True,
-                cwd=REPO,
-                env={**base_env, "SMG_TEST_GRAND_CENTRAL": "on"},
-            )
-            self.assertEqual(gc.returncode, 0, gc.stderr)
-            gc_calls = calls.read_text().splitlines()
-            self.assertEqual(len(gc_calls), len(plain_calls) - 1, gc_calls)
-            self.assertFalse(any(" --doc " in f" {c} " for c in gc_calls), gc_calls)
+            base_env.pop("SMG_TEST_GRAND_CENTRAL", None)
+            base_env.pop("SMG_CI_NEXTEST", None)
+            targets, docs = script("commands", "gateway-integration").splitlines()
+            for runner, command in (
+                ({}, "test --no-fail-fast"),
+                ({"SMG_CI_NEXTEST": "1"}, "nextest run --no-fail-fast --test-threads=4"),
+            ):
+                for mode in (None, "off", "on"):
+                    with self.subTest(command=command, mode=mode):
+                        env = {**base_env, **runner}
+                        if mode is not None:
+                            env["SMG_TEST_GRAND_CENTRAL"] = mode
+                        calls.write_text("")
+                        done = subprocess.run(
+                            ["bash", str(SCRIPT), "run", "gateway-integration"],
+                            capture_output=True,
+                            text=True,
+                            cwd=REPO,
+                            env=env,
+                        )
+                        self.assertEqual(done.returncode, 0, done.stderr)
+                        expected = [f"{command} {targets}"]
+                        if mode != "on":
+                            expected.append(f"test --no-fail-fast {docs}")
+                        self.assertEqual(calls.read_text().splitlines(), expected)
 
 
 class LintModeTests(unittest.TestCase):
-    """`lint default-build` checks `smg-grand-central` under the gateway's feature set."""
+    """`lint` checks every rust-lint matrix row under unoptimized cold-lint settings."""
 
-    def _run_lint_default_build(self) -> list[str]:
+    LINT_CFG_FLAGS = (
+        '--config profile.dev.package."*".opt-level=0 '
+        "--config profile.dev.build-override.opt-level=0"
+    )
+
+    def _strip_lint_cfg(self, call: str) -> str:
+        # --config must follow the subcommand (e.g. `cargo clippy --config ...`),
+        # because `cargo --config ... clippy` drops flags before external `cargo-clippy`.
+        subcmd, _, rest = call.partition(" ")
+        self.assertIn(subcmd, {"check", "clippy", "doc"}, call)
+        prefix = f"{self.LINT_CFG_FLAGS} "
+        self.assertTrue(rest.startswith(prefix), f"lint {subcmd} missing opt-level=0 flags: {call}")
+        return f"{subcmd} {rest.removeprefix(prefix)}"
+
+    def _run_lint(self, leg: str) -> list[str]:
         with tempfile.TemporaryDirectory() as tmp:
             stubs = Path(tmp) / "bin"
             stubs.mkdir()
@@ -768,7 +959,7 @@ class LintModeTests(unittest.TestCase):
             )
             stub.chmod(0o755)
             done = subprocess.run(
-                ["bash", str(SCRIPT), "lint", "default-build"],
+                ["bash", str(SCRIPT), "lint", leg],
                 capture_output=True,
                 text=True,
                 cwd=REPO,
@@ -779,6 +970,57 @@ class LintModeTests(unittest.TestCase):
             )
             self.assertEqual(done.returncode, 0, done.stderr)
             return calls.read_text().splitlines()
+
+    def test_every_rust_lint_matrix_row_disables_dep_optimization(self):
+        workflow = yaml.safe_load(WORKFLOW.read_text())
+        rust_lint = workflow["jobs"]["rust-lint"]
+        legs = [row["leg"] for row in rust_lint["strategy"]["matrix"]["include"]]
+        self.assertEqual(legs, ["all-features", "provider-subsets", "default-build"])
+        for leg in legs:
+            calls = self._run_lint(leg)
+            self.assertTrue(calls, leg)
+            for call in calls:
+                self._strip_lint_cfg(call)
+
+        # provider-subsets runs both self-hosted and anthropic-only passes in one job.
+        subset_calls = [self._strip_lint_cfg(call) for call in self._run_lint("provider-subsets")]
+        self.assertEqual(
+            subset_calls,
+            [
+                "clippy -p smg -p smg-gateway-tests -p smg-external-router --no-default-features "
+                "--features smg/grpc-client,smg/jemalloc-stats,smg-gateway-tests/grpc-client,"
+                "smg-gateway-tests/jemalloc-stats --all-targets -- -D warnings",
+                "clippy -p smg -p smg-gateway-tests -p smg-external-router --no-default-features "
+                "--features smg/grpc-client,smg/jemalloc-stats,smg/provider-anthropic,"
+                "smg-gateway-tests/grpc-client,smg-gateway-tests/jemalloc-stats,"
+                "smg-gateway-tests/provider-anthropic --all-targets -- -D warnings",
+            ],
+        )
+
+        # Run fmt installs nightly + rustfmt in a single minimal call without a hardcoded triple.
+        fmt_step = next(s for s in rust_lint["steps"] if s.get("name") == "Run fmt")
+        self.assertIn(
+            "bash scripts/ci_retry.sh 5 10 timeout 180 "
+            "rustup toolchain install nightly --profile minimal --component rustfmt",
+            fmt_step["run"],
+        )
+        self.assertNotIn("rustup component add", fmt_step["run"])
+
+    def test_all_features_splits_grand_central_clippy_from_workspace(self):
+        # Partitioning smg-grand-central out of the workspace clippy invocation keeps its
+        # unit-test check from overlapping smg's targets while still covering every member.
+        self.assertIn("smg-grand-central", workspace())
+        calls = [self._strip_lint_cfg(call) for call in self._run_lint("all-features")]
+        self.assertEqual(
+            calls,
+            [
+                "clippy --workspace --exclude smg-grand-central --all-targets --all-features"
+                " -- -D warnings",
+                "clippy -p smg-grand-central --all-targets --all-features -- -D warnings",
+                "doc -p smg-grand-central --no-deps --all-features --document-private-items",
+                "doc --workspace --no-deps --all-features",
+            ],
+        )
 
     def test_default_build_lints_grand_central_under_the_gateways_feature_set(self):
         root = tomllib.loads((REPO / "Cargo.toml").read_text())
@@ -800,7 +1042,7 @@ class LintModeTests(unittest.TestCase):
         gw_closure = feature_closure(gc_manifest, gw_seeds)
         self.assertNotIn("controller", gw_closure)
 
-        calls = self._run_lint_default_build()
+        calls = [self._strip_lint_cfg(call) for call in self._run_lint("default-build")]
         operator_call = (
             "clippy -p smg-grand-central --no-default-features"
             " --features operator --all-targets -- -D warnings"
@@ -819,6 +1061,13 @@ class LintModeTests(unittest.TestCase):
             matched,
             "lint default-build does not clippy smg-grand-central with --all-targets under the "
             f"gateway's feature set ({sorted(gw_closure)}); calls: {calls}",
+        )
+
+    def test_default_build_lints_engine_servicer_without_test_util(self):
+        calls = [self._strip_lint_cfg(call) for call in self._run_lint("default-build")]
+        self.assertIn(
+            "clippy -p engine-servicer --all-targets -- -D warnings",
+            calls,
         )
 
 
@@ -945,6 +1194,59 @@ class SetupRustParallelismTests(unittest.TestCase):
             out,
             {"RUST_TEST_THREADS": "4"},
             "pre-set CARGO_BUILD_JOBS and test debuginfo overrides must not be overwritten",
+        )
+
+    def _run_cold_step(self, *, extra_env: dict[str, str] | None = None) -> dict[str, str]:
+        action = yaml.safe_load(
+            (REPO / ".github" / "actions" / "setup-rust" / "action.yml").read_text()
+        )
+        step = next(
+            s for s in action["runs"]["steps"] if s.get("name") == "Incremental compilation off"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            gh_env = Path(tmp) / "github_env"
+            gh_env.write_text("")
+            env = {
+                "PATH": os.environ["PATH"],
+                "GITHUB_ENV": str(gh_env),
+                **(extra_env or {}),
+            }
+            done = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", step["run"]],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return dict(line.split("=", 1) for line in gh_env.read_text().splitlines())
+
+    def test_cold_cache_disabled_step_drops_dev_and_test_debuginfo(self):
+        out = self._run_cold_step()
+        self.assertEqual(
+            out,
+            {
+                "CARGO_INCREMENTAL": "0",
+                "CARGO_PROFILE_DEV_DEBUG": "0",
+                "CARGO_PROFILE_DEV_SPLIT_DEBUGINFO": "off",
+                "CARGO_PROFILE_TEST_DEBUG": "0",
+                "CARGO_PROFILE_TEST_SPLIT_DEBUGINFO": "off",
+            },
+            "cache=false jobs must disable incremental and dev/test debuginfo on all runners",
+        )
+
+    def test_cold_cache_disabled_step_preserves_caller_debuginfo_overrides(self):
+        out = self._run_cold_step(
+            extra_env={
+                "CARGO_PROFILE_DEV_DEBUG": "line-tables-only",
+                "CARGO_PROFILE_DEV_SPLIT_DEBUGINFO": "unpacked",
+                "CARGO_PROFILE_TEST_DEBUG": "line-tables-only",
+                "CARGO_PROFILE_TEST_SPLIT_DEBUGINFO": "unpacked",
+            }
+        )
+        self.assertEqual(
+            out,
+            {"CARGO_INCREMENTAL": "0"},
+            "pre-set dev/test debuginfo overrides must not be overwritten in cache=false jobs",
         )
 
 

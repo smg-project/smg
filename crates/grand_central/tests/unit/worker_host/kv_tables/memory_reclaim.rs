@@ -116,6 +116,7 @@ fn snapshot_facts(sequence: u64, unknown_before: bool) -> BatchFacts {
         sequence,
         clears: false,
         snapshot: Some(SnapshotChunk { unknown_before }),
+        publisher_incarnation: 0,
     }
 }
 
@@ -159,6 +160,7 @@ fn drive_two_chunk_snapshot(
             applied: stamp,
             replay_pending: false,
             degraded: unknown_before,
+            publisher_incarnation: 0,
         })
     );
     assert_eq!(
@@ -176,6 +178,7 @@ fn drive_two_chunk_snapshot(
             applied: stamp + 1,
             replay_pending: false,
             degraded: unknown_before,
+            publisher_incarnation: 0,
         })
     );
 }
@@ -301,6 +304,7 @@ fn gap_replay_evictions_and_duplicate_batches_reclaim_runs_and_keep_arena_steady
                 applied: seq,
                 replay_pending: false,
                 degraded: false,
+                publisher_incarnation: 0,
             }
         );
         assert!(held(&store, MODEL, &wave.branch_contents[0]).is_empty());
@@ -604,6 +608,7 @@ fn single_dp_rank_restart_reclaims_only_restarted_rank_and_keeps_sibling_live() 
                 applied: r1_seq,
                 replay_pending: false,
                 degraded: false,
+                publisher_incarnation: 0,
             })
         );
         assert_eq!(

@@ -338,6 +338,9 @@ fn a_deferred_seek_canceled_or_turned_by_an_earlier_eviction_in_seek_all_does_no
         fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
             self.pool.candidate(part, pools, band)
         }
+        fn turn_stands(&self, pools: u8, band: Option<i32>) -> bool {
+            self.pool.turn_stands(pools, band)
+        }
         fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
             self.pool.arrives(part, pools, band)
         }
@@ -649,6 +652,9 @@ fn a_deferred_seek_displaced_by_a_higher_band_ticket_stays_deferred_until_head_a
         fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
             self.pool.candidate(part, pools, band)
         }
+        fn turn_stands(&self, pools: u8, band: Option<i32>) -> bool {
+            self.pool.turn_stands(pools, band)
+        }
         fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
             self.pool.arrives(part, pools, band)
         }
@@ -792,5 +798,37 @@ fn a_deferred_seek_displaced_by_a_higher_band_ticket_stays_deferred_until_head_a
         *spec.0[&(ADMISSION, displaced)].seekers.borrow(),
         [-10],
         "canceling the higher-priority newcomer must restore the displaced head's deferred eviction"
+    );
+}
+
+#[test]
+fn stale_turn_requeue_runs_deferred_preemption_seek() {
+    let spec = full(BandEntries::NONE);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+
+    let low = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(stands(&tickets, low), Some(Wait::Now));
+
+    spec.pool().free.set(0);
+    spec.pool().unbooking.set(true);
+    let _high = sought(&tickets, &asked(-10, 2), &spec, now);
+    spec.pool().unbooking.set(false);
+    assert!(seekers(&spec).is_empty());
+
+    assert!(matches!(
+        tickets.admit(
+            &again(-100, low),
+            spec.pool(),
+            &spec,
+            now + Duration::from_millis(5)
+        ),
+        Admitted::Held { id, filed: false, .. } if id == low
+    ));
+    assert_eq!(
+        seekers(&spec),
+        [-10],
+        "requeuing stale low-band turn must run deferred preemption seek for waiting head"
     );
 }

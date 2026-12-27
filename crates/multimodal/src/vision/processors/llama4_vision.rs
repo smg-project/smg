@@ -1150,17 +1150,40 @@ mod tests {
                     expected_cap,
                     "{w}x{h}: 0xA5 buffer not pooled"
                 );
+                assert_eq!(
+                    DIRTY_POOL.trim_if_quiet(),
+                    0,
+                    "{w}x{h}: stage 0xA5 buffer in aside"
+                );
                 let hits_before = steps_f16_probe::count();
                 let wire = execution::on_caller(|| {
                     full_proc.preprocess_wire(&[&img], EncoderDtype::Float16)
                 })
                 .unwrap()
                 .unwrap();
-                assert!(
-                    DIRTY_POOL.held() < expected_cap,
-                    "{w}x{h}: preprocess_wire must take the {expected_cap}-byte 0xA5 slot (held={})",
+                assert_eq!(
+                    DIRTY_POOL.trim_if_quiet(),
+                    0,
+                    "{w}x{h}: preprocess_wire must pop the {expected_cap}-byte 0xA5 slot from aside (held={})",
                     DIRTY_POOL.held()
                 );
+                if !plan.has_global() {
+                    let tile_cap = buffer_pool::allocation_capacity(
+                        TILE_SIZE as usize * TILE_SIZE as usize * 3,
+                    );
+                    let expected_scratch = if cfg!(target_arch = "x86_64") {
+                        2 * buffer_pool::SMALLEST + if expect_formula { 0 } else { tile_cap }
+                    } else if expect_formula {
+                        0
+                    } else {
+                        tile_cap
+                    };
+                    assert_eq!(
+                        DIRTY_POOL.held(),
+                        expected_scratch,
+                        "{w}x{h}: scratch held after wire took {expected_cap}-byte 0xA5 slot"
+                    );
+                }
                 match &wire.encoder_input {
                     EncoderInput::Wire { bytes, .. } => assert_eq!(
                         bytes.as_ptr(),

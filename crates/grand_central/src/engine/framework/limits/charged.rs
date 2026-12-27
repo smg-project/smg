@@ -1,5 +1,5 @@
 use super::{bit, Ended, Limit, Parted, KINDS, LIMITS, LIMIT_BITS};
-use crate::document::spec::RateLimitBy;
+use crate::document::spec::MAX_ADMISSIONS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -46,6 +46,7 @@ pub(crate) struct Charged {
     tenant: u64,
     tokens: u32,
     cached: u16,
+    /// Low `LIMIT_BITS` bits hold the admission index; high bits hold each limit's overflow mark.
     admission: u8,
     /// One bit per token limit by position in the admission's list ([`LIMITS`]).
     /// The high bits encode [`Again`]. A record with no limit bits has no other marks.
@@ -70,9 +71,10 @@ impl Charged {
         tenant: u64,
         tokens: u32,
     ) -> Self {
+        let mask = of_tokens(limits);
         Self::of(
             admission,
-            charged & of_tokens(limits, tenant),
+            (charged & mask, (charged >> LIMIT_BITS) & mask),
             tenant,
             tokens,
         )
@@ -87,7 +89,7 @@ impl Charged {
         tokens: u32,
         gives: bool,
     ) -> Self {
-        let word = Self::of(admission, of_tokens(limits, tenant), tenant, tokens);
+        let word = Self::of(admission, (of_tokens(limits), 0), tenant, tokens);
         let again = match tokens {
             _ if !word.any() => Again::No,
             0 => Again::Unsized,
@@ -108,18 +110,15 @@ impl Charged {
         }
     }
 
-    fn of(admission: usize, limits: u8, tenant: u64, tokens: u32) -> Self {
-        let Ok(admission) = u8::try_from(admission) else {
-            return Self::NONE;
-        };
-        if limits == 0 {
+    fn of(admission: usize, (limits, overflow): (u8, u8), tenant: u64, tokens: u32) -> Self {
+        if admission >= MAX_ADMISSIONS || limits == 0 {
             return Self::NONE;
         }
         Self {
             tenant,
             tokens,
             cached: 0,
-            admission,
+            admission: (admission as u8) | (overflow << LIMIT_BITS),
             marks: limits,
         }
     }
@@ -129,7 +128,15 @@ impl Charged {
     }
 
     pub(crate) const fn admission(&self) -> usize {
-        self.admission as usize
+        (self.admission & LIMITS) as usize
+    }
+
+    fn settle_one(&self, limit: &Limit, place: usize, end: impl super::End, now: u64, again: bool) {
+        if (self.admission >> LIMIT_BITS) & bit(place) != 0 {
+            limit.true_up_overflow(end, now);
+        } else {
+            limit.true_up(self.tenant, end, now, again);
+        }
     }
 
     pub(crate) const fn cached(&self) -> u32 {
@@ -146,9 +153,8 @@ impl Charged {
     }
 }
 
-fn of_tokens(limits: &[Limit], tenant: u64) -> u8 {
-    let trues =
-        |limit: &Limit| limit.counts_tokens() && (tenant != 0 || limit.by != RateLimitBy::Tenant);
+fn of_tokens(limits: &[Limit]) -> u8 {
+    let trues = Limit::counts_tokens;
     let places = limits.iter().enumerate().filter(|(_, limit)| trues(limit));
     places.fold(0, |word, (place, _)| word | bit(place))
 }
@@ -161,17 +167,23 @@ pub(crate) struct EndCounts {
     pub(crate) tokens_cached: u32,
 }
 
-/// Settle the marked limits on success only; for failed or abandoned requests use [`untrued`].
+/// Settle the marked limits; on an `unclean` end keep input reservations and undo cached estimates.
 pub(crate) fn true_up(
     limits: &[Limit],
     by_kind: bool,
     charged: Charged,
     counts: EndCounts,
+    unclean: bool,
     now: impl FnOnce() -> u64,
 ) {
     let stated = !charged.is(Again::Unsized) && counts.tokens_in != 0;
     let prompt = if stated {
-        f64::from(counts.tokens_in) - f64::from(charged.tokens)
+        let diff = f64::from(counts.tokens_in) - f64::from(charged.tokens);
+        if unclean {
+            diff.max(0.0)
+        } else {
+            diff
+        }
     } else {
         0.0
     };
@@ -179,22 +191,28 @@ pub(crate) fn true_up(
     // Even at zero net change, a reported prompt can shift spend between input budgets
     // and limits by kind still count usage.
     if delta == 0.0 || (delta < 0.0 && charged.is(Again::Taking)) {
-        let read = by_kind && (counts.tokens_in != 0 || counts.tokens_out != 0);
+        let read = by_kind
+            && (counts.tokens_in != 0
+                || counts.tokens_out != 0
+                || (unclean && charged.cached() != 0));
         if !read {
             return;
         }
     }
     let now = now();
     if by_kind {
-        let (marks, tenant, cached) = (charged.marks, charged.tenant, charged.cached());
-        let settled = stated.then_some(cached);
-        true_up_by_kind(limits, marks, tenant, settled, delta, counts, now);
+        let shift = match (unclean, stated) {
+            (true, _) => (0, charged.cached()),
+            (false, true) => (counts.tokens_cached.min(counts.tokens_in), charged.cached()),
+            (false, false) => (0, 0),
+        };
+        true_up_by_kind(limits, charged, shift, delta, counts, now);
         return;
     }
     let again = charged.marks & !LIMITS != 0;
     for (place, limit) in limits.iter().enumerate() {
         if charged.marks & bit(place) != 0 {
-            limit.true_up(charged.tenant, delta, now, again);
+            charged.settle_one(limit, place, delta, now, again);
         }
     }
 }
@@ -202,21 +220,19 @@ pub(crate) fn true_up(
 #[inline(never)]
 fn true_up_by_kind(
     limits: &[Limit],
-    marks: u8,
-    tenant: u64,
-    charged: Option<u32>,
+    word: Charged,
+    (held, charged): (u32, u32),
     delta: f64,
     read: EndCounts,
     now: u64,
 ) {
+    let marks = word.marks;
     let input = read.tokens_in;
     let cached = read.tokens_cached.min(input);
     let output = f64::from(read.tokens_out);
     // Integer counts below 2^53 make the subtraction exact.
     let prompt = delta - output;
-    let (held, charged) = charged.map_or((0.0, 0.0), |charged| {
-        (f64::from(cached), f64::from(charged))
-    });
+    let (held, charged) = (f64::from(held), f64::from(charged));
     let mut deltas = [
         delta,
         output,
@@ -234,7 +250,7 @@ fn true_up_by_kind(
     let again = marks & !LIMITS != 0;
     for (place, limit) in limits.iter().enumerate() {
         if marks & bit(place) != 0 {
-            limit.true_up(tenant, &end, now, again);
+            word.settle_one(limit, place, &end, now, again);
         }
     }
 }
@@ -261,7 +277,7 @@ pub(crate) fn untrued(limits: &[Limit], charged: Charged, now: impl FnOnce() -> 
     let now = now();
     for (place, limit) in limits.iter().enumerate() {
         if charged.marks & bit(place) != 0 {
-            limit.true_up(charged.tenant, &end, now, again);
+            charged.settle_one(limit, place, &end, now, again);
         }
     }
 }

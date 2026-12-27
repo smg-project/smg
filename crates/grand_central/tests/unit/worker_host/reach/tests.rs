@@ -1,3 +1,5 @@
+#[cfg(feature = "controller")]
+use std::sync::atomic::Ordering;
 use std::{
     ptr,
     sync::{Arc, Barrier},
@@ -288,4 +290,95 @@ fn a_worker_stands_in_for_another_where_it_takes_every_frame_the_other_takes() {
     assert!(!local(9, both).stands_in_for(any(WireModes::NONE), me));
     assert!(any(HTTP).stands_in_for(local(7, HTTP), me));
     assert!(any(HTTP).stands_in_for(local(9, HTTP), me));
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn merged_projection_builds_outside_write_lock() {
+    let reach = ListReach::new([any(HTTP), any(HTTP), local(1, HTTP), local(2, HTTP)]);
+    let mut hold = None;
+    let first = reach.project(GatewayId(1), Some(HTTP), None, &mut hold);
+    assert!(matches!(first, super::Projected::Narrowed(&[0, 1, 2], 0)));
+    assert_eq!(reach.merges(), 1);
+
+    let local_reach = reach.local.as_ref().expect("host-local index");
+    let reader = local_reach.merged.read();
+    let started = Barrier::new(2);
+    let built_while_read_locked = thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            let mut other_hold = None;
+            started.wait();
+            let got = reach.project(GatewayId(2), Some(HTTP), None, &mut other_hold);
+            match got {
+                super::Projected::Narrowed(places, undialed) => (places.to_vec(), undialed),
+                other => panic!("expected narrowed places, got {other:?}"),
+            }
+        });
+        started.wait();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while reach.merges() < 2 && std::time::Instant::now() < deadline {
+            thread::yield_now();
+        }
+        let done = reach.merges() == 2;
+        drop(reader);
+        let (places, undialed) = worker.join().expect("worker panicked");
+        assert_eq!(places, [0, 1, 3]);
+        assert_eq!(undialed, 0);
+        done
+    });
+    assert!(
+        built_while_read_locked,
+        "merge_sorted must complete without holding the merged write lock"
+    );
+}
+
+#[cfg(feature = "controller")]
+impl ListReach {
+    pub(crate) fn published_wire_slice(
+        &self,
+        gateway: Option<GatewayId>,
+        wires: WireModes,
+    ) -> Option<&[u32]> {
+        let slices = match (&self.local, gateway) {
+            (None, None) => &self.by_wire,
+            (Some(local), None) => &local.any.index,
+            (Some(local), Some(gw)) => &local.owners.get(&gw)?.index,
+            (None, Some(_)) => return None,
+        };
+        let index = match slices {
+            super::cache::WireSlices::Staged(index) => index,
+            super::cache::WireSlices::Lazy(cell) => cell.get()?,
+        };
+        let slots = index.slots.as_deref()?;
+        let slice = &*slots[usize::from(wires.bits() & index.or.bits())];
+        (!slice.is_empty()).then_some(slice)
+    }
+
+    pub(crate) fn take_wire_index_builds() -> usize {
+        super::WIRE_INDEX_BUILDS.with(|n| n.replace(0))
+    }
+
+    pub(crate) fn merges(&self) -> u64 {
+        self.stats[0].load(Ordering::Acquire)
+    }
+
+    pub(crate) fn takes_calls(&self) -> u64 {
+        self.stats[1].load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn local_cache_stats(&self) -> (usize, usize) {
+        self.local.as_ref().map_or((0, 0), |local| {
+            let table = local.merged.read();
+            (table.entries.len(), table.places)
+        })
+    }
+
+    pub(crate) fn with_local_bounds(self, max_entries: usize, max_places: usize) -> Self {
+        if let Some(local) = &self.local {
+            let mut table = local.merged.write();
+            table.max_entries = max_entries;
+            table.max_places = max_places;
+        }
+        self
+    }
 }

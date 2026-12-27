@@ -25,7 +25,10 @@ use super::{
     marks::{self, control, PromptSink},
     truthy,
 };
-use crate::json_dumps;
+use crate::{
+    chat_template::{NativeToolsFormat, PreparedTools},
+    json_dumps,
+};
 
 // ---------------------------------------------------------------------------
 // The family's special tokens, shared by the V3.2, V4 and V4.1 renderers (each
@@ -170,7 +173,7 @@ impl std::fmt::Display for InvalidToolMessagesDisplay<'_> {
 }
 
 /// Maximum field count scanned linearly before falling back to hashed lookup.
-pub(super) const SMALL_OBJECT_MAX: usize = 6;
+pub(crate) const SMALL_OBJECT_MAX: usize = 6;
 
 #[cfg(test)]
 thread_local! {
@@ -181,19 +184,8 @@ thread_local! {
 /// an `IndexMap`, whose `get` SipHashes the key; a scan is cheaper on the few-key
 /// objects messages are, so objects up to [`SMALL_OBJECT_MAX`] keys are scanned.
 #[inline]
-pub(super) fn field<'m>(msg: &'m Value, key: &str) -> Option<&'m Value> {
-    let obj = msg.as_object()?;
-    if obj.len() <= SMALL_OBJECT_MAX {
-        #[cfg(test)]
-        SMALL_SCAN_HITS.with(|c| c.set(c.get() + 1));
-        for (k, v) in obj {
-            if k == key {
-                return Some(v);
-            }
-        }
-        return None;
-    }
-    obj.get(key)
+pub(crate) fn field<'m>(msg: &'m Value, key: &str) -> Option<&'m Value> {
+    crate::small_map::get(msg.as_object()?, key, SMALL_OBJECT_MAX)
 }
 
 /// Mirrors V4's `find_last_user_index`: returns `None` if no user/developer
@@ -836,33 +828,119 @@ pub(super) fn tool_schemas(tools: &[&Value]) -> String {
     schemas.join("\n")
 }
 
+/// The V4 family's: each tool's [`v4_tool_line`], one per line.
+pub(super) fn v4_tool_lines(tools: &[&Value]) -> String {
+    let lines: Vec<String> = tools.iter().copied().map(v4_tool_line).collect();
+    lines.join("\n")
+}
+
+/// One tool's line in a V4 or V4.1 tools section, as DeepSeek's API writes it
+/// (<https://github.com/sgl-project/deepseek-recipe/blob/c925f6e495dde0e76cf098c4db5b76626da01e55/deepseek-recipe-encoding/src/v4/mod.rs#L45-L52>):
+/// `name`, `description` (`""` when absent or null), `parameters` (`{}` when
+/// absent or null; a strict tool's as declared), in this order, nothing else.
+/// `encoding.py` and V3.2 (`tool_schemas`) write the whole function object.
+fn v4_tool_line(function: &Value) -> String {
+    #[derive(serde::Serialize)]
+    struct ToolLine<'a> {
+        name: &'a Value,
+        description: &'a Value,
+        parameters: &'a Value,
+    }
+    let (null, no_description, no_parameters) = (
+        Value::Null,
+        Value::String(String::new()),
+        Value::Object(serde_json::Map::new()),
+    );
+    let present = |key: &str| field(function, key).filter(|value| !value.is_null());
+    json_dumps::to_string(&ToolLine {
+        name: field(function, "name").unwrap_or(&null),
+        description: present("description").unwrap_or(&no_description),
+        parameters: present("parameters").unwrap_or(&no_parameters),
+    })
+}
+
+/// Renders borrowed request `tools` into V3.2's newline-joined JSON schema
+/// lines after stripping client-supplied mark scalars.
+pub(crate) fn render_request_tools_schemas(tools: &[Value]) -> String {
+    let clean_tools = marks::without_marks(tools);
+    let converted = tools_from_openai_format(&clean_tools);
+    if converted.is_empty() {
+        String::new()
+    } else {
+        tool_schemas(&converted)
+    }
+}
+
+/// [`render_request_tools_schemas`] in the V4 family's lines.
+pub(crate) fn render_request_v4_tool_lines(tools: &[Value]) -> String {
+    v4_tool_lines(&tools_from_openai_format(&marks::without_marks(tools)))
+}
+
+/// Resolves V3.2's mark-free request tool schema lines from `prepared_tools`'s
+/// [`NativeToolsFormat::DeepseekSchemas`] slot.
+#[inline]
+pub(super) fn resolve_request_tools_schemas<'a>(
+    request_tools: &[Value],
+    prepared_tools: Option<&'a PreparedTools>,
+) -> Cow<'a, str> {
+    resolve_request_tools(
+        request_tools,
+        prepared_tools,
+        NativeToolsFormat::DeepseekSchemas,
+        render_request_tools_schemas,
+    )
+}
+
+/// Resolves V4.1's from its own [`NativeToolsFormat::DeepseekV4ToolLines`] slot.
+#[inline]
+pub(super) fn resolve_request_v4_tool_lines<'a>(
+    request_tools: &[Value],
+    prepared_tools: Option<&'a PreparedTools>,
+) -> Cow<'a, str> {
+    resolve_request_tools(
+        request_tools,
+        prepared_tools,
+        NativeToolsFormat::DeepseekV4ToolLines,
+        render_request_v4_tool_lines,
+    )
+}
+
+#[inline]
+fn resolve_request_tools<'a>(
+    request_tools: &[Value],
+    prepared_tools: Option<&'a PreparedTools>,
+    format: NativeToolsFormat,
+    render: fn(&[Value]) -> String,
+) -> Cow<'a, str> {
+    match prepared_tools {
+        Some(prepared) => prepared
+            .native_tools_text(request_tools, format)
+            .unwrap_or_else(|_| Cow::Owned(render(request_tools))),
+        None => Cow::Owned(render(request_tools)),
+    }
+}
+
 /// Python's `if msg.get("tools"):` — absent, null and `[]` are all falsy.
-pub(super) fn has_tools(msg: &Value) -> bool {
+#[inline]
+pub(crate) fn has_tools(msg: &Value) -> bool {
     field(msg, "tools")
         .and_then(Value::as_array)
         .is_some_and(|tools| !tools.is_empty())
 }
 
-/// The V4 family's `TOOLS_TEMPLATE`, one text for both dialects: `block` is
-/// the tool-calls block name (`tool_calls` for V4, ` calls` for V4.1) and
-/// `tags` the invoke and parameter tags, around one `push_tool_line` per tool.
-/// A system message's own tools get it too, as in `encoding.py`; the API writes
-/// them under `### Updated Tool Schemas` on V4.1 and refuses the request on V4.
-pub(super) fn render_v4_tools_template(block: &str, tags: &DsmlTags, tools: &[&Value]) -> String {
-    let mut tool_schemas = String::new();
-    for (index, function) in tools.iter().enumerate() {
-        if index > 0 {
-            tool_schemas.push('\n');
-        }
-        push_tool_line(&mut tool_schemas, function);
-    }
+/// Fixed trailer emitted after the schema lines in the V4 family's tools template.
+pub(super) const V4_TOOLS_TAIL: &str =
+    "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n";
+
+/// Renders the V4 family's `TOOLS_TEMPLATE` header ending right before `{tool_schemas}`.
+pub(super) fn render_v4_tools_head(block: &str, tags: &DsmlTags) -> String {
     let dsml = DSML;
     let invoke = tags.invoke;
     let parameter = tags.parameter;
     let tstart = THINKING_START;
     let tend = THINKING_END;
     format!(
-"## Tools
+        "## Tools
 
 You have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<{dsml}{block}>\" block like the following:
 
@@ -884,37 +962,20 @@ Otherwise, output directly after {tend} with tool calls or final response.
 
 ### Available Tool Schemas
 
-{tool_schemas}
-
-You MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.
 "
     )
 }
 
-/// One tool's line in a V4 or V4.1 tools section, as DeepSeek's API writes it
-/// (<https://github.com/sgl-project/deepseek-recipe/blob/c925f6e495dde0e76cf098c4db5b76626da01e55/deepseek-recipe-encoding/src/v4/mod.rs#L45-L52>):
-/// `name`, `description` (`""` when absent or null), `parameters` (`{}` when
-/// absent or null; a strict tool's as declared, not normalized), nothing else.
-/// `encoding.py` and V3.2 (`tool_schemas`) write the whole function object.
-fn push_tool_line(out: &mut String, function: &Value) {
-    /// The line's fields in the API's order, borrowed from the function.
-    #[derive(serde::Serialize)]
-    struct ToolLine<'a> {
-        name: &'a Value,
-        description: &'a Value,
-        parameters: &'a Value,
-    }
-    let (null, no_description, no_parameters) = (
-        Value::Null,
-        Value::String(String::new()),
-        Value::Object(serde_json::Map::new()),
-    );
-    let present = |key: &str| field(function, key).filter(|value| !value.is_null());
-    out.push_str(&json_dumps::to_string(&ToolLine {
-        name: field(function, "name").unwrap_or(&null),
-        description: present("description").unwrap_or(&no_description),
-        parameters: present("parameters").unwrap_or(&no_parameters),
-    }));
+/// The V4 family's `TOOLS_TEMPLATE`, one text for both dialects: `block` is
+/// the tool-calls block name (`tool_calls` for V4, ` calls` for V4.1) and
+/// `tags` the invoke and parameter tags, around the `tool_schemas` lines.
+/// A system message's own tools get it too, as in `encoding.py`; the API writes
+/// them under `### Updated Tool Schemas` on V4.1 and refuses the request on V4.
+pub(super) fn render_v4_tools_template(block: &str, tags: &DsmlTags, tool_schemas: &str) -> String {
+    let mut out = render_v4_tools_head(block, tags);
+    out.push_str(tool_schemas);
+    out.push_str(V4_TOOLS_TAIL);
+    out
 }
 
 /// The response-format block shared by all DeepSeek dialects.
@@ -932,15 +993,15 @@ pub(super) fn push_response_format<S: PromptSink>(prompt: &mut S, response_forma
 /// The tools template and the response format a system or developer turn
 /// carries, each after a blank line, when the turn has them; `render_tools`
 /// is the dialect's tools template.
-pub(super) fn push_tools_and_response_format(
-    prompt: &mut String,
+pub(super) fn push_tools_and_response_format<S: PromptSink>(
+    prompt: &mut S,
     tools: Option<&[&Value]>,
     response_format: Option<&Value>,
     render_tools: fn(&[&Value]) -> String,
 ) {
     if let Some(tools) = tools {
         prompt.push_str("\n\n");
-        prompt.push_str(&render_tools(tools));
+        prompt.push_marked(&render_tools(tools));
     }
     push_response_format(prompt, response_format);
 }
@@ -948,8 +1009,8 @@ pub(super) fn push_tools_and_response_format(
 /// A system message: its content (the families' `system_msg_template` is
 /// "{content}"), then the tools and the response format it carries;
 /// `render_tools` is the dialect's tools template.
-pub(super) fn render_system_message(
-    prompt: &mut String,
+pub(super) fn render_system_message<S: PromptSink>(
+    prompt: &mut S,
     turn: &Turn<'_>,
     render_tools: fn(&[&Value]) -> String,
 ) {
@@ -1380,13 +1441,16 @@ mod tests {
                 probes.push(format!("k{}", len - 1));
             }
             for key in &probes {
-                SMALL_SCAN_HITS.with(|c| c.set(0));
+                crate::small_map::LINEAR_LOOKUPS.with(|c| c.set(0));
+                crate::small_map::HASHED_LOOKUPS.with(|c| c.set(0));
                 assert_eq!(field(&val, key), val.get(key), "len={len} key={key}");
-                let hits = SMALL_SCAN_HITS.with(|c| c.get());
                 assert_eq!(
-                    hits,
-                    usize::from(len <= 6),
-                    "len={len} key={key} fast-path gate"
+                    (
+                        crate::small_map::LINEAR_LOOKUPS.with(|c| c.get()),
+                        crate::small_map::HASHED_LOOKUPS.with(|c| c.get()),
+                    ),
+                    if len <= 6 { (1, 0) } else { (0, 1) },
+                    "len={len} key={key} small_map dispatch"
                 );
             }
         }
@@ -1447,19 +1511,18 @@ mod tests {
         let assert_turn_matches_map_get = |msg: &Value, label: &str| {
             let slice = [msg.clone()];
             SMALL_SCAN_HITS.with(|c| c.set(0));
+            crate::small_map::LINEAR_LOOKUPS.with(|c| c.set(0));
             let turn = Turn::read(0, &slice).unwrap();
-            let total_hits = SMALL_SCAN_HITS.with(|c| c.get());
+            let scan_hits = SMALL_SCAN_HITS.with(|c| c.get());
+            let turn_linear = crate::small_map::LINEAR_LOOKUPS.with(|c| c.get());
             let tools = msg.get("tools").and_then(Value::as_array);
             let calls = msg.get("tool_calls").and_then(Value::as_array);
-            SMALL_SCAN_HITS.with(|c| c.set(0));
+            crate::small_map::LINEAR_LOOKUPS.with(|c| c.set(0));
             let _ = tools.map(|a| tools_from_openai_format(a));
             let _ = calls.map(|a| tool_calls_from_openai_format(a));
-            let helper_hits = SMALL_SCAN_HITS.with(|c| c.get());
-            assert_eq!(
-                total_hits,
-                usize::from(is_small(msg)) + helper_hits,
-                "{label} scan gate"
-            );
+            let helper_linear = crate::small_map::LINEAR_LOOKUPS.with(|c| c.get());
+            assert_eq!(scan_hits, usize::from(is_small(msg)), "{label} scan gate");
+            assert_eq!(turn_linear, helper_linear, "{label} helper linear lookups");
             let want_tools: Option<Vec<&Value>> = tools
                 .map(|a| {
                     a.iter()
@@ -1885,9 +1948,11 @@ mod tests {
                 None,
                 None,
                 deepseek_v41::ThinkingMode::Chat,
-                &p41,
+                p41,
+                false,
             )
             .unwrap()
+            .0
             .to_owned();
             assert!(!after_panic.contains("stale-before-panic"));
 
@@ -1901,7 +1966,8 @@ mod tests {
                 None,
                 None,
                 deepseek_v41::ThinkingMode::Chat,
-                &p41,
+                p41,
+                false,
             )
             .is_err());
             assert!(
@@ -1914,9 +1980,11 @@ mod tests {
                     None,
                     None,
                     deepseek_v41::ThinkingMode::Chat,
-                    &p41,
+                    p41,
+                    false,
                 )
                 .unwrap()
+                .0
                 .to_owned()
             })
             .join()
@@ -1926,9 +1994,11 @@ mod tests {
                 None,
                 None,
                 deepseek_v41::ThinkingMode::Chat,
-                &p41,
+                p41,
+                false,
             )
             .unwrap()
+            .0
             .to_owned();
             assert_eq!(after_v41_err, fresh_v41);
 
@@ -2445,9 +2515,10 @@ mod tests {
                     req_tools.as_deref(),
                     req_rf.clone(),
                     mode,
-                    &params,
+                    params,
+                    false,
                 )
-                .map(|h| h.to_owned());
+                .map(|(h, _)| h.to_owned());
                 // Save warm buffer, run on a fresh empty TLS cell, then restore warm buffer.
                 let saved = PROMPT_SCRATCH.with(std::cell::Cell::take);
                 let fresh = deepseek_v41::render_messages(
@@ -2455,9 +2526,10 @@ mod tests {
                     req_tools.as_deref(),
                     req_rf,
                     mode,
-                    &params,
+                    params,
+                    false,
                 )
-                .map(|h| h.to_owned());
+                .map(|(h, _)| h.to_owned());
                 PROMPT_SCRATCH.with(|c| c.set(saved));
                 match (warm, fresh) {
                     (Ok(w), Ok(f)) => {

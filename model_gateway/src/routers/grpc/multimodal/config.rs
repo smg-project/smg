@@ -443,15 +443,26 @@ impl Drop for InFlightLoad<'_> {
     }
 }
 
+/// Config-resolution policy recorded at registration, separate from unregistered entries.
+#[derive(Debug, Clone)]
+enum RegisteredConfigSource {
+    /// Resolve `config.json` and processor configs from this Hub commit and `subdir` (`""` = root).
+    PinnedHub { revision: String, subdir: String },
+    /// Resolve `config.json` only and never derive from `tekken.json` (`ConfigJson`, `None`, or a
+    /// worker bundle without a preloaded multimodal config).
+    ConfigJsonOnly,
+}
+
 /// Shared cache of multimodal model configuration files keyed by tokenizer UUID.
 ///
 /// Sources of data:
-/// 1. Preloaded from `GetTokenizer` bundles during tokenizer registration.
+/// 1. Preloaded from `GetTokenizer` bundles or tekken-only snapshots during tokenizer registration.
 /// 2. Lazy-loaded from local disk / HF on first multimodal request.
 pub struct MultimodalConfigRegistry {
     entries: DashMap<String, ConfigEntry>,
     next_epoch: AtomicU64,
     tokenizer_registry: Option<Arc<TokenizerRegistry>>,
+    config_sources: DashMap<String, RegisteredConfigSource>,
 }
 
 impl MultimodalConfigRegistry {
@@ -461,6 +472,7 @@ impl MultimodalConfigRegistry {
             entries: DashMap::new(),
             next_epoch: AtomicU64::new(1),
             tokenizer_registry: None,
+            config_sources: DashMap::new(),
         }
     }
 
@@ -469,6 +481,7 @@ impl MultimodalConfigRegistry {
             entries: DashMap::new(),
             next_epoch: AtomicU64::new(1),
             tokenizer_registry: Some(tokenizer_registry),
+            config_sources: DashMap::new(),
         }
     }
 
@@ -495,11 +508,31 @@ impl MultimodalConfigRegistry {
         );
     }
 
+    /// Record the pinned Hub `revision` and `subdir` (`""` for root) for lazy config loading.
+    pub(crate) fn register_pinned_hub_config(
+        &self,
+        tokenizer_id: String,
+        revision: String,
+        subdir: String,
+    ) {
+        self.config_sources.insert(
+            tokenizer_id,
+            RegisteredConfigSource::PinnedHub { revision, subdir },
+        );
+    }
+
+    /// Restrict lazy loading for `tokenizer_id` to `config.json` only (no `tekken.json` fallback).
+    pub(crate) fn register_config_json_only(&self, tokenizer_id: String) {
+        self.config_sources
+            .insert(tokenizer_id, RegisteredConfigSource::ConfigJsonOnly);
+    }
+
     /// Drop the cached config for a tokenizer. Called when a tokenizer is removed so stale
     /// entries do not accumulate: tokenizer IDs are regenerated on each registration.
     /// Callers take the tokenizer out of the attached `TokenizerRegistry` first: a load begun
     /// between the two removals would pass `commit`'s liveness check and cache an orphan.
     pub(crate) fn remove(&self, tokenizer_id: &str) -> Option<Arc<MultimodalModelConfig>> {
+        self.config_sources.remove(tokenizer_id);
         match self.entries.remove(tokenizer_id) {
             Some((_, ConfigEntry::Cached { config, .. })) => Some(config),
             Some((_, ConfigEntry::Loading { .. })) | None => None,
@@ -539,11 +572,30 @@ impl MultimodalConfigRegistry {
             return Ok(cached);
         }
 
+        let registered_source = self
+            .config_sources
+            .get(tokenizer_id)
+            .map(|entry| entry.clone());
         // Box the cold miss path off per-request futures so a growing loader
         // does not bump their jemalloc size class.
-        Box::pin(self.get_or_load_with(tokenizer_id, tokenizer_source, || {
-            llm_multimodal::hub::resolve_model_config_dir(tokenizer_source)
-        }))
+        Box::pin(
+            self.get_or_load_with(tokenizer_id, tokenizer_source, || async {
+                match registered_source {
+                    Some(RegisteredConfigSource::PinnedHub { revision, subdir }) => {
+                        llm_multimodal::hub::resolve_pinned_model_config_dir(
+                            tokenizer_source,
+                            &revision,
+                            &subdir,
+                        )
+                        .await
+                    }
+                    Some(RegisteredConfigSource::ConfigJsonOnly) => {
+                        llm_multimodal::hub::resolve_model_config_json_dir(tokenizer_source).await
+                    }
+                    None => llm_multimodal::hub::resolve_model_config_dir(tokenizer_source).await,
+                }
+            }),
+        )
         .await
     }
 
@@ -587,41 +639,11 @@ impl MultimodalConfigRegistry {
         // its hub cache: a failure to read or parse it is the deployment's own whatever the
         // request holds, and carries the mark the preparation's stage answers by. Failures to
         // resolve the directory, above, are unmarked.
-        let config_path = base_dir.join("config.json");
-        let config: serde_json::Value = std::fs::read_to_string(&config_path)
-            .with_context(|| {
-                DeploymentFault(format!(
-                    "Failed to read config.json at {}",
-                    config_path.display()
-                ))
-            })
-            .and_then(|s| {
-                serde_json::from_str(&s).with_context(|| {
-                    DeploymentFault(format!(
-                        "Failed to parse config.json at {}",
-                        config_path.display()
-                    ))
-                })
-            })?;
-
-        // preprocessor_config.json is optional: each vision processor supplies its own
-        // model-specific defaults, so a missing or unparsable file falls back to
-        // `PreProcessorConfig::default()`, as the bundle preload path in
-        // `try_load_multimodal_config` does.
-        let preprocessor_config = load_image_preprocessor_config(&base_dir).unwrap_or_else(|| {
-            debug!(
-                path = %base_dir.display(),
-                "No image preprocessor config found; using PreProcessorConfig defaults"
-            );
-            PreProcessorConfig::default()
-        });
-        let video_preprocessor_config = load_video_preprocessor_config(&base_dir);
-
-        let model_config = Arc::new(MultimodalModelConfig::new(
-            config,
-            preprocessor_config,
-            video_preprocessor_config,
-        ));
+        let model_config = Arc::new(load_multimodal_config_from_dir(
+            &base_dir,
+            // Derive from `tekken.json` only when registration recorded no config source.
+            !self.config_sources.contains_key(tokenizer_id),
+        )?);
 
         let (model_config, outcome) = load.commit(model_config);
         match outcome {
@@ -638,6 +660,77 @@ impl MultimodalConfigRegistry {
         }
         Ok(model_config)
     }
+}
+
+/// Derive Mistral3/Pixtral from `tekken.json`'s `image` (or legacy `multimodal`) block, or an
+/// empty no-spec config for a text-only checkpoint so subsequent image requests hit the cache.
+pub(crate) fn multimodal_config_from_tekken(path: &Path) -> Result<MultimodalModelConfig> {
+    Ok(
+        match llm_multimodal::mistral3_config_from_tekken_file(path)? {
+            Some((config, preprocessor_config)) => {
+                MultimodalModelConfig::new(config, preprocessor_config, None)
+            }
+            None => MultimodalModelConfig::new(
+                serde_json::json!({}),
+                PreProcessorConfig::default(),
+                None,
+            ),
+        },
+    )
+}
+
+/// Load `config.json` and optional processor configs from `base_dir`, or derive Mistral3/Pixtral
+/// from `tekken.json` when `allow_tekken_fallback` is true and `config.json` is absent.
+/// A processor config without `config.json` beside it is ignored; `tekken.json` owns image config.
+fn load_multimodal_config_from_dir(
+    base_dir: &Path,
+    allow_tekken_fallback: bool,
+) -> Result<MultimodalModelConfig> {
+    let config_path = base_dir.join("config.json");
+    let tekken_path = base_dir.join("tekken.json");
+    if allow_tekken_fallback && !config_path.exists() && tekken_path.exists() {
+        return multimodal_config_from_tekken(&tekken_path).with_context(|| {
+            DeploymentFault(format!(
+                "Failed to parse tekken.json at {}",
+                tekken_path.display()
+            ))
+        });
+    }
+
+    let config: serde_json::Value = std::fs::read_to_string(&config_path)
+        .with_context(|| {
+            DeploymentFault(format!(
+                "Failed to read config.json at {}",
+                config_path.display()
+            ))
+        })
+        .and_then(|s| {
+            serde_json::from_str(&s).with_context(|| {
+                DeploymentFault(format!(
+                    "Failed to parse config.json at {}",
+                    config_path.display()
+                ))
+            })
+        })?;
+
+    // preprocessor_config.json is optional: each vision processor supplies its own
+    // model-specific defaults, so a missing or unparsable file falls back to
+    // `PreProcessorConfig::default()`, as the bundle preload path in
+    // `try_load_multimodal_config` does.
+    let preprocessor_config = load_image_preprocessor_config(base_dir).unwrap_or_else(|| {
+        debug!(
+            path = %base_dir.display(),
+            "No image preprocessor config found; using PreProcessorConfig defaults"
+        );
+        PreProcessorConfig::default()
+    });
+    let video_preprocessor_config = load_video_preprocessor_config(base_dir);
+
+    Ok(MultimodalModelConfig::new(
+        config,
+        preprocessor_config,
+        video_preprocessor_config,
+    ))
 }
 
 impl Default for MultimodalConfigRegistry {

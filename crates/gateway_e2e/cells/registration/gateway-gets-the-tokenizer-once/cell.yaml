@@ -1,0 +1,96 @@
+shows: Under a controller, each gateway fetches a model's tokenizer once via GetTokenizer, never on a second worker of the same model, and never again after reconnecting to the controller.
+
+controller: { replicas: [lead] }
+gateways: [g1, g2]
+
+gateway:
+  args: [--grand-central-answer-wait-ms, "50"]
+
+workers:
+  - name: a
+    wire: grpc
+    tokenizer: remote
+    args: [--model, model-a]
+  - name: b
+    wire: grpc
+    tokenizer: remote
+    joins: later
+    args: [--model, model-a]
+  - name: c
+    wire: grpc
+    tokenizer: remote
+    args: [--model, model-b]
+
+script:
+  - send:
+      as: initial-a-g1
+      via: g1
+      body: { model: model-a, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - send:
+      as: initial-a-g2
+      via: g2
+      body: { model: model-a, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - send:
+      as: initial-b-g1
+      via: g1
+      body: { model: model-b, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - send:
+      as: initial-b-g2
+      via: g2
+      body: { model: model-b, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - join: b
+  - send:
+      as: after-join-g1
+      via: g1
+      count: 2
+      body: { model: model-a, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - send:
+      as: after-join-g2
+      via: g2
+      count: 2
+      body: { model: model-a, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  # Restart the controller so both gateways disconnect, reconnect, and receive a fresh snapshot.
+  - kill: lead
+  - restart: lead
+  - until:
+      metric: { of: lead, name: smg_policy_hosts, is: 2 }
+      within_ms: 40000
+  - send:
+      as: after-reconnect-g1
+      via: g1
+      count: 2
+      body: { model: model-a, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - send:
+      as: after-reconnect-g2
+      via: g2
+      count: 2
+      body: { model: model-a, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - send:
+      as: after-reconnect-b
+      via: g1
+      body: { model: model-b, max_tokens: 1, messages: [{ role: user, content: hello }] }
+
+expect:
+  - answers: { of: initial-a-g1, status: 200, worker: { a: 1 } }
+  - answers: { of: initial-a-g2, status: 200, worker: { a: 1 } }
+  - answers: { of: initial-b-g1, status: 200, worker: { c: 1 } }
+  - answers: { of: initial-b-g2, status: 200, worker: { c: 1 } }
+  - answers: { of: after-join-g1, status: 200, worker: { a: 1, b: 1 }, in_turn: true }
+  - answers: { of: after-join-g2, status: 200, worker: { a: 1, b: 1 }, in_turn: true }
+  - answers: { of: after-reconnect-g1, status: 200, worker: { a: 1, b: 1 }, in_turn: true }
+  - answers: { of: after-reconnect-g2, status: 200, worker: { a: 1, b: 1 }, in_turn: true }
+  - answers: { of: after-reconnect-b, status: 200, worker: { c: 1 } }
+  - received: { a: 6, b: 4, c: 3 }
+  - calls:
+      method: get_tokenizer
+      worker: { a: 2, b: 0, c: 2 }
+  - metric:
+      of: g1
+      name: smg_worker_selection_total
+      labels: { policy: controller, connection_mode: grpc }
+      is: 7
+  - metric:
+      of: g2
+      name: smg_worker_selection_total
+      labels: { policy: controller, connection_mode: grpc }
+      is: 6

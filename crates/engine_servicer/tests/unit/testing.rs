@@ -13,6 +13,7 @@ use engine_zmq_client::mock_engine::MOCK_DEADLINE;
 use smg_grpc_client::common_proto::KvEventBatch;
 use tokio::{
     runtime::{Builder, Runtime},
+    sync::oneshot,
     time::timeout,
 };
 use tonic::{transport::Channel, Streaming};
@@ -474,4 +475,41 @@ pub(crate) async fn replayed_from_the_publishers_start(
         (4, 4, 0),
         "{counts:?}"
     );
+}
+
+pub(crate) async fn get_loads_across_disconnect<T, F, D, Fut>(
+    loads: F,
+    disconnect: D,
+) -> Result<T, tonic::Status>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, tonic::Status> + Send + 'static,
+    D: FnOnce() -> Fut,
+    Fut: Future<Output = ()>,
+{
+    struct ClearHook;
+    impl Drop for ClearHook {
+        fn drop(&mut self) {
+            crate::servicer::AFTER_LOADS_ENGINE_FOR_TEST.with(|slot| {
+                slot.borrow_mut().take();
+            });
+        }
+    }
+
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    let task = tokio::task::spawn_blocking(move || {
+        let _clear = ClearHook;
+        crate::servicer::AFTER_LOADS_ENGINE_FOR_TEST.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                let _ = entered_tx.send(());
+                let _ = resume_rx.recv();
+            }));
+        });
+        loads()
+    });
+    entered_rx.await.expect("loads_engine hook fired");
+    disconnect().await;
+    let _ = resume_tx.send(());
+    task.await.expect("loads task joined")
 }

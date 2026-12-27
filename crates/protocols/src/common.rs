@@ -2407,11 +2407,102 @@ impl ToolReference {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct Tool {
     #[serde(rename = "type")]
     pub tool_type: String, // "function"
     pub function: Function,
+}
+
+const _: fn(&Tool) = |Tool {
+                          tool_type: _,
+                          function: _,
+                      }| {};
+
+#[cold]
+#[inline(never)]
+fn bytes_str<E: de::Error>(v: &[u8], allow: bool, exp: &dyn de::Expected) -> Result<String, E> {
+    if !allow {
+        return Err(de::Error::invalid_type(de::Unexpected::Bytes(v), exp));
+    }
+    std::str::from_utf8(v)
+        .map(str::to_owned)
+        .map_err(|_| de::Error::invalid_value(de::Unexpected::Bytes(v), exp))
+}
+
+struct StrSeed<const BYTES: bool, const SLOT: u8 = 0>;
+impl<'de, const BYTES: bool, const SLOT: u8> DeserializeSeed<'de> for StrSeed<BYTES, SLOT> {
+    type Value = String;
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<String, D::Error> {
+        if BYTES {
+            d.deserialize_string(self)
+        } else {
+            d.deserialize_str(self)
+        }
+    }
+}
+impl<'de, const BYTES: bool, const SLOT: u8> Visitor<'de> for StrSeed<BYTES, SLOT> {
+    type Value = String;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(if BYTES { "a string" } else { "a string key" })
+    }
+    #[inline(always)]
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<String, E> {
+        Ok(v.to_owned())
+    }
+    #[inline(always)]
+    fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<String, E> {
+        Ok(v.to_owned())
+    }
+    #[inline(always)]
+    fn visit_string<E: de::Error>(self, v: String) -> Result<String, E> {
+        Ok(v)
+    }
+    fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<String, E> {
+        bytes_str(v, BYTES, &self)
+    }
+    fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<String, E> {
+        bytes_str(&v, BYTES, &self)
+    }
+}
+
+struct WriteStringSlot<'a, const SLOT: u8 = 0>(&'a mut String);
+impl<'de, const SLOT: u8> DeserializeSeed<'de> for WriteStringSlot<'_, SLOT> {
+    type Value = ();
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        write_fresh_slot(self.0, StrSeed::<true, SLOT>.deserialize(d)?);
+        Ok(())
+    }
+}
+
+struct WriteOptSlot<'a, T, S>(&'a mut Option<T>, S);
+impl<'de, T, S: DeserializeSeed<'de, Value = T>> DeserializeSeed<'de> for WriteOptSlot<'_, T, S> {
+    type Value = ();
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_option(self)
+    }
+}
+impl<'de, T, S: DeserializeSeed<'de, Value = T>> Visitor<'de> for WriteOptSlot<'_, T, S> {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("option")
+    }
+    #[inline(always)]
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+    #[inline(always)]
+    fn visit_none<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+    #[inline(always)]
+    fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        write_fresh_slot(self.0, Some(self.1.deserialize(d)?));
+        Ok(())
+    }
 }
 
 #[inline(always)]
@@ -2497,23 +2588,232 @@ macro_rules! set_unique_slot {
     }};
 }
 
+impl<'de> Deserialize<'de> for Tool {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        define_struct_field_seed!(
+            Field,
+            FieldSeed,
+            [(Type, "type", 0), (Function, "function", 1)]
+        );
+
+        struct ToolVisitor;
+        impl<'de> Visitor<'de> for ToolVisitor {
+            type Value = Tool;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("struct Tool")
+            }
+
+            #[cold]
+            #[inline(never)]
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Tool, A::Error> {
+                let exp = "struct Tool with 2 elements";
+                let tool_type = seq_req(&mut seq, 0, exp)?;
+                let mut function = empty_function();
+                seq.next_element_seed(WriteFunction(&mut function))?
+                    .ok_or_else(|| de::Error::invalid_length(1, &exp))?;
+                Ok(Tool {
+                    tool_type,
+                    function,
+                })
+            }
+
+            #[inline]
+            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Tool, A::Error> {
+                let (mut tool_type, mut function, mut seen) =
+                    (String::new(), empty_function(), 0u8);
+                while let Some(field) = map.next_key_seed(FieldSeed)? {
+                    match field {
+                        Field::Type => {
+                            set_unique_slot!(seed seen, 1, "type", map, WriteStringSlot::<1>(&mut tool_type));
+                        }
+                        Field::Function => {
+                            set_unique_slot!(seed seen, 2, "function", map, WriteFunction(&mut function));
+                        }
+                        Field::Ignore => {
+                            let _: de::IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+                if seen != 3 {
+                    return Err(missing_required_field(seen, &["type", "function"]));
+                }
+                Ok(Tool {
+                    tool_type,
+                    function,
+                })
+            }
+        }
+
+        deserializer.deserialize_struct("Tool", &["type", "function"], ToolVisitor)
+    }
+}
+
 /// The schema a function declared without `parameters` is read with wherever
 /// a schema is needed: per the OpenAI spec, omitting the field defines a
 /// function with an empty parameter list.
 static EMPTY_PARAMETERS_SCHEMA: LazyLock<Value> = LazyLock::new(|| Value::Object(Map::new()));
 
+struct ParametersValue;
+impl<'de> DeserializeSeed<'de> for ParametersValue {
+    type Value = Value;
+    #[inline]
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+struct ParamValSlot<const SLOT: u8>;
+impl<'de, const SLOT: u8> DeserializeSeed<'de> for ParamValSlot<SLOT> {
+    type Value = Value;
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        ParametersValue.deserialize(d)
+    }
+}
+
+#[inline(always)]
+fn param_cap(hint: Option<usize>, extra: usize, min: usize) -> usize {
+    hint.unwrap_or(0).min(128).saturating_add(extra).max(min)
+}
+
+#[inline(never)]
+fn finish_parameters_seq<'de, A: SeqAccess<'de>>(
+    first: [Value; 3],
+    mut seq: A,
+) -> Result<Value, A::Error> {
+    let mut out = Vec::with_capacity(param_cap(seq.size_hint(), 3, 4));
+    out.extend(first);
+    while let Some(v) = seq.next_element_seed(ParamValSlot::<8>)? {
+        out.push(v);
+    }
+    Ok(Value::Array(out))
+}
+
+#[cold]
+#[inline(never)]
+fn reserved_param_map<'de, A: de::MapAccess<'de>>(
+    first: String,
+    map: A,
+) -> Result<Value, A::Error> {
+    use de::value::{MapAccessDeserializer, StringDeserializer};
+    struct ReplayFirst<A>(Option<String>, A);
+    impl<'de, A: de::MapAccess<'de>> de::MapAccess<'de> for ReplayFirst<A> {
+        type Error = A::Error;
+        fn next_key_seed<K: DeserializeSeed<'de>>(
+            &mut self,
+            s: K,
+        ) -> Result<Option<K::Value>, A::Error> {
+            match self.0.take() {
+                Some(k) => s.deserialize(StringDeserializer::new(k)).map(Some),
+                None => self.1.next_key_seed(s),
+            }
+        }
+        fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, s: V) -> Result<V::Value, A::Error> {
+            self.1.next_value_seed(s)
+        }
+    }
+    Value::deserialize(MapAccessDeserializer::new(ReplayFirst(Some(first), map)))
+}
+
+macro_rules! map_of {
+    ($n:expr; $($k:expr => $v:expr),+ $(,)?) => {{
+        let mut out = Map::with_capacity($n);
+        $(out.insert($k, $v);)+
+        out
+    }};
+}
+
+#[inline(never)]
+fn finish_parameters_map<'de, A: de::MapAccess<'de>>(
+    mut out: Map<String, Value>,
+    next_key: String,
+    mut map: A,
+) -> Result<Value, A::Error> {
+    out.insert(next_key, map.next_value_seed(ParamValSlot::<6>)?);
+    while let Some(k) = map.next_key_seed(StrSeed::<false, 4>)? {
+        out.insert(k, map.next_value_seed(ParamValSlot::<7>)?);
+    }
+    Ok(Value::Object(out))
+}
+
+macro_rules! param_leaf_visitors {
+    ($($name:ident($($v:ident: $ty:ty)?) => $body:expr),+ $(,)?) => {
+        $( #[inline(always)] fn $name<E: de::Error>(self $(, $v: $ty)?) -> Result<Value, E> { $body } )+
+    };
+}
+
+impl<'de> Visitor<'de> for ParametersValue {
+    type Value = Value;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("any valid JSON value")
+    }
+    param_leaf_visitors!(
+        visit_bool(v: bool) => Ok(Value::Bool(v)),
+        visit_i64(v: i64) => Ok(Value::Number(v.into())),
+        visit_u64(v: u64) => Ok(Value::Number(v.into())),
+        visit_f64(v: f64) => Ok(serde_json::Number::from_f64(v).map_or(Value::Null, Value::Number)),
+        visit_i128(v: i128) => serde_json::Number::deserialize(de::value::I128Deserializer::new(v)).map(Value::Number),
+        visit_u128(v: u128) => serde_json::Number::deserialize(de::value::U128Deserializer::new(v)).map(Value::Number),
+        visit_str(v: &str) => Ok(Value::String(v.to_owned())),
+        visit_borrowed_str(v: &'de str) => Ok(Value::String(v.to_owned())),
+        visit_string(v: String) => Ok(Value::String(v)),
+        visit_none() => Ok(Value::Null),
+        visit_unit() => Ok(Value::Null),
+    );
+    #[inline]
+    fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        d.deserialize_any(self)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let Some(v0) = seq.next_element_seed(ParamValSlot::<3>)? else {
+            return Ok(Value::Array(Vec::new()));
+        };
+        let Some(v1) = seq.next_element_seed(ParamValSlot::<4>)? else {
+            return Ok(Value::Array(vec![v0]));
+        };
+        let Some(v2) = seq.next_element_seed(ParamValSlot::<5>)? else {
+            return Ok(Value::Array(vec![v0, v1]));
+        };
+        finish_parameters_seq([v0, v1, v2], seq)
+    }
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let Some(k0) = map.next_key_seed(StrSeed::<false, 0>)? else {
+            return Ok(Value::Object(Map::new()));
+        };
+        if k0.starts_with("$serde_json::private::") {
+            return reserved_param_map(k0, map);
+        }
+        let v0 = map.next_value_seed(ParamValSlot::<0>)?;
+        let Some(k1) = map.next_key_seed(StrSeed::<false, 1>)? else {
+            return Ok(Value::Object(map_of!(1; k0 => v0)));
+        };
+        let v1 = map.next_value_seed(ParamValSlot::<1>)?;
+        let Some(k2) = map.next_key_seed(StrSeed::<false, 2>)? else {
+            return Ok(Value::Object(map_of!(2; k0 => v0, k1 => v1)));
+        };
+        let v2 = map.next_value_seed(ParamValSlot::<2>)?;
+        let Some(k3) = map.next_key_seed(StrSeed::<false, 3>)? else {
+            return Ok(Value::Object(map_of!(3; k0 => v0, k1 => v1, k2 => v2)));
+        };
+        let out = map_of!(param_cap(map.size_hint(), 4, 4); k0 => v0, k1 => v1, k2 => v2);
+        finish_parameters_map(out, k3, map)
+    }
+}
+
 /// `parameters` as the client gave it: `None` for an explicit `null` as for
 /// an absent field. The serving engine reads both as "no schema" and its own
 /// template sees `null` for both, so the two must stay apart from a client's
 /// own `{}`, which the template renders as `{}`.
+#[inline(always)]
 fn deserialize_parameters<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Value>, D::Error> {
-    let value = Value::deserialize(deserializer)?;
+    let value = ParametersValue.deserialize(deserializer)?;
     Ok((!value.is_null()).then_some(value))
 }
 
-// `Deserialize` is hand-written in `FunctionVisitor` below; field
+// `Deserialize` is hand-written in `WriteFunction` below; field
 // `#[serde(...)]` attributes here apply only to `Serialize` and `JsonSchema`.
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
@@ -2599,12 +2899,15 @@ impl Visitor<'_> for FunctionKeySeed<'_> {
     }
 }
 
-struct ParametersSeed;
-impl<'de> DeserializeSeed<'de> for ParametersSeed {
-    type Value = Option<Value>;
+struct WriteParametersSlot<'a>(&'a mut Option<Value>);
+impl<'de> DeserializeSeed<'de> for WriteParametersSlot<'_> {
+    type Value = ();
     #[inline]
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        deserialize_parameters(deserializer)
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        if let Some(value) = deserialize_parameters(deserializer)? {
+            write_fresh_slot(self.0, Some(value));
+        }
+        Ok(())
     }
 }
 
@@ -2617,6 +2920,7 @@ impl<'de> DeserializeSeed<'de> for ExtraValueSeed {
     }
 }
 
+#[cold]
 #[inline(never)]
 fn insert_function_extra<'de, A: de::MapAccess<'de>>(
     extra: &mut Map<String, Value>,
@@ -2630,48 +2934,74 @@ fn insert_function_extra<'de, A: de::MapAccess<'de>>(
     Ok(())
 }
 
-impl<'de> Deserialize<'de> for Function {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct FunctionVisitor;
-        impl<'de> Visitor<'de> for FunctionVisitor {
-            type Value = Function;
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("struct Function")
+#[inline(always)]
+fn empty_function() -> Function {
+    Function {
+        name: String::new(),
+        description: None,
+        parameters: None,
+        strict: None,
+        extra: Map::new(),
+    }
+}
+
+struct WriteFunction<'a>(&'a mut Function);
+
+impl<'de> DeserializeSeed<'de> for WriteFunction<'_> {
+    type Value = ();
+
+    #[inline]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for WriteFunction<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("struct Function")
+    }
+
+    #[inline(never)]
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        const NAMES: [&str; 4] = ["name", "description", "parameters", "strict"];
+        let mut seen = 0u8;
+        let mut unknown_key = None;
+        while let Some(field) = map.next_key_seed(FunctionKeySeed(&mut unknown_key))? {
+            let Some(id) = field else {
+                insert_function_extra(&mut self.0.extra, &mut unknown_key, &mut map)?;
+                continue;
+            };
+            let bit = 1u8 << id;
+            if seen & bit != 0 {
+                return Err(de::Error::duplicate_field(NAMES[usize::from(id)]));
             }
-            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Function, A::Error> {
-                const NAMES: [&str; 4] = ["name", "description", "parameters", "strict"];
-                let mut seen = 0u8;
-                let (mut name, mut description, mut parameters, mut strict) =
-                    (None, None, None, None);
-                let mut extra = Map::new();
-                let mut unknown_key = None;
-                while let Some(field) = map.next_key_seed(FunctionKeySeed(&mut unknown_key))? {
-                    let Some(id) = field else {
-                        insert_function_extra(&mut extra, &mut unknown_key, &mut map)?;
-                        continue;
-                    };
-                    let bit = 1u8 << id;
-                    if seen & bit != 0 {
-                        return Err(de::Error::duplicate_field(NAMES[usize::from(id)]));
-                    }
-                    seen |= bit;
-                    match id {
-                        0 => name = Some(map.next_value()?),
-                        1 => description = map.next_value()?,
-                        2 => parameters = map.next_value_seed(ParametersSeed)?,
-                        _ => strict = map.next_value()?,
-                    }
+            seen |= bit;
+            match id {
+                0 => map.next_value_seed(WriteStringSlot::<2>(&mut self.0.name))?,
+                1 => {
+                    map.next_value_seed(WriteOptSlot(&mut self.0.description, StrSeed::<true, 3>))?;
                 }
-                Ok(Function {
-                    name: name.ok_or_else(|| de::Error::missing_field("name"))?,
-                    description,
-                    parameters,
-                    strict,
-                    extra,
-                })
+                2 => map.next_value_seed(WriteParametersSlot(&mut self.0.parameters))?,
+                _ => map.next_value_seed(WriteOptSlot(
+                    &mut self.0.strict,
+                    std::marker::PhantomData::<bool>,
+                ))?,
             }
         }
-        deserializer.deserialize_map(FunctionVisitor)
+        if seen & 1 == 0 {
+            return Err(de::Error::missing_field("name"));
+        }
+        Ok(())
+    }
+}
+
+impl<'de> Deserialize<'de> for Function {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut out = empty_function();
+        WriteFunction(&mut out).deserialize(deserializer)?;
+        Ok(out)
     }
 }
 
@@ -2683,6 +3013,399 @@ impl Function {
         self.parameters.as_ref().unwrap_or(&EMPTY_PARAMETERS_SCHEMA)
     }
 }
+
+#[cfg(feature = "axum")]
+mod fast_tools {
+    use std::{borrow::Cow, sync::Arc};
+
+    use serde::de;
+    use serde_json::{Map, Number, Value};
+
+    use super::{empty_function, Function, Tool};
+    use crate::rerank::fast_json::{read_key_slow, read_str};
+
+    #[inline(always)]
+    fn ws(s: &str) -> &str {
+        if s.as_bytes().first().is_some_and(|&b| b <= b' ') {
+            ws_slow(s)
+        } else {
+            s
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ws_slow(s: &str) -> &str {
+        &s[s.bytes().take_while(|b| b" \t\n\r".contains(b)).count()..]
+    }
+
+    #[inline(always)]
+    fn read_plain_body(rest: &str) -> Option<(&str, &str)> {
+        let bytes = rest.as_bytes();
+        for (idx, c) in bytes.as_chunks::<16>().0.iter().enumerate() {
+            let mut m = 0u16;
+            for (i, &b) in c.iter().enumerate() {
+                m |= u16::from(b < 0x20 || b == b'"' || b == b'\\') << i;
+            }
+            if m != 0 {
+                let off = idx * 16 + m.trailing_zeros() as usize;
+                if *bytes.get(off)? == b'"' {
+                    return Some((&rest[..off], &rest[off + 1..]));
+                }
+                return None;
+            }
+        }
+        let base = bytes.len() & !15;
+        for (i, &b) in bytes.get(base..)?.iter().enumerate() {
+            if b == b'"' {
+                return Some((&rest[..base + i], &rest[base + i + 1..]));
+            }
+            if b == b'\\' || b < 0x20 {
+                return None;
+            }
+        }
+        None
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_str_slow(s: &str) -> Option<(String, &str)> {
+        let mut out = String::new();
+        let rest = read_str(s, &mut out)?;
+        Some((out, rest))
+    }
+
+    #[inline(always)]
+    fn read_str_val(s: &str) -> Option<(String, &str)> {
+        match read_plain_body(s.strip_prefix('"')?) {
+            Some((v, r)) => Some((v.to_owned(), r)),
+            None => read_str_slow(s),
+        }
+    }
+
+    #[inline(always)]
+    fn read_key_cow(s: &str) -> Option<(Cow<'_, str>, &str)> {
+        match read_plain_body(s.strip_prefix('"')?) {
+            Some((k, after)) => Some((Cow::Borrowed(k), ws(ws(after).strip_prefix(':')?))),
+            None => read_key_slow(s),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn parse_sentinel_obj(obj_start: &str, rem: u8) -> Option<(Value, &str)> {
+        let mut st = serde_json::Deserializer::from_str(obj_start).into_iter::<Value>();
+        let val = st.next()?.ok()?;
+        let n = st.byte_offset();
+        (n < usize::from(rem) * 2).then_some(())?;
+        Some((val, obj_start.get(n..)?))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn skip_ignored_val(s: &str) -> Option<&str> {
+        let mut st = serde_json::Deserializer::from_str(s).into_iter::<de::IgnoredAny>();
+        st.next()?.ok()?;
+        s.get(st.byte_offset()..)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn parse_num_slow(s: &str) -> Option<(Value, &str)> {
+        let mut st = serde_json::Deserializer::from_str(s).into_iter::<Number>();
+        Some((Value::Number(st.next()?.ok()?), s.get(st.byte_offset()..)?))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn parse_num(s: &str) -> Option<(Value, &str)> {
+        let (b, neg) = (s.as_bytes(), s.starts_with('-'));
+        let (start, &b0) = (usize::from(neg), b.get(usize::from(neg))?);
+        if !b0.is_ascii_digit() || (neg && b0 == b'0') {
+            return neg.then(|| parse_num_slow(s))?;
+        }
+        let (mut val, mut i) = (u64::from(b0 - b'0'), start + 1);
+        while b0 != b'0' && b.get(i).is_some_and(u8::is_ascii_digit) {
+            if i - start >= 18 {
+                return parse_num_slow(s);
+            }
+            val = val * 10 + u64::from(b[i] - b'0');
+            i += 1;
+        }
+        if matches!(b.get(i), Some(b'0'..=b'9' | b'.' | b'e' | b'E')) {
+            return parse_num_slow(s);
+        }
+        let num = if neg {
+            (-(val as i64)).into()
+        } else {
+            val.into()
+        };
+        Some((Value::Number(num), s.get(i..)?))
+    }
+
+    #[inline(never)]
+    fn parse_param_arr_rest(mut s: &str, rem: u8, first: [Value; 3]) -> Option<(Value, &str)> {
+        let mut out = Vec::with_capacity(4);
+        out.extend(first);
+        loop {
+            let (v, r) = parse_param_val(s, rem)?;
+            out.push(v);
+            let r = ws(r);
+            let Some(next) = r.strip_prefix(',') else {
+                return Some((Value::Array(out), r.strip_prefix(']')?));
+            };
+            s = ws(next);
+        }
+    }
+
+    #[inline(never)]
+    fn parse_param_arr(s: &str, rem: u8) -> Option<(Value, &str)> {
+        let (sub, s) = (rem.checked_sub(1).filter(|&d| d > 0)?, ws(s));
+        if let Some(r) = s.strip_prefix(']') {
+            return Some((Value::Array(Vec::new()), r));
+        }
+        macro_rules! step {
+            ($s:expr; $($prev:expr),*) => {{
+                let (v, r) = parse_param_val($s, sub)?;
+                let r = ws(r);
+                match r.strip_prefix(',') {
+                    Some(n) => (v, ws(n)),
+                    None => return Some((Value::Array(vec![$($prev,)* v]), r.strip_prefix(']')?)),
+                }
+            }};
+        }
+        let (v0, s) = step!(s;);
+        let (v1, s) = step!(s; v0);
+        let (v2, s) = step!(s; v0, v1);
+        parse_param_arr_rest(s, sub, [v0, v1, v2])
+    }
+
+    #[inline(never)]
+    fn parse_param_obj_rest(
+        mut s: &str,
+        sub: u8,
+        first: [(String, Value); 3],
+    ) -> Option<(Value, &str)> {
+        let mut out = Map::with_capacity(4);
+        out.extend(first);
+        loop {
+            let (k, r) = read_str_val(s)?;
+            let (v, r) = parse_param_val(ws(ws(r).strip_prefix(':')?), sub)?;
+            out.insert(k, v);
+            let r = ws(r);
+            let Some(next) = r.strip_prefix(',') else {
+                return Some((Value::Object(out), r.strip_prefix('}')?));
+            };
+            s = ws(next);
+        }
+    }
+
+    #[inline(never)]
+    fn parse_param_obj(obj_start: &str, rem: u8) -> Option<(Value, &str)> {
+        let (sub, s) = (
+            rem.checked_sub(1).filter(|&d| d > 0)?,
+            ws(obj_start.get(1..)?),
+        );
+        if let Some(r) = s.strip_prefix('}') {
+            return Some((Value::Object(Map::new()), r));
+        }
+        macro_rules! step {
+            ($s:expr, $n:expr, $chk:expr; $($pk:expr => $pv:expr),*) => {{
+                let (k, r) = read_str_val($s)?;
+                if $chk && k.starts_with("$serde_json::private::") { return parse_sentinel_obj(obj_start, rem); }
+                let (v, r) = parse_param_val(ws(ws(r).strip_prefix(':')?), sub)?;
+                let r = ws(r);
+                match r.strip_prefix(',') {
+                    Some(n) => ((k, v), ws(n)),
+                    None => return Some((Value::Object(map_of!($n; $($pk => $pv,)* k => v)), r.strip_prefix('}')?)),
+                }
+            }};
+        }
+        let (e0, s) = step!(s, 1, true;);
+        let (e1, s) = step!(s, 2, false; e0.0 => e0.1);
+        let (e2, s) = step!(s, 3, false; e0.0 => e0.1, e1.0 => e1.1);
+        parse_param_obj_rest(s, sub, [e0, e1, e2])
+    }
+
+    #[inline(always)]
+    fn parse_param_val(s: &str, rem: u8) -> Option<(Value, &str)> {
+        match *s.as_bytes().first()? {
+            b'"' => read_str_val(s).map(|(v, r)| (Value::String(v), r)),
+            b'{' => parse_param_obj(s, rem),
+            b'[' => parse_param_arr(s.get(1..)?, rem),
+            b't' => Some((Value::Bool(true), s.strip_prefix("true")?)),
+            b'f' => Some((Value::Bool(false), s.strip_prefix("false")?)),
+            b'n' => Some((Value::Null, s.strip_prefix("null")?)),
+            b'-' | b'0'..=b'9' => parse_num(s),
+            _ => None,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn parse_function_extra<'a>(
+        k: Cow<'a, str>,
+        r: &'a str,
+        extra: &mut Map<String, Value>,
+    ) -> Option<&'a str> {
+        let (v, rest) = parse_param_val(r, 124)?;
+        extra.insert(k.into_owned(), v);
+        Some(rest)
+    }
+
+    #[inline(never)]
+    fn parse_function(s: &str) -> Option<(Function, &str)> {
+        let mut s = ws(s.strip_prefix('{')?);
+        (!s.starts_with('}')).then_some(())?;
+        let (mut f, mut seen) = (empty_function(), 0u8);
+        loop {
+            let (k, r) = [
+                ("\"name\":", "name"),
+                ("\"description\":", "description"),
+                ("\"parameters\":", "parameters"),
+                ("\"strict\":", "strict"),
+            ]
+            .into_iter()
+            .find_map(|(p, n)| s.strip_prefix(p).map(|x| (Cow::Borrowed(n), ws(x))))
+            .or_else(|| read_key_cow(s))?;
+            match super::function_field(&k) {
+                Some(0) if seen & 1 == 0 => {
+                    seen |= 1;
+                    (f.name, s) = read_str_val(r)?;
+                }
+                Some(1) if seen & 2 == 0 => {
+                    seen |= 2;
+                    if let Some(x) = r.strip_prefix("null") {
+                        s = x;
+                    } else {
+                        let (v, x) = read_str_val(r)?;
+                        (f.description, s) = (Some(v), x);
+                    }
+                }
+                Some(2) if seen & 4 == 0 => {
+                    seen |= 4;
+                    let (v, x) = parse_param_val(r, 124)?;
+                    (f.parameters, s) = ((!v.is_null()).then_some(v), x);
+                }
+                Some(3) if seen & 8 == 0 => {
+                    seen |= 8;
+                    (f.strict, s) = r
+                        .strip_prefix("true")
+                        .map(|x| (Some(true), x))
+                        .or_else(|| r.strip_prefix("false").map(|x| (Some(false), x)))
+                        .or_else(|| r.strip_prefix("null").map(|x| (None, x)))?;
+                }
+                Some(_) => return None,
+                None => s = parse_function_extra(k, r, &mut f.extra)?,
+            }
+            s = ws(s);
+            let Some(next) = s.strip_prefix(',') else {
+                s = s.strip_prefix('}')?;
+                break;
+            };
+            s = ws(next);
+        }
+        (seen & 1 != 0).then_some((f, s))
+    }
+
+    #[inline(always)]
+    fn mk_tool(tool_type: String, function: Function) -> Tool {
+        Tool {
+            tool_type,
+            function,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn parse_tool_general(
+        mut s: &str,
+        mut t: String,
+        mut f: Function,
+        mut m: u8,
+    ) -> Option<(Tool, &str)> {
+        if m == 0 {
+            if let Some(a) = s.strip_prefix('[') {
+                let (t0, a) = read_str_val(ws(a))?;
+                let (f0, a) = parse_function(ws(ws(a).strip_prefix(',')?))?;
+                return Some((mk_tool(t0, f0), ws(a).strip_prefix(']')?));
+            }
+            s = ws(s.strip_prefix('{')?);
+            (!s.starts_with('}')).then_some(())?;
+        }
+        loop {
+            let (k, r) = read_key_cow(s)?;
+            match &*k {
+                "type" if m & 1 == 0 => {
+                    m |= 1;
+                    (t, s) = read_str_val(r)?;
+                }
+                "function" if m & 2 == 0 => {
+                    m |= 2;
+                    (f, s) = parse_function(r)?;
+                }
+                "type" | "function" => return None,
+                _ => s = skip_ignored_val(r)?,
+            }
+            s = ws(s);
+            let Some(next) = s.strip_prefix(',') else {
+                s = s.strip_prefix('}')?;
+                break;
+            };
+            s = ws(next);
+        }
+        (m == 3).then_some((mk_tool(t, f), s))
+    }
+
+    #[inline(always)]
+    fn parse_tool(s: &str) -> Option<(Tool, &str)> {
+        if let Some(r) = s.strip_prefix(r#"{"type":"function","function":"#) {
+            let (f, rest) = parse_function(ws(r))?;
+            let (rest, t) = (ws(rest), String::from("function"));
+            if let Some(after) = rest.strip_prefix('}') {
+                return Some((mk_tool(t, f), after));
+            }
+            return parse_tool_general(ws(rest.strip_prefix(',')?), t, f, 3);
+        }
+        parse_tool_general(s, String::new(), empty_function(), 0)
+    }
+
+    /// Reads top-level `"tools"` (`Option<Arc<[Tool]>>`), enforcing depth-128 from the root and
+    /// delegating first-key `$serde_json::private::` objects under `2 * rem` bytes to
+    /// `serde_json::Value`.
+    ///
+    /// `None` covers errors and declined valid shapes, so callers must fall back to `serde_json`.
+    #[inline(never)]
+    pub(crate) fn parse_arc_tools_str(text: &str) -> Option<(Option<Arc<[Tool]>>, &str)> {
+        let s = ws(text);
+        if let Some(r) = s.strip_prefix("null") {
+            return Some((None, r));
+        }
+        let s = ws(s.strip_prefix('[')?);
+        if let Some(r) = s.strip_prefix(']') {
+            return Some((Some(Arc::from([])), r));
+        }
+        let (t0, r) = parse_tool(s)?;
+        let r = ws(r);
+        let Some(next) = r.strip_prefix(',') else {
+            return Some((Some(Arc::from([t0])), r.strip_prefix(']')?));
+        };
+        let (mut s, mut tools) = (ws(next), Vec::with_capacity(4));
+        tools.push(t0);
+        loop {
+            let (t, r) = parse_tool(s)?;
+            tools.push(t);
+            let r = ws(r);
+            let Some(next) = r.strip_prefix(',') else {
+                return Some((Some(Arc::from(tools)), r.strip_prefix(']')?));
+            };
+            s = ws(next);
+        }
+    }
+}
+
+#[cfg(feature = "axum")]
+pub(crate) use fast_tools::parse_arc_tools_str;
 
 #[derive(Debug, Clone, schemars::JsonSchema)]
 pub struct ToolCall {
@@ -4165,6 +4888,16 @@ fn replay<'de, F: TaggedFields, E: de::Error>(
 }
 
 use std::marker::PhantomData as Pd;
+
+#[cfg(feature = "axum")]
+pub(crate) struct TaggedValue<F: TaggedFields>(pub(crate) F::Output);
+
+#[cfg(feature = "axum")]
+impl<'de, F: TaggedFields> Deserialize<'de> for TaggedValue<F> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        TaggedSeed::<F>(Pd).deserialize(d).map(Self)
+    }
+}
 
 struct TaggedSeed<F>(Pd<F>);
 
@@ -5965,5 +6698,246 @@ mod tests {
                 (d, o) => panic!("mismatch on {body}: direct={d:?} oracle={o:?}"),
             }
         }
+    }
+
+    #[cfg(feature = "axum")]
+    #[tokio::test]
+    async fn parse_arc_tools_str_matches_stock_parity_across_valid_sentinel_depth_and_error_cases()
+    {
+        use axum::{
+            body::{Body, Bytes},
+            extract::FromRequest,
+            http::{header::CONTENT_TYPE, Request},
+        };
+        use validator::Validate;
+
+        use crate::{
+            chat::ChatCompletionRequest,
+            validated::{Normalizable, ValidatedJson},
+        };
+
+        let depth_case = |n: usize| {
+            format!(
+                r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"tools":[{{"type":"function","function":{{"name":"d","parameters":{}{}}}}}]}}"#,
+                "[".repeat(n),
+                "]".repeat(n)
+            )
+        };
+        let depth_obj_case = |n: usize| {
+            format!(
+                r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"tools":[{{"type":"function","function":{{"name":"d","parameters":{{"a":{}{}}}}}}}]}}"#,
+                "[".repeat(n),
+                "]".repeat(n)
+            )
+        };
+        let depth_123_ok = depth_case(123);
+        let depth_124_err = depth_case(124);
+        let depth_obj_122_ok = depth_obj_case(122);
+        let depth_obj_123_err = depth_obj_case(123);
+        let sentinel_num_dup_123_err = format!(
+            r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"tools":[{{"type":"function","function":{{"name":"d","parameters":{{"$serde_json::private::Number":"1","a":{}{},"a":0}}}}}}]}}"#,
+            "[".repeat(123),
+            "]".repeat(123)
+        );
+        let sentinel_num_dup_124_err = format!(
+            r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"tools":[{{"type":"function","function":{{"name":"d","parameters":{{"$serde_json::private::Number":"1","a":{}{},"a":0}}}}}}]}}"#,
+            "[".repeat(124),
+            "]".repeat(124)
+        );
+        let unknown_tool_depth_130 = format!(
+            r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"tools":[{{"type":"function","function":{{"name":"u"}},"ignored":{}{}}}]}}"#,
+            "[".repeat(130),
+            "]".repeat(130)
+        );
+        let non_leading_sentinel_over_248 = format!(
+            r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"tools":[{{"type":"function","function":{{"name":"s8","parameters":{{"pad":"{}","a":1,"b":2,"c":3,"$serde_json::private::RawValue":"[]"}}}}}}]}}"#,
+            "x".repeat(260)
+        );
+        let ten_tools = {
+            let items = (0..10)
+                .map(|i| {
+                    format!(
+                        r#"{{"type":"function","function":{{"name":"t{i}","description":"d{i}","parameters":{{"type":"object","properties":{{"a":{{"type":"integer","minimum":0,"maximum":10}},"b":{{"type":"number","default":-0.5}},"c":{{"type":"boolean"}},"d":{{"type":"string","enum":["x","y","z","w"]}}}},"required":["a","b"]}},"strict":true}}}}"#
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"tools":[{items}]}}"#
+            )
+        };
+
+        let valid_fast: &[&str] = &[
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":null}"#,
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[]}"#,
+            r#"{"model":"m","messages":[{"role":"user","content":"What is the weather?"}],"tools":[{"type":"function","function":{"name":"get_current_weather","description":"Get weather","parameters":{"type":"object","properties":{"location":{"type":"string","description":"City, state"},"unit":{"type":"string","enum":["celsius","fahrenheit"]}},"required":["location"]}}}],"tool_choice":"auto"}"#,
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f1","strict":true,"description":null,"parameters":{"type":"object","properties":{},"additionalProperties":false}}},{"type":"function","function":{"name":"f2","strict":false,"parameters":null}},{"type":"function","function":{"name":"f3","strict":null,"parameters":{}}}]}"#,
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"nums","parameters":{"z":0,"neg_z":-0,"pos":42,"neg":-17,"big":18446744073709551615,"min":-9223372036854775808,"flt":0.25,"sci":1e-5,"arr":[1,2,3,4,5],"obj":{"a":1,"b":2,"c":3,"d":4,"e":5}}}}]}"#,
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"esc","description":"line1\n\"quoted\"\t\\slash \u00e9 \ud83d\ude80 \u0000","parameters":{"type":"object","properties":{"k\ud83d\ude80a":{"type":"string","enum":["a\nb","c\"d"]}}}}}]}"#,
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"ty\u0070e":"function","func\u0074ion":{"na\u006de":"reordered","para\u006deters":{"a":1,"a":2}}}]}"#,
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"function":{"strict":true,"parameters":{"type":"object"},"description":"d","name":"rev"},"type":"function"}]}"#,
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"ext","parameters":{"type":"object"},"response":{"type":"object","properties":{"id":{"type":"integer"}}},"vendor":"v1","$serde_json::private::RawValue":"[]"}}]}"#,
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"ign"},"cache_control":{"type":"ephemeral"}}]}"#,
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"s1","parameters":{"$serde_json::private::RawValue":"[]"}}}]}"#,
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"s2","parameters":{"a":{"$serde_json::private::RawValue":"[1,2]"}}}}]}"#,
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"s3","parameters":{"\u0024serde_json::private::RawValue":"[]"}}}]}"#,
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"s4","parameters":{"$serde_json::private::Number":"1"}}}]}"#,
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"s5","parameters":{"a":1,"b":2,"c":3,"d":4,"$serde_json::private::RawValue":"[]"}}}]}"#,
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"s6","parameters":{"$serde_json::private::RawValue":"null"}}}]}"#,
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"s7","parameters":{"\u0024serde_json::private::RawValue":"null"}}}]}"#,
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[["function",{"name":"seq_tool","description":"positional","parameters":{"type":"object"}}]]}"#,
+            &depth_123_ok,
+            &depth_obj_122_ok,
+            &unknown_tool_depth_130,
+            &non_leading_sentinel_over_248,
+            &ten_tools,
+        ];
+
+        for &raw in valid_fast {
+            let tools_idx = raw.find("\"tools\":").expect("tools key") + "\"tools\":".len();
+            let parsed = parse_arc_tools_str(&raw[tools_idx..])
+                .unwrap_or_else(|| panic!("parse_arc_tools_str bailed on valid case: {raw}"));
+            assert!(
+                parsed.1.starts_with(',') || parsed.1.starts_with('}'),
+                "unexpected tools tail {:?}",
+                parsed.1
+            );
+
+            let req = Request::builder()
+                .method("POST")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(Bytes::copy_from_slice(raw.as_bytes())))
+                .unwrap_or_default();
+            let got = ValidatedJson::<ChatCompletionRequest>::from_request(req, &()).await;
+            let stock_res: Result<ChatCompletionRequest, _> = serde_json::from_str(raw);
+            match (got, stock_res) {
+                (Ok(fast), Ok(mut stock)) => {
+                    stock.normalize();
+                    stock.validate().expect("stock validate");
+                    assert_eq!(
+                        serde_json::to_string(&fast.0).ok(),
+                        serde_json::to_string(&stock).ok(),
+                        "parity mismatch on {raw}"
+                    );
+                }
+                (Err(resp), Ok(mut stock)) => {
+                    stock.normalize();
+                    assert!(
+                        stock.validate().is_err(),
+                        "ValidatedJson rejected valid body (status {}): {raw}",
+                        resp.status()
+                    );
+                }
+                (a, b) => panic!("outcome mismatch ({} vs {}) on {raw}", a.is_ok(), b.is_ok()),
+            }
+        }
+
+        let err_cases: &[&[u8]] = &[
+            depth_124_err.as_bytes(),
+            depth_obj_123_err.as_bytes(),
+            sentinel_num_dup_123_err.as_bytes(),
+            sentinel_num_dup_124_err.as_bytes(),
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[["function",{"name":"f"},"extra"]]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","type":"function","function":{"name":"f"}}]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","ty\u0070e":"function","function":{"name":"f"}}]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"a","name":"b"}}]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"a","na\u006de":"b"}}]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"description":"missing name"}}]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function"}]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"function":{"name":"f"}}]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{}]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{}}]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f"}},]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"a":1,}}}]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":[1,]}}]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","strict":truex}}]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":01}}]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":1e400}}]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","description":"\u+041"}}]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","description":"\ud800"}}]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","description":"\udc00"}}]}"#,
+            "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"description\":\"\\é\"}}]}".as_bytes(),
+            "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"description\":\"\\🚀\"}}]}".as_bytes(),
+            b"{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"description\":\"0123456789abcde\x01z\"}}]}",
+            b"{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"k\":\"a\x01b\"}}}]}",
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":nullx}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":123}"#,
+        ];
+
+        for &raw in err_cases {
+            if let Ok(s) = std::str::from_utf8(raw) {
+                if let Some(pos) = s.find("\"tools\":") {
+                    if let Some((_, rest)) = parse_arc_tools_str(&s[pos + "\"tools\":".len()..]) {
+                        assert!(
+                            !(rest.starts_with(',') || rest.starts_with('}')),
+                            "parse_arc_tools_str unexpectedly accepted invalid tools in {s}"
+                        );
+                    }
+                }
+            }
+            let req = Request::builder()
+                .method("POST")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(Bytes::copy_from_slice(raw)))
+                .unwrap_or_default();
+            let got = ValidatedJson::<ChatCompletionRequest>::from_request(req, &()).await;
+            assert!(
+                got.is_err(),
+                "ValidatedJson unexpectedly accepted invalid body: {:?}",
+                String::from_utf8_lossy(raw)
+            );
+            let stock = serde_json::from_slice::<ChatCompletionRequest>(raw);
+            assert!(
+                stock.is_err(),
+                "stock accepted case expected to fail: {:?}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+
+        // Verify multi-frame Pending resume through TwoChunkBody hits exact parity.
+        struct TwoChunkBody {
+            first: Option<Bytes>,
+            yielded: bool,
+            second: Option<Bytes>,
+        }
+        impl http_body::Body for TwoChunkBody {
+            type Data = Bytes;
+            type Error = std::convert::Infallible;
+            fn poll_frame(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+                if let Some(a) = self.first.take() {
+                    return std::task::Poll::Ready(Some(Ok(http_body::Frame::data(a))));
+                }
+                if !self.yielded {
+                    self.yielded = true;
+                    cx.waker().wake_by_ref();
+                    return std::task::Poll::Pending;
+                }
+                std::task::Poll::Ready(self.second.take().map(|b| Ok(http_body::Frame::data(b))))
+            }
+        }
+        let body = valid_fast[2].as_bytes();
+        let mid = body.len() / 2;
+        let mf_req = Request::builder()
+            .method("POST")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::new(TwoChunkBody {
+                first: Some(Bytes::copy_from_slice(&body[..mid])),
+                yielded: false,
+                second: Some(Bytes::copy_from_slice(&body[mid..])),
+            }))
+            .unwrap_or_default();
+        let mf = ValidatedJson::<ChatCompletionRequest>::from_request(mf_req, &())
+            .await
+            .expect("multi-frame tools body accepted");
+        let mut st: ChatCompletionRequest =
+            serde_json::from_slice(body).expect("stock multi-frame deserialize");
+        st.normalize();
+        assert_eq!(
+            serde_json::to_string(&mf.0).ok(),
+            serde_json::to_string(&st).ok()
+        );
     }
 }

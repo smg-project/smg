@@ -13,10 +13,11 @@ pub struct PublishedModelAlias {
     pub self_hosted: bool,
 }
 
-#[derive(Debug, Clone)]
-pub(super) struct ResolvedAlias {
+#[derive(Debug)]
+pub(super) struct ResolvedAlias<G> {
     pub(super) canonical_id: Arc<str>,
     pub(super) self_hosted: bool,
+    pub(super) pinned: Option<Arc<G>>,
 }
 
 #[derive(Debug, Default)]
