@@ -4190,8 +4190,8 @@ impl HuggingFaceTokenizer {
         self.render_marked_with_controls(messages, params, None, &[])
     }
 
-    /// [`Self::render_marked`] with trusted `control_spans` (marked Jinja only), for a caller that
-    /// appends `assistant_prefix` after the render; DeepSeek V4 reads whether one follows.
+    /// [`Self::render_marked`] with trusted `control_spans` (marked Jinja and GLM), for a caller
+    /// that appends `assistant_prefix` after the render; DeepSeek V4 reads whether one follows.
     fn render_marked_with_controls(
         &self,
         messages: Cow<'_, [serde_json::Value]>,
@@ -4348,8 +4348,8 @@ impl HuggingFaceTokenizer {
         assistant_prefix: Option<&str>,
         control_spans: &[ControlSpan],
     ) -> Result<ChatTemplateOutput> {
-        // DeepSeek V4 closes a trailing assistant with EOS (then the header, if
-        // asked) and reports the header read from the marked render.
+        // DeepSeek V4 closes a trailing assistant with EOS, then writes the header if asked, except
+        // before a prefix in thinking mode, and reports the header read from the marked render.
         let generation_prompt_unless_continued = params.generation_prompt_unless_continued();
         let specials = params.special_tokens.unwrap_or(&self.special_tokens);
         let flash = self.chat_template.glm_flash_marked(&params);
