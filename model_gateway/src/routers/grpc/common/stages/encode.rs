@@ -665,7 +665,7 @@ impl PreparedInputPlan {
         let p = prefill
             .prepared_input()
             .ok_or_else(|| tonic::Status::unavailable("missing P capability"))?;
-        decode
+        let d = decode
             .prepared_input()
             .ok_or_else(|| tonic::Status::unavailable("missing D capability"))?;
         let mut seen_urls = HashSet::with_capacity(assignments.len());
@@ -726,6 +726,13 @@ impl PreparedInputPlan {
                     }
                 }
             });
+        let layout_contract = if p.supports_layout(prepared_input::LAYOUT_COMPACT)
+            && d.supports_layout(prepared_input::LAYOUT_COMPACT)
+        {
+            prepared_input::LAYOUT_COMPACT
+        } else {
+            prepared_input::LAYOUT
+        };
         let parts: Vec<PreparedInputPart> = PreparedAttempt {
             prefill_rid: &prefill_rid,
             decode_rid: &decode_rid,
@@ -736,7 +743,7 @@ impl PreparedInputPlan {
             prefill_host: &p.bootstrap_host,
             encoder_receive_endpoints,
         }
-        .lay_on(generation, media)
+        .lay_on_with_layout(generation, media, layout_contract)
         .into_iter()
         .map(|part| {
             // The wire module names the encoder of a part by its place in the list it got.

@@ -22,6 +22,15 @@ pub const VERSION: u32 = 1;
 /// on.
 pub const LAYOUT: &str = "sglang_native_manifest_v1";
 
+/// Compact layout contract negotiated when both prefill and decode workers advertise support for
+/// little-endian token IDs, derived padding, and affine M-RoPE runs.
+pub const LAYOUT_COMPACT: &str = "sglang_native_manifest_v2";
+
+/// Whether `layout` names a prepared-input layout contract supported by this build.
+pub fn is_supported_layout(layout: &str) -> bool {
+    matches!(layout, LAYOUT | LAYOUT_COMPACT)
+}
+
 /// Whether `topology_contract` names the single-host topology of `tp_size` ranks: one, two, four or
 /// eight.
 pub fn is_valid_topology(tp_size: u32, topology_contract: &str) -> bool {
@@ -54,6 +63,8 @@ pub struct PreparedInputCapability {
     pub receive_endpoint: String,
     pub tp_size: u32,
     pub ready: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_layouts: Vec<String>,
 }
 
 impl PreparedInputCapability {
@@ -66,6 +77,12 @@ impl PreparedInputCapability {
     /// The capability among a worker's labels, where they carry one that parses.
     pub fn of(labels: &HashMap<String, String>) -> Option<Self> {
         Self::parse(labels.get(CAPABILITY_LABEL)?)
+    }
+
+    /// Whether this worker advertises support for `layout` either as its primary `layout_contract`
+    /// or inside `supported_layouts`.
+    pub fn supports_layout(&self, layout: &str) -> bool {
+        self.layout_contract == layout || self.supported_layouts.iter().any(|item| item == layout)
     }
 
     fn contracts_align(&self, other: &Self) -> bool {

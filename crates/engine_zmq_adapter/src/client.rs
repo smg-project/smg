@@ -238,6 +238,7 @@ pub(crate) struct ZmqConnectionMeta {
     request_timeout: OnceLock<Duration>,
     per_image: PerImageItems,
     ranks_take_dispatch_notices: bool,
+    ranks_support_compact_managed_layout: bool,
     ranks_support_b64_envelope: bool,
     tokenspeed: TokenSpeedHandshakes,
     tokenspeed_session_cache: OnceLock<SessionCache>,
@@ -452,7 +453,9 @@ impl ZmqEngineClient {
                 .sglang_managed
                 .as_ref()
                 .is_none_or(|cap| {
-                    cap.version != 1 || cap.role != role || cap.layout != binding.layout_contract
+                    cap.version != 1
+                        || cap.role != role
+                        || !cap.supports_layout(&binding.layout_contract)
                 })
         }) {
             return Err(tonic::Status::failed_precondition(
@@ -691,6 +694,16 @@ impl ZmqEngineClient {
             .engines
             .iter()
             .all(|engine| takes_dispatch_notices(&engine.ready_response));
+        let ranks_support_compact_managed_layout = !transport.engines.is_empty()
+            && transport.engines.iter().all(|engine| {
+                engine
+                    .ready_response
+                    .sglang_managed
+                    .as_ref()
+                    .is_some_and(|cap| {
+                        cap.supports_layout(smg_grpc_client::sglang_managed::LAYOUT_COMPACT)
+                    })
+            });
         let ranks_support_b64_envelope = !transport.engines.is_empty()
             && transport.engines.iter().all(|engine| {
                 engine
@@ -758,6 +771,7 @@ impl ZmqEngineClient {
                 request_timeout: OnceLock::new(),
                 per_image,
                 ranks_take_dispatch_notices,
+                ranks_support_compact_managed_layout,
                 ranks_support_b64_envelope,
                 tokenspeed,
                 tokenspeed_session_cache: OnceLock::new(),
@@ -811,6 +825,11 @@ impl ZmqEngineClient {
     /// Set once: a later call changes nothing.
     pub fn set_request_timeout(&self, timeout: Duration) {
         let _ = self.meta.request_timeout.set(timeout);
+    }
+
+    /// Whether every connected scheduler rank advertised the compact v2 managed EPD layout.
+    pub fn ranks_support_compact_managed_layout(&self) -> bool {
+        self.meta.ranks_support_compact_managed_layout
     }
 
     pub fn note_engine_truncates_long_prompts(&self) {
@@ -2703,6 +2722,10 @@ mod tests {
             version: 1,
             role: "decode".into(),
             layout: smg_grpc_client::sglang_managed::LAYOUT.into(),
+            layouts: vec![
+                smg_grpc_client::sglang_managed::LAYOUT.into(),
+                smg_grpc_client::sglang_managed::LAYOUT_COMPACT.into(),
+            ],
             envelope: Some("b64".into()),
         });
         let (client, engine, directory) =
@@ -2940,6 +2963,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn managed_decode_accepts_v2_layout_and_legacy_plugin_refuses_v2() {
+        use engine_zmq_client::{
+            codec::{decode_msgpack, OpaqueValue},
+            protocol::{
+                handshake::ManagedSglangHandshake,
+                sglang::request::{SglangRequestType, TokenizedGenerateReqInput},
+            },
+        };
+        use prost::Message;
+
+        let (client, mut engine, _directory, mut binding) = managed_decode_pair().await;
+        assert!(client.ranks_support_compact_managed_layout());
+        binding.layout_contract = smg_grpc_client::sglang_managed::LAYOUT_COMPACT.into();
+        let expected_ids = vec![101u32, 151_655, 151_655, 202];
+        let compact_manifest = managed::PreparedDecodeInput {
+            version: 1,
+            binding: Some(binding.clone()),
+            unpadded_ids_le: expected_ids
+                .iter()
+                .flat_map(|id| id.to_le_bytes())
+                .collect(),
+            derive_padded_ids: true,
+            image_token_id: 151_655,
+            ..Default::default()
+        };
+        let compact_wire = compact_manifest.encode_to_vec();
+        let mut req = managed_decode_request();
+        req.tokenized.as_mut().unwrap().input_ids = vec![999];
+        let _stream = client
+            .generate_sglang_managed(
+                req,
+                &binding,
+                None,
+                Some(ManagedDecodeInput::new(
+                    expected_ids.clone(),
+                    compact_wire.clone(),
+                )),
+            )
+            .await
+            .expect("compact decode submission succeeds");
+        let frame = engine.recv_request().await.unwrap();
+        assert_eq!(frame[0], SglangRequestType::Add.to_frame());
+        let wire: TokenizedGenerateReqInput = decode_msgpack(&frame[1]).unwrap();
+        assert_eq!(
+            wire.input_ids, expected_ids,
+            "compact unpadded_ids must overwrite placeholder tokenized.input_ids"
+        );
+        let Some(OpaqueValue::Map(custom)) = wire.sampling_params.custom_params else {
+            panic!("expected custom_params map");
+        };
+        let Some((_, OpaqueValue::Map(envelope))) = custom
+            .iter()
+            .find(|(k, _)| k.as_str() == Some("__smg_managed_epd_v1"))
+        else {
+            panic!("expected __smg_managed_epd_v1 map");
+        };
+        let manifest_encoded = envelope
+            .iter()
+            .find(|(k, _)| k.as_str() == Some("manifest"))
+            .and_then(|(_, v)| v.as_str())
+            .expect("manifest must be encoded as a b64: string");
+        assert_eq!(
+            STANDARD
+                .decode(
+                    manifest_encoded
+                        .strip_prefix("b64:")
+                        .expect("manifest must carry b64: prefix"),
+                )
+                .expect("valid manifest base64"),
+            compact_wire
+        );
+
+        // Legacy plugin omitting layouts refuses v2 binding cleanly while accepting v1.
+        let mut legacy_ready = default_ready_response();
+        legacy_ready.sglang_managed = Some(ManagedSglangHandshake {
+            version: 1,
+            role: "decode".into(),
+            layout: smg_grpc_client::sglang_managed::LAYOUT.into(),
+            layouts: Vec::new(),
+            envelope: Some("b64".into()),
+        });
+        let (legacy_client, _legacy_engine, _legacy_dir) =
+            crate::test_support::connected_pair_declaring(RuntimeType::Sglang, legacy_ready).await;
+        assert!(!legacy_client.ranks_support_compact_managed_layout());
+        assert_eq!(
+            legacy_client
+                .generate_sglang_managed(
+                    managed_decode_request(),
+                    &binding,
+                    None,
+                    Some(ManagedDecodeInput::new(expected_ids, compact_wire)),
+                )
+                .await
+                .err()
+                .expect("legacy engine must reject v2 binding")
+                .code(),
+            Code::FailedPrecondition
+        );
+    }
+
+    #[tokio::test]
     async fn managed_decode_falls_back_to_hex_when_engine_omits_b64_envelope() {
         use engine_zmq_client::{
             codec::{decode_msgpack, OpaqueValue},
@@ -2955,6 +3079,7 @@ mod tests {
             version: 1,
             role: "decode".into(),
             layout: smg_grpc_client::sglang_managed::LAYOUT.into(),
+            layouts: Vec::new(),
             envelope: None,
         });
         let (client, mut engine, _directory) =
@@ -3042,6 +3167,7 @@ mod tests {
             version: 1,
             role: "decode".into(),
             layout: smg_grpc_client::sglang_managed::LAYOUT.into(),
+            layouts: Vec::new(),
             envelope: Some("b64".into()),
         });
         let mut ready_legacy = ready_b64.clone();
@@ -3142,6 +3268,7 @@ mod tests {
             version: 1,
             role: "prefill".into(),
             layout: smg_grpc_client::sglang_managed::LAYOUT.into(),
+            layouts: Vec::new(),
             envelope: Some("b64".into()),
         });
         let (client, mut engine, _directory) =
@@ -3237,6 +3364,7 @@ mod tests {
             version: 1,
             role: "prefill".into(),
             layout: smg_grpc_client::sglang_managed::LAYOUT.into(),
+            layouts: Vec::new(),
             envelope: Some("b64".into()),
         });
         let (client, rank0, rank1) = tokio::join!(

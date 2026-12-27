@@ -4535,6 +4535,7 @@ async fn managed_harness(role: &str) -> Harness {
         version: 1,
         role: managed.capabilities.role.clone(),
         layout: LAYOUT.into(),
+        layouts: Vec::new(),
         envelope: Some("b64".into()),
     });
     let server =
@@ -4603,6 +4604,61 @@ fn prepared_native_labels_follow_the_engine_capability() {
                 .message()
                 .contains("does not support media routing labels"));
         }
+    }
+}
+
+#[tokio::test]
+async fn prepared_server_info_advertises_compact_layouts_only_when_engine_declares_v2() {
+    use engine_zmq_client::protocol::handshake::ManagedSglangHandshake;
+    use smg_grpc_client::sglang_managed::{proto, LAYOUT, LAYOUT_COMPACT};
+
+    for advertise_v2 in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let handshake = handshake_address(dir.path());
+        let mut managed = managed_test_config("decode");
+        // Prepopulate v2 in config to prove server_info derives supported_layouts solely from the
+        // live engine handshake and clears it for legacy schedulers.
+        managed.capabilities.supported_layouts = vec![LAYOUT.into(), LAYOUT_COMPACT.into()];
+        let mut ready = sglang_ready_response();
+        ready.sglang_managed = Some(ManagedSglangHandshake {
+            version: 1,
+            role: "decode".into(),
+            layout: LAYOUT.into(),
+            layouts: if advertise_v2 {
+                vec![LAYOUT.into(), LAYOUT_COMPACT.into()]
+            } else {
+                Vec::new()
+            },
+            envelope: Some("b64".into()),
+        });
+        let server = SglangServicerServer::start_managed(
+            config(dir.path(), &handshake, model_info()),
+            managed,
+        )
+        .unwrap();
+        let _engine = connect_to_frontend(&handshake, EngineId::from_engine_index(0), ready)
+            .await
+            .unwrap();
+        wait_until(|| server.engine_ready()).await;
+        let mut client = SglangSchedulerClient::new(grpc_channel(server.address()).await);
+        let info = client
+            .get_server_info(sg::GetServerInfoRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        let fields = info.server_args.unwrap().fields;
+        let raw_cap = match fields.get("sglang_prepared").and_then(|v| v.kind.as_ref()) {
+            Some(Kind::StringValue(s)) => s.as_str(),
+            other => panic!("expected sglang_prepared string label, got {other:?}"),
+        };
+        let cap: proto::Capabilities = serde_json::from_str(raw_cap).unwrap();
+        assert_eq!(cap.layout_contract, LAYOUT);
+        let expected_layouts: Vec<String> = if advertise_v2 {
+            vec![LAYOUT.into(), LAYOUT_COMPACT.into()]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(cap.supported_layouts, expected_layouts);
     }
 }
 
@@ -5189,6 +5245,133 @@ async fn prepared_decode_forwards_validated_manifest_bytes_verbatim_as_b64() {
     send(
         &mut engine_out,
         &batch("decode-verbatim", vec![42], 1, Some("stop"), None),
+    )
+    .await;
+    assert_eq!(
+        chunk(stream.message().bounded().await.unwrap().unwrap()).token_ids,
+        vec![42]
+    );
+    assert_eq!(
+        complete(stream.message().bounded().await.unwrap().unwrap()).output_ids,
+        vec![42]
+    );
+    wait_until(|| server.state.shared.registry.active() == 0).await;
+    server.stop(Duration::from_secs(5)).unwrap();
+}
+
+#[tokio::test]
+async fn prepared_decode_unpacks_compact_unpadded_ids_le_and_forwards_verbatim_as_b64() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use engine_zmq_client::{codec::OpaqueValue, protocol::handshake::ManagedSglangHandshake};
+    use prost::Message;
+    use smg_grpc_client::sglang_managed::{proto, LAYOUT, LAYOUT_COMPACT, VERSION};
+
+    let dir = tempfile::tempdir().unwrap();
+    let handshake = handshake_address(dir.path());
+    let managed = managed_test_config("decode");
+    let mut ready = sglang_ready_response();
+    ready.sglang_managed = Some(ManagedSglangHandshake {
+        version: 1,
+        role: "decode".into(),
+        layout: LAYOUT.into(),
+        layouts: vec![LAYOUT.into(), LAYOUT_COMPACT.into()],
+        envelope: Some("b64".into()),
+    });
+    let server =
+        SglangServicerServer::start_managed(config(dir.path(), &handshake, model_info()), managed)
+            .unwrap();
+    let (mut engine_in, mut engine_out) =
+        connect_to_frontend(&handshake, EngineId::from_engine_index(0), ready)
+            .await
+            .unwrap()
+            .split();
+    wait_until(|| server.engine_ready()).await;
+    let mut client = SglangSchedulerClient::new(grpc_channel(server.address()).await);
+
+    let mut binding = prepared_binding("prefill-compact", "decode-compact");
+    binding.layout_contract = LAYOUT_COMPACT.into();
+    let expected_ids = vec![1u32, 151_655, 2];
+    let mrope_runs_le: Vec<u8> = [3i64, 0, 0, 0, 1, 1, 1]
+        .into_iter()
+        .flat_map(i64::to_le_bytes)
+        .collect();
+    let manifest = proto::PreparedDecodeInput {
+        version: VERSION,
+        binding: Some(binding.clone()),
+        unpadded_ids_le: expected_ids
+            .iter()
+            .flat_map(|id| id.to_le_bytes())
+            .collect(),
+        derive_padded_ids: true,
+        images: vec![proto::ImageMetadata {
+            occurrence: 0,
+            full_identity: vec![7; 32],
+            pad_values: vec![1_000_001],
+            offsets: vec![proto::Offset { start: 1, end: 1 }],
+            native_format: 1,
+            grid_thw: vec![1, 1, 1],
+            native_hash: 1,
+            ..Default::default()
+        }],
+        mrope_runs_le,
+        mrope_delta: Some(proto::IntegerArray {
+            shape: vec![1],
+            values: vec![0],
+        }),
+        image_token_id: 151_655,
+        ..Default::default()
+    };
+    let mut raw_manifest = manifest.encode_to_vec();
+    raw_manifest.extend_from_slice(&[0xc0, 0x07, 0x2a]);
+    assert_ne!(raw_manifest, manifest.encode_to_vec());
+
+    let mut decode_req = generate_request("decode-compact", false, Vec::new());
+    decode_req.tokenized.as_mut().unwrap().input_ids = vec![999];
+    decode_req.prepared_control = PrefillStart {
+        version: VERSION,
+        timeout_ms: 30_000,
+        binding: Some(binding.clone()),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    decode_req.prepared_input = raw_manifest.clone();
+
+    let mut stream = client.generate(decode_req).await.unwrap().into_inner();
+    let add = recv_add(&mut engine_in).bounded().await;
+    assert_eq!(add.rid, "decode-compact");
+    assert_eq!(
+        add.input_ids, expected_ids,
+        "compact unpadded_ids_le must unpack onto engine wire input_ids"
+    );
+    let Some(OpaqueValue::Map(custom)) = add.sampling_params.custom_params else {
+        panic!("expected managed custom_params map on decode wire");
+    };
+    let Some((_, OpaqueValue::Map(envelope))) = custom
+        .iter()
+        .find(|(key, _)| key.as_str() == Some("__smg_managed_epd_v1"))
+    else {
+        panic!("expected __smg_managed_epd_v1 map");
+    };
+    let manifest_b64 = envelope
+        .iter()
+        .find(|(key, _)| key.as_str() == Some("manifest"))
+        .and_then(|(_, value)| value.as_str())
+        .expect("manifest must be encoded as a b64: string");
+    let decoded_manifest = STANDARD
+        .decode(
+            manifest_b64
+                .strip_prefix("b64:")
+                .expect("manifest must carry b64: prefix"),
+        )
+        .expect("valid manifest base64");
+    assert_eq!(
+        decoded_manifest, raw_manifest,
+        "compact manifest bytes must be forwarded verbatim without re-encoding"
+    );
+
+    send(
+        &mut engine_out,
+        &batch("decode-compact", vec![42], 1, Some("stop"), None),
     )
     .await;
     assert_eq!(
@@ -6011,6 +6194,7 @@ async fn managed_pd_admits_stand_in_bootstrap_warmup_while_holding_readiness() {
             version: 1,
             role: managed.capabilities.role.clone(),
             layout: LAYOUT.into(),
+            layouts: Vec::new(),
             envelope: Some("b64".into()),
         });
         let mut model = model_info();

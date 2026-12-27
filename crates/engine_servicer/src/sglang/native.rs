@@ -14,8 +14,9 @@ use futures::{Stream, StreamExt};
 use prost::Message;
 use smg_grpc_client::{
     sglang_managed::{
-        normalized_capabilities, proto, validate_binding, validate_capabilities,
-        validate_encode_plan, validate_manifest, validate_prepared_request, Limits, VERSION,
+        copy_unpadded_ids_into, normalized_capabilities, proto, validate_binding,
+        validate_capabilities, validate_encode_plan, validate_manifest, validate_prepared_request,
+        Limits, VERSION,
     },
     sglang_proto as sg,
 };
@@ -134,12 +135,16 @@ pub(super) fn generate(
         let manifest = proto::PreparedDecodeInput::decode(manifest_bytes.as_slice())
             .map_err(|_| Status::invalid_argument("malformed prepared input"))?;
         runtime.validate_layout(&manifest, &binding)?;
+        let unpadded_ids = if manifest.unpadded_ids_le.is_empty() {
+            manifest.unpadded_ids
+        } else {
+            let mut ids = Vec::new();
+            copy_unpadded_ids_into(&manifest, &mut ids);
+            ids
+        };
         (
             None,
-            Some(ManagedDecodeInput::new(
-                manifest.unpadded_ids,
-                manifest_bytes,
-            )),
+            Some(ManagedDecodeInput::new(unpadded_ids, manifest_bytes)),
         )
     };
     request.prepared_control.clear();
