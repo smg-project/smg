@@ -184,6 +184,18 @@ _RUST_NON_CODE = re.compile(
     r"|b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|[^\n])|[^'\\\n])'",
     re.DOTALL,
 )
+_RUST_MOD_TOKEN = re.compile(
+    r'b?r(?P<h>#*)"[\s\S]*?"(?P=h)'
+    r'|b?"(?:\\.|[^"\\])*"'
+    r"|b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|[^\n])|[^'\\\n])'"
+    r'|(?P<include>(?<![.#\w])include!\s*\(\s*"(?P<inc_path>[^"]+)"\s*\))'
+    r"|(?P<attr>#\[)"
+    r"|(?P<vis>(?<![.#\w])pub(?:\s*\([^)]*\)|\b))"
+    r"|(?P<mod>(?<![.#\w])mod\s+(?P<mod_name>[A-Za-z_]\w*)\s*(?P<mod_end>[;{]))"
+    r"|(?P<brace>[{}])"
+    r"|(?P<other>[A-Za-z_]\w*|\S)",
+    re.DOTALL,
+)
 _RUST_ITEM = re.compile(
     r"((?:#\[[^\]]*\]\s*)*)(pub(?:\([^)]*\))?\s+)?(?:(?:async|unsafe|const)\s+)*"
     r"(?:fn\s+(\w+)|(impl)(?:<[^>]*>)?\s+(?:[A-Za-z0-9_:<>,\s]+\s+for\s+)?(\w+)|mod\s+(\w+))"
@@ -195,6 +207,42 @@ def strip_rust_comments(src: str) -> str:
     return _RUST_NON_CODE.sub(
         lambda m: " " if m.group(0).startswith(("//", "/*")) else m.group(0), src
     )
+
+
+def _use_aliases(clean: str) -> tuple[dict[str, set[str]], list[tuple[str, str, str]]]:
+    """Return alias->origins mappings from `use ... as ...` statements plus pub-use alias tuples."""
+    aliases: dict[str, set[str]] = {}
+    pub_aliases: list[tuple[str, str, str]] = []
+    for m in re.finditer(r"(pub(?:\s*\([^)]*\))?\s+)?\buse\s+([^;]+);", clean):
+        is_pub = bool(m.group(1))
+        body = m.group(2)
+        pairs: list[tuple[str, str]] = []
+        for seg, alias in re.findall(
+            r"\b([A-Za-z_]\w*)\s*::\s*\{[^{}]*\bself\s+as\s+([A-Za-z_]\w*)\b", body
+        ):
+            if alias != "_":
+                pairs.append((seg, alias))
+        for orig, alias in re.findall(r"\b([A-Za-z_]\w*)\s+as\s+([A-Za-z_]\w*)\b", body):
+            if orig != "self" and alias != "_":
+                pairs.append((orig, alias))
+        for orig, alias in pairs:
+            aliases.setdefault(alias, set()).add(orig)
+            if is_pub:
+                pub_aliases.append((body, orig, alias))
+    return aliases, pub_aliases
+
+
+def _expand_aliases(tokens: set[str], aliases: dict[str, set[str]]) -> set[str]:
+    """Close a token set under `use ... as ...` aliases in the same file."""
+    expanded = set(tokens)
+    queue = list(tokens)
+    while queue:
+        tok = queue.pop()
+        for orig in aliases.get(tok, ()):
+            if orig not in expanded:
+                expanded.add(orig)
+                queue.append(orig)
+    return expanded
 
 
 def gc_hits_in_sources(
@@ -238,13 +286,19 @@ def harness_gc_items(
     file_tokens: dict[str, set[str]] = {}
     lib_items: list[tuple[str, str, bool, set[str]]] = []
     test_items: list[tuple[str, str, set[str]]] = []
+    pub_aliases: list[tuple[str, str, str, str]] = []
     lib_clean = _RUST_NON_CODE.sub(" ", (harness_src / "lib.rs").read_text())
     lib_reexports = " ".join(re.findall(r"pub\s+use\s+[^;]+;", lib_clean))
     cfg_test_mods = set(re.findall(r"#\[cfg\(test\)\]\s*mod\s+(\w+)\s*;", lib_clean))
     for path in sorted(harness_src.rglob("*.rs")):
         clean = _RUST_NON_CODE.sub(" ", path.read_text())
         mod_name = path.stem if path.name != "mod.rs" else path.parent.name
-        file_tokens.setdefault(mod_name, set()).update(re.findall(r"\b[A-Za-z_]\w*\b", clean))
+        file_aliases, file_pub_aliases = _use_aliases(clean)
+        for body, orig, alias in file_pub_aliases:
+            pub_aliases.append((mod_name, body, orig, alias))
+        file_tokens.setdefault(mod_name, set()).update(
+            _expand_aliases(set(re.findall(r"\b[A-Za-z_]\w*\b", clean)), file_aliases)
+        )
         i, n, depth = 0, len(clean), 0
         while i < n:
             if depth == 0 and (m := _RUST_ITEM.match(clean, i)):
@@ -260,7 +314,9 @@ def harness_gc_items(
                     while j < n and d > 0:
                         d += (clean[j] == "{") - (clean[j] == "}")
                         j += 1
-                    toks = set(re.findall(r"(?<!\.)\b[A-Za-z_]\w*\b", clean[start:j]))
+                    toks = _expand_aliases(
+                        set(re.findall(r"(?<!\.)\b[A-Za-z_]\w*\b", clean[start:j])), file_aliases
+                    )
                     if is_test or mod_name in cfg_test_mods:
                         test_items.append((mod_name, name, toks))
                     else:
@@ -290,11 +346,29 @@ def harness_gc_items(
             ):
                 gc_items[(mod_name, name)] = is_pub
                 changed = True
+        for (src_mod, item), pub in list(gc_items.items()):
+            if (
+                pub
+                and src_mod != "lib"
+                and ("lib", item) not in gc_items
+                and re.search(rf"\b{src_mod}\s*::\s*(?:\*|[^;]*\b{item}\b)", lib_reexports)
+            ):
+                gc_items[("lib", item)] = True
+                changed = True
+            for mod_name, body, orig, alias in pub_aliases:
+                if not (pub or src_mod == mod_name):
+                    continue
+                if item == orig and (
+                    src_mod in (mod_name, "lib") or re.search(rf"\b{src_mod}\b", body)
+                ):
+                    if (mod_name, alias) not in gc_items:
+                        gc_items[(mod_name, alias)] = True
+                        changed = True
+                if pub and src_mod == orig and (alias, item) not in gc_items:
+                    gc_items[(alias, item)] = True
+                    changed = True
 
     pub_gc = {target for target, pub in gc_items.items() if pub}
-    for mod_name, item in list(pub_gc):
-        if mod_name != "lib" and re.search(rf"\b{mod_name}::(?:\*|[^;]*\b{item}\b)", lib_reexports):
-            pub_gc.add(("lib", item))
     test_hits = [
         (mod, name, sorted(f"{t[0]}::{t[1]}" for t in gc_items if calls(mod, toks, t, gc_items[t])))
         for mod, name, toks in test_items
@@ -305,30 +379,84 @@ def harness_gc_items(
 
 def integration_binary_files(root_file: Path) -> set[Path]:
     """Transitive Rust source files included by one gateway integration binary."""
+    root_resolved = root_file.resolve()
     seen: set[Path] = set()
-    stack = [root_file.resolve()]
+    stack = [root_resolved]
     while stack:
         f = stack.pop()
         if f in seen or not f.is_file():
             continue
         seen.add(f)
         txt = strip_rust_comments(f.read_text())
-        dirs = [f.parent] + ([f.parent / f.stem] if f.name != "mod.rs" else [])
-        for rel in re.findall(
-            r'#\[path\s*=\s*"([^"]+)"\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*;'
-            r'|include!\s*\(\s*"([^"]+)"\s*\)',
-            txt,
-        ):
-            for base in dirs:
-                if (cand := (base / (rel[0] or rel[1])).resolve()).is_file():
-                    stack.append(cand)
-                    break
-        for name in re.findall(r"(?:^|\n)\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;", txt):
-            for base in dirs:
-                for cand in (base / f"{name}.rs", base / name / "mod.rs"):
-                    if cand.is_file():
+        if f == root_resolved or f.name == "mod.rs":
+            dirs = [f.parent]
+        else:
+            dirs = [f.parent / f.stem, f.parent]
+        i, n, depth = 0, len(txt), 0
+        inline_mods: list[tuple[int, str]] = []
+        pending_path: str | None = None
+        while m := _RUST_MOD_TOKEN.search(txt, i):
+            if m.group("attr"):
+                j, bdepth = m.end(), 1
+                while j < n and bdepth > 0:
+                    if nm := _RUST_NON_CODE.match(txt, j):
+                        j = nm.end()
+                        continue
+                    bdepth += (txt[j] == "[") - (txt[j] == "]")
+                    j += 1
+                if pm := re.search(r'\bpath\s*=\s*"([^"]+)"', txt[m.end() : max(m.end(), j - 1)]):
+                    pending_path = pm.group(1)
+                i = j
+                continue
+            if m.group("vis"):
+                i = m.end()
+                continue
+            if m.group("mod"):
+                mod_name = m.group("mod_name")
+                mod_end = m.group("mod_end")
+                path_attr = pending_path
+                pending_path = None
+                inline_rel = Path(*[seg for _, seg in inline_mods]) if inline_mods else Path()
+                if mod_end == "{":
+                    depth += 1
+                    inline_mods.append((depth, path_attr or mod_name))
+                else:
+                    bases = [base / inline_rel for base in dirs]
+                    if path_attr:
+                        for base in bases:
+                            if (cand := (base / path_attr).resolve()).is_file():
+                                stack.append(cand)
+                                break
+                    else:
+                        found = False
+                        for base in bases:
+                            for cand in (base / f"{mod_name}.rs", base / mod_name / "mod.rs"):
+                                if cand.is_file():
+                                    stack.append(cand.resolve())
+                                    found = True
+                                    break
+                            if found:
+                                break
+                i = m.end()
+                continue
+            if m.group("include"):
+                pending_path = None
+                inc_path = m.group("inc_path")
+                for base in (f.parent, *dirs):
+                    if (cand := (base / inc_path).resolve()).is_file():
                         stack.append(cand)
                         break
+                i = m.end()
+                continue
+            pending_path = None
+            if brace := m.group("brace"):
+                if brace == "{":
+                    depth += 1
+                else:
+                    depth = max(0, depth - 1)
+                    while inline_mods and inline_mods[-1][0] > depth:
+                        inline_mods.pop()
+            i = m.end()
     return seen
 
 
@@ -903,50 +1031,131 @@ class ShardTableTests(unittest.TestCase):
             ["SMG_TEST_GRAND_CENTRAL (startup_tests.rs)"],
         )
         # The module walker must keep string literals intact when stripping
-        # comments so `#[path]`, `include!`, and `mod` edges after a continued
-        # string containing `/*` are still discovered.
+        # comments so `#[path]`, `include!`, same-line attributed `mod`, and
+        # external `mod` declarations inside inline modules (one-line and
+        # multi-line) after a continued string containing `/*` are all discovered.
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "probe_bin.rs"
             via_path = Path(tmp) / "via_path.rs"
             via_include = Path(tmp) / "via_include.rs"
             via_mod = Path(tmp) / "via_mod.rs"
+            same_line_attr = Path(tmp) / "gc_child.rs"
+            inline_one_line = Path(tmp) / "outer_inline" / "leaf.rs"
+            inline_multi_line = Path(tmp) / "outer_multi" / "nested" / "deep.rs"
+            inline_one_line.parent.mkdir(parents=True)
+            inline_multi_line.parent.mkdir(parents=True)
             via_path.write_text(
                 "pub fn hit() { let _ = smg_test_harness::grand_central_forced(); }\n"
             )
             via_include.write_text("const INCLUDED: usize = 1;\n")
             via_mod.write_text("pub fn noop() {}\n")
+            same_line_attr.write_text(
+                "pub fn attr_hit() { let _ = smg_test_harness::grand_central_forced(); }\n"
+            )
+            inline_one_line.write_text(
+                "pub fn one_line_hit() { let _ = smg_test_harness::grand_central_forced(); }\n"
+            )
+            inline_multi_line.write_text(
+                "pub fn multi_line_hit() { let _ = smg_test_harness::grand_central_forced(); }\n"
+            )
             root.write_text(
                 'const GLOB: &str = "granite/render/*";\n'
                 'const NOTE: &str = "line one \\\n'
                 '    line two /* still inside string";\n'
+                'const UNBALANCED_BRACE: &str = "{";\n'
                 '#[path = "via_path.rs"]\n'
-                "mod via_path;\n"
+                "mod routed;\n"
                 'include!("via_include.rs");\n'
                 "mod via_mod;\n"
+                "#[cfg(test)] mod gc_child;\n"
+                "mod outer_inline { mod leaf; }\n"
+                "pub(crate) mod outer_multi {\n"
+                "    fn helper() { if true { let _ = 1; } }\n"
+                "    mod nested {\n"
+                "        mod deep;\n"
+                "    }\n"
+                "}\n"
                 'const END: &str = "*/render/common-0";\n'
             )
             discovered = integration_binary_files(root)
             self.assertEqual(
                 discovered,
-                {root.resolve(), via_path.resolve(), via_include.resolve(), via_mod.resolve()},
+                {
+                    root.resolve(),
+                    via_path.resolve(),
+                    via_include.resolve(),
+                    via_mod.resolve(),
+                    same_line_attr.resolve(),
+                    inline_one_line.resolve(),
+                    inline_multi_line.resolve(),
+                },
             )
             sources = {p.name: p.read_text() for p in sorted(discovered)}
             self.assertIn("lib::grand_central_forced", gc_hits_in_sources(sources, pub_gc))
+            # Verify each newly covered edge discovers a GC hit on its own too.
+            for label, body, target in (
+                (
+                    "same-line attribute",
+                    "#[cfg(test)] mod gc_child;\n",
+                    same_line_attr,
+                ),
+                (
+                    "one-line inline mod",
+                    "mod outer_inline { mod leaf; }\n",
+                    inline_one_line,
+                ),
+                (
+                    "multi-line inline mod",
+                    "mod outer_multi {\n    mod nested {\n        mod deep;\n    }\n}\n",
+                    inline_multi_line,
+                ),
+            ):
+                with self.subTest(edge=label):
+                    single = Path(tmp) / f"single_{target.stem}.rs"
+                    single.write_text(body)
+                    found = integration_binary_files(single)
+                    self.assertEqual(found, {single.resolve(), target.resolve()})
+                    self.assertIn(
+                        "lib::grand_central_forced",
+                        gc_hits_in_sources({p.name: p.read_text() for p in sorted(found)}, pub_gc),
+                    )
 
-        # A harness helper with an array-typed parameter or return value (`[T; N]`)
-        # must not terminate header scanning at the `;` inside brackets.
+        # A harness helper with an array-typed signature (`[T; N]`) or calling
+        # through `use ... as ...` import aliases (or re-exported via `pub use
+        # ... as ...`) must stay in the Grand Central call graph.
         with tempfile.TemporaryDirectory() as tmp:
             fake_harness = Path(tmp)
             (fake_harness / "lib.rs").write_text(
                 'pub const GRAND_CENTRAL_ENV: &str = "SMG_TEST_GRAND_CENTRAL";\n'
                 "pub fn grand_central_forced() -> bool { false }\n"
+                "use self::grand_central_forced as forced;\n"
+                "pub use self::grand_central_forced as forced_export;\n"
                 "pub fn with_array(prompts: [&str; 4]) -> [bool; 1] {\n"
                 "    [grand_central_forced()]\n"
+                "}\n"
+                "pub fn gc_wrapper() -> bool {\n"
+                "    forced()\n"
                 "}\n"
             )
             synth_pub_gc, synth_test_hits = harness_gc_items(fake_harness)
             self.assertEqual(synth_test_hits, [])
             self.assertIn(("lib", "with_array"), synth_pub_gc)
+            self.assertIn(("lib", "gc_wrapper"), synth_pub_gc)
+            self.assertIn(("lib", "forced_export"), synth_pub_gc)
+            self.assertIn(
+                "lib::gc_wrapper",
+                gc_hits_in_sources(
+                    {"skipped.rs": "fn t() { let _ = smg_test_harness::gc_wrapper(); }\n"},
+                    synth_pub_gc,
+                ),
+            )
+            self.assertIn(
+                "lib::forced_export",
+                gc_hits_in_sources(
+                    {"skipped.rs": "fn t() { let _ = smg_test_harness::forced_export(); }\n"},
+                    synth_pub_gc,
+                ),
+            )
 
     def test_matrix_maps_matched_filters_to_shards(self):
         rows = shard_table()
