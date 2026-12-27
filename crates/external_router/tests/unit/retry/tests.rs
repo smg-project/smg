@@ -173,6 +173,37 @@ async fn test_execute_response_with_retry_success_path_and_hooks() {
 }
 
 #[tokio::test]
+async fn retry_releases_the_discarded_answer_before_backoff_but_returns_the_last_owner() {
+    let owner = Arc::new(());
+    let cfg = RetryConfig {
+        max_retries: 2,
+        ..base_retry_config()
+    };
+    let answer = RetryExecutor::execute_response_with_retry(
+        &cfg,
+        |_| {
+            let mut response = StatusCode::SERVICE_UNAVAILABLE.into_response();
+            response.extensions_mut().insert(Arc::clone(&owner));
+            std::future::ready(response)
+        },
+        |response, _| is_retryable_response(response),
+        |_, _| {
+            assert_eq!(
+                Arc::strong_count(&owner),
+                1,
+                "discarded response still live"
+            )
+        },
+        || assert_eq!(Arc::strong_count(&owner), 2, "exhausted answer discarded"),
+    )
+    .await;
+    assert!(Arc::ptr_eq(
+        answer.extensions().get::<Arc<()>>().unwrap(),
+        &owner
+    ));
+}
+
+#[tokio::test]
 async fn test_execute_response_with_retry_non_retryable_short_circuit() {
     let cfg = base_retry_config();
     let calls = Arc::new(AtomicU32::new(0));

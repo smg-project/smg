@@ -18,6 +18,59 @@ fn parse_generate(samples_per_prompt: u32, body: Value) -> Option<UsageSettlemen
     usage_from_body("/generate", samples_per_prompt, body.to_string().as_bytes())
 }
 
+#[tokio::test]
+async fn issue_9777_quota_resolution_keeps_the_worker_on_success_and_read_error() {
+    use std::time::Duration;
+
+    use axum::http::StatusCode;
+
+    use crate::{
+        middleware::edge_body::{attach_worker_drain, read_buffered_at_edge},
+        rate_limit::test_support::RecordingBackend,
+        routers::common::rate_limit_cell::RateLimitOutcome,
+    };
+
+    let payload = r#"{"usage":{"prompt_tokens":7,"completion_tokens":3}}"#;
+    for limit in [payload.len(), payload.len() - 1] {
+        let (handle, backend) = RecordingBackend::reservation();
+        let reservation = TenantReservation {
+            cell: RateLimitCell::new(),
+            samples_per_prompt: 1,
+        };
+        reservation
+            .cell
+            .set_for_test(RateLimitOutcome::Admitted(handle));
+        let mut response = Response::new(Body::from(payload));
+        let gate = attach_worker_drain(&mut response);
+        let response = tokio::time::timeout(
+            Duration::from_secs(10),
+            resolve(
+                Some(&reservation),
+                "/v1/chat/completions",
+                false,
+                response,
+                limit,
+            ),
+        )
+        .await
+        .unwrap();
+        let status = response.status();
+        let bytes = read_buffered_at_edge(response, &gate);
+        if limit == payload.len() {
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(bytes, payload);
+            assert_eq!(backend.settlements(), vec![usage(7, 3)]);
+            assert_eq!(backend.closes(), 0);
+        } else {
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            let envelope: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(envelope["error"]["code"], "read_response_body_failed");
+            assert!(backend.settlements().is_empty());
+            assert_eq!(backend.closes(), 1);
+        }
+    }
+}
+
 #[test]
 fn each_routes_usage_shape_is_read() {
     let openai = json!({"usage": {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}});

@@ -233,17 +233,19 @@ async fn run_response_hook(wasm_manager: &WasmModuleManager, response: Response)
                 "Response body over the WASM body limit ({} bytes) whose size was not known before the read; the response cannot be relayed",
                 max_body_size
             );
-            return error::internal_error(
+            let answer = error::internal_error(
                 "wasm_response_body_too_large",
                 "Response body exceeded the WASM middleware's body limit",
             );
+            return super::edge_body::BodyDuties::transfer_http_drain(&parts.extensions, answer);
         }
         Err(e) => {
             error!("Failed to read response body for WASM processing: {}", e);
-            return error::internal_error(
+            let answer = error::internal_error(
                 "wasm_response_body_unreadable",
                 "Failed to read response body",
             );
+            return super::edge_body::BodyDuties::transfer_http_drain(&parts.extensions, answer);
         }
     };
 

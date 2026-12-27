@@ -161,7 +161,8 @@ impl HttpDispatchGate {
         self.registration_revision
     }
 
-    /// Reserve just before polling the send future. Each retry needs its own reservation.
+    /// Reserve at logical dispatch. Preparation remains pending until the first transport
+    /// poll returns or the handoff is abandoned. Each retry needs its own reservation.
     pub fn try_reserve(self: Arc<Self>) -> Option<HttpDispatchHandoff> {
         if !self.inner.lock().reserve() {
             return None;

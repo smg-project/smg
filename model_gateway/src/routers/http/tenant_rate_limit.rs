@@ -569,9 +569,13 @@ pub(crate) async fn resolve(
         Ok(bytes) => bytes,
         Err(e) => {
             cell.close_unsettled().await;
-            return error::internal_error(
+            let answer = error::internal_error(
                 "read_response_body_failed",
                 format!("Failed to get response body: {e}"),
+            );
+            return crate::middleware::edge_body::BodyDuties::transfer_http_drain(
+                &parts.extensions,
+                answer,
             );
         }
     };

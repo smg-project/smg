@@ -163,7 +163,7 @@ impl Bed {
                     let at = self
                         .workers
                         .iter()
-                        .position(|w| w.url() == worker.target.url())
+                        .position(|w| w.url() == worker.target().url())
                         .expect("a worker of the pool");
                     places.insert(at);
                 }
@@ -195,20 +195,20 @@ async fn issue_9777_selection_multipart_retry_binds_each_attempt_to_its_winner()
         let registry = &bed.router.worker_registry;
         let snapshot = registry.get_routing_snapshot(MODEL);
         let first = bed.select(&[]).unwrap();
-        let tried = [first.target.base_url().to_owned()];
+        let tried = [first.target().base_url().to_owned()];
         let next = bed.select(&tried).unwrap();
         assert_ne!(
-            first.target.base_url(),
-            next.target.base_url(),
+            first.target().base_url(),
+            next.target().base_url(),
             "{placer:?}"
         );
         for selected in [&first, &next] {
             assert!(Arc::ptr_eq(
                 selection::gate(selected),
-                tracked_http_gate(snapshot.routing(), selected.target.worker()),
+                tracked_http_gate(snapshot.routing(), selected.target().worker()),
             ));
         }
-        registry.remove_by_url(first.target.url()).unwrap();
+        registry.remove_by_url(first.target().url()).unwrap();
         assert!(Arc::clone(selection::gate(&first)).try_reserve().is_none());
         assert!(Arc::clone(selection::gate(&next)).try_reserve().is_some());
     }
@@ -425,9 +425,9 @@ fn kinds_spread(bed: &Bed) -> (usize, usize) {
     let (mut chats, mut forms) = (BTreeSet::new(), BTreeSet::new());
     for _ in 0..4 {
         let placed = super::select_for(&bed.router, MODEL, None);
-        chats.insert(at(placed.expect("a free pool places").target.url()));
+        chats.insert(at(placed.expect("a free pool places").target().url()));
         let placed = bed.select(&[]);
-        forms.insert(at(placed.expect("a free pool places").target.url()));
+        forms.insert(at(placed.expect("a free pool places").target().url()));
     }
     (chats.len(), forms.len())
 }

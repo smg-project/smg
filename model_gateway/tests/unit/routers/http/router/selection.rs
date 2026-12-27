@@ -48,10 +48,7 @@ fn select(
 }
 
 pub(super) fn gate<T>(selection: &HttpSelection<T>) -> &Arc<HttpDispatchGate> {
-    let HttpDispatch::Tracked(gate) = &selection.dispatch else {
-        panic!("expected a tracked registration");
-    };
-    gate
+    selection.tracked_gate().expect("a tracked registration")
 }
 
 #[test]
@@ -69,7 +66,7 @@ fn issue_9777_selection_binds_the_filtered_winner_in_the_original_pool() {
         };
         let selected = select(&router, "m", inputs);
         let captured = gate(&selected);
-        assert!(Arc::ptr_eq(selected.target.worker(), second));
+        assert!(Arc::ptr_eq(selected.target().worker(), second));
         assert!(Arc::ptr_eq(
             captured,
             tracked_http_gate(snapshot.routing(), second)
@@ -81,7 +78,7 @@ fn issue_9777_selection_binds_the_filtered_winner_in_the_original_pool() {
 
         let fleet = registry.global_generation();
         let unnamed = select(&router, UNKNOWN_MODEL_ID, inputs);
-        assert!(Arc::ptr_eq(unnamed.target.worker(), second));
+        assert!(Arc::ptr_eq(unnamed.target().worker(), second));
         assert!(Arc::ptr_eq(
             gate(&unnamed),
             tracked_http_gate(fleet.routing(), second)
@@ -101,7 +98,7 @@ fn issue_9777_selection_binds_the_filtered_winner_in_the_original_pool() {
         assert_eq!(captured.state(), HttpDrainState::Superseded);
         assert!(Arc::clone(captured).try_reserve().is_none());
         let fresh = select(&router, "m", inputs);
-        assert!(!Arc::ptr_eq(fresh.target.worker(), second));
+        assert!(!Arc::ptr_eq(fresh.target().worker(), second));
         assert!(!Arc::ptr_eq(captured, gate(&fresh)));
         assert!(Arc::clone(gate(&fresh)).try_reserve().is_some());
     }
@@ -136,7 +133,7 @@ fn issue_9777_selection_reregistration_inside_the_filter_cannot_rebind_the_winne
         let after = registry.get_routing_snapshot("m");
         let fresh = tracked_http_gate(after.routing(), worker);
         assert!(!Arc::ptr_eq(original, fresh));
-        assert!(Arc::ptr_eq(selected.target.worker(), worker));
+        assert!(Arc::ptr_eq(selected.target().worker(), worker));
         assert!(Arc::ptr_eq(gate(&selected), original));
         assert!(Arc::clone(gate(&selected)).try_reserve().is_none());
         assert!(Arc::clone(fresh).try_reserve().is_some());
@@ -149,7 +146,7 @@ fn issue_9777_selection_neither_pins_the_generation_nor_reserves_a_send() {
     let registry = &router.worker_registry;
     let generation = Arc::downgrade(&registry.get_routing_snapshot("m"));
     let selected = select(&router, "m", PlacementInputs::default());
-    let worker = selected.target.worker();
+    let worker = selected.target().worker();
     let id = registry.get_id_by_url(worker.url()).unwrap();
     registry.remove(&id).unwrap();
     assert!(generation.upgrade().is_none());
@@ -158,7 +155,7 @@ fn issue_9777_selection_neither_pins_the_generation_nor_reserves_a_send() {
     worker.set_status(WorkerStatus::Ready);
     registry.register(Arc::clone(worker)).unwrap();
     let fresh = select(&router, "m", PlacementInputs::default());
-    assert!(Arc::ptr_eq(worker, fresh.target.worker()));
+    assert!(Arc::ptr_eq(worker, fresh.target().worker()));
     assert!(!Arc::ptr_eq(gate(&selected), gate(&fresh)));
     assert!(Arc::clone(gate(&selected)).try_reserve().is_none());
     assert!(Arc::clone(gate(&fresh)).try_reserve().is_some());
@@ -293,7 +290,7 @@ fn external() -> BasicWorker {
 fn issue_9777_selection_accepts_a_published_external_exemption() {
     let router = streaming_router(PolicyConfig::RoundRobin, 1024, vec![external()]);
     let selected = select(&router, UNKNOWN_MODEL_ID, PlacementInputs::default());
-    assert!(matches!(selected.dispatch, HttpDispatch::Exempt));
+    assert!(matches!(selected.reserve(), Ok(None)));
 }
 
 #[test]
@@ -310,16 +307,16 @@ fn issue_9777_selection_get_and_cancel_keep_each_registration_until_send() {
     let [CancelTarget::Regular(first), CancelTarget::Regular(other)] = targets.as_slice() else {
         panic!("both regular workers should receive cancellation");
     };
-    assert!(Arc::ptr_eq(&get.target, &first.target));
+    assert!(Arc::ptr_eq(get.target(), first.target()));
     assert!(Arc::ptr_eq(gate(&get), gate(first)));
     for target in [first, other] {
         assert!(Arc::ptr_eq(
             gate(target),
-            tracked_http_gate(fleet.routing(), &target.target),
+            tracked_http_gate(fleet.routing(), target.target()),
         ));
     }
     drop(fleet);
-    registry.remove_by_url(get.target.url()).unwrap();
+    registry.remove_by_url(get.target().url()).unwrap();
     assert!(Arc::clone(gate(&get)).try_reserve().is_none());
     assert!(Arc::clone(gate(first)).try_reserve().is_none());
     assert!(Arc::clone(gate(other)).try_reserve().is_some());
@@ -339,7 +336,7 @@ fn issue_9777_selection_cancel_distinguishes_external_exemption_from_decode() {
     let [CancelTarget::Regular(regular), CancelTarget::Decode(decode)] = targets.as_slice() else {
         panic!("expected the external regular worker followed by decode");
     };
-    assert!(matches!(regular.dispatch, HttpDispatch::Exempt));
+    assert!(matches!(regular.reserve(), Ok(None)));
     assert!(Arc::ptr_eq(decode, &fleet.pool(RoutingPool::HttpDecode)[0]));
 }
 

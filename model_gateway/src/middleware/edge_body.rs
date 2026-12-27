@@ -17,6 +17,7 @@ use axum::{
     response::Response,
 };
 use http_body::{Body as HttpBody, Frame, SizeHint};
+use smg_worker::http_dispatch::HttpDispatchPermit;
 
 use super::{
     logging::SpanDuty,
@@ -38,6 +39,7 @@ pub(crate) trait Permit: Send {
 
 #[derive(Default)]
 pub(crate) struct BodyDuties {
+    pub(crate) http_drain: Option<HttpDispatchPermit>,
     pub(crate) permit: Option<Box<dyn Permit>>,
     pub(crate) keep_alive: Option<KeepAlive>,
     pub(crate) head_at: Option<Instant>,
@@ -71,6 +73,27 @@ impl BodyDuties {
             .extensions_mut()
             .get_or_insert_default::<DutySlot>();
         fill(&mut slot.0.duties.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+
+    /// A replacement answer owns the same dispatch. Do not move scheduler, span or
+    /// failure duties out of the response that was actually read.
+    pub(crate) fn transfer_http_drain(
+        from: &http::Extensions,
+        mut replacement: Response,
+    ) -> Response {
+        if let Some(slot) = from.get::<DutySlot>() {
+            let drain = slot
+                .0
+                .duties
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .http_drain
+                .take();
+            if let Some(permit) = drain {
+                Self::hand(&mut replacement, |duties| duties.http_drain = Some(permit));
+            }
+        }
+        replacement
     }
 
     pub(crate) fn take(response: &mut Response) -> Self {
@@ -136,6 +159,7 @@ impl Drop for BodyDuties {
 
 pub(crate) struct EdgeBody {
     inner: Body,
+    http_drain: Option<HttpDispatchPermit>,
     guard: Option<InFlightGuard>,
     tracker: Arc<InFlightRequestTracker>,
     outcome: ResponseOutcome,
@@ -162,6 +186,7 @@ impl EdgeBody {
     ) -> Self {
         let mut body = Self {
             inner,
+            http_drain: duties.http_drain.take(),
             guard: Some(guard),
             tracker,
             outcome,
@@ -182,6 +207,7 @@ impl EdgeBody {
     }
 
     fn release(&mut self) {
+        self.http_drain = None;
         if let Some(guard) = self.guard.take() {
             // Drop before reading len() so the gauge reflects the decrement.
             drop(guard);
@@ -341,6 +367,9 @@ pub(crate) fn at_the_edge(mut response: Response) -> Response {
         ))
     })
 }
+
+#[cfg(test)]
+pub(crate) use tests::{attach_worker_drain, read_buffered_at_edge};
 
 #[cfg(test)]
 #[path = "../../tests/unit/middleware/edge_body/tests.rs"]

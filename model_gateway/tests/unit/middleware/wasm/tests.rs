@@ -541,6 +541,37 @@ async fn the_response_hook_passes_an_in_memory_body_over_the_cap_through() {
 }
 
 #[tokio::test]
+async fn issue_9777_wasm_rebuilt_and_error_responses_keep_the_worker_until_delivery() {
+    use crate::middleware::edge_body::{attach_worker_drain, read_buffered_at_edge};
+
+    let manager = manager_with_an_inert_module_under(small_cap());
+    for (body, error) in [
+        (Body::from("plain"), None),
+        (unreadable_body(), Some("wasm_response_body_unreadable")),
+        (unsized_body(1025), Some("wasm_response_body_too_large")),
+    ] {
+        let mut response = Response::new(body);
+        let gate = attach_worker_drain(&mut response);
+        let response = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_response_hook(&manager, response),
+        )
+        .await
+        .unwrap();
+        let status = response.status();
+        let bytes = read_buffered_at_edge(response, &gate);
+        if let Some(code) = error {
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            let envelope: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(envelope["error"]["code"], code);
+        } else {
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(bytes, "plain");
+        }
+    }
+}
+
+#[tokio::test]
 async fn the_response_hook_names_a_streamed_body_over_the_cap() {
     let manager = manager_with_an_inert_module_under(small_cap());
     let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(4);

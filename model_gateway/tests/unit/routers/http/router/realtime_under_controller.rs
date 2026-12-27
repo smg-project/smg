@@ -355,12 +355,9 @@ async fn issue_9777_selection_binds_the_controller_winner_in_the_snapshot_lent_a
             "the pre-relabel answer decides the placement"
         );
         let selected = selected.expect("the relabelled worker");
-        assert!(Arc::ptr_eq(selected.target.worker(), new));
-        let HttpDispatch::Tracked(gate) = &selected.dispatch else {
-            panic!("the relabelled worker is tracked");
-        };
-        assert!(Arc::ptr_eq(gate, new_gate));
-        assert!(Arc::clone(gate).try_reserve().is_some());
+        assert!(Arc::ptr_eq(selected.target().worker(), new));
+        assert!(Arc::ptr_eq(selection::gate(&selected), new_gate));
+        assert!(matches!(selected.reserve(), Ok(Some(_))));
         drop(selected);
         until("the relabelled worker's booking to be released", released).await;
 
@@ -386,12 +383,9 @@ async fn issue_9777_selection_binds_the_controller_winner_in_the_snapshot_lent_a
         );
         let placed = placed.expect("the compatible predecessor");
         let selected = bind_placement(&before, placed).expect("the predecessor's binding");
-        assert!(Arc::ptr_eq(selected.target.worker(), old));
-        let HttpDispatch::Tracked(gate) = &selected.dispatch else {
-            panic!("the predecessor is tracked");
-        };
-        assert!(Arc::ptr_eq(gate, old_gate));
-        assert!(Arc::clone(gate).try_reserve().is_none());
+        assert!(Arc::ptr_eq(selected.target().worker(), old));
+        assert!(Arc::ptr_eq(selection::gate(&selected), old_gate));
+        assert!(selected.reserve().is_err());
         assert_eq!(booked(&served, row), 1, "the placement is still unsent");
         drop(selected);
         until("the predecessor's booking to be released", released).await;

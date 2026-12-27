@@ -1699,6 +1699,7 @@ fn a_preempted_transcription_stream_suppresses_relay_duration() {
         };
         relay_transcription_stream(
             res,
+            None,
             StatusCode::OK,
             &relay_worker,
             end,

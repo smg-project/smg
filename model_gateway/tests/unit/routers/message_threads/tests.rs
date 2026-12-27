@@ -496,6 +496,39 @@ async fn a_reused_root_id_is_refused_not_spliced() {
 }
 
 #[tokio::test]
+async fn issue_9777_thread_reissue_and_read_error_keep_the_worker_until_delivery() {
+    use crate::middleware::edge_body::{attach_worker_drain, read_buffered_at_edge};
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let threads = MessageThreads::new().limited(1024);
+        let reply = |text: &str| answer("msg_taken", json!([{"type": "text", "text": text}]));
+        let (_, first) = accepted(threads.resolve(create("first", false), None).await);
+        let original = threads.stored(first.unwrap(), reply("one")).await;
+        assert_eq!(body_of(original).await["id"], "msg_taken");
+
+        for (mut response, expected) in [
+            (reply("two"), StatusCode::OK),
+            (reply(&"x".repeat(1024)), StatusCode::INTERNAL_SERVER_ERROR),
+        ] {
+            let (_, turn) = accepted(threads.resolve(create("next", false), None).await);
+            let gate = attach_worker_drain(&mut response);
+            let response = threads.stored(turn.unwrap(), response).await;
+            assert_eq!(response.status(), expected);
+            let bytes = read_buffered_at_edge(response, &gate);
+            let value: Value = serde_json::from_slice(&bytes).unwrap();
+            if expected == StatusCode::OK {
+                assert_ne!(value["id"].as_str().unwrap(), "msg_taken");
+                assert_eq!(value["content"][0]["text"], "two");
+            } else {
+                assert_eq!(value["error"]["code"], "thread_answer_unreadable");
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn a_reissued_answer_drops_the_stale_content_length() {
     let threads = MessageThreads::new();
     let create = || {

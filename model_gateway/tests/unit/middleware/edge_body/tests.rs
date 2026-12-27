@@ -9,7 +9,15 @@ use axum::{
     routing::get,
     Router,
 };
+use futures_util::FutureExt;
 use http_body_util::BodyExt;
+use smg_worker::{
+    http_dispatch::{
+        HttpDispatchGate,
+        HttpDrainState::{Drained, Stopped},
+    },
+    test_support::{ready_worker, tracked_http_gate},
+};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tower::ServiceExt;
@@ -19,7 +27,41 @@ use super::*;
 use crate::{
     middleware::{create_logging_layer, AccessLogFields, HttpMetricsLayer, SseKeepAlive},
     observability::logging::test_support::{test_subscriber, ResponseLines},
+    routers::common::snapshot::{WorkerRegistry, WorkerRegistryExt},
 };
+
+// Isolate the response owner: no outstanding upload, live registration or transport.
+pub(crate) fn attach_worker_drain(response: &mut Response) -> Arc<HttpDispatchGate> {
+    let registry = WorkerRegistry::new();
+    let worker = ready_worker("http://127.0.0.1:9000", "m");
+    registry.register(Arc::clone(&worker)).unwrap();
+    let snapshot = registry.get_routing_snapshot("m");
+    let gate = Arc::clone(tracked_http_gate(snapshot.routing(), &worker));
+    let permit = Arc::clone(&gate).try_reserve().unwrap().first_polled();
+    BodyDuties::hand(response, |duties| duties.http_drain = Some(permit));
+    registry.remove_by_url(worker.url()).unwrap();
+    assert_eq!(gate.state(), Stopped);
+    gate
+}
+
+pub(crate) fn read_buffered_at_edge(response: Response, gate: &HttpDispatchGate) -> Bytes {
+    assert_eq!(
+        gate.state(),
+        Stopped,
+        "replacement response owns the permit"
+    );
+    let mut body = at_the_edge(response).into_body();
+    assert_eq!(gate.state(), Stopped, "the head is not the last byte");
+    let frame = body
+        .frame()
+        .now_or_never()
+        .expect("buffered")
+        .unwrap()
+        .unwrap();
+    assert!(body.is_end_stream());
+    assert_eq!(gate.state(), Drained, "no extra EOF poll or drop required");
+    frame.into_data().unwrap()
+}
 
 struct TestPermit {
     released: Arc<Mutex<bool>>,
@@ -205,6 +247,61 @@ async fn an_already_complete_body_is_finished_at_the_edge() {
     assert_eq!(tracker.len(), 0);
     assert!(*released.lock().expect("released"));
     drop(response);
+}
+
+#[tokio::test]
+async fn issue_9777_edge_empty_and_preempted_bodies_release_without_data() {
+    let mut empty = Response::new(Body::empty());
+    let gate = attach_worker_drain(&mut empty);
+    let empty = at_the_edge(empty);
+    assert_eq!(gate.state(), Drained);
+    assert!(empty.body().is_end_stream());
+
+    let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(1);
+    tx.try_send(Ok(Bytes::from_static(b"withheld"))).unwrap();
+    let mut response = Response::new(Body::from_stream(ReceiverStream::new(rx)));
+    let gate = attach_worker_drain(&mut response);
+    let released = Arc::new(Mutex::new(false));
+    BodyDuties::hand(&mut response, |duties| {
+        duties.permit = Some(Box::new(permit(&released, false)));
+    });
+    let mut body = at_the_edge(response).into_body();
+    assert_eq!(gate.state(), Stopped);
+    assert!(tokio::time::timeout(Duration::from_secs(1), body.frame())
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(gate.state(), Drained);
+    assert!(*released.lock().unwrap());
+    assert!(body.is_end_stream());
+}
+
+#[tokio::test]
+async fn issue_9777_edge_body_error_and_client_drop_release_the_worker() {
+    for fail in [false, true] {
+        let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(2);
+        tx.try_send(Ok(Bytes::from_static(b"first"))).unwrap();
+        let mut response = Response::new(Body::from_stream(ReceiverStream::new(rx)));
+        let gate = attach_worker_drain(&mut response);
+        let mut body = at_the_edge(response).into_body();
+        let first = tokio::time::timeout(Duration::from_secs(1), body.frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.into_data().unwrap(), "first");
+        assert_eq!(gate.state(), Stopped);
+        assert!(body.frame().now_or_never().is_none());
+        assert_eq!(gate.state(), Stopped);
+        if fail {
+            tx.try_send(Err(std::io::Error::other("broken stream")))
+                .unwrap();
+            assert!(body.frame().now_or_never().unwrap().unwrap().is_err());
+            assert_eq!(gate.state(), Drained, "the error itself is terminal");
+        }
+        drop(body);
+        assert_eq!(gate.state(), Drained);
+    }
 }
 
 #[tokio::test]

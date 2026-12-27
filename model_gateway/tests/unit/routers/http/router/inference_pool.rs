@@ -198,7 +198,7 @@ fn issue_9777_selection_scoped_get_and_cancel_use_the_original_fleet_position() 
     };
     for selected in [&get, cancel] {
         let gate = selection::gate(selected);
-        assert!(Arc::ptr_eq(&selected.target, second));
+        assert!(Arc::ptr_eq(selected.target(), second));
         assert!(Arc::ptr_eq(
             gate,
             tracked_http_gate(fleet.routing(), second)

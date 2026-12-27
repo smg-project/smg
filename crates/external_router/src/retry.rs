@@ -155,6 +155,8 @@ impl RetryExecutor {
                 return response;
             }
 
+            // The next attempt does not own the discarded worker's body, relay or permits.
+            drop(response);
             let next_attempt = attempt + 1;
             let delay = BackoffCalculator::calculate_delay(config, attempt);
             debug!(

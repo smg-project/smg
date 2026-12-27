@@ -45,7 +45,7 @@ use smg_grand_central::engine::RefusalBlock;
 #[cfg(feature = "gateway-api")]
 use smg_worker::connection::http_client::WorkerHttpClientCache;
 use smg_worker::{
-    http_dispatch::{HttpDispatch, MissingHttpDispatch},
+    http_dispatch::MissingHttpDispatch,
     identity::{
         basic::{BasicWorker, ConnectionMode, RuntimeType, Worker, WorkerLoadGuard, WorkerType},
         endpoint::Endpoint,
@@ -79,7 +79,6 @@ use crate::{
     rate_limit::RateLimitManager,
     routers::{
         common::{
-            attach_sized_body,
             attempt_ledger::{
                 closes_retry_window, is_upstream_answer, mark_upstream_answer, AttemptLedger,
                 Charges, WORKER_BODY_TOO_LARGE,
@@ -127,7 +126,7 @@ use crate::{
                 ask_usage_frame, serialize_request_body, serialize_request_body_preserving_fields,
                 RequestBodyError,
             },
-            request_stream::{CappedBodyStream, StreamProgress},
+            request_stream::StreamProgress,
             stream_failure::{cause, head_success_recorded, RelaySource},
             stream_relay::{relay_streaming_body, ChunkMode, Relay},
             tenant_rate_limit::{self, TenantCharge, TenantEstimate, TenantReservation},
@@ -164,57 +163,13 @@ struct StreamRelayMode {
     keeps_frame: bool,
 }
 
-/// The registration from the publication that supplied the winner, not a send reservation.
-#[derive(Debug)]
-struct HttpSelection<T> {
-    target: T,
-    dispatch: HttpDispatch,
-}
-
-impl HttpSelection<&placement::Placed> {
-    fn into_relay_source(self, model_id: &str, route: &'static str) -> HttpSelection<RelaySource> {
-        HttpSelection {
-            target: RelaySource::new(model_id, route, Arc::clone(self.target.worker())),
-            dispatch: self.dispatch,
-        }
-    }
-}
+mod binding;
+use binding::{bind_placement, regular_at, HttpSelection};
 
 #[derive(Debug)]
 enum HttpSelectionError {
     Placement(placement::SingleMiss),
     Missing(MissingHttpDispatch),
-}
-
-fn bind_placement(
-    snapshot: &ModelWorkerSnapshot,
-    placed: placement::Placed,
-) -> Result<HttpSelection<placement::Placed>, MissingHttpDispatch> {
-    let pool = RoutingPool::HttpRegular;
-    let routing = snapshot.routing();
-    let position = routing
-        .pool_member_index(pool)
-        .and_then(|index| index.position_of(snapshot.pool(pool), placed.worker()))
-        .ok_or(MissingHttpDispatch)?;
-    Ok(HttpSelection {
-        target: placed,
-        dispatch: routing.http_dispatch_at(position).cloned()?,
-    })
-}
-
-fn regular_at(
-    fleet: &ModelWorkerSnapshot,
-    position: usize,
-) -> Result<HttpSelection<Arc<dyn Worker>>, MissingHttpDispatch> {
-    let worker = fleet
-        .pool(RoutingPool::HttpRegular)
-        .get(position)
-        .ok_or(MissingHttpDispatch)?;
-    let dispatch = fleet.routing().http_dispatch_at(position)?;
-    Ok(HttpSelection {
-        target: Arc::clone(worker),
-        dispatch: dispatch.clone(),
-    })
 }
 
 enum CancelTarget {
@@ -225,7 +180,7 @@ enum CancelTarget {
 impl CancelTarget {
     fn worker(&self) -> &Arc<dyn Worker> {
         match self {
-            Self::Regular(selection) => &selection.target,
+            Self::Regular(selection) => selection.target(),
             Self::Decode(worker) => worker,
         }
     }
@@ -288,6 +243,15 @@ fn missing_dispatch_response(
     let mut response = placement::no_available_workers(REASON);
     response.extensions_mut().insert(ReportedRefusal);
     response
+}
+
+impl binding::Fenced {
+    fn response(self) -> Response {
+        error::service_unavailable(
+            "worker_draining",
+            "Selected worker registration is no longer accepting requests",
+        )
+    }
 }
 
 struct TypedAttempt<'a, T> {
@@ -476,10 +440,8 @@ impl Router {
         let scope = scope_of_extensions(req.extensions());
 
         match self.select_first_worker(scope) {
-            Ok(HttpSelection {
-                target: worker,
-                dispatch,
-            }) => {
+            Ok(selection) => {
+                let worker = selection.target();
                 let route = format!("/{endpoint}");
                 let outbound = match self.outbound_for(worker.as_ref(), &route, scope) {
                     Ok(outbound) => outbound,
@@ -494,9 +456,7 @@ impl Router {
                     }
                 }
 
-                let sent = send_with_stale_conn_retry(request_builder).await;
-                drop(dispatch);
-                match sent {
+                match send_with_stale_conn_retry(request_builder).await {
                     Ok(res) => {
                         let status = res.status();
 
@@ -931,11 +891,6 @@ impl Router {
         endpoint: &'static str,
     ) -> Response {
         let res = self.route_typed_request_once(attempt).await;
-        Metrics::record_router_upstream_response(
-            metrics_labels::ROUTER_HTTP,
-            res.status().as_u16(),
-            extract_error_code_from_response(&res),
-        );
         if is_retryable_response(&res) {
             Metrics::record_worker_retries_exhausted(metrics_labels::WORKER_REGULAR, endpoint);
         }
@@ -950,17 +905,7 @@ impl Router {
     ) -> Response {
         RetryExecutor::execute_response_with_retry(
             retry_config,
-            |_: u32| async {
-                let res = self.route_typed_request_once(attempt).await;
-
-                Metrics::record_router_upstream_response(
-                    metrics_labels::ROUTER_HTTP,
-                    res.status().as_u16(),
-                    extract_error_code_from_response(&res),
-                );
-
-                res
-            },
+            |_: u32| self.route_typed_request_once(attempt),
             |res, _attempt| is_retryable_response(res),
             |delay, attempt| {
                 Metrics::record_worker_retry(metrics_labels::WORKER_REGULAR, endpoint);
@@ -1017,6 +962,22 @@ impl Router {
         &self,
         attempt: &TypedAttempt<'_, T>,
     ) -> Response {
+        let response = match self.try_typed_request(attempt).await {
+            Ok(response) => response,
+            Err(fenced) => return fenced.response(),
+        };
+        Metrics::record_router_upstream_response(
+            metrics_labels::ROUTER_HTTP,
+            response.status().as_u16(),
+            extract_error_code_from_response(&response),
+        );
+        response
+    }
+
+    async fn try_typed_request<T: TenantCharge + serde::Serialize>(
+        &self,
+        attempt: &TypedAttempt<'_, T>,
+    ) -> Result<Response, binding::Fenced> {
         let own = placement::OwnPlacer(self.policy_registry.engine());
         let route_id = attempt.model_id;
         let mut served = route_id;
@@ -1037,7 +998,7 @@ impl Router {
                 served = named.map_or(route_id, |worker| worker.model_id());
             }
             let reask = match self.carried_handback(attempt, served) {
-                Some(Carried::Answer(answer)) => return answer,
+                Some(Carried::Answer(answer)) => return Ok(answer),
                 Some(Carried::Placed(selection)) => break 'select Ok(selection),
                 Some(Carried::Reselect) => Reask::Reselect,
                 Some(Carried::Paid(name)) => Reask::Paid(name),
@@ -1062,7 +1023,7 @@ impl Router {
                 drop(selected);
                 hold = match turn.await {
                     Ok(hold) => hold,
-                    Err(refusal) => return refusal,
+                    Err(refusal) => return Ok(refusal),
                 };
             }
         };
@@ -1070,9 +1031,9 @@ impl Router {
         let selection =
             match self.selected_or_refusal(site, route_id, served, attempt.scope, selected) {
                 Ok(selection) => selection,
-                Err(refusal) => return refusal,
+                Err(refusal) => return Ok(refusal),
             };
-        let placed = &selection.target;
+        let placed = selection.target();
         let worker = placed.worker();
 
         // The only thing that closes the window between selection and dispatch in which a load
@@ -1082,23 +1043,23 @@ impl Router {
             attempt.model_id,
             self.policy_registry.dispatch_shed(&self.worker_registry),
         ) {
-            return self.report_refusal(site, route_id, shed);
+            return Ok(self.report_refusal(site, route_id, shed));
         }
 
         let mut decision_adapter =
             match Self::decision_adapter_for_attempt(attempt, worker.as_ref()) {
                 Ok(adapter) => adapter,
-                Err(response) => return response,
+                Err(response) => return Ok(response),
             };
 
-        let selection = HttpSelection {
-            target: placed,
-            dispatch: selection.dispatch,
-        };
+        // Reserve before the existing controller dispatch event, not after rendering.
+        // Only a fence refusal bypasses the normal attempt verdict and session handling.
+        let admitted = selection.admit().inspect_err(|_| {
+            placement::note_tried(&mut attempt.tried.lock(), worker.base_url());
+        })?;
         let response = self
-            .dispatch_attempt(attempt, selection, &mut decision_adapter)
+            .dispatch_attempt(attempt, admitted, &mut decision_adapter)
             .await;
-
         let head_success_recorded = head_success_recorded(&response);
 
         let response = if let Some(adapter) = decision_adapter {
@@ -1111,7 +1072,7 @@ impl Router {
 
         events::RequestReceivedEvent {}.emit();
 
-        self.account_attempt_outcome(attempt, placed, response, head_success_recorded)
+        Ok(self.account_attempt_outcome(attempt, placed, response, head_success_recorded))
     }
 
     fn select_worker_for_attempt<T: TenantCharge>(
@@ -1211,7 +1172,7 @@ impl Router {
         let mut answer = if carried.model.as_ref() == served {
             match outcome {
                 HandedBackOutcome::Placed(selection) => {
-                    let placed = &selection.target;
+                    let placed = selection.target();
                     if let Some(wait) = preemptible.as_ref() {
                         let mut noop = Context::from_waker(std::task::Waker::noop());
                         if let Some(answer) = placement::poll_preemptible(wait, &mut noop) {
@@ -1421,13 +1382,14 @@ impl Router {
         }
     }
 
+    /// Only admitted attempts carry worker verdicts and issued sessions.
     async fn dispatch_attempt<T: GenerationRequest + serde::Serialize>(
         &self,
         attempt: &TypedAttempt<'_, T>,
-        selection: HttpSelection<&placement::Placed>,
+        admitted: transport::Admitted<'_>,
         decision_adapter: &mut Option<SglangDecisionAdapter>,
     ) -> Response {
-        let placed = selection.target;
+        let placed = admitted.placed();
         let worker = placed.worker();
         let headers = attempt.headers;
         let lease = attempt.lease;
@@ -1438,45 +1400,42 @@ impl Router {
             route
         };
 
-        let load_guard = lease.with_view(|view| {
+        let guard = lease.with_view(|view| {
             placed.guard_keeping_end(self.policy_registry.sticky_key(headers, view.rid_key))
         });
-
         events::RequestSentEvent {
             url: worker.redacted_url(),
         }
         .emit();
-        let raw_body_len = header_utils::content_length(headers);
         let headers_with_trace = with_trace_context_http(headers);
-        let headers = Some(&*headers_with_trace);
-
         let mut mode = Self::relay_mode_for_attempt(attempt);
-        match Self::serialize_attempt_body(
+        let body = match Self::serialize_attempt_body(
             attempt,
             decision_adapter.as_ref(),
             worker.as_ref(),
-            raw_body_len,
+            header_utils::content_length(headers),
             self.policy_registry.callers(),
             &mut mode.keeps_frame,
         ) {
-            Ok(body) => {
-                lease.release_dispatch();
-                if let Some(adapter) = decision_adapter.as_mut() {
-                    adapter.release_request();
-                }
-                self.send_serialized_request(
-                    headers,
-                    body,
-                    upstream_route,
-                    mode,
-                    selection.into_relay_source(attempt.model_id, route),
-                    (load_guard, placed.take_count()),
-                    attempt.scope,
-                )
-                .await
-            }
-            Err(response) => response,
+            Ok(body) => body,
+            Err(response) => return response,
+        };
+        lease.release_dispatch();
+        if let Some(adapter) = decision_adapter.as_mut() {
+            adapter.release_request();
         }
+        let count = placed.take_count();
+        let post = match admitted.bind(
+            self,
+            upstream_route,
+            Some(&headers_with_trace),
+            attempt.scope,
+        ) {
+            Ok(post) => post,
+            Err(response) => return response,
+        };
+        post.send_serialized_request(self, body, mode, attempt.model_id, route, (guard, count))
+            .await
     }
 
     /// Choose the chat wire while the lease still holds the requested model name.
@@ -1507,7 +1466,7 @@ impl Router {
         raw_body_len: Option<usize>,
         callers: &Callers,
         keeps_frame: &mut bool,
-    ) -> Result<Bytes, Response> {
+    ) -> Result<Vec<u8>, Response> {
         let route = attempt.route;
         let canonical_model = attempt.canonical_model;
         attempt
@@ -1812,7 +1771,7 @@ impl Router {
                 return refusal;
             }
         };
-        let placed = &selection.target;
+        let placed = selection.target();
         let worker = placed.worker();
 
         if let Some(resp) = overload::shed_if_worker_overloaded(
@@ -1829,26 +1788,24 @@ impl Router {
             return resp;
         }
 
+        let admitted = match selection.admit() {
+            Ok(admitted) => admitted,
+            Err(fenced) => {
+                let refusal = fenced.response();
+                if moves {
+                    placement::note_tried(&mut attempt.tried.lock(), worker.base_url());
+                } else {
+                    // No worker answered. Only a terminal refusal ends the route.
+                    outcome.answered_typed(&refusal, attempt.start);
+                }
+                return refusal;
+            }
+        };
         let load_guard =
             placed.guard_keeping_end(self.policy_registry.sticky_header_key(attempt.headers));
 
         let res = match self
-            .send_transcription(
-                attempt.headers,
-                attempt.body,
-                audio,
-                resend,
-                HttpSelection {
-                    target: placed,
-                    dispatch: selection.dispatch,
-                },
-                attempt.route,
-                attempt.canonical_model,
-                outcome,
-                attempt.ledger,
-                moves,
-                attempt.scope,
-            )
+            .send_transcription(attempt, audio, resend, admitted, moves)
             .await
         {
             Ok(res) => res,
@@ -1892,29 +1849,9 @@ impl Router {
             stands = !is_retryable_response(&moved);
         }
 
-        let mut response = if attempt.is_stream {
-            relay_transcription_stream(
-                res,
-                status,
-                worker,
-                placement::RequestEnd::of(&load_guard),
-                load_guard,
-                outcome.clone(),
-                attempt.ledger.charges().clone(),
-                attempt.start,
-            )
-        } else {
-            buffer_transcription_response(
-                res,
-                status,
-                placed,
-                self.max_payload_size,
-                outcome,
-                attempt.ledger,
-                attempt.start,
-            )
-            .await
-        };
+        let mut response = res
+            .transcription(attempt, placed, load_guard, self.max_payload_size)
+            .await;
         if stands
             || (resend && !is_retryable_status(status) && is_retryable_status(response.status()))
         {
@@ -2156,81 +2093,49 @@ impl Router {
         self.report_refusal("Router::route_multipart_transcription", model_id, resp)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the form inputs and the dispatch accounting are passed separately"
-    )]
     async fn send_transcription<A: Borrow<AudioFile>>(
         &self,
-        headers: Option<&HeaderMap>,
-        body: &TranscriptionRequest,
+        attempt: &TranscriptionAttempt<'_>,
         audio: A,
         resend: bool,
-        selection: HttpSelection<&placement::Placed>,
-        route: &'static str,
-        canonical_model: Option<&str>,
-        outcome: &RouteOutcome<'_>,
-        ledger: &AttemptLedger,
+        admitted: transport::Admitted<'_>,
         moves: bool,
-        scope: Option<&InferencePoolScope>,
-    ) -> Result<reqwest::Response, Response> {
-        let HttpSelection {
-            target: placed,
-            dispatch,
-        } = selection;
+    ) -> Result<transport::RegularUpstream, Response> {
+        let placed = admitted.placed();
         let worker = placed.worker().as_ref();
-        let outbound = match self.outbound_for(worker, route, scope) {
-            Ok(outbound) => outbound,
-            Err(mut resp) => {
-                mark_non_retryable(&mut resp);
-                outcome.pre_send_error(&resp);
-                return Err(resp);
-            }
-        };
-        let mut headers_with_trace = headers.cloned().unwrap_or_default();
-        inject_trace_context_http(&mut headers_with_trace);
-        let headers = Some(&headers_with_trace);
+        let route = attempt.route;
+        let outcome = attempt.outcome;
+        let ledger = attempt.ledger;
+        let mut headers = attempt.headers.cloned().unwrap_or_default();
+        inject_trace_context_http(&mut headers);
+        let post = admitted
+            .bind(self, route, Some(&headers), attempt.scope)
+            .inspect_err(|resp| outcome.pre_send_error(resp))?;
 
         events::RequestSentEvent {
             url: worker.redacted_url(),
         }
         .emit();
 
-        let request = |audio: &AudioFile| {
-            let form = build_transcription_form(body, audio, canonical_model)?;
-            Ok::<_, String>(header_utils::apply_forwarded_request_headers(
-                outbound.client().post(outbound.url()).multipart(form),
-                headers,
-                worker.api_key(),
-            ))
+        let form = |audio: &AudioFile| {
+            build_transcription_form(attempt.body, audio, attempt.canonical_model)
         };
-        let first = match request(audio.borrow()) {
-            Ok(first) => first,
-            Err(e) => {
-                let resp = error::bad_request("multipart_build_failed", e);
-                outcome.pre_send_error(&resp);
-                return Err(resp);
-            }
-        };
+        let first = form(audio.borrow()).map_err(|e| {
+            let resp = error::bad_request("multipart_build_failed", e);
+            outcome.pre_send_error(&resp);
+            resp
+        })?;
         let held = resend.then_some(audio);
-
-        WorkerMetrics::record_worker_request(worker);
-        placed.take_count().count();
-        let sent = match send_with_stale_conn_retry(first).await {
-            // The form's streamed body cannot be cloned, so the helper's own resend never fires for
-            // it: build the request again.
-            Err(e) if is_pre_response_transport_error(&e) => {
-                match held.as_ref().and_then(|audio| request(audio.borrow()).ok()) {
-                    Some(again) => {
-                        Metrics::record_upstream_send_retry(metrics_labels::ROUTER_HTTP);
-                        untraced(again.send()).await
-                    }
-                    None => Err(e),
-                }
-            }
-            sent => sent,
-        };
-        drop(dispatch);
+        let sent = post
+            .send_form(
+                first,
+                || {
+                    WorkerMetrics::record_worker_request(worker);
+                    placed.take_count().count();
+                },
+                move || held.and_then(|audio| form(audio.borrow()).ok()),
+            )
+            .await;
         match sent {
             Ok(res) => Ok(res),
             Err(e) => {
@@ -2278,88 +2183,19 @@ impl Router {
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal HTTP dispatch helper threading route, relay mode, and optional InferencePool scope"
-    )]
-    async fn send_serialized_request(
-        &self,
-        headers: Option<&HeaderMap>,
-        body: Bytes,
-        route: &'static str,
-        mode: StreamRelayMode,
-        source: HttpSelection<RelaySource>,
-        (load_guard, count): (WorkerLoadGuard, CountAtSend),
-        scope: Option<&InferencePoolScope>,
-    ) -> Response {
-        let HttpSelection {
-            target: source,
-            dispatch,
-        } = source;
-        let worker = source.worker();
-        let api_key = worker.api_key().cloned();
-        let outbound = match self.outbound_for(worker, route, scope) {
-            Ok(outbound) => outbound,
-            Err(mut resp) => {
-                mark_non_retryable(&mut resp);
-                return resp;
-            }
-        };
-
-        let mut request_builder = attach_sized_body(
-            outbound
-                .client()
-                .post(outbound.url())
-                .header(CONTENT_TYPE, HeaderValue::from_static("application/json")),
-            body,
-        );
-
-        request_builder = header_utils::apply_forwarded_request_headers(
-            request_builder,
-            headers,
-            api_key.as_ref(),
-        );
-        // SGLang >= 1.0 OpenAI routes read `X-Data-Parallel-Rank`; native routes read
-        // `x-override-routed-dp-rank` only with SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES=1. The body
-        // field stays for older engines.
-        if let Some(rank) = worker.dp_rank() {
-            let rank = rank.to_string();
-            request_builder = request_builder
-                .header(DATA_PARALLEL_RANK_HEADER, &rank)
-                .header(ROUTED_DP_RANK_OVERRIDE_HEADER, rank);
-        }
-
-        WorkerMetrics::record_worker_request(worker);
-        count.count();
-        let res = match send_with_stale_conn_retry(request_builder).await {
-            Ok(res) => res,
-            Err(e) => {
-                error!(
-                    "Failed to send typed request worker_url={} route={} error={}",
-                    Endpoint::redacted_str(worker.url()),
-                    route,
-                    cause(&e)
-                );
-
-                return convert_reqwest_error(e);
-            }
-        };
-
-        drop(dispatch);
-        self.forward_worker_response(res, mode, source, load_guard)
-            .await
-    }
-
     /// Cap buffered responses and keep the load guard on streamed bodies. Only SSE
     /// uses the requested model's rechunker. Record errors after a successful head
     /// against the source and end a failed SSE stream with a typed error event.
-    async fn forward_worker_response(
+    async fn forward_worker_response<S>(
         &self,
-        res: reqwest::Response,
+        reply: Response<S>,
         mode: StreamRelayMode,
         source: RelaySource,
         load_guard: WorkerLoadGuard,
-    ) -> Response {
+    ) -> Response
+    where
+        S: Stream<Item = Result<Bytes, reqwest::Error>> + Send + Unpin + 'static,
+    {
         let StreamRelayMode {
             is_stream,
             chat_wire,
@@ -2367,10 +2203,11 @@ impl Router {
             samples,
             keeps_frame,
         } = mode;
-        let status = res.status();
+        let (parts, stream) = reply.into_parts();
+        let status = parts.status;
+        let mut response_headers = parts.headers;
 
         if is_stream {
-            let mut response_headers = header_utils::preserve_response_headers(res.headers());
             header_utils::insert_routed_worker_id(
                 &mut response_headers,
                 source.worker().redacted_url(),
@@ -2380,14 +2217,10 @@ impl Router {
                     .insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
             }
 
-            let upstream_sse = match res
-                .headers()
+            let upstream_sse = response_headers
                 .get(CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok())
-            {
-                Some(ct) => names_event_stream(ct),
-                None => status.is_success(),
-            };
+                .map_or(status.is_success(), names_event_stream);
             let rechunker = chat_wire.filter(|_| upstream_sse).and_then(Wire::rechunker);
             let end = placement::RequestEnd::of(&load_guard);
             let callers = self.policy_registry.callers();
@@ -2408,7 +2241,7 @@ impl Router {
                 })
                 .flatten();
             let mut response = relay_streaming_body(
-                res.bytes_stream(),
+                stream,
                 Relay {
                     status,
                     upstream_sse,
@@ -2425,10 +2258,8 @@ impl Router {
             mark_upstream_answer(&mut response);
             response
         } else {
-            let response_headers = header_utils::preserve_response_headers(res.headers());
-
             let mut response = match Self::read_worker_body_capped(
-                res.bytes_stream(),
+                stream,
                 self.max_payload_size,
                 source.worker().url(),
             )
@@ -2484,48 +2315,19 @@ impl Router {
         body: Body,
         route: &'static str,
         usage: Option<TenantUsageTarget>,
-        source: HttpSelection<RelaySource>,
+        admitted: transport::Admitted<'_>,
+        model_id: &str,
         (load_guard, count): (WorkerLoadGuard, CountAtSend),
         scope: Option<&InferencePoolScope>,
     ) -> Response {
-        let HttpSelection {
-            target: source,
-            dispatch,
-        } = source;
-        let worker = source.worker();
-        let api_key = worker.api_key().cloned();
-        let outbound = match self.outbound_for(worker, route, scope) {
-            Ok(outbound) => outbound,
-            Err(mut resp) => {
-                mark_non_retryable(&mut resp);
-                return resp;
-            }
+        let worker = admitted.placed().worker();
+        let post = match admitted.bind(self, route, Some(headers), scope) {
+            Ok(post) => post,
+            Err(response) => return response,
         };
-
         let progress = Arc::new(StreamProgress::new());
-        let capped = CappedBodyStream::new(
-            body.into_data_stream(),
-            self.max_payload_size,
-            Arc::clone(&progress),
-        );
-
-        let mut request_builder = outbound
-            .client()
-            .post(outbound.url())
-            .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
-            .body(reqwest::Body::wrap_stream(capped));
-        request_builder = header_utils::apply_forwarded_request_headers(
-            request_builder,
-            Some(headers),
-            api_key.as_ref(),
-        );
-
-        WorkerMetrics::record_worker_request(worker);
-        count.count();
-        let send = send_with_stale_conn_retry(request_builder);
-        tokio::pin!(send);
         let sent = tokio::select! {
-            sent = &mut send => sent,
+            sent = post.send_streamed(body, self.max_payload_size, Arc::clone(&progress), count) => sent,
             () = progress.stalled(self.stream_stall_timeout) => {
                 let timeout_secs = self.stream_stall_timeout.map_or(0, |d| d.as_secs());
                 warn!(
@@ -2536,7 +2338,6 @@ impl Router {
             }
         };
 
-        drop(dispatch);
         let res = match sent {
             Ok(res) => res,
             Err(_) if progress.limit_exceeded() => {
@@ -2573,8 +2374,8 @@ impl Router {
             .get(CONTENT_TYPE)
             .and_then(|ct| ct.to_str().ok())
             .is_some_and(names_event_stream);
-        self.forward_worker_response(
-            res,
+        res.forward(
+            self,
             StreamRelayMode {
                 is_stream,
                 chat_wire: None,
@@ -2582,7 +2383,7 @@ impl Router {
                 samples: None,
                 keeps_frame: false,
             },
-            source,
+            RelaySource::new(model_id, route, Arc::clone(worker)),
             load_guard,
         )
         .await
@@ -2602,7 +2403,7 @@ impl Router {
                     worker.clone(),
                 );
             }
-            answer
+            crate::middleware::edge_body::BodyDuties::transfer_http_drain(&parts.extensions, answer)
         };
         let body_bytes = match to_bytes(response_body, max_body_bytes).await {
             Ok(bytes) => bytes,
@@ -2693,6 +2494,18 @@ impl BodyTokens {
             Self::Walked(cell) => *cell.get_or_init(|| request.estimated_input_tokens(None)),
         }
     }
+}
+
+/// Preserve the worker head once and keep the concrete stream type, without boxing it.
+fn worker_reply(
+    response: reqwest::Response,
+) -> Response<impl Stream<Item = Result<Bytes, reqwest::Error>> + Send + Unpin + 'static> {
+    let status = response.status();
+    let headers = header_utils::preserve_response_headers(response.headers());
+    let mut reply = Response::new(response.bytes_stream());
+    *reply.status_mut() = status;
+    *reply.headers_mut() = headers;
+    reply
 }
 
 pub(super) enum BodyReadError {
@@ -3179,6 +2992,7 @@ fn worker_error(status: StatusCode) {
 )]
 fn relay_transcription_stream(
     res: reqwest::Response,
+    relay: Option<smg_worker::http_dispatch::HttpDispatchPermit>,
     status: StatusCode,
     worker: &Arc<dyn Worker>,
     end: placement::RequestEnd,
@@ -3191,7 +3005,7 @@ fn relay_transcription_stream(
     // non-SSE responses as SSE.
     let mut response_headers = header_utils::preserve_response_headers(res.headers());
     header_utils::insert_routed_worker_id(&mut response_headers, worker.redacted_url());
-    let stream = res.bytes_stream();
+    let stream = GuardedStream::new(res.bytes_stream(), relay);
     const STREAM_RELAY_BUFFER: usize = 32;
     let (tx, rx) = mpsc::channel::<Result<Bytes, String>>(STREAM_RELAY_BUFFER);
     let worker_for_stream = worker.clone();
@@ -3297,8 +3111,10 @@ async fn buffer_transcription_response(
     response
 }
 
-/// The usual cause is a pooled connection the backend closed while idle, which never processed the
-/// request, so one resend is safe for any route.
+mod transport;
+
+/// A stale pooled connection can fail before the response head. The worker may already
+/// have processed the request; this classification alone does not authorize replay.
 fn is_pre_response_transport_error(e: &reqwest::Error) -> bool {
     e.status().is_none()
         && !e.is_timeout()
@@ -3318,6 +3134,15 @@ async fn untraced<F: Future>(future: F) -> F::Output {
     .await
 }
 
+/// A veto is evaluated only if the error qualifies and there is a replay source.
+fn retry_after_error<T>(
+    error: &reqwest::Error,
+    replay: Option<T>,
+    should_retry: impl FnOnce() -> bool,
+) -> Option<T> {
+    replay.filter(|_| is_pre_response_transport_error(error) && should_retry())
+}
+
 pub(crate) async fn send_with_stale_conn_retry(
     builder: reqwest::RequestBuilder,
 ) -> Result<reqwest::Response, reqwest::Error> {
@@ -3330,8 +3155,8 @@ pub(crate) async fn send_with_stale_conn_retry_if(
 ) -> Result<reqwest::Response, reqwest::Error> {
     let retry = builder.try_clone();
     match untraced(builder.send()).await {
-        Err(e) if is_pre_response_transport_error(&e) => match retry {
-            Some(retry) if should_retry() => {
+        Err(e) => match retry_after_error(&e, retry, should_retry) {
+            Some(retry) => {
                 Metrics::record_upstream_send_retry(metrics_labels::ROUTER_HTTP);
                 untraced(retry.send()).await
             }
@@ -3575,7 +3400,7 @@ impl Router {
             };
             Metrics::record_request_body_path(BODY_PATH_BUFFERED, reason);
             match selected {
-                Ok(placed) if self.can_carry_placement(own, &placed.target) => {
+                Ok(placed) if self.can_carry_placement(own, placed.target()) => {
                     HandedBack::carry(&mut req, served, HandedBackOutcome::Placed(placed), paid);
                 }
                 Err(Some(refusal)) => {
@@ -3597,7 +3422,7 @@ impl Router {
                 return Err(req);
             }
         };
-        let placed = &selection.target;
+        let placed = selection.target();
         if self.igw_external(placed.worker().as_ref()) {
             Metrics::record_request_body_path(BODY_PATH_BUFFERED, REASON_MODEL_SELECTION);
             drop(selection);
@@ -3619,6 +3444,14 @@ impl Router {
             let shed = self.report_refusal(STREAMED_SITE, served, shed);
             return Ok(self.refused_unread(route, stream_reason, shed));
         }
+        let admitted = match selection.admit() {
+            Ok(admitted) => admitted,
+            Err(fenced) => {
+                let mut refusal = fenced.response();
+                mark_non_retryable(&mut refusal);
+                return Ok(self.refused_unread(route, stream_reason, refusal));
+            }
+        };
         Metrics::record_request_body_path(BODY_PATH_STREAMED, stream_reason);
 
         let start = Instant::now();
@@ -3657,11 +3490,8 @@ impl Router {
                 body,
                 route,
                 usage_target,
-                HttpSelection {
-                    target: placed,
-                    dispatch: selection.dispatch,
-                }
-                .into_relay_source(model_id, route),
+                admitted,
+                model_id,
                 (load_guard, placed.take_count()),
                 scope,
             )
@@ -3966,34 +3796,37 @@ impl RouterTrait for Router {
         body: Arc<ChatCompletionRequest>,
         model_id: &str,
     ) -> Response {
-        let model = ResolvedModel::new(&self.worker_registry, model_id);
-        let mut body = Arc::unwrap_or_clone(body);
-        if let Err(validation) = model.prepare_chat(&mut body) {
-            // A valid buffered request must reach carried_handback, even if its pool emptied.
-            let served = model.id();
-            let scope = scope_of_meta(Some(tenant_meta));
-            let response = if self.has_selection_candidates(served, scope) {
-                validation
-            } else {
-                self.report_refusal(
-                    "Router::route_typed_request",
-                    served,
-                    placement_response(served, scope, PlacementFailure::NoCandidates),
-                )
-            };
-            self.begin_route("/v1/chat/completions", served, body.stream)
-                .answered_typed(&response, Instant::now());
-            return response;
-        }
-        self.route_resolved_request(
-            headers,
-            Some(tenant_meta),
-            Some(tenant_meta),
-            body,
-            "/v1/chat/completions",
-            model,
-        )
-        .await
+        // Keep the preparation locals out of the boxed future once the lease owns the body.
+        let route = {
+            let model = ResolvedModel::new(&self.worker_registry, model_id);
+            let mut body = Arc::unwrap_or_clone(body);
+            if let Err(validation) = model.prepare_chat(&mut body) {
+                // A valid buffered request must reach carried_handback, even if its pool emptied.
+                let served = model.id();
+                let scope = scope_of_meta(Some(tenant_meta));
+                let response = if self.has_selection_candidates(served, scope) {
+                    validation
+                } else {
+                    self.report_refusal(
+                        "Router::route_typed_request",
+                        served,
+                        placement_response(served, scope, PlacementFailure::NoCandidates),
+                    )
+                };
+                self.begin_route("/v1/chat/completions", served, body.stream)
+                    .answered_typed(&response, Instant::now());
+                return response;
+            }
+            self.route_resolved_request(
+                headers,
+                Some(tenant_meta),
+                Some(tenant_meta),
+                body,
+                "/v1/chat/completions",
+                model,
+            )
+        };
+        route.await
     }
 
     async fn route_messages(
@@ -4372,6 +4205,10 @@ mod selection;
 pub(super) mod usage_frame;
 
 #[cfg(test)]
+#[path = "../../../tests/unit/routers/http/router/worker_drain.rs"]
+mod worker_drain;
+
+#[cfg(test)]
 mod tests {
     use std::{
         net::SocketAddr,
@@ -4551,6 +4388,31 @@ mod tests {
                 UNKNOWN_MODEL_ID,
             )
             .await
+    }
+
+    #[tokio::test]
+    async fn issue_9777_transcription_keeps_the_registration_until_the_answer_ends() {
+        use smg_worker::http_dispatch::HttpDrainState::{Drained, Stopped};
+
+        for stream in [false, true] {
+            let (url, _) = spawn_capture_stub_on(
+                "/v1/audio/transcriptions",
+                "application/json",
+                r#"{"text":"ok"}"#,
+            )
+            .await;
+            let router =
+                streaming_router(least_load_policy(), 1024 * 1024, vec![plain_worker(&url)]);
+            let selected = router.select_first_worker(None).unwrap();
+            let gate = selection::gate(&selected);
+            let answer = transcribe_clip_as(&router, stream).await;
+            assert_eq!(answer.status(), StatusCode::OK);
+            router.worker_registry.remove_by_url(&url).unwrap();
+            assert_eq!(gate.state(), Stopped);
+            drop(answer);
+            placement::hold::until("transcription owners released", || gate.state() == Drained)
+                .await;
+        }
     }
 
     #[tokio::test]
@@ -5301,7 +5163,7 @@ mod tests {
         let result = router.select_first_worker(None);
 
         assert!(result.is_ok());
-        let url = result.unwrap().target.url().to_string();
+        let url = result.unwrap().target().url().to_string();
         // DashMap doesn't guarantee order, so just check we get one of the workers
         assert!(url == "http://worker1:8080" || url == "http://worker2:8080");
     }
@@ -5319,7 +5181,7 @@ mod tests {
         let url = router
             .select_first_worker(None)
             .unwrap()
-            .target
+            .target()
             .url()
             .to_string();
         assert!(
@@ -5341,7 +5203,7 @@ mod tests {
         let result = router.select_first_worker(None);
 
         assert!(result.is_ok());
-        let url = result.unwrap().target.url().to_string();
+        let url = result.unwrap().target().url().to_string();
 
         let worker = router.worker_registry.get_by_url(&url).unwrap();
         assert!(worker.is_healthy());
@@ -5373,7 +5235,7 @@ mod tests {
         let router = create_test_unhealthy_router();
 
         let selected = select_for(&router, UNKNOWN_MODEL_ID, None).unwrap();
-        assert!(selected.target.is_available());
+        assert!(selected.target().is_available());
 
         for worker in router.worker_registry.get_all() {
             worker.set_status(openai_protocol::worker::WorkerStatus::NotReady);
@@ -5772,7 +5634,7 @@ mod tests {
             let worker = router
                 .selected_or_refusal(site, UNKNOWN_MODEL_ID, UNKNOWN_MODEL_ID, None, selected)
                 .expect("the pool has a worker to give");
-            worker.target.url().to_string()
+            worker.target().url().to_string()
         };
 
         let first_attempts: std::collections::HashSet<String> = (0..4).map(|_| select()).collect();
@@ -7139,6 +7001,8 @@ mod tests {
     async fn streamed_request_forwards_chunked_and_relays_response() {
         let (url, captured) = spawn_capture_stub("application/json", r#"{"text":"ok"}"#).await;
         let router = streaming_router(least_load_policy(), 1024 * 1024, vec![plain_worker(&url)]);
+        let selected = router.select_first_worker(None).unwrap();
+        let gate = selection::gate(&selected);
 
         let response = router
             .route_streaming_request(
@@ -7151,7 +7015,8 @@ mod tests {
 
         assert_eq!(response.status(), StatusCode::OK);
         assert!(response.headers().get("x-smg-routed-worker-id").is_some());
-        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        router.worker_registry.remove_by_url(&url).unwrap();
+        let body = crate::middleware::edge_body::read_buffered_at_edge(response, gate);
         assert_eq!(body.as_ref(), br#"{"text":"ok"}"#);
 
         let (headers, body) = captured.lock().await.take().unwrap();
@@ -8502,7 +8367,7 @@ mod tests {
 
         let response = router
             .forward_worker_response(
-                reqwest::Response::from(upstream),
+                worker_reply(reqwest::Response::from(upstream)),
                 StreamRelayMode {
                     is_stream: true,
                     chat_wire: None,
@@ -10382,9 +10247,8 @@ mod tests {
             vec![plain_worker("http://127.0.0.1:1")],
         );
         let heard = hearing_engine_on(&router.policy_registry);
-        let placed = select_for(&router, UNKNOWN_MODEL_ID, None)
-            .expect("the one worker")
-            .target;
+        let selection = select_for(&router, UNKNOWN_MODEL_ID, None).expect("the one worker");
+        let placed = selection.target();
         let guard = placed.guard(None);
         let hook = Box::new(|bytes: Bytes| ChunkStep {
             last: bytes.as_ref() == b"data: [DONE]\n\n",
@@ -10407,7 +10271,7 @@ mod tests {
                 usage: None,
             },
         );
-        drop(placed);
+        drop(selection);
         drop(http_body_util::BodyExt::collect(response.into_body()).await);
 
         assert_eq!(
@@ -10571,7 +10435,7 @@ mod tests {
             let id = format!("conversation-{}", turn % 6);
             let owner = select_for(&router, UNKNOWN_MODEL_ID, Some(&id))
                 .expect("a worker for the id")
-                .target
+                .target()
                 .worker()
                 .url()
                 .to_string();

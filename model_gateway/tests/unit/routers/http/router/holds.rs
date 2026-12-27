@@ -799,7 +799,7 @@ async fn issue_9777_selection_reregistration_on_a_pending_ticket_binds_the_resum
     let (Some(HandedBackOutcome::Placed(selected)), wait) = carried.take_outcome() else {
         panic!("the resumed turn should place before handing back");
     };
-    assert!(Arc::ptr_eq(selected.target.worker(), worker));
+    assert!(Arc::ptr_eq(selected.target().worker(), worker));
     assert!(!Arc::ptr_eq(original, fresh));
     assert!(Arc::ptr_eq(selection::gate(&selected), fresh));
     assert!(Arc::clone(original).try_reserve().is_none());
@@ -814,6 +814,66 @@ async fn issue_9777_selection_reregistration_on_a_pending_ticket_binds_the_resum
         line(&router) == [(0.0, 1.0)]
     })
     .await;
+}
+
+#[tokio::test]
+async fn issue_9777_typed_handback_cannot_send_to_a_new_registration_of_the_same_worker() {
+    let (url, seen) = capturing_worker(StatusCode::OK).await;
+    let mut router = streaming_router(
+        PolicyConfig::RoundRobin,
+        1024 * 1024,
+        vec![worker_of(&url, "m")],
+    );
+    router.retry_config.max_retries = 1;
+    holding_on(&router, WAIT_MS).await;
+    let registry = &router.worker_registry;
+    let (caller, body, _) = wait_and_hand_back(
+        &router,
+        streamed(&asking("hello", false)),
+        "/v1/chat/completions",
+        "auth:stale",
+        || {
+            registry.register_or_replace(Arc::new(worker_of("http://127.0.0.1:10", "other")));
+        },
+    )
+    .await;
+    let worker = registry.get_by_url(&url).unwrap();
+    registry.remove_by_url(&url).unwrap();
+    worker.set_status(smg_worker::worker::WorkerStatus::Ready);
+    registry.register_or_replace(worker);
+    let chat: ChatCompletionRequest = serde_json::from_slice(&body).unwrap();
+    let (response, rows) = with_rows(
+        "smg_",
+        router.route_chat(None, &caller, Arc::new(chat), "m"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        extract_error_code_from_response(&response),
+        "worker_draining"
+    );
+    assert!(!response
+        .headers()
+        .contains_key(&header_utils::HEADER_ROUTED_WORKER_ID));
+    assert!(seen.lock().is_empty());
+    for family in [
+        "smg_router_upstream_",
+        "smg_worker_cb_outcomes_total",
+        "smg_worker_errors_total",
+        "smg_worker_requests_total",
+    ] {
+        assert!(rows_of(&rows, family).is_empty(), "{rows:?}");
+    }
+    until("release the unsent handback", || {
+        line(&router) == [(0.0, 1.0)]
+    })
+    .await;
+    let fresh = TenantRequestMeta::new(TenantKey::new("auth:fresh"));
+    let response = router
+        .route_chat(None, &fresh, Arc::new(asking("next", false)), "m")
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(seen.lock().len(), 1);
 }
 
 #[tokio::test]
@@ -878,12 +938,9 @@ async fn issue_9777_selection_handback_keeps_the_original_gate_after_reregistrat
     let Some(Carried::Placed(selection)) = router.carried_handback(&attempt, "m") else {
         panic!("the same ready worker is still eligible for handback");
     };
-    assert!(Arc::ptr_eq(selection.target.worker(), &worker));
-    let HttpDispatch::Tracked(gate) = selection.dispatch else {
-        panic!("a regular worker must carry its gate");
-    };
-    assert!(Arc::ptr_eq(&gate, original));
-    assert!(gate.try_reserve().is_none());
+    assert!(Arc::ptr_eq(selection.target().worker(), &worker));
+    assert!(Arc::ptr_eq(selection::gate(&selection), original));
+    assert!(selection.reserve().is_err());
     assert!(router.carried_handback(&attempt, "m").is_none());
 }
 
@@ -3791,13 +3848,127 @@ mod under_controller {
         under_a_controller(&text, case).await;
     }
 
-    #[tokio::test]
-    async fn an_expired_controller_handback_reacquires_a_fresh_lease_without_double_charging() {
+    fn one_request_per_tenant() -> PolicySpec {
         let mut spec = serde_json::to_value(holding_spec(60_000, false)).expect("spec json");
         spec["admissions"]["batch"]["share"] = json!(1.0);
         spec["admissions"]["batch"]["rate_limits"] =
             json!([{ "by": "tenant", "requests_per_minute": 1, "mode": "enforce" }]);
-        let spec: PolicySpec = serde_json::from_value(spec).expect("valid policy spec");
+        serde_json::from_value(spec).expect("valid policy spec")
+    }
+
+    /// Hold preparation between logical dispatch and the first transport poll.
+    struct HeldRender {
+        chat: ChatCompletionRequest,
+        rendering: mpsc::UnboundedSender<std::sync::mpsc::Sender<()>>,
+    }
+
+    impl GenerationRequest for HeldRender {
+        fn is_stream(&self) -> bool {
+            false
+        }
+        fn get_model(&self) -> Option<&str> {
+            Some(MODEL)
+        }
+        fn extract_text_for_routing(&self) -> String {
+            self.chat.extract_text_for_routing()
+        }
+    }
+
+    impl TenantCharge for HeldRender {}
+
+    impl serde::Serialize for HeldRender {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let (release, wait) = std::sync::mpsc::channel();
+            self.rendering.send(release).expect("render barrier");
+            wait.recv_timeout(WITHIN)
+                .expect("controller observed the rendering");
+            self.chat.serialize(serializer)
+        }
+    }
+
+    #[tokio::test]
+    async fn issue_9777_fence_during_render_keeps_one_controller_dispatch_pending() {
+        use smg_worker::{http_dispatch::HttpDrainState, test_support::tracked_http_gate};
+        let spec = one_request_per_tenant();
+        let pushed = spec.digest().unwrap();
+        let spec_text = serde_json::to_string(&spec).unwrap();
+        let case = |served: Served| async move {
+            let (url, taken, let_go) = holding_worker().await;
+            let row = tell(&served, &url, false);
+            let (app, mut router) = gateway(served.address, 1).await;
+            router.retry_config.max_retries = 1;
+            let engine = app.policy_registry.engine().unwrap();
+            until("controller spec in force", || {
+                engine.spec().digest() == Some(pushed)
+            })
+            .await;
+            let router = Arc::new(router);
+            let sending = Arc::clone(&router);
+            let (rendering, mut renders) = mpsc::unbounded_channel();
+            let tenant = || TenantRequestMeta::new(TenantKey::new("auth:render-expiry"));
+            let chat = || {
+                let mut chat = asking("hello", false);
+                chat.model = MODEL.to_owned();
+                chat
+            };
+            let handle = tokio::runtime::Handle::current();
+            let send = tokio::task::spawn_blocking(move || {
+                let caller = tenant();
+                let body = HeldRender {
+                    chat: chat(),
+                    rendering,
+                };
+                handle.block_on(placement::controller_answers_within(
+                    WITHIN,
+                    cache_trace::scope(true, async {
+                        let response = sending
+                            .route_typed_request(
+                                None,
+                                Some(&caller),
+                                body,
+                                "/v1/chat/completions",
+                                MODEL,
+                            )
+                            .await;
+                        (response, cache_trace::captured_selections())
+                    }),
+                ))
+            });
+            let release = tokio::time::timeout(WITHIN, renders.recv())
+                .await
+                .unwrap()
+                .expect("rendering began");
+            let registry = &router.worker_registry;
+            let worker = registry.get_by_url(&url).unwrap();
+            let snapshot = registry.get_routing_snapshot(MODEL);
+            let gate = tracked_http_gate(snapshot.routing(), &worker);
+            assert_eq!(worker.load(), 1, "logical dispatch precedes rendering");
+            assert_eq!(booked(&served, row), 1);
+            assert_eq!(taken.load(Ordering::SeqCst), 0);
+            registry.remove_by_url(&url).unwrap();
+            assert_eq!(gate.state(), HttpDrainState::Pending);
+            release.send(()).unwrap();
+            until("admitted request reaches the worker", || {
+                taken.load(Ordering::SeqCst) == 1
+            })
+            .await;
+            assert_eq!(gate.state(), HttpDrainState::Stopped);
+            let_go.notify_one();
+            let (response, decisions) = tokio::time::timeout(WITHIN, send).await.unwrap().unwrap();
+            assert_eq!(decisions.len(), 1);
+            assert_eq!(decisions[0]["policy"], "controller");
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(gate.state(), HttpDrainState::Stopped);
+            drop(response);
+            assert_eq!(gate.state(), HttpDrainState::Drained);
+            until("controller load cleared", || booked(&served, row) == 0).await;
+        };
+        placement::controller_answers_within(WITHIN, under_a_controller(&spec_text, case)).await;
+    }
+
+    #[tokio::test]
+    async fn an_expired_controller_handback_reacquires_a_fresh_lease_without_double_charging() {
+        let spec = one_request_per_tenant();
         let pushed = spec.digest().expect("spec digest");
         let spec_text = serde_json::to_string(&spec).expect("spec text");
 

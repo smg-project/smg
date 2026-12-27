@@ -449,9 +449,13 @@ impl MessageThreads {
             Err(error) => {
                 warn!(%error, "message thread: the answer could not be read back");
                 Metrics::record_message_thread_turn(op, "unstored");
-                return route_error::internal_error(
+                let answer = route_error::internal_error(
                     "thread_answer_unreadable",
                     "The answer of a thread turn could not be read back",
+                );
+                return crate::middleware::edge_body::BodyDuties::transfer_http_drain(
+                    &parts.extensions,
+                    answer,
                 );
             }
         };

@@ -1,0 +1,511 @@
+//! A reservation covers synchronous preparation and one gateway handoff. Upload and
+//! response owners can outlive each other, but neither can authorize another send.
+
+use std::{
+    future::{poll_fn, Future},
+    pin::{pin, Pin},
+    sync::Arc,
+    task::{Context, Poll},
+};
+
+use axum::{
+    body::Body,
+    http::{
+        header::{CONTENT_LENGTH, CONTENT_TYPE},
+        HeaderMap, HeaderValue, StatusCode,
+    },
+    response::Response,
+};
+use bytes::Bytes;
+use futures_util::TryStreamExt;
+use http_body::{Body as HttpBody, Frame, SizeHint};
+use http_body_util::Full;
+use reqwest::{multipart::Form, RequestBuilder};
+use smg_worker::{
+    http_dispatch::{HttpDispatchHandoff, HttpDispatchPermit},
+    identity::basic::WorkerLoadGuard,
+    metrics::writers::Metrics as WorkerMetrics,
+};
+use tracing::error;
+
+use super::{
+    binding::Fenced, buffer_transcription_response, convert_reqwest_error, header_utils,
+    mark_non_retryable, placement, relay_transcription_stream, retry_after_error, untraced,
+    worker_reply, CountAtSend, GuardedStream, HttpSelection, InferencePoolScope, Outbound,
+    RelaySource, Router, StreamProgress, StreamRelayMode, TranscriptionAttempt,
+    DATA_PARALLEL_RANK_HEADER, ROUTED_DP_RANK_OVERRIDE_HEADER,
+};
+use crate::{
+    middleware::edge_body::BodyDuties,
+    observability::metrics::{metrics_labels, Metrics},
+    routers::{
+        common::STREAM_UPSTREAM_BODY_OVER,
+        http::{request_stream::CappedBodyStream, stream_failure::cause},
+    },
+};
+
+pub(super) struct Admitted<'a> {
+    selection: &'a HttpSelection<placement::Placed>,
+    handoff: Option<HttpDispatchHandoff>,
+}
+
+impl HttpSelection<placement::Placed> {
+    pub(super) fn admit(&self) -> Result<Admitted<'_>, Fenced> {
+        Ok(Admitted {
+            selection: self,
+            handoff: self.reserve()?,
+        })
+    }
+}
+
+impl<'a> Admitted<'a> {
+    pub(super) fn placed(&self) -> &'a placement::Placed {
+        self.selection.target()
+    }
+
+    pub(super) fn bind(
+        self,
+        router: &Router,
+        route: &'static str,
+        headers: Option<&'a HeaderMap>,
+        scope: Option<&InferencePoolScope>,
+    ) -> Result<BoundPost<'a>, Response> {
+        let outbound = router
+            .outbound_for(self.placed().worker().as_ref(), route, scope)
+            .map_err(|mut response| {
+                mark_non_retryable(&mut response);
+                response
+            })?;
+        Ok(BoundPost {
+            outbound,
+            admitted: self,
+            headers,
+        })
+    }
+}
+
+/// The first attempt and any transparent resend use the same validated client and URL.
+pub(super) struct BoundPost<'a> {
+    outbound: Outbound,
+    admitted: Admitted<'a>,
+    headers: Option<&'a HeaderMap>,
+}
+
+impl BoundPost<'_> {
+    pub(super) async fn send_serialized_request(
+        self,
+        router: &Router,
+        body: Vec<u8>,
+        mode: StreamRelayMode,
+        model_id: &str,
+        route: &'static str,
+        (guard, count): (WorkerLoadGuard, CountAtSend),
+    ) -> Response {
+        let selection = self.admitted.selection;
+        let worker = selection.target().worker();
+        let upstream = match self
+            .send(body, || {
+                WorkerMetrics::record_worker_request(worker.as_ref());
+                count.count();
+            })
+            .await
+        {
+            Ok(sent) => sent,
+            Err(e) => {
+                error!(worker_url = worker.redacted_url(), cause = %cause(&e), "Failed to send typed request");
+                return convert_reqwest_error(e);
+            }
+        };
+        upstream
+            .forward(router, mode, selection.relay_source(model_id, route), guard)
+            .await
+    }
+
+    async fn send(
+        self,
+        body: Vec<u8>,
+        start: impl FnOnce(),
+    ) -> Result<RegularUpstream, reqwest::Error> {
+        let Self {
+            outbound,
+            headers,
+            admitted: Admitted { selection, handoff },
+        } = self;
+        let worker = selection.target().worker();
+        let head = |len: usize| {
+            let builder = outbound
+                .client()
+                .post(outbound.url())
+                .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+                .header(CONTENT_LENGTH, len);
+            let mut builder =
+                header_utils::apply_forwarded_request_headers(builder, headers, worker.api_key());
+            // OpenAI and native SGLang routes read different rank headers.
+            if let Some(rank) = worker.dp_rank() {
+                let rank = rank.to_string();
+                builder = builder
+                    .header(DATA_PARALLEL_RANK_HEADER, &rank)
+                    .header(ROUTED_DP_RANK_OVERRIDE_HEADER, rank);
+            }
+            builder
+        };
+        let builder = head(body.len());
+        start();
+        // Only the retry future needs storage for the prepared request across the await.
+        let send = {
+            let mut first = Reserved::build(builder, handoff)?;
+            let replay = first.attach_typed(body);
+            execute_retryable(first, || {
+                let bytes = replay?;
+                let mut retry = reserve_head(head(bytes.len()), selection)?;
+                *retry.request.body_mut() = Some(protected(bytes, retry.handoff.as_ref()).into());
+                Some(retry)
+            })
+        };
+        send.await
+    }
+
+    pub(super) async fn send_streamed(
+        self,
+        body: Body,
+        limit: usize,
+        progress: Arc<StreamProgress>,
+        count: CountAtSend,
+    ) -> Result<RegularUpstream, reqwest::Error> {
+        let worker = self.admitted.placed().worker();
+        let builder = self
+            .outbound
+            .client()
+            .post(self.outbound.url())
+            .header(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let builder =
+            header_utils::apply_forwarded_request_headers(builder, self.headers, worker.api_key());
+        WorkerMetrics::record_worker_request(worker.as_ref());
+        count.count();
+        let mut first = Reserved::build(builder, self.admitted.handoff)?;
+        attach_capped(&mut first, body, limit, progress);
+        execute_reserved(first, || {}).await
+    }
+
+    pub(super) async fn send_form(
+        self,
+        form: Form,
+        start: impl FnOnce(),
+        rebuild: impl FnOnce() -> Option<Form>,
+    ) -> Result<RegularUpstream, reqwest::Error> {
+        let Self {
+            outbound,
+            headers,
+            admitted: Admitted { selection, handoff },
+        } = self;
+        let request = |form| {
+            header_utils::apply_forwarded_request_headers(
+                outbound.client().post(outbound.url()).multipart(form),
+                headers,
+                selection.target().worker().api_key(),
+            )
+        };
+        let builder = request(form);
+        start();
+        let send = {
+            let mut first = Reserved::build(builder, handoff)?;
+            attach_opaque(&mut first);
+            execute_retryable(first, || {
+                let mut retry = reserve_head(request(rebuild()?), selection)?;
+                attach_opaque(&mut retry);
+                Some(retry)
+            })
+        };
+        send.await
+    }
+}
+
+/// Drop the request/response before its grant, even when abandoned without polling.
+struct Reserved {
+    request: reqwest::Request,
+    client: reqwest::Client,
+    handoff: Option<HttpDispatchHandoff>,
+}
+
+#[derive(Debug)]
+pub(super) struct RegularUpstream {
+    response: reqwest::Response,
+    drain: Option<HttpDispatchPermit>,
+}
+
+impl RegularUpstream {
+    pub(super) fn status(&self) -> StatusCode {
+        self.response.status()
+    }
+    pub(super) fn headers(&self) -> &HeaderMap {
+        self.response.headers()
+    }
+
+    pub(super) async fn forward(
+        self,
+        router: &Router,
+        mode: StreamRelayMode,
+        source: RelaySource,
+        guard: WorkerLoadGuard,
+    ) -> Response {
+        let Self { response, drain } = self;
+        let reply = worker_reply(response).map(|stream| {
+            let relay = if mode.is_stream {
+                drain.as_ref().map(HttpDispatchPermit::fork)
+            } else {
+                None
+            };
+            GuardedStream::new(stream, relay)
+        });
+        let answer = router
+            .forward_worker_response(reply, mode, source, guard)
+            .await;
+        at_edge(answer, drain)
+    }
+
+    pub(super) async fn transcription(
+        self,
+        attempt: &TranscriptionAttempt<'_>,
+        placed: &placement::Placed,
+        guard: WorkerLoadGuard,
+        limit: usize,
+    ) -> Response {
+        let Self { response, drain } = self;
+        let status = response.status();
+        let answer = if attempt.is_stream {
+            relay_transcription_stream(
+                response,
+                drain.as_ref().map(HttpDispatchPermit::fork),
+                status,
+                placed.worker(),
+                placement::RequestEnd::of(&guard),
+                guard,
+                attempt.outcome.clone(),
+                attempt.ledger.charges().clone(),
+                attempt.start,
+            )
+        } else {
+            buffer_transcription_response(
+                response,
+                status,
+                placed,
+                limit,
+                attempt.outcome,
+                attempt.ledger,
+                attempt.start,
+            )
+            .await
+        };
+        at_edge(answer, drain)
+    }
+}
+
+fn at_edge(mut answer: Response, drain: Option<HttpDispatchPermit>) -> Response {
+    if let Some(permit) = drain {
+        BodyDuties::hand(&mut answer, |duties| duties.http_drain = Some(permit));
+    }
+    answer
+}
+
+/// DATA can outlive the producer, even after a reset. Keep the permit in the
+/// backing storage so slicing and cloning preserve ownership without copying.
+struct AttemptBytes<T, P> {
+    bytes: T,
+    _permit: P,
+}
+
+impl<T: AsRef<[u8]>, P> AsRef<[u8]> for AttemptBytes<T, P> {
+    fn as_ref(&self) -> &[u8] {
+        self.bytes.as_ref()
+    }
+}
+
+fn protected<T: AsRef<[u8]> + Into<Bytes> + Send + 'static>(
+    body: T,
+    handoff: Option<&HttpDispatchHandoff>,
+) -> Bytes {
+    match handoff {
+        Some(h) if !body.as_ref().is_empty() => Bytes::from_owner(AttemptBytes {
+            bytes: body,
+            _permit: h.fork_upload(),
+        }),
+        _ => body.into(),
+    }
+}
+
+/// One gate fork per upload. The producer and every nonempty buffer share it;
+/// no per-buffer gate lock, no assumption about the order buffers are released.
+fn protect_chunk(bytes: Bytes, permit: &Arc<HttpDispatchPermit>) -> Bytes {
+    if bytes.is_empty() {
+        return bytes;
+    }
+    Bytes::from_owner(AttemptBytes {
+        bytes,
+        _permit: Arc::clone(permit),
+    })
+}
+
+fn attach_capped(
+    reserved: &mut Reserved,
+    incoming: Body,
+    limit: usize,
+    progress: Arc<StreamProgress>,
+) {
+    let capped = CappedBodyStream::new(incoming.into_data_stream(), limit, progress);
+    *reserved.request.body_mut() = Some(match &reserved.handoff {
+        Some(handoff) => {
+            let permit = Arc::new(handoff.fork_upload());
+            reqwest::Body::wrap_stream(capped.map_ok(move |bytes| protect_chunk(bytes, &permit)))
+        }
+        None => reqwest::Body::wrap_stream(capped),
+    });
+}
+
+fn attach_opaque(reserved: &mut Reserved) {
+    let Some(handoff) = &reserved.handoff else {
+        return;
+    };
+    let body = reserved.request.body_mut();
+    if let Some(inner) = body.take() {
+        *body = Some(reqwest::Body::wrap(GuardedUpload {
+            inner,
+            permit: Arc::new(handoff.fork_upload()),
+        }));
+    }
+}
+
+// Mapping arbitrary frames can invalidate a size hint. This wrapper changes only
+// ownership, so keep the encoded multipart length, trailers and EOF intact.
+struct GuardedUpload {
+    inner: reqwest::Body,
+    permit: Arc<HttpDispatchPermit>,
+}
+
+impl HttpBody for GuardedUpload {
+    type Data = Bytes;
+    type Error = reqwest::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        let this = self.get_mut();
+        Pin::new(&mut this.inner)
+            .poll_frame(cx)
+            .map_ok(|frame| frame.map_data(|bytes| protect_chunk(bytes, &this.permit)))
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+}
+
+impl Reserved {
+    fn build(
+        builder: RequestBuilder,
+        handoff: Option<HttpDispatchHandoff>,
+    ) -> Result<Self, reqwest::Error> {
+        let (client, request) = builder.build_split();
+        Ok(Self {
+            request: request?,
+            client,
+            handoff,
+        })
+    }
+
+    /// Keep only unguarded bytes for replay. Large renderings go straight into the
+    /// attempt owner, without an intermediate shared Bytes allocation.
+    fn attach_typed<T: AsRef<[u8]> + Into<Bytes> + Send + 'static>(
+        &mut self,
+        body: T,
+    ) -> Option<Bytes> {
+        let handoff = self.handoff.as_ref();
+        if body.as_ref().len() < STREAM_UPSTREAM_BODY_OVER {
+            let source = body.into();
+            *self.request.body_mut() = Some(protected(source.clone(), handoff).into());
+            Some(source)
+        } else {
+            let bytes = protected(body, handoff);
+            *self.request.body_mut() = Some(reqwest::Body::wrap(Full::new(bytes)));
+            None
+        }
+    }
+}
+
+/// A failed rebuild or a closed gate cannot replace the first real transport error.
+fn reserve_head<T>(builder: RequestBuilder, selection: &HttpSelection<T>) -> Option<Reserved> {
+    let (client, request) = builder.build_split();
+    Some(Reserved {
+        request: request.ok()?,
+        client,
+        handoff: selection.reserve().ok()?,
+    })
+}
+
+async fn execute_retryable(
+    first: Reserved,
+    rebuild: impl FnOnce() -> Option<Reserved>,
+) -> Result<RegularUpstream, reqwest::Error> {
+    let error = match execute_reserved(first, || {}).await {
+        Ok(head) => return Ok(head),
+        Err(error) => error,
+    };
+    let Some(retry) = retry_after_error(&error, Some(rebuild), || true).and_then(|build| build())
+    else {
+        return Err(error);
+    };
+    drop(error);
+    execute_reserved(retry, || {
+        Metrics::record_upstream_send_retry(metrics_labels::ROUTER_HTTP)
+    })
+    .await
+}
+
+fn execute_reserved(
+    reserved: Reserved,
+    on_start: impl FnOnce(),
+) -> impl Future<Output = Result<RegularUpstream, reqwest::Error>> {
+    let Reserved {
+        request,
+        client,
+        handoff,
+    } = reserved;
+    // execute enters the service synchronously. Defer even that call to the untraced poll.
+    poll_regular(
+        async move { client.execute(request).await },
+        handoff,
+        on_start,
+    )
+}
+
+async fn poll_regular(
+    transport: impl Future<Output = Result<reqwest::Response, reqwest::Error>>,
+    mut handoff: Option<HttpDispatchHandoff>,
+    on_start: impl FnOnce(),
+) -> Result<RegularUpstream, reqwest::Error> {
+    let mut drain = None;
+    // The pinned transport must drop before either guard, including on cancellation.
+    let result = {
+        let mut send = pin!(untraced(transport));
+        on_start();
+        poll_fn(|cx| {
+            let polled = send.as_mut().poll(cx);
+            if let Some(handoff) = handoff.take() {
+                drain = Some(handoff.first_polled());
+            }
+            polled
+        })
+        .await
+    };
+    Ok(RegularUpstream {
+        response: result?,
+        drain,
+    })
+}
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/routers/http/router/transport.rs"]
+mod tests;
