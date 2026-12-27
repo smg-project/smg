@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import signal
+import sys
 import tempfile
 from pathlib import Path
 
@@ -538,6 +539,22 @@ async def serve(config, args):
                         server, stopped, getattr(backend, "tp_processes", None) or ()
                     )
                 )
+
+                def _raise_done_errors(done, *tasks):
+                    errors = [
+                        exc
+                        for task in tasks
+                        if task in done
+                        and not task.cancelled()
+                        and (exc := task.exception()) is not None
+                    ]
+                    for exc in errors[1:]:
+                        logger.error(
+                            "Managed encoder concurrent task failed: %s", exc, exc_info=exc
+                        )
+                    if errors:
+                        raise errors[0]
+
                 if warmup_setting.enabled:
                     warmup_task = asyncio.create_task(
                         warmup_encoder(backend, server, warmup_setting, pending_warmup)
@@ -545,12 +562,10 @@ async def serve(config, args):
                     done, _ = await asyncio.wait(
                         (stop_task, warmup_task), return_when=asyncio.FIRST_COMPLETED
                     )
-                    if stop_task in done:
+                    if stop_task in done and warmup_task not in done:
                         warmup_task.cancel()
                         await asyncio.gather(warmup_task, return_exceptions=True)
-                        await stop_task
-                    else:
-                        await warmup_task
+                    _raise_done_errors(done, stop_task, warmup_task)
                 else:
                     logger.info("Planned warm-up off (%s=off)", WARMUP_ENV)
                 if not stopped.is_set() and not stop_task.done():
@@ -560,8 +575,7 @@ async def serve(config, args):
                     done, _ = await asyncio.wait(
                         (stop_task, native_task), return_when=asyncio.FIRST_COMPLETED
                     )
-                    for task in done:
-                        await task
+                    _raise_done_errors(done, stop_task, native_task)
             except Exception as exc:
                 logger.exception("Managed encoder shutting down after an error: %s", exc)
                 raise
@@ -605,6 +619,8 @@ async def serve(config, args):
                     server.stop, max(0.5, min(5.0, shutdown_deadline - loop.time()))
                 )
     finally:
+        exc = sys.exc_info()[1]
+        shutdown_error = exc if isinstance(exc, Exception) else None
         for sig, handler in previous.items():
             signal.signal(sig, handler)
         if shutdown_deadline is None:
@@ -631,6 +647,10 @@ async def serve(config, args):
                 if still_pending:
                     raise asyncio.TimeoutError  # noqa: UP041 - Python 3.10
         except asyncio.TimeoutError:  # noqa: UP041 - Python 3.10
+            logger.error(
+                "Managed encoder shutdown cleanup timed out; forcing exit",
+                exc_info=shutdown_error,
+            )
             try:
                 await stop_followers(backend)
             finally:

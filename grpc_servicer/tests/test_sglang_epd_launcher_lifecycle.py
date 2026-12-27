@@ -26,6 +26,7 @@ class _FakeProcess:
         raise_on_terminate=False,
         raise_on_join=False,
         raise_on_kill=False,
+        on_dead=None,
     ):
         self.alive = alive
         self.exitcode = exitcode
@@ -36,11 +37,16 @@ class _FakeProcess:
         self.raise_on_terminate = raise_on_terminate
         self.raise_on_join = raise_on_join
         self.raise_on_kill = raise_on_kill
+        self.on_dead = on_dead
         self.events = []
 
     def is_alive(self):
         if self.raise_on_is_alive:
             raise OSError("broken process handle")
+        if not self.alive and self.on_dead is not None:
+            callback = self.on_dead
+            self.on_dead = None
+            callback()
         return self.alive
 
     def terminate(self):
@@ -385,14 +391,17 @@ async def test_serve_fatal_drains_inflight_and_logs_drain_induced_or_follower_er
         release_after_poll=False,
         kill_follower=False,
         native_error=None,
+        simultaneous_fail=False,
         shutdown_timeout_seconds=0.15,
     ):
         events = []
+        logs_at_exit = []
         active = [1]
         fatal_state = [None]
         rank1 = _FakeProcess(alive=True)
         native_entered = asyncio.Event()
         first_active_poll = asyncio.Event()
+        both_fail = asyncio.Event()
 
         class _FakeServer:
             def __init__(self, *_args):
@@ -419,6 +428,8 @@ async def test_serve_fatal_drains_inflight_and_logs_drain_induced_or_follower_er
 
         async def fake_serve_native(_cfg, _backend, _reserve):
             native_entered.set()
+            if simultaneous_fail:
+                await both_fail.wait()
             if native_error is not None:
                 raise native_error
             if post_poll_fatal:
@@ -449,6 +460,7 @@ async def test_serve_fatal_drains_inflight_and_logs_drain_induced_or_follower_er
 
         def fake_exit(code):
             events.append(("os_exit", code))
+            logs_at_exit.extend(r.getMessage() for r in caplog.records)
             raise _FatalExit(code)
 
         monkeypatch.setattr(
@@ -485,6 +497,8 @@ async def test_serve_fatal_drains_inflight_and_logs_drain_induced_or_follower_er
             if initial_fatal:
                 fatal_state[0] = initial_fatal
             if kill_follower:
+                if simultaneous_fail:
+                    rank1.on_dead = both_fail.set
                 rank1.alive = False
                 rank1.exitcode = -9
             done, _ = await asyncio.wait((task,), timeout=2.0)
@@ -497,12 +511,12 @@ async def test_serve_fatal_drains_inflight_and_logs_drain_induced_or_follower_er
                 if not bg.done():
                     bg.cancel()
             await asyncio.gather(driver, task, return_exceptions=True)
-        return events
+        return events, logs_at_exit
 
     # 1. Fatal error with in-flight work lets other owners release before fast _exit(1) without timeout.
     caplog.clear()
     with caplog.at_level("ERROR", logger=epd_launcher.logger.name):
-        ev = await _run_case(
+        ev, logs = await _run_case(
             initial_fatal="fatal release error",
             release_after_poll=True,
             shutdown_timeout_seconds=0.5,
@@ -511,28 +525,111 @@ async def test_serve_fatal_drains_inflight_and_logs_drain_induced_or_follower_er
     assert ("os_exit", 1) in ev
     assert ev.index("released_inflight") < ev.index(("os_exit", 1))
     assert "server_stop" not in ev
-    assert "drain timed out" not in caplog.text
-    assert any("fatal release error" in r.message for r in caplog.records)
+    assert not any("drain timed out" in m for m in logs)
+    assert any("fatal release error" in m for m in logs)
 
     # 2. Drain-induced fatal error recorded asynchronously after first active() poll is logged in-loop.
     caplog.clear()
     with caplog.at_level("ERROR", logger=epd_launcher.logger.name):
-        await _run_case(
+        _, logs = await _run_case(
             post_poll_fatal="drain cancel unconfirmed release",
             shutdown_timeout_seconds=0.3,
         )
-    assert any("drain cancel unconfirmed release" in r.message for r in caplog.records)
+    assert any("drain cancel unconfirmed release" in m for m in logs)
 
     # 3. Dead TP follower with stuck active encode logs rank + exitcode before forced _exit(1).
     caplog.clear()
     with caplog.at_level("ERROR", logger=epd_launcher.logger.name):
-        await _run_case(kill_follower=True)
-    assert any(
-        "TP follower rank 1 exited unexpectedly (exitcode=-9)" in r.message for r in caplog.records
-    )
+        _, logs = await _run_case(kill_follower=True)
+    assert any("TP follower rank 1 exited unexpectedly (exitcode=-9)" in m for m in logs)
 
     # 4. serve_native exception with stuck active encode is logged before forced _exit(1).
     caplog.clear()
     with caplog.at_level("ERROR", logger=epd_launcher.logger.name):
-        await _run_case(native_error=ValueError("invalid native encoder control frames"))
-    assert any("invalid native encoder control frames" in r.message for r in caplog.records)
+        _, logs = await _run_case(native_error=ValueError("invalid native encoder control frames"))
+    assert any("invalid native encoder control frames" in m for m in logs)
+
+    # 5. Simultaneous serve_native and TP follower failures log both diagnostics before forced _exit(1).
+    caplog.clear()
+    with caplog.at_level("ERROR", logger=epd_launcher.logger.name):
+        _, logs = await _run_case(
+            kill_follower=True,
+            native_error=ValueError("invalid native encoder control frames"),
+            simultaneous_fail=True,
+        )
+    assert any("TP follower rank 1 exited unexpectedly (exitcode=-9)" in m for m in logs)
+    assert any("invalid native encoder control frames" in m for m in logs)
+
+
+@pytest.mark.asyncio
+async def test_serve_outer_cleanup_timeout_logs_error_and_forces_exit(
+    monkeypatch, tmp_path, caplog
+):
+    """Outer cleanup timeout logs the forced exit and any propagating startup error before _exit(1)."""
+
+    class _FatalExit(BaseException):
+        pass
+
+    rank1 = _FakeProcess(alive=True)
+    logs_at_exit = []
+
+    def _fail_server(*_args):
+        raise ValueError("bad encoder server config")
+
+    async def _hanging_stop():
+        await asyncio.Future()
+
+    backend = SimpleNamespace(
+        encoder=SimpleNamespace(
+            _smg_item_cache_budget_bytes=0,
+            preprocessor=SimpleNamespace(max_artifact_bytes=epd_launcher.MAX_CONTEXT_BYTES),
+            model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen3_vl")),
+            model=SimpleNamespace(visual=SimpleNamespace(dtype="bfloat16")),
+        ),
+        scheduler=SimpleNamespace(max_batch_size=8),
+        tp_processes=[rank1],
+        start=lambda: None,
+        stop=_hanging_stop,
+    )
+
+    def fake_exit(code):
+        logs_at_exit.append(caplog.text)
+        raise _FatalExit(code)
+
+    async def fast_wait_for(coro, timeout=None):
+        coro.close()
+        raise asyncio.TimeoutError  # noqa: UP041 - Python 3.10
+
+    monkeypatch.setattr(epd_launcher.os, "_exit", fake_exit)
+    monkeypatch.setattr(epd_launcher.asyncio, "wait_for", fast_wait_for)
+    monkeypatch.setitem(
+        sys.modules, "smg.smg_rs", SimpleNamespace(ManagedEncoderServer=_fail_server)
+    )
+    monkeypatch.setattr(model_artifacts, "encoder_artifact_dirs", lambda _a: ("/m", "/t"))
+    monkeypatch.setattr(epd_encoder, "launch_runtime", lambda _a, _m: backend)
+    monkeypatch.setattr(epd_launcher, "fetch_options", lambda overrides=None: {})
+    monkeypatch.setenv("SMG_ZMQ_SOCKET_DIR", str(tmp_path / "epd-outer-timeout"))
+    monkeypatch.setenv(WARMUP_ENV, "off")
+
+    args = SimpleNamespace(host="127.0.0.1", port=30000, model_path="m", served_model_name=None)
+    cfg = {
+        "max_active": 8,
+        "max_context_bytes": epd_launcher.MAX_CONTEXT_BYTES,
+        "max_control_bytes": 1024 * 1024,
+        "max_receivers": 4,
+        "embedding_dtype": "bfloat16",
+        "embedding_backend": "mooncake",
+        "processor_options": {},
+        "shutdown_timeout_seconds": 0.1,
+    }
+    with (
+        caplog.at_level("ERROR", logger=epd_launcher.logger.name),
+        pytest.raises(_FatalExit) as exc,
+    ):
+        await epd_launcher.serve(cfg, args)
+
+    assert exc.value.args == (1,)
+    assert "terminate" in rank1.events
+    assert logs_at_exit
+    assert "shutdown cleanup timed out" in logs_at_exit[0]
+    assert "bad encoder server config" in logs_at_exit[0]
