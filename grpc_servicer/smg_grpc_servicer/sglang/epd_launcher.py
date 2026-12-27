@@ -384,25 +384,34 @@ async def wait_encoder_shutdown(server, stopped):
             pass
 
 
-def _init_encoder_tracing() -> bool:
+def _init_encoder_tracing(args=None) -> bool:
     """Initialize SGLang's tracer in the managed encoder process when --enable-trace is on."""
+    requested = bool(getattr(args, "enable_trace", False))
+    try:
+        from sglang.srt.runtime_context import get_observability
+    except ImportError as exc:
+        if requested:
+            logger.warning("Encoder request tracing unavailable in this SGLang: %s", exc)
+        return False
+    try:
+        observability = get_observability()
+    except RuntimeError as exc:
+        if requested:
+            logger.warning("Encoder request tracing not started: %s", exc)
+        return False
+    if not getattr(observability, "enable_trace", False):
+        return False
     try:
         from sglang.srt.observability.trace import (
             get_global_tracing_enabled,
             process_tracing_init,
             trace_set_thread_info,
         )
-        from sglang.srt.runtime_context import get_observability
-    except ImportError:
+    except ImportError as exc:
+        logger.warning("Encoder request tracing unavailable in this SGLang: %s", exc)
         return False
     if get_global_tracing_enabled():
         return True
-    try:
-        observability = get_observability()
-    except RuntimeError:
-        return False
-    if not getattr(observability, "enable_trace", False):
-        return False
     try:
         process_tracing_init(
             observability.otlp_traces_endpoint,
@@ -428,14 +437,14 @@ async def serve(config, args):
     config["processor_options"].update(fetch_options(overrides=config["processor_options"]))
     model_dir, tokenizer_dir = encoder_artifact_dirs(args)
     backend = launch_runtime(args, config["max_active"])
-    if _init_encoder_tracing():
-        logger.info("Encoder request tracing enabled: encoder spans join the Router's trace")
     server = native_task = shutdown_deadline = None
     pending_warmup = set()
     stopped = asyncio.Event()
     previous = {}
     loop = asyncio.get_running_loop()
     try:
+        if _init_encoder_tracing(args):
+            logger.info("Encoder request tracing enabled: encoder spans join the Router's trace")
         if not hasattr(backend.encoder.preprocessor, "max_artifact_bytes"):
             raise RuntimeError("native rank zero did not install the managed Rust bridge")
 

@@ -318,10 +318,103 @@ def test_init_encoder_tracing_follows_sglang_enable_trace(
     ]:
         monkeypatch.setitem(sys.modules, name, mod)
 
-    assert epd_launcher._init_encoder_tracing() is expected_return
+    assert epd_launcher._init_encoder_tracing(SimpleNamespace(enable_trace=enable_trace)) is (
+        expected_return
+    )
     assert len(init_calls) == expected_init_calls
     if expected_return and expected_init_calls:
         assert init_calls == [("localhost:4317", "sglang-encoder", ["encoder"])]
         assert thread_labels == ["Encoder"]
     else:
         assert thread_labels == []
+
+
+def test_init_encoder_tracing_warns_when_requested_tracing_unavailable(monkeypatch, caplog):
+    """Requested --enable-trace warns on missing trace module or unpublished observability."""
+    observability = SimpleNamespace(
+        enable_trace=True,
+        otlp_traces_endpoint="localhost:4317",
+        otlp_service_name="sglang-encoder",
+        trace_modules=["encoder"],
+    )
+    runtime_ctx_mod = SimpleNamespace(get_observability=lambda: observability)
+    monkeypatch.setitem(sys.modules, "sglang", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "sglang.srt", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", runtime_ctx_mod)
+    monkeypatch.setitem(sys.modules, "sglang.srt.observability", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "sglang.srt.observability.trace", None)
+
+    args = SimpleNamespace(enable_trace=True)
+    with caplog.at_level("WARNING", logger=epd_launcher.logger.name):
+        assert epd_launcher._init_encoder_tracing(args) is False
+    assert any("Encoder request tracing unavailable" in rec.message for rec in caplog.records)
+
+    caplog.clear()
+    monkeypatch.setattr(
+        runtime_ctx_mod,
+        "get_observability",
+        lambda: (_ for _ in ()).throw(RuntimeError("config not published")),
+    )
+    with caplog.at_level("WARNING", logger=epd_launcher.logger.name):
+        assert epd_launcher._init_encoder_tracing(args) is False
+    assert any("config not published" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_serve_cleans_up_backend_when_tracing_init_raises(monkeypatch):
+    """A failure in encoder tracing setup still closes staging pool, stops backend, and reaps TP."""
+    cleaned = []
+
+    class _FakePool:
+        async def aclose(self, timeout=None):
+            cleaned.append("staging_pool")
+
+    class _FakeProc:
+        def __init__(self):
+            self.alive = True
+
+        def is_alive(self):
+            return self.alive
+
+        def terminate(self):
+            cleaned.append("follower_terminate")
+            self.alive = False
+
+        def join(self, timeout=None):
+            cleaned.append("follower_join")
+
+    class _FakeBackend:
+        def __init__(self):
+            self.encoder = SimpleNamespace(
+                preprocessor=SimpleNamespace(max_artifact_bytes=1024),
+                _smg_mooncake_staging_pool=_FakePool(),
+            )
+            self.tp_processes = [_FakeProc()]
+
+        async def stop(self):
+            cleaned.append("backend_stop")
+
+    monkeypatch.setitem(
+        sys.modules, "smg", SimpleNamespace(smg_rs=SimpleNamespace(ManagedEncoderServer=object))
+    )
+    monkeypatch.setitem(sys.modules, "smg.smg_rs", SimpleNamespace(ManagedEncoderServer=object))
+    monkeypatch.setattr(epd_launcher, "fetch_options", lambda overrides=None: {})
+    monkeypatch.setattr(
+        "smg_grpc_servicer.sglang.model_artifacts.encoder_artifact_dirs",
+        lambda _args: ("/tmp/model", "/tmp/tok"),
+    )
+    monkeypatch.setattr(epd_encoder, "launch_runtime", lambda _args, _max_active: _FakeBackend())
+    monkeypatch.setattr(
+        epd_launcher,
+        "_init_encoder_tracing",
+        lambda _args=None: (_ for _ in ()).throw(RuntimeError("trace thread init boom")),
+    )
+
+    config = {
+        "max_active": 2,
+        "processor_options": {},
+        "shutdown_timeout_seconds": 5.0,
+    }
+    with pytest.raises(RuntimeError, match="trace thread init boom"):
+        await epd_launcher.serve(config, SimpleNamespace(enable_trace=True))
+    assert cleaned == ["staging_pool", "backend_stop", "follower_terminate", "follower_join"]
