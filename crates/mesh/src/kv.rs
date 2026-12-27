@@ -12,7 +12,7 @@ use std::{
 use bytes::Bytes;
 use dashmap::{mapref::entry::Entry as DashMapEntry, DashMap};
 use parking_lot::RwLock;
-use tokio::sync::mpsc::{self, error::TrySendError};
+use tokio::sync::mpsc;
 
 use crate::{
     crdt_kv::{CrdtOrMap, MergeStrategy, Operation, OperationLog},
@@ -89,36 +89,18 @@ struct Subscriber {
     page_state: AtomicU64,
 }
 
-impl Subscriber {
-    fn mark_stalled(&self, snapshot: u64) {
-        if snapshot & PAGE_STALLED == 0
-            && self
-                .page_state
-                .compare_exchange(
-                    snapshot,
-                    snapshot | PAGE_STALLED,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                )
-                .is_ok()
-        {
-            tracing::warn!("repair page subscriber timed out, dropping pages until it drains");
-        }
-    }
-}
-
 async fn reserve_page<T>(
     tx: &mpsc::Sender<T>,
     stalled: bool,
     deadline: tokio::time::Instant,
-) -> Result<mpsc::Permit<'_, T>, TrySendError<()>> {
+) -> Result<mpsc::Permit<'_, T>, mpsc::error::TrySendError<()>> {
     if stalled {
         return tx.try_reserve();
     }
     tokio::time::timeout_at(deadline, tx.reserve())
         .await
-        .map_err(|_| TrySendError::Full(()))?
-        .map_err(|_| TrySendError::Closed(()))
+        .map_err(|_| mpsc::error::TrySendError::Full(()))?
+        .map_err(|_| mpsc::error::TrySendError::Closed(()))
 }
 
 struct SubscriberRegistry {
@@ -177,7 +159,7 @@ impl SubscriberRegistry {
                     let closed = match tx {
                         SubscriberTx::Plain(tx) => matches!(
                             tx.try_send((key.to_string(), value.clone())),
-                            Err(TrySendError::Closed(_))
+                            Err(mpsc::error::TrySendError::Closed(_))
                         ),
                         SubscriberTx::WithPeer(tx) => matches!(
                             tx.try_send((
@@ -185,7 +167,7 @@ impl SubscriberRegistry {
                                 key.to_string(),
                                 value.clone(),
                             )),
-                            Err(TrySendError::Closed(_))
+                            Err(mpsc::error::TrySendError::Closed(_))
                         ),
                     };
                     if closed {
@@ -508,6 +490,8 @@ impl MeshKV {
         fragments: Vec<Bytes>,
         deadline: tokio::time::Instant,
     ) {
+        use std::sync::atomic::Ordering::Relaxed;
+
         // Release all registry guards before waiting on a slow subscriber.
         let mut senders = Vec::new();
         for entry in &self.subscriber_registry.subscribers {
@@ -515,34 +499,38 @@ impl MeshKV {
                 senders.extend(entry.value().iter().cloned());
             }
         }
+        let value = Some(fragments);
         let mut saw_closed = false;
         for subscriber in senders {
-            let snapshot = subscriber.page_state.load(Ordering::Relaxed);
+            let state = &subscriber.page_state;
+            let snapshot = state.load(Relaxed);
             let stalled = snapshot & PAGE_STALLED != 0;
             let result = match &subscriber.tx {
                 SubscriberTx::Plain(tx) => reserve_page(tx, stalled, deadline)
                     .await
-                    .map(|permit| permit.send((key.to_owned(), Some(fragments.clone())))),
+                    .map(|permit| permit.send((key.to_owned(), value.clone()))),
                 SubscriberTx::WithPeer(tx) => {
                     reserve_page(tx, stalled, deadline).await.map(|permit| {
-                        permit.send((
-                            source_peer.cloned(),
-                            key.to_owned(),
-                            Some(fragments.clone()),
-                        ));
+                        permit.send((source_peer.cloned(), key.to_owned(), value.clone()));
                     })
                 }
             };
             match result {
                 Ok(()) => {
-                    subscriber
-                        .page_state
-                        .update(Ordering::Relaxed, Ordering::Relaxed, |state| {
-                            state.wrapping_add(2) & !PAGE_STALLED
-                        });
+                    state.update(Relaxed, Relaxed, |s| s.wrapping_add(2) & !PAGE_STALLED);
                 }
-                Err(TrySendError::Closed(())) => saw_closed = true,
-                Err(TrySendError::Full(())) => subscriber.mark_stalled(snapshot),
+                Err(mpsc::error::TrySendError::Closed(())) => saw_closed = true,
+                Err(mpsc::error::TrySendError::Full(())) => {
+                    if !stalled
+                        && state
+                            .compare_exchange(snapshot, snapshot | PAGE_STALLED, Relaxed, Relaxed)
+                            .is_ok()
+                    {
+                        tracing::warn!(
+                            "repair page subscriber timed out, dropping pages until it drains"
+                        );
+                    }
+                }
             }
         }
         if saw_closed {
