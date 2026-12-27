@@ -202,7 +202,6 @@ impl RealtimeAccounting {
         self.inner.bump_count();
         PendingOpenGuard {
             inner: Arc::clone(&self.inner),
-            active: true,
         }
     }
 
@@ -253,26 +252,12 @@ impl RealtimeAccounting {
 /// RAII guard for one pre-open session stream; decrements `pending_opens` exactly once on drop.
 pub(crate) struct PendingOpenGuard {
     inner: Arc<Inner>,
-    active: bool,
-}
-
-impl PendingOpenGuard {
-    pub(crate) fn release(mut self) {
-        if self.active {
-            self.active = false;
-            self.inner.pending_opens.fetch_sub(1, Ordering::AcqRel);
-            self.inner.bump_count();
-        }
-    }
 }
 
 impl Drop for PendingOpenGuard {
     fn drop(&mut self) {
-        if self.active {
-            self.active = false;
-            self.inner.pending_opens.fetch_sub(1, Ordering::AcqRel);
-            self.inner.bump_count();
-        }
+        self.inner.pending_opens.fetch_sub(1, Ordering::AcqRel);
+        self.inner.bump_count();
     }
 }
 
@@ -313,16 +298,6 @@ pub(crate) struct AudioReservation {
 impl AudioReservation {
     pub(crate) const fn bytes(&self) -> u64 {
         self.bytes
-    }
-
-    /// Move all reserved bytes and audio duration from `other` into `self` without altering global
-    /// counters.
-    pub(crate) fn absorb(&mut self, mut other: Self) {
-        debug_assert!(Arc::ptr_eq(&self.inner, &other.inner));
-        self.bytes = self.bytes.saturating_add(other.bytes);
-        self.audio_ms = self.audio_ms.saturating_add(other.audio_ms);
-        other.bytes = 0;
-        other.audio_ms = 0;
     }
 
     /// Atomically reserve `add_bytes` against `max_aggregate_buffered_bytes` and add `add_ms` to

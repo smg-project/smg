@@ -9,6 +9,7 @@
 mod accounting;
 mod backend;
 mod driver;
+mod outbound;
 
 pub(crate) use accounting::{
     append_load_values, metric_crossed_deadband, LOAD_BACKLOG_MS_ABS_STEP, LOAD_BACKLOG_MS_FLOOR,
@@ -20,11 +21,12 @@ pub use accounting::{
     LOAD_VALUE_PENDING_OPENS, LOAD_VALUE_PROCESSING_UTTERANCES,
 };
 pub use backend::{
-    run_blocking, RealtimeAudioChunk, RealtimeAudioCredits, RealtimeBackendError,
-    RealtimeBackendEvent, RealtimeCommitRequest, RealtimeFinalEvent, RealtimeOffload,
-    RealtimeOpenRequest, RealtimePartialEvent, RealtimeSessionBackend, RealtimeSessionHandle,
+    RealtimeAudioChunk, RealtimeAudioCredits, RealtimeBackendError, RealtimeBackendEvent,
+    RealtimeCommitRequest, RealtimeFinalEvent, RealtimeOffload, RealtimeOpenRequest,
+    RealtimePartialEvent, RealtimeSessionBackend, RealtimeSessionHandle,
 };
-pub use driver::{RealtimeDriver, RealtimeDriverConfig, RealtimeMount, RealtimeSessionStream};
+pub use driver::{RealtimeDriver, RealtimeDriverConfig, RealtimeMount};
+pub use outbound::RealtimeSessionStream;
 use smg_grpc_client::{
     realtime::unsupported_capabilities,
     realtime_proto::{

@@ -83,27 +83,6 @@ impl RealtimeOffload {
     }
 }
 
-/// Execute CPU-bound realtime preprocessing on Tokio's blocking thread pool without an attached
-/// [`RealtimeOffload`] handle.
-pub async fn run_blocking<F, T, E>(work: F) -> Result<T, RealtimeBackendError>
-where
-    F: FnOnce() -> Result<T, E> + Send + 'static,
-    T: Send + 'static,
-    E: Into<RealtimeBackendError> + Send + 'static,
-{
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(|error| {
-            let message = if error.is_panic() {
-                "realtime preprocessing task panicked"
-            } else {
-                "realtime preprocessing task was cancelled"
-            };
-            RealtimeBackendError::fatal(ErrorCode::Internal, message)
-        })?
-        .map_err(Into::into)
-}
-
 #[derive(Default)]
 struct CreditsInner {
     entries: Mutex<Vec<(u64, u64, u32)>>,
@@ -406,25 +385,19 @@ pub enum RealtimeBackendEvent {
 
 /// Per-session backend handle driven by one `RealtimeDriver` (at most one commit in flight).
 ///
-/// Offload CPU-heavy PCM preprocessing via [`RealtimeOpenRequest::offload`] or [`run_blocking`].
-/// Never await a bounded `events.send` in any method (use `try_send` or a backend-owned task),
-/// keep `events` alive while healthy (drop signals `ENGINE_FAILURE`), and never log PCM or text.
+/// `append_audio` and `commit_utterance` are synchronous, non-blocking handoffs into bounded state.
+/// Run CPU work via [`RealtimeOpenRequest::offload`] and engine RPCs on an adapter task, never
+/// await `events.send`, keep `events` alive while healthy, and never log PCM or transcript text.
 pub trait RealtimeSessionHandle: Send + Sync + 'static {
-    /// Accept one validated raw PCM chunk for `chunk.utterance_generation`.
-    fn append_audio(
-        &self,
-        chunk: RealtimeAudioChunk,
-    ) -> BoxFuture<'_, Result<(), RealtimeBackendError>>;
+    /// Accept one validated raw PCM chunk for `chunk.utterance_generation` without blocking.
+    fn append_audio(&self, chunk: RealtimeAudioChunk) -> Result<(), RealtimeBackendError>;
 
-    /// Schedule finalization for `request.utterance_generation` (at most one commit in flight;
-    /// later commits stay queued in the driver until this one settles).
+    /// Schedule finalization for `request.utterance_generation` without blocking (at most one
+    /// commit in flight; later commits stay queued in the driver until this one settles).
     ///
     /// `UtteranceCommitted` is already queued before this call; emit zero or more `Partial`s,
     /// then at most one `Final` or `Error`.
-    fn commit_utterance(
-        &self,
-        request: RealtimeCommitRequest,
-    ) -> BoxFuture<'_, Result<(), RealtimeBackendError>>;
+    fn commit_utterance(&self, request: RealtimeCommitRequest) -> Result<(), RealtimeBackendError>;
 
     /// Discard uncommitted audio and abort pending or in-flight work for `<= utterance_generation`.
     ///
