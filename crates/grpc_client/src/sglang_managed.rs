@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use prost::Message;
-use smg_worker::pd::prepared_input;
+use smg_worker::pd::prepared_input::{self, PreparedInputCapability};
 use tonic::Status;
 
 use crate::{
@@ -92,42 +92,64 @@ pub fn validate_capabilities(cap: &proto::Capabilities) -> Result<(), Status> {
     Ok(())
 }
 
+impl From<proto::Capabilities> for PreparedInputCapability {
+    fn from(cap: proto::Capabilities) -> Self {
+        let proto::Capabilities {
+            version,
+            role,
+            model_revision,
+            processor_contract,
+            layout_contract,
+            embedding_dtype,
+            kv_backend,
+            embedding_backend,
+            topology_contract,
+            bootstrap_host,
+            bootstrap_port,
+            receive_endpoint,
+            tp_size,
+            ready,
+            supported_layouts,
+        } = cap;
+        let mut typed = Self::default();
+        typed.version = version;
+        typed.role = role;
+        typed.model_revision = model_revision;
+        typed.processor_contract = processor_contract;
+        typed.layout_contract = layout_contract;
+        typed.embedding_dtype = embedding_dtype;
+        typed.kv_backend = kv_backend;
+        typed.embedding_backend = embedding_backend;
+        typed.topology_contract = topology_contract;
+        typed.bootstrap_host = bootstrap_host;
+        typed.bootstrap_port = bootstrap_port;
+        typed.receive_endpoint = receive_endpoint;
+        typed.tp_size = tp_size;
+        typed.ready = ready;
+        typed.supported_layouts = supported_layouts;
+        typed
+    }
+}
+
+impl From<&proto::Capabilities> for PreparedInputCapability {
+    fn from(cap: &proto::Capabilities) -> Self {
+        Self::from(cap.clone())
+    }
+}
+
 /// Check contract compatibility between an encoder and a prefill/decode worker.
 pub fn capabilities_compatible(
     encoder: &proto::Capabilities,
     worker: &proto::Capabilities,
     expected_worker_role: &str,
 ) -> bool {
-    encoder.version == VERSION
-        && worker.version == VERSION
-        && is_valid_topology(encoder.tp_size, &encoder.topology_contract)
-        && is_valid_topology(worker.tp_size, &worker.topology_contract)
-        && encoder.role == "encoder"
-        && worker.role == expected_worker_role
-        && encoder.model_revision == worker.model_revision
-        && encoder.processor_contract == worker.processor_contract
-        && encoder.layout_contract == LAYOUT
-        && worker.layout_contract == LAYOUT
-        && encoder.embedding_dtype == worker.embedding_dtype
-        && (worker.role == "decode" || encoder.embedding_backend == worker.embedding_backend)
+    PreparedInputCapability::from(encoder)
+        .serves(&PreparedInputCapability::from(worker), expected_worker_role)
 }
 
 /// Stable PD pairing key so managed and unmanaged workers never mix even when pairing is off.
 pub fn prepared_pairing_key(cap: &proto::Capabilities) -> String {
-    let topology = if cap.kv_backend == "mooncake" {
-        "single-host"
-    } else {
-        cap.topology_contract.as_str()
-    };
-    serde_json::to_string(&(
-        &cap.model_revision,
-        &cap.processor_contract,
-        &cap.layout_contract,
-        &cap.embedding_dtype,
-        &cap.kv_backend,
-        topology,
-    ))
-    .unwrap_or_default()
+    PreparedInputCapability::from(cap).pairing_key()
 }
 
 /// Detail hint an image or video item of a prepared request named.
@@ -748,8 +770,6 @@ fn validate_integer_array(array: &proto::IntegerArray, max_elements: usize) -> R
 
 #[cfg(test)]
 mod tests {
-    use smg_worker::pd::prepared_input::PreparedInputCapability;
-
     use super::{proto::*, *};
     use crate::sglang_proto::{MultimodalInputs, SamplingParams};
 
@@ -880,6 +900,9 @@ mod tests {
             .into_iter()
             .map(|role| serde_json::to_string(&capability(role)).unwrap())
             .collect();
+        let mut compact_decode = capability("decode");
+        compact_decode.supported_layouts = vec![LAYOUT.into(), LAYOUT_COMPACT.into()];
+        texts.push(serde_json::to_string(&compact_decode).unwrap());
         texts.push(serde_json::to_string(&Capabilities::default()).unwrap());
         texts.extend(
             [
@@ -922,6 +945,13 @@ mod tests {
             assert_eq!(message.is_some(), typed.is_some(), "{text}");
             if let (Some(message), Some(typed)) = (&message, &typed) {
                 assert!(reads_alike(message, typed), "{text}");
+                assert_eq!(PreparedInputCapability::from(message), *typed, "{text}");
+                assert_eq!(
+                    PreparedInputCapability::from(message.clone()),
+                    *typed,
+                    "{text}"
+                );
+                assert_eq!(prepared_pairing_key(message), typed.pairing_key(), "{text}");
             }
             held += usize::from(typed.is_some());
         }
@@ -999,6 +1029,34 @@ mod tests {
         own.receive_endpoint = "10.0.0.9:2".into();
         own.ready = false;
         assert!(pair_rule(&encoder, &own, "prefill"));
+    }
+
+    #[test]
+    fn prepared_pairing_key_matches_typed_capability_across_backends_and_layouts() {
+        let mut mooncake_tp1 = capability("prefill");
+        let mut mooncake_tp4 = capability("decode");
+        mooncake_tp4.tp_size = 4;
+        mooncake_tp4.topology_contract = "single-host-tp4".into();
+        mooncake_tp4.supported_layouts = vec![LAYOUT.into(), LAYOUT_COMPACT.into()];
+        assert_eq!(
+            prepared_pairing_key(&mooncake_tp1),
+            prepared_pairing_key(&mooncake_tp4)
+        );
+        assert_eq!(
+            prepared_pairing_key(&mooncake_tp1),
+            PreparedInputCapability::from(&mooncake_tp1).pairing_key()
+        );
+
+        mooncake_tp1.kv_backend = "nixl".into();
+        mooncake_tp4.kv_backend = "nixl".into();
+        assert_ne!(
+            prepared_pairing_key(&mooncake_tp1),
+            prepared_pairing_key(&mooncake_tp4)
+        );
+        assert_eq!(
+            prepared_pairing_key(&mooncake_tp4),
+            PreparedInputCapability::from(&mooncake_tp4).pairing_key()
+        );
     }
 
     #[test]
