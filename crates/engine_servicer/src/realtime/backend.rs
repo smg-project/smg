@@ -380,6 +380,12 @@ pub enum RealtimeBackendEvent {
         bytes: u64,
         audio_ms: u32,
     },
+    /// Advisory non-fatal notification; leaves any named utterance and its PCM reservation intact
+    /// even if a `CommitUtterance` arrives concurrently.
+    Warning(RealtimeBackendError),
+    /// Terminal session error (`fatal = true`) or terminal utterance failure (`fatal = false` with
+    /// `utterance_generation = Some(gen)`), guaranteeing the backend has already discarded `gen`'s
+    /// buffered PCM. Use [`Self::Warning`] when buffered PCM remains owned by the backend.
     Error(RealtimeBackendError),
 }
 

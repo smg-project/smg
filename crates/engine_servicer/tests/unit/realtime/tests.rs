@@ -1172,7 +1172,7 @@ async fn timeouts_pause_during_commit_and_non_fatal_error_does_not_extend_idle()
     let _ = s1.recv().await;
 
     tokio::time::advance(Duration::from_millis(60)).await;
-    mh.emit(RealtimeBackendEvent::Error(
+    mh.emit(RealtimeBackendEvent::Warning(
         RealtimeBackendError::non_fatal(ErrorCode::EngineFailure, "warn", Some(2)),
     ))
     .await;
@@ -1880,7 +1880,7 @@ async fn closed_events_with_stashed_partial_blocks_queued_commit_and_flushes_bef
     mh4.cancel_entered.notified().bounded().await;
     mh4.emit(partial(2, PartialKind::StableDelta, "before"))
         .await;
-    mh4.emit(RealtimeBackendEvent::Error(
+    mh4.emit(RealtimeBackendEvent::Warning(
         RealtimeBackendError::non_fatal(ErrorCode::InvalidAudioData, "warn", Some(2)),
     ))
     .await;
@@ -1983,7 +1983,7 @@ async fn typed_stash_and_terminal_slack_preserve_controls_and_bounded_close() {
     wait_until(|| lock(&mh1.commits).len() == 1).await;
     s1.append(2, 0, CHUNK_BYTES);
     wait_until(|| lock(&mh1.appends).len() == 2).await;
-    mh1.try_emit(RealtimeBackendEvent::Error(
+    mh1.try_emit(RealtimeBackendEvent::Warning(
         RealtimeBackendError::non_fatal(ErrorCode::InvalidAudioData, "warn-2", Some(2)),
     ));
     s1.commit(2, "i2", CHUNK_SAMPLES);
@@ -2097,7 +2097,7 @@ async fn typed_stash_and_terminal_slack_preserve_controls_and_bounded_close() {
     *lock(&mh3.cancel_gate) = Some(Arc::clone(&gate3));
     s3.cancel(1, "stop-1");
     mh3.cancel_entered.notified().bounded().await;
-    mh3.emit(RealtimeBackendEvent::Error(
+    mh3.emit(RealtimeBackendEvent::Warning(
         RealtimeBackendError::non_fatal(ErrorCode::InvalidAudioData, "warn-2", Some(2)),
     ))
     .await;
@@ -2228,7 +2228,7 @@ async fn typed_stash_and_terminal_slack_preserve_controls_and_bounded_close() {
     s5.cancel(1, "stop-1");
     mh5.cancel_entered.notified().bounded().await;
     for i in 0..4 {
-        mh5.emit(RealtimeBackendEvent::Error(
+        mh5.emit(RealtimeBackendEvent::Warning(
             RealtimeBackendError::non_fatal(ErrorCode::EngineFailure, format!("w{i}"), None),
         ))
         .await;
@@ -2347,5 +2347,153 @@ async fn typed_stash_and_terminal_slack_preserve_controls_and_bounded_close() {
         Some(server_frame::Payload::Closed(c))
             if c.reason == CloseReason::EngineError as i32
                 && c.last_completed_generation == Some(1)
+    ));
+
+    // 8. Error(2) + sender drop while gen 1 runs does not strand when tx capacity is 1.
+    let h8 = Harness::new(
+        MockBackend::new(caps(1)),
+        RealtimeDriverConfig {
+            outbound_capacity: 1,
+            close_flush_timeout: Duration::from_millis(20),
+            ..Default::default()
+        },
+    );
+    let mut s8 = Session::start(&h8.driver);
+    s8.open("drop-after-e2").await;
+    let mh8 = h8.backend.wait_handle("drop-after-e2").await;
+    for gen in 1..=2 {
+        s8.append(gen, 0, CHUNK_BYTES);
+        s8.commit(gen, &format!("i{gen}"), CHUNK_SAMPLES);
+        let _ = s8.recv().await;
+    }
+    mh8.try_emit(RealtimeBackendEvent::Error(
+        RealtimeBackendError::non_fatal(ErrorCode::ContextLengthExceeded, "e2", Some(2)),
+    ));
+    mh8.drop_events();
+    wait_zero(h8.driver.accounting()).await;
+    assert!(matches!(
+        s8.recv().await.payload,
+        Some(server_frame::Payload::Error(e))
+            if !e.fatal && e.code == ErrorCode::ContextLengthExceeded as i32 && e.utterance_generation == Some(2)
+    ));
+    s8.expect_err(ErrorCode::EngineFailure, true).await;
+    s8.expect_closed(CloseReason::EngineError).await;
+
+    // 9. Ready Final(1) + Error(2) before Commit(3) with max_pending_commits = 1 admits gen 3.
+    let h9 = Harness::new(
+        MockBackend::new(caps(1)),
+        RealtimeDriverConfig {
+            max_pending_commits: 1,
+            ..Default::default()
+        },
+    );
+    let mut s9 = Session::start(&h9.driver);
+    s9.open("admit-3").await;
+    let mh9 = h9.backend.wait_handle("admit-3").await;
+    for gen in 1..=2 {
+        s9.append(gen, 0, CHUNK_BYTES);
+        s9.commit(gen, &format!("i{gen}"), CHUNK_SAMPLES);
+        let _ = s9.recv().await;
+    }
+    s9.append(3, 0, CHUNK_BYTES);
+    wait_until(|| lock(&mh9.appends).len() == 3).await;
+    // Also verify a Warning(2) after Commit(2) does not drop gen 2's PCM reservation.
+    mh9.try_emit(RealtimeBackendEvent::Warning(
+        RealtimeBackendError::non_fatal(ErrorCode::InvalidAudioData, "warn-2", Some(2)),
+    ));
+    let warn9 = s9.expect_err(ErrorCode::InvalidAudioData, false).await;
+    assert_eq!(warn9.utterance_generation, Some(2));
+    assert_eq!(
+        h9.driver.accounting().snapshot().buffered_bytes,
+        (CHUNK_BYTES * 3) as u64
+    );
+    mh9.try_emit(final_ev(1, "i1", "ok-1"));
+    mh9.try_emit(RealtimeBackendEvent::Error(
+        RealtimeBackendError::non_fatal(ErrorCode::ContextLengthExceeded, "e2", Some(2)),
+    ));
+    s9.commit(3, "i3", CHUNK_SAMPLES);
+    wait_until(|| lock(&mh9.commits).len() == 2).await;
+    assert_eq!(lock(&mh9.commits)[1].utterance_generation, 3);
+    s9.close(CloseReason::ClientRequested, "done");
+    wait_zero(h9.driver.accounting()).await;
+
+    // 10. Clear(2) keeps pre-hook discarded_samples when Error(2) arrives during clear_utterance.
+    let h10 = Harness::new(MockBackend::new(caps(1)), Default::default());
+    let mut s10 = Session::start(&h10.driver);
+    s10.open("clear-tally").await;
+    let mh10 = h10.backend.wait_handle("clear-tally").await;
+    for gen in 1..=2 {
+        s10.append(gen, 0, CHUNK_BYTES);
+        s10.commit(gen, &format!("i{gen}"), CHUNK_SAMPLES);
+        let _ = s10.recv().await;
+    }
+    let gate10 = Arc::new(Notify::new());
+    *lock(&mh10.clear_gate) = Some(Arc::clone(&gate10));
+    s10.clear(2);
+    wait_until(|| !lock(&mh10.clears).is_empty()).await;
+    mh10.try_emit(RealtimeBackendEvent::Error(
+        RealtimeBackendError::non_fatal(ErrorCode::Cancelled, "c2", Some(2)),
+    ));
+    gate10.notify_waiters();
+    assert!(matches!(
+        s10.recv().await.payload,
+        Some(server_frame::Payload::Cleared(cl))
+            if cl.utterance_generation == 2 && cl.discarded_samples == CHUNK_SAMPLES * 2
+    ));
+    s10.close(CloseReason::ClientRequested, "done");
+    wait_zero(h10.driver.accounting()).await;
+
+    // 11. Recovered Final(1) uses dedicated slack so Error(2) + fatal pair fit at control cap 2.
+    let h11 = Harness::new(
+        MockBackend::new(caps(1)),
+        RealtimeDriverConfig {
+            outbound_capacity: 1,
+            outbound_control_capacity: 2,
+            max_pending_commits: 4,
+            close_flush_timeout: Duration::from_millis(20),
+            ..Default::default()
+        },
+    );
+    let mut s11 = Session::start(&h11.driver);
+    s11.open("final-slack").await;
+    let mh11 = h11.backend.wait_handle("final-slack").await;
+    for gen in 1..=3 {
+        s11.append(gen, 0, CHUNK_BYTES);
+        s11.commit(gen, &format!("i{gen}"), CHUNK_SAMPLES);
+    }
+    s11.append(4, 0, CHUNK_BYTES);
+    wait_until(|| lock(&mh11.appends).len() == 4).await;
+    mh11.try_emit(final_ev(1, "i1", "ok-1"));
+    mh11.try_emit(RealtimeBackendEvent::Error(
+        RealtimeBackendError::non_fatal(ErrorCode::ContextLengthExceeded, "e2", Some(2)),
+    ));
+    mh11.drop_events();
+    s11.commit(4, "i4", CHUNK_SAMPLES);
+    wait_zero(h11.driver.accounting()).await;
+    for gen in 1..=3 {
+        assert!(matches!(
+            s11.recv().await.payload,
+            Some(server_frame::Payload::Committed(c)) if c.utterance_generation == gen
+        ));
+    }
+    assert!(matches!(
+        s11.recv().await.payload,
+        Some(server_frame::Payload::Final(f)) if f.utterance_generation == 1 && f.text == "ok-1"
+    ));
+    assert!(matches!(
+        s11.recv().await.payload,
+        Some(server_frame::Payload::Error(e))
+            if !e.fatal && e.code == ErrorCode::ContextLengthExceeded as i32 && e.utterance_generation == Some(2)
+    ));
+    assert_eq!(
+        s11.expect_err(ErrorCode::EngineFailure, true)
+            .await
+            .utterance_generation,
+        None
+    );
+    assert!(matches!(
+        s11.recv().await.payload,
+        Some(server_frame::Payload::Closed(c))
+            if c.reason == CloseReason::EngineError as i32 && c.last_completed_generation == Some(1)
     ));
 }

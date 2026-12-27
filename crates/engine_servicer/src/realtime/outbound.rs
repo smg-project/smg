@@ -63,8 +63,21 @@ enum QueuedItem {
     Payload {
         payload: server_frame::Payload,
         data_generation: Option<u64>,
+        counts_against_limit: bool,
     },
     Status(Status),
+}
+
+impl QueuedItem {
+    const fn counts_against_limit(&self) -> bool {
+        match self {
+            Self::Payload {
+                counts_against_limit,
+                ..
+            } => *counts_against_limit,
+            Self::Status(_) => false,
+        }
+    }
 }
 
 pub(super) enum PushOutcome {
@@ -81,6 +94,7 @@ pub(super) struct OutboundQueue {
     max_pending: usize,
     next_seq: Option<u64>,
     peer_closed: bool,
+    recovered_terminal_queued: bool,
     terminal_queued: bool,
 }
 
@@ -106,6 +120,7 @@ impl OutboundQueue {
             max_pending: control_capacity.saturating_add(1),
             next_seq: Some(1),
             peer_closed: false,
+            recovered_terminal_queued: false,
             terminal_queued: false,
         };
         let stream = RealtimeSessionStream {
@@ -121,8 +136,15 @@ impl OutboundQueue {
         self.tx.is_closed()
     }
 
+    fn counted_pending(&self) -> usize {
+        self.pending
+            .iter()
+            .filter(|item| item.counts_against_limit())
+            .count()
+    }
+
     pub(super) fn has_control_room(&self) -> bool {
-        self.pending.len() < self.max_pending
+        self.counted_pending() < self.max_pending
     }
 
     pub(super) const fn is_peer_closed(&self) -> bool {
@@ -169,7 +191,22 @@ impl OutboundQueue {
     }
 
     pub(super) fn push_control(&mut self, payload: server_frame::Payload) -> PushOutcome {
-        self.push_payload(payload, None)
+        self.push_payload(payload, None, true)
+    }
+
+    /// Queue at most one recovered terminal in-flight frame in dedicated 1-frame slack.
+    pub(super) fn push_recovered_terminal(
+        &mut self,
+        payload: server_frame::Payload,
+    ) -> PushOutcome {
+        if self.peer_closed {
+            return PushOutcome::PeerClosed;
+        }
+        if self.terminal_queued || self.recovered_terminal_queued {
+            return PushOutcome::Overflow;
+        }
+        self.recovered_terminal_queued = true;
+        self.push_payload(payload, None, false)
     }
 
     pub(super) fn push_data(
@@ -177,13 +214,14 @@ impl OutboundQueue {
         payload: server_frame::Payload,
         generation: u64,
     ) -> PushOutcome {
-        self.push_payload(payload, Some(generation))
+        self.push_payload(payload, Some(generation), true)
     }
 
     fn push_payload(
         &mut self,
         payload: server_frame::Payload,
         data_generation: Option<u64>,
+        counts_against_limit: bool,
     ) -> PushOutcome {
         if self.peer_closed {
             return PushOutcome::PeerClosed;
@@ -208,12 +246,13 @@ impl OutboundQueue {
                 Err(TrySendError::Full(())) => {}
             }
         }
-        if self.pending.len() >= self.max_pending {
+        if counts_against_limit && self.counted_pending() >= self.max_pending {
             return PushOutcome::Overflow;
         }
         self.pending.push_back(QueuedItem::Payload {
             payload,
             data_generation,
+            counts_against_limit,
         });
         PushOutcome::Ok
     }
@@ -346,6 +385,7 @@ impl OutboundQueue {
             self.pending.push_back(QueuedItem::Payload {
                 payload: payload.clone(),
                 data_generation: None,
+                counts_against_limit: false,
             });
         }
     }
