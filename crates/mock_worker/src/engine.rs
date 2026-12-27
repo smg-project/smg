@@ -645,6 +645,38 @@ struct EngineShared {
 }
 
 impl EngineShared {
+    fn new(
+        params: &EngineParams,
+        name: String,
+        kv_tx: broadcast::Sender<Published>,
+        publish_tx: mpsc::UnboundedSender<(Published, Instant)>,
+        deliver_tx: mpsc::UnboundedSender<(Instant, mpsc::UnboundedSender<GenEvent>, GenEvent)>,
+    ) -> Self {
+        Self {
+            snapshot: RwLock::new(PublishedLoad::idle(params)),
+            kv_tx,
+            publish_tx,
+            deliver_tx,
+            kv_replay: Mutex::new(VecDeque::new()),
+            kv_incarnation: AtomicU64::new(next_incarnation(0)),
+            dp_rank: params.dp_rank,
+            prefix_cache: params.prefix_cache,
+            block_size: params.block_size,
+            prefix_hit_step: params.prefix_hit_step,
+            kv_cache_groups: params.kv_cache_groups.clone(),
+            global_l3: params.prefix_cache && params.global_l3_blocks > 0,
+            name,
+            cache_mirror: RwLock::new(KeyMap::default()),
+            faults: Faults::default(),
+            cut_streams: watch::channel(0).0,
+            resume: Notify::new(),
+            resumed: Notify::new(),
+            output_clock: Instant::now(),
+            last_output_ms: AtomicU64::new(0),
+            in_flight: AtomicUsize::new(0),
+        }
+    }
+
     fn note_output(&self) {
         let millis = u64::try_from(self.output_clock.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.last_output_ms.store(millis, Ordering::Relaxed);
@@ -1074,29 +1106,13 @@ impl Engine {
         let (kv_tx, _) = broadcast::channel(params.kv_broadcast_capacity.max(1));
         let (publish_tx, publish_rx) = mpsc::unbounded_channel();
         let (deliver_tx, deliver_rx) = mpsc::unbounded_channel();
-        let shared = Arc::new(EngineShared {
-            snapshot: RwLock::new(PublishedLoad::idle(&params)),
-            kv_tx: kv_tx.clone(),
+        let shared = Arc::new(EngineShared::new(
+            &params,
+            name,
+            kv_tx.clone(),
             publish_tx,
             deliver_tx,
-            kv_replay: Mutex::new(VecDeque::new()),
-            kv_incarnation: AtomicU64::new(next_incarnation(0)),
-            dp_rank: params.dp_rank,
-            prefix_cache: params.prefix_cache,
-            block_size: params.block_size,
-            prefix_hit_step: params.prefix_hit_step,
-            kv_cache_groups: params.kv_cache_groups.clone(),
-            global_l3: params.prefix_cache && params.global_l3_blocks > 0,
-            name,
-            cache_mirror: RwLock::new(KeyMap::default()),
-            faults: Faults::default(),
-            cut_streams: watch::channel(0).0,
-            resume: Notify::new(),
-            resumed: Notify::new(),
-            output_clock: Instant::now(),
-            last_output_ms: AtomicU64::new(0),
-            in_flight: AtomicUsize::new(0),
-        });
+        ));
         tokio::spawn(publish(publish_rx, kv_tx));
         tokio::spawn(deliver(deliver_rx));
         tokio::spawn(run(params, rx, shared.clone()));
@@ -8432,29 +8448,13 @@ mod tests {
             let (deliver_tx, _deliver_rx) = mpsc::unbounded_channel();
             let eng = Engine {
                 tx,
-                shared: Arc::new(EngineShared {
-                    snapshot: RwLock::new(PublishedLoad::idle(&p)),
+                shared: Arc::new(EngineShared::new(
+                    &p,
+                    String::new(),
                     kv_tx,
                     publish_tx,
                     deliver_tx,
-                    kv_replay: Mutex::new(VecDeque::new()),
-                    kv_incarnation: AtomicU64::new(0),
-                    dp_rank: p.dp_rank,
-                    prefix_cache: p.prefix_cache,
-                    block_size: p.block_size,
-                    prefix_hit_step: p.prefix_hit_step,
-                    kv_cache_groups: p.kv_cache_groups.clone(),
-                    global_l3: p.prefix_cache && p.global_l3_blocks > 0,
-                    name: String::new(),
-                    cache_mirror: RwLock::new(KeyMap::default()),
-                    faults: Faults::default(),
-                    cut_streams: watch::channel(0).0,
-                    resume: Notify::new(),
-                    resumed: Notify::new(),
-                    output_clock: Instant::now(),
-                    last_output_ms: AtomicU64::new(0),
-                    in_flight: AtomicUsize::new(0),
-                }),
+                )),
             };
             Self {
                 p,
@@ -8468,11 +8468,16 @@ mod tests {
             let (r, _rx) = req(id, prompt, max_new);
             self.st.enqueue(r, &self.p);
             let waiting = self.st.snapshot(&self.p).num_waiting_uncached_tokens;
-            let (mut admitted, mut steps) = (0u32, Vec::new());
+            let (mut admitted, mut steps) = (None, Vec::new());
             while !self.st.is_idle() {
                 let step = self.st.step(&self.p);
-                if let Some(a) = step.admitted.first() {
-                    admitted = a.cached_tokens;
+                for a in &step.admitted {
+                    if a.request_id == id {
+                        assert!(
+                            admitted.replace(a.cached_tokens).is_none(),
+                            "{id}: duplicate admission"
+                        );
+                    }
                 }
                 apply_mirror(
                     &mut self.eng.shared.cache_mirror.write().unwrap(),
@@ -8482,6 +8487,7 @@ mod tests {
                 );
                 steps.push(step);
             }
+            let admitted = admitted.unwrap_or_else(|| panic!("{id}: missing admission"));
             (truth, admitted, waiting, steps)
         }
 
@@ -14154,7 +14160,7 @@ mod tests {
                 ..base_params(4, 20, 5, 4)
             };
             let cov = (0..200u64).fold(0u16, |c, s| c | run_prop(name, s, &p, (12, 8, 600)).1);
-            assert_eq!(cov & want_w1, want_w1, "{name}: coverage {cov:#b}");
+            assert_eq!(cov & COV_REMOVED, want_w1, "{name}: coverage {cov:#b}");
             assert_eq!(cov & COV_CACHED, 0, "{name}: window of one must not hit");
         }
     }
