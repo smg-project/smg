@@ -373,8 +373,18 @@ fn decide_at(
             let vetoes = (world.gateway_vetoes(gateway), generation, now);
             let asking = Asking::of(gateway, frame);
             let list = (reach, records);
-            let initial = if frame.native_realtime() && !frame.tried().is_empty() {
-                taken_excluding_tried(places, joins, leaving, list, asking, vetoes, frame.tried())
+            let initial = if frame.native_realtime()
+                && (!frame.tried().is_empty() || !frame.tried_engines().is_empty())
+            {
+                taken_excluding_tried(
+                    places,
+                    joins,
+                    leaving,
+                    list,
+                    asking,
+                    vetoes,
+                    (frame.tried(), frame.tried_engines()),
+                )
             } else {
                 taken_of(places, joins, leaving, list, asking, vetoes)
             };
@@ -739,12 +749,16 @@ fn taken_excluding_tried<'a>(
     (reach, records): (&'a ListReach, &PoolRecords),
     asking: Asking,
     (vetoes, of, now): (GatewayVetoes<'_>, &Arc<Members>, Instant),
-    tried: &[u64],
+    (tried, tried_engines): (&[u64], &[u64]),
 ) -> Taken<'a> {
     let ids = records.by_id();
-    let tried_places = tried
+    let exact_places = tried
         .iter()
         .filter_map(|&id| records.place_of(WorkerId(id)));
+    let engine_places = tried_engines
+        .iter()
+        .flat_map(|&id| records.engine_places_of(WorkerId(id)));
+    let tried_places = exact_places.chain(engine_places);
     match leaving {
         None => places.taken_under_with_held(
             joins,

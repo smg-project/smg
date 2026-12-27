@@ -13,6 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use rustc_hash::FxHashSet;
 use smg_worker::{identity::basic::Worker, registry::Generation};
 
 use self::{
@@ -450,6 +451,11 @@ fn frame<G: Generation>(
         None
     };
     let rows = tried_rows(objects, lists.into_iter().flatten(), request.tried);
+    let engine_rows = if !request.tried_engines.is_empty() && reads_names(link.welcome().protocol) {
+        tried_rows(objects, lists.into_iter().flatten(), request.tried_engines)
+    } else {
+        Vec::new()
+    };
     let made = Made {
         budget_micros,
         asking: Some(link),
@@ -526,6 +532,9 @@ fn frame<G: Generation>(
     }
     // Zero omits the field. Token limits can charge the stated size on any protocol.
     asked.body_tokens = request.body_tokens;
+    if !engine_rows.is_empty() {
+        asked.tried_engines = engine_rows.into_iter().map(|id| id.0).collect();
+    }
     // The host measures the lease's dispatch deadline from frame creation.
     Ok(((asked, left_out), Instant::now()))
 }
@@ -672,13 +681,19 @@ fn tried_rows<'l, G: Generation>(
             Some(objects.standing(&object)?.row)
         })
     };
+    let mut seen: Option<FxHashSet<WorkerId>> = (tried.len() > 8)
+        .then(|| FxHashSet::with_capacity_and_hasher(tried.len(), Default::default()));
     for list in lists {
         for &id in tried {
             let Some(worker) = list.cell.worker_by_id(list.workers, id) else {
                 continue;
             };
             if let Some(row) = row_of(worker) {
-                if !rows.contains(&row) {
+                let fresh = match seen.as_mut() {
+                    Some(seen) => seen.insert(row),
+                    None => !rows.contains(&row),
+                };
+                if fresh {
                     rows.push(row);
                 }
             }

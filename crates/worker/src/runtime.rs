@@ -296,6 +296,7 @@ pub enum PublishedRouting {
 const SUMMARY_BUCKETS: usize = 6;
 const AVAILABLE_BUCKET: usize = classify_summary_bucket(AVAILABLE_CODE) as usize;
 const OVERLOADED_BUCKET: usize = classify_summary_bucket(OVERLOADED_CODE) as usize;
+const STALLED_BUCKET: usize = classify_summary_bucket(UNREACHABLE_CODE) as usize;
 
 #[inline]
 const fn classify_summary_bucket(code: u8) -> u8 {
@@ -355,6 +356,14 @@ impl PoolRoutingSnapshot {
     #[inline]
     pub const fn any_available(self) -> bool {
         self.count(PublishedRouting::Available) > 0
+    }
+
+    /// Number of pool members in a stalled (`unreachable`/`wedged`) state whose liveness veto Grand
+    /// Central may lift as a last resort.
+    #[inline]
+    #[must_use]
+    pub const fn stalled(self) -> usize {
+        self.counts[STALLED_BUCKET]
     }
 
     /// Whether any member is in an indeterminate state (stale or open circuit breaker without a
@@ -455,28 +464,38 @@ impl DecodeMembers {
     }
 }
 
-/// Coherent aggregate of [`PublishedRouting::Available`] counts across a dynamic subset of gated
 /// Coherent snapshot of an [`AvailableAggregate`], paired with its release and mutation stamps.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GatedCounts {
     pub available: usize,
     pub overloaded: usize,
+    pub stalled: usize,
     pub release_seq: u64,
     pub seq: u64,
 }
 
-/// Weak observer woken whenever a gated [`PoolRoutingSummary`] member enters `Available` or
-/// becomes routable via `Overloaded` (e.g. half-open circuit breaker recovery).
+/// Weak observer woken whenever a gated [`PoolRoutingSummary`] member enters `Available` or moves
+/// into a more-preferred routable state (`Overloaded` or liftable `stalled`).
 pub trait AvailableWaker: fmt::Debug + Send + Sync + 'static {
     fn wake_available(&self);
 }
 
-/// Coherent aggregate of `Available` and `Overloaded` counts across a dynamic subset of gated
-/// [`PoolRoutingSummary`] instances, guarded by a sequence stamp for lock-free O(1) reads.
+#[inline]
+fn add_signed_count(slot: &AtomicUsize, delta: isize) {
+    if delta > 0 {
+        slot.fetch_add(delta.unsigned_abs(), Ordering::Relaxed);
+    } else if delta < 0 {
+        slot.fetch_sub(delta.unsigned_abs(), Ordering::Relaxed);
+    }
+}
+
+/// Coherent aggregate of `Available`, `Overloaded`, and stalled counts across a dynamic subset of
+/// gated [`PoolRoutingSummary`] instances, guarded by a sequence stamp for lock-free O(1) reads.
 #[derive(Debug, Default)]
 pub struct AvailableAggregate {
     available: AtomicUsize,
     overloaded: AtomicUsize,
+    stalled: AtomicUsize,
     pending: AtomicUsize,
     release_seq: AtomicU64,
     seq: AtomicU64,
@@ -495,25 +514,14 @@ impl AvailableAggregate {
     }
 
     #[inline]
-    fn apply_deltas(&self, d_avail: isize, d_over: isize) {
-        if d_avail == 0 && d_over == 0 {
+    fn apply_deltas(&self, d_avail: isize, d_over: isize, d_stalled: isize) {
+        if d_avail == 0 && d_over == 0 && d_stalled == 0 {
             return;
         }
         self.begin_write();
-        if d_avail > 0 {
-            self.available
-                .fetch_add(d_avail.unsigned_abs(), Ordering::Relaxed);
-        } else if d_avail < 0 {
-            self.available
-                .fetch_sub(d_avail.unsigned_abs(), Ordering::Relaxed);
-        }
-        if d_over > 0 {
-            self.overloaded
-                .fetch_add(d_over.unsigned_abs(), Ordering::Relaxed);
-        } else if d_over < 0 {
-            self.overloaded
-                .fetch_sub(d_over.unsigned_abs(), Ordering::Relaxed);
-        }
+        add_signed_count(&self.available, d_avail);
+        add_signed_count(&self.overloaded, d_over);
+        add_signed_count(&self.stalled, d_stalled);
         self.end_write();
     }
 
@@ -535,11 +543,13 @@ impl AvailableAggregate {
         }
         let available = self.available.load(Ordering::Relaxed);
         let overloaded = self.overloaded.load(Ordering::Relaxed);
+        let stalled = self.stalled.load(Ordering::Relaxed);
         let release_seq = self.release_seq.load(Ordering::Relaxed);
         fence(Ordering::Acquire);
         (self.seq.load(Ordering::Relaxed) == seq).then_some(GatedCounts {
             available,
             overloaded,
+            stalled,
             release_seq,
             seq,
         })
@@ -567,6 +577,7 @@ struct SummaryGates {
     // Signed while pre-`finish_initial` notifications can briefly decrement before initial credit.
     avail: isize,
     overloaded: isize,
+    stalled: isize,
     entries: Vec<GateEntry>,
     wakers: Vec<Weak<dyn AvailableWaker>>,
 }
@@ -599,6 +610,7 @@ impl PoolRoutingSummary {
                     ready: len == 0,
                     avail: 0,
                     overloaded: 0,
+                    stalled: 0,
                     entries: Vec::new(),
                     wakers: Vec::new(),
                 }))
@@ -615,7 +627,7 @@ impl PoolRoutingSummary {
 
     #[cold]
     #[inline(never)]
-    fn adjust_gated_counts(&self, d_avail: isize, d_over: isize, wake: bool) {
+    fn adjust_gated_counts(&self, d_avail: isize, d_over: isize, d_stalled: isize, wake: bool) {
         let Some(gates) = &self.gates else {
             return;
         };
@@ -623,11 +635,12 @@ impl PoolRoutingSummary {
             let mut gates = gates.lock();
             gates.avail += d_avail;
             gates.overloaded += d_over;
+            gates.stalled += d_stalled;
             gates.entries.retain(|entry| {
                 let Some(agg) = entry.agg.upgrade() else {
                     return false;
                 };
-                agg.apply_deltas(d_avail, d_over);
+                agg.apply_deltas(d_avail, d_over, d_stalled);
                 true
             });
             if wake && !gates.wakers.is_empty() {
@@ -677,11 +690,14 @@ impl PoolRoutingSummary {
             self.counts[bucket].fetch_add(count, Ordering::AcqRel);
         }
         if self.gates.is_some()
-            && (initial[AVAILABLE_BUCKET] != 0 || initial[OVERLOADED_BUCKET] != 0)
+            && (initial[AVAILABLE_BUCKET] != 0
+                || initial[OVERLOADED_BUCKET] != 0
+                || initial[STALLED_BUCKET] != 0)
         {
             let d_avail = isize::try_from(initial[AVAILABLE_BUCKET]).unwrap_or(0);
             let d_over = isize::try_from(initial[OVERLOADED_BUCKET]).unwrap_or(0);
-            self.adjust_gated_counts(d_avail, d_over, false);
+            let d_stalled = isize::try_from(initial[STALLED_BUCKET]).unwrap_or(0);
+            self.adjust_gated_counts(d_avail, d_over, d_stalled, false);
         }
         self.complete_init_step();
     }
@@ -758,6 +774,7 @@ impl PoolRoutingSummary {
             .position(|entry| std::ptr::eq(entry.agg.as_ptr(), target));
         let avail = usize::try_from(gates.avail).unwrap_or(0);
         let over = usize::try_from(gates.overloaded).unwrap_or(0);
+        let stalled = usize::try_from(gates.stalled).unwrap_or(0);
         match (existing, active) {
             (None, true) => {
                 let counted_pending = !gates.ready;
@@ -770,6 +787,9 @@ impl PoolRoutingSummary {
                 }
                 if over != 0 {
                     aggregate.overloaded.fetch_add(over, Ordering::Relaxed);
+                }
+                if stalled != 0 {
+                    aggregate.stalled.fetch_add(stalled, Ordering::Relaxed);
                 }
                 gates.entries.push(GateEntry {
                     agg: Arc::downgrade(aggregate),
@@ -792,6 +812,9 @@ impl PoolRoutingSummary {
                 }
                 if over != 0 {
                     aggregate.overloaded.fetch_sub(over, Ordering::Relaxed);
+                }
+                if stalled != 0 {
+                    aggregate.stalled.fetch_sub(stalled, Ordering::Relaxed);
                 }
                 aggregate.release_seq.fetch_add(1, Ordering::Relaxed);
                 aggregate.end_write();
@@ -1105,16 +1128,24 @@ impl RoutingSummaries {
             - isize::from(before as usize == AVAILABLE_BUCKET);
         let over_sign = isize::from(after as usize == OVERLOADED_BUCKET)
             - isize::from(before as usize == OVERLOADED_BUCKET);
-        if avail_sign != 0 || over_sign != 0 {
-            let was_routable =
-                before as usize == AVAILABLE_BUCKET || before as usize == OVERLOADED_BUCKET;
-            let is_routable =
-                after as usize == AVAILABLE_BUCKET || after as usize == OVERLOADED_BUCKET;
-            let wake = avail_sign > 0 || (!was_routable && is_routable);
+        let stalled_sign = isize::from(after as usize == STALLED_BUCKET)
+            - isize::from(before as usize == STALLED_BUCKET);
+        if avail_sign != 0 || over_sign != 0 || stalled_sign != 0 {
+            let is_bucket_routable =
+                |b: usize| matches!(b, AVAILABLE_BUCKET | OVERLOADED_BUCKET | STALLED_BUCKET);
+            let was_routable = is_bucket_routable(before as usize);
+            let is_routable = is_bucket_routable(after as usize);
+            let promoted = before as usize == STALLED_BUCKET && after as usize == OVERLOADED_BUCKET;
+            let wake = avail_sign > 0 || (!was_routable && is_routable) || promoted;
             for (s, w) in live() {
                 if s.gates.is_some() {
                     if let Ok(weight) = isize::try_from(*w) {
-                        s.adjust_gated_counts(avail_sign * weight, over_sign * weight, wake);
+                        s.adjust_gated_counts(
+                            avail_sign * weight,
+                            over_sign * weight,
+                            stalled_sign * weight,
+                            wake,
+                        );
                     }
                 }
             }
@@ -2210,6 +2241,13 @@ impl WorkerRuntime {
         classify_published_state(self.published_state())
     }
 
+    /// Whether the last published state falls in the stalled (`unreachable`/`wedged`) bucket.
+    #[inline]
+    #[must_use]
+    pub fn is_published_stalled(&self) -> bool {
+        classify_summary_bucket(self.published_state()) as usize == STALLED_BUCKET
+    }
+
     /// Number of live [`PoolRoutingSummary`] observers currently attached to this runtime.
     #[cfg(any(test, feature = "test-util"))]
     pub fn live_routing_summary_count(&self) -> usize {
@@ -2279,8 +2317,9 @@ impl WorkerRuntime {
                 if summary.gates.is_some() {
                     let d_avail = isize::from(state as usize == AVAILABLE_BUCKET);
                     let d_over = isize::from(state as usize == OVERLOADED_BUCKET);
-                    if d_avail != 0 || d_over != 0 {
-                        summary.adjust_gated_counts(d_avail, d_over, true);
+                    let d_stalled = isize::from(state as usize == STALLED_BUCKET);
+                    if d_avail != 0 || d_over != 0 || d_stalled != 0 {
+                        summary.adjust_gated_counts(d_avail, d_over, d_stalled, true);
                     }
                 }
                 summary.complete_init_step();
@@ -5845,12 +5884,18 @@ pub(crate) mod tests {
             counts[classify_summary_bucket(code) as usize] = 1;
             let snap = PoolRoutingSnapshot { len: 1, counts };
             assert!(!snap.has_indeterminate(), "code={code:#x}");
+            assert_eq!(
+                snap.stalled(),
+                usize::from(matches!(code, UNREACHABLE_CODE | WEDGED_CODE)),
+                "code={code:#x}"
+            );
         }
         for code in [CIRCUIT_OPEN_CODE, AVAILABLE_CODE | STALE_BIT] {
             let mut counts = [0; SUMMARY_BUCKETS];
             counts[classify_summary_bucket(code) as usize] = 1;
             let snap = PoolRoutingSnapshot { len: 1, counts };
             assert!(snap.has_indeterminate(), "code={code:#x}");
+            assert_eq!(snap.stalled(), 0, "code={code:#x}");
         }
     }
 

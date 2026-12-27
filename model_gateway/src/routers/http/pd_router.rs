@@ -968,6 +968,8 @@ impl PDRouter {
                     candidate_filter,
                     tried: &tried_before,
                     tried_urls: &[],
+                    tried_ids: &[],
+                    tried_engines: &[],
                     hold: None,
                     asked_again: false,
                     missed: None,

@@ -2366,3 +2366,138 @@ fn stale_caller_exclusion_aggregate_race_and_stalled_pool_classification() {
     );
     drop(held_live);
 }
+
+#[test]
+fn probe_cursor_stalled_lift_and_incremental_engine_exclusions() {
+    #[derive(Debug, Default)]
+    struct Counter(AtomicUsize);
+    impl AvailableWaker for Counter {
+        fn wake_available(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let spec: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "profiles":{"p":{"filter":["healthy","not-tried"],"score":["least-requests"],"pick":"best"}},
+        "bindings":[{"match":{"model":"*"},"profile":"p"}]}"#,
+    )
+    .expect("valid spec");
+    let filter = RealtimeRouteFilter::native_grpc(RealtimeOperation::Transcription);
+    let (workers, policies, placer) = make_placer();
+    let config = RouterConfig::default();
+    engine_on(
+        &policies,
+        config
+            .hosted_policy(&spec, &config.stage_table(None))
+            .expect("policy"),
+    );
+    let a = register(&workers, native_worker(A, 1));
+    let b = register(&workers, native_worker(B, 1));
+    b.set_overloaded(true);
+    let held_a = placer
+        .tracker
+        .try_reserve_pending(a.as_ref(), 1)
+        .expect("occupy A");
+    let held_b = placer
+        .tracker
+        .try_reserve_pending(b.as_ref(), 1)
+        .expect("occupy B");
+    let snap = workers.get_routing_snapshot(MODEL);
+    let mut local = LocalExclusions::from_slices(&[A.to_owned(), B.to_owned()], &[]);
+
+    // ProbeWaitOnly ignores freed overloaded B; the following Normal pass must not reuse its cursor.
+    drop(held_b);
+    assert!(matches!(
+        placer.probe_native_pool_without_overloaded(MODEL, &snap, MODEL, filter, &[], &mut local),
+        Ok(PoolAction::WaitForSlot)
+    ));
+    assert!(matches!(
+        placer.classify_native_pool_outcome(MODEL, &snap, MODEL, filter, &[], &mut local, false),
+        Ok(PoolAction::ClearAndContinue)
+    ));
+
+    // Engine-backed classifier treats a free stalled spare as liftable until occupied or after_miss.
+    let held_b = placer
+        .tracker
+        .try_reserve_pending(b.as_ref(), 1)
+        .expect("re-occupy B");
+    let c = register(&workers, native_worker("grpc://stalled-c:50051", 1));
+    c.set_status(WorkerStatus::NotReady);
+    let snap2 = workers.get_routing_snapshot(MODEL);
+    let summary = snap2
+        .routing()
+        .native_realtime_view(MODEL)
+        .and_then(NativeRealtimeView::summary)
+        .expect("gated summary");
+    let wakes = Arc::new(Counter::default());
+    let waker: Arc<dyn AvailableWaker> = Arc::clone(&wakes) as _;
+    assert!(summary.add_available_waker(&waker));
+    assert!(c.set_stall(Some(StallReason::Unreachable)));
+    c.set_status(WorkerStatus::Ready);
+    assert_eq!(
+        wakes.0.load(Ordering::SeqCst),
+        1,
+        "NotReady -> Stalled wakes"
+    );
+    let mut s_local = LocalExclusions::default();
+    assert!(matches!(
+        placer.classify_native_pool_outcome(MODEL, &snap2, MODEL, filter, &[], &mut s_local, false),
+        Ok(PoolAction::Proceed)
+    ));
+    assert!(s_local.checked_state.is_some());
+    assert!(matches!(
+        placer.classify_native_pool_outcome(MODEL, &snap2, MODEL, filter, &[], &mut s_local, true),
+        Ok(PoolAction::WaitForSlot)
+    ));
+    let held_c = placer
+        .tracker
+        .try_reserve_pending(c.as_ref(), 1)
+        .expect("occupy C");
+    assert!(matches!(
+        placer.classify_native_pool_outcome(MODEL, &snap2, MODEL, filter, &[], &mut s_local, false),
+        Ok(PoolAction::WaitForSlot)
+    ));
+    c.set_overloaded(true);
+    assert_eq!(
+        wakes.0.load(Ordering::SeqCst),
+        2,
+        "Stalled -> Overloaded wakes"
+    );
+    drop(held_c);
+    drop(held_b);
+    drop(held_a);
+
+    // Compact whole-engine exclusions pick one representative ID per multi-rank listener.
+    let mut ranked = Vec::new();
+    for host in 0..5_usize {
+        for rank in 0..4_usize {
+            let w: Arc<dyn Worker> = Arc::new(
+                native_worker(&format!("grpc://dp-{host}:50051"), 1)
+                    .dp_config(rank, 4)
+                    .label(
+                        REALTIME_NATIVE_CAPABILITIES_LABEL,
+                        caps(MODEL, 1, 4, vec![0, 1, 2, 3]),
+                    )
+                    .build(),
+            );
+            ranked.push(w);
+        }
+    }
+    let routing = Arc::new(RoutingSnapshot::of_model(MODEL, Arc::from(ranked)));
+    let mut excl = LocalExclusions::default();
+    for host in 0..4_usize {
+        assert!(excl.insert_listener(format!("grpc://dp-{host}:50051")));
+    }
+    excl.ensure_engine_ids(&routing, RoutingPool::GrpcPipelineRegular);
+    assert_eq!(excl.cached_engine_ids.len(), 4);
+    assert_eq!(excl.engine_listener_count, 4);
+    assert!(excl.insert_listener("grpc://dp-4:50051".to_owned()));
+    excl.ensure_engine_ids(&routing, RoutingPool::GrpcPipelineRegular);
+    assert_eq!(excl.cached_engine_ids.len(), 5);
+    assert_eq!(excl.engine_listener_count, 5);
+    let ranks0 = routing.ranks_at(RoutingPool::GrpcPipelineRegular, "grpc://dp-0:50051");
+    let alt_id = worker_id(ranks0[1].as_ref());
+    assert!(excl.update_engine_representative("grpc://dp-0:50051", alt_id));
+    assert!(!excl.update_engine_representative("grpc://dp-0:50051", alt_id));
+}

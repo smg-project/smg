@@ -31,7 +31,7 @@ use smg_grand_central::{
         IssuedSession, LiftedVeto, LimitAmount, MediaCounts, OverlapSource, PairAdmission,
         PairLists, PairSide, Phase, PlaceRequest, References, Refusal as EngineRefusal,
         RefusalBlock, RequestHold as EngineHold, SelectionClass, ShedReason, Ticket, Turn,
-        Unplaced, WorkerLists,
+        Unplaced, WorkerId, WorkerLists,
     },
     policies::consistent_hashing::LentRing,
     stages::NotOverloaded,
@@ -39,7 +39,9 @@ use smg_grand_central::{
 };
 pub(crate) use smg_grand_central::{
     engine::{ByHost, GivenUp, Preemptible},
-    service::client::DecisionUnavailable,
+    service::client::{
+        DecisionUnavailable, Error as ClientError, MAX_DECIDE_FRAME_BYTES, MAX_TRIED_ENGINES,
+    },
     tracking::{CountAtSend, Placed, PlacedPair, RequestEnd, SharedEnd, Stated, Unsent},
 };
 use smg_worker::{
@@ -156,6 +158,10 @@ pub(crate) struct PlacementInputs<'a> {
     pub tried: &'a [String],
     /// Exact worker URLs (including `@rank`) excluded on a single-worker ask.
     pub tried_urls: &'a [String],
+    /// Pre-resolved worker IDs appended ahead of `tried` and `tried_urls` (zero-copy when alone).
+    pub tried_ids: &'a [WorkerId],
+    /// Pre-resolved representative worker IDs of whole engines excluded on remote asks (protocol 3+).
+    pub tried_engines: &'a [WorkerId],
     pub hold: Option<&'a RequestHold>,
     pub asked_again: bool,
     pub missed: Option<&'a OnceLock<ByHost>>,
@@ -586,6 +592,9 @@ impl SingleMiss {
     }
 }
 
+/// A placement miss paired with `true` when it came from genuine `ShedReason::NoEndpoints`.
+pub(crate) type HeldMiss = (SingleMiss, bool);
+
 const BY_ENGINE: &str = "engine";
 
 fn engine_row(
@@ -814,13 +823,30 @@ fn with_single_request<R>(
         own = smg_grand_central::engine::ListCell::default();
         lent.cell = &own;
     }
-    let mut tried = TriedIds::new();
-    if !inputs.tried.is_empty() {
-        tried_ids(snapshot.routing(), pool, inputs.tried, &mut tried);
-    }
-    if !inputs.tried_urls.is_empty() {
-        extend_tried_urls(snapshot.routing(), pool, inputs.tried_urls, &mut tried);
-    }
+    let mut tried_buf = TriedIds::new();
+    let tried: &[WorkerId] = if !inputs.tried_ids.is_empty()
+        && inputs.tried.is_empty()
+        && inputs.tried_urls.is_empty()
+    {
+        inputs.tried_ids
+    } else {
+        if !inputs.tried_ids.is_empty() {
+            tried_buf.extend_from_slice(inputs.tried_ids);
+        }
+        if !inputs.tried.is_empty() {
+            if tried_buf.is_empty() {
+                tried_ids(snapshot.routing(), pool, inputs.tried, &mut tried_buf);
+            } else {
+                let mut extra = TriedIds::new();
+                tried_ids(snapshot.routing(), pool, inputs.tried, &mut extra);
+                tried_buf.extend(extra);
+            }
+        }
+        if !inputs.tried_urls.is_empty() {
+            extend_tried_urls(snapshot.routing(), pool, inputs.tried_urls, &mut tried_buf);
+        }
+        &tried_buf
+    };
     let lacking = Cell::new(None);
     let block = Cell::new(None);
     let lifted = Cell::new(LiftedVeto::None);
@@ -829,10 +855,11 @@ fn with_single_request<R>(
         model_id,
         WorkerLists::Single(lent),
         inputs,
-        &tried,
+        tried,
         wire,
         stated,
     );
+    request.tried_engines = inputs.tried_engines;
     match realtime {
         RealtimeAsk::None => {}
         RealtimeAsk::HttpRelay => request.demands.realtime = true,
@@ -1098,6 +1125,9 @@ impl OwnPlacer {
         reason = "the placement's own arguments, behind the placer"
     )]
     /// Apply a controller answer without running any local fallback when given up.
+    ///
+    /// On a miss, the paired boolean is `true` only for genuine `ShedReason::NoEndpoints`
+    /// exhaustion (not `PolicyDeclined`, `Deadline`, `FlowLimit`, or a lost pool).
     pub(crate) fn select_single_uncounted_saying(
         self,
         registry: &WorkerRegistry,
@@ -1107,7 +1137,7 @@ impl OwnPlacer {
         inputs: PlacementInputs<'_>,
         stated: impl FnOnce() -> Stated,
         answer: AskedSingle<'_>,
-    ) -> Option<Result<Result<Placed, SingleMiss>, GivenUp>> {
+    ) -> Option<Result<Result<Placed, HeldMiss>, GivenUp>> {
         let engine = self.0?;
         let snapshot = registry.get_routing_snapshot(model_id);
         let stated = stated();
@@ -1130,6 +1160,7 @@ impl OwnPlacer {
                 let request = &*request;
                 let seen = cache_trace::observe(snapshot.pool(pool));
                 let given_up = std::cell::Cell::new(None);
+                let endpoint_exhaustion = std::cell::Cell::new(false);
                 let result = consenting(engine, || {
                     let (answer, gone) = held.place_saying_without_fallback(request);
                     given_up.set(gone);
@@ -1138,21 +1169,37 @@ impl OwnPlacer {
                 if let Some(gone) = given_up.get() {
                     return Err(gone);
                 }
-                Ok(placed_of::<false>(policies, model_id, seen, result, |miss| {
-                    let empty = drawn_list(&snapshot, pool, None).is_empty();
-                    let details = keep_miss(
-                        request,
-                        inputs.hold,
-                        engine,
-                        miss,
-                        (wait, asked_had || !empty),
-                    );
-                    let lost = empty
-                        && matches!(miss, Unplaced::Shed { reason: r, .. } if *r == ShedReason::NoEndpoints)
-                        && lost_pool_after_wait(inputs.hold, evidence, controller_session(policies));
-                    SingleMiss::from_held_call(miss, details, lost)
-                })
-                .inspect(|_| count_fallback(request.lifted_veto())))
+                Ok(
+                    placed_of::<false>(policies, model_id, seen, result, |miss| {
+                        let empty = drawn_list(&snapshot, pool, None).is_empty();
+                        let details = keep_miss(
+                            request,
+                            inputs.hold,
+                            engine,
+                            miss,
+                            (wait, asked_had || !empty),
+                        );
+                        let is_no_endpoints = matches!(
+                            miss,
+                            Unplaced::Shed {
+                                reason: ShedReason::NoEndpoints,
+                                ..
+                            }
+                        );
+                        let lost = empty
+                            && is_no_endpoints
+                            && lost_pool_after_wait(
+                                inputs.hold,
+                                evidence,
+                                controller_session(policies),
+                            );
+                        endpoint_exhaustion
+                            .set(miss.declined().is_none() && is_no_endpoints && !lost);
+                        SingleMiss::from_held_call(miss, details, lost)
+                    })
+                    .inspect(|_| count_fallback(request.lifted_veto()))
+                    .map_err(|miss| (miss, endpoint_exhaustion.get())),
+                )
             },
             |outcome, issued| outcome.map(|res| res.map(|placed| placed.issuing(issued))),
         );
@@ -1162,7 +1209,7 @@ impl OwnPlacer {
     /// File an unanswered remote ask into `inputs.hold` without executing any local fallback.
     ///
     /// Returns `Some(Ok(true))` when held, `Some(Ok(false))` when no hold applied, and
-    /// `Some(Err(miss))` when the hold band itself shed the request.
+    /// `Some(Err((miss, is_endpoint_exhaustion)))` when the hold band itself shed the request.
     pub(crate) fn hold_asked(
         self,
         registry: &WorkerRegistry,
@@ -1171,7 +1218,7 @@ impl OwnPlacer {
         inputs: &PlacementInputs<'_>,
         stated: impl FnOnce() -> Stated,
         asked: AskedSingle<'_>,
-    ) -> Option<Result<bool, SingleMiss>> {
+    ) -> Option<Result<bool, HeldMiss>> {
         let engine = self.0?;
         let snapshot = registry.get_routing_snapshot(model_id);
         let stated = stated();
@@ -1197,8 +1244,19 @@ impl OwnPlacer {
                     RequestHold::keep(inputs.hold, engine, ticket, block, (wait, asked_had));
                     return Ok(true);
                 }
+                let no_endpoints = miss.declined().is_none()
+                    && matches!(
+                        miss,
+                        Unplaced::Shed {
+                            reason: ShedReason::NoEndpoints,
+                            ..
+                        }
+                    );
                 let details = keep_miss(request, inputs.hold, engine, &miss, (wait, asked_had));
-                Err(SingleMiss::from_held_call(&miss, details, false))
+                Err((
+                    SingleMiss::from_held_call(&miss, details, false),
+                    no_endpoints,
+                ))
             },
             no_id,
         );
@@ -1355,19 +1413,18 @@ impl Asking {
         )
     }
 
-    pub(crate) fn ask_native_realtime(
+    pub(crate) fn ask_native_realtime_of(
         &self,
-        registry: &WorkerRegistry,
         model_id: &str,
+        snapshot: &ModelWorkerSnapshot,
         pool: RoutingPool,
         inputs: &PlacementInputs<'_>,
         stated: Stated,
     ) -> Ask<'_> {
-        let snapshot = registry.get_routing_snapshot(model_id);
         single_ask(
             self,
             model_id,
-            &snapshot,
+            snapshot,
             pool,
             None,
             inputs,

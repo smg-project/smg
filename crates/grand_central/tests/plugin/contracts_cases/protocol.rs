@@ -652,6 +652,20 @@ fn the_canary_ring_positions_field_is_pinned() {
     assert_eq!(found, [pinned], "the canary ring positions field moved");
 }
 
+#[test]
+fn the_tried_engines_field_is_pinned() {
+    let set = compile_protocol().expect("protoc compiles the two protocol files");
+    let controller =
+        file(&set, CONTROLLER_PROTO).expect("the controller file is in the descriptor set");
+    let request = message(controller, "DecideRequest").expect("the request is a message");
+    let found: Vec<(String, i32, Type, bool, bool)> = fields(request)
+        .into_iter()
+        .filter(|(name, _, _, _, _)| name == "tried_engines")
+        .collect();
+    let pinned = ("tried_engines".to_owned(), 15, Type::Fixed64, true, false);
+    assert_eq!(found, [pinned], "the tried_engines field moved");
+}
+
 /// `gateways` is optional: absent means the controller states no count, a stated 0 means it holds
 /// none yet.
 #[test]

@@ -29,7 +29,7 @@ use crate::{
     },
     service::{
         proto::{self, busy::Reason, decide_answer::Answer, decision::Outcome, identity::Form},
-        protocol::frame_ranges::{canary_ring_positions, named_profile},
+        protocol::frame_ranges::{canary_ring_positions, named_profile, tried_engines},
     },
     store::{DecodeIssue, Hand, MemoryStore},
     tracking::lease::{Lease, LeaseId, ReleaseReason, Said, Side},
@@ -80,6 +80,7 @@ pub(crate) struct Checked {
     items: Option<Box<Items>>,
     named_profile: Box<[u8]>,
     canary_ring_positions: Box<[u64]>,
+    tried_engines: Box<[u64]>,
 }
 
 #[derive(Debug)]
@@ -124,6 +125,8 @@ impl Checked {
         let named_profile = request.named_profile.into_boxed_slice();
         canary_ring_positions(&request.canary_ring_positions)?;
         let canary_ring_positions = request.canary_ring_positions.into_boxed_slice();
+        tried_engines(&request.tried_engines)?;
+        let tried_engines = request.tried_engines.into_boxed_slice();
         let rare = (u8::from(text) * TEXT)
             | (u8::from(request.again) * AGAIN)
             | (u8::from(later) * DECODE_LATER)
@@ -148,6 +151,7 @@ impl Checked {
             items,
             named_profile,
             canary_ring_positions,
+            tried_engines,
         }))
     }
 
@@ -336,6 +340,11 @@ impl Checked {
     #[inline]
     pub(crate) fn tried(&self) -> &[u64] {
         &self.facts.tried
+    }
+
+    #[inline]
+    pub(crate) fn tried_engines(&self) -> &[u64] {
+        &self.tried_engines
     }
 
     #[inline]

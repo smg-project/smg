@@ -429,6 +429,8 @@ mod tests {
             candidate_filter: Some(&filter),
             tried: &engines,
             tried_urls: &[],
+            tried_ids: &[],
+            tried_engines: &[],
             hold: None,
             asked_again: false,
             missed: None,

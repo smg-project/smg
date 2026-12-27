@@ -303,6 +303,8 @@ pub struct PlaceRequest<'a> {
     pub encode: Option<EncodeItems<'a>>,
     pub attempt: u8,
     pub tried: &'a [WorkerId],
+    /// Representative worker IDs of whole engines excluded on this remote ask (protocol 3+).
+    pub tried_engines: &'a [WorkerId],
     /// Decision budget in microseconds per call. Zero is unbounded and skips the budget clock.
     pub budget_micros: u32,
     pub asked_again: bool,
@@ -355,6 +357,7 @@ impl<'a> PlaceRequest<'a> {
             encode: None,
             attempt: 0,
             tried: &[],
+            tried_engines: &[],
             budget_micros: 0,
             asked_again: false,
             #[cfg(feature = "follower")]

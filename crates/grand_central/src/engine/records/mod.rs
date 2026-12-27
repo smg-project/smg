@@ -1063,6 +1063,18 @@ impl PoolRecords {
         engines.rows(row.engine as usize)
     }
 
+    /// All row positions belonging to the engine represented by `id` (or `id`'s own position when
+    /// unranked), using the prebuilt engine row slice.
+    #[cfg(feature = "controller")]
+    pub(crate) fn engine_places_of(&self, id: WorkerId) -> impl Iterator<Item = u32> + '_ {
+        let (slice, single) = match self.place_of(id) {
+            Some(place) if self.has_ranks() => (self.engine_of(place), None),
+            Some(place) => (&[][..], Some(place)),
+            None => (&[][..], None),
+        };
+        slice.iter().copied().chain(single)
+    }
+
     /// The fixed half of each worker's record, by its place in the list, with every live field at
     /// rest.
     #[must_use]

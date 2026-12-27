@@ -1447,6 +1447,15 @@ pub(crate) mod scripted {
             self.send_shed_with(req, term, proto::ShedReason::Saturated, "not-overloaded");
         }
 
+        pub(crate) fn send_policy_declined(
+            &self,
+            req: &proto::DecideRequest,
+            term: u64,
+            emptied_by: &str,
+        ) {
+            self.send_shed_with(req, term, proto::ShedReason::PolicyDeclined, emptied_by);
+        }
+
         fn send_shed_with(
             &self,
             req: &proto::DecideRequest,

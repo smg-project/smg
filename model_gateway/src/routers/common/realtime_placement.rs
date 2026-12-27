@@ -21,6 +21,7 @@ use axum::{
 use dashmap::{mapref::entry::Entry, DashMap};
 use parking_lot::Mutex as SyncMutex;
 use smg_external_router::worker::ExternalWorker;
+use smg_grand_central::engine::{worker_id, WorkerId};
 use smg_grpc_client::{BoxedTraceInjector, RealtimeClient};
 use smg_worker::{
     identity::basic::{ConnectionMode, Worker, WorkerLoadGuard, WorkerType},
@@ -50,9 +51,11 @@ use crate::{
     routers::{
         common::{
             overload,
+            place_request::extend_tried_urls,
             placement::{
-                self, ByHost, DecisionUnavailable, GivenUp, MissVerdict, PlacementFailure,
-                PlacementInputs, RefusalSite, SingleMiss,
+                self, ByHost, ClientError, DecisionUnavailable, GivenUp, MissVerdict,
+                PlacementFailure, PlacementInputs, RefusalSite, SingleMiss, MAX_DECIDE_FRAME_BYTES,
+                MAX_TRIED_ENGINES,
             },
             retry::mark_non_retryable,
             snapshot::{ModelWorkerSnapshot, RoutingPool, WorkerRegistry, WorkerRegistryExt},
@@ -90,6 +93,9 @@ const MAX_GIVEN_UP_RETRIES: usize = 1;
 
 /// Maximum consecutive retries when each rejected remote pick adds newly excluded listeners or URLs.
 const MAX_EXCLUDED_TARGET_RETRIES: usize = 4;
+
+/// Fixed non-header overhead reserved when checking exclusion lists against `MAX_DECIDE_FRAME_BYTES`.
+const REMOTE_FRAME_ENVELOPE_RESERVE: usize = 512;
 
 const REALTIME_CAPACITY_EXHAUSTED_CODE: &str = "realtime_capacity_exhausted";
 const REALTIME_CONTROLLER_UNAVAILABLE_CODE: &str = "realtime_controller_unavailable";
@@ -1676,8 +1682,43 @@ struct LocalExclusions {
     urls: Vec<String>,
     url_set: HashSet<String>,
     ungated_listeners: Vec<String>,
-    checked_state: Option<(usize, u64, u64)>,
+    checked_state: Option<(usize, u64, u64, bool)>,
     checked_listener_count: usize,
+    preferred_reps: HashMap<String, WorkerId>,
+    engine_gen: Option<Weak<RoutingSnapshot>>,
+    engine_listener_count: usize,
+    cached_engine_ids: Vec<WorkerId>,
+    cached_engine_index: HashMap<String, usize>,
+    rank_gen: Option<Weak<RoutingSnapshot>>,
+    rank_listener_count: usize,
+    cached_rank_ids: Vec<WorkerId>,
+    exact_gen: Option<Weak<RoutingSnapshot>>,
+    exact_url_count: usize,
+    cached_exact_ids: Vec<WorkerId>,
+    cached_exact_set: HashSet<WorkerId>,
+}
+
+fn push_unique_id(ids: &mut Vec<WorkerId>, set: &mut HashSet<WorkerId>, id: WorkerId) {
+    if !set.is_empty() {
+        if set.insert(id) {
+            ids.push(id);
+        }
+        return;
+    }
+    if ids.contains(&id) {
+        return;
+    }
+    ids.push(id);
+    if ids.len() > 8 {
+        set.extend(ids.iter().copied());
+    }
+}
+
+fn same_routing_gen(
+    cached: Option<&Weak<RoutingSnapshot>>,
+    routing: &Arc<RoutingSnapshot>,
+) -> bool {
+    cached.is_some_and(|weak| std::ptr::eq(weak.as_ptr(), Arc::as_ptr(routing)))
 }
 
 impl LocalExclusions {
@@ -1707,6 +1748,103 @@ impl LocalExclusions {
         }
     }
 
+    fn update_engine_representative(&mut self, base: &str, id: WorkerId) -> bool {
+        let Some(&idx) = self.cached_engine_index.get(base) else {
+            return false;
+        };
+        if self.cached_engine_ids[idx] == id {
+            return false;
+        }
+        self.cached_engine_ids[idx] = id;
+        self.preferred_reps.insert(base.to_owned(), id);
+        true
+    }
+
+    fn ensure_engine_ids(&mut self, routing: &Arc<RoutingSnapshot>, pool: RoutingPool) {
+        if self.listeners.is_empty() {
+            return;
+        }
+        if !same_routing_gen(self.engine_gen.as_ref(), routing) {
+            self.engine_gen = Some(Arc::downgrade(routing));
+            self.engine_listener_count = 0;
+            self.cached_engine_ids.clear();
+            self.cached_engine_index.clear();
+        }
+        if self.engine_listener_count < self.listeners.len() {
+            for base in &self.listeners[self.engine_listener_count..] {
+                let ranks = routing.ranks_at(pool, base);
+                let rep = self
+                    .preferred_reps
+                    .get(base)
+                    .copied()
+                    .filter(|wanted| ranks.iter().any(|w| worker_id(w.as_ref()) == *wanted))
+                    .or_else(|| ranks.first().map(|w| worker_id(w.as_ref())));
+                if let Some(id) = rep {
+                    let idx = self.cached_engine_ids.len();
+                    self.cached_engine_ids.push(id);
+                    self.cached_engine_index.insert(base.clone(), idx);
+                }
+            }
+            self.engine_listener_count = self.listeners.len();
+        }
+    }
+
+    fn ensure_rank_ids(&mut self, routing: &Arc<RoutingSnapshot>, pool: RoutingPool) {
+        if self.listeners.is_empty() {
+            return;
+        }
+        if !same_routing_gen(self.rank_gen.as_ref(), routing) {
+            self.rank_gen = Some(Arc::downgrade(routing));
+            self.rank_listener_count = 0;
+            self.cached_rank_ids.clear();
+        }
+        if self.rank_listener_count < self.listeners.len() {
+            for base in &self.listeners[self.rank_listener_count..] {
+                for worker in routing.ranks_at(pool, base) {
+                    self.cached_rank_ids.push(worker_id(worker.as_ref()));
+                }
+            }
+            self.rank_listener_count = self.listeners.len();
+        }
+    }
+
+    fn ensure_exact_ids(
+        &mut self,
+        routing: &Arc<RoutingSnapshot>,
+        pool: RoutingPool,
+        caller_excluded: &[String],
+    ) {
+        if self.urls.is_empty() && caller_excluded.is_empty() {
+            return;
+        }
+        if !same_routing_gen(self.exact_gen.as_ref(), routing) {
+            self.exact_gen = Some(Arc::downgrade(routing));
+            self.exact_url_count = 0;
+            self.cached_exact_ids.clear();
+            self.cached_exact_set.clear();
+            if !caller_excluded.is_empty() {
+                let mut caller_ids = Vec::new();
+                extend_tried_urls(routing, pool, caller_excluded, &mut caller_ids);
+                for id in caller_ids {
+                    push_unique_id(&mut self.cached_exact_ids, &mut self.cached_exact_set, id);
+                }
+            }
+        }
+        if self.exact_url_count < self.urls.len() {
+            let mut url_ids = Vec::new();
+            extend_tried_urls(
+                routing,
+                pool,
+                &self.urls[self.exact_url_count..],
+                &mut url_ids,
+            );
+            self.exact_url_count = self.urls.len();
+            for id in url_ids {
+                push_unique_id(&mut self.cached_exact_ids, &mut self.cached_exact_set, id);
+            }
+        }
+    }
+
     fn clear(&mut self) {
         self.listeners.clear();
         self.listener_set.clear();
@@ -1715,6 +1853,18 @@ impl LocalExclusions {
         self.ungated_listeners.clear();
         self.checked_state = None;
         self.checked_listener_count = 0;
+        self.preferred_reps.clear();
+        self.engine_gen = None;
+        self.engine_listener_count = 0;
+        self.cached_engine_ids.clear();
+        self.cached_engine_index.clear();
+        self.rank_gen = None;
+        self.rank_listener_count = 0;
+        self.cached_rank_ids.clear();
+        self.exact_gen = None;
+        self.exact_url_count = 0;
+        self.cached_exact_ids.clear();
+        self.cached_exact_set.clear();
     }
 
     #[cfg(test)]
@@ -1995,6 +2145,8 @@ impl GatewayRealtimePlacer {
         let mut hold = placement::RequestHold::default();
         let mut given_up_attempts: usize = 0;
         let mut excluded_retry_attempts: usize = 0;
+        let mut full_listener_exclusions: usize = 0;
+        let mut initial_listeners: Option<usize> = None;
         let mut asked_again = false;
         let mut recheck_cold = false;
 
@@ -2010,6 +2162,9 @@ impl GatewayRealtimePlacer {
             if !native_view.matches(filter.operation, filter.protocol_version) {
                 return Err(self.missing_native_worker_error(request.model, model_id, &snapshot));
             }
+            let max_full_exclusions = (*initial_listeners
+                .get_or_insert_with(|| native_view.listener_count()))
+            .saturating_add(MAX_EXCLUDED_TARGET_RETRIES);
             if !request.exclude_workers.is_empty()
                 && request.exclude_workers.len() >= native_view.worker_count()
             {
@@ -2054,9 +2209,10 @@ impl GatewayRealtimePlacer {
             } else if self.policy_registry.has_controller() {
                 self.place_native_remote(
                     request,
+                    &snapshot,
                     model_id,
                     filter,
-                    &local,
+                    &mut local,
                     deadline,
                     &mut hold,
                     &mut wait_permit,
@@ -2067,9 +2223,10 @@ impl GatewayRealtimePlacer {
                 self.place_native_embedded(
                     engine,
                     request,
+                    &snapshot,
                     model_id,
                     filter,
-                    &local,
+                    &mut local,
                     deadline,
                     &mut hold,
                     &mut wait_permit,
@@ -2092,18 +2249,19 @@ impl GatewayRealtimePlacer {
                 NativeStep::RetryExcludingListener(base_url) => {
                     hold = placement::RequestHold::default();
                     asked_again = true;
-                    if !local.insert_listener(base_url) {
-                        if excluded_retry_attempts < MAX_EXCLUDED_TARGET_RETRIES {
-                            excluded_retry_attempts += 1;
-                        } else if self.policy_registry.has_controller() {
-                            return Err(RealtimePlacementError::ControllerUnavailable {
-                                model: request.model.to_owned(),
-                                reason: "controller_returned_ineligible_targets",
-                                retry_after_secs: 1,
-                            });
-                        } else {
-                            should_wait = true;
-                        }
+                    let inserted = local.insert_listener(base_url);
+                    if inserted && full_listener_exclusions < max_full_exclusions {
+                        full_listener_exclusions += 1;
+                    } else if excluded_retry_attempts < MAX_EXCLUDED_TARGET_RETRIES {
+                        excluded_retry_attempts += 1;
+                    } else if self.policy_registry.has_controller() {
+                        return Err(RealtimePlacementError::ControllerUnavailable {
+                            model: request.model.to_owned(),
+                            reason: "controller_returned_ineligible_targets",
+                            retry_after_secs: 1,
+                        });
+                    } else {
+                        should_wait = true;
                     }
                     recheck_cold = true;
                 }
@@ -2140,13 +2298,17 @@ impl GatewayRealtimePlacer {
                     PoolAction::WaitForSlot => should_wait = true,
                 },
                 NativeStep::NoTargetHeld {
-                    full_bases,
+                    full_targets,
                     ineligible_urls,
                 } => {
-                    let mut added_full = false;
+                    let mut added_full_count = 0usize;
                     let mut added_ineligible = false;
-                    for base in full_bases {
-                        added_full |= local.insert_listener(base);
+                    for (base, rep_id) in full_targets {
+                        if local.insert_listener(base.clone())
+                            || local.update_engine_representative(&base, rep_id)
+                        {
+                            added_full_count += 1;
+                        }
                     }
                     for url in ineligible_urls {
                         added_ineligible |= local.insert_url(url);
@@ -2163,9 +2325,12 @@ impl GatewayRealtimePlacer {
                     )? {
                         action @ (PoolAction::Proceed | PoolAction::ClearAndContinue) => {
                             let clearing = matches!(action, PoolAction::ClearAndContinue);
-                            if added_full && !clearing {
-                                // Each distinct full listener advances toward any remaining spare
-                                // or an explicit policy shed; `local.listener_set` bounds retries.
+                            if added_full_count > 0
+                                && !clearing
+                                && full_listener_exclusions < max_full_exclusions
+                            {
+                                full_listener_exclusions =
+                                    full_listener_exclusions.saturating_add(added_full_count);
                             } else if (added_ineligible || clearing)
                                 && excluded_retry_attempts < MAX_EXCLUDED_TARGET_RETRIES
                             {
@@ -2187,7 +2352,7 @@ impl GatewayRealtimePlacer {
                         PoolAction::WaitForSlot => should_wait = true,
                     }
                 }
-                NativeStep::CheckMiss(miss) => {
+                NativeStep::CheckMiss(miss, is_endpoint_exhaustion) => {
                     let verdict = self.classify_native_miss(model_id, miss);
                     if matches!(verdict, MissVerdict::AllOverloaded(_)) {
                         if local.listeners.is_empty() {
@@ -2216,15 +2381,21 @@ impl GatewayRealtimePlacer {
                             }
                         }
                     } else {
-                        // Client wire decoder folds non-reserved shed stage names to "controller".
-                        let remote_try_exhausted = !local.listeners.is_empty()
+                        // Restrict folded "controller" and `ShedUnder` rechecks to genuine
+                        // endpoint exhaustion so `PolicyDeclined` returns terminal 503.
+                        let is_shed_under =
+                            matches!(verdict, MissVerdict::Other(PlacementFailure::ShedUnder(_)));
+                        let remote_try_exhausted = is_endpoint_exhaustion
+                            && !local.listeners.is_empty()
                             && matches!(
                                 verdict,
                                 MissVerdict::Other(PlacementFailure::ShedUnder("controller"))
                             );
                         let (err, check_pool) =
                             map_native_verdict(request.model, model_id, verdict);
-                        if check_pool || remote_try_exhausted {
+                        if (check_pool && (!is_shed_under || is_endpoint_exhaustion))
+                            || remote_try_exhausted
+                        {
                             match self.classify_native_pool_outcome(
                                 request.model,
                                 &snapshot,
@@ -2276,12 +2447,15 @@ impl GatewayRealtimePlacer {
                 given_up_attempts = 0;
                 match outcome {
                     WaitOutcome::Subscribed => {
-                        // Preserve exclusions for one post-subscribe recheck so we do not resend
-                        // already-rejected full listeners before parking.
+                        // Preserve exclusions for one post-subscribe recheck without reusing a
+                        // cursor saved under `ProbeWaitOnly`.
+                        local.checked_state = None;
                         recheck_cold = true;
                     }
                     WaitOutcome::Woke => {
                         local.clear();
+                        initial_listeners = None;
+                        full_listener_exclusions = 0;
                         if self
                             .worker_registry
                             .get_routing_snapshot(model_id)
@@ -2292,6 +2466,7 @@ impl GatewayRealtimePlacer {
                             .is_some_and(|snap| {
                                 snap.has_available() == Some(false)
                                     && snap.count(PublishedRouting::Overloaded) == 0
+                                    && snap.stalled() == 0
                             })
                         {
                             recheck_cold = true;
@@ -2503,9 +2678,12 @@ impl GatewayRealtimePlacer {
                     }
                     let eligible_available = snap.count(PublishedRouting::Available);
                     let eligible_overloaded = snap.count(PublishedRouting::Overloaded);
+                    let eligible_stalled = snap.stalled();
                     let may_be_overloaded = eligible_overloaded > 0;
-                    let allow_overloaded = !after_miss && has_engine && may_be_overloaded;
-                    if eligible_available == 0 && !allow_overloaded {
+                    let allow_vetoed = !after_miss && has_engine;
+                    let allow_overloaded = allow_vetoed && may_be_overloaded;
+                    let allow_stalled = allow_vetoed && eligible_stalled > 0;
+                    if eligible_available == 0 && !allow_overloaded && !allow_stalled {
                         return Err(self.unavailable_or_shed(
                             requested_model,
                             model_id,
@@ -2514,8 +2692,9 @@ impl GatewayRealtimePlacer {
                             may_be_overloaded && record_shed,
                         ));
                     }
-                    let need_gated =
-                        !(eligible_available == 0 && allow_overloaded && local.is_empty());
+                    let need_gated = !(eligible_available == 0
+                        && (allow_overloaded || allow_stalled)
+                        && local.is_empty());
                     let gated = if need_gated {
                         let Some(gated) = cap.agg.try_read_with_sequence() else {
                             continue;
@@ -2531,9 +2710,11 @@ impl GatewayRealtimePlacer {
                     let mut caller_excl_avail_on_full = 0usize;
                     let mut caller_excl_overloaded = 0usize;
                     let mut caller_excl_over_on_full = 0usize;
+                    let mut caller_excl_stalled = 0usize;
+                    let mut caller_excl_stalled_on_full = 0usize;
                     let mut seen_caller: Option<HashSet<&str>> = (caller_excluded.len() > 8)
                         .then(|| HashSet::with_capacity(caller_excluded.len()));
-                    let mut caller_by_base: Option<HashMap<&str, (usize, usize)>> =
+                    let mut caller_by_base: Option<HashMap<&str, (usize, usize, usize)>> =
                         (!local.listeners.is_empty() && !caller_excluded.is_empty())
                             .then(HashMap::new);
                     for (at, url) in caller_excluded.iter().enumerate() {
@@ -2575,6 +2756,18 @@ impl GatewayRealtimePlacer {
                                 if let Some(by_base) = caller_by_base.as_mut() {
                                     by_base.entry(base).or_default().1 += 1;
                                 }
+                            } else if eligible_stalled > 0 && worker.is_published_stalled() {
+                                caller_excl_stalled += 1;
+                                if need_gated
+                                    && view
+                                        .listener_summary(base)
+                                        .is_some_and(|s| s.is_gated_by(&cap.agg))
+                                {
+                                    caller_excl_stalled_on_full += 1;
+                                }
+                                if let Some(by_base) = caller_by_base.as_mut() {
+                                    by_base.entry(base).or_default().2 += 1;
+                                }
                             }
                         }
                     }
@@ -2594,7 +2787,10 @@ impl GatewayRealtimePlacer {
                     let avail_unexcluded = eligible_available.saturating_sub(caller_excl_available);
                     let over_unexcluded =
                         eligible_overloaded.saturating_sub(caller_excl_overloaded);
-                    if avail_unexcluded == 0 && !(allow_overloaded && over_unexcluded > 0) {
+                    let stalled_unexcluded = eligible_stalled.saturating_sub(caller_excl_stalled);
+                    let has_vetoed_unexcluded = (allow_overloaded && over_unexcluded > 0)
+                        || (allow_stalled && stalled_unexcluded > 0);
+                    if avail_unexcluded == 0 && !has_vetoed_unexcluded {
                         return Err(self.unavailable_or_shed(
                             requested_model,
                             model_id,
@@ -2603,15 +2799,15 @@ impl GatewayRealtimePlacer {
                             may_be_overloaded && record_shed,
                         ));
                     }
-                    // Let Grand Central evaluate an overload-only pool before parking so
-                    // configured overload refusals survive stale caller exclusions.
-                    if avail_unexcluded == 0 && allow_overloaded && local.is_empty() {
+                    // Let Grand Central evaluate vetoed-only pools before parking so configured
+                    // overload refusals or liveness lifts survive stale caller exclusions.
+                    if avail_unexcluded == 0 && has_vetoed_unexcluded && local.is_empty() {
                         return Ok(PoolAction::Proceed);
                     }
                     let Some(gated) = gated else {
                         return Ok(PoolAction::Proceed);
                     };
-                    let state_key = (agg_id, gated.release_seq, snap_seq);
+                    let state_key = (agg_id, gated.release_seq, snap_seq, allow_vetoed);
                     let incremental = local.checked_state == Some(state_key);
                     let start = if incremental {
                         local.checked_listener_count
@@ -2621,6 +2817,7 @@ impl GatewayRealtimePlacer {
                     let mut next_ungated = Vec::new();
                     let mut extra_avail_full = 0usize;
                     let mut extra_over_full = 0usize;
+                    let mut extra_stalled_full = 0usize;
                     let prior_ungated: &[String] = if incremental {
                         &local.ungated_listeners
                     } else {
@@ -2636,10 +2833,10 @@ impl GatewayRealtimePlacer {
                         let Some(listener_summary) = view.listener_summary(base) else {
                             break 'retry;
                         };
-                        let (excl_avail, excl_over) = caller_by_base
+                        let (excl_avail, excl_over, excl_stalled) = caller_by_base
                             .as_ref()
                             .and_then(|by_base| by_base.get(base.as_str()).copied())
-                            .unwrap_or((0, 0));
+                            .unwrap_or((0, 0, 0));
                         if self.tracker.has_room_by_base(base, max) {
                             let Some(lsnap) = listener_summary.try_snapshot() else {
                                 continue 'retry;
@@ -2648,10 +2845,9 @@ impl GatewayRealtimePlacer {
                                 continue 'retry;
                             }
                             if lsnap.count(PublishedRouting::Available) > excl_avail
-                                || (!after_miss
-                                    && has_engine
-                                    && may_be_overloaded
+                                || (allow_overloaded
                                     && lsnap.count(PublishedRouting::Overloaded) > excl_over)
+                                || (allow_stalled && lsnap.stalled() > excl_stalled)
                             {
                                 return Ok(PoolAction::ClearAndContinue);
                             }
@@ -2666,6 +2862,9 @@ impl GatewayRealtimePlacer {
                                 extra_over_full += lsnap
                                     .count(PublishedRouting::Overloaded)
                                     .saturating_sub(excl_over);
+                            }
+                            if eligible_stalled > 0 {
+                                extra_stalled_full += lsnap.stalled().saturating_sub(excl_stalled);
                             }
                             next_ungated.push(base.clone());
                         }
@@ -2686,7 +2885,9 @@ impl GatewayRealtimePlacer {
                             let avail = worker.is_available();
                             let over =
                                 !avail && allow_overloaded && worker.is_published_overloaded();
-                            if (avail || over) && !local.listener_set.contains(base) {
+                            let stalled =
+                                !avail && !over && allow_stalled && worker.is_published_stalled();
+                            if (avail || over || stalled) && !local.listener_set.contains(base) {
                                 if !summary.sequence_unchanged(snap_seq) {
                                     continue 'retry;
                                 }
@@ -2702,8 +2903,10 @@ impl GatewayRealtimePlacer {
                                 {
                                     if avail {
                                         extra_avail_full += 1;
-                                    } else {
+                                    } else if over {
                                         extra_over_full += 1;
+                                    } else {
+                                        extra_stalled_full += 1;
                                     }
                                 }
                             }
@@ -2731,18 +2934,25 @@ impl GatewayRealtimePlacer {
                     if allow_overloaded && over_unexcluded > over_unexcluded_full {
                         return Ok(PoolAction::Proceed);
                     }
+                    let stalled_unexcluded_full = gated
+                        .stalled
+                        .saturating_sub(caller_excl_stalled_on_full)
+                        .saturating_add(extra_stalled_full);
+                    if allow_stalled && stalled_unexcluded > stalled_unexcluded_full {
+                        return Ok(PoolAction::Proceed);
+                    }
                     return Ok(PoolAction::WaitForSlot);
                 }
             }
         }
         // Fallback only when a non-BasicWorker, indeterminate state, custom filter, or rapid churn
         // occurs; skip `supports_dp_rank` revalidation when `fast_filter` already matches `view`.
-        let allow_overloaded_slow = !after_miss && has_engine;
+        let allow_vetoed_slow = !after_miss && has_engine;
         let Some(stats) = classify_native_pool_slow(
             view,
             model_id,
             (!fast_filter).then_some(filter),
-            allow_overloaded_slow,
+            allow_vetoed_slow,
             caller_excluded,
             local,
             &self.tracker,
@@ -2753,11 +2963,13 @@ impl GatewayRealtimePlacer {
             || last_summary_snap
                 .or_else(|| view.summary().and_then(PoolRoutingSummary::try_snapshot))
                 .is_none_or(|snap| snap.count(PublishedRouting::Overloaded) > 0);
-        let allow_overloaded = allow_overloaded_slow && may_be_overloaded;
+        let allow_overloaded = allow_vetoed_slow && may_be_overloaded;
+        let allow_stalled = allow_vetoed_slow && stats.eligible_stalled > 0;
+        let has_vetoed = (allow_overloaded && stats.eligible_overloaded > 0) || allow_stalled;
         if stats.eligible_total == 0 {
             return Err(self.missing_native_worker_error(requested_model, model_id, snapshot));
         }
-        if stats.eligible_available == 0 && !(allow_overloaded && stats.eligible_overloaded > 0) {
+        if stats.eligible_available == 0 && !has_vetoed {
             return Err(self.unavailable_or_shed(
                 requested_model,
                 model_id,
@@ -2772,9 +2984,9 @@ impl GatewayRealtimePlacer {
                 retry_after_secs: 1,
             });
         }
-        if stats.eligible_available_unexcluded == 0
-            && !(allow_overloaded && stats.eligible_overloaded_unexcluded > 0)
-        {
+        let has_vetoed_unexcluded = (allow_overloaded && stats.eligible_overloaded_unexcluded > 0)
+            || (allow_stalled && stats.eligible_stalled_unexcluded > 0);
+        if stats.eligible_available_unexcluded == 0 && !has_vetoed_unexcluded {
             return Err(self.unavailable_or_shed(
                 requested_model,
                 model_id,
@@ -2783,11 +2995,12 @@ impl GatewayRealtimePlacer {
                 may_be_overloaded && record_shed,
             ));
         }
-        if stats.eligible_available_unexcluded == 0 && allow_overloaded && local.is_empty() {
+        if stats.eligible_available_unexcluded == 0 && has_vetoed_unexcluded && local.is_empty() {
             return Ok(PoolAction::Proceed);
         }
         if stats.eligible_unexcluded_with_room > 0
             || (allow_overloaded && stats.eligible_overloaded_unexcluded_with_room > 0)
+            || (allow_stalled && stats.eligible_stalled_unexcluded_with_room > 0)
         {
             Ok(PoolAction::ClearAndContinue)
         } else {
@@ -3068,14 +3281,18 @@ impl GatewayRealtimePlacer {
         &self,
         engine: &'static smg_grand_central::engine::InProcess,
         request: &RealtimePlacementRequest<'_>,
+        snapshot: &ModelWorkerSnapshot,
         model_id: &str,
         filter: RealtimeRouteFilter,
-        local: &LocalExclusions,
+        local: &mut LocalExclusions,
         deadline: Option<TokioInstant>,
         hold: &mut placement::RequestHold,
         wait_permit: &mut Option<OwnedSemaphorePermit>,
         asked_again: bool,
     ) -> Result<NativeStep, RealtimePlacementError> {
+        let pool = RoutingPool::GrpcPipelineRegular;
+        local.ensure_rank_ids(snapshot.routing_arc(), pool);
+        let local = &*local;
         let caller_set: Option<HashSet<&str>> = (request.exclude_workers.len() > 8)
             .then(|| request.exclude_workers.iter().map(String::as_str).collect());
         let candidate_filter = |worker: &dyn Worker| {
@@ -3086,7 +3303,7 @@ impl GatewayRealtimePlacer {
             headers: request.headers,
             rid: request.request_id,
             candidate_filter: Some(&candidate_filter),
-            tried: &local.listeners,
+            tried_ids: &local.cached_rank_ids,
             hold: Some(hold),
             asked_again: asked_again || !request.exclude_workers.is_empty(),
             ..PlacementInputs::default()
@@ -3098,7 +3315,7 @@ impl GatewayRealtimePlacer {
                 &self.worker_registry,
                 &self.policy_registry,
                 model_id,
-                RoutingPool::GrpcPipelineRegular,
+                pool,
                 inputs,
                 stated,
                 None,
@@ -3117,7 +3334,7 @@ impl GatewayRealtimePlacer {
         }
         match selected {
             Ok(placed) => self.finalize_native_placed(placed, model_id, filter, None),
-            Err(miss) => Ok(NativeStep::CheckMiss(miss)),
+            Err(miss) => Ok(NativeStep::CheckMiss(miss, true)),
         }
     }
 
@@ -3128,9 +3345,10 @@ impl GatewayRealtimePlacer {
     async fn place_native_remote(
         &self,
         request: &RealtimePlacementRequest<'_>,
+        snapshot: &ModelWorkerSnapshot,
         model_id: &str,
         filter: RealtimeRouteFilter,
-        local: &LocalExclusions,
+        local: &mut LocalExclusions,
         deadline: Option<TokioInstant>,
         hold: &mut placement::RequestHold,
         wait_permit: &mut Option<OwnedSemaphorePermit>,
@@ -3193,13 +3411,62 @@ impl GatewayRealtimePlacer {
         };
         let ask_wait = compute_native_ask_wait(configured_wait, remaining);
 
-        let skipped: SyncMutex<(Vec<String>, Vec<String>)> =
-            SyncMutex::new((Vec::new(), Vec::new()));
+        let pool = RoutingPool::GrpcPipelineRegular;
+        let compact_engines = !under.link.stands() || protocol >= LEASE_RESTORE_PROTOCOL;
+        let routing_arc = snapshot.routing_arc();
+        local.ensure_exact_ids(routing_arc, pool, request.exclude_workers);
+        if compact_engines {
+            local.ensure_engine_ids(routing_arc, pool);
+        } else {
+            local.ensure_rank_ids(routing_arc, pool);
+        }
+        let local = &*local;
+        let mut legacy_tried: Vec<WorkerId> = Vec::new();
+        let (tried_ids, tried_engines): (&[WorkerId], &[WorkerId]) = if compact_engines {
+            (&local.cached_exact_ids, &local.cached_engine_ids)
+        } else if local.cached_exact_ids.is_empty() {
+            (&local.cached_rank_ids, &[])
+        } else if local.cached_rank_ids.is_empty() {
+            (&local.cached_exact_ids, &[])
+        } else {
+            let mut seen: HashSet<WorkerId> = HashSet::new();
+            for &id in local
+                .cached_rank_ids
+                .iter()
+                .chain(local.cached_exact_ids.iter())
+            {
+                push_unique_id(&mut legacy_tried, &mut seen, id);
+            }
+            (&legacy_tried, &[])
+        };
+        let exclusion_bytes = tried_ids
+            .len()
+            .saturating_add(tried_engines.len())
+            .saturating_mul(8);
+        let min_frame = exclusion_bytes
+            .saturating_add(REMOTE_FRAME_ENVELOPE_RESERVE)
+            .saturating_add(model_id.len());
+        if tried_engines.len() > MAX_TRIED_ENGINES || min_frame > MAX_DECIDE_FRAME_BYTES {
+            return Err(RealtimePlacementError::ControllerUnavailable {
+                model: request.model.to_owned(),
+                reason: "controller_exclusion_frame_limit",
+                retry_after_secs: 1,
+            });
+        }
+
+        let skipped: SyncMutex<SkippedTargets> = SyncMutex::new((Vec::new(), Vec::new()));
         let caller_set: Option<HashSet<&str>> = (request.exclude_workers.len() > 8)
             .then(|| request.exclude_workers.iter().map(String::as_str).collect());
         // Runs only over the controller's bounded (`MAX_TARGETS`) returned targets inside `holds`.
         let candidate_filter = |worker: &dyn Worker| {
             if is_excluded(worker, request.exclude_workers, caller_set.as_ref(), local) {
+                let base = worker.base_url();
+                if local.listener_set.contains(base) {
+                    let mut guard = skipped.lock();
+                    if !guard.0.iter().any(|(b, _)| b == base) {
+                        guard.0.push((base.to_owned(), worker_id(worker)));
+                    }
+                }
                 return false;
             }
             let Some((caps, _)) = resolve_native_realtime_eligibility(worker, model_id, filter)
@@ -3214,36 +3481,23 @@ impl GatewayRealtimePlacer {
             if !self.tracker.has_room(worker, caps.max_sessions) {
                 let mut guard = skipped.lock();
                 let base = worker.base_url();
-                if !guard.0.iter().any(|b| b == base) {
-                    guard.0.push(base.to_owned());
+                if !guard.0.iter().any(|(b, _)| b == base) {
+                    guard.0.push((base.to_owned(), worker_id(worker)));
                 }
                 return false;
             }
             true
         };
-        let combined_urls: Vec<String>;
-        let tried_urls = if local.urls.is_empty() {
-            request.exclude_workers
-        } else {
-            combined_urls = request
-                .exclude_workers
-                .iter()
-                .chain(local.urls.iter())
-                .cloned()
-                .collect();
-            &combined_urls
-        };
         let inputs = PlacementInputs {
             headers: request.headers,
             rid: request.request_id,
             candidate_filter: Some(&candidate_filter),
-            tried: &local.listeners,
-            tried_urls,
+            tried_ids,
+            tried_engines,
             hold: Some(hold),
             asked_again: *asked_again,
             ..PlacementInputs::default()
         };
-        let pool = RoutingPool::GrpcPipelineRegular;
         let callers = self.policy_registry.callers();
         let stated = || callers.states(placement::Stated::nothing(), request.caller);
         let own = placement::OwnPlacer(Some(engine));
@@ -3260,16 +3514,9 @@ impl GatewayRealtimePlacer {
         #[cfg(not(test))]
         let omit_demand = false;
         let ask = if omit_demand {
-            asking.ask(
-                &self.worker_registry,
-                model_id,
-                pool,
-                None,
-                &inputs,
-                stated(),
-            )
+            asking.ask_of(model_id, snapshot, pool, None, &inputs, stated())
         } else {
-            asking.ask_native_realtime(&self.worker_registry, model_id, pool, &inputs, stated())
+            asking.ask_native_realtime_of(model_id, snapshot, pool, &inputs, stated())
         };
         let asked = match deadline {
             Some(deadline) => tokio::time::timeout_at(deadline, ask).await.map_err(|_| {
@@ -3282,6 +3529,7 @@ impl GatewayRealtimePlacer {
         };
 
         if let Some(by_host) = asked.by_host() {
+            let reason = by_host_reason(by_host, asked.unavailable());
             let retry_delay = match asked.unavailable() {
                 Some(DecisionUnavailable::Busy(busy)) if busy.retry_after_micros > 0 => {
                     Duration::from_micros(u64::from(busy.retry_after_micros))
@@ -3310,12 +3558,14 @@ impl GatewayRealtimePlacer {
                             .await?;
                         return Ok(NativeStep::Continue);
                     }
-                    Some(Err(miss)) => return Ok(NativeStep::CheckMiss(miss)),
+                    Some(Err((miss, is_endpoint_exhaustion))) => {
+                        return Ok(NativeStep::CheckMiss(miss, is_endpoint_exhaustion));
+                    }
                     _ => {}
                 }
                 return Err(RealtimePlacementError::ControllerUnavailable {
                     model: request.model.to_owned(),
-                    reason: by_host_reason(by_host),
+                    reason,
                     retry_after_secs: 1,
                 });
             }
@@ -3328,7 +3578,7 @@ impl GatewayRealtimePlacer {
                 }
                 _ => Err(RealtimePlacementError::ControllerUnavailable {
                     model: request.model.to_owned(),
-                    reason: by_host_reason(by_host),
+                    reason,
                     retry_after_secs: 1,
                 }),
             };
@@ -3360,9 +3610,9 @@ impl GatewayRealtimePlacer {
                 return match why {
                     GivenUp::PastDeadline => Ok(NativeStep::PastDeadline),
                     GivenUp::NoTargetHeld => {
-                        let (full_bases, ineligible_urls) = skipped.into_inner();
+                        let (full_targets, ineligible_urls) = skipped.into_inner();
                         Ok(NativeStep::NoTargetHeld {
-                            full_bases,
+                            full_targets,
                             ineligible_urls,
                         })
                     }
@@ -3391,7 +3641,9 @@ impl GatewayRealtimePlacer {
                 filter,
                 Some((under, answered_session)),
             ),
-            Err(miss) => Ok(NativeStep::CheckMiss(miss)),
+            Err((miss, is_endpoint_exhaustion)) => {
+                Ok(NativeStep::CheckMiss(miss, is_endpoint_exhaustion))
+            }
         }
     }
 
@@ -3492,7 +3744,6 @@ fn map_native_verdict(
                 failure,
                 PlacementFailure::ShedUnder("admits" | "healthy" | "not-tried")
                     | PlacementFailure::Unavailable
-                    | PlacementFailure::PolicyDeclined(_)
             );
             (
                 RealtimePlacementError::WorkersUnavailable {
@@ -3581,6 +3832,8 @@ impl RealtimePlacer for GatewayRealtimePlacer {
     }
 }
 
+type SkippedTargets = (Vec<(String, WorkerId)>, Vec<String>);
+
 enum NativeStep {
     Placed(Box<RealtimePlacement>),
     RetryExcludingListener(String),
@@ -3588,10 +3841,10 @@ enum NativeStep {
     PastDeadline,
     ClassicEmpty(NativePoolStats),
     NoTargetHeld {
-        full_bases: Vec<String>,
+        full_targets: Vec<(String, WorkerId)>,
         ineligible_urls: Vec<String>,
     },
-    CheckMiss(SingleMiss),
+    CheckMiss(SingleMiss, bool),
     WaitForSlot,
     Continue,
 }
@@ -3619,11 +3872,14 @@ struct NativePoolStats {
     eligible_total: usize,
     eligible_available: usize,
     eligible_overloaded: usize,
+    eligible_stalled: usize,
     eligible_caller_unexcluded: usize,
     eligible_available_unexcluded: usize,
     eligible_overloaded_unexcluded: usize,
+    eligible_stalled_unexcluded: usize,
     eligible_unexcluded_with_room: usize,
     eligible_overloaded_unexcluded_with_room: usize,
+    eligible_stalled_unexcluded_with_room: usize,
 }
 
 fn setup_deadline(setup_timeout: Duration) -> Option<TokioInstant> {
@@ -3654,7 +3910,7 @@ fn classify_native_pool_slow(
     view: NativeRealtimeView<'_>,
     model_id: &str,
     unvalidated_filter: Option<RealtimeRouteFilter>,
-    allow_overloaded: bool,
+    allow_vetoed: bool,
     caller_excluded: &[String],
     local: &LocalExclusions,
     tracker: &RealtimeAdmissionTracker,
@@ -3699,8 +3955,9 @@ fn classify_native_pool_slow(
             stats.eligible_caller_unexcluded += 1;
         }
         let avail = worker.is_available();
-        let over = !avail && allow_overloaded && worker.is_published_overloaded();
-        if !avail && !over {
+        let over = !avail && allow_vetoed && worker.is_published_overloaded();
+        let stalled = !avail && !over && allow_vetoed && worker.is_published_stalled();
+        if !avail && !over && !stalled {
             continue;
         }
         if avail {
@@ -3708,10 +3965,15 @@ fn classify_native_pool_slow(
             if !caller_skipped {
                 stats.eligible_available_unexcluded += 1;
             }
-        } else {
+        } else if over {
             stats.eligible_overloaded += 1;
             if !caller_skipped {
                 stats.eligible_overloaded_unexcluded += 1;
+            }
+        } else {
+            stats.eligible_stalled += 1;
+            if !caller_skipped {
+                stats.eligible_stalled_unexcluded += 1;
             }
         }
         if caller_skipped || last_full_base == Some(base) {
@@ -3723,8 +3985,10 @@ fn classify_native_pool_slow(
             }
             if avail {
                 stats.eligible_unexcluded_with_room += 1;
-            } else {
+            } else if over {
                 stats.eligible_overloaded_unexcluded_with_room += 1;
+            } else {
+                stats.eligible_stalled_unexcluded_with_room += 1;
             }
         } else {
             last_full_base = Some(base);
@@ -3747,7 +4011,15 @@ fn is_excluded(
         }
 }
 
-fn by_host_reason(by_host: ByHost) -> &'static str {
+fn by_host_reason(by_host: ByHost, unavailable: Option<&DecisionUnavailable>) -> &'static str {
+    if matches!(
+        unavailable,
+        Some(DecisionUnavailable::Unsent(
+            ClientError::TooLarge(_) | ClientError::OutOfRange("tried_engines")
+        ))
+    ) {
+        return "controller_exclusion_frame_limit";
+    }
     match by_host {
         ByHost::NoSession => "controller_session_closed",
         ByHost::Late => "controller_answer_late",

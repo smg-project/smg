@@ -501,7 +501,8 @@ fn in_range(request: &DecideRequest) -> Result<(), Error> {
             frame_ranges::stated_demands(stated)?;
         }
         frame_ranges::named_profile(&request.named_profile)?;
-        frame_ranges::canary_ring_positions(&request.canary_ring_positions)
+        frame_ranges::canary_ring_positions(&request.canary_ring_positions)?;
+        frame_ranges::tried_engines(&request.tried_engines)
     });
     match checked {
         Ok(()) => Ok(()),

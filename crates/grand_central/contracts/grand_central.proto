@@ -979,6 +979,12 @@ message DecideRequest {
   // `RequestFacts.ring_positions`. Ignored by a controller older than the
   // field.
   repeated fixed64 canary_ring_positions = 14 [packed = true];
+  // Representative worker IDs of whole engines (every DP rank sharing `engine`)
+  // excluded for this attempt, carried separately from exact-rank `facts.tried`
+  // so multi-rank listeners take one `fixed64` instead of one per rank. At most
+  // 4,096 entries; the 64 KiB DecideRequest frame limit still governs total
+  // encoded size. Sent on protocol 3+; ignored by older controllers.
+  repeated fixed64 tried_engines = 15 [packed = true];
 }
 
 // The controller checks the request against each worker's registration.

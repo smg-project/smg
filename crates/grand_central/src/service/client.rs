@@ -23,7 +23,9 @@ use crate::service::{
         WatchWorkersRequest, Welcome, WorkerEvent,
     },
     protocol::{
-        frame_ranges::{MAX_FRAME, MAX_REQUEST_ID, VETOES_MAX},
+        frame_ranges::{
+            MAX_FRAME, MAX_REQUEST_ID, MAX_TRIED_ENGINES as WIRE_MAX_TRIED_ENGINES, VETOES_MAX,
+        },
         HTTP2_CONNECTION_WINDOW, HTTP2_MAX_FRAME_SIZE, HTTP2_STREAM_WINDOW, PRINCIPAL_ENTRY,
         PROTOCOL_FLOOR, PROTOCOL_VERSION, WATCH_CAUGHT_UP,
     },
@@ -45,6 +47,12 @@ const SESSION_QUEUE: usize = 16;
 
 /// The bytes one block hash takes in a frame: a fixed 64 bits of a packed list.
 const HASH: usize = 8;
+
+/// Maximum encoded byte length of one `DecideRequest` frame.
+pub const MAX_DECIDE_FRAME_BYTES: usize = MAX_FRAME;
+
+/// Maximum representative worker IDs carried in `DecideRequest.tried_engines`.
+pub const MAX_TRIED_ENGINES: usize = WIRE_MAX_TRIED_ENGINES;
 
 pub(crate) const MAX_HASHES: usize = MAX_FRAME / HASH;
 

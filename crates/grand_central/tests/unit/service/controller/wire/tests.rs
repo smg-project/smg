@@ -1290,6 +1290,29 @@ fn canary_ring_positions_respects_the_ring_positions_bound() {
 }
 
 #[test]
+fn tried_engines_respects_the_vetoes_bound() {
+    use crate::service::protocol::frame_ranges::MAX_TRIED_ENGINES;
+
+    let at_bound = proto::DecideRequest {
+        request_id: vec![1],
+        tried_engines: (0..MAX_TRIED_ENGINES as u64).collect(),
+        ..proto::DecideRequest::default()
+    };
+    let checked = Checked::new(at_bound).expect("at bound passes");
+    assert_eq!(checked.tried_engines().len(), MAX_TRIED_ENGINES);
+
+    let over = proto::DecideRequest {
+        request_id: vec![1],
+        tried_engines: (0..=MAX_TRIED_ENGINES as u64).collect(),
+        ..proto::DecideRequest::default()
+    };
+    assert_eq!(
+        Checked::new(over).err(),
+        Some(Refusal::OutOfRange("tried_engines"))
+    );
+}
+
+#[test]
 fn a_credit_frame_carries_its_term_and_its_grant_and_no_requests_id() {
     assert_eq!(
         credit(3, 64),

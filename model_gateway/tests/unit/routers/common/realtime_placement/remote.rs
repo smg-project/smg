@@ -1454,11 +1454,17 @@ async fn remote_full_targets_excluded_on_reask_to_reach_spare() {
     ctrl.send_pick_targets(&first, 1, &[(50, 0), (51, 0), (52, 0), (53, 0)], 21);
 
     let second = ctrl.next_request().await;
-    let tried = &second.facts.as_ref().expect("second facts").tried;
+    assert!(second
+        .facts
+        .as_ref()
+        .expect("second facts")
+        .tried
+        .is_empty());
     for id in 50..54_u64 {
         assert!(
-            tried.contains(&id),
-            "re-ask must exclude full worker {id}, got {tried:?}"
+            second.tried_engines.contains(&id),
+            "re-ask must exclude full worker {id}, got {:?}",
+            second.tried_engines
         );
     }
     ctrl.send_pick(&second, 1, 54, 0, 22);
@@ -1866,17 +1872,25 @@ async fn remote_twenty_five_full_plus_overloaded_spare_waits_instead_of_returnin
 
     // Explicit overload veto with all 25 full listeners excluded triggers WaitForSlot.
     let eighth = ctrl.next_request().await;
-    let tried8 = &eighth.facts.as_ref().expect("eighth facts").tried;
-    assert_eq!(tried8.len(), 25);
+    assert!(eighth
+        .facts
+        .as_ref()
+        .expect("eighth facts")
+        .tried
+        .is_empty());
+    assert_eq!(eighth.tried_engines.len(), 25);
     for id in 60..85_u64 {
-        assert!(tried8.contains(&id), "missing {id} in {tried8:?}");
+        assert!(
+            eighth.tried_engines.contains(&id),
+            "missing {id} in {:?}",
+            eighth.tried_engines
+        );
     }
     ctrl.send_saturated(&eighth, 1);
 
     // Post-subscribe recheck preserves exclusions so only one saturated re-ask precedes parking.
     let ninth = ctrl.next_request().await;
-    let tried9 = &ninth.facts.as_ref().expect("ninth facts").tried;
-    assert_eq!(tried9.len(), 25);
+    assert_eq!(ninth.tried_engines.len(), 25);
     ctrl.send_saturated(&ninth, 1);
 
     assert!(
@@ -1892,6 +1906,7 @@ async fn remote_twenty_five_full_plus_overloaded_spare_waits_instead_of_returnin
         .await
         .expect("release must wake parked waiter");
     assert!(woke.facts.as_ref().expect("woke facts").tried.is_empty());
+    assert!(woke.tried_engines.is_empty());
     ctrl.send_pick(&woke, 1, 60, 0, 99);
     let placed = placing.await.expect("join").expect("placed after release");
     assert_eq!(placed.worker.url(), "grpc://satov-60:50051");
@@ -1923,7 +1938,7 @@ async fn remote_twenty_five_full_plus_overloaded_spare_waits_instead_of_returnin
     let seventh_spare = ctrl.next_request().await;
     ctrl.send_pick_targets(&seventh_spare, 1, &[(84, 0)], 66);
     let reach_spare = ctrl.next_request().await;
-    assert_eq!(reach_spare.facts.as_ref().expect("facts").tried.len(), 25);
+    assert_eq!(reach_spare.tried_engines.len(), 25);
     ctrl.send_pick(&reach_spare, 1, 85, 0, 67);
     let spare = placing_spare
         .await
@@ -1933,4 +1948,121 @@ async fn remote_twenty_five_full_plus_overloaded_spare_waits_instead_of_returnin
     drop(spare);
     drop(placed);
     drop(held);
+}
+
+#[tokio::test]
+async fn remote_policy_declined_compact_multirank_and_retry_cap() {
+    let mut r0 = scripted_native_row(10, "grpc://mr:50051@0", 2, vec![0, 1]);
+    r0.engine = "grpc://mr:50051".to_owned();
+    r0.dp_rank = 0;
+    r0.labels.insert(
+        REALTIME_NATIVE_CAPABILITIES_LABEL.to_owned(),
+        native_label(1, 2, vec![0, 1]),
+    );
+    let mut r1 = scripted_native_row(11, "grpc://mr:50051@1", 2, vec![0, 1]);
+    r1.engine = "grpc://mr:50051".to_owned();
+    r1.dp_rank = 1;
+    r1.labels.insert(
+        REALTIME_NATIVE_CAPABILITIES_LABEL.to_owned(),
+        native_label(1, 2, vec![0, 1]),
+    );
+    let mut spare = scripted_native_row(12, "grpc://ov-spare:50051", 1, vec![0]);
+    spare.labels.insert(
+        REALTIME_NATIVE_CAPABILITIES_LABEL.to_owned(),
+        native_label(1, 1, vec![0]),
+    );
+    let mut ctrl =
+        ScriptedController::start_with_workers(32, Some(ROUND_ROBIN_JSON), vec![r0, r1, spare])
+            .await;
+    let app = gateway(ctrl.address, 30_126, 3).await;
+    let pushed = serde_json::from_str::<PolicySpec>(ROUND_ROBIN_JSON)
+        .expect("policy spec")
+        .digest()
+        .expect("digest");
+    let engine = app.policy_registry.engine().expect("engine runs");
+    until("scripted spec applied", || {
+        engine.spec().digest() == Some(pushed)
+    })
+    .await;
+
+    let w_mr = app
+        .worker_registry
+        .get_by_url("grpc://mr:50051@0")
+        .expect("mr rank 0");
+    let held_mr = app
+        .realtime_placer
+        .tracker
+        .try_reserve_pending(w_mr.as_ref(), 1)
+        .expect("occupy mr");
+    app.worker_registry
+        .get_by_url("grpc://ov-spare:50051")
+        .expect("spare")
+        .set_overloaded(true);
+
+    // Compact encoding sends one ID for the 2-rank listener, and PolicyDeclined returns 503.
+    let declined = tokio::spawn({
+        let placer = Arc::clone(&app.realtime_placer);
+        async move {
+            placement::controller_answers_within(
+                Duration::from_secs(1),
+                placer.place(&RealtimePlacementRequest {
+                    setup_timeout: Duration::from_secs(5),
+                    ..RealtimePlacementRequest::native_grpc(MODEL, RealtimeOperation::Transcription)
+                }),
+            )
+            .await
+        }
+    });
+    let ask1 = ctrl.next_request().await;
+    ctrl.send_pick_targets(&ask1, 1, &[(10, 0), (11, 1)], 1);
+    let ask2 = ctrl.next_request().await;
+    assert!(ask2.facts.as_ref().expect("facts").tried.is_empty());
+    assert_eq!(ask2.tried_engines.len(), 1);
+    ctrl.send_policy_declined(&ask2, 1, "custom-picker");
+    let err = declined
+        .await
+        .expect("join")
+        .expect_err("PolicyDeclined must fail instead of waiting");
+    assert!(
+        matches!(err, RealtimePlacementError::WorkersUnavailable { .. }),
+        "expected WorkersUnavailable, got {err:?}"
+    );
+
+    // With Duration::ZERO, alternating representative ranks stays capped at initial + 4 retries.
+    let capped = tokio::spawn({
+        let placer = Arc::clone(&app.realtime_placer);
+        async move {
+            placement::controller_answers_within(
+                Duration::from_secs(1),
+                placer.place(&RealtimePlacementRequest {
+                    setup_timeout: Duration::ZERO,
+                    ..RealtimePlacementRequest::native_grpc(MODEL, RealtimeOperation::Transcription)
+                }),
+            )
+            .await
+        }
+    });
+    let mut asks = 0usize;
+    while let Ok(req) = tokio::time::timeout(Duration::from_millis(200), ctrl.next_request()).await
+    {
+        let target = if asks & 1 == 0 { (10, 0) } else { (11, 1) };
+        ctrl.send_pick_targets(&req, 1, &[target], 10 + asks as u64);
+        asks += 1;
+        assert!(asks <= 10, "retry loop exceeded bounded cap");
+    }
+    let cap_err = capped
+        .await
+        .expect("join")
+        .expect_err("capped retries return ControllerUnavailable");
+    assert!(
+        matches!(
+            cap_err,
+            RealtimePlacementError::ControllerUnavailable {
+                reason: "controller_returned_ineligible_targets",
+                ..
+            }
+        ),
+        "unexpected error after {asks} asks: {cap_err:?}"
+    );
+    drop(held_mr);
 }

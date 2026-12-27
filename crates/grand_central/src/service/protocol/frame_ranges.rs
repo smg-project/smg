@@ -31,6 +31,9 @@ pub(crate) const MAX_ITEMS: usize = 256;
 
 pub(crate) const MAX_RING_POSITIONS: usize = 64;
 
+/// Maximum representative engine IDs carried in `DecideRequest.tried_engines`.
+pub(crate) const MAX_TRIED_ENGINES: usize = VETOES_MAX;
+
 /// The wire and the host's header reader must enforce the same byte limit.
 pub(crate) use crate::engine::in_process::MAX_NAMED_PROFILE;
 
@@ -122,6 +125,14 @@ pub(crate) fn named_profile(named: &[u8]) -> Result<(), Refusal> {
 pub(crate) fn canary_ring_positions(places: &[u64]) -> Result<(), Refusal> {
     if places.len() > MAX_RING_POSITIONS {
         return Err(Refusal::OutOfRange("canary_ring_positions"));
+    }
+    Ok(())
+}
+
+#[inline(always)]
+pub(crate) fn tried_engines(engines: &[u64]) -> Result<(), Refusal> {
+    if engines.len() > MAX_TRIED_ENGINES {
+        return Err(Refusal::OutOfRange("tried_engines"));
     }
     Ok(())
 }
