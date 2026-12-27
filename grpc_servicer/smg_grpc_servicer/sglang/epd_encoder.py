@@ -101,24 +101,44 @@ def _encoder_trace_span(rid, modality, trace_headers):
             del exc_info, span_cm
 
 
+def _record_unconfirmed_fallback(encoder, rids):
+    """Record affected request IDs without allocation when set bookkeeping fails."""
+    if not rids:
+        return
+    try:
+        cur = getattr(encoder, "_smg_unconfirmed_fallback_rids", None)
+        if cur is None and isinstance(rids, (str, tuple)):
+            encoder._smg_unconfirmed_fallback_rids = rids
+        elif cur != rids:
+            encoder._smg_unconfirmed_all = True
+    except Exception:
+        pass
+
+
 def _pin_unconfirmed_copy_refs(refs, *, encoder=None, batch_rids=(), reason="device sync failure"):
     """Retain buffers/reservations whose device copy or MR release could not be confirmed."""
-    pin_err = None
+    pin_err = id_err = None
     try:
         with _PINNED_UNCONFIRMED_COPY_REFS_LOCK:
             _PINNED_UNCONFIRMED_COPY_REFS.append(refs)
     except BaseException as err:
         pin_err = err
     if encoder is not None and batch_rids:
-        unconfirmed_rids = getattr(encoder, "_smg_unconfirmed_rids", None)
-        if not isinstance(unconfirmed_rids, set):
-            unconfirmed_rids = set()
-            encoder._smg_unconfirmed_rids = unconfirmed_rids
-        for rid in batch_rids:
-            if isinstance(rid, str) and rid:
-                unconfirmed_rids.add(rid)
+        try:
+            unconfirmed_rids = getattr(encoder, "_smg_unconfirmed_rids", None)
+            if not isinstance(unconfirmed_rids, set):
+                unconfirmed_rids = set()
+                encoder._smg_unconfirmed_rids = unconfirmed_rids
+            for rid in batch_rids:
+                if isinstance(rid, str) and rid:
+                    unconfirmed_rids.add(rid)
+        except BaseException as err:
+            id_err = err
+            _record_unconfirmed_fallback(encoder, batch_rids)
     if pin_err is not None:
         raise pin_err
+    if id_err is not None:
+        raise id_err
     logger.warning("Pinned unconfirmed encoder copy buffers/reservations after %s", reason)
 
 
@@ -3186,6 +3206,16 @@ def _install_mooncake_staging_pool(encoder):
             MOONCAKE_POOL_MB_ENV,
         )
         return None
+    if not hasattr(encoder, "_smg_quarantine_head"):
+        encoder._smg_quarantine_head = None
+    if not hasattr(encoder, "_smg_unconfirmed_all"):
+        encoder._smg_unconfirmed_all = False
+    if not hasattr(encoder, "_smg_unconfirmed_fallback_rids"):
+        encoder._smg_unconfirmed_fallback_rids = None
+    if not isinstance(getattr(encoder, "_smg_unconfirmed_rids", None), set):
+        encoder._smg_unconfirmed_rids = set()
+    if not hasattr(encoder, "_smg_fused_prestaging_enabled"):
+        encoder._smg_fused_prestaging_enabled = False
     try:
         pool = MooncakeStagingPool(device=device, size_bytes=pool_bytes, engine=engine)
     except Exception:
@@ -3304,6 +3334,7 @@ def _install_mooncake_staging_pool(encoder):
             return
         return orig_deregister(mm_data)
 
+    stage_embedding_batch = None
     if has_stage_batch:
 
         def stage_embedding_batch(embeddings):
@@ -3323,9 +3354,8 @@ def _install_mooncake_staging_pool(encoder):
                     lease.mark_ready()
             return orig_stage_batch(embeddings)
 
-        encoder._stage_embedding_batch = stage_embedding_batch
-
     orig_stage_embeddings = getattr(encoder, "_stage_embeddings", None)
+    stage_embeddings = None
     fused_prestaging_enabled = False
     if callable(orig_stage_embeddings):
         emb_data_cls = getattr(encoder, "_smg_embedding_data_cls", None)
@@ -3373,9 +3403,31 @@ def _install_mooncake_staging_pool(encoder):
                 lease = getattr(mm_data, "_smg_pool_lease", None)
                 has_event = getattr(mm_data, "_smg_staging_event", None) is not None
                 if lease is not None:
+                    slot_id = lease._slot_id
                     mm_data._smg_pool_lease = mm_data._mr_ptr = mm_data.embedding = None
-                    lease.disarm()
-                    pool.pin_unconfirmed(lease._slot_id)
+                    try:
+                        lease.disarm()
+                        pool.pin_unconfirmed(slot_id)
+                    except Exception:
+                        try:
+                            logger.warning(
+                                "Failed to quarantine pool slot %s during fused rollback for %s",
+                                slot_id,
+                                rid,
+                                exc_info=True,
+                            )
+                        except Exception:
+                            pass
+                        slab = getattr(pool, "_buffer", None)
+                        if slab is not None:
+                            quarantine_chain[-2] = slab
+                            if quarantine_chain[-1] is _UNLINKED:
+                                quarantine_chain[-1] = encoder._smg_quarantine_head
+                                encoder._smg_quarantine_head = quarantine_chain
+                            try:
+                                pool._quarantine_slab(slab)
+                            except Exception:
+                                pass
                     return True
                 if has_event:
                     return True
@@ -3384,7 +3436,7 @@ def _install_mooncake_staging_pool(encoder):
                         if isinstance(rid, str) and rid:
                             encoder._smg_unconfirmed_rids.add(rid)
                     except Exception:
-                        pass
+                        _record_unconfirmed_fallback(encoder, rid)
                     try:
                         _pin_unconfirmed_copy_refs(
                             (mm_data, emb),
@@ -3395,7 +3447,7 @@ def _install_mooncake_staging_pool(encoder):
                     except Exception:
                         quarantine_chain[slot_idx] = emb
                         if quarantine_chain[-1] is _UNLINKED:
-                            quarantine_chain[-1] = getattr(encoder, "_smg_quarantine_head", None)
+                            quarantine_chain[-1] = encoder._smg_quarantine_head
                             encoder._smg_quarantine_head = quarantine_chain
                 return False
 
@@ -3403,10 +3455,8 @@ def _install_mooncake_staging_pool(encoder):
             n_reqs = len(reqs)
             results = [None] * n_reqs
             staged = [None] * n_reqs
-            quarantine_chain = [None] * (n_reqs + 2)
+            quarantine_chain = [None] * (n_reqs + 3)
             quarantine_chain[-1] = _UNLINKED
-            if not isinstance(getattr(encoder, "_smg_unconfirmed_rids", None), set):
-                encoder._smg_unconfirmed_rids = set()
             off, count, pending = 0, 0, None
             aux = getattr(ctx, "aux_data", None) or {}
             orig_sizes = aux.get("original_image_sizes")
@@ -3431,6 +3481,7 @@ def _install_mooncake_staging_pool(encoder):
                     encoder._register_shared_mr(mm_data, emb)
                     staged[count] = mm_data
                     count += 1
+                    # After `count += 1`: until then only `pending` lets rollback reach this MR.
                     pending = None
                     off = end
                 encoder._stage_embedding_batch(staged)
@@ -3446,20 +3497,38 @@ def _install_mooncake_staging_pool(encoder):
                         pinned_slots |= _rollback_staged_item(pending, quarantine_chain, count)
                     except Exception:
                         pinned_slots = True
+                        try:
+                            logger.warning(
+                                "Unexpected error rolling back pending staged MR", exc_info=True
+                            )
+                        except Exception:
+                            pass
                 idx = count - 1
                 while idx >= 0:
                     try:
                         pinned_slots |= _rollback_staged_item(staged[idx], quarantine_chain, idx)
                     except Exception:
                         pinned_slots = True
+                        try:
+                            logger.warning("Unexpected error rolling back staged MR", exc_info=True)
+                        except Exception:
+                            pass
                     idx -= 1
                 if pinned_slots:
+                    slab = getattr(pool, "_buffer", None)
                     try:
                         _pin_unconfirmed_copy_refs(
-                            batch.slots, encoder=encoder, batch_rids=batch.rids
+                            (batch.slots, slab), encoder=encoder, batch_rids=batch.rids
                         )
                     except Exception:
+                        _record_unconfirmed_fallback(encoder, batch.rids)
                         quarantine_chain[n_reqs] = batch.slots
+                        if slab is not None:
+                            quarantine_chain[-2] = slab
+                            try:
+                                pool._quarantine_slab(slab)
+                            except Exception:
+                                pass
                         if quarantine_chain[-1] is _UNLINKED:
                             quarantine_chain[-1] = encoder._smg_quarantine_head
                             encoder._smg_quarantine_head = quarantine_chain
@@ -3537,16 +3606,39 @@ def _install_mooncake_staging_pool(encoder):
                 finally:
                     _discard_batch_prestaged(ctx, args, kwargs)
 
-        encoder._stage_embeddings = stage_embeddings
-
-    encoder._register_shared_mr = register_shared_mr
-    encoder._deregister_shared_mr = deregister_shared_mr
-    encoder._smg_mooncake_staging_pool = pool
-    encoder._smg_fused_prestaging_enabled = fused_prestaging_enabled
-    if not hasattr(encoder, "_smg_quarantine_head"):
-        encoder._smg_quarantine_head = None
-    if not isinstance(getattr(encoder, "_smg_unconfirmed_rids", None), set):
-        encoder._smg_unconfirmed_rids = set()
+    enc_dict = getattr(encoder, "__dict__", None)
+    prior = ()
+    applied = 0
+    try:
+        updates = [
+            ("_register_shared_mr", register_shared_mr),
+            ("_deregister_shared_mr", deregister_shared_mr),
+            ("_smg_mooncake_staging_pool", pool),
+            ("_smg_fused_prestaging_enabled", fused_prestaging_enabled),
+        ]
+        if stage_embedding_batch is not None:
+            updates.insert(0, ("_stage_embedding_batch", stage_embedding_batch))
+        if stage_embeddings is not None:
+            updates.insert(0, ("_stage_embeddings", stage_embeddings))
+        prior = [
+            (attr, enc_dict is not None and attr in enc_dict, getattr(encoder, attr, None))
+            for attr, _ in updates
+        ]
+        for attr, val in updates:
+            setattr(encoder, attr, val)
+            applied += 1
+    except BaseException:
+        for idx in range(applied - 1, -1, -1):
+            attr, had_local, old_val = prior[idx]
+            try:
+                if had_local:
+                    setattr(encoder, attr, old_val)
+                elif enc_dict is not None and attr in enc_dict:
+                    delattr(encoder, attr)
+            except Exception:
+                pass
+        pool.close()
+        raise
     return pool
 
 
@@ -3576,6 +3668,12 @@ def install_bridge(encoder, processor_contract, max_artifact_bytes):
     sink = {} if getattr(encoder, "rank", 0) == 0 else None
     if sink is not None:
         encoder._smg_req_item_identities = sink
+        if not hasattr(encoder, "_smg_unconfirmed_all"):
+            encoder._smg_unconfirmed_all = False
+        if not hasattr(encoder, "_smg_unconfirmed_fallback_rids"):
+            encoder._smg_unconfirmed_fallback_rids = None
+        if not isinstance(getattr(encoder, "_smg_unconfirmed_rids", None), set):
+            encoder._smg_unconfirmed_rids = set()
     hf_config = getattr(getattr(encoder, "model_config", None), "hf_config", None)
     model_type = getattr(encoder, "model_type", None) or getattr(hf_config, "model_type", None)
     from .config_view import v41_vision
@@ -4596,9 +4694,21 @@ class NativeEncoder:
                 _unlink_shm_best_effort(entry.shm_name)
                 entry.shm_name = None
         encoder = self.backend.encoder
+        unconfirmed_all = getattr(encoder, "_smg_unconfirmed_all", False)
         unconfirmed_rids = getattr(encoder, "_smg_unconfirmed_rids", None)
-        if isinstance(unconfirmed_rids, set) and rid in unconfirmed_rids:
-            unconfirmed_rids.discard(rid)
+        fallback_rids = getattr(encoder, "_smg_unconfirmed_fallback_rids", None)
+        in_fallback = (
+            rid == fallback_rids
+            if isinstance(fallback_rids, str)
+            else (fallback_rids is not None and rid in fallback_rids)
+        )
+        if (
+            unconfirmed_all
+            or (isinstance(unconfirmed_rids, set) and rid in unconfirmed_rids)
+            or in_fallback
+        ):
+            if isinstance(unconfirmed_rids, set):
+                unconfirmed_rids.discard(rid)
             if entry.staging_memory is not None:
                 _pin_unconfirmed_copy_refs(
                     entry.staging_memory, reason="unconfirmed request release"

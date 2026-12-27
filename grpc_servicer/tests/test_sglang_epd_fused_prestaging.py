@@ -990,95 +990,245 @@ async def test_fused_lifecycle_gc_metrics_error_and_stage_rollback(monkeypatch, 
             st_q.pool.close()
 
         # 9c. A MemoryError inside pool.pin_unconfirmed on one sibling still deregisters earlier
-        #     siblings, pins batch.slots, and preserves the original publication exception.
-        enc_p9c, st_p9c = _make_encoder(
-            monkeypatch,
-            device_type="cuda",
-            pool_bytes=256,
-            stage_batch_fn=lambda _embs: (_ for _ in ()).throw(RuntimeError("publish 9c")),
-        )
-        m_9c0 = _make_tensor(0x91, 2, 4, dev, rec=rec)
-        m_9c1 = _make_tensor(0x92, 2, 4, dev, rec=rec)
-        ctx_9c, reqs_9c = _make_fused_ctx(
-            [b"9c0" * 10 + b"00", b"9c1" * 10 + b"11"],
-            [2, 2],
-            [1, 1],
-            ("p9c0", "p9c1"),
-            miss_map={0: m_9c0, 1: m_9c1},
-            device=dev,
-            rec=rec,
-        )
+        #     siblings, logs the secondary failure, retains the destination slab across pool
+        #     closure and GC, and preserves the original exception.
         pinned_9c = len(epd_encoder._PINNED_UNCONFIRMED_COPY_REFS)
-        try:
-            batch_9c = await epd_encoder.cached_compute_direct_embedding(
-                _fallback, enc_p9c, ctx_9c, keep_on_gpu=True
-            )
-            # Release slot 0 after assembly so req 0 registers as fallback MR and req 1 acquires a
-            # fresh pool slot with an unsynced event whose pin_unconfirmed raises MemoryError.
-            st_p9c.pool.discard_prestaged("p9c0")
-            # Re-stage with req 0 oversized/fallback and req 1 pooled by holding slot 0 during req 0.
-            hold_alloc = st_p9c.pool.try_alloc(256)
-            assert hold_alloc is not None
-            orig_reg_9c = enc_p9c._register_shared_mr
+        pinned_slabs_9c = len(epd_encoder._PINNED_FAILED_SLABS)
 
-            def _reg_9c(mm_data, emb):
-                if mm_data.req_id == "p9c1":
-                    st_p9c.pool.release(hold_alloc[2])
-                    mode["fail_event_sync"] = True
-                return orig_reg_9c(mm_data, emb)
-
-            enc_p9c._register_shared_mr = _reg_9c
-            monkeypatch.setattr(
-                st_p9c.pool,
-                "pin_unconfirmed",
-                lambda _sid: (_ for _ in ()).throw(MemoryError("pin_unconfirmed OOM")),
+        async def _run_9c():
+            enc_p9c, st_p9c = _make_encoder(
+                monkeypatch,
+                device_type="cuda",
+                pool_bytes=256,
+                stage_batch_fn=lambda _embs: (_ for _ in ()).throw(RuntimeError("publish 9c")),
             )
-            with _isolate_epd_logger():
-                caplog.clear()
-                with pytest.raises(RuntimeError, match="injected event.synchronize failure"):
-                    enc_p9c._stage_embeddings(
-                        ctx_9c,
-                        reqs_9c,
-                        epd_encoder._PrestagedBatch(
-                            ("p9c0", "p9c1"),
-                            (m_9c0.clone(), batch_9c.slots[1]),
-                            dev,
-                            (4, 4),
-                            None,
-                        ),
-                        keep_on_gpu=True,
+            m_9c0 = _make_tensor(0x91, 2, 4, dev, rec=rec)
+            m_9c1 = _make_tensor(0x92, 2, 4, dev, rec=rec)
+            ctx_9c, reqs_9c = _make_fused_ctx(
+                [b"9c0" * 10 + b"00", b"9c1" * 10 + b"11"],
+                [2, 2],
+                [1, 1],
+                ("p9c0", "p9c1"),
+                miss_map={0: m_9c0, 1: m_9c1},
+                device=dev,
+                rec=rec,
+            )
+            slab_ref = weakref.ref(st_p9c.pool._buffer)
+            pool_base, pool_size = st_p9c.pool.base, st_p9c.pool.size_bytes
+            try:
+                batch_9c = await epd_encoder.cached_compute_direct_embedding(
+                    _fallback, enc_p9c, ctx_9c, keep_on_gpu=True
+                )
+                # Release slot 0 after assembly so req 0 registers as fallback MR and req 1
+                # acquires a fresh pool slot whose pin_unconfirmed raises MemoryError.
+                st_p9c.pool.discard_prestaged("p9c0")
+                hold_alloc = st_p9c.pool.try_alloc(256)
+                assert hold_alloc is not None
+                orig_reg_9c = enc_p9c._register_shared_mr
+
+                def _reg_9c(mm_data, emb):
+                    if mm_data.req_id == "p9c1":
+                        st_p9c.pool.release(hold_alloc[2])
+                        mode["fail_event_sync"] = True
+                    return orig_reg_9c(mm_data, emb)
+
+                enc_p9c._register_shared_mr = _reg_9c
+                with monkeypatch.context() as mp:
+                    mp.setattr(
+                        st_p9c.pool,
+                        "pin_unconfirmed",
+                        lambda _sid: (_ for _ in ()).throw(MemoryError("pin_unconfirmed OOM")),
                     )
-                caplog.clear()
-            mode.clear()
-            assert st_p9c.registered == {st_p9c.pool.base: st_p9c.pool.size_bytes}, (
-                "earlier fallback p9c0 must still deregister after p9c1 pin_unconfirmed OOM"
+                    with _isolate_epd_logger():
+                        caplog.clear()
+                        with caplog.at_level(logging.WARNING):
+                            with pytest.raises(
+                                RuntimeError, match="injected event.synchronize failure"
+                            ):
+                                enc_p9c._stage_embeddings(
+                                    ctx_9c,
+                                    reqs_9c,
+                                    epd_encoder._PrestagedBatch(
+                                        ("p9c0", "p9c1"),
+                                        (m_9c0.clone(), batch_9c.slots[1]),
+                                        dev,
+                                        (4, 4),
+                                        None,
+                                    ),
+                                    keep_on_gpu=True,
+                                )
+                        log_9c = caplog.text
+                        caplog.clear()
+                mode.clear()
+                assert "Failed to quarantine pool slot" in log_9c
+                assert "pin_unconfirmed OOM" in log_9c
+                assert st_p9c.registered == {pool_base: pool_size}, (
+                    "earlier fallback p9c0 must still deregister after p9c1 pin_unconfirmed OOM"
+                )
+                assert enc_p9c._smg_unconfirmed_rids == {"p9c0", "p9c1"}
+                assert len(epd_encoder._PINNED_UNCONFIRMED_COPY_REFS) > pinned_9c
+                return slab_ref, st_p9c.registered, pool_base, pool_size
+            finally:
+                mode.clear()
+                st_p9c.pool.close()
+
+        try:
+            slab_ref_9c, reg_9c, base_9c, size_9c = await _run_9c()
+            gc.collect()
+            assert reg_9c == {base_9c: size_9c}
+            assert slab_ref_9c() is not None, (
+                "still-registered destination slab must stay retained across pool close and GC"
             )
-            assert enc_p9c._smg_unconfirmed_rids == {"p9c0", "p9c1"}
-            assert len(epd_encoder._PINNED_UNCONFIRMED_COPY_REFS) > pinned_9c
+            del epd_encoder._PINNED_UNCONFIRMED_COPY_REFS[pinned_9c:]
+            del epd_encoder._PINNED_FAILED_SLABS[pinned_slabs_9c:]
+            gc.collect()
+            assert slab_ref_9c() is None, "only emergency quarantine pins should retain the slab"
         finally:
             mode.clear()
             del epd_encoder._PINNED_UNCONFIRMED_COPY_REFS[pinned_9c:]
-            st_p9c.pool.close()
+            del epd_encoder._PINNED_FAILED_SLABS[pinned_slabs_9c:]
 
-        # 9d. _pin_unconfirmed_copy_refs retains buffers independently even if ID tracking fails.
+        # 9d. _pin_unconfirmed_copy_refs retains buffers independently even if ID tracking fails,
+        #     records a zero-alloc fallback so NativeEncoder._finish keeps reservations charged
+        #     for affected IDs (and fails closed on overflow) without breaking unaffected IDs.
         class _FailAddSet(set):
             def add(self, _v):
                 raise MemoryError("unconfirmed_rids add OOM")
 
-        enc_9d = SimpleNamespace(_smg_unconfirmed_rids=_FailAddSet())
+        enc_9d = SimpleNamespace(
+            _smg_unconfirmed_rids=_FailAddSet(),
+            _smg_unconfirmed_fallback_rids=None,
+            _smg_unconfirmed_all=False,
+        )
         buf_9d = _make_tensor(0x55, 2, 4, dev, rec=rec)
         ref_9d = weakref.ref(buf_9d)
         pinned_9d = len(epd_encoder._PINNED_UNCONFIRMED_COPY_REFS)
         try:
             with pytest.raises(MemoryError, match="unconfirmed_rids add OOM"):
-                epd_encoder._pin_unconfirmed_copy_refs(buf_9d, encoder=enc_9d, batch_rids=("r9d",))
+                epd_encoder._pin_unconfirmed_copy_refs(
+                    buf_9d, encoder=enc_9d, batch_rids=("r9d-0", "r9d-1")
+                )
             del buf_9d
             gc.collect()
             assert (
                 ref_9d() is not None and epd_encoder._PINNED_UNCONFIRMED_COPY_REFS[-1] is ref_9d()
             )
+            assert enc_9d._smg_unconfirmed_fallback_rids == ("r9d-0", "r9d-1")
+            assert enc_9d._smg_unconfirmed_all is False
+
+            with monkeypatch.context() as mp:
+
+                async def _noop_release(_enc, _rid, *, after_abandon=None):
+                    return []
+
+                for mod_name in (
+                    "sglang",
+                    "sglang.srt",
+                    "sglang.srt.disaggregation",
+                    "sglang.srt.disaggregation.encoder",
+                ):
+                    mp.setitem(sys.modules, mod_name, SimpleNamespace())
+                mp.setitem(
+                    sys.modules,
+                    "sglang.srt.disaggregation.encoder.server",
+                    SimpleNamespace(meta_registry=SimpleNamespace()),
+                )
+                mp.setattr(epd_encoder, "_release_rank0_request", _noop_release)
+                owner_9d = epd_encoder.NativeEncoder(
+                    {}, SimpleNamespace(encoder=enc_9d, scheduler=SimpleNamespace())
+                )
+
+                async def _run_finish(rid):
+                    res_token = object()
+                    entry = SimpleNamespace(
+                        rid=rid,
+                        active=0,
+                        shm_name=None,
+                        sends={},
+                        staging_memory=res_token,
+                        closing=SimpleNamespace(cancel=lambda: None),
+                    )
+                    owner_9d.entries[rid] = entry
+                    return await owner_9d._finish(entry, None), res_token
+
+                rcpt_0, tok_0 = await _run_finish("r9d-0")
+                rcpt_1, tok_1 = await _run_finish("r9d-1")
+                rcpt_ok, tok_ok = await _run_finish("r9d-ok")
+                assert (
+                    rcpt_0["released"] is False
+                    and tok_0 in epd_encoder._PINNED_UNCONFIRMED_COPY_REFS
+                )
+                assert (
+                    rcpt_1["released"] is False
+                    and tok_1 in epd_encoder._PINNED_UNCONFIRMED_COPY_REFS
+                )
+                assert (
+                    rcpt_ok["released"] is True
+                    and tok_ok not in epd_encoder._PINNED_UNCONFIRMED_COPY_REFS
+                )
+
+                with pytest.raises(MemoryError, match="unconfirmed_rids add OOM"):
+                    epd_encoder._pin_unconfirmed_copy_refs(
+                        object(), encoder=enc_9d, batch_rids=("r9d-2",)
+                    )
+                assert enc_9d._smg_unconfirmed_all is True
+                rcpt_after, tok_after = await _run_finish("r9d-after")
+                assert (
+                    rcpt_after["released"] is False
+                    and tok_after in epd_encoder._PINNED_UNCONFIRMED_COPY_REFS
+                )
         finally:
             del epd_encoder._PINNED_UNCONFIRMED_COPY_REFS[pinned_9d:]
+
+        # 9e. Install-time attribute OOM never leaves a registered Mooncake slab leaked.
+        for fail_attr in (
+            "_smg_quarantine_head",
+            "_smg_unconfirmed_rids",
+            "_smg_unconfirmed_all",
+            "_smg_unconfirmed_fallback_rids",
+            "_smg_fused_prestaging_enabled",
+            "_smg_mooncake_staging_pool",
+            "_stage_embeddings",
+        ):
+            reg_9e, reg_calls_9e = {}, []
+            engine_9e = SimpleNamespace(
+                register=lambda ptr, n, _r=reg_9e, _c=reg_calls_9e: (
+                    _c.append(ptr),
+                    _r.__setitem__(ptr, n),
+                ),
+                deregister=lambda ptr, _r=reg_9e: _r.pop(ptr, None),
+            )
+
+            def orig_stage_9e(*_a, **_kw):
+                return None
+
+            class _FailInstallEncoder:
+                def __init__(self):
+                    object.__setattr__(self, "rank", 0)
+                    object.__setattr__(self, "transfer_backend", "mooncake")
+                    object.__setattr__(self, "device", "cuda")
+                    object.__setattr__(self, "gpu_id", 0)
+                    object.__setattr__(self, "engine", engine_9e)
+                    object.__setattr__(self, "_smg_embedding_data_cls", _FakeEmbeddingData)
+                    object.__setattr__(self, "_register_shared_mr", lambda *_a: None)
+                    object.__setattr__(self, "_deregister_shared_mr", lambda *_a: None)
+                    object.__setattr__(self, "_stage_embedding_batch", lambda *_a: None)
+                    object.__setattr__(self, "_stage_embeddings", orig_stage_9e)
+
+                def __setattr__(self, name, value):
+                    if name == fail_attr:
+                        raise MemoryError(f"injected {fail_attr} OOM")
+                    object.__setattr__(self, name, value)
+
+            enc_9e = _FailInstallEncoder()
+            monkeypatch.setattr(epd_encoder, "_mooncake_staging_pool_bytes", lambda _d, **_k: 256)
+            monkeypatch.setattr(epd_encoder, "_resolve_encoder_device", lambda _e: dev)
+            with pytest.raises(MemoryError, match=f"injected {fail_attr} OOM"):
+                epd_encoder._install_mooncake_staging_pool(enc_9e)
+            assert reg_9e == {}, f"slab registration leaked after {fail_attr} OOM"
+            if fail_attr.startswith("_smg_") and fail_attr != "_smg_mooncake_staging_pool":
+                assert reg_calls_9e == [], f"{fail_attr} must reserve before pool construction"
+            assert enc_9e._stage_embeddings is orig_stage_9e
 
         # 10. Failure storing _smg_staging_event or _smg_pool_lease never recycles an incomplete
         #     slot copy during pending rollback (tested on both fresh-alloc and claim paths).
