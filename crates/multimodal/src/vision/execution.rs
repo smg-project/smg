@@ -260,6 +260,37 @@ pub(super) fn task_count_above(
     )
 }
 
+pub(crate) fn for_each_row_band(
+    out: &mut [u8],
+    scratch: &mut [u8],
+    rows: usize,
+    row_bytes: usize,
+    tasks: usize,
+    work: impl Fn(usize, &mut [u8], &mut [u8]) + Sync,
+) {
+    let tasks = tasks.max(1);
+    if tasks <= 1 {
+        work(0, out, scratch);
+        return;
+    }
+    let band_rows = rows.div_ceil(tasks);
+    let scratch_stride = scratch.len() / tasks;
+    scope(|spawner| {
+        let work = &work;
+        let (mut out_rest, mut scratch_rest, mut first_row) = (out, scratch, 0usize);
+        while !out_rest.is_empty() {
+            let n = band_rows.min(rows - first_row);
+            let (band, tail) = out_rest.split_at_mut(n * row_bytes);
+            out_rest = tail;
+            let (buf, buf_tail) = scratch_rest.split_at_mut(scratch_stride);
+            scratch_rest = buf_tail;
+            let start = first_row;
+            first_row += n;
+            spawner.spawn(move |_| work(start, band, buf));
+        }
+    });
+}
+
 /// Whole tasks asked of the pool and not yet ended: the queue ahead of the next one, which
 /// [`BUSY_TASKS`] does not see (it counts at spawn, and a spawn itself waits for a pool thread).
 static WHOLE_TASKS: AtomicUsize = AtomicUsize::new(0);
