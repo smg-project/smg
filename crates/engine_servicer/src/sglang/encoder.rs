@@ -72,18 +72,25 @@ pub struct NativeEncoderLink {
     commands: mpsc::Sender<(u64, ZmqMessage)>,
 }
 
+struct PendingEntry {
+    sender: oneshot::Sender<PendingReply>,
+    dispatched: bool,
+}
+
 struct NativeState {
     sequence: AtomicU64,
-    pending: Mutex<HashMap<u64, oneshot::Sender<PendingReply>>>,
+    pending: Mutex<HashMap<u64, PendingEntry>>,
     connected: AtomicBool,
     alive: AtomicBool,
     failed: AtomicBool,
     fatal_error: Mutex<Option<String>>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum ReceiveOutcome {
     Ready { heartbeat: bool },
     Activity,
+    Pong(u64),
     Ignored,
 }
 
@@ -177,7 +184,16 @@ impl NativeEncoderLink {
             while let Some((sequence, mut message)) = rx.recv().await {
                 for attempt in 0..20 {
                     match commands.send(message).await {
-                        Ok(()) => break,
+                        Ok(()) => {
+                            if sequence != 0 {
+                                if let Ok(mut pending) = writer.pending.lock() {
+                                    if let Some(entry) = pending.get_mut(&sequence) {
+                                        entry.dispatched = true;
+                                    }
+                                }
+                            }
+                            break;
+                        }
                         Err(zeromq::ZmqError::ReturnToSender {
                             message: returned, ..
                         }) if attempt < 19 => {
@@ -186,8 +202,8 @@ impl NativeEncoderLink {
                         }
                         Err(zeromq::ZmqError::ReturnToSender { .. }) => {
                             if let Ok(mut pending) = writer.pending.lock() {
-                                if let Some(sender) = pending.remove(&sequence) {
-                                    let _ = sender.send(Err(NativeCallError::NotSent(
+                                if let Some(entry) = pending.remove(&sequence) {
+                                    let _ = entry.sender.send(Err(NativeCallError::NotSent(
                                         Status::unavailable(
                                             "native encoder IPC peer not connected",
                                         ),
@@ -215,6 +231,7 @@ impl NativeEncoderLink {
             let mut heartbeat_enabled = false;
             let mut last_reply = Instant::now();
             let mut ping_deadline: Option<Instant> = None;
+            let mut sent_pings: VecDeque<u64> = VecDeque::with_capacity(8);
             loop {
                 tokio::select! {
                     biased;
@@ -224,6 +241,7 @@ impl NativeEncoderLink {
                             Ok(ReceiveOutcome::Ready { heartbeat }) => {
                                 last_reply = Instant::now();
                                 ping_deadline = None;
+                                sent_pings.clear();
                                 heartbeat_enabled |= heartbeat;
                             }
                             Ok(ReceiveOutcome::Activity) => {
@@ -236,6 +254,19 @@ impl NativeEncoderLink {
                                     tracing::info!("native encoder IPC liveness recovered");
                                 }
                             }
+                            Ok(ReceiveOutcome::Pong(seq)) => {
+                                if let Some(pos) = sent_pings.iter().position(|&s| s == seq) {
+                                    sent_pings.drain(..=pos);
+                                    last_reply = Instant::now();
+                                    ping_deadline = None;
+                                    if state.connected.load(Ordering::Acquire)
+                                        && !state.failed.load(Ordering::Acquire)
+                                        && !state.alive.swap(true, Ordering::AcqRel)
+                                    {
+                                        tracing::info!("native encoder IPC liveness recovered");
+                                    }
+                                }
+                            }
                             Ok(ReceiveOutcome::Ignored) => {}
                             Err(error) => {
                                 state.fail(error);
@@ -246,8 +277,8 @@ impl NativeEncoderLink {
                     () = tokio::time::sleep_until(
                         ping_deadline.unwrap_or_else(|| last_reply + heartbeat.interval)
                     ), if heartbeat_enabled => {
-                        if state.has_pending() {
-                            // In-flight requests are bounded by their own deadline and
+                        if state.has_dispatched_pending() {
+                            // Dispatched requests are bounded by their own deadline and
                             // cancel_grace quarantine; avoid false NOT_SERVING while a
                             // synchronous GPU forward occupies Python's event loop.
                             ping_deadline = None;
@@ -257,14 +288,18 @@ impl NativeEncoderLink {
                         let reason = if ping_deadline.take().is_some() {
                             Some("liveness probe timed out")
                         } else {
+                            let seq = state.sequence.fetch_add(1, Ordering::Relaxed);
                             match ping_commands.upgrade().map(|sender| {
-                                let seq = state.sequence.fetch_add(1, Ordering::Relaxed);
                                 let frame = ZmqMessage::from(Bytes::from(format!(
                                     r#"{{"operation":"ping","sequence":{seq}}}"#
                                 )));
                                 sender.try_send((seq, frame))
                             }) {
                                 Some(Ok(())) => {
+                                    if sent_pings.len() == 8 {
+                                        sent_pings.pop_front();
+                                    }
+                                    sent_pings.push_back(seq);
                                     ping_deadline = Some(Instant::now() + heartbeat.timeout);
                                     None
                                 }
@@ -320,7 +355,13 @@ impl NativeEncoderLink {
                     "native encoder connection failed",
                 )));
             }
-            pending.insert(sequence, tx);
+            pending.insert(
+                sequence,
+                PendingEntry {
+                    sender: tx,
+                    dispatched: false,
+                },
+            );
         }
         let pending = PendingCall {
             state: self.state.clone(),
@@ -387,8 +428,10 @@ impl NativeEncoderLink {
 }
 
 impl NativeState {
-    fn has_pending(&self) -> bool {
-        self.pending.lock().is_ok_and(|pending| !pending.is_empty())
+    fn has_dispatched_pending(&self) -> bool {
+        self.pending
+            .lock()
+            .is_ok_and(|pending| pending.values().any(|entry| entry.dispatched))
     }
 
     /// Decode one JSON reply frame from Python and resolve the matching pending waiter.
@@ -405,26 +448,26 @@ impl NativeState {
                 heartbeat: reply.heartbeat,
             });
         }
-        let sender = self
+        let entry = self
             .pending
             .lock()
             .map_err(|_| Status::internal("native reply ledger poisoned"))?
             .remove(&reply.sequence);
-        if let Some(sender) = sender {
+        if let Some(entry) = entry {
             let result = reply.error.map_or(Ok(reply.result), |error| {
                 Err(NativeCallError::Ambiguous(Status::new(
                     tonic::Code::from_i32(reply.error_code.unwrap_or(13)),
                     error,
                 )))
             });
-            let _ = sender.send(result);
+            let _ = entry.sender.send(result);
             return Ok(ReceiveOutcome::Activity);
         }
         if reply.sequence != 0
             && reply.error.is_none()
             && reply.result.get("pong").and_then(Value::as_bool) == Some(true)
         {
-            return Ok(ReceiveOutcome::Activity);
+            return Ok(ReceiveOutcome::Pong(reply.sequence));
         }
         Ok(ReceiveOutcome::Ignored)
     }
@@ -439,8 +482,10 @@ impl NativeState {
     fn fail_closed(&self, error: Status) {
         self.failed.store(true, Ordering::Release);
         if let Ok(mut pending) = self.pending.lock() {
-            for (_, sender) in pending.drain() {
-                let _ = sender.send(Err(NativeCallError::Ambiguous(error.clone())));
+            for (_, entry) in pending.drain() {
+                let _ = entry
+                    .sender
+                    .send(Err(NativeCallError::Ambiguous(error.clone())));
             }
         }
     }

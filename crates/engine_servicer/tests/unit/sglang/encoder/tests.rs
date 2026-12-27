@@ -3475,21 +3475,58 @@ async fn heartbeat_detects_idle_wedge_and_recovers_without_poisoning_inflight() 
         .unwrap_err();
     assert_eq!(rejected.code(), tonic::Code::Unavailable);
 
-    // Malformed/unrelated frames must not falsely restore liveness.
-    h.send_reply(json!({})).await;
-    tokio::time::sleep(Duration::from_millis(25)).await;
-    assert!(
-        !h.runtime.ready(),
-        "empty unrelated frame must not restore liveness"
+    // Malformed, unmatched, and unknown-sequence pong frames must not restore liveness.
+    assert_eq!(
+        h.runtime
+            .native
+            .state
+            .receive(ZmqMessage::from(Bytes::from_static(b"{}")))
+            .unwrap(),
+        ReceiveOutcome::Ignored
     );
-
-    // Resumed valid pong restores liveness.
+    assert_eq!(
+        h.runtime
+            .native
+            .state
+            .receive(ZmqMessage::from(Bytes::from_static(
+                br#"{"sequence":999,"result":{}}"#
+            )))
+            .unwrap(),
+        ReceiveOutcome::Ignored
+    );
+    assert_eq!(
+        h.runtime
+            .native
+            .state
+            .receive(ZmqMessage::from(Bytes::from_static(
+                br#"{"sequence":999,"error":"boom","result":{"pong":true}}"#
+            )))
+            .unwrap(),
+        ReceiveOutcome::Ignored
+    );
+    assert_eq!(
+        h.runtime
+            .native
+            .state
+            .receive(ZmqMessage::from(Bytes::from_static(
+                br#"{"sequence":999,"result":{"pong":true}}"#
+            )))
+            .unwrap(),
+        ReceiveOutcome::Pong(999)
+    );
+    // An unrelated pong sequence never sent as a ping must not restore readiness on the reader.
+    h.send_reply(json!({"sequence": 999_999, "result": {"pong": true}}))
+        .await;
     let recovery_ping = loop {
         let cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
         if cmd["operation"] == "ping" {
             break cmd;
         }
     };
+    assert!(
+        !h.runtime.ready(),
+        "unrelated pong sequence must not restore liveness"
+    );
     h.send_reply(json!({
         "sequence": recovery_ping["sequence"].as_u64().unwrap(),
         "result": {"pong": true},
@@ -3512,6 +3549,61 @@ async fn heartbeat_detects_idle_wedge_and_recovers_without_poisoning_inflight() 
         h.runtime.fatal_error().is_some(),
         "terminal IPC error with empty pending must surface via fatal_error()"
     );
+}
+
+#[tokio::test]
+async fn overlapping_unsent_encodes_without_pull_peer_do_not_mask_idle_liveness() {
+    let mut cfg = test_config();
+    cfg.execution_capacity = 2;
+    let hb = HeartbeatConfig {
+        interval: Duration::from_millis(30),
+        timeout: Duration::from_millis(80),
+    };
+    // No PULL peer is connected, so every execute fails with NotSent (~95ms each).
+    let mut h =
+        EncoderHarness::start_with_heartbeat(cfg, false, CANCEL_RECEIPT_GRACE, None, hb).await;
+    h.send_reply(json!({"ready": true, "heartbeat": true}))
+        .await;
+    h.wait_for(|| h.runtime.ready()).await;
+    assert!(h.runtime.ready());
+
+    // Keep overlapping unsent encodes continuously entering pending while heartbeat runs.
+    let rt = h.runtime.clone();
+    let driver = tokio::spawn(async move {
+        let mut idx = 0u64;
+        while rt.ready() && idx < 40 {
+            let a = rt.clone();
+            let b = rt.clone();
+            let r1 = tokio::spawn(async move {
+                a.encode(
+                    encode_request(&format!("unsent-a-{idx}")),
+                    Duration::from_secs(2),
+                )
+                .await
+            });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let r2 = tokio::spawn(async move {
+                b.encode(
+                    encode_request(&format!("unsent-b-{idx}")),
+                    Duration::from_secs(2),
+                )
+                .await
+            });
+            let _ = tokio::join!(r1, r2);
+            idx += 1;
+        }
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while h.runtime.ready() {
+        assert!(
+            Instant::now() < deadline,
+            "overlapping unsent encodes must not mask a disconnected encoder from idle liveness"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    driver.abort();
+    assert!(!h.runtime.ready());
 }
 
 #[tokio::test]
@@ -3649,7 +3741,9 @@ async fn encoder_server_health_transitions_on_heartbeat_loss_and_recovery() {
             .healthy
     );
 
-    // Once draining, a subsequent pong must never override NOT_SERVING.
+    // Once draining, a subsequent valid pong must never override NOT_SERVING.
+    let drain_ping = recv_cmd(&mut pull).await;
+    assert_eq!(drain_ping["operation"], "ping");
     server.drain();
     let drained = tokio::time::timeout(Duration::from_secs(2), watch.message())
         .await
@@ -3658,7 +3752,11 @@ async fn encoder_server_health_transitions_on_heartbeat_loss_and_recovery() {
         .expect("watch drained frame");
     assert_eq!(drained.status, ServingStatus::NotServing as i32);
     push.send(ZmqMessage::from(Bytes::from(
-        serde_json::to_vec(&json!({"sequence": 999, "result": {"pong": true}})).unwrap(),
+        serde_json::to_vec(&json!({
+            "sequence": drain_ping["sequence"].as_u64().unwrap(),
+            "result": {"pong": true},
+        }))
+        .unwrap(),
     )))
     .await
     .unwrap();
