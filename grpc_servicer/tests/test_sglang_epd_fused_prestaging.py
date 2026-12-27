@@ -859,8 +859,9 @@ async def test_fused_lifecycle_gc_metrics_error_and_stage_rollback(monkeypatch, 
         finally:
             st_pend.pool.close()
 
-        # 9. Fallback deregister error logs req_id + traceback without falsely pinning unconfirmed
-        #    refs or masking the original publication failure.
+        # 9. Fallback deregister error logs req_id + traceback, keeps the failed fallback tensor
+        #    pinned across GC, and marks only the failed req_id unconfirmed (preserving sibling
+        #    release and original publication error).
         enc_dereg, st_dereg = _make_encoder(
             monkeypatch,
             device_type="cuda",
@@ -878,19 +879,82 @@ async def test_fused_lifecycle_gc_metrics_error_and_stage_rollback(monkeypatch, 
             batch_dereg = await epd_encoder.cached_compute_direct_embedding(
                 _fallback, enc_dereg, ctx_dereg, keep_on_gpu=True
             )
+            import weakref
+
+            dr1_ref = weakref.ref(batch_dereg.slots[1])
             caplog.clear()
             with caplog.at_level(logging.WARNING):
                 with pytest.raises(RuntimeError, match="publish boom"):
                     enc_dereg._stage_embeddings(
                         ctx_dereg, reqs_dereg, batch_dereg, keep_on_gpu=True
                     )
+            del batch_dereg, ctx_dereg
+            gc.collect()
             assert "Failed to deregister staged MR during fused rollback for dr1" in caplog.text
             assert "dereg boom" in caplog.text
             assert st_dereg.pool.in_flight_slots == 0
-            assert not getattr(enc_dereg, "_smg_unconfirmed_rids", None)
-            assert len(epd_encoder._PINNED_UNCONFIRMED_COPY_REFS) == pinned_before_dereg
+            assert enc_dereg._smg_unconfirmed_rids == {"dr1"}
+            assert dr1_ref() is not None, "failed fallback MR buffer must stay pinned across GC"
+            assert len(epd_encoder._PINNED_UNCONFIRMED_COPY_REFS) == pinned_before_dereg + 1
         finally:
+            del epd_encoder._PINNED_UNCONFIRMED_COPY_REFS[pinned_before_dereg:]
             st_dereg.pool.close()
+
+        # 10. Failure storing _smg_staging_event or _smg_pool_lease never recycles an incomplete
+        #     freshly-allocated pool slot during pending rollback.
+        for fail_attr in ("_smg_staging_event", "_smg_pool_lease"):
+
+            class _FailAttrEmbeddingData(_FakeEmbeddingData):
+                _fail_attr = fail_attr
+
+                def __setattr__(self, name, value):
+                    if name == self._fail_attr and value is not None:
+                        raise RuntimeError(f"injected {self._fail_attr} failure")
+                    super().__setattr__(name, value)
+
+            enc_attr, st_attr = _make_encoder(
+                monkeypatch,
+                device_type="cuda",
+                pool_bytes=256,
+                emb_data_cls=_FailAttrEmbeddingData,
+            )
+            st_attr.cache.put(k0, _make_tensor(0x11, 2, 4, "cpu", pinned=True, rec=rec))
+            st_attr.cache.put(k1, _make_tensor(0x22, 2, 4, "cpu", pinned=True, rec=rec))
+            ctx_attr, reqs_attr = _make_fused_ctx(
+                [k0, k1], [2, 2], [1, 1], ("at0", "at1"), device=dev, rec=rec
+            )
+            try:
+                batch_attr = await epd_encoder.cached_compute_direct_embedding(
+                    _fallback, enc_attr, ctx_attr, keep_on_gpu=True
+                )
+                # Free req 0's pre-staged slot so req 1 allocates a fresh slot in register_shared_mr
+                # with an unsynced copy event.
+                st_attr.pool.discard_prestaged("at0")
+                assert st_attr.pool.in_flight_slots == 0
+                ctx_attr.items_per_req = [1]
+                rec["event_records"].clear()
+                rec["event_syncs"].clear()
+                with pytest.raises(RuntimeError, match=f"injected {fail_attr} failure"):
+                    enc_attr._stage_embeddings(
+                        ctx_attr,
+                        [reqs_attr[1]],
+                        epd_encoder._PrestagedBatch(
+                            ("at1",), (batch_attr.slots[1],), dev, (2, 4), None
+                        ),
+                        keep_on_gpu=True,
+                    )
+                gc.collect()
+                if fail_attr == "_smg_staging_event":
+                    # Lease was never exposed; GC deferred release until the recorded event completes.
+                    assert st_attr.pool.in_flight_slots == 1
+                    rec["event_records"][-1].synchronize()
+                    assert st_attr.pool.in_flight_slots == 0
+                else:
+                    # Event was stored first, so pending rollback synced it before slot release.
+                    assert len(rec["event_syncs"]) == 1
+                    assert st_attr.pool.in_flight_slots == 0
+            finally:
+                st_attr.pool.close()
     finally:
         st.pool.close()
 

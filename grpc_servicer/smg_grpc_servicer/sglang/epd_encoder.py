@@ -3217,7 +3217,7 @@ def _install_mooncake_staging_pool(encoder):
                             pool.pin_unconfirmed(slot_id)
                             raise
                     mm_data.embedding, mm_data._mr_ptr = embedding, ptr
-                    mm_data._smg_pool_lease, mm_data._smg_staging_event = lease, event
+                    mm_data._smg_staging_event, mm_data._smg_pool_lease = event, lease
                     return
             if ptr is not None and pool.contains_ptr(ptr):
                 raise ValueError(
@@ -3270,8 +3270,8 @@ def _install_mooncake_staging_pool(encoder):
                     raise
                 mm_data.embedding = staged
                 mm_data._mr_ptr = ptr
-                mm_data._smg_pool_lease = lease
                 mm_data._smg_staging_event = event
+                mm_data._smg_pool_lease = lease
                 return
             pool.record_fallback(embedding.nbytes)
         return orig_register(mm_data, embedding)
@@ -3371,21 +3371,18 @@ def _install_mooncake_staging_pool(encoder):
                 encoder._stage_embedding_batch(staged)
                 return results
             except BaseException:
-                pinned = False
-                rollback_items = (*staged, pending) if pending is not None else staged
-                for mm_data in rollback_items:
-                    if (
-                        mm_data is pending
-                        and getattr(mm_data, "_smg_pool_lease", None) is None
-                        and getattr(mm_data, "_mr_ptr", None) is None
-                    ):
-                        continue
+                pinned_slots = False
+
+                def _rollback_item(mm_data):
+                    nonlocal pinned_slots
+                    had_mr_ptr = getattr(mm_data, "_mr_ptr", None) is not None
                     try:
                         encoder._deregister_shared_mr(mm_data)
                     except Exception:
+                        rid = getattr(mm_data, "req_id", None)
                         logger.warning(
                             "Failed to deregister staged MR during fused rollback for %s",
-                            getattr(mm_data, "req_id", None),
+                            rid,
                             exc_info=True,
                         )
                         lease = getattr(mm_data, "_smg_pool_lease", None)
@@ -3394,10 +3391,25 @@ def _install_mooncake_staging_pool(encoder):
                             mm_data._smg_pool_lease = mm_data._mr_ptr = mm_data.embedding = None
                             lease.disarm()
                             pool.pin_unconfirmed(lease._slot_id)
-                            pinned = True
+                            pinned_slots = True
                         elif has_event:
-                            pinned = True
-                if pinned:
+                            pinned_slots = True
+                        elif had_mr_ptr or getattr(mm_data, "_mr_ptr", None) is not None:
+                            _pin_unconfirmed_copy_refs(
+                                (mm_data, mm_data.embedding),
+                                encoder=encoder,
+                                batch_rids=(rid,) if isinstance(rid, str) and rid else (),
+                            )
+
+                if pending is not None and (
+                    getattr(pending, "_smg_pool_lease", None) is not None
+                    or getattr(pending, "_mr_ptr", None) is not None
+                    or getattr(pending, "_smg_staging_event", None) is not None
+                ):
+                    _rollback_item(pending)
+                for mm_data in staged:
+                    _rollback_item(mm_data)
+                if pinned_slots:
                     _pin_unconfirmed_copy_refs(batch.slots, encoder=encoder, batch_rids=batch.rids)
                 raise
 
