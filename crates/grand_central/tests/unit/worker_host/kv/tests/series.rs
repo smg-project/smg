@@ -135,6 +135,100 @@ fn a_snapshot_chunk_publishes_no_event_lag() {
 }
 
 #[test]
+fn a_replayed_batch_publishes_no_event_lag() {
+    const STAMPED_AT: f64 = 1_700_000_000.0;
+
+    let series = Series::new();
+    metrics::with_local_recorder(&series.recorder, || {
+        let f = Fixture::single(Some(BLOCK_SIZE));
+        let (_host, sink) = opened(&f);
+        let mut replayed_batch = wide(1, 32);
+        replayed_batch.timestamp = STAMPED_AT;
+        replayed_batch.replayed = true;
+        assert_eq!(
+            sink.admit(f.row, 0, facts(1), &replayed_batch),
+            BatchOutcome::Applied
+        );
+        assert_eq!(series.read("smg_kv_event_lag_seconds_count", &[]), None);
+        assert_eq!(
+            series.read("smg_kv_event_batches_total", &["disposition=\"applied\""]),
+            Some(1.0)
+        );
+        assert_eq!(
+            series.read("smg_kv_event_blocks_total", &["op=\"stored\""]),
+            Some(1.0)
+        );
+        assert_eq!(series.read("smg_kv_index_blocks", &[]), Some(1.0));
+        assert_eq!(
+            series.read("smg_kv_event_apply_seconds_count", &[]),
+            Some(1.0)
+        );
+
+        let mut live_batch = wide(2, 32);
+        live_batch.timestamp = STAMPED_AT;
+        assert_eq!(
+            sink.admit(f.row, 0, facts(2), &live_batch),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            series.read("smg_kv_event_lag_seconds_count", &[]),
+            Some(1.0)
+        );
+        assert_eq!(series.read("smg_kv_index_blocks", &[]), Some(2.0));
+    });
+}
+
+#[test]
+fn a_replayed_batch_of_a_new_publisher_life_clears_the_old_life_and_publishes_no_lag() {
+    const STAMPED_AT: f64 = 1_700_000_000.0;
+
+    let series = Series::new();
+    metrics::with_local_recorder(&series.recorder, || {
+        let f = Fixture::single(Some(BLOCK_SIZE));
+        let (_host, sink) = opened(&f);
+        let life = |sequence, publisher_incarnation| BatchFacts {
+            publisher_incarnation,
+            ..facts(sequence)
+        };
+        assert_eq!(
+            sink.admit(f.row, 0, life(5, 7), &wide(1, 32)),
+            BatchOutcome::Applied
+        );
+
+        let mut replayed_batch = wide(2, 32);
+        replayed_batch.timestamp = STAMPED_AT;
+        replayed_batch.replayed = true;
+        assert_eq!(
+            sink.admit(f.row, 0, life(6, 8), &replayed_batch),
+            BatchOutcome::Applied
+        );
+        let restarts = &["reason=\"publisher_restart\""];
+        assert_eq!(
+            series.read("smg_kv_event_resyncs_total", restarts),
+            Some(1.0)
+        );
+        assert_eq!(
+            series.read("smg_kv_index_blocks", &[]),
+            Some(1.0),
+            "the new life's block: the old life's is gone"
+        );
+        assert_eq!(series.read("smg_kv_event_lag_seconds_count", &[]), None);
+
+        let mut live_batch = wide(3, 32);
+        live_batch.timestamp = STAMPED_AT;
+        assert_eq!(
+            sink.admit(f.row, 0, life(7, 8), &live_batch),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            series.read("smg_kv_event_lag_seconds_count", &[]),
+            Some(1.0)
+        );
+        assert_eq!(series.read("smg_kv_index_blocks", &[]), Some(2.0));
+    });
+}
+
+#[test]
 fn a_stale_batch_and_a_gap_count_under_their_own_words() {
     let series = Series::new();
     metrics::with_local_recorder(&series.recorder, || {
@@ -357,7 +451,8 @@ fn a_parentless_store_is_counted_for_the_worker() {
         assert_eq!(stores, Some(1.0));
         let blocks = series.read("smg_kv_event_parentless_blocks_total", &[]);
         assert_eq!(blocks, Some(1.0));
-        assert_eq!(first_block_holders(&f, 1), [(f.row, 1)]);
+        assert_eq!(f.tables.indexed_blocks(f.row, 0), 0);
+        assert!(first_block_holders(&f, 1).is_empty());
     });
 }
 
@@ -367,7 +462,7 @@ fn first_block_holders(f: &Fixture, hash: i64) -> Vec<(WorkerId, u32)> {
 }
 
 #[test]
-fn a_parentless_store_behind_held_blocks_is_counted_and_starts_a_chain() {
+fn a_parentless_store_behind_held_blocks_is_counted_and_left_out() {
     let series = Series::new();
     metrics::with_local_recorder(&series.recorder, || {
         let f = Fixture::single(Some(BLOCK_SIZE));
@@ -389,10 +484,9 @@ fn a_parentless_store_behind_held_blocks_is_counted_and_starts_a_chain() {
         );
         assert_eq!(count("smg_kv_event_parentless_stores_total"), Some(1.0));
         assert_eq!(count("smg_kv_event_parentless_blocks_total"), Some(1.0));
-        assert_eq!(f.tables.indexed_blocks(f.row, 0), 2);
-        for hash in [1, 2] {
-            assert_eq!(first_block_holders(&f, hash), [(f.row, 1)], "block {hash}");
-        }
+        assert_eq!(f.tables.indexed_blocks(f.row, 0), 1);
+        assert_eq!(first_block_holders(&f, 1), [(f.row, 1)]);
+        assert!(first_block_holders(&f, 2).is_empty());
     });
 }
 
@@ -434,9 +528,18 @@ fn blocks_declined_at_a_size_cap_are_counted_for_the_worker() {
         let over = batch([Data::Stored(forked(2_000_000, None))]);
         assert_eq!(sink.admit(f.row, 0, facts(2), &over), BatchOutcome::Applied);
         assert_eq!((count(stores), count(blocks)), (Some(1.0), Some(1.0)));
-        let orphan = batch([Data::Stored(forked(2_000_001, Some(99)))]);
+        let child_over = batch([Data::Stored(KvBlocksStored {
+            parent_block_hash: Some(1),
+            ..wide_store(2_000_001, 32)
+        })]);
         assert_eq!(
-            sink.admit(f.row, 0, facts(3), &orphan),
+            sink.admit(f.row, 0, facts(3), &child_over),
+            BatchOutcome::Applied
+        );
+        assert_eq!((count(stores), count(blocks)), (Some(2.0), Some(2.0)));
+        let orphan = batch([Data::Stored(forked(2_000_002, Some(99)))]);
+        assert_eq!(
+            sink.admit(f.row, 0, facts(4), &orphan),
             BatchOutcome::Applied
         );
         assert_eq!((count(stores), count(blocks)), (Some(2.0), Some(2.0)));

@@ -39,6 +39,14 @@ impl RequestMaker for Handed<'_> {
         self.0.shadow_ring(spec, shadow)
     }
 
+    fn canary_ring<'w>(
+        &'w self,
+        spec: &'w AppliedSpec,
+        canary: u16,
+    ) -> Option<(&'w dyn LentRing, &'w [u64])> {
+        self.0.canary_ring(spec, canary)
+    }
+
     fn plain(&self) -> Option<Plain> {
         self.0.plain()
     }
@@ -77,6 +85,14 @@ impl RequestMaker for Handed<'_> {
 
     fn token_key(&self, page: usize) -> Option<TokenKey<'_>> {
         self.0.token_key(page)
+    }
+
+    fn prefill_token_key(&self, page: usize) -> Option<TokenKey<'_>> {
+        self.0.prefill_token_key(page)
+    }
+
+    fn event_seed(&self) -> u64 {
+        self.0.event_seed()
     }
 
     fn text_key(&self) -> Option<TextKey<'_>> {

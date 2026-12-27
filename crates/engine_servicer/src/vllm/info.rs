@@ -8,7 +8,7 @@ use tracing::info;
 
 use super::{State, HEALTHY, SERVER_TYPE};
 use crate::{
-    load_report::{rank_entries_verified, rank_entry_with_status, Capacity, RankFigures},
+    load_report::{rank_entries_verified, rank_entry_with_status, RankFigures, Sample},
     servicer::proto_token_ids,
 };
 
@@ -166,7 +166,7 @@ fn reported_entry(
     state: &State,
     load: &SchedulerLoadSnapshot,
     figures: &RankFigures,
-    capacity: &Capacity,
+    max_running_requests: i32,
 ) -> vllm::SchedulerLoad {
     let estimate = state
         .shared
@@ -182,8 +182,8 @@ fn reported_entry(
         token_usage: figures.usage,
         active_token_usage: load.active_token_usage,
         utilization: figures.usage,
-        max_running_requests: capacity.max_running_requests,
-        max_total_num_tokens: capacity.max_total_num_tokens,
+        max_running_requests,
+        max_total_num_tokens: figures.max_total_num_tokens,
         num_waiting_uncached_tokens: estimate.queued_token_work,
         gen_throughput: estimate.gen_throughput,
         prefill_throughput: estimate.prefill_throughput,
@@ -194,13 +194,18 @@ fn reported_entry(
 
 /// The engine has not reported its waiting count yet, so every submitted, unstarted request counts
 /// as waiting; the Router reads an empty list as no report at all.
-fn unreported_entry(state: &State, dp_rank: i32, capacity: &Capacity) -> vllm::SchedulerLoad {
+fn unreported_entry(
+    state: &State,
+    dp_rank: i32,
+    max_running_requests: i32,
+    max_total_num_tokens: i32,
+) -> vllm::SchedulerLoad {
     let estimate = state.shared.loads.estimate(dp_rank, i32::MAX);
     vllm::SchedulerLoad {
         is_placeholder: true,
         dp_rank,
-        max_running_requests: capacity.max_running_requests,
-        max_total_num_tokens: capacity.max_total_num_tokens,
+        max_running_requests,
+        max_total_num_tokens,
         num_waiting_uncached_tokens: estimate.queued_token_work,
         gen_throughput: estimate.gen_throughput,
         prefill_throughput: estimate.prefill_throughput,
@@ -212,16 +217,21 @@ fn unreported_entry(state: &State, dp_rank: i32, capacity: &Capacity) -> vllm::S
 pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<vllm::GetLoadsResponse, Status> {
     let client = state.shared.loads_engine()?;
     let ready = client.ready_response();
-    let capacity = Capacity::of(&state.shared, state.model.max_num_seqs);
-    let ranks = state.shared.rank_count(state.model.data_parallel_size);
+    let max_running_requests = state.shared.running_window(state.model.max_num_seqs);
+    let ranks = crate::kv_events::RankLoads::managed_ranks(state);
     let (loads, _, dp_rank_count_verified) = rank_entries_verified(
         client.get_loads(),
-        capacity.max_total_num_tokens,
-        ranks,
+        |rank| state.shared.kv_capacity_tokens_for_rank(rank),
+        &ranks,
         dp_rank,
-        |load, figures| reported_entry(state, load, figures, &capacity),
-        |dp_rank| unreported_entry(state, dp_rank, &capacity),
+        |load, figures| reported_entry(state, load, figures, max_running_requests),
+        |dp_rank, max_total_num_tokens| {
+            unreported_entry(state, dp_rank, max_running_requests, max_total_num_tokens)
+        },
     );
+    if !client.is_alive() {
+        return Err(Status::unavailable("engine is not alive"));
+    }
     let dp_rank_count = i32::try_from(loads.len()).unwrap_or(i32::MAX);
     Ok(vllm::GetLoadsResponse {
         timestamp: chrono::Utc::now().to_rfc3339(),
@@ -235,20 +245,23 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<vllm::GetLoad
     })
 }
 
-/// A `dp_rank` of `None` names rank 0; no entry before the engine connects or for a rank past the
-/// connected ones.
+/// A `dp_rank` of `None` names the lowest managed rank; no entry before the engine connects or for
+/// an unmanaged rank.
 pub(super) fn rank_load_with_status(
     state: &State,
     dp_rank: Option<i32>,
-) -> Option<(vllm::SchedulerLoad, bool)> {
-    let client = state.shared.engine().ok()?;
-    let capacity = Capacity::of(&state.shared, state.model.max_num_seqs);
+) -> Option<(vllm::SchedulerLoad, Sample)> {
+    let client = state.shared.live_engine().ok()?;
+    let max_running_requests = state.shared.running_window(state.model.max_num_seqs);
+    let ranks = crate::kv_events::RankLoads::managed_ranks(state);
     rank_entry_with_status(
-        |index| client.rank_load(index),
-        capacity.max_total_num_tokens,
-        state.shared.rank_count(state.model.data_parallel_size),
+        |index| crate::load_report::client_sample(client, index),
+        |rank| state.shared.kv_capacity_tokens_for_rank(rank),
+        &ranks,
         dp_rank,
-        |load, figures| reported_entry(state, load, figures, &capacity),
-        |rank| unreported_entry(state, rank, &capacity),
+        |sample, figures| reported_entry(state, &sample.snapshot, figures, max_running_requests),
+        |rank, max_total_num_tokens| {
+            unreported_entry(state, rank, max_running_requests, max_total_num_tokens)
+        },
     )
 }

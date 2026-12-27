@@ -25,7 +25,7 @@ use crate::{
     programs::{lock, Side},
     report::{self, FailingMetrics},
     run::{self, Counter, Memory, Ran},
-    scaling::{Growth, Scaling, SIZES as SCALING_SIZES},
+    scaling::{Growth, Scaling},
     table::{distinct, Cell, Plan, Table},
 };
 
@@ -551,6 +551,8 @@ pub fn results_of(settings: &Settings, records: &[CellRecord]) -> Results {
 
 pub const CELLS_FILE: &str = "cells.json";
 
+pub const HEAD_CELLS_FILE: &str = "head-cells.json";
+
 pub const RESULTS_FILE: &str = "results.json";
 
 pub const RESULT_LINES_FILE: &str = "results.txt";
@@ -629,6 +631,21 @@ pub fn finished(
         .with_context(|| format!("{RESULTS_FILE} of {}", out.display()))?;
     let records: Vec<CellRecord> = serde_json::from_str(&read(CELLS_FILE)?)
         .with_context(|| format!("{CELLS_FILE} of {}", out.display()))?;
+    let head_path = out.join(HEAD_CELLS_FILE);
+    if let Some(text) = match fs::read_to_string(&head_path) {
+        Ok(text) => Some(text),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err).with_context(|| format!("reading {}", head_path.display())),
+    } {
+        let names: Vec<String> = serde_json::from_str(&text)
+            .with_context(|| format!("{HEAD_CELLS_FILE} of {}", out.display()))?;
+        let gates = report::gates_of(gates)?;
+        let bars = bars.map_or_else(Bars::builtin, Bars::load)?;
+        let growth = growth.map_or_else(Growth::builtin, |p| {
+            Growth::load_checked(p, |c| names.iter().any(|n| n == c))
+        })?;
+        return pages_of_loaded(&results, &records, &gates, &bars, &growth, failing);
+    }
     pages_of(&results, &records, gates, bars, growth, failing)
 }
 
@@ -661,7 +678,7 @@ fn confirm_targets(
     }
     for row in Scaling::of(results).judge(growth) {
         if row.fails() {
-            for workers in SCALING_SIZES {
+            for workers in [row.from, row.to] {
                 targets.insert(("pr".to_string(), row.cell.clone(), workers));
             }
         }
@@ -751,7 +768,7 @@ pub fn run_cells(
 ) -> Result<i32> {
     let read_gates = report::gates_of(gates)?;
     let read_bars = bars.map_or_else(Bars::builtin, Bars::load)?;
-    let read_growth = growth.map_or_else(Growth::builtin, Growth::load)?;
+    let read_growth = Growth::load_for_run(growth, &settings.head.table)?;
     run_cells_loaded(settings, &read_gates, &read_bars, &read_growth)
 }
 
@@ -821,6 +838,8 @@ fn run_cells_with(
         );
     }
     let ran: Vec<&str> = cells.iter().map(|cell| cell.name.as_str()).collect();
+    let got = settings.counters.map(Counter::metric);
+    growth.check_run(&ran, &sizes, got, &settings.counters_note)?;
     let short = bar_counted_short(bars, &ran, settings.counted_repeats, settings.repeats);
     if let Some(bar) = short {
         bail!(
@@ -844,6 +863,8 @@ fn run_cells_with(
             settings.out.display()
         );
     }
+    let head_cells: Vec<&str> = head.cells.iter().map(|c| c.name.as_str()).collect();
+    write_json_atomic(&settings.out.join(HEAD_CELLS_FILE), &head_cells)?;
     println!(
         "out {}\nbase {}\nhead {}\ncounters: {}\n{} cells at {:?}, {}",
         settings.out.display(),
@@ -965,7 +986,7 @@ fn run_cells_with(
     fs::write(out.join(RESULT_LINES_FILE), &pages.results)?;
     println!("\n{}", pages.printed());
     println!(
-        "results: {} ({CELLS_FILE}, {RESULTS_FILE}, {RESULT_LINES_FILE}, summary.md, numbers.md, scaling.md, gate.md, bars.md, failures.md)",
+        "results: {} ({CELLS_FILE}, {HEAD_CELLS_FILE}, {RESULTS_FILE}, {RESULT_LINES_FILE}, summary.md, numbers.md, scaling.md, gate.md, bars.md, failures.md)",
         out.display()
     );
     if warned > 0 {

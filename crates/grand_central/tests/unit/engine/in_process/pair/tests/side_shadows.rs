@@ -216,7 +216,7 @@ fn said_behind(
         counted,
         room,
         false,
-        false,
+        AskFlags::NONE,
         NoStep,
         &mut decision,
     );
@@ -968,7 +968,7 @@ fn taken_by_the_call(host: &Host) -> Vec<(usize, Option<WorkerId>)> {
             counted,
             room,
             false,
-            false,
+            AskFlags::NONE,
             NoStep,
             &mut decision,
         );

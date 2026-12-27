@@ -50,6 +50,11 @@ pub trait WorkflowHost: Send + Sync + 'static {
         false
     }
 
+    /// Whether clear-text HTTP/2 negotiation also requires HTTP/1.1 reachability.
+    fn requires_http1_on_clear_text(&self) -> bool {
+        false
+    }
+
     /// The connector for gRPC probes and the workers a registration builds.
     fn engine_connector(&self) -> Arc<dyn EngineConnector>;
 
@@ -290,7 +295,10 @@ pub(crate) mod testing {
             http_client::{WorkerHttpClientCache, WorkerHttpClientSettings},
         },
         inference_pool::InferencePoolKey,
-        settings::{RegistrationSettings, DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS},
+        settings::{
+            RegistrationSettings, DEFAULT_HEALTH_CHECK_TIMEOUT_SECS,
+            DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
+        },
         test_support::{CountingConnector, Members, ScriptedConnector, WorkerRegistry},
         worker::HttpPoolConfig,
     };
@@ -299,7 +307,7 @@ pub(crate) mod testing {
         RegistrationSettings {
             dp_awareness: Default::default(),
             upstream_http2: false,
-            health_check_timeout_secs: 5,
+            health_check_timeout_secs: DEFAULT_HEALTH_CHECK_TIMEOUT_SECS,
             startup_timeout_secs: 1,
             startup_delay_secs: 0,
             startup_check_interval_secs: 1,
@@ -360,6 +368,7 @@ pub(crate) mod testing {
         connector: Arc<ScriptedConnector>,
         pool_backend_tls: Arc<PoolBackendTlsRegistry>,
         withholds_its_key_from_grpc: bool,
+        requires_http1_on_clear_text: bool,
     }
 
     impl ProbingHost {
@@ -390,6 +399,7 @@ pub(crate) mod testing {
                 connector: Arc::new(connector),
                 pool_backend_tls: Arc::new(PoolBackendTlsRegistry::new()),
                 withholds_its_key_from_grpc: false,
+                requires_http1_on_clear_text: false,
             })
         }
 
@@ -399,12 +409,22 @@ pub(crate) mod testing {
             Arc::new(host)
         }
 
+        pub(crate) fn requiring_http1(connector: ScriptedConnector) -> Arc<Self> {
+            let mut host = Arc::into_inner(Self::new(true, connector)).expect("a new host");
+            host.requires_http1_on_clear_text = true;
+            Arc::new(host)
+        }
+
         pub(crate) fn pool_backend_tls(&self) -> &Arc<PoolBackendTlsRegistry> {
             &self.pool_backend_tls
         }
 
         pub(crate) fn connects(&self) -> usize {
             self.connector.connects()
+        }
+
+        pub(crate) fn grpc_dials(&self) -> Vec<(String, Option<String>)> {
+            self.connector.dials()
         }
     }
 
@@ -431,6 +451,10 @@ pub(crate) mod testing {
 
         fn withholds_its_key_from_grpc(&self) -> bool {
             self.withholds_its_key_from_grpc
+        }
+
+        fn requires_http1_on_clear_text(&self) -> bool {
+            self.requires_http1_on_clear_text
         }
 
         fn pool_backend_tls(&self, key: &InferencePoolKey) -> Option<Arc<BackendTlsPolicyConfig>> {

@@ -26,7 +26,7 @@ use smg_grand_central::{
     worker_host::{Members, Objects},
 };
 use smg_grpc_client::{vllm_proto, VllmEngineClient};
-use smg_worker::health::overload::OverloadThresholds;
+use smg_worker::{health::overload::OverloadThresholds, runtime::StallReason};
 use tokio::{
     net::TcpListener,
     sync::{mpsc, oneshot},
@@ -38,7 +38,7 @@ use tonic::{codegen::tokio_stream::wrappers::ReceiverStream, Code, Streaming};
 use crate::{
     config,
     engines::{mock_engine, polled_engine},
-    net::{http_get, loopback},
+    net::{http_get, http_post, loopback},
     ready, stating,
 };
 
@@ -133,9 +133,7 @@ async fn the_serve_runs_the_load_monitor_and_renders_its_counts() {
     ready_row(&holder, &store, &polled, WireModes::GRPC, None).expect("the polled row");
     ready_row(&holder, &store, &read, WireModes::HTTP, Some(4)).expect("the read row");
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(crate::shutdown::requested(stopped));
     let probe = async {
         let started = Instant::now();
         let page = loop {
@@ -215,9 +213,7 @@ async fn the_serve_renders_its_probers_count_beside_a_bindings_shadow_series() {
     let written = holder.upsert(&store, pending, Registrant::Control);
     written.expect("the store takes the write");
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(crate::shutdown::requested(stopped));
     let probe = async {
         let started = Instant::now();
         let page = loop {
@@ -300,9 +296,7 @@ async fn a_start_states_the_overload_thresholds_a_worker_with_none_is_judged_by(
         let holder = controller.workers();
         ready_row(&holder, &store, worker, WireModes::HTTP, None).expect("the read row");
         let (stop, stopped) = oneshot::channel::<()>();
-        let serve = controller.serve(async {
-            let _ = stopped.await;
-        });
+        let serve = controller.serve(crate::shutdown::requested(stopped));
         let probe = async {
             let started = Instant::now();
             let page = loop {
@@ -404,9 +398,7 @@ async fn a_document_that_switches_the_default_off_lifts_a_served_controllers_ver
     let (store, holder) = (controller.store(), controller.workers());
     ready_row(&holder, &store, &worker, WireModes::HTTP, None).expect("the read row");
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(crate::shutdown::requested(stopped));
     let probe = async {
         let stands = |_: u64, flips: u64| flips % 2 == 1;
         let (_, stood) = counts(admin, "the start's count vetoes the worker", stands).await;
@@ -450,9 +442,7 @@ async fn a_served_controller_tells_the_overload_word_of_a_worker_its_monitor_jud
     let (store, holder) = (controller.store(), controller.workers());
     ready_row(&holder, &store, &worker, WireModes::HTTP, None).expect("the ready row");
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(crate::shutdown::requested(stopped));
     let probe = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         let addr = addresses
@@ -559,9 +549,7 @@ async fn a_served_controller_tells_a_workers_report_and_health_in_a_snapshot() {
     let (store, holder) = (controller.store(), controller.workers());
     ready_row(&holder, &store, &worker, WireModes::HTTP, None).expect("the ready row");
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(crate::shutdown::requested(stopped));
     let probe = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         let addr = addresses
@@ -685,8 +673,6 @@ async fn the_serve_tells_an_admissions_lines_each_report_of_its_load_monitor() {
     write!(
         file,
         "apiVersion: {API_VERSION}
-view:
-  max_report_age_ms: 60000
 profiles:
   p: {{pick: random}}
 admissions:
@@ -717,9 +703,7 @@ bindings:
     ready_row(&holder, &store, &read, WireModes::HTTP, None).expect("the read row");
     let mut readiness = controller.readiness();
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(crate::shutdown::requested(stopped));
     let asked = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         let mut client = GrandCentralClient::connect(format!("http://{gateway}"))
@@ -805,9 +789,7 @@ async fn the_serve_renders_engine_kv_usage_gauges() {
 
     let mut readiness = controller.readiness();
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(crate::shutdown::requested(stopped));
     let probe = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         let started = Instant::now();
@@ -890,9 +872,7 @@ async fn the_serve_renders_kv_index_and_event_series() {
 
     let mut readiness = controller.readiness();
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(crate::shutdown::requested(stopped));
     let probe = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         let client = VllmEngineClient::connect(&streaming)
@@ -971,4 +951,119 @@ async fn the_serve_renders_kv_index_and_event_series() {
     };
     let (served, ()) = tokio::join!(serve, probe);
     served.expect("a clean stop");
+}
+
+#[tokio::test]
+async fn the_serve_renders_worker_stalled_when_liveness_vetoes_a_dead_engine() {
+    const PATIENCE: Duration = Duration::from_secs(30);
+
+    let (addr, stop_engine) = polled_engine(1).await.expect("a polled mock engine");
+    let url = format!("http://{addr}");
+    let mock_admin_listener = TcpListener::bind(loopback())
+        .await
+        .expect("mock admin listener");
+    let mock_admin = mock_admin_listener.local_addr().expect("mock admin addr");
+    let (stop_mock_admin, mock_admin_stopped) = oneshot::channel::<()>();
+    let mut mock_admin_tasks = JoinSet::new();
+    mock_admin_tasks.spawn(mock_worker::admin::serve_with_listener_until(
+        Arc::new(mock_worker::config::Config::default()),
+        mock_admin_listener,
+        async move {
+            let _ = mock_admin_stopped.await;
+        },
+    ));
+
+    let mut configuration = config();
+    configuration.load_poll_interval = Duration::from_secs(1);
+    let controller = Controller::bind(configuration)
+        .await
+        .expect("the controller binds");
+    let admin = controller.addresses().admin;
+    let (store, loads, holder) = (controller.store(), controller.loads(), controller.workers());
+    ready_row(&holder, &store, &url, WireModes::GRPC, None).expect("polled row");
+    let worker = holder
+        .registry()
+        .get_by_url(&url)
+        .expect("registered worker");
+
+    let mut readiness = controller.readiness();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(crate::shutdown::requested(stopped));
+    let probe = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let started = Instant::now();
+        while loads.borrow().report(&url).is_none() {
+            assert!(
+                started.elapsed() < PATIENCE,
+                "timed out waiting for first load report"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let (status, before) = http_get(admin, "/metrics").await.expect("the metrics page");
+        assert_eq!(status, 200);
+        assert!(
+            !before.contains("smg_worker_stalled"),
+            "healthy engine exports no stall series:\n{before}"
+        );
+
+        let overrides = mock_worker::overrides::for_port(addr.port());
+        let engine_name = format!("grpc:{}", addr.port());
+        overrides.set_serving(false);
+        let (status, body) = http_post(
+            mock_admin,
+            &format!("/admin/fault/{engine_name}/load-fail?status=503"),
+        )
+        .await
+        .expect("inject load failure");
+        assert_eq!(status, 200, "load-fail injection failed: {body}");
+
+        let failed_at = Instant::now();
+        while worker.stall_reason() != Some(StallReason::Unreachable) {
+            assert!(
+                failed_at.elapsed() < PATIENCE,
+                "liveness did not veto failing engine within {PATIENCE:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let (status, stalled) = http_get(admin, "/metrics").await.expect("the metrics page");
+        assert_eq!(status, 200);
+        let expected = format!(r#"smg_worker_stalled{{worker="{url}",reason="unreachable"}} 1"#);
+        assert!(
+            stalled.lines().any(|line| line == expected),
+            "missing `{expected}` on controller /metrics:\n{stalled}"
+        );
+
+        overrides.set_serving(true);
+        let (status, body) = http_post(
+            mock_admin,
+            &format!("/admin/fault/{engine_name}/load-fail?status=0"),
+        )
+        .await
+        .expect("clear load failure");
+        assert_eq!(status, 200, "load-fail clear failed: {body}");
+
+        let restored_at = Instant::now();
+        while worker.stall_reason().is_some() {
+            assert!(
+                restored_at.elapsed() < PATIENCE,
+                "liveness did not clear veto after engine recovered within {PATIENCE:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let (status, recovered) = http_get(admin, "/metrics").await.expect("the metrics page");
+        assert_eq!(status, 200);
+        assert!(
+            !recovered.contains("smg_worker_stalled"),
+            "recovered worker still shows stall series:\n{recovered}"
+        );
+
+        stop.send(()).expect("the serve is listening for the stop");
+    };
+    let (served, ()) = tokio::join!(serve, probe);
+    served.expect("a clean stop");
+    let _ = stop_engine.send(());
+    let _ = stop_mock_admin.send(());
+    let _ = mock_admin_tasks.join_next().await;
 }

@@ -16,10 +16,9 @@ fn sticky_spec(profile_json: &str, rule_placed: bool, inflight_cap: u16) -> Poli
     let placed = if rule_placed { "told" } else { "untold" };
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
-        "view":{{"headers":["{STICKY_HEADER}"]}},
+        "view":{{"headers":["{STICKY_HEADER}"],"routing_key":{{"sources":[{{"header":"{STICKY_HEADER}"}}]}}}},
         "profiles":{{"p":{profile_json}}},
         "sessions":{{"sticky":{{
-            "sticky_header":"{STICKY_HEADER}",
             "assignment":"delegate",
             "rule_placed":"{placed}",
             "inflight_cap":{inflight_cap}
@@ -234,11 +233,11 @@ fn sticky_hit_checks_admits_once_for_custom_row_ordering_scorer() {
 fn sticky_hit_checks_admits_once_under_by_request_binding() {
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
-        "view":{{"headers":["{STICKY_HEADER}"]}},
+        "view":{{"headers":["{STICKY_HEADER}"],"routing_key":{{"sources":[{{"header":"{STICKY_HEADER}"}}]}}}},
         "profiles":{{
           "p":{{"filter":["healthy","not-tried"],"score":["least-load"],"pick":"best"}},
           "r":{{"filter":["healthy"],"pick":"random"}}}},
-        "sessions":{{"sticky":{{"sticky_header":"{STICKY_HEADER}","assignment":"delegate","inflight_cap":65535}}}},
+        "sessions":{{"sticky":{{"assignment":"delegate","inflight_cap":65535}}}},
         "bindings":[
           {{"match":{{"model":"{MODEL}","prompt_tokens":{{"min":8}}}},"profile":"p","sessions":"sticky"}},
           {{"match":{{"model":"*"}},"profile":"r","sessions":"sticky"}}
@@ -549,9 +548,13 @@ fn sticky_refusal_matches_narrowed_list_under_cache_aware_spill_gate() {
     let mut doc = PolicySpec::preset("cache_aware").expect("preset");
     doc.generation = 1;
     doc.view.headers.push(STICKY_HEADER.into());
-    let rule: SessionsSpec = serde_json::from_str(&format!(
-        r#"{{"sticky_header":"{STICKY_HEADER}","assignment":"delegate","rule_placed":"told","inflight_cap":65535}}"#
-    ))
+    doc.view.routing_key = Some(RoutingKeySpec::of(vec![KeySourceSpec {
+        header: Some(STICKY_HEADER.into()),
+        ..KeySourceSpec::default()
+    }]));
+    let rule: SessionsSpec = serde_json::from_str(
+        r#"{"assignment":"delegate","rule_placed":"told","inflight_cap":65535}"#,
+    )
     .expect("valid session spec");
     doc.sessions.insert("sticky".into(), rule);
     doc.bindings[0].sessions = Some(serde_json::from_str(r#""sticky""#).expect("session ref"));
@@ -642,10 +645,9 @@ fn round_robin_sticky_hit_keeps_turn_and_refusal_rotates_admitted_set() {
 fn refusal_of_primary_pin_reaches_failover_pin_under_original_recovery() {
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
-        "view":{{"headers":["{STICKY_HEADER}"]}},
+        "view":{{"headers":["{STICKY_HEADER}"],"routing_key":{{"sources":[{{"header":"{STICKY_HEADER}"}}]}}}},
         "profiles":{{"p":{{"filter":["healthy","not-tried"],"score":["least-load"],"pick":"best"}}}},
         "sessions":{{"sticky":{{
-            "sticky_header":"{STICKY_HEADER}",
             "assignment":"delegate",
             "recovery":"original",
             "inflight_cap":65535
@@ -745,9 +747,9 @@ fn demands_and_taken_by_none_preserved_with_sticky_sessions() {
 fn rate_limits_are_charged_once_and_never_bypassed_with_sticky_sessions() {
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
-        "view":{{"headers":["{STICKY_HEADER}"]}},
+        "view":{{"headers":["{STICKY_HEADER}"],"routing_key":{{"sources":[{{"header":"{STICKY_HEADER}"}}]}}}},
         "profiles":{{"p":{{"filter":["healthy","not-tried"],"score":["least-load"],"pick":"best"}}}},
-        "sessions":{{"sticky":{{"sticky_header":"{STICKY_HEADER}","assignment":"delegate","inflight_cap":65535}}}},
+        "sessions":{{"sticky":{{"assignment":"delegate","inflight_cap":65535}}}},
         "admissions":{{"lim":{{"rate_limits":[{{"by":"admission","requests_per_minute":2,"mode":"enforce"}}]}}}},
         "bindings":[{{"match":{{"model":"*"}},"profile":"p","sessions":"sticky","admission":"lim"}}]}}"#
     );
@@ -849,9 +851,13 @@ fn admits_panic_propagates_and_releases_lease_on_sticky_hit() {
         let mut doc = PolicySpec::preset("cache_aware").expect("preset");
         doc.generation = 1;
         doc.view.headers.push(MANUAL_SESSION_HEADER.into());
-        let rule: SessionsSpec = serde_json::from_str(&format!(
-            r#"{{"sticky_header":"{MANUAL_SESSION_HEADER}","assignment":"delegate","rule_placed":"told","inflight_cap":65535}}"#
-        ))
+        doc.view.routing_key = Some(RoutingKeySpec::of(vec![KeySourceSpec {
+            header: Some(MANUAL_SESSION_HEADER.into()),
+            ..KeySourceSpec::default()
+        }]));
+        let rule: SessionsSpec = serde_json::from_str(
+            r#"{"assignment":"delegate","rule_placed":"told","inflight_cap":65535}"#,
+        )
         .expect("valid session spec");
         doc.sessions.insert("sticky".into(), rule);
         doc.bindings[0].sessions = Some(serde_json::from_str(r#""sticky""#).expect("session ref"));
@@ -947,9 +953,9 @@ fn keyless_and_non_session_ruled_requests_skip_extra_making() {
     {
         let text = format!(
             r#"{{"apiVersion":"smg.policy/v1","generation":1,
-            "view":{{"headers":["{STICKY_HEADER}","x-other"]}},
+            "view":{{"headers":["{STICKY_HEADER}","x-other"],"routing_key":{{"sources":[{{"header":"{STICKY_HEADER}"}}]}}}},
             "profiles":{{"p":{{"filter":["healthy","not-tried"],"score":["least-load"],"pick":"best"}}}},
-            "sessions":{{"sticky":{{"sticky_header":"{STICKY_HEADER}","assignment":"delegate","inflight_cap":65535}}}},
+            "sessions":{{"sticky":{{"assignment":"delegate","inflight_cap":65535}}}},
             "bindings":[{{"match":{{"model":"*"}},"profile":"p","sessions":"sticky"}}]}}"#
         );
         let doc: PolicySpec = serde_json::from_str(&text).expect("valid spec");

@@ -184,7 +184,7 @@ impl PolicySpec {
         denied_headers: &[&str],
         mut purpose: BuildFor<'_, Engine>,
     ) -> Result<Option<Vec<(bool, bool)>>, SpecError> {
-        if matches!(purpose, BuildFor::Override) {
+        if matches!(purpose, BuildFor::Override(_)) {
             return Ok(None);
         }
         let mut rules = Vec::with_capacity(self.bindings.len());
@@ -199,7 +199,7 @@ impl PolicySpec {
                 let Some(turned) = self.naming_on(at, name) else {
                     return false;
                 };
-                let built = turned.build_for(catalog, denied_headers, BuildFor::Override);
+                let built = turned.build_for(catalog, denied_headers, BuildFor::Override(at));
                 if let BuildFor::Application(builds) = &mut purpose {
                     return builds.check(at, name, built.ok());
                 }
@@ -357,7 +357,7 @@ impl PolicySpec {
     ) -> bool {
         self.naming_on(at, name).is_some_and(|turned| {
             turned
-                .build_for(catalog, denied_headers, BuildFor::Override)
+                .build_for(catalog, denied_headers, BuildFor::Override(at))
                 .is_ok()
         })
     }
@@ -378,7 +378,7 @@ impl PolicySpec {
         let turned = self.naming_on(at, name)?;
         let built = checked.take(at, name, || {
             turned
-                .build_for(catalog, denied_headers, BuildFor::Override)
+                .build_for(catalog, denied_headers, BuildFor::Override(at))
                 .ok()
         })?;
         Some((turned, built))

@@ -4,7 +4,7 @@
 use image::DynamicImage;
 use serde_json::Value;
 
-use super::moonvit::{self, MoonVitF32Road, MoonVitParams};
+use super::moonvit::{self, MoonVitF16Road, MoonVitF32Road, MoonVitParams};
 use crate::{
     encoder_inputs::EncoderDtype,
     vision::{
@@ -45,6 +45,7 @@ pub struct KimiK3Processor {
     params: MoonVitParams,
     transparent_bg: Option<TransparentBg>,
     f32_road: MoonVitF32Road,
+    f16_road: MoonVitF16Road,
 }
 
 impl Default for KimiK3Processor {
@@ -54,33 +55,42 @@ impl Default for KimiK3Processor {
 }
 
 impl KimiK3Processor {
+    fn default_params() -> MoonVitParams {
+        MoonVitParams {
+            patch_size: DEFAULT_PATCH_SIZE,
+            merge_size: DEFAULT_MERGE_SIZE,
+            in_patch_limit: DEFAULT_IN_PATCH_LIMIT,
+            patch_limit_on_one_side: DEFAULT_PATCH_LIMIT_ON_ONE_SIDE,
+            mean: KIMI_K3_MEAN,
+            std: KIMI_K3_STD,
+        }
+    }
+
     pub(crate) fn new() -> Self {
+        let params = Self::default_params();
+        let f16_road = MoonVitF16Road::for_params(&params);
         Self {
-            params: MoonVitParams {
-                patch_size: DEFAULT_PATCH_SIZE,
-                merge_size: DEFAULT_MERGE_SIZE,
-                in_patch_limit: DEFAULT_IN_PATCH_LIMIT,
-                patch_limit_on_one_side: DEFAULT_PATCH_LIMIT_ON_ONE_SIDE,
-                mean: KIMI_K3_MEAN,
-                std: KIMI_K3_STD,
-            },
+            params,
             transparent_bg: Some(default_transparent_bg()),
             f32_road: MoonVitF32Road::default(),
+            f16_road,
         }
     }
 
     pub fn from_preprocessor_config(config: &PreProcessorConfig) -> Self {
-        let base = Self::new();
+        let params = Self::default_params().resolved(config);
+        let f16_road = MoonVitF16Road::for_params(&params);
         Self {
-            params: base.params.resolved(config),
-            transparent_bg: base.resolved_transparent_bg(config),
+            params,
+            transparent_bg: Self::resolved_transparent_bg(config),
             f32_road: MoonVitF32Road::default(),
+            f16_road,
         }
     }
 
     /// An absent or malformed key keeps K3's shipped board, where the reference drops alpha for an
     /// absent key; a checkpoint wanting that must set `"transparent_bg_config": null` explicitly.
-    fn resolved_transparent_bg(&self, config: &PreProcessorConfig) -> Option<TransparentBg> {
+    fn resolved_transparent_bg(config: &PreProcessorConfig) -> Option<TransparentBg> {
         if config
             .extra
             .get("transparent_bg_config")
@@ -88,7 +98,7 @@ impl KimiK3Processor {
         {
             return None;
         }
-        let default = self.transparent_bg?;
+        let default = default_transparent_bg();
         Some(TransparentBg {
             config: config
                 .get_extra::<TransparentBgConfig>("transparent_bg_config")
@@ -133,6 +143,7 @@ impl VisionPreProcessor for KimiK3Processor {
             self.transparent_bg,
             dtype,
             &self.f32_road,
+            self.f16_road,
         )
     }
 
@@ -370,8 +381,7 @@ mod tests {
             .extra
             .insert("transparent_bg_config".to_string(), Value::Null);
 
-        let p = KimiK3Processor::new();
-        assert_eq!(p.resolved_transparent_bg(&config), None);
+        assert_eq!(KimiK3Processor::resolved_transparent_bg(&config), None);
 
         let image = DynamicImage::from(RgbaImage::from_pixel(56, 56, Rgba([0, 0, 0, 0])));
         let result = KimiK3Processor::from_preprocessor_config(&config)

@@ -38,10 +38,19 @@ impl WholeDecision for ByCanary {
     }
 }
 
-struct ByCanaryApart<'a>(Stated<'a>);
+struct ByCanaryApart<'a, const BY_REQUEST: bool> {
+    stated: Stated<'a>,
+    rows: u16,
+}
 
-impl WholeDecision for ByCanaryApart<'_> {
+impl<const BY_REQUEST: bool> WholeDecision for ByCanaryApart<'_, BY_REQUEST> {
     const KEYED: bool = false;
+    const BY_REQUEST: bool = BY_REQUEST;
+
+    #[inline(always)]
+    fn rows(&self) -> u16 {
+        self.rows
+    }
 
     fn decide(
         &mut self,
@@ -52,8 +61,8 @@ impl WholeDecision for ByCanaryApart<'_> {
         facts: &mut RequestFacts<'_>,
         cx: &Constraints<'_>,
     ) -> Decision {
-        // On `None` from `Made::canary_ring`, each canary ring stage uses its own ring.
-        let (ring, places) = match self.0 {
+        // On `None` from `RequestMaker::canary_ring`, each canary ring stage uses its own ring.
+        let (ring, places) = match self.stated {
             Some((ring, places)) => (Some(ring), places),
             None => (None, &[][..]),
         };
@@ -97,28 +106,52 @@ pub(super) fn decide<S: Stepped>(
     single::decide(own, request, members, maker, late, loads, now, whole)
 }
 
-/// Pass the engine's own `made` request so only the deciding profile's positions apply; requests
-/// from other makers do not come here.
+/// Decide under a canary whose ring rule differs from its binding's own, replacing the ring
+/// positions with the canary profile's own from `maker`.
 #[cold]
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "the canary's profile, the request its call made, its list, its maker, the loads, the instant and the road's word of a step"
+    reason = "the canary's profile, its made request, its list, its maker and call request, the loads, the instant and the road's word of a step"
 )]
 pub(super) fn decide_apart<S: Stepped>(
     own: Loaded<'_, '_>,
     canary: u16,
-    made: &Made<'_, '_>,
     request: &mut Request<'_>,
     members: &PoolMembers,
     maker: &(impl RequestMaker + ?Sized),
+    late: Option<&Made<'_, '_>>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
     stepped: S,
 ) -> Decision {
-    let stated = made.canary_ring(&own.document.spec, canary);
-    let whole = stepped.whole(ByCanaryApart(stated));
-    single::decide(own, request, members, maker, Some(made), loads, now, whole)
+    let stated = maker.canary_ring(&own.document.spec, canary);
+    let whole = stepped.whole(ByCanaryApart::<false> { stated, rows: 1 });
+    single::decide(own, request, members, maker, late, loads, now, whole)
+}
+
+/// Like [`decide_apart`], for a binding resolved by a fact of the request with its holder rows.
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the canary's profile and holder rows, its made request, its list, its maker and call request, the loads, the instant and the road's word of a step"
+)]
+pub(super) fn decide_apart_by_request<S: Stepped>(
+    own: Loaded<'_, '_>,
+    canary: u16,
+    rows: u16,
+    request: &mut Request<'_>,
+    members: &PoolMembers,
+    maker: &(impl RequestMaker + ?Sized),
+    late: Option<&Made<'_, '_>>,
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+    stepped: S,
+) -> Decision {
+    let stated = maker.canary_ring(&own.document.spec, canary);
+    let whole = stepped.whole(ByCanaryApart::<true> { stated, rows });
+    single::decide(own, request, members, maker, late, loads, now, whole)
 }
 
 #[cfg(test)]

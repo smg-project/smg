@@ -89,6 +89,50 @@ fn content_sizes(evs: &[Value]) -> Vec<usize> {
         .collect()
 }
 
+/// Count input deltas before the first output without a clock or an end-of-stream flush.
+#[test]
+fn m31_flash_releases_content_after_five_single_character_deltas_and_m3_after_eighty() {
+    for (model, threshold) in [("MiniMax-M3.1-Flash", 5), ("MiniMax-M3", 80)] {
+        let mut r = Wire::for_model(model).rechunker().unwrap();
+        for _ in 1..threshold {
+            assert!(r.feed(chunk("字")).is_empty(), "{model}");
+        }
+        assert_eq!(
+            contents(&[r.feed(chunk("字"))]),
+            ["字".repeat(threshold)],
+            "{model}"
+        );
+    }
+}
+
+/// Each reasoning spelling starts independently, then returns to the ordinary threshold.
+#[test]
+fn m31_flash_sends_the_first_reasoning_character_immediately() {
+    for field in ["reasoning_content", "reasoning"] {
+        let mut r = Wire::for_model("MiniMax-M3.1-Flash").rechunker().unwrap();
+        let delta = |text: &str| bytes(reasoning_event(text).replace("reasoning_content", field));
+        assert!(r.feed(delta("")).is_empty());
+        let first = events(&r.feed(delta("想")));
+        assert_eq!(first[0]["choices"][0]["delta"][field], "想");
+        let rest = "字".repeat(79);
+        assert!(r.feed(delta(&rest)).is_empty());
+        let next = events(&r.feed(delta("。")));
+        assert_eq!(next[0]["choices"][0]["delta"][field], format!("{rest}。"));
+    }
+}
+
+/// A short answer still has a normal packet. Later content and tool arguments keep batching.
+#[test]
+fn m31_flash_waits_for_five_content_characters_once() {
+    let mut r = Wire::for_model("MiniMax-M3.1-Flash").rechunker().unwrap();
+    assert!(!r.feed(bytes(reasoning_event("想"))).is_empty());
+    assert!(r.feed(chunk("你好世界")).is_empty());
+    assert_eq!(contents(&[r.feed(chunk("！"))]), ["你好世界！"]);
+    assert!(r.feed(chunk("later")).is_empty());
+    assert_eq!(contents(&[r.feed(bytes(arguments_event("{")))]), ["later"]);
+    assert_eq!(argument_pieces(&events(&r.finish())), ["{"]);
+}
+
 #[test]
 fn tiny_deltas_merge() {
     let frames: Vec<String> = (0..100).map(|_| content_event("ab")).collect();
@@ -945,7 +989,7 @@ fn contents(frames: &[Bytes]) -> Vec<String> {
 #[tokio::test(start_paused = true)]
 async fn stream_adapter_merges_tiny_deltas_and_flushes_the_tail() {
     let upstream = stream::iter((0..100).map(|_| Ok::<_, io::Error>(chunk("ab"))));
-    let frames: Vec<Bytes> = rechunk_stream(policy(), upstream, NoopObserver)
+    let frames: Vec<Bytes> = rechunk_stream(SseRechunker::new(policy()), upstream)
         .map(|frame| frame.unwrap())
         .collect()
         .await;
@@ -964,9 +1008,8 @@ async fn stream_adapter_merges_tiny_deltas_and_flushes_the_tail() {
 async fn stream_adapter_flushes_pending_payload_when_upstream_idles() {
     let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(8);
     let mut out = Box::pin(rechunk_stream(
-        policy(),
+        SseRechunker::new(policy()),
         ReceiverStream::new(rx),
-        NoopObserver,
     ));
     for _ in 0..3 {
         tx.send(Ok(chunk("ab"))).await.unwrap();
@@ -981,9 +1024,8 @@ async fn stream_adapter_flushes_pending_payload_when_upstream_idles() {
 async fn stream_adapter_holds_a_tiny_remainder_across_an_upstream_pause() {
     let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(8);
     let mut out = Box::pin(rechunk_stream(
-        policy(),
+        SseRechunker::new(policy()),
         ReceiverStream::new(rx),
-        NoopObserver,
     ));
     tx.send(Ok(chunk("ab"))).await.unwrap();
     assert!(tokio::time::timeout(idle() * 4, out.next()).await.is_err());
@@ -1002,9 +1044,8 @@ async fn stream_adapter_measures_the_idle_flush_from_the_last_chunk() {
     let window = idle();
     let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(8);
     let mut out = Box::pin(rechunk_stream(
-        policy(),
+        SseRechunker::new(policy()),
         ReceiverStream::new(rx),
-        NoopObserver,
     ));
     tx.send(Ok(chunk("abcde"))).await.unwrap();
     assert!(tokio::time::timeout(window / 5, out.next()).await.is_err());
@@ -1064,9 +1105,8 @@ fn reasoning_event(text: &str) -> String {
 async fn stream_adapter_flushes_held_text_at_its_deadline_whatever_arrives_meanwhile() {
     let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(8);
     let mut out = Box::pin(rechunk_stream(
-        deadline_policy(),
+        SseRechunker::new(deadline_policy()),
         ReceiverStream::new(rx),
-        NoopObserver,
     ));
     let start = tokio::time::Instant::now();
     for _ in 0..3 {
@@ -1093,9 +1133,8 @@ async fn stream_adapter_flushes_held_text_at_its_deadline_whatever_arrives_meanw
 async fn stream_adapter_releases_a_tiny_remainder_at_its_own_later_deadline() {
     let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(8);
     let mut out = Box::pin(rechunk_stream(
-        deadline_policy(),
+        SseRechunker::new(deadline_policy()),
         ReceiverStream::new(rx),
-        NoopObserver,
     ));
     let start = tokio::time::Instant::now();
     tx.send(Ok(chunk("ab"))).await.unwrap();
@@ -1121,9 +1160,8 @@ async fn stream_adapter_releases_a_tiny_remainder_at_its_own_later_deadline() {
 async fn stream_adapter_cuts_at_the_target_and_flushes_the_rest_at_the_deadline() {
     let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(64);
     let mut out = Box::pin(rechunk_stream(
-        paced_by_time(),
+        SseRechunker::new(paced_by_time()),
         ReceiverStream::new(rx),
-        NoopObserver,
     ));
     let start = tokio::time::Instant::now();
     let feeder = feed_every(tx, vec!["abcd"; 20], Duration::from_millis(30));
@@ -1148,9 +1186,8 @@ async fn argument_timeline(
 ) -> Vec<(usize, u128)> {
     let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(64);
     let mut out = Box::pin(rechunk_stream(
-        policy,
+        SseRechunker::new(policy),
         ReceiverStream::new(rx),
-        NoopObserver,
     ));
     tx.send(Ok(Bytes::from(tool_identity_event())))
         .await
@@ -1214,9 +1251,8 @@ async fn stream_adapter_times_a_calls_arguments_the_same_however_chunks_group_th
 async fn stream_adapter_times_text_held_after_a_flush_from_its_own_start() {
     let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(8);
     let mut out = Box::pin(rechunk_stream(
-        deadline_policy(),
+        SseRechunker::new(deadline_policy()),
         ReceiverStream::new(rx),
-        NoopObserver,
     ));
     let start = tokio::time::Instant::now();
     let feeder = feed_paced(
@@ -1248,7 +1284,7 @@ async fn stream_adapter_times_text_held_after_a_flush_from_its_own_start() {
 #[tokio::test(start_paused = true)]
 async fn stream_adapter_delivers_the_tail_before_an_upstream_error() {
     let upstream = stream::iter(vec![Ok(chunk("ab")), Err(io::Error::other("boom"))]);
-    let mut out = Box::pin(rechunk_stream(policy(), upstream, NoopObserver));
+    let mut out = Box::pin(rechunk_stream(SseRechunker::new(policy()), upstream));
     let tail = out.next().await.unwrap().unwrap();
     assert_eq!(contents(&[tail]), vec!["ab"]);
     assert!(out.next().await.unwrap().is_err());
@@ -1259,9 +1295,8 @@ async fn stream_adapter_delivers_the_tail_before_an_upstream_error() {
 async fn stream_adapter_ends_cleanly_when_the_veto_lands_on_the_tail() {
     let upstream = stream::iter(vec![Ok(chunk("ab")), Err(io::Error::other("boom"))]);
     let mut out = Box::pin(rechunk_stream(
-        policy(),
+        SseRechunker::with_observer(policy(), Watcher::vetoing_after(0)),
         upstream,
-        Watcher::vetoing_after(0),
     ));
     let frame = out.next().await.unwrap().unwrap();
     assert_eq!(frame.as_ref(), POLICY_ERROR_FRAME.as_bytes());
@@ -1478,9 +1513,8 @@ fn a_veto_on_arguments_ends_the_stream_too() {
 async fn stream_adapter_ends_on_the_observers_stop_and_lets_the_upstream_go() {
     let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(8);
     let mut out = Box::pin(rechunk_stream(
-        policy(),
+        SseRechunker::with_observer(policy(), Watcher::vetoing_after(0)),
         ReceiverStream::new(rx),
-        Watcher::vetoing_after(0),
     ));
     tx.send(Ok(chunk(&"a".repeat(100)))).await.unwrap();
     let frame = out.next().await.unwrap().unwrap();

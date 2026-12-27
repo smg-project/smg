@@ -787,4 +787,128 @@ mod tests {
             "<|start|>assistant to=self<|message|>x"
         );
     }
+
+    #[test]
+    fn past_the_end_emits_framing_text_only_after_eot() {
+        let turn = [
+            " to=self<|message|>Plan.<|eom|>",
+            "<|start|>assistant to=user<|message|>Sunny.<|eot|>",
+        ];
+        let clean = drive_to(
+            &mut Engine::new(muse_spark(), declared()).past_the_end(),
+            PROMPT,
+            &turn,
+            EngineFinish::Length,
+        );
+        assert_eq!(reasoning(&clean), "Plan.");
+        assert_eq!(content(&clean), "Sunny.");
+
+        let pieces = [
+            turn[0],
+            turn[1],
+            "<|start|>user<|message|>Follow-up",
+            "<|eot|> trailing",
+        ];
+        let dropped = drive_to(
+            &mut Engine::new(muse_spark(), declared()),
+            PROMPT,
+            &pieces,
+            EngineFinish::Length,
+        );
+        assert_eq!(reasoning(&dropped), "Plan.");
+        assert_eq!(content(&dropped), "Sunny.");
+
+        let kept = drive_to(
+            &mut Engine::new(muse_spark(), declared()).past_the_end(),
+            PROMPT,
+            &pieces,
+            EngineFinish::Length,
+        );
+        assert_eq!(reasoning(&kept), "Plan.");
+        assert_eq!(
+            content(&kept),
+            "Sunny.<|start|>user<|message|>Follow-up<|eot|> trailing"
+        );
+
+        let tool_turn = concat!(
+            " to=get_weather<|message|><atem:function_calls>\n",
+            "<atem:invoke name=\"get_weather\">\n",
+            "<atem:parameter name=\"city\">Paris</atem:parameter>\n",
+            "</atem:invoke>\n</atem:function_calls><|eot|>"
+        );
+        let tool_only = drive_to(
+            &mut Engine::new(muse_spark(), declared()).past_the_end(),
+            PROMPT,
+            &[tool_turn],
+            EngineFinish::Length,
+        );
+        assert_eq!(
+            calls(&tool_only),
+            vec![("get_weather".to_string(), value!({"city": "Paris"}))]
+        );
+        assert_eq!(content(&tool_only), "");
+
+        let tool_continued = drive_to(
+            &mut Engine::new(muse_spark(), declared()).past_the_end(),
+            PROMPT,
+            &[tool_turn, "trailing"],
+            EngineFinish::Length,
+        );
+        assert_eq!(
+            calls(&tool_continued),
+            vec![("get_weather".to_string(), value!({"city": "Paris"}))]
+        );
+        assert_eq!(content(&tool_continued), "trailing");
+
+        for end_of_text in [
+            vec![" to=user<|message|>Sunny.<|eom|><|end_of_text|>tail"],
+            vec![" to=user<|message|>Sunny.<|eom|><|end_of_", "text|>tail"],
+        ] {
+            let events = drive_to(
+                &mut Engine::new(muse_spark(), declared()).past_the_end(),
+                PROMPT,
+                &end_of_text,
+                EngineFinish::Length,
+            );
+            assert_eq!(content(&events), "Sunny.tail", "{end_of_text:?}");
+        }
+    }
+
+    #[test]
+    fn past_the_end_ignores_a_quoted_eot_in_a_json_answer_at_every_split() {
+        // `<|eot|>` is a terminal of the table. Inside the answer's string it is text, so the
+        // framing text behind `<|eom|>` is still dropped; the `<|eot|>` after it is the stop.
+        let output = " to=user<|message|>{\"x\":\"<|eot|>\"}<|eom|>framing<|eot|>tail";
+        let expected = "{\"x\":\"<|eot|>\"}tail";
+        for split in 0..=output.len() {
+            let pieces = [&output[..split], &output[split..]];
+            let events = drive_to(
+                &mut Engine::new(muse_spark(), declared())
+                    .reads_json_answer()
+                    .past_the_end(),
+                PROMPT,
+                &pieces,
+                EngineFinish::Length,
+            );
+            assert_eq!(content(&events), expected, "split at {split}");
+        }
+    }
+
+    #[test]
+    fn past_the_end_ignores_quoted_stop_in_json_answer_at_every_split() {
+        let output = " to=user<|message|>{\"x\":\"<|end_of_text|>\"}<|eom|><|end_of_text|>";
+        let expected = "{\"x\":\"<|end_of_text|>\"}";
+        for split in 0..=output.len() {
+            let pieces = [&output[..split], &output[split..]];
+            let events = drive_to(
+                &mut Engine::new(muse_spark(), declared())
+                    .reads_json_answer()
+                    .past_the_end(),
+                PROMPT,
+                &pieces,
+                EngineFinish::Length,
+            );
+            assert_eq!(content(&events), expected, "split at {split}");
+        }
+    }
 }

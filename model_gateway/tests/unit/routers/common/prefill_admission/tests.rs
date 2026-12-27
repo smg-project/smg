@@ -916,3 +916,75 @@ fn a_classic_replica_keeps_nothing_and_the_load_is_no_wider() {
     assert_eq!(size_of::<WorkerLoadGuard>(), 56);
     assert_eq!(size_of::<PrefillLoadGuard>(), 56);
 }
+
+#[tokio::test]
+async fn a_drop_only_unobservable_prefill_skips_batch_refusal_and_keeps_its_drop_hook() {
+    use smg_grand_central::document::{AppliedSpec, PolicySpec};
+    use smg_worker::{
+        identity::basic::ConnectionMode,
+        model_card::ModelCard,
+        test_support::{no_health_check, without_runtime_state},
+    };
+
+    use crate::routers::common::placement::tests::engine_on;
+
+    let registry = WorkerRegistry::new();
+    let raw_prefill: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://p-unobs:1")
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Prefill)
+            .connection_mode(ConnectionMode::Grpc)
+            .kv_connector("NixlConnector")
+            .health_config(no_health_check())
+            .build(),
+    );
+    registry
+        .register(without_runtime_state(raw_prefill))
+        .expect("prefill registers");
+    let decode: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://d-unobs:1")
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Decode)
+            .connection_mode(ConnectionMode::Grpc)
+            .kv_connector("NixlConnector")
+            .health_config(no_health_check())
+            .build(),
+    );
+    registry.register(decode).expect("decode registers");
+
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    document.generation = 1;
+    engine_on(&policies, AppliedSpec::validate(&document).expect("valid"));
+
+    for admitted in [false, true] {
+        let admission = admitted.then(|| PrefillAdmission::new(1, 0, Duration::from_secs(1)));
+        let ((prefill, decode), ahead) = acquired(
+            &registry,
+            &policies,
+            admission.as_ref(),
+            PlacementInputs::default(),
+        )
+        .await;
+        assert_eq!(
+            ahead.ahead_of_its_send(|| Err("the batch is refused whole")),
+            Ok(()),
+            "drop-only prefill must not trigger batch-wide refusal (admitted={admitted})"
+        );
+        let (load, _count) = ahead.sent();
+        let has_hook = match &load {
+            PrefillLoadGuard::Unbounded { _guard } => _guard.kept().is_some(),
+            PrefillLoadGuard::Admission { _reservation } => _reservation
+                .load_guard
+                .as_ref()
+                .is_some_and(|g| g.kept().is_some()),
+        };
+        assert!(
+            has_hook,
+            "drop-only prefill retains InFlightDrop hook (admitted={admitted})"
+        );
+        assert_eq!(prefill.load(), 1);
+        drop((load, decode));
+        assert_eq!(prefill.load(), 0);
+    }
+}

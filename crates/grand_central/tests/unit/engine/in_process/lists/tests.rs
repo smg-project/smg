@@ -21,7 +21,7 @@ use smg_worker::{
 };
 
 use super::*;
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, not(feature = "follower")))]
 use crate::engine::view::WorkerId;
 use crate::{
     document::spec::{AppliedSpec, PolicySpec},
@@ -154,9 +154,8 @@ fn first_of(cell: &ListCell) -> Option<&PoolMembers> {
     cell.0.get().map(|made| &made.members)
 }
 
-/// Allow two words for engine values, one for the pre-built routing summary, and, in follower
-/// builds, two more for worker places.
-const CELL_WORDS: usize = if cfg!(feature = "follower") { 5 } else { 3 };
+/// Two words for engine values, two for the tagged summary or membership, and two for follower places.
+const CELL_WORDS: usize = if cfg!(feature = "follower") { 6 } else { 4 };
 
 fn take_images(engine: &InProcess, members: &PoolMembers) -> Vec<bool> {
     let records = members.records(engine.standing_spec(), engine.clock());
@@ -598,10 +597,10 @@ fn a_cell_answers_a_workers_first_place_as_a_walk_does() {
 fn places_made_of_another_list_answer_no_wrong_place() {
     let list: Arc<[Arc<dyn Worker>]> = (0..WALKED + 3).map(regular).collect();
     let other: Arc<[Arc<dyn Worker>]> = list[1..].iter().chain(&list[..1]).cloned().collect();
-    let places = Places::of(&list);
+    let places = PoolMemberIndex::lazy(&list);
     for (place, worker) in list.iter().enumerate() {
-        assert_eq!(places.place_of(&list, worker), Some(place));
-        assert_eq!(places.place_of(&other, worker), None, "no wrong place");
+        assert_eq!(places.position_of(&list, worker), Some(place));
+        assert_eq!(places.position_of(&other, worker), None, "no wrong place");
     }
 
     let cell = ListCell::default();
@@ -619,6 +618,92 @@ fn places_made_of_another_list_answer_no_wrong_place() {
     assert!(fallen.upgrade().is_some(), "the cell's places hold it");
     drop(cell);
     assert!(fallen.upgrade().is_none(), "and fall with the cell");
+}
+
+#[cfg(feature = "follower")]
+#[test]
+fn a_cell_resolves_workers_by_id_without_matching_another_list() {
+    use smg_worker::{registry::url_fingerprint, test_support::counting_url_reads};
+
+    use crate::engine::records::worker_id;
+
+    for url in ["", "http://worker-0:8000", "grpc://w1:8000@0"] {
+        assert_eq!(url_fingerprint(url), WorkerId::from_address(url).0);
+    }
+
+    let url_reads = Arc::new(AtomicUsize::new(0));
+    let list: Arc<[Arc<dyn Worker>]> = (0..4)
+        .map(|i| counting_url_reads(regular(i), Arc::clone(&url_reads)))
+        .collect();
+    let other: Arc<[Arc<dyn Worker>]> = list[1..].iter().chain(&list[..1]).cloned().collect();
+    let outsider = worker_id(regular(99).as_ref());
+    let index = PoolMemberIndex::from_workers(&list);
+    url_reads.store(0, Ordering::Relaxed);
+    let lent_list = PublishedList::with_facts(Arc::clone(&list), |_| FixedFacts::default())
+        .with_member_index(Some(Arc::clone(&index)));
+    assert!(Arc::ptr_eq(
+        lent_list.member_index().expect("member index lent"),
+        &index,
+    ));
+    assert!(Arc::ptr_eq(
+        lent_list
+            .lent()
+            .member_index()
+            .expect("lent list carries index"),
+        &index,
+    ));
+    for (at, worker) in list.iter().enumerate() {
+        let id = WorkerId::from_address(&format!("http://worker-{at}:8000"));
+        let found = lent_list
+            .lent()
+            .cell
+            .worker_by_id(&list, id)
+            .expect("listed worker resolved by id");
+        assert!(Arc::ptr_eq(found, worker));
+    }
+    assert!(lent_list
+        .lent()
+        .cell
+        .worker_by_id(&list, outsider)
+        .is_none());
+    assert_eq!(
+        url_reads.load(Ordering::Relaxed),
+        0,
+        "pre-built member index resolves without reading worker URLs"
+    );
+
+    let stated = PublishedList::with_facts(Arc::clone(&list), |_| FixedFacts::default());
+    assert!(
+        stated.member_index().is_none(),
+        "stating list without lent index fills lazily"
+    );
+    let found = stated
+        .lent()
+        .cell
+        .worker_by_id(&list, worker_id(list[0].as_ref()))
+        .expect("lazy fallback resolves worker by id");
+    assert!(Arc::ptr_eq(found, &list[0]));
+
+    url_reads.store(0, Ordering::Relaxed);
+    let large: Arc<[Arc<dyn Worker>]> = (0..WALKED + 1)
+        .map(|i| counting_url_reads(regular(i), Arc::clone(&url_reads)))
+        .collect();
+    let large_cell = ListCell::default();
+    assert_eq!(large_cell.place_of(&large, &large[0]), Some(0));
+    assert_eq!(
+        url_reads.load(Ordering::Relaxed),
+        0,
+        "place_of does not hash worker URLs into by_url_fingerprint"
+    );
+
+    let empty: Arc<[Arc<dyn Worker>]> = Arc::from([]);
+    let empty_cell = ListCell::default();
+    assert!(empty_cell.worker_by_id(&empty, outsider).is_none());
+    assert!(empty_cell.member_index().is_none());
+
+    assert!(index
+        .worker_by_url_fingerprint(&other, WorkerId::from_address("http://worker-0:8000").0)
+        .is_none());
 }
 
 #[test]
@@ -707,6 +792,15 @@ fn repeated_spec_reloads_on_unchanged_list_reuse_one_summary_per_worker() {
             .expect("first generation holds summary"),
         &summary,
     ));
+    let tracks = |members: &PoolMembers, gen: u64| {
+        let records = members.records(engine.standing_spec(), engine.clock());
+        assert!(records.stands(), "generation {gen}: every worker available");
+        assert!(workers[0].set_overloaded(true));
+        assert!(!records.stands(), "generation {gen}: a worker overloaded");
+        assert!(workers[0].set_overloaded(false));
+        assert!(records.stands(), "generation {gen}: the worker recovered");
+    };
+    tracks(first, 1);
 
     // Apply 8 reloads (past the 4 inline RoutingSummaries slots) on the unchanged list.
     for gen in 2..=9u64 {
@@ -722,6 +816,7 @@ fn repeated_spec_reloads_on_unchanged_list_reuse_one_summary_per_worker() {
                 .expect("reloaded generation reuses one summary"),
             &summary,
         ));
+        tracks(members, gen);
     }
 
     for rt in &runtimes {
@@ -747,72 +842,84 @@ fn a_list_published_with_a_summary_stands_with_no_worker_asked() {
     let summary = PoolRoutingSummary::from_workers(&workers);
     let list = PublishedList::with_summary(Arc::clone(&workers), summary);
     let engine = engine();
+    let (spec, clock) = (engine.standing_spec(), engine.clock());
     let members = engine.members_of(list.lent());
-    let records = members.records(engine.standing_spec(), engine.clock());
+    let records = members.records(spec, clock);
     let (asked, counted) = counted(&workers);
-    let stands = || {
-        let word = published_word();
-        records.stands(&counted, word) && records.stood(word)
+    let ask = |seed: u64| {
+        let live = Live::at(spec.engine(), clock, Instant::now(), None, None);
+        let mut facts = RequestFacts {
+            model: MODEL,
+            phase: Phase::Single,
+            seed,
+            ..RequestFacts::default()
+        };
+        let cx = Constraints::default();
+        let decision = decide(spec.engine(), records, &counted, &live, &mut facts, &cx);
+        assert!(decision.pick().is_some(), "seed {seed}: a pick");
     };
 
-    assert!(stands(), "every worker available");
-    assert_eq!(asked.load(Ordering::Relaxed), 0, "the first question");
+    assert!(records.stands(), "every worker available");
+    ask(1);
+    assert_eq!(asked.load(Ordering::Relaxed), 0, "the first decision");
 
     let (another, before) = (of_another_pool(), published_word());
     assert!(another.set_overloaded(true));
-    let moved = published_word();
-    assert!(moved > before, "the word moved");
-    assert!(records.stood(moved), "not yet asked under the moved word");
-    assert!(stands(), "a worker of another pool overloaded");
-    assert!(workers[63].set_overloaded(true));
-    assert!(
-        !records.stood(published_word()),
-        "`stood` reads the summary too"
-    );
-    assert!(!stands(), "a worker of the list overloaded");
-    assert!(workers[63].set_overloaded(false));
-    assert!(stands(), "the worker recovered");
+    assert!(published_word() > before, "the word moved");
+    assert!(records.stands(), "a worker of another pool overloaded");
+    ask(2);
     assert_eq!(
         asked.load(Ordering::Relaxed),
         0,
-        "a question under a moved word"
+        "a decision under a moved word"
+    );
+
+    assert!(workers[63].set_overloaded(true));
+    assert!(!records.stands(), "a worker of the list overloaded");
+    ask(3);
+    let when_overloaded = asked.load(Ordering::Relaxed);
+    assert!(
+        when_overloaded > 0,
+        "a non-standing decision reads counted workers"
+    );
+
+    assert!(workers[63].set_overloaded(false));
+    assert!(records.stands(), "the worker recovered");
+    ask(4);
+    assert_eq!(
+        asked.load(Ordering::Relaxed),
+        when_overloaded,
+        "recovery asks no worker"
     );
 }
 
 #[test]
-fn a_list_published_with_no_summary_asks_every_worker_once_a_word() {
+fn a_list_published_with_no_summary_never_stands_and_reads_workers() {
     let workers: Arc<[Arc<dyn Worker>]> = (0..64).map(regular).collect();
     let list = PublishedList::new(Arc::clone(&workers));
     let engine = engine();
+    let (spec, clock) = (engine.standing_spec(), engine.clock());
     let members = engine.members_of(list.lent());
-    let records = members.records(engine.standing_spec(), engine.clock());
+    let records = members.records(spec, clock);
     let (asked, counted) = counted(&workers);
 
-    let word = published_word();
     assert!(
-        !records.stood(word),
-        "no answer is kept before the first question"
+        !records.stands(),
+        "a nonempty list with no summary never stands"
     );
-    assert!(records.stands(&counted, word), "every worker available");
-    assert_eq!(asked.load(Ordering::Relaxed), 64, "the first question");
-    assert!(records.stands(&counted, word) && records.stood(word));
-    assert_eq!(
-        asked.load(Ordering::Relaxed),
-        64,
-        "the answer kept under the word"
-    );
-
-    assert!(of_another_pool().set_overloaded(true));
-    let moved = published_word();
+    let live = Live::at(spec.engine(), clock, Instant::now(), None, None);
+    let mut facts = RequestFacts {
+        model: MODEL,
+        phase: Phase::Single,
+        seed: 1,
+        ..RequestFacts::default()
+    };
+    let cx = Constraints::default();
+    let decision = decide(spec.engine(), records, &counted, &live, &mut facts, &cx);
+    assert!(decision.pick().is_some(), "the unsummarized list picks");
     assert!(
-        !records.stood(moved),
-        "the kept answer is of the word before"
-    );
-    assert!(records.stands(&counted, moved), "every worker available");
-    assert_eq!(
-        asked.load(Ordering::Relaxed),
-        128,
-        "a question under a moved word"
+        asked.load(Ordering::Relaxed) > 0,
+        "without a summary, a decision falls back to reading workers"
     );
 }
 
@@ -838,16 +945,14 @@ fn a_summary_in_flight_answers_no_and_keeps_no_answer() {
     let members = engine.members_of(list.lent());
     let records = members.records(engine.standing_spec(), engine.clock());
 
-    let word = published_word();
-    assert!(!records.stands(&workers, word), "an attachment is pending");
-    assert!(!records.stood(word), "no answer is kept");
+    assert!(!records.stands(), "an attachment is pending");
     lands.send(()).expect("the holder waits");
     holder.join().expect("the holder ended");
-    assert!(records.stands(&workers, word), "the attachment landed");
+    assert!(records.stands(), "the attachment landed");
 }
 
 #[test]
-fn a_list_of_a_hosts_own_workers_asks_them_though_published_with_a_summary() {
+fn a_list_of_a_hosts_own_workers_never_stands_though_published_with_a_summary() {
     let inner: Vec<Arc<dyn Worker>> = (0..4).map(regular).collect();
     let states: Vec<_> = inner
         .iter()
@@ -860,14 +965,9 @@ fn a_list_of_a_hosts_own_workers_asks_them_though_published_with_a_summary() {
     let engine = engine();
     let members = engine.members_of(list.lent());
     let records = members.records(engine.standing_spec(), engine.clock());
-    let word = published_word();
     assert!(
-        !records.stands(&workers, word),
+        !records.stands(),
         "an object of the host's type publishes no state"
-    );
-    assert!(
-        !records.stood(word),
-        "nor does the answer kept under the word say so"
     );
 }
 
@@ -1249,4 +1349,74 @@ fn a_failed_fill_at_the_chain_bound_stays_silent_and_retry_warns_once() {
         1,
         "successful retry after failed fill warns once: {retried}"
     );
+}
+
+#[test]
+fn live_token_is_lazy_and_shared_across_cell_chain() {
+    use crate::engine::{PlaceRequest, WorkerLists};
+
+    let workers: Arc<[Arc<dyn Worker>]> = (0..2).map(regular).collect();
+
+    // Non-admission single and chained entries never allocate a liveness token.
+    let (plain_a, plain_b) = (engine(), engine());
+    let plain_list = PublishedList::new(Arc::clone(&workers));
+    let m1 = plain_a.members_of(plain_list.lent());
+    let m2 = plain_b.members_of(plain_list.lent());
+    assert!(m1.live.get().is_none(), "unadmitted head skips token");
+    assert!(
+        m2.live.get().is_none(),
+        "unadmitted chain entry skips token"
+    );
+
+    let admitted_engine = || -> &'static InProcess {
+        let mut doc = PolicySpec::preset("round_robin").expect("preset");
+        let admission = serde_json::from_str(
+            r#"{"load_limits":{"single":[{"limit":4,"metrics":[{"name":"sent.requests"}]}]}}"#,
+        )
+        .expect("admission");
+        doc.admissions.insert("batch".to_owned(), admission);
+        doc.bindings[0].admission = Some("batch".to_owned());
+        let spec = AppliedSpec::validate_in(&doc, &StageRegistry::builtin(), &[])
+            .expect("admitted spec validates");
+        Box::leak(Box::new(InProcess::new(spec)))
+    };
+
+    // Order 1: head joins admission first, then a second admitting entry chains onto the cell.
+    let (adm_a, adm_b) = (admitted_engine(), admitted_engine());
+    let list_a = PublishedList::new(Arc::clone(&workers));
+    let head_a = adm_a.members_of(list_a.lent());
+    assert!(
+        head_a.live.get().is_none(),
+        "token stays unallocated until first admission join"
+    );
+    let req_a = PlaceRequest::of(MODEL, WorkerLists::Single(list_a.lent()));
+    assert!(adm_a.place(&req_a).is_ok());
+    let tok_a1 = head_a.live.get().expect("join initialized token");
+    let chained_a = adm_b.members_of(list_a.lent());
+    let tok_a2 = chained_a.live.get().expect("chained entry inherited token");
+    assert!(Arc::ptr_eq(tok_a1, tok_a2), "chain shares one token");
+    let weak_a = Arc::downgrade(tok_a1);
+    drop(list_a);
+    assert_eq!(weak_a.strong_count(), 0, "dropping list expires token");
+
+    // Order 2: second admitting entry chains before head joins admission; both still share one token.
+    let (adm_c, adm_d) = (admitted_engine(), admitted_engine());
+    let list_b = PublishedList::new(Arc::clone(&workers));
+    let head_b = adm_c.members_of(list_b.lent());
+    assert!(head_b.live.get().is_none());
+    let chained_b = adm_d.members_of(list_b.lent());
+    let tok_b2 = chained_b
+        .live
+        .get()
+        .expect("chained entry initialized head");
+    let req_b = PlaceRequest::of(MODEL, WorkerLists::Single(list_b.lent()));
+    assert!(adm_c.place(&req_b).is_ok());
+    let tok_b1 = head_b.live.get().expect("head sees shared token");
+    assert!(
+        Arc::ptr_eq(tok_b1, tok_b2),
+        "head and chained entry share one token regardless of join order"
+    );
+    let weak_b = Arc::downgrade(tok_b1);
+    drop(list_b);
+    assert_eq!(weak_b.strong_count(), 0, "dropping list expires token");
 }

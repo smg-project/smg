@@ -346,6 +346,97 @@ fn a_rows_cards_hold_a_bounded_count_of_class_labels() {
 }
 
 #[test]
+fn a_row_with_unreadable_id2label_json_falls_back_to_bounded_num_labels() {
+    for (count, models, held) in [
+        ("3", &["m"][..], 3_usize),
+        ("2048", &["m", "n"][..], 2_048),
+        ("2049", &["m", "n"][..], 0),
+        ("4097", &["m"][..], 0),
+        ("4294967295", &["m"][..], 0),
+    ] {
+        let worker = object(&row(WorkerFacts {
+            models: models.iter().map(|model| (*model).to_string()).collect(),
+            labels: BTreeMap::from([
+                ("id2label_json".to_string(), "not json".to_string()),
+                ("num_labels".to_string(), count.to_string()),
+            ]),
+            ..at(URL)
+        }));
+        let spec_labels = &worker.metadata().spec.labels;
+        assert_eq!(
+            spec_labels.get("id2label_json").map(String::as_str),
+            Some("not json")
+        );
+        assert_eq!(
+            spec_labels.get("num_labels").map(String::as_str),
+            Some(count)
+        );
+        let cards = worker.models();
+        assert_eq!(cards.len(), models.len(), "{count}");
+        for card in cards {
+            assert_eq!(card.id2label.len(), held, "{count}");
+            assert_eq!(usize::try_from(card.num_labels), Ok(held), "{count}");
+        }
+    }
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn a_multi_model_row_warns_once_for_skipped_class_labels() {
+    use crate::engine::framework::admission::edges::tests::logged;
+    let multi = row(WorkerFacts {
+        models: vec!["m".to_string(), "n".to_string(), "p".to_string()],
+        labels: BTreeMap::from([
+            ("id2label_json".to_string(), "not json".to_string()),
+            ("num_labels".to_string(), "3".to_string()),
+        ]),
+        ..at(URL)
+    });
+    let text = logged(|| {
+        let worker = object(&multi);
+        let cards = worker.models();
+        assert_eq!(cards.len(), 3);
+        for card in cards {
+            assert_eq!(card.id2label.len(), 3);
+            assert_eq!(card.num_labels, 3);
+        }
+    });
+    assert_eq!(text.matches("label=id2label_json").count(), 1, "{text}");
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn a_rows_skipped_class_label_is_warned_of_under_the_rows_masked_address() {
+    use crate::engine::framework::admission::edges::tests::logged;
+    let labelled = |facts: WorkerFacts| {
+        row(WorkerFacts {
+            models: vec!["m".to_string()],
+            labels: BTreeMap::from([
+                ("id2label_json".to_string(), "not json".to_string()),
+                ("num_labels".to_string(), "3".to_string()),
+            ]),
+            ..facts
+        })
+    };
+    let rank = labelled(WorkerFacts {
+        engine: "grpc://engine:9000".to_string(),
+        dp_rank: 1,
+        dp_size: 2,
+        ..at("grpc://engine:9000@1")
+    });
+    let text = logged(|| {
+        let worker = object(&rank);
+        assert_eq!(worker.models()[0].num_labels, 3);
+        object(&labelled(at("http://token@2130706433")));
+    });
+    assert!(!text.contains("token"), "{text}");
+    for named in ["grpc://engine:9000@1", "http://***@2130706433"] {
+        let line = format!("worker={named} label=id2label_json value=not json bytes=8");
+        assert!(text.contains(&line), "{named}: {text}");
+    }
+}
+
+#[test]
 fn a_pair_rows_connector_label_is_its_objects_connector() {
     let key = "grpc://pair-host:9000";
     for (role, kind, connector) in [

@@ -23,7 +23,16 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 #[cfg(feature = "axum")]
 use serde_json::json;
 
-use super::{identity::endpoint::Endpoint, model_card::ModelCard, value_bounds};
+use super::{
+    identity::endpoint::Endpoint,
+    model_card::ModelCard,
+    settings::{
+        DEFAULT_DRAIN_SETTLE_SECS, DEFAULT_HEALTH_CHECK_INTERVAL_SECS,
+        DEFAULT_HEALTH_CHECK_TIMEOUT_SECS, DEFAULT_HEALTH_FAILURE_THRESHOLD,
+        DEFAULT_HEALTH_SUCCESS_THRESHOLD,
+    },
+    value_bounds,
+};
 
 pub const DEFAULT_WORKER_PRIORITY: u32 = 50;
 pub const DEFAULT_WORKER_COST: f32 = 1.0;
@@ -368,13 +377,13 @@ impl ProviderType {
     pub fn from_url(url: &str) -> Option<Self> {
         let host = url::Url::parse(url).ok()?.host_str()?.to_lowercase();
 
-        if host.ends_with("openai.com") {
+        if host_matches_domain(&host, "openai.com") {
             Some(Self::OpenAI)
-        } else if host.ends_with("x.ai") {
+        } else if host_matches_domain(&host, "x.ai") {
             Some(Self::XAI)
-        } else if host.ends_with("anthropic.com") {
+        } else if host_matches_domain(&host, "anthropic.com") {
             Some(Self::Anthropic)
-        } else if host.ends_with("googleapis.com") {
+        } else if host_matches_domain(&host, "googleapis.com") {
             Some(Self::Gemini)
         } else {
             None
@@ -408,7 +417,7 @@ impl ProviderType {
             Some(Self::Gemini)
         } else if model_lower.starts_with("claude") {
             Some(Self::Anthropic)
-        } else if model_lower.starts_with("gpt")
+        } else if (model_lower.starts_with("gpt") && !is_gpt_oss_model(&model_lower))
             || model_lower.starts_with("o1")
             || model_lower.starts_with("o3")
         {
@@ -417,6 +426,22 @@ impl ProviderType {
             None
         }
     }
+}
+
+fn host_matches_domain(host: &str, domain: &str) -> bool {
+    let h = host.strip_suffix('.').unwrap_or(host);
+    let p = h.strip_suffix(domain);
+    h == domain || p.is_some_and(|p| p.len() > 1 && p.ends_with('.'))
+}
+
+/// True when any `/` or `:` segment starts with `gpt-oss` at a token boundary.
+pub fn is_gpt_oss_model(model: &str) -> bool {
+    model.split(['/', ':']).any(|s| {
+        let b = s.as_bytes();
+        b.len() >= 7
+            && b[..7].eq_ignore_ascii_case(b"gpt-oss")
+            && matches!(b.get(7), None | Some(b'-' | b'_' | b'.' | b'0'..=b'9'))
+    })
 }
 
 impl std::fmt::Display for ProviderType {
@@ -434,19 +459,19 @@ fn default_cost() -> f32 {
 }
 
 fn default_health_check_timeout() -> u64 {
-    30
+    DEFAULT_HEALTH_CHECK_TIMEOUT_SECS
 }
 
 fn default_health_check_interval() -> u64 {
-    60
+    DEFAULT_HEALTH_CHECK_INTERVAL_SECS
 }
 
 fn default_health_success_threshold() -> u32 {
-    2
+    DEFAULT_HEALTH_SUCCESS_THRESHOLD
 }
 
 fn default_health_failure_threshold() -> u32 {
-    3
+    DEFAULT_HEALTH_FAILURE_THRESHOLD
 }
 
 fn default_max_connection_attempts() -> u32 {
@@ -454,13 +479,13 @@ fn default_max_connection_attempts() -> u32 {
 }
 
 fn default_drain_settle_secs() -> u64 {
-    5
+    DEFAULT_DRAIN_SETTLE_SECS
 }
 
 /// Health check configuration shared across protocol and runtime layers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct HealthCheckConfig {
-    /// Health check timeout in seconds (default: 30).
+    /// Health check timeout in seconds (default: 5).
     #[serde(default = "default_health_check_timeout")]
     pub timeout_secs: u64,
 
@@ -488,16 +513,21 @@ pub struct HealthCheckConfig {
     pub drain_settle_secs: u64,
 }
 
+impl HealthCheckConfig {
+    /// Default health check settings shared by the gateway and Grand Central.
+    pub const DEFAULT: Self = Self {
+        timeout_secs: DEFAULT_HEALTH_CHECK_TIMEOUT_SECS,
+        check_interval_secs: DEFAULT_HEALTH_CHECK_INTERVAL_SECS,
+        success_threshold: DEFAULT_HEALTH_SUCCESS_THRESHOLD,
+        failure_threshold: DEFAULT_HEALTH_FAILURE_THRESHOLD,
+        disable_health_check: false,
+        drain_settle_secs: DEFAULT_DRAIN_SETTLE_SECS,
+    };
+}
+
 impl Default for HealthCheckConfig {
     fn default() -> Self {
-        Self {
-            timeout_secs: default_health_check_timeout(),
-            check_interval_secs: default_health_check_interval(),
-            success_threshold: default_health_success_threshold(),
-            failure_threshold: default_health_failure_threshold(),
-            disable_health_check: false,
-            drain_settle_secs: default_drain_settle_secs(),
-        }
+        Self::DEFAULT
     }
 }
 
@@ -516,6 +546,11 @@ pub enum WorkerModels {
     Single(Box<ModelCard>),
     /// Worker serves multiple distinct models (len >= 2).
     Multi(Vec<ModelCard>),
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static WORKER_MODELS_FIND_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl WorkerModels {
@@ -542,12 +577,25 @@ impl WorkerModels {
         }
     }
 
-    /// Find a model by ID (checks aliases via `ModelCard::matches`).
+    /// Find a model by ID, preferring an exact canonical ID match over aliases.
     pub fn find(&self, id: &str) -> Option<&ModelCard> {
         match self {
             Self::Wildcard => None,
             Self::Single(card) => card.matches(id).then_some(card.as_ref()),
-            Self::Multi(cards) => cards.iter().find(|m| m.matches(id)),
+            Self::Multi(cards) => {
+                let mut alias_match = None;
+                for card in cards {
+                    #[cfg(test)]
+                    WORKER_MODELS_FIND_SCANS.with(|c| c.set(c.get() + 1));
+                    if card.id == id {
+                        return Some(card);
+                    }
+                    if alias_match.is_none() && card.aliases.iter().any(|a| a == id) {
+                        alias_match = Some(card);
+                    }
+                }
+                alias_match
+            }
         }
     }
 
@@ -1188,6 +1236,26 @@ pub trait GrpcSendPolicy: Send + Sync {
     fn check(&self) -> Result<(), &'static str>;
 }
 
+/// Source attached to a `tonic::Status` when a [`GrpcSendPolicy`] refuses a call before send.
+#[derive(Debug, Clone, Copy)]
+pub struct GrpcPolicyRefusal(pub &'static str);
+
+impl std::fmt::Display for GrpcPolicyRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for GrpcPolicyRefusal {}
+
+/// Primary HTTP/2 transport transitions reported on an [`EngineDial`] channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportState {
+    Connected,
+    Failed,
+}
+pub type TransportStateHook = Arc<dyn Fn(TransportState) + Send + Sync>;
+
 /// The live transport policy and bearer key for every gRPC call. Debug output masks the key.
 #[derive(Clone, Default)]
 #[non_exhaustive]
@@ -1195,6 +1263,7 @@ pub struct EngineDial {
     api_key: Option<Arc<str>>,
     key_unsent: bool,
     policy: Option<Arc<dyn GrpcSendPolicy>>,
+    transport_hook: Option<TransportStateHook>,
 }
 
 impl EngineDial {
@@ -1210,6 +1279,16 @@ impl EngineDial {
 
     pub fn policy_guard(&self) -> Option<&Arc<dyn GrpcSendPolicy>> {
         self.policy.as_ref()
+    }
+
+    #[must_use]
+    pub fn with_transport_hook(mut self, hook: Option<TransportStateHook>) -> Self {
+        self.transport_hook = hook;
+        self
+    }
+
+    pub fn transport_hook(&self) -> Option<&TransportStateHook> {
+        self.transport_hook.as_ref()
     }
 
     // HTTP/2 allows an internal tab but no trailing whitespace.
@@ -1709,7 +1788,7 @@ pub struct FlushCacheResult {
     pub failed: Vec<(String, String)>,
     pub total_workers: usize,
     pub http_workers: usize,
-    /// gRPC workers, and direct-ZMQ engines whose wire carries the flush.
+    /// gRPC workers, and direct-ZMQ workers that were not skipped (including ones whose connection failed).
     #[serde(default)]
     pub grpc_workers: usize,
     /// Workers skipped because their transport has no cache-flush RPC
@@ -1746,7 +1825,9 @@ pub struct ProfileOptions {
 /// Result from profile start/stop operations across workers
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct ProfileResult {
+    /// Workers whose profiling operation succeeded, named by `redacted_url()` (display string, not a registry key).
     pub successful: Vec<String>,
+    /// Workers whose profiling operation failed, as `(redacted_url, error)` pairs (display string, not a registry key).
     pub failed: Vec<(String, String)>,
     pub total_workers: usize,
     pub message: String,
@@ -2127,6 +2208,13 @@ pub trait LoadRecord {
     fn dp_rank_count(&self) -> Option<u32> {
         None
     }
+
+    /// Bitmask of managed global DP ranks (`0 <= r < 64`) of the sender when
+    /// the record states it (`dp_rank_mask`), or `None` when the sender predates
+    /// the field or manages any rank past 63.
+    fn managed_rank_mask(&self) -> Option<u64> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
@@ -2350,23 +2438,26 @@ impl WorkerLoadResponse {
         self.sum_active_kv_tokens()
     }
 
-    /// Active KV comparable at a single decode worker's configured drain rate.
-    /// Grouped and pinned ranks may share capacity. TokenSpeed measures allocator
-    /// blocks whose token equivalents depend on packing and state reservations.
+    /// Active KV comparable at one decode rank's configured drain rate. Grouped
+    /// multi-rank workers aggregate ranks behind one endpoint; TokenSpeed uses
+    /// allocator blocks whose token equivalents depend on packing.
     ///
-    /// Returns `None` for those workers, unverified or incomplete reports,
-    /// excluded ranks, negative running counts, missing capacity and ratios
-    /// outside [0, 1] or non-finite. Native HTTP polls lack verified coverage
-    /// and metrics scrapes lack capacity. A push needs verified rank coverage.
-    /// Legacy usage must agree with running work. Both zero means `Some(0)`.
-    /// Explicit active usage can measure zero or a transfer before decode.
+    /// Returns `None` for those workers, mismatched [`WorkerSpec::dp_rank`],
+    /// unverified or incomplete reports, excluded ranks, negative running
+    /// counts, missing capacity, and non-finite or out-of-range ratios. Native
+    /// HTTP polls lack verified coverage and metrics scrapes lack capacity. Legacy
+    /// usage must agree with running work (`0.0` when idle gives `Some(0)`);
+    /// explicit active usage can measure zero or a transfer before decode.
     pub fn decode_active_kv_tokens(&self, spec: &WorkerSpec) -> Option<u32> {
         let [rank] = self.loads.as_slice() else {
             return None;
         };
+        let rank_matches = match spec.dp_rank {
+            Some(expected) => usize::try_from(rank.dp_rank) == Ok(expected),
+            None => spec.dp_size.unwrap_or(1) == 1,
+        };
         if spec.runtime_type == RuntimeType::TokenSpeed
-            || spec.dp_rank.is_some()
-            || spec.dp_size.unwrap_or(1) != 1
+            || !rank_matches
             || rank.verdict_excluded
             || rank.num_running_reqs < 0
         {
@@ -2911,6 +3002,22 @@ mod health_check_drain_settle_tests {
         let cfg: HealthCheckConfig = serde_json::from_str(json).unwrap();
         assert_eq!(cfg.drain_settle_secs, 5);
     }
+
+    #[test]
+    fn test_health_check_config_defaults_and_empty_json_use_shared_timeout() {
+        let expected = HealthCheckConfig {
+            timeout_secs: 5,
+            check_interval_secs: 60,
+            success_threshold: 2,
+            failure_threshold: 3,
+            disable_health_check: false,
+            drain_settle_secs: 5,
+        };
+        assert_eq!(HealthCheckConfig::DEFAULT, expected);
+        assert_eq!(HealthCheckConfig::default(), expected);
+        let from_empty: HealthCheckConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(from_empty, expected);
+    }
 }
 
 #[cfg(test)]
@@ -3351,6 +3458,15 @@ mod debug_tests {
         }
         let bare = EngineDial::default();
         assert_eq!(bare.api_key(), None);
+        assert!(bare.transport_hook().is_none());
+        let observed = bare
+            .clone()
+            .with_transport_hook(Some(std::sync::Arc::new(|_| {})));
+        assert!(observed.transport_hook().is_some());
+        assert_eq!(
+            format!("{observed:?}"),
+            "EngineDial { api_key: None, key_unsent: false }"
+        );
         assert_eq!(
             format!("{bare:?}"),
             "EngineDial { api_key: None, key_unsent: false }"
@@ -3583,10 +3699,81 @@ mod active_kv_and_rank_coverage_tests {
         assert_eq!(load.decode_active_kv_tokens(&spec), None);
         spec.runtime_type = RuntimeType::Vllm;
         spec.dp_rank = Some(0);
+        spec.dp_size = Some(4);
+        assert_eq!(load.decode_active_kv_tokens(&spec), Some(75_000));
+        spec.dp_rank = Some(1);
         assert_eq!(load.decode_active_kv_tokens(&spec), None);
         spec.dp_rank = None;
         spec.dp_size = Some(2);
         assert_eq!(load.decode_active_kv_tokens(&spec), None);
+    }
+
+    #[test]
+    fn decode_active_kv_measures_pinned_dp_ranks_and_rejects_mismatches() {
+        let whole = WorkerLoadResponse {
+            dp_rank_count: 4,
+            loads: vec![
+                rank(0, 128_000, 83_200, 0.70, Some(0.65)),
+                rank(1, 128_000, 3_840, 0.20, Some(0.03)),
+                rank(2, 128_000, 32_000, 0.40, Some(0.25)),
+                rank(3, 128_000, 0, 0.10, Some(0.0)),
+            ],
+            ..Default::default()
+        };
+        let expected = [83_200, 3_840, 32_000, 0];
+        for (dp_rank, tokens) in expected.into_iter().enumerate() {
+            let mut spec = WorkerSpec::new(format!("grpc://decode:50051@{dp_rank}"));
+            spec.dp_rank = Some(dp_rank);
+            spec.dp_size = Some(4);
+            let projected = whole.clone().for_dp_rank(Some(dp_rank)).unwrap();
+            assert_eq!(projected.decode_active_kv_tokens(&spec), Some(tokens));
+            // An unprojected multi-rank response stays rejected even for a pinned worker.
+            assert_eq!(whole.decode_active_kv_tokens(&spec), None);
+        }
+
+        // Global rank IDs beyond local dp_size (e.g. multi-frontend vLLM) still match by rank.
+        let mut global_spec = WorkerSpec::new("grpc://decode:50051@2");
+        global_spec.runtime_type = RuntimeType::Vllm;
+        global_spec.dp_rank = Some(2);
+        global_spec.dp_size = Some(2);
+        let projected_rank2 = whole.clone().for_dp_rank(Some(2)).unwrap();
+        assert_eq!(
+            projected_rank2.decode_active_kv_tokens(&global_spec),
+            Some(32_000)
+        );
+
+        // Wrong rank, unprojected dp_rank_count, placeholder, unverified, excluded, fleet rollup,
+        // and TokenSpeed all stay rejected on pinned DP workers.
+        let mut mismatch_spec = global_spec.clone();
+        mismatch_spec.dp_rank = Some(1);
+        assert_eq!(
+            projected_rank2.decode_active_kv_tokens(&mismatch_spec),
+            None
+        );
+
+        let mut wide_count = projected_rank2.clone();
+        wide_count.dp_rank_count = 4;
+        assert_eq!(wide_count.decode_active_kv_tokens(&global_spec), None);
+
+        let mut placeholder = projected_rank2.clone();
+        placeholder.loads[0].is_placeholder = true;
+        assert_eq!(placeholder.decode_active_kv_tokens(&global_spec), None);
+
+        let mut unverified = projected_rank2.clone();
+        unverified.dp_rank_count_unverified = true;
+        assert_eq!(unverified.decode_active_kv_tokens(&global_spec), None);
+
+        let mut excluded = projected_rank2.clone();
+        excluded.loads[0].verdict_excluded = true;
+        assert_eq!(excluded.decode_active_kv_tokens(&global_spec), None);
+
+        let mut rollup = projected_rank2.clone();
+        rollup.loads[0].worker = Some("grpc://downstream:50051".to_string());
+        assert_eq!(rollup.decode_active_kv_tokens(&global_spec), None);
+
+        let mut tokenspeed = global_spec;
+        tokenspeed.runtime_type = RuntimeType::TokenSpeed;
+        assert_eq!(projected_rank2.decode_active_kv_tokens(&tokenspeed), None);
     }
 
     fn rank(
@@ -3724,5 +3911,99 @@ mod prefill_work_tests {
         assert_eq!(rank.estimated_running_prefill_tokens, Some(16000.));
         rank.rebase_prefill_work(base + Duration::from_secs(2), base + Duration::from_secs(8));
         assert_eq!(rank.estimated_running_prefill_tokens, Some(0.));
+    }
+}
+
+#[cfg(test)]
+mod provider_type_tests {
+    use super::*;
+
+    #[test]
+    fn from_model_name_excludes_gpt_oss_while_keeping_openai_gpt_prefixes() {
+        for passthrough in [
+            "gpt-oss",
+            "gpt-oss-20b",
+            "gpt-oss-120b",
+            "GPT-OSS-20B",
+            "gpt-oss:20b",
+            "gpt-oss_20b",
+            "gpt-oss.20b",
+            "gpt-oss20b",
+            "gpt-oss/20b",
+            "openai/gpt-oss-120b",
+            "custom-local-model",
+        ] {
+            assert_eq!(
+                ProviderType::from_model_name(passthrough),
+                None,
+                "expected None for {passthrough}"
+            );
+        }
+        assert!(is_gpt_oss_model("GPT-OSS-20B"));
+        assert!(is_gpt_oss_model("openai/gpt-oss_20b"));
+        assert!(!is_gpt_oss_model("gpt-ossified"));
+        assert!(!is_gpt_oss_model("gpt-4o"));
+
+        for (model, expected) in [
+            ("gpt-4o", ProviderType::OpenAI),
+            ("gpt-5", ProviderType::OpenAI),
+            ("gpt-ossified", ProviderType::OpenAI),
+            ("o1-mini", ProviderType::OpenAI),
+            ("o3-mini", ProviderType::OpenAI),
+            ("grok-3", ProviderType::XAI),
+            ("claude-3-5-sonnet", ProviderType::Anthropic),
+            ("gemini-2.5-pro", ProviderType::Gemini),
+        ] {
+            assert_eq!(
+                ProviderType::from_model_name(model),
+                Some(expected),
+                "unexpected provider for {model}"
+            );
+        }
+    }
+
+    #[test]
+    fn from_url_requires_exact_or_dot_delimited_provider_domains() {
+        for unrelated in [
+            "https://api.box.ai",
+            "https://api.box.ai/v1",
+            "https://helix.ai",
+            "https://notopenai.com",
+            "https://myanthropic.com",
+            "https://evilgoogleapis.com",
+            "https://x.ai.example.com",
+            "https://.x.ai",
+            "http://internal-proxy:8000",
+        ] {
+            assert_eq!(
+                ProviderType::from_url(unrelated),
+                None,
+                "expected None for {unrelated}"
+            );
+        }
+
+        for (url, expected) in [
+            ("https://x.ai", ProviderType::XAI),
+            ("https://api.x.ai", ProviderType::XAI),
+            ("https://api.x.ai/v1", ProviderType::XAI),
+            ("https://us.api.x.ai", ProviderType::XAI),
+            ("https://API.X.AI", ProviderType::XAI),
+            ("https://api.x.ai.", ProviderType::XAI),
+            ("https://openai.com", ProviderType::OpenAI),
+            ("https://api.openai.com", ProviderType::OpenAI),
+            ("https://anthropic.com", ProviderType::Anthropic),
+            ("https://api.anthropic.com", ProviderType::Anthropic),
+            ("https://googleapis.com", ProviderType::Gemini),
+            (
+                "https://generativelanguage.googleapis.com",
+                ProviderType::Gemini,
+            ),
+        ] {
+            assert_eq!(
+                ProviderType::from_url(url),
+                Some(expected),
+                "unexpected provider for {url}"
+            );
+        }
     }
 }

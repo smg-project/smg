@@ -11,6 +11,7 @@ use smg_worker::identity::url_door::listed_worker_url_refusal;
 use smg_worker::{
     identity::{basic::ConnectionMode, endpoint::Endpoint, url_door::worker_url_refusal},
     load::monitor::LEAST_POLL_INTERVAL,
+    settings::DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
 };
 use tokio::sync::Semaphore;
 
@@ -354,6 +355,37 @@ pub fn available_cpus() -> usize {
     std::thread::available_parallelism().map_or(1, usize::from)
 }
 
+fn has_zmq_worker_url(mode: &RoutingMode) -> bool {
+    mode.urls()
+        .any(|url| ConnectionMode::from_url(url) == Some(ConnectionMode::Zmq))
+}
+
+fn zmq_config_setting(
+    config: &RouterConfig,
+    supplied_worker_urls: &[String],
+    explicit_zmq_startup_timeout: bool,
+) -> Option<&'static str> {
+    if has_zmq_worker_url(&config.mode)
+        || supplied_worker_urls
+            .iter()
+            .any(|url| ConnectionMode::from_url(url) == Some(ConnectionMode::Zmq))
+    {
+        Some("ipc:// or tcp:// worker URL")
+    } else if config.connection_mode == ConnectionMode::Zmq {
+        Some("connection_mode = zmq")
+    } else if config.zmq_engine_count.is_some() {
+        Some("--zmq-engine-count")
+    } else if config.decode_zmq_engine_count.is_some() {
+        Some("--decode-zmq-engine-count")
+    } else if explicit_zmq_startup_timeout
+        || config.zmq_startup_timeout_secs != DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS
+    {
+        Some("--zmq-startup-timeout-secs")
+    } else {
+        None
+    }
+}
+
 pub(crate) struct ConfigValidator;
 impl ConfigValidator {
     fn validate_routing_shapes(config: &RouterConfig) -> ConfigResult<()> {
@@ -409,22 +441,47 @@ impl ConfigValidator {
         Ok(())
     }
 
-    /// Run these checks first in [`Self::validate`] and alone for `--print-policy-spec` on
-    /// a routing-only configuration. They read no files. Startup checks the Consul address
-    /// and environment when it resolves discovery settings.
+    #[cfg(test)]
     pub(crate) fn validate_routing(config: &RouterConfig) -> ConfigResult<()> {
+        Self::validate_routing_with_inputs(config, &[], false)
+    }
+
+    /// Run these checks first in [`Self::validate_with_inputs`] and alone for
+    /// `--print-policy-spec` on a routing-only configuration. They read no files. Startup checks
+    /// the Consul address and environment when it resolves discovery settings.
+    pub(crate) fn validate_routing_with_inputs(
+        config: &RouterConfig,
+        supplied_worker_urls: &[String],
+        explicit_zmq_startup_timeout: bool,
+    ) -> ConfigResult<()> {
         Self::validate_routing_shapes(config)?;
         Self::validate_overload_thresholds(config)?;
         Self::validate_tenant_resolution(config)?;
         if let Some(discovery) = &config.discovery {
             Self::validate_discovery(discovery, &config.mode)?;
         }
-        Self::validate_compatibility(config)
+        Self::validate_compatibility_with_inputs(
+            config,
+            supplied_worker_urls,
+            explicit_zmq_startup_timeout,
+        )
     }
 
     pub(crate) fn validate(config: &RouterConfig) -> ConfigResult<()> {
+        Self::validate_with_inputs(config, &[], false)
+    }
+
+    pub(crate) fn validate_with_inputs(
+        config: &RouterConfig,
+        supplied_worker_urls: &[String],
+        explicit_zmq_startup_timeout: bool,
+    ) -> ConfigResult<()> {
         // Refuses an unloaded spec path before validate_scheduler_beside_a_waiting_pair reads it.
-        Self::validate_routing(config)?;
+        Self::validate_routing_with_inputs(
+            config,
+            supplied_worker_urls,
+            explicit_zmq_startup_timeout,
+        )?;
         Self::validate_server_settings(config)?;
         Self::validate_server_tls(config)?;
         Self::validate_cors_allowed_origins(config)?;
@@ -590,7 +647,7 @@ impl ConfigValidator {
             field,
             value,
             format!(
-                "--{flag} is refused beside a policy spec (--policy-spec). A request waits in one place only, the queue of an admission's scheduler, and the gateway's own prefill admission would be a second place. Remove --prefill-max-inflight-requests-per-worker, --prefill-queue-size and --prefill-queue-timeout-secs; in the spec, write the cap as a load limit of the `prefill` role on `sent.requests`, and the wait as a queue of that admission's `scheduler`. That load limit is not a strict cap on requests in flight: it counts a send until its request ends or its worker's report states it, so more requests than the limit can prefill on one worker at once. Where the cap must be strict, keep the three flags and state no --policy-spec"
+                "--{flag} is refused beside a policy spec (--policy-spec). A request waits in one place only, the queue of an admission's scheduler, and the gateway's own prefill admission would be a second place. Remove --prefill-max-inflight-requests-per-worker, --prefill-queue-size and --prefill-queue-timeout-secs; in the spec, write the cap as a load limit of the `prefill` role on `candidate.in_flight`, and the wait as a queue of that admission's `scheduler`. That load limit counts a request from its pick until its prefill ends. A gateway under --grand-central-address refuses it: there write `sent.requests`, which counts a send only until its worker's report states it. Requests that arrive at the same instant can pass either limit together: where none may, keep the three flags and state no --policy-spec"
             ),
         ))
     }
@@ -1883,6 +1940,14 @@ impl ConfigValidator {
     }
 
     pub(crate) fn validate_grand_central_address(config: &RouterConfig) -> ConfigResult<()> {
+        Self::validate_grand_central_address_with_inputs(config, &[], false)
+    }
+
+    fn validate_grand_central_address_with_inputs(
+        config: &RouterConfig,
+        supplied_worker_urls: &[String],
+        explicit_zmq_startup_timeout: bool,
+    ) -> ConfigResult<()> {
         if !bounds::CONTROLLER_ANSWER_WAIT_MS.contains(&config.grand_central_answer_wait_ms) {
             return Err(ConfigError::invalid_value(
                 "grand_central_answer_wait_ms",
@@ -1890,15 +1955,25 @@ impl ConfigValidator {
                 bounds::ANSWER_WAIT_REQUIREMENT,
             ));
         }
+        const CERT: &str = "grand_central_client_cert_path";
+        const KEY: &str = "grand_central_client_key_path";
+        let tls_paths = (
+            config.grand_central_ca_cert_path.as_deref(),
+            config.grand_central_client_cert_path.as_deref(),
+            config.grand_central_client_key_path.as_deref(),
+        );
         let Some(address) = &config.grand_central_address else {
-            return match &config.grand_central_ca_cert_path {
-                Some(path) => Err(ConfigError::invalid_value(
-                    "grand_central_ca_cert_path",
-                    path,
-                    "the file proves a controller's certificate: set --grand-central-address",
-                )),
-                None => Ok(()),
+            let (field, path) = match tls_paths {
+                (Some(p), _, _) => ("grand_central_ca_cert_path", p),
+                (_, Some(p), _) => (CERT, p),
+                (_, _, Some(p)) => (KEY, p),
+                (None, None, None) => return Ok(()),
             };
+            return Err(ConfigError::invalid_value(
+                field,
+                path,
+                "controller TLS requires --grand-central-address",
+            ));
         };
         let refuse = |reason: &str| {
             Err(ConfigError::invalid_value(
@@ -1936,7 +2011,17 @@ impl ConfigValidator {
                 return refuse(&format!("the address is {shape}"));
             }
         }
-        if config.mode.worker_count() != 0 {
+        if let Some(setting) =
+            zmq_config_setting(config, supplied_worker_urls, explicit_zmq_startup_timeout)
+        {
+            return refuse(&format!(
+                "a controller does not serve host-local ZMQ workers ({setting}): \
+                 remove --grand-central-address to run ZMQ workers on a standalone gateway \
+                 with --grand-central on, or remove ZMQ settings and register HTTP or gRPC \
+                 workers at the controller"
+            ));
+        }
+        if config.mode.worker_count() != 0 || !supplied_worker_urls.is_empty() {
             return refuse(
                 "the controller supplies the workers: remove --worker-urls, --encode, --prefill and --decode",
             );
@@ -1946,7 +2031,17 @@ impl ConfigValidator {
                 "the controller supplies the workers: remove --service-discovery and --discovery-provider",
             );
         }
-        Ok(())
+        let (field, val, req) = match tls_paths {
+            (_, Some(c), None) => (CERT, c, "--grand-central-client-key-path"),
+            (_, None, Some(k)) => (KEY, k, "--grand-central-client-cert-path"),
+            (None, Some(c), Some(_)) => (CERT, c, "--grand-central-ca-cert-path"),
+            _ => return Ok(()),
+        };
+        Err(ConfigError::invalid_value(
+            field,
+            val,
+            format!("requires {req}"),
+        ))
     }
 
     pub(crate) fn grand_central_address_scope_warning(config: &RouterConfig) -> Option<String> {
@@ -1978,9 +2073,22 @@ impl ConfigValidator {
         })
     }
 
+    #[cfg(test)]
     fn validate_compatibility(config: &RouterConfig) -> ConfigResult<()> {
+        Self::validate_compatibility_with_inputs(config, &[], false)
+    }
+
+    fn validate_compatibility_with_inputs(
+        config: &RouterConfig,
+        supplied_worker_urls: &[String],
+        explicit_zmq_startup_timeout: bool,
+    ) -> ConfigResult<()> {
         Self::validate_policy_document(config)?;
-        Self::validate_grand_central_address(config)?;
+        Self::validate_grand_central_address_with_inputs(
+            config,
+            supplied_worker_urls,
+            explicit_zmq_startup_timeout,
+        )?;
 
         let has_service_discovery = config.discovery.is_some();
         let invalid_decode_policy = match &config.mode {

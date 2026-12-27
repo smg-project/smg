@@ -208,3 +208,27 @@ fn a_missing_router_names_its_feature() {
     assert_eq!(spec_for_backend("gemini").map(|s| s.label), Some("Gemini"));
     assert!(spec_for_backend("oci").is_none());
 }
+
+#[test]
+fn may_take_custom_provider_covers_every_router_that_takes_custom() {
+    let custom = ProviderType::Custom("x".to_string());
+    for spec in known::all() {
+        assert_eq!(
+            spec.may_take_custom_provider(),
+            spec.takes(Some(&custom)),
+            "{}",
+            spec.router_id
+        );
+    }
+    let oci = ExternalRouterSpec {
+        router_id: "http-oci",
+        backend: "oci",
+        label: "OCI",
+        feature: "provider-oci",
+        serves: |p| matches!(p, ProviderType::Custom(name) if name == "oci"),
+        fallback: false,
+        compiled: true,
+        build: |_ctx| Box::pin(async { Err("not built in tests".to_string()) }),
+    };
+    assert!(oci.may_take_custom_provider());
+}

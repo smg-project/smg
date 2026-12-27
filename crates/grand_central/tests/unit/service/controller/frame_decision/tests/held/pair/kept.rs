@@ -23,12 +23,12 @@ fn kept_policy(generation: u64) -> PolicySpec {
     let document = r#"{
       "apiVersion": "smg.policy/v1",
       "generation": 1,
-      "view": { "headers": ["x-session-id"] },
+      "view": { "headers": ["x-session-id"], "routing_key": { "sources": [{ "header": "x-session-id" }] } },
       "profiles": {
         "prefills": { "filter": ["healthy"], "pick": "random" },
         "decodes": { "filter": ["healthy"], "pick": "random" }
       },
-      "sessions": { "sticky": { "sticky_header": "x-session-id", "inflight_cap": 65535 } },
+      "sessions": { "sticky": { "inflight_cap": 65535 } },
       "bindings": [
         { "plan": "pd-pair",
           "profile": { "prefill": "prefills", "decode": "decodes" },

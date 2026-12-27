@@ -43,10 +43,8 @@ struct Reports {
 }
 
 async fn reporting(workers: usize, limits: &[Value]) -> (Bed, Reports) {
-    let mut document = PolicySpec::preset("round_robin").expect("the round_robin preset");
-    document.view.max_report_age_ms = Some(60_000);
     let spec = holding_with(
-        document,
+        PolicySpec::preset("round_robin").expect("the round_robin preset"),
         json!({ "single": limits }),
         StageRegistry::builtin(),
     );
@@ -92,6 +90,7 @@ async fn reporting(workers: usize, limits: &[Value]) -> (Bed, Reports) {
     )]
     let task = tokio::spawn(frame_loads::tell_engine(
         Arc::clone(&bed.store),
+        Arc::clone(&bed.reads.objects),
         bed.reads.loads.clone(),
         stopped,
     ));

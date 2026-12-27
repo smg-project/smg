@@ -17,6 +17,7 @@ mod native;
 pub mod python_chat;
 pub mod registry;
 pub mod sequence;
+pub(crate) mod small_map;
 pub mod stop;
 pub mod stream;
 mod token_text;
@@ -57,8 +58,8 @@ pub use stop::{
 pub use stream::DecodeStream;
 pub use tiktoken::{TiktokenModel, TiktokenTokenizer};
 pub use traits::{
-    ChatTemplateOutput, DecodeStep, Decoder, EncodeJob, Encoder, Encoding, IncrementalDecoder,
-    PromptEncoding, SpecialTokens, TokenIdType, Tokenizer as TokenizerTrait,
+    ChatTemplateOutput, ControlSpan, DecodeStep, Decoder, EncodeJob, Encoder, Encoding,
+    IncrementalDecoder, PromptEncoding, SpecialTokens, TokenIdType, Tokenizer as TokenizerTrait,
 };
 
 /// A cloneable handle that gives every tokenizer implementation one interface.

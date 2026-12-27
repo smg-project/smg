@@ -77,3 +77,22 @@ pub(crate) fn session_keys(rendered: &str) -> Option<u64> {
     assert_eq!(name, GAUGE, "a sample with no label");
     Some(value.parse().expect("a whole number"))
 }
+
+pub(crate) fn worker_requests_total(rendered: &str, worker_url: &str, model: &str) -> u64 {
+    let worker = format!(r#"worker="{worker_url}""#);
+    let model = format!(r#"model="{model}""#);
+    rendered
+        .lines()
+        .find(|line| {
+            line.starts_with("smg_worker_requests_total{")
+                && line.contains(&worker)
+                && line.contains(&model)
+        })
+        .map_or(0, |line| {
+            line.rsplit(' ')
+                .next()
+                .expect("counter value")
+                .parse()
+                .expect("integer counter")
+        })
+}

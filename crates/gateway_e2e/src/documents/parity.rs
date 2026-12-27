@@ -16,7 +16,9 @@ use tokio::{
 };
 
 use crate::{
-    bed::{self, name_of_url, post_load, Ports, Program, HANDED, HOST, LOAD_READ_MS},
+    bed::{
+        self, name_of_url, ports::Source, post_load, Ports, Program, HANDED, HOST, LOAD_READ_MS,
+    },
     cell::is_plain_name,
     files, http,
     script::{self, CHAT, MODEL, ROUTED_WORKER},
@@ -214,6 +216,7 @@ struct Runner<'a> {
     gateway: &'a Path,
     dir: &'a Path,
     workers: Vec<RunningWorker>,
+    source: &'a Source,
 }
 
 impl Runner<'_> {
@@ -232,7 +235,7 @@ impl Runner<'_> {
         let mut tries = 1;
         let mut failed_ports = Vec::new();
         let (mut proc, gw_url, _ports) = loop {
-            let ports = HANDED.pick(2)?;
+            let ports = self.source.pick(2)?;
             match self
                 .start_gateway_once(label, &ports, flags, spec, worker_procs, deadline)
                 .await
@@ -551,6 +554,27 @@ pub(super) async fn check(
     printed_spec: &Path,
     decisions: &Decisions,
 ) -> Result<()> {
+    check_from(
+        gateway,
+        mock_worker,
+        dir,
+        flags,
+        printed_spec,
+        decisions,
+        &Source::Handed(&HANDED),
+    )
+    .await
+}
+
+pub(super) async fn check_from(
+    gateway: &Path,
+    mock_worker: &Path,
+    dir: &Path,
+    flags: &[String],
+    printed_spec: &Path,
+    decisions: &Decisions,
+    source: &Source,
+) -> Result<()> {
     if decisions.has_loads() {
         if let Some(threads) = runtime_worker_threads_flag(flags) {
             ensure!(
@@ -560,12 +584,14 @@ pub(super) async fn check(
         }
     }
     let client = http::client()?;
-    let mut worker_bed = start_workers(&client, mock_worker, dir, &decisions.workers).await?;
+    let mut worker_bed =
+        start_workers(&client, mock_worker, dir, &decisions.workers, source).await?;
     let runner = Runner {
         client,
         gateway,
         dir,
         workers: worker_bed.workers.clone(),
+        source,
     };
     let outcome = async {
         let from_flags = runner
@@ -600,12 +626,13 @@ async fn start_workers(
     mock_worker: &Path,
     dir: &Path,
     specs: &[WorkerSpec],
+    source: &Source,
 ) -> Result<WorkerBed> {
     let deadline = Instant::now() + START_TIMEOUT;
     let mut tries = 1;
     let mut failed_ports = Vec::new();
     loop {
-        let ports = HANDED.pick(specs.len() * 2)?;
+        let ports = source.pick(specs.len() * 2)?;
         match start_workers_once(client, mock_worker, dir, specs, ports, deadline).await {
             Ok(bed) => return Ok(bed),
             Err((error, ports)) if bed::try_again(&error, tries, deadline) => {

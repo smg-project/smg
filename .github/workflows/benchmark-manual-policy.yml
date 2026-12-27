@@ -102,7 +102,7 @@ jobs:
       # file's `sources`), so the two differ in the measured code alone.
       - name: Build the pull request's benchmark
         if: github.event_name == 'pull_request'
-        timeout-minutes: 40
+        timeout-minutes: 60
         run: |
           source "$HOME/.cargo/env"
           mkdir -p "$RUNNER_TEMP/bench-gate"
@@ -113,7 +113,7 @@ jobs:
 
       - name: Build the base branch's benchmark
         if: github.event_name == 'pull_request'
-        timeout-minutes: 40
+        timeout-minutes: 60
         run: |
           source "$HOME/.cargo/env"
           head=$(git rev-parse HEAD)
@@ -134,7 +134,7 @@ jobs:
 
       - name: Run benchmark
         if: github.event_name != 'pull_request'
-        timeout-minutes: 40
+        timeout-minutes: 60
         run: |
           source "$HOME/.cargo/env"
           set -o pipefail

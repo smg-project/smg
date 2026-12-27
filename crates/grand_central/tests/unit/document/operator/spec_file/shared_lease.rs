@@ -67,7 +67,7 @@ fn follow_at(door: &Generations, documents: &[&str]) {
             .apply(document.as_bytes().to_vec(), Format::Yaml);
         applied.expect("a document that runs");
     }
-    let told = leader.generations.standing_sent().expect("it stands");
+    let told = leader.generations.standing_sent();
     let following = door.following(&told);
     following
         .and_then(|following| following.land(None))

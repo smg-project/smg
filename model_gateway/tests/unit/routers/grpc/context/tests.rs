@@ -676,7 +676,7 @@ fn load_guards_report_completion_for_each_side_they_hold() {
 
 #[test]
 fn the_guards_hand_a_requests_end_under_what_rides_with_them() {
-    use smg_worker::identity::basic::WorkerType;
+    use smg_worker::identity::basic::{ConnectionMode, WorkerType};
 
     use crate::routers::{
         common::{
@@ -692,6 +692,7 @@ fn the_guards_hand_a_requests_end_under_what_rides_with_them() {
     let windowed: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("grpc://windowed")
             .worker_type(WorkerType::Decode)
+            .connection_mode(ConnectionMode::Grpc)
             .labels(window.into_iter().collect())
             .build(),
     );

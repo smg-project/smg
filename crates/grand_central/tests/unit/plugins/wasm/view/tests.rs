@@ -38,6 +38,7 @@ fn candidate_row() -> Candidate {
         }),
         load_sampled_at_micros: 99,
         decode_slot: std::num::NonZeroU32::new(28),
+        load_publication: 0,
         session_hit: true,
         session_in_flight: 19,
         pair_class: 20,

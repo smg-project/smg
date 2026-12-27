@@ -606,6 +606,46 @@ async fn a_mark_takes_the_failure_kept_under_its_id() {
     assert_eq!(queue.mark_holders.len(), 1);
 }
 
+#[tokio::test]
+async fn a_take_back_tells_whether_its_mark_still_stood() {
+    type Queue = JobQueue<Script<Work>>;
+    let queue = ScriptQueue::<Work>::new(false).queue;
+    let marks = &queue.cancelled_before_start;
+    let id = WorkerId::new();
+
+    queue.set_cancel_mark(&id);
+    assert!(queue.take_back_cancel_mark(&id), "the mark stood");
+    assert!(marks.is_empty() && queue.mark_holders.is_empty());
+
+    queue.set_cancel_mark(&id);
+    queue.set_cancel_mark(&id);
+    assert!(queue.take_back_cancel_mark(&id));
+    assert!(marks.contains(&id));
+    Queue::end_mark(&DashMap::new(), marks, &id);
+    assert!(!queue.take_back_cancel_mark(&id), "the mark was taken");
+    assert!(queue.mark_holders.is_empty());
+    assert!(!queue.take_back_cancel_mark(&id), "no hold is left");
+
+    queue.set_cancel_mark(&id);
+    queue.set_cancel_mark(&id);
+    Queue::end_mark(&DashMap::new(), marks, &id);
+    assert!(
+        !queue.take_back_cancel_mark(&id),
+        "the first of two holders learns that the mark was taken"
+    );
+    assert!(!queue.take_back_cancel_mark(&id), "and so does the second");
+    assert!(queue.mark_holders.is_empty());
+
+    queue.set_cancel_mark(&id);
+    queue.set_cancel_mark(&id);
+    assert!(queue.take_back_cancel_mark(&id));
+    assert!(
+        queue.take_back_cancel_mark(&id),
+        "the last holder takes back a mark that stood"
+    );
+    assert!(marks.is_empty() && queue.mark_holders.is_empty());
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_port_states_the_callers_asker_on_the_job() {
     let ScriptQueue {
@@ -777,5 +817,107 @@ async fn a_dropped_queue_ends_its_status_cleanup() {
     assert!(
         statuses.upgrade().is_none(),
         "the status cleanup of a dropped queue keeps its statuses"
+    );
+}
+
+#[tokio::test]
+async fn failed_job_passes_start_mark_id_so_late_release_keeps_retry_reservation() {
+    use crate::test_support::WorkerRegistry;
+
+    struct ReservationHost {
+        registry: Arc<WorkerRegistry>,
+        retry_id: Mutex<Option<WorkerId>>,
+        seen: Mutex<Vec<Option<WorkerId>>>,
+    }
+
+    #[async_trait]
+    impl JobHost for ReservationHost {
+        type Job = Work;
+        const NAME: &'static str = "ReservationHost";
+
+        fn mark_id(&self, job: &Work) -> Option<WorkerId> {
+            self.registry.get_id_by_url_or_reservation(job.key())
+        }
+
+        async fn execute(
+            self: &Arc<Self>,
+            job: &Work,
+            _run: &JobRun<'_>,
+        ) -> Result<String, String> {
+            self.registry.release_reservation(job.key());
+            let retry = self.registry.reserve_id_for_url(job.key());
+            *self.retry_id.lock().unwrap() = Some(retry);
+            Err("create failed after removal".to_string())
+        }
+
+        fn failed_with_id(&self, job: &Work, own_id: Option<&WorkerId>) {
+            self.seen.lock().unwrap().push(own_id.cloned());
+            if let Some(id) = own_id {
+                self.registry.release_reservation_if_id(job.key(), id);
+            }
+        }
+    }
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let host = Arc::new(ReservationHost {
+        registry: Arc::clone(&registry),
+        retry_id: Mutex::new(None),
+        seen: Mutex::new(Vec::new()),
+    });
+    let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&host));
+    let url = Work::Other("first").key();
+    let old_id = registry.reserve_id_for_url(url);
+
+    let outcome = queue
+        .submit_and_wait(Work::Other("first"), Duration::from_secs(5))
+        .await;
+    assert_eq!(
+        outcome,
+        Err(JobOutcomeError::Failed(
+            "create failed after removal".to_string()
+        ))
+    );
+
+    let retry_id = host
+        .retry_id
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("execute reserved retry id");
+    assert_ne!(retry_id, old_id);
+    assert_eq!(
+        registry.get_id_by_url_or_reservation(url),
+        Some(retry_id.clone()),
+        "failed_with_id must pass the start mark_id so the retry reservation survives"
+    );
+
+    let kept = DashMap::new();
+    let mut slot = Kept::default();
+    slot.place(Work::Other("kept"), true);
+    kept.insert(url.to_string(), slot);
+    JobQueue::run_kept(
+        url,
+        &host,
+        &queue.status_map,
+        &kept,
+        &queue.cancelled_before_start,
+    )
+    .await;
+    let kept_retry = host
+        .retry_id
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("run_kept reserved next retry id");
+    assert_ne!(kept_retry, retry_id);
+    assert_eq!(
+        registry.get_id_by_url_or_reservation(url),
+        Some(kept_retry),
+        "run_kept must also pass the start mark_id to failed_with_id"
+    );
+    assert_eq!(
+        *host.seen.lock().unwrap(),
+        vec![Some(old_id), Some(retry_id)],
+        "both process_job and run_kept must forward the start mark_id to failed_with_id"
     );
 }

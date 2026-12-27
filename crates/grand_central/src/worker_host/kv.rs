@@ -914,6 +914,11 @@ impl KvEventSink for KvAdapter {
         });
     }
 
+    fn removed_count(&self, id: WorkerId) -> usize {
+        self.removed(id);
+        0
+    }
+
     fn block_size(&self, model: &str) -> Option<u32> {
         self.tables.block_size(model)
     }

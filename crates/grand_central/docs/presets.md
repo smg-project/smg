@@ -76,7 +76,7 @@ The [preset constructors](../src/document/spec/presets.rs) build them.
 
 ## Each preset's spec
 
-The ring presets list their sources under `view.routing_key`, and `manual` names its header in its sessions rule.
+The ring presets and `manual` list their sources under `view.routing_key`.
 The host resolves a key from them and supplies it: a header in a `DecideRequest` alone creates no key.
 [Keys and shadows](embedding.md#keys-and-shadows-a-hosts-calls) has the calls.
 
@@ -295,13 +295,15 @@ The profile names no scorer.
 apiVersion: smg.policy/v1
 view:
   headers: [x-smg-routing-key]
+  routing_key:
+    sources:
+      - header: x-smg-routing-key
 profiles:
   manual:
     filter: [healthy, not-overloaded, not-tried]
     pick: manual
 sessions:
   manual:
-    sticky_header: x-smg-routing-key
     assignment: random
     ttl_s: 14400
     sweep_s: 60

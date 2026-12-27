@@ -395,7 +395,7 @@ fn request_matched_passthrough_probes_up_to_draw_bound_before_fallback() {
     );
 
     let loaded = pick_engine.loaded();
-    let gold_headers = shown(&loaded.document.spec, &[("x-tier", "gold")], |_| None);
+    let gold_headers = shown(&loaded.document.spec, &[("x-tier", "gold")], None);
     let gold_facts = RequestFacts {
         model: MODEL,
         phase: Phase::Single,
@@ -779,11 +779,11 @@ fn header_matched_sampled_sessions_and_mixed_target_specs_use_direct_takers() {
     );
 
     let sessions_spec = r#"{"apiVersion":"smg.policy/v1","generation":1,
-        "view":{"headers":["x-tier","x-talk"]},
+        "view":{"headers":["x-tier","x-talk"],"routing_key":{"sources":[{"header":"x-talk"}]}},
         "profiles":{
           "gold":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"},
           "base":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
-        "sessions":{"sticky":{"sticky_header":"x-talk"}},
+        "sessions":{"sticky":{}},
         "bindings":[
           {"match":{"model":"*","header":{"name":"x-tier","values":["gold"]}},"profile":"gold","sessions":"sticky"},
           {"match":{"model":"*"},"profile":"base","sessions":"sticky"}]}"#;
@@ -1108,11 +1108,11 @@ fn header_matched_session_first_decision_keeps_full_budget() {
             })
             .expect("free picker name");
         let spec_json = r#"{"apiVersion":"smg.policy/v1","generation":1,
-            "view":{"headers":["x-tier","x-talk"]},
+            "view":{"headers":["x-tier","x-talk"],"routing_key":{"sources":[{"header":"x-talk"}]}},
             "profiles":{
               "gold":{"filter":["healthy","not-overloaded","not-tried"],"pick":"counting"},
               "base":{"filter":["healthy","not-overloaded","not-tried"],"pick":"counting"}},
-            "sessions":{"sticky":{"sticky_header":"x-talk"}},
+            "sessions":{"sticky":{}},
             "bindings":[
               {"match":{"model":"plain-model"},"profile":"base"},
               {"match":{"model":"*","header":{"name":"x-tier","values":["gold"]}},"profile":"gold","sessions":"sticky"},
@@ -1308,8 +1308,8 @@ fn pick_direct_bounds_turns_draws_and_defers_custom_pickers_without_scanning_poo
     let profile_of = |tier: Option<&str>| {
         let carried = tier.map(|v| [("x-tier", v)]);
         let headers = match &carried {
-            Some(pair) => shown(&loaded.document.spec, pair, |_| None),
-            None => shown(&loaded.document.spec, &(), |_| None),
+            Some(pair) => shown(&loaded.document.spec, pair, None),
+            None => shown(&loaded.document.spec, &(), None),
         };
         let facts = RequestFacts {
             model: MODEL,
@@ -1602,11 +1602,11 @@ fn direct_short_path_defers_scanning_custom_picker_before_invoking_it() {
         .expect("free picker name");
 
     let spec_json = r#"{"apiVersion":"smg.policy/v1","generation":1,
-        "view":{"headers":["x-tier","x-talk"]},
+        "view":{"headers":["x-tier","x-talk"],"routing_key":{"sources":[{"header":"x-talk"}]}},
         "profiles":{
           "gold":{"filter":["healthy","not-overloaded","not-tried"],"pick":"scanning"},
           "base":{"filter":["healthy","not-overloaded","not-tried"],"pick":"scanning"}},
-        "sessions":{"sticky":{"sticky_header":"x-talk"}},
+        "sessions":{"sticky":{}},
         "bindings":[
           {"match":{"model":"*","header":{"name":"x-tier","values":["gold"]}},"profile":"gold","sessions":"sticky"},
           {"match":{"model":"*"},"profile":"base","sessions":"sticky"}]}"#;
@@ -1651,7 +1651,7 @@ fn bounded_round_robin_miss_does_not_replay_concurrent_turn() {
     let engine = hosted(engine_of(&doc));
     let loaded = engine.loaded();
 
-    let hdr = shown(&loaded.document.spec, &[("x-tier", "turns")], |_| None);
+    let hdr = shown(&loaded.document.spec, &[("x-tier", "turns")], None);
     let facts = RequestFacts {
         model: MODEL,
         phase: Phase::Single,
@@ -1744,7 +1744,7 @@ fn pick_direct_round_robin_without_draws_turn_advances_on_refusal_and_contention
     let engine = hosted(engine_of(&doc));
     let loaded = engine.loaded();
 
-    let hdr = shown(&loaded.document.spec, &[("x-tier", "turns")], |_| None);
+    let hdr = shown(&loaded.document.spec, &[("x-tier", "turns")], None);
     let facts = RequestFacts {
         model: MODEL,
         phase: Phase::Single,

@@ -5,7 +5,7 @@ use std::{
 
 use super::{broken, tally};
 use crate::{
-    cell::{Answers, Bound, EndOrder, HeaderRule, Role, Statuses, Worker},
+    cell::{media_item_count, Answers, Bound, Cell, EndOrder, HeaderRule, Role, Statuses, Step},
     receipts::Receipts,
     script::{Answer, Seen},
 };
@@ -13,10 +13,12 @@ use crate::{
 pub(super) fn answers(
     want: &Answers,
     got: &[Answer],
-    workers: &[Worker],
+    path: &str,
+    cell: &Cell,
     seen: &Seen,
     findings: &mut Vec<String>,
 ) {
+    let workers = &cell.workers;
     let of = want.of.as_str();
     match &want.status {
         Statuses::Every(status) => findings.extend(broken(
@@ -66,6 +68,11 @@ pub(super) fn answers(
             },
         ));
     }
+    let prefill: BTreeSet<&str> = workers
+        .iter()
+        .filter(|worker| worker.role() == Role::Prefill)
+        .map(|worker| worker.name.as_str())
+        .collect();
     let served = tally(got.iter().map(|answer| answer.worker.as_deref()));
     let by_worker = || {
         let parts: Vec<String> = served
@@ -74,7 +81,29 @@ pub(super) fn answers(
             .collect();
         parts.join(", ")
     };
+    let encoded = tally(got.iter().flat_map(|a| {
+        a.encodes
+            .iter()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>()
+    }));
     for (worker, bound) in &want.worker {
+        if prefill.contains(worker.as_str()) {
+            continue;
+        }
+        if workers
+            .iter()
+            .any(|w| w.name == *worker && w.role() == Role::Encode)
+        {
+            let count = encoded.get(worker.as_str()).copied().unwrap_or(0);
+            if !bound.holds(count) {
+                findings.push(format!(
+                    "`{of}`: `{worker}` encoded {count} of the {} answers, where the cell expects {bound} (by worker: {encoded:?})",
+                    got.len(),
+                ));
+            }
+            continue;
+        }
         let count = served.get(&Some(worker.as_str())).copied().unwrap_or(0);
         if !bound.holds(count) {
             findings.push(format!(
@@ -99,7 +128,7 @@ pub(super) fn answers(
                     "`{of}`: the workers did not serve in turn from answer {answer}"
                 ));
             }
-            findings.extend(prefill_out_of_turn(of, got, workers, &seen.receipts));
+            findings.extend(encode_out_of_turn(of, got, cell));
         }
         Some(false) => {
             if let Some(missing) = got.iter().position(|answer| answer.worker.is_none()) {
@@ -115,6 +144,7 @@ pub(super) fn answers(
         }
         None => {}
     }
+    prefill_side(of, want, got, &prefill, &seen.receipts, findings);
     if let Some(bound) = &want.took_ms {
         findings.extend(broken(
             of,
@@ -180,6 +210,12 @@ pub(super) fn answers(
                     workers
                 ));
             }
+        }
+    }
+    if let Some(stream) = &want.stream {
+        match stream {
+            Some(rule) => super::stream::check(of, *rule, got, path, findings),
+            None => findings.push(format!("`{of}`: `answers.stream` is null")),
         }
     }
     if let Some(order) = &want.ended_before {
@@ -281,52 +317,157 @@ fn end_times(target: &EndOrder, seen: &Seen) -> Result<Vec<Option<Duration>>, St
     }
 }
 
-/// The finding where a pair's prefill workers did not serve in turn, or where
-/// an ambiguous request ID leaves their turns unread. A request with no
-/// prefill receipt, or more than one, breaks the turns there.
-fn prefill_out_of_turn(
+/// A pair's prefill side: answers naming a prefill worker are read by header;
+/// others by receipts. Fails where an answer's ID is ambiguous or lacks a
+/// receipt while an unowned prefill receipt exists.
+fn prefill_side(
     of: &str,
+    want: &Answers,
     got: &[Answer],
-    workers: &[Worker],
+    prefill: &BTreeSet<&str>,
     receipts: &Receipts,
-) -> Option<String> {
-    let prefill: BTreeSet<&str> = workers
+    findings: &mut Vec<String>,
+) {
+    let counted: Vec<_> = want
+        .worker
         .iter()
-        .filter(|worker| worker.role() == Role::Prefill)
-        .map(|worker| worker.name.as_str())
+        .filter(|(worker, _)| prefill.contains(worker.as_str()))
         .collect();
-    if prefill.is_empty() {
-        return None;
-    }
+    let one_worker = want.one_worker && !prefill.is_empty();
+    let in_turn = want.in_turn == Some(Some(true)) && !prefill.is_empty();
+    let word = if !counted.is_empty() {
+        "worker"
+    } else if one_worker {
+        "one_worker"
+    } else if in_turn {
+        "in_turn"
+    } else {
+        return;
+    };
+    let named = |answer: &Answer| prefill.get(answer.worker.as_deref()?).copied();
     for (index, answer) in got.iter().enumerate() {
+        if named(answer).is_some() {
+            continue;
+        }
         if let Some(why) = receipts.ambiguity(&answer.id) {
-            return Some(format!(
-                "`{of}`: answer {} has an ambiguous request id, so `in_turn` cannot tell its \
+            findings.push(format!(
+                "`{of}`: answer {} has an ambiguous request id, so `{word}` cannot tell its \
                  prefill receipts apart (id `{}`: {why})",
                 index + 1,
                 answer.id
             ));
+            return;
+        }
+        if let Some(lost) = receipts
+            .unowned_for(&answer.id)
+            .find(|receipt| prefill.contains(receipt.worker.as_str()))
+        {
+            findings.push(format!(
+                "`{of}`: answer {} (id `{}`) has no receipts while a receipt of `{}` matches no \
+                 request (x-request-id {:?}, id {:?}), so `{word}` cannot tell its prefill \
+                 receipts apart",
+                index + 1,
+                answer.id,
+                lost.worker,
+                lost.x_request_id,
+                lost.request_id
+            ));
+            return;
         }
     }
-    let received = |answer: &Answer| {
-        let mut by = receipts.workers_of(&answer.id);
-        by.retain(|worker| prefill.contains(worker));
-        by
-    };
-    let served: Vec<Option<&str>> = got
+    let by_answer: Vec<Vec<&str>> = got
         .iter()
-        .map(|answer| match received(answer)[..] {
+        .map(|answer| match named(answer) {
+            Some(name) => vec![name],
+            None => receipts
+                .workers_of(&answer.id)
+                .into_iter()
+                .filter(|worker| prefill.contains(worker))
+                .collect(),
+        })
+        .collect();
+    let share = |name: &str| by_answer.iter().filter(|by| by.contains(&name)).count();
+    let by_prefill = || {
+        let none = by_answer.iter().filter(|by| by.is_empty()).count();
+        let each = prefill.iter().map(|name| format!("{name} {}", share(name)));
+        each.chain([format!("none {none}")])
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    for (worker, bound) in counted {
+        let count = share(worker) as u64;
+        if !bound.holds(count) {
+            findings.push(format!(
+                "`{of}`: `{worker}` received the request of {count} of the {} answers, where \
+                 the cell expects {bound} (by prefill worker: {})",
+                got.len(),
+                by_prefill()
+            ));
+        }
+    }
+    let by_receipt = got.iter().any(|answer| named(answer).is_none());
+    if !by_receipt {
+        return;
+    }
+    if one_worker {
+        let one = by_answer.first().and_then(|by| by.first()).copied();
+        let holds = one.is_some_and(|first| {
+            by_answer
+                .iter()
+                .all(|by| !by.is_empty() && by.iter().all(|&worker| worker == first))
+        });
+        if !holds {
+            findings.push(format!(
+                "`{of}`: one prefill worker was to receive every request (by prefill worker: {})",
+                by_prefill()
+            ));
+        }
+    }
+    if !in_turn {
+        return;
+    }
+    let served: Vec<Option<&str>> = by_answer
+        .iter()
+        .map(|by| match by[..] {
             [one] => Some(one),
             _ => None,
         })
         .collect();
-    let at = out_of_turn(&served)?;
+    let Some(at) = out_of_turn(&served) else {
+        return;
+    };
     let first = &got[at - 1];
-    Some(format!(
+    findings.push(format!(
         "`{of}`: the prefill workers did not serve in turn from answer {at} (request `{}`, \
          prefill receipts of {:?})",
         first.id,
-        received(first)
+        by_answer[at - 1]
+    ));
+}
+
+fn encode_out_of_turn(of: &str, got: &[Answer], cell: &Cell) -> Option<String> {
+    if !cell.workers.iter().any(|w| w.role() == Role::Encode) {
+        return None;
+    }
+    let has_media = cell.script.iter().any(|s| {
+        matches!(
+            s,
+            Step::Send(s) if s.name == of && media_item_count(s.path.as_deref(), s.body.as_ref()) > 0
+        )
+    });
+    if !has_media {
+        return broken(of, got, "ran an encode for a text request", |a| {
+            a.came() && !a.encodes.is_empty()
+        });
+    }
+    let served: Vec<_> = got
+        .iter()
+        .map(|a| (a.encodes.len() == 1).then(|| a.encodes[0].as_str()))
+        .collect();
+    let at = out_of_turn(&served)?;
+    Some(format!(
+        "`{of}`: the encode workers did not serve in turn from answer {at} (encodes of {:?})",
+        got[at - 1].encodes
     ))
 }
 

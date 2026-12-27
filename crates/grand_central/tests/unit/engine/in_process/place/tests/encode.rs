@@ -2,6 +2,7 @@
 
 #[path = "encode/admission/admitted.rs"]
 mod admitted;
+mod asked_again;
 mod budget;
 mod by_estimate;
 mod by_request;

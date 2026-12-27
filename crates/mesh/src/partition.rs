@@ -54,13 +54,33 @@ impl PartitionDetector {
     /// Update last seen time for a node.
     pub fn update_last_seen(&self, node_name: &str) {
         let mut last_seen = self.last_seen.write();
-        last_seen.insert(node_name.to_string(), Instant::now());
+        Self::record_last_seen(&mut last_seen, node_name, Instant::now());
+    }
+
+    #[cfg(test)]
+    fn update_last_seen_at(&self, node_name: &str, now: Instant) {
+        let mut last_seen = self.last_seen.write();
+        Self::record_last_seen(&mut last_seen, node_name, now);
+    }
+
+    fn record_last_seen(last_seen: &mut BTreeMap<String, Instant>, node_name: &str, now: Instant) {
+        last_seen
+            .entry(node_name.to_string())
+            .and_modify(|seen| *seen = (*seen).max(now))
+            .or_insert(now);
     }
 
     /// Classify the partition from the `Alive` nodes of `cluster_state` and when each was last
     /// seen, and keep the result as the current state.
     pub fn detect_partition(&self, cluster_state: &BTreeMap<String, NodeState>) -> PartitionState {
-        let now = Instant::now();
+        self.detect_partition_at(cluster_state, Instant::now())
+    }
+
+    fn detect_partition_at(
+        &self,
+        cluster_state: &BTreeMap<String, NodeState>,
+        now: Instant,
+    ) -> PartitionState {
         let last_seen = self.last_seen.read();
 
         let mut alive_count = 0;
@@ -113,7 +133,14 @@ impl PartitionDetector {
         &self,
         cluster_state: &BTreeMap<String, NodeState>,
     ) -> Vec<String> {
-        let now = Instant::now();
+        self.get_unreachable_nodes_at(cluster_state, Instant::now())
+    }
+
+    fn get_unreachable_nodes_at(
+        &self,
+        cluster_state: &BTreeMap<String, NodeState>,
+        now: Instant,
+    ) -> Vec<String> {
         let last_seen = self.last_seen.read();
         cluster_state
             .iter()

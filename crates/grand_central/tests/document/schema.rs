@@ -228,6 +228,12 @@ fn the_committed_schema_admits_a_filter_by_its_name_and_by_its_name_with_paramet
     }
     assert_eq!(names[1]["pattern"], SIGNAL_TERM);
     assert_eq!(defs["Capacity"]["anyOf"][1]["pattern"], SIGNAL_TERM);
+    let capacity = &defs["HasCapacityParams"];
+    assert_eq!(capacity["additionalProperties"], false);
+    assert_eq!(
+        capacity["properties"]["refusal"]["$ref"],
+        "#/$defs/RefusalSpec"
+    );
 }
 
 fn objects_are_closed(value: &Value, at: &str, open: &mut Vec<String>) {
@@ -533,6 +539,7 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
     assert_eq!(reopen["minimum"], 1);
     assert_eq!(reopen["maximum"], 100);
     assert_eq!(reopen["multipleOf"], 1);
+    assert_eq!(reopen["default"], 90);
     assert_eq!(
         field("BindingSpec", "admission")["type"],
         serde_json::json!(["string", "null"])
@@ -558,13 +565,11 @@ fn the_schema_states_the_api_version() {
 #[test]
 fn the_schema_states_a_header_name_wherever_a_document_writes_one() {
     let schema = serde_json::to_value(PolicySpec::schema()).expect("a JSON value");
-    for (def, list) in [("ViewSpec", "headers"), ("SessionsSpec", "headers")] {
-        assert_eq!(
-            property(&schema, def, list)["items"]["pattern"],
-            HEADER_NAME,
-            "{def}.{list}"
-        );
-    }
+    assert_eq!(
+        property(&schema, "ViewSpec", "headers")["items"]["pattern"],
+        HEADER_NAME,
+        "ViewSpec.headers"
+    );
     for (def, name) in [
         ("HeaderMatch", "name"),
         ("KeySourceSpec", "header"),
@@ -576,12 +581,9 @@ fn the_schema_states_a_header_name_wherever_a_document_writes_one() {
             "{def}.{name}"
         );
     }
-    // A spec that names `view.routing_key` leaves the sticky header out, so
-    // the same characters are taken there with none at all.
-    assert_eq!(
-        property(&schema, "SessionsSpec", "sticky_header")["pattern"],
-        "^[a-z0-9!#$%&'*+.^_`|~-]*$"
-    );
+    let sessions = &schema["$defs"]["SessionsSpec"]["properties"];
+    assert!(sessions.get("sticky_header").is_none());
+    assert!(sessions.get("headers").is_none());
 }
 
 #[test]
@@ -610,7 +612,6 @@ fn the_schema_refuses_a_name_listed_twice() {
         ("ViewSpec", "zones"),
         ("ViewSpec", "runtimes"),
         ("ViewSpec", "engines"),
-        ("SessionsSpec", "headers"),
         ("RoutingKeySpec", "sources"),
         ("BindingSpec", "labels"),
         ("HeaderMatch", "values"),

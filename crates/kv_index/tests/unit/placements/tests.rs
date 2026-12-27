@@ -191,6 +191,38 @@ fn a_batch_removal_takes_every_worker_of_the_batch() {
 }
 
 #[test]
+fn remove_workers_purges_every_listed_url_across_all_models() {
+    let store = ModelPlacements::new();
+    let tokens_a: Vec<u32> = (0..16).collect();
+    let tokens_b: Vec<u32> = (100..116).collect();
+    let now = Instant::now();
+    for model in ["m", "n"] {
+        for worker in ["w1", "w2", "w3"] {
+            store.record(model, NONE, &tokens_a, &[16], worker, now, TTL);
+        }
+        store.record(model, NONE, &tokens_b, &[16], "w1", now, TTL);
+    }
+
+    store.remove_workers::<&str>(&[]);
+    assert_eq!(live(&store, &tokens_a, now).unwrap().len(), 3);
+
+    store.remove_workers(&["w1", "w2"]);
+    for model in ["m", "n"] {
+        let key_a = (16, hash_token_head(NONE, &tokens_a[..16]));
+        let key_b = (16, hash_token_head(NONE, &tokens_b[..16]));
+        let held_a = store.live_holders(model, key_a, now, TTL, |holders| {
+            holders
+                .iter()
+                .map(|h| h.worker_url.clone())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(held_a.unwrap(), ["w3"]);
+        assert!(store.live_holders(model, key_b, now, TTL, |_| ()).is_none());
+        assert_eq!(store.get(model).unwrap().len(), 1);
+    }
+}
+
+#[test]
 fn a_fourth_holder_of_one_instant_evicts_the_first_written() {
     let store = ModelPlacements::new();
     let tokens: Vec<u32> = (0..16).collect();

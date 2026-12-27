@@ -31,11 +31,17 @@ pub struct Sent {
     pub open: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rid: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub x_request_id_unselected: bool,
 }
 
 impl Sent {
     pub fn effective_id(&self) -> &str {
         self.echoed_id.as_deref().unwrap_or(&self.id)
+    }
+
+    fn rewrites_x_request_id(&self) -> bool {
+        self.to.is_none() && !self.x_request_id_unselected
     }
 
     /// The wire key this request owns: `body.rid` (even empty), else a non-empty effective ID.
@@ -46,7 +52,7 @@ impl Sent {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Receipt {
     pub worker: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -176,6 +182,7 @@ impl Receipts {
             via: None,
             open,
             rid: rid.map(str::to_string),
+            x_request_id_unselected: to.is_some(),
         });
         id
     }
@@ -187,6 +194,18 @@ impl Receipts {
             .find(|entry| entry.send == send && entry.number == number)
         {
             entry.via = via.map(str::to_string);
+        }
+    }
+
+    pub fn set_x_request_id_selected(&mut self, send: &str, number: u32, selected: bool) {
+        if let Some(entry) = self
+            .sent
+            .iter_mut()
+            .find(|entry| entry.send == send && entry.number == number)
+        {
+            self.ambiguous_by_sent.clear();
+            self.unowned.clear();
+            entry.x_request_id_unselected = !selected;
         }
     }
 
@@ -335,20 +354,99 @@ impl Receipts {
             .collect()
     }
 
+    pub fn receipts_of_sent(&self, idx: usize) -> &[Receipt] {
+        if self.by_sent.len() == self.sent.len() {
+            self.by_sent.get(idx).map_or(&[], Vec::as_slice)
+        } else {
+            self.sent.get(idx).map_or(&[], |entry| self.of(&entry.id))
+        }
+    }
+
+    /// Counts unmatched receipts for `worker` accepted by `keep_receipt` whose every
+    /// candidate send accepted by `include_send` satisfies `pred`.
+    pub(crate) fn count_unmatched_where(
+        &self,
+        worker: &str,
+        include_send: impl Fn(usize, &Sent) -> bool,
+        mut keep_receipt: impl FnMut(&Receipt) -> bool,
+        pred: impl Fn(usize) -> bool,
+    ) -> u64 {
+        if !self.unmatched.iter().any(|r| r.worker == worker) {
+            return 0;
+        }
+        let (mut http, mut eff, mut wire) = (HashMap::new(), HashMap::new(), HashMap::new());
+        let (mut http_ok, mut eff_ok, mut wire_ok) =
+            (HashMap::new(), HashMap::new(), HashMap::new());
+        for (idx, entry) in self.sent.iter().enumerate() {
+            if !include_send(idx, entry) {
+                continue;
+            }
+            let ok = pred(idx);
+            each_http_key(entry, |k| {
+                record_owner(&mut http, k, idx);
+                *http_ok.entry(k).or_insert(true) &= ok;
+            });
+            record_owner(&mut eff, entry.effective_id(), idx);
+            *eff_ok.entry(entry.effective_id()).or_insert(true) &= ok;
+            if let Some(k) = entry.wire_key() {
+                record_owner(&mut wire, k, idx);
+                *wire_ok.entry(k).or_insert(true) &= ok;
+            }
+        }
+        self.unmatched
+            .iter()
+            .filter(|r| r.worker == worker && keep_receipt(r))
+            .filter(|r| match resolve(r, &http, &eff, &wire, self.grpc) {
+                Resolved::Matched(i) => pred(i),
+                Resolved::AmbiguousKey(k, _, AmbiguousKind::Http) => http_ok.get(k) == Some(&true),
+                Resolved::AmbiguousKey(k, _, AmbiguousKind::Effective) => {
+                    eff_ok.get(k) == Some(&true)
+                }
+                Resolved::AmbiguousKey(k, _, AmbiguousKind::Wire) => wire_ok.get(k) == Some(&true),
+                Resolved::AmbiguousOverlap {
+                    uniques, shared, ..
+                } => {
+                    (!uniques.is_empty() || !shared.is_empty())
+                        && uniques.iter().all(|&i| pred(i))
+                        && shared.iter().all(|(k, _)| wire_ok.get(k) == Some(&true))
+                }
+                Resolved::Unmatched => false,
+            })
+            .count() as u64
+    }
+
+    /// A request's receipts, or an error when they cannot be correlated (stale index,
+    /// ambiguity, empty gRPC `body.rid`, or an ID the gateway replaces).
+    pub(crate) fn correlation_of(&self, send: &str, number: u32) -> Result<&[Receipt], String> {
+        let n = self.sent.len();
+        if self.by_sent.len() != n || self.ambiguous_by_sent.len() != n {
+            return Err("receipts are not indexed".into());
+        }
+        let i = self
+            .sent
+            .iter()
+            .position(|e| e.send == send && e.number == number)
+            .ok_or_else(|| format!("request {} was not recorded", number + 1))?;
+        if let Some(note) = self.ambiguous_by_sent[i] {
+            return Err(self.ambiguous_notes[note].clone());
+        }
+        let entry = &self.sent[i];
+        let id = entry.effective_id();
+        if self.grpc && entry.rid.as_deref() == Some("") {
+            return Err("empty `body.rid`".into());
+        }
+        if !is_acceptable_inbound_id(id) {
+            return Err(format!("request id `{id}` is replaced by the gateway"));
+        }
+        Ok(self.by_sent[i].as_slice())
+    }
+
     pub fn of_send<'a>(&'a self, send: &'a str) -> impl Iterator<Item = (&'a Sent, &'a [Receipt])> {
-        let has_indexed = self.by_sent.len() == self.sent.len();
         self.sent
             .iter()
             .enumerate()
             .filter(move |(_, entry)| entry.send == send)
-            .map(move |(idx, entry)| {
-                let receipts = if has_indexed {
-                    self.by_sent[idx].as_slice()
-                } else {
-                    self.of(&entry.id)
-                };
-                (entry, receipts)
-            })
+            .map(move |(idx, entry)| (entry, self.receipts_of_sent(idx)))
     }
 
     pub fn gateway_sent(&self) -> impl Iterator<Item = &Sent> {
@@ -393,6 +491,20 @@ struct OwnerMaps<'a> {
     wire: HashMap<&'a str, Ownership>,
 }
 
+fn each_http_key<'a>(entry: &'a Sent, mut f: impl FnMut(&'a str)) {
+    let trimmed = entry.id.trim_matches([' ', '\t']);
+    if entry.rewrites_x_request_id() && !is_acceptable_inbound_id(trimmed) {
+        if let Some(echoed) = entry.echoed_id.as_deref() {
+            f(echoed);
+        }
+        return;
+    }
+    f(entry.id.as_str());
+    if trimmed != entry.id {
+        f(trimmed);
+    }
+}
+
 fn owner_maps(sent: &[Sent]) -> OwnerMaps<'_> {
     let mut owners = OwnerMaps {
         sent: HashMap::new(),
@@ -403,12 +515,7 @@ fn owner_maps(sent: &[Sent]) -> OwnerMaps<'_> {
     for (idx, entry) in sent.iter().enumerate() {
         record_owner(&mut owners.sent, entry.id.as_str(), idx);
         record_owner(&mut owners.effective, entry.effective_id(), idx);
-        record_owner(&mut owners.http, entry.id.as_str(), idx);
-        if !is_acceptable_inbound_id(&entry.id) {
-            if let Some(echoed) = entry.echoed_id.as_deref() {
-                record_owner(&mut owners.http, echoed, idx);
-            }
-        }
+        each_http_key(entry, |k| record_owner(&mut owners.http, k, idx));
         if let Some(wire_key) = entry.wire_key() {
             record_owner(&mut owners.wire, wire_key, idx);
         }
@@ -546,16 +653,16 @@ fn classify_ambiguity(
         if by_sent[idx].is_some() {
             continue;
         }
+        let mut http_note = None;
+        each_http_key(entry, |k| {
+            if http_note.is_none() {
+                http_note = ambiguous_http_keys.get(k);
+            }
+        });
         let note_idx = ambiguous_sent_keys
             .get(entry.id.as_str())
             .or_else(|| ambiguous_effective_keys.get(entry.effective_id()))
-            .or_else(|| ambiguous_http_keys.get(entry.id.as_str()))
-            .or_else(|| {
-                (!is_acceptable_inbound_id(&entry.id))
-                    .then_some(entry.echoed_id.as_deref())
-                    .flatten()
-                    .and_then(|echoed| ambiguous_http_keys.get(echoed))
-            })
+            .or(http_note)
             .or_else(|| {
                 entry
                     .wire_key()

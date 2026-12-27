@@ -122,24 +122,35 @@ async fn a_share_under_one_is_a_part_of_the_room_a_signals_values_leave() {
     publish_reports(engine, &stating(&[80.0, 40.0]));
     let place = || {
         let request = request(-100, 0, None, WorkerLists::Single(members.lent()));
-        engine.place(&request).expect("a placement")
+        engine.place(&request)
     };
-    let passed = [place(), place(), place(), place()];
-    let over = place();
+    let passed = [
+        place().expect("1"),
+        place().expect("2"),
+        place().expect("3"),
+        place().expect("4"),
+    ];
+    let Err(Unplaced::Held(over)) = place() else {
+        panic!("fifth request must hold");
+    };
     assert_eq!(counted(engine, AdmissionResult::Passed), 4);
-    assert_eq!(counted(engine, AdmissionResult::WouldHold), 1);
+    assert_eq!(counted(engine, AdmissionResult::Held), 1);
     assert_eq!(held(engine), (vec![160.0], 4));
     assert_eq!(stood(engine), (vec![vec![90.0, 70.0]], 0));
+    engine.give_up(over, ReleaseReason::ClientGone);
 
     tokio::time::advance(Duration::from_millis(1)).await;
     publish_reports(engine, &stating(&[40.0, 40.0]));
-    let fits = [place(), place()];
-    let over_again = place();
+    let fits = [place().expect("5"), place().expect("6")];
+    let Err(Unplaced::Held(over_again)) = place() else {
+        panic!("seventh request must hold");
+    };
     assert_eq!(counted(engine, AdmissionResult::Passed), 6);
-    assert_eq!(counted(engine, AdmissionResult::WouldHold), 2);
+    assert_eq!(counted(engine, AdmissionResult::Held), 2);
     assert_eq!(held(engine), (vec![140.0], 6));
     assert_eq!(stood(engine), (vec![vec![70.0, 70.0]], 0));
-    drop((passed, over, fits, over_again));
+    engine.give_up(over_again, ReleaseReason::ClientGone);
+    drop((passed, fits));
     assert_eq!(held(engine), (vec![80.0], 0), "the values alone");
 }
 

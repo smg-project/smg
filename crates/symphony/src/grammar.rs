@@ -30,6 +30,7 @@ mod shaped;
 mod spelling;
 mod tagged;
 mod thought;
+mod values;
 mod xml;
 mod xtml;
 
@@ -67,8 +68,11 @@ pub enum Grammar {
     /// One token of the model's vocabulary, by its text: a marker written as that token, never
     /// spelled in others ([`Format::marker_tokens`]).
     Token(String),
+    /// Tags that open from free text at a trigger; that text contains none of `excludes`, which
+    /// is not written when empty.
     TriggeredTags {
         triggers: Vec<String>,
+        excludes: Vec<String>,
         tags: Vec<Tag>,
         at_least_one: bool,
         stop_after_first: bool,
@@ -314,12 +318,16 @@ impl Serialize for Grammar {
             }
             Self::TriggeredTags {
                 triggers,
+                excludes,
                 tags,
                 at_least_one,
                 stop_after_first,
             } => {
                 map.serialize_entry("type", "triggered_tags")?;
                 map.serialize_entry("triggers", triggers)?;
+                if !excludes.is_empty() {
+                    map.serialize_entry("excludes", excludes)?;
+                }
                 map.serialize_entry("tags", tags)?;
                 map.serialize_entry("at_least_one", at_least_one)?;
                 if *stop_after_first {
@@ -385,11 +393,13 @@ fn bound(grammar: Grammar, tokens: &[String]) -> Grammar {
         Grammar::Tag(tag) => Grammar::Tag(in_tag(tag)),
         Grammar::TriggeredTags {
             triggers,
+            excludes,
             tags,
             at_least_one,
             stop_after_first,
         } => Grammar::TriggeredTags {
             triggers,
+            excludes,
             tags: tags.into_iter().map(in_tag).collect(),
             at_least_one,
             stop_after_first,
@@ -617,17 +627,19 @@ impl Count<'_> {
             .collect();
         Grammar::TriggeredTags {
             triggers,
+            excludes: Vec::new(),
             tags,
             at_least_one: self.at_least_one,
             stop_after_first: self.one,
         }
     }
 
+    /// At least one call whether or not the request asks for one: an empty block is no answer.
     fn separated(&self, tags: Vec<Tag>) -> Grammar {
         Grammar::TagsWithSeparator {
             tags,
             separator: String::new(),
-            at_least_one: self.at_least_one,
+            at_least_one: true,
             stop_after_first: self.one,
         }
     }
@@ -707,7 +719,18 @@ impl Format {
     /// call's end carries the terminal that ends the turn wherever the model stands, when the
     /// table has one (Kimi K3's message close), since nothing may follow.
     pub fn grammar_for(&self, tools: &[Tool], options: Options) -> Option<Grammar> {
-        self.calls_from(tools, options, None)
+        self.calls_from(tools, options, None, false)
+    }
+
+    /// [`Self::grammar_for`]'s tag where the thinking switch opened the thought but the prompt
+    /// wrote no opener: from the first token the tag writes the opener, since the reader starts
+    /// outside the thought. Elsewhere it is [`Self::grammar_for`]'s with the thought open.
+    pub fn grammar_opening_the_thought(&self, tools: &[Tool], options: Options) -> Option<Grammar> {
+        let options = Options {
+            reasoning_open: true,
+            ..options
+        };
+        self.calls_from(tools, options, None, true)
     }
 
     /// The structural tag of a call the request owes on a prompt that opened the answer itself
@@ -722,6 +745,7 @@ impl Format {
                 ..Options::default()
             },
             Some(answer),
+            false,
         )
     }
 
@@ -732,6 +756,7 @@ impl Format {
         tools: &[Tool],
         options: Options,
         opened: Option<usize>,
+        model_opens: bool,
     ) -> Option<Grammar> {
         let named: Vec<&Tool> = tools
             .iter()
@@ -782,8 +807,15 @@ impl Format {
                 };
                 (xtml::calls(markers, &ways_in, tags, &named, count)?, false)
             }
+            // With no call owed this tag and a `Shaped` one take no prefix: an engine could end it
+            // inside the call's terminal and write the rest as free text, a call no tag constrains.
             CallSyntax::Attributed(tags) => {
-                (attributed::calls(markers?, tags, &named, count)?, true)
+                let unknown = matches!(options.start, GrammarStart::Unknown | GrammarStart::Either);
+                let in_thought = options.reasoning_open && unknown;
+                (
+                    attributed::calls(markers?, tags, &named, count, in_thought)?,
+                    options.at_least_one,
+                )
             }
             CallSyntax::Keyed(tags) => {
                 let markers = markers?;
@@ -830,8 +862,6 @@ impl Format {
             CallSyntax::NamedJson(marker) => {
                 (json::named_calls(self, marker, &named, count)?, false)
             }
-            // With no call owed the tag takes no prefix: an engine could end the prefix inside the
-            // call's terminal and write the rest as free text, a call no tag constrains.
             CallSyntax::Shaped(shape) => {
                 let ways_in = markers.map(|markers| self.ways_into_block(markers, options));
                 (
@@ -886,6 +916,7 @@ impl Format {
             prefixed,
             options.start,
             after,
+            model_opens,
         )?;
         // Where the template opens no turn (Inkling 2's), a call owed at once starts between
         // the messages: the opener the model writes itself leads it, as in the answer's tag.
@@ -914,6 +945,25 @@ impl Format {
         schema: &Arc<Value>,
         reasoning_open: bool,
         start: GrammarStart,
+    ) -> Option<Grammar> {
+        self.answer_grammar_from(schema, reasoning_open, start, false)
+    }
+
+    /// [`Self::grammar_opening_the_thought`] for an answer's tag.
+    pub fn answer_grammar_opening_the_thought(
+        &self,
+        schema: &Arc<Value>,
+        start: GrammarStart,
+    ) -> Option<Grammar> {
+        self.answer_grammar_from(schema, true, start, true)
+    }
+
+    fn answer_grammar_from(
+        &self,
+        schema: &Arc<Value>,
+        reasoning_open: bool,
+        start: GrammarStart,
+        model_opens: bool,
     ) -> Option<Grammar> {
         let answer = Grammar::JsonSchema {
             schema: Arc::clone(schema),
@@ -944,7 +994,16 @@ impl Format {
                 start => start,
             };
             return self
-                .led(answer, reasoning_open, false, false, true, start, "")
+                .led(
+                    answer,
+                    reasoning_open,
+                    false,
+                    false,
+                    true,
+                    start,
+                    "",
+                    model_opens,
+                )
                 .map(|grammar| self.bounded(grammar));
         }
         let from = match self.state_emitting(Emits::Reasoning) {
@@ -1028,6 +1087,7 @@ impl Format {
             false,
             start,
             "",
+            model_opens,
         )
         .map(|grammar| self.bounded(grammar))
     }
@@ -1103,6 +1163,7 @@ impl Format {
         prefixed: bool,
         start: GrammarStart,
         after: &str,
+        model_opens: bool,
     ) -> Option<Grammar> {
         if reasoning_open {
             return match start {
@@ -1110,7 +1171,7 @@ impl Format {
                 // The thought, closed by its own marker, comes first whether or not the tag takes
                 // a prefix, else the engine would force the tag's first text (a way in restating
                 // the close, or the body itself) before the model has thought.
-                GrammarStart::FirstToken => self.after_the_closed_thought(body, after),
+                GrammarStart::FirstToken => self.after_the_closed_thought(body, after, model_opens),
                 // The engine does not say, or the engines that may take the request are of
                 // either kind: the prefix that fits both where the tag takes one. Before a call
                 // the request owes, nothing stands between a close the model writes and the call.
@@ -1189,12 +1250,27 @@ impl Format {
 
     /// For an engine that starts the grammar at the first token: the thought ends at one of its
     /// closes and `after` and `body` follow at once, so the engine neither forces `body` into the
-    /// thought nor lets free text run on after the close.
-    fn after_the_closed_thought(&self, body: Grammar, after: &str) -> Option<Grammar> {
+    /// thought nor lets free text run on after the close; with `model_opens` it writes the opener.
+    fn after_the_closed_thought(
+        &self,
+        body: Grammar,
+        after: &str,
+        model_opens: bool,
+    ) -> Option<Grammar> {
         let Some(reasoning) = self.state_emitting(Emits::Reasoning) else {
             return Some(body);
         };
         let (_, closes) = self.thought_markers(reasoning)?;
+        let begin = match model_opens
+            .then(|| self.thought_from_the_turn_start())
+            .flatten()
+        {
+            Some((open, _)) => {
+                let before = self.around(|layout| layout.thought.as_ref()).0;
+                format!("{before}{open}")
+            }
+            None => String::new(),
+        };
         let end = match closes.as_slice() {
             [close] => Bound::Text((*close).to_string()),
             closes => Bound::Texts(closes.iter().map(|close| (*close).to_string()).collect()),
@@ -1202,7 +1278,7 @@ impl Format {
         let text = Grammar::AnyText {
             excludes: self.excluded_but(&[]),
         };
-        let thought = Grammar::Tag(Tag::bounded("", text, end));
+        let thought = Grammar::Tag(Tag::bounded(begin, text, end));
         let mut elements = vec![thought];
         elements.extend(after_the_close_then(after, body));
         Some(Grammar::Sequence(elements))
@@ -2668,6 +2744,7 @@ mod tests {
         ]);
         let tagged = |content: Grammar, end: Bound| Grammar::TriggeredTags {
             triggers: vec!["<c>".to_string()],
+            excludes: Vec::new(),
             tags: vec![Tag::bounded("<c>", content, end)],
             at_least_one: true,
             stop_after_first: false,
@@ -3264,7 +3341,7 @@ mod tests {
                 .grammar_for(
                     &tools,
                     Options {
-                        at_least_one: false,
+                        at_least_one: true,
                         reasoning_open: true,
                         thought_closed: false,
                         one_call: false,
@@ -3273,21 +3350,18 @@ mod tests {
                 )
                 .expect("a grammar")
                 .payload();
+            // An owed call's prefix also excludes the thought's close, as its last entry.
+            let mut prefix = call["format"]["elements"][0].clone();
+            prefix["excludes"].as_array_mut().expect("excludes").pop();
             assert_eq!(
                 format
                     .answer_grammar_for(&shared_schema(), true, GrammarStart::Either)
                     .map(|grammar| grammar.payload()),
                 Some(value!({"format": {"type": "sequence", "elements": [
-                    call["format"]["elements"][0].clone(),
+                    prefix,
                     schema,
                 ]}})),
                 "{}",
-                format.name()
-            );
-            assert_eq!(
-                call["format"]["elements"][0]["type"],
-                "any_text",
-                "{}: the prefix of a call that is not owed",
                 format.name()
             );
         }
@@ -4947,11 +5021,13 @@ mod tests {
             Grammar::Tag(tag) => Grammar::Tag(in_tag(tag)),
             Grammar::TriggeredTags {
                 triggers,
+                excludes,
                 tags,
                 at_least_one,
                 stop_after_first,
             } => Grammar::TriggeredTags {
                 triggers,
+                excludes,
                 tags: tags.into_iter().map(in_tag).collect(),
                 at_least_one,
                 stop_after_first,
@@ -5271,12 +5347,14 @@ mod tests {
         let grammar = Grammar::Sequence(vec![
             Grammar::TriggeredTags {
                 triggers: vec!["<a\"\n>".to_string()],
+                excludes: vec!["<x>".to_string()],
                 tags: vec![tag(Bound::Text("</a>".to_string()))],
                 at_least_one: true,
                 stop_after_first: false,
             },
             Grammar::TriggeredTags {
                 triggers: vec!["<b>".to_string()],
+                excludes: Vec::new(),
                 tags: vec![tag(Bound::Text("</b>".to_string()))],
                 at_least_one: false,
                 stop_after_first: true,

@@ -11,9 +11,9 @@ fn the_headers_of_a_routing_key_land_where_the_policy_reads_its_key() {
 
     let both = |document: &mut Value| {
         document["view"]["headers"] = json!(["x-session-id", "x-smg-routing-key"]);
-        let sessions = &mut document["sessions"]["manual"];
-        sessions["sticky_header"] = json!("x-session-id");
-        sessions["headers"] = json!(["x-session-id", "x-smg-routing-key"]);
+        document["view"]["routing_key"] = json!({
+            "sources": [{ "header": "x-session-id" }, { "header": "x-smg-routing-key" }]
+        });
     };
     let listed = ["X-Session-Id", "x-smg-routing-key", "x-session-id"];
     assert_eq!(
@@ -73,7 +73,17 @@ fn the_headers_of_a_routing_key_land_where_the_policy_reads_its_key() {
             ..
         })
     ));
-    assert!(keyed("manual", &eight).policy_document().is_ok());
+    assert!(matches!(
+        keyed("manual", &eight).policy_document(),
+        Err(RoutingSettingsError::UnsupportedSetting {
+            setting: "routing_key_override.headers",
+            reason: "a spec names eight sources of its key at most",
+            ..
+        })
+    ));
+    let seven_manual = keyed("manual", &eight[..7]);
+    let written = seven_manual.policy_document().expect("eight sources");
+    assert!(validated(&written).is_ok());
     // The hash ring's two client sources are counted apart: seven
     // configured headers and the routing key header are its eight.
     let seven = keyed("consistent_hashing", &eight[..7]);
@@ -138,7 +148,6 @@ fn the_override_adds_the_requests_id_where_a_policy_keeps_its_own_key() {
                 "sources": [{ "header": "x-smg-routing-key" }, { "rid": true }],
                 "strip_lineage": true
             });
-            document["sessions"]["manual"]["sticky_header"] = json!("");
         }))
     );
 

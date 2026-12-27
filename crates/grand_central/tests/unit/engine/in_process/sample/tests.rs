@@ -24,7 +24,7 @@ use crate::{
         AppliedSpec, KeySourceSpec, PolicySpec, ProfileNames, RoutingKeySpec, ShadowSpec,
     },
     engine::{
-        decision_engine::{Decided, Decides},
+        decision_engine::{Decided, Decides, DecisionEngine},
         framework::Place,
         in_process::{lists::PublishedList, WorkerLists},
         records::worker_id,
@@ -368,6 +368,40 @@ fn a_place_a_noted_place_and_a_whole_decision_are_kept_under_a_hosts_id() {
         let pick = record.decision.pick().expect("a pick");
         let first = pick.targets.first().expect("a target");
         assert_eq!(first.id, placement.id(), "{road}");
+    }
+}
+
+struct PanicsOnRead;
+
+impl HeaderRead for PanicsOnRead {
+    fn header(&self, name: &str) -> Option<&[u8]> {
+        assert_ne!(name, HOST_ID_HEADER, "a host's header reader that panics");
+        None
+    }
+}
+
+#[test]
+fn a_header_that_panics_while_sampling_costs_its_sample_alone() {
+    let roads = [
+        ("a place", sampling("round_robin", 1), (true, false)),
+        ("a noted place", noting(1), (true, true)),
+        ("a whole decision", sampling("least_load", 1), (false, true)),
+    ];
+    for (road, document, (alone, noted)) in roads {
+        let engine = hosted(&document);
+        let handle = engine.spec();
+        let one_pick = matches!(handle.place_for(MODEL, Phase::Single), Place::Alone(_));
+        let hears = engine.in_force().hears_leases_of(SessionVerdict::None);
+        assert_eq!((one_pick, hears), (alone, noted), "{road}");
+        let members = PublishedList::new(pool(4));
+        let faults = engine.faults();
+        let request = PlaceRequest {
+            headers: &PanicsOnRead,
+            explain_id_header: Some(HOST_ID_HEADER),
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        let _ = engine.place(&request).expect(road);
+        assert_eq!(engine.faults(), faults + 1, "{road}");
     }
 }
 

@@ -3,8 +3,7 @@
 //! the permit and keep-alive end with the head, and the span closes unpolled.
 
 use std::{
-    future::Future,
-    pin::{pin, Pin},
+    pin::Pin,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, PoisonError,
@@ -18,7 +17,6 @@ use axum::{
     response::Response,
 };
 use http_body::{Body as HttpBody, Frame, SizeHint};
-use smg_grand_central::engine::Preemptible;
 
 use super::{
     logging::SpanDuty,
@@ -41,9 +39,6 @@ pub(crate) trait Permit: Send {
 #[derive(Default)]
 pub(crate) struct BodyDuties {
     pub(crate) permit: Option<Box<dyn Permit>>,
-    /// A placed request's wait, which an arrival of the policy spec in force may preempt until
-    /// the first data frame: asked at each quiet poll before it, `commit`ted ahead of the permit.
-    pub(crate) placed: Option<Preemptible>,
     pub(crate) keep_alive: Option<KeepAlive>,
     pub(crate) head_at: Option<Instant>,
     pub(crate) span: Option<SpanDuty>,
@@ -83,10 +78,19 @@ impl BodyDuties {
             return Self::default();
         };
         match Arc::try_unwrap(cell) {
-            Ok(cell) => cell
-                .duties
-                .into_inner()
-                .unwrap_or_else(PoisonError::into_inner),
+            Ok(cell) => {
+                let failed = cell.failed.load(Ordering::Acquire);
+                let mut duties = cell
+                    .duties
+                    .into_inner()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if failed {
+                    let word = BodyFailure::default();
+                    word.tell();
+                    duties.failure = Some(word);
+                }
+                duties
+            }
             Err(shared) => {
                 let mut duties = std::mem::take(
                     &mut *shared.duties.lock().unwrap_or_else(PoisonError::into_inner),
@@ -138,7 +142,6 @@ pub(crate) struct EdgeBody {
     progress: BodyProgress,
     span: Option<SpanDuty>,
     permit: Option<Box<dyn Permit>>,
-    placed: Option<Preemptible>,
     keep_alive: Option<KeepAlive>,
     failure: Option<BodyFailure>,
     /// Whether a frame was ever asked for. A body dropped before any poll was never meant to
@@ -165,7 +168,6 @@ impl EdgeBody {
             progress,
             span: duties.span.take(),
             permit: duties.permit.take(),
-            placed: duties.placed.take(),
             keep_alive: duties.keep_alive.take(),
             failure: duties.failure.take(),
             polled: false,
@@ -203,7 +205,11 @@ impl EdgeBody {
 
     fn finished_unpolled(&mut self) {
         self.release();
-        self.outcome.completed();
+        if self.failure.as_ref().is_some_and(BodyFailure::told) {
+            self.outcome.body_failed();
+        } else {
+            self.outcome.completed();
+        }
         if let Some(span) = &mut self.span {
             span.unpolled();
         }
@@ -226,12 +232,6 @@ impl EdgeBody {
             return true;
         }
         self.first_data_out = true;
-        if let Some(placed) = self.placed.take() {
-            if !placed.commit() {
-                self.inner = Body::empty();
-                return false;
-            }
-        }
         self.permit
             .as_mut()
             .is_none_or(|permit| permit.first_data_frame())
@@ -285,12 +285,6 @@ impl HttpBody for EdgeBody {
                 Poll::Ready(Some(Err(error)))
             }
             Poll::Pending => {
-                let put_out = |placed: &Preemptible| pin!(placed.preempted()).poll(cx).is_ready();
-                if this.placed.as_ref().is_some_and(put_out) {
-                    this.inner = Body::empty();
-                    this.placed = None;
-                    return this.end_before_first_byte();
-                }
                 let Some(keep_alive) = &mut this.keep_alive else {
                     return Poll::Pending;
                 };

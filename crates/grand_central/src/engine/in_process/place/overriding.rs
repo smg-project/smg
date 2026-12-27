@@ -15,7 +15,7 @@
 use super::{declined, encode, pair, placed_under, single, Call, Made, PlaceRequest, Unplaced};
 use crate::{
     engine::{
-        decision::PROFILE_OVERRIDE,
+        decision::{ShedReason, PROFILE_OVERRIDE},
         decision_engine::DecisionRefused,
         in_process::{
             document::{InForce, Nameable},
@@ -76,6 +76,11 @@ impl InProcess {
             None => placed_under(own, request),
             Some(held) => placed_by_count(own, request, held),
         };
+        if let Err(Unplaced::Shed { reason, .. }) = placed {
+            if reason == ShedReason::Saturated {
+                super::super::refusal::told_overload(request.refusal_block_kept);
+            }
+        }
         #[cfg(feature = "follower")]
         let placed = self.marked(request.without_controller, placed);
         // A match, not `?`: a shed is counted on the other arm.

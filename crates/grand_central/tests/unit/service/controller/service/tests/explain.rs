@@ -363,20 +363,23 @@ async fn a_controller_takes_a_sessions_rule_beside_a_match_and_pins_by_the_key_a
 
     use proto::identity::Form;
 
-    let ruled = "apiVersion: smg.policy/v1\nview: {headers: [x-talk]}\nprofiles:\n  \
+    let ruled = "apiVersion: smg.policy/v1\nview: {headers: [x-talk], routing_key: {sources: [{header: x-talk}]}}\nprofiles:\n  \
                  named: {pick: random}\nsessions:\n  \
-                 first: {sticky_header: x-talk, inflight_cap: 65535}\n  \
-                 second: {sticky_header: x-talk, inflight_cap: 65535}\nbindings:\n  \
+                 first: {inflight_cap: 65535}\n  \
+                 second: {inflight_cap: 65535}\nbindings:\n  \
                  - match: {prompt_tokens: {min: 8}}\n    profile: named\n    \
                  sessions: first\n  \
                  - profile: named\n    \
                  sessions: second\n\
                  explain: {sample: 1}";
 
-    let two_keys = ruled
-        .replace("headers: [x-talk]", "headers: [x-talk, x-chat]")
-        .replacen("sticky_header: x-talk", "sticky_header: x-chat", 1);
-    let (_elector, _standing, stock) = electing(true);
+    let two_keys = ruled.replacen(
+        "first: {inflight_cap: 65535}",
+        "first: {inflight_cap: 65535, issue_session_id: true}",
+        1,
+    );
+    let (_elector, _standing, stock) =
+        electing_in(true, StageRegistry::builtin().issuing_session_ids());
     let refused = stock
         .shared
         .generations

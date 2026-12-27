@@ -160,6 +160,8 @@ fn a_gateway_is_reached_by_its_name_and_the_first_one_where_none_is_named() {
         name: name.to_string(),
         url: format!("http://127.0.0.1:{port}"),
         metrics: format!("http://127.0.0.1:{}/metrics", port + 1),
+        ports: (port, port + 1),
+        alive: true,
     };
     bed.gateways = vec![gateway("g1", 7000), gateway("g2", 7002)];
     assert_eq!(bed.gateway(None).unwrap(), "http://127.0.0.1:7000");
@@ -488,4 +490,366 @@ expect: [{ answers: { of: read, status: 200 } }]
         let own = format!("`gateway.args` names `{flag}`: the harness sets it");
         assert!(refused.contains(&own), "{flag}: {refused}");
     }
+}
+
+#[test]
+fn an_epd_gateway_launches_in_epd_disaggregation_mode_with_encode_prefill_and_decode_flags() {
+    let mut bed = bed_of(&[
+        ("e1", "grpc://127.0.0.1:7001"),
+        ("e2", "grpc://127.0.0.1:7004"),
+        ("p1", "grpc://127.0.0.1:7007"),
+        ("d1", "grpc://127.0.0.1:7010"),
+    ]);
+    bed.workers[0].place.spec.role = Some(Some(cell::Role::Encode));
+    bed.workers[0].place.bootstrap_port = Some(7003);
+    bed.workers[1].place.spec.role = Some(Some(cell::Role::Encode));
+    bed.workers[1].place.bootstrap_port = Some(7006);
+    bed.workers[2].place.spec.role = Some(Some(cell::Role::Prefill));
+    bed.workers[2].place.bootstrap_port = Some(7009);
+    bed.workers[3].place.spec.role = Some(Some(cell::Role::Decode));
+    let cell: cell::Cell = serde_yaml::from_str(
+        "
+shows: An EPD cell.
+workers:
+  - { name: e1, wire: grpc, role: encode }
+  - { name: e2, wire: grpc, role: encode }
+  - { name: p1, wire: grpc, role: prefill }
+  - { name: d1, wire: grpc, role: decode }
+script: [{ send: { as: read } }]
+expect: [{ answers: { of: read, status: 200 } }]
+",
+    )
+    .unwrap();
+    let command = bed.launch(Path::new("gateway"), &cell, Path::new("run"), (7000, 7100));
+    let words: Vec<String> = command
+        .as_std()
+        .get_args()
+        .map(|word| word.to_string_lossy().into_owned())
+        .collect();
+    let tok = words.iter().position(|word| word == TOKENIZER).unwrap();
+    assert_eq!(
+        words[tok + 1..],
+        [
+            "--epd-disaggregation",
+            "--encode",
+            "grpc://127.0.0.1:7001",
+            "7003",
+            "--encode",
+            "grpc://127.0.0.1:7004",
+            "7006",
+            "--prefill",
+            "grpc://127.0.0.1:7007",
+            "7009",
+            "--decode",
+            "grpc://127.0.0.1:7010",
+        ]
+    );
+    let owned: Vec<&str> = owned_flags().into_iter().map(|(flag, _)| flag).collect();
+    assert!(owned.contains(&"--epd-disaggregation"), "{owned:?}");
+    assert!(owned.contains(&"--encode"), "{owned:?}");
+}
+
+#[test]
+fn a_gateway_under_the_controller_sets_hostname_for_stable_identity() {
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    bed.controller = Some(Controller {
+        name: "lead".to_string(),
+        address: "127.0.0.1:7200".to_string(),
+        metrics: "http://127.0.0.1:7203/metrics".to_string(),
+    });
+    let cell = cell::parse(
+        "shows: A cell.\ncontroller: { replicas: [lead] }\nworkers: [{ name: a }]\n\
+         script: [{ send: { as: read } }]\nexpect: [{ answers: { of: read, status: 200 } }]",
+    )
+    .unwrap();
+    let command = bed.launch(Path::new("gateway"), &cell, Path::new("run"), (7000, 7100));
+    let host = command
+        .as_std()
+        .get_envs()
+        .find_map(|(key, value)| (key == "HOSTNAME").then_some(value));
+    assert_eq!(host, Some(Some(OsStr::new("gateway-e2e"))));
+}
+
+#[tokio::test]
+async fn kill_restart_and_replace_gateway_keep_or_change_ports_and_hostname() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    use crate::bed::{
+        ports,
+        tests::{idle_admin, with_admin},
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let launches = root.path().join("launches");
+    let stand_in = root.path().join("gw-stand-in");
+    fs::write(
+        &stand_in,
+        format!(
+            "#!/bin/sh\necho \"$HOSTNAME $*\" >> '{}'\nexec sleep 60\n",
+            launches.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let worker_url = "http://127.0.0.1:7001";
+    let admin = idle_admin("http:7001", 2);
+    let body = json!({ "workers": [{ "url": worker_url, "is_healthy": true }] }).to_string();
+    let ok = format!(
+        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let (l1, o1) = (launches.clone(), ok.clone());
+    let gw_one = writing(move |_| {
+        let n = fs::read_to_string(&l1).map_or(0, |s| s.lines().count());
+        if n >= 1 {
+            o1.clone()
+        } else {
+            String::new()
+        }
+    });
+    let (l2, o2) = (launches.clone(), ok);
+    let gw_two = writing(move |_| {
+        let n = fs::read_to_string(&l2).map_or(0, |s| s.lines().count());
+        if n >= 2 {
+            o2.clone()
+        } else {
+            String::new()
+        }
+    });
+    let port_of = |url: &str| -> u16 { url.rsplit(':').next().unwrap().parse().unwrap() };
+    let (p1, p2) = (port_of(&gw_one), port_of(&gw_two));
+
+    let mut bed = bed_of(&[("a", worker_url), ("dead", "http://127.0.0.1:7002")]);
+    with_admin(&mut bed, "a", &admin, "http:7001");
+    bed.workers[1].alive = false;
+    bed.dir = root.path().to_path_buf();
+    bed.paths.gateway = stand_in.clone();
+    bed.controller = Some(Controller {
+        name: "lead".to_string(),
+        address: "127.0.0.1:7200".to_string(),
+        metrics: "http://127.0.0.1:7203/metrics".to_string(),
+    });
+    bed.cell = Some(
+        cell::parse(
+            "shows: A cell.\ncontroller: { replicas: [lead] }\ngateways: [g1]\n\
+             workers: [{ name: a }]\nscript: [{ send: { as: s } }]\n\
+             expect: [{ answers: { of: s, status: 200 } }]",
+        )
+        .unwrap(),
+    );
+    bed.gateways = vec![Gateway {
+        name: "g1".to_string(),
+        url: gw_one.clone(),
+        metrics: format!("http://{HOST}:{}/metrics", p1 + 1),
+        ports: (p1, p1 + 1),
+        alive: true,
+    }];
+    bed.ports = ports::preset([p2, p2 + 1]).pick(0).unwrap();
+    let stand_in_init = root.path().join("gw-init");
+    fs::write(&stand_in_init, "#!/bin/sh\nexec sleep 60\n").unwrap();
+    fs::set_permissions(&stand_in_init, fs::Permissions::from_mode(0o755)).unwrap();
+    bed.spawn("g1".to_string(), Command::new(&stand_in_init), root.path())
+        .await
+        .unwrap();
+    let pid1 = bed.programs[0].child.id().unwrap();
+
+    bed.kill_gateway("g1").await.unwrap();
+    assert_eq!(bed.gateway_alive("g1"), Some(false));
+    assert!(bed.programs.is_empty());
+    assert!(!root.path().join("g1.pid").exists());
+    assert_eq!(bed.workers[0].prior_before_registration(), 0);
+
+    // Same-port restart keeps URL/ports and exports HOSTNAME=gateway-e2e.
+    bed.start_gateway("g1", false).await.unwrap();
+    let pid2 = bed.programs[0].child.id().unwrap();
+    assert_ne!(pid2, pid1);
+    assert_eq!(bed.gateway_alive("g1"), Some(true));
+    assert_eq!(bed.gateway(Some("g1")).unwrap(), gw_one);
+
+    // New-port replace moves URL and metrics to the preset new ports.
+    bed.kill_gateway("g1").await.unwrap();
+    bed.start_gateway("g1", true).await.unwrap();
+    let pid3 = bed.programs[0].child.id().unwrap();
+    assert_ne!(pid3, pid2);
+    assert_eq!(bed.gateway(Some("g1")).unwrap(), gw_two);
+    assert_eq!(
+        bed.metrics_page(Some("g1")).unwrap(),
+        format!("http://{HOST}:{}/metrics", p2 + 1)
+    );
+
+    let lines: Vec<String> = fs::read_to_string(&launches)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert!(
+        lines[0].starts_with("gateway-e2e ") && lines[0].contains(&format!("--port {p1}")),
+        "{}",
+        lines[0]
+    );
+    assert!(
+        lines[1].starts_with("gateway-e2e ") && lines[1].contains(&format!("--port {p2}")),
+        "{}",
+        lines[1]
+    );
+    bed.stop().await;
+}
+
+#[tokio::test]
+async fn start_gateway_retries_same_port_on_restart_and_new_port_on_replace() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    use crate::bed::ports;
+
+    let root = tempfile::tempdir().unwrap();
+    let worker_url = "http://127.0.0.1:7001";
+    let body = json!({ "workers": [{ "url": worker_url, "is_healthy": true }] }).to_string();
+    let ok = format!(
+        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let marker = root.path().join("again");
+    let up_flag = root.path().join("up");
+    let (u1, o1) = (up_flag.clone(), ok.clone());
+    let gw_same = writing(move |_| {
+        if u1.exists() {
+            o1.clone()
+        } else {
+            String::new()
+        }
+    });
+    let (u2, o2) = (up_flag.clone(), ok);
+    let gw_next = writing(move |_| {
+        if u2.exists() {
+            o2.clone()
+        } else {
+            String::new()
+        }
+    });
+    let port_of = |url: &str| -> u16 { url.rsplit(':').next().unwrap().parse().unwrap() };
+    let (p_same, p_next) = (port_of(&gw_same), port_of(&gw_next));
+    let launches = root.path().join("launches");
+    let stand_in = root.path().join("gw-retry");
+    fs::write(
+        &stand_in,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nif [ ! -e '{}' ]; then : > '{}'; echo 'Address already in use'; exit 1; fi\n: > '{}'\nexec sleep 60\n",
+            launches.display(),
+            marker.display(),
+            marker.display(),
+            up_flag.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut bed = bed_of(&[("a", worker_url)]);
+    bed.dir = root.path().to_path_buf();
+    bed.paths.gateway = stand_in;
+    bed.controller = Some(Controller {
+        name: "lead".to_string(),
+        address: "127.0.0.1:7200".to_string(),
+        metrics: "http://127.0.0.1:7203/metrics".to_string(),
+    });
+    bed.cell = Some(
+        cell::parse(
+            "shows: A cell.\ncontroller: { replicas: [lead] }\ngateways: [g1]\n\
+             workers: [{ name: a }]\nscript: [{ send: { as: s } }]\n\
+             expect: [{ answers: { of: s, status: 200 } }]",
+        )
+        .unwrap(),
+    );
+    bed.gateways = vec![Gateway {
+        name: "g1".to_string(),
+        url: gw_same.clone(),
+        metrics: format!("http://{HOST}:{}/metrics", p_same + 1),
+        ports: (p_same, p_same + 1),
+        alive: false,
+    }];
+    bed.start_gateway("g1", false).await.unwrap();
+    let first_two: Vec<String> = fs::read_to_string(&launches)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(first_two.len(), 2);
+    assert!(first_two
+        .iter()
+        .all(|l| l.contains(&format!("--port {p_same}"))));
+    bed.stop_program("g1").await.unwrap();
+    bed.gateways[0].alive = false;
+
+    fs::remove_file(&marker).unwrap();
+    fs::remove_file(&up_flag).unwrap();
+    bed.ports = ports::preset([1, 2, p_next, p_next + 1]).pick(0).unwrap();
+    bed.start_gateway("g1", true).await.unwrap();
+    assert_eq!(bed.gateway(Some("g1")).unwrap(), gw_next);
+    bed.stop().await;
+}
+
+#[tokio::test]
+async fn start_gateway_over_grpc_with_no_live_listed_workers_skips_readiness() {
+    use std::{
+        fs,
+        io::{Read, Write},
+        net::TcpListener,
+        os::unix::fs::PermissionsExt,
+        thread,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let stand_in = root.path().join("gw");
+    fs::write(&stand_in, "#!/bin/sh\nexec sleep 60\n").unwrap();
+    fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let listener = TcpListener::bind((HOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut stream = stream;
+            let mut buf = [0_u8; 1024];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let head = String::from_utf8_lossy(&buf[..n]);
+            let reply = if head.starts_with("GET /readiness ") {
+                "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            } else {
+                "HTTP/1.1 200 OK\r\ncontent-length: 14\r\nconnection: close\r\n\r\n{\"workers\":[]}"
+            };
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+
+    let mut bed = bed_of(&[("a", "grpc://127.0.0.1:7001")]);
+    bed.workers[0].listed = false;
+    bed.dir = root.path().to_path_buf();
+    bed.paths.gateway = stand_in;
+    bed.controller = Some(Controller {
+        name: "lead".to_string(),
+        address: "127.0.0.1:7200".to_string(),
+        metrics: "http://127.0.0.1:7203/metrics".to_string(),
+    });
+    bed.cell = Some(
+        cell::parse(
+            "shows: Empty gRPC restart.\ncontroller: { replicas: [lead] }\ngateways: [g1]\n\
+             workers: [{ name: a, wire: grpc }, { name: b, wire: grpc, joins: later }]\n\
+             script: [{ leave: a }, { restart: g1 }, { join: b }, { send: { as: s } }]\n\
+             expect: [{ answers: { of: s, status: 200 } }]",
+        )
+        .unwrap(),
+    );
+    bed.gateways = vec![Gateway {
+        name: "g1".to_string(),
+        url: format!("http://{HOST}:{port}"),
+        metrics: format!("http://{HOST}:{}/metrics", port + 1),
+        ports: (port, port + 1),
+        alive: false,
+    }];
+
+    tokio::time::timeout(Duration::from_secs(2), bed.start_gateway("g1", false))
+        .await
+        .expect("start_gateway hung waiting on /readiness with zero live workers")
+        .unwrap();
+    bed.stop().await;
 }

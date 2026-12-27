@@ -19,7 +19,7 @@ use smg_worker::{
         monitor::poll_group_once_for_test,
         port::{LoadSink, PollMode, PolledMember, PolledRanks},
     },
-    metrics::writers::is_interned,
+    metrics::writers::{is_interned, Metrics as WorkerMetrics, PD_ADMISSION_WINDOW},
     model_card::ModelCard,
     test_support::{
         no_health_check, ready_worker, BasicWorkerBuilder, LoadReaders, WorkerMonitor,
@@ -254,4 +254,43 @@ async fn removal_eviction_and_stop_clear_gauges_on_a_plain_recorder() {
         "removed worker gauge stayed stale after stop on plain recorder: {line}"
     );
     assert!(!is_interned(url_stop));
+
+    let url_pd = "grpc://plain-pd-rebuilt:9001";
+    let decode = |url: &str| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("m"))
+                .label("max_running_requests", "64")
+                .health_config(no_health_check())
+                .build(),
+        )
+    };
+    let first = decode(url_pd);
+    let rebuilt = decode(url_pd);
+    let pd_id = registry.register(Arc::clone(&first)).expect("registered");
+    WorkerMetrics::set_pd_admission_window(first.as_ref(), Some(64));
+    assert!(gauge_line(&handle.render(), PD_ADMISSION_WINDOW, url_pd)
+        .is_some_and(|l| l.ends_with(" 64")));
+    assert!(registry.replace(&pd_id, Arc::clone(&rebuilt)));
+    assert!(gauge_line(&handle.render(), PD_ADMISSION_WINDOW, url_pd)
+        .is_some_and(|l| l.ends_with(" 64")));
+    registry.remove(&pd_id);
+    let after_pd_remove = handle.render();
+    let pd_line = gauge_line(&after_pd_remove, PD_ADMISSION_WINDOW, url_pd)
+        .unwrap_or_else(|| panic!("missing PD window gauge after removal:\n{after_pd_remove}"));
+    assert!(
+        pd_line.ends_with(" 0"),
+        "rebuilt decoder removed before republication kept stale window on plain recorder: {pd_line}"
+    );
+    assert!(!is_interned(url_pd));
+
+    let url_unpub = "grpc://plain-pd-unpublished:9002";
+    let unpub_id = registry.register(decode(url_unpub)).expect("registered");
+    registry.remove(&unpub_id);
+    assert!(
+        gauge_line(&handle.render(), PD_ADMISSION_WINDOW, url_unpub).is_none(),
+        "removing an unpublished decoder must not mint a zero PD window gauge"
+    );
 }

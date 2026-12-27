@@ -1,5 +1,5 @@
 use super::{
-    super::{DecisionScope, Picker, Scorer, TieBand, WeightedScorer, PICKS_BY_NO_SCORE},
+    super::{DecisionScope, Picker, Scorer, SentOf, TieBand, WeightedScorer, PICKS_BY_NO_SCORE},
     *,
 };
 use crate::{
@@ -540,11 +540,7 @@ fn no_other_place_of_a_ring_is_one_picks() {
     let mut second = preset("consistent_hashing");
     ring_of(&mut second).score = vec!["consistent-hash".into(), "least-load".into()];
     let mut ruled = preset("consistent_hashing");
-    let mut rule = preset("manual").rule(0).cloned();
-    if let Some(rule) = rule.as_mut() {
-        rule.sticky_header = String::new();
-        rule.headers = Vec::new();
-    }
+    let rule = preset("manual").rule(0).cloned();
     assert!(rule.is_some(), "the preset's rule");
     ruled.set_rule(0, rule);
     let mut drawn = preset("consistent_hashing");
@@ -762,7 +758,7 @@ fn a_document_says_whether_each_single_place_is_drawn_but_for_its_match() {
         }
     }
     turned.extend(asking_more(&sized(preset("power_of_two"))));
-    let holding = taking();
+    let holding = taking().holding_requests();
     for (what, document) in &turned {
         let taken = document.validate_in(&holding, &[]);
         let engine = taken.unwrap_or_else(|refused| panic!("{what}: {refused:?}"));
@@ -1025,7 +1021,7 @@ fn a_document_says_whether_one_pick_decides_each_single_place_but_for_its_match(
         }
     }
     turned.extend(asking_more(&sized(preset("round_robin"))));
-    let holding = taking();
+    let holding = taking().holding_requests();
     for (what, document) in &turned {
         let taken = document.validate_in(&holding, &[]);
         let engine = taken.unwrap_or_else(|refused| panic!("{what}: {refused:?}"));
@@ -1262,10 +1258,10 @@ fn a_name_is_read_only_where_the_builder_says_whose_the_stages_are() {
     assert_eq!(engine.place_for(MODEL, Phase::Single), named);
 
     // A send counter prevents skipping the profile's scorers even if their names match.
-    engine.leave_unasked(&[Some(0)]);
+    engine.leave_unasked(&[SentOf::Credit(0, false)]);
     assert_eq!(engine.place_for(MODEL, Phase::Single), named);
 
-    engine.leave_unasked(&[None]);
+    engine.leave_unasked(&[SentOf::None(false)]);
     let place = engine.place_for(MODEL, Phase::Single);
     assert!(matches!(place, Place::Alone(_)), "{place:?}");
 }
@@ -1428,7 +1424,7 @@ fn a_scorer_of_the_listed_name_that_says_one_word_more_stays_asked() {
         profile.scorers = vec![WeightedScorer::of(Box::new(Says(word)), 1.0)];
         let binding = Binding::of("*".to_owned(), 0);
         let mut engine = Engine::new(vec![profile], vec![binding], 1, Needs::default());
-        engine.leave_unasked(&[None]);
+        engine.leave_unasked(&[SentOf::None(false)]);
         let place = engine.place_for(MODEL, Phase::Single);
         assert!(!matches!(place, Place::Alone(_)), "{word}: {place:?}");
     }

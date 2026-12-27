@@ -1,16 +1,17 @@
-use std::{collections::BTreeMap, sync::Arc, time::Instant};
+use std::{collections::BTreeMap, sync::Arc};
 
 use engine_zmq_adapter::{
     fold_tokenizer_eos_backstop, kv_transfer_rejection_params, stops::take_vllm_string_stops,
     validate_cache_salt, VllmGenerateStream, ZmqEngineClient,
 };
 use smg_grpc_client::vllm_proto as vllm;
+use tokio::time::Instant;
 use tonic::Status;
 
 use super::{encoder_cache, media::process_media_refs, State};
 use crate::{
     choice::{Plain, Shape, StopMatched},
-    load_tracker::{rank_of, ChoiceLoad, PendingGuard, PrefillProbe},
+    load_tracker::{ChoiceLoad, PendingGuard, PrefillProbe},
     stop_match::RequestStops,
     stream::{Choices, RequestStream},
     BoxStream,
@@ -293,7 +294,9 @@ async fn submit(
         .iter()
         .find(|sub| sub.index() == 0)
         .or_else(|| subs.first())
-        .map_or(0, |sub| rank_of(sub.engine_index()));
+        .map_or(0, |sub| {
+            state.shared.engine.rank_for_engine(sub.engine_id())
+        });
     state
         .shared
         .loads
@@ -311,7 +314,7 @@ async fn submit(
         let decoder = stop_rules.as_ref().map(RequestStops::decoder);
         // The prefill sample comes from the engine's timing, so the probe stays unarmed.
         let load = ChoiceLoad::new(
-            rank_of(sub.engine_index()),
+            state.shared.engine.rank_for_engine(sub.engine_id()),
             sub.index(),
             PrefillProbe::default(),
         );

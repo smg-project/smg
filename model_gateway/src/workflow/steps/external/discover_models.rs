@@ -133,10 +133,42 @@ pub fn infer_model_type_from_id(id: &str) -> ModelType {
     ModelType::LLM
 }
 
+pub(crate) fn is_known_passthrough_model(id: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "meta-llama",
+        "open-mistral",
+        "open-mixtral",
+        "seed-oss",
+        "z-ai",
+    ];
+    let sep = |c: char| matches!(c, '-' | '_' | '.' | '0'..='9');
+    let digit = |s: &str| s.starts_with(|c: char| c.is_ascii_digit());
+    id.to_lowercase().split(['/', ':']).any(|seg| {
+        let (stem, rest) = seg.split_at(seg.find(sep).unwrap_or(seg.len()));
+        match stem {
+            "qwen" | "qwenvl" | "qwq" | "llama" | "codellama" | "mistral" | "mistralai"
+            | "mixtral" | "ministral" | "codestral" | "pixtral" | "devstral" | "deepseek"
+            | "gemma" | "codegemma" | "paligemma" | "functiongemma" | "kimi" | "moonshot"
+            | "moonshotai" | "minimax" | "minimaxai" | "glm" | "chatglm" | "zai" | "olmo"
+            | "nemotron" | "internlm" | "minicpm" | "llava" | "starcoder" | "smollm"
+            | "hunyuan" | "baichuan" | "dbrx" => true,
+            "phi" => digit(rest.strip_prefix(['-', '_']).unwrap_or(rest)),
+            "yi" => rest.strip_prefix(['-', '_']).is_some_and(digit),
+            _ => {
+                openai_protocol::worker::is_gpt_oss_model(seg)
+                    || PREFIXES.iter().any(|p| {
+                        seg.strip_prefix(p)
+                            .is_some_and(|r| r.is_empty() || r.starts_with(sep))
+                    })
+            }
+        }
+    })
+}
+
 pub(crate) fn infer_provider_from_id(id: &str) -> Option<ProviderType> {
     let id_lower = id.to_lowercase();
 
-    if id_lower.starts_with("gpt")
+    if (id_lower.starts_with("gpt") && !openai_protocol::worker::is_gpt_oss_model(&id_lower))
         || id_lower.starts_with("o1")
         || id_lower.starts_with("o3")
         || id_lower.starts_with("dall-e")
@@ -145,7 +177,6 @@ pub(crate) fn infer_provider_from_id(id: &str) -> Option<ProviderType> {
         || id_lower.starts_with("text-embedding")
         || id_lower.starts_with("babbage")
         || id_lower.starts_with("davinci")
-        || id_lower.contains("omni")
     {
         return Some(ProviderType::OpenAI);
     }
@@ -257,8 +288,7 @@ async fn fetch_models(
     Ok(model_cards)
 }
 
-/// Fetches an external worker's models from its `/v1/models` endpoint; without an API key it
-/// fetches none, which leaves a wildcard worker.
+/// Fetches an external worker's models from `/v1/models`; skipped without an API key.
 pub struct DiscoverModelsStep;
 
 #[async_trait]
@@ -279,11 +309,9 @@ impl StepExecutor<WorkerWorkflowData> for DiscoverModelsStep {
 
         if discovery_key.is_none() {
             info!(
-                "No API key provided for {} - using wildcard mode (accepts any model). \
-                 User's Authorization header will be forwarded to backend.",
+                "No API key provided for {} - skipping model discovery; user's Authorization header will be forwarded.",
                 Endpoint::redacted_str(&config.url)
             );
-            // Leave model_cards empty for wildcard mode
             return Ok(StepResult::Success);
         }
 

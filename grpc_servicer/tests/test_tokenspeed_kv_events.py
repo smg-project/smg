@@ -299,9 +299,18 @@ async def test_servicer_hands_config_server_args_and_cursor_to_the_relay():
         *,
         load_source=None,
         load_records_before_first_batch=False,
+        requested_incarnation=0,
     ):
         calls.append(
-            (config, server_args, start, context, load_source, load_records_before_first_batch)
+            (
+                config,
+                server_args,
+                start,
+                context,
+                load_source,
+                load_records_before_first_batch,
+                requested_incarnation,
+            )
         )
         yield common_pb2.KvEventBatch(sequence_number=1)
 
@@ -317,12 +326,14 @@ async def test_servicer_hands_config_server_args_and_cursor_to_the_relay():
     )
     context = SimpleNamespace()
     request = common_pb2.SubscribeKvEventsRequest(
-        start_sequence_number=7, load_records_before_first_batch=True
+        start_sequence_number=7,
+        load_records_before_first_batch=True,
+        publisher_incarnation=42,
     )
     batches = [batch async for batch in method(servicer, request, context)]
     assert [b.sequence_number for b in batches] == [1]
     # The servicer's load record rides the stream: its source goes to the relay.
-    assert calls == [(config, server_args, 7, context, load_record, True)]
+    assert calls == [(config, server_args, 7, context, load_record, True, 42)]
 
 
 @pytest.mark.asyncio
@@ -353,6 +364,7 @@ async def test_servicer_serves_loads_only_without_kv_events(has_kv_config):
         *,
         load_source=None,
         load_records_before_first_batch=False,
+        requested_incarnation=0,
     ):
         yield common_pb2.KvEventBatch(
             sequence_number=1,
@@ -539,10 +551,12 @@ async def test_subscribe_kv_events_forwards_load_records_before_first_batch(monk
             3,
             context,
             load_records_before_first_batch=True,
+            requested_incarnation=42,
         )
     ]
     assert [b.sequence_number for b in batches] == [1]
     assert seen[0][4]["load_records_before_first_batch"] is True
+    assert seen[0][4]["requested_incarnation"] == 42
 
 
 # --- Two ranks, two endpoints, through the transport module -----------------
@@ -685,6 +699,8 @@ async def test_load_tick_reads_tokenspeed_fresh_snapshots_once_across_all_ranks(
         "grpc": grpc,
         "EngineConfigView": EngineConfigView,
         "dp_rank_count": ts_kv_events.dp_rank_count,
+        "dp_rank_mask": load_record_mod.dp_rank_mask,
+        "stamp_dp_ranks": load_record_mod.stamp_dp_ranks,
         "stream_load_records": load_record_mod.stream_load_records,
         "load_record": ts_loads.load_record,
         "load_record_lookup": getattr(ts_loads, "load_record_lookup", None),
@@ -771,6 +787,8 @@ async def test_load_tick_reads_tokenspeed_fresh_snapshots_once_across_all_ranks(
     for batch in first_tick:
         if "dp_rank_count" in batch.load.DESCRIPTOR.fields_by_name:
             assert batch.load.dp_rank_count == num_ranks
+        if "dp_rank_mask" in batch.load.DESCRIPTOR.fields_by_name:
+            assert batch.load.dp_rank_mask == (1 << num_ranks) - 1
         assert batch.load.max_total_num_tokens == 16384
         assert batch.load.max_running_requests == 32
         expected = servicer._load_record(batch.dp_rank)

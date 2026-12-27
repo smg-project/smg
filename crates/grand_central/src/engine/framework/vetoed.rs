@@ -24,6 +24,8 @@
 //!
 //! [`Scorer::balances_load_against_affinity`]: super::Scorer::balances_load_against_affinity
 
+#[cfg(feature = "in-process")]
+use super::pair;
 use super::{
     classed, engines::run_owned, filter, fold_survivors, leads, places, reason_of, run_single,
     score_and_pick, score_survivors, shed, single_emptied, trace_of, Assignment, Binding, Buffers,
@@ -327,7 +329,8 @@ pub(super) fn emptied(
         places::rows(candidates, cx)
             .any(|row| doubted_alone(row.health) && !held.contains(row.position))
     };
-    if set.vetoed != AllVetoed::Unasked && veto_ran(profile, Healthy.name(), ended) {
+    if set.vetoed != AllVetoed::Unasked && (veto_ran(profile, Healthy.name(), ended) || set.healthy)
+    {
         let own = own();
         // Every held row must be a row of the mask; a host that fills the constraints owes it.
         debug_assert!(
@@ -555,6 +558,7 @@ pub(super) struct Half<'a> {
     rows: &'a [Candidate],
     cx: &'a Constraints<'a>,
     placed: bool,
+    healthy: bool,
     limit_aside: bool,
 }
 
@@ -573,6 +577,7 @@ impl<'a> Half<'a> {
             rows,
             cx,
             placed: false,
+            healthy: false,
             limit_aside: false,
         }
     }
@@ -581,8 +586,19 @@ impl<'a> Half<'a> {
         Self { placed, ..self }
     }
 
+    pub(super) const fn with_healthy(self, healthy: bool) -> Self {
+        Self { healthy, ..self }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn keeps_healthy(&self, row: &Candidate, cx: &Constraints<'_>) -> bool {
+        Healthy.keep(self.facts, row, cx)
+    }
+
     fn stands(&self, row: &Candidate, cx: &Constraints<'_>) -> bool {
-        self.hard().all(|f| f.keep(self.facts, row, cx))
+        (!self.healthy || self.keeps_healthy(row, cx))
+            && self.hard().all(|f| f.keep(self.facts, row, cx))
     }
 
     fn hard(&self) -> impl Iterator<Item = &'a dyn Filter> + '_ {
@@ -652,7 +668,11 @@ impl<'a> Half<'a> {
         };
         let pass = lifted_cx(self.cx, true, false);
         let judged = self.limit_aside();
-        let refused = |row| judged.hard().find(|f| !f.keep(self.facts, row, &pass));
+        let refused = |row| {
+            (self.healthy && !Healthy.keep(self.facts, row, &pass))
+                .then_some(&Healthy as &dyn Filter)
+                .or_else(|| judged.hard().find(|f| !f.keep(self.facts, row, &pass)))
+        };
         row.and_then(refused)
             .map_or(PARTNERED, |stage| stage.name())
     }
@@ -664,6 +684,12 @@ impl<'a> Half<'a> {
         buf.open(self.rows.len(), self.cx);
         if buf.is_empty() {
             return None;
+        }
+        if self.healthy {
+            buf.retain_by(&Healthy, self.facts, self.rows, self.cx);
+            if buf.is_empty() {
+                return Some(Healthy.name());
+            }
         }
         let aside = self.limit_aside();
         for hard in aside.hard() {
@@ -734,6 +760,43 @@ impl<'a> Half<'a> {
             buf,
             None,
         )
+    }
+
+    #[cfg(feature = "in-process")]
+    fn steered_prefill(
+        &self,
+        pool: &PoolFacts<'_>,
+        scratch: &mut Scratch,
+        keep: bool,
+    ) -> (Decision, u32) {
+        let key = if keep
+            && !self.placed
+            && !scratch.single.turnless
+            && self.profile.picker.takes_turns()
+            && !self.profile.picker.by_assignment()
+        {
+            pair::prefill_set_key(&scratch.decode.before_soft, self.cx.places, self.rows.len())
+        } else {
+            0
+        };
+        let (p, f, r) = (self.profile, self.facts, self.rows);
+        let kept = (key != 0 && !self.cx.excluded.is_empty())
+            .then(|| pair::kept_turn(true, self.index, p, self.cx, key))
+            .flatten();
+        let step = kept
+            .and_then(|at| {
+                scratch.single.keep_place::<true>(
+                    p,
+                    self.index,
+                    f,
+                    pool,
+                    r,
+                    at,
+                    LiftedVeto::Overload,
+                )
+            })
+            .unwrap_or_else(|| self.steered(pool, &mut scratch.single));
+        (step, key)
     }
 
     fn checks_capacity(&self) -> bool {
@@ -846,6 +909,10 @@ pub(super) fn paired<const SHADOW: bool>(
         let mut trace = if full {
             trace_of(prefill.index, prefill.facts, pool, prefill.rows, &[], &[])
         } else {
+            #[cfg(feature = "in-process")]
+            let (step, prefill_key) =
+                prefill.steered_prefill(pool, scratch, !SHADOW && lifted == LiftedVeto::Overload);
+            #[cfg(not(feature = "in-process"))]
             let step = prefill.steered(pool, &mut scratch.single);
             let Decision::Pick(mut taken) = step else {
                 return Some(step.of_side(PairSide::Prefill));
@@ -855,6 +922,11 @@ pub(super) fn paired<const SHADOW: bool>(
                 || !prefill.checks_capacity()
                 || prefill.row(taken.targets.first()?.position)?.has_capacity
             {
+                #[cfg(feature = "in-process")]
+                if prefill_key != 0 {
+                    scratch.single.turned = Some(prefill.index);
+                    scratch.prefill_key = prefill_key;
+                }
                 return Some(Decision::Pick(taken));
             }
             taken.trace
@@ -966,6 +1038,7 @@ pub(super) fn shadow_prefill(
     paired::<true>(sides, table, words.0, pool, &mut *back.scratch)
 }
 
+#[cfg(test)]
 pub(super) fn paired_decode(
     decode: &Half<'_>,
     classes: &[u32],
@@ -973,7 +1046,37 @@ pub(super) fn paired_decode(
     buf: &mut Buffers,
     retry: bool,
 ) -> Decision {
+    paired_decode_with::<false>(decode, classes, pool, buf, retry, None)
+}
+
+pub(super) fn paired_decode_with<const TRACED: bool>(
+    decode: &Half<'_>,
+    classes: &[u32],
+    pool: &PoolFacts<'_>,
+    buf: &mut Buffers,
+    retry: bool,
+    kept: Option<u32>,
+) -> Decision {
     decode.keep_partners(classes, buf, retry);
+    #[cfg(feature = "in-process")]
+    if let Some(pick) = kept
+        .filter(|_| buf.lifted == LiftedVeto::Overload && !decode.placed)
+        .and_then(|at| {
+            buf.keep_place::<TRACED>(
+                decode.profile,
+                decode.index,
+                decode.facts,
+                pool,
+                decode.rows,
+                at,
+                buf.lifted,
+            )
+        })
+    {
+        return pick;
+    }
+    #[cfg(not(feature = "in-process"))]
+    let _ = (kept, TRACED);
     if buf.is_empty() {
         let trace = trace_of(decode.index, decode.facts, pool, decode.rows, &[], &[]);
         return shed(reason_of(PARTNERS), PARTNERS, trace).of_side(PairSide::Decode);

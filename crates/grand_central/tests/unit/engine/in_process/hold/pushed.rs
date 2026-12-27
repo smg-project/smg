@@ -3,7 +3,10 @@
 
 use std::{collections::HashMap, time::Duration};
 
-use smg_worker::{load::state::one_rank_load_reqs_only, worker::WorkerLoadResponse};
+use smg_worker::{
+    load::state::{one_rank_load_reqs_only, LoadSnapshot},
+    worker::WorkerLoadResponse,
+};
 
 use super::*;
 use crate::engine::in_process::task::tests::{monitor, spawned};
@@ -33,17 +36,12 @@ fn running_and_sent() -> Value {
     running_and_sent_of(2)
 }
 
-fn fresh(mut document: PolicySpec) -> PolicySpec {
-    document.view.max_report_age_ms = Some(60_000);
-    document
-}
-
 fn holding_limit(number: u64, limit: u32) -> PolicySpec {
     let queues = json!([{ "priority": -1, "size": 8, "timeout_ms": 60_000 }]);
-    fresh(queued(
+    queued(
         holding(stock("round_robin"), number, running_and_sent_of(limit), 8),
         queues,
-    ))
+    )
 }
 
 /// A request right behind a pushed spec is judged on the last report. The
@@ -56,7 +54,7 @@ fn holding_limit(number: u64, limit: u32) -> PolicySpec {
 /// the push among them.
 #[tokio::test(start_paused = true)]
 async fn a_request_right_behind_a_pushed_spec_is_judged_on_the_last_report() {
-    let document = |number| fresh(holding(stock("round_robin"), number, running_and_sent(), 8));
+    let document = |number| holding(stock("round_robin"), number, running_and_sent(), 8);
     let engine = hosted(&document(1));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -111,7 +109,7 @@ async fn behind_a_spec_that_read_no_report_a_request_is_judged_on_the_last_repor
         engine.place(&request)
     };
 
-    let later = fresh(holding(stock("round_robin"), 2, running_and_sent(), 8));
+    let later = holding(stock("round_robin"), 2, running_and_sent(), 8);
     engine
         .apply(validated(&later))
         .expect("a number above the standing");
@@ -178,13 +176,10 @@ fn a_waiting_ticket_swept_aged_at_the_file_takes_reserved_headroom() {
             })
         };
         let queues = json!([
-            { "priority": -100, "size": 4, "timeout_ms": 60_000, "starvation_threshold_ms": 50 },
-            { "priority": -1, "size": 4, "timeout_ms": 60_000, "reserved_share": 0.75 },
+            { "priority": -100, "size": 4, "timeout_ms": 60_000, "limit_percent": 25, "starvation_threshold_ms": 50 },
+            { "priority": -1, "size": 4, "timeout_ms": 60_000 },
         ]);
-        let mut doc = fresh(queued(
-            holding(stock("round_robin"), 1, load_limits, 4),
-            queues,
-        ));
+        let mut doc = queued(holding(stock("round_robin"), 1, load_limits, 4), queues);
         doc.bindings[0]
             .overload
             .get_or_insert_default()
@@ -294,90 +289,103 @@ fn a_local_give_up_racing_a_policy_push_removes_the_ticket_under_the_new_spec() 
     );
 }
 
+fn loads_at(runs: &[i32], at: Instant) -> Arc<LoadSnapshot> {
+    let mut map = HashMap::new();
+    for (i, &r) in runs.iter().enumerate() {
+        let mut report = WorkerLoadResponse {
+            sampled_at: Some(at),
+            ..one_rank_load_reqs_only(0, 0.0, 0.0)
+        };
+        report.loads[0].num_running_reqs = r;
+        map.insert(url(i), report);
+    }
+    LoadSnapshot::from_loads_for_test(map.into_iter().collect())
+}
+
+fn aged_spec(sized: bool) -> PolicySpec {
+    let load_limits = if sized {
+        json!({
+            "single": [{
+                "limit": 200,
+                "metrics": [
+                    { "name": "load.running", "multiplier": 100.0 },
+                    { "name": "sent.uncached_tokens" }
+                ]
+            }]
+        })
+    } else {
+        json!({
+            "single": [{
+                "limit": 2,
+                "metrics": [
+                    { "name": "load.running" },
+                    { "name": "sent.requests" }
+                ]
+            }]
+        })
+    };
+    let queues = json!([
+        { "priority": -100, "size": 4, "timeout_ms": 60_000, "limit_percent": 25, "starvation_threshold_ms": 50 },
+        { "priority": -1, "size": 4, "timeout_ms": 60_000 },
+    ]);
+    let mut doc = queued(holding(stock("round_robin"), 1, load_limits, 4), queues);
+    doc.bindings[0]
+        .overload
+        .get_or_insert_default()
+        .shed_when_all_vetoed = true;
+    doc
+}
+
+fn aged_bed(
+    sized: bool,
+) -> (
+    &'static InProcess,
+    PublishedList,
+    Instant,
+    Arc<LoadSnapshot>,
+) {
+    let engine = hosted(&aged_spec(sized));
+    let members = PublishedList::new(pool(1));
+    let t0 = Instant::now();
+    let loads = loads_at(&[1], t0);
+    engine.reported(&loads, t0);
+    (engine, members, t0, loads)
+}
+
+fn ask_aged(
+    engine: &InProcess,
+    members: &PublishedList,
+    loads: &Arc<LoadSnapshot>,
+    ticket: Option<u64>,
+    at: Instant,
+) -> Decision {
+    let mut asks = Asks::of(stated(), Some(members));
+    asks.request.facts.priority = -100;
+    asks.request.facts.prompt_tokens = 10;
+    asks.loads = Some(Arc::clone(loads));
+    let asker = Asker {
+        ticket,
+        wait_left: None,
+        minted_under: LeaseId::OWN,
+        holds: true,
+        gateway: GatewayId::LOCAL,
+        body_tokens: 0,
+    };
+    let doc = engine.in_force();
+    let own = engine.under(&doc).for_ticket(ticket, GatewayId::LOCAL);
+    own.decide_without_lease_beside(&asks, Some(&asker), at, None)
+        .expect("decision succeeds")
+        .0
+}
+
 #[test]
 fn closing_admission_after_for_ticket_preserves_an_aged_turns_reserved_headroom() {
-    use smg_worker::load::state::LoadSnapshot;
-
     use crate::engine::{decision::Decision, in_process::tickets::tests::at_the_file};
 
-    let snapshot = |runs: &[i32], at: Instant| {
-        let mut map = HashMap::new();
-        for (i, &r) in runs.iter().enumerate() {
-            let mut report = WorkerLoadResponse {
-                sampled_at: Some(at),
-                ..one_rank_load_reqs_only(0, 0.0, 0.0)
-            };
-            report.loads[0].num_running_reqs = r;
-            map.insert(url(i), report);
-        }
-        LoadSnapshot::from_loads_for_test(map.into_iter().collect())
-    };
-
-    let spec_for = |sized: bool| {
-        let load_limits = if sized {
-            json!({
-                "single": [{
-                    "limit": 200,
-                    "metrics": [
-                        { "name": "load.running", "multiplier": 100.0 },
-                        { "name": "sent.uncached_tokens" }
-                    ]
-                }]
-            })
-        } else {
-            json!({
-                "single": [{
-                    "limit": 2,
-                    "metrics": [
-                        { "name": "load.running" },
-                        { "name": "sent.requests" }
-                    ]
-                }]
-            })
-        };
-        let queues = json!([
-            { "priority": -100, "size": 4, "timeout_ms": 60_000, "starvation_threshold_ms": 50 },
-            { "priority": -1, "size": 4, "timeout_ms": 60_000, "reserved_share": 0.75 },
-        ]);
-        let mut doc = fresh(queued(
-            holding(stock("round_robin"), 1, load_limits, 4),
-            queues,
-        ));
-        doc.bindings[0]
-            .overload
-            .get_or_insert_default()
-            .shed_when_all_vetoed = true;
-        doc
-    };
-
     for sized in [false, true] {
-        let engine = hosted(&spec_for(sized));
-        let members = PublishedList::new(pool(1));
-        let t0 = Instant::now();
-        let loads = snapshot(&[1], t0);
-        engine.reported(&loads, t0);
+        let (engine, members, t0, loads) = aged_bed(sized);
 
-        let ask = |ticket: Option<u64>, at: Instant| {
-            let mut asks = Asks::of(stated(), Some(&members));
-            asks.request.facts.priority = -100;
-            asks.request.facts.prompt_tokens = 10;
-            asks.loads = Some(Arc::clone(&loads));
-            let asker = Asker {
-                ticket,
-                wait_left: None,
-                minted_under: LeaseId::OWN,
-                holds: true,
-                gateway: GatewayId::LOCAL,
-                body_tokens: 0,
-            };
-            let doc = engine.in_force();
-            let own = engine.under(&doc).for_ticket(ticket, GatewayId::LOCAL);
-            own.decide_without_lease_beside(&asks, Some(&asker), at, None)
-                .expect("decision succeeds")
-                .0
-        };
-
-        let Decision::Queue(queued) = ask(None, t0) else {
+        let Decision::Queue(queued) = ask_aged(engine, &members, &loads, None, t0) else {
             panic!("sized={sized}: band -100 must be held at load 1");
         };
         let id = queued.ticket;
@@ -389,10 +397,73 @@ fn closing_admission_after_for_ticket_preserves_an_aged_turns_reserved_headroom(
             let doc = engine.in_force();
             engine.tickets.close(&*doc, t51);
         });
-        let decision = ask(Some(id), t51);
+        let decision = ask_aged(engine, &members, &loads, Some(id), t51);
         assert!(
             matches!(decision, Decision::Pick(_)),
             "sized={sized}: aged turn must keep pre-close reserved headroom across close, got {decision:?}"
+        );
+    }
+}
+
+#[test]
+fn closing_admission_before_place_preserves_an_aged_turns_reserved_headroom() {
+    use crate::engine::{
+        decision::Decision,
+        in_process::{request::Prompt, tickets::tests::at_the_file},
+        Unplaced,
+    };
+
+    let tokens = [1u32; 10];
+    for sized in [false, true] {
+        let (engine, members, _, _) = aged_bed(sized);
+        let place_req = |ticket: Option<Ticket>| PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&tokens),
+                ..Prompt::NONE
+            },
+            ..request(-100, 0, ticket, WorkerLists::Single(members.lent()))
+        };
+        let Err(Unplaced::Held(ticket)) = engine.place(&place_req(None)).map(|_| ()) else {
+            panic!("sized={sized}: band -100 must be held at load 1");
+        };
+        let after_hold = Instant::now();
+        engine.sweep(after_hold + Duration::from_millis(51));
+        engine.close_admission();
+        let placed = engine.place(&place_req(Some(ticket)));
+        assert!(
+            placed.is_ok(),
+            "sized={sized}: in-process place must keep reserved headroom after close_admission, got {:?}",
+            placed.err()
+        );
+
+        let (engine, members, t0, loads) = aged_bed(sized);
+        let Decision::Queue(queued) = ask_aged(engine, &members, &loads, None, t0) else {
+            panic!("sized={sized}: band -100 must be held at load 1");
+        };
+        let t51 = t0 + Duration::from_millis(51);
+        engine.sweep(t51);
+        engine.tickets.close(&*engine.in_force(), t51);
+        let decision = ask_aged(engine, &members, &loads, Some(queued.ticket), t51);
+        assert!(
+            matches!(decision, Decision::Pick(_)),
+            "sized={sized}: for_ticket after close must keep reserved headroom, got {decision:?}"
+        );
+
+        let (engine, members, t0, loads) = aged_bed(sized);
+        let Decision::Queue(queued) = ask_aged(engine, &members, &loads, None, t0) else {
+            panic!("sized={sized}: band -100 must be held at load 1");
+        };
+        let t49 = t0 + Duration::from_millis(49);
+        let t51 = t0 + Duration::from_millis(51);
+        at_the_file(move || {
+            engine.sweep(t51);
+            let doc = engine.in_force();
+            engine.tickets.close(&*doc, t51);
+        });
+        let decision = ask_aged(engine, &members, &loads, Some(queued.ticket), t49);
+        assert!(
+            matches!(decision, Decision::Pick(_)),
+            "sized={sized}: turn swept aged and closed before file lock must keep reserved headroom, got {decision:?}"
         );
     }
 }
@@ -429,13 +500,10 @@ fn a_sized_single_with_late_aged_turn_runs_one_decision_pass() {
         }]
     });
     let queues = json!([
-        { "priority": -100, "size": 4, "timeout_ms": 60_000, "starvation_threshold_ms": 50 },
-        { "priority": -1, "size": 4, "timeout_ms": 60_000, "reserved_share": 0.75 },
+        { "priority": -100, "size": 4, "timeout_ms": 60_000, "limit_percent": 25, "starvation_threshold_ms": 50 },
+        { "priority": -1, "size": 4, "timeout_ms": 60_000 },
     ]);
-    let mut doc = fresh(queued(
-        holding(stock("cache_aware"), 1, load_limits, 4),
-        queues,
-    ));
+    let mut doc = queued(holding(stock("cache_aware"), 1, load_limits, 4), queues);
     doc.bindings[0]
         .overload
         .get_or_insert_default()
@@ -546,13 +614,10 @@ fn a_sized_single_with_late_aged_turn_credits_its_placement_map_head() {
         }]
     });
     let queues = json!([
-        { "priority": -100, "size": 4, "timeout_ms": 60_000, "starvation_threshold_ms": 50 },
-        { "priority": -1, "size": 4, "timeout_ms": 60_000, "reserved_share": 0.75 },
+        { "priority": -100, "size": 4, "timeout_ms": 60_000, "limit_percent": 25, "starvation_threshold_ms": 50 },
+        { "priority": -1, "size": 4, "timeout_ms": 60_000 },
     ]);
-    let mut doc = fresh(queued(
-        holding(hashed_document(None), 1, load_limits, 4),
-        queues,
-    ));
+    let mut doc = queued(holding(hashed_document(None), 1, load_limits, 4), queues);
     doc.bindings[0]
         .overload
         .get_or_insert_default()
@@ -629,10 +694,11 @@ fn a_sized_single_with_late_aged_turn_credits_its_placement_map_head() {
     let part = Part {
         tokens: PROMPT,
         uncached: 0,
+        output: 0,
     };
     let held_tokens = overlap.share().held_of(PROMPT);
     assert!(admitted.sent_booked(
-        Key::Seed(pick.trace.seed),
+        (doc.spec.generation(), Key::Seed(pick.trace.seed)),
         FIRST,
         (target.id, target.dp_rank),
         (part, Some(held_tokens)),

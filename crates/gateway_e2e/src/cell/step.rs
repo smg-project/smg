@@ -5,9 +5,7 @@ use reqwest::header::{HeaderName, HeaderValue};
 use serde::{de, Deserialize, Deserializer};
 use serde_json::Value;
 
-use super::{
-    each_text, first_written, kind, not_supported_yet, only_one, spec_change::SpecChange, Bound,
-};
+use super::{each_text, kind, not_supported_yet, only_one, spec_change::SpecChange, Bound, Role};
 use crate::{
     metrics::Metric,
     written::{key_written, Written},
@@ -29,6 +27,7 @@ pub enum Step {
     Resume(String),
     Kill(Kill),
     Health(Health),
+    Fault(FaultStep),
     Reports(Reports),
     Spec(SpecChange),
     Load(LoadStep),
@@ -53,6 +52,7 @@ impl Step {
             Self::Resume(_) => "resume",
             Self::Kill(_) => "kill",
             Self::Health(_) => "health",
+            Self::Fault(_) => "fault",
             Self::Reports(_) => "reports",
             Self::Spec(_) => "spec",
             Self::Load(_) => "load",
@@ -93,6 +93,8 @@ struct StepFile {
     #[serde(default, deserialize_with = "key_written")]
     health: Written<Health>,
     #[serde(default, deserialize_with = "key_written")]
+    fault: Written<FaultStep>,
+    #[serde(default, deserialize_with = "key_written")]
     reports: Written<Reports>,
     #[serde(default, deserialize_with = "key_written")]
     spec: Written<SpecChange>,
@@ -124,6 +126,7 @@ impl TryFrom<StepFile> for Step {
             resume,
             kill,
             health,
+            fault,
             reports,
             spec,
             load,
@@ -146,6 +149,7 @@ impl TryFrom<StepFile> for Step {
                 kind(resume, Step::Resume),
                 kind(kill, Step::Kill),
                 kind(health, Step::Health),
+                kind(fault, Step::Fault),
                 kind(spec, Step::Spec),
             ],
             [
@@ -156,8 +160,8 @@ impl TryFrom<StepFile> for Step {
                 ("together", kind(together, Step::Together)),
             ],
             "a step is one of `send`, `wait`, `until`, `state_load`, `mark`, `join`, `leave`, \
-             `restart`, `replace`, `pause`, `resume`, `kill`, `health`, `reports`, `spec`, \
-             `load`, `load_rate`, `end_load` and `together`",
+             `restart`, `replace`, `pause`, `resume`, `kill`, `health`, `fault`, `reports`, \
+             `spec`, `load`, `load_rate`, `end_load` and `together`",
         )
     }
 }
@@ -179,6 +183,8 @@ pub struct SendStep {
     pub held: bool,
     pub path: Option<String>,
     #[serde(default)]
+    pub method: SendMethod,
+    #[serde(default)]
     pub headers: BTreeMap<String, String>,
     pub prompt_tokens: Option<u32>,
     #[serde(default, deserialize_with = "written")]
@@ -193,6 +199,14 @@ pub struct SendStep {
 
 fn one() -> u32 {
     1
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum SendMethod {
+    #[default]
+    Post,
+    Get,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -307,6 +321,7 @@ pub enum Condition {
     Ended(UntilCount),
     Metric(Metric),
     Ready(String),
+    Aborts(WorkerCount),
 }
 
 impl Condition {
@@ -319,6 +334,7 @@ impl Condition {
             Self::Ended(_) => "ended",
             Self::Metric(_) => "metric",
             Self::Ready(_) => "ready",
+            Self::Aborts(_) => "aborts",
         }
     }
 }
@@ -340,6 +356,8 @@ struct UntilFile {
     metric: Written<Metric>,
     #[serde(default, deserialize_with = "key_written")]
     ready: Written<String>,
+    #[serde(default, deserialize_with = "key_written")]
+    aborts: Written<WorkerCount>,
     #[serde(default = "ten_seconds")]
     within_ms: u64,
 }
@@ -353,6 +371,7 @@ impl TryFrom<UntilFile> for Until {
                 kind(file.report_read, Condition::ReportRead),
                 kind(file.metric, Condition::Metric),
                 kind(file.ready, Condition::Ready),
+                kind(file.aborts, Condition::Aborts),
             ],
             [
                 ("overloaded", kind(file.overloaded, Condition::Overloaded)),
@@ -361,7 +380,7 @@ impl TryFrom<UntilFile> for Until {
                 ("ended", kind(file.ended, Condition::Ended)),
             ],
             "`until` waits for one of `report_read`, `overloaded`, `leader`, `answered`, `ended`, \
-             `metric` and `ready`",
+             `metric`, `ready` and `aborts`",
         )?;
         Ok(Self {
             condition,
@@ -415,6 +434,14 @@ pub struct UntilCount {
     pub count: u64,
 }
 
+/// Worker abort count awaited by an `until.aborts` step.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerCount {
+    pub worker: String,
+    pub count: Bound,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LoadRead {
@@ -429,16 +456,8 @@ impl SendStep {
         known: &impl Fn(&str) -> Result<()>,
         filled: &impl Fn(&str, bool) -> Result<()>,
     ) -> Result<()> {
-        let unsupported = first_written([
-            (self.cancel.is_some(), "`send.cancel`"),
-            (self.ends.is_some(), "`send.ends`"),
-            (
-                matches!(self.at_once, AtOnce::AtMost(_)),
-                "`send.at_once` as a number",
-            ),
-        ]);
-        if let Some(word) = unsupported {
-            return Err(not_supported_yet(word));
+        if matches!(self.at_once, AtOnce::AtMost(_)) {
+            return Err(not_supported_yet("`send.at_once` as a number"));
         }
         ensure!(
             self.via != Some(None),
@@ -456,9 +475,15 @@ impl SendStep {
             !self.held || (self.open && self.to.is_none()),
             "a send `held` is open and goes to the gateway"
         );
+        self.check_cancel()?;
+        self.check_ends()?;
         ensure!(
             self.body.is_none() || self.prompt_tokens.is_none(),
             "a send states `body` or `prompt_tokens`, not both"
+        );
+        ensure!(
+            self.method != SendMethod::Get || (self.body.is_none() && self.prompt_tokens.is_none()),
+            "a GET send takes neither `body` nor `prompt_tokens`"
         );
         ensure!(
             self.prompt_tokens != Some(0),
@@ -487,6 +512,67 @@ impl SendStep {
         }
         if let Some(body) = &self.body {
             each_text(body, &mut |text| filled(text, true))?;
+        }
+        Ok(())
+    }
+
+    fn check_cancel(&self) -> Result<()> {
+        let cancel = match self.cancel {
+            None => return Ok(()),
+            Some(None) => bail!(
+                "`send.cancel` is null: name `after_ms` or `after_events`, or leave the key out"
+            ),
+            Some(Some(cancel)) => cancel,
+        };
+        ensure!(
+            self.open && self.to.is_none(),
+            "a send with `cancel` is open and goes to the gateway"
+        );
+        match (cancel.after_ms, cancel.after_events) {
+            (Some(0), None) => bail!("`send.cancel.after_ms` is 0: wait at least 1 ms"),
+            (None, Some(0)) => bail!("`send.cancel.after_events` is 0: read at least 1 event"),
+            (Some(_), None) => Ok(()),
+            (None, Some(_)) => {
+                ensure!(
+                    self.body
+                        .as_ref()
+                        .is_some_and(|body| body["stream"] == true),
+                    "`send.cancel.after_events` asks for a stream (`body.stream: true`)"
+                );
+                Ok(())
+            }
+            (None, None) => bail!("`send.cancel` states neither `after_ms` nor `after_events`"),
+            (Some(_), Some(_)) => bail!("`send.cancel` states both `after_ms` and `after_events`"),
+        }
+    }
+
+    fn check_ends(&self) -> Result<()> {
+        let ends = match &self.ends {
+            None => return Ok(()),
+            Some(None) => {
+                bail!("`send.ends` is null: name one or more outcomes, or leave the key out")
+            }
+            Some(Some(ends)) => ends,
+        };
+        ensure!(self.open, "a send with `ends` is open");
+        ensure!(!ends.is_empty(), "`send.ends` names no outcome");
+        for ending in ends {
+            let status = ending.status;
+            ensure!(
+                (100..600).contains(&status),
+                "`send.ends` names status {status}, which is no HTTP status"
+            );
+            ensure!(
+                !(200..300).contains(&status),
+                "`send.ends` names success status {status}: a whole 2xx answer already ends cleanly"
+            );
+            ensure!(
+                ending
+                    .code
+                    .as_deref()
+                    .is_none_or(|code| !code.trim().is_empty()),
+                "`send.ends` names an empty `code`"
+            );
         }
         Ok(())
     }
@@ -535,6 +621,73 @@ pub enum Renewal {
 pub struct Health {
     pub worker: String,
     pub serving: bool,
+}
+
+/// Request fault armed on a realistic mock worker via `POST /admin/fault/{worker}/fail`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FaultStep {
+    pub worker: String,
+    pub status: Option<u16>,
+    pub count: Option<u32>,
+    pub after_tokens: Option<u32>,
+    pub finish: Option<String>,
+    pub stall_ms: Option<u64>,
+}
+
+impl FaultStep {
+    pub(crate) fn check(
+        &self,
+        known: &impl Fn(&str) -> Result<()>,
+        realistic: bool,
+        role: Role,
+    ) -> Result<()> {
+        known(&self.worker)?;
+        let (st, stall, fin) = (
+            self.status.unwrap_or(0),
+            self.stall_ms.unwrap_or(0),
+            self.finish.as_deref(),
+        );
+        let clr = st == 0 && stall == 0 && fin.is_none();
+        ensure!(realistic, "`fault` requires `--engine realistic`");
+        ensure!(
+            st == 0 || (400..=599).contains(&st),
+            "`fault.status` must be 0 or 400..=599"
+        );
+        ensure!(self.count != Some(0), "`fault.count` must be at least 1");
+        ensure!(
+            fin.is_none_or(|f| f == "error"),
+            "`fault.finish` must be `error`"
+        );
+        let ok_after = self.after_tokens.is_none() || st != 0 || fin.is_some();
+        ensure!(ok_after, "`fault.after_tokens` needs `status` or `finish`");
+        ensure!(
+            !(self.after_tokens.is_some_and(|n| n > 0)
+                && matches!(role, Role::Encode | Role::Prefill)),
+            "`fault.after_tokens` cannot be positive on `{}` workers",
+            role.as_str()
+        );
+        let any = self.status.is_some() || stall > 0 || fin.is_some();
+        ensure!(any, "`fault` sets no action");
+        let ok_clr = !clr
+            || (self.count.is_none() && self.after_tokens.is_none() && self.stall_ms.is_none());
+        ensure!(
+            ok_clr,
+            "`fault` clear takes no `count`, `after_tokens`, or `stall_ms`"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn query(&self) -> String {
+        let p = [
+            self.status.map(|v| format!("status={v}")),
+            self.count.map(|v| format!("count={v}")),
+            self.after_tokens.map(|v| format!("after_tokens={v}")),
+            self.finish.as_ref().map(|v| format!("finish={v}")),
+            self.stall_ms.map(|v| format!("stall_ms={v}")),
+        ];
+        p.into_iter().flatten().collect::<Vec<_>>().join("&")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

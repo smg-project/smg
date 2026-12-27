@@ -1801,3 +1801,288 @@ fn publishing_served_models_does_not_copy_unemitted_card_fields_or_alias_lists()
         "publication copied {extra} extra bytes from unemitted card fields or alias lists"
     );
 }
+
+#[tokio::test]
+async fn anthropic_cursor_pagination_uses_published_positions_without_scanning() {
+    let mut unindexed = ModelList::of(vec![
+        ModelCard::new("m-a"),
+        ModelCard::new("m-b"),
+        ModelCard::new("m-b").with_display_name("Duplicate B"),
+        ModelCard::new("m-c"),
+        ModelCard::new("alias-a"),
+        ModelCard::new("alias-z"),
+    ]);
+    assert_eq!(unindexed.positions.get("m-b"), Some(&1));
+    assert_eq!(unindexed.positions.len(), unindexed.anthropic.len());
+    assert_eq!(unindexed.positions.remove("m-b"), Some(1));
+
+    for (raw, expected_err) in [
+        (
+            "after_id=m-b&limit=1",
+            "after_id: no model \"m-b\" in the list",
+        ),
+        (
+            "before_id=m-b&limit=1",
+            "before_id: no model \"m-b\" in the list",
+        ),
+    ] {
+        let query = messages::ListModelsQuery::parse(Some(raw)).expect("valid query");
+        let resp = ModelShape::Anthropic
+            .published(&unindexed, &query, rid())
+            .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{raw}");
+        let body = json_of(resp).await;
+        assert_eq!(body["error"]["message"], expected_err, "{body}");
+    }
+    let after_alias = messages::ListModelsQuery::parse(Some("after_id=alias-a&limit=2")).unwrap();
+    let resp = ModelShape::Anthropic
+        .published(&unindexed, &after_alias, rid())
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(listed_ids(&json_of(resp).await), ["alias-z"]);
+
+    let registry = WorkerRegistry::new();
+    let aliased = ModelCard::new("m-b").with_aliases(["alias-z", "alias-a"]);
+    register_worker(
+        &registry,
+        "http://self-hosted.invalid:8000",
+        vec![ModelCard::new("m-c"), aliased, ModelCard::new("m-a")],
+    );
+    let ext: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("https://api.openai.com")
+            .worker_type(WorkerType::Regular)
+            .runtime_type(RuntimeType::External)
+            .models(vec![ModelCard::new("ext-1"), ModelCard::new("m-a")])
+            .health_config(no_health_check())
+            .build(),
+    );
+    registry.register(ext).expect("external registers");
+
+    let served = registry.served_models();
+    assert_eq!(served.listed.positions.len(), served.listed.anthropic.len());
+    for (id, &row) in &served.listed.positions {
+        assert_eq!(served.listed.anthropic[row].id, *id);
+    }
+    assert_eq!(served.listed.positions.get("alias-a"), Some(&3));
+    assert_eq!(served.by_name.get("alias-a"), Some(&1));
+
+    let with_external = served.with_external.as_ref().expect("merged inventory");
+    assert_eq!(with_external.positions.len(), with_external.anthropic.len());
+    for (id, &row) in &with_external.positions {
+        assert_eq!(with_external.anthropic[row].id, *id);
+    }
+    assert_eq!(with_external.positions.get("alias-a"), Some(&0));
+
+    let caller = Caller::new();
+
+    for (query, want_ids, want_more, want_first, want_last) in [
+        (
+            "after_id=alias-a&limit=2",
+            vec!["alias-z"],
+            false,
+            Some("alias-z"),
+            Some("alias-z"),
+        ),
+        (
+            "before_id=alias-a&limit=2",
+            vec!["m-b", "m-c"],
+            true,
+            Some("m-b"),
+            Some("m-c"),
+        ),
+        ("after_id=alias-z&limit=2", vec![], false, None, None),
+        ("before_id=m-a&limit=2", vec![], false, None, None),
+        ("lifecycle=retired", vec![], false, None, None),
+        (
+            "include_external=true&after_id=alias-a&limit=2",
+            vec!["alias-z", "ext-1"],
+            true,
+            Some("alias-z"),
+            Some("ext-1"),
+        ),
+        (
+            "include_external=true&before_id=alias-a&limit=2",
+            vec![],
+            false,
+            None,
+            None,
+        ),
+        (
+            "include_external=true&before_id=m-b&limit=2",
+            vec!["ext-1", "m-a"],
+            true,
+            Some("ext-1"),
+            Some("m-a"),
+        ),
+        (
+            "include_external=true&after_id=m-c&limit=2",
+            vec![],
+            false,
+            None,
+            None,
+        ),
+    ] {
+        let resp = list_models_with(
+            &registry,
+            &caller.client,
+            &caller.auth,
+            &caller.anthropic,
+            Some(query),
+            rid(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "{query}");
+        let body = json_of(resp).await;
+        assert_eq!(listed_ids(&body), want_ids, "{query}: {body}");
+        assert_eq!(body["has_more"], want_more, "{query}: {body}");
+        assert_eq!(body["first_id"].as_str(), want_first, "{query}: {body}");
+        assert_eq!(body["last_id"].as_str(), want_last, "{query}: {body}");
+    }
+
+    for (query, needle) in [
+        (
+            "after_id=missing&limit=1",
+            "after_id: no model \"missing\" in the list",
+        ),
+        (
+            "before_id=missing&limit=1",
+            "before_id: no model \"missing\" in the list",
+        ),
+        (
+            "after_id=ext-1&limit=1",
+            "after_id: no model \"ext-1\" in the list",
+        ),
+        (
+            "include_external=true&after_id=missing&limit=1",
+            "after_id: no model \"missing\" in the list",
+        ),
+        (
+            "lifecycle=retired&after_id=m-a",
+            "after_id: no model \"m-a\" in the list",
+        ),
+        ("after_id=m-a&before_id=m-c", "after_id and before_id"),
+    ] {
+        let resp = list_models_with(
+            &registry,
+            &caller.client,
+            &caller.auth,
+            &caller.anthropic,
+            Some(query),
+            rid(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{query}");
+        let body = json_of(resp).await;
+        assert_eq!(body["type"], "error", "{query}: {body}");
+        let msg = body["error"]["message"].as_str().unwrap_or("");
+        assert!(msg.contains(needle), "{query}: {body}");
+    }
+
+    let retrieved = retrieve_model_with(&registry, &caller.anthropic, "alias-a", rid()).await;
+    assert_eq!(retrieved.status(), StatusCode::OK);
+    assert_eq!(json_of(retrieved).await["id"], "m-b");
+
+    let openai = list_models_with(
+        &registry,
+        &caller.client,
+        &caller.auth,
+        &caller.openai,
+        None,
+        rid(),
+    )
+    .await;
+    assert_eq!(openai.status(), StatusCode::OK);
+    assert_eq!(
+        listed_ids(&json_of(openai).await),
+        ["m-a", "m-b", "m-c", "alias-a", "alias-z"]
+    );
+    let openai_ext = list_models_with(
+        &registry,
+        &caller.client,
+        &caller.auth,
+        &caller.openai,
+        Some("include_external=true"),
+        rid(),
+    )
+    .await;
+    assert_eq!(openai_ext.status(), StatusCode::OK);
+    assert_eq!(
+        listed_ids(&json_of(openai_ext).await),
+        ["alias-a", "alias-z", "ext-1", "m-a", "m-b", "m-c"]
+    );
+}
+
+#[tokio::test]
+async fn external_only_fleet_preserves_sorted_cursor_order_without_self_hosted_models() {
+    let registry = WorkerRegistry::new();
+    let ext: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("https://api.openai.com")
+            .worker_type(WorkerType::Regular)
+            .runtime_type(RuntimeType::External)
+            .models(vec![
+                ModelCard::new("c"),
+                ModelCard::new("b"),
+                ModelCard::new("a"),
+            ])
+            .health_config(no_health_check())
+            .build(),
+    );
+    registry.register(ext).expect("external registers");
+
+    let served = registry.served_models();
+    assert!(served.listed.anthropic.is_empty());
+    let with_external = served.with_external.as_ref().expect("merged inventory");
+    assert_eq!(
+        with_external
+            .anthropic
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "b", "c"]
+    );
+    assert_eq!(with_external.positions.get("a"), Some(&0));
+    assert_eq!(with_external.positions.get("b"), Some(&1));
+    assert_eq!(with_external.positions.get("c"), Some(&2));
+
+    let caller = Caller::new();
+    let after = list_models_with(
+        &registry,
+        &caller.client,
+        &caller.auth,
+        &caller.anthropic,
+        Some("include_external=true&after_id=b&limit=1"),
+        rid(),
+    )
+    .await;
+    assert_eq!(after.status(), StatusCode::OK);
+    let body = json_of(after).await;
+    assert_eq!(listed_ids(&body), ["c"], "{body}");
+    assert_eq!(body["has_more"], false, "{body}");
+    assert_eq!(body["first_id"].as_str(), Some("c"), "{body}");
+    assert_eq!(body["last_id"].as_str(), Some("c"), "{body}");
+
+    let before = list_models_with(
+        &registry,
+        &caller.client,
+        &caller.auth,
+        &caller.anthropic,
+        Some("include_external=true&before_id=b&limit=1"),
+        rid(),
+    )
+    .await;
+    assert_eq!(before.status(), StatusCode::OK);
+    let body = json_of(before).await;
+    assert_eq!(listed_ids(&body), ["a"], "{body}");
+    assert_eq!(body["has_more"], false, "{body}");
+
+    let missing = list_models_with(
+        &registry,
+        &caller.client,
+        &caller.auth,
+        &caller.anthropic,
+        Some("include_external=true&after_id=missing&limit=1"),
+        rid(),
+    )
+    .await;
+    assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
+}

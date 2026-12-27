@@ -466,3 +466,119 @@ async fn a_rebuilt_worker_replaced_again_before_the_step_keeps_the_urls_stream()
     });
     monitor.stop().await;
 }
+
+#[tokio::test]
+async fn canceling_update_policies_for_worker_retires_unstarted_rank_stalls() {
+    use smg_worker::identity::basic::StallReason;
+
+    let (app_context, monitor) = context_under_cache_aware();
+    let make = |index: usize| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{}", index + 1))
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::TokenSpeed)
+                .model(ModelCard::new(MODEL))
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        )
+    };
+    let arm_engine_wedge = |worker: &Arc<dyn Worker>| {
+        assert!(worker.set_stall(Some(StallReason::Wedged)));
+        worker
+            .runtime_state()
+            .expect("runtime")
+            .note_engine_stall(true);
+    };
+
+    let rank0 = make(0);
+    let old1 = make(1);
+    let old2 = make(2);
+    app_context
+        .worker_registry
+        .register(Arc::clone(&rank0))
+        .expect("rank0 registers");
+    let id1 = app_context
+        .worker_registry
+        .register(Arc::clone(&old1))
+        .expect("rank1 registers");
+    let id2 = app_context
+        .worker_registry
+        .register(Arc::clone(&old2))
+        .expect("rank2 registers");
+    for w in [&rank0, &old1, &old2] {
+        monitor.on_worker_added(w, SubscriptionKind::Events).await;
+        arm_engine_wedge(w);
+    }
+
+    let new1 = make(1);
+    let new2 = make(2);
+    assert!(app_context.worker_registry.replace_claiming_local(
+        &id1,
+        Arc::clone(&new1),
+        old1.revision()
+    ));
+    assert!(app_context.worker_registry.replace_claiming_local(
+        &id2,
+        Arc::clone(&new2),
+        old2.revision()
+    ));
+    assert_eq!(new1.stall_reason(), Some(StallReason::Wedged));
+    assert_eq!(new2.stall_reason(), Some(StallReason::Wedged));
+
+    let data = WorkerUpdateWorkflowData {
+        asker: WorkerJobAsker::Api,
+        config: WorkerUpdateRequest {
+            priority: None,
+            cost: None,
+            labels: None,
+            api_key: None,
+            health: None,
+        },
+        worker_url: rank0.base_url().to_string(),
+        app_context: Some(Arc::clone(&app_context)),
+        workers_to_update: None,
+        updated_workers: Some(vec![
+            Arc::clone(&rank0),
+            Arc::clone(&new1),
+            Arc::clone(&new2),
+        ]),
+        refresh_discovered_labels: false,
+        fresh_engine_labels: None,
+        expanded_zmq_source: None,
+        snapshot: None,
+    };
+    let mut context = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    let mut step = UpdatePoliciesForWorkerStep.execute(&mut context);
+    {
+        let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+        assert!(
+            std::future::Future::poll(step.as_mut(), &mut cx).is_pending(),
+            "step suspends restarting rank1 before reaching rank2"
+        );
+    }
+    drop(step);
+
+    assert_eq!(
+        rank0.stall_reason(),
+        Some(StallReason::Wedged),
+        "already-joined rank0 keeps its live stream's Wedged veto"
+    );
+    assert!(rank0.runtime_state().unwrap().engine_stalled());
+    assert_eq!(
+        new1.stall_reason(),
+        None,
+        "in-flight cancelled rank1 must retire its inherited engine wedge"
+    );
+    assert!(!new1.runtime_state().unwrap().engine_stalled());
+    assert_eq!(
+        new2.stall_reason(),
+        None,
+        "unstarted later rank2 must retire its inherited engine wedge on step timeout"
+    );
+    assert!(!new2.runtime_state().unwrap().engine_stalled());
+    monitor.stop().await;
+}

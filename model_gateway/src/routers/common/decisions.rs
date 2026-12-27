@@ -228,15 +228,20 @@ impl SglangDecisionAdapter {
                                 .map(Value::to_string)
                                 .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned())
                         });
+                    const UPSTREAM_ERROR: &str = "upstream_decisions_error";
                     let code = value
                         .as_ref()
                         .and_then(|value| value.pointer("/error/code"))
                         .and_then(Value::as_str)
-                        .unwrap_or("upstream_decisions_error");
+                        .unwrap_or(UPSTREAM_ERROR);
                     let mut response = error::create_error(parts.status, code, message);
-                    // Only a worker's own answer, not the gateway's failed send or body read, marks
-                    // the error counter's reason with the worker's status.
+                    // Worker codes are unbounded, so both response counters label a worker's own
+                    // answer by one code while its body and header keep the worker's. Its status
+                    // gives the reason; the gateway's own errors keep their code and reason.
                     if parts.extensions.get::<UpstreamAnswer>().is_some() {
+                        let headers = std::mem::take(response.headers_mut());
+                        error::attach_gateway_error_code(&mut response, UPSTREAM_ERROR);
+                        *response.headers_mut() = headers;
                         mark_error_reason(&mut response, error_reason_from_status(parts.status));
                     }
                     if let Some(value) = value.filter(|value| {

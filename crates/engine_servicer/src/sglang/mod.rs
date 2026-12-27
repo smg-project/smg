@@ -27,7 +27,7 @@ use tonic::service::Routes;
 use crate::{
     engine_link::EngineLink,
     health_probe,
-    kv_events::{self, record_with_queue, RankLoads},
+    kv_events::{self, record_with_queue, RankLoads, Sample},
     metrics::{Identity, ServicerMetrics},
     proto_json,
     servicer::{self, Shared, WireState},
@@ -36,6 +36,8 @@ use crate::{
 
 /// The gRPC service name, as the health service reports it.
 pub const SERVICE_NAME: &str = "sglang.grpc.scheduler.SglangScheduler";
+/// The gRPC service name health reports for the managed encoder service.
+pub const ENCODER_SERVICE_NAME: &str = "sglang.grpc.encoder.SglangEncoder";
 const WIRE: &str = "sglang";
 /// The same knob the Python servicer reads its health probe's bound from, in seconds.
 const HEALTH_CHECK_TIMEOUT_ENV: &str = "SGLANG_HEALTH_CHECK_TIMEOUT";
@@ -226,10 +228,10 @@ impl RankLoads for State {
     fn rank_load_with_status(
         &self,
         dp_rank: Option<i32>,
-    ) -> Option<(smg_grpc_client::common_proto::EngineLoad, bool)> {
+    ) -> Option<(smg_grpc_client::common_proto::EngineLoad, Sample)> {
         let (load, reported) = info::rank_load_with_status(self, dp_rank)?;
         Some((
-            record_with_queue(&load, load.num_waiting_uncached_tokens),
+            record_with_queue(&load, load.num_waiting_uncached_tokens, reported),
             reported,
         ))
     }
@@ -247,7 +249,7 @@ pub(super) struct State {
     pub(super) prepared: std::sync::OnceLock<Arc<ManagedNativeRuntime>>,
     pub(super) managed_config: Option<ManagedConfig>,
     pub(super) model: SglangModelInfo,
-    rank_windows: std::sync::OnceLock<Vec<i32>>,
+    rank_windows: std::sync::OnceLock<std::collections::BTreeMap<i32, i32>>,
     loras: lora::PreloadedLoras,
     pub(super) shared: Shared,
     pub(super) encode: Option<Arc<dyn SglangEncodeDispatcher>>,
@@ -263,7 +265,7 @@ impl State {
     fn rank_window(&self, rank: i32) -> i32 {
         self.rank_windows
             .get()
-            .and_then(|windows| windows.get(rank as usize))
+            .and_then(|windows| windows.get(&rank))
             .copied()
             .unwrap_or(0)
     }
@@ -366,6 +368,7 @@ impl SglangServicerServer {
                 matches_string_stops: false,
                 // Native SGLang stage timing is emitted by its processor.
                 processes_media: false,
+                reports_cache_hits: false,
             },
             config.servicer.metrics_bind_address.is_some(),
         )?;
@@ -408,7 +411,8 @@ impl SglangServicerServer {
             })
             .max_decoding_message_size(usize::MAX)
             .max_encoding_message_size(usize::MAX),
-        );
+        )
+        .add_service(crate::realtime::unsupported_server("sglang", "SGLang"));
         let mut metadata = None;
         if let Some(config) = managed_config {
             let native_state = Arc::downgrade(&state);

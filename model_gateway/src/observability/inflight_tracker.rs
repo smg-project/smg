@@ -7,6 +7,7 @@ use std::{
 };
 
 use dashmap::DashMap;
+use rustc_hash::FxBuildHasher;
 use serde::Serialize;
 use tokio::sync::{futures::OwnedNotified, Notify};
 use tokio_util::sync::CancellationToken;
@@ -27,7 +28,7 @@ static INFLIGHT_AGE_HANDLE: LazyLock<GaugeHistogramHandle> =
 
 pub struct InFlightRequestTracker {
     instance_id: Uuid,
-    requests: DashMap<u64, Instant>,
+    requests: DashMap<u64, Instant, FxBuildHasher>,
     /// `DashMap::len` and `is_empty` would lock every shard.
     count: AtomicUsize,
     next_id: AtomicU64,
@@ -45,7 +46,7 @@ impl InFlightRequestTracker {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             instance_id: Uuid::now_v7(),
-            requests: DashMap::new(),
+            requests: DashMap::with_hasher(FxBuildHasher),
             count: AtomicUsize::new(0),
             next_id: AtomicU64::new(0),
             sampler: OnceLock::new(),

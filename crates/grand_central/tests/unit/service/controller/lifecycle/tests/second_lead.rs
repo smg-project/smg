@@ -11,6 +11,7 @@ use crate::{
     service::{
         controller::{
             decision_slots::tests::{holder, ready},
+            frame_loads::tests::silent,
             replication::election::taken,
         },
         proto::{self, completed::Class},
@@ -22,7 +23,10 @@ use crate::{
 fn replica() -> (Arc<MemoryStore>, Arc<Objects<Members>>) {
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
-    assert!(tells(&store, &objects), "the store's first word is kept");
+    assert!(
+        tells(&store, &objects, silent()),
+        "the store's first word is kept"
+    );
     (store, objects)
 }
 

@@ -461,6 +461,7 @@ One issue per check, never per node; the issue body lists the affected nodes.
 | CRIT | Node disk over 85% | root (runner emptyDirs, dind) or `/raid` (model cache) |
 | CRIT | GPU runner label starved | an H100 job queued over 60 min in any unfinished run |
 | CRIT | Monitor cannot reach Prometheus | the node checks were skipped this run |
+| WARN | H100 node left 8-GPU discovery | an H100 node with an open state alert disappeared from 8-GPU discovery and its alert cannot be confirmed clear |
 | WARN | H100 node cordoned | unschedulable for over 2 h |
 | WARN | GPU jobs waiting for runners | median H100 queue wait over 30 min in the last 2 h |
 | WARN | GPU memory held by no pod | over 2 GiB allocated with no pod attached for 30 min |
@@ -524,7 +525,9 @@ with the set's floor at zero.
 - An issue opens on the first sighting and is edited in place while the problem persists,
   which the Slack app does not relay.
 - A state finding closes only after it has been absent for two consecutive runs. Checks that
-  were not evaluated (Prometheus down) are never closed.
+  were not evaluated (Prometheus down) are never closed. An issue whose tracked node left
+  8-GPU discovery (`H100 node left 8-GPU discovery`) stays open until the node returns clean
+  or a human closes the issue once every node listed in it is resolved or retired.
 - Event findings (XID) never auto-close and get at most one comment per 24 h. After a human
   closes an XID issue, the same nodes are not re-reported for the hour the lookback still sees
   the event; an XID on another node opens a new issue immediately.

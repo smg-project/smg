@@ -167,7 +167,6 @@ fn encodes_admitting(admission: &Value) -> PolicySpec {
     let written = json!({
         "apiVersion": "smg.policy/v1",
         "generation": 1,
-        "view": { "max_report_age_ms": 60000 },
         "profiles": { "p": { "pick": "random" } },
         "admissions": { "batch": admission },
         "bindings": [{ "plan": "epd", "admission": "batch", "profile": sides }]
@@ -182,7 +181,6 @@ fn holding_encodes() -> PolicySpec {
             "decode": [{ "limit": 1.0, "metrics": [{ "name": "sent.requests" }] }],
         },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": 0, "size": 2, "timeout_ms": 60000 }],
         },

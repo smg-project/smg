@@ -123,7 +123,7 @@ impl PrefillAhead {
         &self,
         refusal: impl FnOnce() -> Result<(), E>,
     ) -> Result<(), E> {
-        if self.unsent.is_some() {
+        if self.unsent.as_ref().is_some_and(Unsent::owes_send) {
             refusal()
         } else {
             Ok(())
@@ -230,12 +230,13 @@ pub(crate) fn hold_unbounded<C, A>(
     hand_on: impl FnOnce(C) -> (A, Option<Unsent>, CountAtSend),
 ) -> (A, PrefillAhead) {
     let prefill = Arc::clone(prefill_of(&candidate).worker());
-    let load = PrefillLoadGuard::Unbounded {
-        _guard: WorkerLoadGuard::with_key(prefill, routing_key),
+    let (handed_on, mut unsent, count) = hand_on(candidate);
+    let _guard = match &mut unsent {
+        Some(unsent) => unsent.ahead(prefill, routing_key),
+        None => WorkerLoadGuard::with_key(prefill, routing_key),
     };
-    let (handed_on, unsent, count) = hand_on(candidate);
     let ahead = PrefillAhead {
-        load,
+        load: PrefillLoadGuard::Unbounded { _guard },
         unsent,
         count,
     };

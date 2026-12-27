@@ -134,6 +134,7 @@ pub fn candidate() -> &'static [&'static str] {
             load,
             load_sampled_at_micros,
             decode_slot,
+            load_publication,
             session_hit,
             session_in_flight,
             pair_class,

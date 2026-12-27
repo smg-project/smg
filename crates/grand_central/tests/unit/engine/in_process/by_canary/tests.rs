@@ -50,12 +50,12 @@ fn document(percent: u8, rest: &str) -> PolicySpec {
     let text = format!(
         r#"{{
           "apiVersion": "smg.policy/v1",
-          "view": {{ "headers": ["x-session-id"] }},
+          "view": {{ "headers": ["x-session-id"], "routing_key": {{ "sources": [{{ "header": "x-session-id" }}] }} }},
           "profiles": {{
             "live": {{ "filter": ["healthy", "not-overloaded", "not-tried"], "pick": "round-robin" }},
             "next": {{ "filter": ["healthy", "not-overloaded", "not-tried"], "score": ["least-requests"], "pick": "best" }}
           }},
-          "sessions": {{ "sticky": {{ "sticky_header": "x-session-id" }} }},
+          "sessions": {{ "sticky": {{}} }},
           "bindings": [
             {{ "match": {{ "model": "*" }}, "profile": "live",
                "canary": {{ "profile": "next", "percent": {percent} }}{rest} }}

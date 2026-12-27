@@ -383,14 +383,17 @@ fn held_under_a_full_load_limit(
             admits: Some(&admits),
             ..request(-100, 0, None, WorkerLists::Single(members.lent()))
         };
-        let sent = usize::from(Arc::ptr_eq(worker, &holder));
-        for _ in sent..2 {
+        for _ in 0..2 {
             let placed = engine.place(&bare).expect("room on the requested worker");
             assert!(Arc::ptr_eq(&placed.worker, worker));
             fitted.push(placed.kept());
         }
     }
-    assert_eq!(held(engine), (vec![4.0], 3), "one send and three picks");
+    assert_eq!(
+        held(engine),
+        (vec![5.0], 4),
+        "one ended send and four picks"
+    );
     let waits = engine
         .place(&stating(-100, None, members, entry))
         .map(|_| ());
@@ -398,7 +401,8 @@ fn held_under_a_full_load_limit(
         panic!("the load limit is full: {waits:?}");
     };
     stand(engine, whole, whole);
-    assert_eq!(charged(engine), 5, "charged where it took its ticket");
+    assert_eq!(charged(engine), 6, "charged where it took its ticket");
+    let _ = holder;
     (engine, ticket, fitted)
 }
 
@@ -416,7 +420,7 @@ async fn a_held_request_is_charged_once_and_its_turn_ends_by_what_its_ticket_kep
     assert_eq!(engine.turn(ticket).await, Turn::Now);
     let placed = engine.place(&stating(-100, Some(ticket), &members, &entry));
     let mut placed = placed.expect("its turn came");
-    assert_eq!(charged(engine), 5, "a ticket's turn charges nothing");
+    assert_eq!(charged(engine), 6, "a ticket's turn charges nothing");
     stand(engine, whole, whole);
     assert_eq!(words(engine), 1, "the word made again");
     placed.sent(Side::Single);
@@ -465,15 +469,15 @@ fn a_hold_that_ends_with_no_turn_keeps_its_charge() {
     let (engine, ticket, fitted) = held_under_a_full_load_limit(&members, &entry);
     let whole = f64::from(PROMPT);
 
-    assert_eq!(words(engine), 3, "one for each bodyless pick");
+    assert_eq!(words(engine), 4, "one for each bodyless pick");
     engine.give_up(ticket, ReleaseReason::ClientGone);
     stand(engine, whole, whole);
-    assert_eq!(words(engine), 3, "a ticket leaves no word");
+    assert_eq!(words(engine), 4, "a ticket leaves no word");
     drop(fitted);
     engine.sweep(Instant::now());
     let again = engine.place(&stating(-100, None, &members, &entry));
     let again = again.expect("room on the load limit");
-    assert_eq!(charged(engine), 6, "a new arrival");
+    assert_eq!(charged(engine), 7, "a new arrival");
     stand(engine, whole, 2.0 * whole);
     drop(again);
 }
@@ -684,6 +688,12 @@ async fn a_put_out_requests_end_with_no_count_keeps_its_estimates_split() {
             let (placed, wait) = bare(-100, None);
             (placed.expect("room on the other worker"), wait)
         });
+        let on_holder = |worker: &dyn Worker| worker.url() == holder.url();
+        let holder_req = PlaceRequest {
+            admits: Some(&on_holder),
+            ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+        };
+        let holder_stay = engine.place(&holder_req).expect("first slot on holder");
         let (out, out_wait) = stating(None);
         let mut out = out.expect("room");
         assert!(Arc::ptr_eq(&out.worker, &holder));
@@ -718,6 +728,77 @@ async fn a_put_out_requests_end_with_no_count_keeps_its_estimates_split() {
         again.sent(Side::Single);
         again.ended(Side::Single, good(PROMPT));
         stand(engine, whole, whole);
-        drop((stays, out));
+        drop((stays, holder_stay, out));
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn returning_turn_shed_when_requeue_cap_full_keeps_cached_and_uncached_budgets() {
+    use crate::engine::decision::ShedReason;
+
+    let whole = f64::from(PROMPT);
+    for (label, load_limits) in [
+        (
+            "unsized",
+            json!({ "single": [{ "limit": 1.5, "metrics": [{ "name": "sent.requests" }] }] }),
+        ),
+        (
+            "sized",
+            json!({ "single": [
+                { "limit": 1.5, "metrics": [{ "name": "sent.requests" }] },
+                { "limit": PROMPT * 4, "metrics": [{ "name": "sent.uncached_tokens" }] },
+            ] }),
+        ),
+    ] {
+        let list = pool(1);
+        let members = PublishedList::new(Arc::clone(&list));
+        let tokens = prompt(0);
+        let entry = Entry::of(&tokens);
+        let document = holding(stock("cache_aware"), 1, load_limits, 1);
+        let engine = lent(&limited_by(document, &by_kind(12_000)));
+        let admission = engine.standing_spec().engine().admitted().expect("batch");
+        admission.limits_of(0)[0].freeze_refill();
+
+        let mut warm = engine
+            .place(&stating(0, None, &members, &entry))
+            .expect("warm placement");
+        warm.sent(Side::Single);
+        warm.ended(Side::Single, good(0));
+        drop(warm);
+        engine.sweep(Instant::now());
+        stand(engine, whole, 0.0);
+
+        let bare = request(-100, 0, None, WorkerLists::Single(members.lent()));
+        let blocker1 = engine.place(&bare).expect("first blocker");
+        let blocker2 = engine.place(&bare).expect("second blocker fills limit");
+        let Err(Unplaced::Held(t1)) = engine.place(&stating(-100, None, &members, &entry)) else {
+            panic!("{label}: t1 must wait behind full worker");
+        };
+        stand(engine, whole, whole);
+
+        drop((blocker1, blocker2));
+        engine.sweep(Instant::now());
+        assert_eq!(engine.turn(t1).await, Turn::Now);
+
+        // Unheld bodyless sends refill w0 without changing token budgets, then t2 fills queue_size=1.
+        let bare_unheld = request(0, 0, None, WorkerLists::Single(members.lent()));
+        let mut refill1 = engine.place(&bare_unheld).expect("first unheld refill");
+        refill1.sent(Side::Single);
+        let mut refill2 = engine.place(&bare_unheld).expect("second unheld refill");
+        refill2.sent(Side::Single);
+        let Err(Unplaced::Held(t2)) = engine.place(&bare) else {
+            panic!("{label}: t2 fills queue_size=1 while w0 is full");
+        };
+
+        let Err(Unplaced::Shed {
+            reason: ShedReason::FlowLimit,
+            ..
+        }) = engine.place(&stating(-100, Some(t1), &members, &entry))
+        else {
+            panic!("{label}: stale turn must shed with FlowLimit when requeue cap is full");
+        };
+        stand(engine, whole, whole);
+        drop((refill1, refill2));
+        engine.give_up(t2, ReleaseReason::ClientGone);
     }
 }

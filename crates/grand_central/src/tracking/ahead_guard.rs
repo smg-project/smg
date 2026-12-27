@@ -16,7 +16,7 @@ impl InFlightDoor for InProcess {
 
 /// Where it is the booking's last `ahead()` guard and the booking stands unsent, its release moves
 /// the unit back ahead of any completion sink. Unless a `GuardHold` does it, its drop judges the
-/// worker's `sent.in_flight` members again and wakes the tickets it reopens.
+/// worker's `candidate.in_flight` members again and wakes the tickets it reopens.
 pub(super) struct AheadGuard<D: InFlightDoor> {
     state: AheadState,
     target: Option<(&'static D, (WorkerId, u16), Option<u64>)>,

@@ -1,0 +1,16 @@
+apiVersion: smg.policy/v1
+profiles:
+  main:
+    filter: [healthy]
+    pick: round-robin
+admissions:
+  batch:
+    load_limits:
+      single:
+        - limit: 4
+          metrics:
+            - name: sent.in_flight
+bindings:
+  - match: { model: "*" }
+    profile: main
+    admission: batch

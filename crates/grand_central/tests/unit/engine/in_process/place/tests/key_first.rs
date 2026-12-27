@@ -333,8 +333,6 @@ fn a_request_that_states_a_key_is_its_rules_with_its_key_derived_once() {
 fn a_request_of_a_binding_with_no_rule_pays_no_read_of_a_header() {
     let plain = PolicySpec::preset("round_robin").expect("a built-in preset");
     let mut document = ruled_ahead(plain);
-    let rule = document.rule_mut(0).expect("the stock rule");
-    rule.sticky_header.clear();
     let source = KeySourceSpec {
         header: Some(MANUAL_SESSION_HEADER.to_owned()),
         ..KeySourceSpec::default()
@@ -362,64 +360,33 @@ fn a_request_of_a_binding_with_no_rule_pays_no_read_of_a_header() {
     }
 }
 
-fn two_rules(own: &str) -> PolicySpec {
+fn ruled_other() -> PolicySpec {
     let mut document = under_rule("round_robin", Assignment::Delegate);
     let mut other = document.bindings[0].clone();
     "ruled-*".clone_into(&mut other.matcher.model);
-    let mut rule = document.rule(0).cloned().expect("the stock rule");
-    own.clone_into(&mut rule.sticky_header);
-    rule.headers.clear();
-    document.view.headers.push(own.to_owned());
     document.bindings.insert(0, other);
-    document.bindings[1].sessions = Some("own".into());
-    document.set_rule(1, Some(rule));
+    document.bindings[1].sessions = None;
     document
 }
 
 #[test]
-fn a_key_is_asked_by_the_sources_of_the_requests_own_binding() {
-    const OWN: &str = "x-own-session";
-    let engine = hosted(engine_of(&two_rules(OWN)));
+fn a_request_of_another_model_than_its_lists_is_asked_its_own_key() {
+    const OTHER: &str = "ruled-1";
+    let engine = hosted(engine_of(&ruled_other()));
     assert_eq!(first_under(engine), SingleFirst::Key);
     let members = PublishedList::new(pool(4));
     let lent = members.lent();
     for ahead in [true, false] {
-        let own = [(OWN, "talk-1")];
-        let keyed = PlaceRequest {
-            headers: &own,
+        let stock = [(MANUAL_SESSION_HEADER, "talk-1")];
+        let unruled = PlaceRequest {
+            headers: &stock,
             ..PlaceRequest::of(MODEL, WorkerLists::Single(lent))
         };
-        let placement = asked(engine, &keyed, lent, ahead);
-        let placement = placement.expect("a placement");
-        assert_eq!(placement.routing_key, Some("talk-1"), "ahead: {ahead}");
-        assert!(placement.owes_events(), "ahead: {ahead}: its rule's lease");
-
-        let others = [(MANUAL_SESSION_HEADER, "talk-2")];
-        let unkeyed = PlaceRequest {
-            headers: &others,
-            ..PlaceRequest::of(MODEL, WorkerLists::Single(lent))
-        };
-        let placement = asked(engine, &unkeyed, lent, ahead);
+        let placement = asked(engine, &unruled, lent, ahead);
         let placement = placement.expect("a placement");
         assert_eq!(placement.routing_key, None, "ahead: {ahead}");
         assert!(!placement.owes_events(), "ahead: {ahead}: a pick");
-    }
-}
 
-#[test]
-fn a_request_of_another_model_than_its_lists_is_asked_its_own_key() {
-    const OWN: &str = "x-own-session";
-    const OTHER: &str = "ruled-1";
-    let engine = hosted(engine_of(&two_rules(OWN)));
-    let members = PublishedList::new(pool(4));
-    let lent = members.lent();
-    for ahead in [true, false] {
-        let first = PlaceRequest::of(MODEL, WorkerLists::Single(lent));
-        let placement = asked(engine, &first, lent, ahead);
-        let placement = placement.expect("a placement");
-        assert!(!placement.owes_events(), "ahead: {ahead}: a pick");
-
-        let stock = [(MANUAL_SESSION_HEADER, "talk-1")];
         let keyed = PlaceRequest {
             headers: &stock,
             ..PlaceRequest::of(OTHER, WorkerLists::Single(lent))
@@ -429,12 +396,8 @@ fn a_request_of_another_model_than_its_lists_is_asked_its_own_key() {
         assert_eq!(placement.routing_key, Some("talk-1"), "ahead: {ahead}");
         assert!(placement.owes_events(), "ahead: {ahead}: its rule's lease");
 
-        let kept = [(OWN, "talk-2")];
-        let unkeyed = PlaceRequest {
-            headers: &kept,
-            ..PlaceRequest::of(OTHER, WorkerLists::Single(lent))
-        };
-        let placement = asked(engine, &unkeyed, lent, ahead);
+        let missing = PlaceRequest::of(OTHER, WorkerLists::Single(lent));
+        let placement = asked(engine, &missing, lent, ahead);
         let placement = placement.expect("a placement");
         assert_eq!(placement.routing_key, None, "ahead: {ahead}");
         assert!(!placement.owes_events(), "ahead: {ahead}: a pick");

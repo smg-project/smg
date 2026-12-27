@@ -427,19 +427,8 @@ fn the_store_statement_built_once_is_the_statement_of_every_row() {
 
 #[test]
 fn a_store_reads_the_statement_the_storage_built_once() {
-    let store = OracleStore::new(&OracleConfig {
-        wallet_path: None,
-        connect_descriptor: "tcps://127.0.0.1:1/s".to_string(),
-        external_auth: false,
-        username: "u".to_string(),
-        password: "s3cr3t".to_string(),
-        pool_min: OracleConfig::default_pool_min(),
-        pool_max: 1,
-        pool_timeout_secs: OracleConfig::default_pool_timeout_secs(),
-        op_timeout_secs: 1,
-        schema: None,
-    })
-    .expect("a store is made without a contact");
+    let store = OracleStore::new(&oracle_config_with_schema(None))
+        .expect("a store is made without a contact");
     let before = merge_texts_built();
     let storage = OracleResponseStorage::new(store);
     let first = storage.store_statement();
@@ -471,4 +460,125 @@ fn a_schema_without_the_object_column_has_no_open_condition() {
         None,
         "no object column: the conditional store is a plain update"
     );
+}
+
+fn oracle_config_with_schema(schema: Option<SchemaConfig>) -> OracleConfig {
+    OracleConfig {
+        wallet_path: None,
+        connect_descriptor: "tcps://127.0.0.1:1/s".to_string(),
+        external_auth: false,
+        username: "u".to_string(),
+        password: "s3cr3t".to_string(),
+        pool_min: OracleConfig::default_pool_min(),
+        pool_max: 1,
+        pool_timeout_secs: OracleConfig::default_pool_timeout_secs(),
+        op_timeout_secs: 1,
+        schema,
+    }
+}
+
+#[test]
+fn oracle_store_rejects_case_colliding_extra_columns() {
+    for table in [
+        "conversations",
+        "responses",
+        "conversation_items",
+        "conversation_item_links",
+    ] {
+        let mut schema = SchemaConfig::default();
+        let tc = match table {
+            "conversations" => &mut schema.conversations,
+            "responses" => &mut schema.responses,
+            "conversation_items" => &mut schema.conversation_items,
+            _ => &mut schema.conversation_item_links,
+        };
+        tc.extra_columns.insert(
+            "tenant_id".to_string(),
+            crate::schema::ColumnDef {
+                sql_type: "VARCHAR2(64)".to_string(),
+                default_value: Some(serde_json::json!("a")),
+            },
+        );
+        tc.extra_columns.insert(
+            "Tenant_Id".to_string(),
+            crate::schema::ColumnDef {
+                sql_type: "VARCHAR2(128)".to_string(),
+                default_value: Some(serde_json::json!("b")),
+            },
+        );
+
+        let err = OracleStore::new(&oracle_config_with_schema(Some(schema)))
+            .err()
+            .expect("OracleStore::new must reject case-colliding extra_columns");
+        assert!(
+            err.contains(&format!("{table}.extra_columns"))
+                && err.contains("case-insensitive collision"),
+            "unexpected error for {table}: {err}"
+        );
+    }
+}
+
+#[test]
+fn oracle_store_reports_schema_errors_with_names_as_written() {
+    let mut invalid_table = SchemaConfig::default();
+    invalid_table.conversations.table = "bad;table".to_string();
+    let err = OracleStore::new(&oracle_config_with_schema(Some(invalid_table)))
+        .err()
+        .expect("OracleStore::new must reject an invalid table name");
+    assert!(
+        err.contains("'bad;table'"),
+        "validation should run on the config as written before uppercasing: {err}"
+    );
+}
+
+#[test]
+fn oracle_store_uppercases_valid_distinct_schema_names() {
+    let mut schema = SchemaConfig::default();
+    schema.conversations.table = "my_convos".to_string();
+    schema
+        .conversations
+        .columns
+        .insert("id".to_string(), "conv_id".to_string());
+    schema
+        .conversations
+        .skip_columns
+        .insert("metadata".to_string());
+    schema.conversations.extra_columns.insert(
+        "tenant_id".to_string(),
+        crate::schema::ColumnDef {
+            sql_type: "VARCHAR2(64)".to_string(),
+            default_value: Some(serde_json::json!("default-tenant")),
+        },
+    );
+    schema.conversations.extra_columns.insert(
+        "Audit_Ref".to_string(),
+        crate::schema::ColumnDef {
+            sql_type: "VARCHAR2(128)".to_string(),
+            default_value: None,
+        },
+    );
+
+    let store = OracleStore::new(&oracle_config_with_schema(Some(schema)))
+        .expect("valid distinct schema names should succeed");
+    let conv = &store.schema.conversations;
+    assert_eq!(conv.table, "MY_CONVOS");
+    assert_eq!(conv.col("id"), "CONV_ID");
+    assert!(conv.is_skipped("metadata"));
+    assert_eq!(conv.extra_columns.len(), 2);
+    assert_eq!(
+        conv.extra_columns.get("TENANT_ID"),
+        Some(&crate::schema::ColumnDef {
+            sql_type: "VARCHAR2(64)".to_string(),
+            default_value: Some(serde_json::json!("default-tenant")),
+        })
+    );
+    assert_eq!(
+        conv.extra_columns.get("AUDIT_REF"),
+        Some(&crate::schema::ColumnDef {
+            sql_type: "VARCHAR2(128)".to_string(),
+            default_value: None,
+        })
+    );
+    assert!(!conv.extra_columns.contains_key("tenant_id"));
+    assert!(!conv.extra_columns.contains_key("Audit_Ref"));
 }

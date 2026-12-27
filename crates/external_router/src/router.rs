@@ -161,6 +161,11 @@ impl ExternalRouterSpec {
         }
     }
 
+    /// Whether this router may accept a [`ProviderType::Custom`] worker.
+    pub fn may_take_custom_provider(&self) -> bool {
+        !matches!(self.router_id, ids::ANTHROPIC | ids::GEMINI)
+    }
+
     /// The error message saying this build lacks the router and which Cargo feature adds it.
     pub fn not_compiled(&self) -> String {
         format!(

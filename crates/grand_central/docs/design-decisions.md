@@ -22,7 +22,7 @@ Its marks are the design's three: **[built]** is on main as described, **[partly
 | 6 | No answer in time under a controller | (b) the gateway decides by itself with the same engine | stage 5 | (b) **[built]** |
 | 7 | Shadow and explain | (a) built on the kept engine before the old one is deleted | stage 4 | (a) **[partly]** |
 | 8 | User stages in WebAssembly and over gRPC | (a) left as library code | nothing now | (b) **[partly]**: the `plugins` block, through a plugin its host loaded; a stock program's own list of plugins **[planned]** |
-| 9 | The gateway's options | three with stage 3, the address and TLS options with stage 5 | stages 3 and 5 | **[partly]**: the first three, the address and the root's file; a client certificate and its key **[planned]** |
+| 9 | The gateway's options | three with stage 3, the address and TLS options with stage 5 | stages 3 and 5 | **[built]**: the first four, the address, the root's file, and the client certificate and key |
 | 10 | What the controller needs in the worker crate | one list type, and a load monitor that can be stopped; the other worker facts are kept beside the object; recommended: one set of overload thresholds for each worker | stage 4 | **[built]** |
 | 11 | The crate in CI and in the published set | closed inside the crate: the feature `controller` takes the engine's feature; (a) out of the published set until stage 3, and as it went (b): the crate stayed in it | CI's run of the kept engine's tests; stage 0 | **[built]**: `controller` takes the engine's feature, and (b) for the published set |
 | 12 | The last report of a worker whose load call fails | (a) the engine alone reads it, about 40 seconds at most at the default poll | rule 6, for the documents whose stages read load reports | (a) **[built]** |
@@ -255,10 +255,10 @@ A canary may name its requests in the place of a share: the tenants whose reques
 Nothing is drawn then.
 A session whose requests differ in the header falls on both sides, and a pinned key keeps its worker whichever profile decides.
 A document that writes any other `canary` is refused: no engine runs it.
-An `admission` switched on runs under `mode: count-only` in an SMG gateway, in the standalone service and in a host that links the library.
-Under `enforce` it runs in a host that says it holds requests: such a host that links the library, and an SMG gateway whose priority scheduler is off.
-The standalone service takes that mode: an ask that says its host holds requests takes a ticket there, and any other ask is shed where it would be held.
-On an `epd` binding it takes that mode too: a frame with an item takes a ticket there.
+An `admission` switched on with unscheduled `load_limits` runs in an SMG gateway, in the standalone service and in a host that links the library.
+With a written `scheduler` it always enforces and runs in a host that says it holds requests: such a host that links the library, and an SMG gateway whose priority scheduler is off.
+The standalone service takes a written `scheduler`: an ask that says its host holds requests takes a ticket there, and any other ask is shed where it would be held.
+On an `epd` binding it takes one too: a frame with an item takes a ticket there.
 
 A `pd-pair` binding names its canary's profiles by side (`canary.profile`), as it names its own, and a side left out keeps the binding's profile.
 An `epd` binding names its canary the same way, for the two sides of its pair and for its encode side.
@@ -327,7 +327,7 @@ A gateway under a controller (section 11) brings `--grand-central-address` and t
 **Recommendation:** the first three with section 9's change, the others with section 11's.
 As it went: the address came first and alone, with a plain dial.
 The root came next (`--grand-central-ca-cert-path`), and the dial is TLS under it.
-A client certificate and its key are not built.
+The client certificate and its key came next (`--grand-central-client-cert-path` and `--grand-central-client-key-path`), presenting the gateway's certificate for mTLS to the controller.
 A fourth option of section 9 came later: `--check-policy-spec` (section 9.3).
 
 ### Decision 10: what the controller needs in the worker crate
@@ -369,7 +369,7 @@ What that leaves of a binding's block:
   A binding with no block says the defaults.
   A standalone controller reads it at each document that takes force: its document door states the word on the holder of its worker objects behind each generation's entry, under the door's lock, and the objects the word changes are built again before the entry returns.
   Its default is off where every binding switches it off.
-  A controller refuses a document whose bindings disagree on it, by the path of the first binding that differs from the first, at every pass of its document door: a start, an apply, a dry run, a rollback, a spec store's bind and a leader's generation that a standby follows.
+  A controller refuses a document whose bindings disagree on it, by the path of the first binding that differs from the first, at every pass of its document door: a start, an apply, a dry run and a leader's generation that a standby follows.
   At a standby's restore the snapshot's rows are built ahead of its generation: where that generation moves the word, a row it changes is built twice.
   A worker's own thresholds veto either way.
 
@@ -413,9 +413,9 @@ At that poll the worker's report is no longer live, and classic's reads skip it.
 Classic then scores the worker as one with no report: `least_load` starts it from the score of its best reporting peer.
 So a worker that had stated a full queue can be drawn again at the first failed call.
 
-The worker's entry stays, and where its report states a running or waiting request, that report stays eligible for scoring.
+The worker's entry stays, and a report whose running or waiting work was sampled in the last 30 seconds stays eligible for scoring.
 The kept report ends when the worker's load call answers again, when a load record of the worker arrives on its event stream, and when the worker leaves or is no longer ready.
-It ends no later than the first poll that finds its sample 30 seconds old: at the default poll of 10 seconds, about 40 seconds after the sample.
+It ends no later than the first poll finding the report or that work 30 seconds old: at the default 10-second poll, about 40 seconds after that sample.
 One read gives it for a worker object, `LoadSnapshot::report_or_kept_for_worker`, and the engine's signal cells and every row but a decode worker's take that read.
 A decode worker's row takes `LoadSnapshot::decode_report`, which gives the same report with the row's decode position.
 Both answer only for the worker object that produced the report, so a worker restarted at the same URL reads no report of its last life until the monitor publishes its own.
@@ -518,7 +518,7 @@ Then its policy picks.
 
 The engine reads fewer workers where it draws for such a request.
 Over a list of 16 workers or more it reads the worker the list's counter points at, with no turn taken.
-Where the filters keep that worker, it reads the workers the draw then takes and a worker that another request claimed for the key meanwhile (`Engine::decide_claimed` in `engine/framework.rs`).
+Where the filters keep that worker, it reads the workers the draw then takes and a worker that another request claimed for the key meanwhile (`Engine::decide_claimed_with` in `engine/framework.rs`).
 Where they keep the worker the draw's own turn lands on too, the decision's cost does not grow with the list.
 In the other cases, a worker the filters refuse at either of those two reads among them, the engine reads every worker, as classic does.
 

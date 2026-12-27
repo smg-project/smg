@@ -271,3 +271,17 @@ fn a_response_without_a_producers_word_hands_the_edge_no_cell() {
     assert_eq!(duties.head_at, Some(head_at));
     assert!(duties.failure.is_none());
 }
+
+#[test]
+fn a_producer_failure_told_before_edge_take_is_not_lost() {
+    let mut response = Response::new(Body::empty());
+    let word = BodyFailure::default();
+    word.carry(&mut response);
+    word.tell();
+    drop(word);
+    let duties = BodyDuties::take(&mut response);
+    assert!(
+        duties.failure.as_ref().is_some_and(BodyFailure::told),
+        "a told failure stays marked even after the producer handle drops"
+    );
+}

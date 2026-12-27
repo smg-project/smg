@@ -99,6 +99,7 @@ pub(crate) fn asked(format: Arc<Format>, no_calls: bool, no_reasoning: bool) -> 
         Ask {
             calls: if no_calls { Calls::None } else { Calls::Read },
             no_reasoning,
+            by_spelling: false,
         },
     )
 }
@@ -109,6 +110,7 @@ pub(super) fn forced(format: Arc<Format>, written: ForcedCall, no_reasoning: boo
         Ask {
             calls: Calls::Forced(written),
             no_reasoning,
+            by_spelling: false,
         },
     )
 }
@@ -119,6 +121,22 @@ pub(crate) fn handing_on(format: Arc<Format>) -> Arc<Format> {
         Ask {
             calls: Calls::NoneAsWritten,
             no_reasoning: false,
+            by_spelling: false,
+        },
+    )
+}
+
+/// The table for a request held to a grammar, which may end a thought or a call at a tag's text.
+pub(crate) fn by_spelling(format: Arc<Format>) -> Arc<Format> {
+    if format.markers_by_token().is_empty() {
+        return format;
+    }
+    variant(
+        format,
+        Ask {
+            calls: Calls::Read,
+            no_reasoning: false,
+            by_spelling: true,
         },
     )
 }
@@ -135,6 +153,7 @@ enum Calls {
 struct Ask {
     calls: Calls,
     no_reasoning: bool,
+    by_spelling: bool,
 }
 
 fn variant(format: Arc<Format>, ask: Ask) -> Arc<Format> {
@@ -176,6 +195,9 @@ fn variant_of(mut format: Format, ask: Ask) -> Format {
     };
     if ask.no_reasoning {
         format = format.without_reasoning();
+    }
+    if ask.by_spelling {
+        format = format.reads_markers_by_token(&[]);
     }
     format
 }
@@ -448,14 +470,16 @@ impl Reader {
             Some(name) => Declared::shared(tools).forcing(name.clone()),
             None => Declared::shared(tools),
         };
-        let engine = Engine::shared(Arc::clone(&assignment.format), declared);
+        let mut engine = Engine::shared(Arc::clone(&assignment.format), declared);
+        if assignment.json_answer {
+            engine = engine.reads_json_answer();
+        }
+        if assignment.past_the_end {
+            engine = engine.past_the_end();
+        }
         let mut reader = Self {
             table: assignment.table(),
-            engine: if assignment.json_answer {
-                engine.reads_json_answer()
-            } else {
-                engine
-            },
+            engine,
             tally: Tally::new(assignment.past_the_end),
             last_token: None,
             read: 0,
@@ -592,6 +616,10 @@ impl Reader {
         token_ids: &[u32],
         delta: &mut Delta,
     ) -> Result<bool, SymphonyError> {
+        if self.last_token.is_none() {
+            self.engine
+                .read_markers_by_token(|token| decoder.id_released_with(token));
+        }
         let mut stopped = false;
         for &token_id in token_ids {
             let start = delta.text.len();

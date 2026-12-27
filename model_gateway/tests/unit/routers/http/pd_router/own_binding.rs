@@ -28,27 +28,25 @@ use crate::{
     tenant::TenantKey,
 };
 
-pub(super) const KEYED_ROWS: [(Option<&str>, &str, &str); 2] = [
-    (Some("talk"), "x-talk", "x-chat"),
-    (None, "x-chat", "x-talk"),
+pub(super) const KEYED_ROWS: [(Option<&str>, &str, &str, bool); 3] = [
+    (Some("talk"), "x-talk", "x-chat", true),
+    (Some("talk"), "x-chat", "x-talk", false),
+    (None, "x-talk", "x-chat", false),
 ];
 
 pub(super) fn keyed_by_binding() -> PolicySpec {
-    let sides = r#""plan":"pd-pair","profile":{"prefill":"turns","decode":"ring"}"#;
-    let text = format!(
-        r#"{{"apiVersion":"smg.policy/v1","generation":1,
-            "view":{{"headers":["x-tier","x-talk","x-chat"]}},
-            "profiles":{{"turns":{{"pick":"round-robin"}},
-                        "ring":{{"score":["consistent-hash"],"pick":"best"}}}},
-            "sessions":{{
-                "talk":{{"sticky_header":"x-talk","inflight_cap":65535,"sides":["decode"]}},
-                "chat":{{"sticky_header":"x-chat","inflight_cap":65535,"sides":["decode"]}}}},
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "view":{"headers":["x-tier","x-talk","x-chat"],"routing_key":{"sources":[{"header":"x-talk"}]}},
+            "profiles":{"turns":{"pick":"round-robin"},
+                        "ring":{"score":["consistent-hash"],"pick":"best"}},
+            "sessions":{
+                "talk":{"inflight_cap":65535,"sides":["decode"]}},
             "bindings":[
-                {{"match":{{"model":"*","header":{{"name":"x-tier","values":["talk"]}}}},
-                  {sides},"sessions":"talk"}},
-                {{"match":{{"model":"*"}},{sides},"sessions":"chat"}}]}}"#
-    );
-    serde_json::from_str(&text).expect("a policy spec")
+                {"match":{"model":"*","header":{"name":"x-tier","values":["talk"]}},
+                  "plan":"pd-pair","profile":{"prefill":"turns","decode":"ring"},"sessions":"talk"},
+                {"match":{"model":"*"},
+                  "plan":"pd-pair","profile":{"prefill":"turns","decode":"turns"}}]}"#;
+    serde_json::from_str(text).expect("a policy spec")
 }
 
 pub(super) fn stating(
@@ -90,16 +88,14 @@ async fn a_pair_is_decoded_by_the_key_of_its_own_binding_beside_a_request_match(
         "http://decode-3:1",
     ];
     register_fleet(&router, Shape::Sequential, "http://prefill:1", &decodes);
-    for (tier, own, other) in KEYED_ROWS {
-        for (kept, varied) in [(own, other), (other, own)] {
-            let mut decoded = BTreeSet::new();
-            for n in 0..16 {
-                let stated = stating(tier, kept, varied, n);
-                decoded.insert(decode_under(&router, &stated).await);
-            }
-            let row = format!("x-tier: {tier:?}, one value of {kept}");
-            assert_eq!(decoded.len() == 1, kept == own, "{row}: {decoded:?}");
+    for (tier, kept, varied, one) in KEYED_ROWS {
+        let mut decoded = BTreeSet::new();
+        for n in 0..16 {
+            let stated = stating(tier, kept, varied, n);
+            decoded.insert(decode_under(&router, &stated).await);
         }
+        let row = format!("x-tier: {tier:?}, one value of {kept}");
+        assert_eq!(decoded.len() == 1, one, "{row}: {decoded:?}");
     }
 }
 

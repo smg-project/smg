@@ -1,7 +1,7 @@
 //! General-purpose pickers choose among filtered rows without allocating per decision.
 
 use crate::{
-    document::spec::Needs,
+    document::spec::{Needs, MAX_SAMPLE},
     engine::{
         decision::{Target, Targets, MAX_TARGETS},
         framework::{top_drawn, top_pass, Picker, PoolWord, Shortlist, TieBand, DRAW_BOUND},
@@ -439,11 +439,12 @@ pub(crate) fn push_turn(candidates: &[Candidate], kept: &[u32], turn: usize, out
 
 /// Draw uniformly among rows passing `keep`, excluding `except`. Share `refused`
 /// across the decision. Return `None` if no rows remain to draw or refusals reach [`DRAW_BOUND`].
+#[inline(always)]
 pub(crate) fn draw_kept(
     draw: &mut Draw,
     candidates: &[Candidate],
     except: Option<usize>,
-    keep: &mut dyn FnMut(&Candidate) -> bool,
+    keep: &mut (impl FnMut(&Candidate) -> bool + ?Sized),
     refused: &mut u32,
 ) -> Option<usize> {
     let rows = candidates.len() - usize::from(except.is_some());
@@ -589,10 +590,10 @@ pub struct SampledBest {
 }
 
 impl SampledBest {
-    /// The picker over a sample of `sample` rows, at least one.
+    /// Clamps `sample` to `1..=64`, matching the policy spec limit.
     pub fn new(sample: u32) -> Self {
         Self {
-            sample: sample.max(1),
+            sample: sample.clamp(1, MAX_SAMPLE),
         }
     }
 }

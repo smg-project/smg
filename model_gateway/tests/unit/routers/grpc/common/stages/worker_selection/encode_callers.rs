@@ -689,13 +689,11 @@ fn keyed_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     };
     let bindings = format!(
         r#"{{"match":{{"model":"*","tenant":"{OWN_TENANT}"}},{own}}},
-           {{"match":{{"model":"*"}},{rest}}}"#,
+           {{"match":{{"model":"*"}},"plan":"epd","profile":{{"encode":"items","prefill":"first","decode":"later"}}}}"#,
         own = sides("talk"),
-        rest = sides("chat"),
     );
-    let fields = r#""view":{"headers":["x-talk","x-chat"]},
-        "sessions":{"talk":{"sticky_header":"x-talk","inflight_cap":65535},
-                    "chat":{"sticky_header":"x-chat","inflight_cap":65535}},"#;
+    let fields = r#""view":{"headers":["x-talk","x-chat"],"routing_key":{"sources":[{"header":"x-talk"}]}},
+        "sessions":{"talk":{"inflight_cap":65535}},"#;
     let turns = ["items", "first", "later"];
     let (stage, registry, _) = stage_over(registry, fields, &[], &turns, &bindings);
     (stage, registry)
@@ -731,21 +729,57 @@ async fn an_encode_requests_pair_follows_the_key_of_its_own_binding() {
         took.dedup();
         took.len()
     };
-    let callers = [
-        (OWN_TENANT, "x-talk", "x-chat"),
-        ("auth:other", "x-chat", "x-talk"),
-    ];
-    for (tenant, own, other) in callers {
-        let key = if own == "x-talk" { "talk-1" } else { "chat-1" };
-        let pinned = placed_four(&stage, &registry, tenant, (own, key), other).await;
-        assert_eq!(taken(&pinned, 1), 1, "{tenant}, the prefills: {pinned:?}");
-        assert_eq!(taken(&pinned, 2), 1, "{tenant}, the decodes: {pinned:?}");
-        assert_eq!(taken(&pinned, 0), 2, "{tenant}, the encoders: {pinned:?}");
-        let fresh = if own == "x-talk" { "talk-2" } else { "chat-2" };
-        let turned = placed_four(&stage, &registry, tenant, (other, fresh), own).await;
-        assert_eq!(taken(&turned, 1), 2, "{tenant}, four keys: {turned:?}");
-        assert_eq!(taken(&turned, 2), 2, "{tenant}, four keys: {turned:?}");
-    }
+    let pinned = placed_four(
+        &stage,
+        &registry,
+        OWN_TENANT,
+        ("x-talk", "talk-1"),
+        "x-chat",
+    )
+    .await;
+    assert_eq!(
+        taken(&pinned, 1),
+        1,
+        "{OWN_TENANT}, the prefills: {pinned:?}"
+    );
+    assert_eq!(
+        taken(&pinned, 2),
+        1,
+        "{OWN_TENANT}, the decodes: {pinned:?}"
+    );
+    assert_eq!(
+        taken(&pinned, 0),
+        2,
+        "{OWN_TENANT}, the encoders: {pinned:?}"
+    );
+    let turned = placed_four(
+        &stage,
+        &registry,
+        OWN_TENANT,
+        ("x-chat", "talk-2"),
+        "x-talk",
+    )
+    .await;
+    assert_eq!(taken(&turned, 1), 2, "{OWN_TENANT}, four keys: {turned:?}");
+    assert_eq!(taken(&turned, 2), 2, "{OWN_TENANT}, four keys: {turned:?}");
+    let unruled = placed_four(
+        &stage,
+        &registry,
+        "auth:other",
+        ("x-talk", "talk-1"),
+        "x-chat",
+    )
+    .await;
+    assert_eq!(
+        taken(&unruled, 1),
+        2,
+        "auth:other, unruled prefills: {unruled:?}"
+    );
+    assert_eq!(
+        taken(&unruled, 2),
+        2,
+        "auth:other, unruled decodes: {unruled:?}"
+    );
 }
 
 const ENCODER: &str = "grpc://127.0.0.1:9190";
@@ -849,5 +883,254 @@ async fn an_encode_request_takes_the_binding_its_estimated_uncached_tokens_name(
         assert_eq!(longer, ["cold"], "two blocks past the prefill's, {shape}");
         let under = decided(BOUND + BLOCK - 1, pictured).await;
         assert_eq!(under, ["warm"], "under the bound, {shape}");
+    }
+}
+
+#[test]
+fn an_encode_overload_refusal_uses_the_encode_profiles_refusal_block() {
+    let registry = ec_registry(
+        MODEL,
+        &[
+            (9170, WorkerType::Encode, "ECCPUConnector"),
+            (9171, WorkerType::Prefill, "ECCPUConnector"),
+            (9172, WorkerType::Decode, "ECCPUConnector"),
+        ],
+    );
+    let spec: PolicySpec = serde_json::from_value(serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "enc": {
+                "filter": ["healthy", {
+                    "has-capacity": {
+                        "refuse_when_all_overloaded": true,
+                        "refusal": { "status": 521, "headers": { "x-side": "encode" } }
+                    }
+                }],
+                "pick": "round-robin"
+            },
+            "pair": {
+                "filter": ["healthy", { "has-capacity": { "refuse_when_all_overloaded": true } }],
+                "pick": "round-robin"
+            }
+        },
+        "bindings": [{ "plan": "epd", "profile": { "encode": "enc", "prefill": "pair", "decode": "pair" } }]
+    }))
+    .expect("an encode policy");
+    let config = RouterConfig::default();
+    let stages = config.stage_table(None);
+    let applied = config
+        .hosted_policy(&spec, &stages)
+        .expect("gateway validates encode refusal block");
+    let policies = PolicyRegistry::for_engine(
+        PolicyConfig::RoundRobin,
+        RoutingKeyOverrideConfig::default(),
+    );
+    engine_on(&policies, applied);
+    let stage = WorkerSelectionStage::new(
+        Arc::clone(&registry),
+        Arc::new(policies),
+        WorkerSelectionMode::EncodePrefillDecode,
+        None,
+    );
+    let encoder = worker_at(&registry, 9170);
+    assert!(registry.set_worker_overloaded(&encoder, true));
+    let Err(EpdSelectionFailure::Placement(failure)) = stage.select_encode_prefill_decode_workers(
+        MODEL,
+        PlacementInputs::default(),
+        &[vec![1]],
+        tests::one_image(false),
+        None,
+    ) else {
+        panic!("expected encode overload failure");
+    };
+    let answer = stage.pair_failure(MODEL, *failure);
+    assert_eq!(answer.status(), StatusCode::from_u16(521).unwrap());
+    assert_eq!(answer.headers()["x-side"], "encode");
+    assert_eq!(
+        error::extract_error_code_from_response(&answer),
+        overload::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE
+    );
+}
+
+#[test]
+fn epd_liveness_and_encoder_overload_fallbacks_count_independently() {
+    use smg_grand_central::document::AppliedSpec;
+    use smg_worker::identity::basic::StallReason;
+
+    use crate::routers::common::placement::tests::{liveness_fallbacks, overload_fallbacks};
+
+    let registry = ec_registry(
+        MODEL,
+        &[
+            (9173, WorkerType::Encode, "ECCPUConnector"),
+            (9174, WorkerType::Prefill, "ECCPUConnector"),
+            (9175, WorkerType::Decode, "ECCPUConnector"),
+        ],
+    );
+    let mut spec =
+        PolicySpec::epd_presets("round_robin", "round_robin", "round_robin").expect("presets");
+    spec.generation = 1;
+    let policies = PolicyRegistry::for_engine(
+        PolicyConfig::RoundRobin,
+        RoutingKeyOverrideConfig::default(),
+    );
+    engine_on(&policies, AppliedSpec::validate(&spec).expect("valid"));
+    let stage = WorkerSelectionStage::new(
+        Arc::clone(&registry),
+        Arc::new(policies),
+        WorkerSelectionMode::EncodePrefillDecode,
+        None,
+    );
+    let encoder = worker_at(&registry, 9173);
+    let decode = worker_at(&registry, 9175);
+
+    let cases = [
+        ("pair liveness + encoder overload", true, false, true, 1, 1),
+        ("pair liveness only", true, false, false, 0, 1),
+        ("encoder overload only", false, false, true, 1, 0),
+        ("pair overload + encoder overload", false, true, true, 1, 0),
+    ];
+    for (label, decode_stalled, decode_over, encode_over, want_overload, want_liveness) in cases {
+        decode.set_stall(decode_stalled.then_some(StallReason::Wedged));
+        registry.set_worker_overloaded(&decode, decode_over);
+        registry.set_worker_overloaded(&encoder, encode_over);
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let selected = metrics::with_local_recorder(&recorder, || {
+            stage.select_encode_prefill_decode_workers(
+                MODEL,
+                PlacementInputs::default(),
+                &[vec![1]],
+                tests::one_image(false),
+                None,
+            )
+        });
+        assert!(selected.is_ok(), "{label}: selection failed");
+        let rendered = recorder.handle().render();
+        assert_eq!(
+            overload_fallbacks(&rendered),
+            want_overload,
+            "{label}: overload fallback count"
+        );
+        assert_eq!(
+            liveness_fallbacks(&rendered),
+            want_liveness,
+            "{label}: liveness fallback count"
+        );
+    }
+}
+
+#[test]
+fn epd_after_prefill_decode_again_does_not_double_count_encoder_overload() {
+    use smg_grand_central::document::{AppliedSpec, DecodePick};
+    use smg_worker::identity::basic::StallReason;
+
+    use crate::routers::common::placement::tests::{liveness_fallbacks, overload_fallbacks};
+
+    let registry = ec_registry(
+        MODEL,
+        &[
+            (9176, WorkerType::Encode, "ECCPUConnector"),
+            (9177, WorkerType::Prefill, "ECCPUConnector"),
+            (9178, WorkerType::Decode, "ECCPUConnector"),
+        ],
+    );
+    let mut spec =
+        PolicySpec::epd_presets("round_robin", "round_robin", "round_robin").expect("presets");
+    spec.generation = 1;
+    spec.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    let policies = PolicyRegistry::for_engine(
+        PolicyConfig::RoundRobin,
+        RoutingKeyOverrideConfig::default(),
+    );
+    engine_on(&policies, AppliedSpec::validate(&spec).expect("valid"));
+    let stage = WorkerSelectionStage::new(
+        Arc::clone(&registry),
+        Arc::new(policies),
+        WorkerSelectionMode::EncodePrefillDecode,
+        None,
+    );
+    let encoder = worker_at(&registry, 9176);
+    let decode_worker = worker_at(&registry, 9178);
+
+    for encode_over in [false, true] {
+        decode_worker.set_stall(Some(StallReason::Wedged));
+        registry.set_worker_overloaded(&decode_worker, false);
+        registry.set_worker_overloaded(&encoder, encode_over);
+
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let Ok((_encoders, prefill, decode, runtime_type)) =
+            metrics::with_local_recorder(&recorder, || {
+                stage.placed_encode_prefill_decode_workers(
+                    MODEL,
+                    PlacementInputs::default(),
+                    &[vec![1]],
+                    tests::one_image(false),
+                    None,
+                    EncodeStated::default,
+                    None,
+                )
+            })
+        else {
+            panic!("encode_over={encode_over}: initial EPD selection failed");
+        };
+        assert!(decode.owed_behind_prefill());
+        let before = recorder.handle().render();
+        assert_eq!(
+            overload_fallbacks(&before),
+            u64::from(encode_over),
+            "encode_over={encode_over}: before decode_again overload"
+        );
+        assert_eq!(
+            liveness_fallbacks(&before),
+            1,
+            "encode_over={encode_over}: before decode_again liveness"
+        );
+
+        drop(prefill.guard(None));
+        let ahead = decode.ahead(None);
+        decode_worker.set_stall(None);
+        registry.set_worker_overloaded(&decode_worker, true);
+
+        let routing = RoutingSnapshot {
+            prefill_image_prefix: None,
+            context_requirements: ContextRequirements::default(),
+            routing_text: None,
+            rid: None,
+            cache_namespace: None,
+            needs_vision: false,
+            decode_needs_vision: false,
+            language_model_reads_grids: true,
+            cache_partition: CachePartitionDemand::default(),
+            runtime_pin: None,
+        };
+        let ledger = AttemptLedger::default();
+        let request = RequestAgain {
+            model_id: MODEL,
+            routing: &routing,
+            headers: None,
+            tokens: &[1, 2, 3],
+            prefill_prompt_tokens: 0,
+            wire: tests::grpc_wire(runtime_type),
+            tried: &[],
+            ledger: &ledger,
+            claimed: false,
+        };
+        let (moved, guard) = metrics::with_local_recorder(&recorder, || {
+            stage.decode_again(&request, &decode, ahead)
+        });
+        assert!(moved.is_none());
+        assert!(guard.counts(&decode_worker));
+        let after = recorder.handle().render();
+        assert_eq!(
+            overload_fallbacks(&after),
+            1,
+            "encode_over={encode_over}: after decode_again overload"
+        );
+        assert_eq!(
+            liveness_fallbacks(&after),
+            1,
+            "encode_over={encode_over}: after decode_again liveness"
+        );
     }
 }

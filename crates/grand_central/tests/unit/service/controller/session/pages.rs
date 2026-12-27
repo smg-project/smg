@@ -987,3 +987,91 @@ async fn a_welcome_counts_the_listed_leases_and_pins_restored_and_not_restored()
     assert_eq!((welcome.leases_restored, welcome.pins_restored), (1, 2));
     assert_eq!(counted(), [Some(1), Some(1), Some(2), Some(1)]);
 }
+
+#[tokio::test]
+async fn a_new_leader_restores_a_decode_dispatched_pair_with_waiting_prefill_over_session() {
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    bed.store.set_term(1);
+    let gateway = told(GATEWAY).gateway();
+    let objects = Arc::clone(&bed.shared.objects);
+    let prefill = ready(
+        &bed.store,
+        &objects,
+        "p",
+        "m",
+        Role::Prefill,
+        WireModes::HTTP,
+    );
+    let decode = ready(
+        &bed.store,
+        &objects,
+        "d",
+        "m",
+        Role::Decode,
+        WireModes::HTTP,
+    );
+    let load = |id: WorkerId| objects.object_of(id).expect("its object").load();
+    assert_eq!((load(prefill), load(decode)), (0, 0));
+
+    let pair_side = |worker: WorkerId, side: proto::Side, dispatched: bool| {
+        let mut said = single(1);
+        said.worker_id = worker.0;
+        said.dispatched = dispatched;
+        said.lease.as_mut().expect("a lease").side = side.into();
+        said
+    };
+    let mut session = open(bed.addr).await;
+    session.send(counting(2)).await;
+    session
+        .send(paged(
+            0,
+            vec![
+                pair_side(prefill, proto::Side::Prefill, false),
+                pair_side(decode, proto::Side::Decode, true),
+            ],
+            true,
+        ))
+        .await;
+    let answer = session.frame().await;
+    let Some(controller_frame::Frame::Welcome(welcome)) = answer.frame else {
+        panic!("a Welcome answers the last page: {answer:?}");
+    };
+    assert_eq!(welcome.leases_restored, 2);
+    assert_eq!(MemoryStore::live(&bed.store, gateway), 1);
+    assert_eq!((load(prefill), load(decode)), (1, 1));
+    let held = MemoryStore::sides(&bed.store, gateway, LeaseId(1)).expect("pair restored");
+    assert_eq!(held.record.state, LeaseState::ISSUED);
+    assert!(matches!(
+        held.decode.map(|d| d.state),
+        Some(LeaseState::Dispatched { .. })
+    ));
+
+    let prefill_dispatched = proto::Dispatched {
+        side: proto::Side::Prefill.into(),
+        ..a_dispatched(1)
+    };
+    let prefill_done = proto::Completed {
+        side: proto::Side::Prefill.into(),
+        ..a_completed(1, prefill)
+    };
+    let decode_done = proto::Completed {
+        side: proto::Side::Decode.into(),
+        ..a_completed(1, decode)
+    };
+    session
+        .send(frame(1, Some(Frame::Dispatched(prefill_dispatched))))
+        .await;
+    session
+        .send(frame(1, Some(Frame::Completed(prefill_done))))
+        .await;
+    session
+        .send(frame(1, Some(Frame::Completed(decode_done))))
+        .await;
+    // Flush the session by sending a forbidden second Hello after the three lifecycle frames.
+    session.send(hello(GATEWAY)).await;
+    assert_eq!(session.status().await.0, Code::FailedPrecondition);
+    assert_eq!(MemoryStore::sides(&bed.store, gateway, LeaseId(1)), None);
+    assert_eq!(MemoryStore::live(&bed.store, gateway), 0);
+    assert_eq!((load(prefill), load(decode)), (0, 0));
+}

@@ -222,6 +222,16 @@ class TestLoadRecord:
             else:
                 if "dp_rank_count" in expected.DESCRIPTOR.fields_by_name:
                     expected.dp_rank_count = 4
+                if "dp_rank_mask" in expected.DESCRIPTOR.fields_by_name:
+                    expected.dp_rank_mask = 0b1111
                 assert got == expected
+        wide = loads_mod.load_record_lookup(
+            snaps, max_total_num_tokens=16384, max_running_requests=16, dp_rank_count=65
+        )(0)
+        assert wide is not None
+        if "dp_rank_count" in wide.DESCRIPTOR.fields_by_name:
+            assert wide.dp_rank_count == 65
+        if "dp_rank_mask" in wide.DESCRIPTOR.fields_by_name:
+            assert not wide.HasField("dp_rank_mask")
         empty = loads_mod.load_record_lookup([], max_total_num_tokens=1, max_running_requests=1)
         assert empty(0) is None and empty(None) is None

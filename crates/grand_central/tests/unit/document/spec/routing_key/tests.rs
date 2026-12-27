@@ -321,7 +321,20 @@ fn the_keys_of_a_handed_clients_value_are_the_keys_one_read_derives() {
         let client = sources.client(&header);
         assert_eq!(client, value);
         let whole = sources.derive_keys_by(request(headers), None, stands);
-        assert_eq!(DerivedKeys::of_client(client, stands), whole);
+        let (session, client_key, ring_position) = keys_of(
+            None::<(DerivedKey<'_>, &str)>,
+            |k| k.source,
+            || client,
+            stands,
+        );
+        assert_eq!(
+            DerivedKeys {
+                session,
+                client_key,
+                ring_position,
+            },
+            whole
+        );
         assert_eq!(whole.client_key, sources.derive_client(request(headers)));
         assert_eq!(whole.client_key != 0, value.is_some());
     }
@@ -422,8 +435,8 @@ mod issued {
     #[test]
     fn a_rule_that_issues_an_id_reads_it_behind_its_own_headers() {
         let sources = issuing(
-            r#"{"sticky_header":"x-smg-routing-key","issue_session_id":true}"#,
-            "",
+            r#"{"issue_session_id":true}"#,
+            r#","routing_key":{"sources":[{"header":"x-smg-routing-key"}]}"#,
         );
         assert_eq!(sources.issues(), Some("x-smg-routing-key"));
         assert_eq!(sources.headers().collect::<Vec<_>>(), ["x-smg-routing-key"]);
@@ -499,17 +512,13 @@ mod issued {
 
     #[test]
     fn a_rule_that_issues_none_leaves_the_sources_as_they_are() {
-        let rule = |issues: &str| {
-            issuing(
-                &format!(r#"{{"sticky_header":"x-smg-routing-key"{issues}}}"#),
-                "",
-            )
-        };
-        let (silent, unset) = (rule(""), rule(r#","issue_session_id":false"#));
+        let key = r#","routing_key":{"sources":[{"header":"x-smg-routing-key"}]}"#;
+        let rule = |issues: &str| issuing(&format!("{{{issues}}}"), key);
+        let (silent, unset) = (rule(""), rule(r#""issue_session_id":false"#));
         assert_eq!(silent, unset);
         assert_eq!(silent.issues(), None);
         assert_eq!(sources(ORDERED).issues(), None);
-        let issues = rule(r#","issue_session_id":true"#);
+        let issues = rule(r#""issue_session_id":true"#);
         assert_ne!(silent, issues);
         assert_eq!(
             silent.headers().collect::<Vec<_>>(),
@@ -519,11 +528,11 @@ mod issued {
 }
 
 #[test]
-fn the_bindings_of_one_rule_share_the_rules_sources() {
+fn the_bindings_of_one_rule_share_the_views_sources() {
     let document: PolicySpec = serde_json::from_str(
-        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk"]},"profiles":{"p":{"pick":"best"}},
-            "sessions":{"sticky":{"sticky_header":"x-talk"},
-                        "other":{"sticky_header":"x-talk","ttl_s":600}},
+        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk"],"routing_key":{"sources":[{"header":"x-talk"}]}},"profiles":{"p":{"pick":"best"}},
+            "sessions":{"sticky":{},
+                        "other":{"ttl_s":600}},
             "bindings":[{"match":{"model":"code/*"},"profile":"p","sessions":"sticky"},
                         {"match":{"model":"chat/*"},"profile":"p","sessions":"sticky"},
                         {"match":{"model":"*"},"profile":"p","sessions":"other"}]}"#,
@@ -534,7 +543,7 @@ fn the_bindings_of_one_rule_share_the_rules_sources() {
         panic!("three bindings with sources: {built:?}");
     };
     assert!(Arc::ptr_eq(&code.sources, &chat.sources));
-    assert!(!Arc::ptr_eq(&code.sources, &rest.sources));
+    assert!(Arc::ptr_eq(&code.sources, &rest.sources));
     let mut each = BindingSources::of(&document);
     let asked = document.bindings.iter().take(2);
     let asked: Vec<_> = asked.map(|binding| each.of_binding(binding)).collect();
@@ -549,7 +558,7 @@ fn the_bindings_of_one_rule_share_the_rules_sources() {
     };
     let (code, chat, rest) = (of("code/a"), of("chat/a"), of("other"));
     assert!(Arc::ptr_eq(&code.sources, &chat.sources));
-    assert!(!Arc::ptr_eq(&code.sources, &rest.sources));
+    assert!(Arc::ptr_eq(&code.sources, &rest.sources));
 }
 
 #[test]
@@ -587,4 +596,116 @@ fn the_bindings_share_each_form_of_the_views_block() {
         panic!("the one implied binding's sources: {built:?}");
     };
     assert_eq!(implied.headers().collect::<Vec<_>>(), ["x-session-id"]);
+}
+
+#[test]
+fn rotating_routing_key_headers_release_on_drop_and_preserve_exact_names() {
+    let mut released = Vec::with_capacity(1_050);
+    for i in 0..1_050 {
+        let header = format!("x-rotate-header-{i}");
+        let document: PolicySpec = serde_json::from_str(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-first","{header}"],"routing_key":{{"sources":[{{"header":"{header}"}}]}}}},"profiles":{{"p":{{"pick":"best"}}}},"bindings":[{{"profile":"p"}}]}}"#
+        ))
+        .expect("valid spec");
+        let applied = AppliedSpec::validate(&document).expect("applied validates");
+        let built = applied
+            .key_sources_for("any", Phase::Single)
+            .expect("binding sources");
+        let headers = [(header.as_str(), &b"val-1"[..])];
+        let derived = built.derive(request(&headers), None).expect("a key");
+        assert_eq!(derived.source, KeySource::Header(header.as_str()));
+        assert_eq!(derived.key, Identity::plain("val-1"));
+
+        #[cfg(feature = "in-process")]
+        assert_eq!(built.sources[0].view_header, Some(1));
+
+        for source in built.sources.iter() {
+            if let Some(name) = &source.header {
+                released.push(Arc::downgrade(name));
+            }
+        }
+        drop(applied);
+    }
+    assert_eq!(released.len(), 1_050);
+    assert!(
+        released.iter().all(|weak| weak.upgrade().is_none()),
+        "every routing-key header must free on drop"
+    );
+
+    let reordered: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["other","x-second"],"routing_key":{"sources":[{"header":"other"},{"header":"x-second"}]}},"profiles":{"p":{"pick":"best"}},"bindings":[{"profile":"p"}]}"#,
+    )
+    .expect("spec a");
+    let swapped: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-second","other"],"routing_key":{"sources":[{"header":"other"},{"header":"x-second"}]}},"profiles":{"p":{"pick":"best"}},"bindings":[{"profile":"p"}]}"#,
+    )
+    .expect("spec b");
+    let ks_a = KeySources::of_binding(&reordered.bindings[0], &reordered).expect("a");
+    let ks_b = KeySources::of_binding(&swapped.bindings[0], &swapped).expect("b");
+    #[cfg(feature = "in-process")]
+    assert_ne!(
+        ks_a, ks_b,
+        "KeySources with different view.headers indices must compare distinct"
+    );
+    let pair = [("x-second", &b"v2"[..])];
+    assert_eq!(
+        ks_a.derive(request(&pair), None).map(|d| d.source),
+        Some(KeySource::Header("x-second"))
+    );
+    assert_eq!(
+        ks_b.derive(request(&pair), None).map(|d| d.source),
+        Some(KeySource::Header("x-second"))
+    );
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn rotating_issued_session_headers_release_on_drop_and_preserve_exact_names() {
+    let catalog = crate::stages::StageRegistry::builtin().issuing_session_ids();
+    let mut released = Vec::with_capacity(2_100);
+    for i in 0..1_050 {
+        let header = format!("x-rotate-header-{i}");
+        let document: PolicySpec = serde_json::from_str(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-first","{header}"],"routing_key":{{"sources":[{{"header":"{header}"}}]}}}},"profiles":{{"p":{{"pick":"best"}}}},"sessions":{{"s":{{"issue_session_id":true}}}},"bindings":[{{"profile":"p","sessions":"s"}}]}}"#
+        ))
+        .expect("valid spec");
+        document.validate_in(&catalog, &[]).expect("spec validates");
+        let issued_headers: Vec<_> = document.issued_session_headers().collect();
+        assert_eq!(issued_headers, vec![("s", header.clone())]);
+        let applied =
+            AppliedSpec::validate_in(&document, &catalog, &[]).expect("applied validates");
+        let built = applied
+            .key_sources_for("any", Phase::Single)
+            .expect("binding sources");
+        let headers = [(header.as_str(), &b"val-1"[..])];
+        let derived = built.derive(request(&headers), None).expect("a key");
+        assert_eq!(derived.source, KeySource::Header(header.as_str()));
+        assert_eq!(derived.key, Identity::plain("val-1"));
+
+        let issued_name = format!("{ISSUED_SESSION}:{header}");
+        let issued = [(
+            issued_name.as_str(),
+            &b"0123456789abcdef0123456789abcdef"[..],
+        )];
+        let derived_issued = built.derive(request(&issued), None).expect("issued key");
+        assert_eq!(
+            derived_issued.source,
+            KeySource::Header(issued_name.as_str())
+        );
+
+        assert_eq!(built.sources[0].view_header, Some(1));
+        assert_eq!(built.sources[1].view_header, None);
+
+        for source in built.sources.iter() {
+            if let Some(name) = &source.header {
+                released.push(Arc::downgrade(name));
+            }
+        }
+        drop(applied);
+    }
+    assert_eq!(released.len(), 2_100);
+    assert!(
+        released.iter().all(|weak| weak.upgrade().is_none()),
+        "every routing-key header and synthetic issued name must free on drop"
+    );
 }

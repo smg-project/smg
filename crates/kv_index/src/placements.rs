@@ -179,6 +179,23 @@ impl ModelPlacements {
 
     /// Takes `worker_url` out of every model's map.
     pub fn remove_worker(&self, worker_url: &str) {
+        self.retain_workers(|url| url != worker_url);
+    }
+
+    /// Takes every URL in `worker_urls` out of every model's map in one scan per map.
+    pub fn remove_workers<S: AsRef<str>>(&self, worker_urls: &[S]) {
+        match worker_urls {
+            [] => {}
+            [only] => self.remove_worker(only.as_ref()),
+            many => {
+                let removed: HashSet<&str, FxBuildHasher> =
+                    many.iter().map(AsRef::as_ref).collect();
+                self.retain_workers(|url| !removed.contains(url));
+            }
+        }
+    }
+
+    fn retain_workers(&self, keep: impl Fn(&str) -> bool) {
         let placement_maps: Vec<Arc<PlacementMap>> = self
             .maps
             .iter()
@@ -186,7 +203,7 @@ impl ModelPlacements {
             .collect();
         for placements in placement_maps {
             placements.retain(|_, holders| {
-                holders.retain(|h| h.worker_url != worker_url);
+                holders.retain(|h| keep(&h.worker_url));
                 !holders.is_empty()
             });
         }

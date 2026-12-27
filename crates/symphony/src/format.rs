@@ -5,7 +5,7 @@
 //! The table is the design's section 4. What it says:
 //!
 //! - A **terminal** is a spelling the model writes, `<think>` or `</tool_call>`, named so that a
-//!   transition can speak of it. Token ids come in a later step; today a terminal is its text.
+//!   transition can speak of it: its text, or a token too ([`Format::reads_markers_by_token`]).
 //! - A **state** says what the text inside it is: content, reasoning, a call's arguments, or the
 //!   template's wrapping between calls. Text in a content state is `Content`; in a reasoning
 //!   state `Reasoning`; in an arguments state it is fed to the call syntax's assembler and becomes
@@ -298,7 +298,9 @@ pub struct Format {
     start: Option<usize>,
     unopened: Option<Unopened>,
     structural_tokens: Vec<String>,
+    markers_by_token: Vec<String>,
     stop_tokens: Vec<String>,
+    extra_stop_tokens: Vec<String>,
     engine_stops: Vec<(String, u32)>,
     values: Values,
     thinks_first: bool,
@@ -395,7 +397,9 @@ impl Format {
             start: None,
             unopened: None,
             structural_tokens: Vec::new(),
+            markers_by_token: Vec::new(),
             stop_tokens: Vec::new(),
+            extra_stop_tokens: Vec::new(),
             engine_stops: Vec::new(),
             values: Values::Inferred,
             thinks_first: false,
@@ -456,6 +460,21 @@ impl Format {
     pub fn structural_token(mut self, text: &str) -> Self {
         self.structural_tokens.push(text.to_string());
         self
+    }
+
+    /// A marker that holds one of `tokens` is a marker only where the model wrote that vocabulary
+    /// token, and text where other tokens spell it. Without the ids
+    /// ([`Engine::read_markers_by_token`](crate::engine::Engine)) or the spans, and in a call header
+    /// the engine scans again, the spelling decides.
+    #[must_use]
+    pub fn reads_markers_by_token(mut self, tokens: &[&str]) -> Self {
+        self.markers_by_token = tokens.iter().map(ToString::to_string).collect();
+        self
+    }
+
+    /// The tokens given to [`Self::reads_markers_by_token`].
+    pub fn markers_by_token(&self) -> &[String] {
+        &self.markers_by_token
     }
 
     /// Adds a state whose text is `emits`; the first state added is the initial one.
@@ -583,7 +602,8 @@ impl Format {
     }
 
     /// Marks `state`, a content or wrapper state, as text the template discards: every byte of it,
-    /// held bytes included, is `Dropped { Wrapper }` at every finish.
+    /// held bytes included, is `Dropped { Wrapper }` at every finish, except after a stop token
+    /// under [`Engine::past_the_end`](crate::Engine::past_the_end).
     #[must_use]
     pub fn framing(mut self, state: &str) -> Self {
         let state = self.state_named(state);
@@ -615,17 +635,24 @@ impl Format {
         self
     }
 
-    /// The texts among `stops` (the model's end-of-sequence and stop tokens) that are terminals of
-    /// the table, each kept once in the order given; other texts are not kept. The terminals must
-    /// already be in the table. Parsing does not change, since the stop decoder hides these
-    /// tokens; [`Self::is_stop_token`] tells a constraint derived from the table which closing
-    /// terminals the model's stop writes.
+    /// Records `stops` (the model's end-of-sequence and stop tokens), each once in the order
+    /// given. Those that are terminals of the table feed [`Self::is_stop_token`], which tells a
+    /// constraint derived from the table which closing terminals the model's stop writes. Parsing
+    /// does not change, since the stop decoder hides these tokens, except that each of them,
+    /// terminal or not, ends the turn under [`Engine::past_the_end`](crate::Engine::past_the_end).
     #[must_use]
     pub fn stop_tokens<'t>(mut self, stops: impl IntoIterator<Item = &'t str>) -> Self {
         for stop in stops {
+            if stop.is_empty() {
+                continue;
+            }
             let terminal = self.terminals.iter().any(|terminal| terminal.text == stop);
-            if terminal && !self.stop_tokens.iter().any(|known| known == stop) {
-                self.stop_tokens.push(stop.to_string());
+            if terminal {
+                if !self.stop_tokens.iter().any(|known| known == stop) {
+                    self.stop_tokens.push(stop.to_string());
+                }
+            } else if !self.extra_stop_tokens.iter().any(|known| known == stop) {
+                self.extra_stop_tokens.push(stop.to_string());
             }
         }
         self
@@ -639,6 +666,29 @@ impl Format {
 
     pub(crate) fn stop_token_texts(&self) -> &[String] {
         &self.stop_tokens
+    }
+
+    pub(crate) fn extra_stop_tokens(&self) -> &[String] {
+        &self.extra_stop_tokens
+    }
+
+    /// Whether the terminal's text holds one of [`Self::stop_tokens`]: the stop itself, or a
+    /// close marker that a template writes with the stop after it.
+    pub(crate) fn holds_a_stop(&self, index: usize) -> bool {
+        let text = self.terminals[index].text.as_str();
+        let mut stops = self.stop_tokens.iter().chain(&self.extra_stop_tokens);
+        stops.any(|stop| text.contains(stop.as_str()))
+    }
+
+    /// The stops that [`Engine::past_the_end`](crate::Engine::past_the_end) finds in the text of
+    /// a table with a state marked [`Self::framing`]: those that are no terminals. A caller that
+    /// decodes for such an engine must not let the decoder hide them.
+    pub fn stops_found_in_text(&self) -> &[String] {
+        if self.states.iter().any(|state| state.framing) {
+            &self.extra_stop_tokens
+        } else {
+            &[]
+        }
     }
 
     #[must_use]

@@ -13,18 +13,6 @@ pub(super) fn array_class(capacity: usize) -> usize {
     }
 }
 
-pub(super) fn class_capacity(class: usize) -> usize {
-    if class < FINE_ARRAY_CLASSES {
-        4 * (class + 2)
-    } else if class < SMALL_ARRAY_CLASSES {
-        8 * (class - FINE_ARRAY_CLASSES + 5)
-    } else {
-        let above = class - SMALL_ARRAY_CLASSES;
-        let low = 1usize << (7 + above / 4);
-        low + (above % 4 + 1) * (low / 4)
-    }
-}
-
 pub(super) fn capacity_for(len: usize) -> usize {
     len + (len / 8).max(2)
 }
@@ -42,15 +30,17 @@ pub(super) fn slots_for(needed: usize) -> usize {
 }
 
 /// An allocation never crosses a chunk, so any array is one slice.
+#[repr(C)]
 pub(super) struct WordArena {
+    /// Single-array free lists `[..ARRAY_CLASSES]`, pair lists `[ARRAY_CLASSES..]` (`pair.rs`).
+    pub(super) free_arrays: Box<[SegQueue<u32>]>,
+    pub(super) free_tables: Box<[SegQueue<u32>]>,
+    pub(super) free_partials: Box<[SegQueue<u32>]>,
     pub(super) dir: Box<[OnceLock<Box<[AtomicU64]>>]>,
-    pub(super) next: AtomicU64,
     /// Words one allocation may take (a chunk); a larger table or array is refused, which the grow
     /// paths ask first (`largest_table_slots`, `array_fits`). Tests lower it to reach the caps.
     pub(super) cap_words: usize,
-    pub(super) free_arrays: Vec<SegQueue<u32>>,
-    pub(super) free_tables: Vec<SegQueue<u32>>,
-    pub(super) free_partials: Vec<SegQueue<u32>>,
+    pub(super) next: CachePadded<AtomicU64>,
     #[cfg(test)]
     pub(super) take_probes: AtomicUsize,
     #[cfg(test)]
@@ -60,12 +50,12 @@ pub(super) struct WordArena {
 impl WordArena {
     pub(super) fn new() -> Self {
         Self {
-            dir: (0..WORD_DIR).map(|_| OnceLock::new()).collect(),
-            next: AtomicU64::new(1),
-            cap_words: WORD_CHUNK,
-            free_arrays: (0..ARRAY_CLASSES).map(|_| SegQueue::new()).collect(),
+            free_arrays: (0..2 * ARRAY_CLASSES).map(|_| SegQueue::new()).collect(),
             free_tables: (0..TABLE_CLASSES).map(|_| SegQueue::new()).collect(),
             free_partials: (0..TABLE_CLASSES).map(|_| SegQueue::new()).collect(),
+            dir: (0..WORD_DIR).map(|_| OnceLock::new()).collect(),
+            cap_words: WORD_CHUNK,
+            next: CachePadded::new(AtomicU64::new(1)),
             #[cfg(test)]
             take_probes: AtomicUsize::new(0),
             #[cfg(test)]
@@ -101,7 +91,7 @@ impl WordArena {
     /// an array. The list hands the block from its push to this pop in order.
     /// The fence covers only the taker's stores; any other holder must write the block by release,
     /// by a read-modify-write behind a store of the taker's, or behind a step's start.
-    fn freed(list: &SegQueue<u32>) -> Option<u32> {
+    pub(super) fn freed(list: &SegQueue<u32>) -> Option<u32> {
         let block = list.pop()?;
         fence(Ordering::Release);
         Some(block)
@@ -136,7 +126,7 @@ impl WordArena {
     }
 
     pub(super) fn array_fits(&self, capacity: usize) -> bool {
-        class_capacity(array_class(capacity.max(8))) + 2 <= self.cap_words
+        class_capacity(array_class(capacity.max(8))) < self.cap_words
     }
 
     #[inline]
@@ -156,11 +146,10 @@ impl WordArena {
 
     /// Words sitting in free lists.
     pub(super) fn free_words(&self) -> usize {
-        let arrays: usize = self
-            .free_arrays
+        let arrays: usize = self.free_arrays[..ARRAY_CLASSES]
             .iter()
             .enumerate()
-            .map(|(class, list)| list.len() * (class_capacity(class) + 2))
+            .map(|(class, list)| list.len() * (class_capacity(class) + 1))
             .sum();
         let tables: usize = self
             .free_tables
@@ -174,7 +163,7 @@ impl WordArena {
             .enumerate()
             .map(|(class, list)| list.len() * (2 + (MIN_TABLE_SLOTS << class)))
             .sum();
-        arrays + tables + partials
+        arrays + self.free_pair_words() + tables + partials
     }
 
     pub(super) fn alloc_array(
@@ -189,41 +178,44 @@ impl WordArena {
             .unwrap_or((wanted, 0));
         let capacity = class_capacity(class);
         let start = if recycled == 0 {
-            self.bump(capacity + 2)?
+            self.bump(capacity + 1)?
         } else {
             recycled
         };
-        let data = start + 2;
+        let data = start + 1;
         for (slot, hash) in self.words(data, len).iter().zip(contents) {
             slot.store(hash, Ordering::Relaxed);
         }
-        self.word(start + 1).store(1, Ordering::Relaxed);
         self.word(start)
-            .store(pack(len as u32, capacity as u32), Ordering::Release);
+            .store(pack_array(len as u32, class, 1), Ordering::Release);
         Some(data)
     }
 
     #[inline]
     pub(super) fn array_header(&self, data: u32) -> &AtomicU64 {
-        self.word(data - 2)
+        self.word(data - 1)
     }
 
     pub(super) fn array_capacity(&self, data: u32) -> usize {
-        unpack(self.array_header(data).load(Ordering::Relaxed)).1 as usize
+        class_capacity(unpack_array(self.array_header(data).load(Ordering::Relaxed)).1)
     }
 
-    /// One more run shares this array.
+    /// One more run shares this array (and its pair's engine array).
     pub(super) fn array_retain(&self, data: u32) {
-        self.word(data - 1).fetch_add(1, Ordering::Relaxed);
+        self.array_header(data)
+            .fetch_add(ARRAY_REF_ONE, Ordering::Relaxed);
     }
 
     pub(super) fn array_release(&self, data: u32) {
         if data == NONE {
             return;
         }
-        if self.word(data - 1).fetch_sub(1, Ordering::AcqRel) == 1 {
-            let (_, capacity) = unpack(self.array_header(data).load(Ordering::Relaxed));
-            self.free_arrays[array_class(capacity as usize)].push(data - 2);
+        let prev = self
+            .array_header(data)
+            .fetch_sub(ARRAY_REF_ONE, Ordering::AcqRel);
+        if prev >> ARRAY_REF_SHIFT == 1 {
+            let (_, class) = unpack_array(prev);
+            self.free_arrays[class].push(data - 1);
         }
     }
 
@@ -278,20 +270,23 @@ impl WordArena {
         let mask = slots - 1;
         let mut index = head as usize & mask;
         for _ in 0..slots {
-            let entry = words.get(2 * index + 1)?.load(Ordering::Acquire);
-            if entry == 0 {
+            let run_word = words.get(2 * index + 1)?;
+            let slot_head = words.get(2 * index)?.load(Ordering::Acquire);
+            if slot_head == 0 {
                 return None;
             }
-            if entry != TOMB && words.get(2 * index)?.load(Ordering::Relaxed) == head {
-                return Some((entry as u32, (entry >> 32) as u32));
+            if slot_head == head {
+                let entry = run_word.load(Ordering::Acquire);
+                if entry != 0 && entry != TOMB {
+                    return Some((entry as u32, (entry >> 32) as u32));
+                }
             }
             index = (index + 1) & mask;
         }
         None
     }
 
-    /// The head word is taken by compare-and-swap, then the run word is published; a reader stops
-    /// at an empty run word, and a writer meeting the same head in flight waits for it.
+    /// Head is CAS-claimed before run; probes skip in-flight slots, same-key writers wait.
     pub(super) fn table_claim(&self, table: u32, key: u64, child: u32, generation: u32) -> Claim {
         if table == NONE {
             return Claim::Full;
@@ -404,11 +399,12 @@ impl WordArena {
         for _ in 0..slots {
             #[cfg(test)]
             self.take_probes.fetch_add(1, Ordering::Relaxed);
-            let entry = words[2 * index + 1].load(Ordering::Relaxed);
+            let entry = words[2 * index + 1].load(Ordering::Acquire);
             if entry == 0 {
-                break;
-            }
-            if entry != TOMB && entry as u32 == run {
+                if words[2 * index].load(Ordering::Acquire) == 0 {
+                    break;
+                }
+            } else if entry != TOMB && entry as u32 == run {
                 return self.table_tombstone(table, &words[2 * index + 1]);
             }
             index = (index + 1) & mask;
@@ -416,7 +412,7 @@ impl WordArena {
         #[cfg(test)]
         self.take_scans.fetch_add(1, Ordering::Relaxed);
         for index in 0..slots {
-            let entry = words[2 * index + 1].load(Ordering::Relaxed);
+            let entry = words[2 * index + 1].load(Ordering::Acquire);
             if entry != 0 && entry != TOMB && entry as u32 == run {
                 return self.table_tombstone(table, &words[2 * index + 1]);
             }
@@ -501,9 +497,10 @@ impl WordArena {
         self.free_partials[table_class(slots)].push(table);
     }
 
+    /// Pairs with `partial_put`'s release so lock-free readers see slots written before `used`.
     #[inline]
     pub(super) fn partials_shape(&self, table: u32) -> (usize, usize) {
-        let header = self.word(table).load(Ordering::Relaxed);
+        let header = self.word(table).load(Ordering::Acquire);
         (header as u32 as usize, (header >> 32) as usize)
     }
 
@@ -699,14 +696,4 @@ impl WordArena {
         }
         Some(grown)
     }
-}
-
-#[inline]
-pub(super) fn pack(used: u32, capacity: u32) -> u64 {
-    (u64::from(capacity) << 32) | u64::from(used)
-}
-
-#[inline]
-pub(super) fn unpack(header: u64) -> (u32, u32) {
-    (header as u32, (header >> 32) as u32)
 }

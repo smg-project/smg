@@ -656,7 +656,7 @@ impl Engine {
             } else {
                 Needs::default()
             };
-            let asked = self.asked_needs_at(place.at);
+            let asked = self.asked_needs_at(place.at, place.phase);
             let canary = self.canary_at(place.at);
             let needs = |own: &Needs| self.with_canary_needs(canary, own.or(shadow).or(asked));
             own.is_some_and(|own| needs(own).within(fed))

@@ -48,10 +48,10 @@ pub(crate) struct OracleStore {
 impl OracleStore {
     /// Call [`Self::contact`] before [`Self::bootstrap`] and reuse the startup connection.
     pub fn new(config: &OracleConfig) -> Result<Self, String> {
-        // Match quoted names to existing unquoted identifiers, which Oracle folds to uppercase.
         let mut schema = config.schema.clone().unwrap_or_default();
-        schema.uppercase_for_oracle();
         schema.validate()?;
+        // Match quoted names to existing unquoted identifiers, which Oracle folds to uppercase.
+        schema.uppercase_for_oracle();
         let schema = Arc::new(schema);
 
         configure_oracle_env(config)?;

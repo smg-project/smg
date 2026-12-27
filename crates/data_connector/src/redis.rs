@@ -1548,21 +1548,25 @@ impl ResponseStorage for RedisResponseStorage {
         let key = self.response_key(id);
         let mut conn = self.conn().await?;
 
-        let output_item_keys = self
+        // Delete item keys together with the hash so a timeout or `take_out_gone`
+        // failure never leaves orphaned item keys behind a removed hash.
+        let mut keys = self
             .output_item_keys_of_many(&mut conn, std::slice::from_ref(&key))
             .await?;
 
         if sr.is_skipped("safety_identifier") {
-            conn.del::<_, ()>(&key)
+            keys.push(key);
+            conn.del::<_, ()>(&keys)
                 .await
                 .map_err(ResponseStorageError::from_redis)?;
         } else {
             let col_safety = sr.col("safety_identifier");
+            let mut pipe = redis::pipe();
+            pipe.atomic().hget(&key, col_safety);
+            keys.push(key);
 
-            let (safety, ()): (Option<String>, ()) = redis::pipe()
-                .atomic()
-                .hget(&key, col_safety)
-                .del(&key)
+            let (safety, ()): (Option<String>, ()) = pipe
+                .del(&keys)
                 .query_async(&mut conn)
                 .await
                 .map_err(ResponseStorageError::from_redis)?;
@@ -1571,12 +1575,6 @@ impl ResponseStorage for RedisResponseStorage {
                 self.take_out_gone(&mut conn, &self.safety_key(&s), &[id])
                     .await?;
             }
-        }
-
-        if !output_item_keys.is_empty() {
-            conn.del::<_, ()>(output_item_keys)
-                .await
-                .map_err(ResponseStorageError::from_redis)?;
         }
 
         Ok(())

@@ -53,7 +53,7 @@ mod worker_load_tests;
 
 pub use ::kv_index::PrefixMatchResult;
 pub use bucket::BucketPolicy;
-pub(crate) use cache_aware::{with_prefill_image_prefix, PrefillImagePrefix};
+pub(crate) use cache_aware::{keyed_prefill_tokens, with_prefill_image_prefix, PrefillImagePrefix};
 pub use cache_aware::{CacheAwarePolicy, TreeHandle, TreeKind};
 pub use cache_namespace::{CacheNamespace, TEXT_MARKER_LEN, TOKEN_MARKER_LEN};
 pub use consistent_hashing::ConsistentHashingPolicy;
@@ -196,6 +196,16 @@ pub(crate) fn policy_filters_unavailable_workers(policy: &dyn LoadBalancingPolic
         || policy == TypeId::of::<CacheAwarePolicy>()
         || policy == TypeId::of::<ManualPolicy>()
         || policy == TypeId::of::<PassthroughPolicy>()
+        || policy == TypeId::of::<BucketPolicy>()
+}
+
+/// Whether a built-in policy returns `None` on a non-empty pool only from worker ineligibility,
+/// once strict-target misses are handled separately.
+pub(crate) fn policy_misses_only_on_availability(policy: &dyn LoadBalancingPolicy) -> bool {
+    let any = policy.as_any();
+    policy_filters_unavailable_workers(policy)
+        || any.is::<ConsistentHashingPolicy>()
+        || any.is::<PrefixHashPolicy>()
 }
 
 /// A policy that starts to read the ring must join this list; left out, it is handed none and
@@ -568,6 +578,7 @@ mod tests {
             "cache_aware",
             "manual",
             "passthrough",
+            "bucket",
         ] {
             let policy = PolicyFactory::create_by_name(name).unwrap();
             assert!(
@@ -576,13 +587,53 @@ mod tests {
             );
         }
 
-        for name in ["bucket", "consistent_hashing", "prefix_hash"] {
+        for name in ["consistent_hashing", "prefix_hash"] {
             let policy = PolicyFactory::create_by_name(name).unwrap();
             assert!(
                 !policy_filters_unavailable_workers(policy.as_ref()),
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn only_built_in_policies_report_availability_only_misses() {
+        #[derive(Debug)]
+        struct CustomDecliner;
+
+        impl LoadBalancingPolicy for CustomDecliner {
+            fn select_worker(&self, _: &[Arc<dyn Worker>], _: &SelectWorkerInfo) -> Option<usize> {
+                None
+            }
+
+            fn name(&self) -> &'static str {
+                "custom_decliner"
+            }
+
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        for name in [
+            "random",
+            "round_robin",
+            "least_load",
+            "power_of_two",
+            "cache_aware",
+            "manual",
+            "passthrough",
+            "bucket",
+            "consistent_hashing",
+            "prefix_hash",
+        ] {
+            let policy = PolicyFactory::create_by_name(name).unwrap();
+            assert!(
+                policy_misses_only_on_availability(policy.as_ref()),
+                "{name}"
+            );
+        }
+        assert!(!policy_misses_only_on_availability(&CustomDecliner));
     }
 
     #[test]
@@ -635,6 +686,7 @@ mod tests {
             "cache_aware",
             "manual",
             "passthrough",
+            "bucket",
         ] {
             let policy = PolicyFactory::create_by_name(name).unwrap();
 
@@ -661,6 +713,34 @@ mod tests {
                         });
                     assert_eq!(idx, 0, "{name} selected the unavailable worker");
                 }
+            }
+        }
+
+        let bucket = BucketPolicy::new();
+        let initial = [worker("http://a:1"), worker("http://b:1")];
+        bucket.init_prefill_worker_urls(&initial);
+        for unavailable in [
+            [overloaded("http://a:1"), overloaded("http://b:1")],
+            [breaker_open("http://a:1"), breaker_open("http://b:1")],
+        ] {
+            assert_eq!(
+                bucket.select_worker(&unavailable, &SelectWorkerInfo::default()),
+                None,
+                "initialized bucket selected an unavailable worker"
+            );
+        }
+        for (mixed, expected) in [
+            ([worker("http://a:1"), overloaded("http://b:1")], 0),
+            ([worker("http://a:1"), breaker_open("http://b:1")], 0),
+            ([overloaded("http://a:1"), worker("http://b:1")], 1),
+            ([breaker_open("http://a:1"), worker("http://b:1")], 1),
+        ] {
+            for _ in 0..16 {
+                assert_eq!(
+                    bucket.select_worker(&mixed, &SelectWorkerInfo::default()),
+                    Some(expected),
+                    "initialized bucket selected the unavailable worker"
+                );
             }
         }
     }

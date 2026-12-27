@@ -23,7 +23,7 @@ pub struct PrefillStats {
 
 /// The load fields of Python `SchedulerStats`, SMG's per-rank DP load signal. Nothing reads the
 /// engine's other stats, so the decoder skips them and the load rides the batch unboxed; the KV
-/// connector's samples ride boxed beside it (`RequestBatchOutputs::kv_transfer`).
+/// connector's samples and the cache hits ride boxed beside it (`RequestBatchOutputs`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct SchedulerStats {
     pub num_running_reqs: u64,

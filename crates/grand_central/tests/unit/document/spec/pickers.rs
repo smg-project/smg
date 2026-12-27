@@ -36,8 +36,6 @@ fn the_manual_preset_states_its_whole_rule() {
     assert_eq!(
         *rule,
         SessionsSpec {
-            sticky_header: "x-smg-routing-key".into(),
-            headers: vec![],
             ttl_s: 14_400,
             sweep_s: 60,
             assignment: Assignment::Random,
@@ -49,6 +47,13 @@ fn the_manual_preset_states_its_whole_rule() {
         }
     );
     assert_eq!(spec.view.headers, ["x-smg-routing-key"]);
+    assert_eq!(
+        spec.view.routing_key,
+        Some(RoutingKeySpec::of(vec![KeySourceSpec {
+            header: Some("x-smg-routing-key".into()),
+            ..KeySourceSpec::default()
+        }]))
+    );
 }
 
 #[test]
@@ -98,10 +103,7 @@ fn the_manual_picker_on_the_encode_side_of_epd_is_not_in_this_build() {
 
 #[test]
 fn issue_session_id_runs_in_the_build_of_a_host_that_issues_ids() {
-    let own = spec_with_rule(
-        r#""profile":"p""#,
-        r#"{"sticky_header":"x-session-id","issue_session_id":true}"#,
-    );
+    let own = spec_with_rule(r#""profile":"p""#, r#"{"issue_session_id":true}"#);
     let block = |sources: &str| spec_with_session_sources(r#"{"issue_session_id":true}"#, sources);
     let behind = block(r#"{"header":"x-conversation"},{"rid":true}"#);
     let headless = [
@@ -111,10 +113,7 @@ fn issue_session_id_runs_in_the_build_of_a_host_that_issues_ids() {
         r#"{"rid":true},{"header":"x-target","target":true}"#,
         r#"{"header":"x-target"},{"header":"x-target","target":true}"#,
     ];
-    let silent = spec_with_rule(
-        r#""profile":"p""#,
-        r#"{"sticky_header":"x-session-id","issue_session_id":false}"#,
-    );
+    let silent = spec_with_rule(r#""profile":"p""#, r#"{"issue_session_id":false}"#);
     #[cfg(feature = "in-process")]
     {
         let issuing = StageRegistry::builtin().issuing_session_ids();
@@ -158,17 +157,16 @@ fn issue_session_id_runs_in_the_build_of_a_host_that_issues_ids() {
 #[test]
 fn issue_session_id_is_refused_beside_a_rule_that_never_expires() {
     let lasting = |ttl_s: u32, issue: bool| {
-        let rule = r#""sticky_header":"x-session-id""#;
         spec_with_rule(
             r#""profile":"p""#,
-            &format!(r#"{{{rule},"ttl_s":{ttl_s},"issue_session_id":{issue}}}"#),
+            &format!(r#"{{"ttl_s":{ttl_s},"issue_session_id":{issue}}}"#),
         )
     };
     let for_ever = lasting(u32::MAX, true);
     let silent = lasting(u32::MAX, false);
     let unswept = spec_with_rule(
         r#""profile":"p""#,
-        r#"{"sticky_header":"x-session-id","ttl_s":4294967295,"sweep_s":4294967295,"issue_session_id":true}"#,
+        r#"{"ttl_s":4294967295,"sweep_s":4294967295,"issue_session_id":true}"#,
     );
     // A key whose one header takes no id's 32 bytes: the word is refused
     // there for two reasons, and the rule's own is the one it is told.
@@ -210,7 +208,7 @@ fn issue_session_id_is_refused_beside_a_rule_that_never_expires() {
 #[test]
 fn a_document_says_each_issuing_binding_and_its_ids_header() {
     let document = doc(
-        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-session-id","x-talk"]},"profiles":{"p":{"pick":"best"}},"sessions":{"silent":{"sticky_header":"x-session-id"},"issuing":{"sticky_header":"x-talk","headers":["x-talk","x-session-id"],"issue_session_id":true}},"bindings":[
+        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-session-id","x-talk"],"routing_key":{"sources":[{"header":"x-talk"},{"header":"x-session-id"}]}},"profiles":{"p":{"pick":"best"}},"sessions":{"silent":{},"issuing":{"issue_session_id":true}},"bindings":[
             {"match":{"model":"code/*"},"profile":"p","sessions":"silent"},
             {"match":{"model":"chat/*"},"profile":"p","sessions":"issuing"},
             {"profile":"p"}]}"#,
@@ -221,7 +219,7 @@ fn a_document_says_each_issuing_binding_and_its_ids_header() {
     assert_eq!(silent.issued_session_headers().count(), 0);
 
     let faulty = doc(
-        r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"pick":"best"}},"sessions":{"sticky":{"sticky_header":"x-talk","issue_session_id":true}},"bindings":[
+        r#"{"apiVersion":"smg.policy/v1","view":{"routing_key":{"sources":[{"header":"x-talk"}]}},"profiles":{"p":{"pick":"best"}},"sessions":{"sticky":{"issue_session_id":true}},"bindings":[
             {"profile":"nobody","sessions":"sticky"}]}"#,
     );
     #[cfg(feature = "in-process")]
@@ -281,9 +279,9 @@ fn the_manual_picker_runs_on_the_pairs_two_sides_of_epd() {
     let rule = r#","sessions":"sticky""#;
     let epd = |prefill: &str, decode: &str, rule: &str| {
         doc(&format!(
-            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-session-id"]}},
+            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-session-id"],"routing_key":{{"sources":[{{"header":"x-session-id"}}]}}}},
                 "profiles":{{"q":{{"pick":"random"}},"sticky":{{"pick":"manual"}}}},
-                "sessions":{{"sticky":{{"sticky_header":"x-session-id","inflight_cap":65535}}}},
+                "sessions":{{"sticky":{{"inflight_cap":65535}}}},
                 "bindings":[{{"plan":"epd",
                   "profile":{{"encode":"q","prefill":"{prefill}","decode":"{decode}"}}{rule}}}]}}"#
         ))
@@ -299,7 +297,7 @@ fn the_manual_picker_runs_on_the_pairs_two_sides_of_epd() {
 
 #[test]
 fn a_pairs_sessions_rule_is_in_the_build_of_a_host_whose_leases_are_on_file() {
-    let rule = r#"{"sticky_header":"x-session-id","inflight_cap":65535}"#;
+    let rule = r#"{"inflight_cap":65535}"#;
     let pair = spec_with_rule(
         r#""plan":"pd-pair","profile":{"prefill":"q","decode":"q"}"#,
         rule,

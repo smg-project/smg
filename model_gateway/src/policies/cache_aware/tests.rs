@@ -6585,8 +6585,9 @@ fn freshness_partial_ranks_and_rollups_govern_spill_baselines() {
     let stale_at = now - Duration::from_secs(10);
     let backoff_at = now - Duration::from_secs(4);
     let idle = backend_queue_load_at(0, 0, 0, now);
-    let check =
-        |r: &WorkerLoadResponse| fresh_rank_load(r, None, now, now, SPILL_REPORT_MAX_AGE, false);
+    let check = |r: &WorkerLoadResponse| {
+        fresh_rank_load(r, None, now, now, None, SPILL_REPORT_MAX_AGE, false)
+    };
 
     let partial_idle_rollup = dp_report(
         1,
@@ -6970,6 +6971,118 @@ fn unsampled_holder_does_not_subtract_its_waiting_queue_from_sampled_peer_mean()
         !policy.over_dual_count_gate(20, 0, Some(holder_fresh), spill, 16_384.0, 0.0),
         "an unsampled holder must not subtract its discounted waiting_reqs from peers' sampled mean"
     );
+}
+
+#[tokio::test]
+async fn buffered_burst_stays_fresh_by_receipt_time_while_keeping_uncapped_sample_anchor() {
+    use smg_worker::{
+        common_proto::EngineLoad, identity::basic::ConnectionMode, test_support::LoadReaders,
+    };
+
+    use crate::routers::{
+        common::snapshot::{WorkerMonitor, WorkerRegistry},
+        grpc::backend_client::BasicWorkerBuilder,
+    };
+
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://burst-fresh:9000")
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(openai_protocol::worker::HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    let registry = Arc::new(WorkerRegistry::new());
+    registry.register(Arc::clone(&worker)).expect("register");
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Blind),
+        1,
+        false,
+        false,
+    ));
+
+    let received_at = Instant::now();
+    let sent_by = received_at
+        .checked_sub(Duration::from_secs(7))
+        .expect("monotonic clock past 7s");
+    let zero_age = EngineLoad {
+        running_requests: 4,
+        waiting_requests: 1,
+        age_ms: 0,
+        dp_rank_count: Some(1),
+        dp_rank_mask: Some(1),
+        ..Default::default()
+    };
+    monitor.apply_pushed_load_sent_by(&worker, 0, &zero_age, received_at, sent_by);
+    monitor.flush_pushed_for_test();
+
+    let snap = monitor.load_snapshot();
+    let (_, sampled_at, _) = snap.report_for_worker(&worker).expect("published");
+    assert!(
+        sampled_at <= sent_by,
+        "dispatch accounting anchor must stay uncapped: sampled_at={sampled_at:?}, sent_by={sent_by:?}"
+    );
+    let fresh = fresh_rank_load_for(&snap, received_at, &worker, true).expect(
+        "freshly received report in a 7s continuous burst must not fail SPILL_REPORT_MAX_AGE",
+    );
+    assert_eq!(fresh.running_reqs, 4);
+    assert_eq!(fresh.waiting_reqs, 1);
+
+    // A genuinely stale engine sample (age_ms > 6s) must still age out even when received now.
+    let stale_engine = EngineLoad {
+        running_requests: 2,
+        age_ms: 7_000,
+        dp_rank_count: Some(1),
+        dp_rank_mask: Some(1),
+        ..Default::default()
+    };
+    let later = received_at + Duration::from_millis(10);
+    monitor.apply_pushed_load_sent_by(&worker, 0, &stale_engine, later, later);
+    monitor.flush_pushed_for_test();
+    assert!(
+        fresh_rank_load_for(&monitor.load_snapshot(), later, &worker, true).is_none(),
+        "genuinely 7s-old engine report must still fail SPILL_REPORT_MAX_AGE"
+    );
+
+    // Multi-rank: a fresh burst push on rank 0 must not mask a genuinely stale rank 1.
+    let two_rank: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://burst-two-rank:9000")
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(openai_protocol::worker::HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    registry.register(Arc::clone(&two_rank)).expect("register");
+    let rank0 = EngineLoad {
+        running_requests: 3,
+        age_ms: 0,
+        dp_rank_count: Some(2),
+        dp_rank_mask: Some(0b11),
+        ..Default::default()
+    };
+    let rank1_old = EngineLoad {
+        running_requests: 9,
+        age_ms: 0,
+        dp_rank_count: Some(2),
+        dp_rank_mask: Some(0b11),
+        ..Default::default()
+    };
+    monitor.apply_pushed_load_sent_by(&two_rank, 1, &rank1_old, sent_by, sent_by);
+    monitor.apply_pushed_load_sent_by(&two_rank, 0, &rank0, received_at, sent_by);
+    monitor.flush_pushed_for_test();
+    let two_snap = monitor.load_snapshot();
+    assert!(
+        fresh_rank_load_for(&two_snap, received_at, &two_rank, true).is_none(),
+        "require_complete must still reject a stale sibling rank"
+    );
+    let partial = fresh_rank_load_for(&two_snap, received_at, &two_rank, false)
+        .expect("fresh rank 0 remains usable when require_complete is false");
+    assert_eq!(partial.running_reqs, 3);
+    assert!(!partial.all_fresh);
 }
 
 #[test]

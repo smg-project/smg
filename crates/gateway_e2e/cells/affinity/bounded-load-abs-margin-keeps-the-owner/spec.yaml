@@ -8,6 +8,9 @@
 apiVersion: smg.policy/v1
 view:
   headers: [x-session-id, x-pin]
+  routing_key:
+    sources:
+      - header: x-session-id
   labels: [max_model_len=65536]
 profiles:
   ring:
@@ -20,8 +23,7 @@ profiles:
     filter: [healthy]
     pick: round-robin
 sessions:
-  sticky:
-    sticky_header: x-session-id
+  sticky: {}
 bindings:
   - match: { model: "*", header: { name: x-pin, values: [a] } }
     labels: [max_model_len=65536]

@@ -430,9 +430,9 @@ fn a_maker_that_reads_by_the_model_keeps_a_session_on_its_worker_under_two_bindi
     }
 
     let document: PolicySpec = serde_json::from_str(
-        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk"]},
+        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk"],"routing_key":{"sources":[{"header":"x-talk"}]}},
             "profiles":{"p":{"filter":["healthy"],"pick":"random"}},
-            "sessions":{"sticky":{"sticky_header":"x-talk"}},
+            "sessions":{"sticky":{}},
             "bindings":[
                 {"match":{"model":"model-a","prompt_tokens":{"min":8}},"profile":"p",
                  "sessions":"sticky"},

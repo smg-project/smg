@@ -1,5 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
+use reqwest::StatusCode;
+
 use super::engine::{AdminAnswer, EngineConnection};
 use crate::identity::error::{WorkerError, WorkerResult};
 
@@ -18,6 +20,51 @@ pub(crate) fn failed(url: &str, operation: &str, reason: String) -> WorkerError 
     }
 }
 
+pub(crate) enum AdminHttpPostError {
+    RankLocal(WorkerError),
+    Terminal(WorkerError),
+}
+
+pub(crate) async fn admin_http_post_classified(
+    client: &reqwest::Client,
+    url: String,
+    api_key: Option<&String>,
+    body: Option<&serde_json::Value>,
+    operation: &str,
+    timeout: Duration,
+) -> Result<(), AdminHttpPostError> {
+    let mut req = client.post(&url).timeout(timeout);
+    if let Some(key) = api_key {
+        req = req.bearer_auth(key);
+    }
+    if let Some(body) = body {
+        req = req.json(body);
+    }
+    match req.send().await {
+        Ok(resp) if resp.status().is_success() => Ok(()),
+        Ok(resp) => {
+            let err = failed(&url, operation, format!("HTTP {}", resp.status()));
+            if matches!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+            ) {
+                Err(AdminHttpPostError::RankLocal(err))
+            } else {
+                Err(AdminHttpPostError::Terminal(err))
+            }
+        }
+        Err(e) => {
+            let is_builder = e.is_builder();
+            let err = failed(&url, operation, e.without_url().to_string());
+            if is_builder {
+                Err(AdminHttpPostError::RankLocal(err))
+            } else {
+                Err(AdminHttpPostError::Terminal(err))
+            }
+        }
+    }
+}
+
 pub(crate) async fn admin_http_post(
     client: &reqwest::Client,
     url: String,
@@ -26,18 +73,15 @@ pub(crate) async fn admin_http_post(
     operation: &str,
     timeout: Duration,
 ) -> WorkerResult<()> {
-    let mut req = client.post(&url).timeout(timeout);
-    if let Some(key) = api_key {
-        req = req.bearer_auth(key);
-    }
-    if let Some(body) = body {
-        req = req.json(&body);
-    }
-    match req.send().await {
-        Ok(resp) if resp.status().is_success() => Ok(()),
-        Ok(resp) => Err(failed(&url, operation, format!("HTTP {}", resp.status()))),
-        Err(e) => Err(failed(&url, operation, e.without_url().to_string())),
-    }
+    admin_http_post_classified(client, url, api_key, body.as_ref(), operation, timeout)
+        .await
+        .map_err(|e| match e {
+            AdminHttpPostError::RankLocal(err) | AdminHttpPostError::Terminal(err) => err,
+        })
+}
+
+pub(crate) fn no_backend_client(url: &str, operation: &str) -> WorkerError {
+    failed(url, operation, "no backend client available".to_string())
 }
 
 fn require_backend_client(
@@ -45,7 +89,7 @@ fn require_backend_client(
     operation: &str,
     client: Option<Arc<dyn EngineConnection>>,
 ) -> WorkerResult<Arc<dyn EngineConnection>> {
-    client.ok_or_else(|| failed(url, operation, "no backend client available".to_string()))
+    client.ok_or_else(|| no_backend_client(url, operation))
 }
 
 fn zmq_admin_unsupported(url: &str, operation: &str) -> WorkerError {

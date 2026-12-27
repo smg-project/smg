@@ -642,7 +642,6 @@ fn the_output_limit_a_caller_states_reserves_room_under_the_documents_rule() {
 #[test]
 fn a_sessions_rule_pins_the_value_the_requests_own_id_handed() {
     let rule = SessionsSpec {
-        sticky_header: String::new(),
         assignment: Assignment::Delegate,
         recovery: Recovery::Latest,
         ..PolicySpec::preset("manual")

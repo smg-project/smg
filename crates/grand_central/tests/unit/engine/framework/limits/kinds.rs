@@ -28,7 +28,7 @@ fn ended(limits: &[Limit], word: Charged, counts: (u32, u32, u32), now: u64) {
         tokens_cached,
     };
     let by_kind = limits.iter().any(Limit::counts_by_kind);
-    true_up(limits, by_kind, word, counts, || now);
+    true_up(limits, by_kind, word, counts, false, || now);
 }
 
 fn spent(limit: &Limit) -> [f64; 6] {
@@ -105,7 +105,7 @@ fn an_end_that_states_its_output_alone_moves_no_input_budget() {
         tokens_cached: 9,
     };
     let no_clock = || -> u64 { panic!("an end that moves nothing reads no clock") };
-    true_up(&limits, true, word, counts, no_clock);
+    true_up(&limits, true, word, counts, false, no_clock);
     assert_eq!(spent(&limits[0]), [2.0, 140.0, 20.0, 120.0, 0.0, 120.0]);
     assert_eq!(limits[0].read().told, Some([0, 0, 20]));
 }
@@ -395,7 +395,7 @@ fn a_list_with_a_limit_by_kind_trues_each_limit_up_by_what_it_keeps() {
         tokens_out: 0,
         tokens_cached: 80,
     };
-    true_up(&plain, false, word, counts, no_clock);
+    true_up(&plain, false, word, counts, false, no_clock);
     assert_eq!(plain[0].spent(NOBODY), Some(100.0));
 }
 

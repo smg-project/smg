@@ -38,11 +38,7 @@ async fn serve(
 ) -> Result<()> {
     let mut controller = Controller::bind(config).await?;
     controller.identity_as_told("control")?;
-    if source.is_dir() {
-        controller.spec_store(source).await?;
-    } else {
-        controller.spec_file(source).await?;
-    }
+    controller.spec_file(source).await?;
     let addresses = controller.addresses();
     let control = addresses.of(Scope::Control).context("control listener")?;
     let gateway = addresses.of(Scope::Gateway).context("gateway listener")?;
@@ -127,9 +123,11 @@ async fn spec_get_writes_only_the_running_document() -> Result<()> {
 
 #[tokio::test]
 async fn apply_reads_version_flags_after_the_delimiter_as_file_names() -> Result<()> {
-    let store = tempfile::tempdir()?;
+    let dir = tempfile::tempdir()?;
+    let running = dir.path().join("running.yaml");
+    fs::write(&running, FIRST)?;
     let files = tempfile::tempdir()?;
-    leader(store.path(), async |control| {
+    leader(&running, async |control| {
         let other = FIRST.replace("random", "round-robin");
         for (name, document) in [
             ("--version", FIRST),
@@ -144,57 +142,48 @@ async fn apply_reads_version_flags_after_the_delimiter_as_file_names() -> Result
             fs::write(files.path().join(name), document)?;
             let output = client(&format!("http://{control}"), "operator")
                 .current_dir(files.path())
-                .args(["apply", "--unguarded", "--", name])
+                .args(["apply", "--dry-run", "--", name])
                 .output()
                 .await?;
             assert!(output.status.success(), "{output:?}");
             assert!(output.stdout.is_empty(), "{output:?}");
-            assert_eq!(spec(control, &["get"], 0).await?.0, document);
+            assert!(String::from_utf8(output.stderr)?.contains("dry-run generation="));
         }
+        assert_eq!(spec(control, &["get"], 0).await?.0, FIRST);
         Ok(())
     })
     .await
 }
 
 #[tokio::test]
-async fn a_controller_apply_survives_restart_and_rolls_back() -> Result<()> {
-    let store = tempfile::tempdir()?;
+async fn a_controller_dry_run_previews_yaml_and_json_without_changing_spec() -> Result<()> {
     let files = tempfile::tempdir()?;
     let first = files.path().join("first.yaml");
     let second = files.path().join("second.JSON");
     fs::write(&first, FIRST)?;
     fs::write(&second, SECOND)?;
-    let first = first.to_str().context("first path")?;
-    let second = second.to_str().context("second path")?;
-    let digest = Format::Yaml.read(FIRST.as_bytes())?.digest()?.to_string();
-    leader(store.path(), async |control| {
-        let (_, preview) = spec(control, &["apply", first, "--dry-run"], 0).await?;
-        assert!(
-            preview.contains("generation=1") && preview.contains(&digest),
-            "{preview}"
-        );
-        let (_, absent) = spec(control, &["get"], 1).await?;
-        assert!(absent.contains("no document"), "{absent}");
-        spec(control, &["apply", first, "--unguarded"], 0).await?;
-        let (_, applied) =
-            spec(control, &["apply", second, "--expected-digest", &digest], 0).await?;
-        assert!(applied.contains("generation=2"), "{applied}");
-        Ok(())
-    })
-    .await?;
-    leader(store.path(), async |control| {
+    let second_str = second.to_str().context("second path")?;
+    let first_digest = Format::Yaml.read(FIRST.as_bytes())?.digest()?.to_string();
+    let second_digest = Format::Json.read(SECOND.as_bytes())?.digest()?.to_string();
+    leader(&first, async |control| {
         let (document, metadata) = spec(control, &["get"], 0).await?;
-        assert_eq!(document, SECOND);
+        assert_eq!(document, FIRST);
+        assert!(metadata.contains("generation=1") && metadata.contains(&first_digest));
+        let (_, preview) = spec(
+            control,
+            &[
+                "apply",
+                second_str,
+                "--dry-run",
+                "--expected-digest",
+                &first_digest,
+            ],
+            0,
+        )
+        .await?;
         assert!(
-            metadata.contains("format=json") && metadata.contains("generation=2"),
-            "{metadata}"
-        );
-        let (_, missing) = spec(control, &["rollback", "99"], 1).await?;
-        assert!(missing.contains("99"), "{missing}");
-        let (_, restored) = spec(control, &["rollback", "1"], 0).await?;
-        assert!(
-            restored.contains("generation=3") && restored.contains(&digest),
-            "{restored}"
+            preview.contains("dry-run generation=2") && preview.contains(&second_digest),
+            "{preview}"
         );
         assert_eq!(spec(control, &["get"], 0).await?.0, FIRST);
         Ok(())
@@ -204,25 +193,23 @@ async fn a_controller_apply_survives_restart_and_rolls_back() -> Result<()> {
 
 #[tokio::test]
 async fn a_refused_controller_apply_prints_the_field_and_reason() -> Result<()> {
-    let store = tempfile::tempdir()?;
+    let dir = tempfile::tempdir()?;
+    let running = dir.path().join("running.yaml");
+    fs::write(&running, FIRST)?;
     let file = tempfile::NamedTempFile::new()?;
     let path = file.path().to_str().context("spec path")?;
-    fs::write(path, FIRST)?;
-    leader(store.path(), async |control| {
-        spec(control, &["apply", path, "--unguarded"], 0).await?;
+    leader(&running, async |control| {
         fs::write(path, FIRST.replace("pick:", "filter: [nowhere]\n    pick:"))?;
-        for mode in ["--dry-run", "--unguarded"] {
-            let (_, error) = spec(control, &["apply", path, mode], 1).await?;
-            assert!(error.contains("profiles.default.filter"), "{error}");
-            assert!(error.contains(r#"unknown filter "nowhere""#), "{error}");
-        }
+        let (_, error) = spec(control, &["apply", path, "--dry-run"], 1).await?;
+        assert!(error.contains("profiles.default.filter"), "{error}");
+        assert!(error.contains(r#"unknown filter "nowhere""#), "{error}");
         fs::write(path, format!("{FIRST}plugins:\n  missing: {{}}\n"))?;
-        let (_, error) = spec(control, &["apply", path, "--unguarded"], 1).await?;
+        let (_, error) = spec(control, &["apply", path, "--dry-run"], 1).await?;
         assert_eq!(error.matches("plugins.missing").count(), 1, "{error}");
         assert!(error.contains("plugin missing"), "{error}");
         assert!(error.contains("no plugin of that name"), "{error}");
         file.as_file().set_len(MAX_DOCUMENT_BYTES + 1)?;
-        let (_, error) = spec(control, &["apply", path, "--unguarded"], 1).await?;
+        let (_, error) = spec(control, &["apply", path, "--dry-run"], 1).await?;
         assert!(error.contains(&MAX_DOCUMENT_BYTES.to_string()), "{error}");
         let (document, metadata) = spec(control, &["get"], 0).await?;
         assert_eq!(document, FIRST);
@@ -234,12 +221,14 @@ async fn a_refused_controller_apply_prints_the_field_and_reason() -> Result<()> 
 
 #[tokio::test]
 async fn a_refusal_escapes_controls_in_the_plugin_field_and_message() -> Result<()> {
-    let store = tempfile::tempdir()?;
+    let dir = tempfile::tempdir()?;
+    let running = dir.path().join("running.yaml");
+    fs::write(&running, FIRST)?;
     let file = tempfile::NamedTempFile::new()?;
     let path = file.path().to_str().context("spec path")?;
     let name = r#""bad\nrow\r\u001b[31m\u2028end""#;
     let shown = r"bad\nrow\r\u{1b}[31m\u{2028}end";
-    leader(store.path(), async |control| {
+    leader(&running, async |control| {
         for (document, expected) in [
             (
                 format!("{FIRST}plugins:\n  {name}: {{}}\n"),
@@ -251,7 +240,7 @@ async fn a_refusal_escapes_controls_in_the_plugin_field_and_message() -> Result<
             ),
         ] {
             fs::write(path, document)?;
-            let (_, error) = spec(control, &["apply", path, "--unguarded"], 1).await?;
+            let (_, error) = spec(control, &["apply", path, "--dry-run"], 1).await?;
             assert!(error.contains(&expected), "{error:?}");
             assert_eq!(error.lines().count(), 2, "{error:?}");
             assert!(!error.contains(['\r', '\x1b', '\u{2028}']), "{error:?}");
@@ -262,26 +251,21 @@ async fn a_refusal_escapes_controls_in_the_plugin_field_and_message() -> Result<
 }
 
 #[tokio::test]
-async fn a_stale_controller_digest_cannot_replace_the_spec() -> Result<()> {
-    let store = tempfile::tempdir()?;
+async fn a_stale_controller_digest_is_refused_by_dry_run() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let running = dir.path().join("running.yaml");
+    fs::write(&running, FIRST)?;
     let file = tempfile::NamedTempFile::new()?;
     let path = file.path().to_str().context("spec path")?;
-    fs::write(path, FIRST)?;
+    fs::write(path, SECOND)?;
     let stale = Format::Json.read(SECOND.as_bytes())?.digest()?.to_string();
-    leader(store.path(), async |control| {
-        spec(control, &["apply", path, "--unguarded"], 0).await?;
-        fs::write(path, SECOND)?;
-        for preview in [true, false] {
-            let mut args = vec!["apply", path, "--expected-digest", &stale];
-            if preview {
-                args.push("--dry-run");
-            }
-            let (_, refused) = spec(control, &args, 1).await?;
-            assert!(
-                refused.contains("expected_digest") && refused.contains("generation 1"),
-                "{refused}"
-            );
-        }
+    leader(&running, async |control| {
+        let args = ["apply", path, "--dry-run", "--expected-digest", &stale];
+        let (_, refused) = spec(control, &args, 1).await?;
+        assert!(
+            refused.contains("expected_digest") && refused.contains("generation 1"),
+            "{refused}"
+        );
         assert_eq!(spec(control, &["get"], 0).await?.0, FIRST);
         Ok(())
     })
@@ -289,18 +273,20 @@ async fn a_stale_controller_digest_cannot_replace_the_spec() -> Result<()> {
 }
 
 #[tokio::test]
-async fn a_file_controller_explains_a_read_only_write() -> Result<()> {
+async fn a_file_controller_serves_dry_run_while_writes_and_rollback_exit_two() -> Result<()> {
     let file = tempfile::NamedTempFile::new()?;
     let path = file.path().to_str().context("spec path")?;
     fs::write(path, FIRST)?;
     leader(file.path(), async |control| {
-        spec(control, &["apply", path, "--dry-run"], 0).await?;
-        for args in [&["apply", path, "--unguarded"][..], &["rollback", "1"]] {
-            let (_, refused) = spec(control, args, 1).await?;
-            assert!(
-                refused.contains("read-only") && refused.contains("--spec-file"),
-                "{refused}"
-            );
+        let (_, preview) = spec(control, &["apply", path, "--dry-run"], 0).await?;
+        assert!(preview.contains("dry-run generation="), "{preview}");
+        for args in [
+            &["rollback", "1"][..],
+            &["apply", path],
+            &["apply", path, "--unguarded"],
+            &["apply", "--dry-run", "--unguarded", path],
+        ] {
+            spec(control, args, 2).await?;
         }
         assert_eq!(spec(control, &["get"], 0).await?.0, FIRST);
         Ok(())
@@ -413,7 +399,7 @@ async fn spec_rejects_invalid_principals_before_reading_files() -> Result<()> {
     let https = "https://127.0.0.1:1";
     for (name, url, args) in [
         ("op\nerator", http, &["get"][..]),
-        ("", http, &["rollback", "1"]),
+        ("", http, &["apply", "policy.yaml", "--dry-run"]),
         ("op\terator", http, &["apply", "policy.yaml", "--dry-run"]),
         ("ops team", http, &["get"]),
         ("op\rerator", http, &["get"]),
@@ -446,7 +432,7 @@ async fn spec_after_gateway_options_shows_the_required_order() -> Result<()> {
 }
 
 #[tokio::test]
-async fn spec_rejects_ambiguous_writes_and_gateway_arguments_before_dialing() -> Result<()> {
+async fn spec_rejects_writes_rollback_and_gateway_arguments_before_dialing() -> Result<()> {
     let url = "http://127.0.0.1:1";
     let (help, _) = command(url, "operator", &["--help"], 0).await?;
     for word in [
@@ -456,29 +442,41 @@ async fn spec_rejects_ambiguous_writes_and_gateway_arguments_before_dialing() ->
         "--ca-cert",
         "get",
         "apply",
-        "rollback",
+        "--spec-file",
     ] {
         assert!(help.contains(word), "{help}");
     }
+    assert!(!help.contains("rollback"), "{help}");
+    assert!(!help.contains("roll back"), "{help}");
     let (help, _) = command(url, "operator", &["apply", "--help"], 0).await?;
-    for flag in ["--dry-run", "--expected-digest", "--unguarded"] {
+    for flag in ["--dry-run", "--expected-digest", "--spec-file"] {
         assert!(help.contains(flag), "{help}");
     }
-    for args in [
-        &["apply", "policy.yaml"][..],
-        &["apply", "policy.yaml", "--expected-digest", ""],
-        &[
-            "apply",
-            "policy.yaml",
-            "--unguarded",
+    assert!(!help.contains("--unguarded"), "{help}");
+    for (args, expected) in [
+        (&["rollback", "1"][..], "rollback"),
+        (&["rollback", "0"], "rollback"),
+        (&["apply", "policy.yaml"], "--dry-run"),
+        (
+            &["apply", "policy.yaml", "--expected-digest", "sha256:abc"],
+            "--dry-run",
+        ),
+        (
+            &["apply", "policy.yaml", "--unguarded"],
+            "unexpected argument '--unguarded'",
+        ),
+        (
+            &["apply", "--dry-run", "--unguarded", "policy.yaml"],
+            "unexpected argument '--unguarded'",
+        ),
+        (
+            &["apply", "policy.yaml", "--dry-run", "--expected-digest", ""],
             "--expected-digest",
-            "old",
-        ],
-        &["apply", "policy.yaml", "--dry-run", "--unguarded"],
-        &["rollback", "0"],
-        &["--prefill", "http://example.com", "get"],
+        ),
+        (&["--prefill", "http://example.com", "get"], "--prefill"),
     ] {
-        command(url, "operator", args, 2).await?;
+        let (_, error) = command(url, "operator", args, 2).await?;
+        assert!(error.contains(expected), "{args:?}: {error}");
     }
     for (controller, args) in [
         (url, &["--ca-cert", "root.pem", "get"][..]),

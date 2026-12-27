@@ -562,8 +562,8 @@ fn an_audits_shadow_takes_each_bindings_rule_from_the_audited_revision() {
             .map(|(name, profile)| format!("  {name}: {profile}\n"))
             .collect();
         format!(
-            "apiVersion: smg.policy/v1\ngeneration: 0\nview: {{ headers: [x-session-id] }}\n\
-             sessions:\n  sticky: {{ sticky_header: x-session-id, sides: [prefill] }}\n\
+            "apiVersion: smg.policy/v1\ngeneration: 0\nview: {{ headers: [x-session-id], routing_key: {{ sources: [{{ header: x-session-id }}] }} }}\n\
+             sessions:\n  sticky: {{ sides: [prefill] }}\n\
              profiles:\n{profiles}bindings:\n  - {{ match: {{ model: legacy }}, profile: {legacy} }}\n  \
              - {{ match: {{ model: \"*\" }}, plan: pd-pair, sessions: sticky, override: allowed, \
              profile: {{ prefill: {prefill}, decode: dec }} }}\n"

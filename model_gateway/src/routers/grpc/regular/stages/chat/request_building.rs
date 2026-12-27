@@ -174,7 +174,7 @@ impl ChatRequestBuildingStage {
                     processed_messages.continued_final_message,
                 );
                 reading::Auto {
-                    request: symphony::AutoRequest::Chat(Arc::clone(&chat_request)),
+                    request: symphony::AutoRequest::Chat(Arc::clone(&chat_request), provider),
                     reasoning_open,
                     thought_closed,
                 }
@@ -212,7 +212,13 @@ impl ChatRequestBuildingStage {
         .await?;
 
         // Only client-facing usage drops the unbilled prompt tokens.
-        let mut spec = ChatResponseSpec::for_request(chat_request.as_ref(), provider, assignment);
+        let mut spec = ChatResponseSpec::for_dispatch(
+            chat_request.as_ref(),
+            provider,
+            assignment,
+            ctx.state.alias_wire,
+        );
+        spec.from_responses = ctx.input.message_index_map.is_some();
         spec.unbilled_prompt_tokens = unbilled_prompt_tokens;
         spec.image_tokens = image_tokens;
         spec.stop_rest.clone_from(&ctx.state.response.stop_rest);

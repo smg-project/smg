@@ -45,6 +45,8 @@ pub struct RouterConfigBuilder {
     server_client_ca_paths: Vec<String>,
     server_client_auth: Option<TlsClientAuthMode>,
     mcp_config_path: Option<String>,
+    supplied_worker_urls: Vec<String>,
+    zmq_startup_timeout_explicit: bool,
 }
 
 impl RouterConfigBuilder {
@@ -107,6 +109,16 @@ impl RouterConfigBuilder {
     /// this path alone. With none the dial is plain.
     pub fn maybe_grand_central_ca_cert_path(mut self, path: Option<impl Into<String>>) -> Self {
         self.config.grand_central_ca_cert_path = path.map(Into::into);
+        self
+    }
+
+    pub fn maybe_grand_central_client_cert_path(mut self, path: Option<impl Into<String>>) -> Self {
+        self.config.grand_central_client_cert_path = path.map(Into::into);
+        self
+    }
+
+    pub fn maybe_grand_central_client_key_path(mut self, path: Option<impl Into<String>>) -> Self {
+        self.config.grand_central_client_key_path = path.map(Into::into);
         self
     }
 
@@ -313,6 +325,19 @@ impl RouterConfigBuilder {
 
     pub fn zmq_startup_timeout_secs(mut self, timeout: u64) -> Self {
         self.config.zmq_startup_timeout_secs = timeout;
+        self.zmq_startup_timeout_explicit = true;
+        self
+    }
+
+    pub fn maybe_zmq_startup_timeout_secs(mut self, timeout: Option<u64>) -> Self {
+        if let Some(timeout) = timeout {
+            self = self.zmq_startup_timeout_secs(timeout);
+        }
+        self
+    }
+
+    pub fn supplied_worker_urls(mut self, urls: Vec<String>) -> Self {
+        self.supplied_worker_urls = urls;
         self
     }
 
@@ -1043,9 +1068,15 @@ impl RouterConfigBuilder {
     }
 
     /// No file is read: no certificate, no key, no MCP configuration and no policy document.
-    pub fn build_routing(self) -> ConfigResult<RouterConfig> {
+    pub fn build_routing(mut self) -> ConfigResult<RouterConfig> {
+        let supplied_worker_urls = std::mem::take(&mut self.supplied_worker_urls);
+        let explicit_zmq_startup_timeout = self.zmq_startup_timeout_explicit;
         let config: RouterConfig = self.into();
-        ConfigValidator::validate_routing(&config)?;
+        ConfigValidator::validate_routing_with_inputs(
+            &config,
+            &supplied_worker_urls,
+            explicit_zmq_startup_timeout,
+        )?;
         Ok(config)
     }
 
@@ -1057,9 +1088,15 @@ impl RouterConfigBuilder {
         self = self.read_mcp_config()?;
         self = self.read_policy_spec()?;
 
+        let supplied_worker_urls = std::mem::take(&mut self.supplied_worker_urls);
+        let explicit_zmq_startup_timeout = self.zmq_startup_timeout_explicit;
         let config: RouterConfig = self.into();
         if validate {
-            config.validate()?;
+            ConfigValidator::validate_with_inputs(
+                &config,
+                &supplied_worker_urls,
+                explicit_zmq_startup_timeout,
+            )?;
         }
         Ok(config)
     }

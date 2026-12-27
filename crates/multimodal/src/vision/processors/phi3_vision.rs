@@ -7,7 +7,10 @@ use ndarray::{Array3, IxDyn};
 
 use crate::{
     buffer_pool,
-    encoder_inputs::{f16c_kernel_runs, write_floats, EncoderDtype, EncoderInput, PixelNorm},
+    encoder_inputs::{
+        f16c_kernel_runs, write_bf16_strided_rows, write_floats, EncoderDtype, EncoderInput,
+        PixelNorm,
+    },
     pixel_convert::WireWriter,
     vision::{
         preprocessor_config::PreProcessorConfig,
@@ -221,8 +224,8 @@ impl Phi3VisionProcessor {
             let padded = self.padding_336(new_w, new_h, |rows| {
                 transforms::resize_bilinear_pil_pooled_into(&img, new_w, new_h, rows);
             });
-            if let Cow::Owned(DynamicImage::ImageLuma8(grey)) = img {
-                buffer_pool::recycle(grey.into_raw());
+            if let Cow::Owned(owned) = img {
+                buffer_pool::recycle_image(owned);
             }
             padded
         };
@@ -425,13 +428,31 @@ impl Phi3VisionProcessor {
             // Kept apart from the banded walk on purpose: that one adds a clamp of each tile's rows
             // and six empty fills a tile, which a canvas with no band does not need.
             let run_bytes = tile * dtype.element_size();
-            let mut runs = tile_slot.chunks_exact_mut(run_bytes);
+            let mut blocks = tile_slot.chunks_exact_mut(tile * run_bytes);
             for index in 0..tiles {
                 let (grid_y, grid_x) = (index / columns, index % columns);
+                let x0 = grid_x * tile;
                 for plane in planes.chunks_exact(h * w) {
-                    for row in plane.chunks_exact(w).skip(grid_y * tile).take(tile) {
-                        if let Some(run) = runs.next() {
-                            write_floats(run, &row[grid_x * tile..(grid_x + 1) * tile], dtype);
+                    let Some(block) = blocks.next() else {
+                        break;
+                    };
+                    if dtype == EncoderDtype::BFloat16 {
+                        write_bf16_strided_rows(
+                            block,
+                            plane,
+                            w,
+                            x0,
+                            tile,
+                            grid_y * tile..(grid_y + 1) * tile,
+                        );
+                    } else {
+                        for (row, run) in plane
+                            .chunks_exact(w)
+                            .skip(grid_y * tile)
+                            .take(tile)
+                            .zip(block.chunks_exact_mut(run_bytes))
+                        {
+                            write_floats(run, &row[x0..x0 + tile], dtype);
                         }
                     }
                 }
@@ -549,9 +570,15 @@ fn write_float_tiles_under_white_rows(
             let (above, rest) = block.split_at_mut((first - rows.start) * run_bytes);
             let (among, below) = rest.split_at_mut((last - first) * run_bytes);
             fill_words(above, *word, dtype);
-            for (y, run) in (first..last).zip(among.chunks_exact_mut(run_bytes)) {
-                let start = y * width + grid_x * tile;
-                write_floats(run, &plane[start..start + tile], dtype);
+            if dtype == EncoderDtype::BFloat16 {
+                if first < last {
+                    write_bf16_strided_rows(among, plane, width, grid_x * tile, tile, first..last);
+                }
+            } else {
+                for (y, run) in (first..last).zip(among.chunks_exact_mut(run_bytes)) {
+                    let start = y * width + grid_x * tile;
+                    write_floats(run, &plane[start..start + tile], dtype);
+                }
             }
             fill_words(below, *word, dtype);
         }
@@ -2336,6 +2363,151 @@ mod tests {
             processed, want_processed,
             "Float16 1x1 wire must convert global + tile crops through F16C iff active"
         );
+    }
+
+    #[test]
+    fn bfloat16_wire_routes_unpadded_and_banded_tiles_through_hoisted_bf16_road() {
+        let active = crate::encoder_inputs::bf16_avx2_runs();
+        let tile = TILE_SIZE as usize;
+        let crop_elems = 3 * tile * tile;
+
+        let p1 = Phi3VisionProcessor::with_config(1);
+        let sq = create_test_image(TILE_SIZE, TILE_SIZE, Rgb([10, 20, 30]));
+        let s0 = crate::encoder_inputs::bf16_strided_calls();
+        let w0 = crate::encoder_inputs::bf16_words_calls();
+        let (c0, v0) = crate::encoder_inputs::bf16_avx2_stats();
+        let wire_sq = p1
+            .preprocess_wire(&[&sq], EncoderDtype::BFloat16)
+            .unwrap()
+            .unwrap();
+        let s1 = crate::encoder_inputs::bf16_strided_calls();
+        let w1 = crate::encoder_inputs::bf16_words_calls();
+        let (c1, v1) = crate::encoder_inputs::bf16_avx2_stats();
+        assert_eq!(
+            s1 - s0,
+            3,
+            "unpadded 1x1 image enters strided writer once per plane"
+        );
+        assert_eq!(
+            w1 - w0,
+            1,
+            "unpadded 1x1 image enters write_bf16_words only for the global crop"
+        );
+        assert_eq!(
+            c1 - c0,
+            if active { 1 + 3 * tile } else { 0 },
+            "unpadded 1x1 AVX2 call count"
+        );
+        assert_eq!(
+            v1 - v0,
+            if active { 2 * crop_elems } else { 0 },
+            "unpadded 1x1 AVX2 value count"
+        );
+        let ref_sq = p1
+            .preprocess(&[&sq])
+            .unwrap()
+            .encoder_input
+            .into_bytes_as(EncoderDtype::BFloat16)
+            .unwrap();
+        assert_eq!(
+            wire_sq
+                .encoder_input
+                .into_bytes_as(EncoderDtype::BFloat16)
+                .unwrap(),
+            ref_sq,
+            "unpadded bfloat16 wire mismatch"
+        );
+
+        let p2 = Phi3VisionProcessor::with_config(2);
+        let wide = create_test_image(TILE_SIZE * 2, 250, Rgb([40, 50, 60]));
+        let hd = p2.hd_transform(&wide);
+        let white = hd.white.expect("wide fixture must take white-banded road");
+        let (hd_w, hd_h) = hd.canvas.dimensions();
+        let image_rows = hd_h as usize - white.above - white.below;
+        let tiles = ((hd_w as usize / tile) * (hd_h as usize / tile)).min(2);
+        let s0 = crate::encoder_inputs::bf16_strided_calls();
+        let w0 = crate::encoder_inputs::bf16_words_calls();
+        let (c0, v0) = crate::encoder_inputs::bf16_avx2_stats();
+        let wire_wide = p2
+            .preprocess_wire(&[&wide], EncoderDtype::BFloat16)
+            .unwrap()
+            .unwrap();
+        let s1 = crate::encoder_inputs::bf16_strided_calls();
+        let w1 = crate::encoder_inputs::bf16_words_calls();
+        let (c1, v1) = crate::encoder_inputs::bf16_avx2_stats();
+        assert_eq!(
+            s1 - s0,
+            3 * tiles,
+            "white-banded image enters strided writer once per tile plane"
+        );
+        assert_eq!(
+            w1 - w0,
+            1,
+            "white-banded image enters write_bf16_words only for the global crop"
+        );
+        assert_eq!(
+            c1 - c0,
+            if active {
+                1 + 3 * tiles * image_rows
+            } else {
+                0
+            },
+            "white-banded AVX2 call count"
+        );
+        assert_eq!(
+            v1 - v0,
+            if active {
+                crop_elems + 3 * tiles * image_rows * tile
+            } else {
+                0
+            },
+            "white-banded AVX2 value count"
+        );
+        let ref_wide = p2
+            .preprocess(&[&wide])
+            .unwrap()
+            .encoder_input
+            .into_bytes_as(EncoderDtype::BFloat16)
+            .unwrap();
+        assert_eq!(
+            wire_wide
+                .encoder_input
+                .into_bytes_as(EncoderDtype::BFloat16)
+                .unwrap(),
+            ref_wide,
+            "white-banded bfloat16 wire mismatch"
+        );
+    }
+
+    #[test]
+    fn unpadded_float32_and_float16_multi_tile_rows_match_two_pass_tensor() {
+        use crate::test_support::lcg_rgb_image;
+
+        let p4 = Phi3VisionProcessor::with_config(4);
+        let grid = lcg_rgb_image(TILE_SIZE * 2, TILE_SIZE * 2, 19);
+        assert!(
+            p4.hd_transform(&grid).white.is_none(),
+            "2x2 grid fixture must take the unpadded tile walk"
+        );
+        for dtype in [EncoderDtype::Float32, EncoderDtype::Float16] {
+            // `None` keeps float16 off the table writer `preprocess_wire` picks without F16C.
+            let wire = p4
+                .preprocess_into_wire(&[&grid], dtype, None)
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(dtype)
+                .unwrap();
+            let reference = p4
+                .preprocess(&[&grid])
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(dtype)
+                .unwrap();
+            assert_eq!(
+                wire, reference,
+                "unpadded 2x2 tile walk mismatch on {dtype:?}"
+            );
+        }
     }
 
     #[test]

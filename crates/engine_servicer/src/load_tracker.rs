@@ -4,10 +4,11 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use engine_zmq_client::LoadSignal;
+use tokio::time::Instant;
 
 use crate::servicer::WireState;
 
@@ -328,13 +329,6 @@ impl LoadTracker {
             .get(&rank)
             .map_or(0, |figures| figures.prefills.len())
     }
-}
-
-/// An engine whose identity names no index counts as the first rank.
-pub(crate) fn rank_of(engine_index: Option<u32>) -> i32 {
-    engine_index
-        .and_then(|index| i32::try_from(index).ok())
-        .unwrap_or(0)
 }
 
 /// The interval holds more than the prefill (wire hops, queue, bootstrap, KV transfer), so the

@@ -228,3 +228,104 @@ def test_the_load_record_of_another_rank_carries_its_own_counts_and_estimate(loa
     # The rank's own estimate rides its record, as the first rank's does.
     assert record.waiting_uncached_tokens == 96
     assert (record.gen_throughput, record.cache_hit_rate) == (80.0, 0.9)
+
+
+def test_scheduler_load_fields_clamps_int32_counts_at_both_bounds(loads_mod):
+    from smg_grpc_proto.generated import vllm_engine_pb2
+
+    max_int32 = 2**31 - 1
+
+    # Upper bound: exact int32 max stays exact; values above clamp to int32 max.
+    at_max = loads_mod.scheduler_load_fields(
+        max_int32,
+        0,
+        1.0,
+        loads_mod.LoadEstimate(queued_token_work=max_int32),
+        max_total_num_tokens=max_int32,
+        max_running_requests=max_int32,
+    )
+    assert at_max["num_running_reqs"] == max_int32
+    assert at_max["num_total_reqs"] == max_int32
+    assert at_max["num_waiting_uncached_tokens"] == max_int32
+    assert at_max["max_total_num_tokens"] == max_int32
+    assert at_max["num_used_tokens"] == max_int32
+    assert at_max["max_running_requests"] == max_int32
+    assert vllm_engine_pb2.SchedulerLoad(**at_max).num_waiting_uncached_tokens == max_int32
+    at_max_record = loads_mod.load_record(
+        max_int32,
+        0,
+        1.0,
+        loads_mod.LoadEstimate(queued_token_work=max_int32),
+        max_total_num_tokens=max_int32,
+        max_running_requests=max_int32,
+    )
+    assert at_max_record.HasField("num_used_tokens")
+    assert at_max_record.num_used_tokens == max_int32
+    assert at_max_record.max_total_num_tokens == max_int32
+    assert at_max_record.waiting_uncached_tokens == max_int32
+
+    over = loads_mod.scheduler_load_fields(
+        2**31,
+        2**31,
+        1.5,
+        loads_mod.LoadEstimate(queued_token_work=2**31 + 99),
+        max_total_num_tokens=2**31 + 10,
+        max_running_requests=2**31 + 5,
+    )
+    assert over["num_running_reqs"] == max_int32
+    assert over["num_waiting_reqs"] == max_int32
+    assert over["num_total_reqs"] == max_int32
+    assert over["num_waiting_uncached_tokens"] == max_int32
+    assert over["max_total_num_tokens"] == max_int32
+    assert over["num_used_tokens"] == max_int32
+    assert over["max_running_requests"] == max_int32
+    over_pb = vllm_engine_pb2.SchedulerLoad(**over)
+    assert over_pb.num_waiting_uncached_tokens == max_int32
+    over_record = loads_mod.load_record(
+        2**30,
+        2**30,
+        float("inf"),
+        loads_mod.LoadEstimate(queued_token_work=2**31),
+        max_total_num_tokens=1_000,
+        max_running_requests=2**31,
+    )
+    assert over_record.waiting_uncached_tokens == max_int32
+    assert over_record.HasField("num_used_tokens")
+    assert 0 <= over_record.num_used_tokens <= max_int32
+    assert over_record.max_running_requests == max_int32
+
+    sum_over = loads_mod.scheduler_load_fields(2**30, 2**30, 0.5, None)
+    assert sum_over["num_running_reqs"] == 2**30
+    assert sum_over["num_waiting_reqs"] == 2**30
+    assert sum_over["num_total_reqs"] == max_int32
+    assert vllm_engine_pb2.SchedulerLoad(**sum_over).num_total_reqs == max_int32
+
+    # Lower bound: negative counts clamp to 0; non-positive capacities stay unset.
+    under = loads_mod.scheduler_load_fields(
+        -5,
+        3,
+        -0.5,
+        loads_mod.LoadEstimate(queued_token_work=-(2**31) - 1),
+        max_total_num_tokens=-10,
+        max_running_requests=-10,
+    )
+    assert under["num_running_reqs"] == 0
+    assert under["num_waiting_reqs"] == 3
+    assert under["num_total_reqs"] == 3
+    assert under["num_waiting_uncached_tokens"] == 0
+    assert "max_total_num_tokens" not in under
+    assert "num_used_tokens" not in under
+    assert "max_running_requests" not in under
+    assert vllm_engine_pb2.SchedulerLoad(**under).num_waiting_uncached_tokens == 0
+    under_record = loads_mod.load_record(
+        -(2**31) - 1,
+        -(2**31) - 1,
+        0.0,
+        loads_mod.LoadEstimate(queued_token_work=-1),
+    )
+    assert under_record.HasField("waiting_uncached_tokens")
+    assert (
+        under_record.running_requests,
+        under_record.waiting_requests,
+        under_record.waiting_uncached_tokens,
+    ) == (0, 0, 0)

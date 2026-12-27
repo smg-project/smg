@@ -8,6 +8,7 @@ use smg_worker::load::state::LoadSnapshot;
 use super::{
     admitted, binding_labels, hold,
     made::Made,
+    short_eq::eq as str_eq,
     single::{Stepped, Unstepped},
     with_shadow::Beside,
     Loaded, PoolMembers,
@@ -42,7 +43,7 @@ impl PoolMembers {
     #[inline]
     fn ahead_of(&self, spec: &AppliedSpec, model: &str, phase: Phase) -> (bool, bool, bool) {
         match self.ahead.get() {
-            Some((named, asked, words)) if **named == *model && *asked == phase => *words,
+            Some((named, asked, words)) if str_eq(named, model) && *asked == phase => *words,
             Some(_) => ahead_found(spec, model, phase),
             None => self.ahead_first(spec, model, phase),
         }
@@ -118,7 +119,8 @@ pub(super) fn decide<'a, 'k>(
                         return refused;
                     }
                 }
-                let judged = admitted::judge(own, &request.facts, &[members], late, loads, now);
+                let p = (&[members][..], None);
+                let judged = admitted::judge(own, &request.facts, (p, FIRST), late, loads, now);
                 if let Some(load_limits) = judged {
                     return hold::single(
                         own,
@@ -222,7 +224,8 @@ fn behind_charge<'a>(
     // with this thread for the filing, and the hold is handed none of it.
     let kept = if asker.is_some() { Charged::NONE } else { word };
     if super::made::first_ask(late) {
-        let judged = admitted::judge(own, &request.facts, &[members], late, loads, now);
+        let p = (&[members][..], None);
+        let judged = admitted::judge(own, &request.facts, (p, FIRST), late, loads, now);
         if let Some(load_limits) = judged {
             let decision = hold::single_charged(
                 own,

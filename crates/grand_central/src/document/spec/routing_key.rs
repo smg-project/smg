@@ -1,12 +1,13 @@
 //! Hosts and gateways share the rules in [`KeySources::derive`]; a client key serves ring placement
 //! alone, only when there is no session key.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 
+#[cfg(feature = "in-process")]
+use super::validate::header_place;
 use crate::{
-    document::spec::{BindingSpec, PolicySpec, RoutingKeySpec, SessionsSpec, ViewSpec, KEY_BYTES},
+    document::spec::{BindingSpec, PolicySpec, RoutingKeySpec, ViewSpec, KEY_BYTES},
     engine::view::{fingerprint, Identity},
-    names::intern,
     policies::consistent_hashing::LentRing,
 };
 
@@ -26,7 +27,7 @@ fn is_issued(name: &str) -> bool {
 
 pub(crate) const ISSUED_BYTES: usize = 32;
 
-/// All bindings use `view.routing_key` when present, otherwise their sessions rule's headers.
+/// All bindings derive keys from `view.routing_key`.
 /// Client sources never supply session keys.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeySources {
@@ -38,16 +39,18 @@ pub struct KeySources {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Source {
-    header: Option<&'static str>,
+    header: Option<Arc<str>>,
     kept: KeptName,
     max_bytes: usize,
     plain: bool,
+    #[cfg(feature = "in-process")]
+    view_header: Option<u8>,
     client: bool,
 }
 
 enum Found<'a> {
     Rid,
-    Header(&'static str, &'a [u8]),
+    Header(&'a [u8]),
 }
 
 impl Source {
@@ -57,11 +60,10 @@ impl Source {
         #[cfg(feature = "in-process")]
         if let Some(parsed) = &self.kept.parsed {
             debug_assert!(self.header.is_some(), "a kept form is a header's");
-            let value = read.by_parsed(parsed)?;
-            return Some(Found::Header(self.header.unwrap_or_default(), value));
+            return Some(Found::Header(read.by_parsed(parsed)?));
         }
-        match self.header {
-            Some(name) => Some(Found::Header(name, read.by_name(name)?)),
+        match self.header.as_deref() {
+            Some(name) => Some(Found::Header(read.by_name(name)?)),
             None => Some(Found::Rid),
         }
     }
@@ -95,23 +97,56 @@ pub struct DerivedKeys<'a> {
     pub ring_position: Option<u64>,
 }
 
-impl<'a> DerivedKeys<'a> {
-    pub(crate) const fn keyed(key: DerivedKey<'a>, ring_position: Option<u64>) -> Self {
-        Self {
-            session: Some(key),
-            client_key: 0,
-            ring_position,
-        }
+#[inline(always)]
+fn keys_of<'a, K: Copy, S: Copy>(
+    session: Option<(K, &'a str)>,
+    source: impl FnOnce(K) -> S,
+    client: impl FnOnce() -> Option<&'a str>,
+    place: impl FnOnce(&str, Option<S>) -> Option<u64>,
+) -> (Option<K>, u64, Option<u64>) {
+    if let Some((key, text)) = session {
+        return (Some(key), 0, place(text, Some(source(key))));
     }
+    let value = client();
+    let client_key = value.map_or(0, |v| fingerprint(v.as_bytes()));
+    (None, client_key, value.and_then(|v| place(v, None)))
+}
 
-    pub(crate) fn of_client(
-        client: Option<&'a str>,
-        place: impl FnOnce(&str, Option<KeySource<'a>>) -> Option<u64>,
+#[cfg(feature = "in-process")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SessionSource {
+    Header(Option<u8>),
+    Rid,
+}
+
+#[cfg(feature = "in-process")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SessionKey<'a> {
+    pub(crate) key: Identity<'a>,
+    pub(crate) source: SessionSource,
+}
+
+#[cfg(feature = "in-process")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FoundKeys<'a> {
+    pub(crate) session: Option<SessionKey<'a>>,
+    pub(crate) client_key: u64,
+    pub(crate) ring_position: Option<u64>,
+}
+
+#[cfg(feature = "in-process")]
+impl<'a> FoundKeys<'a> {
+    #[inline(always)]
+    pub(crate) fn of(
+        session: Option<(SessionKey<'a>, &'a str)>,
+        client: impl FnOnce() -> Option<&'a str>,
+        place: impl FnOnce(&str, Option<SessionSource>) -> Option<u64>,
     ) -> Self {
+        let (session, client_key, ring_position) = keys_of(session, |k| k.source, client, place);
         Self {
-            session: None,
-            client_key: client.map_or(0, |value| fingerprint(value.as_bytes())),
-            ring_position: client.and_then(|value| place(value, None)),
+            session,
+            client_key,
+            ring_position,
         }
     }
 }
@@ -176,33 +211,24 @@ impl<'a, F: Fn(&str) -> Option<&'a [u8]>> SourceRead<'a> for F {
 pub(crate) struct BindingSources<'a> {
     document: &'a PolicySpec,
     by_view: [Option<Option<KeySources>>; 2],
-    by_rule: BTreeMap<&'a str, Option<KeySources>>,
 }
 
 impl<'a> BindingSources<'a> {
     pub(crate) fn of(document: &'a PolicySpec) -> Self {
-        let (by_view, by_rule) = ([None, None], BTreeMap::new());
         Self {
             document,
-            by_view,
-            by_rule,
+            by_view: [None, None],
         }
     }
 
     pub(crate) fn of_binding(&mut self, binding: &'a BindingSpec) -> Option<KeySources> {
         let document = self.document;
-        let built = || KeySources::of_binding(binding, document);
-        if document.view.routing_key.is_some() {
-            let rule = document.sessions_of(binding);
-            let issues = rule.is_some_and(|rule| rule.issue_session_id);
-            return self.by_view[usize::from(issues)]
-                .get_or_insert_with(built)
-                .clone();
-        }
-        let rule = binding.sessions.as_ref()?;
-        self.by_rule
-            .entry(rule.as_str())
-            .or_insert_with(built)
+        document.view.routing_key.as_ref()?;
+        let issues = document
+            .sessions_of(binding)
+            .is_some_and(|rule| rule.issue_session_id);
+        self.by_view[usize::from(issues)]
+            .get_or_insert_with(|| KeySources::of_binding(binding, document))
             .clone()
     }
 }
@@ -220,13 +246,11 @@ impl KeySources {
     }
 
     pub(crate) fn of_binding(binding: &BindingSpec, document: &PolicySpec) -> Option<Self> {
-        let (rule, view) = (document.sessions_of(binding), &document.view);
-        let sources = match (&view.routing_key, rule) {
-            (Some(block), _) => Self::of_block(block, view),
-            (None, Some(rule)) if !rule.sticky_header.is_empty() => Self::of_rule(rule),
-            _ => return None,
-        };
-        let issues = rule.is_some_and(|rule| rule.issue_session_id);
+        let block = document.view.routing_key.as_ref()?;
+        let sources = Self::of_block(block, &document.view);
+        let issues = document
+            .sessions_of(binding)
+            .is_some_and(|rule| rule.issue_session_id);
         Some(if issues { sources.issuing() } else { sources })
     }
 
@@ -235,10 +259,12 @@ impl KeySources {
         let Some(under) = self.returned() else {
             return self;
         };
-        let name = under.header.unwrap_or_default();
+        let name = under.header.as_deref().unwrap_or_default();
         let issued = Source {
-            header: Some(intern(&format!("{ISSUED_SESSION}:{name}"))),
+            header: Some(Arc::from(format!("{ISSUED_SESSION}:{name}"))),
             kept: KeptName::default(),
+            #[cfg(feature = "in-process")]
+            view_header: None,
             ..under.clone()
         };
         let mut sources = self.sources.to_vec();
@@ -252,8 +278,8 @@ impl KeySources {
         let target = self.target.as_deref();
         let mut session = self.sources.iter().filter(|source| !source.client);
         session.find(|source| {
-            let takes = |name| !is_issued(name) && Some(name) != target;
-            source.header.is_some_and(takes) && source.max_bytes >= ISSUED_BYTES
+            let takes = |name: &str| !is_issued(name) && Some(name) != target;
+            source.header.as_deref().is_some_and(takes) && source.max_bytes >= ISSUED_BYTES
         })
     }
 
@@ -261,8 +287,8 @@ impl KeySources {
     /// accepts 32 bytes, if any.
     pub fn issues(&self) -> Option<&str> {
         let last = self.sources.last()?;
-        let issues = last.header.is_some_and(is_issued);
-        self.returned().filter(|_| issues)?.header
+        let issues = last.header.as_deref().is_some_and(is_issued);
+        self.returned().filter(|_| issues)?.header.as_deref()
     }
 
     fn of_block(block: &RoutingKeySpec, view: &ViewSpec) -> Self {
@@ -277,7 +303,9 @@ impl KeySources {
                     .header
                     .as_ref()
                     .is_none_or(|name| view.headers.contains(name)),
-                header: source.header.as_deref().map(intern),
+                #[cfg(feature = "in-process")]
+                view_header: source.header.as_deref().and_then(|n| header_place(view, n)),
+                header: source.header.as_deref().map(Arc::from),
                 kept: source
                     .header
                     .as_deref()
@@ -295,33 +323,9 @@ impl KeySources {
         }
     }
 
-    fn of_rule(rule: &SessionsSpec) -> Self {
-        let named = if rule.headers.is_empty() {
-            std::slice::from_ref(&rule.sticky_header)
-        } else {
-            rule.headers.as_slice()
-        };
-        let sources = named
-            .iter()
-            .map(|name| Source {
-                header: Some(intern(name)),
-                kept: KeptName::of(name),
-                max_bytes: bytes(KEY_BYTES),
-                plain: true,
-                client: false,
-            })
-            .collect();
-        Self {
-            sources,
-            strip_lineage: false,
-            target: None,
-            target_kept: KeptName::default(),
-        }
-    }
-
     /// Key headers to retain in order, excluding the synthetic [`ISSUED_SESSION`] name.
     pub fn headers(&self) -> impl Iterator<Item = &str> {
-        let named = self.sources.iter().filter_map(|source| source.header);
+        let named = self.sources.iter().filter_map(|s| s.header.as_deref());
         named.filter(|name| !is_issued(name))
     }
 
@@ -334,7 +338,7 @@ impl KeySources {
     /// without error, and try [`ISSUED_SESSION`] only if no earlier source yielded a key.
     /// `header` is asked by lowercase name, and by the [`ISSUED_SESSION`] lookup for an issued ID.
     pub fn derive<'a>(
-        &self,
+        &'a self,
         header: impl Fn(&str) -> Option<&'a [u8]>,
         rid: Option<&'a str>,
     ) -> Option<DerivedKey<'a>> {
@@ -342,24 +346,24 @@ impl KeySources {
     }
 
     #[inline(always)]
-    pub(crate) fn session<'a>(
-        &self,
+    fn find_session<'s, 'a>(
+        &'s self,
         header: &impl SourceRead<'a>,
         rid: Option<&'a str>,
-    ) -> Option<(DerivedKey<'a>, &'a str)> {
+    ) -> Option<(Option<&'s Source>, Identity<'a>, &'a str)> {
         for source in self.sources.iter() {
             if source.client {
                 continue;
             }
             let (key, from) = match source.find(header) {
-                Some(Found::Header(name, value)) => {
+                Some(Found::Header(value)) => {
                     if value.is_empty() || value.len() > source.max_bytes {
                         continue;
                     }
                     let Ok(value) = std::str::from_utf8(value) else {
                         continue;
                     };
-                    (self.lineage(value), KeySource::Header(name))
+                    (self.lineage(value), Some(source))
                 }
                 Some(Found::Rid) => {
                     let Some(rid) = rid else {
@@ -369,21 +373,47 @@ impl KeySources {
                     if key.is_empty() || key.len() > source.max_bytes {
                         continue;
                     }
-                    (key, KeySource::Rid)
+                    (key, None)
                 }
                 None => continue,
             };
-            let derived = DerivedKey {
-                key: if source.plain {
-                    Identity::plain(key)
-                } else {
-                    Identity::hashed(fingerprint(key.as_bytes()))
-                },
-                source: from,
+            let identity = if source.plain {
+                Identity::plain(key)
+            } else {
+                Identity::hashed(fingerprint(key.as_bytes()))
             };
-            return Some((derived, key));
+            return Some((from, identity, key));
         }
         None
+    }
+
+    #[inline(always)]
+    pub(crate) fn session<'a>(
+        &'a self,
+        header: &impl SourceRead<'a>,
+        rid: Option<&'a str>,
+    ) -> Option<(DerivedKey<'a>, &'a str)> {
+        let (found, key, text) = self.find_session(header, rid)?;
+        let source = match found {
+            Some(source) => KeySource::Header(source.header.as_deref().unwrap_or_default()),
+            None => KeySource::Rid,
+        };
+        Some((DerivedKey { key, source }, text))
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn session_found<'a>(
+        &self,
+        header: &impl SourceRead<'a>,
+        rid: Option<&'a str>,
+    ) -> Option<(SessionKey<'a>, &'a str)> {
+        let (found, key, text) = self.find_session(header, rid)?;
+        let source = match found {
+            Some(source) => SessionSource::Header(source.view_header),
+            None => SessionSource::Rid,
+        };
+        Some((SessionKey { key, source }, text))
     }
 
     #[inline]
@@ -407,7 +437,7 @@ impl KeySources {
             if !source.client {
                 continue;
             }
-            if let Some(Found::Header(_, value)) = source.find(header) {
+            if let Some(Found::Header(value)) = source.find(header) {
                 return text(value);
             }
         }
@@ -442,7 +472,7 @@ impl KeySources {
 
     /// Read sources once for [`Self::derive`], falling back to [`Self::derive_client`] on a miss.
     pub fn derive_keys<'a>(
-        &self,
+        &'a self,
         header: impl Fn(&str) -> Option<&'a [u8]>,
         rid: Option<&'a str>,
         ring: Option<&dyn LentRing>,
@@ -450,8 +480,8 @@ impl KeySources {
         self.derive_keys_by(header, rid, |text, _| ring.map(|ring| ring.position(text)))
     }
 
-    pub(crate) fn derive_keys_by<'a>(
-        &self,
+    fn derive_keys_by<'a>(
+        &'a self,
         header: impl Fn(&str) -> Option<&'a [u8]>,
         rid: Option<&'a str>,
         place: impl FnOnce(&str, Option<KeySource<'a>>) -> Option<u64>,
@@ -460,15 +490,18 @@ impl KeySources {
         self.derive_keys_from(session, header, place)
     }
 
-    pub(crate) fn derive_keys_from<'a>(
-        &self,
+    fn derive_keys_from<'a>(
+        &'a self,
         session: Option<(DerivedKey<'a>, &'a str)>,
         header: impl SourceRead<'a>,
         place: impl FnOnce(&str, Option<KeySource<'a>>) -> Option<u64>,
     ) -> DerivedKeys<'a> {
-        match session {
-            Some((key, text)) => DerivedKeys::keyed(key, place(text, Some(key.source))),
-            None => DerivedKeys::of_client(self.client(&header), place),
+        let (session, client_key, ring_position) =
+            keys_of(session, |key| key.source, || self.client(&header), place);
+        DerivedKeys {
+            session,
+            client_key,
+            ring_position,
         }
     }
 }
