@@ -198,10 +198,11 @@ impl EngineProtocol for VllmProtocol {
             warn!(
                 vllm_version = version,
                 "the engine's vLLM release is above {major}.{minor}, the newest whose \
-                 add-request this client was read against, and is sent the add-request of \
-                 {major}.{minor}: if the release changed it, the first request the engine \
-                 cannot decode ends its input thread and every later request fails; serve it \
-                 with a servicer release that knows it"
+                 add-request and outputs this client was read against, and is served in the \
+                 form of {major}.{minor}: if the release changed the add-request, the first \
+                 request the engine cannot decode ends its input thread and every later request \
+                 fails; if it moved an output field, no reply is read; serve it with a servicer \
+                 release that knows it"
             );
         }
         VllmLayout::of_release(version)

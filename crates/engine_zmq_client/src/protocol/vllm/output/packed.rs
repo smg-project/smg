@@ -42,9 +42,12 @@ pub fn decode_packed_engine_core_outputs(frames: &[Bytes]) -> Result<EngineCoreO
         start_wave,
     };
     let mut decoded = wire.into_semantic(frames)?;
-    if let (Some(packed), EngineCoreOutputs::RequestBatch(batch)) = (packed_logprobs, &mut decoded)
-    {
-        hand_out(packed, frames, &mut batch.outputs)?;
+    if let Some(TrailingTolerant(packed)) = packed_logprobs {
+        let outputs: &mut [EngineCoreOutput] = match &mut decoded {
+            EngineCoreOutputs::RequestBatch(batch) => &mut batch.outputs,
+            _ => &mut [],
+        };
+        hand_out(packed, frames, outputs)?;
     }
     Ok(decoded)
 }
@@ -61,7 +64,7 @@ fn hand_out(
         .positions;
     let splits_the_rows = starts.len() == outputs.len()
         && starts.is_sorted()
-        && starts.first().is_none_or(|&first| first == 0)
+        && starts.first().map_or(rows.is_empty(), |&first| first == 0)
         && starts.last().is_none_or(|&last| last <= rows.len());
     if !splits_the_rows {
         return Err(Error::ExtValueDecode {
@@ -103,7 +106,7 @@ struct PackedOutputs {
     #[expect(dead_code, reason = "holds the place of a field that is not read")]
     weight_version: IgnoredAny,
     #[serde(default)]
-    packed_logprobs: Option<WireLogprobs>,
+    packed_logprobs: Option<TrailingTolerant<WireLogprobs>>,
 }
 
 /// An output of 0.36, read as one of 0.35 whose `new_logprobs` is nil.
@@ -253,14 +256,16 @@ mod tests {
 
     #[test]
     fn starts_that_do_not_split_the_rows_are_an_error() {
-        for starts in ["920002", "93010202", "93000201", "93000204"] {
-            let message = INLINE.replace("93000202", starts);
+        // The last message keeps the three rows and has no output to give them to.
+        let no_outputs = format!("9a0090{}", &INLINE[84..]).replace("93000202", "90");
+        let messages = ["920002", "93010202", "93000201", "93000204"]
+            .map(|starts| INLINE.replace("93000202", starts))
+            .into_iter()
+            .chain([no_outputs]);
+        for message in messages {
             assert_ne!(message, INLINE);
             let error = decode_packed_engine_core_outputs(&frames(&message)).unwrap_err();
-            assert!(
-                error.to_string().contains("does not split"),
-                "{starts}: {error}"
-            );
+            assert!(error.to_string().contains("does not split"), "{error}");
         }
     }
 }
