@@ -268,7 +268,7 @@ async def test_serve_native_heartbeat_handshake_and_ping_pong(monkeypatch):
     async def _recv_multipart():
         if incoming:
             return [incoming.pop(0)]
-        await pong_sent.wait()
+        await asyncio.wait_for(pong_sent.wait(), timeout=2)
         raise asyncio.CancelledError
 
     def _send_json(payload):

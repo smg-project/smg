@@ -78,6 +78,13 @@ struct NativeState {
     connected: AtomicBool,
     alive: AtomicBool,
     failed: AtomicBool,
+    fatal_error: Mutex<Option<String>>,
+}
+
+enum ReceiveOutcome {
+    Ready { heartbeat: bool },
+    Activity,
+    Ignored,
 }
 
 struct PendingCall {
@@ -154,6 +161,7 @@ impl NativeEncoderLink {
             connected: AtomicBool::new(false),
             alive: AtomicBool::new(false),
             failed: AtomicBool::new(false),
+            fatal_error: Mutex::new(None),
         });
         let link = Self {
             state: state.clone(),
@@ -196,7 +204,7 @@ impl NativeEncoderLink {
                     }
                 }
             }
-            writer.fail(Status::unavailable("native encoder command owner closed"));
+            writer.fail_closed(Status::unavailable("native encoder command owner closed"));
             closed.send_replace(true);
         });
         #[expect(
@@ -213,18 +221,22 @@ impl NativeEncoderLink {
                     _ = closing.wait_for(|&closed| closed) => return,
                     message = events.recv() => {
                         match message.map_err(wire_error).and_then(|m| state.receive(m)) {
-                            Ok(ready_heartbeat) => {
+                            Ok(ReceiveOutcome::Ready { heartbeat }) => {
                                 last_reply = Instant::now();
                                 ping_deadline = None;
-                                if let Some(negotiated) = ready_heartbeat {
-                                    heartbeat_enabled |= negotiated;
-                                } else if state.connected.load(Ordering::Acquire)
+                                heartbeat_enabled |= heartbeat;
+                            }
+                            Ok(ReceiveOutcome::Activity) => {
+                                last_reply = Instant::now();
+                                ping_deadline = None;
+                                if state.connected.load(Ordering::Acquire)
                                     && !state.failed.load(Ordering::Acquire)
                                     && !state.alive.swap(true, Ordering::AcqRel)
                                 {
                                     tracing::info!("native encoder IPC liveness recovered");
                                 }
                             }
+                            Ok(ReceiveOutcome::Ignored) => {}
                             Err(error) => {
                                 state.fail(error);
                                 return;
@@ -234,6 +246,14 @@ impl NativeEncoderLink {
                     () = tokio::time::sleep_until(
                         ping_deadline.unwrap_or_else(|| last_reply + heartbeat.interval)
                     ), if heartbeat_enabled => {
+                        if state.has_pending() {
+                            // In-flight requests are bounded by their own deadline and
+                            // cancel_grace quarantine; avoid false NOT_SERVING while a
+                            // synchronous GPU forward occupies Python's event loop.
+                            ping_deadline = None;
+                            last_reply = Instant::now();
+                            continue;
+                        }
                         let reason = if ping_deadline.take().is_some() {
                             Some("liveness probe timed out")
                         } else {
@@ -324,6 +344,15 @@ impl NativeEncoderLink {
             && self.state.alive.load(Ordering::Acquire)
     }
 
+    /// Terminal IPC transport or framing error recorded when the link failed, if any.
+    pub fn fatal_error(&self) -> Option<String> {
+        self.state
+            .fatal_error
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
     /// Build a JSON control frame for `rid` when the native IPC link is healthy and connected.
     fn control_frame(&self, operation: &str, rid: &str) -> Option<ZmqMessage> {
         if rid.is_empty()
@@ -358,9 +387,12 @@ impl NativeEncoderLink {
 }
 
 impl NativeState {
+    fn has_pending(&self) -> bool {
+        self.pending.lock().is_ok_and(|pending| !pending.is_empty())
+    }
+
     /// Decode one JSON reply frame from Python and resolve the matching pending waiter.
-    /// Returns `Some(heartbeat)` on a `ready` handshake frame and `None` on regular replies.
-    fn receive(&self, message: ZmqMessage) -> Result<Option<bool>, Status> {
+    fn receive(&self, message: ZmqMessage) -> Result<ReceiveOutcome, Status> {
         let frames = message.into_vec();
         if frames.len() != 1 || frames[0].len() > 4 * 1024 * 1024 {
             return Err(Status::data_loss("invalid native encoder reply frames"));
@@ -369,7 +401,9 @@ impl NativeState {
         if reply.ready {
             self.alive.store(true, Ordering::Release);
             self.connected.store(true, Ordering::Release);
-            return Ok(Some(reply.heartbeat));
+            return Ok(ReceiveOutcome::Ready {
+                heartbeat: reply.heartbeat,
+            });
         }
         let sender = self
             .pending
@@ -384,11 +418,25 @@ impl NativeState {
                 )))
             });
             let _ = sender.send(result);
+            return Ok(ReceiveOutcome::Activity);
         }
-        Ok(None)
+        if reply.sequence != 0
+            && reply.error.is_none()
+            && reply.result.get("pong").and_then(Value::as_bool) == Some(true)
+        {
+            return Ok(ReceiveOutcome::Activity);
+        }
+        Ok(ReceiveOutcome::Ignored)
     }
 
     fn fail(&self, error: Status) {
+        if let Ok(mut slot) = self.fatal_error.lock() {
+            slot.get_or_insert_with(|| error.message().to_string());
+        }
+        self.fail_closed(error);
+    }
+
+    fn fail_closed(&self, error: Status) {
         self.failed.store(true, Ordering::Release);
         if let Ok(mut pending) = self.pending.lock() {
             for (_, sender) in pending.drain() {
@@ -910,10 +958,14 @@ impl EncoderRuntime {
         })
     }
 
-    /// The error recorded when a native release could not be confirmed, after which the encoder
-    /// must be shut down; `None` while there is none.
+    /// The error recorded when a native release could not be confirmed or the native IPC link
+    /// failed fatally, after which the encoder must be shut down; `None` while there is none.
     pub fn fatal_error(&self) -> Option<String> {
-        self.fatal.lock().ok().and_then(|guard| guard.clone())
+        self.fatal
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .or_else(|| self.native.fatal_error())
     }
 
     /// Whether the encoder accepts new requests: not draining, no reservation quarantined and its

@@ -3420,7 +3420,7 @@ async fn heartbeat_detects_idle_wedge_and_recovers_without_poisoning_inflight() 
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert!(h.runtime.ready());
 
-    // Start an in-flight execute, then ignore the ping so liveness flips false without poisoning.
+    // While an execute is in flight past interval + timeout, idle liveness does not falsely trip.
     let runtime = h.runtime.clone();
     let inflight = tokio::spawn(async move {
         runtime
@@ -3435,12 +3435,31 @@ async fn heartbeat_detects_idle_wedge_and_recovers_without_poisoning_inflight() 
         assert_eq!(cmd["operation"], "ping");
     };
     let exec_seq = exec_cmd["sequence"].as_u64().unwrap();
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    assert!(
+        h.runtime.ready(),
+        "in-flight execute must suppress idle liveness NOT_SERVING flip"
+    );
+    h.send_reply(json!({"sequence": exec_seq, "result": {"released": true}}))
+        .await;
+    tokio::time::timeout(Duration::from_secs(2), inflight)
+        .await
+        .expect("in-flight execute must finish")
+        .unwrap()
+        .expect("in-flight execute must succeed");
 
-    // Ignore idle pings while execute is in flight and wait for liveness to flip false.
+    // Once idle, a missed pong flips ready() to false without poisoning fatal_error.
+    let missed_ping = loop {
+        let cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+        if cmd["operation"] == "ping" {
+            break cmd;
+        }
+    };
+    assert_eq!(missed_ping["operation"], "ping");
     h.wait_for(|| !h.runtime.ready()).await;
     assert!(
         !h.runtime.ready(),
-        "missed pong must flip EncoderRuntime::ready to false"
+        "missed pong while idle must flip EncoderRuntime::ready to false"
     );
     assert!(
         h.runtime.fatal_error().is_none(),
@@ -3456,29 +3475,15 @@ async fn heartbeat_detects_idle_wedge_and_recovers_without_poisoning_inflight() 
         .unwrap_err();
     assert_eq!(rejected.code(), tonic::Code::Unavailable);
 
-    // Completing the in-flight execute succeeds and restores liveness immediately.
-    h.send_reply(json!({"sequence": exec_seq, "result": {"released": true}}))
-        .await;
-    tokio::time::timeout(Duration::from_secs(2), inflight)
-        .await
-        .expect("in-flight execute must finish")
-        .unwrap()
-        .expect("in-flight execute must succeed despite transient ping timeout");
-    h.wait_for(|| h.runtime.ready()).await;
+    // Malformed/unrelated frames must not falsely restore liveness.
+    h.send_reply(json!({})).await;
+    tokio::time::sleep(Duration::from_millis(25)).await;
     assert!(
-        h.runtime.ready(),
-        "peer reply must immediately restore EncoderRuntime::ready"
+        !h.runtime.ready(),
+        "empty unrelated frame must not restore liveness"
     );
 
-    // Idle wedge again, then recover via a resumed pong.
-    loop {
-        let cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
-        if cmd["operation"] == "ping" {
-            break;
-        }
-    }
-    h.wait_for(|| !h.runtime.ready()).await;
-    assert!(!h.runtime.ready());
+    // Resumed valid pong restores liveness.
     let recovery_ping = loop {
         let cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
         if cmd["operation"] == "ping" {
@@ -3494,6 +3499,18 @@ async fn heartbeat_detects_idle_wedge_and_recovers_without_poisoning_inflight() 
     assert!(
         h.runtime.ready(),
         "resumed pong must recover EncoderRuntime::ready"
+    );
+
+    // A terminal IPC error with empty pending surfaces through fatal_error() so launchers exit.
+    h.push
+        .send(ZmqMessage::from(Bytes::from_static(b"not-valid-json")))
+        .await
+        .unwrap();
+    h.wait_for(|| h.runtime.fatal_error().is_some()).await;
+    assert!(!h.runtime.ready());
+    assert!(
+        h.runtime.fatal_error().is_some(),
+        "terminal IPC error with empty pending must surface via fatal_error()"
     );
 }
 
@@ -3587,6 +3604,10 @@ async fn encoder_server_health_transitions_on_heartbeat_loss_and_recovery() {
             .unwrap()
             .into_inner()
             .healthy
+    );
+    assert!(
+        server.last_error().unwrap().is_none(),
+        "recoverable heartbeat timeout must not populate server.last_error()"
     );
 
     // Reply to next ping -> Health/Watch, Health/Check, and SglangScheduler::health_check recover.
