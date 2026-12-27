@@ -1412,24 +1412,33 @@ where
 
     async fn dispatch_next_commit(&mut self, idle_deadline: &mut Option<Instant>) -> Step {
         while self.in_flight.is_none() {
-            if matches!(self.finish_if_backend_failed(true).await, Step::Exit) {
+            if matches!(self.finish_if_backend_failed(false).await, Step::Exit) {
+                return Step::Exit;
+            }
+            if let Some(front_gen) = self.pending_commits.front().map(|commit| commit.generation) {
+                if let Some(error) = self.take_stashed_error_for(front_gen) {
+                    let Some(next) = self.pending_commits.pop_front() else {
+                        break;
+                    };
+                    self.inner.metrics.realtime_utterance(
+                        RealtimeUtteranceOutcome::Error,
+                        Some(next.committed_at.elapsed()),
+                    );
+                    self.out.discard_generation(next.generation);
+                    self.drain_fenced_backend_events();
+                    if matches!(self.handle_post_open_backend_error(error).await, Step::Exit) {
+                        return Step::Exit;
+                    }
+                    continue;
+                }
+            }
+            if self.event_rx_closed {
+                self.fatal_event_stream_closed().await;
                 return Step::Exit;
             }
             let Some(next) = self.pending_commits.pop_front() else {
                 break;
             };
-            if let Some(error) = self.take_stashed_error_for(next.generation) {
-                self.inner.metrics.realtime_utterance(
-                    RealtimeUtteranceOutcome::Error,
-                    Some(next.committed_at.elapsed()),
-                );
-                self.out.discard_generation(next.generation);
-                self.drain_fenced_backend_events();
-                if matches!(self.handle_post_open_backend_error(error).await, Step::Exit) {
-                    return Step::Exit;
-                }
-                continue;
-            }
             let processing = self.inner.accounting.enter_processing();
             let generation = next.generation;
             let request = RealtimeCommitRequest {
@@ -1570,11 +1579,10 @@ where
             self.active_gen = next_active;
         }
         self.drain_fenced_backend_events();
+        let treat_closed = self.stashed_events.is_empty()
+            || (self.in_flight.is_none() && !self.has_stashed_error_for_front_pending());
         if matches!(
-            self.finish_if_backend_failed(
-                self.stashed_events.is_empty() || self.in_flight.is_none()
-            )
-            .await,
+            self.finish_if_backend_failed(treat_closed).await,
             Step::Exit
         ) {
             return Step::Exit;
@@ -1668,11 +1676,10 @@ where
         }
         self.out.discard_generation(target_gen);
         self.drain_fenced_backend_events();
+        let treat_closed = self.stashed_events.is_empty()
+            || (self.in_flight.is_none() && !self.has_stashed_error_for_front_pending());
         if matches!(
-            self.finish_if_backend_failed(
-                self.stashed_events.is_empty() || self.in_flight.is_none()
-            )
-            .await,
+            self.finish_if_backend_failed(treat_closed).await,
             Step::Exit
         ) {
             return Step::Exit;
@@ -1797,8 +1804,9 @@ where
             let sleep = tokio::time::sleep_until(deadline);
             tokio::pin!(sleep);
             loop {
-                let poll_events =
-                    !self.event_rx_closed && self.stashed_events.len() < self.max_stashed_events;
+                let poll_events = !self.event_rx_closed
+                    && !self.has_fatal_stashed()
+                    && self.stashed_partial_count() < self.max_stashed_events;
                 tokio::select! {
                     biased;
                     _ = &mut self.disconnect_rx => break Outcome::Disconnect,
@@ -2041,6 +2049,59 @@ where
         }
     }
 
+    fn stashed_partial_count(&self) -> usize {
+        self.stashed_events
+            .iter()
+            .filter(|event| matches!(event, RealtimeBackendEvent::Partial(_)))
+            .count()
+    }
+
+    fn stashed_genless_error_count(&self) -> usize {
+        self.stashed_events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    RealtimeBackendEvent::Error(error)
+                        if !error.fatal && error.utterance_generation.is_none()
+                )
+            })
+            .count()
+    }
+
+    fn has_fatal_stashed(&self) -> bool {
+        self.stashed_events
+            .iter()
+            .any(|event| matches!(event, RealtimeBackendEvent::Error(error) if error.fatal))
+    }
+
+    fn has_stashed_error_for(&self, generation: u64) -> bool {
+        self.stashed_events.iter().any(|event| {
+            matches!(
+                event,
+                RealtimeBackendEvent::Error(error)
+                    if !error.fatal && error.utterance_generation == Some(generation)
+            )
+        })
+    }
+
+    fn has_stashed_error_for_front_pending(&self) -> bool {
+        self.pending_commits
+            .front()
+            .is_some_and(|commit| self.has_stashed_error_for(commit.generation))
+    }
+
+    fn record_stash_overflow(&mut self) {
+        if !self.has_fatal_stashed() {
+            self.stashed_events.push_back(RealtimeBackendEvent::Error(
+                RealtimeBackendError::fatal(
+                    ErrorCode::EngineFailure,
+                    "backend event stash overflow while outbound stream is full",
+                ),
+            ));
+        }
+    }
+
     fn ingest_backend_event(&mut self, event: RealtimeBackendEvent) {
         if let RealtimeBackendEvent::AudioConsumed {
             utterance_generation,
@@ -2055,6 +2116,55 @@ where
             self.inner.metrics.realtime_stale_event_dropped();
             return;
         }
+        match &event {
+            RealtimeBackendEvent::Partial(partial) => {
+                if partial.kind == PartialKind::Unspecified
+                    || (!self.include_provisional && partial.kind != PartialKind::StableDelta)
+                    || self.has_stashed_error_for(partial.utterance_generation)
+                {
+                    return;
+                }
+                if self.stashed_partial_count() >= self.max_stashed_events {
+                    self.record_stash_overflow();
+                    return;
+                }
+            }
+            RealtimeBackendEvent::Final(final_ev) => {
+                let duplicate = self.stashed_events.iter().any(|existing| {
+                    matches!(
+                        existing,
+                        RealtimeBackendEvent::Final(f)
+                            if f.utterance_generation == final_ev.utterance_generation
+                    )
+                });
+                if duplicate {
+                    self.inner.metrics.realtime_stale_event_dropped();
+                    return;
+                }
+            }
+            RealtimeBackendEvent::Error(error) if error.fatal => {
+                if self.has_fatal_stashed() {
+                    return;
+                }
+            }
+            RealtimeBackendEvent::Error(error) => {
+                if let Some(gen) = error.utterance_generation {
+                    if self.has_stashed_error_for(gen) {
+                        return;
+                    }
+                    self.stashed_events.retain(|existing| {
+                        !matches!(
+                            existing,
+                            RealtimeBackendEvent::Partial(p) if p.utterance_generation == gen
+                        )
+                    });
+                } else if self.stashed_genless_error_count() >= self.max_stashed_events {
+                    self.record_stash_overflow();
+                    return;
+                }
+            }
+            RealtimeBackendEvent::AudioConsumed { .. } => return,
+        }
         self.stashed_events.push_back(event);
     }
 
@@ -2066,7 +2176,7 @@ where
 
     fn drain_ready_backend_events(&mut self) {
         self.drain_audio_credits();
-        while !self.event_rx_closed && self.stashed_events.len() < self.max_stashed_events {
+        while !self.event_rx_closed && !self.has_fatal_stashed() {
             match self.event_rx.try_recv() {
                 Ok(event) => self.ingest_backend_event(event),
                 Err(TryRecvError::Empty) => break,
