@@ -1,4 +1,4 @@
-# Regression gate for `cargo bench -p smg --bench radix_tree_benchmark`, run by
+# Regression gate for `cargo bench -p smg-gateway-benches --bench radix_tree_benchmark`, run by
 # .github/workflows/benchmark-radix-tree.yml on pull requests through scripts/bench_gate.py.
 #
 # The gate runs the single-threaded ids of the `benchmark_summary` group the push-to-main job

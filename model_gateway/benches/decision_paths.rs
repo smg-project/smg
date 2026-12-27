@@ -1,5 +1,6 @@
-//! Run: `cargo bench -p smg --features test-util --bench decision_paths -- --path classic --route
-//! grpc --policy round_robin --workers 64 --callers 1 --decisions 2000000`.
+//! Run: `cargo bench -p smg-gateway-benches --features decision-paths-bench --bench decision_paths
+//! -- --path classic --route grpc --policy round_robin --workers 64 --callers 1 --decisions
+//! 2000000`.
 #![expect(
     clippy::unwrap_used,
     clippy::print_stdout,

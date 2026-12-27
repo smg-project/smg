@@ -317,15 +317,34 @@ print(json.dumps(rows, separators=(",", ":")))
 }
 
 check() {
-    local shard status=0 members gateway smg_tests
+    local shard status=0 members gateway smg_tests smg_benches bench_only_non_benches
     {
         # Assigned before use, so a failed read fails the check instead of emptying a list.
         members=$(metadata | python3 -c 'import json,sys; print(" ".join(sorted(p["name"] for p in json.load(sys.stdin)["packages"])))')
         gateway=$(test_targets smg-gateway-tests | tr '\n' ' ')
         smg_tests=$(test_targets smg | tr '\n' ' ')
+        smg_benches=$(metadata | python3 -c '
+import json, sys
+for p in json.load(sys.stdin)["packages"]:
+    if p["name"] == "smg":
+        print(" ".join(sorted(t["name"] for t in p["targets"] if "bench" in t["kind"])))
+')
+        bench_only_non_benches=$(metadata | python3 -c '
+import json, sys
+for p in json.load(sys.stdin)["packages"]:
+    if p["name"] == "smg-gateway-benches":
+        bad = sorted(
+            t["name"] + "(" + ",".join(t["kind"]) + ")"
+            for t in p["targets"]
+            if t["kind"] != ["bench"]
+        )
+        print(" ".join(bad))
+')
         echo "members $members"
         echo "gateway-targets $gateway"
         echo "smg-targets $smg_tests"
+        echo "smg-benches $smg_benches"
+        echo "bench-only-non-benches $bench_only_non_benches"
         for shard in $(shard_table | awk '{print $1}'); do
             echo "packages $shard $(packages_of "$shard")"
             commands_of "$shard" | sed "s/^/command $shard /"
@@ -333,12 +352,14 @@ check() {
     } | python3 -c '
 import sys
 from collections import Counter
-members = set(); gateway = []; smg_targets = []; packages = {}; commands = {}
+members = set(); gateway = []; smg_targets = []; smg_benches = []; bench_only_non_benches = []; packages = {}; commands = {}
 for line in sys.stdin:
     kind, rest = line.rstrip("\n").split(" ", 1)
     if kind == "members": members = set(rest.split())
     elif kind == "gateway-targets": gateway = rest.split()
     elif kind == "smg-targets": smg_targets = rest.split()
+    elif kind == "smg-benches": smg_benches = rest.split()
+    elif kind == "bench-only-non-benches": bench_only_non_benches = rest.split()
     elif kind == "packages":
         shard, _, pkgs = rest.partition(" "); packages[shard] = pkgs.split()
     elif kind == "command":
@@ -346,7 +367,12 @@ for line in sys.stdin:
 problems = []
 if smg_targets:
     problems.append(f"smg has integration test targets {sorted(smg_targets)}; move them to smg-gateway-tests")
+if smg_benches:
+    problems.append(f"smg has bench targets {sorted(smg_benches)}; move them to smg-gateway-benches")
+if bench_only_non_benches:
+    problems.append(f"smg-gateway-benches has non-bench targets {sorted(bench_only_non_benches)}; keep it bench-only or assign a test shard")
 # Only `smg` is split: unit tests in gateway-unit (no rlib), doctests in gateway-integration (reuses rlib).
+# `smg-gateway-benches` holds only [[bench]] targets (linted by rust-lint all-features), so no test shard runs it.
 owners = {}
 for shard, pkgs in packages.items():
     for p in pkgs: owners.setdefault(p, set()).add(shard)
@@ -355,6 +381,8 @@ for p in sorted(members):
     if p == "smg":
         want = {"gateway-unit", "gateway-integration"}
         if got != want: problems.append(f"{p}: tested by {sorted(got)}, expected {sorted(want)}")
+    elif p == "smg-gateway-benches":
+        if got: problems.append(f"{p}: bench-only package should not be in test shards {sorted(got)}")
     elif len(got) != 1: problems.append(f"{p}: tested by {sorted(got)}, expected exactly one shard")
 for p in owners:
     if p not in members: problems.append(f"{p}: in a shard but not a workspace package")

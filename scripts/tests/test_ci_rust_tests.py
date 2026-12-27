@@ -197,16 +197,39 @@ def feature_closure(manifest: dict, seeds: list[str]) -> set[str]:
 class ShardTableTests(unittest.TestCase):
     def test_every_package_is_tested_by_exactly_one_shard(self):
         members = workspace()
+        bench_only = {"smg-gateway-benches"}
+        filters = path_filters()
+        for name in sorted(bench_only):
+            self.assertIn(name, members)
+            info = members[name]
+            manifest = info["manifest"]
+            crate = REPO / info["dir"]
+            self.assertTrue(manifest.get("bench"), f"{name} must declare [[bench]] targets")
+            for forbidden in ("lib", "bin", "test", "example"):
+                self.assertNotIn(forbidden, manifest, f"{name} must stay bench-only")
+            for subdir in ("src", "tests", "examples"):
+                self.assertFalse((crate / subdir).exists(), f"{name} must not have {subdir}/")
+            for rel in ("Cargo.toml", "probe.rs"):
+                path = f"{info['dir']}/{rel}"
+                self.assertTrue(
+                    filter_matches(filters["rust-ci"], path),
+                    f"rust-ci filter misses bench-only crate path {path}",
+                )
+        self.assertNotIn(
+            "bench",
+            members["smg"]["manifest"],
+            "smg bench targets belong in smg-gateway-benches",
+        )
         owners: dict[str, set[str]] = {}
         for row in shard_table():
             for package in script("packages", row["shard"]).split():
                 owners.setdefault(package, set()).add(row["shard"])
         self.assertEqual(
             set(owners),
-            set(members),
-            "a shard names a package outside the workspace, or a member has no shard",
+            set(members) - bench_only,
+            "a shard names a package outside the workspace, or a testable member has no shard",
         )
-        for name in members:
+        for name in set(members) - bench_only:
             shards = owners[name]
             if name == "smg":
                 self.assertEqual(shards, {"gateway-unit", "gateway-integration"})

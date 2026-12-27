@@ -1,4 +1,4 @@
-# Regression gate for `cargo bench -p smg --bench request_processing`, run by
+# Regression gate for `cargo bench -p smg-gateway-benches --bench request_processing`, run by
 # .github/workflows/benchmark-request-processing.yml on pull requests through scripts/bench_gate.py.
 #
 # The gate runs the four criterion groups behind the push-to-main job's `benchmark_summary` lines
