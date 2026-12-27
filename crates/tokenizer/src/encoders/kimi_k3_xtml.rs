@@ -448,18 +448,21 @@ const TOOLS_WRAPPER_SEGMENTS: usize = 6;
 const EMPTY_CALL_SEGMENTS: usize = 14;
 /// Segments per structured object argument (`<argument>...</argument>`).
 const OBJECT_ARG_SEGMENTS: usize = 15;
-/// Flat allowance for a non-empty JSON-string tool-call argument without
-/// parsing it: K3 receives gateway arguments as JSON text
-/// (`raw_tool_call_arguments: true`) and emits `14 + 15 * n` for `n` keys, so
-/// `44` covers raw JSON blocks (`25`) and calls of up to 2 keys (`44`); calls
+/// Segments for a short (`<= 256` B) comma-free JSON-string tool-call argument
+/// (`14 + 15`, exact for one key and covering 25-segment raw JSON blocks).
+const ONE_KEY_STR_CALL_SEGMENTS: usize = 29;
+/// Flat allowance for a non-empty JSON-string tool-call argument that may hold
+/// multiple keys (contains `,` or exceeds 256 bytes): K3 receives gateway
+/// arguments as JSON text (`raw_tool_call_arguments: true`) and emits
+/// `14 + 15 * n` for `n` keys, so `44` covers calls of up to 2 keys; calls
 /// with 3+ keys grow the segment vector through `Vec`'s standard doubling.
 const NONEMPTY_STR_CALL_SEGMENTS: usize = 44;
 
 /// Expected `render_xtml_cow` segment count before power-of-two rounding: 8
 /// per internal system directive, 6 for the generation opener, 1 for a prefill,
 /// 10 per non-assistant message, 16/23 per assistant turn (chat/thinking), plus
-/// `tool_bonus` (`9` + renderable content segments per tool turn, `6` per
-/// calling wrapper, and `14` / `14 + 15*n` / `44` per tool call).
+/// `tool_bonus` (`9` + renderable content segments per tool turn up to cap, `6`
+/// per calling wrapper, and `14` / `14 + 15*n` / `29` / `44` per tool call).
 fn raw_segment_estimate(
     messages: &[Value],
     directives: usize,
@@ -1849,51 +1852,34 @@ struct DirtyToolRun<'a> {
     index: ToolCallIndex<'a>,
 }
 
-fn call_arg_object_len(tool_call: &Value) -> Option<usize> {
-    let is_ws = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r');
-    match function_or_self(tool_call)
-        .as_object()
-        .and_then(|o| small_map::get(o, "arguments", SMALL_OBJECT_MAX))
-    {
-        Some(Value::Object(m)) => Some(m.len()),
-        Some(Value::String(s)) => (s.is_empty()
-            || s.trim_matches(is_ws)
-                .strip_prefix('{')
-                .and_then(|rest| rest.strip_suffix('}'))
-                .is_some_and(|inner| inner.trim_matches(is_ws).is_empty()))
-        .then_some(0),
-        _ => Some(0),
-    }
-}
-
 fn tool_calls_bonus(calls: &[Value]) -> usize {
+    let is_ws = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r');
     calls.iter().fold(TOOLS_WRAPPER_SEGMENTS, |bonus, call| {
-        bonus.saturating_add(
-            call_arg_object_len(call).map_or(NONEMPTY_STR_CALL_SEGMENTS, |keys| {
-                EMPTY_CALL_SEGMENTS.saturating_add(keys.saturating_mul(OBJECT_ARG_SEGMENTS))
-            }),
-        )
+        let segs = match function_or_self(call)
+            .as_object()
+            .and_then(|o| small_map::get(o, "arguments", SMALL_OBJECT_MAX))
+        {
+            Some(Value::Object(m)) => {
+                EMPTY_CALL_SEGMENTS.saturating_add(m.len().saturating_mul(OBJECT_ARG_SEGMENTS))
+            }
+            Some(Value::String(s)) => {
+                if s.is_empty()
+                    || s.trim_matches(is_ws)
+                        .strip_prefix('{')
+                        .and_then(|rest| rest.strip_suffix('}'))
+                        .is_some_and(|inner| inner.trim_matches(is_ws).is_empty())
+                {
+                    EMPTY_CALL_SEGMENTS
+                } else if s.len() <= 256 && memchr::memchr(b',', s.as_bytes()).is_none() {
+                    ONE_KEY_STR_CALL_SEGMENTS
+                } else {
+                    NONEMPTY_STR_CALL_SEGMENTS
+                }
+            }
+            _ => EMPTY_CALL_SEGMENTS,
+        };
+        bonus.saturating_add(segs)
     })
-}
-
-fn tool_content_segments(msg: &Value) -> usize {
-    match msg
-        .as_object()
-        .and_then(|o| small_map::get(o, "content", SMALL_OBJECT_MAX))
-    {
-        Some(Value::String(s)) => usize::from(!s.is_empty()),
-        Some(Value::Array(parts)) => parts
-            .iter()
-            .filter_map(Value::as_object)
-            .filter(|obj| {
-                is_image_part_type(small_map::get(obj, "type", SMALL_OBJECT_MAX))
-                    || small_map::get(obj, "text", SMALL_OBJECT_MAX)
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| !s.is_empty())
-            })
-            .count(),
-        _ => 0,
-    }
 }
 
 /// Counts assistant turns, returns the tool segment bonus (per `tool` message
@@ -1903,13 +1889,34 @@ fn scan_tool_runs<'a>(messages: &'a [Value]) -> (usize, usize, Option<DirtyToolR
     let mut assistant_turns = 0usize;
     let mut tool_turns = 0usize;
     let mut tool_bonus = 0usize;
+    let content_cap =
+        (MAX_INITIAL_SEGMENTS / 2 + 1).saturating_sub(messages.len().saturating_mul(10));
     for m in messages {
         match role_of(m) {
             Some("assistant") => assistant_turns += 1,
             Some("tool") => {
                 tool_turns += 1;
-                tool_bonus = tool_bonus
-                    .saturating_add(TOOL_MESSAGE_SEGMENTS.saturating_add(tool_content_segments(m)));
+                tool_bonus = tool_bonus.saturating_add(TOOL_MESSAGE_SEGMENTS);
+                if tool_bonus < content_cap {
+                    tool_bonus += match m
+                        .as_object()
+                        .and_then(|o| small_map::get(o, "content", SMALL_OBJECT_MAX))
+                    {
+                        Some(Value::String(s)) => usize::from(!s.is_empty()),
+                        Some(Value::Array(parts)) => parts
+                            .iter()
+                            .filter_map(Value::as_object)
+                            .filter(|obj| {
+                                is_image_part_type(small_map::get(obj, "type", SMALL_OBJECT_MAX))
+                                    || small_map::get(obj, "text", SMALL_OBJECT_MAX)
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|s| !s.is_empty())
+                            })
+                            .take(content_cap - tool_bonus)
+                            .count(),
+                        _ => 0,
+                    };
+                }
             }
             _ => {}
         }
@@ -2397,7 +2404,8 @@ pub(crate) mod tests {
     }
 
     fn call_has_empty_args(tool_call: &Value) -> bool {
-        call_arg_object_len(tool_call) == Some(0)
+        tool_calls_bonus(std::slice::from_ref(tool_call))
+            == TOOLS_WRAPPER_SEGMENTS + EMPTY_CALL_SEGMENTS
     }
 
     fn total_tool_bonus(messages: &[Value]) -> usize {
@@ -7155,6 +7163,53 @@ pub(crate) mod tests {
             }),
             json!({"role": "tool", "tool_call_id": "k0", "name": "f", "content": "ok"}),
         ];
+        let par_4_one_key_calls: Vec<Value> = (0..4)
+            .map(|c| {
+                json!({
+                    "id": format!("o{c}"),
+                    "function": {"name": "f", "arguments": "{\"a\":1}"}
+                })
+            })
+            .collect();
+        let mut conv_par_4_one_key_str = vec![
+            msg("user", "u".to_string()),
+            json!({"role": "assistant", "content": "", "tool_calls": par_4_one_key_calls}),
+        ];
+        let par_4_comma_val_calls: Vec<Value> = (0..4)
+            .map(|c| {
+                json!({
+                    "id": format!("v{c}"),
+                    "function": {"name": "f", "arguments": "{\"a\":\"x,y\"}"}
+                })
+            })
+            .collect();
+        let mut conv_par_4_comma_val_str = vec![
+            msg("user", "u".to_string()),
+            json!({"role": "assistant", "content": "", "tool_calls": par_4_comma_val_calls}),
+        ];
+        for c in 0..4 {
+            conv_par_4_one_key_str.push(json!({
+                "role": "tool",
+                "tool_call_id": format!("o{c}"),
+                "name": "f",
+                "content": "ok"
+            }));
+            conv_par_4_comma_val_str.push(json!({
+                "role": "tool",
+                "tool_call_id": format!("v{c}"),
+                "name": "f",
+                "content": "ok"
+            }));
+        }
+        let sat_494_parts: Vec<Value> = (0..494)
+            .map(|_| json!({"type": "text", "text": "ok"}))
+            .collect();
+        let conv_sat_boundary_513 = vec![json!({
+            "role": "tool",
+            "tool_call_id": "b0",
+            "name": "f",
+            "content": sat_494_parts
+        })];
         let sparse_512_parts: Vec<Value> = (0..512)
             .map(|_| json!({"type": "text", "text": ""}))
             .collect();
@@ -7292,6 +7347,30 @@ pub(crate) mod tests {
                 512,
             ),
             (
+                "par_4_one_key_str_calls",
+                &conv_par_4_one_key_str,
+                &p_tools_chat_gen,
+                None,
+                237,
+                256,
+            ),
+            (
+                "par_4_one_key_comma_val_str_calls",
+                &conv_par_4_comma_val_str,
+                &p_tools_chat_gen,
+                None,
+                237,
+                512,
+            ),
+            (
+                "tool_array_saturation_boundary_513",
+                &conv_sat_boundary_513,
+                &p_chat_nogen,
+                None,
+                513,
+                1024,
+            ),
+            (
                 "three_key_str_call_thinking_tools",
                 &conv_three_key_str,
                 &p_tools,
@@ -7342,7 +7421,7 @@ pub(crate) mod tests {
                 "c" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 331),
                 "par_7_zero_arg_calls" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 253),
                 "par_7_with_arg_calls" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 358),
-                "par_7_blank_str_calls" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 463),
+                "par_7_blank_str_calls" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 358),
                 "par_7_non_object_calls" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 253),
                 "single_empty_call_declared_tools" => {
                     assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 70);
@@ -7356,6 +7435,15 @@ pub(crate) mod tests {
                 "par_4_two_key_str_calls" => {
                     assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 302);
                 }
+                "par_4_one_key_str_calls" => {
+                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 242);
+                }
+                "par_4_one_key_comma_val_str_calls" => {
+                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 302);
+                }
+                "tool_array_saturation_boundary_513" => {
+                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 513);
+                }
                 "three_key_str_call_thinking_tools" => {
                     assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 135);
                 }
@@ -7365,6 +7453,38 @@ pub(crate) mod tests {
                 _ => {}
             }
         }
+
+        // Saturation exit: 10,000 non-empty parts stop scanning once cap saturates.
+        let ten_k_parts: Vec<Value> = (0..10_000)
+            .map(|_| json!({"type": "text", "text": "ok"}))
+            .collect();
+        let conv_10k_parts = vec![
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "s0", "function": {"name": "f", "arguments": {}}}]
+            }),
+            json!({"role": "tool", "tool_call_id": "s0", "name": "f", "content": ten_k_parts.clone()}),
+            json!({"role": "tool", "tool_call_id": "s1", "name": "f", "content": ten_k_parts}),
+        ];
+        let ((_, bonus_10k, _), lin_10k, hash_10k) =
+            small_map::count_lookups(|| scan_tool_runs(&conv_10k_parts));
+        assert!(
+            lin_10k + hash_10k < 1_500,
+            "10k-part prepass must stop at saturation (got lin={lin_10k} hash={hash_10k})"
+        );
+        assert_eq!(
+            initial_segment_capacity(raw_segment_estimate(
+                &conv_10k_parts,
+                0,
+                false,
+                1,
+                bonus_10k,
+                false,
+                false
+            )),
+            MAX_INITIAL_SEGMENTS
+        );
 
         // Visible 3+ key JSON-string gap: 3 parallel 4-key string calls exceed
         // the 44-segment allowance and double once via Vec (256 -> 512).
@@ -9011,6 +9131,11 @@ pub(crate) mod tests {
             assert!(
                 start_cap <= (len * 2).next_power_of_two(),
                 "wide {idx}: start_cap={start_cap} len={len}"
+            );
+            let end_cap = rendered.segments.capacity();
+            assert!(
+                end_cap <= start_cap * 2,
+                "wide {idx}: grew more than once: {start_cap} -> {end_cap} (len={len}, raw={raw})"
             );
         }
     }

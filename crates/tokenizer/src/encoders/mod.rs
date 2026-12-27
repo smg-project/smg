@@ -81,8 +81,8 @@ pub(crate) mod k3_tags {
     /// Static XTML tag text paired with its `STATIC_SEAM_TABLES` index (`0` = unsplit).
     #[derive(Clone, Copy)]
     pub(crate) struct StaticTag {
-        text: &'static str,
-        seams: u8,
+        pub(super) text: &'static str,
+        pub(super) seams: u8,
     }
 
     impl StaticTag {
@@ -91,15 +91,12 @@ pub(crate) mod k3_tags {
         /// strictly increasing, inside `text`, and on a UTF-8 character boundary.
         const fn pieced(text: &'static str, seams: u8, expected: &'static [u8]) -> Self {
             assert!(seams >= 1 && (seams as usize) <= STATIC_SEAM_TABLES.len());
-            let row = STATIC_SEAM_TABLES[(seams - 1) as usize];
+            let (row, bytes) = (STATIC_SEAM_TABLES[(seams - 1) as usize], text.as_bytes());
             assert!(!expected.is_empty() && row.len() == expected.len());
-            let bytes = text.as_bytes();
-            let mut prev = 0usize;
-            let mut i = 0;
+            let (mut prev, mut i) = (0usize, 0usize);
             while i < expected.len() {
-                assert!(row[i] == expected[i]);
                 let end = expected[i] as usize;
-                assert!(end > prev && end < bytes.len());
+                assert!(row[i] == expected[i] && end > prev && end < bytes.len());
                 assert!((bytes[end] & 0xC0) != 0x80);
                 prev = end;
                 i += 1;
@@ -109,18 +106,12 @@ pub(crate) mod k3_tags {
 
         /// Builds an unsplit static tag (`seams == 0`), refusing text with `' '` or `'='`.
         pub(crate) const fn unsplit(text: &'static str) -> Self {
-            let bytes = text.as_bytes();
-            let mut i = 0;
+            let (bytes, mut i) = (text.as_bytes(), 0);
             while i < bytes.len() {
                 assert!(bytes[i] != b' ' && bytes[i] != b'=');
                 i += 1;
             }
             Self { text, seams: 0 }
-        }
-
-        #[inline(always)]
-        pub(super) const fn parts(self) -> (&'static str, u8) {
-            (self.text, self.seams)
         }
     }
 
@@ -206,11 +197,10 @@ impl PromptSegment {
 
     #[inline(always)]
     pub(crate) const fn from_static_tag(tag: k3_tags::StaticTag) -> Self {
-        let (text, seams) = tag.parts();
         Self {
-            text: SegmentText(Cow::Borrowed(text)),
+            text: SegmentText(Cow::Borrowed(tag.text)),
             allow_special: false,
-            seams,
+            seams: tag.seams,
         }
     }
 
