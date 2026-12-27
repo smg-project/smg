@@ -81,8 +81,8 @@ pub(crate) mod k3_tags {
     /// Static XTML tag text paired with its `STATIC_SEAM_TABLES` index (`0` = unsplit).
     #[derive(Clone, Copy)]
     pub(crate) struct StaticTag {
-        pub(super) text: &'static str,
-        pub(super) seams: u8,
+        text: &'static str,
+        seams: u8,
     }
 
     impl StaticTag {
@@ -113,6 +113,11 @@ pub(crate) mod k3_tags {
             }
             Self { text, seams: 0 }
         }
+
+        #[inline(always)]
+        pub(super) const fn parts(self) -> (&'static str, u8) {
+            (self.text, self.seams)
+        }
     }
 
     macro_rules! k3_message_tags {
@@ -135,9 +140,6 @@ pub(crate) mod k3_tags {
         SYS_RESPONSE_FORMAT = (10, "message role=\"system\" type=\"response-format\"", &[7, 12, 14, 20, 21, 26, 28, 43]),
     }
 
-    pub(crate) const THINK: StaticTag = StaticTag::unsplit("think");
-    pub(crate) const RESPONSE: StaticTag = StaticTag::unsplit("response");
-    pub(crate) const TOOLS: StaticTag = StaticTag::unsplit("tools");
     pub(crate) const QUOTE: StaticTag = StaticTag::unsplit("\"");
 }
 
@@ -197,10 +199,11 @@ impl PromptSegment {
 
     #[inline(always)]
     pub(crate) const fn from_static_tag(tag: k3_tags::StaticTag) -> Self {
+        let (text, seams) = tag.parts();
         Self {
-            text: SegmentText(Cow::Borrowed(tag.text)),
+            text: SegmentText(Cow::Borrowed(text)),
             allow_special: false,
-            seams: tag.seams,
+            seams,
         }
     }
 
