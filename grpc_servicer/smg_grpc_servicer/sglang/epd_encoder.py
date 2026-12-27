@@ -3727,8 +3727,10 @@ def _render_encoder_metrics():
             generate_latest,
             multiprocess,
         )
-    except ImportError:
-        return None, None
+    except ModuleNotFoundError as exc:
+        if exc.name == "prometheus_client":
+            return None, None
+        raise
 
     multiproc_dir = os.environ.get("PROMETHEUS_MULTIPROC_DIR") or os.environ.get(
         "prometheus_multiproc_dir"
@@ -3791,7 +3793,11 @@ async def _start_http_facade(owner, config):
         def _finish_scrape(fut):
             try:
                 if not fut.cancelled():
-                    fut.exception()
+                    exc = fut.exception()
+                    if isinstance(exc, (ValueError, OSError)):
+                        logger.warning("Failed to collect encoder metrics: %s", str(exc))
+                    elif exc is not None:
+                        logger.warning("Failed to render encoder metrics: %s", str(exc))
             finally:
                 metrics_slots.release()
 
@@ -3811,11 +3817,9 @@ async def _start_http_facade(owner, config):
             scrape_future.add_done_callback(_finish_scrape)
             try:
                 body, content_type = await asyncio.shield(scrape_future)
-            except (ValueError, OSError) as err:
-                logger.warning("Failed to collect encoder metrics: %s", str(err))
+            except (ValueError, OSError):
                 return web.Response(text="encoder metrics unavailable\n", status=503)
-            except Exception as err:
-                logger.warning("Failed to render encoder metrics: %s", str(err))
+            except Exception:
                 return web.Response(text="failed to render encoder metrics\n", status=500)
             if body is None:
                 return web.Response(text="prometheus_client is not installed\n", status=501)

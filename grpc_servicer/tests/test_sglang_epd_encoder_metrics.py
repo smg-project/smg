@@ -15,7 +15,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from smg_grpc_servicer.sglang import epd_encoder
+from smg_grpc_servicer.sglang import epd_encoder, epd_launcher
 
 _SERVER_MODULE = "sglang.srt.disaggregation.encoder.server"
 _CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
@@ -146,8 +146,10 @@ async def test_metrics_disabled_omits_get_route_and_never_imports_prometheus(
 
 
 @pytest.mark.asyncio
-async def test_metrics_missing_prometheus_client_returns_501(monkeypatch):
-    """Missing ``prometheus_client`` returns HTTP 501 without disrupting startup or ``/send``."""
+async def test_metrics_missing_prometheus_client_returns_501_and_broken_import_returns_500(
+    monkeypatch, caplog
+):
+    """Absent ``prometheus_client`` returns 501; broken exports inside it log and return 500."""
     captured = _install_stub_aiohttp(monkeypatch)
     monkeypatch.setitem(
         sys.modules, _SERVER_MODULE, SimpleNamespace(encoder_metrics_collector=object())
@@ -161,8 +163,113 @@ async def test_metrics_missing_prometheus_client_returns_501(monkeypatch):
     assert resp.status == 501
     assert "prometheus_client" in resp.text
 
+    # Present package missing an expected export must log and return 500, not 501.
+    broken_prom = types.ModuleType("prometheus_client")
+    monkeypatch.setitem(sys.modules, "prometheus_client", broken_prom)
+    with caplog.at_level(logging.WARNING):
+        broken_resp = await captured["get"]["/metrics"](SimpleNamespace())
+    assert broken_resp.status == 500
+    assert any("Failed to render encoder metrics" in r.getMessage() for r in caplog.records)
+
     send_resp = await captured["post"]["/{route}"](_PostRequest("send", {"req_id": "r1"}))
     assert send_resp.status == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enable_metrics", [True, False])
+async def test_launcher_propagates_enable_metrics_to_http_facade(
+    monkeypatch, tmp_path, enable_metrics
+):
+    """``epd_launcher.complete`` and ``serve`` forward ``args.enable_metrics`` into facade config."""
+    monkeypatch.setitem(sys.modules, _SERVER_MODULE, None)
+    monkeypatch.setenv("SMG_SGLANG_WARMUP", "off")
+    args = SimpleNamespace(
+        nnodes=1,
+        pp_size=1,
+        dp_size=1,
+        attn_dp_size=1,
+        enable_unified_memory=False,
+        revision="rev1",
+        host="127.0.0.1",
+        port=30000,
+        dtype="bfloat16",
+        tp_size=1,
+        disaggregation_transfer_backend="mooncake",
+        encoder_transfer_backend="mooncake",
+        disaggregation_bootstrap_port=8998,
+        model_path="org/model",
+        served_model_name="served-model",
+        enable_metrics=enable_metrics,
+    )
+    cfg = epd_launcher.complete(args, "encoder")
+    assert cfg["enable_metrics"] is enable_metrics
+
+    # Exercise epd_launcher.serve starting from a config without enable_metrics set.
+    serve_cfg = {k: v for k, v in cfg.items() if k != "enable_metrics"}
+    captured_serve_cfg = {}
+
+    class _FakeServer:
+        def __init__(self, cfg_json, *_a):
+            self.cfg_json = cfg_json
+
+        def reserve_cpu_bytes(self, _n):
+            return None
+
+        def last_error(self):
+            return None
+
+        def running(self):
+            return True
+
+        def drain(self):
+            pass
+
+        def active(self):
+            return 0
+
+        def stop(self, _timeout):
+            pass
+
+    async def _fake_serve_native(passed_cfg, _backend, _reserve):
+        captured_serve_cfg.update(passed_cfg)
+
+    fake_backend = SimpleNamespace(
+        encoder=SimpleNamespace(
+            preprocessor=SimpleNamespace(max_artifact_bytes=1024),
+            model=SimpleNamespace(),
+            model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen2_vl")),
+            _smg_item_cache_budget_bytes=0,
+        ),
+        scheduler=SimpleNamespace(max_batch_size=4),
+        tp_processes=[],
+        start=lambda: None,
+        stop=AsyncMock(return_value=None),
+    )
+    smg_rs = types.ModuleType("smg.smg_rs")
+    smg_rs.ManagedEncoderServer = _FakeServer
+    smg_pkg = types.ModuleType("smg")
+    smg_pkg.smg_rs = smg_rs
+    monkeypatch.setitem(sys.modules, "smg", smg_pkg)
+    monkeypatch.setitem(sys.modules, "smg.smg_rs", smg_rs)
+    monkeypatch.setattr(epd_encoder, "launch_runtime", lambda _a, _m: fake_backend)
+    monkeypatch.setattr(epd_encoder, "native_host_cache_bytes", lambda _e: 0)
+    monkeypatch.setattr(epd_encoder, "serve_native", _fake_serve_native)
+    monkeypatch.setattr(epd_launcher, "default_socket_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(epd_launcher, "prepare_socket_dir", lambda d: d)
+    monkeypatch.setattr(
+        "smg_grpc_servicer.sglang.model_artifacts.encoder_artifact_dirs",
+        lambda _a: (str(tmp_path), str(tmp_path)),
+    )
+
+    await epd_launcher.serve(serve_cfg, args)
+    assert captured_serve_cfg["enable_metrics"] is enable_metrics
+
+    captured_routes = _install_stub_aiohttp(monkeypatch)
+    owner = SimpleNamespace(facade=AsyncMock(return_value=None))
+    await epd_encoder._start_http_facade(
+        owner, {**captured_serve_cfg, "http_listen": "127.0.0.1:0"}
+    )
+    assert ("/metrics" in captured_routes["get"]) is enable_metrics
 
 
 @pytest.mark.asyncio
@@ -232,8 +339,10 @@ async def test_metrics_errors_map_to_503_and_500_without_breaking_receiver(monke
 
 
 @pytest.mark.asyncio
-async def test_metrics_scrape_is_off_loop_bounded_and_holds_slot_on_client_cancel(monkeypatch):
-    """Scrapes run off-loop, shed excess concurrency with 429, and hold slots until thread exit."""
+async def test_metrics_scrape_is_off_loop_bounded_and_holds_slot_on_client_cancel(
+    monkeypatch, caplog
+):
+    """Scrapes run off-loop, shed at limit, log post-cancel failures once, and release permits."""
     captured = _install_stub_aiohttp(monkeypatch)
     monkeypatch.setitem(
         sys.modules, _SERVER_MODULE, SimpleNamespace(encoder_metrics_collector=object())
@@ -245,17 +354,24 @@ async def test_metrics_scrape_is_off_loop_bounded_and_holds_slot_on_client_cance
     loop_thread = threading.get_ident()
     entered_count = 0
     entered_lock = threading.Lock()
-    both_entered = asyncio.Event()
-    release_scrapes = threading.Event()
+    first_entered = asyncio.Event()
+    second_entered = asyncio.Event()
+    release_first = threading.Event()
+    release_second = threading.Event()
 
     def blocked_generate(_registry):
         nonlocal entered_count
         assert threading.get_ident() != loop_thread
         with entered_lock:
             entered_count += 1
-            if entered_count == epd_encoder._MAX_CONCURRENT_METRICS_SCRAPES:
-                loop.call_soon_threadsafe(both_entered.set)
-        assert release_scrapes.wait(5), "blocked scrape was not released"
+            call_num = entered_count
+        if call_num == 1:
+            loop.call_soon_threadsafe(first_entered.set)
+            assert release_first.wait(5), "cancelled scrape was not released"
+            raise RuntimeError("post-cancel worker failure")
+        if call_num == 2:
+            loop.call_soon_threadsafe(second_entered.set)
+            assert release_second.wait(5), "second scrape was not released"
         return b"encoder_ok 1.0\n"
 
     _install_fake_prometheus(monkeypatch, generate_fn=blocked_generate)
@@ -265,9 +381,11 @@ async def test_metrics_scrape_is_off_loop_bounded_and_holds_slot_on_client_cance
     handle_route = captured["post"]["/{route}"]
 
     t1 = asyncio.create_task(handle_metrics(SimpleNamespace()))
-    t2 = asyncio.create_task(handle_metrics(SimpleNamespace()))
+    t2 = None
     try:
-        await asyncio.wait_for(both_entered.wait(), timeout=2.0)
+        await asyncio.wait_for(first_entered.wait(), timeout=2.0)
+        t2 = asyncio.create_task(handle_metrics(SimpleNamespace()))
+        await asyncio.wait_for(second_entered.wait(), timeout=2.0)
 
         # Receiver POST route remains responsive while scrapes occupy worker threads.
         send_resp = await asyncio.wait_for(
@@ -287,26 +405,39 @@ async def test_metrics_scrape_is_off_loop_bounded_and_holds_slot_on_client_cance
             await t1
         still_shed = await asyncio.wait_for(handle_metrics(SimpleNamespace()), timeout=2.0)
         assert still_shed.status == 429
+
+        # Release ONLY the cancelled worker (while t2 still holds permit #2): its failure must
+        # be logged exactly once and its permit must be freed so a replacement scrape succeeds.
+        with caplog.at_level(logging.WARNING):
+            release_first.set()
+            resp3 = None
+            for _ in range(100):
+                resp3 = await handle_metrics(SimpleNamespace())
+                if resp3.status == 200:
+                    break
+                await asyncio.sleep(0.01)
+        assert resp3 is not None and resp3.status == 200 and not t2.done()
+        cancel_logs = [
+            r
+            for r in caplog.records
+            if "post-cancel worker failure" in r.getMessage() and r.levelno == logging.WARNING
+        ]
+        assert len(cancel_logs) == 1
     except BaseException:
-        release_scrapes.set()
-        for task in (t1, t2):
+        release_first.set()
+        release_second.set()
+        pending = [t for t in (t1, t2) if t is not None]
+        for task in pending:
             if not task.done():
                 task.cancel()
-        await asyncio.gather(t1, t2, return_exceptions=True)
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
         raise
     else:
-        release_scrapes.set()
+        release_second.set()
 
     resp2 = await asyncio.wait_for(t2, timeout=2.0)
     assert resp2.status == 200 and resp2.body == b"encoder_ok 1.0\n"
-
-    # Wait briefly for the cancelled scrape's shielded worker thread callback to release its slot.
-    for _ in range(50):
-        resp3 = await handle_metrics(SimpleNamespace())
-        if resp3.status == 200:
-            break
-        await asyncio.sleep(0.01)
-    assert resp3.status == 200
 
 
 @pytest.mark.asyncio
