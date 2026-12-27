@@ -6,7 +6,6 @@ import logging
 import os
 import signal
 import tempfile
-from contextlib import suppress
 from pathlib import Path
 
 from smg_grpc_servicer.hostport import host_port
@@ -393,17 +392,13 @@ async def wait_encoder_shutdown(server, stopped, tp_processes=(), poll_interval=
     while not stopped.is_set():
         error = server.last_error()
         if error or not server.running():
-            message = f"Rust encoder control server stopped: {error or 'server exited'}"
-            logger.error("%s", message)
-            raise RuntimeError(message)
+            raise RuntimeError(f"Rust encoder control server stopped: {error or 'server exited'}")
         dead = _dead_tp_follower(tp_processes)
         if dead is not None:
             rank, detail = dead
-            message = (
+            raise RuntimeError(
                 f"Managed encoder TP follower rank {rank} exited unexpectedly (exitcode={detail})"
             )
-            logger.error("%s", message)
-            raise RuntimeError(message)
         try:
             await asyncio.wait_for(stopped.wait(), poll_interval)
         except asyncio.TimeoutError:  # noqa: UP041 - Python 3.10
@@ -567,6 +562,9 @@ async def serve(config, args):
                     )
                     for task in done:
                         await task
+            except Exception as exc:
+                logger.exception("Managed encoder shutting down after an error: %s", exc)
+                raise
             finally:
                 if stop_task is not None:
                     stop_task.cancel()
@@ -582,8 +580,7 @@ async def serve(config, args):
                     return fatal
 
                 _check_fatal()
-                with suppress(Exception):
-                    server.drain()
+                server.drain()
                 shutdown_deadline = loop.time() + config["shutdown_timeout_seconds"]
                 while server.active():
                     _check_fatal()

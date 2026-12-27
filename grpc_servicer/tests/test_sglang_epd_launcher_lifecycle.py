@@ -351,7 +351,7 @@ async def test_serve_fatal_last_error_at_idle_reaps_followers_and_calls_os_exit(
     serve_task = asyncio.create_task(epd_launcher.serve(cfg, args))
     try:
         await asyncio.wait_for(native_entered.wait(), timeout=2.0)
-        fatal_state[0] = "unconfirmed native release"
+        fatal_state[0] = "fatal encoder server error"
 
         done, _ = await asyncio.wait((serve_task,), timeout=2.0)
         assert serve_task in done, "wait_encoder_shutdown failed to detect fatal last_error()"
@@ -371,19 +371,28 @@ async def test_serve_fatal_last_error_at_idle_reaps_followers_and_calls_os_exit(
 async def test_serve_fatal_drains_inflight_and_logs_drain_induced_or_follower_errors(
     monkeypatch, tmp_path, caplog
 ):
-    """Fatal errors wait for bounded drain to release SHM, and drain/follower causes are logged."""
+    """Fatal errors wait for bounded drain to release SHM, and shutdown causes are logged before _exit."""
 
     class _FatalExit(BaseException):
         pass
 
     real_wait = epd_launcher.wait_encoder_shutdown
 
-    async def _run_case(*, initial_fatal, drain_sets_fatal, kill_follower, active_ticks):
+    async def _run_case(
+        *,
+        initial_fatal=None,
+        post_poll_fatal=None,
+        release_after_poll=False,
+        kill_follower=False,
+        native_error=None,
+        shutdown_timeout_seconds=0.15,
+    ):
         events = []
-        active = [active_ticks]
+        active = [1]
         fatal_state = [None]
         rank1 = _FakeProcess(alive=True)
         native_entered = asyncio.Event()
+        first_active_poll = asyncio.Event()
 
         class _FakeServer:
             def __init__(self, *_args):
@@ -400,25 +409,30 @@ async def test_serve_fatal_drains_inflight_and_logs_drain_induced_or_follower_er
 
             def drain(self):
                 events.append("drain")
-                if drain_sets_fatal:
-                    fatal_state[0] = drain_sets_fatal
 
             def active(self):
-                val = active[0]
-                if val > 0 and active_ticks < 100:
-                    active[0] -= 1
-                    if active[0] == 0:
-                        events.append("drained_to_zero")
-                return val
+                first_active_poll.set()
+                return active[0]
 
             def stop(self, _timeout):
                 events.append("server_stop")
 
         async def fake_serve_native(_cfg, _backend, _reserve):
             native_entered.set()
-            if drain_sets_fatal:
+            if native_error is not None:
+                raise native_error
+            if post_poll_fatal:
                 signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
             await asyncio.Future()
+
+        async def _post_poll_driver():
+            await first_active_poll.wait()
+            if release_after_poll:
+                await asyncio.sleep(0.02)
+                active[0] = 0
+                events.append("released_inflight")
+            if post_poll_fatal:
+                fatal_state[0] = post_poll_fatal
 
         backend = SimpleNamespace(
             encoder=SimpleNamespace(
@@ -433,14 +447,16 @@ async def test_serve_fatal_drains_inflight_and_logs_drain_induced_or_follower_er
             stop=lambda: asyncio.sleep(0),
         )
 
+        def fake_exit(code):
+            events.append(("os_exit", code))
+            raise _FatalExit(code)
+
         monkeypatch.setattr(
             epd_launcher,
             "wait_encoder_shutdown",
             lambda srv, st, tp=(): real_wait(srv, st, tp_processes=tp, poll_interval=0.01),
         )
-        monkeypatch.setattr(
-            epd_launcher.os, "_exit", lambda code: (_ for _ in ()).throw(_FatalExit(code))
-        )
+        monkeypatch.setattr(epd_launcher.os, "_exit", fake_exit)
         monkeypatch.setitem(
             sys.modules, "smg.smg_rs", SimpleNamespace(ManagedEncoderServer=_FakeServer)
         )
@@ -460,8 +476,9 @@ async def test_serve_fatal_drains_inflight_and_logs_drain_induced_or_follower_er
             "embedding_dtype": "bfloat16",
             "embedding_backend": "mooncake",
             "processor_options": {},
-            "shutdown_timeout_seconds": 0.15,
+            "shutdown_timeout_seconds": shutdown_timeout_seconds,
         }
+        driver = asyncio.create_task(_post_poll_driver())
         task = asyncio.create_task(epd_launcher.serve(cfg, args))
         try:
             await asyncio.wait_for(native_entered.wait(), timeout=2.0)
@@ -476,44 +493,46 @@ async def test_serve_fatal_drains_inflight_and_logs_drain_induced_or_follower_er
                 task.result()
             assert exc.value.args == (1,)
         finally:
-            if not task.done():
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
+            for bg in (driver, task):
+                if not bg.done():
+                    bg.cancel()
+            await asyncio.gather(driver, task, return_exceptions=True)
         return events
 
-    # 1. Fatal error with in-flight work lets other owners finish draining before fast _exit(1).
+    # 1. Fatal error with in-flight work lets other owners release before fast _exit(1) without timeout.
     caplog.clear()
     with caplog.at_level("ERROR", logger=epd_launcher.logger.name):
         ev = await _run_case(
             initial_fatal="fatal release error",
-            drain_sets_fatal=None,
-            kill_follower=False,
-            active_ticks=2,
+            release_after_poll=True,
+            shutdown_timeout_seconds=0.5,
         )
-    assert "drained_to_zero" in ev
+    assert "released_inflight" in ev
+    assert ("os_exit", 1) in ev
+    assert ev.index("released_inflight") < ev.index(("os_exit", 1))
     assert "server_stop" not in ev
+    assert "drain timed out" not in caplog.text
     assert any("fatal release error" in r.message for r in caplog.records)
 
-    # 2. Drain-induced fatal error (recorded after drain() while active stays stuck) is logged.
+    # 2. Drain-induced fatal error recorded asynchronously after first active() poll is logged in-loop.
     caplog.clear()
     with caplog.at_level("ERROR", logger=epd_launcher.logger.name):
         await _run_case(
-            initial_fatal=None,
-            drain_sets_fatal="drain cancel unconfirmed release",
-            kill_follower=False,
-            active_ticks=999,
+            post_poll_fatal="drain cancel unconfirmed release",
+            shutdown_timeout_seconds=0.3,
         )
     assert any("drain cancel unconfirmed release" in r.message for r in caplog.records)
 
     # 3. Dead TP follower with stuck active encode logs rank + exitcode before forced _exit(1).
     caplog.clear()
     with caplog.at_level("ERROR", logger=epd_launcher.logger.name):
-        await _run_case(
-            initial_fatal=None,
-            drain_sets_fatal=None,
-            kill_follower=True,
-            active_ticks=999,
-        )
+        await _run_case(kill_follower=True)
     assert any(
         "TP follower rank 1 exited unexpectedly (exitcode=-9)" in r.message for r in caplog.records
     )
+
+    # 4. serve_native exception with stuck active encode is logged before forced _exit(1).
+    caplog.clear()
+    with caplog.at_level("ERROR", logger=epd_launcher.logger.name):
+        await _run_case(native_error=ValueError("invalid native encoder control frames"))
+    assert any("invalid native encoder control frames" in r.message for r in caplog.records)
