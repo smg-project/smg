@@ -8990,7 +8990,7 @@ fn with_pair_request_forwards_the_snapshots_prepared_input_bit() {
             of
         });
         let encode = EncodeAsk {
-            retained: None,
+            retained: prepared.then_some([0, 0]),
             generation: &snap,
             columns,
             items: EncodeItems::default(),
@@ -9007,11 +9007,17 @@ fn with_pair_request_forwards_the_snapshots_prepared_input_bit() {
             None,
             None,
             None,
-            PlacementInputs::default(),
+            PlacementInputs {
+                tried: &["grpc://e:1".into()],
+                ..Default::default()
+            },
             Stated::nothing(),
             Some(encode),
             |request| match request.lists {
-                WorkerLists::Encode(lists) => lists.prepared_input,
+                WorkerLists::Encode(lists) => {
+                    assert_eq!(request.tried.len(), usize::from(prepared));
+                    lists.prepared_input
+                }
                 _ => panic!("expected encode lists"),
             },
             no_id,

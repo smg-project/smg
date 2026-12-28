@@ -143,6 +143,7 @@ async fn scan_skips_open_sides_on_pair_and_claimed_gates() {
     {
         let _off = pd_admission::disable_for_thread(true);
         let gates = PairGates {
+            retained: None,
             prefills: prefill.workers,
             decodes: decode.workers,
             capacity: None,
@@ -160,6 +161,7 @@ async fn scan_skips_open_sides_on_pair_and_claimed_gates() {
     {
         let _on = pd_admission::disable_for_thread(false);
         let gates = PairGates {
+            retained: None,
             prefills: prefill.workers,
             decodes: decode.workers,
             capacity: None,
@@ -180,6 +182,7 @@ async fn scan_skips_open_sides_on_pair_and_claimed_gates() {
             {
                 let _off = pd_admission::disable_for_thread(true);
                 let gates = PairGates {
+                    retained: None,
                     prefills: prefill.workers,
                     decodes: decode.workers,
                     capacity: Some(capacity),
@@ -190,6 +193,7 @@ async fn scan_skips_open_sides_on_pair_and_claimed_gates() {
             {
                 let _on = pd_admission::disable_for_thread(false);
                 let gates = PairGates {
+                    retained: None,
                     prefills: prefill.workers,
                     decodes: decode.workers,
                     capacity: Some(capacity),
@@ -360,6 +364,7 @@ async fn a_side_that_closes_between_two_decisions_is_checked_on_the_second() {
         let _off = pd_admission::disable_for_thread(true);
         let ([prefill, decode], _) = pairs.lent();
         let gates = PairGates {
+            retained: None,
             prefills: prefill.workers,
             decodes: decode.workers,
             capacity: None,
@@ -416,6 +421,7 @@ async fn a_side_that_closes_between_two_decisions_is_checked_on_the_second() {
         let _off = pd_admission::disable_for_thread(true);
         let ([prefill, decode], _) = pairs.lent();
         let gates = PairGates {
+            retained: None,
             prefills: prefill.workers,
             decodes: decode.workers,
             capacity: None,
@@ -482,6 +488,7 @@ async fn a_side_that_closes_between_two_decisions_is_checked_on_the_second() {
     let _on = pd_admission::disable_for_thread(false);
     let ([prefill, decode], _) = dynamic_pairs.lent();
     let gates = PairGates {
+        retained: None,
         prefills: prefill.workers,
         decodes: decode.workers,
         capacity: None,
@@ -498,6 +505,18 @@ async fn a_side_that_closes_between_two_decisions_is_checked_on_the_second() {
         ..Default::default()
     });
     assert!(dyn_d1.try_admit_pd(1, 1));
+    let full = decode
+        .workers
+        .iter()
+        .position(|d| Arc::ptr_eq(d, &dyn_d1))
+        .unwrap();
+    let mut pinned = PairGates {
+        retained: Some([0, full as u32]),
+        ..gates
+    };
+    assert!(!pinned.has_room(full));
+    pinned.retained = Some([0, (1 - full) as u32]);
+    assert!(pinned.has_room(full), "a retry skips unrelated windows");
     for _ in 0..3 {
         let pair = select_pair(
             &dynamic_registry,

@@ -1352,6 +1352,17 @@ impl WorkerSelectionStage {
                     else {
                         return Err(Self::workers_unavailable(model_id));
                     };
+                    // Classic indexes the filtered list. The original target already picked this pair.
+                    let resolved = headers
+                        .filter(|h| {
+                            self.policy_registry.engine().is_none()
+                                && h.contains_key("x-smg-target-worker")
+                        })
+                        .cloned()
+                        .map(|mut h| {
+                            h.remove("x-smg-target-worker");
+                            h
+                        });
                     let retained = |worker: &dyn Worker| {
                         same_worker(prefill, worker) || same_worker(decode.worker(), worker)
                     };
@@ -1364,6 +1375,7 @@ impl WorkerSelectionStage {
                         .admit_encode_prefill_decode_workers(
                             model_id,
                             || PlacementInputs {
+                                headers: resolved.as_ref().or(headers),
                                 candidate_filter: Some(&retained),
                                 ..inputs
                             },
@@ -3852,7 +3864,8 @@ impl WorkerSelectionStage {
                     applies(worker) && decode_vision(worker)
                 }));
         let eligible_for = |encoders: &[Arc<dyn Worker>], worker: &dyn Worker| {
-            (!prefer_vision || decode_vision(worker))
+            (inputs.tried.is_empty() || inputs.candidate_filter.is_some_and(|keep| keep(worker)))
+                && (!prefer_vision || decode_vision(worker))
                 && partition.met_by(worker)
                 && (!needs_encode || encoders.iter().any(|e| compatible(e, worker)))
         };
@@ -3880,10 +3893,6 @@ impl WorkerSelectionStage {
         // once a worker.
         let any_worker = !prefer_vision && !needs_encode && !partition.any();
         let eligible = |worker: &dyn Worker| {
-            if !inputs.tried.is_empty() && !inputs.candidate_filter.is_some_and(|keep| keep(worker))
-            {
-                return false;
-            }
             any_worker
                 || eligible_for(&available_encode, worker)
                 || (!fallback_encode.is_empty() && eligible_for(&fallback_encode, worker))
@@ -19566,7 +19575,7 @@ mod tests {
             },
         };
 
-        let (registry, _, encoders) = prepared_epd_overload_fixture(false);
+        let (registry, classic, encoders) = prepared_epd_overload_fixture(false);
         let model = "epd-overload-model";
         let add = |port, role| {
             let worker = prepared_worker(model, port, role, Some(&sample_capability(role)), None);
@@ -19576,15 +19585,18 @@ mod tests {
         let prefill = add(8974, WorkerType::Prefill);
         let decode = add(8975, WorkerType::Decode);
         let policies = PolicyRegistry::for_engine(PolicyConfig::RoundRobin, Default::default());
-        let mut spec =
-            PolicySpec::epd_presets("consistent_hashing", "round_robin", "round_robin").unwrap();
+        let mut spec = PolicySpec::epd_presets(
+            "consistent_hashing",
+            "consistent_hashing",
+            "consistent_hashing",
+        )
+        .unwrap();
         let header = "x-smg-target-worker";
         spec.view.headers.push(header.into());
         let stages = crate::config::RouterConfig::hosted_stages(None);
-        engine_on(
-            &policies,
-            AppliedSpec::validate_in(&spec, &stages, &[]).unwrap(),
-        );
+        let applied = AppliedSpec::validate_in(&spec, &stages, &[]).unwrap();
+        assert!(applied.names_target());
+        engine_on(&policies, applied);
         let stage = WorkerSelectionStage::new(
             Arc::clone(&registry),
             Arc::new(policies),
@@ -19611,12 +19623,28 @@ mod tests {
         let plan = ExecutionPlan::EncodePrefillDecode {
             request: ProtoGenerateRequest::Sglang(Box::default()),
         };
-        stage.reselect(&mut ctx, &plan).await.unwrap();
-        let picked = ctx.workers.as_ref().unwrap();
-        assert!(Arc::ptr_eq(picked.prefill_worker().unwrap(), &prefill));
-        assert!(Arc::ptr_eq(picked.decode_worker().unwrap(), &decode));
+        for selection in [&classic, &stage] {
+            selection.reselect(&mut ctx, &plan).await.unwrap();
+            let picked = ctx.workers.as_ref().unwrap();
+            assert!(Arc::ptr_eq(picked.prefill_worker().unwrap(), &prefill));
+            assert!(Arc::ptr_eq(picked.decode_worker().unwrap(), &decode));
+            assert!(Arc::ptr_eq(
+                &picked.encode_assignments().unwrap()[0].worker,
+                &encoders[1]
+            ));
+        }
+        // A healthy encoder serving a different prefill must not suppress overload fallback.
+        for (port, role) in [(8976, WorkerType::Prefill), (8977, WorkerType::Encode)] {
+            let mut cap = sample_capability(role);
+            cap["embedding_backend"] = "other".into();
+            registry
+                .register(prepared_worker(model, port, role, Some(&cap), None))
+                .unwrap();
+        }
+        registry.set_worker_overloaded(&encoders[1], true);
+        classic.reselect(&mut ctx, &plan).await.unwrap();
         assert!(Arc::ptr_eq(
-            &picked.encode_assignments().unwrap()[0].worker,
+            &ctx.workers.as_ref().unwrap().encode_assignments().unwrap()[0].worker,
             &encoders[1]
         ));
         registry.remove_by_url(prefill.url());

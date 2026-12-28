@@ -3395,6 +3395,7 @@ fn unpairable(
 }
 
 struct PairGates<'a> {
+    retained: Option<[u32; 2]>,
     prefills: &'a [Arc<dyn Worker>],
     decodes: &'a [Arc<dyn Worker>],
     capacity: Option<&'a PrefillSelectionContext<'a>>,
@@ -3415,12 +3416,18 @@ impl PairAdmission for PairGates<'_> {
         let Some(capacity) = self.capacity else {
             return true;
         };
+        if self.retained.is_some_and(|[p, _]| p as usize != prefill) {
+            return true;
+        }
         self.prefills
             .get(prefill)
             .is_some_and(|worker| capacity.has_capacity(worker))
     }
 
     fn has_room(&self, decode: usize) -> bool {
+        if self.retained.is_some_and(|[_, d]| d as usize != decode) {
+            return true;
+        }
         self.decodes
             .get(decode)
             .is_some_and(|worker| pd_admission::has_free_room(worker.as_ref()))
@@ -3523,7 +3530,10 @@ fn with_pair_request<'e, R>(
     use std::cell::Cell;
 
     let ([prefill, decode], classes) = pairs.lent();
+    let encode = encode.map(Into::into);
+    let retained = encode.and_then(|e| e.retained);
     let gates = PairGates {
+        retained,
         prefills: prefill.workers,
         decodes: decode.workers,
         capacity: prefill_capacity,
@@ -3537,23 +3547,28 @@ fn with_pair_request<'e, R>(
         None => &gates,
     };
     let lists = PairLists::of(prefill, decode, classes, admission);
-    let (mut tried, mut decodes_tried) = (TriedIds::new(), TriedIds::new());
-    let (prefills, decodes) = pairs.wire.pools();
-    tried_ids(pairs.generation(), prefills, inputs.tried, &mut tried);
-    tried_ids(
-        pairs.generation(),
-        decodes,
-        inputs.tried,
-        &mut decodes_tried,
-    );
-    tried.append(&mut decodes_tried);
+    let mut tried = TriedIds::new();
+    if retained.is_some() {
+        // Admission uses the refused encoders' IDs to settle the retry's output tokens.
+        tried_ids(
+            pairs.generation(),
+            RoutingPool::GrpcEncode,
+            inputs.tried,
+            &mut tried,
+        );
+    } else {
+        let mut side = TriedIds::new();
+        let (prefills, decodes) = pairs.wire.pools();
+        tried_ids(pairs.generation(), prefills, inputs.tried, &mut tried);
+        tried_ids(pairs.generation(), decodes, inputs.tried, &mut side);
+        tried.append(&mut side);
+    }
     let ring;
     let lacking = Cell::new(None);
     let block = Cell::new(None);
     let lifted = Cell::new(LiftedVeto::None);
     let paid = Cell::new(inputs.paid_admission.map(Arc::clone));
     let excluded;
-    let retained;
     let mut request = match encode {
         None => {
             let sides = [Phase::Prefill, Phase::Decode];
@@ -3568,7 +3583,6 @@ fn with_pair_request<'e, R>(
             )
         }
         Some(encode) => {
-            let encode: EncodeAsk<'_> = encode.into();
             let sides = [Phase::Encode, Phase::Prefill, Phase::Decode];
             ring = ModelRing::of(engine, policies, model_id, encode.generation, &sides);
             let mut lists = EncodeLists::of(
@@ -3578,7 +3592,6 @@ fn with_pair_request<'e, R>(
                 &encode.columns.prefill_classes,
             );
             lists.prepared_input = encode.columns.prepared_input;
-            retained = encode.retained;
             if let Some([p, d]) = &retained {
                 lists.pair.prefill_places = Some(std::slice::from_ref(p));
                 lists.pair.decode_places = Some(std::slice::from_ref(d));

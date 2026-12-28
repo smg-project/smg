@@ -644,6 +644,10 @@ fn item_digest(item: &vllm::MediaRef, detail: Option<ImageDetail>) -> Vec<u8> {
 }
 
 impl PreparedInputPlan {
+    pub(crate) fn limit_deadline(&mut self, deadline: tokio::time::Instant) {
+        self.deadline = self.deadline.min(deadline.into_std());
+    }
+
     pub(crate) fn hashes(&self) -> &[Vec<u8>] {
         &self.digests
     }

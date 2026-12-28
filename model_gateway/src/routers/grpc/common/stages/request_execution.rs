@@ -287,7 +287,7 @@ pub(crate) fn execute_plan<'a>(
 
         // Dispatch consumes the encode jobs; an early error before dispatch drops them and reclaims
         // the SHM.
-        let encode = match &ctx.encode_outputs {
+        let mut encode = match &ctx.encode_outputs {
             Some(EncodeOutputs::PreparedInput(input)) if !last_attempt && sub_requests == 1 => {
                 Some(EncodeOutputs::PreparedInput(input.clone()))
             }
@@ -377,6 +377,10 @@ pub(crate) fn execute_plan<'a>(
         let dispatched_at = tokio::time::Instant::now();
         let deadline =
             request_timeout.map(|timeout| RequestDeadline::after_from(dispatched_at, timeout));
+        if let (Some(EncodeOutputs::PreparedInput(input)), Some(limit)) = (&mut encode, deadline) {
+            // Stop waiting for an encoder verdict before the outer timer can charge an unsent decode.
+            input.limit_deadline(limit.at());
+        }
         let language_model_reads_grids = ctx.routing.language_model_reads_grids;
         let dispatch = async {
             match execution_plan {
@@ -1820,18 +1824,18 @@ async fn await_prepared_prefill(
 ) -> Result<StreamResult, FailedEncode> {
     let failure = tokio::select! {
         biased;
-        result = tokio::time::timeout_at(deadline, prefill) => match result {
-            Err(_) => return Ok(Err(tonic::Status::deadline_exceeded("prepared layout expired"))),
+        result = prefill => match result {
             // An encoder's notify_forget can cancel the rendezvous before its RPC answers.
-            Ok(Err(error)) if matches!(error.code(), tonic::Code::Cancelled | tonic::Code::NotFound) => {
+            Err(error) if matches!(error.code(), tonic::Code::Cancelled | tonic::Code::NotFound) => {
                 let Ok(Some(failure)) = tokio::time::timeout_at(deadline, await_encode_failure_grace(&mut race.watch)).await else {
                     return Ok(Err(error));
                 };
                 failure
             }
-            Ok(result) => return Ok(result),
+            result => return Ok(result),
         },
         failure = encode_dispatch_failed(Some(&mut race.watch)) => failure,
+        () = tokio::time::sleep_until(deadline) => return Ok(Err(tonic::Status::deadline_exceeded("prepared layout expired"))),
     };
     let verdict = race.verdict(&failure);
     match failure {
@@ -1865,7 +1869,7 @@ async fn execute_parallel_pd(
             let deadline =
                 prepared_deadline.map_or(relative_deadline, |abs| abs.min(relative_deadline));
             let (tx, rx) = oneshot::channel();
-            ((deadline, tx), (deadline, rx))
+            (tx, (deadline, rx))
         });
     let (prepared_prefill, prepared_decode) = match prepared {
         Some((p, d)) => (Some(p), Some(d)),
@@ -1938,8 +1942,8 @@ async fn execute_parallel_pd(
             let count = prefill_count.unwrap_or_default();
             let sent = prefill_client.generate_with_cache_session(prefill_request, None, count);
             let mut stream = sent.await?;
-            if let Some((deadline, tx)) = prepared_prefill {
-                relay_prefill_layout(deadline, stream.next(), tx).await?;
+            if let Some(tx) = prepared_prefill {
+                relay_prefill_layout(stream.next().await, tx)?;
             }
             if await_identity {
                 // This is a preprocessing control item, not a token or proof
@@ -2064,14 +2068,10 @@ async fn execute_parallel_pd(
     }
 }
 
-pub(crate) async fn relay_prefill_layout(
-    deadline: tokio::time::Instant,
-    first: impl Future<Output = Option<Result<ProtoGenerateResponse, tonic::Status>>>,
+fn relay_prefill_layout(
+    item: Option<Result<ProtoGenerateResponse, tonic::Status>>,
     tx: oneshot::Sender<Vec<u8>>,
 ) -> Result<(), tonic::Status> {
-    let item = tokio::time::timeout_at(deadline, first)
-        .await
-        .map_err(|_| tonic::Status::deadline_exceeded("prepared layout expired"))?;
     let input = match item {
         Some(Ok(response)) => response.into_prepared_layout(),
         Some(Err(error)) => return Err(error),
@@ -4140,6 +4140,29 @@ pub(crate) mod tests {
         );
         assert!(
             matches!(await_prepared_prefill(never_answers(), &mut race, deadline).await, Err(FailedEncode(url)) if url == "refused")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prepared_retry_preserves_the_worker_verdict_at_the_deadline() {
+        let workers = tokenspeed_pair();
+        let (watch, tx) = encode_watch();
+        let mut race = encode_race(workers.prefill_worker().unwrap(), watch);
+        let at = tokio::time::Instant::now() + Duration::from_millis(100);
+        let failed: SideDispatch = Box::pin(async { Err(tonic::Status::not_found("prefill")) });
+        let result =
+            tokio::time::timeout_at(at, await_prepared_prefill(failed, &mut race, at)).await;
+        assert!(matches!(result, Ok(Ok(Err(s))) if s.code() == tonic::Code::NotFound));
+        assert!(
+            matches!(await_prepared_prefill(never_answers(), &mut race, at).await, Ok(Err(s)) if s.code() == tonic::Code::DeadlineExceeded)
+        );
+        tx.send_replace(Some(encoder_media_fault(
+            smg_grpc_client::WorkerMediaFault::Client,
+            "invalid_multimodal_request",
+            "bad image",
+        )));
+        assert!(
+            matches!(await_prepared_prefill(never_answers(), &mut race, at).await, Ok(Err(s)) if s.code() == tonic::Code::InvalidArgument)
         );
     }
 
@@ -8736,17 +8759,12 @@ pub(crate) mod tests {
         #[tokio::test]
         async fn relay_takes_the_layout_of_a_control_item_and_refuses_the_rest() {
             type First = Option<Result<ProtoGenerateResponse, Status>>;
-            fn soon() -> tokio::time::Instant {
-                tokio::time::Instant::now() + Duration::from_secs(5)
-            }
             fn item(response: sglang_proto::GenerateResponse) -> ProtoGenerateResponse {
                 ProtoGenerateResponse::Sglang(Box::new(response))
             }
-            async fn refused(first: First) -> (tonic::Code, String) {
+            fn refused(first: First) -> (tonic::Code, String) {
                 let (tx, _rx) = oneshot::channel();
-                let status = relay_prefill_layout(soon(), std::future::ready(first), tx)
-                    .await
-                    .unwrap_err();
+                let status = relay_prefill_layout(first, tx).unwrap_err();
                 (status.code(), status.message().to_owned())
             }
             let layout = sglang_proto::GenerateResponse {
@@ -8755,13 +8773,7 @@ pub(crate) mod tests {
             };
 
             let (tx, rx) = oneshot::channel();
-            relay_prefill_layout(
-                soon(),
-                std::future::ready(Some(Ok(item(layout.clone())))),
-                tx,
-            )
-            .await
-            .unwrap();
+            relay_prefill_layout(Some(Ok(item(layout.clone()))), tx).unwrap();
             assert_eq!(rx.await.unwrap(), vec![7, 8, 9]);
 
             let no_export = (
@@ -8769,33 +8781,20 @@ pub(crate) mod tests {
                 "P did not export prepared input".to_owned(),
             );
             let empty = sglang_proto::GenerateResponse::default();
-            assert_eq!(refused(Some(Ok(item(empty)))).await, no_export);
+            assert_eq!(refused(Some(Ok(item(empty)))), no_export);
             let output = sglang_proto::GenerateResponse {
                 response: Some(sglang_proto::generate_response::Response::Chunk(
                     sglang_proto::GenerateStreamChunk::default(),
                 )),
                 ..layout
             };
-            assert_eq!(refused(Some(Ok(item(output)))).await, no_export);
+            assert_eq!(refused(Some(Ok(item(output)))), no_export);
             let other_wire = Some(Ok(ProtoGenerateResponse::Vllm(Box::default())));
-            assert_eq!(refused(other_wire).await, no_export);
-            assert_eq!(refused(None).await, no_export);
+            assert_eq!(refused(other_wire), no_export);
+            assert_eq!(refused(None), no_export);
             assert_eq!(
-                refused(Some(Err(Status::unavailable("prefill left")))).await,
+                refused(Some(Err(Status::unavailable("prefill left")))),
                 (tonic::Code::Unavailable, "prefill left".to_owned())
-            );
-
-            let (tx, _rx) = oneshot::channel();
-            let late = relay_prefill_layout(
-                tokio::time::Instant::now(),
-                std::future::pending::<First>(),
-                tx,
-            )
-            .await
-            .unwrap_err();
-            assert_eq!(
-                (late.code(), late.message()),
-                (tonic::Code::DeadlineExceeded, "prepared layout expired")
             );
         }
 
