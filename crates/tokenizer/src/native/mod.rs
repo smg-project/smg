@@ -1262,8 +1262,6 @@ impl AddedSlot {
 const MAX_MERGE_TOKENS: usize = 2_048;
 /// Maximum byte length of any added token in a merged fast scan.
 const MAX_MERGE_TOKEN_BYTES: usize = 96;
-/// Maximum non-framed residual tokens allowed beside delimiter-framed groups.
-const MAX_MERGE_RESIDUALS: usize = 4;
 /// Maximum distinct framed opening bytes accepted by the framed-set verifier.
 const MAX_MERGE_FRAMED_GROUPS: usize = 2;
 
@@ -1288,13 +1286,13 @@ impl MergedFast {
 }
 
 #[inline(always)]
-fn set_byte(mask: &mut [u64; 4], byte: u8) {
-    mask[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
+fn set_bit(set: &mut [u64; 4], byte: u8) {
+    set[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
 }
 
 #[inline(always)]
-fn has_byte(mask: &[u64; 4], byte: u8) -> bool {
-    (mask[usize::from(byte >> 6)] >> (byte & 63)) & 1 != 0
+fn bit(set: &[u64; 4], byte: u8) -> bool {
+    (set[usize::from(byte >> 6)] >> (byte & 63)) & 1 != 0
 }
 
 fn has_boundary_overlap(left: &[u8], right: &[u8]) -> bool {
@@ -1309,7 +1307,7 @@ fn has_any_substring(needles: &[&[u8]], haystacks: &[&[u8]]) -> bool {
     })
 }
 
-/// Proves two unstripped added-token sets disjoint across framed groups and tiny residuals.
+/// Proves two unstripped added-token sets disjoint across framed groups and residual tokens.
 fn are_disjoint_framed_sets(raw: &[Added], normalized: &[Added]) -> bool {
     if raw.is_empty() || normalized.is_empty() || raw.len() + normalized.len() > MAX_MERGE_TOKENS {
         return false;
@@ -1317,7 +1315,10 @@ fn are_disjoint_framed_sets(raw: &[Added], normalized: &[Added]) -> bool {
     let mut first_counts = [0u16; 256];
     for token in raw.iter().chain(normalized.iter()) {
         let len = token.content.len();
-        if token.lstrip || token.rstrip || !(2..=MAX_MERGE_TOKEN_BYTES).contains(&len) {
+        if token.lstrip
+            || token.rstrip
+            || !(fast_added::MIN_FAST_TOKEN_BYTES..=MAX_MERGE_TOKEN_BYTES).contains(&len)
+        {
             return false;
         }
         first_counts[usize::from(token.content.as_bytes()[0])] += 1;
@@ -1332,7 +1333,7 @@ fn are_disjoint_framed_sets(raw: &[Added], normalized: &[Added]) -> bool {
             }
             opens[open_len] = byte as u8;
             open_len += 1;
-            set_byte(&mut open_mask, byte as u8);
+            set_bit(&mut open_mask, byte as u8);
         }
     }
     if open_len == 0 {
@@ -1354,7 +1355,7 @@ fn are_disjoint_framed_sets(raw: &[Added], normalized: &[Added]) -> bool {
                 }
                 closers[closer_len] = last;
                 closer_len += 1;
-                set_byte(&mut close_mask, last);
+                set_bit(&mut close_mask, last);
             }
         }
         if closer_len == 0 {
@@ -1375,23 +1376,23 @@ fn are_disjoint_framed_sets(raw: &[Added], normalized: &[Added]) -> bool {
     ] {
         for token in tokens {
             let bytes = token.content.as_bytes();
-            if has_byte(&open_mask, bytes[0]) {
+            if bit(&open_mask, bytes[0]) {
                 if bytes[1..bytes.len() - 1]
                     .iter()
-                    .any(|&b| has_byte(&delim_mask, b))
+                    .any(|&b| bit(&delim_mask, b))
                 {
                     return false;
                 }
                 framed.push(bytes);
             } else {
-                if bytes.iter().any(|&b| has_byte(&delim_mask, b)) {
+                if bytes.iter().any(|&b| bit(&delim_mask, b)) {
                     return false;
                 }
                 residuals.push(bytes);
             }
         }
     }
-    if raw_res.len() + norm_res.len() > MAX_MERGE_RESIDUALS {
+    if open_len + raw_res.len() + norm_res.len() > fast_added::MAX_FAST_FIRST_BYTES {
         return false;
     }
     let (small, large) = if raw_framed.len() <= norm_framed.len() {
@@ -3379,11 +3380,16 @@ impl NativeEncoder {
             self.push_merged(merged, text, chunked, &mut units);
             return units;
         }
+        self.push_two_set(text, chunked, &mut units);
+        units
+    }
+
+    #[inline(always)]
+    fn push_two_set<'t>(&self, text: &'t str, chunked: bool, units: &mut Units<'t>) {
         self.raw_added.split(text, |segment| match segment {
             Segment::Added(id) => units.push(Segment::Added(id)),
-            Segment::Text(text) => self.push_normalized(text, chunked, &mut units),
+            Segment::Text(gap) => self.push_normalized(gap, chunked, units),
         });
-        units
     }
 
     #[inline(never)]
@@ -3405,11 +3411,7 @@ impl NativeEncoder {
         }
         if state.handed_over {
             if cursor < text.len() {
-                self.raw_added
-                    .split(&text[cursor..], |segment| match segment {
-                        Segment::Added(id) => units.push(Segment::Added(id)),
-                        Segment::Text(gap) => self.push_normalized(gap, chunked, units),
-                    });
+                self.push_two_set(&text[cursor..], chunked, units);
             }
             return;
         }
