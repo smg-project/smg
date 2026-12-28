@@ -53,6 +53,7 @@ use smg_mesh::{
 use smg_worker::metrics::series as worker_series;
 use tokio::{signal, spawn, sync::watch};
 use tracing::{debug, error, info, warn, Level};
+use uuid::Uuid;
 use wfaas::LoggingSubscriber;
 
 mod responses_ws;
@@ -1041,19 +1042,47 @@ async fn get_worker(
     }
 }
 
+// A misspelled opt-in must not silently perform an ordinary deletion.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteWorkerQuery {
+    #[serde(default)]
+    report_drain: bool,
+}
+
 async fn delete_worker(
     State(state): State<Arc<AppState>>,
     AdminPath(worker_id_raw): AdminPath<String>,
+    AdminQuery(query): AdminQuery<DeleteWorkerQuery>,
 ) -> Response {
-    match state
+    let service = &state.context.worker_service;
+    let removal = if query.report_drain {
+        service.delete_worker_with_drain(&worker_id_raw).await
+    } else {
+        service.delete_worker(&worker_id_raw).await
+    };
+    removal.into_response()
+}
+
+async fn get_worker_drain(
+    State(state): State<Arc<AppState>>,
+    AdminPath((gateway_instance_id, receipt_id)): AdminPath<(Uuid, Uuid)>,
+) -> Response {
+    state
         .context
         .worker_service
-        .delete_worker(&worker_id_raw)
-        .await
-    {
-        Ok(result) => result.into_response(),
-        Err(err) => err.into_response(),
-    }
+        .get_worker_drain(gateway_instance_id, receipt_id)
+        .map(Json)
+        .into_response()
+}
+
+// Apply outside authentication and extraction so even a rejected lookup isn't cached.
+async fn no_store_worker_drain(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        http::header::CACHE_CONTROL,
+        http::HeaderValue::from_static("no-store"),
+    );
+    response
 }
 
 async fn update_worker(
@@ -1654,6 +1683,10 @@ pub fn build_apps(
                 .patch(update_worker)
                 .delete(delete_worker),
         );
+    let worker_drain_routes = Router::new().route(
+        "/worker-drains/{gateway_instance_id}/{receipt_id}",
+        get(get_worker_drain),
+    );
     let worker_routes = if app_state.context.follows_controller() {
         worker_routes.route_layer(axum::middleware::from_fn(refuse_worker_writes))
     } else {
@@ -1678,7 +1711,10 @@ pub fn build_apps(
         }
     };
     let admin_routes = apply_control_plane_auth(admin_routes);
-    let worker_routes = apply_control_plane_auth(worker_routes);
+    let worker_routes = apply_control_plane_auth(worker_routes).merge(
+        apply_control_plane_auth(worker_drain_routes)
+            .route_layer(axum::middleware::map_response(no_store_worker_drain)),
+    );
 
     // The gated routes take the control-plane check alone, never the shared-key fallback; without
     // control-plane auth they are not mounted and answer 404.

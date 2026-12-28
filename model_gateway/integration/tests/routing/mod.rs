@@ -23,6 +23,7 @@ pub mod test_pd_routing;
 pub mod transcription_body_cap_test;
 pub mod upstream_effort_alias_test;
 pub mod upstream_http2_test;
+pub mod worker_drain_test;
 pub mod worker_management_test;
 
 #[expect(clippy::unwrap_used, reason = "test helper")]

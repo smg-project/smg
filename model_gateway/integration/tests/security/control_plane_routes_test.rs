@@ -12,6 +12,11 @@ use crate::common::{
 
 fn concrete(path: &str) -> String {
     path.replace("{worker_id}", "no-such-worker")
+        .replace(
+            "{gateway_instance_id}",
+            "00000000-0000-0000-0000-000000000001",
+        )
+        .replace("{receipt_id}", "00000000-0000-0000-0000-000000000002")
         .replace("{module_uuid}", "no-such-module")
         .replace("{tokenizer_id}", "no-such-tokenizer")
 }
@@ -23,7 +28,7 @@ async fn every_listed_route_sits_behind_the_control_plane_authentication_and_ans
     let app = create_test_app_with_context_and_auth(
         ctx.router.clone(),
         ctx.app_context.clone(),
-        Some(control_plane_auth()),
+        Some(control_plane_auth(false)),
     );
 
     for (method, path) in CONTROL_PLANE_ROUTES {
