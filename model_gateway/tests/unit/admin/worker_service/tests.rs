@@ -1566,7 +1566,8 @@ async fn the_reads_of_a_worker_show_an_address_that_is_not_plain_in_the_log_form
 }
 
 #[tokio::test]
-async fn late_patch_during_parked_create_worker_still_blocks_duplicate_post_and_allows_delete() {
+async fn late_patch_during_parked_create_worker_still_blocks_duplicate_post_and_get_shows_pending()
+{
     use std::{
         future::{poll_fn, Future},
         task::Poll,
@@ -1658,17 +1659,33 @@ async fn late_patch_during_parked_create_worker_still_blocks_duplicate_post_and_
         "second POST must be refused as CreateInProgress even after late PATCH, got {second_polled:?}"
     );
 
-    // The URL's status entry is the PATCH's now: a DELETE still finds the parked registration.
-    service
-        .delete_worker(first_id.as_str())
-        .await
-        .expect("DELETE of the parked id is accepted");
-    assert!(
-        QueueTest::state(&queue)
-            .cancelled_before_start
-            .contains(&first_id),
-        "a DELETE must mark the parked POST's id after a late PATCH took its status entry"
-    );
+    // GET shows the registration that the 409 points to, whatever stands at the URL.
+    let patch_entry = queue.get_status(url).expect("the PATCH's entry");
+    assert_eq!(patch_entry.job_type, "UpdateWorker");
+    let failed = |job_type| JobStatus::failed(job_type, url, "the worker left".to_string());
+    for (entry, status) in [
+        ("the PATCH's entry", Some(patch_entry)),
+        ("a failed PATCH", Some(failed("UpdateWorker"))),
+        ("a failed late PUT", Some(failed(Job::REGISTRATION_TYPE))),
+        ("no entry", None),
+    ] {
+        let statuses = QueueTest::state(&queue).status_map;
+        statuses.remove(url);
+        if let Some(status) = status {
+            statuses.insert(url.to_string(), status);
+        }
+        let shown = service
+            .get_worker(first_id.as_str())
+            .unwrap_or_else(|err| panic!("GET under {entry}: {err:?}"))
+            .0
+            .job_status
+            .expect("a pending worker carries its job's status");
+        assert_eq!(
+            (shown.job_type.as_str(), shown.status.as_str()),
+            (Job::REGISTRATION_TYPE, "pending"),
+            "GET under {entry}"
+        );
+    }
 
     drop(slot2);
     let created = first_post
@@ -1679,10 +1696,66 @@ async fn late_patch_during_parked_create_worker_still_blocks_duplicate_post_and_
         queue.has_registration_in_flight(url),
         "queued POST must retain active_registrations"
     );
-    assert!(
-        QueueTest::state(&queue)
-            .cancelled_before_start
-            .contains(&first_id),
-        "queued POST must retain the DELETE cancel mark"
-    );
+}
+
+#[tokio::test]
+async fn a_delete_after_a_late_patch_sets_no_mark_and_keeps_its_removal_behind_the_registration() {
+    use crate::workflow::WorkflowEngines;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let router_config = RouterConfig::default();
+    let context = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
+    assert!(context
+        .workflow_engines
+        .set(WorkflowEngines::new(&router_config))
+        .is_ok());
+    let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&context));
+    let held = Arc::new(std::sync::OnceLock::new());
+    assert!(held.set(Arc::clone(&queue)).is_ok());
+    let service = WorkerService::new(Arc::clone(&registry), held, router_config);
+
+    // A registration that has no worker yet, and a data-parallel one whose ranks stand already.
+    for (url, ranks) in [("http://10.0.0.8:8000", 0), ("http://10.0.0.9:8000", 2)] {
+        let claim = queue
+            .claim_guard_if_idle(&registration(url))
+            .expect("an idle URL is claimed");
+        let id = registry.reserve_id_for_url(url);
+        for rank in 0..ranks {
+            let worker = BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .model(ModelCard::new("served"))
+                .dp_config(rank, ranks)
+                .build();
+            registry
+                .register(Arc::new(worker))
+                .expect("a rank registers");
+        }
+        // A late PATCH took the URL's entry and has ended.
+        let state = QueueTest::state(&queue);
+        state.status_map.remove(url);
+
+        service
+            .delete_worker(id.as_str())
+            .await
+            .expect("the DELETE is admitted");
+        assert!(
+            !state.cancelled_before_start.contains(&id),
+            "{url}: a mark here outlives a dropped POST, and hides the ranks' removal"
+        );
+        let kept = state.kept.get(url).expect("the removal is kept");
+        let Some(Job::RemoveWorker {
+            expected_revisions: Some(pins),
+            ..
+        }) = kept.removals.front()
+        else {
+            panic!("{url}: the kept job is no pinned removal");
+        };
+        assert_eq!(
+            pins.len(),
+            ranks + 1,
+            "{url}: the id and its ranks: {pins:?}"
+        );
+        drop(kept);
+        drop(claim);
+    }
 }

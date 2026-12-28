@@ -1144,15 +1144,73 @@ async fn a_registrations_count_stands_while_its_failure_is_told() {
     );
 }
 
-#[cfg(debug_assertions)]
 #[tokio::test]
-#[should_panic(expected = "a claim is submitted to its own queue with the job it was taken for")]
-async fn a_claim_submitted_with_another_job_panics_in_a_debug_build() {
+async fn a_claim_submitted_with_another_job_is_refused_and_releases_its_claim() {
     let ScriptQueue { host, queue, .. } = ScriptQueue::<Work>::new(false);
+    let url = Work::Other("claimed").key().to_string();
+
+    // Mismatched job type.
     let claim = queue
         .claim_guard_if_idle(&Work::Other("claimed"))
         .expect("an idle URL is claimed");
-    let _ = queue.submit_guarded(Work::Removal("another"), claim).await;
+    let err = queue
+        .submit_guarded(Work::Removal("another"), claim)
+        .await
+        .expect_err("mismatched job type must be refused");
+    assert!(err.contains("own queue"), "unexpected error: {err}");
+    assert!(!queue.has_registration_in_flight(&url));
+    assert!(queue.get_status(&url).is_none());
+
+    // Mismatched queue.
+    let ScriptQueue {
+        host: other_host,
+        queue: other_queue,
+        ..
+    } = ScriptQueue::<Work>::new(false);
+    let claim = queue
+        .claim_guard_if_idle(&Work::Other("claimed"))
+        .expect("original queue is claimable again");
+    let err = other_queue
+        .submit_guarded(Work::Other("claimed"), claim)
+        .await
+        .expect_err("mismatched queue must be refused");
+    assert!(err.contains("own queue"), "unexpected error: {err}");
+    assert!(!queue.has_registration_in_flight(&url));
+    assert!(queue.get_status(&url).is_none());
+    assert!(!other_queue.has_registration_in_flight(&url));
+
+    // Mismatched URL.
+    let ScriptQueue {
+        host: url_host,
+        queue: url_queue,
+        ..
+    } = ScriptQueue::<WorkerJob>::new(false);
+    let job_a = WorkerJob::Add {
+        spec: Box::new(WorkerSpec::new("http://worker-a:8000")),
+        mode: WorkerRegistrationMode::CreateOnly,
+        asker: WorkerJobAsker::Api,
+        expected_pool_tls_digest: None,
+    };
+    let job_b = WorkerJob::Add {
+        spec: Box::new(WorkerSpec::new("http://worker-b:8000")),
+        mode: WorkerRegistrationMode::CreateOnly,
+        asker: WorkerJobAsker::Api,
+        expected_pool_tls_digest: None,
+    };
+    let claim = url_queue
+        .claim_guard_if_idle(&job_a)
+        .expect("worker-a claims");
+    let err = url_queue
+        .submit_guarded(job_b, claim)
+        .await
+        .expect_err("mismatched URL must be refused");
+    assert!(err.contains("own queue"), "unexpected error: {err}");
+    assert!(!url_queue.has_registration_in_flight("http://worker-a:8000"));
+    assert!(url_queue.get_status("http://worker-a:8000").is_none());
+    assert!(!url_queue.has_registration_in_flight("http://worker-b:8000"));
+
+    drop(url_host);
+    drop(other_host);
     drop(host);
 }
 

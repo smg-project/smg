@@ -467,16 +467,20 @@ impl<H: JobHost> JobQueue<H> {
         job: H::Job,
         claim: ClaimGuard<'_, H>,
     ) -> Result<(), String> {
-        debug_assert!(
-            std::ptr::eq(claim.queue, self)
-                && claim.url == job.key()
-                && claim.job_type == job.job_type(),
-            "a claim is submitted to its own queue with the job it was taken for"
-        );
+        if !std::ptr::eq(claim.queue, self)
+            || claim.url != job.key()
+            || claim.job_type != job.job_type()
+        {
+            return Err(
+                "a claim must be submitted to its own queue with the job it was taken for"
+                    .to_string(),
+            );
+        }
         self.submit_inner(job, Some(claim), None).await
     }
 
-    /// Whether a registration job is claimed, queued, or running for `key`.
+    /// Whether a counted registration is in flight for `key`, from its guarded claim (else its
+    /// queue slot) to its end; a [`Self::claim_if_idle`] claim shows only in the status entry.
     pub fn has_registration_in_flight(&self, key: &str) -> bool {
         self.active_registrations.contains_key(key)
     }
