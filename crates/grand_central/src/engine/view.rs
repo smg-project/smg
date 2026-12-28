@@ -11,7 +11,7 @@ use std::sync::atomic::AtomicU64;
 
 use rustc_hash::FxHashMap;
 #[cfg(feature = "in-process")]
-use smg_worker::load::state::DecodeSlot;
+use smg_worker::load::state::{DecodeSlot, OverlapTable};
 
 use super::demands::DemandFacts;
 use crate::{load::signals, policies::consistent_hashing::LentRing};
@@ -945,6 +945,8 @@ pub struct Candidate {
     pub load_sampled_at_micros: u64,
     /// Position in the worker snapshot borrowed by this decision.
     pub(crate) decode_slot: Option<std::num::NonZeroU32>,
+    /// One-based slot in [`RequestFacts::overlap`]'s snapshot table.
+    pub(crate) overlap_slot: Option<std::num::NonZeroU32>,
     /// Publication number of `load` in the worker snapshot; zero for none.
     pub(crate) load_publication: u64,
     /// The session key of the request is pinned to this worker. A host
@@ -1282,6 +1284,28 @@ impl DecodeKv<'_> {
     }
 }
 
+/// Worker-owned placeholder overlap table borrowed once per decision.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(feature = "in-process"), derive(PartialEq, Eq))]
+pub(crate) struct OverlapView<'a> {
+    #[cfg(feature = "in-process")]
+    pub table: OverlapTable<'a>,
+    #[cfg(feature = "in-process")]
+    pub snapshot_ptr: usize,
+    #[cfg(feature = "in-process")]
+    pub origin: std::time::Instant,
+    #[cfg(not(feature = "in-process"))]
+    pub _marker: std::marker::PhantomData<&'a ()>,
+}
+
+#[cfg(feature = "in-process")]
+impl PartialEq for OverlapView<'_> {
+    #[inline(always)]
+    fn eq(&self, other: &Self) -> bool {
+        self.snapshot_ptr == other.snapshot_ptr && self.origin == other.origin
+    }
+}
+
 /// One request as a decision sees it. Borrowed from the host for the
 /// duration of the decision.
 ///
@@ -1547,6 +1571,8 @@ pub struct RequestFacts<'a> {
     pub(crate) held_tokens: u32,
     /// Worker-owned measurements for the decode side of a PD placement.
     pub(crate) decode_kv: Option<&'a DecodeKv<'a>>,
+    /// Worker-owned placeholder overlap table when a mixed placeholder report is live.
+    pub(crate) overlap: Option<&'a OverlapView<'a>>,
 }
 
 /// The multiplier that spreads a session's model and phase over its key.

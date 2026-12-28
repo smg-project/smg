@@ -2776,3 +2776,156 @@ fn a_session_affinity_decision_after_the_first_allocates_nothing() {
     );
     assert_eq!(allocations, 0, "a session-affinity decision allocated");
 }
+
+#[cfg(feature = "in-process")]
+#[test]
+fn placeholder_has_room_after_the_first_decision_allocates_nothing() {
+    use std::sync::Arc;
+
+    use smg_grand_central::engine::{
+        decide as decide_pool, worker_id, DecisionClock, Live, PoolRecords,
+    };
+    use smg_worker::{
+        identity::basic::Worker,
+        load::state::LoadSnapshot,
+        test_support::{BasicWorkerBuilder, WorkerRegistry},
+        worker::{
+            ConnectionMode, RuntimeType, SchedulerLoadSnapshot, WorkerLoadResponse, WorkerStatus,
+        },
+    };
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let make = |url: &str| {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&w)).expect("register");
+        w
+    };
+    let a = make("grpc://alloc-hr-a.invalid:50051");
+    let b = make("grpc://alloc-hr-b.invalid:50051");
+    b.increment_load();
+    b.increment_load();
+    let workers = [Arc::clone(&a), Arc::clone(&b)];
+    let clock = DecisionClock::new();
+    let t0 = Instant::now() + Duration::from_secs(5);
+    let t_rel = t0 + Duration::from_millis(80);
+    let t_send = t0 + Duration::from_millis(95);
+    let t_ph = t0 + Duration::from_millis(100);
+    let t_after = t0 + Duration::from_millis(105);
+    let now = t0 + Duration::from_millis(110);
+
+    let grouped = WorkerLoadResponse {
+        dp_rank_count: 2,
+        dp_rank_count_unverified: true,
+        sampled_at: Some(t_rel),
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                sampled_at: Some(t_rel),
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                is_placeholder: true,
+                num_waiting_uncached_tokens: 4_000,
+                sampled_at: Some(t_ph),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let idle = WorkerLoadResponse {
+        dp_rank_count: 1,
+        sampled_at: Some(t_ph),
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank: 0,
+            sampled_at: Some(t_ph),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let loads = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![(a.url().to_owned(), grouped), (b.url().to_owned(), idle)],
+        |url| registry.get_by_url(url),
+    );
+
+    let doc: PolicySpec = serde_json::from_value(serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "p": {
+                "filter": [
+                    "healthy",
+                    {
+                        "has-room": {
+                            "used": {
+                                "load.waiting_uncached_tokens": 1.0,
+                                "sent.tokens": 1.0
+                            },
+                            "capacity_per_worker": 5_000.0
+                        }
+                    }
+                ],
+                "score": ["least-requests"],
+                "pick": "best"
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p" }]
+    }))
+    .expect("parse");
+    let spec = AppliedSpec::validate(&doc).expect("valid");
+    let records = PoolRecords::new(&workers, &spec, &clock);
+    let mut lease = Lease::default();
+    lease.issued_micros = clock.micros(t_send);
+    lease.tokens = 4_000;
+    let mut target = Target::default();
+    target.id = worker_id(a.as_ref());
+    spec.engine()
+        .on_dispatched(&lease, &target, Side::Single, 0);
+    a.increment_load();
+
+    let cx = Constraints::default();
+    let live = Live::at(spec.engine(), &clock, now, Some(&loads), None);
+    let mut warm = RequestFacts::default();
+    let first = decide_pool(spec.engine(), &records, &workers, &live, &mut warm, &cx);
+    assert_eq!(
+        first
+            .pick()
+            .and_then(|p| p.targets.first())
+            .map(|t| t.position),
+        Some(0)
+    );
+
+    let mut run = RequestFacts::default();
+    let (dec, allocs) =
+        allocations_during(|| decide_pool(spec.engine(), &records, &workers, &live, &mut run, &cx));
+    assert_eq!(
+        dec.pick()
+            .and_then(|p| p.targets.first())
+            .map(|t| t.position),
+        Some(0)
+    );
+    assert_eq!(allocs, 0, "placeholder has-room O(1) path allocated");
+
+    lease.issued_micros = clock.micros(t_after);
+    lease.tokens = 500;
+    spec.engine()
+        .on_dispatched(&lease, &target, Side::Single, 0);
+    let mut run_scan = RequestFacts::default();
+    let (dec_scan, allocs_scan) = allocations_during(|| {
+        decide_pool(spec.engine(), &records, &workers, &live, &mut run_scan, &cx)
+    });
+    assert_eq!(
+        dec_scan
+            .pick()
+            .and_then(|p| p.targets.first())
+            .map(|t| t.position),
+        Some(0)
+    );
+    assert_eq!(allocs_scan, 0, "placeholder has-room O(n) path allocated");
+}

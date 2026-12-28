@@ -305,6 +305,18 @@ impl HasRoomRule {
                 .map_or_else(DispatchCounts::default, |sent| sent.pass(facts).counts(row))
         };
         let asked = self.asked(facts);
+        #[cfg(feature = "in-process")]
+        if WAITING && self.terms.reconciles_placeholders() {
+            if let (Some(sent), Some(view)) = (&self.sent, facts.overlap) {
+                return self.fits_with::<RESIDENT, WAITING, KV_OR_RUNNING>(
+                    asked,
+                    facts,
+                    row,
+                    || None,
+                    |used| within(used + sent.pass(facts).reconciled(view, row, &self.terms)),
+                );
+            }
+        }
         self.fits_with::<RESIDENT, WAITING, KV_OR_RUNNING>(
             asked,
             facts,
@@ -329,6 +341,19 @@ impl HasRoomRule {
             .as_ref()
             .map(|sent| sent.pass(facts))
             .filter(|sends| sends.holds_any());
+        #[cfg(feature = "in-process")]
+        if WAITING && self.terms.reconciles_placeholders() {
+            if let (Some(sends), Some(view)) = (&sends, facts.overlap) {
+                self.rows_by::<RESIDENT, WAITING, KV_OR_RUNNING>(
+                    facts,
+                    candidates,
+                    kept,
+                    |_| None,
+                    |row, used| within(row, used + sends.reconciled(view, row, &self.terms)),
+                );
+                return;
+            }
+        }
         match &sends {
             Some(sends) => self.rows_by::<RESIDENT, WAITING, KV_OR_RUNNING>(
                 facts,
@@ -396,6 +421,18 @@ impl HasRoomRule {
                     .filter(|sends| sends.holds_any())
             },
             |sends, row| {
+                #[cfg(feature = "in-process")]
+                if WAITING && self.terms.reconciles_placeholders() {
+                    if let (Some(sends), Some(view)) = (sends.as_ref(), facts.overlap) {
+                        return self.fits_with::<RESIDENT, WAITING, KV_OR_RUNNING>(
+                            asked,
+                            facts,
+                            row,
+                            || None,
+                            |used| within(row, used + sends.reconciled(view, row, &self.terms)),
+                        );
+                    }
+                }
                 self.fits_with::<RESIDENT, WAITING, KV_OR_RUNNING>(
                     asked,
                     facts,

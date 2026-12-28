@@ -11,8 +11,9 @@ use smg_worker::{
 
 use crate::{
     document::spec::AcrossRanks,
-    engine::view::{LoadRow, Role, SignalSource},
+    engine::view::{Candidate, LoadRow, OverlapView, Role, SignalSource},
     load::signals::SignalColumn,
+    tracking::dispatch_credit::released_through,
 };
 
 /// One worker's load row sums request and token counts and averages KV
@@ -302,6 +303,38 @@ fn joined(across: AcrossRanks, so_far: f64, next: f64) -> f64 {
         AcrossRanks::Max => so_far.max(next),
         AcrossRanks::Min => so_far.min(next),
     }
+}
+
+/// Single active token-only placeholder `(cutoff_micros, cap_tokens)` above `rel`, or `None`.
+pub(crate) fn single_placeholder_cap(
+    view: &OverlapView<'_>,
+    row: &Candidate,
+    (rel, delay, ttl): (u64, u64, u64),
+) -> Option<(u64, u64)> {
+    let ranks = view.table.get(row.overlap_slot?)?;
+    let mut single: Option<(u64, u64)> = None;
+    for rank in ranks {
+        let cap = u64::from(rank.waiting_tokens);
+        if cap == 0 && rank.waiting_reqs == 0 {
+            continue;
+        }
+        let at = if rank.is_placeholder {
+            rank.observe_at
+        } else {
+            rank.sampled_at
+        };
+        let micros = u64::try_from(at.saturating_duration_since(view.origin).as_micros())
+            .unwrap_or(u64::MAX);
+        let cutoff = released_through(micros, delay, ttl);
+        if cutoff <= rel {
+            continue;
+        }
+        if !rank.is_placeholder || rank.waiting_reqs > 0 || cap == 0 || single.is_some() {
+            return None;
+        }
+        single = Some((cutoff, cap));
+    }
+    single
 }
 
 #[cfg(test)]

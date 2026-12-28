@@ -38,7 +38,7 @@ use crate::engine::{
         Scratch, UNWRITTEN_ROOM,
     },
     in_process::lists::LentList,
-    records::{with_shadow::Lends, HeldCells, Live, PoolRecords},
+    records::{bind_overlap, with_shadow::Lends, HeldCells, Live, PoolRecords},
     view::{AffinityFacts, Constraints, Phase, RequestFacts, Role, Session, SessionCountedUnder},
 };
 
@@ -390,6 +390,7 @@ impl EncodeLists<'_> {
                 ..*facts
             });
             let facts = measured.as_ref().unwrap_or(facts);
+            bind_overlap!(live, spec.engine(), facts);
             let (pk, dk) = (prefill_key.is_some(), decode_key.is_some());
             let prefill_prep = prefill_records.prepare_kept((workers, &live), (prefills, pk, true));
             let decode_prep =

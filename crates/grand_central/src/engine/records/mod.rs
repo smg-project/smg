@@ -26,7 +26,7 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use smg_worker::{
     identity::basic::{BasicWorker, Worker},
-    load::state::{load_clock_packed, LoadSnapshot, ScoredRow, ScoredRowTable},
+    load::state::{load_clock_packed, LoadKey, LoadSnapshot, ScoredRow, ScoredRowTable},
     runtime::{DecodeMembers, PoolRoutingSummary, WorkerRuntime},
     worker::{WorkerLoadResponse, WorkerSpec, WorkerStatus},
 };
@@ -46,8 +46,8 @@ use super::{
     demands::{DemandFacts, Demands, LeastStated, UnmetDemand},
     framework::{Engine, Scratch},
     view::{
-        Candidate, DecodeKv, Engines, FixedFacts, Health, LoadRow, OverloadRegime, Phase,
-        PoolFacts, Role, WireModes, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS,
+        Candidate, DecodeKv, Engines, FixedFacts, Health, LoadRow, OverlapView, OverloadRegime,
+        Phase, PoolFacts, RequestFacts, Role, WireModes, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS,
     },
 };
 use crate::{
@@ -58,6 +58,34 @@ use crate::{
     },
     policies::{least_load::reserve_decode_waits, round_robin::RoundRobin},
 };
+
+macro_rules! bind_overlap {
+    ($live:expr, $engine:expr, $facts:ident) => {
+        let overlap_view = $live.overlap();
+        let (mut rebound, _lending);
+        let $facts = if $facts.overlap == overlap_view.as_ref() {
+            &*$facts
+        } else {
+            rebound = *$facts;
+            rebound.overlap = overlap_view.as_ref();
+            _lending = $engine.lend_on($facts, &rebound);
+            &rebound
+        };
+    };
+}
+pub(crate) use bind_overlap;
+
+#[cold]
+#[inline(never)]
+pub(crate) fn rebind_overlap<R>(
+    live: &Live<'_>,
+    engine: &Engine,
+    facts: &RequestFacts<'_>,
+    run: impl FnOnce(&RequestFacts<'_>) -> R,
+) -> R {
+    bind_overlap!(live, engine, facts);
+    run(facts)
+}
 
 /// The fingerprint of the worker's address, so every object registered at one address shares it
 /// across a request's attempts and membership changes.
@@ -358,6 +386,24 @@ impl<'a> Live<'a> {
         self.now_micros
     }
 
+    #[inline(always)]
+    pub(crate) fn needs_overlap(&self, facts: &RequestFacts<'_>) -> bool {
+        facts.overlap.is_some()
+            || self
+                .loads
+                .is_some_and(|loads| loads.has_placeholder_waiting())
+    }
+
+    #[inline(always)]
+    pub(crate) fn overlap(&self) -> Option<OverlapView<'a>> {
+        let loads = self.loads.filter(|loads| loads.has_placeholder_waiting())?;
+        Some(OverlapView {
+            table: loads.overlap_table(),
+            snapshot_ptr: Arc::as_ptr(loads) as usize,
+            origin: self.clock.origin,
+        })
+    }
+
     #[inline(never)]
     fn write<const REST: bool>(&self, worker: &Arc<dyn Worker>, row: &mut Candidate) -> bool {
         self.object_as::<REST>(None, worker.as_ref(), row);
@@ -554,6 +600,29 @@ fn apply_scored_row_regular<const STAMPS: bool>(
     row.load_publication = scored.publication.get();
 }
 
+#[inline(always)]
+fn scored_by_key<'a>(
+    table: ScoredRowTable<'a>,
+    key: &LoadKey,
+    worker: &Arc<dyn Worker>,
+    row: &mut Candidate,
+) -> Option<&'a ScoredRow> {
+    let scored = table.get_arc(key, worker)?;
+    row.overlap_slot = key.slot();
+    Some(scored)
+}
+
+#[inline]
+fn scored_by_url<'a>(
+    loads: &'a LoadSnapshot,
+    worker: &dyn Worker,
+    row: &mut Candidate,
+) -> Option<&'a ScoredRow> {
+    let (scored, slot) = loads.scored_row_with_slot_for(worker)?;
+    row.overlap_slot = Some(slot);
+    Some(scored)
+}
+
 #[cold]
 #[inline(never)]
 fn report_into_slow(
@@ -577,7 +646,7 @@ fn report_into_slow(
 
 /// Writes `worker`'s report into `row` and returns whether it found one.
 /// One lookup takes the current report or the last one kept after a failed
-/// fetch, with its publication number ([`LoadSnapshot::scored_row_for`]). A
+/// fetch, with its publication number ([`LoadSnapshot::scored_row_with_slot_for`]). A
 /// decode worker's row takes its decode position too. The decision sets its
 /// age ([`Live::age`]).
 #[inline]
@@ -587,7 +656,7 @@ fn report_into(
     clock: &DecisionClock,
     row: &mut Candidate,
 ) -> bool {
-    let Some(scored) = loads.scored_row_for(worker.as_ref()) else {
+    let Some(scored) = scored_by_url(loads, worker.as_ref(), row) else {
         return false;
     };
     let Some(sampled_at_micros) = clock.micros_from_anchor(scored.oldest_packed) else {
@@ -1694,9 +1763,9 @@ impl PoolRecords {
                 let mut row = *fixed;
                 let scored = match self.states.get(at) {
                     Some(state) if state.load_key().slot().is_some() => {
-                        scored_table.get_arc(state.load_key(), worker)
+                        scored_by_key(scored_table, state.load_key(), worker, &mut row)
                     }
-                    _ => loads.scored_row_for(worker.as_ref()),
+                    _ => scored_by_url(loads, worker.as_ref(), &mut row),
                 };
                 if let Some(scored) = scored {
                     if let Some(sampled_at_micros) =
@@ -1809,9 +1878,9 @@ impl PoolRecords {
         } else {
             let scored = match self.states.get(at) {
                 Some(handle) if handle.load_key().slot().is_some() => {
-                    loads.scored_rows().get_arc(handle.load_key(), worker)
+                    scored_by_key(loads.scored_rows(), handle.load_key(), worker, &mut row)
                 }
-                _ => loads.scored_row_for(worker.as_ref()),
+                _ => scored_by_url(loads, worker.as_ref(), &mut row),
             };
             if let Some(scored) = scored {
                 if let Some(sampled_at_micros) = live.clock.micros_from_anchor(scored.oldest_packed)
@@ -2178,6 +2247,7 @@ impl<'a> Singly<'a> {
                 .and_then(|loads| loads.scored_row_for(worker.as_ref()))
         };
         if let Some(scored) = scored {
+            row.overlap_slot = key.slot();
             if let Some(sampled_at_micros) =
                 DecisionClock::micros_from_origin(origin_packed, scored.oldest_packed)
             {
@@ -2344,12 +2414,12 @@ impl<'a> Singly<'a> {
         self.write_live::<REST>(at, worker, row);
         let scored = match (self.scored_table, self.handles.get(at)) {
             (Some(table), Some(h)) if h.load_key().slot().is_some() => {
-                table.get_arc(h.load_key(), worker)
+                scored_by_key(table, h.load_key(), worker, row)
             }
             _ => self
                 .live
                 .loads
-                .and_then(|loads| loads.scored_row_for(worker.as_ref())),
+                .and_then(|loads| scored_by_url(loads, worker.as_ref(), row)),
         };
         if let Some(scored) = scored {
             if let Some(sampled_at_micros) =
