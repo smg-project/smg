@@ -150,9 +150,10 @@ commands_of() {
             # The Gateway API crate without its Kubernetes controller: the pure compiler and matcher.
             echo "-p smg-gateway-api --no-default-features" ;;
         engine)
-            # `engine-port` and both `test-util` features are on for engine-port, `in_memory_transport`,
-            # and `in_process_servicer`: no package of the shard asks for them, so nothing else would turn them on.
-            echo "-p smg-grpc-client -p engine-zmq-client -p engine-zmq-adapter -p engine-servicer -p mock-worker -p gateway-perf -p grand-central-perf -p gateway-e2e --features engine-zmq-client/mock-engine,smg-grpc-client/engine-port,smg-grpc-client/test-util,engine-servicer/test-util" ;;
+            # `engine-port` and the `test-util` features are on for engine-port, `in_memory_transport`,
+            # `in_process_servicer`, and `bind_observer`: no package of the shard asks for them, so
+            # nothing else would turn them on.
+            echo "-p smg-grpc-client -p engine-zmq-client -p engine-zmq-adapter -p engine-servicer -p mock-worker -p gateway-perf -p grand-central-perf -p gateway-e2e --features engine-zmq-client/mock-engine,smg-grpc-client/engine-port,smg-grpc-client/test-util,engine-servicer/test-util,engine-zmq-adapter/test-util" ;;
         kv)
             echo "-p kv-index -p smg-mesh -p smg-mm-rdma" ;;
         grand-central)
@@ -187,8 +188,24 @@ multiple_targets() {
     esac
 }
 
+# Cold builds whose tests run trivially fast (or never run, as in lint) pay
+# minutes to optimize dependencies and build scripts. Pass --config after the
+# subcommand: `cargo --config ... <external-subcmd>` drops the flags before
+# invoking external subcommands like `cargo-clippy`.
+DEV_OPT0_CFG=(
+    --config 'profile.dev.package."*".opt-level=0'
+    --config 'profile.dev.build-override.opt-level=0'
+)
+
 run_commands() {
     local shard=$1 mode=$2 line cargo_args test_args commands needs status=0
+    local cfg=()
+    # The `bindings` shard compiles the full gateway + PyO3 dependency graph to
+    # run 25 fast Rust unit tests (<0.1s), so optimizing dependencies and build
+    # scripts dominates the job without saving test runtime.
+    if [ "$shard" = bindings ]; then
+        cfg=("${DEV_OPT0_CFG[@]}")
+    fi
     needs=$(shard_row "$shard" | awk '{print $3}')
     # Assigned first: a process substitution would hide a failure of commands_of.
     commands=$(commands_of "$shard")
@@ -201,7 +218,7 @@ run_commands() {
             # Doc tests compile when they run; cargo refuses --doc with --no-run.
             case " $cargo_args " in *" --doc "*) continue ;; esac
             # shellcheck disable=SC2086
-            (set -x; cargo test $cargo_args --no-run)
+            (set -x; cargo test ${cfg[@]+"${cfg[@]}"} $cargo_args --no-run)
         # The Grand Central rerun changes only the contexts `smg-test-harness`
         # builds; doctests build none, so skip them on that pass.
         elif [ "${SMG_TEST_GRAND_CENTRAL:-}" = "on" ] && [[ " $cargo_args " == *" --doc "* ]]; then
@@ -215,20 +232,20 @@ run_commands() {
         # when any binary did.
         elif [ -n "$test_args" ]; then
             # shellcheck disable=SC2086
-            (set -x; cargo test --no-fail-fast $cargo_args -- $test_args) || status=$?
+            (set -x; cargo test --no-fail-fast ${cfg[@]+"${cfg[@]}"} $cargo_args -- $test_args) || status=$?
         elif [[ ${SMG_CI_NEXTEST:-} == 1 && ,$needs, == *,nextest,* ]] &&
                 multiple_targets "$shard" "$cargo_args"; then
             # nextest schedules across binaries and needs the runner's thread cap explicitly.
             # shellcheck disable=SC2086
-            (set -x; cargo nextest run --no-fail-fast --test-threads="${RUST_TEST_THREADS:-num-cpus}" $cargo_args) || status=$?
+            (set -x; cargo nextest run --no-fail-fast --test-threads="${RUST_TEST_THREADS:-num-cpus}" ${cfg[@]+"${cfg[@]}"} $cargo_args) || status=$?
             # Restore Cargo's implicit doctests. The gateway has its own --doc invocation.
             if [ "$shard" != gateway-integration ]; then
                 # shellcheck disable=SC2086
-                (set -x; cargo test --no-fail-fast --doc $cargo_args) || status=$?
+                (set -x; cargo test --no-fail-fast --doc ${cfg[@]+"${cfg[@]}"} $cargo_args) || status=$?
             fi
         else
             # shellcheck disable=SC2086
-            (set -x; cargo test --no-fail-fast $cargo_args) || status=$?
+            (set -x; cargo test --no-fail-fast ${cfg[@]+"${cfg[@]}"} $cargo_args) || status=$?
         fi
     done <<< "$commands"
     return "$status"
@@ -254,12 +271,7 @@ lint() {
     # Cold lint runs never execute tests or benchmarks; disabling dependency and
     # build-override optimization cuts cold clippy wall-clock by ~35% while
     # keeping check, clippy, and rustdoc on one shared dev profile.
-    # Pass --config after the subcommand: `cargo --config ... clippy` drops the
-    # flags before invoking external `cargo-clippy`.
-    local cfg=(
-        --config 'profile.dev.package."*".opt-level=0'
-        --config 'profile.dev.build-override.opt-level=0'
-    )
+    local cfg=("${DEV_OPT0_CFG[@]}")
     case "$1" in
         all-features)
             # Keep smg-grand-central's unit-test clippy pass separate from the rest of
