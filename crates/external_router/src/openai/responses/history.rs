@@ -243,8 +243,8 @@ fn stored_item_as_input(item: ConversationItem) -> Option<ResponseInputOutputIte
                     phase: stored_phase,
                 }),
                 Err(e) => {
-                    tracing::error!("Failed to deserialize message content");
-                    debug!(error = %e, "Deserialization error text");
+                    tracing::error!(item_id = %item.id.0, "Failed to deserialize message content");
+                    debug!(item_id = %item.id.0, error = %e, "Deserialization error text");
                     None
                 }
             }
@@ -253,8 +253,8 @@ fn stored_item_as_input(item: ConversationItem) -> Option<ResponseInputOutputIte
             match serde_json::from_value::<ResponseInputOutputItem>(item.content) {
                 Ok(func_call) => Some(func_call),
                 Err(e) => {
-                    tracing::error!("Failed to deserialize function_call");
-                    debug!(error = %e, "Deserialization error text");
+                    tracing::error!(item_id = %item.id.0, "Failed to deserialize function_call");
+                    debug!(item_id = %item.id.0, error = %e, "Deserialization error text");
                     None
                 }
             }
@@ -270,8 +270,8 @@ fn stored_item_as_input(item: ConversationItem) -> Option<ResponseInputOutputIte
                     Some(func_output)
                 }
                 Err(e) => {
-                    tracing::error!("Failed to deserialize function_call_output");
-                    debug!(error = %e, "Deserialization error text");
+                    tracing::error!(item_id = %item.id.0, "Failed to deserialize function_call_output");
+                    debug!(item_id = %item.id.0, error = %e, "Deserialization error text");
                     None
                 }
             }
@@ -281,8 +281,8 @@ fn stored_item_as_input(item: ConversationItem) -> Option<ResponseInputOutputIte
             match serde_json::from_value::<ResponseInputOutputItem>(item.content) {
                 Ok(replayed) => Some(replayed),
                 Err(e) => {
-                    tracing::error!("Failed to deserialize {}", item.item_type);
-                    debug!(error = %e, "Deserialization error text");
+                    tracing::error!(item_id = %item.id.0, "Failed to deserialize {}", item.item_type);
+                    debug!(item_id = %item.id.0, error = %e, "Deserialization error text");
                     None
                 }
             }

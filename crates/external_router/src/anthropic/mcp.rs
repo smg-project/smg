@@ -319,7 +319,6 @@ async fn execute_mcp_tool_calls(
             if output.is_error {
                 warn!(
                     tool = %tool_call.name,
-                    server = %server_name,
                     error_bytes = output.error_message.as_ref().map(String::len),
                     "MCP tool execution failed"
                 );

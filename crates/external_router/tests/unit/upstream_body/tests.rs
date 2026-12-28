@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_support::{only_debug_quotes, text_of, upstream};
+use crate::test_support::{a_warning_holds, only_debug_quotes, text_of, upstream};
 
 const UPSTREAM_REFUSAL: &str = r#"{"error":{"message":"Rate limit reached for model in organization org-abc123 project proj_xyz789","type":"rate_limit","code":"rate_limit_exceeded"}}"#;
 
@@ -61,8 +61,10 @@ async fn an_upstream_errors_line_names_its_type_and_code_and_not_its_text() {
     .await;
 
     assert!(text_of(response).await.contains("my private prompt"));
-    assert!(logs_contain("Upstream error"));
-    assert!(logs_contain("invalid_request_error"));
-    assert!(logs_contain("invalid_value"));
+    logs_assert(a_warning_holds(&[
+        "Upstream error",
+        "invalid_request_error",
+        "invalid_value",
+    ]));
     logs_assert(only_debug_quotes("my private prompt"));
 }

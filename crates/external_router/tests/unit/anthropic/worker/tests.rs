@@ -3,7 +3,7 @@ use metrics_exporter_prometheus::PrometheusBuilder;
 
 use super::{probe::counted_failure, *};
 use crate::test_support::{
-    answering, only_debug_quotes, text_of, upstream, RefusedAddress, StubWorker,
+    a_warning_holds, answering, only_debug_quotes, text_of, upstream, RefusedAddress, StubWorker,
     CREDENTIALED_WORKER_URL, MASKED_WORKER_URL,
 };
 
@@ -373,7 +373,18 @@ async fn an_upstream_errors_line_names_its_type_and_not_its_text() {
     let response = handle_error_response(refusal, "m", Instant::now()).await;
 
     assert!(text_of(response).await.contains("my private prompt"));
-    assert!(logs_contain("Upstream error"));
-    assert!(logs_contain("invalid_request_error"));
+    logs_assert(a_warning_holds(&[
+        "Upstream error",
+        "invalid_request_error",
+    ]));
     logs_assert(only_debug_quotes("my private prompt"));
+}
+
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn an_empty_error_body_is_logged_as_empty() {
+    let response = handle_error_response(upstream(502, None, ""), "m", Instant::now()).await;
+
+    assert!(text_of(response).await.contains("Backend returned error"));
+    logs_assert(a_warning_holds(&["Upstream error", "502", "body_bytes=0"]));
 }

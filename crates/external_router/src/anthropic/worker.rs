@@ -253,24 +253,31 @@ pub(crate) async fn handle_error_response(
     start_time: Instant,
 ) -> Response {
     let status = response.status();
+    let headers = response.headers().clone();
 
     let body = match read_response_body_limited(response, MAX_ERROR_RESPONSE_SIZE).await {
-        ReadBodyResult::Ok(b) if b.is_empty() => format!("Backend returned error: {status}"),
-        ReadBodyResult::Ok(b) => b,
+        ReadBodyResult::Ok(b) => {
+            error::warn_upstream_error(model_id, status, &headers, &b);
+            if b.is_empty() {
+                format!("Backend returned error: {status}")
+            } else {
+                b
+            }
+        }
         ReadBodyResult::TooLarge => {
             warn!(
                 model = %model_id,
+                status = %status,
                 max_size = %MAX_ERROR_RESPONSE_SIZE,
                 "Error response body too large"
             );
             format!("Backend returned error: {status} (response too large)")
         }
         ReadBodyResult::Error(e) => {
-            warn!(model = %model_id, error = %e, "Failed to read error response body");
+            warn!(model = %model_id, status = %status, error = %e, "Failed to read error response body");
             format!("Backend returned error: {status}")
         }
     };
-    error::warn_upstream_error(model_id, status, &body);
     let body = error::sanitize_error_body(&body);
 
     record_failure_metrics(

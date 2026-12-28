@@ -1,7 +1,7 @@
 use std::fmt::Display;
 
 use axum::{
-    http::{HeaderValue, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -199,7 +199,37 @@ pub(crate) fn error_type_and_code(payload: &Value) -> (Option<String>, Option<St
     (field("type"), field("code"))
 }
 
-pub(crate) fn warn_upstream_error(model: &str, status: StatusCode, body: &str) {
+/// The request field an upstream's error names, without the path below it, which may hold names the
+/// caller chose.
+fn error_param(payload: &Value) -> Option<&str> {
+    let path = payload
+        .get("error")
+        .unwrap_or(payload)
+        .get("param")?
+        .as_str()?;
+    let field = path.split(['.', '[']).next()?;
+    let is_a_field = (1..=64).contains(&field.len())
+        && field.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
+    is_a_field.then_some(field)
+}
+
+/// The ID a provider gave the request, for its support: OpenAI's header, then Anthropic's.
+fn upstream_request_id(headers: &HeaderMap) -> Option<&str> {
+    ["x-request-id", "request-id"]
+        .iter()
+        .find_map(|name| headers.get(*name)?.to_str().ok())
+        .filter(|id| id.len() <= 128)
+}
+
+/// The most of an upstream's error body that one DEBUG line holds.
+const DEBUG_BODY_BYTES: usize = 8 * 1024;
+
+pub(crate) fn warn_upstream_error(
+    model: &str,
+    status: StatusCode,
+    headers: &HeaderMap,
+    body: &str,
+) {
     let payload: Value = serde_json::from_str(body).unwrap_or_default();
     let (error_type, error_code) = error_type_and_code(&payload);
     warn!(
@@ -207,10 +237,13 @@ pub(crate) fn warn_upstream_error(model: &str, status: StatusCode, body: &str) {
         status = %status,
         error_type,
         error_code,
+        error_param = error_param(&payload),
+        upstream_request_id = upstream_request_id(headers),
         body_bytes = body.len(),
         "Upstream error"
     );
-    debug!(model = %model, body, "Upstream error body");
+    let shown = &body[..body.floor_char_boundary(DEBUG_BODY_BYTES)];
+    debug!(model = %model, body = shown, "Upstream error body");
 }
 
 /// Returns the original body if parsing or reserialization fails.

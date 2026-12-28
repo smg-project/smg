@@ -352,5 +352,6 @@ fn an_unreadable_stored_item_is_logged_without_its_content() {
 fn a_stored_content_of_the_wrong_type_is_logged_without_its_text() {
     assert!(stored_item_as_input(row("message", json!("my private prompt"))).is_none());
     assert!(logs_contain("Failed to deserialize message content"));
+    assert!(logs_contain("item_id="));
     logs_assert(only_debug_quotes("my private prompt"));
 }

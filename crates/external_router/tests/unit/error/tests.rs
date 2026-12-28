@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::a_warning_holds;
 
 #[tokio::test]
 async fn envelope_type_is_the_public_vocabulary_for_every_status_class() {
@@ -248,4 +249,39 @@ fn an_errors_type_and_code_are_read_nested_or_flat() {
         (Some("x".repeat(64)), Some("400".into()))
     );
     assert_eq!(error_type_and_code(&Value::Null), (None, None));
+}
+
+#[test]
+fn an_errors_param_is_shown_as_its_request_field_alone() {
+    for (param, shown) in [
+        ("max_tokens", Some("max_tokens")),
+        ("messages[0].content", Some("messages")),
+        ("tools.0.parameters.my_private_name", Some("tools")),
+        ("my private prompt", None),
+        ("", None),
+    ] {
+        let payload = serde_json::json!({"error": {"param": param}});
+        assert_eq!(error_param(&payload), shown, "{param}");
+    }
+}
+
+#[tracing_test::traced_test]
+#[test]
+fn an_upstream_errors_line_carries_the_providers_request_id() {
+    for name in ["x-request-id", "request-id"] {
+        let mut headers = HeaderMap::new();
+        headers.insert(name, HeaderValue::from_static("req_from_the_provider"));
+        assert_eq!(upstream_request_id(&headers), Some("req_from_the_provider"));
+        warn_upstream_error("m", StatusCode::BAD_REQUEST, &headers, "{}");
+        logs_assert(a_warning_holds(&["req_from_the_provider"]));
+    }
+}
+
+#[tracing_test::traced_test]
+#[test]
+fn a_long_upstream_error_body_is_cut_on_its_debug_line() {
+    let body = format!("{}é the end", "x".repeat(DEBUG_BODY_BYTES - 1));
+    warn_upstream_error("m", StatusCode::BAD_REQUEST, &HeaderMap::new(), &body);
+    assert!(logs_contain("Upstream error body"));
+    assert!(!logs_contain("the end"));
 }
