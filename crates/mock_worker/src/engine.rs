@@ -12157,10 +12157,12 @@ mod tests {
                     "{case:?} overhead_ms={overhead_ms}: event_leaked={event_leaked} kv_leaked={kv_leaked} replay_leaked={replay_leaked} load_leaked={load_leaked}"
                 ));
             }
-            assert!(
-                reached,
-                "{case:?} overhead_ms={overhead_ms}: pass did not reach the held lock within 5 s"
-            );
+            if !reached {
+                return Some(format!(
+                    "{case:?} overhead_ms={overhead_ms}: pass did not reach the held lock within 5 s \
+                     (or, in Snapshot, reached it without holding kv_replay)"
+                ));
+            }
 
             assert_eq!(drain_to_done(&mut rx).await, (2, "length"));
             if matches!(case, LockCase::Snapshot) {
