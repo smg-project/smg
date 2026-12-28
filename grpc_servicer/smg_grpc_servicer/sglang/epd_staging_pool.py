@@ -57,10 +57,6 @@ class _PinnedSlabRegistry:
         """Retain ``slab`` once under its precomputed identity ``key``."""
         self._by_id[key] = slab
 
-    def append(self, slab):
-        """Retain ``slab`` once keyed by object identity."""
-        self._by_id[id(slab)] = slab
-
     def discard_key(self, key):
         """Remove the slab for precomputed ``key`` in a single allocation-free dict pop."""
         self._by_id.pop(key, None)
@@ -77,17 +73,11 @@ class _PinnedSlabRegistry:
         """Yield a snapshot of currently retained slabs in insertion order."""
         return iter(tuple(self._by_id.values()))
 
-    def __getitem__(self, key):
-        """Return retained slab(s) by positional index or slice."""
-        return list(self._by_id.values())[key]
-
     def __delitem__(self, key):
-        """Support positional/slice cleanup such as ``del _PINNED_FAILED_SLABS[n:]``."""
-        if isinstance(key, slice):
-            for slab_id in list(self._by_id.keys())[key]:
-                self._by_id.pop(slab_id, None)
-        else:
-            slab_id = list(self._by_id.keys())[key]
+        """Support slice cleanup such as ``del _PINNED_FAILED_SLABS[n:]``."""
+        if not isinstance(key, slice):
+            raise TypeError("_PinnedSlabRegistry only supports slice deletion")
+        for slab_id in list(self._by_id.keys())[key]:
             self._by_id.pop(slab_id, None)
 
 
@@ -389,12 +379,8 @@ class MooncakeStagingPool:
         self.direct_hits = 0
         self.fallbacks = 0
         reg_slabs = _epd_global("_PINNED_FAILED_SLABS")
-        self._registered_slabs_list = reg_slabs
-        if isinstance(reg_slabs, _PinnedSlabRegistry):
-            reg_slabs.put(self._slab_pin_key, self._buffer)
-        else:
-            with _PINNED_FAILED_SLABS_LOCK:
-                reg_slabs.append(self._buffer)
+        self._registered_slabs = reg_slabs
+        reg_slabs.put(self._slab_pin_key, self._buffer)
         try:
             engine.register(self.base, size_bytes)
         except BaseException:
@@ -801,13 +787,7 @@ class MooncakeStagingPool:
         """Insert ``slab`` into global quarantine once, strictly outside ``self._lock``."""
         if slab is None:
             return
-        slabs = _epd_global("_PINNED_FAILED_SLABS")
-        if isinstance(slabs, _PinnedSlabRegistry):
-            slabs.put(self._slab_pin_key, slab)
-        else:
-            with _PINNED_FAILED_SLABS_LOCK:
-                if not any(existing is slab for existing in slabs):
-                    slabs.append(slab)
+        _epd_global("_PINNED_FAILED_SLABS").put(self._slab_pin_key, slab)
         should_unpin = False
         with self._lock:
             if self._deregistered:
@@ -821,27 +801,11 @@ class MooncakeStagingPool:
         """Remove ``slab`` from global pin storage by identity once safely deregistered."""
         if slab is None:
             return
-        reg_slabs = self._registered_slabs_list
+        reg_slabs = self._registered_slabs
         cur_slabs = _epd_global("_PINNED_FAILED_SLABS")
-        if isinstance(reg_slabs, _PinnedSlabRegistry):
-            reg_slabs.discard_key(self._slab_pin_key)
-        else:
-            with _PINNED_FAILED_SLABS_LOCK:
-                idx = len(reg_slabs) - 1
-                while idx >= 0:
-                    if idx < len(reg_slabs) and reg_slabs[idx] is slab:
-                        del reg_slabs[idx]
-                    idx -= 1
+        reg_slabs.discard_key(self._slab_pin_key)
         if cur_slabs is not reg_slabs:
-            if isinstance(cur_slabs, _PinnedSlabRegistry):
-                cur_slabs.discard_key(self._slab_pin_key)
-            else:
-                with _PINNED_FAILED_SLABS_LOCK:
-                    idx = len(cur_slabs) - 1
-                    while idx >= 0:
-                        if idx < len(cur_slabs) and cur_slabs[idx] is slab:
-                            del cur_slabs[idx]
-                        idx -= 1
+            cur_slabs.discard_key(self._slab_pin_key)
 
     def _teardown_registered_buffer(self, base):
         """Deregister the pre-registered slab outside the pool lock and drop the tensor on success."""

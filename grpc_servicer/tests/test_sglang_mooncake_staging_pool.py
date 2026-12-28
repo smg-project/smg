@@ -6,6 +6,7 @@ import asyncio
 import ctypes
 import gc
 import inspect
+import linecache
 import logging
 import sys
 import threading
@@ -14,7 +15,7 @@ from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
 import pytest
-from smg_grpc_servicer.sglang import epd_encoder
+from smg_grpc_servicer.sglang import epd_encoder, epd_staging_pool
 
 
 @pytest.fixture(autouse=True)
@@ -1688,9 +1689,10 @@ def test_deregister_concurrency_and_failure_retains_slab(monkeypatch, caplog):
     gc.collect()
     assert slab_ref9() is None
 
-    # 9. Re-entrant GC during _quarantine_slab(): cyclic GC triggered while scanning
-    #    _PINNED_FAILED_SLABS finalizes a third lease whose drain pins a second failing slot
-    #    and re-enters _quarantine_slab(); RLock avoids deadlock and quarantines the slab once.
+    # 9. Re-entrant GC during _quarantine_slab(): cyclic GC triggered inside
+    #    _PinnedSlabRegistry.put() finalizes a third lease whose drain pins a second failing
+    #    slot and re-enters _quarantine_slab(); lock-free identity-keyed put() avoids deadlock
+    #    and retains the slab once.
     monkeypatch.setitem(sys.modules, "torch", torch7)
     monkeypatch.setattr(epd_encoder, "_mooncake_staging_pool_bytes", lambda _dev, **_k: 768)
     engine10 = _FakeMooncakeEngine()
@@ -1710,14 +1712,14 @@ def test_deregister_concurrency_and_failure_retains_slab(monkeypatch, caplog):
     slab10 = pool10._buffer
     gc_fired = {"count": 0}
 
-    class _GCOnIterList(list):
-        def __iter__(self):
+    class _GCOnPutRegistry(epd_staging_pool._PinnedSlabRegistry):
+        def put(self, key, slab):
             if gc_fired["count"] == 0:
                 gc_fired["count"] += 1
                 gc.collect()
-            return super().__iter__()
+            super().put(key, slab)
 
-    reentrant_slabs = _GCOnIterList()
+    reentrant_slabs = _GCOnPutRegistry()
     monkeypatch.setattr(epd_encoder, "_PINNED_FAILED_SLABS", reentrant_slabs)
     was_gc_enabled = gc.isenabled()
     close_err = []
@@ -2707,29 +2709,30 @@ def test_mooncake_staging_pool_aclose_quarantine_and_unpin(monkeypatch):
     assert engine5b.deregister_calls == [pool5b.base]
     assert len(epd_encoder._PINNED_FAILED_SLABS) == pinned_before5b
 
-    # 6. Startup safety: register failure unpins slab immediately, append OOM prevents register,
-    #    and healthy multi-poll aclose() never appends to _PINNED_FAILED_SLABS during polling.
+    # 6. Startup safety: register failure unpins slab immediately, registry put OOM prevents
+    #    register, and healthy multi-poll aclose() never calls put() on _PINNED_FAILED_SLABS.
     pinned_before6a = len(epd_encoder._PINNED_FAILED_SLABS)
     engine6a = _FakeMooncakeEngine(fail_register_on={0})
     with pytest.raises(RuntimeError, match="injected register failure"):
         epd_encoder.MooncakeStagingPool(device="cuda:0", size_bytes=512, engine=engine6a)
     assert len(epd_encoder._PINNED_FAILED_SLABS) == pinned_before6a
 
-    append_attempts = []
+    put_attempts = []
 
-    class _FailAppendList(list):
-        def append(self, item):
-            append_attempts.append(type(item).__name__)
-            raise MemoryError("injected pin-list append OOM")
+    def _fail_put(_key, slab):
+        put_attempts.append(type(slab).__name__)
+        raise MemoryError("injected pin-registry put OOM")
 
     engine6b = _FakeMooncakeEngine()
     with monkeypatch.context() as mp:
-        mp.setattr(epd_encoder, "_PINNED_FAILED_SLABS", _FailAppendList())
-        with pytest.raises(MemoryError, match="injected pin-list append OOM"):
+        mp.setattr(epd_encoder._PINNED_FAILED_SLABS, "put", _fail_put)
+        with pytest.raises(MemoryError, match="injected pin-registry put OOM"):
             epd_encoder.MooncakeStagingPool(device="cuda:0", size_bytes=512, engine=engine6b)
-    assert engine6b.register_calls == [], "append OOM must abort before engine.register()"
+    assert len(put_attempts) == 1
+    assert engine6b.register_calls == [], "put OOM must abort before engine.register()"
+    assert len(epd_encoder._PINNED_FAILED_SLABS) == pinned_before6a
 
-    append_attempts.clear()
+    put_attempts.clear()
     poll_seq = iter([False, False, True])
 
     class _ThreePollEvent:
@@ -2755,10 +2758,10 @@ def test_mooncake_staging_pool_aclose_quarantine_and_unpin(monkeypatch):
     del mm6c
     gc.collect()
     with monkeypatch.context() as mp:
-        mp.setattr(epd_encoder, "_PINNED_FAILED_SLABS", _FailAppendList())
+        mp.setattr(epd_encoder._PINNED_FAILED_SLABS, "put", _fail_put)
         asyncio.run(pool6c.aclose(timeout=0.05))
     assert engine6c.deregister_calls == [pool6c.base]
-    assert append_attempts == [], "healthy aclose() polls must not append to _PINNED_FAILED_SLABS"
+    assert put_attempts == [], "healthy aclose() polls must not call put() on _PINNED_FAILED_SLABS"
     assert len(epd_encoder._PINNED_FAILED_SLABS) == pinned_before6c
 
     # 7. Post-registration __init__ failure (e.g. OOM in logger.info) rolls back by deregistering
@@ -2779,23 +2782,29 @@ def test_mooncake_staging_pool_aclose_quarantine_and_unpin(monkeypatch):
     assert len(epd_encoder._PINNED_FAILED_SLABS) == pinned_before7
 
     # 8. Reentrant unpinning across three pools via _PinnedSlabRegistry is a single identity-keyed
-    #    dict pop without acquiring _PINNED_FAILED_SLABS_LOCK, so nested unpins never shift another
-    #    pool's entry and a slow deregistration never blocks an unrelated pool's aclose().
+    #    dict pop without acquiring _PINNED_FAILED_SLABS_LOCK, so nested unpins triggered inside
+    #    discard_key() right before another pool's pop never shift entries or hold the global lock.
     pinned_before8 = len(epd_encoder._PINNED_FAILED_SLABS)
     engine8_a = _FakeMooncakeEngine()
     engine8_b = _FakeMooncakeEngine()
     engine8_c = _FakeMooncakeEngine()
     dereg_lock_owned = []
+    pool_b_pin_key = []
+    pool_b_still_pinned_during_a_dereg = []
     orig_dereg8_a = engine8_a.deregister
 
     def _check_dereg8_a(ptr):
         dereg_lock_owned.append(epd_encoder._PINNED_FAILED_SLABS_LOCK._is_owned())
+        pool_b_still_pinned_during_a_dereg.append(
+            pool_b_pin_key[0] in epd_encoder._PINNED_FAILED_SLABS._by_id
+        )
         return orig_dereg8_a(ptr)
 
     engine8_a.deregister = _check_dereg8_a
     pool8_a = epd_encoder.MooncakeStagingPool(device="cuda:0", size_bytes=512, engine=engine8_a)
     pool8_b = epd_encoder.MooncakeStagingPool(device="cuda:0", size_bytes=512, engine=engine8_b)
     pool8_c = epd_encoder.MooncakeStagingPool(device="cuda:0", size_bytes=512, engine=engine8_c)
+    pool_b_pin_key.append(pool8_b._slab_pin_key)
     _, _, slot8_a = pool8_a.try_alloc(256)
     lease8_a = pool8_a.acquire_lease(slot8_a, event=None)
     pool8_a.close()
@@ -2809,18 +2818,18 @@ def test_mooncake_staging_pool_aclose_quarantine_and_unpin(monkeypatch):
         slab_ref8_b = weakref.ref(pool8_b._buffer)
         slab_ref8_c = weakref.ref(pool8_c._buffer)
         base8_a, base8_b, base8_c = pool8_a.base, pool8_b.base, pool8_c.base
-        reenter_unpin = [pool8_a._unpin_registered_slab]
         reentered_unpin = {"done": False}
 
         def _trace_reenter(frame, event, _arg):
             if (
                 event == "line"
-                and frame.f_code.co_name == "_unpin_registered_slab"
+                and frame.f_code.co_name == "discard_key"
+                and ".pop(" in linecache.getline(frame.f_code.co_filename, frame.f_lineno)
                 and not reentered_unpin["done"]
             ):
                 reentered_unpin["done"] = True
+                sys.settrace(None)
                 gc.collect()
-                reenter_unpin.pop()(slab_ref8_a())
             return _trace_reenter
 
         try:
@@ -2832,6 +2841,9 @@ def test_mooncake_staging_pool_aclose_quarantine_and_unpin(monkeypatch):
         if was_gc_enabled8:
             gc.enable()
     assert reentered_unpin["done"]
+    assert pool_b_still_pinned_during_a_dereg == [True], (
+        "pool8_a finalizer must run inside pool8_b's discard_key() before pool8_b pops its key"
+    )
     assert dereg_lock_owned == [False], (
         "identity-keyed unpinning must not hold _PINNED_FAILED_SLABS_LOCK during deregister"
     )
