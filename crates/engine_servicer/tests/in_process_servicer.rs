@@ -517,6 +517,10 @@ async fn kv_event_relay_with_low_live_channel_refills_slow_subscriber_over_zmq()
     let mut relay_cfg = RelayConfig::for_publisher(&kv_endpoint, None, "kv", 1);
     relay_cfg.history_batches = 64;
     relay_cfg.history_bytes = 1024 * 1024;
+    relay_cfg.heartbeat_interval = Duration::from_secs(5);
+    relay_cfg.heartbeat_backoff = Duration::from_secs(10);
+    let refresh_deadline = Duration::from_millis(500);
+    assert!(refresh_deadline < relay_cfg.heartbeat_interval);
     let relay = KvEventRelay::with_live_channel_capacity(relay_cfg, 2);
     assert!(relay.set_load_source(Arc::clone(&loads) as Arc<dyn LoadSource>));
     relay.start();
@@ -589,24 +593,44 @@ async fn kv_event_relay_with_low_live_channel_refills_slow_subscriber_over_zmq()
     assert_eq!(relay.counts().relayed, 9);
     assert!(loads.progress.load(Ordering::Relaxed) >= 9);
 
-    let seqs = timed("read refilled burst", async {
+    let (seqs, seq8_stamped) = timed("read refilled burst", async {
         let mut seqs = Vec::new();
+        let mut seq8_stamped = false;
         while seqs.len() < 8 {
             let batch = stream.message().await.expect("ok").expect("burst batch");
-            if batch.load.as_ref().is_some_and(|load| load.load_only) {
-                continue;
+            if let Some(load) = &batch.load {
+                assert_eq!(load.running_requests, 5);
+                if load.load_only {
+                    assert!(!batch.replayed);
+                    continue;
+                }
+                if batch.sequence_number == 8 {
+                    seq8_stamped = true;
+                }
             }
             assert!(
                 !batch.replayed,
                 "a lag refill carries no mark: its age is the subscriber's own delay"
             );
-            assert_eq!(batch.load.expect("burst load").running_requests, 5);
             seqs.push(batch.sequence_number);
         }
-        seqs
+        (seqs, seq8_stamped)
     })
     .await;
     assert_eq!(seqs, (1..=8).collect::<Vec<_>>());
+    if !seq8_stamped {
+        let refresh = tokio::time::timeout(refresh_deadline, stream.message())
+            .await
+            .expect("trailing refresh arrived before heartbeat interval")
+            .expect("ok")
+            .expect("trailing refresh batch");
+        assert_eq!(refresh.sequence_number, 8);
+        assert!(refresh.events.is_empty());
+        assert!(!refresh.replayed);
+        let load = refresh.load.expect("trailing refresh load");
+        assert!(load.load_only);
+        assert_eq!(load.running_requests, 5);
+    }
     assert!(
         relay.counts().subscribers_lagged >= 1,
         "expected lag refill with live_channel_capacity=2, counts={:?}",

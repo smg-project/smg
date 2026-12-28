@@ -7,8 +7,8 @@ use smg_worker::{
 use super::{
     super::connection::connect,
     transport_hook::{
-        end_connection, health_check, holders, in_time, read_ok, report, until, until_holders,
-        Recorder, Tasks, CONNECTED, FAILED,
+        arrived_reply, end_connection, health_check, holders, in_time, read_ok, reader, until,
+        until_holders, Recorder, Tasks, CONNECTED, FAILED,
     },
     *,
 };
@@ -61,30 +61,36 @@ fn failure_pending(worker: &Arc<dyn Worker>) -> bool {
     state.transport_failure_pending()
 }
 
-/// The connection ends while the hook runs. A load poll redials, is answered, and tells the worker;
-/// the old connection's end, which waited for the hook, must not follow it.
+/// The connection ends while the hook hears of its confirmation, and a load poll fails with it. The next
+/// poll redials, is answered, and tells the worker; the old connection's end, which waited for the hook,
+/// must not follow it.
 #[test]
 fn a_worker_that_answered_a_poll_is_not_failed_by_the_connection_before() {
     in_time(async {
         let tasks = Tasks::new();
-        let peer = OkPeer::start("127.0.0.1:0").await;
         for _ in 0..20 {
+            // A peer of its own, so that the last connection the peer keeps is this one.
+            let peer = OkPeer::start("127.0.0.1:0").await;
             let recorder = Recorder::default();
             let (worker, ch, _) = watched(&recorder, &tasks, &peer).await;
             let end = ch.shared.live().expect("live").end;
+            let reply = arrived_reply(&ch).await;
             let mut stall = recorder.stall_next();
-            let busy = report(&ch, Some(&end), CONNECTED);
+            let busy = reader(reply);
             stall.entered().await;
-            let before = holders(&ch);
+            let count = holders(&ch) + 1;
             end_connection(&peer).await;
-            until_holders(&ch, before + 1).await;
+            until_holders(&ch, count).await;
+            liveness::on_contact_failed(&worker, "load poll");
+            assert!(failure_pending(&worker));
 
             read_ok(load_poll(&ch).await).await;
             let live = ch.shared.live().expect("live").end;
             assert!(!Arc::ptr_eq(&live, &end), "answered on the old connection");
             liveness::on_contact(&worker);
+            assert!(!failure_pending(&worker));
             drop(stall);
-            busy.join().expect("busy caller");
+            busy.join().expect("busy reader");
             until("the end's turn", || holders(&ch) == 1).await;
             assert_eq!(recorder.states(), [CONNECTED]);
             assert!(!failure_pending(&worker));
@@ -104,9 +110,9 @@ fn an_answer_read_between_two_failures_does_not_hide_the_second() {
             let peer = OkPeer::start("127.0.0.1:0").await;
             let recorder = Recorder::default();
             let (worker, ch, failed_dials) = watched(&recorder, &tasks, &peer).await;
-            let end = ch.shared.live().expect("live").end;
+            let reply = arrived_reply(&ch).await;
             let mut stall = recorder.stall_next();
-            let busy = report(&ch, Some(&end), CONNECTED);
+            let busy = reader(reply);
             stall.entered().await;
             let answer = load_poll(&ch).await;
             health_check(&ch).await;
@@ -128,10 +134,12 @@ fn an_answer_read_between_two_failures_does_not_hide_the_second() {
             let mut between = recorder.stall_next();
             drop(stall);
             between.entered().await;
+            assert!(failure_pending(&worker));
             read_ok(answer).await;
             liveness::on_contact(&worker);
+            assert!(!failure_pending(&worker));
             drop(between);
-            busy.join().expect("busy caller");
+            busy.join().expect("busy reader");
             assert!(refused.join().expect("refused caller"));
             until("both failures", || recorder.states().len() == 3).await;
             assert_eq!(recorder.states(), [CONNECTED, FAILED, FAILED]);
