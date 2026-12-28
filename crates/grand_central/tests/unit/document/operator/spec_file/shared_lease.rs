@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    standby_unread::{debug_lines, faulted},
+    *,
+};
 
 pub(super) fn bed_under(document: &[u8], fence: Arc<Fence>) -> Bed {
     bed_of(document, AppliedSpec::validate_digested, Some(fence))
@@ -377,6 +380,7 @@ fn a_fault_of_a_moving_file_ends_with_a_pass_whose_lead_is_lost_before_it_runs()
     thread_local! {
         static LEAD: RefCell<Option<Elector>> = const { RefCell::new(None) };
     }
+    const MOVES: &str = "policy spec file moves at each look of a standby";
     fn lost_under(
         document: &PolicySpec,
         digest: Digest,
@@ -389,18 +393,23 @@ fn a_fault_of_a_moving_file_ends_with_a_pass_whose_lead_is_lost_before_it_runs()
         AppliedSpec::validate_digested(document, digest, catalog, denied_headers)
     }
     let (bed, mut file, mut elector) = standby_validating(LEAST_LOAD.as_bytes(), lost_under);
+    let (lines, _kept) = debug_lines();
+    let moves = |file: &mut SpecFile, run: &str| {
+        for nth in 0..RESTLESS_LOOKS {
+            let _ = file.poll_looking(|_| Seen::Unreadable(format!("{run} {nth}")));
+        }
+    };
+    moves(&mut file, "first");
+    assert_eq!(faulted(&bed, &lines, MOVES), (1, true));
     elector.tick(Instant::now()).expect("a take");
-    assert_eq!(file.poll(), Look::Same);
-    for nth in 0..RESTLESS_LOOKS {
-        let _ = file.poll_looking(|_| Seen::Unreadable(format!("moved {nth}")));
-    }
-    assert!(bed.generations.file_faulted(), "it moved at each look");
     replace(&bed.path, RANDOM.as_bytes());
-    assert_eq!(file.poll(), Look::Settling);
+    assert_eq!(file.poll(), Look::Restless);
     LEAD.with(|lead| *lead.borrow_mut() = Some(elector));
     assert_eq!(file.poll(), Look::Waits(1));
-    assert!(!bed.generations.file_faulted(), "it rests, and it passed");
+    assert_eq!(faulted(&bed, &lines, MOVES), (1, false), "it passed");
     assert_eq!(bed.generation(), 1);
+    moves(&mut file, "second");
+    assert_eq!(faulted(&bed, &lines, MOVES), (2, true), "it moves again");
 }
 
 #[test]

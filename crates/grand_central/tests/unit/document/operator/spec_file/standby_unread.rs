@@ -14,7 +14,7 @@ use crate::{document::operator::test_support::Logged, tests::logs::subscribe};
 const NO_PERMISSION: &str = "Permission denied (os error 13)";
 
 /// This thread's lines from the debug level up, kept while the second value lives.
-fn debug_lines() -> (Logged, impl Sized) {
+pub(super) fn debug_lines() -> (Logged, impl Sized) {
     let lines = Logged::default();
     let writer = lines.clone();
     let subscriber = tracing_subscriber::fmt()
@@ -157,7 +157,7 @@ fn a_lead_that_opens_again_in_its_term_tells_a_failed_read_once() {
 }
 
 /// The warnings of a standby whose file `refusal` tells, and the door's word on the file.
-fn faulted(bed: &Bed, lines: &Logged, refusal: &str) -> (usize, bool) {
+pub(super) fn faulted(bed: &Bed, lines: &Logged, refusal: &str) -> (usize, bool) {
     let text = String::from_utf8(lines.0.lock().clone()).expect("the lines are text");
     let warned = |line: &&str| line.contains(" WARN ") && line.contains(refusal);
     let warned = text.lines().filter(warned).count();

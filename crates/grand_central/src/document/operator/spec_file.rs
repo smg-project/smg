@@ -555,7 +555,8 @@ impl SpecFile {
             return Look::Unread(self.door.reject(failed));
         }
         self.pending = None;
-        self.unsettled = 0;
+        // This run of moves is over, whatever the door says: the next one warns again.
+        (self.unsettled, self.restless_told) = (0, false);
         let Some(leading) = lead else {
             if let Err(unread) = &document {
                 warn!(%unread, "policy spec file not read on a standby: a takeover will refuse it");
