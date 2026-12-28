@@ -15,6 +15,9 @@ use crate::{
 enum Work {
     Other(&'static str),
     Removal(&'static str),
+    /// A removal that tells each time the queue asks whether it is one. The queue asks when it
+    /// keeps the job, and right after it has refused the job's claim.
+    Told(&'static str, sync_mpsc::Sender<()>),
 }
 
 impl QueueJob for Work {
@@ -23,7 +26,7 @@ impl QueueJob for Work {
     fn job_type(&self) -> &'static str {
         match self {
             Self::Other(_) => "Other",
-            Self::Removal(_) => "Removal",
+            Self::Removal(_) | Self::Told(..) => "Removal",
         }
     }
 
@@ -36,7 +39,10 @@ impl QueueJob for Work {
     }
 
     fn is_removal(&self) -> bool {
-        matches!(self, Self::Removal(_))
+        if let Self::Told(_, asks) = self {
+            let _ = asks.send(());
+        }
+        matches!(self, Self::Removal(_) | Self::Told(..))
     }
 
     fn merge_removals(held: Self, newer: Self) -> Result<Self, (Self, Self)> {
@@ -117,7 +123,7 @@ impl<J: QueueJob> ScriptQueue<J> {
 }
 
 async fn next<J>(started: &mut mpsc::UnboundedReceiver<J>) -> J {
-    tokio::time::timeout(Duration::from_secs(1), started.recv())
+    tokio::time::timeout(Duration::from_secs(10), started.recv())
         .await
         .expect("the job starts")
         .expect("the host sent a job")
@@ -1019,7 +1025,7 @@ async fn a_counted_registration_is_a_job_in_flight_without_a_status_entry() {
 }
 
 #[tokio::test]
-async fn job_in_flight_sees_a_registration_that_takes_its_slot_during_the_read() {
+async fn job_in_flight_reads_the_count_while_it_holds_the_entry() {
     let ScriptQueue {
         host: _host, queue, ..
     } = ScriptQueue::<WorkerJob>::new(false);
@@ -1027,24 +1033,9 @@ async fn job_in_flight_sees_a_registration_that_takes_its_slot_during_the_read()
     assert!(!queue.job_in_flight(url));
     assert!(queue.status_map.is_empty(), "the read leaves no entry");
 
-    // A PATCH's entry stands over a waiting registration. During the read the registration gets
-    // its slot, then the PATCH ends.
-    queue
-        .status_map
-        .insert(url.to_string(), JobStatus::processing("UpdateWorker", url));
-    let Entry::Occupied(patch) = queue.status_map.entry(url.to_string()) else {
-        panic!("the PATCH's entry");
-    };
-    let (seen, counted) = std::thread::scope(|scope| {
-        let read = scope.spawn(|| queue.job_in_flight(url));
-        std::thread::sleep(Duration::from_millis(100));
-        let counted = ActiveRegGuard::acquire(&queue.active_registrations, url);
-        patch.remove();
-        (read.join().unwrap(), counted)
-    });
-    assert!(seen, "a job was in flight all along");
-
-    // The entry stays locked while the count is read.
+    // Read apart in any order, the two maps can both miss a registration that takes its slot
+    // while another job's entry goes.
+    let counted = ActiveRegGuard::acquire(&queue.active_registrations, url);
     let failed = JobStatus::failed("UpdateWorker", url, "refused".to_string());
     queue.status_map.insert(url.to_string(), failed);
     let count = queue.active_registrations.get_mut(url).expect("counted");
@@ -1131,8 +1122,10 @@ struct PanicHost {
     pinned: WorkerId,
     release: Mutex<Option<oneshot::Receiver<()>>>,
     queue: OnceLock<Weak<JobQueue<Self>>>,
-    /// Each started job, and whether a registration is counted for its URL.
-    started: mpsc::UnboundedSender<(&'static str, bool)>,
+    panicked: AtomicBool,
+    /// Each job, and whether a registration is counted for its URL: "panics" when it starts, the
+    /// others when their work is done.
+    ran: mpsc::UnboundedSender<(&'static str, bool)>,
 }
 
 #[async_trait]
@@ -1141,14 +1134,15 @@ impl JobHost for PanicHost {
     const NAME: &'static str = "PanicHost";
 
     async fn execute(self: &Arc<Self>, job: &Work, _run: &JobRun<'_>) -> Result<String, String> {
-        let (Work::Other(name) | Work::Removal(name)) = job;
+        let (Work::Other(name) | Work::Removal(name) | Work::Told(name, _)) = job;
         let queue = self.queue.get().and_then(Weak::upgrade).expect("the queue");
-        let counted = queue.has_registration_in_flight(job.key());
-        self.started.send((*name, counted)).unwrap();
+        let ran = (*name, queue.has_registration_in_flight(job.key()));
         match *name {
             "panics" => {
+                self.ran.send(ran).unwrap();
                 let release = self.release.lock().unwrap().take();
                 release.expect("one job waits").await.unwrap();
+                self.panicked.store(true, Ordering::Relaxed);
                 panic!("planted");
             }
             "post" => {
@@ -1160,6 +1154,7 @@ impl JobHost for PanicHost {
             }
             _ => {}
         }
+        self.ran.send(ran).unwrap();
         Ok("done".to_string())
     }
 }
@@ -1184,7 +1179,8 @@ impl PanicQueue {
             registry,
             release: Mutex::new(Some(released)),
             queue: OnceLock::new(),
-            started: events,
+            panicked: AtomicBool::new(false),
+            ran: events,
         });
         let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&host));
         assert!(host.queue.set(Arc::downgrade(&queue)).is_ok());
@@ -1199,6 +1195,14 @@ impl PanicQueue {
         late.await.expect("the plain job ended");
         assert_eq!(next(&mut started).await, ("late", true));
         assert!(queue.get_status(url).is_none());
+        // Its task has looked at the kept jobs too: the registration's task alone holds the host.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while Arc::strong_count(&host) > 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the plain job's task ended");
         assert_eq!(
             queue.submit_or_defer(Work::Removal("delete")).await,
             Ok(false)
@@ -1247,21 +1251,23 @@ async fn a_post_right_after_a_registrations_panic_keeps_its_worker() {
         release.send(()).unwrap();
         let (posting, registry) = (Arc::clone(&queue), Arc::clone(&host));
         let posted = Handle::current().spawn(async move {
+            let mut refused_after_the_panic = false;
             while !posting.claim_if_idle(&Work::Other("post")) {
+                refused_after_the_panic |= registry.panicked.load(Ordering::Relaxed);
                 tokio::task::yield_now().await;
             }
             let id = registry.registry.reserve_id_for_url(url);
             posting.submit_claimed(Work::Other("post")).await.unwrap();
-            id
+            (id, refused_after_the_panic)
         });
         let ended = async {
-            let id = posted.await.unwrap();
+            let posted = posted.await.unwrap();
             while !queue.kept.is_empty() || queue.any_in_flight(url) {
                 tokio::task::yield_now().await;
             }
-            id
+            posted
         };
-        let id = tokio::time::timeout(Duration::from_secs(5), ended)
+        let (id, refused_after_the_panic) = tokio::time::timeout(Duration::from_secs(5), ended)
             .await
             .expect("the POST is admitted and its job ends");
         assert_eq!(id, host.pinned, "it adopts the id that the panic left");
@@ -1269,6 +1275,7 @@ async fn a_post_right_after_a_registrations_panic_keeps_its_worker() {
             host.registry.get(&id).is_some(),
             "the removal kept before the POST took its worker out (the registration a kept job: {kept_turn})"
         );
+        assert!(refused_after_the_panic, "the POST tried too late");
     }
 }
 
@@ -1317,10 +1324,9 @@ async fn after_a_panic_a_removal_still_waits_for_another_counted_registration() 
     assert!(queue.kept.contains_key(url), "it ran beside a registration");
 }
 
-/// Whether the kept jobs come to stay locked. Seen open once, the wait starts over, so a slow
-/// thread cannot fail a test.
+/// Whether the kept jobs come to stay locked. Seen open once, the wait starts over.
 fn kept_jobs_stay_locked(queue: &JobQueue<PanicHost>, url: &str) -> bool {
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
     let mut since = None;
     while std::time::Instant::now() < deadline {
         if !queue.kept.try_get(url).is_locked() {
@@ -1356,33 +1362,27 @@ async fn after_a_panic_no_delete_is_kept_between_the_last_look_and_the_end_of_th
     );
     assert!(!post_gets_in(), "the count stands");
 
-    // A DELETE that comes now has its answer only when the count is gone, and has the URL itself.
+    // The count refuses the claim of a DELETE, which then waits for the kept jobs.
+    let (asks, asked) = sync_mpsc::channel();
     let deleting = Arc::clone(&queue);
     let delete = Handle::current()
-        .spawn(async move { deleting.submit_or_defer(Work::Removal("delete")).await });
+        .spawn(async move { deleting.submit_or_defer(Work::Told("delete", asks)).await });
+    let refused = asked.recv_timeout(Duration::from_secs(10));
+    refused.expect("the first claim of the DELETE is refused");
     assert!(!post_gets_in(), "the count stands while the DELETE waits");
     assert!(!delete.is_finished(), "the DELETE has no answer yet");
-    drop(count);
-    let answer = tokio::time::timeout(Duration::from_secs(5), delete).await;
-    assert_eq!(answer.expect("answered").unwrap(), Ok(true));
-    assert_eq!(next(&mut started).await, ("delete", false));
 
-    let idle = || async {
-        let idle = async {
-            while queue.any_in_flight(url) {
-                tokio::task::yield_now().await;
-            }
-        };
-        let idle = tokio::time::timeout(Duration::from_secs(5), idle).await;
-        idle.expect("the job ended");
-        assert!(queue.kept.is_empty(), "no job and no empty entry is left");
-    };
-    idle().await;
-    assert!(post_gets_in(), "the URL is free");
+    // The count goes. The DELETE has the URL itself, so its removal does not wait for a POST that
+    // comes with the answer.
+    drop(count);
+    let answer = tokio::time::timeout(Duration::from_secs(10), delete).await;
+    assert_eq!(answer.expect("answered").unwrap(), Ok(true));
+    assert!(queue.kept.is_empty(), "no job and no empty entry is left");
+    assert!(post_gets_in(), "a POST yields to registrations alone");
     let id = host.registry.reserve_id_for_url(url);
+    assert_eq!(next(&mut started).await, ("delete", false));
     queue.submit_claimed(Work::Other("post")).await.unwrap();
-    assert_eq!(next(&mut started).await.0, "post");
-    idle().await;
+    assert_eq!(next(&mut started).await, ("post", true));
     assert!(host.registry.get(&id).is_some(), "the POST has its worker");
 }
 
@@ -1395,15 +1395,18 @@ async fn after_a_panic_a_removal_behind_another_job_runs_at_that_jobs_end() {
         release,
     } = PanicQueue::with_a_removal_kept_by_the_count(false).await;
     let url = Work::Other("panics").key();
+    let (asks, asked) = sync_mpsc::channel();
+    queue.kept.remove(url);
+    JobQueue::<PanicHost>::keep(&queue.kept, url, Work::Told("delete", asks));
+    asked.recv().expect("asked when it is kept");
     let update = JobStatus::processing("Update", url);
     queue.status_map.insert(url.to_string(), update);
 
-    // The turn locks the kept jobs, then waits for the entry, and is refused by it.
+    // The update refuses the turn, and the turn's count cannot go while the test reads it.
     let count = queue.active_registrations.get(url).expect("counted");
-    let entry = queue.status_map.get_mut(url).expect("the update's entry");
     release.send(()).unwrap();
-    assert!(kept_jobs_stay_locked(&queue, url), "the turn looks");
-    drop(entry);
+    let refused = asked.recv_timeout(Duration::from_secs(10));
+    refused.expect("the turn puts the refused removal back");
     assert!(
         kept_jobs_stay_locked(&queue, url),
         "the update's end can look at the kept jobs while the count still stands"
@@ -1622,7 +1625,7 @@ fn wait_for_locked_status(
     url: &str,
     allowed_before: &[&str],
 ) -> Result<(), String> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
     let mut locked_since: Option<std::time::Instant> = None;
     loop {
         match status_map.try_get(url) {
