@@ -32,8 +32,9 @@
 # mostly the gateway's own binary, and its shared libraries, 3.8 MB of 40 at idle) and
 # shared memory (RssShmem, zero here). A fault maps the cached neighbours inside the 64 KB
 # window around it, so the file part follows two things that are not the gateway's work.
-# One is how much of the measured FILE the page cache holds: on the pull-request job the
-# whole set read 7 to 15 % lower on the head on ten runs in a row (30 cells, every head
+# One is how much of the measured FILE the page cache holds, and how it got there: on the
+# pull-request job, without a fresh copy of each file, the whole set read
+# 7 to 15 % lower on the head on ten runs in a row (30 cells, every head
 # repeat under every base repeat; the head's binary is built first and two more builds
 # push its pages out of the cache), while the anonymous part of the same cells read -2.0
 # to +2.4 %. The other is where the linker put the code that runs: with both files held
