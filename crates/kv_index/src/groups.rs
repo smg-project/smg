@@ -214,8 +214,22 @@ impl WorkerGroups {
     }
 
     /// A missing or unknown kind preserves a known kind.
+    /// [`GroupKind::Main`] with width 0 zeroes a learned group's width and counts, so that after
+    /// [`Self::clear`] its index caps as in a new view; it adds no group and drops no membership.
     pub fn learn(&self, index: u32, kind: Option<GroupKind>, width: u32) {
         let inner = &mut *self.inner.write();
+        if width == 0 && kind == Some(GroupKind::Main) {
+            if let Some(group) = inner.groups.iter_mut().find(|group| group.index == index) {
+                *group = Group {
+                    index,
+                    kind: GroupKind::Main,
+                    width: 0,
+                    placed: 0,
+                    unplaced: 0,
+                };
+            }
+            return;
+        }
         let at = inner.group_at(index);
         let group = &mut inner.groups[at];
         if let Some(kind) = kind {
