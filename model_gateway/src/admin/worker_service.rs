@@ -954,7 +954,7 @@ impl WorkerService {
             let ended = cancel_registration(job_queue, &url, &worker_id)
                 .await
                 .map_err(|message| WorkerServiceError::QueueSubmitFailed { message })?;
-            let Some(cancelled) = ended else {
+            let Some((cancelled, mark_taken)) = ended else {
                 return Err(WorkerServiceError::NotFound {
                     worker_id: worker_id_raw.to_string(),
                 });
@@ -962,7 +962,7 @@ impl WorkerService {
             if cancelled > 0 && self.worker_registry.get(&worker_id).is_none() {
                 return Ok(DeleteWorkerResult { worker_id, url });
             }
-            cancelled > 0
+            cancelled > 0 || mark_taken
         } else {
             false
         };
@@ -981,7 +981,8 @@ impl WorkerService {
         // Read after the workers: a retry among them registered once the id had left the URL.
         let named = self.worker_registry.get_id_by_url_or_reservation(&url);
         if named.as_ref() != Some(&worker_id) {
-            // The registration that this request ended removes the worker it had registered.
+            // The registration that this request ended releases the id, and removes the worker it
+            // had registered.
             if ended_registration {
                 return Ok(DeleteWorkerResult { worker_id, url });
             }

@@ -500,6 +500,12 @@ fn context_with_recorded_jobs() -> (Arc<AppContext>, impl FnMut() -> Option<Job>
 
 /// Deletes `id`. Before the DELETE reads the workers at `url`, the id is released and a retry
 /// registers a worker there, whose id is returned.
+async fn reached(hold: &registration_hold::RegistrationHold) {
+    tokio::time::timeout(std::time::Duration::from_secs(30), hold.reached.notified())
+        .await
+        .expect("the DELETE comes to the hold");
+}
+
 async fn delete_as_a_retry_registers(
     context: &AppContext,
     id: &WorkerId,
@@ -508,9 +514,7 @@ async fn delete_as_a_retry_registers(
     let hold = registration_hold::place(id.as_str());
     let registry = &context.worker_registry;
     let retry = async {
-        tokio::time::timeout(std::time::Duration::from_secs(30), hold.reached.notified())
-            .await
-            .expect("the DELETE reads the workers at the URL");
+        reached(&hold).await;
         registry.remove(id);
         registry.release_reservation_if_id(url, id);
         register_worker(registry, url, Some("served"));
@@ -593,13 +597,43 @@ async fn a_delete_that_ended_a_registration_is_accepted_when_its_worker_is_gone_
     start_a_registration_that_never_ends(&context, url).await;
     let listed = registration_hold::place(&format!("listed {}", id.as_str()));
     let registers = async {
-        listed.reached.notified().await;
+        reached(&listed).await;
         register_worker(registry, url, Some("served"));
         assert_eq!(registry.get_id_by_url(url).as_ref(), Some(&id));
         listed.release.notify_one();
     };
     let ((answer, retry), ()) =
         tokio::join!(delete_as_a_retry_registers(&context, &id, url), registers);
+    assert_ne!(retry, id);
+    assert_eq!(answer.expect("the DELETE is accepted").worker_id, id);
+    assert!(next().is_none(), "the retry's worker stays");
+}
+
+/// A late job of another kind has the URL's entry, so nothing there says that the registration
+/// which takes the mark is still in flight.
+#[tokio::test]
+async fn a_delete_whose_mark_a_job_took_is_accepted_when_the_id_is_released_later() {
+    let (context, mut next) = context_with_recorded_jobs();
+    let url = "http://10.0.0.16:8000";
+    let id = context.worker_registry.reserve_id_for_url(url);
+    let queue = context.worker_job_queue.get().expect("the queue");
+    QueueTest::hold_url_for_tests(queue, url, Job::REGISTRATION_TYPE);
+    let listed = format!("listed {}", id.as_str());
+    let first = registration_hold::place(&listed);
+    let takes_the_mark = async {
+        reached(&first).await;
+        let second = registration_hold::place(&listed);
+        first.release.notify_one();
+        reached(&second).await;
+        let marks = QueueTest::state(queue).cancelled_before_start;
+        assert!(marks.remove(&id).is_some(), "the DELETE left its mark");
+        QueueTest::hold_url_for_tests(queue, url, "UpdateWorker");
+        second.release.notify_one();
+    };
+    let ((answer, retry), ()) = tokio::join!(
+        delete_as_a_retry_registers(&context, &id, url),
+        takes_the_mark,
+    );
     assert_ne!(retry, id);
     assert_eq!(answer.expect("the DELETE is accepted").worker_id, id);
     assert!(next().is_none(), "the retry's worker stays");
