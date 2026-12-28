@@ -1,4 +1,10 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use bytes::Bytes;
 use futures::StreamExt;
@@ -136,25 +142,38 @@ fn numbered(engine_seq: u64, place: Place) -> Published {
 }
 
 async fn dealer_replay(dealer: &mut DealerSocket, start: u64) -> Vec<u64> {
+    let batches = dealer_batches(dealer, start, 4).await;
+    batches.into_iter().map(|(seq, _)| seq).collect()
+}
+
+async fn dealer_batches(
+    dealer: &mut DealerSocket,
+    start: u64,
+    reply_frames: usize,
+) -> Vec<(u64, Bytes)> {
     let mut req = ZmqMessage::from(Vec::new());
     req.push_back(start.to_be_bytes().to_vec().into());
     dealer.send(req).await.expect("send replay req");
-    let mut seqs = Vec::new();
+    let mut batches = Vec::new();
     loop {
         let reply = timeout(Duration::from_secs(5), dealer.recv())
             .await
             .expect("replay reply")
             .expect("reply ok");
-        assert_eq!(reply.len(), 4);
-        let raw = reply.get(2).expect("seq");
+        assert_eq!(reply.len(), reply_frames);
+        let raw = reply.get(reply_frames - 2).expect("seq");
         if raw.as_ref() == END_SEQ {
             break;
         }
-        seqs.push(u64::from_be_bytes(
-            raw.as_ref().try_into().expect("8 bytes"),
-        ));
+        let payload = reply.get(reply_frames - 1).expect("payload").clone();
+        batches.push((seq_of(&reply, reply_frames - 2), payload));
     }
-    seqs
+    batches
+}
+
+fn is_clear(payload: &Bytes) -> bool {
+    let name = b"AllBlocksCleared";
+    payload.windows(name.len()).any(|bytes| bytes == name)
 }
 
 async fn wait_sub_ready(engine: &Engine, sub: &mut SubSocket, dealer: &mut DealerSocket) -> u64 {
@@ -534,6 +553,56 @@ async fn engine_unreplayable_drop_and_precedence_over_replayable_drop() {
 }
 
 #[tokio::test]
+async fn dropped_total_is_the_sum_of_replayable_and_unreplayable_drops() {
+    let engine = fast_engine();
+    let (mut requests, mut replayable, mut unreplayable) = (0, 0, 0);
+    for (drops, unreplayable_drops) in [(2, 0), (0, 3), (1, 2)] {
+        engine.fault_drop(drops);
+        engine.fault_drop_unreplayable(unreplayable_drops);
+        for _ in 0..=drops + unreplayable_drops {
+            run_request(&engine, &format!("drop-{requests}"), requests * 64).await;
+            requests += 1;
+        }
+        replayable += u64::from(drops);
+        unreplayable += u64::from(unreplayable_drops);
+        let status = engine.fault_status();
+        assert_eq!(status.dropped_unreplayable_total, unreplayable);
+        assert_eq!(status.dropped_total, replayable + unreplayable);
+    }
+}
+
+#[tokio::test]
+async fn no_read_beside_the_engine_sees_more_unreplayable_drops_than_drops() {
+    let engine = fast_engine();
+    engine.fault_drop_unreplayable(u32::MAX);
+    let stop = Arc::new(AtomicBool::new(false));
+    let steps = Arc::new(AtomicUsize::new(0));
+    let reader = std::thread::spawn({
+        let (engine, stop, steps) = (engine.clone(), Arc::clone(&stop), Arc::clone(&steps));
+        move || {
+            let mut last = 0;
+            while !stop.load(Ordering::Relaxed) {
+                let status = engine.fault_status();
+                let (all, unreplayable) = (status.dropped_total, status.dropped_unreplayable_total);
+                assert!(all >= unreplayable, "{all} drops, {unreplayable} of them");
+                steps.fetch_add(usize::from(all > last), Ordering::Relaxed);
+                last = all;
+            }
+        }
+    });
+    let mut requests = 0;
+    while steps.load(Ordering::Relaxed) < 2_000 && !reader.is_finished() {
+        run_request(&engine, &format!("drop-{requests}"), requests * 64).await;
+        requests += 1;
+    }
+    stop.store(true, Ordering::Relaxed);
+    reader.join().expect("every read adds up");
+    let status = engine.fault_status();
+    assert_eq!(status.dropped_total, u64::from(requests));
+    assert_eq!(status.dropped_unreplayable_total, u64::from(requests));
+}
+
+#[tokio::test]
 async fn engine_restart_publisher_at_and_idle_zmq_replay_sees_empty_buffer() {
     let engine = fast_engine();
     let cfg = KvZmqConfig {
@@ -696,6 +765,118 @@ async fn restart_publisher_at_before_kv_zmq_start_sets_initial_seq() {
 
     let _ = stop_tx.send(());
     task.await.expect("join").expect("clean exit");
+}
+
+#[tokio::test]
+async fn an_sglang_publisher_that_subscribes_after_a_restart_sends_no_clear() {
+    for start_seq in [50, u64::MAX - 1] {
+        let engine = fast_engine();
+        let applied = engine.restart_publisher_at(start_seq).await;
+        applied.expect("applied");
+        let cfg = KvZmqConfig {
+            topic: "kv".to_string(),
+            buffer_steps: 16,
+            wire: Wire::Sglang,
+            ..KvZmqConfig::default()
+        };
+        let bound = bind_ephemeral(true).await.expect("bind");
+        let rep_ep = bound.replay_endpoint().expect("replay ep").to_string();
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        #[expect(clippy::disallowed_methods, reason = "test stops and joins task")]
+        let task = tokio::spawn(run_until(engine.clone(), cfg, bound, async move {
+            let _ = stop_rx.await;
+        }));
+
+        run_request(&engine, "first", 10_000).await;
+        let mut dealer = DealerSocket::new();
+        dealer.connect(&rep_ep).await.expect("connect");
+        let replayed = timeout(Duration::from_secs(5), async {
+            loop {
+                let replayed = dealer_batches(&mut dealer, 0, 3).await;
+                if replayed.iter().any(|(_, payload)| !is_clear(payload)) {
+                    break replayed;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the first batch is buffered");
+        let kept: Vec<_> = replayed
+            .iter()
+            .map(|(seq, payload)| (*seq, is_clear(payload)))
+            .collect();
+        assert_eq!(kept, [(start_seq, false)], "the first batch and no clear");
+
+        let _ = stop_tx.send(());
+        task.await.expect("join").expect("clean exit");
+    }
+}
+
+#[tokio::test]
+async fn an_sglang_publisher_clears_at_startup_but_not_after_a_restart_before_its_first_poll() {
+    for (restart_at, first_batch, cleared_at) in [(Some(50), 50, vec![]), (None, 1, vec![0])] {
+        let engine = fast_engine();
+        let cfg = KvZmqConfig {
+            topic: "kv".to_string(),
+            buffer_steps: 256,
+            wire: Wire::Sglang,
+            ..KvZmqConfig::default()
+        };
+        let bound = bind_ephemeral(true).await.expect("bind");
+        let pub_ep = bound.endpoint().to_string();
+        let rep_ep = bound.replay_endpoint().expect("replay ep").to_string();
+        let events = subscribe(&engine);
+        if let Some(start_seq) = restart_at {
+            let applied = engine.restart_publisher_at(start_seq).await;
+            applied.expect("applied");
+        }
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        #[expect(clippy::disallowed_methods, reason = "test stops and joins task")]
+        let task = tokio::spawn(run_sub(engine.clone(), events, (cfg, bound), async move {
+            let _ = stop_rx.await;
+        }));
+
+        let mut sub = SubSocket::new();
+        sub.subscribe("kv").await.expect("subscribe");
+        sub.connect(&pub_ep).await.expect("connect sub");
+        let mut dealer = DealerSocket::new();
+        dealer.connect(&rep_ep).await.expect("connect dealer");
+        let mut submitted = 0;
+        let live = loop {
+            assert!(submitted < 200, "no batch read live");
+            let base_tok = submitted as u32 * 64;
+            run_request(&engine, &format!("live-{submitted}"), base_tok).await;
+            submitted += 1;
+            if let Ok(message) = timeout(Duration::from_millis(50), sub.recv()).await {
+                break message.expect("sub ok");
+            }
+        };
+
+        let batches = first_batch..first_batch + submitted;
+        let replayed = timeout(Duration::from_secs(5), async {
+            loop {
+                let replayed = dealer_batches(&mut dealer, 0, 3).await;
+                if replayed
+                    .last()
+                    .is_some_and(|(seq, _)| seq + 1 >= batches.end)
+                {
+                    break replayed;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("batches buffered");
+        let (cleared, stored): (Vec<_>, Vec<_>) =
+            replayed.iter().partition(|(_, payload)| is_clear(payload));
+        let seqs = |kept: Vec<&(u64, Bytes)>| kept.iter().map(|(seq, _)| *seq).collect::<Vec<_>>();
+        assert_eq!(seqs(cleared), cleared_at, "restart at {restart_at:?}");
+        assert_eq!(seqs(stored), batches.clone().collect::<Vec<_>>());
+        assert!(batches.contains(&seq_of(&live, 1)), "live as replayed");
+
+        let _ = stop_tx.send(());
+        task.await.expect("join").expect("clean exit");
+    }
 }
 
 #[tokio::test]

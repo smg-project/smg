@@ -162,10 +162,13 @@ pub(crate) fn check_compat(
     Err(io::Error::new(io::ErrorKind::InvalidInput, msg))
 }
 
-pub(crate) type Sub = std::pin::Pin<Box<dyn futures::Stream<Item = Published> + Send>>;
+pub(crate) type Sub = (
+    std::pin::Pin<Box<dyn futures::Stream<Item = Published> + Send>>,
+    Arc<PublisherControls>,
+);
 
 pub(crate) fn subscribe(e: &Engine) -> Sub {
-    e.subscribe_published()
+    (e.subscribe_published(), e.publisher_controls())
 }
 
 pub(crate) async fn run_logged(e: Engine, sub: Sub, b: Bound, s: impl Future<Output = ()>) {
@@ -218,14 +221,13 @@ async fn run_sub(
         bound.replay_endpoint().unwrap_or("off"),
         cfg.topic
     );
-    let controls = engine.publisher_controls();
     // Release this handle so an unregistered engine (`Engine::spawn`) closes `events` once its
     // caller drops it; a fleet engine never closes, so `shutdown` is what ends a rank's loop.
     drop(engine);
     tokio::select! {
         biased;
         () = shutdown => {}
-        () = run(sub, controls, cfg, &mut bound.publisher, &mut bound.replay) => {}
+        () = run(sub, cfg, &mut bound.publisher, &mut bound.replay) => {}
     }
     // Synchronously unbind TCP listeners so immediate fixed-port restarts do not race.
     bound.close().await;
@@ -233,8 +235,7 @@ async fn run_sub(
 }
 
 async fn run(
-    mut events: Sub,
-    controls: Arc<PublisherControls>,
+    (mut events, controls): Sub,
     cfg: KvZmqConfig,
     publisher: &mut PubSocket,
     replay: &mut Option<RouterSocket>,
@@ -247,7 +248,8 @@ async fn run(
     );
     let (mut generation, start_seq) = controls.generation_state();
     state.restart_at(start_seq);
-    if cfg.wire == Wire::Sglang {
+    // A restart keeps the cache, so a publisher that starts after one is no engine startup.
+    if cfg.wire == Wire::Sglang && generation == 0 {
         // SGLang's scheduler clears its cache at startup and says so.
         if let Some(message) = state.publish(&startup_cleared()) {
             let res = publisher.send(message).await;

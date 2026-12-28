@@ -298,11 +298,19 @@ fn fail_query(q: &HashMap<String, String>) -> Result<Option<RequestFault>, Strin
         Some("error") => true,
         Some(other) => return Err(format!("finish must be \"error\", got {other}")),
     };
-    if status == 0 && stall_ms == 0 && !finish_error && after_tokens.is_none() {
+    let fault = RequestFault {
+        status,
+        stall: Duration::from_millis(stall_ms),
+        after_tokens,
+        finish_error,
+        scope: FaultScope::Open,
+    };
+    let Some(fault) = fault.checked().map_err(|e| e.to_string())? else {
         return Ok(None);
-    }
+    };
     let scope = match (count, secs) {
         (Some(_), Some(_)) => return Err("count and secs exclude each other".to_string()),
+        (Some(0), None) => return Err("count must be at least 1".to_string()),
         (Some(n), None) => FaultScope::Requests(n),
         (None, Some(t)) if t.is_finite() && t > 0.0 => Duration::try_from_secs_f64(t)
             .ok()
@@ -312,14 +320,7 @@ fn fail_query(q: &HashMap<String, String>) -> Result<Option<RequestFault>, Strin
         (None, Some(t)) => return Err(format!("secs must be positive, got {t}")),
         (None, None) => FaultScope::Open,
     };
-    let fault = RequestFault {
-        status,
-        stall: Duration::from_millis(stall_ms),
-        after_tokens,
-        finish_error,
-        scope,
-    };
-    fault.checked().map(Some).map_err(|e| e.to_string())
+    Ok(Some(RequestFault { scope, ..fault }))
 }
 
 async fn fleet(State(state): State<Arc<AdminState>>) -> Json<Value> {
@@ -1106,6 +1107,26 @@ mod tests {
         assert_eq!(engine.fault_status().load_fail_status, 503);
         assert_eq!(post("0").await.status(), StatusCode::OK);
         assert_eq!(engine.fault_status().load_fail_status, 0);
+    }
+
+    #[tokio::test]
+    async fn a_fail_that_would_do_nothing_clears_the_armed_fault() {
+        let name = "grpc:fail-cleared";
+        let engine = Engine::spawn_named(Default::default(), name.into(), true);
+        let post = |pairs| fault_fail(Path(name.to_string()), Query(query(pairs)));
+        for no_op in [
+            &[][..],
+            &[("status", "0")],
+            &[("stall_ms", "0")],
+            &[("status", "0"), ("count", "0")],
+            &[("status", "0"), ("count", "1"), ("secs", "1")],
+        ] {
+            assert_eq!(post(&[("status", "503")]).await.status(), StatusCode::OK);
+            assert!(engine.fault_status().fail.is_some());
+            assert_eq!(post(no_op).await.status(), StatusCode::OK, "{no_op:?}");
+            assert_eq!(engine.fault_status().fail, None, "{no_op:?}");
+            assert_eq!(engine.inject(), None, "{no_op:?}");
+        }
     }
 
     #[tokio::test]

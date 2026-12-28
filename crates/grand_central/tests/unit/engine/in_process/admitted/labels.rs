@@ -418,3 +418,39 @@ fn a_pair_of_a_binding_that_names_no_admission_goes_by_its_own_labels() {
     assert_eq!(load_limits_of(engine), [(2.0, 4.0, 1), (2.0, 4.0, 1)]);
     drop((short, long));
 }
+
+#[test]
+fn dropped_published_list_over_shared_pool_arc_prunes_admission_entry() {
+    let load_limits =
+        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
+    let engine = holding(&admitting(stock("round_robin"), 1, load_limits));
+    let list = tiers(&[true, true]);
+    let weak_before = Arc::weak_count(&list);
+    {
+        let published = PublishedList::new(Arc::clone(&list));
+        let req = request(-100, 0, WorkerLists::Single(published.lent()));
+        drop(engine.place(&req).expect("a placement"));
+        assert_eq!(load_limits_of(engine), [(0.0, 4.0, 2)]);
+        assert_eq!(Arc::weak_count(&list), weak_before + 1);
+    }
+    engine.admitted_swept(Instant::now());
+    assert_eq!(
+        Arc::weak_count(&list),
+        weak_before,
+        "dropping PublishedList must prune its admission entry on sweep even while the pool Arc stays alive"
+    );
+    assert_eq!(load_limits_of(engine), []);
+
+    for _ in 0..4 {
+        let published = PublishedList::new(Arc::clone(&list));
+        let req = request(-100, 0, WorkerLists::Single(published.lent()));
+        drop(engine.place(&req).expect("a placement"));
+        assert_eq!(
+            Arc::weak_count(&list),
+            weak_before + 1,
+            "joining a fresh PublishedList must prune previously dropped publications"
+        );
+    }
+    engine.admitted_swept(Instant::now());
+    assert_eq!(Arc::weak_count(&list), weak_before);
+}

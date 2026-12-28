@@ -112,19 +112,6 @@
       "case_ids": ["request_store_and_web_search_options_passthrough"]
     },
     {
-      "id": "allowed_tools_error_param_omits_nested_key",
-      "field": "tool_choice.allowed_tools",
-      "today": "Refusals for invalid tool_choice.allowed_tools.mode and undeclared tool_choice.allowed_tools.tools report error.param as tool_choice.mode and tool_choice.tools (while their error messages name tool_choice.allowed_tools.*).",
-      "documented": "The Create chat completion schema nests mode and tools under tool_choice.allowed_tools (tool_choice.allowed_tools.mode and tool_choice.allowed_tools.tools); the reference states no error.param path format for allowed_tools refusals.",
-      "kind": "undecided",
-      "source": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
-      "reason": "Existing validator error.param values are kept as-is until changing the reported parameter path is decided.",
-      "case_ids": [
-        "request_allowed_tools_invalid_mode_refused",
-        "request_allowed_tools_undeclared_tool_refused"
-      ]
-    },
-    {
       "id": "json_schema_name_empty_refused",
       "field": "response_format.json_schema.name",
       "today": "validate_json_schema_shape refuses response_format.json_schema.name: \"\" with 400 json_schema_name_empty (error.param: response_format) across all profiles.",
@@ -316,7 +303,6 @@
       "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
       "read_on": "2026-12-19",
       "field": "tool_choice",
-      "departure": "allowed_tools_error_param_omits_nested_key",
       "body": {
         "model": "m",
         "messages": [{"role": "user", "content": "weather?"}],
@@ -336,16 +322,15 @@
         "status": 400,
         "error_type": "invalid_request_error",
         "code": "tool_choice_invalid_mode",
-        "param": "tool_choice.mode"
+        "param": "tool_choice.allowed_tools.mode"
       },
-      "note": "allowed_tools mode other than auto or required is refused; error.param currently omits the nested allowed_tools segment."
+      "note": "allowed_tools mode other than auto or required is refused with error.param naming tool_choice.allowed_tools.mode."
     },
     {
       "id": "request_allowed_tools_undeclared_tool_refused",
       "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
       "read_on": "2026-12-19",
       "field": "tool_choice",
-      "departure": "allowed_tools_error_param_omits_nested_key",
       "body": {
         "model": "m",
         "messages": [{"role": "user", "content": "weather?"}],
@@ -365,9 +350,9 @@
         "status": 400,
         "error_type": "invalid_request_error",
         "code": "tool_choice_tool_not_found",
-        "param": "tool_choice.tools"
+        "param": "tool_choice.allowed_tools.tools"
       },
-      "note": "Undeclared tool name in allowed_tools is refused; error.param currently omits the nested allowed_tools segment."
+      "note": "Undeclared tool name in allowed_tools is refused with error.param naming tool_choice.allowed_tools.tools."
     },
     {
       "id": "request_refusal_content_part_accepted",
