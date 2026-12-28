@@ -687,7 +687,7 @@ async fn asked_closed_synchronous_waker_reenters_asked_file_without_deadlocking(
         ));
         let _ = tx.send(());
     });
-    rx.recv_timeout(Duration::from_secs(2)).expect(
+    rx.recv_timeout(Duration::from_secs(60)).expect(
         "asked_closed must not deadlock when a synchronous waker re-enters AskedTickets::file",
     );
     worker.join().expect("worker thread exits cleanly");

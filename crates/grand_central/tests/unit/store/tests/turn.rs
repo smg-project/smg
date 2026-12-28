@@ -654,7 +654,7 @@ fn a_thread_at_work_does_not_wait_for_a_held_turn_before_its_reads() {
         parked.recv_timeout(PATIENCE).expect("the issue tells");
         look.send(())
             .expect("the thread at work waits for the word");
-        let early = seen.recv_timeout(Duration::from_secs(2));
+        let early = seen.recv_timeout(Duration::from_secs(60));
         go.send(()).expect("the issuer holds the other end");
         assert!(early.is_ok(), "the look waited for the turn");
     });

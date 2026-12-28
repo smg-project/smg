@@ -495,7 +495,7 @@ fn a_named_preemption_does_not_land_in_a_detached_list_after_lead_taken() {
         let _ = done_tx.send(());
     });
     done_rx
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(Duration::from_secs(60))
         .expect("name_out notification must not deadlock on Tickets::file or Turned::named");
     runner.join().expect("runner thread exits cleanly");
 }

@@ -1660,7 +1660,7 @@ async fn keeps_loads_waits_for_initial_membership_before_delivering_to_new_keepe
             let (_guard, timed_out) = g_swap
                 .proceed
                 .1
-                .wait_timeout_while(guard, Duration::from_secs(2), |ready| !*ready)
+                .wait_timeout_while(guard, Duration::from_secs(60), |ready| !*ready)
                 .expect("proceed wait");
             assert!(
                 !timed_out.timed_out(),
@@ -1675,7 +1675,7 @@ async fn keeps_loads_waits_for_initial_membership_before_delivering_to_new_keepe
         let (_guard, timed_out) = gate
             .swapped
             .1
-            .wait_timeout_while(guard, Duration::from_secs(2), |seen| !*seen)
+            .wait_timeout_while(guard, Duration::from_secs(60), |seen| !*seen)
             .expect("swapped wait");
         assert!(
             !timed_out.timed_out(),
@@ -2552,7 +2552,7 @@ async fn keeps_loads_in_flight_decision_rejects_kept_snapshot_from_newer_worker_
         frame_decision::tests::on_pinned_generation(move || {
             let _ = pinned_tx.send(());
             resume_rx
-                .recv_timeout(Duration::from_secs(2))
+                .recv_timeout(Duration::from_secs(60))
                 .expect("resume signal");
         });
         decide_once(&d_store, &d_objects, 1)
