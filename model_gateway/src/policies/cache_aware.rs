@@ -2696,7 +2696,7 @@ impl CacheAwarePolicy {
         if deepest == 0 {
             return;
         }
-        Self::holders_at(workers, table, overlap, deepest, cap, info, all);
+        Self::holders_at(workers, table, overlap, deepest, cap, info, all, rand::rng);
         if !all.is_empty() {
             return;
         }
@@ -2709,7 +2709,11 @@ impl CacheAwarePolicy {
         Self::draw(all, cap);
     }
 
-    fn holders_at(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "hot-path tie gather threads selection inputs and a lazy RNG hook"
+    )]
+    fn holders_at<R: RngExt>(
         workers: &[Arc<dyn Worker>],
         table: &PoolTable<'_>,
         overlap: &mut [(u32, u32)],
@@ -2717,6 +2721,7 @@ impl CacheAwarePolicy {
         cap: Option<usize>,
         info: &SelectWorkerInfo,
         group: &mut Vec<OverlapCandidate>,
+        make_rng: impl FnOnce() -> R,
     ) {
         let mut tied = 0;
         for index in 0..overlap.len() {
@@ -2726,28 +2731,47 @@ impl CacheAwarePolicy {
             }
         }
         let take = cap.map_or(tied, |limit| limit.min(tied));
+        group.reserve(take);
         if take < tied {
-            let mut rng = rand::rng();
-            for index in 0..take {
+            if take == 0 {
+                return;
+            }
+            let mut rng = make_rng();
+            let mut index = 0;
+            while group.len() < take && index < tied {
                 let chosen = rng.random_range(index..tied);
                 overlap.swap(index, chosen);
+                Self::push_holder(workers, table, overlap[index].0, depth, info, group);
+                index += 1;
             }
+            return;
         }
-        group.reserve(take);
         for &(id, _) in &overlap[..take] {
-            let Some(idx) = table.candidate(id, workers) else {
-                continue;
-            };
-            if !super::is_pre_admitted() && !info.admits(workers[idx].routing_state()) {
-                continue;
-            }
-            group.push(OverlapCandidate {
-                idx,
-                raw_score: f64::from(depth),
-                effective_score: f64::from(depth),
-                group_cap: None,
-            });
+            Self::push_holder(workers, table, id, depth, info, group);
         }
+    }
+
+    #[inline(always)]
+    fn push_holder(
+        workers: &[Arc<dyn Worker>],
+        table: &PoolTable<'_>,
+        id: u32,
+        depth: u32,
+        info: &SelectWorkerInfo,
+        group: &mut Vec<OverlapCandidate>,
+    ) {
+        let Some(idx) = table.candidate(id, workers) else {
+            return;
+        };
+        if !super::is_pre_admitted() && !info.admits(workers[idx].routing_state()) {
+            return;
+        }
+        group.push(OverlapCandidate {
+            idx,
+            raw_score: f64::from(depth),
+            effective_score: f64::from(depth),
+            group_cap: None,
+        });
     }
 
     fn draw<T>(items: &mut Vec<T>, cap: Option<usize>) {
