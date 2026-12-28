@@ -502,11 +502,19 @@ impl StageRegistry {
     }
 
     /// The host sends each request with the peer that `InProcess::peer_source` answers for it, and
-    /// keeps an index of the cache events of the workers that `AppliedSpec::peer_reads_for` turns on.
+    /// indexes the cache events of the workers that `AppliedSpec::peer_groups` answers groups for.
     #[cfg(feature = "in-process")]
     #[must_use]
     pub fn naming_peers(mut self) -> Self {
         self.names_peers = true;
+        self
+    }
+
+    /// The registry without [`Self::naming_peers`], whatever it was handed.
+    #[cfg(any(feature = "in-process", feature = "controller"))]
+    #[must_use]
+    pub fn naming_no_peers(mut self) -> Self {
+        self.names_peers = false;
         self
     }
 

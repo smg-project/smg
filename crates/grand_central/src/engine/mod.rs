@@ -65,6 +65,8 @@ pub use in_process::overlap::{self, Affinity, CacheIndex, CacheIndexes, PoolAffi
 #[cfg(feature = "in-process")]
 pub use in_process::pair::{prefills_full, PairAdmission, PairLists};
 #[cfg(feature = "in-process")]
+pub use in_process::peer_groups::PeerGroups;
+#[cfg(feature = "in-process")]
 pub use in_process::peer_source::PeerSource;
 #[cfg(feature = "in-process")]
 pub use in_process::place::Asked;

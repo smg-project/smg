@@ -541,11 +541,6 @@ impl ChainIndex {
         self.worker_to_id.get(worker).map(|entry| *entry.value())
     }
 
-    /// The name under an id that a lookup answered. Read [`Self::ids_reused`] around the two.
-    pub fn worker_name(&self, worker: u32) -> Option<Arc<str>> {
-        self.registry.lock().names.get(worker as usize)?.clone()
-    }
-
     /// A caller that keeps ids across calls reads this before it reads them and again behind a
     /// lookup; once it moved, any kept id may name another worker.
     pub fn ids_reused(&self) -> u64 {

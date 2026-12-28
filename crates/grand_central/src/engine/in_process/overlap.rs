@@ -27,6 +27,7 @@ use smg_worker::identity::basic::Worker;
 use smg_worker::UNKNOWN_MODEL_ID;
 
 use self::list_rows::{ListRows, RowsByAddress, RowsById};
+use super::peer_groups::PeerGroups;
 #[cfg(test)]
 use crate::tracking::prefix_predictor::tests::note_walk_steps;
 use crate::{
@@ -85,9 +86,8 @@ pub trait CacheIndex: Send + Sync {
     /// number says nothing of what was heard.
     fn worker_number(&self, address: &str) -> Option<u32>;
 
-    /// The address of the worker behind `number`. A host that keeps the default names no peer.
-    fn worker_address(&self, number: u32) -> Option<Arc<str>> {
-        let _ = number;
+    /// Which of its workers read from each other. A host that keeps the default names no peer.
+    fn peers(&self) -> Option<&PeerGroups> {
         None
     }
 
@@ -121,10 +121,6 @@ pub trait CacheIndex: Send + Sync {
 impl CacheIndex for ChainIndex {
     fn worker_number(&self, address: &str) -> Option<u32> {
         self.worker_id(address)
-    }
-
-    fn worker_address(&self, number: u32) -> Option<Arc<str>> {
-        self.worker_name(number)
     }
 
     fn numbers_reused(&self) -> u64 {
@@ -1254,7 +1250,20 @@ fn rows_by_id(ids: &[WorkerId]) -> FxHashMap<WorkerId, u32> {
     ascending.iter().filter_map(found).collect()
 }
 
-fn set(mask: &mut [u64], at: usize) {
+/// The id under which `worker` lists `model`, which a request may name by an alias.
+pub(super) fn listed_id(worker: &dyn Worker, model: &str) -> Option<String> {
+    let mut listed = None;
+    worker.any_model(&mut |card| {
+        let id = card.id == model;
+        if id || (listed.is_none() && card.matches(model)) {
+            listed = Some(card.id.clone());
+        }
+        id
+    });
+    listed
+}
+
+pub(super) fn set(mask: &mut [u64], at: usize) {
     if let Some(word) = mask.get_mut(at / 64) {
         *word |= 1 << (at % 64);
     }
@@ -1333,14 +1342,7 @@ impl Table {
         // The index is its workers' model's, by the id they registered
         // under: a request may name the model by another.
         let registered = first.model_id();
-        let mut named = None;
-        first.any_model(&mut |card| {
-            let id = card.id == model;
-            if id || (named.is_none() && card.matches(model)) {
-                named = Some(card.id.clone());
-            }
-            id
-        });
+        let named = listed_id(first.as_ref(), model);
         let named = named.as_deref().unwrap_or(registered);
         table.canonical = (named != model).then(|| named.into());
         let settings = spec.index_for(named);
@@ -2449,7 +2451,7 @@ fn is_set(mask: &[u64], at: usize) -> bool {
         .is_some_and(|word| word & (1 << (at % 64)) != 0)
 }
 
-fn unset(mask: &mut [u64], at: usize) {
+pub(super) fn unset(mask: &mut [u64], at: usize) {
     if let Some(word) = mask.get_mut(at / 64) {
         *word &= !(1 << (at % 64));
     }

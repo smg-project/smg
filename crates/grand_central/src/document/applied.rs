@@ -418,8 +418,7 @@ impl AppliedSpec {
 
     /// The peer reads of `model`'s index settings, or the default where they write none.
     #[cfg(feature = "in-process")]
-    #[must_use]
-    pub fn peer_reads_for(&self, model: &str) -> &PeerReadSpec {
+    pub(crate) fn peer_reads_for(&self, model: &str) -> &PeerReadSpec {
         static DEFAULT: PeerReadSpec = PeerReadSpec::DEFAULT;
         index_matching(&self.index, model)
             .and_then(|(_, spec)| spec.peer_reads.as_ref())
