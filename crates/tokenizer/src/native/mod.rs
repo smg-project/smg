@@ -20,7 +20,7 @@ use aho_corasick::{
     packed, AhoCorasick, AhoCorasickBuilder, Anchored, Input, MatchKind, Span, StartKind,
 };
 use rayon::prelude::*;
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use serde::Serialize;
 use serde_json::Value;
 use thread_local::ThreadLocal;
@@ -1048,6 +1048,14 @@ struct Sought {
 
 impl AddedTokens {
     pub(crate) fn build(tokens: &[Added]) -> Result<Option<Self>, Declined> {
+        Self::build_with_fast(tokens, true)
+    }
+
+    fn build_automaton_only(tokens: &[Added]) -> Result<Option<Self>, Declined> {
+        Self::build_with_fast(tokens, false)
+    }
+
+    fn build_with_fast(tokens: &[Added], build_fast: bool) -> Result<Option<Self>, Declined> {
         if tokens.is_empty() {
             return Ok(None);
         }
@@ -1076,7 +1084,7 @@ impl AddedTokens {
                         .collect()
                 }),
             prefixes,
-            fast: FastAdded::of(tokens),
+            fast: build_fast.then(|| FastAdded::of(tokens)).flatten(),
         }))
     }
 
@@ -1231,6 +1239,13 @@ impl AddedSlot {
         })
     }
 
+    fn automaton_of(tokens: &[Added]) -> Result<Self, Declined> {
+        Ok(match AddedTokens::build_automaton_only(tokens)? {
+            None => Self::None,
+            Some(added) => Self::Automaton(added),
+        })
+    }
+
     #[inline(always)]
     fn split<'t>(&self, text: &'t str, mut f: impl FnMut(Segment<'t>)) {
         match self {
@@ -1241,6 +1256,168 @@ impl AddedSlot {
             Self::None => f(Segment::Text(text)),
         }
     }
+}
+
+/// Maximum combined added-token count for the two-set fast-scan merge.
+const MAX_MERGE_TOKENS: usize = 2_048;
+/// Maximum byte length of any added token in a merged fast scan.
+const MAX_MERGE_TOKEN_BYTES: usize = 96;
+/// Maximum non-framed residual tokens allowed beside delimiter-framed groups.
+const MAX_MERGE_RESIDUALS: usize = 4;
+/// Maximum distinct framed opening bytes accepted by the framed-set verifier.
+const MAX_MERGE_FRAMED_GROUPS: usize = 2;
+
+/// Single-pass fast scanner over disjoint raw and normalized added tokens.
+struct MergedFast {
+    fast: FastAdded,
+    ids: Box<[u32]>,
+}
+
+impl MergedFast {
+    fn try_build(normalizer: Normalizer, raw: &[Added], normalized: &[Added]) -> Option<Self> {
+        if normalizer != Normalizer::None || !are_disjoint_framed_sets(raw, normalized) {
+            return None;
+        }
+        let mut combined = Vec::with_capacity(raw.len() + normalized.len());
+        combined.extend_from_slice(raw);
+        combined.extend_from_slice(normalized);
+        let fast = FastAdded::of(&combined)?;
+        let ids = combined.iter().map(|token| token.id).collect();
+        Some(Self { fast, ids })
+    }
+}
+
+#[inline(always)]
+fn set_byte(mask: &mut [u64; 4], byte: u8) {
+    mask[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
+}
+
+#[inline(always)]
+fn has_byte(mask: &[u64; 4], byte: u8) -> bool {
+    (mask[usize::from(byte >> 6)] >> (byte & 63)) & 1 != 0
+}
+
+fn has_boundary_overlap(left: &[u8], right: &[u8]) -> bool {
+    let limit = left.len().min(right.len());
+    (1..limit).any(|overlap| left[left.len() - overlap..] == right[..overlap])
+}
+
+fn has_any_substring(needles: &[&[u8]], haystacks: &[&[u8]]) -> bool {
+    needles.iter().any(|&needle| {
+        let finder = memchr::memmem::Finder::new(needle);
+        haystacks.iter().any(|hay| finder.find(hay).is_some())
+    })
+}
+
+/// Proves two unstripped added-token sets disjoint across framed groups and tiny residuals.
+fn are_disjoint_framed_sets(raw: &[Added], normalized: &[Added]) -> bool {
+    if raw.is_empty() || normalized.is_empty() || raw.len() + normalized.len() > MAX_MERGE_TOKENS {
+        return false;
+    }
+    let mut first_counts = [0u16; 256];
+    for token in raw.iter().chain(normalized.iter()) {
+        let len = token.content.len();
+        if token.lstrip || token.rstrip || !(2..=MAX_MERGE_TOKEN_BYTES).contains(&len) {
+            return false;
+        }
+        first_counts[usize::from(token.content.as_bytes()[0])] += 1;
+    }
+    let mut opens = [0u8; MAX_MERGE_FRAMED_GROUPS];
+    let mut open_len = 0usize;
+    let mut open_mask = [0u64; 4];
+    for (byte, &count) in first_counts.iter().enumerate() {
+        if count >= 2 {
+            if open_len == MAX_MERGE_FRAMED_GROUPS {
+                return false;
+            }
+            opens[open_len] = byte as u8;
+            open_len += 1;
+            set_byte(&mut open_mask, byte as u8);
+        }
+    }
+    if open_len == 0 {
+        return false;
+    }
+    let mut close_mask = [0u64; 4];
+    for &open in &opens[..open_len] {
+        let mut closers = [0u8; 2];
+        let mut closer_len = 0usize;
+        for token in raw.iter().chain(normalized.iter()) {
+            let bytes = token.content.as_bytes();
+            if bytes[0] != open {
+                continue;
+            }
+            let last = bytes[bytes.len() - 1];
+            if !closers[..closer_len].contains(&last) {
+                if closer_len == closers.len() {
+                    return false;
+                }
+                closers[closer_len] = last;
+                closer_len += 1;
+                set_byte(&mut close_mask, last);
+            }
+        }
+        if closer_len == 0 {
+            return false;
+        }
+    }
+    if (0..4).any(|word| open_mask[word] & close_mask[word] != 0) {
+        return false;
+    }
+    let delim_mask = std::array::from_fn(|word| open_mask[word] | close_mask[word]);
+    let mut raw_framed = Vec::new();
+    let mut raw_res = Vec::new();
+    let mut norm_framed = Vec::new();
+    let mut norm_res = Vec::new();
+    for (tokens, framed, residuals) in [
+        (raw, &mut raw_framed, &mut raw_res),
+        (normalized, &mut norm_framed, &mut norm_res),
+    ] {
+        for token in tokens {
+            let bytes = token.content.as_bytes();
+            if has_byte(&open_mask, bytes[0]) {
+                if bytes[1..bytes.len() - 1]
+                    .iter()
+                    .any(|&b| has_byte(&delim_mask, b))
+                {
+                    return false;
+                }
+                framed.push(bytes);
+            } else {
+                if bytes.iter().any(|&b| has_byte(&delim_mask, b)) {
+                    return false;
+                }
+                residuals.push(bytes);
+            }
+        }
+    }
+    if raw_res.len() + norm_res.len() > MAX_MERGE_RESIDUALS {
+        return false;
+    }
+    let (small, large) = if raw_framed.len() <= norm_framed.len() {
+        (&raw_framed, &norm_framed)
+    } else {
+        (&norm_framed, &raw_framed)
+    };
+    let seen: FxHashSet<&[u8]> = small.iter().copied().collect();
+    if large.iter().any(|bytes| seen.contains(bytes)) {
+        return false;
+    }
+    if has_any_substring(&raw_res, &norm_framed) || has_any_substring(&norm_res, &raw_framed) {
+        return false;
+    }
+    for &left in &raw_res {
+        for &right in &norm_res {
+            if memchr::memmem::find(left, right).is_some()
+                || memchr::memmem::find(right, left).is_some()
+                || has_boundary_overlap(left, right)
+                || has_boundary_overlap(right, left)
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Control-span matcher wrapping [`AddedTokens`] with a non-ASCII first-byte fast path.
@@ -1655,6 +1832,7 @@ pub(crate) struct NativeEncoder {
     image_opens: Option<Box<[bool; 256]>>,
     raw_added: AddedSlot,
     normalized_added: AddedSlot,
+    merged_fast: Option<MergedFast>,
     stages: Vec<Stage>,
     space_inside: bool,
     byte_split: bool,
@@ -1765,14 +1943,24 @@ impl NativeEncoder {
             Some(_) => None,
         };
         let alphabet = bytes_char();
+        let merged_fast = MergedFast::try_build(normalizer, &raw, &normalized);
+        let (raw_added, normalized_added) = if merged_fast.is_some() {
+            (
+                AddedSlot::automaton_of(&raw)?,
+                AddedSlot::automaton_of(&normalized)?,
+            )
+        } else {
+            (AddedSlot::of(&raw)?, AddedSlot::of(&normalized)?)
+        };
         Ok(Self {
             end_anchored: stages.iter().any(|stage| stage.pattern.end_anchored()),
             mapped_from,
             image_opens: Self::image_opening_bytes(&stages, mapped_from, &alphabet),
             nfc_quick: (normalizer == Normalizer::Nfc).then(NfcQuick::read),
             normalizer,
-            raw_added: AddedSlot::of(&raw)?,
-            normalized_added: AddedSlot::of(&normalized)?,
+            raw_added,
+            normalized_added,
+            merged_fast,
             byte_split: stages.iter().any(|stage| stage.pattern.has_byte_split()),
             space_inside: stages
                 .iter()
@@ -1845,6 +2033,7 @@ impl NativeEncoder {
             nfc_quick: None,
             raw_added: AddedSlot::of(&raw)?,
             normalized_added: AddedSlot::of(&normalized)?,
+            merged_fast: None,
             stages: Vec::new(),
             space_inside: false,
             byte_split: false,
@@ -2696,6 +2885,7 @@ impl NativeEncoder {
             normalizer: Normalizer::None,
             raw_added: AddedSlot::of(&specials)?,
             normalized_added: AddedSlot::None,
+            merged_fast: None,
             nfc_quick: None,
             end_anchored: false,
             mapped_from: None,
@@ -3185,11 +3375,47 @@ impl NativeEncoder {
             self.push_text(text, chunked, &mut units);
             return units;
         }
+        if let Some(merged) = &self.merged_fast {
+            self.push_merged(merged, text, chunked, &mut units);
+            return units;
+        }
         self.raw_added.split(text, |segment| match segment {
             Segment::Added(id) => units.push(Segment::Added(id)),
             Segment::Text(text) => self.push_normalized(text, chunked, &mut units),
         });
         units
+    }
+
+    #[inline(never)]
+    fn push_merged<'t>(
+        &self,
+        merged: &MergedFast,
+        text: &'t str,
+        chunked: bool,
+        units: &mut Units<'t>,
+    ) {
+        let mut state = FastState::default();
+        let mut cursor = 0usize;
+        while let Some((range, index)) = merged.fast.next_match(text, &mut state) {
+            if range.start > cursor {
+                self.push_text(&text[cursor..range.start], chunked, units);
+            }
+            units.push(Segment::Added(merged.ids[index]));
+            cursor = range.end;
+        }
+        if state.handed_over {
+            if cursor < text.len() {
+                self.raw_added
+                    .split(&text[cursor..], |segment| match segment {
+                        Segment::Added(id) => units.push(Segment::Added(id)),
+                        Segment::Text(gap) => self.push_normalized(gap, chunked, units),
+                    });
+            }
+            return;
+        }
+        if cursor < text.len() {
+            self.push_text(&text[cursor..], chunked, units);
+        }
     }
 
     fn units_of<'g>(&self, gaps: &'g [Gap<'_>], chunked: bool, added: bool) -> Units<'g> {
