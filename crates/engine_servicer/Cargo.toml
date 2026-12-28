@@ -53,6 +53,7 @@ zip = "9.0"
 zeromq.workspace = true
 
 [dev-dependencies]
+base64 = "0.23"
 engine-zmq-client = { workspace = true, features = ["mock-engine"] }
 criterion = { version = "0.8", features = ["html_reports"] }
 # The normalized KV-event streams' round trip into the gateway's reference index.

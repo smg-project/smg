@@ -58,15 +58,22 @@ impl<G: Generation> KvFeed<G> {
         let mut removals = JoinSet::new();
         // Take events before the whole read so a worker laid during it is heard.
         let mut events = self.registry.subscribe_events();
+        let mut signals = self.objects.subscribe_event_signals();
+        let _ = self.objects.take_signals_reset();
         self.reconcile(&mut told, &mut removals).await;
         loop {
             let event = tokio::select! {
                 _ = stop.wait_for(|stop| *stop) => break,
-                event = events.recv() => event,
+                changed = signals.changed() => if changed.is_ok() { None } else { break },
+                event = events.recv() => Some(event),
                 Some(ended) = removals.join_next() => {
                     reaped(ended);
                     continue;
                 }
+            };
+            let Some(event) = event else {
+                self.reconcile_signals(&mut told).await;
+                continue;
             };
             match event {
                 Ok(
@@ -88,6 +95,8 @@ impl<G: Generation> KvFeed<G> {
                 Err(RecvError::Closed) => break,
             }
         }
+        drop(signals);
+        let _ = self.objects.take_signals_reset();
         while let Some(ended) = removals.join_next().await {
             reaped(ended);
         }
@@ -107,6 +116,30 @@ impl<G: Generation> KvFeed<G> {
             self.leave(url, removals);
         }
         *told = present;
+    }
+
+    async fn reconcile_signals(&self, told: &mut HashSet<String>) {
+        let reset = self.objects.take_signals_reset();
+        let mut workers = self.registry.get_all_with_ids();
+        workers.retain(|(_, worker)| *worker.connection_mode() == ConnectionMode::Grpc);
+        workers.sort_by_key(|(_, worker)| worker.dp_rank());
+        for (id, worker) in workers {
+            // Read once and passed as is: read again under the slot lock, an off-then-on reload
+            // in between would keep the old stream after its reset was already taken.
+            let desired = self.stream_of(&id, &worker);
+            #[cfg(all(test, feature = "controller"))]
+            tests::after_desired_read(worker.url());
+            if desired == Some(SubscriptionKind::Events) && reset.contains(&id) {
+                self.collector
+                    .restart_worker_stream(&worker, SubscriptionKind::Events)
+                    .await;
+            } else {
+                self.collector.reconcile_worker(&worker, |_| desired).await;
+            }
+            if desired.is_some() {
+                told.insert(worker.url().to_owned());
+            }
+        }
     }
 
     pub(crate) async fn tell(&self, id: &WorkerId, worker: &Arc<dyn Worker>) {

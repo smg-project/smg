@@ -133,7 +133,7 @@ async fn a_list_joining_during_or_after_publication_counts_the_new_report() {
             Some(Arc::clone(&list.workers()[0]))
         });
         let (_feed, mut channel) = watch::channel(snapshot);
-        engine.loads.keep(Some(&mut channel), |newest| {
+        engine.loads.keep(0, Some(&mut channel), |newest| {
             engine.tell_loads(&mut None, &mut SignalCells::default(), newest);
             assert!(capacity(&engine).is_empty(), "no list has joined");
             if during {
