@@ -224,12 +224,14 @@ impl ModelProcessorSpec for Glm53FlashSpec {
 
     fn matches(&self, metadata: &ModelMetadata) -> bool {
         let id = metadata.model_id.to_ascii_lowercase();
-        matches!(
-            metadata.config_model_type(),
-            Some("glm53_flash" | "glm5_next" | "glm_loop")
-        ) || ["glm-5.3-flash", "glm5.3-flash", "glm-5-next", "glm5-next"]
-            .iter()
-            .any(|name| id.contains(name))
+        Self::is_glm_loop_config(metadata.config)
+            || matches!(
+                metadata.config_model_type(),
+                Some("glm53_flash" | "glm5_next")
+            )
+            || ["glm-5.3-flash", "glm5.3-flash", "glm-5-next", "glm5-next"]
+                .iter()
+                .any(|name| id.contains(name))
     }
 
     fn media_part_order(&self) -> MediaPartOrder {
@@ -1131,6 +1133,8 @@ mod tests {
 
     #[test]
     fn glm_loop_video_processor_pads_odd_frame_resize_budget() {
+        let tokenizer = tokenizer();
+        let registry = ModelRegistry::new();
         let pre = PreProcessorConfig::from_json(r#"{"do_resize":true,"max_video_tokens":36}"#)
             .expect("config");
         let clip = crate::VideoClipOptions::sampled_at(2.0);
@@ -1141,17 +1145,39 @@ mod tests {
         six.push(five[4].clone());
 
         let flash_cfg = json!({"model_type": "glm53_flash"});
-        let flash = Glm53FlashSpec
+        let flash_spec = registry
+            .lookup(&ModelMetadata {
+                model_id: "zai-org/GLM-5.3-Flash",
+                tokenizer: &tokenizer,
+                config: &flash_cfg,
+            })
+            .expect("flash spec");
+        let flash = flash_spec
             .vision_processor(&flash_cfg, &pre, Modality::Video)
             .expect("flash processor");
         let flash_five = flash.preprocess_video(&five, &clip).expect("flash 5");
         let flash_six = flash.preprocess_video(&six, &clip).expect("flash 6");
+        assert_eq!(
+            flash
+                .calculate_video_num_tokens(224, 224, 5)
+                .expect("video tokens")
+                .expect("valid"),
+            flash_five.feature_token_counts[0]
+        );
 
         for loop_cfg in [
             json!({"model_type": "glm_loop"}),
             json!({"architectures": ["GlmLoopForConditionalGeneration"]}),
         ] {
-            let glm_loop = Glm53FlashSpec
+            let spec = registry
+                .lookup(&ModelMetadata {
+                    model_id: "zai-org/GLM-5.4",
+                    tokenizer: &tokenizer,
+                    config: &loop_cfg,
+                })
+                .expect("glm_loop spec via lookup");
+            assert_eq!(spec.name(), "glm53_flash", "{loop_cfg}");
+            let glm_loop = spec
                 .vision_processor(&loop_cfg, &pre, Modality::Video)
                 .expect("glm_loop processor");
             let loop_five = glm_loop.preprocess_video(&five, &clip).expect("loop 5");
@@ -1161,6 +1187,14 @@ mod tests {
             );
             assert!(
                 loop_five.feature_token_counts[0] < flash_five.feature_token_counts[0],
+                "{loop_cfg}"
+            );
+            assert_eq!(
+                glm_loop
+                    .calculate_video_num_tokens(224, 224, 5)
+                    .expect("video tokens")
+                    .expect("valid"),
+                loop_five.feature_token_counts[0],
                 "{loop_cfg}"
             );
         }

@@ -25,7 +25,7 @@ pub mod step3_vl;
 
 pub use deepseek_v41::DeepseekV41Processor;
 pub use gemma4::Gemma4Processor;
-pub use glm53_flash::{glm_loop_features, Glm53FlashProcessor};
+pub use glm53_flash::Glm53FlashProcessor;
 pub(crate) use hunyuan_vl::HunyuanVlProcessor;
 pub use inkling::InklingImageProcessor;
 pub use inkling2::Inkling2ImageProcessor;
