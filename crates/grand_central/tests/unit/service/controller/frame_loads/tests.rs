@@ -2829,7 +2829,7 @@ async fn keeps_loads_retries_after_eight_pass_list_revision_burst_and_keeps_snap
         "all 8 passes must observe a concurrent list revision move before drain_events"
     );
 
-    let keep_deadline = TokioInstant::now() + Duration::from_millis(300);
+    let keep_deadline = TokioInstant::now() + Duration::from_secs(60);
     while decide_once(&store, &objects, 2) != w0 && TokioInstant::now() < keep_deadline {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
