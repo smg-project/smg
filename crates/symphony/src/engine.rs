@@ -1472,6 +1472,11 @@ impl Engine {
         let Some(mut call) = self.call.take() else {
             return false;
         };
+        let closed = if closed == Closed::Stop && self.format.stop_cuts(self.state) {
+            Closed::Cut
+        } else {
+            closed
+        };
         let trailing = call.trailing_whitespace();
         if !trailing.is_empty() {
             let dropped = Event::Dropped {

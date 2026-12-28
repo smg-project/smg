@@ -63,7 +63,7 @@ pub use ergo::ergo;
 pub use forced::forced;
 pub use function_gemma::function_gemma;
 pub use gemma4::gemma4;
-pub use glm::glm;
+pub use glm::{glm, glm_loop};
 pub use glm4::glm4;
 pub use gpt_oss::gpt_oss;
 pub use hy4::hy4;

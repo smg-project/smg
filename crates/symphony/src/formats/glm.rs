@@ -7,7 +7,19 @@ use crate::{
 };
 
 pub fn glm() -> Format {
-    Format::new("glm")
+    keyed_glm("glm")
+}
+
+/// The LoopLM template opens the thought. SGLang's glm45 reader also ends it
+/// on a call opener. Its glm47 reader never fills in a missing call terminator.
+pub fn glm_loop() -> Format {
+    keyed_glm("glm_loop")
+        .transition("reasoning", "call_open", "call")
+        .cuts_at_stop("call")
+}
+
+fn keyed_glm(name: &str) -> Format {
+    Format::new(name)
         .terminal("think_open", "<think>")
         .terminal("think_close", "</think>")
         .terminal("call_open", "<tool_call>")
@@ -137,6 +149,57 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Expected SSE deltas were collected from SGLang fd4db84028
+    /// (OpenAIServingChat, glm45 + glm47) at every Unicode boundary.
+    #[test]
+    fn glm_loop_matches_sglang_tool_and_reasoning_deltas_at_every_cut() {
+        let reference: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/glm_loop.json")).unwrap();
+        let tools: Vec<Tool> = serde_json::from_value(reference["tools"].clone()).unwrap();
+        for case in reference["cases"].as_array().unwrap() {
+            let name = &case["name"];
+            let output = case["output"].as_str().unwrap();
+            let forced = case["choice"]["function"]["name"].as_str();
+            // SGLang narrows the prompt and grammar for a named choice.
+            // Its streaming parser still sees the whole request's tools.
+            let allowed: Vec<_> = tools
+                .iter()
+                .filter(|tool| forced.is_none_or(|name| tool.function.name == name))
+                .cloned()
+                .collect();
+            let format = crate::formats::for_model("RadixArk/GLM-5.4-NVFP4").unwrap();
+            if forced.is_some() || case["choice"] == "required" {
+                let tag = format
+                    .grammar(&allowed, true, true)
+                    .expect("forced grammar");
+                let payload = tag.payload().to_string();
+                assert!(payload.contains("search"), "{name}: {payload}");
+                assert_eq!(
+                    payload.contains("date"),
+                    forced.is_none(),
+                    "{name}: {payload}"
+                );
+            }
+            let finish = if case["finish"] == "length" {
+                EngineFinish::Length
+            } else {
+                EngineFinish::Stop
+            };
+            for cut in (0..=output.len()).filter(|&pos| output.is_char_boundary(pos)) {
+                let events = drive_to(
+                    &mut Engine::new(format.clone(), Declared::of(&tools)),
+                    PROMPT,
+                    &[&output[..cut], &output[cut..]],
+                    finish.clone(),
+                );
+                assert_eq!(bytes(&events), output, "{name} cut {cut}");
+                assert_eq!(reasoning(&events), case["reasoning"], "{name} cut {cut}");
+                assert_eq!(content(&events), case["content"], "{name} cut {cut}");
+                assert_eq!(value!(calls(&events)), case["calls"], "{name} cut {cut}");
+            }
+        }
     }
 
     #[test]

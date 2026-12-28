@@ -100,6 +100,11 @@ tables! {
     Zaya => "zaya", zaya;
     Step5 => "step5", step5;
     Beam => "beam", beam;
+    GlmLoop => "glm_loop", super::glm_loop, marked Marks {
+        architectures: &["GlmLoopForConditionalGeneration"],
+        model_types: &["glm_loop"],
+        id_part: None,
+    };
 }
 
 /// The rows stand at the tables' discriminants, so a table reads its own by `self as usize`.
@@ -414,6 +419,30 @@ mod tests {
             "a legacy parser's name is no table"
         );
         assert_eq!(Table::exactly_named(""), None);
+    }
+
+    #[test]
+    fn glm_loop_resolves_by_name_or_worker_metadata() {
+        for name in [
+            "zai-org/GLM-5.4",
+            "RadixArk/GLM-5.4-NVFP4",
+            "/models/glm-5.4-nvfp4/",
+        ] {
+            assert_eq!(table_for(name), Some(Table::GlmLoop), "{name}");
+            assert_eq!(
+                for_model(name).unwrap().turn_opener(),
+                Some("<|assistant|>")
+            );
+        }
+        assert_eq!(
+            table_for_card(&["GlmLoopForConditionalGeneration"], None, "alias"),
+            Some(Table::GlmLoop)
+        );
+        assert_eq!(
+            table_for_card::<&str>(&[], Some("glm_loop"), "alias"),
+            Some(Table::GlmLoop)
+        );
+        assert_eq!(table_for("GLM-5.40"), None);
     }
 
     #[test]
@@ -1084,7 +1113,7 @@ mod tests {
     }
 
     #[test]
-    fn one_row_alone_says_what_marks_its_family() {
+    fn only_explicitly_marked_families_override_a_served_alias() {
         let marked: Vec<Table> = ROWS
             .iter()
             .filter(|row| {
@@ -1094,7 +1123,8 @@ mod tests {
             })
             .map(|row| row.table)
             .collect();
-        assert_eq!(marked, [Table::GptOss]);
+        assert_eq!(marked, [Table::GptOss, Table::GlmLoop]);
+        assert_eq!(Table::named("glm_loop"), Some(Table::GlmLoop));
         assert_eq!(Table::named("gpt_oss"), Some(Table::GptOss));
     }
 }

@@ -146,6 +146,7 @@ mod tests {
             Table::KimiK2.format(),
             Table::MinimaxM3.format(),
             Table::DeepSeekV4_1.format(),
+            Table::GlmLoop.format(),
         ] {
             assert_eq!(table.thought_opener_and_close(), None, "{}", table.name());
         }

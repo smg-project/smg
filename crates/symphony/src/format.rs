@@ -327,6 +327,14 @@ struct Terminal {
     frames_messages: bool,
 }
 
+/// What the parser does when the model stops before the call's closing tag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AtStop {
+    Recover,
+    Close,
+    Cut,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct State {
     name: String,
@@ -334,7 +342,7 @@ struct State {
     framing: bool,
     trimmed: bool,
     kept: bool,
-    closes_at_stop: bool,
+    at_stop: AtStop,
     remade: bool,
     json_handed: bool,
 }
@@ -469,7 +477,7 @@ impl Format {
             framing: false,
             trimmed: false,
             kept: false,
-            closes_at_stop: false,
+            at_stop: AtStop::Recover,
             remade: false,
             json_handed: false,
         });
@@ -580,7 +588,16 @@ impl Format {
     #[must_use]
     pub fn closes_at_stop(mut self, state: &str) -> Self {
         let state = self.state_named(state);
-        self.states[state].closes_at_stop = true;
+        self.states[state].at_stop = AtStop::Close;
+        self
+    }
+
+    /// Require the closing marker even on a natural stop. Leave arguments as
+    /// an incomplete JSON prefix, as for a stream cut for length.
+    #[must_use]
+    pub(crate) fn cuts_at_stop(mut self, state: &str) -> Self {
+        let state = self.state_named(state);
+        self.states[state].at_stop = AtStop::Cut;
         self
     }
 
@@ -976,7 +993,7 @@ impl Format {
         for (index, state) in self.states.iter_mut().enumerate() {
             if demoted[index] {
                 state.emits = Emits::Content;
-                state.closes_at_stop = false;
+                state.at_stop = AtStop::Recover;
                 state.remade = true;
             }
         }
@@ -1035,7 +1052,7 @@ impl Format {
             framing: false,
             trimmed: false,
             kept: false,
-            closes_at_stop: false,
+            at_stop: AtStop::Recover,
             remade: false,
             json_handed: false,
         }];
@@ -1716,7 +1733,11 @@ impl Format {
     }
 
     pub(crate) fn stop_closes(&self, index: usize) -> bool {
-        self.states[index].closes_at_stop
+        self.states[index].at_stop == AtStop::Close
+    }
+
+    pub(crate) fn stop_cuts(&self, index: usize) -> bool {
+        self.states[index].at_stop == AtStop::Cut
     }
 
     pub(crate) fn is_framing(&self, index: usize) -> bool {
@@ -1849,7 +1870,7 @@ impl Format {
         if let Some(state) = self
             .states
             .iter()
-            .find(|state| state.closes_at_stop && state.emits != Emits::Arguments)
+            .find(|state| state.at_stop != AtStop::Recover && state.emits != Emits::Arguments)
         {
             return Err(format!(
                 "format {}: a stop closes state {:?}, which holds no call",
