@@ -458,6 +458,7 @@ pub fn recycled_bytes(buf: Vec<u8>) -> Bytes {
     })
 }
 
+/// Returns its buffer to the pool on drop unless taken with [`Self::take`].
 pub(crate) struct PooledFrame(pub(crate) Vec<u8>);
 
 impl PooledFrame {

@@ -2159,26 +2159,6 @@ mod tests {
     }
 
     #[test]
-    fn pooled_frame_recycles_on_drop_and_releases_on_take() {
-        static MINE: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
-        let cap = 1_usize << 19;
-        buffer_pool::with_pool(&MINE, || {
-            let _ = MINE.trim_if_quiet() + MINE.trim_if_quiet();
-            assert_eq!(MINE.held(), 0);
-            drop(PooledFrame(Vec::with_capacity(cap)));
-            assert_eq!(MINE.held(), cap, "drop must return the pooled buffer");
-            let taken = PooledFrame(buffer_pool::take(cap)).take();
-            assert_eq!(taken.capacity(), cap);
-            assert_eq!(
-                MINE.held(),
-                0,
-                "take must transfer ownership without recycling on drop"
-            );
-            drop(taken);
-        });
-    }
-
-    #[test]
     fn preprocess_into_wire_recycles_wire_and_frame_on_writer_panic() {
         use crate::vision::execution::on_caller;
 

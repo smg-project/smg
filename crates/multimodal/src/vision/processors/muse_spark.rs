@@ -553,12 +553,19 @@ impl MuseSparkVisionProcessor {
         Ok(plans)
     }
 
+    /// Expects `plans` from `plan_images(images)`; with other plans each image is still written whole by its own plan.
     fn preprocess_with_plans(
         &self,
         images: &[&DynamicImage],
         plans: &[ResizePlan],
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
-        debug_assert_eq!(plans.len(), images.len());
+        debug_assert_eq!(
+            plans.len(),
+            images.len(),
+            "Muse Spark plans ({}) must match images ({})",
+            plans.len(),
+            images.len(),
+        );
         let settings = self.image;
         let do_resize = self.do_resize;
         let features = settings.patch_features();
@@ -588,10 +595,10 @@ impl MuseSparkVisionProcessor {
             let (width, height, data) = pil_rgb_bytes(image);
             let source = (width as u32, height as u32);
             let target = (plan.width as u32, plan.height as u32);
-            // `settings.plan` is pure in `(height, width)`, so equal sources give equal targets.
             let next_same = images
                 .get(idx + 1)
-                .is_some_and(|next| (next.width(), next.height()) == source);
+                .is_some_and(|next| (next.width(), next.height()) == source)
+                && plans.get(idx + 1) == Some(plan);
             if do_resize && run.shared.is_none() && next_same {
                 run.shared = ClipBicubic::torch_aa_lanczos(2, source, target);
             }
@@ -632,7 +639,10 @@ impl MuseSparkVisionProcessor {
             grids.extend([1, plan.grid_h as i64, plan.grid_w as i64]);
             rows.push(item_rows as i64);
         }
-        debug_assert_eq!(written, total_rows);
+        debug_assert_eq!(
+            written, total_rows,
+            "Muse Spark written rows ({written}) must match planned rows ({total_rows})",
+        );
         let encoder_input =
             Array2::from_shape_vec((total_rows, features), out.take()).map_err(|error| {
                 TransformError::ShapeError(format!(
@@ -2047,7 +2057,7 @@ mod tests {
 
     #[cfg(debug_assertions)]
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "Muse Spark plans")]
     fn preprocess_with_plans_rejects_fewer_plans_than_images() {
         let proc = MuseSparkVisionProcessor::new();
         let img_a = DynamicImage::ImageRgb8(RgbImage::from_fn(28, 28, |_, _| Rgb([1, 2, 3])));
@@ -2058,12 +2068,78 @@ mod tests {
 
     #[cfg(debug_assertions)]
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "Muse Spark plans")]
     fn preprocess_with_plans_rejects_more_plans_than_images() {
         let proc = MuseSparkVisionProcessor::new();
         let img_a = DynamicImage::ImageRgb8(RgbImage::from_fn(28, 28, |_, _| Rgb([1, 2, 3])));
         let img_b = DynamicImage::ImageRgb8(RgbImage::from_fn(56, 28, |_, _| Rgb([4, 5, 6])));
         let plans = proc.plan_images(&[&img_a, &img_b]).unwrap();
         let _ = proc.preprocess_with_plans(&[&img_a], &plans);
+    }
+
+    #[test]
+    fn preprocess_with_plans_writes_each_equal_sized_image_with_its_own_plan() {
+        static DIFF_PLAN_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        let proc = MuseSparkVisionProcessor::new();
+        let compact_cfg = PreProcessorConfig::from_json(r#"{"max_image_tokens":64}"#).unwrap();
+        let compact = MuseSparkVisionProcessor::from_preprocessor_config(&compact_cfg);
+        let img_a = DynamicImage::ImageRgb8(RgbImage::from_fn(640, 480, |x, y| {
+            Rgb([(10 + (x % 20)) as u8, (20 + (y % 20)) as u8, 30])
+        }));
+        let img_b = DynamicImage::ImageRgb8(RgbImage::from_fn(640, 480, |x, y| {
+            Rgb([(40 + (x % 20)) as u8, (50 + (y % 20)) as u8, 60])
+        }));
+        let plan_large = proc.image.plan(480, 640).unwrap();
+        let plan_small = compact.image.plan(480, 640).unwrap();
+        assert_ne!(plan_large, plan_small);
+        let features = proc.image.patch_features();
+        let total_bytes = (plan_large.grid_h * plan_large.grid_w
+            + plan_small.grid_h * plan_small.grid_w)
+            * features;
+        let cap = buffer_pool::allocation_capacity(total_bytes);
+        assert!(cap >= buffer_pool::SMALLEST);
+
+        for (imgs, plans) in [
+            ([&img_a, &img_b], [plan_small, plan_large]),
+            ([&img_a, &img_b], [plan_large, plan_small]),
+        ] {
+            let single_0 = proc
+                .preprocess_with_plans(&[imgs[0]], &[plans[0]])
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(EncoderDtype::Uint8)
+                .unwrap();
+            let single_1 = proc
+                .preprocess_with_plans(&[imgs[1]], &[plans[1]])
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(EncoderDtype::Uint8)
+                .unwrap();
+
+            buffer_pool::with_pool(&DIFF_PLAN_POOL, || {
+                let _ = DIFF_PLAN_POOL.trim_if_quiet() + DIFF_PLAN_POOL.trim_if_quiet();
+                let mut poisoned = Vec::with_capacity(cap);
+                poisoned.resize(cap, 0xA5);
+                let poisoned_ptr = poisoned.as_ptr() as usize;
+                buffer_pool::recycle(poisoned);
+                assert_eq!(DIFF_PLAN_POOL.held(), cap);
+
+                let out = proc
+                    .preprocess_with_plans(&imgs, &plans)
+                    .unwrap()
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::Uint8)
+                    .unwrap();
+                assert_eq!(DIFF_PLAN_POOL.held(), 0);
+                assert_eq!(out.as_ptr() as usize, poisoned_ptr);
+                assert!(out.iter().all(|&b| b != 0xA5));
+                assert_eq!(out.len(), single_0.len() + single_1.len());
+                assert_eq!(&out[..single_0.len()], single_0.as_slice());
+                assert_eq!(&out[single_0.len()..], single_1.as_slice());
+                drop(out);
+                let _ = DIFF_PLAN_POOL.trim_if_quiet() + DIFF_PLAN_POOL.trim_if_quiet();
+                assert_eq!(DIFF_PLAN_POOL.held(), 0);
+            });
+        }
     }
 }
