@@ -1586,107 +1586,104 @@ def _resolve_tp_cpu_sync(encoder, tp_size=None):
     return cpu_group, src_rank
 
 
-def _negotiate_tp_item_cache(rank, tp_size, tp_sync, *, sync_exc=None):
+def _negotiate_tp_item_cache(encoder, rank, tp_size):
     """Agree across TP ranks at startup on collective availability and cache activation."""
-    has_sync = tp_sync is not None and sync_exc is None
-    budget_bytes = 0
-    budget_exc = None
-    local_exc = sync_exc
     try:
-        try:
-            import torch
-        except ImportError:
-            if local_exc is not None:
-                raise local_exc
-            return None, 0
-        dist = getattr(torch, "distributed", None)
-        all_gather_obj = getattr(dist, "all_gather_object", None)
-        get_ws = getattr(dist, "get_world_size", None)
-        get_backend = getattr(dist, "get_backend", None)
-        default_is_gloo = callable(get_backend) and get_backend() == "gloo"
-        new_group = getattr(dist, "new_group", None)
-        is_gloo_avail = getattr(dist, "is_gloo_available", None)
-        gloo_available = default_is_gloo or (
-            callable(new_group) and (not callable(is_gloo_avail) or bool(is_gloo_avail()))
-        )
-        can_gather = (
-            _is_dist_initialized(torch)
-            and callable(all_gather_obj)
-            and callable(get_ws)
-            and get_ws() == tp_size
-            and gloo_available
-        )
-        if can_gather:
-            if rank == 0 and has_sync:
-                try:
-                    budget_bytes = _item_cache_budget_bytes()
-                except BaseException as exc:
-                    budget_exc = exc
-                    if local_exc is None:
-                        local_exc = exc
-            want_cache = budget_bytes > 0 and budget_exc is None
-            states = [None] * tp_size
-            local_state = (int(rank), bool(has_sync), bool(want_cache), local_exc is not None)
-            destroy_pg = getattr(dist, "destroy_process_group", None)
-            startup_group = None if default_is_gloo else new_group(backend="gloo")
-            try:
-                if startup_group is not None:
-                    all_gather_obj(states, local_state, group=startup_group)
-                else:
-                    all_gather_obj(states, local_state)
-            finally:
-                if startup_group is not None and callable(destroy_pg):
-                    try:
-                        destroy_pg(startup_group)
-                    except Exception:
-                        logger.debug(
-                            "Failed to destroy temporary TP startup Gloo group", exc_info=True
-                        )
-            if any(isinstance(s, tuple) and len(s) == 4 and s[3] for s in states):
-                if local_exc is not None:
-                    raise local_exc
-                raise RuntimeError("TP item cache initialization failed on peer rank")
-            all_have_sync = all(isinstance(s, tuple) and len(s) == 4 and s[1] for s in states)
-            any_have_sync = any(isinstance(s, tuple) and len(s) == 4 and s[1] for s in states)
-            rank0_wants = any(
-                isinstance(s, tuple) and len(s) == 4 and s[0] == 0 and s[2] for s in states
-            )
-            if not all_have_sync:
-                if rank == 0:
-                    if any_have_sync:
-                        logger.warning(
-                            "Disabling managed per-item embedding cache for tp_size=%d: "
-                            "TP CPU sync group is not available on all ranks",
-                            tp_size,
-                        )
-                    else:
-                        logger.info(
-                            "Disabling managed per-item embedding cache for tp_size=%d: "
-                            "TP CPU sync group is unavailable",
-                            tp_size,
-                        )
-                return None, 0
-            if not rank0_wants:
-                return None, 0
-            return tp_sync, budget_bytes
-        if local_exc is not None:
-            raise local_exc
+        import torch
+    except ImportError:
+        return None, 0
+    dist = getattr(torch, "distributed", None)
+    all_gather_obj = getattr(dist, "all_gather_object", None)
+    get_ws = getattr(dist, "get_world_size", None)
+    dist_ready = (
+        _is_dist_initialized(torch)
+        and callable(all_gather_obj)
+        and callable(get_ws)
+        and get_ws() == tp_size
+    )
+    if not dist_ready:
         if rank == 0:
-            if tp_sync is None:
-                reason = "TP CPU sync group is unavailable"
-            elif not gloo_available:
-                reason = "Gloo backend is unavailable for TP startup sync"
-            else:
-                reason = "distributed startup sync is unavailable"
             logger.info(
-                "Disabling managed per-item embedding cache for tp_size=%d: %s",
+                "Disabling managed per-item embedding cache for tp_size=%d: "
+                "distributed startup sync is unavailable",
                 tp_size,
-                reason,
             )
         return None, 0
+
+    get_backend = getattr(dist, "get_backend", None)
+    default_is_gloo = callable(get_backend) and get_backend() == "gloo"
+    new_group = getattr(dist, "new_group", None)
+    is_gloo_avail = getattr(dist, "is_gloo_available", None)
+    gloo_available = default_is_gloo or (
+        callable(new_group) and (not callable(is_gloo_avail) or bool(is_gloo_avail()))
+    )
+    if not gloo_available:
+        if rank == 0:
+            logger.info(
+                "Disabling managed per-item embedding cache for tp_size=%d: "
+                "Gloo backend is unavailable for TP startup sync",
+                tp_size,
+            )
+        return None, 0
+
+    tp_sync = None
+    local_exc = None
+    budget_bytes = 0
+    try:
+        try:
+            tp_sync = _resolve_tp_cpu_sync(encoder, tp_size)
+        except BaseException as exc:
+            local_exc = exc
+        has_sync = tp_sync is not None and local_exc is None
+        if rank == 0 and has_sync:
+            try:
+                budget_bytes = _item_cache_budget_bytes()
+            except BaseException as exc:
+                local_exc = exc
+        want_cache = budget_bytes > 0 and local_exc is None
+        states = [None] * tp_size
+        local_state = (int(rank), bool(has_sync), bool(want_cache), local_exc is not None)
+        destroy_pg = getattr(dist, "destroy_process_group", None)
+        startup_group = None if default_is_gloo else new_group(backend="gloo")
+        try:
+            if startup_group is not None:
+                all_gather_obj(states, local_state, group=startup_group)
+            else:
+                all_gather_obj(states, local_state)
+        finally:
+            if startup_group is not None and callable(destroy_pg):
+                try:
+                    destroy_pg(startup_group)
+                except Exception:
+                    logger.debug("Failed to destroy temporary TP startup Gloo group", exc_info=True)
+        if any(isinstance(s, tuple) and len(s) == 4 and s[3] for s in states):
+            if local_exc is not None:
+                raise local_exc
+            raise RuntimeError("TP item cache initialization failed on peer rank")
+        all_have_sync = all(isinstance(s, tuple) and len(s) == 4 and s[1] for s in states)
+        any_have_sync = any(isinstance(s, tuple) and len(s) == 4 and s[1] for s in states)
+        rank0_wants = any(
+            isinstance(s, tuple) and len(s) == 4 and s[0] == 0 and s[2] for s in states
+        )
+        if not all_have_sync:
+            if rank == 0:
+                if any_have_sync:
+                    logger.warning(
+                        "Disabling managed per-item embedding cache for tp_size=%d: "
+                        "TP CPU sync group is not available on all ranks",
+                        tp_size,
+                    )
+                else:
+                    logger.info(
+                        "Disabling managed per-item embedding cache for tp_size=%d: "
+                        "TP CPU sync group is unavailable",
+                        tp_size,
+                    )
+            return None, 0
+        if not rank0_wants:
+            return None, 0
+        return tp_sync, budget_bytes
     finally:
-        sync_exc = None
-        budget_exc = None
         local_exc = None
 
 
@@ -2078,7 +2075,6 @@ def install_bridge(encoder, processor_contract, max_artifact_bytes):
     tp_size = _resolve_encoder_tp_size(encoder)
     rank = getattr(encoder, "rank", 0)
     encoder._smg_tp_size = tp_size
-    raw_tp_sync = None
     tp_sync = None
     budget_bytes = 0
     if tp_size == 1:
@@ -2091,17 +2087,7 @@ def install_bridge(encoder, processor_contract, max_artifact_bytes):
             if budget_bytes > 0 and getattr(encoder, "_smg_item_cache", None) is None:
                 encoder._smg_item_cache = PerItemEmbeddingCache(budget_bytes)
     else:
-        sync_exc = None
-        try:
-            raw_tp_sync = _resolve_tp_cpu_sync(encoder, tp_size)
-        except BaseException as exc:
-            sync_exc = exc
-        try:
-            tp_sync, budget_bytes = _negotiate_tp_item_cache(
-                rank, tp_size, raw_tp_sync, sync_exc=sync_exc
-            )
-        finally:
-            sync_exc = None
+        tp_sync, budget_bytes = _negotiate_tp_item_cache(encoder, rank, tp_size)
         if tp_sync is not None:
             if getattr(encoder, "_item_embedding_cache", None) is not None:
                 encoder._item_embedding_cache = None

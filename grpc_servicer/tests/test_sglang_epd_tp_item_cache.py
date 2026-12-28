@@ -167,15 +167,24 @@ def _fake_torch(
             return _Tensor(dev=t0.device, dtype=t0.dtype, shape=sh, nb=sum(t.nbytes for t in ts))
         return _Tensor([r for t in ts for r in t._rows], dev=t0.device, cols=t0.shape[1])
 
-    dist_ns = SimpleNamespace()
+    def _require_init(val):
+        def _fn():
+            if not is_initialized:
+                raise ValueError("Default process group has not been initialized")
+            return val
+
+        return _fn
+
+    dist_ns = SimpleNamespace(
+        is_initialized=lambda: bool(is_initialized),
+        get_world_size=_require_init(world_size),
+        get_backend=_require_init(backend),
+        is_gloo_available=lambda: bool(gloo_available),
+    )
     if broadcast is not None:
         dist_ns.broadcast = broadcast
     if all_gather_object is not None:
         dist_ns.all_gather_object = all_gather_object
-        dist_ns.is_initialized = lambda: bool(is_initialized)
-        dist_ns.get_world_size = lambda: world_size
-        dist_ns.get_backend = lambda: backend
-        dist_ns.is_gloo_available = lambda: bool(gloo_available)
     if new_group is not None:
         dist_ns.new_group = new_group
     if destroy_process_group is not None:
@@ -489,24 +498,35 @@ def test_tp2_install_bridge_allocates_item_cache_only_on_rank0_and_zero_on_follo
         assert a0._smg_item_cache_budget_bytes == a1._smg_item_cache_budget_bytes == 0
         assert a0._item_embedding_cache is n0 and a1._item_embedding_cache is n1
 
-    for budget_str in ("32", "0", "not-a-number"):
+    for budget_str in ("64", "0", "not-a-number"):
         monkeypatch.setenv("SMG_SGLANG_ENCODER_ITEM_CACHE_MB", budget_str)
         _fake_torch(
             monkeypatch,
             broadcast=lambda *_a, **_kw: pytest.fail(
                 "must not broadcast without all_gather_object"
             ),
+            is_initialized=False,
+            new_group=lambda *, backend: pytest.fail("must not create group when uninitialized"),
         )
-        u0, u1 = _tp_enc(0, group=tp_g, native=object()), _tp_enc(1, group=None, native=object())
+        n0, n1 = object(), object()
+        u0, u1 = _tp_enc(0, group=tp_g, native=n0), _tp_enc(1, group=None, native=n1)
         del u0._smg_tp_cpu_sync, u1._smg_tp_cpu_sync
         assert _run_concurrent_install(u0, u1) == (None, None)
         assert u0._smg_tp_cpu_sync is None and u1._smg_tp_cpu_sync is None
         assert u0._smg_item_cache_budget_bytes == u1._smg_item_cache_budget_bytes == 0
+        assert u0._item_embedding_cache is n0 and u1._item_embedding_cache is n1
 
-    # 5b. NCCL WORLD with is_gloo_available()=False uniformly disables caching and keeps native cache.
+    # 5b. NCCL WORLD with is_gloo_available()=False uniformly skips TP group lookup and disables cache.
     monkeypatch.setenv("SMG_SGLANG_ENCODER_ITEM_CACHE_MB", "0")
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.runtime_context",
+        SimpleNamespace(
+            get_parallel=lambda: (_ for _ in ()).throw(RuntimeError("rank0 getter failure"))
+        ),
+    )
     ng_n0, ng_n1 = object(), object()
-    ng0, ng1 = _tp_enc(0, group=tp_g, native=ng_n0), _tp_enc(1, group=tp_g, native=ng_n1)
+    ng0, ng1 = _tp_enc(0, native=ng_n0), _tp_enc(1, group=tp_g, native=ng_n1)
     assert _install_pair(ng0, ng1, backend="nccl", gloo_available=False) == (None, None)
     assert ng0._smg_tp_cpu_sync is None and ng1._smg_tp_cpu_sync is None
     assert ng0._item_embedding_cache is ng_n0 and ng1._item_embedding_cache is ng_n1
@@ -535,8 +555,10 @@ def test_tp2_install_bridge_allocates_item_cache_only_on_rank0_and_zero_on_follo
         and "peer rank" in str(err1)
     )
 
-    # launch_runtime validates the shared budget before spawning follower processes.
+    # launch_runtime validates the shared budget before spawning follower processes, even when
+    # torch.distributed is uninitialized and no startup gather collective is available.
     spawned = []
+    _fake_torch(monkeypatch, is_initialized=False)
     monkeypatch.setitem(
         sys.modules,
         "sglang.srt.disaggregation.encoder",
