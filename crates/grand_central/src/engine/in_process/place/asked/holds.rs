@@ -262,7 +262,7 @@ pub(super) fn pair_holds<G: Generation>(
         list,
     };
     let (prefills, decodes) = (found(lists.prefill.workers), found(lists.decode.workers));
-    let mut full = [false; MAX_TARGETS];
+    let mut full = [None; MAX_TARGETS];
     let open = pick.targets.iter().enumerate().find_map(|(index, target)| {
         let (prefill, at) = object_in(objects, lists.prefill, target.id)?;
         let decode_row = target.pair?.decode_id;
@@ -272,7 +272,7 @@ pub(super) fn pair_holds<G: Generation>(
         }
         if !lists.admission.has_room(decode_at) {
             if let Some(slot) = full.get_mut(index) {
-                *slot = true;
+                *slot = Some((at, decode_at));
             }
             return None;
         }
@@ -282,7 +282,7 @@ pub(super) fn pair_holds<G: Generation>(
             && on_held_runtime(request, Role::Decode, decode_at);
         both.then_some(((index, prefill, Some(decode)), at))
     });
-    open.or_else(|| pair_holds_full(objects, request, lists, pick, full))
+    open.or_else(|| pair_holds_full(objects, request, lists, pick, &full))
 }
 
 #[cold]
@@ -291,23 +291,29 @@ fn pair_holds_full<G: Generation>(
     request: &PlaceRequest<'_>,
     lists: &PairLists<'_>,
     pick: &Pick,
-    full: [bool; MAX_TARGETS],
+    full: &[Option<(usize, usize)>; MAX_TARGETS],
 ) -> Option<(Taken, usize)> {
-    let usable =
-        |worker: &dyn Worker| worker.routing_state().eligible() && admitted(request, worker);
-    pick.targets.iter().enumerate().find_map(|(index, target)| {
-        if !full.get(index).copied().unwrap_or(false) {
-            return None;
-        }
-        let (prefill, at) = object_in(objects, lists.prefill, target.id)?;
-        let decode_row = target.pair?.decode_id;
-        let (decode, decode_at) = current_object_in(objects, lists.decode, decode_row)?;
-        let both = lists.admission.waits_for_room(at, decode_at)
-            && usable(prefill.as_ref())
-            && usable(decode.as_ref())
+    // Unlike in the first pass, a stall refuses: a request must not wait for a stalled worker.
+    let usable = |list: LentList<'_>, at: usize| {
+        list.workers.get(at).is_some_and(|worker| {
+            worker.routing_state().eligible_ignoring_overload()
+                && admitted(request, worker.as_ref())
+        })
+    };
+    let mut targets = pick.targets.iter().zip(full).enumerate();
+    targets.find_map(|(index, (target, places))| {
+        let (at, decode_at) = (*places)?;
+        let waits = lists.admission.waits_for_room(at, decode_at)
+            && usable(lists.prefill, at)
+            && usable(lists.decode, decode_at)
             && on_held_runtime(request, Role::Prefill, at)
             && on_held_runtime(request, Role::Decode, decode_at);
-        both.then_some(((index, prefill, Some(decode)), at))
+        if !waits {
+            return None;
+        }
+        let (prefill, _) = object_in(objects, lists.prefill, target.id)?;
+        let (decode, _) = current_object_in(objects, lists.decode, target.pair?.decode_id)?;
+        Some(((index, prefill, Some(decode)), at))
     })
 }
 

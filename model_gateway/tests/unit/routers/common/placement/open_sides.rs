@@ -98,6 +98,16 @@ fn decode_with_connector(
     connector: &str,
     window: Option<u16>,
 ) -> Arc<dyn Worker> {
+    pair_side(url, WorkerType::Decode, runtime, connector, window)
+}
+
+fn pair_side(
+    url: &str,
+    worker_type: WorkerType,
+    runtime: RuntimeType,
+    connector: &str,
+    window: Option<u16>,
+) -> Arc<dyn Worker> {
     let mut labels = HashMap::new();
     if let Some(window) = window {
         labels.insert("max_running_requests".to_owned(), window.to_string());
@@ -105,7 +115,7 @@ fn decode_with_connector(
     Arc::new(
         BasicWorkerBuilder::new(url)
             .model(ModelCard::new(MODEL))
-            .worker_type(WorkerType::Decode)
+            .worker_type(worker_type)
             .connection_mode(ConnectionMode::Grpc)
             .runtime_type(runtime)
             .kv_connector(connector)
@@ -543,6 +553,20 @@ async fn a_side_that_closes_between_two_decisions_is_checked_on_the_second() {
 #[test]
 fn pair_and_claimed_gates_follow_admission_wait() {
     let registry = pd_registry(&[("grpc://p:1", WorkerType::Prefill, Some("NixlConnector"))]);
+    for (url, runtime) in [
+        ("grpc://p:3", RuntimeType::Sglang),
+        ("grpc://p:4", RuntimeType::Trtllm),
+    ] {
+        registry
+            .register(pair_side(
+                url,
+                WorkerType::Prefill,
+                runtime,
+                "NixlConnector",
+                None,
+            ))
+            .expect("prefill registers");
+    }
     registry
         .register(decode_with_runtime(
             "grpc://d:1",
@@ -577,6 +601,13 @@ fn pair_and_claimed_gates_follow_admission_wait() {
             .position(|worker| worker.url() == url)
             .expect("worker index")
     };
+    let [vllm, sglang, trtllm] = ["grpc://p:1", "grpc://p:3", "grpc://p:4"].map(|url| {
+        prefill
+            .workers
+            .iter()
+            .position(|worker| worker.url() == url)
+            .expect("prefill index")
+    });
     let vllm_bounded = idx("grpc://d:1");
     let windowless = idx("grpc://d:2");
     let sglang_bounded = idx("grpc://d:3");
@@ -596,25 +627,25 @@ fn pair_and_claimed_gates_follow_admission_wait() {
 
     let _on = pd_admission::disable_for_thread(false);
     let _outer = pd_admission::wait_for_thread(Duration::from_secs(30));
-    assert!(gates.waits_for_room(0, vllm_bounded));
-    assert!(claimed.waits_for_room(0, vllm_bounded));
-    assert!(counted.waits_for_room(0, vllm_bounded));
-    assert!(gates.waits_for_room(0, sglang_bounded));
-    assert!(!gates.waits_for_room(0, windowless));
-    assert!(!claimed.waits_for_room(0, windowless));
-    assert!(!gates.waits_for_room(0, trtllm_bounded));
-    assert!(!claimed.waits_for_room(0, trtllm_bounded));
-    assert!(!gates.waits_for_room(0, decode.workers.len()));
+    assert!(gates.waits_for_room(vllm, vllm_bounded));
+    assert!(claimed.waits_for_room(vllm, vllm_bounded));
+    assert!(counted.waits_for_room(vllm, vllm_bounded));
+    assert!(gates.waits_for_room(sglang, sglang_bounded));
+    assert!(!gates.waits_for_room(vllm, windowless));
+    assert!(!claimed.waits_for_room(vllm, windowless));
+    assert!(!gates.waits_for_room(trtllm, trtllm_bounded));
+    assert!(!claimed.waits_for_room(trtllm, trtllm_bounded));
+    assert!(!gates.waits_for_room(vllm, decode.workers.len()));
     {
         let _inner = pd_admission::wait_for_thread(Duration::ZERO);
-        assert!(!gates.waits_for_room(0, vllm_bounded));
-        assert!(!claimed.waits_for_room(0, vllm_bounded));
-        assert!(!counted.waits_for_room(0, vllm_bounded));
+        assert!(!gates.waits_for_room(vllm, vllm_bounded));
+        assert!(!claimed.waits_for_room(vllm, vllm_bounded));
+        assert!(!counted.waits_for_room(vllm, vllm_bounded));
     }
     assert_eq!(pd_admission::admission_wait(), Duration::from_secs(30));
-    assert!(gates.waits_for_room(0, vllm_bounded));
-    assert!(claimed.waits_for_room(0, vllm_bounded));
-    assert!(counted.waits_for_room(0, vllm_bounded));
+    assert!(gates.waits_for_room(vllm, vllm_bounded));
+    assert!(claimed.waits_for_room(vllm, vllm_bounded));
+    assert!(counted.waits_for_room(vllm, vllm_bounded));
 
     let multi_room = PairGates {
         prefills: prefill.workers,
@@ -626,9 +657,9 @@ fn pair_and_claimed_gates_follow_admission_wait() {
         gates: &multi_room,
         claimed: &claimed_guard,
     };
-    assert!(!multi_room.waits_for_room(0, vllm_bounded));
-    assert!(!claimed_multi.waits_for_room(0, vllm_bounded));
-    assert!(!multi_room.waits_for_room(0, sglang_bounded));
+    assert!(!multi_room.waits_for_room(vllm, vllm_bounded));
+    assert!(!claimed_multi.waits_for_room(vllm, vllm_bounded));
+    assert!(!multi_room.waits_for_room(sglang, sglang_bounded));
 }
 
 #[test]
@@ -681,4 +712,47 @@ fn a_pair_with_a_moriio_side_never_waits_for_room() {
         !gates.waits_for_room(moriio_prefill, nixl_decode),
         "a MoRIIO prefill"
     );
+}
+
+#[test]
+fn a_pair_waits_for_room_only_on_one_runtime_that_dispatch_takes_from_its_prefill() {
+    const RUNTIMES: [RuntimeType; 5] = [
+        RuntimeType::Unspecified,
+        RuntimeType::Vllm,
+        RuntimeType::Sglang,
+        RuntimeType::TokenSpeed,
+        RuntimeType::Trtllm,
+    ];
+    let side = |role: &str, worker_type: WorkerType, window: Option<u16>| -> Vec<Arc<dyn Worker>> {
+        let of = |runtime: RuntimeType| {
+            let url = format!("grpc://{role}-{}:1", runtime.as_str());
+            pair_side(&url, worker_type, runtime, "NixlConnector", window)
+        };
+        RUNTIMES.into_iter().map(of).collect()
+    };
+    let prefills = side("p", WorkerType::Prefill, None);
+    let decodes = side("d", WorkerType::Decode, Some(1));
+    let gates = PairGates {
+        prefills: &prefills,
+        decodes: &decodes,
+        capacity: None,
+        one_decode_room: true,
+    };
+
+    let _on = pd_admission::disable_for_thread(false);
+    let _wait = pd_admission::wait_for_thread(Duration::from_secs(30));
+    let mut waits = Vec::new();
+    for (at, prefill) in RUNTIMES.into_iter().enumerate() {
+        for (decode_at, decode) in RUNTIMES.into_iter().enumerate() {
+            if gates.waits_for_room(at, decode_at) {
+                waits.push((prefill, decode));
+            }
+        }
+    }
+    let dispatched = [
+        RuntimeType::Vllm,
+        RuntimeType::Sglang,
+        RuntimeType::TokenSpeed,
+    ];
+    assert_eq!(waits, dispatched.map(|runtime| (runtime, runtime)));
 }

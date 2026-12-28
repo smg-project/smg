@@ -130,6 +130,7 @@ pub(crate) fn admission_wait() -> Duration {
 pub(crate) struct PdAdmissionGuard {
     worker: Arc<dyn Worker>,
     rooms: usize,
+    pub(crate) waited: bool,
 }
 
 impl Drop for PdAdmissionGuard {
@@ -313,6 +314,7 @@ pub(crate) async fn admit_decode(
         Claim::Immediate => Ok(Some(PdAdmissionGuard {
             worker: Arc::clone(decode),
             rooms,
+            waited: false,
         })),
         Claim::Waited => {
             Metrics::record_pd_admission_wait();
@@ -323,6 +325,7 @@ pub(crate) async fn admit_decode(
             Ok(Some(PdAdmissionGuard {
                 worker: Arc::clone(decode),
                 rooms,
+                waited: true,
             }))
         }
         Claim::Refused => {
@@ -385,6 +388,7 @@ pub(crate) fn try_admit_decode(decode: &Arc<dyn Worker>, rooms: usize) -> Tried 
         Tried::Claimed(PdAdmissionGuard {
             worker: Arc::clone(decode),
             rooms,
+            waited: false,
         })
     } else {
         Tried::Full

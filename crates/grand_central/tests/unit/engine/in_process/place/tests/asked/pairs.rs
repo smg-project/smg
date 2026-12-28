@@ -1,6 +1,7 @@
 use smg_worker::runtime::StallReason;
 
 use super::*;
+use crate::worker_host::take_object_lookups;
 
 #[tokio::test(start_paused = true)]
 async fn a_controllers_pair_is_placed_on_the_hosts_two_objects() {
@@ -455,7 +456,7 @@ async fn a_tripped_full_target_is_skipped_without_a_breaker_veto_while_an_open_o
 
 #[tokio::test(start_paused = true)]
 async fn an_unusable_full_target_is_rejected_for_admits_runtime_and_hard_gates() {
-    let mut peer = Peer::speaking(10, 3);
+    let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
     let rows = [(1, 1, 1), (1, 2, 2), (1, 1, 1), (1, 2, 2)];
     let pair = held_lists::held_pair(paired(), &peer, 2, &rows).paired_with_all();
@@ -567,22 +568,7 @@ async fn an_unusable_full_target_is_rejected_for_admits_runtime_and_hard_gates()
     );
     pair.workers(1).1.set_status(WorkerStatus::Ready);
 
-    pair.workers(1).1.set_overloaded(true);
-    let stated = PairHost::request("\u{7}", pair.lists(&full));
-    let (_, asked) = pair
-        .host
-        .asked(&mut peer, &stated, pairs_of(&[pair.rows(1)]))
-        .await;
-    let (placed, gave_up) = asked.place_saying(&stated);
-    assert_eq!(gave_up, Some(GivenUp::NoTargetHeld));
-    assert_ne!(placed.expect("local fallback").profile, "controller");
-    assert_eq!(
-        report(&mut peer).await,
-        released_whole(Reason::CommitFailed)
-    );
-    pair.workers(1).1.set_overloaded(false);
-
-    for (id, stalled) in [("\u{9}", pair.workers(1).1), ("\u{a}", pair.workers(1).0)] {
+    for (id, stalled) in [("\u{7}", pair.workers(1).1), ("\u{8}", pair.workers(1).0)] {
         stalled.set_stall(Some(StallReason::Wedged));
         let stated = PairHost::request(id, pair.lists(&full));
         let (_, asked) = pair
@@ -598,20 +584,111 @@ async fn an_unusable_full_target_is_rejected_for_admits_runtime_and_hard_gates()
         );
         stalled.set_stall(None);
     }
+    assert!(silent(&mut peer));
+}
 
-    pair.workers(1).0.set_overloaded(true);
-    let stated = PairHost::request("\u{8}", pair.lists(&full));
-    let (_, asked) = pair
-        .host
-        .asked(&mut peer, &stated, pairs_of(&[pair.rows(1)]))
-        .await;
-    let (placed, gave_up) = asked.place_saying(&stated);
+#[tokio::test(start_paused = true)]
+async fn an_overloaded_full_target_is_kept_as_one_with_room_is() {
+    let mut peer = Peer::new(4);
+    peer.read_hello().await;
+    let pair = PairHost::of(paired(), 2, 0, &peer).paired_with_all();
+    let full = AllDecodesFull { waits: true };
+    let (prefill, decode) = pair.workers(1);
+    let gates: [(&str, &dyn PairAdmission); 2] = [("with room", &Open), ("full", &full)];
+    let mut ids = ["\u{1}", "\u{2}", "\u{3}", "\u{4}"].into_iter();
+    for (side, overloaded) in [("prefill", prefill), ("decode", decode)] {
+        overloaded.set_overloaded(true);
+        for (gate, lists) in gates {
+            let id = ids.next().expect("one id a case");
+            let stated = PairHost::request(id, pair.lists(lists));
+            let told = pairs_of(&[pair.rows(1)]);
+            let (_, asked) = pair.host.asked(&mut peer, &stated, told).await;
+            let (placed, gave_up) = asked.place_saying(&stated);
+            assert_eq!(gave_up, None, "an overloaded {side}, {gate}");
+            let placement = placed.expect("the controller's pair");
+            assert_eq!(placement.profile, "controller");
+            drop(placement);
+            assert_eq!(report(&mut peer).await, released_whole(Reason::Abandoned));
+        }
+        overloaded.set_overloaded(false);
+    }
+    assert!(silent(&mut peer));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_target_is_looked_up_again_only_when_it_is_kept() {
+    #[derive(Debug, Default)]
+    struct NeverWaits {
+        lookups: RefCell<Vec<usize>>,
+    }
+
+    impl PairAdmission for NeverWaits {
+        fn has_capacity(&self, _: usize) -> bool {
+            true
+        }
+
+        fn has_room(&self, _: usize) -> bool {
+            false
+        }
+
+        fn waits_for_room(&self, _: usize, _: usize) -> bool {
+            self.lookups.borrow_mut().push(take_object_lookups());
+            false
+        }
+    }
+
+    let mut peer = Peer::new(3);
+    peer.read_hello().await;
+    let pair = PairHost::of(paired(), 3, 0, &peer).paired_with_all();
+    let host = &pair.host;
+
+    let never = NeverWaits::default();
+    let stated = PairHost::request("\u{1}", pair.lists(&never));
+    let told = pairs_of(&[pair.rows(0), pair.rows(1)]);
+    let (_, asked) = host.asked(&mut peer, &stated, told).await;
+    let _ = take_object_lookups();
+    let (_, gave_up) = asked.place_saying(&stated);
     assert_eq!(gave_up, Some(GivenUp::NoTargetHeld));
-    assert_ne!(placed.expect("local fallback").profile, "controller");
+    assert_eq!(
+        *never.lookups.borrow(),
+        [4, 0],
+        "the first pass looks up two pairs, the second none"
+    );
     assert_eq!(
         report(&mut peer).await,
         released_whole(Reason::CommitFailed)
     );
+
+    let full = AllDecodesFull { waits: true };
+    for (id, at, row, left) in [
+        ("\u{2}", 1, pair.rows(1).1, pair.workers(1).1),
+        ("\u{3}", 2, pair.rows(2).0, pair.workers(2).0),
+    ] {
+        let removed = Cell::new(false);
+        // Asked after the worker's state was read: only the last lookup sees that it left.
+        let admits = |worker: &dyn Worker| {
+            if worker.url() == left.url() && !removed.replace(true) {
+                let object = host.objects.object(row).expect("the row's object");
+                let stood = host.objects.row_of(&object).expect("the row stands");
+                let gone = host.objects.remove(&host.store, row, stood.revision);
+                assert!(gone.is_some(), "ask {id:?}");
+            }
+            true
+        };
+        let stated = PlaceRequest {
+            admits: Some(&admits),
+            ..PairHost::request(id, pair.lists(&full))
+        };
+        let told = pairs_of(&[pair.rows(at)]);
+        let (_, asked) = host.asked(&mut peer, &stated, told).await;
+        let (_, gave_up) = asked.place_saying(&stated);
+        assert!(removed.get());
+        assert_eq!(gave_up, Some(GivenUp::NoTargetHeld), "ask {id:?}");
+        assert_eq!(
+            report(&mut peer).await,
+            released_whole(Reason::CommitFailed)
+        );
+    }
     assert!(silent(&mut peer));
 }
 

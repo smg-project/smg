@@ -3439,15 +3439,18 @@ impl PairAdmission for PairGates<'_> {
         (self.capacity.is_none(), pd_admission::is_disabled())
     }
 
-    // `SequentialPlan::decide` refuses a pair with a MoRIIO side, so such a pair never waits.
+    // A pair that dispatch would refuse never waits: dispatch reads the runtime of the prefill,
+    // and `SequentialPlan::decide` refuses a MoRIIO side.
     fn waits_for_room(&self, prefill: usize, decode: usize) -> bool {
         let (Some(prefill), Some(decode)) = (self.prefills.get(prefill), self.decodes.get(decode))
         else {
             return false;
         };
+        let runtime = prefill.metadata().spec.runtime_type;
         self.one_decode_room
             && !pd_admission::admission_wait().is_zero()
-            && PdProtocol::for_runtime(decode.metadata().spec.runtime_type).is_some()
+            && PdProtocol::for_runtime(runtime).is_some()
+            && decode.metadata().spec.runtime_type == runtime
             && pd_admission::admission_window(decode.as_ref()).is_some_and(|window| window >= 1)
             && !is_moriio_worker(prefill.as_ref())
             && !is_moriio_worker(decode.as_ref())

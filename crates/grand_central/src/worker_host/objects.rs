@@ -1124,6 +1124,8 @@ impl<G: Generation> Objects<G> {
     }
 
     pub(crate) fn object_of(&self, row: WorkerId) -> Option<Arc<dyn Worker>> {
+        #[cfg(all(test, feature = "follower"))]
+        OBJECT_LOOKUPS.with(|lookups| lookups.set(lookups.get() + 1));
         let held = self.held.read();
         held.objects
             .get(&row)
@@ -2125,6 +2127,14 @@ fn notify_before_reconcile_staged() {
 #[cfg(all(test, feature = "controller"))]
 pub(crate) fn take_row_lent_reads() -> usize {
     ROW_LENT_READS.with(|reads| reads.replace(0))
+}
+
+#[cfg(all(test, feature = "follower"))]
+thread_local!(static OBJECT_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+#[cfg(all(test, feature = "follower"))]
+pub(crate) fn take_object_lookups() -> usize {
+    OBJECT_LOOKUPS.with(|lookups| lookups.replace(0))
 }
 
 #[cfg(all(test, feature = "controller"))]
