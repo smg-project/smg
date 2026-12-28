@@ -199,6 +199,22 @@ impl Glm53FlashSpec {
     fn unsupported(modality: Modality) -> ModelRegistryError {
         ModelRegistryError::unsupported("glm53_flash", modality)
     }
+
+    fn is_glm_loop_config(model_config: &Value) -> bool {
+        model_config
+            .get("model_type")
+            .and_then(Value::as_str)
+            .is_some_and(|model_type| model_type == "glm_loop")
+            || model_config
+                .get("architectures")
+                .and_then(Value::as_array)
+                .is_some_and(|archs| {
+                    archs
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(|arch| arch == "GlmLoopForConditionalGeneration")
+                })
+    }
 }
 
 impl ModelProcessorSpec for Glm53FlashSpec {
@@ -275,20 +291,26 @@ impl ModelProcessorSpec for Glm53FlashSpec {
 
     fn vision_processor(
         &self,
-        _model_config: &Value,
+        model_config: &Value,
         preprocessor_config: &PreProcessorConfig,
         modality: Modality,
     ) -> RegistryResult<Box<dyn VisionPreProcessor>> {
         match modality {
-            Modality::Image | Modality::Video => Ok(Box::new(
-                Glm53FlashProcessor::from_config_for(preprocessor_config, modality).map_err(
-                    |error| ModelRegistryError::InvalidPreprocessorConfig {
+            Modality::Image | Modality::Video => {
+                let processor = Glm53FlashProcessor::from_config_for(preprocessor_config, modality)
+                    .map_err(|error| ModelRegistryError::InvalidPreprocessorConfig {
                         spec: self.name(),
                         modality,
                         reason: error.to_string(),
-                    },
-                )?,
-            )),
+                    })?;
+                let processor =
+                    if modality == Modality::Video && Self::is_glm_loop_config(model_config) {
+                        processor.with_pad_before_resize(true)
+                    } else {
+                        processor
+                    };
+                Ok(Box::new(processor))
+            }
             _ => Err(ModelRegistryError::unsupported(self.name(), modality)),
         }
     }
@@ -1105,5 +1127,42 @@ mod tests {
             "{compares} compares for {} frames out of order",
             twice.len()
         );
+    }
+
+    #[test]
+    fn glm_loop_video_processor_pads_odd_frame_resize_budget() {
+        let pre = PreProcessorConfig::from_json(r#"{"do_resize":true,"max_video_tokens":36}"#)
+            .expect("config");
+        let clip = crate::VideoClipOptions::sampled_at(2.0);
+        let five: Vec<_> = (0..5)
+            .map(|k| crate::test_support::lcg_rgb_image(224, 224, 20 + k))
+            .collect();
+        let mut six = five.clone();
+        six.push(five[4].clone());
+
+        let flash_cfg = json!({"model_type": "glm53_flash"});
+        let flash = Glm53FlashSpec
+            .vision_processor(&flash_cfg, &pre, Modality::Video)
+            .expect("flash processor");
+        let flash_five = flash.preprocess_video(&five, &clip).expect("flash 5");
+        let flash_six = flash.preprocess_video(&six, &clip).expect("flash 6");
+
+        for loop_cfg in [
+            json!({"model_type": "glm_loop"}),
+            json!({"architectures": ["GlmLoopForConditionalGeneration"]}),
+        ] {
+            let glm_loop = Glm53FlashSpec
+                .vision_processor(&loop_cfg, &pre, Modality::Video)
+                .expect("glm_loop processor");
+            let loop_five = glm_loop.preprocess_video(&five, &clip).expect("loop 5");
+            assert_eq!(
+                loop_five.feature_token_counts, flash_six.feature_token_counts,
+                "{loop_cfg}"
+            );
+            assert!(
+                loop_five.feature_token_counts[0] < flash_five.feature_token_counts[0],
+                "{loop_cfg}"
+            );
+        }
     }
 }

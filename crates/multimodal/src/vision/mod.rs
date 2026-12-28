@@ -50,9 +50,9 @@ pub use processor::{
     VisionPreprocessingContext,
 };
 pub use processors::{
-    DeepseekV41Processor, Gemma4Processor, Glm53FlashProcessor, Llama4VisionProcessor,
-    LlavaNextProcessor, LlavaProcessor, MiniMaxM3VisionProcessor, NemotronOmniProcessor,
-    Phi3VisionProcessor, PixtralProcessor, Qwen2VLProcessor, Qwen3OmniVisionProcessor,
-    Qwen3VLProcessor, Step3VLProcessor,
+    glm_loop_features, DeepseekV41Processor, Gemma4Processor, Glm53FlashProcessor,
+    Llama4VisionProcessor, LlavaNextProcessor, LlavaProcessor, MiniMaxM3VisionProcessor,
+    NemotronOmniProcessor, Phi3VisionProcessor, PixtralProcessor, Qwen2VLProcessor,
+    Qwen3OmniVisionProcessor, Qwen3VLProcessor, Step3VLProcessor,
 };
 pub use transforms::TransformError;
