@@ -2075,15 +2075,19 @@ async fn keeps_loads_on_signal_reading_worker_row_does_not_deadlock_concurrent_r
                     });
                     *self.0.remover.lock() = Some(handle);
                     let start = Instant::now();
-                    while self.0.store.with_snapshot(|w| w.lists(other))
-                        && start.elapsed() < Duration::from_secs(1)
-                    {
+                    let mut listed = true;
+                    while listed && start.elapsed() < Duration::from_secs(30) {
                         std::thread::yield_now();
+                        listed = self.0.store.with_snapshot(|w| w.lists(other));
                     }
-                    // Remover now holds `turn` (or has already released it after enqueueing).
-                    let seen = self.0.objects.read_row(worker).map(|r| r.id);
-                    if let Some(tx) = self.0.read_tx.lock().take() {
-                        let _ = tx.send(seen);
+                    let tx = self.0.read_tx.lock().take();
+                    // Remover now holds `turn` (or has already released it after enqueueing). A
+                    // read ahead of it would show nothing, so it is told by the dropped sender.
+                    if !listed {
+                        let seen = self.0.objects.read_row(worker).map(|r| r.id);
+                        if let Some(tx) = tx {
+                            let _ = tx.send(seen);
+                        }
                     }
                 }
             }
@@ -2183,7 +2187,7 @@ async fn keeps_loads_on_signal_reading_worker_row_does_not_deadlock_concurrent_r
         .expect(
             "keeper on_signal calling Objects::read_row deadlocked with concurrent Objects::remove",
         )
-        .expect("read_row result sent");
+        .expect("the removed worker left the list ahead of the read");
     let first = read_id.expect("standing worker row readable inside on_signal");
     let first_url = if first == w0 {
         "http://dl0:8000"

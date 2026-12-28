@@ -1856,7 +1856,10 @@ fn publish_request_room_panic_during_restate_preserves_leave_to_restate_handoff_
         let rejudge_step = Arc::clone(&rejudge_observed_b);
         look::at_the_look(move || {
             in_turn_tx.send(()).expect("signal odd restating turn");
-            release_restate_rx.recv().expect("release restate");
+            // Longer than the wait that watches it, and an end where no step releases it.
+            release_restate_rx
+                .recv_timeout(2 * wait)
+                .expect("release restate");
             rejudge_step.store(member_step.load.rejudge.load(SeqCst), SeqCst);
         });
         let (woke, _) = room_b.admitted.restated_of_added(

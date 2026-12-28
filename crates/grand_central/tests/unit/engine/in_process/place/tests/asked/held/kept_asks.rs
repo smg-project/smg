@@ -84,6 +84,8 @@ async fn the_hosts_own_ticket_counts_its_wait_from_its_first_frame() {
     thread::sleep(spent);
     let asked = timeout(PATIENCE, ask).await.expect("its host's wait ends");
     let filed = began.elapsed();
+    let first = WAIT..=WAIT + TICK;
+    assert!(first.contains(&filed), "the host's own wait: {filed:?}");
     let own = kept_by(asked.place(&request));
     let left = Duration::from_micros(own.max_wait_micros.into());
     assert!(left <= longest - spent, "one wait: {left:?}");
