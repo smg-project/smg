@@ -554,6 +554,7 @@ impl LeastCost {
                 .add_report::<RESIDENT, WAITING, KV_OR_RUNNING>(
                     sum,
                     report,
+                    0,
                     self.request_cost.is_some(),
                 )
                 .map_or_else(missing, RowCost::Sum),

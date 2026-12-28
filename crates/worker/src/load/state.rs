@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::{
     any::Any,
+    cmp::Reverse,
     num::{NonZeroU32, NonZeroU64},
     ptr,
     sync::{
@@ -376,7 +377,8 @@ impl Reading {
         };
         let placeholder_waiting = has_ph && has_wait;
         let overlap = placeholder_waiting.then(|| {
-            load.current_ranks()
+            let mut ranks: Vec<_> = load
+                .current_ranks()
                 .map(|row| {
                     let s_at = row.sampled_at.unwrap_or(sampled_at);
                     let observe_at = if row.is_placeholder {
@@ -396,8 +398,12 @@ impl Reading {
                         is_placeholder: row.is_placeholder,
                     }
                 })
-                .collect::<Vec<_>>()
-                .into()
+                .collect();
+            ranks.sort_by_key(|rank| {
+                let waits = rank.waiting_tokens > 0 || rank.waiting_reqs > 0;
+                Reverse((waits, rank.observe_at))
+            });
+            ranks.into()
         });
         Self {
             load,
@@ -754,7 +760,8 @@ pub struct LoadSample<'a> {
 }
 
 /// Current-rank overlap metadata for a report mixing a placeholder with waiting work
-/// ([`LoadSnapshot::has_placeholder_waiting`]).
+/// ([`LoadSnapshot::has_placeholder_waiting`]). A worker's ranks stand newest `observe_at` first,
+/// those with no waiting work last.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OverlapRank {
     /// Data-parallel rank identifier (`SchedulerLoadSnapshot::dp_rank`).

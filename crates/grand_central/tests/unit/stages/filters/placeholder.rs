@@ -1,5 +1,6 @@
 use std::{
     borrow::Cow,
+    cell::Cell,
     fmt,
     sync::{
         atomic::{AtomicU32, AtomicUsize, Ordering},
@@ -13,10 +14,11 @@ use serde_json::{json, Value};
 use smg_worker::{
     common_proto::EngineLoad,
     identity::basic::Worker,
-    load::state::LoadSnapshot,
+    load::state::{LoadSnapshot, OverlapRank},
     runtime::PoolRoutingSummary,
     test_support::{
-        count_worker_reads, BasicWorkerBuilder, LoadReaders, WorkerMonitor, WorkerRegistry,
+        count_worker_reads, without_runtime_state, BasicWorkerBuilder, LoadReaders, WorkerMonitor,
+        WorkerRegistry,
     },
     worker::{
         ConnectionMode, RuntimeType, SchedulerLoadSnapshot, WorkerLoadResponse, WorkerStatus,
@@ -24,6 +26,7 @@ use smg_worker::{
     },
 };
 
+use super::HasRoomRule;
 use crate::{
     document::spec::{AppliedSpec, PolicySpec},
     engine::{
@@ -35,16 +38,24 @@ use crate::{
             DecisionClock, Live, PoolRecords,
         },
         view::{
-            AffinityHolder, AffinityRows, Candidate, Cap, Constraints, Identity, MediaCounts,
-            Phase, RequestFacts,
+            AffinityHolder, AffinityRows, Candidate, Cap, Constraints, Identity, LoadRow,
+            MediaCounts, Phase, RequestFacts,
         },
         CacheIndex, CacheIndexes, Decides, DecisionEngine, EncodeItems, EncodeLists, EncodePlaced,
         EncoderFacts, FixedFacts, InProcess, LendsLists, PairAdmission, PairLists, PartnerClasses,
         PublishedList, Request, RequestMaker, TokenKey, WorkerLists,
     },
-    stages::{lifecycle::Lifecycle, StageRegistry},
+    load::load_report::single_placeholder_cap,
+    stages::{
+        cost_terms::{CostTerm, LoadField},
+        lifecycle::Lifecycle,
+        StageRegistry,
+    },
     store::GatewayId,
-    tracking::lease::{Lease, Side},
+    tracking::{
+        dispatch_credit::{DispatchCredit, SentSettings},
+        lease::{Lease, Side},
+    },
 };
 
 fn make_grpc_worker(registry: &Arc<WorkerRegistry>, url: &str, ty: WorkerType) -> Arc<dyn Worker> {
@@ -294,7 +305,7 @@ async fn single_placeholder_has_room_reconciles_weights_visibility_fallback_and_
         Some(1)
     );
 
-    // Custom non-BasicWorker wrapper (no WorkerRuntime) reconciles via scored_by_url.
+    // A worker type that states no record of its own reconciles too.
     let reg_custom = Arc::new(WorkerRegistry::new());
     let raw_a: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("grpc://hr-custom-a.invalid:50051")
@@ -303,7 +314,7 @@ async fn single_placeholder_has_room_reconciles_weights_visibility_fallback_and_
             .build(),
     );
     raw_a.set_status(WorkerStatus::Ready);
-    let wrapped_a = count_worker_reads(raw_a, Arc::new(AtomicUsize::new(0)));
+    let wrapped_a = without_runtime_state(raw_a);
     reg_custom
         .register(Arc::clone(&wrapped_a))
         .expect("register");
@@ -1032,7 +1043,8 @@ async fn drawn_canary_shadow_and_concurrent_conversion_reconcile_placeholder_ove
     monitor.flush_pushed_for_test();
     let snap_a = monitor.load_snapshot();
 
-    monitor.apply_pushed_load(&a, 0, &ph_load(4_000, 0), t_ph + Duration::from_millis(1));
+    // Observed 4 ms before the send: under this snapshot worker a holds 8k and worker b is picked.
+    monitor.apply_pushed_load(&a, 0, &ph_load(4_000, 10), t_ph + Duration::from_millis(1));
     monitor.apply_pushed_load(&b, 0, &idle_load(), t_ph + Duration::from_millis(1));
     monitor.flush_pushed_for_test();
     let snap_b = monitor.load_snapshot();
@@ -1238,10 +1250,10 @@ async fn drawn_canary_shadow_and_concurrent_conversion_reconcile_placeholder_ove
             scope.spawn(move || {
                 bar.wait();
                 for iter in 0..32usize {
-                    let s = if (iter + tid).is_multiple_of(2) {
-                        &sa
+                    let (s, right) = if (iter + tid).is_multiple_of(2) {
+                        (&sa, 0)
                     } else {
-                        &sb
+                        (&sb, 1)
                     };
                     let live = Live::at(
                         spec.engine(),
@@ -1261,7 +1273,7 @@ async fn drawn_canary_shadow_and_concurrent_conversion_reconcile_placeholder_ove
                     );
                     assert_eq!(
                         d.pick().and_then(|p| p.targets.first()).map(|t| t.position),
-                        Some(0)
+                        Some(right)
                     );
                 }
             });
@@ -1785,8 +1797,6 @@ async fn folded_token_mass_credits_compatible_placeholder_without_256_clip() {
 
 #[tokio::test]
 async fn replacement_worker_at_same_url_never_reads_old_incarnations_overlap_slot() {
-    use crate::load::load_report::single_placeholder_cap;
-
     let registry = Arc::new(WorkerRegistry::new());
     let old_a = make_grpc_worker(
         &registry,
@@ -1833,14 +1843,20 @@ async fn replacement_worker_at_same_url_never_reads_old_incarnations_overlap_slo
 
     let spec = has_room_spec(1.0, 1.0, 5_000.0, true);
     let live = Live::at(spec.engine(), &clock, now, Some(&snap), None);
-    let view = live.overlap().expect("old_a placeholder active");
-
     let repl_workers = [Arc::clone(&new_a), Arc::clone(&b)];
     let records = PoolRecords::new(&repl_workers, &spec, &clock);
     let row = records.read(&repl_workers, &live, 0).expect("row 0");
+    let view = live
+        .overlap([&records; 3])
+        .expect("old_a placeholder active");
     assert!(row.load.is_none());
-    assert!(row.overlap_slot.is_none());
-    assert!(single_placeholder_cap(&view, &row, (0, 0, 0)).is_none());
+    // The address keeps its slot: only the missing report says that the entry is the old worker's.
+    let told = Candidate {
+        load: Some(LoadRow::default()),
+        ..row
+    };
+    assert!(view.ranks_of(&told).is_some());
+    assert!(single_placeholder_cap(&view, &row, 0, |at| at).is_none());
     assert_eq!(pick_pos(&spec, &repl_workers, &snap, &clock, now), Some(1));
 
     let wrapped_new = count_worker_reads(new_a, Arc::new(AtomicUsize::new(0)));
@@ -1850,10 +1866,414 @@ async fn replacement_worker_at_same_url_never_reads_old_incarnations_overlap_slo
         .read(&wrapped_workers, &live, 0)
         .expect("wrapped row 0");
     assert!(wrapped_row.load.is_none());
-    assert!(wrapped_row.overlap_slot.is_none());
-    assert!(single_placeholder_cap(&view, &wrapped_row, (0, 0, 0)).is_none());
+    let view = live
+        .overlap([&wrapped_records; 3])
+        .expect("old_a placeholder active");
+    assert!(single_placeholder_cap(&view, &wrapped_row, 0, |at| at).is_none());
     assert_eq!(
         pick_pos(&spec, &wrapped_workers, &snap, &clock, now),
         Some(1)
     );
+}
+
+fn waiting_load(waiting_requests: u32, waiting_tokens: u32) -> EngineLoad {
+    EngineLoad {
+        waiting_requests,
+        waiting_uncached_tokens: Some(waiting_tokens),
+        dp_rank_count: Some(1),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn a_sum_on_the_bound_keeps_its_worker_while_a_placeholder_waits() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let named = |name: &str| {
+        let url = format!("grpc://bound-hr-{name}.invalid:50051");
+        make_grpc_worker(&registry, &url, WorkerType::Regular)
+    };
+    let (placeholder, ordinary, other) = (named("ph"), named("plain"), named("other"));
+    other.increment_load();
+    other.increment_load();
+    let monitor = new_monitor(&registry);
+    let clock = DecisionClock::new();
+    let t_send = Instant::now() + Duration::from_secs(5);
+    let t_ph = t_send + Duration::from_millis(5);
+    let now = t_ph + Duration::from_millis(5);
+    monitor.apply_pushed_load(&placeholder, 0, &ph_load(1_024, 0), t_ph);
+    monitor.apply_pushed_load(&ordinary, 0, &waiting_load(1, 1), t_send);
+    monitor.apply_pushed_load(&other, 0, &idle_load(), t_ph);
+    monitor.flush_pushed_for_test();
+    let snap = monitor.load_snapshot();
+    assert!(snap.has_placeholder_waiting());
+    let rule = |used: Value, capacity: f64, headroom: f64| {
+        has_room_spec_with_filters(json!([
+            "healthy",
+            { "has-room": {
+                "used": used, "capacity_per_worker": capacity, "headroom": headroom
+            } }
+        ]))
+    };
+
+    // All 1,024 tokens are shared, so the dearer price alone counts: 921.6, the bound itself.
+    let shared = [(0.3, 0.9), (0.9, 0.3)].map(|(waiting, sent)| {
+        let used = json!({ "load.waiting_uncached_tokens": waiting, "sent.tokens": sent });
+        let spec = rule(used, 1_024.0, 0.1);
+        send_to(&spec, &placeholder, clock.micros(t_send), 1_024);
+        let workers = [Arc::clone(&placeholder), Arc::clone(&other)];
+        pick_pos(&spec, &workers, &snap, &clock, now)
+    });
+
+    // (0.1 + 0.2) + 2.7 is 3 and 0.1 + (0.2 + 2.7) is above it: another worker's placeholder must
+    // not change the order an ordinary worker's sum is taken in.
+    let used = json!({
+        "load.waiting_uncached_tokens": 0.1, "sent.requests": 0.2, "sent.tokens": 2.7
+    });
+    let spec = rule(used, 3.0, 0.0);
+    send_to(&spec, &ordinary, clock.micros(t_ph), 1);
+    let workers = [Arc::clone(&ordinary), Arc::clone(&other)];
+    let ordinary = pick_pos(&spec, &workers, &snap, &clock, now);
+    assert_eq!((shared, ordinary), ([Some(0); 2], Some(0)));
+}
+
+/// What `rule` makes of the row before its bound, or `None` where the row lacks a named value.
+fn charged(rule: &HasRoomRule, facts: &RequestFacts<'_>, row: &Candidate) -> Option<f64> {
+    let sum = Cell::new(None);
+    let within = |used| {
+        sum.set(Some(used));
+        true
+    };
+    by_names!(rule, keep_row(facts, row, within));
+    sum.get()
+}
+
+#[tokio::test]
+async fn shared_tokens_leave_the_cheaper_term_and_other_rows_keep_their_sum_to_the_bit() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let monitor = new_monitor(&registry);
+    let clock = DecisionClock::new();
+    let t0 = Instant::now() + Duration::from_secs(5);
+    let at = |ms: u64| t0 + Duration::from_millis(ms);
+    let now = at(200);
+    let old_queue = EngineLoad {
+        waiting_requests: 3,
+        dp_rank_count: Some(2),
+        ..Default::default()
+    };
+    // The ranks' reports, the sends, and the tokens that a report and the sends share.
+    type Case = (
+        &'static str,
+        Vec<(EngineLoad, u64)>,
+        &'static [(u64, u32)],
+        u32,
+    );
+    let cases: [Case; 8] = [
+        (
+            "whole",
+            vec![(ph_load(1_024, 0), 100)],
+            &[(90, 1_024)],
+            1_024,
+        ),
+        (
+            "part",
+            vec![(ph_load(777, 0), 100)],
+            &[(90, 333), (150, 41)],
+            333,
+        ),
+        ("capped", vec![(ph_load(333, 0), 100)], &[(90, 1_001)], 333),
+        (
+            "beside a queue told by depth",
+            vec![(old_queue, 50), (ph_load(1_024, 0), 100)],
+            &[(90, 1_024)],
+            1_024,
+        ),
+        ("sent after", vec![(ph_load(777, 0), 100)], &[(150, 333)], 0),
+        (
+            "two that wait",
+            vec![(ph_load(777, 0), 100), (ph_load(11, 0), 100)],
+            &[(90, 333)],
+            0,
+        ),
+        (
+            "ordinary",
+            vec![(waiting_load(1, 777), 100)],
+            &[(150, 333)],
+            0,
+        ),
+        ("no send", vec![(ph_load(777, 0), 100)], &[], 0),
+    ];
+    let credit = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let workers: Vec<Arc<dyn Worker>> = (0..cases.len())
+        .zip(&cases)
+        .map(|(i, (_, ranks, sends, _))| {
+            let url = format!("grpc://bits-hr-{i}.invalid:50051");
+            let worker = make_grpc_worker(&registry, &url, WorkerType::Regular);
+            for (rank, (load, ms)) in (0..).zip(ranks) {
+                monitor.apply_pushed_load(&worker, rank, load, at(*ms));
+            }
+            for &(ms, tokens) in *sends {
+                let lease = Lease {
+                    issued_micros: clock.micros(at(ms)),
+                    tokens,
+                    ..Lease::default()
+                };
+                let target = Target {
+                    position: 0,
+                    id: worker_id(worker.as_ref()),
+                    dp_rank: 0,
+                    pair: None,
+                };
+                credit.dispatched(&lease, &target, Side::Single, 0, || true);
+            }
+            worker
+        })
+        .collect();
+    monitor.flush_pushed_for_test();
+    let snap = monitor.load_snapshot();
+    let spec = has_room_spec(1.0, 1.0, 1.0, true);
+    let live = Live::at(spec.engine(), &clock, now, Some(&snap), None);
+    let records = PoolRecords::new(&workers, &spec, &clock);
+    let view = live.overlap([&records; 3]);
+    let plain = RequestFacts {
+        now_micros: live.now_micros(),
+        ..RequestFacts::default()
+    };
+    let bound = RequestFacts {
+        overlap: view.as_ref(),
+        ..plain
+    };
+
+    // Under a price below zero no token leaves a term: that would raise the sum.
+    let prices = [-0.7, 0.1, 0.2, 0.3, 0.7, 0.9, 1.0, 1.1, 2.7, 3.0];
+    let waiting = CostTerm::Load(LoadField::WaitingUncachedTokens);
+    let mut lower = 0;
+    for w in prices {
+        for s in prices {
+            for r in prices {
+                let terms = [
+                    (waiting, w),
+                    (CostTerm::SentRequests, r),
+                    (CostTerm::SentTokens, s),
+                ];
+                let rule = HasRoomRule::new(&terms, 0.0, 0.0, 1.0, 0.0, Some(Arc::clone(&credit)));
+                for (i, (name, _, sends, shared)) in (0u32..).zip(&cases) {
+                    let row = records.read(&workers, &live, i).expect("a row");
+                    let held = row.load.expect("a report").waiting_uncached_tokens;
+                    let sent: u32 = sends.iter().map(|&(_, tokens)| tokens).sum();
+                    let shared = if w > 0.0 && s > 0.0 { *shared } else { 0 };
+                    let (from_waiting, from_sent) = if w < s { (shared, 0) } else { (0, shared) };
+                    let right = f64::from(held - from_waiting) * w
+                        + sends.len() as f64 * r
+                        + f64::from(sent - from_sent) * s;
+                    let once = charged(&rule, &bound, &row).expect("a sum");
+                    let twice = charged(&rule, &plain, &row).expect("a sum");
+                    let what = format!("{name}: waiting {w}, sent {s}, request {r}");
+                    assert_eq!(
+                        once.to_bits(),
+                        right.to_bits(),
+                        "{what}: {once} for {right}"
+                    );
+                    if shared == 0 {
+                        assert_eq!(
+                            once.to_bits(),
+                            twice.to_bits(),
+                            "{what}: {once} for {twice}"
+                        );
+                    } else {
+                        assert!(once < twice, "{what}: {once} for {twice}");
+                        lower += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(lower, 4 * 9 * 9 * prices.len());
+}
+
+/// The rule read off every rank, which the newest two must answer alike.
+fn cap_by_a_scan(
+    ranks: &[OverlapRank],
+    origin: Instant,
+    rel: u64,
+    through: impl Fn(u64) -> u64,
+) -> Option<(u64, u32)> {
+    let cutoff = |rank: &OverlapRank| {
+        let at = if rank.is_placeholder {
+            rank.observe_at
+        } else {
+            rank.sampled_at
+        };
+        through(at.saturating_duration_since(origin).as_micros() as u64)
+    };
+    let past = |rank: &&OverlapRank| {
+        (rank.waiting_tokens > 0 || rank.waiting_reqs > 0) && cutoff(rank) > rel
+    };
+    let past: Vec<&OverlapRank> = ranks.iter().filter(past).collect();
+    match past[..] {
+        [rank] if rank.is_placeholder && rank.waiting_reqs == 0 => {
+            Some((cutoff(rank), rank.waiting_tokens))
+        }
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn the_newest_two_ranks_answer_as_a_scan_of_every_rank_does() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let monitor = new_monitor(&registry);
+    let clock = DecisionClock::new();
+    let t0 = Instant::now() + Duration::from_secs(5);
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut below = |n: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % n
+    };
+    let workers: Vec<Arc<dyn Worker>> = (0..600)
+        .map(|i| {
+            let url = format!("grpc://scan-hr-{i}.invalid:50051");
+            let worker = make_grpc_worker(&registry, &url, WorkerType::Regular);
+            for rank in 0..1 + below(5) as i32 {
+                let load = EngineLoad {
+                    waiting_requests: [0, 0, 1][below(3) as usize],
+                    waiting_uncached_tokens: Some([0, 700, 4_000][below(3) as usize]),
+                    dp_rank_count: Some([0, 0, 5][below(3) as usize]),
+                    // A placeholder sheds the 20 ms margin, so these ages make ranks of one instant.
+                    age_ms: 10 * below(5) as u32,
+                    ..Default::default()
+                };
+                monitor.apply_pushed_load(&worker, rank, &load, t0);
+            }
+            worker
+        })
+        .collect();
+    monitor.flush_pushed_for_test();
+    let snap = monitor.load_snapshot();
+    let spec = has_room_spec(1.0, 1.0, 5_000.0, true);
+    let live = Live::at(spec.engine(), &clock, t0, Some(&snap), None);
+    let records = PoolRecords::new(&workers, &spec, &clock);
+    let view = live.overlap([&records; 3]).expect("placeholders wait");
+    let origin = t0 - Duration::from_micros(clock.micros(t0));
+    let ms = |ms: u64| clock.micros(t0) - ms * 1_000;
+
+    let (mut ties, mut found, mut crowded) = (0, 0, 0);
+    for (place, worker) in (0..).zip(&workers) {
+        let Some(ranks) = snap.overlap_ranks_for(worker.as_ref()) else {
+            continue;
+        };
+        ties += usize::from(ranks.windows(2).any(|w| w[0].observe_at == w[1].observe_at));
+        let row = records.read(&workers, &live, place).expect("a row");
+        // Cutoffs stand on whole tens: some of these are cutoffs and some lie between two.
+        for rel in [0, 10, 20, 25, 30, 35, 40, 55, 100].map(ms) {
+            for delay in [0, 10_000] {
+                for floor in [0, ms(30)] {
+                    let through = |at: u64| at.saturating_sub(delay).max(floor);
+                    let scanned = cap_by_a_scan(ranks, origin, rel, through);
+                    let read = single_placeholder_cap(&view, &row, rel, through);
+                    assert_eq!(
+                        read, scanned,
+                        "rel {rel}, delay {delay}, floor {floor}: {ranks:?}"
+                    );
+                    found += usize::from(read.is_some());
+                    crowded += usize::from(read.is_none() && ranks.len() > 2);
+                }
+            }
+        }
+    }
+    assert!(
+        ties > 50 && found > 500 && crowded > 500,
+        "{ties}, {found}, {crowded}"
+    );
+}
+
+#[tokio::test]
+async fn a_report_that_sums_below_its_placeholder_shares_its_sum_at_most() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let named = |name: &str| {
+        let url = format!("grpc://below-hr-{name}.invalid:50051");
+        make_grpc_worker(&registry, &url, WorkerType::Regular)
+    };
+    let (worker, other) = (named("a"), named("b"));
+    other.increment_load();
+    let clock = DecisionClock::new();
+    let t0 = Instant::now() + Duration::from_secs(5);
+    let t_ph = t0 + Duration::from_millis(100);
+    let rank = |dp_rank, waiting_tokens, at| SchedulerLoadSnapshot {
+        dp_rank,
+        is_placeholder: dp_rank == 1,
+        num_waiting_uncached_tokens: waiting_tokens,
+        sampled_at: Some(at),
+        ..Default::default()
+    };
+    let report = |loads: Vec<SchedulerLoadSnapshot>| WorkerLoadResponse {
+        dp_rank_count: 2,
+        dp_rank_count_unverified: true,
+        loads,
+        ..Default::default()
+    };
+    let snap = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![
+            (
+                worker.url().to_owned(),
+                report(vec![rank(0, -1_000, t0), rank(1, 4_000, t_ph)]),
+            ),
+            (other.url().to_owned(), report(vec![rank(0, 0, t_ph)])),
+        ],
+        |url| registry.get_by_url(url),
+    );
+    // The row waits with 3,000 tokens, all of them sent: the 4,000 sent alone are priced.
+    let spec = has_room_spec(1.0, 2.0, 8_000.0, true);
+    let t_send = t0 + Duration::from_millis(90);
+    send_to(&spec, &worker, clock.micros(t_send), 4_000);
+    let now = t_ph + Duration::from_millis(10);
+    let workers = [worker, other];
+    assert_eq!(pick_pos(&spec, &workers, &snap, &clock, now), Some(0));
+}
+
+#[tokio::test]
+async fn facts_bound_over_another_list_snapshot_or_clock_are_bound_again() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let named = |name: &str| {
+        let url = format!("grpc://again-hr-{name}.invalid:50051");
+        make_grpc_worker(&registry, &url, WorkerType::Regular)
+    };
+    let (worker, other) = (named("a"), named("b"));
+    other.increment_load();
+    let monitor = new_monitor(&registry);
+    let clock = DecisionClock::new();
+    let t_send = Instant::now() + Duration::from_secs(5);
+    let t_ph = t_send + Duration::from_millis(5);
+    // The older snapshot's placeholder was observed before the send, the newer one's after it.
+    let [older, snap] = [(t_send, 10), (t_ph, 0)].map(|(received, age_ms)| {
+        monitor.apply_pushed_load(&worker, 0, &ph_load(4_000, age_ms), received);
+        monitor.apply_pushed_load(&other, 0, &idle_load(), received);
+        monitor.flush_pushed_for_test();
+        monitor.load_snapshot()
+    });
+    let spec = has_room_spec(1.0, 1.0, 5_000.0, true);
+    send_to(&spec, &worker, clock.micros(t_send), 4_000);
+    let workers = [worker, Arc::clone(&other)];
+    let records = PoolRecords::new(&workers, &spec, &clock);
+    let elsewhere = PoolRecords::new(&[other], &spec, &clock);
+    let later = DecisionClock::from_origin(t_ph + Duration::from_secs(1));
+
+    let at = |clock, snap| Live::at(spec.engine(), clock, t_ph, Some(snap), None);
+    let live = at(&clock, &snap);
+    for (bound, view) in [
+        ("list", live.overlap([&elsewhere; 3])),
+        ("snapshot", at(&clock, &older).overlap([&records; 3])),
+        ("clock", at(&later, &snap).overlap([&records; 3])),
+    ] {
+        assert!(view.is_some());
+        let mut facts = RequestFacts {
+            overlap: view.as_ref(),
+            ..RequestFacts::default()
+        };
+        let cx = Constraints::default();
+        let decided = decide_pool(spec.engine(), &records, &workers, &live, &mut facts, &cx);
+        let pick = decided.pick().expect("a pick");
+        let first = pick.targets.first().map(|target| target.position);
+        assert_eq!(first, Some(0), "bound over another {bound}");
+    }
 }

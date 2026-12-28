@@ -55,7 +55,7 @@ pub(super) fn decide(
     let first_alone = move || live.is_unread() && late.is_some_and(Made::names_first_target_alone);
     let facts = &*facts;
     if live.needs_overlap(facts) {
-        return rebind_overlap(live, engine, facts, |facts| {
+        return rebind_overlap(live, engine, records, facts, |facts| {
             engine.decide_keyed_among(facts, &rows, cx, records.regular(), first_alone)
         });
     }
@@ -79,7 +79,7 @@ pub(super) fn decide_pin(
     };
     let facts = &*facts;
     if live.needs_overlap(facts) {
-        return rebind_overlap(live, engine, facts, |facts| {
+        return rebind_overlap(live, engine, records, facts, |facts| {
             engine.decide_pin_among(facts, &rows, cx)
         });
     }

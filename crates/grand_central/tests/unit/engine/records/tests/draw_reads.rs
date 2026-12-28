@@ -240,3 +240,65 @@ fn repeated_exhausted_draw_fallbacks_convert_once_and_reuse_reported_rows() {
         );
     }
 }
+
+#[test]
+fn a_row_finds_its_own_workers_ranks_whoever_wrote_it_and_in_either_list() {
+    let (spec, clock) = (applied("power_of_two"), DecisionClock::new());
+    let workers = fleet(4);
+    let placeholder = |(worker, tokens): (&Arc<dyn Worker>, i32)| {
+        let mut report = one_rank_load(tokens, 0.1, 1_000.0);
+        report.loads[0].is_placeholder = true;
+        (worker.url().to_owned(), report)
+    };
+    let loads = workers.iter().zip(1..).map(placeholder).collect();
+    let loads = LoadSnapshot::from_loads_for_test(loads);
+    let lists = [&workers[..2], &workers[2..]];
+    let pools = lists.map(|list| pool_records(list, &spec, &clock));
+    let live = Live::of_front(spec.engine(), &clock, Instant::now(), Some(&loads), None);
+    let view = live
+        .overlap([&pools[0], &pools[1], &pools[1]])
+        .expect("placeholders wait");
+    for (list, pool) in lists.into_iter().zip(&pools) {
+        let singly = Singly::standing(pool, list, &live);
+        let (table, origin) = singly.fast_regular_parts().expect("a regular list");
+        let (pairs, _) = singly.fast_pair_parts::<false>().expect("a list to pair");
+        let row_by = |write: &dyn Fn(&mut Candidate)| {
+            let mut row = Candidate::default();
+            write(&mut row);
+            row
+        };
+        for (fixed, worker) in pool.fixed().iter().zip(list) {
+            let own = loads.overlap_ranks_for(worker.as_ref());
+            assert!(own.is_some());
+            assert_eq!(view.ranks_of(fixed), None, "a row with no report");
+            let read = || pool.read(list, &live, fixed.position).expect("a row");
+            for (writer, row) in [
+                ("write", row_by(&|row| singly.write(fixed, row))),
+                ("read", row_by(&|row| *row = read())),
+                (
+                    "write_fast_regular",
+                    row_by(&|row| {
+                        singly.write_fast_regular::<false, false, false>(table, origin, fixed, row);
+                    }),
+                ),
+                (
+                    "write_fast_pair",
+                    row_by(&|row| singly.write_fast_pair::<false>(pairs, origin, fixed, row)),
+                ),
+                (
+                    "write_fast_pair at rest",
+                    row_by(&|row| singly.write_fast_pair::<true>(pairs, origin, fixed, row)),
+                ),
+            ] {
+                assert_eq!(view.ranks_of(&row), own, "{writer}");
+            }
+        }
+        let mut rows = Vec::new();
+        let (rows, _) = pool.write(list, &live, &mut rows);
+        assert_eq!(pool.conversions(), 1);
+        for (row, worker) in rows.iter().zip(list) {
+            let own = loads.overlap_ranks_for(worker.as_ref());
+            assert_eq!(view.ranks_of(row), own, "a converted row");
+        }
+    }
+}

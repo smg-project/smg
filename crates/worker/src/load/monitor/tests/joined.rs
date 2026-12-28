@@ -1826,8 +1826,8 @@ async fn a_reversed_rank_fallback_poll_replay_preserves_publication_and_cursor()
         .expect("overlap ranks for mixed waiting + placeholder report")
         .to_vec();
     assert_eq!(before_overlap.len(), 2);
-    assert_eq!(before_overlap[0].dp_rank, 0);
-    assert_eq!(before_overlap[1].dp_rank, 1);
+    assert_eq!(before_overlap[0].dp_rank, 1);
+    assert_eq!(before_overlap[1].dp_rank, 0);
     let before_pub = before
         .scored_for(ph_worker.as_ref())
         .expect("flushed mixed push")

@@ -5,7 +5,7 @@ use std::{
 };
 
 use smg_worker::{
-    load::state::ScoredSummary,
+    load::state::{OverlapRank, ScoredSummary},
     worker::{NamedValue, SchedulerLoadSnapshot, WorkerLoadResponse},
 };
 
@@ -13,7 +13,6 @@ use crate::{
     document::spec::AcrossRanks,
     engine::view::{Candidate, LoadRow, OverlapView, Role, SignalSource},
     load::signals::SignalColumn,
-    tracking::dispatch_credit::released_through,
 };
 
 /// One worker's load row sums request and token counts and averages KV
@@ -305,36 +304,25 @@ fn joined(across: AcrossRanks, so_far: f64, next: f64) -> f64 {
     }
 }
 
-/// Single active token-only placeholder `(cutoff_micros, cap_tokens)` above `rel`, or `None`.
+/// The cutoff by `through` and the waiting tokens of a placeholder that alone stands past `rel`.
+/// Ranks stand newest first and `through` never falls, so the second answers for the rest.
 pub(crate) fn single_placeholder_cap(
     view: &OverlapView<'_>,
     row: &Candidate,
-    (rel, delay, ttl): (u64, u64, u64),
-) -> Option<(u64, u64)> {
-    let ranks = view.table.get(row.overlap_slot?)?;
-    let mut single: Option<(u64, u64)> = None;
-    for rank in ranks {
-        let cap = u64::from(rank.waiting_tokens);
-        if cap == 0 && rank.waiting_reqs == 0 {
-            continue;
-        }
-        let at = if rank.is_placeholder {
-            rank.observe_at
-        } else {
-            rank.sampled_at
-        };
-        let micros = u64::try_from(at.saturating_duration_since(view.origin).as_micros())
-            .unwrap_or(u64::MAX);
-        let cutoff = released_through(micros, delay, ttl);
-        if cutoff <= rel {
-            continue;
-        }
-        if !rank.is_placeholder || rank.waiting_reqs > 0 || cap == 0 || single.is_some() {
-            return None;
-        }
-        single = Some((cutoff, cap));
-    }
-    single
+    rel: u64,
+    through: impl Fn(u64) -> u64,
+) -> Option<(u64, u32)> {
+    let ranks = view.ranks_of(row)?;
+    let cutoff = |rank: &OverlapRank| {
+        let at = rank.observe_at.saturating_duration_since(view.origin);
+        through(u64::try_from(at.as_micros()).unwrap_or(u64::MAX))
+    };
+    let first = ranks.first()?;
+    let hi = cutoff(first);
+    let waits = |rank: &&OverlapRank| rank.waiting_tokens > 0 || rank.waiting_reqs > 0;
+    let next = ranks.get(1).filter(waits).map_or(0, cutoff);
+    (next <= rel && rel < hi && first.is_placeholder && first.waiting_reqs == 0)
+        .then_some((hi, first.waiting_tokens))
 }
 
 #[cfg(test)]

@@ -434,7 +434,7 @@ fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
     facts.now_micros = live.now_micros;
     let facts = &*facts;
     if live.needs_overlap(facts) {
-        return super::rebind_overlap(live, engine, facts, |facts| {
+        return super::rebind_overlap(live, engine, pool, facts, |facts| {
             decide_as_bound::<ASKED, RETRY, AGAIN>(engine, pool, workers, live, facts, cx)
         });
     }
@@ -519,7 +519,7 @@ pub(crate) fn decide_by_canary(
     facts.now_micros = live.now_micros;
     let facts = &*facts;
     if live.needs_overlap(facts) {
-        return super::rebind_overlap(live, engine, facts, |facts| {
+        return super::rebind_overlap(live, engine, pool, facts, |facts| {
             if cx.stalled.is_empty() {
                 by_canary_as::<false>(engine, pool, workers, live, facts, cx)
             } else {

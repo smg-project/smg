@@ -656,7 +656,8 @@ impl<'a> PairLists<'a> {
             let mut read = None;
             let apart;
             let came = facts.seed;
-            bind_overlap!(live, spec.engine(), facts);
+            let lists = [prefill_records, decode_records, decode_records];
+            bind_overlap!(live, spec.engine(), facts, lists);
             let view = live.decode_kv(spec.engine(), decode_records, facts.model);
             let measured = view.as_ref().map(|kv| RequestFacts {
                 decode_kv: Some(kv),

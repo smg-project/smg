@@ -1,5 +1,7 @@
 use std::{any::Any, sync::Arc};
 
+#[cfg(feature = "in-process")]
+use crate::tracking::dispatch_credit::DispatchCreditPass;
 use crate::{
     document::spec::Needs,
     engine::{
@@ -265,6 +267,7 @@ impl HasRoomRule {
         asked: f64,
         facts: &RequestFacts<'_>,
         row: &Candidate,
+        shared: u32,
         sent: impl FnOnce() -> Option<DispatchCounts>,
         within: impl FnOnce(f64) -> bool,
     ) -> bool {
@@ -275,7 +278,7 @@ impl HasRoomRule {
         if self.loads {
             let Some(sum) = row.load.as_ref().and_then(|report| {
                 self.terms
-                    .add_report::<RESIDENT, WAITING, KV_OR_RUNNING>(used, report, true)
+                    .add_report::<RESIDENT, WAITING, KV_OR_RUNNING>(used, report, shared, true)
             }) else {
                 return false;
             };
@@ -286,6 +289,24 @@ impl HasRoomRule {
             self.terms.add_sent(&mut used, sent);
         }
         within(used)
+    }
+
+    /// [`Self::fits_with`] while a placeholder waits: a token that the row's report and its sends
+    /// both hold is priced once.
+    #[cfg(feature = "in-process")]
+    #[cold]
+    #[inline(never)]
+    fn fits_once<const RESIDENT: bool, const KV_OR_RUNNING: bool>(
+        &self,
+        asked: f64,
+        facts: &RequestFacts<'_>,
+        row: &Candidate,
+        sends: &DispatchCreditPass<'_>,
+        within: impl FnOnce(f64) -> bool,
+    ) -> bool {
+        let (sent, shared) = sends.reconciled(facts, row, &self.terms);
+        let sent = || Some(sent);
+        self.fits_with::<RESIDENT, true, KV_OR_RUNNING>(asked, facts, row, shared, sent, within)
     }
 
     /// One row's word, by its report and sends as the count holds them now.
@@ -306,21 +327,15 @@ impl HasRoomRule {
         };
         let asked = self.asked(facts);
         #[cfg(feature = "in-process")]
-        if WAITING && self.terms.reconciles_placeholders() {
-            if let (Some(sent), Some(view)) = (&self.sent, facts.overlap) {
-                return self.fits_with::<RESIDENT, WAITING, KV_OR_RUNNING>(
-                    asked,
-                    facts,
-                    row,
-                    || None,
-                    |used| within(used + sent.pass(facts).reconciled(view, row, &self.terms)),
-                );
-            }
+        if let (true, Some(sent), Some(_)) = (WAITING, &self.sent, facts.overlap) {
+            let sends = sent.pass(facts);
+            return self.fits_once::<RESIDENT, KV_OR_RUNNING>(asked, facts, row, &sends, within);
         }
         self.fits_with::<RESIDENT, WAITING, KV_OR_RUNNING>(
             asked,
             facts,
             row,
+            0,
             || self.sent.is_some().then(sent),
             within,
         )
@@ -342,17 +357,14 @@ impl HasRoomRule {
             .map(|sent| sent.pass(facts))
             .filter(|sends| sends.holds_any());
         #[cfg(feature = "in-process")]
-        if WAITING && self.terms.reconciles_placeholders() {
-            if let (Some(sends), Some(view)) = (&sends, facts.overlap) {
-                self.rows_by::<RESIDENT, WAITING, KV_OR_RUNNING>(
-                    facts,
-                    candidates,
-                    kept,
-                    |_| None,
-                    |row, used| within(row, used + sends.reconciled(view, row, &self.terms)),
-                );
-                return;
-            }
+        if let (true, Some(sends), Some(_)) = (WAITING, &sends, facts.overlap) {
+            let asked = self.asked(facts);
+            kept.retain(|&i| {
+                let row = &candidates[i as usize];
+                let within = |used| within(row, used);
+                self.fits_once::<RESIDENT, KV_OR_RUNNING>(asked, facts, row, sends, within)
+            });
+            return;
         }
         match &sends {
             Some(sends) => self.rows_by::<RESIDENT, WAITING, KV_OR_RUNNING>(
@@ -390,6 +402,7 @@ impl HasRoomRule {
                 asked,
                 facts,
                 row,
+                0,
                 || sent(row),
                 |used| within(row, used),
             );
@@ -422,21 +435,16 @@ impl HasRoomRule {
             },
             |sends, row| {
                 #[cfg(feature = "in-process")]
-                if WAITING && self.terms.reconciles_placeholders() {
-                    if let (Some(sends), Some(view)) = (sends.as_ref(), facts.overlap) {
-                        return self.fits_with::<RESIDENT, WAITING, KV_OR_RUNNING>(
-                            asked,
-                            facts,
-                            row,
-                            || None,
-                            |used| within(row, used + sends.reconciled(view, row, &self.terms)),
-                        );
-                    }
+                if let (true, Some(sends), Some(_)) = (WAITING, &*sends, facts.overlap) {
+                    let within = |used| within(row, used);
+                    return self
+                        .fits_once::<RESIDENT, KV_OR_RUNNING>(asked, facts, row, sends, within);
                 }
                 self.fits_with::<RESIDENT, WAITING, KV_OR_RUNNING>(
                     asked,
                     facts,
                     row,
+                    0,
                     || sends.as_ref().map(|s| s.counts(row)),
                     |used| within(row, used),
                 )

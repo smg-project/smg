@@ -116,13 +116,8 @@ impl Coefficients {
         *sum += sent.tokens as f64 * self.sent_tokens;
     }
 
-    #[cfg(feature = "in-process")]
-    #[inline(always)]
-    pub(crate) fn reconciles_placeholders(&self) -> bool {
-        self.waiting_uncached_tokens > 0.0 && self.sent_tokens > 0.0
-    }
-
     /// A missing named value ends the sum under `over_least` and adds nothing otherwise.
+    /// `shared` of the row's waiting tokens are priced as sent ones alone.
     #[inline(always)]
     pub(crate) fn add_report<
         const RESIDENT: bool,
@@ -132,6 +127,7 @@ impl Coefficients {
         &self,
         mut sum: f64,
         row: &LoadRow,
+        shared: u32,
         over_least: bool,
     ) -> Option<f64> {
         if KV_OR_RUNNING {
@@ -152,7 +148,8 @@ impl Coefficients {
         if WAITING {
             // A queue reported by depth alone gives no count of its tokens.
             if row.waiting_uncached_tokens != 0 || row.queued == 0 {
-                sum += f64::from(row.waiting_uncached_tokens) * self.waiting_uncached_tokens;
+                let waiting = row.waiting_uncached_tokens - shared;
+                sum += f64::from(waiting) * self.waiting_uncached_tokens;
             } else if over_least {
                 return None;
             }
@@ -169,7 +166,7 @@ impl Coefficients {
         if lacks_resident || lacks_waiting {
             return None;
         }
-        self.add_report::<true, true, true>(0.0, row, false)
+        self.add_report::<true, true, true>(0.0, row, 0, false)
     }
 }
 

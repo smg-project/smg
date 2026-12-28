@@ -12,15 +12,12 @@ use arc_swap::Guard;
 #[cfg(feature = "in-process")]
 use parking_lot::Mutex;
 
+#[cfg(feature = "in-process")]
+use crate::engine::view::WorkerId;
+#[cfg(feature = "in-process")]
+use crate::tracking::rank_credit::RankSend;
 #[cfg(all(test, feature = "in-process"))]
 use crate::tracking::rank_credit::SentCredit;
-#[cfg(feature = "in-process")]
-use crate::{
-    engine::view::{OverlapView, WorkerId},
-    load::load_report::single_placeholder_cap,
-    stages::cost_terms::Coefficients,
-    tracking::rank_credit::RankSend,
-};
 use crate::{
     engine::{Candidate, RequestFacts, Target},
     tracking::{
@@ -28,6 +25,8 @@ use crate::{
         Lease, Membership, Side,
     },
 };
+#[cfg(feature = "in-process")]
+use crate::{load::load_report::single_placeholder_cap, stages::cost_terms::Coefficients};
 
 /// What the deciding host sent a row that no report of the row reflects.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -555,7 +554,7 @@ pub(crate) fn left(tokens: u32, held: u32, floor: u32) -> u32 {
 type Tally = RankTable;
 
 #[inline(always)]
-pub(crate) fn released_through(sample: u64, delay: u64, cutoff: u64) -> u64 {
+fn released_through(sample: u64, delay: u64, cutoff: u64) -> u64 {
     sample.saturating_sub(delay).max(cutoff)
 }
 
@@ -610,37 +609,32 @@ impl DispatchCreditPass<'_> {
             })
     }
 
+    /// [`Self::counts`], where the tokens that the row's one placeholder holds too leave the cheaper
+    /// of the two terms: the sent tokens, or else the number returned of its waiting tokens.
     #[cfg(feature = "in-process")]
-    #[cold]
     pub(crate) fn reconciled(
         &self,
-        view: &OverlapView<'_>,
+        facts: &RequestFacts<'_>,
         row: &Candidate,
         terms: &Coefficients,
-    ) -> f64 {
-        let Some(since) = self.tally.get(&(row.id, row.dp_rank)) else {
-            return 0.0;
+    ) -> (DispatchCounts, u32) {
+        let shared = || {
+            let rel = self.through(row.load_sampled_at_micros);
+            let (hi, cap) =
+                single_placeholder_cap(facts.overlap?, row, rel, |at| self.through(at))?;
+            let cap = cap.min(row.load?.waiting_uncached_tokens).into();
+            let since = self.tally.get(&(row.id, row.dp_rank))?;
+            Some(since.counts_reconciling_single(rel, hi, cap))
         };
-        let rel = self.through(row.load.map_or(0, |_| row.load_sampled_at_micros));
-        let cost = |counts: DispatchCounts| {
-            f64::from(counts.requests) * terms.sent_requests
-                + counts.tokens as f64 * terms.sent_tokens
-        };
-        let waiting = row
-            .load
-            .filter(|load| !load.queue_complete)
-            .map_or(0, |load| load.waiting_uncached_tokens);
-        if waiting > 0 {
-            if let Some((hi, cap)) =
-                single_placeholder_cap(view, row, (rel, self.delay, self.cutoff))
-            {
-                let (counts, matched) = since.counts_reconciling_single(rel, hi, cap);
-                let weight = terms.waiting_uncached_tokens.min(terms.sent_tokens);
-                let deduct = matched.min(u64::from(waiting)) as f64 * weight;
-                return cost(counts) - deduct;
+        let (waiting, sent) = (terms.waiting_uncached_tokens, terms.sent_tokens);
+        match (waiting > 0.0 && sent > 0.0).then(shared).flatten() {
+            Some((counts, shared)) if waiting < sent => (counts, shared as u32),
+            Some((mut counts, shared)) => {
+                counts.tokens -= shared;
+                (counts, 0)
             }
+            None => (self.counts(row), 0),
         }
-        cost(since.counts_through(rel))
     }
 
     /// Past the row's far bound the ended sends may stand under zero: the row then holds fewer

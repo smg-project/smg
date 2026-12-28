@@ -30,7 +30,6 @@ fn wit_mirrors() -> Vec<WitMirror> {
                 "load_sampled_at_micros",
                 "engine",
                 "decode_slot",
-                "overlap_slot",
                 "load_publication",
             ],
             before: &[],

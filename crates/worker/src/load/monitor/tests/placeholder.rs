@@ -1,5 +1,8 @@
 use super::*;
-use crate::{load::state::LoadUpdate, test_support::no_health_check};
+use crate::{
+    load::state::{LoadUpdate, OverlapRank},
+    test_support::no_health_check,
+};
 
 fn worker_with_mode(url: &str, model: &str, mode: ConnectionMode) -> Arc<dyn Worker> {
     let worker = BasicWorkerBuilder::new(url)
@@ -10,6 +13,14 @@ fn worker_with_mode(url: &str, model: &str, mode: ConnectionMode) -> Arc<dyn Wor
         .build();
     worker.set_status(WorkerStatus::Ready);
     Arc::new(worker)
+}
+
+/// `worker`'s published ranks in the order of their numbers.
+fn overlap_by_rank(snap: &LoadSnapshot, worker: &Arc<dyn Worker>) -> Vec<OverlapRank> {
+    let ranks = snap.overlap_ranks_for(worker.as_ref());
+    let mut ranks = ranks.expect("overlap ranks of a mixed report").to_vec();
+    ranks.sort_by_key(|rank| rank.dp_rank);
+    ranks
 }
 
 fn publish_poll_at(
@@ -77,9 +88,7 @@ async fn placeholder_push_does_not_overwrite_reported_rank_sampled_at() {
         Some(t_aged_recv - Duration::from_millis(2_000) - PUSHED_ONE_WAY_MARGIN)
     );
     assert!(snap.has_placeholder_waiting());
-    let ranks = snap
-        .overlap_ranks_for(worker.as_ref())
-        .expect("overlap ranks for mixed report");
+    let ranks = overlap_by_rank(&snap, &worker);
     assert_eq!(ranks.len(), 2);
     assert_eq!(ranks[0].dp_rank, 0);
     assert!(!ranks[0].is_placeholder);
@@ -120,9 +129,7 @@ async fn placeholder_push_does_not_overwrite_reported_rank_sampled_at() {
     assert_eq!(at, expected_rep);
     assert_eq!(report.loads[1].num_waiting_uncached_tokens, 2_500);
     assert!(snap.has_placeholder_waiting());
-    let ranks = snap
-        .overlap_ranks_for(worker.as_ref())
-        .expect("overlap ranks for refreshed mixed report");
+    let ranks = overlap_by_rank(&snap, &worker);
     assert_eq!(ranks[0].dp_rank, 0);
     assert_eq!(ranks[0].observe_at, expected_rep);
     assert_eq!(ranks[1].dp_rank, 1);
@@ -196,9 +203,7 @@ async fn placeholder_push_derives_sampled_at_from_remaining_reported_ranks() {
     );
     assert_eq!(at, expected_fresh);
     assert!(snap.has_placeholder_waiting());
-    let ranks = snap
-        .overlap_ranks_for(worker.as_ref())
-        .expect("overlap ranks for mixed report");
+    let ranks = overlap_by_rank(&snap, &worker);
     assert_eq!(ranks[0].observe_at, ranks[0].sampled_at);
     assert_eq!(ranks[0].sampled_at, expected_fresh);
     assert_eq!(ranks[1].sampled_at, t_ph_recv - PUSHED_ONE_WAY_MARGIN);
@@ -528,9 +533,7 @@ async fn mixed_push_poll_and_zmq_preserve_per_rank_observe_at() {
         .expect("mixed poll with retained placeholder");
     assert_eq!(report.source, LoadReportSource::Poll);
     assert!(snap.has_placeholder_waiting());
-    let ranks = snap
-        .overlap_ranks_for(grpc_poll_mix.as_ref())
-        .expect("overlap ranks in mixed Poll publication");
+    let ranks = overlap_by_rank(&snap, &grpc_poll_mix);
     assert_eq!(ranks.len(), 2);
     assert!(!ranks[0].is_placeholder);
     assert_eq!(ranks[0].sampled_at, poll_at);
@@ -598,9 +601,7 @@ async fn mixed_push_poll_and_zmq_preserve_per_rank_observe_at() {
         .expect("events publication with polled placeholder");
     assert_eq!(report.source, LoadReportSource::Events);
     assert!(snap.has_placeholder_waiting());
-    let ranks = snap
-        .overlap_ranks_for(grpc_events_mix.as_ref())
-        .expect("overlap ranks in mixed Events publication");
+    let ranks = overlap_by_rank(&snap, &grpc_events_mix);
     assert_eq!(ranks.len(), 2);
     assert_eq!(ranks[0].sampled_at, t_next - PUSHED_ONE_WAY_MARGIN);
     assert_eq!(ranks[0].observe_at, t_next - PUSHED_ONE_WAY_MARGIN);
@@ -628,9 +629,7 @@ async fn mixed_push_poll_and_zmq_preserve_per_rank_observe_at() {
     let (report, _) = snap.report(zmq.url()).expect("zmq events publication");
     assert_eq!(report.source, LoadReportSource::Events);
     assert!(snap.has_placeholder_waiting());
-    let ranks = snap
-        .overlap_ranks_for(zmq.as_ref())
-        .expect("overlap ranks for ZMQ worker");
+    let ranks = overlap_by_rank(&snap, &zmq);
     assert_eq!(ranks.len(), 2);
     assert_eq!(ranks[0].sampled_at, t0);
     assert_eq!(ranks[0].observe_at, t0);
@@ -707,9 +706,7 @@ async fn overlap_ranks_exclude_verdict_excluded_busy_rank() {
     assert!(report.loads[0].verdict_excluded);
     assert!(!report.loads[1].verdict_excluded);
     assert!(snap.has_placeholder_waiting());
-    let ranks = snap
-        .overlap_ranks_for(worker.as_ref())
-        .expect("overlap ranks for current waiting placeholder");
+    let ranks = overlap_by_rank(&snap, &worker);
     assert_eq!(
         ranks.len(),
         1,
@@ -737,9 +734,7 @@ async fn overlap_ranks_exclude_verdict_excluded_busy_rank() {
         .expect("pushed events with excluded busy rank");
     assert_eq!(report.loads.len(), 2);
     assert!(report.loads[0].verdict_excluded);
-    let ranks = snap
-        .overlap_ranks_for(worker.as_ref())
-        .expect("overlap ranks after follow-up placeholder push");
+    let ranks = overlap_by_rank(&snap, &worker);
     assert_eq!(
         ranks.len(),
         1,
@@ -1610,4 +1605,44 @@ async fn overlap_table_clears_on_demotion_withdrawal_and_clear() {
     assert!(monitor.load_snapshot().overlap_table().get(slot).is_some());
     monitor.load_state.clear();
     assert!(monitor.load_snapshot().overlap_table().get(slot).is_none());
+}
+
+#[tokio::test]
+async fn overlap_ranks_stand_newest_first_with_idle_ranks_last() {
+    let (registry, monitor) = build_monitor();
+    let worker = worker_with_mode(
+        "grpc://ov-order.invalid:50051",
+        "llama-3",
+        ConnectionMode::Grpc,
+    );
+    registry.register(Arc::clone(&worker)).expect("register");
+    let reported = |waiting_requests, waiting_tokens| common::EngineLoad {
+        waiting_requests,
+        waiting_uncached_tokens: Some(waiting_tokens),
+        dp_rank_count: Some(5),
+        ..Default::default()
+    };
+    let placeholder = common::EngineLoad {
+        waiting_uncached_tokens: Some(4_000),
+        dp_rank_count: Some(0),
+        age_ms: 5,
+        ..Default::default()
+    };
+    let t0 = Instant::now() + Duration::from_secs(10);
+    let at = |ms| t0 + Duration::from_millis(ms);
+    monitor.apply_pushed_load(&worker, 0, &reported(1, 100), t0);
+    monitor.apply_pushed_load(&worker, 1, &reported(0, 0), at(100));
+    monitor.apply_pushed_load(&worker, 2, &placeholder, at(50));
+    monitor.apply_pushed_load(&worker, 3, &reported(1, 0), at(60));
+    monitor.apply_pushed_load(&worker, 4, &reported(1, 100), at(60));
+    monitor.flush_pushed();
+
+    // Rank 2 was observed at 45 ms and sampled, margin included, at 25 ms: it stands ahead of the
+    // ranks sampled at 40 ms by the first instant alone.
+    let snap = monitor.load_snapshot();
+    let ranks = snap
+        .overlap_ranks_for(worker.as_ref())
+        .expect("overlap ranks for mixed report");
+    let order: Vec<i32> = ranks.iter().map(|rank| rank.dp_rank).collect();
+    assert_eq!(order, [2, 3, 4, 0, 1]);
 }
