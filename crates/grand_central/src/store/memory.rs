@@ -2869,42 +2869,51 @@ impl Leases {
         Some(found)
     }
 
+    /// The lease at `key` where it waits, `target` asked for it and no `Hello` listed it as sent.
     #[cfg(feature = "controller")]
-    fn matches_asked_again(
-        &self,
-        key: &Key,
-        held: &Held,
-        (gateway, request): turn::RequestKey,
-        before: Option<Instant>,
-    ) -> bool {
-        key.0 == gateway
-            && held.record.request == request
-            && before.is_none_or(|cutoff| held.record.issued_at <= cutoff)
-            && self.waits(key, held)
+    fn waiting_of(&self, key: &Key, (gateway, request): turn::RequestKey) -> Option<&LeaseRecord> {
+        let held = self.records.get(key)?;
+        let record = &held.record;
+        let own = key.0 == gateway && record.request == request && !record.picked.listed();
+        (own && self.waits(key, held)).then_some(record)
     }
 
+    /// Walks `due`, where every waiting lease has a place, and drops the places of leases that wait
+    /// no more: however many are dispatched, the next retry walks the waiting ones alone.
     #[cfg(feature = "controller")]
-    pub(super) fn has_waiting(&self, target: turn::RequestKey, before: Option<Instant>) -> bool {
-        self.records
-            .iter()
-            .any(|(key, held)| self.matches_asked_again(key, held, target, before))
+    pub(super) fn has_waiting(&mut self, target: turn::RequestKey) -> bool {
+        let mut due = mem::take(&mut self.due);
+        let on_file = |key: &Key| self.records.get(key);
+        due.retain(|(_, key)| on_file(key).is_some_and(|held| self.waits(key, held)));
+        self.due = due;
+        let mut places = self.due.iter();
+        places.any(|(_, key)| self.waiting_of(key, target).is_some())
     }
 
+    /// Ends the waiting leases of `target` whose asks were received by `received` (`None`: all of
+    /// them), and says whether one of a later ask stands. A lease that could be either's stands
+    /// and says nothing.
     #[cfg(feature = "controller")]
     pub(super) fn end_asked_again(
         &mut self,
         target: turn::RequestKey,
-        before: Option<Instant>,
-    ) -> Vec<Sides> {
-        let keys: Vec<Key> = self
-            .records
-            .iter()
-            .filter_map(|(&key, held)| {
-                self.matches_asked_again(&key, held, target, before)
-                    .then_some(key)
-            })
-            .collect();
-        keys.iter().filter_map(|key| self.abandon(key)).collect()
+        received: Option<Instant>,
+    ) -> (Vec<Sides>, bool) {
+        let (mut earlier, mut later) = (Vec::new(), false);
+        for (_, key) in &self.due {
+            let Some(record) = self.waiting_of(key, target) else {
+                continue;
+            };
+            // An ask received by `received` waited at least from there to its lease's issue.
+            let since = received.map(|at| record.issued_at.saturating_duration_since(at));
+            match since.map_or(Some(true), |span| record.picked.waited_for(span)) {
+                Some(true) => earlier.push(*key),
+                Some(false) => later = true,
+                None => {}
+            }
+        }
+        let ended = earlier.iter().filter_map(|key| self.abandon(key)).collect();
+        (ended, later)
     }
 }
 
@@ -3159,22 +3168,24 @@ impl MemoryStore {
         ended.get()
     }
 
+    /// `true` where a lease of an ask received after `received` waits on another idle file: the
+    /// caller is late, and its answer is `Busy`.
     #[cfg(feature = "controller")]
     #[cold]
     pub(crate) fn asked_again_counted(
         &self,
         gateway: GatewayId,
         request: u64,
-        foreign_before: Option<Instant>,
+        received: Option<Instant>,
         counter: impl CountAskedAgain,
-    ) {
+    ) -> bool {
         let at = self.acting();
         let mut leases = self.files[at].take();
         // Another thread is `at_work` on `at`: this decider did not act, so record nothing.
         if !self.applied(at, &mut leases) {
-            return;
+            return false;
         }
-        self.scan_idle(at, leases, (gateway, request), foreign_before, counter);
+        self.scan_idle(at, leases, (gateway, request), received, counter)
     }
 
     #[cfg(feature = "controller")]
@@ -3582,6 +3593,7 @@ impl MemoryStore {
             if let Some(held) = leases.records.get_mut(&key).filter(|_| waiting) {
                 let deadline = now + DISPATCH_TTL;
                 held.record.dispatch_deadline = deadline;
+                held.record.picked = held.record.picked.as_listed();
                 leases.queue(deadline, key);
             }
             if due.is_some() {
@@ -3619,6 +3631,7 @@ impl MemoryStore {
             if own.is_none() && decode.is_none() {
                 return Listed::Refused;
             }
+            found.record.picked = found.record.picked.as_listed();
             leases.remembered.hold(key, found, keyed, said, now);
             return Listed::Sent([own, decode]);
         }

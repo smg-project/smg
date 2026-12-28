@@ -132,27 +132,42 @@ async fn foreign_model(bed: &mut Bed) -> &'static str {
     panic!("a candidate model lands on the foreign decider");
 }
 
+/// Waits for the deciders' threads to end: none of them looks at its file again.
+async fn deciders_end(deciders: DecisionSlots) {
+    let mut ended = deciders.ended();
+    drop(deciders);
+    let left = timeout(PATIENCE, ended.changed()).await;
+    assert!(left.expect("the threads end in time").is_err());
+}
+
+/// The bed's deciders end and new ones start over its store. A new one takes its file's turn from
+/// its first job on.
+async fn deciders_replaced(bed: &mut Bed, counts: Arc<DecideStats>) {
+    let reads = Reads {
+        counts: Arc::clone(&counts),
+        ..bed.reads.clone()
+    };
+    let new = DecisionSlots::start(2, 8, &reads).expect("second deciders on one store");
+    let old = mem::replace(&mut bed.deciders, new);
+    (bed.reads, bed.counts) = (reads, counts);
+    deciders_end(old).await;
+}
+
+fn received_at(bed: &Bed, frame: proto::DecideRequest, at: Duration) {
+    bed.script.steps.lock().push_back(Step::At(at));
+    assert_eq!(bed.submit_at(frame, GATEWAY, at), None);
+}
+
 #[tokio::test]
 async fn deciders_restarted_on_one_store_record_sync_cross_file_asked_again_on_new_counters() {
     let told = Arc::new(Mutex::new(Vec::new()));
     let mut bed = bed(Some(hearing(&told, 1)), true, (2, 8), []);
     let other = foreign_model(&mut bed).await;
-    // Issue both leases on the original pool, then drop it and await its decider threads' exit.
     let first = lease_of(&bed.ask(frame_for(other, 10, 1)).await).id;
     let second = lease_of(&bed.ask(frame_for(other, 10, 1)).await).id;
 
-    let mut old_ended = bed.deciders.ended();
     let old_counts = Arc::clone(&bed.counts);
-    let mut reads2 = bed.reads.clone();
-    reads2.counts = Arc::new(DecideStats::default());
-    let slots2 = DecisionSlots::start(2, 8, &reads2).expect("second deciders on one store");
-    bed.counts = Arc::clone(&reads2.counts);
-    bed.deciders = slots2;
-    bed.reads = reads2;
-    assert!(timeout(PATIENCE, old_ended.changed())
-        .await
-        .expect("old decider threads exit within patience")
-        .is_err());
+    deciders_replaced(&mut bed, Arc::default()).await;
 
     let _ = lease_of(&bed.ask(again(frame(10, 1))).await).id;
     assert_eq!(bed.store.get(GATEWAY, LeaseId(first)), None);
@@ -165,46 +180,131 @@ async fn deciders_restarted_on_one_store_record_sync_cross_file_asked_again_on_n
 }
 
 #[tokio::test]
-async fn a_stale_marked_ask_leaves_a_newer_foreign_lease_standing() {
+async fn a_retry_ends_the_lease_of_an_earlier_ask_decided_after_the_retry_was_received() {
     let told = Arc::new(Mutex::new(Vec::new()));
     let mut bed = bed(Some(hearing(&told, 1)), true, (2, 8), []);
     let other = foreign_model(&mut bed).await;
 
-    // Issue a newer lease on the foreign decider at t = 1 ms and wait until both deciders have
-    // left `at_work` and entered their watches (after `looked()` released the foreign turn).
-    bed.script
-        .steps
-        .lock()
-        .push_back(Step::At(Duration::from_millis(1)));
-    let newer = LeaseId(lease_of(&bed.ask(frame_for(other, 10, 1)).await).id);
-    assert_eq!(
-        bed.store
-            .get(GATEWAY, newer)
-            .expect("newer lease")
-            .issued_at,
-        bed.script.taken + Duration::from_millis(1)
-    );
-    settled(|| bed.store.working() == 0 && bed.store.watches() == 2).await;
+    // The first ask waited in its decider's queue: it is decided 2 ms in, the retry of it was
+    // received 1 ms in, on the other decider.
+    let decided = Duration::from_millis(2);
+    bed.script.steps.lock().push_back(Step::At(decided));
+    let first = LeaseId(lease_of(&bed.ask(frame_for(other, 10, 1)).await).id);
+    let on_file = bed
+        .store
+        .get(GATEWAY, first)
+        .expect("the first ask's lease");
+    assert_eq!(on_file.issued_at, bed.script.taken + decided);
+    let counts = Arc::clone(&bed.counts);
+    deciders_replaced(&mut bed, counts).await;
 
-    // A stale marked ask received at t = 0 (< 1 ms) must not revoke the newer foreign lease.
+    let live = bed.store.live(GATEWAY);
+    let retry = again(frame(10, 1));
     assert_eq!(
-        bed.submit_at(again(frame(10, 1)), GATEWAY, Duration::ZERO),
+        bed.submit_at(retry, GATEWAY, Duration::from_millis(1)),
         None
     );
-    let _ = lease_of(&bed.answer().await).id;
+    let _ = lease_of(&bed.answer().await);
+    assert_eq!(bed.store.get(GATEWAY, first), None);
+    assert_eq!(
+        bed.store.live(GATEWAY),
+        live,
+        "the retry's lease for the first"
+    );
+    assert_eq!(asked_again(&bed), [0, 1]);
+}
+
+#[tokio::test]
+async fn an_ask_run_after_a_later_one_leaves_its_lease_standing_and_places_nothing() {
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let mut bed = bed(Some(hearing(&told, 1)), true, (2, 8), []);
+    let other = foreign_model(&mut bed).await;
+
+    let later = again(frame_for(other, 10, 1));
+    received_at(&bed, later, Duration::from_millis(2));
+    let newer = LeaseId(lease_of(&bed.answer().await).id);
+    let counts = Arc::clone(&bed.counts);
+    deciders_replaced(&mut bed, counts).await;
+
+    let live = bed.store.live(GATEWAY);
+    let late = again(frame(10, 1));
+    assert_eq!(bed.submit_at(late, GATEWAY, Duration::from_millis(1)), None);
+    assert_eq!(busy(&bed.answer().await), Reason::Unspecified);
     assert!(bed.store.get(GATEWAY, newer).is_some());
-    assert_eq!(asked_again(&bed), [1, 0]);
+    assert_eq!(bed.store.live(GATEWAY), live, "no second lease");
+    assert_eq!(asked_again(&bed), [2, 0]);
 
-    // A fresh marked ask received at t = 2 ms (>= 1 ms) abandons the foreign lease.
-    bed.script
-        .steps
-        .lock()
-        .push_back(Step::At(Duration::from_millis(2)));
-    assert_eq!(
-        bed.submit_at(again(frame(10, 1)), GATEWAY, Duration::from_millis(2)),
-        None
-    );
-    let _ = lease_of(&bed.answer().await).id;
+    received_at(&bed, again(frame(10, 1)), Duration::from_millis(3));
+    let _ = lease_of(&bed.answer().await);
     assert_eq!(bed.store.get(GATEWAY, newer), None);
-    assert_eq!(asked_again(&bed), [1, 1]);
+    assert_eq!(bed.store.live(GATEWAY), live);
+    assert_eq!(asked_again(&bed), [2, 1]);
+}
+
+/// Holds the decider that takes the next job: a word that it is held, and the word that lets it go.
+fn held_decider(bed: &Bed) -> (std_mpsc::Receiver<()>, std_mpsc::SyncSender<()>) {
+    let (reached, held) = std_mpsc::sync_channel(1);
+    let (go, word) = std_mpsc::sync_channel(1);
+    let step = Step::Hold { reached, go: word };
+    bed.script.steps.lock().push_back(step);
+    (held, go)
+}
+
+#[tokio::test]
+async fn a_marked_ask_behind_a_held_decider_spares_the_lease_a_later_unmarked_one_got() {
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let mut bed = bed(Some(hearing(&told, 1)), true, (2, 8), []);
+    let other = foreign_model(&mut bed).await;
+    let counts = Arc::clone(&bed.counts);
+    deciders_replaced(&mut bed, counts).await;
+    let ms = Duration::from_millis;
+
+    // The first marked ask waits behind a held decider.
+    let (held, go) = held_decider(&bed);
+    assert_eq!(bed.submit(frame(200, 1)), None);
+    held.recv_timeout(PATIENCE).expect("one decider is held");
+    assert_eq!(bed.submit_at(again(frame(10, 1)), GATEWAY, ms(1)), None);
+
+    // The later asks are for the other decider's model. They run on a second pool that ends ahead of
+    // the first ask's scan: the idle look of a live thread could hold the turn the scan tries.
+    let beside = DecisionSlots::start(2, 1, &bed.reads).expect("second deciders on one store");
+    let behind = mem::replace(&mut bed.deciders, beside);
+
+    // The next marked ask meets a full queue: `Busy`, read by no decider.
+    let (held, other_go) = held_decider(&bed);
+    assert_eq!(bed.submit(frame_for(other, 201, 1)), None);
+    held.recv_timeout(PATIENCE).expect("the other is held");
+    assert_eq!(bed.submit(frame_for(other, 202, 1)), None);
+    let refused = bed.submit_at(again(frame_for(other, 10, 1)), GATEWAY, ms(2));
+    assert!(matches!(refused, Some(Refused::Full)));
+    other_go.send(()).expect("the other goes on");
+    for _ in 0..2 {
+        let _ = lease_of(&bed.answer().await);
+    }
+
+    // The last goes out without the mark and is answered.
+    received_at(&bed, frame_for(other, 10, 1), ms(3));
+    let answered = LeaseId(lease_of(&bed.answer().await).id);
+    let beside = mem::replace(&mut bed.deciders, behind);
+    deciders_end(beside).await;
+    assert_eq!(bed.store.working(), 1, "the held decider alone");
+    let live = bed.store.live(GATEWAY);
+
+    go.send(()).expect("the first goes on");
+    let _ = lease_of(&bed.answer().await);
+    assert_eq!(busy(&bed.answer().await), Reason::Unspecified);
+    assert_eq!(
+        bed.store.live(GATEWAY),
+        live + 1,
+        "the lease of the ask ahead"
+    );
+    let hand = Hand::new(GATEWAY);
+    let sent = Said::Dispatched(Dispatch::default(), bed.script.taken + ms(4));
+    bed.store.hand(&hand, answered, sent);
+    bed.store.hand_back(hand);
+    let lease = bed
+        .store
+        .get(GATEWAY, answered)
+        .expect("the answered lease");
+    assert!(matches!(lease.state, LeaseState::Dispatched { .. }));
 }

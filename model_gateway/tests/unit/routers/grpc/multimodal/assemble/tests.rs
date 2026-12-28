@@ -2239,3 +2239,197 @@ fn sglang_compact_video_timestamps_and_legacy_timing_contract() {
         "{err:#}"
     );
 }
+
+fn deepseek_v41_compact_intermediate(
+    images: &[(u32, u32, &'static [u8], &str)],
+) -> MultimodalIntermediate {
+    use llm_multimodal::{vision::DeepseekV41Processor, ImageSource, VisionPreProcessor};
+
+    let processor = DeepseekV41Processor::new();
+    let decoded: Vec<image::DynamicImage> = images
+        .iter()
+        .map(|&(w, h, _, _)| {
+            image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+                w,
+                h,
+                image::Rgb([32, 64, 96]),
+            ))
+        })
+        .collect();
+    let refs: Vec<&image::DynamicImage> = decoded.iter().collect();
+    let preprocessed = processor
+        .preprocess_wire(&refs, EncoderDtype::BFloat16)
+        .expect("bf16 wire")
+        .unwrap();
+    let frames: Vec<Arc<ImageFrame>> = decoded
+        .into_iter()
+        .zip(images)
+        .map(|(img, &(_, _, raw, hash))| {
+            Arc::new(ImageFrame::new(
+                img,
+                bytes::Bytes::from_static(raw),
+                ImageDetail::Auto,
+                ImageSource::InlineBytes,
+                hash.to_string(),
+            ))
+        })
+        .collect();
+    let mut offset = 10usize;
+    let bindings: Vec<PromptBinding> = preprocessed
+        .feature_token_counts
+        .iter()
+        .enumerate()
+        .map(|(idx, &length)| {
+            let binding = PromptBinding {
+                item_index: idx,
+                prompt_ordinal: idx,
+                structural: PlaceholderRange { offset, length },
+                patches: vec![],
+            };
+            offset += length + 1;
+            binding
+        })
+        .collect();
+    MultimodalIntermediate::try_new(vec![PrecomputedMultimodalIntermediate {
+        preprocessed,
+        media: MediaBatch::Images(frames),
+        bindings,
+        placeholder_token_id: Some(129264),
+        field_layouts: EncoderFieldLayouts::new(
+            FieldLayout::flat("patches_per_image"),
+            HashMap::from([
+                ("vit_grid".to_string(), FieldLayout::Batched),
+                ("llm_grid".to_string(), FieldLayout::Batched),
+                ("types".to_string(), FieldLayout::flat("types_per_image")),
+                ("patches_per_image".to_string(), FieldLayout::Batched),
+                ("types_per_image".to_string(), FieldLayout::Batched),
+            ]),
+        ),
+        keep_on_cpu_keys: vec![],
+        encoder_input_key: Some("patches".to_string()),
+        video_timestamps: None,
+    }])
+    .unwrap()
+}
+
+#[test]
+fn sglang_compact_assembly_maps_deepseek_v41_vit_grid_and_validates_contract() {
+    use llm_multimodal::vision::DeepseekV41Processor;
+
+    let processor = DeepseekV41Processor::new();
+    let p0 = processor.plan_image_grid(64, 48);
+    let p1 = processor.plan_image_grid(100, 100);
+    let total_patches = p0.n_vit_h * p0.n_vit_w + p1.n_vit_h * p1.n_vit_w;
+    let expected_tokens = [
+        p0.n_llm_h * (p0.n_llm_w + 1) + 2,
+        p1.n_llm_h * (p1.n_llm_w + 1) + 2,
+    ];
+
+    let intermediate =
+        deepseek_v41_compact_intermediate(&[(64, 48, b"img0", "h0"), (100, 100, b"img1", "h1")]);
+    let compact = assemble_sglang_compact_batches(
+        intermediate,
+        "bfloat16",
+        "deepseek_v41",
+        &[],
+        64 * 1024 * 1024,
+        |_| Ok(()),
+    )
+    .expect("DeepSeek-V4.1 compact assembly succeeds");
+    assert_eq!(compact.batches.len(), 1);
+    let batch = &compact.batches[0];
+    assert_eq!(batch.modality, "image");
+    assert_eq!(batch.pixel_dtype, "bfloat16");
+    assert_eq!(batch.pixel_shape, vec![total_patches as u32, 3, 14, 14]);
+    assert_eq!(batch.pixel_nbytes, total_patches * 3 * 14 * 14 * 2);
+    assert_eq!(
+        batch.grid_thw,
+        vec![
+            [1, p0.n_vit_h as i64, p0.n_vit_w as i64],
+            [1, p1.n_vit_h as i64, p1.n_vit_w as i64],
+        ]
+    );
+    assert_eq!(
+        batch.placeholder_lengths,
+        expected_tokens.map(|n| n as u32).to_vec()
+    );
+    assert_eq!(
+        compact.embedding_tokens,
+        expected_tokens.iter().map(|&n| n as u64).sum::<u64>()
+    );
+    assert_eq!(batch.item_hashes.len(), 2);
+    assert!(batch.second_per_grid_ts.is_none());
+    assert!(compact.shm_guard.is_some() || compact.inline_pixels.is_some());
+
+    // Missing vit_grid is refused.
+    let mut missing_grid = deepseek_v41_compact_intermediate(&[(64, 48, b"img0", "h0")])
+        .into_batches()
+        .pop()
+        .unwrap();
+    missing_grid.preprocessed.model_specific.remove("vit_grid");
+    let err = assemble_sglang_compact_batches(
+        MultimodalIntermediate::try_new(vec![missing_grid]).unwrap(),
+        "bfloat16",
+        "deepseek_v41",
+        &[],
+        64 * 1024 * 1024,
+        |_| Ok(()),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("vit_grid"), "{err}");
+
+    // Mismatched patches_per_image is refused.
+    let mut bad_patches = deepseek_v41_compact_intermediate(&[(64, 48, b"img0", "h0")])
+        .into_batches()
+        .pop()
+        .unwrap();
+    bad_patches.preprocessed.model_specific.insert(
+        "patches_per_image".to_string(),
+        ModelSpecificValue::int_1d(vec![1]),
+    );
+    let err = assemble_sglang_compact_batches(
+        MultimodalIntermediate::try_new(vec![bad_patches]).unwrap(),
+        "bfloat16",
+        "deepseek_v41",
+        &[],
+        64 * 1024 * 1024,
+        |_| Ok(()),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("patches_per_image"), "{err}");
+
+    // Zero vit_grid dimension is refused.
+    let mut zero_dim = deepseek_v41_compact_intermediate(&[(64, 48, b"img0", "h0")])
+        .into_batches()
+        .pop()
+        .unwrap();
+    zero_dim.preprocessed.model_specific.insert(
+        "vit_grid".to_string(),
+        ModelSpecificValue::IntTensor {
+            data: vec![0, 45],
+            shape: vec![1, 2],
+        },
+    );
+    let err = assemble_sglang_compact_batches(
+        MultimodalIntermediate::try_new(vec![zero_dim]).unwrap(),
+        "bfloat16",
+        "deepseek_v41",
+        &[],
+        64 * 1024 * 1024,
+        |_| Ok(()),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("vit_grid dimensions"), "{err}");
+
+    // Video batch under deepseek_v41 is refused.
+    let err = assemble_sglang_compact_batches(
+        MultimodalIntermediate::try_new(vec![one_video_intermediate(2, 2)]).unwrap(),
+        "bfloat16",
+        "deepseek_v41",
+        &[],
+        64 * 1024 * 1024,
+        |_| Ok(()),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("image modality only"), "{err}");
+}

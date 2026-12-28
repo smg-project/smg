@@ -641,6 +641,7 @@ pub(crate) struct LoadLimits {
     queue_pools: u8,
     request_pools: u8,
     queue_rules: u64,
+    request_rules: u64,
     report_rules: u64,
     counted: Box<[AtomicU32]>,
     owes: Arc<(AtomicBool, AtomicI32)>,
@@ -684,12 +685,15 @@ impl LoadLimits {
         let waiting = if hold.follows() { BEFORE_COUNT } else { 0 };
         let mut pools: [PoolRoom; POOLS] = Default::default();
         let (mut filtered_pools, mut local_pools, mut queue_pools, mut queue_rules) = (0, 0, 0, 0);
-        let (mut request_pools, mut report_rules) = (0, 0);
+        let (mut request_pools, mut request_rules, mut report_rules) = (0, 0, 0);
         for (at, rule) in rules.iter().enumerate() {
             let pool = 1 << rule.pool;
             filtered_pools |= pool;
             if rule.reads_request() {
                 request_pools |= pool;
+                if !rule.reads_sends() {
+                    request_rules |= uncounted_bit(at) | (every * over_bit(at, 0));
+                }
             }
             if rule.reads_report() && !rule.reads_sends() {
                 report_rules |= uncounted_bit(at) | (every * over_bit(at, 0));
@@ -727,6 +731,7 @@ impl LoadLimits {
             queue_pools,
             request_pools,
             queue_rules,
+            request_rules,
             report_rules,
             counted: rules.iter().map(|_| AtomicU32::new(0)).collect(),
             owes: Arc::clone(owes),
@@ -897,8 +902,17 @@ impl LoadLimits {
     /// before an arrival can see an obsolete open level.
     fn latched(&self) {
         let mut before = self.latch.load(SeqCst);
-        while let Err(now) = self.publish_levels(before, self.closed()) {
-            before = now;
+        loop {
+            let closed = self.closed();
+            #[cfg(test)]
+            tests::run_the_latch_step();
+            match self.publish_levels(before, closed) {
+                // A turn that ended after the counts were read can have seen the latch still open
+                // and left it alone (`unbook_quiet`): read the counts again behind this close.
+                Ok(was) if closed & !was != 0 => before = self.latch.load(SeqCst),
+                Ok(_) => return,
+                Err(now) => before = now,
+            }
         }
     }
 
@@ -1006,6 +1020,21 @@ impl LoadLimits {
 
     fn sizing(&self, pool: usize) -> Option<&Sizing> {
         self.pools.get(pool).and_then(|room| room.sizing.as_deref())
+    }
+
+    /// Masks `over` to queue rules plus active report-only `request.*` rules, preserving the
+    /// no-report bypass when unreported or under `hear_no_report`.
+    #[inline(always)]
+    pub(super) fn usable_word(&self, over: u64) -> u64 {
+        if self.request_rules == 0 {
+            return over & self.queue_rules;
+        }
+        let keep = if over & UNREPORTED != 0 || self.hears_no_report() {
+            !self.report_rules
+        } else {
+            !0
+        };
+        over & (self.queue_rules | (self.request_rules & keep))
     }
 
     fn sized_pool(&self, pool: usize) -> bool {
@@ -1803,7 +1832,7 @@ fn worker_ready(worker: &dyn Worker, payloads: &mut DeferredPayloads) -> Option<
 }
 
 fn park_due(held: &mut Held, now_micros: u64) -> u64 {
-    if held.valid_through == 0 || now_micros > held.valid_through {
+    if held.due(now_micros) {
         held.valid_through = u64::MAX;
     }
     held.valid_through
@@ -1872,6 +1901,10 @@ impl Held {
         self.report = None;
         self.samples.clear();
         self.cells = SignalCells::default();
+    }
+
+    const fn due(&self, now: u64) -> bool {
+        self.valid_through == 0 || now > self.valid_through
     }
 
     fn read(
@@ -2606,6 +2639,10 @@ struct Kept {
     /// leaves only when a pass that reread and restated it ends, so an unwind keeps it (retire
     /// and a join's rebind remove it).
     retry: RetryMap,
+    /// Scratch touched room numbers (`LoadLimits::number`); cleared on pass entry and after latching.
+    pending_latches: Vec<u64>,
+    /// Set while a pass mutates state so any unwind forces a full latch next; cleared after latching.
+    latch_all: bool,
     share_changed: bool,
 }
 
@@ -3546,6 +3583,7 @@ impl Admitted {
             if !should_join(pool) {
                 continue;
             }
+            kept.latch_all = true;
             let step = || {
                 self.join_pool(
                     &mut kept,
@@ -3903,8 +3941,12 @@ impl Admitted {
             expiries,
             parked,
             retry,
+            pending_latches,
+            latch_all,
             share_changed,
         } = kept;
+        let forced = std::mem::replace(latch_all, true);
+        pending_latches.clear();
         let latest = latest.as_deref();
         let refresh = matches!(update, Update::Refresh);
         let whole = deferred.is_some();
@@ -3960,6 +4002,7 @@ impl Admitted {
                 places.filter_map(move |place| list.get(place)).map(object)
             });
             let named: FxHashSet<_> = objects.collect();
+            let mut first_alive: Option<FxHashMap<Key, &Arc<dyn Worker>>> = None;
             for (key, held) in workers.iter_mut() {
                 let stands = |member: &Member| {
                     let at = at_of(&member.load_limits);
@@ -3988,12 +4031,27 @@ impl Admitted {
                         }
                     }
                 }
-                if !named.contains(&held.object()) {
+                if held.in_a_pool() && !named.contains(&held.object()) {
                     // A surviving list may name another registration at this address.
-                    let stands = alive.iter().find_map(|(list, keys)| {
-                        let (at, _) = keys.iter().find(|(_, named)| named == key)?;
-                        list.get(*at as usize)
-                    });
+                    let stands = if is_sweep {
+                        let index = first_alive.get_or_insert_with(|| {
+                            let mut by_key = FxHashMap::default();
+                            for (list, keys) in &alive {
+                                for &(place, key) in *keys {
+                                    if let Some(worker) = list.get(place as usize) {
+                                        by_key.entry(key).or_insert(worker);
+                                    }
+                                }
+                            }
+                            by_key
+                        });
+                        index.get(key).copied()
+                    } else {
+                        alive.iter().find_map(|(list, keys)| {
+                            let (at, _) = keys.iter().find(|(_, named)| named == key)?;
+                            list.get(*at as usize)
+                        })
+                    };
                     if let Some(stands) = stands {
                         mark_dirty(dirty, *key, held.ranks);
                         let (old, woke) = rebind_held(
@@ -4068,7 +4126,9 @@ impl Admitted {
         };
         let ctx = (clock, now_micros, &*self.columns);
         let mut cleared = Vec::new();
+        let mut scoped_latch = false;
         let through = if let Some(changed_urls) = incremental {
+            scoped_latch = true;
             let mut pending = if retry.is_empty() {
                 FxHashMap::default()
             } else {
@@ -4089,6 +4149,11 @@ impl Admitted {
                     (was_pending, false, was_pending),
                     out,
                 );
+                if !forced {
+                    for m in &held.of {
+                        pending_latches.push(m.load_limits.number());
+                    }
+                }
                 update_expiry(expiries, key, old, until);
                 reopened |= woke;
             };
@@ -4105,10 +4170,25 @@ impl Admitted {
             if let Some(loads) = published {
                 *last_cursor = loads.cursor();
             }
-            reopened |= self.restate_expired(workers, expiries, retry, now_micros, payloads);
+            reopened |= self.restate_expired(
+                workers,
+                expiries,
+                retry,
+                (!forced).then_some(&mut *pending_latches),
+                now_micros,
+                payloads,
+            );
             next_live_expiry(workers, expiries)
         } else if !whole && !refresh && published.is_none() {
-            reopened |= self.restate_expired(workers, expiries, retry, now_micros, payloads);
+            scoped_latch = true;
+            reopened |= self.restate_expired(
+                workers,
+                expiries,
+                retry,
+                (!forced).then_some(&mut *pending_latches),
+                now_micros,
+                payloads,
+            );
             next_live_expiry(workers, expiries)
         } else {
             let force_all = whole
@@ -4181,7 +4261,18 @@ impl Admitted {
                 entry.load_limits.sweep_put_out();
             }
         }
-        self.latched(known, payloads);
+        if scoped_latch && !forced {
+            pending_latches.sort_unstable();
+            pending_latches.dedup();
+            for num in pending_latches.drain(..) {
+                if let Some(&idx) = known_by_number.get(&num) {
+                    self.latched(&mut known[idx..=idx], payloads);
+                }
+            }
+        } else {
+            self.latched(known, payloads);
+        }
+        *latch_all = false;
         if let Some((_, _, deferred_rooms)) = deferred.as_mut() {
             self.retire_quiescent(known, known_by_number, deferred_rooms);
         }
@@ -4308,6 +4399,7 @@ impl Admitted {
         workers: &mut FxHashMap<Key, Held>,
         expiries: &mut BTreeSet<(u64, Key)>,
         retry: &mut RetryMap,
+        mut pending_latches: Option<&mut Vec<u64>>,
         now_micros: u64,
         payloads: &mut DeferredPayloads,
     ) -> bool {
@@ -4319,9 +4411,15 @@ impl Admitted {
             }
             expiries.pop_first();
             if let Some(held) = workers.get_mut(&key) {
-                let Some((until, woke)) =
-                    held.refresh_until(key, now_micros, &self.columns, (false, false), payloads)
-                else {
+                let due = held.due(now_micros);
+                let res =
+                    held.refresh_until(key, now_micros, &self.columns, (false, false), payloads);
+                if let Some(pending) = pending_latches.as_mut().filter(|_| due) {
+                    for m in &held.of {
+                        pending.push(m.load_limits.number());
+                    }
+                }
+                let Some((until, woke)) = res else {
                     park_due(held, now_micros);
                     retry.entry(key).or_insert(None);
                     continue;
@@ -4392,8 +4490,12 @@ impl Admitted {
             known,
             workers,
             retry,
+            pending_latches,
+            latch_all,
             ..
         } = &mut *kept;
+        *latch_all = true;
+        pending_latches.clear();
         let mut reopened_for_waiters = false;
         for (id, rank) in [Some((went.id, went.dp_rank)), decode]
             .into_iter()
@@ -4414,6 +4516,7 @@ impl Admitted {
             }
         }
         self.latched(known, defer.sink());
+        *latch_all = false;
         let faults = defer.sink().faults;
         drop(kept);
         drop(defer);

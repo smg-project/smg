@@ -1035,6 +1035,7 @@ impl Deciding {
             ..
         } = &self.reads;
         let term = lead.leading(now).ok_or(Reason::NotLeader)?;
+        let mut late = false;
         if request.says_more() {
             if request.has_text() {
                 counts.texts.fetch_add(1, Ordering::Relaxed);
@@ -1045,7 +1046,7 @@ impl Deciding {
                 // id's fingerprint could end another request's lease.
                 match request.decode_of() {
                     Some(lease) => self.decode_asked_again(gateway, lease),
-                    None => self.asked_again(request, gateway, received),
+                    None => late = self.asked_again(request, gateway, received),
                 }
             }
         }
@@ -1053,11 +1054,16 @@ impl Deciding {
             return Err(Reason::Unspecified);
         }
         let taken = DecisionCall::at(request, gateway, term, received, now);
-        Ok((term, taken.ok_or(Reason::BudgetGoneOnArrival)?))
+        let taken = taken.ok_or(Reason::BudgetGoneOnArrival)?;
+        // A later ask of this request holds its lease: a pick here would be a second one.
+        if late {
+            return Err(Reason::Unspecified);
+        }
+        Ok((term, taken))
     }
 
     #[cold]
-    fn asked_again(&self, request: &Checked, gateway: GatewayId, received: Instant) {
+    fn asked_again(&self, request: &Checked, gateway: GatewayId, received: Instant) -> bool {
         use crate::store::memory::CountAskedAgain;
 
         struct DeciderAgain<'a>(&'a DecideStats);
@@ -1074,7 +1080,7 @@ impl Deciding {
             fingerprint(request.id()),
             Some(received),
             DeciderAgain(counts),
-        );
+        )
     }
 
     #[cold]

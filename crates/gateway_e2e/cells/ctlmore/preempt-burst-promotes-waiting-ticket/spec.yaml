@@ -1,0 +1,32 @@
+# Two workers may each carry one request. Default band and below are preemptible
+# before their first byte; bands above may preempt.
+apiVersion: smg.policy/v1
+tenants:
+  "*": { max_priority: 100 }
+profiles:
+  default:
+    score: [least-load]
+    pick: best
+    # Keep the send counted through the five-second prefill, even if a load
+    # report arrives before the worker counts the stream as running.
+    sent_report_delay_ms: 10000
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 1
+          metrics: [{ name: sent.requests }]
+    scheduler:
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - priority: 0
+          size: 4
+          timeout_ms: 60000
+          preemptible: before_first_byte
+        - size: 4
+          timeout_ms: 60000
+          can_preempt: true
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: gate

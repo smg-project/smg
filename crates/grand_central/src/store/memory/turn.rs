@@ -914,17 +914,18 @@ mod cross {
     }
 
     impl MemoryStore {
+        /// Whether a lease of a later ask stands on the file ([`Leases::end_asked_again`]).
         fn end_retry(
             &self,
             at: usize,
             leases: &mut Leases,
             key: RequestKey,
-            before: Option<Instant>,
+            received: Option<Instant>,
             on_ended: impl FnOnce(),
-        ) {
-            let found = leases.end_asked_again(key, before);
+        ) -> bool {
+            let (found, later) = leases.end_asked_again(key, received);
             if found.is_empty() {
-                return;
+                return later;
             }
             // Mark `ended` before notifying so a notifier unwind still records `ended`, not `none`.
             on_ended();
@@ -932,6 +933,7 @@ mod cross {
             for sides in &found {
                 self.tell_abandoned(at, &world, sides);
             }
+            later
         }
 
         pub(in super::super) fn scan_idle(
@@ -939,20 +941,21 @@ mod cross {
             me: usize,
             mut own: Turn<'_>,
             key: RequestKey,
-            foreign_before: Option<Instant>,
+            received: Option<Instant>,
             counter: impl CountAskedAgain,
-        ) {
+        ) -> bool {
             let mut sync = SyncCount::new(counter);
-            // Own shard drains its queue in FIFO order, so every waiting lease on `me` predates this ask.
+            // This decider takes its jobs in order, so every waiting lease on `me` predates this ask.
             self.end_retry(me, &mut own, key, None, || sync.mark_ended());
             // Turn lock order allows at most one file turn at a time: release `me` before foreign files.
             drop(own);
 
+            let mut late = false;
             for (at, file) in self.files.iter().enumerate() {
                 if at == me {
                     continue;
                 }
-                // Skip active shards before `try_take` so retries never stall a busy shard's turn mutex.
+                // Skip active files before `try_take` so retries never stall a busy file's turn mutex.
                 if !file.may_act() {
                     continue;
                 }
@@ -962,14 +965,15 @@ mod cross {
                 };
                 // Check for a matching waiter before `applied` so unrelated idle files stay untouched
                 // (deliberately skipping unapplied frames that could refile an expired remembered pair).
-                if !turn.has_waiting(key, foreign_before) {
+                if !turn.has_waiting(key) {
                     continue;
                 }
                 // `applied` drains preceding ring frames first and returns `false` if `at_work`.
                 if self.applied(at, &mut turn) {
-                    self.end_retry(at, &mut turn, key, foreign_before, || sync.mark_ended());
+                    late |= self.end_retry(at, &mut turn, key, received, || sync.mark_ended());
                 }
             }
+            late
         }
     }
 }

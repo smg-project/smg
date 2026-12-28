@@ -61,7 +61,9 @@ fn record_of(
         gateway: taken.gateway,
         request: fingerprint(taken.request.id()),
         target: first.id,
-        picked: PickRecord::of(&pick.targets).stating(stated),
+        picked: PickRecord::of(&pick.targets)
+            .stating(stated)
+            .having_waited(taken.request.budget().saturating_sub(taken.left)),
         decode: None,
         untold: false,
         term,

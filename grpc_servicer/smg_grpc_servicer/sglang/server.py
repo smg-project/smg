@@ -344,6 +344,10 @@ async def serve_grpc(
         )
         sglang_scheduler_pb2_grpc.add_SglangSchedulerServicer_to_server(servicer, server)
 
+        from smg_grpc_servicer.realtime import register_unsupported_realtime
+
+        register_unsupported_realtime(server, "sglang")
+
         # Enable reflection
         SERVICE_NAMES = (
             sglang_scheduler_pb2.DESCRIPTOR.services_by_name["SglangScheduler"].full_name,

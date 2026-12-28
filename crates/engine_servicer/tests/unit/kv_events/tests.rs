@@ -12,6 +12,7 @@ use zeromq::{PubSocket, RouterSocket, SocketEvent};
 use super::{golden, *};
 use crate::{kv_state::CHUNK_BLOCKS, kv_wire::WireBatch, testing};
 
+mod replay_live_read;
 mod slow_subscriber;
 
 struct FixedLoads {

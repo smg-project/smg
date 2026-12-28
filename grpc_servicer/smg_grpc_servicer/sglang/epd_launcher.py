@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import signal
+import sys
 import tempfile
 from pathlib import Path
 
@@ -35,6 +36,9 @@ _CGROUP_V1_MEMORY_LIMIT = Path("/sys/fs/cgroup/memory/memory.limit_in_bytes")
 _PROC_MEMINFO = Path("/proc/meminfo")
 _CGROUP_UNLIMITED_SENTINEL = 1 << 60
 _DTYPE_ALIASES = {"half": "float16", "float": "float32"}
+_SUPPORTED_VISUAL_DTYPES = frozenset({"float16", "bfloat16", "float32"})
+_PREFERRED_VISUAL_DTYPES = ("bfloat16", "float16")
+_VISUAL_MODULE_ATTRS = ("visual", "vision_model", "vision_tower", "vision")
 
 
 def _parse_positive_int_arg(raw, flag_name):
@@ -144,6 +148,35 @@ def _normalize_dtype(value):
     return _DTYPE_ALIASES.get(dtype, dtype)
 
 
+def _resolve_visual_dtype(model, fallback_dtype):
+    """Resolve a supported floating wire dtype for the vision encoder across VLM layouts."""
+    fallback = _normalize_dtype(fallback_dtype)
+    for attr in _VISUAL_MODULE_ATTRS:
+        module = getattr(model, attr, None)
+        if module is None:
+            continue
+        dtype = getattr(module, "dtype", None)
+        if dtype is not None:
+            normalized = _normalize_dtype(dtype)
+            if normalized in _SUPPORTED_VISUAL_DTYPES:
+                return normalized
+        params = getattr(module, "parameters", None)
+        if callable(params):
+            seen = {
+                _normalize_dtype(param.dtype)
+                for param in params()
+                if getattr(param, "dtype", None) is not None
+            }
+            if fallback in _PREFERRED_VISUAL_DTYPES and fallback in seen:
+                return fallback
+            for preferred in _PREFERRED_VISUAL_DTYPES:
+                if preferred in seen:
+                    return preferred
+            if seen == {"float32"}:
+                return "float32"
+    return fallback
+
+
 def available_cpus():
     """Respect CPU affinity and cgroup v2 quota when deriving preprocessing capacity."""
     count = (
@@ -218,6 +251,7 @@ def complete(args, role):
             max_control_bytes=256 * 1024**2,
             max_images=1024,
             mm_item_limits=mm_item_limits,
+            partial_cache_hit=True,
             max_http_connections=max_active * (max_receivers + 1) + 16,
             processor_options={
                 "model_id": args.model_path,
@@ -226,6 +260,8 @@ def complete(args, role):
             },
             shutdown_timeout_seconds=env_float(DRAIN_SECS_ENV, DEFAULT_DRAIN_SECS, positive=True),
         )
+        if getattr(args, "enable_metrics", None) is not None:
+            config["enable_metrics"] = bool(args.enable_metrics)
     else:
         config.update(max_records=16384, max_duration_ms=122000)
     return config
@@ -339,16 +375,76 @@ def run_server(args):
         raise SystemExit(asyncio.run(launcher(config).serve(args)))
 
 
-async def wait_encoder_shutdown(server, stopped):
-    """Poll Rust ``ManagedEncoderServer`` health until ``stopped`` is signaled or an error occurs."""
+def _dead_tp_follower(tp_processes):
+    """Return ``(rank, detail)`` for the first TP follower that exited or failed liveness."""
+    for rank, process in enumerate(tp_processes or (), start=1):
+        try:
+            alive = process.is_alive()
+            exitcode = getattr(process, "exitcode", None)
+        except Exception as exc:
+            return rank, f"liveness check failed ({exc})"
+        if not alive:
+            return rank, exitcode
+    return None
+
+
+async def wait_encoder_shutdown(server, stopped, tp_processes=(), poll_interval=1.0):
+    """Poll Rust ``ManagedEncoderServer`` and TP follower health until stopped or failed."""
     while not stopped.is_set():
         error = server.last_error()
         if error or not server.running():
             raise RuntimeError(f"Rust encoder control server stopped: {error or 'server exited'}")
+        dead = _dead_tp_follower(tp_processes)
+        if dead is not None:
+            rank, detail = dead
+            raise RuntimeError(
+                f"Managed encoder TP follower rank {rank} exited unexpectedly (exitcode={detail})"
+            )
         try:
-            await asyncio.wait_for(stopped.wait(), 1)
+            await asyncio.wait_for(stopped.wait(), poll_interval)
         except asyncio.TimeoutError:  # noqa: UP041 - Python 3.10
             pass
+
+
+def _init_encoder_tracing(args=None) -> bool:
+    """Initialize SGLang's tracer in the managed encoder process when --enable-trace is on."""
+    requested = bool(getattr(args, "enable_trace", False))
+    try:
+        from sglang.srt.runtime_context import get_observability
+    except ImportError as exc:
+        if requested:
+            logger.warning("Encoder request tracing unavailable in this SGLang: %s", exc)
+        return False
+    try:
+        observability = get_observability()
+    except (RuntimeError, ValueError) as exc:
+        if requested:
+            logger.warning("Encoder request tracing not started: %s", exc)
+        return False
+    if not getattr(observability, "enable_trace", False):
+        return False
+    try:
+        from sglang.srt.observability.trace import (
+            get_global_tracing_enabled,
+            process_tracing_init,
+            trace_set_thread_info,
+        )
+    except ImportError as exc:
+        logger.warning("Encoder request tracing unavailable in this SGLang: %s", exc)
+        return False
+    if get_global_tracing_enabled():
+        return True
+    try:
+        process_tracing_init(
+            observability.otlp_traces_endpoint,
+            observability.otlp_service_name,
+            trace_modules=observability.trace_modules,
+        )
+    except RuntimeError as exc:
+        logger.warning("Encoder request tracing not started: %s", exc)
+        return False
+    trace_set_thread_info("Encoder")
+    return True
 
 
 async def serve(config, args):
@@ -369,15 +465,24 @@ async def serve(config, args):
     previous = {}
     loop = asyncio.get_running_loop()
     try:
+        if _init_encoder_tracing(args):
+            logger.info("Encoder request tracing enabled: encoder spans join the Router's trace")
         if not hasattr(backend.encoder.preprocessor, "max_artifact_bytes"):
             raise RuntimeError("native rank zero did not install the managed Rust bridge")
 
-        visual = getattr(backend.encoder.model, "visual", None)
         vision_dtype = encoder_dtype(
             os.environ.get("SMG_SGLANG_MM_DTYPE"),
-            lambda: _normalize_dtype(getattr(visual, "dtype", config["embedding_dtype"])),
+            lambda: _resolve_visual_dtype(backend.encoder.model, config["embedding_dtype"]),
         )
         hf_config = backend.encoder.model_config.hf_config
+        from .config_view import v41_vision
+
+        vision_geom = v41_vision(hf_config)
+        if getattr(hf_config, "model_type", None) == "deepseek_v41" and vision_geom is None:
+            raise ValueError(
+                "managed DeepSeek-V4.1 encoder requires positive vision_patch_size and "
+                "vision_downsample_ratio on the served model config"
+            )
         config.setdefault("max_context_bytes", resolve_max_context_bytes())
         config["item_cache_bytes"] = backend.encoder._smg_item_cache_budget_bytes
         config["native_host_cache_bytes"] = native_host_cache_bytes(backend.encoder)
@@ -393,6 +498,11 @@ async def serve(config, args):
         config["processor_options"].update(
             model_dir=model_dir, max_inflight=config["max_cpu"], encoder_dtype=vision_dtype
         )
+        if vision_geom is not None:
+            config["processor_options"].update(
+                vision_patch_size=vision_geom[0],
+                vision_downsample_ratio=vision_geom[1],
+            )
         config.update(
             model_path=args.model_path,
             tokenizer_path=tokenizer_dir,
@@ -400,6 +510,8 @@ async def serve(config, args):
             model_type=hf_config.model_type,
             http_listen=host_port(args.host or "0.0.0.0", args.port),
         )
+        if getattr(args, "enable_metrics", None) is not None:
+            config["enable_metrics"] = bool(args.enable_metrics)
         socket_dir = prepare_socket_dir(default_socket_dir())
         with tempfile.TemporaryDirectory(prefix="smg-encoder-", dir=socket_dir) as directory:
             config["native_commands"] = f"ipc://{directory}/commands.sock"
@@ -422,7 +534,33 @@ async def serve(config, args):
                     )
                     for sig in (signal.SIGTERM, signal.SIGINT)
                 }
-                stop_task = asyncio.create_task(wait_encoder_shutdown(server, stopped))
+                stop_task = asyncio.create_task(
+                    wait_encoder_shutdown(
+                        server, stopped, getattr(backend, "tp_processes", None) or ()
+                    )
+                )
+
+                def _raise_done_errors(done, *tasks):
+                    errors = [
+                        exc
+                        for task in tasks
+                        if task in done
+                        and not task.cancelled()
+                        and (exc := task.exception()) is not None
+                    ]
+                    for exc in errors[1:]:
+                        logger.error(
+                            "Managed encoder concurrent task failed: %s", exc, exc_info=exc
+                        )
+                    if errors:
+                        raise errors[0]
+                    for task in tasks:
+                        if task in done and task.cancelled():
+                            logger.error(
+                                "Managed encoder task ended cancelled unexpectedly: %r", task
+                            )
+                            task.result()
+
                 if warmup_setting.enabled:
                     warmup_task = asyncio.create_task(
                         warmup_encoder(backend, server, warmup_setting, pending_warmup)
@@ -430,12 +568,10 @@ async def serve(config, args):
                     done, _ = await asyncio.wait(
                         (stop_task, warmup_task), return_when=asyncio.FIRST_COMPLETED
                     )
-                    if stop_task in done:
+                    if stop_task in done and warmup_task not in done:
                         warmup_task.cancel()
                         await asyncio.gather(warmup_task, return_exceptions=True)
-                        await stop_task
-                    else:
-                        await warmup_task
+                    _raise_done_errors(done, stop_task, warmup_task)
                 else:
                     logger.info("Planned warm-up off (%s=off)", WARMUP_ENV)
                 if not stopped.is_set() and not stop_task.done():
@@ -445,23 +581,52 @@ async def serve(config, args):
                     done, _ = await asyncio.wait(
                         (stop_task, native_task), return_when=asyncio.FIRST_COMPLETED
                     )
-                    for task in done:
-                        await task
+                    _raise_done_errors(done, stop_task, native_task)
+            except Exception as exc:
+                logger.exception("Managed encoder shutting down after an error: %s", exc)
+                raise
             finally:
                 if stop_task is not None:
                     stop_task.cancel()
                     await asyncio.gather(stop_task, return_exceptions=True)
+                logged_fatal = None
+
+                def _check_fatal():
+                    nonlocal logged_fatal
+                    fatal = server.last_error()
+                    if fatal and fatal != logged_fatal:
+                        logger.error("Managed encoder fatal server error: %s", fatal)
+                        logged_fatal = fatal
+                    return fatal
+
+                _check_fatal()
                 server.drain()
                 shutdown_deadline = loop.time() + config["shutdown_timeout_seconds"]
                 while server.active():
+                    _check_fatal()
                     if loop.time() >= shutdown_deadline:
-                        await stop_followers(backend)
-                        os._exit(1)
+                        logger.error(
+                            "Managed encoder drain timed out with %s active request(s); forcing exit",
+                            server.active(),
+                        )
+                        try:
+                            await stop_followers(backend)
+                        finally:
+                            os._exit(1)
                     await asyncio.sleep(0.05)
+                if _check_fatal():
+                    # Even at active == 0, bypass server.stop()/backend.stop() and native
+                    # atexit handlers that can block after a fatal Rust encoder error.
+                    try:
+                        await stop_followers(backend)
+                    finally:
+                        os._exit(1)
                 await asyncio.to_thread(
                     server.stop, max(0.5, min(5.0, shutdown_deadline - loop.time()))
                 )
     finally:
+        exc = sys.exc_info()[1]
+        shutdown_error = exc if isinstance(exc, Exception) else None
         for sig, handler in previous.items():
             signal.signal(sig, handler)
         if shutdown_deadline is None:
@@ -488,22 +653,58 @@ async def serve(config, args):
                 if still_pending:
                     raise asyncio.TimeoutError  # noqa: UP041 - Python 3.10
         except asyncio.TimeoutError:  # noqa: UP041 - Python 3.10
-            await stop_followers(backend)
-            os._exit(1)
+            logger.error(
+                "Managed encoder shutdown cleanup timed out; forcing exit",
+                exc_info=shutdown_error,
+            )
+            try:
+                await stop_followers(backend)
+            finally:
+                os._exit(1)
         finally:
             await stop_followers(backend)
 
 
 async def stop_followers(backend):
-    """Terminate and reap spawned encoder TP follower processes."""
-    for process in backend.tp_processes:
-        if process.is_alive():
-            process.terminate()
-    for process in backend.tp_processes:
-        await asyncio.to_thread(process.join, 1)
-        if process.is_alive():
-            process.kill()
-            await asyncio.to_thread(process.join, 1)
+    """Signal every TP follower before waiting, then kill and reap any survivors."""
+    tp_processes = tuple(getattr(backend, "tp_processes", None) or ())
+    if not tp_processes:
+        return
+    for force in (False, True):
+        action = "kill" if force else "terminate"
+        pending = []
+        for rank, process in enumerate(tp_processes, start=1):
+            try:
+                alive = process.is_alive()
+            except Exception as exc:
+                logger.warning("TP follower rank %d liveness check failed: %s", rank, exc)
+                alive = True
+            if force and not alive:
+                continue
+            if alive:
+                try:
+                    if force:
+                        process.kill()
+                    else:
+                        process.terminate()
+                except Exception as exc:
+                    logger.warning("TP follower rank %d %s failed: %s", rank, action, exc)
+            pending.append((rank, asyncio.to_thread(process.join, 1)))
+        if pending:
+            results = await asyncio.gather(*(coro for _, coro in pending), return_exceptions=True)
+            for (rank, _), result in zip(pending, results, strict=False):
+                if isinstance(result, Exception):
+                    logger.warning(
+                        "TP follower rank %d join after %s failed: %s", rank, action, result
+                    )
+    for rank, process in enumerate(tp_processes, start=1):
+        try:
+            still_alive = process.is_alive()
+        except Exception as exc:
+            logger.warning("TP follower rank %d post-kill liveness check failed: %s", rank, exc)
+            continue
+        if still_alive:
+            logger.warning("TP follower rank %d still alive after SIGKILL and join", rank)
 
 
 def encoder_main(args):
@@ -523,4 +724,8 @@ def encoder_main(args):
         raise ValueError("managed E requires native --encoder-only")
     if args.encoder_transfer_backend not in ("mooncake", "zmq_to_scheduler"):
         raise ValueError("managed E supports only Mooncake or scheduler ZMQ transfers")
+    # Standalone managed E bypasses rust_lifecycle.py, so initialize Rust tracing here.
+    from smg.servicer import init_servicer_tracing
+
+    init_servicer_tracing()
     asyncio.run(serve(config, args))

@@ -1487,7 +1487,8 @@ impl<G: Generation> WorkerMonitor<G> {
         self.apply_pushed_load_sent_by(worker, dp_rank, record, received_at, received_at);
     }
 
-    /// Like [`Self::apply_pushed_load`], using `sent_by` only to bound `sampled_at`.
+    /// Like [`Self::apply_pushed_load`], using `sent_by` to bound `sampled_at` and placeholder
+    /// `observe_at`.
     pub fn apply_pushed_load_sent_by<R: LoadRecord>(
         self: &Arc<Self>,
         worker: &Arc<dyn Worker>,
@@ -1514,11 +1515,9 @@ impl<G: Generation> WorkerMonitor<G> {
         let age = record.age();
         let offset = age.saturating_add(margin);
         let sub = |base: Instant| base.checked_sub(offset).unwrap_or(base);
-        let (sampled_at, fresh_at) = (sub(received_at.min(sent_by)), sub(received_at));
-        let observe_at = received_at
-            .checked_sub(age)
-            .unwrap_or(received_at)
-            .max(sampled_at);
+        let base = received_at.min(sent_by);
+        let (sampled_at, fresh_at) = (sub(base), sub(received_at));
+        let observe_at = base.checked_sub(age).unwrap_or(base).max(sampled_at);
         let url = worker.url();
         let runtime = worker.runtime_state();
         if let Some(state) = &runtime {
