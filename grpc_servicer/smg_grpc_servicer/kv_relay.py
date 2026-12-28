@@ -674,10 +674,11 @@ class _RankState:
     def take_main(self, tier: int, group: int, block_hash: int) -> bool:
         return self._take_copy(tier, group, block_hash, allow_explicit=True)
 
-    @classmethod
-    def _take_from_eras(
-        cls, eras: list[list], group: int, allow_explicit: bool
-    ) -> tuple[bool, list[list]]:
+    def _take_copy(self, tier: int, group: int, block_hash: int, allow_explicit: bool) -> bool:
+        key = (tier, block_hash)
+        eras = self.kindless_copies.get(key)
+        if not eras:
+            return False
         hit = None
         for idx in range(len(eras) - 1, -1, -1):
             counts = eras[idx][2].get(group)
@@ -690,7 +691,7 @@ class _RankState:
                 hit = (idx, 0)
                 break
         if hit is None:
-            return False, eras
+            return False
         idx, slot = hit
         counts = eras[idx][2][group]
         counts[slot] -= 1
@@ -698,43 +699,12 @@ class _RankState:
             del eras[idx][2][group]
         for era in eras[idx:]:
             era[0] = max(0, era[0] - 1)
-        return True, cls._normalize_eras(eras)
-
-    def _store_kindless(self, key: tuple[int, int], eras: list[list]) -> None:
+        eras = self._normalize_eras(eras)
         if not self._has_any_kindless(eras):
             self.kindless_copies.pop(key, None)
         else:
             self.kindless_copies[key] = eras
-
-    def _take_copy(self, tier: int, group: int, block_hash: int, allow_explicit: bool) -> bool:
-        key = (tier, block_hash)
-        eras = self.kindless_copies.get(key)
-        if not eras:
-            return False
-        took, eras = self._take_from_eras(eras, group, allow_explicit)
-        if not took:
-            return False
-        self._store_kindless(key, eras)
         return True
-
-    def stage_kindless(
-        self, tier: int, group: int, block_hashes: list[int]
-    ) -> tuple[list[int], dict[tuple[int, int], list[list]]]:
-        matched: list[int] = []
-        staged: dict[tuple[int, int], list[list]] = {}
-        for block_hash in block_hashes:
-            key = (tier, block_hash)
-            eras = staged.get(key)
-            if eras is None:
-                orig = self.kindless_copies.get(key)
-                if not orig:
-                    continue
-                eras = [[e[0], e[1], {g: list(c) for g, c in e[2].items()}] for e in orig]
-            took, eras = self._take_from_eras(eras, group, allow_explicit=False)
-            if took:
-                matched.append(block_hash)
-                staged[key] = eras
-        return matched, staged
 
     def cap_kindless(self, tier: int, block_hash: int, remaining: int) -> None:
         key = (tier, block_hash)
@@ -751,7 +721,11 @@ class _RankState:
                 era[1] = True
                 lowered = True
         if lowered:
-            self._store_kindless(key, self._normalize_eras(eras))
+            eras = self._normalize_eras(eras)
+            if not self._has_any_kindless(eras):
+                self.kindless_copies.pop(key, None)
+            else:
+                self.kindless_copies[key] = eras
 
 
 class Normalizer:
@@ -772,15 +746,19 @@ class Normalizer:
         if count <= 3:
             logger.debug("KV event %d not forwarded: %s", event_id, reason)
 
-    def _remember_non_main(self, rank: int, event: WireEvent) -> None:
-        if (
+    @staticmethod
+    def _names_non_main(event: WireEvent) -> bool:
+        return (
             not _is_residency_agent(event.ownership)
             and _locality_of(event.locality) is not None
             and event.group_idx is not None
             and _is_valid_group_idx(event.group_idx)
             and event.kv_cache_spec_kind is not None
             and event.kv_cache_spec_kind not in MAIN_ATTENTION_KINDS
-        ):
+        )
+
+    def _remember_non_main(self, rank: int, event: WireEvent) -> None:
+        if self._names_non_main(event):
             self.ranks.setdefault(rank, _RankState()).groups.setdefault(event.group_idx, False)
 
     def normalize_batch(
@@ -792,19 +770,27 @@ class Normalizer:
         proto = common_pb2.KvEventBatch(sequence_number=sequence_number, timestamp=batch.ts)
         if rank is not None:
             proto.dp_rank = rank
-        for event in batch.events:
-            if event.kind == "malformed":
-                self._remember_non_main(-1 if rank is None else rank, event)
+        non_main_ahead = {
+            event.group_idx
+            for event in batch.events
+            if event.kind == "malformed" and self._names_non_main(event)
+        }
         for event in batch.events:
             self._event_id += 1
-            converted = self.normalize(event, rank, self._event_id)
+            converted = self.normalize(event, rank, self._event_id, non_main_ahead)
             if converted is not None:
                 proto.events.append(converted)
         return proto
 
     def normalize(
-        self, event: WireEvent, dp_rank: int | None, event_id: int
+        self,
+        event: WireEvent,
+        dp_rank: int | None,
+        event_id: int,
+        non_main_ahead: set[int] | None = None,
     ) -> common_pb2.KvCacheEvent | None:
+        """One event as its proto. ``non_main_ahead`` holds the groups that the
+        batch's malformed events name as non-main; a clear empties it."""
         rank = -1 if dp_rank is None else dp_rank
         if event.kind == "unknown":
             self._drop("unknown_type", event_id)
@@ -823,16 +809,25 @@ class Normalizer:
                 cleared.ownership = event.ownership
             proto = common_pb2.KvCacheEvent(event_id=event_id, cleared=cleared)
             self.ranks.pop(rank, None)
+            if non_main_ahead:
+                non_main_ahead.clear()
             self.counts.forwarded_cleared += 1
             return proto
         if event.kind == "BlockStored":
-            return self._stored(event, rank, event_id)
+            return self._stored(event, rank, event_id, non_main_ahead)
         if event.kind == "BlockRemoved":
-            return self._removed(event, rank, event_id)
+            return self._removed(event, rank, event_id, non_main_ahead)
         self._drop("unknown_type", event_id)
         return None
 
-    def _admit(self, event: WireEvent, rank: int, event_id: int, learn_group: bool):
+    def _admit(
+        self,
+        event: WireEvent,
+        rank: int,
+        event_id: int,
+        non_main_ahead: set[int] | None,
+        learn_group: bool,
+    ):
         """The shared gates: ownership, locality, medium, cache group."""
         if _is_residency_agent(event.ownership):
             self._drop("unsupported_ownership", event_id)
@@ -855,7 +850,9 @@ class Normalizer:
                 # A kind-less event follows its learned group; an unknown
                 # group counts as main, as a single-group publisher's does.
                 state = self.ranks.get(rank)
-                main = state.groups.get(event.group_idx, True) if state is not None else True
+                main = state.groups.get(event.group_idx) if state is not None else None
+                if main is None:
+                    main = not non_main_ahead or event.group_idx not in non_main_ahead
             if not main:
                 if not learn_group:
                     return tier, locality, False
@@ -867,8 +864,8 @@ class Normalizer:
                 return None
         return tier, locality, True
 
-    def _stored(self, event: WireEvent, rank: int, event_id: int):
-        admitted = self._admit(event, rank, event_id, learn_group=True)
+    def _stored(self, event: WireEvent, rank: int, event_id: int, non_main_ahead: set[int] | None):
+        admitted = self._admit(event, rank, event_id, non_main_ahead, learn_group=True)
         if admitted is None:
             return None
         tier, locality, _ = admitted
@@ -1049,27 +1046,16 @@ class Normalizer:
         self.counts.forwarded_stored += 1
         return proto
 
-    def _removed(self, event: WireEvent, rank: int, event_id: int):
-        admitted = self._admit(event, rank, event_id, learn_group=False)
+    def _removed(self, event: WireEvent, rank: int, event_id: int, non_main_ahead: set[int] | None):
+        admitted = self._admit(event, rank, event_id, non_main_ahead, learn_group=False)
         if admitted is None:
             return None
         tier, locality, main = admitted
-        state = self.ranks.get(rank)
-        block_hashes = event.block_hashes
-        staged_kindless: dict[tuple[int, int], list[list]] | None = None
-        if not main:
-            group = event.group_idx if event.kv_cache_spec_kind is None else None
-            if state is not None and group is not None and state.kindless_copies:
-                block_hashes, staged_kindless = state.stage_kindless(tier, group, block_hashes)
-            else:
-                block_hashes = []
-            if not block_hashes:
-                self._drop("non_main_attention_group", event_id)
-                return None
-
-        removed = common_pb2.KvBlocksRemoved(
-            block_hashes=block_hashes, tier=tier, locality=locality
+        proto = common_pb2.KvCacheEvent(
+            event_id=event_id,
+            removed=common_pb2.KvBlocksRemoved(tier=tier, locality=locality),
         )
+        removed = proto.removed
         cache_level = _CACHE_LEVEL[tier]
         if cache_level is not None:
             removed.cache_level = cache_level
@@ -1080,13 +1066,23 @@ class Normalizer:
         ):
             if value is not None:
                 setattr(removed, name, value)
-        proto = common_pb2.KvCacheEvent(event_id=event_id, removed=removed)
 
+        state = self.ranks.get(rank)
+        block_hashes = event.block_hashes
+        if not main:
+            group = event.group_idx if event.kv_cache_spec_kind is None else None
+            block_hashes = [
+                h
+                for h in block_hashes
+                if state and group is not None and state.take_kindless(tier, group, h)
+            ]
+            if not block_hashes:
+                self._drop("non_main_attention_group", event_id)
+                return None
+        # Cannot raise after a credit was taken: a hash with a credit is a forwarded store's.
+        removed.block_hashes.extend(block_hashes)
         if state is not None:
-            if staged_kindless:
-                for key, eras in staged_kindless.items():
-                    state._store_kindless(key, eras)
-            elif main and event.group_idx is not None and state.kindless_copies:
+            if main and event.group_idx is not None and state.kindless_copies:
                 for block_hash in block_hashes:
                     state.take_main(tier, event.group_idx, block_hash)
             blocks_state = state.tiers.get(tier)
@@ -1142,6 +1138,7 @@ class Normalizer:
             prior = sglang_salt_seed(cache_salt)
         else:
             prior = None  # vllm_block applies NONE_HASH itself
+        # An out-of-range lora_id still marks a LoRA block; kv_wire.rs hashes it as base-model.
         if check == "vllm-sha256-cbor" and (
             lora_name is not None
             or event.lora_id is not None

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import tracemalloc
 from types import SimpleNamespace
 
 import pytest
@@ -2477,8 +2478,8 @@ def test_failed_proto_construction_leaves_removed_and_cleared_state_unchanged():
         kv_relay.decode_batch(
             _batch(
                 [
-                    _store([42], [1, 2, 3, 4], group_idx=0, kv_cache_spec_kind="full_attention"),
                     _store([42], [1, 2, 3, 4], group_idx=2),
+                    _store([42], [1, 2, 3, 4], group_idx=0, kv_cache_spec_kind="full_attention"),
                 ]
             )
         ),
@@ -2493,7 +2494,7 @@ def test_failed_proto_construction_leaves_removed_and_cleared_state_unchanged():
         normalizer.normalize_batch(kv_relay.WireBatch(1.0, [bad_rem], 0), 2, 0)
     assert _normalizer_snapshot(normalizer) == before_main_rem
 
-    # Learned non-main kindless removal failing protobuf leaves staged kindless credit untouched.
+    # Learned non-main kindless removal failing protobuf leaves its kindless credit untouched.
     normalizer.normalize_batch(
         kv_relay.decode_batch(
             _batch([_store([99], [1, 2, 3, 4], group_idx=2, kv_cache_spec_kind="sliding_window")])
@@ -2539,6 +2540,71 @@ def test_failed_proto_construction_leaves_removed_and_cleared_state_unchanged():
     )
     assert clr_out.events[0].WhichOneof("data") == "cleared"
     assert normalizer.ranks == {}
+
+
+def test_failed_proto_construction_keeps_nothing_of_the_malformed_pre_pass():
+    bad_store = kv_relay.WireEvent(
+        "BlockStored",
+        block_hashes=[10],
+        token_ids=[1, 2, 3, 4],
+        block_size=4,
+        lora_id=2**63,
+        group_idx=2,
+        kv_cache_spec_kind="full_attention",
+    )
+    malformed = kv_relay.parse_event(
+        _store(["unreadable"], [1, 2, 3, 4], group_idx=2, kv_cache_spec_kind="sliding_window")
+    )
+    clear = kv_relay.WireEvent("AllBlocksCleared")
+    for events in ([bad_store, malformed], [bad_store, clear, malformed]):
+        normalizer = kv_relay.Normalizer()
+        with pytest.raises(ValueError):
+            normalizer.normalize_batch(kv_relay.WireBatch(1.0, events, 0), 1, 0)
+        assert normalizer.ranks == {}
+        ok = normalizer.normalize_batch(
+            kv_relay.decode_batch(_batch([_store([11], [1, 2, 3, 4], group_idx=2)])), 2, 0
+        )
+        assert [e.stored.blocks[0].block_hash for e in ok.events] == [11]
+
+
+def test_clear_ends_the_malformed_pre_pass():
+    normalizer = kv_relay.Normalizer()
+    kindless = [_store([h], [1, 2, 3, 4], group_idx=2) for h in (10, 11, 12)]
+    malformed = _store(
+        ["unreadable"], [1, 2, 3, 4], group_idx=2, kv_cache_spec_kind="sliding_window"
+    )
+    out = normalizer.normalize_batch(
+        kv_relay.decode_batch(
+            _batch([kindless[0], {"type": "AllBlocksCleared"}, kindless[1], malformed, kindless[2]])
+        ),
+        1,
+        0,
+    )
+    assert [(e.event_id, e.WhichOneof("data")) for e in out.events] == [
+        (2, "cleared"),
+        (3, "stored"),
+    ]
+
+
+def test_kindless_removal_does_not_copy_the_ownership_records():
+    hashes = list(range(1, 4097))
+    tokens = [1, 2, 3, 4] * len(hashes)
+    normalizer = kv_relay.Normalizer()
+    stores = [
+        _store(hashes, tokens, group_idx=1),
+        _store(hashes, tokens, group_idx=0, kv_cache_spec_kind="full_attention"),
+        _store([9999], [1, 2, 3, 4], group_idx=1, kv_cache_spec_kind="sliding_window"),
+    ]
+    normalizer.normalize_batch(kv_relay.decode_batch(_batch(stores)), 1, 0)
+    removal = kv_relay.WireEvent("BlockRemoved", block_hashes=hashes, medium="GPU", group_idx=1)
+    tracemalloc.start()
+    try:
+        out = normalizer.normalize(removal, 0, 4)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert list(out.removed.block_hashes) == hashes
+    assert peak < 100 * len(hashes), f"{peak / len(hashes):.0f} bytes a hash"
 
 
 # ---------------------------------------------------------------------------
