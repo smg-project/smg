@@ -170,7 +170,7 @@ impl HeldLoads {
             ),
             (
                 ENGINE_WAITING_UNCACHED_TOKENS,
-                "Engine-reported prompt tokens of waiting requests not served from the prefix cache, by worker, model, dp_rank, role: 0 also where the engine does not report them",
+                "Prompt tokens of waiting requests not served from the prefix cache, from the worker load report (may be a servicer estimate), by worker, model, dp_rank, role: 0 also when the load report omits them",
             ),
             (
                 ENGINE_TOKEN_USAGE,

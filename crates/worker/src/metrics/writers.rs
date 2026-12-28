@@ -741,7 +741,7 @@ pub fn describe_series() {
     );
     describe_gauge!(
         "smg_engine_waiting_uncached_tokens",
-        "Engine-reported prompt tokens of waiting requests not served from the prefix cache, by worker, model, dp_rank, role: 0 also where the engine does not report them"
+        "Prompt tokens of waiting requests not served from the prefix cache, from the worker load report (may be a servicer estimate), by worker, model, dp_rank, role: 0 also when the load report omits them"
     );
     describe_gauge!(
         "smg_engine_token_usage",
