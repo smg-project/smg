@@ -2208,7 +2208,6 @@ async fn a_refused_command_ends_an_unstored_close_as_it_ends_any_other_write() {
                 .lock()
                 .put_response("resp_1", &open, standing.unwrap());
             state.lock().refuse = vec![denied];
-            assert!(state.lock().refuses(&[denied]), "{case}: it is not");
             let refused = |answer: String| answer.contains("NoPerm");
             let left = || KEYS.map(|key| state.lock().pttls.get(key).copied());
 

@@ -944,13 +944,14 @@ impl ServerUser {
     }
 }
 
-/// Redis 7 names `NOPERM` when a script runs a denied command, Redis 6 says it in words.
+/// Whether a script failed on a denied command: the words of Redis 7, then those of Redis 6. Only a
+/// command outside a script answers `NOPERM`.
 fn is_refusal<T: std::fmt::Debug>(
     answer: &Result<T, data_connector::ResponseStorageError>,
 ) -> bool {
     answer.as_ref().is_err_and(|e| {
-        let text = e.to_string().to_lowercase();
-        text.contains("noperm") || text.contains("can't run this command")
+        let text = e.to_string();
+        text.contains("has no permissions to run") || text.contains("can't run this command")
     })
 }
 
