@@ -1690,7 +1690,7 @@ impl WorkerLoadObserver for InFlightMemberObserver {
     }
 }
 
-/// Says to one engine's ticket task that a worker recovered since it last looked.
+/// Asks one engine's ticket task to run the sweep ahead of its second.
 #[derive(Debug)]
 pub(crate) struct Recovery {
     seen: AtomicBool,
@@ -1709,6 +1709,12 @@ impl Recovery {
     pub(crate) fn take(&self) -> bool {
         self.seen.swap(false, SeqCst)
     }
+
+    fn tell(&self) {
+        if !self.seen.swap(true, SeqCst) {
+            defer_or_release(Box::new(WakeOnDrop(Arc::clone(&self.wake))));
+        }
+    }
 }
 
 /// Wakes when dropped, so [`defer_or_release`] keeps it until this thread's locks are free: a
@@ -1721,23 +1727,29 @@ impl Drop for WakeOnDrop {
     }
 }
 
+/// Reads published facts only. The overloaded state hides a stall.
+fn published_ready(runtime: &WorkerRuntime) -> bool {
+    matches!(
+        runtime.published_routing(),
+        PublishedRouting::Available | PublishedRouting::Overloaded
+    ) && runtime.stall_reason().is_none()
+}
+
 #[derive(Debug)]
 struct RecoveryObserver {
     runtime: Weak<WorkerRuntime>,
     recovery: Arc<Recovery>,
+    ready: AtomicBool,
 }
 
 impl WorkerReadinessObserver for RecoveryObserver {
-    /// One load: routing reads call this. Only `Unavailable` is a loss for certain. A stale state
-    /// hides what a retired handle moved, and an open breaker or a stall reads like one, so the
-    /// pass that this starts may find nothing.
+    /// A worker that was ready is lost, which waits for the sweep. For one that was not, a state
+    /// that reads unready can be stale and hide a recovery through a retired handle.
     fn on_readiness_changed(&self) {
-        let lost = self
-            .runtime
-            .upgrade()
-            .is_none_or(|runtime| runtime.published_routing() == PublishedRouting::Unavailable);
-        if !lost && !self.recovery.seen.swap(true, SeqCst) {
-            defer_or_release(Box::new(WakeOnDrop(Arc::clone(&self.recovery.wake))));
+        let runtime = self.runtime.upgrade();
+        let ready = runtime.is_some_and(|runtime| published_ready(&runtime));
+        if !self.ready.swap(ready, SeqCst) || ready {
+            self.recovery.tell();
         }
     }
 }
@@ -2395,14 +2407,8 @@ impl Held {
         )
     }
 
-    /// No member has room that a loss of readiness could take.
-    fn closed(&self) -> bool {
-        let closed = |m: &Member| m.since.load.over.load(SeqCst) & NOT_READY != 0;
-        self.of.iter().all(closed)
-    }
-
-    /// A pass calls this before it reads the worker, so no recovery falls between the two. While
-    /// the runtime read panics or finds none, a recovery waits for the periodic sweep.
+    /// The sweep calls this before it reads the worker, so no recovery falls between the two.
+    /// While the runtime read panics or finds none, a recovery waits for the periodic sweep.
     fn watch(&mut self, recovery: Option<&Arc<Recovery>>, payloads: &mut DeferredPayloads) {
         let Some(recovery) = recovery.filter(|_| self.recovery.is_none()) else {
             return;
@@ -2416,6 +2422,7 @@ impl Held {
             runtime.register_readiness_observer(Arc::new(RecoveryObserver {
                 runtime: Arc::downgrade(&runtime),
                 recovery: Arc::clone(recovery),
+                ready: AtomicBool::new(published_ready(&runtime)),
             }))
         });
     }
@@ -3009,8 +3016,6 @@ enum Update<'a> {
     /// A named value aged out: restate those workers alone.
     Refresh,
     Sweep,
-    /// [`Update::Sweep`] ahead of its time, see [`Admitted::recovered`].
-    Recovery,
 }
 
 type Senders = table::PersistentMap<Key, Arc<[Arc<Since>]>>;
@@ -3764,6 +3769,7 @@ impl Admitted {
         let keys: Box<[(u32, Key)]> = members.iter().map(|(key, _)| *key).collect();
         let wake = self.in_flight_wake.get();
         let mut resumed_parked = Vec::new();
+        let mut unwatched = false;
         for ((_, key), worker) in members {
             let held = match held.entry(key) {
                 Entry::Occupied(entry) => {
@@ -3799,6 +3805,11 @@ impl Admitted {
             if held.of.last().is_some_and(|m| m.unobservable) {
                 sync_unobservable(unobservable, key, held);
             }
+            unwatched |= held.recovery.is_none();
+        }
+        // The sweep attaches the observers, off this request's path.
+        if let Some(recovery) = self.recovery.get().filter(|_| unwatched) {
+            recovery.tell();
         }
         // From the new generation on, placements whose lists include these IDs owe sends.
         self.list(keys.iter().map(|(_, (id, _))| *id));
@@ -3879,34 +3890,10 @@ impl Admitted {
         faults
     }
 
-    /// Once a second, refresh health and list membership. Sweep ended eviction
-    /// entries after restating, even for lists nobody visits. Outside the restate lock,
+    /// Once a second, and early at a [`Recovery`], refresh health and list membership. Sweep ended
+    /// eviction entries after restating, even for lists nobody visits. Outside the restate lock,
     /// drop refilled rate counters and report once why a request passed uncounted.
     pub(crate) fn swept(&self, clock: &DecisionClock, now: Instant) -> (DeferredDrops, u64) {
-        let swept = self.whole_pass(Update::Sweep, clock, now);
-        let now_micros = clock.micros(now);
-        for limited in &self.limited {
-            for (place, limit) in limited.limits.iter().enumerate() {
-                limit.sweep(now_micros);
-                limit.say(&limited.name, place);
-            }
-        }
-        swept
-    }
-
-    /// The sweep's pass, early because a worker may have recovered. It leaves an open worker to
-    /// [`Self::swept`], also one that is no longer ready, unless its value aged out or its last
-    /// report is unread.
-    pub(crate) fn recovered(&self, clock: &DecisionClock, now: Instant) -> (DeferredDrops, u64) {
-        self.whole_pass(Update::Recovery, clock, now)
-    }
-
-    fn whole_pass(
-        &self,
-        update: Update<'_>,
-        clock: &DecisionClock,
-        now: Instant,
-    ) -> (DeferredDrops, u64) {
         let mut deferred = DeferredDrops::default();
         {
             let DeferredDrops {
@@ -3919,7 +3906,7 @@ impl Admitted {
             let mut kept = self.kept.lock();
             let _ = self.restated(
                 &mut kept,
-                update,
+                Update::Sweep,
                 Some((workers, reopened, rooms)),
                 defer.sink(),
                 clock,
@@ -3927,6 +3914,13 @@ impl Admitted {
             );
         }
         let faults = deferred.payloads.faults;
+        let now_micros = clock.micros(now);
+        for limited in &self.limited {
+            for (place, limit) in limited.limits.iter().enumerate() {
+                limit.sweep(now_micros);
+                limit.say(&limited.name, place);
+            }
+        }
         (deferred, faults)
     }
 
@@ -4057,17 +4051,13 @@ impl Admitted {
         pending_latches.clear();
         let latest = latest.as_deref();
         let refresh = matches!(update, Update::Refresh);
-        let early = matches!(update, Update::Recovery);
         let whole = deferred.is_some();
-        debug_assert_eq!(
-            whole,
-            early || matches!(update, Update::Join(..) | Update::Sweep)
-        );
+        debug_assert_eq!(whole, matches!(update, Update::Join(..) | Update::Sweep));
         let (given, published, is_sweep, mut first_panic) = match update {
             Update::Join(loads, panic) => (loads, latest, false, Some(panic)),
             Update::Publication => (None, latest, false, None),
             Update::Refresh => (None, None, false, None),
-            Update::Sweep | Update::Recovery => (None, None, true, None),
+            Update::Sweep => (None, None, true, None),
         };
         if let Some((deferred_workers, deferred_reopened, _)) = deferred.as_mut() {
             let mut standing = FxHashSet::default();
@@ -4220,7 +4210,6 @@ impl Admitted {
         let latest_heard = latest.filter(|_| !no_report);
         let mut reopened = false;
         let mut stale_gens: Vec<u64> = if whole
-            && !early
             && known
                 .iter()
                 .any(|k| k.load_limits.unobservable_stale_gen() != 0)
@@ -4305,7 +4294,6 @@ impl Admitted {
             next_live_expiry(workers, expiries)
         } else {
             let force_all = whole
-                && !early
                 && (!is_sweep
                     || *share_changed
                     || !stale_gens.is_empty()
@@ -4321,13 +4309,6 @@ impl Admitted {
                 let pend = !refresh && retry.contains_key(&key);
                 if is_sweep {
                     held.watch(self.recovery.get(), payloads);
-                }
-                // Orders are woken after this pass, so it judges an open worker anew if a value
-                // aged out or its last report is unread.
-                let outdated = pend || held.due(now_micros);
-                if early && !outdated && !held.closed() {
-                    through = through.min(old);
-                    continue;
                 }
                 let retained = pend
                     .then(|| retry.get(&key).and_then(Option::as_ref).cloned())
@@ -4380,7 +4361,7 @@ impl Admitted {
                 reopened = true;
             }
         }
-        if is_sweep && !early {
+        if is_sweep {
             for entry in &*known {
                 entry.load_limits.sweep_put_out();
             }

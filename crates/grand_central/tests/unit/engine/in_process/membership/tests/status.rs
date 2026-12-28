@@ -1,4 +1,4 @@
-//! The ticket task runs the sweep's pass early when a worker is ready again.
+//! The ticket task runs the admission's sweep early when a worker may be ready again.
 
 use std::{
     cell::Cell,
@@ -113,7 +113,63 @@ async fn a_held_request_gets_its_turn_when_a_worker_recovers_also_after_a_reload
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn an_early_pass_that_panics_still_wakes_the_deferred_orders() {
+async fn a_worker_that_recovers_right_after_a_request_first_named_it_gives_the_turn_at_once() {
+    for (reload, watched) in [(false, false), (false, true), (true, false), (true, true)] {
+        let worker = ready_worker(&url(0), MODEL);
+        let list = PublishedList::new(Arc::from([Arc::clone(&worker)]));
+        let engine = leaked(one_request(2));
+        let mut task = tokio::task::JoinSet::new();
+        task.spawn(engine.run());
+        tokio::task::yield_now().await;
+        let held = || match engine.place(&asks(MODEL, &list, None)) {
+            Err(Unplaced::Held(ticket)) => ticket,
+            other => panic!("no worker is ready: {:?}", other.map(|_| ())),
+        };
+        if reload {
+            drop(
+                engine
+                    .place(&asks(MODEL, &list, None))
+                    .expect("an idle pool"),
+            );
+            tokio::task::yield_now().await;
+            engine.apply(one_request(3)).expect("the reload applies");
+        }
+        worker.set_status(WorkerStatus::NotReady);
+        let ticket = held();
+        if watched {
+            tokio::task::yield_now().await;
+        }
+        worker.set_status(WorkerStatus::Ready);
+        let waited = tokio::time::timeout(Duration::from_millis(50), engine.turn(ticket));
+        let case = format!("reload={reload} watched={watched}");
+        assert_eq!(waited.await, Ok(Turn::Now), "{case}");
+        task.abort_all();
+    }
+}
+
+#[test]
+fn a_recovery_closes_another_worker_that_is_no_longer_ready() {
+    let (back, lost) = (ready_worker(&url(0), MODEL), ready_worker(&url(1), MODEL));
+    let list = PublishedList::new(Arc::from([Arc::clone(&back), Arc::clone(&lost)]));
+    let engine = leaked(one_request(2));
+    drop(
+        engine
+            .place(&asks(MODEL, &list, None))
+            .expect("an idle pool"),
+    );
+    let at = Instant::now() + Duration::from_secs(1);
+    back.set_status(WorkerStatus::NotReady);
+    engine.upkeep(at);
+    lost.set_status(WorkerStatus::NotReady);
+    back.set_status(WorkerStatus::Ready);
+    engine.wake_tickets(at);
+    let mut counted = 0;
+    engine.admission_load_limits(|told| counted += told.workers);
+    assert_eq!(counted, 1, "the worker that is back, and not the lost one");
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn an_early_sweep_that_panics_still_wakes_the_deferred_orders() {
     let queues = json!([
         { "priority": -10, "size": 8, "timeout_ms": 60_000, "limit_percent": 100 },
         {
@@ -146,6 +202,7 @@ async fn an_early_pass_that_panics_still_wakes_the_deferred_orders() {
     staffs(OTHER, &goes);
     newer.set_status(WorkerStatus::NotReady);
     engine.upkeep(now());
+    take_wake(&engine.ticket_wake());
 
     let held = |seed: u64| {
         let mut asked = request();
@@ -216,7 +273,7 @@ fn count_order_wakes(count: &Rc<Cell<usize>>) {
 }
 
 #[test]
-fn an_early_pass_wakes_every_order_only_if_it_opened_a_worker() {
+fn an_early_sweep_wakes_every_order_only_if_it_opened_a_worker() {
     let (lost, full) = (ready_worker(&url(0), MODEL), ready_worker(&url(1), MODEL));
     let list = PublishedList::new(Arc::from([Arc::clone(&lost), Arc::clone(&full)]));
     let engine = leaked(one_request(2));
@@ -238,11 +295,16 @@ fn an_early_pass_wakes_every_order_only_if_it_opened_a_worker() {
     count_order_wakes(&wakes);
     engine.wake_tickets(start + Duration::from_secs(1));
     let deferred = wakes.take();
-    assert!(full.set_stall(Some(StallReason::Unreachable)));
-    let wake = engine.ticket_wake();
-    assert!(take_wake(&wake), "a stall may be a stale state");
+    // Another model's first request starts a sweep that opens nothing here.
+    let other = PublishedList::new(Arc::from([ready_worker(&url(2), OTHER)]));
+    drop(
+        engine
+            .place(&asks(OTHER, &other, None))
+            .expect("an idle pool"),
+    );
+    wakes.take();
     engine.wake_tickets(start + Duration::from_secs(1));
-    assert_eq!(wakes.take(), deferred, "the pass opened nothing");
+    assert_eq!(wakes.take(), deferred, "that sweep opened nothing");
     lost.set_status(WorkerStatus::Ready);
     engine.wake_tickets(start + Duration::from_secs(1));
     assert!(wakes.take() > deferred);

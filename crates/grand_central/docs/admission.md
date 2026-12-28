@@ -693,14 +693,15 @@ One spec would then act differently by host.
 
 **Who computes it, and when.**
 The engine keeps one word for each worker and two counts for each pool, for an admission and a model.
-It restates a worker at four events: a load report lands, a send is counted, a worker joins or leaves, and a signal's value ages out.
+It restates a worker at five events: a load report lands, a send is counted, a worker joins or leaves, a signal's value ages out, and the periodic check finds its readiness changed.
 A report restates its own worker alone.
 The engine writes a worker's word in one step, then updates its pool's counts.
 
 Each decision checks the next expiry against its clock.
 After that instant the engine checks the affected workers before judging the request.
 The periodic check also runs once a second.
-When a closed worker is ready again, the check runs at once for the closed workers and for those with an aged value or an unread report.
+It also runs at once when a worker is published as ready again, and when a request first names a worker.
+Nothing publishes that an open breaker's timeout passed until the worker is read again, at the latest by this check.
 
 A request's end adds the request's part to its worker's ended sends in the tally, behind one lookup of the worker's row.
 If any worker stands overloaded, the end rejudges its own worker at once, reading the tally less the ended sends.

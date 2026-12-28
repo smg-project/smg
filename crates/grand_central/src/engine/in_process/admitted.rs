@@ -1042,15 +1042,6 @@ impl InProcess {
         admission::DeferredDrops::default()
     }
 
-    pub(super) fn admitted_recovered(&self, now: Instant) {
-        let document = self.in_force();
-        if let Some(admitted) = document.spec.engine().admitted() {
-            let (deferred, faults) = admitted.recovered(&self.clock, now);
-            self.note_upkeep(faults);
-            deferred.finish(|| self.tickets.reported(&*document, now));
-        }
-    }
-
     /// Call once ahead of the first request and at each change of the count. The engine states the
     /// amounts anew at its next upkeep; until the one behind the first count, `auto` reads as 0.
     pub fn set_hosts(&self, hosts: NonZeroU32) {

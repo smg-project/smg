@@ -257,11 +257,12 @@ impl InProcess {
         self.tickets.orders_wake()
     }
 
-    /// Call at each [`Self::ticket_wake`]. A worker's recovery runs the sweep's pass ahead of time;
-    /// if that pass panics, the deferred orders are still woken.
+    /// Call at each [`Self::ticket_wake`]. If a worker may have recovered or is new, the admission's
+    /// sweep runs ahead of its second; if it panics, the deferred orders are still woken.
     pub(crate) fn wake_tickets(&self, now: Instant) {
         if self.recovery.take() {
-            let _passed = self.held(|| self.admitted_recovered(now));
+            let reported = || self.tickets.reported(&*self.in_force(), now);
+            let _swept = self.held(|| self.admitted_swept(now).finish(reported));
         }
         let _woken = self.held(|| self.tickets.wake_deferred_orders(&*self.in_force(), now));
     }
