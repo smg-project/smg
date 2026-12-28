@@ -32,8 +32,38 @@ fn takes_one_pass_wire(plan: ResizePlan) -> bool {
     frame_byte_len(plan).is_ok_and(|bytes| bytes >= ONE_PASS_WIRE_MIN_FRAME_BYTES)
 }
 
+const STACK_PATCH_PIXELS: usize = 256;
+
+#[inline(always)]
+fn split_patch(
+    splitter: RgbSplitter,
+    frame: &[u8],
+    width: usize,
+    (top, left): (usize, usize),
+    patch: usize,
+    [r_buf, g_buf, b_buf]: [&mut [u8]; 3],
+) {
+    let first = (top * width + left) * CHANNELS;
+    if (rgb_runs::SHORT_RUN..rgb_runs::WHOLE_RUN).contains(&patch) {
+        splitter.split_rows_short(&frame[first..], width, r_buf, g_buf, b_buf, patch);
+    } else if patch >= rgb_runs::WHOLE_RUN {
+        let end = ((top + patch - 1) * width + left + patch) * CHANNELS;
+        splitter.split_rows(&frame[first..end], width, r_buf, g_buf, b_buf, patch);
+    } else {
+        for (y, ((r, g), b)) in r_buf
+            .chunks_exact_mut(patch)
+            .zip(g_buf.chunks_exact_mut(patch))
+            .zip(b_buf.chunks_exact_mut(patch))
+            .enumerate()
+        {
+            let start = ((top + y) * width + left) * CHANNELS;
+            splitter.split(&frame[start..start + patch * CHANNELS], r, g, b);
+        }
+    }
+}
+
 fn reserve_patch_planes(channel_block: usize, tasks: usize) -> Result<Vec<u8>, TransformError> {
-    if channel_block <= 256 {
+    if channel_block <= STACK_PATCH_PIXELS {
         return Ok(Vec::new());
     }
     let scratch_len = channel_block
@@ -87,8 +117,8 @@ fn patchify_image_wire(
         row_bytes,
         tasks,
         |first_row, band, buf| {
-            let mut stack = [0u8; CHANNELS * 256];
-            let planes = if channel_block <= 256 {
+            let mut stack = [0u8; CHANNELS * STACK_PATCH_PIXELS];
+            let planes = if channel_block <= STACK_PATCH_PIXELS {
                 &mut stack[..CHANNELS * channel_block]
             } else {
                 buf
@@ -97,27 +127,11 @@ fn patchify_image_wire(
             let (g_buf, b_buf) = rest.split_at_mut(channel_block);
             for (offset, row) in band.chunks_exact_mut(row_bytes).enumerate() {
                 let row_index = first_row + offset;
-                let (top, left) = (
+                let origin = (
                     (row_index / plan.grid_w) * patch,
                     (row_index % plan.grid_w) * patch,
                 );
-                let first = (top * width + left) * CHANNELS;
-                if (rgb_runs::SHORT_RUN..rgb_runs::WHOLE_RUN).contains(&patch) {
-                    splitter.split_rows_short(&frame[first..], width, r_buf, g_buf, b_buf, patch);
-                } else if patch >= rgb_runs::WHOLE_RUN {
-                    let end = ((top + patch - 1) * width + left + patch) * CHANNELS;
-                    splitter.split_rows(&frame[first..end], width, r_buf, g_buf, b_buf, patch);
-                } else {
-                    for (y, ((r, g), b)) in r_buf
-                        .chunks_exact_mut(patch)
-                        .zip(g_buf.chunks_exact_mut(patch))
-                        .zip(b_buf.chunks_exact_mut(patch))
-                        .enumerate()
-                    {
-                        let start = ((top + y) * width + left) * CHANNELS;
-                        splitter.split(&frame[start..start + patch * CHANNELS], r, g, b);
-                    }
-                }
+                split_patch(splitter, frame, width, origin, patch, [r_buf, g_buf, b_buf]);
                 let (slot0, rest_slots) = row.split_at_mut(slot_bytes);
                 let (r0, rest0) = slot0.split_at_mut(chan_bytes);
                 let (g0, b0) = rest0.split_at_mut(chan_bytes);
@@ -475,25 +489,14 @@ fn patchify_group(
                 Some(frame) => {
                     let (red, rest) = slot.split_at_mut(channel_block);
                     let (green, blue) = rest.split_at_mut(channel_block);
-                    let first = (top * width + left) * CHANNELS;
-                    if (rgb_runs::SHORT_RUN..rgb_runs::WHOLE_RUN).contains(&patch) {
-                        // Pass the rest of the frame so 14-pixel rows with 48 bytes
-                        // remaining run a single 16-pixel vector step per row.
-                        splitter.split_rows_short(&frame[first..], width, red, green, blue, patch);
-                    } else if patch >= rgb_runs::WHOLE_RUN {
-                        let end = ((top + patch - 1) * width + left + patch) * CHANNELS;
-                        splitter.split_rows(&frame[first..end], width, red, green, blue, patch);
-                    } else {
-                        for (y, ((r, g), b)) in red
-                            .chunks_exact_mut(patch)
-                            .zip(green.chunks_exact_mut(patch))
-                            .zip(blue.chunks_exact_mut(patch))
-                            .enumerate()
-                        {
-                            let start = ((top + y) * width + left) * CHANNELS;
-                            splitter.split(&frame[start..start + patch * CHANNELS], r, g, b);
-                        }
-                    }
+                    split_patch(
+                        splitter,
+                        frame,
+                        width,
+                        (top, left),
+                        patch,
+                        [red, green, blue],
+                    );
                 }
                 None => {
                     let previous = temporal - 1;
@@ -2833,6 +2836,36 @@ mod tests {
             patchify_image_wire(&rgb, plan, proc.image, &writer, &mut [], &mut got, tasks);
             assert_same_bytes(&got, &ref_out, &format!("tasks={tasks}"));
         }
+
+        let cfg_17 = PreProcessorConfig::from_json(
+            r#"{"do_resize":false,"patch_size":17,"merge_size":2,"temporal_patch_size":2}"#,
+        )
+        .unwrap();
+        let proc_17 = MuseSparkVisionProcessor::from_preprocessor_config(&cfg_17);
+        let img_17 = synth_pattern(306, 306, 42);
+        let plan_17 = proc_17.image.plan(306, 306).unwrap();
+        let writer_17 = WireWriter::new(&proc_17.norm, EncoderDtype::BFloat16).unwrap();
+        let rgb_17 = img_17.to_rgb8().into_raw();
+        let want_17 = proc_17
+            .preprocess(&[&img_17])
+            .unwrap()
+            .encoder_input
+            .write_as(EncoderDtype::BFloat16);
+        let mut heap_17 = reserve_patch_planes(17 * 17, 8).unwrap();
+        for tasks in 1..=8 {
+            heap_17.fill(0xA5);
+            let mut got = vec![0x5Au8; want_17.len()];
+            patchify_image_wire(
+                &rgb_17,
+                plan_17,
+                proc_17.image,
+                &writer_17,
+                &mut heap_17,
+                &mut got,
+                tasks,
+            );
+            assert_same_bytes(&got, &want_17, &format!("p17_heap tasks={tasks}"));
+        }
     }
 
     #[cfg(debug_assertions)]
@@ -2926,6 +2959,7 @@ mod tests {
             let two_pass = proc.preprocess(&[img]).unwrap();
             let want = two_pass.encoder_input.write_as(EncoderDtype::BFloat16);
             assert_eq!(want.len(), expect_bytes, "{label}");
+            let one_pass_before = one_pass_wire_probe::count();
             let (calls, wire) = execution::on_caller(|| {
                 let before = twin14_probe::count();
                 let out = proc
@@ -2934,6 +2968,11 @@ mod tests {
                     .unwrap();
                 (twin14_probe::count() - before, out)
             });
+            assert_eq!(
+                one_pass_wire_probe::count() - one_pass_before,
+                1,
+                "{label}: one-pass road"
+            );
             assert_eq!(calls, expect_twin, "{label}: twin14 call count");
             assert_same_model_specific(&wire.model_specific, &two_pass.model_specific, label);
             assert_same_bytes(
