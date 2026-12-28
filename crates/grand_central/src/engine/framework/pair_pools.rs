@@ -29,6 +29,9 @@ pub struct PairPools<'a> {
     /// Only the encode path marks pools as partial when applying a request's hard demand.
     /// [`Engine::decide_pair`] then skips the whole-list saturation check on a shed.
     pub(crate) part: bool,
+    /// The encode path opened encoders for this pair that overload alone kept out. The pair's lifts
+    /// then run even where a healthy prefill and a healthy decode stand that do not pair.
+    pub(crate) widened: bool,
     /// `None` when duplicate ids exist.
     pub(crate) prefill_places: Option<&'a FxHashMap<WorkerId, u32>>,
     /// `None` when duplicate ids exist.

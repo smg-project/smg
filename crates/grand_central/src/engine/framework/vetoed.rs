@@ -29,8 +29,8 @@ use super::pair;
 use super::{
     classed, engines::run_owned, filter, fold_survivors, leads, places, reason_of, run_single,
     score_and_pick, score_survivors, shed, single_emptied, trace_of, Assignment, Binding, Buffers,
-    ClassBits, Engine, Filter, PairSide, PairTable, Picker, Plan, Planned, Profile, Scratch,
-    SessionRule, Set, PARTNERED,
+    ClassBits, Engine, Filter, PairPools, PairSide, PairTable, Picker, Plan, Planned, Profile,
+    Scratch, SessionRule, Set, PARTNERED,
 };
 use crate::{
     engine::{
@@ -881,11 +881,12 @@ impl Buffers {
 
 pub(super) fn paired<const SHADOW: bool>(
     [prefill, decode]: [Half<'_>; 2],
-    table: &PairTable<'_>,
+    pools: &PairPools<'_>,
     steers: bool,
     pool: &PoolFacts<'_>,
     scratch: &mut Scratch,
 ) -> Option<Decision> {
+    let table = &pools.table;
     let prefill = prefill.limit_aside();
     let mut standing = prefill
         .places()
@@ -895,7 +896,7 @@ pub(super) fn paired<const SHADOW: bool>(
         standing.peek().is_some() && decode.places().any(|row| decode.stands_unlifted(row));
     if both_open {
         let classes = scratch.pool_partners::<SHADOW>(table, &decode);
-        if standing.any(|row| classed(classes, row.pair_class)) {
+        if !pools.widened && standing.any(|row| classed(classes, row.pair_class)) {
             return None;
         }
     }
@@ -1017,7 +1018,7 @@ impl Drop for PutBack<'_> {
 /// panic too: the decode's shadow may run on this scratch afterwards.
 pub(super) fn shadow_prefill(
     sides: [Half<'_>; 2],
-    table: &PairTable<'_>,
+    pools: &PairPools<'_>,
     words: (bool, bool),
     pool: &PoolFacts<'_>,
     scratch: &mut Scratch,
@@ -1035,7 +1036,7 @@ pub(super) fn shadow_prefill(
     if open.any(|row| prefill.stands(row, &lift)) {
         return None;
     }
-    paired::<true>(sides, table, words.0, pool, &mut *back.scratch)
+    paired::<true>(sides, pools, words.0, pool, &mut *back.scratch)
 }
 
 #[cfg(test)]

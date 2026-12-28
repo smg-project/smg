@@ -251,6 +251,7 @@ request ──> route (HTTP or gRPC, any family)
   That is where no open encoder serves a pair of two workers that are healthy or kept out by overload alone.
   Then each class with none open adds its encoders that overload alone keeps out, and one pass chooses the pair over all of them.
   Where every such pair is stalled, that is the pair with the fewest requests, whichever encoder serves it.
+  Classic refuses one such request that the engine places: where a healthy prefill and a healthy decode are left, and the two do not pair.
 
   Four answers are not the classic lines'.
   Prefills all at their admission limit make the route wait for a slot, as a pair's do.

@@ -306,7 +306,8 @@ pub(super) struct EncodeScratch {
     offered: Admitted,
     bounded: Vec<u32>,
     among: Vec<u32>,
-    pair_under: Option<[bool; 2]>,
+    /// Whether the pass held its prefills to places of its own, its decodes, and whether it widened.
+    pair_under: Option<[bool; 3]>,
 }
 
 impl EncodeScratch {
@@ -320,6 +321,8 @@ impl EncodeScratch {
         prefill_classes: &[u32],
         (cx, decode_cx, vision): (&Constraints<'_>, &Constraints<'_>, bool),
     ) -> bool {
+        #[cfg(test)]
+        tests::USABLE_PAIR_READS.set(tests::USABLE_PAIR_READS.get() + 1);
         let open = self.encoders.open();
         let served = |row: &&Candidate| {
             let class = prefill_classes.get(row.position as usize);
@@ -345,8 +348,8 @@ impl EncodeScratch {
     }
 
     /// Where no open encoder serves a usable pair, opens the encoders that overload alone keeps
-    /// out, in each class with none open. Returns the constraints an item then runs under and
-    /// whether every prefill's class is open now, `None` where the pass stays as it was.
+    /// out, in each class with none open. `None` where the pass stays as it was. The fleet's pairs
+    /// are read only where such an encoder stands to be opened.
     #[cold]
     #[inline(never)]
     fn widen<'a>(
@@ -356,42 +359,41 @@ impl EncodeScratch {
         pools: &PairPools<'_>,
         sides: (&Constraints<'_>, &Constraints<'_>, bool),
         (encode, encode_cx): (&EncodePool<'_>, &Constraints<'a>),
-        wanted: &Wanted<'_>,
-    ) -> Option<(Constraints<'a>, bool)> {
-        if self.serves_usable_pair(facts, pools, encode.prefill_classes, sides) {
+    ) -> Option<Widened<'a>> {
+        let row = |at: u32| &encode.encoders[at as usize];
+        let reached = |at: u32| {
+            let places = encode_cx.places;
+            places.is_none_or(|places| places.binary_search(&at).is_ok())
+                && Healthy.keep(facts, row(at), encode_cx)
+        };
+        if !self.encoders.keep_shut(encode.facts, reached)
+            || self.serves_usable_pair(facts, pools, encode.prefill_classes, sides)
+        {
             return None;
         }
-        let lifted = Constraints {
+        let cx = Constraints {
             overload_lifted: true,
+            places: None,
             ..*encode_cx
         };
-        let over_alone = |row: &Candidate| {
-            row.health.overloaded
-                && Healthy.keep(facts, row, &lifted)
-                && profile.hard_filters().all(|f| f.keep(facts, row, &lifted))
-        };
-        let opened = self.encoders.open_shut(
-            encode.encoders,
-            encode.facts,
-            encode_cx.places,
-            |at, row, of| wanted.takes(at, row, of),
-            over_alone,
-        );
+        let hard = |at: u32| profile.hard_filters().all(|f| f.keep(facts, row(at), &cx));
+        let from = self.encoders.open_shut(encode.facts, hard);
         let every_open = self.encoders.every_open(encode.prefill_classes);
-        let places = None;
-        opened.then_some((Constraints { places, ..lifted }, every_open))
-    }
-
-    /// Whether the opened encoders of `class` are over their thresholds. A widened pass can still
-    /// pick a prefill of a class that was open under the veto.
-    #[cold]
-    #[inline(never)]
-    fn opened_overloaded(&self, encode: &EncodePool<'_>, class: u32) -> bool {
-        self.encoders.opened().iter().any(|&at| {
-            let at = at as usize;
-            encode.facts[at].class == class && encode.encoders[at].health.overloaded
+        (self.encoders.opened().len() > from).then_some(Widened {
+            cx,
+            from,
+            every_open,
         })
     }
+}
+
+/// What opening the closed classes left for the rest of the pass.
+struct Widened<'a> {
+    /// The constraints of an item of a class opened here.
+    cx: Constraints<'a>,
+    /// Where the encoders opened here start among the opened.
+    from: usize,
+    every_open: bool,
 }
 
 #[cfg(feature = "in-process")]
@@ -400,11 +402,13 @@ impl Scratch {
     /// where the pass answered ahead of its pair.
     pub(crate) fn beside_encode_pair<R>(
         &mut self,
+        mut pools: PairPools<'_>,
         (cx, decode_cx): (&Constraints<'_>, &Constraints<'_>),
-        ask: impl FnOnce(&Constraints<'_>, &Constraints<'_>, &mut Self) -> R,
+        ask: impl FnOnce(PairPools<'_>, (&Constraints<'_>, &Constraints<'_>), &mut Self) -> R,
     ) -> Option<R> {
         let side = self.encode.take()?;
-        let asked = side.pair_under.map(|[prefill, decode]| {
+        let asked = side.pair_under.map(|[prefill, decode, widened]| {
+            pools.widened = widened;
             let prefill_held = Constraints {
                 places: Some(side.prefill_places.as_slice()),
                 ..*cx
@@ -415,7 +419,7 @@ impl Scratch {
             };
             let cx = if prefill { &prefill_held } else { cx };
             let decode_cx = if decode { &decode_held } else { decode_cx };
-            ask(cx, decode_cx, self)
+            ask(pools, (cx, decode_cx), self)
         });
         self.encode = Some(side);
         asked
@@ -742,7 +746,7 @@ impl Engine {
         &self,
         facts: &RequestFacts<'_>,
         pool: &PoolFacts<'_>,
-        pools: PairPools<'_>,
+        mut pools: PairPools<'_>,
         encode: EncodePool<'_>,
         items: EncodeItems<'_>,
         cx: &Constraints<'_>,
@@ -822,7 +826,7 @@ impl Engine {
         let pixels = facts.media.holds_pixels();
         let images = items.holds_decode_to_images(pixels);
         if !items.lays_a_pass(pixels) {
-            side.pair_under = Some([false; 2]);
+            side.pair_under = Some([false; 3]);
             self.decide_pair_into(facts, pool, pools, cx, decode_cx, scratch, room);
             return;
         }
@@ -955,15 +959,11 @@ impl Engine {
         }
         let vision = items.decode_images || (items.references && pixels && any_vision);
         let mut every_prefill = !needs || ahead.unwrap_or_else(&every_open);
-        let widened;
+        let mut widened = None;
         if !every_prefill && vetoed == AllVetoed::Steer && !key_cx.overload_lifted {
             let (sides, encoders) = ((cx, decode_cx, vision), (&encode, encode_cx));
-            let read = side.widen(profile, &encode_facts, &pools, sides, encoders, &wanted);
-            if let Some((lifted, every_open)) = read {
-                widened = lifted;
-                key_cx = &widened;
-                every_prefill = every_open;
-            }
+            widened = side.widen(profile, &encode_facts, &pools, sides, encoders);
+            every_prefill = widened.as_ref().is_some_and(|read| read.every_open);
         }
         let encoders = &side.encoders;
         let (mut cx, mut decode_cx) = (cx, decode_cx);
@@ -1006,7 +1006,8 @@ impl Engine {
         }
         // Which sides this pass held to its places, for the side shadows an entry reads behind the
         // pass ([`Scratch::beside_encode_pair`]). No line below writes the scratch the pair leaves.
-        side.pair_under = Some([!every_prefill, !every_decode]);
+        pools.widened = widened.is_some();
+        side.pair_under = Some([!every_prefill, !every_decode, pools.widened]);
         self.decide_pair_into(facts, pool, pools, cx, decode_cx, scratch, room);
         let Decision::Pick(pick) = room else {
             return;
@@ -1016,9 +1017,12 @@ impl Engine {
         }
         let chosen = pick.targets.first().map(|target| target.position as usize);
         let class = chosen.map_or(0, class_of);
-        let encoders_lifted = key_cx.overload_lifted
-            && !encode_cx.overload_lifted
-            && side.opened_overloaded(&encode, class);
+        if let Some(read) = &widened {
+            if encoders.opened_from(read.from, encode.facts, class) {
+                key_cx = &read.cx;
+            }
+        }
+        let encoders_lifted = key_cx.overload_lifted && !encode_cx.overload_lifted;
         placed.overload_lifted = encoders_lifted;
         if encoders_lifted && pick.trace.lifted == LiftedVeto::None {
             pick.trace.lifted = LiftedVeto::Overload;

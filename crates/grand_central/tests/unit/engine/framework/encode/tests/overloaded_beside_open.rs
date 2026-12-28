@@ -140,6 +140,101 @@ fn stalled_pairs_of_both_classes_go_by_load_and_an_open_class_keeps_its_open_enc
 }
 
 #[test]
+fn a_healthy_prefill_and_decode_that_do_not_pair_leave_a_stalled_pair_to_take() {
+    let mut bed = two_classes();
+    bed.prefills[0] = stalled(bed.prefills[0]);
+    bed.decodes[1] = stalled(bed.decodes[1]);
+    bed.prefills[1].in_flight = 1;
+    assert_eq!(taken(&bed), ((0, 0), vec![0], DOUBTED, false));
+    bed.prefills[0].in_flight = 2;
+    assert_eq!(taken(&bed), ((1, 1), vec![1], DOUBTED, true));
+}
+
+/// Each fleet of three pairs, the first behind the open encoder and two behind the other one, with
+/// every worker healthy, overloaded, stalled or not ready.
+#[test]
+fn what_places_with_the_second_class_out_places_with_it_overloaded() {
+    let answer = |bed: &Bed, engine: &Engine| {
+        let (decision, _) = bed.decide_with(engine);
+        let placed = decision.pick().is_some();
+        placed
+            .then(|| pair_of(&decision))
+            .ok_or_else(|| shed_of(&decision))
+    };
+    let mut refuses = engine();
+    for profile in refuses.profiles.iter_mut().map(own) {
+        let refused = RefusesOne(two_classes().decodes[1].id);
+        profile.filters.push(Box::new(refused));
+    }
+    refold(&mut refuses);
+    let states: [fn(&mut Health); 4] = [
+        |_| {},
+        |health| health.overloaded = true,
+        |health| health.stalled = true,
+        |health| health.healthy = false,
+    ];
+    for engine in [engine(), refuses] {
+        for fleet in 0..states.len().pow(6) {
+            let mut bed = two_classes();
+            bed.prefills.push(row(2, Role::Prefill, 3, 0));
+            bed.prefill_classes.push(2);
+            bed.decodes.push(row(2, Role::Decode, 3, 0));
+            let mut left = fleet;
+            for row in bed.prefills.iter_mut().chain(&mut bed.decodes) {
+                states[left % states.len()](&mut row.health);
+                left /= states.len();
+            }
+            let usable = |row: &Candidate| row.health.healthy && !row.health.stalled;
+            let first = usable(&bed.prefills[0]) && usable(&bed.decodes[0]);
+            let over = answer(&bed, &engine);
+            bed.encoders[1].health.healthy = false;
+            let out = answer(&bed, &engine);
+            if first {
+                assert_eq!(
+                    over, out,
+                    "fleet {fleet}: the open encoder's pair is usable"
+                );
+            }
+            assert!(
+                over.is_ok() || out.is_err(),
+                "fleet {fleet}: {out:?} to {over:?}"
+            );
+        }
+    }
+}
+
+/// Refuses a worker under its thresholds once the veto is lifted.
+#[derive(Debug)]
+struct OverUnderTheLift;
+
+impl framework::Filter for OverUnderTheLift {
+    fn name(&self) -> &'static str {
+        "over-under-the-lift"
+    }
+
+    fn keep(&self, _: &RequestFacts<'_>, row: &Candidate, cx: &Constraints<'_>) -> bool {
+        !cx.overload_lifted || row.health.overloaded
+    }
+}
+
+#[test]
+fn an_item_of_a_class_that_was_open_runs_under_the_stated_veto() {
+    let mut engine = engine();
+    let encode = usize::from(sheds_and_declines::encode_profile(&engine).expect("the plan"));
+    let filters = &mut own(&mut engine.profiles[encode]).filters;
+    filters.push(Box::new(OverUnderTheLift));
+    refold(&mut engine);
+    let mut bed = two_classes();
+    bed.prefills = bed.prefills.into_iter().map(stalled).collect();
+    bed.prefills[1].in_flight = 1;
+    let first = ((0, 0), vec![0], DOUBTED, false);
+    assert_eq!(taken_of(bed.decide_with(&engine)), first);
+    bed.prefills[0].in_flight = 2;
+    let second = ((1, 1), vec![1], DOUBTED, true);
+    assert_eq!(taken_of(bed.decide_with(&engine)), second);
+}
+
+#[test]
 fn overload_alone_must_keep_the_encoder_out() {
     let stays = ((0, 0), vec![0], DOUBTED, false);
     let mut bare = document();
@@ -221,22 +316,75 @@ fn every_item_goes_to_the_class_the_pair_took() {
 }
 
 #[test]
-fn a_side_shadow_reads_the_places_of_the_widened_pass() {
+fn the_fleets_pairs_are_read_only_where_an_encoder_can_open() {
+    type Spoil = (&'static str, fn(&mut Bed));
+    let reads = |bed: &Bed, encode_cx: &Constraints<'_>| {
+        let (facts, open) = (bed.asked().0, Constraints::default());
+        USABLE_PAIR_READS.set(0);
+        decide_under(
+            bed,
+            &engine(),
+            &facts,
+            bed.pools(),
+            [&open, &open, encode_cx],
+        );
+        USABLE_PAIR_READS.get()
+    };
+    let open = Constraints::default();
+    let held = Constraints {
+        places: Some(&[0]),
+        ..Constraints::default()
+    };
+    assert_eq!(reads(&two_classes(), &open), 1);
+    assert_eq!(reads(&two_classes(), &held), 0, "held to the open encoder");
+
+    let spoils: [Spoil; 5] = [
+        ("open", |bed| bed.encoders[1].health.overloaded = false),
+        ("not ready", |bed| bed.encoders[1].health.healthy = false),
+        ("no vision", |bed| bed.encoders[1].vision = false),
+        ("of the open class", |bed| bed.facts[1] = pushing(1)),
+        ("no encoder of its end", |bed| {
+            bed.encoders.truncate(1);
+            bed.facts.truncate(1);
+            bed.prefill_classes[1] = 0;
+        }),
+    ];
+    for (why, spoil) in spoils {
+        let mut bed = two_classes();
+        bed.prefills[0] = stalled(bed.prefills[0]);
+        spoil(&mut bed);
+        assert_eq!(reads(&bed, &open), 0, "{why}");
+    }
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn a_side_shadow_reads_what_the_widened_pass_read() {
     let read = |bed: &Bed| {
         let mut scratch = Scratch::new();
         let decision = bed.decide_in(&engine(), &mut scratch);
         assert_eq!(pair_of(&decision), (1, 1));
         let cx = Constraints::default();
-        scratch.beside_encode_pair((&cx, &cx), |cx, decode_cx, _| {
-            (cx.places.map(<[u32]>::to_vec), decode_cx.places.is_some())
+        scratch.beside_encode_pair(bed.pools(), (&cx, &cx), |pools, (cx, decode_cx), _| {
+            let places = cx.places.map(<[u32]>::to_vec);
+            (places, decode_cx.places.is_some(), pools.widened)
         })
     };
     let mut bed = two_classes();
     bed.prefills[0] = stalled(bed.prefills[0]);
-    assert_eq!(read(&bed), Some((None, false)), "every class is open");
+    assert_eq!(read(&bed), Some((None, false, true)), "every class is open");
     bed.prefills.push(row(2, Role::Prefill, 2, 0));
     bed.prefill_classes.push(0);
-    assert_eq!(read(&bed), Some((Some(vec![0, 1]), false)));
+    assert_eq!(read(&bed), Some((Some(vec![0, 1]), false, true)));
+    bed.prefills[1] = overloaded(bed.prefills[1]);
+    bed.encoders.swap(0, 1);
+    bed.encoders[0].position = 0;
+    bed.encoders[1].position = 1;
+    assert_eq!(
+        read(&bed),
+        Some((Some(vec![1]), false, false)),
+        "not widened"
+    );
 }
 
 #[derive(Debug)]

@@ -215,9 +215,8 @@ impl Engine {
                     // The step leaves the classes and the mark as it found
                     // them: the decode's shadow reads both behind this one.
                     let words = (steers, self.weighs(index));
-                    let table = &pools.table;
                     let taken =
-                        vetoed::shadow_prefill(sides, table, words, pool, scratch, defaulted);
+                        vetoed::shadow_prefill(sides, &pools, words, pool, scratch, defaulted);
                     run = taken.unwrap_or(run);
                 }
                 run

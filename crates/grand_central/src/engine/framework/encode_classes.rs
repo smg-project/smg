@@ -238,6 +238,7 @@ pub(super) struct EncoderClasses {
     far_open: Vec<u32>,
     far_member: Vec<u32>,
     opened: Vec<u32>,
+    over: Vec<u32>,
     reached: Vec<u32>,
 }
 
@@ -260,6 +261,7 @@ impl EncoderClasses {
         self.far_member.clear();
         let mut any_member = false;
         self.opened.clear();
+        self.over.clear();
         for (at, (row, of)) in (0u32..).zip(encoders.iter().zip(facts)) {
             if of.class != 0 && takes(at as usize, row, *of) {
                 any_member = true;
@@ -271,6 +273,8 @@ impl EncoderClasses {
                     if !self.open.insert(of.class) {
                         self.far_open.push(of.class);
                     }
+                } else if row.health.overloaded {
+                    self.over.push(at);
                 }
             }
         }
@@ -297,37 +301,46 @@ impl EncoderClasses {
         self.any_open()
     }
 
-    /// Opens what `open` takes in each class with no open encoder. A class with an open one keeps
-    /// its open ones alone, so an item goes past none of them. Returns whether an encoder opened.
+    /// Of the encoders over their thresholds that the last read kept out, keeps those `reached`
+    /// takes in a class with no open encoder. Returns whether one is left.
+    pub(super) fn keep_shut(
+        &mut self,
+        facts: &[EncoderFacts],
+        reached: impl Fn(u32) -> bool,
+    ) -> bool {
+        let (open, far) = (&self.open, &self.far_open);
+        self.over
+            .retain(|&at| !holds(open, far, facts[at as usize].class) && reached(at));
+        !self.over.is_empty()
+    }
+
+    /// Opens what `open` takes of the encoders [`Self::keep_shut`] left. A class with an open
+    /// encoder keeps its open ones alone, so an item goes past none of them. Returns where those
+    /// opened here start in [`Self::opened`], which ascends within each class.
     pub(super) fn open_shut(
         &mut self,
-        encoders: &[Candidate],
         facts: &[EncoderFacts],
-        places: Option<&[u32]>,
-        takes: impl Fn(usize, &Candidate, EncoderFacts) -> bool,
-        open: impl Fn(&Candidate) -> bool,
-    ) -> bool {
-        let before = self.opened.len();
-        for (at, (row, of)) in (0u32..).zip(encoders.iter().zip(facts)) {
-            if of.class != 0
-                && !self.open().holds(of.class)
-                && places.is_none_or(|places| places.binary_search(&at).is_ok())
-                && takes(at as usize, row, *of)
-                && open(row)
-            {
-                self.opened.push(at);
-            }
-        }
-        for &at in &self.opened[before..] {
+        open: impl Fn(u32) -> bool,
+    ) -> usize {
+        let from = self.opened.len();
+        self.opened
+            .extend(self.over.iter().copied().filter(|&at| open(at)));
+        for &at in &self.opened[from..] {
             let class = facts[at as usize].class;
             if !self.open.insert(class) {
                 self.far_open.push(class);
             }
         }
-        let widened = self.opened.len() > before;
         self.far_open.sort_unstable();
-        self.opened.sort_unstable();
-        widened
+        from
+    }
+
+    /// Whether an encoder of `class` is among the opened from `from` on.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn opened_from(&self, from: usize, facts: &[EncoderFacts], class: u32) -> bool {
+        let of_class = |&at: &u32| facts[at as usize].class == class;
+        self.opened[from..].iter().any(of_class)
     }
 
     #[cold]

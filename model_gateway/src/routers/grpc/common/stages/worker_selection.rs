@@ -10783,6 +10783,62 @@ mod tests {
         }
     }
 
+    /// One worker of each encoder's pair is stalled, a prefill and a decode: the healthy decode and
+    /// the healthy prefill left do not pair.
+    #[test]
+    fn a_crossed_stall_is_refused_by_classic_and_placed_by_the_engine() {
+        use smg_worker::identity::basic::StallReason;
+
+        let model = "epd-crossed-stall";
+        let url = |port: u16| format!("grpc://127.0.0.1:{port}");
+        let (open, over) = ("ECOtherConnector", "ECCPUConnector");
+        let crossings = [[9572, 9575], [9574, 9573]];
+        for (engine, stalled) in [false, true]
+            .into_iter()
+            .flat_map(|engine| crossings.map(|stalled| (engine, stalled)))
+        {
+            let fleet = [
+                (9570, WorkerType::Encode, open, "one", true),
+                (9571, WorkerType::Encode, over, "two", true),
+                (9572, WorkerType::Prefill, open, "one", true),
+                (9573, WorkerType::Prefill, over, "two", true),
+                (9574, WorkerType::Decode, open, "one", true),
+                (9575, WorkerType::Decode, over, "two", true),
+            ];
+            let registry = hints_fleet(model, &fleet);
+            let worker = |port| registry.get_by_url(&url(port)).expect("registered");
+            registry.set_worker_overloaded(&worker(9571), true);
+            for port in stalled {
+                worker(port).set_stall(Some(StallReason::Wedged));
+            }
+            let stage = WorkerSelectionStage::new(
+                registry,
+                Arc::new(epd_policies(None, engine, false)),
+                WorkerSelectionMode::EncodePrefillDecode,
+                None,
+            );
+            let placed = stage.select_encode_prefill_decode_workers(
+                model,
+                PlacementInputs::default(),
+                &[vec![1]],
+                one_image(false),
+                None,
+            );
+            let pair = placed.ok().map(|(_, prefill, decode, _)| {
+                [prefill, decode].map(|worker| worker.url().to_owned())
+            });
+            let first = [9572, 9574].map(url);
+            let second = [9573, 9575].map(url);
+            match pair {
+                None => assert!(!engine, "the engine takes a stalled pair: {stalled:?}"),
+                Some(pair) => assert!(
+                    engine && (pair == first || pair == second),
+                    "{stalled:?}: {pair:?}"
+                ),
+            }
+        }
+    }
+
     fn hints_fleet(
         model: &str,
         fleet: &[(u16, WorkerType, &str, &str, bool)],

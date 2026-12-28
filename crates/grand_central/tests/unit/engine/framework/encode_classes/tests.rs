@@ -440,7 +440,11 @@ fn an_encoders_facts_are_its_class_and_what_its_offer_states() {
 fn a_class_with_none_open_opens_and_an_open_one_keeps_its_encoders() {
     // Numbers past the bit set's width go to the lists beside it.
     for (first, second) in [(1, 2), (500, 900), (900, 500)] {
-        let row = |at: u32| Candidate::ready(at, WorkerId(u64::from(at)), Role::Encode);
+        let row = |at: u32| {
+            let mut row = Candidate::ready(at, WorkerId(u64::from(at)), Role::Encode);
+            row.health.overloaded = at != 1;
+            row
+        };
         let rows: Vec<Candidate> = (0..6).map(row).collect();
         let class = |class| EncoderFacts {
             class,
@@ -450,13 +454,23 @@ fn a_class_with_none_open_opens_and_an_open_one_keeps_its_encoders() {
         let taken = |at: usize, _: &Candidate, _: EncoderFacts| at != 4;
         let mut classes = EncoderClasses::default();
         let mut widened = |places: Option<&[u32]>| {
-            classes.read(&rows, &facts, places, taken, |row| row.position == 1);
-            let opened = classes.open_shut(&rows, &facts, places, taken, |_| true);
+            classes.read(&rows, &facts, places, taken, |row| !row.health.overloaded);
+            let reached = |at| places.is_none_or(|places| places.contains(&at));
+            let shut = classes.keep_shut(&facts, reached);
+            let from = classes.open_shut(&facts, |_| true);
+            let of = [first, second].map(|class| classes.opened_from(from, &facts, class));
             let open = classes.every_open(&[first, second]);
-            (opened, open, classes.opened().to_vec())
+            (shut, of, open, classes.opened().to_vec())
         };
-        assert_eq!(widened(None), (true, true, vec![0, 1, 3]));
-        assert_eq!(widened(Some(&[1, 3, 5])), (true, true, vec![1, 3]));
-        assert_eq!(widened(Some(&[1, 2, 4])), (false, false, vec![1]));
+        let second_opens = [false, true];
+        assert_eq!(widened(None), (true, second_opens, true, vec![1, 0, 3]));
+        assert_eq!(
+            widened(Some(&[1, 3, 5])),
+            (true, second_opens, true, vec![1, 3])
+        );
+        assert_eq!(
+            widened(Some(&[1, 2, 4])),
+            (false, [false; 2], false, vec![1])
+        );
     }
 }

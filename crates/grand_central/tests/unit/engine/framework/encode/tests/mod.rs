@@ -1,6 +1,9 @@
-use std::sync::{
-    atomic::{AtomicU32, Ordering},
-    Arc,
+use std::{
+    cell::Cell,
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc,
+    },
 };
 
 use super::*;
@@ -35,6 +38,10 @@ mod scratch;
 mod sheds_and_declines;
 mod vision;
 mod wires;
+
+thread_local! {
+    pub(super) static USABLE_PAIR_READS: Cell<usize> = const { Cell::new(0) };
+}
 
 fn own(profile: &mut Arc<Profile>) -> &mut Profile {
     Arc::get_mut(profile).expect("a profile held once")
