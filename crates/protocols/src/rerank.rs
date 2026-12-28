@@ -374,6 +374,14 @@ pub(crate) mod fast_json {
         i
     }
 
+    #[inline(always)]
+    pub(crate) fn trim_spare(s: &mut String) {
+        let cap = s.capacity();
+        if (1..=64).contains(&cap) && s.len() * 2 <= cap {
+            s.shrink_to_fit();
+        }
+    }
+
     #[cold]
     #[inline(never)]
     pub(crate) fn unescape_json_str(start: &str) -> Option<(String, &str)> {
@@ -419,7 +427,10 @@ pub(crate) mod fast_json {
                 _ => out.push_str(body.get(seg..i)?),
             }
             match *bytes.get(i)? {
-                b'"' => return Some((out, body.get(i + 1..)?)),
+                b'"' => {
+                    trim_spare(&mut out);
+                    return Some((out, body.get(i + 1..)?));
+                }
                 b'\\' => {
                     let (ch, step) = match *bytes.get(i + 1)? {
                         e @ (b'"' | b'\\' | b'/') => (e as char, 2),
