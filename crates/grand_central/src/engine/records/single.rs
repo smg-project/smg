@@ -307,11 +307,18 @@ impl PoolRecords {
             self.say_whole(rows, scratch);
         }
         let written;
-        let cx = if cx.stalled.is_empty() {
-            cx
+        let written_pool;
+        let (cx, pool_facts) = if cx.stalled.is_empty() {
+            (cx, pool_facts)
         } else {
             written = vetoes::written(engine, facts.model, facts.phase, rows, cx);
-            &written
+            let pool_facts = if cx.has_hard_exclusions() && written.stalled.is_empty() {
+                written_pool = with_written_vetoes(self, pool_facts, cx);
+                &written_pool
+            } else {
+                pool_facts
+            };
+            (&written, pool_facts)
         };
         if ASKED {
             engine.decide_by_request(facts, pool_facts, rows, cx, scratch)
@@ -363,6 +370,44 @@ impl PoolRecords {
             }
             RetryDraw::Draws(drawn) => ControlFlow::Continue(drawn.filter(|_| asked)),
         }
+    }
+}
+
+/// Folds gateway veto sets into `PoolFacts::reach` when `vetoes::written` moves `stalled`/`held`
+/// onto the written candidate rows, preserving separate hard-retry cursors across distinct vetoes.
+fn with_written_vetoes<'f>(
+    pool: &PoolRecords,
+    pool_facts: &PoolFacts<'f>,
+    cx: &Constraints<'_>,
+) -> PoolFacts<'f> {
+    use std::hash::Hasher;
+
+    use rustc_hash::FxHasher;
+
+    let mut key = FxHasher::default();
+    key.write_u64(pool_facts.reach);
+    let mut total = 0usize;
+    for slice in [cx.stalled, cx.held] {
+        let mut count = 0usize;
+        for &place in slice {
+            if pool
+                .fixed()
+                .get(place as usize)
+                .is_some_and(|row| cx.admits_place(place, row.engine))
+            {
+                key.write_u32(place);
+                count += 1;
+            }
+        }
+        key.write_usize(count);
+        total += count;
+    }
+    if total == 0 {
+        return *pool_facts;
+    }
+    PoolFacts {
+        reach: key.finish(),
+        ..*pool_facts
     }
 }
 
@@ -617,12 +662,19 @@ fn by_canary_as<const VETOED: bool>(
             pool.say_whole(rows, scratch);
         }
         let written;
-        let cx = if VETOED {
+        let written_pool;
+        let (cx, pool_facts) = if VETOED {
             written = vetoes::written(engine, facts.model, facts.phase, rows, cx);
-            &written
+            let pool_facts = if cx.has_hard_exclusions() && written.stalled.is_empty() {
+                written_pool = with_written_vetoes(pool, &pool_facts, cx);
+                &written_pool
+            } else {
+                &pool_facts
+            };
+            (&written, pool_facts)
         } else {
-            cx
+            (cx, &pool_facts)
         };
-        engine.decide_by_canary(facts, &pool_facts, rows, cx, scratch)
+        engine.decide_by_canary(facts, pool_facts, rows, cx, scratch)
     })
 }

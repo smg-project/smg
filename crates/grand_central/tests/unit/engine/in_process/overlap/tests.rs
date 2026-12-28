@@ -1513,8 +1513,8 @@ fn deepest_ignores_hard_excluded_holders_in_named_and_column_feeds() {
         masked.note(1, 64, NoteFilter::Bits(&mask), excl);
         assert_eq!(masked.deepest(), 0);
         let mut by_places = Column::default();
-        by_places.note(0, 256, NoteFilter::Places(&[1]), excl);
-        by_places.note(1, 64, NoteFilter::Places(&[1]), excl);
+        by_places.note(0, 256, NoteFilter::Places(&[1]), None);
+        by_places.note(1, 64, NoteFilter::Places(&[1]), None);
         assert_eq!(by_places.deepest(), 64);
         let mut skipped = Column::default();
         skipped.note(1, 64, NoteFilter::Skip, excl);

@@ -4477,6 +4477,7 @@ fn run_drawn_written_four_alike(
 )]
 fn run_whole_hard_turns(
     engine: &Engine,
+    turns: &RoundRobin,
     index: u16,
     facts: &RequestFacts<'_>,
     pool: &PoolFacts<'_>,
@@ -4484,6 +4485,7 @@ fn run_whole_hard_turns(
     cx: &Constraints<'_>,
     buf: &mut Buffers,
     retry_key: u64,
+    reserved: Option<u32>,
 ) -> Decision {
     let at = usize::from(index);
     let profile = engine.planned_at(index);
@@ -4494,7 +4496,6 @@ fn run_whole_hard_turns(
             profile, index, facts, pool, candidates, emptied_by, buf, None,
         );
     }
-    let turns = engine.hard_retry_turns();
     let rows = candidates.len();
     let mut targets = Targets::new();
     score_and(
@@ -4511,13 +4512,18 @@ fn run_whole_hard_turns(
                 kept.windows(2).all(|w| w[0] < w[1]),
                 "survivor indices must remain sorted ascending for retry-cursor lookup"
             );
-            let chosen = turns.advance_to(retry_key, |cur| {
-                let at = (cur as usize) % rows;
-                let idx = kept.partition_point(|&pos| (pos as usize) < at) % kept.len();
-                let pos = kept[idx] as usize;
-                let step = (pos + rows - at) % rows + 1;
-                (idx, step as u64)
-            });
+            // Reuse the slot already claimed in `draw_turns_hard` when a soft filter stepped aside.
+            let chosen = if let Some(idx) = reserved.and_then(|pos| kept.binary_search(&pos).ok()) {
+                idx
+            } else {
+                turns.advance_to(retry_key, |cur| {
+                    let at = (cur as usize) % rows;
+                    let idx = kept.partition_point(|&pos| (pos as usize) < at) % kept.len();
+                    let pos = kept[idx] as usize;
+                    let step = (pos + rows - at) % rows + 1;
+                    (idx, step as u64)
+                })
+            };
             push_turn(candidates, kept, chosen, targets);
         },
     );
@@ -4532,14 +4538,15 @@ fn run_whole_hard_turns(
     })
 }
 
-/// Domain-separated turn key for hard-excluded catalog `RoundRobin` retries so they never consume
-/// the shared pool turn or collide across profiles.
+/// Domain-separated turn key for hard-excluded catalog `RoundRobin` retries, distinguishing
+/// effective gateway vetoes and exclusions so callers with different survivor sets do not collide.
 fn hard_retry_turn_key(
-    index: u16,
     turnless: bool,
     facts: &RequestFacts<'_>,
     pool: &PoolFacts<'_>,
-    rows: usize,
+    candidates: &[Candidate],
+    cx: &Constraints<'_>,
+    tests: Option<RowTests>,
     hard: &HardExclusions<'_>,
 ) -> u64 {
     use std::hash::Hasher;
@@ -4548,8 +4555,8 @@ fn hard_retry_turn_key(
 
     let mut key = FxHasher::default();
     key.write_u64(0x6861_7264_7265_7472);
-    key.write_u16(index);
     key.write_u8(u8::from(turnless));
+    key.write_u8(u8::from(cx.overload_lifted));
     if facts.model_fingerprint == ModelFingerprint::NONE {
         key.write(facts.model.as_bytes());
     } else {
@@ -4558,7 +4565,7 @@ fn hard_retry_turn_key(
     key.write_u8(facts.phase as u8);
     key.write_u64(pool.membership_epoch);
     key.write_u64(pool.reach);
-    key.write_usize(rows);
+    key.write_usize(candidates.len());
     key.write_usize(hard.places.len());
     for &place in hard.places {
         key.write_u32(place);
@@ -4567,18 +4574,54 @@ fn hard_retry_turn_key(
     for &engine in hard.engines {
         key.write_u32(engine);
     }
+    let has_healthy = tests.is_none_or(RowTests::has_healthy);
+    let mut write_masked = |slice: &[u32]| {
+        let mut count = 0usize;
+        if has_healthy {
+            for &place in slice {
+                if candidates
+                    .get(place as usize)
+                    .is_some_and(|row| hard.admits(row.position, row.engine))
+                {
+                    key.write_u32(place);
+                    count += 1;
+                }
+            }
+        }
+        key.write_usize(count);
+    };
+    write_masked(cx.stalled);
+    write_masked(cx.held);
+    let (mut excl_count, mut excl_xor, mut excl_sum) = (0usize, 0u64, 0u64);
+    if tests.is_none_or(RowTests::tests_tried) {
+        for &id in cx.excluded {
+            let mixed = id.0.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(27);
+            excl_count += 1;
+            excl_xor ^= mixed;
+            excl_sum = excl_sum.wrapping_add(mixed);
+        }
+    }
+    key.write_usize(excl_count);
+    key.write_u64(excl_xor);
+    key.write_u64(excl_sum);
     key.finish()
 }
 
-/// Bounded draw for hard-excluded catalog `RoundRobin` pickers, skipping excluded slots before
-/// probing live worker state while sharing one atomic cursor with [`run_whole_hard_turns`].
+/// Bounded draw for hard-excluded catalog `RoundRobin` pickers, skipping excluded and veto-masked
+/// slots before probing live worker state while sharing one cursor with [`run_whole_hard_turns`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared retry cursor, key, candidates, exclusions, veto mask, probe callback, kept buffer, and reserved slot"
+)]
 fn draw_turns_hard(
     turns: &RoundRobin,
     retry_key: u64,
     candidates: &[Candidate],
     hard: &HardExclusions<'_>,
+    masked_cx: Option<&Constraints<'_>>,
     keep: &mut dyn FnMut(&Candidate) -> bool,
     kept: &mut Vec<u32>,
+    reserved: &mut Option<u32>,
 ) -> bool {
     let rows = candidates.len();
     let probes = (DRAW_BOUND as usize).min(rows.saturating_sub(1));
@@ -4587,7 +4630,9 @@ fn draw_turns_hard(
         for step in 0..=probes {
             let at = (start + step) % rows;
             let row = &candidates[at];
-            if hard.admits(row.position, row.engine) {
+            if hard.admits(row.position, row.engine)
+                && masked_cx.is_none_or(|cx| !cx.masks(row.position))
+            {
                 return (Some(at), (step + 1) as u64);
             }
         }
@@ -4597,6 +4642,7 @@ fn draw_turns_hard(
         return false;
     };
     if !keep(&candidates[pick]) {
+        *reserved = Some(pick as u32);
         return false;
     }
     kept.push(pick as u32);
@@ -4633,25 +4679,30 @@ fn run_drawn(
     }
     buf.reserve_empty(candidates.len());
     buf.reserve_exclusions(rows, facts.tried, cx.excluded);
-    let retry_key = cx
+    let eff_tests = rows.map(|t| if set.healthy { t.with_healthy() } else { t });
+    let masked_cx = eff_tests.is_some_and(|t| t.masked(cx)).then_some(cx);
+    let retry_turns = cx
         .hard_excluded
-        .filter(|_| {
-            cx.places.is_none()
-                && engine.set_turns[at]
-                && facts.tried.is_empty()
-                && !candidates.is_empty()
-        })
-        .map(|hard| hard_retry_turn_key(index, buf.turnless, facts, pool, candidates.len(), hard));
+        .filter(|_| cx.places.is_none() && facts.tried.is_empty() && !candidates.is_empty())
+        .and_then(|hard| {
+            let turns = engine.hard_retry_turns(at)?;
+            let key =
+                hard_retry_turn_key(buf.turnless, facts, pool, candidates, cx, eff_tests, hard);
+            Some((turns, key))
+        });
+    let mut reserved = None;
     let mut draw = Draw::new(facts.seed);
     let mut draw_by = |ask: &mut dyn FnMut(&Candidate) -> bool| match cx.hard_excluded {
-        Some(hard) if engine.set_turns[at] => retry_key.is_some_and(|key| {
+        Some(hard) if engine.set_turns[at] => retry_turns.is_some_and(|(turns, key)| {
             draw_turns_hard(
-                engine.hard_retry_turns(),
+                turns,
                 key,
                 candidates,
                 hard,
+                masked_cx,
                 ask,
                 &mut buf.kept,
+                &mut reserved,
             )
         }),
         Some(_) if profile.picker.takes_turns() => false,
@@ -4733,8 +4784,10 @@ fn run_drawn(
             });
         }
     }
-    let mut decision = match retry_key {
-        Some(key) => run_whole_hard_turns(engine, index, after, pool, set, cx, buf, key),
+    let mut decision = match retry_turns {
+        Some((turns, key)) => run_whole_hard_turns(
+            engine, turns, index, after, pool, set, cx, buf, key, reserved,
+        ),
         None => run_whole_behind_draw(engine, index, after, pool, set, cx, buf),
     };
     match &mut decision {
@@ -4777,10 +4830,17 @@ impl OwnPicker {
 
 impl Engine {
     pub(crate) fn made_by_a_catalog(&mut self) {
-        let tables = self.own_pickers.iter_mut().zip(self.set_turns.iter_mut());
-        for ((own, turns), profile) in tables.zip(&self.profiles) {
+        for ((own, turns), (retry, profile)) in self
+            .own_pickers
+            .iter_mut()
+            .zip(&mut self.set_turns)
+            .zip(self.hard_retry_turns.iter_mut().zip(&self.profiles))
+        {
             *own = OwnPicker::named(profile.picker.name());
             *turns = *own == Some(OwnPicker::Turns);
+            if *turns {
+                retry.get_or_insert_with(|| Arc::new(OnceLock::new()));
+            }
         }
         #[cfg(feature = "in-process")]
         {
@@ -4832,8 +4892,11 @@ impl Engine {
     }
 
     #[inline]
-    fn hard_retry_turns(&self) -> &RoundRobin {
-        self.hard_retry_turns.get_or_init(RoundRobin::new)
+    fn hard_retry_turns(&self, at: usize) -> Option<&RoundRobin> {
+        self.hard_retry_turns
+            .get(at)?
+            .as_deref()
+            .map(|cell| cell.get_or_init(RoundRobin::new))
     }
 
     #[cfg(feature = "in-process")]
@@ -5192,12 +5255,17 @@ fn run_drawn_written<const AGAIN: bool, const IMPLICIT_HEALTHY: bool>(
         buf.reserve_exclusions(tests, facts.tried, cx.excluded);
         buf.before_soft.clear();
     }
-    let retry_key = cx
-        .hard_excluded
-        .filter(|_| engine.set_turns[at] && facts.tried.is_empty() && !fixed.is_empty())
-        .map(|hard| hard_retry_turn_key(index, buf.turnless, facts, pool, fixed.len(), hard));
-    let mut draw = Draw::new(facts.seed);
     let masked = tests.is_some_and(|tests| tests.masked(cx));
+    let retry_turns = cx
+        .hard_excluded
+        .filter(|_| facts.tried.is_empty() && !fixed.is_empty())
+        .and_then(|hard| {
+            let turns = engine.hard_retry_turns(at)?;
+            let key = hard_retry_turn_key(buf.turnless, facts, pool, fixed, cx, tests, hard);
+            Some((turns, key))
+        });
+    let mut reserved = None;
+    let mut draw = Draw::new(facts.seed);
     let hard = cx.has_hard_exclusions();
     debug_assert!(
         cx.places.is_none(),
@@ -5297,9 +5365,20 @@ fn run_drawn_written<const AGAIN: bool, const IMPLICIT_HEALTHY: bool>(
                     }
                 };
                 match cx.hard_excluded {
-                    Some(hard) if engine.set_turns[at] => retry_key.is_some_and(|key| {
-                        draw_turns_hard(engine.hard_retry_turns(), key, fixed, hard, &mut ask, kept)
-                    }),
+                    Some(hard) if engine.set_turns[at] => {
+                        retry_turns.is_some_and(|(turns, key)| {
+                            draw_turns_hard(
+                                turns,
+                                key,
+                                fixed,
+                                hard,
+                                masked.then_some(cx),
+                                &mut ask,
+                                kept,
+                                &mut reserved,
+                            )
+                        })
+                    }
                     Some(_) if engine.takes_turns[at] => false,
                     _ => picker.draw_first(facts, pool, fixed, &mut ask, kept, &mut draw),
                 }
@@ -5429,8 +5508,10 @@ fn run_drawn_written<const AGAIN: bool, const IMPLICIT_HEALTHY: bool>(
         healthy: IMPLICIT_HEALTHY && raw_tests.is_none_or(|t| !t.has_healthy()),
         vetoed,
     };
-    let mut decision = match retry_key {
-        Some(key) => run_whole_hard_turns(engine, index, after, pool, set, cx, buf, key),
+    let mut decision = match retry_turns {
+        Some((turns, key)) => run_whole_hard_turns(
+            engine, turns, index, after, pool, set, cx, buf, key, reserved,
+        ),
         None => run_whole_behind_draw(engine, index, after, pool, set, cx, buf),
     };
     match &mut decision {
@@ -6180,7 +6261,7 @@ pub struct Engine {
     #[cfg(feature = "in-process")]
     held_masks: Vec<u64>,
     set_turns: Box<[bool]>,
-    hard_retry_turns: OnceLock<RoundRobin>,
+    hard_retry_turns: Box<[Option<Arc<OnceLock<RoundRobin>>>]>,
     #[cfg(feature = "in-process")]
     turns_a_set: bool,
     #[cfg(feature = "in-process")]
@@ -7675,8 +7756,8 @@ impl Engine {
             unasked,
             #[cfg(feature = "in-process")]
             held_masks: Vec::new(),
+            hard_retry_turns: vec![None; set_turns.len()].into_boxed_slice(),
             set_turns,
-            hard_retry_turns: OnceLock::new(),
             #[cfg(feature = "in-process")]
             turns_a_set: false,
             #[cfg(feature = "in-process")]
@@ -7936,6 +8017,7 @@ impl Engine {
             let Some(stood) = stood else { continue };
             self.profiles[at] = Arc::clone(&standing.profiles[stood]);
             self.born[at] = standing.born[stood];
+            self.hard_retry_turns[at].clone_from(&standing.hard_retry_turns[stood]);
         }
     }
 

@@ -2426,7 +2426,7 @@ fn custom_turn_taking_picker_keeps_whole_pass_under_hard_exclusions() {
 
     impl Picker for LastSurvivor {
         fn name(&self) -> &'static str {
-            "last-survivor"
+            "round-robin"
         }
 
         fn draws_first(&self) -> bool {
@@ -2488,6 +2488,11 @@ fn custom_turn_taking_picker_keeps_whole_pass_under_hard_exclusions() {
 
     let mut facts = single();
     facts.now_micros = live.now_micros();
+    let unsaid = pool.facts(&live, false);
+    assert!(
+        engine.drawn_for(&facts, &unsaid, workers.len()).is_some(),
+        "non-catalog round-robin must enter the written draw path"
+    );
     let pick = decide(&engine, &pool, &workers, &live, &mut facts, &cx);
     assert_eq!(seen_len.load(Ordering::SeqCst), 15);
     assert_eq!(
@@ -2521,4 +2526,200 @@ fn custom_turn_taking_picker_keeps_whole_pass_under_hard_exclusions() {
             .position,
         14
     );
+}
+
+#[test]
+fn round_robin_hard_exclusion_soft_filter_fallback_visits_every_survivor() {
+    use crate::engine::view::HardExclusions;
+
+    let size = 16;
+    let doc_json = r#"{
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "rr": {
+                "filter": [
+                    "healthy",
+                    { "has-room": { "used": { "candidate.in_flight": 1 }, "capacity_per_worker": 1 } }
+                ],
+                "pick": "round-robin"
+            }
+        },
+        "bindings": [{ "profile": "rr" }]
+    }"#;
+    for canary in [false, true] {
+        let doc: PolicySpec = serde_json::from_str(doc_json).expect("valid policy");
+        let spec = if canary {
+            let own = doc.profiles.get("rr").expect("profile").clone();
+            applied_of(with_second(doc, own, Some(100)))
+        } else {
+            applied_of(doc)
+        };
+        let clock = DecisionClock::new();
+        let workers = fleet(size);
+        for worker in &workers {
+            worker.increment_load();
+            worker.increment_load();
+        }
+        let pool = PoolRecords::new(&workers, &spec, &clock);
+        let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
+        let hard = HardExclusions {
+            places: &[0, 1],
+            engines: &[],
+        };
+        let cx = Constraints {
+            hard_excluded: Some(&hard),
+            ..Constraints::default()
+        };
+        let survivors = size - 2;
+        let mut picks = Vec::with_capacity(survivors * 2);
+        for i in 0..(survivors * 2) {
+            let mut facts = single();
+            facts.seed = i as u64 + 1;
+            facts.now_micros = live.now_micros();
+            let decision = if canary {
+                decide_by_canary(spec.engine(), &pool, &workers, &live, &mut facts, &cx)
+            } else {
+                decide(spec.engine(), &pool, &workers, &live, &mut facts, &cx)
+            };
+            picks.push(
+                decision
+                    .pick()
+                    .expect("a pick")
+                    .targets
+                    .first()
+                    .expect("t")
+                    .position as usize,
+            );
+        }
+        for w in picks.windows(2) {
+            let expected = 2 + ((w[0] - 2 + 1) % survivors);
+            assert_eq!(w[1], expected, "canary={canary}: picks={picks:?}");
+        }
+    }
+}
+
+#[test]
+fn round_robin_hard_exclusion_separates_gateway_veto_sets() {
+    use crate::engine::view::HardExclusions;
+
+    let (spec, clock) = (applied("round_robin"), DecisionClock::new());
+    let workers = fleet(16);
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
+    let hard = HardExclusions {
+        places: &[0],
+        engines: &[],
+    };
+    let stalled_a: Vec<u32> = (1..16).filter(|p| !matches!(p, 1 | 5)).collect();
+    let stalled_b: Vec<u32> = (1..16).filter(|p| !matches!(p, 7 | 11)).collect();
+    let mut stalled_c = vec![0];
+    stalled_c.extend_from_slice(&stalled_a);
+    let cx_a = Constraints {
+        stalled: &stalled_a,
+        hard_excluded: Some(&hard),
+        ..Constraints::default()
+    };
+    let cx_b = Constraints {
+        stalled: &stalled_b,
+        hard_excluded: Some(&hard),
+        ..Constraints::default()
+    };
+    let cx_c = Constraints {
+        stalled: &stalled_c,
+        hard_excluded: Some(&hard),
+        ..Constraints::default()
+    };
+    let mut picks_a = Vec::new();
+    let mut picks_b = Vec::new();
+    for _ in 0..8 {
+        let mut fa = single();
+        fa.now_micros = live.now_micros();
+        picks_a.push(
+            decide(spec.engine(), &pool, &workers, &live, &mut fa, &cx_a)
+                .pick()
+                .expect("a")
+                .targets
+                .first()
+                .expect("t")
+                .position,
+        );
+        let mut fb = single();
+        fb.now_micros = live.now_micros();
+        picks_b.push(
+            decide(spec.engine(), &pool, &workers, &live, &mut fb, &cx_b)
+                .pick()
+                .expect("b")
+                .targets
+                .first()
+                .expect("t")
+                .position,
+        );
+    }
+    assert!(picks_a.iter().all(|&p| p == 1 || p == 5), "{picks_a:?}");
+    assert!(picks_b.iter().all(|&p| p == 7 || p == 11), "{picks_b:?}");
+    assert!(picks_a.windows(2).all(|w| w[0] != w[1]), "{picks_a:?}");
+    assert!(picks_b.windows(2).all(|w| w[0] != w[1]), "{picks_b:?}");
+
+    // Identical effective veto sets (differing only on already hard-excluded row 0) share a cursor.
+    let mut picks_ac = Vec::new();
+    for _ in 0..4 {
+        for cx in [&cx_a, &cx_c] {
+            let mut f = single();
+            f.now_micros = live.now_micros();
+            picks_ac.push(
+                decide(spec.engine(), &pool, &workers, &live, &mut f, cx)
+                    .pick()
+                    .expect("ac")
+                    .targets
+                    .first()
+                    .expect("t")
+                    .position,
+            );
+        }
+    }
+    assert!(picks_ac.windows(2).all(|w| w[0] != w[1]), "{picks_ac:?}");
+}
+
+#[test]
+fn round_robin_hard_exclusion_shares_cursor_across_keep_from_variants() {
+    use crate::engine::view::HardExclusions;
+
+    let base = applied("round_robin");
+    let mut a = applied("round_robin");
+    let mut b = applied("round_robin");
+    a.keep_from(&base);
+    b.keep_from(&base);
+    let clock = DecisionClock::new();
+    let workers = fleet(16);
+    let pool = PoolRecords::new(&workers, &base, &clock);
+    let live = Live::at(base.engine(), &clock, Instant::now(), None, None);
+    let hard = HardExclusions {
+        places: &[0],
+        engines: &[],
+    };
+    let cx = Constraints {
+        hard_excluded: Some(&hard),
+        ..Constraints::default()
+    };
+    let mut picks = Vec::new();
+    for _ in 0..4 {
+        for spec in [&a, &b] {
+            let mut f = single();
+            f.now_micros = live.now_micros();
+            picks.push(
+                decide(spec.engine(), &pool, &workers, &live, &mut f, &cx)
+                    .pick()
+                    .expect("pick")
+                    .targets
+                    .first()
+                    .expect("t")
+                    .position as usize,
+            );
+        }
+    }
+    for w in picks.windows(2) {
+        let expected = 1 + ((w[0] - 1 + 1) % 15);
+        assert_eq!(w[1], expected, "variants must share cursor: {picks:?}");
+    }
 }
