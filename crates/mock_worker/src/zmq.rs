@@ -41,7 +41,7 @@ use crate::{
     bootstrap::{accept_and_close, bind},
     config::{Config, Role},
     drain::InFlight,
-    engine::{Engine, GenEvent, LoadSnapshot, NewRequest, SchedEvent, SchedKind},
+    engine::{Engine, GenEvent, Injected, LoadSnapshot, NewRequest, SchedEvent, SchedKind},
     kv_zmq,
     script::{self, Answer, MatchedStop},
     stated_load,
@@ -1138,7 +1138,7 @@ pub async fn serve_until_with_kv(
                     continue;
                 }
                 let prompt = request.prompt_token_ids.clone().unwrap_or_default();
-                let max_new = if prefill_on_engine {
+                let mut max_new = if prefill_on_engine {
                     0
                 } else {
                     request
@@ -1209,6 +1209,53 @@ pub async fn serve_until_with_kv(
                     );
                     continue;
                 }
+                let mut stall = Duration::ZERO;
+                let mut cut = None;
+                if let Some((fault_engine, fault)) = take_request_fault(engine.as_ref(), cfg.role) {
+                    let cut_after = fault.after_tokens;
+                    if fault.status != 0 && cut_after.is_none() {
+                        let fault_engine = fault_engine.clone();
+                        if matches!(hand_over, HandOver::Now(_)) && fault.stall.is_zero() {
+                            fault_engine.record_failure();
+                            let _ = sink.send(terminal_batch(
+                                engine_index,
+                                request_id,
+                                EngineCoreFinishReason::Error,
+                                true,
+                            ));
+                            continue;
+                        }
+                        let hold = fault.stall;
+                        let fail_id = request_id.clone();
+                        let forwarder = forwarders.spawn(async move {
+                            let _in_flight = in_flight;
+                            let _unfinished = hand_over.landed().await;
+                            if !hold.is_zero() {
+                                tokio::time::sleep(hold).await;
+                            }
+                            fault_engine.record_failure();
+                            let _ = sink.send(terminal_batch(
+                                engine_index,
+                                fail_id,
+                                EngineCoreFinishReason::Error,
+                                true,
+                            ));
+                        });
+                        inflight.insert(
+                            request_id,
+                            Inflight {
+                                handle: forwarder,
+                                engine: EngineHandOff::None,
+                            },
+                        );
+                        continue;
+                    }
+                    stall = fault.stall;
+                    if let Some(after) = cut_after {
+                        max_new = max_new.min(after.saturating_add(1));
+                        cut = Some((after, fault_engine.cut_counter()));
+                    }
+                }
                 let (gen_tx, gen_rx) = mpsc::unbounded_channel::<GenEvent>();
                 let cache_salt = request.cache_salt;
                 let start = {
@@ -1243,10 +1290,11 @@ pub async fn serve_until_with_kv(
                     engine.clone(),
                     prefill_on_engine,
                     include_finished,
+                    cut,
                     in_flight,
                 );
                 let (forwarder, hand_off) = match hand_over {
-                    HandOver::Now(unfinished) => {
+                    HandOver::Now(unfinished) if stall.is_zero() => {
                         start();
                         let handle = forwarders.spawn(async move {
                             let _unfinished = unfinished;
@@ -1257,7 +1305,7 @@ pub async fn serve_until_with_kv(
                             .map_or(EngineHandOff::None, EngineHandOff::Submitted);
                         (handle, hand_off)
                     }
-                    late @ HandOver::After(..) => {
+                    late => {
                         let (hand_off, submit_state) = match engine.clone() {
                             Some(engine) => {
                                 let (hand_off, state) = EngineHandOff::pending(engine);
@@ -1267,6 +1315,9 @@ pub async fn serve_until_with_kv(
                         };
                         let handle = forwarders.spawn(async move {
                             let _unfinished = late.landed().await;
+                            if !stall.is_zero() {
+                                tokio::time::sleep(stall).await;
+                            }
                             let submitted = match submit_state {
                                 Some(state) => EngineHandOff::try_submit(&state, start),
                                 None => {
@@ -1348,6 +1399,11 @@ pub async fn serve_until_with_kv(
     kv_guard.stop().await;
 }
 
+fn take_request_fault(engine: Option<&Engine>, role: Option<Role>) -> Option<(&Engine, Injected)> {
+    let engine = engine.filter(|_| matches!(role, None | Some(Role::Decode)))?;
+    Some((engine, engine.inject()?))
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "one request's wire facts, handed to its forwarder task"
@@ -1360,9 +1416,13 @@ async fn forward_request(
     engine: Option<Engine>,
     prefill_only: bool,
     include_finished: bool,
+    cut: Option<(u32, Arc<AtomicU64>)>,
     _in_flight: InFlight,
 ) {
     let mut prefill_reported = engine.is_none();
+    let mut emitted = 0u32;
+    let mut cut_triggered = false;
+    let mut cut_scheduling = Vec::new();
     let clock = engine.as_ref().map(Engine::clock);
     while let Some(event) = gen_rx.recv().await {
         let load = engine
@@ -1376,8 +1436,18 @@ async fn forward_request(
                 cached_tokens,
                 scheduling,
             } => {
+                if let Some((after, cut_total)) = &cut {
+                    if emitted >= *after {
+                        if !cut_triggered {
+                            cut_triggered = true;
+                            cut_total.fetch_add(1, Ordering::Relaxed);
+                        }
+                        cut_scheduling.extend(scheduling);
+                        continue;
+                    }
+                }
                 let prefill =
-                    (!prefill_reported).then(|| prefill_stats(prompt_tokens, cached_tokens, true));
+                    (!prefill_reported).then(|| prefill_stats(prompt_tokens, cached_tokens));
                 prefill_reported = true;
                 let events = clock.and_then(|clock| wire_events(scheduling, clock));
                 let batch = token_batch(
@@ -1393,6 +1463,7 @@ async fn forward_request(
                 if !out.send(batch) {
                     return;
                 }
+                emitted = emitted.saturating_add(1);
             }
             GenEvent::Done {
                 finish_reason,
@@ -1401,14 +1472,23 @@ async fn forward_request(
                 scheduling,
                 ..
             } => {
-                let mut finish = map_finish(finish_reason);
+                let mut finish = if cut_triggered {
+                    EngineCoreFinishReason::Error
+                } else {
+                    map_finish(finish_reason)
+                };
                 if prefill_only && finish == EngineCoreFinishReason::Length {
                     finish = EngineCoreFinishReason::Stop;
                 }
                 let include_set = include_finished || finish == EngineCoreFinishReason::Abort;
-                let prefill = (!prefill_reported).then(|| {
-                    prefill_stats(prompt_tokens, cached_tokens, prefill_completed(finish))
-                });
+                let prefill = (!prefill_reported && prefill_completed(finish))
+                    .then(|| prefill_stats(prompt_tokens, cached_tokens));
+                let scheduling = if cut_scheduling.is_empty() {
+                    scheduling
+                } else {
+                    cut_scheduling.extend(scheduling);
+                    cut_scheduling
+                };
                 let events = clock.and_then(|clock| wire_events(scheduling, clock));
                 let batch = token_batch(
                     engine_index,
@@ -1434,27 +1514,19 @@ fn prefill_completed(finish: EngineCoreFinishReason) -> bool {
     )
 }
 
-fn prefill_stats(prompt_tokens: u32, cached_tokens: u32, completed_prefill: bool) -> PrefillStats {
+fn prefill_stats(prompt_tokens: u32, cached_tokens: u32) -> PrefillStats {
     PrefillStats {
         num_prompt_tokens: prompt_tokens,
-        num_computed_tokens: if completed_prefill {
-            prompt_tokens.saturating_sub(cached_tokens)
-        } else {
-            0
-        },
+        num_computed_tokens: prompt_tokens.saturating_sub(cached_tokens),
         num_cached_tokens: cached_tokens,
         ..Default::default()
     }
 }
 
-fn scripted_prefill_stats(answer: &Answer, prompt_len: usize) -> PrefillStats {
-    let completed_prefill =
+fn scripted_prefill_stats(answer: &Answer, prompt_len: usize) -> Option<PrefillStats> {
+    let report =
         !answer.output_ids.is_empty() || prefill_completed(map_finish(&answer.finish_reason));
-    prefill_stats(
-        answer.prompt_tokens(prompt_len),
-        answer.cached_tokens,
-        completed_prefill,
-    )
+    report.then(|| prefill_stats(answer.prompt_tokens(prompt_len), answer.cached_tokens))
 }
 
 #[expect(
@@ -1481,7 +1553,7 @@ async fn scripted_request(
             last: true,
         });
     }
-    let prefill = scripted_prefill_stats(&answer, prompt_len);
+    let mut prefill = scripted_prefill_stats(&answer, prompt_len);
     if !answer.stall.is_zero() {
         tokio::time::sleep(answer.stall).await;
     }
@@ -1526,7 +1598,7 @@ async fn scripted_request(
                 new_logprobs,
                 finish_reason,
                 stop_reason,
-                prefill_stats: (n == 0).then(|| prefill.clone()),
+                prefill_stats: prefill.take(),
                 ..Default::default()
             }],
             scheduler_stats: load,
@@ -1888,9 +1960,10 @@ mod tests {
 
     use super::*;
     use crate::{
+        admin,
         config::SchedulerWire,
-        engine::{fleet_engines, EngineParams, TimingModel},
-        grpc,
+        engine::{fleet_engines, EngineParams, FaultScope, RequestFault, TimingModel},
+        grpc, tls,
     };
 
     type VllmClient = VllmEngineClient<Channel>;
@@ -2183,6 +2256,7 @@ mod tests {
                     None,
                     false,
                     include_finished,
+                    None,
                     InFlight::enter(),
                 ),
                 &id,
@@ -2206,6 +2280,113 @@ mod tests {
                 "{id}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn forward_request_cut_counts_at_token_k_plus_one_and_reads_load_at_done() {
+        let engine = Engine::spawn(linear_cfg(false, 10.0).engine);
+        let (hold_tx, mut hold_rx) = mpsc::unbounded_channel();
+        engine.submit_salted(
+            NewRequest {
+                request_id: "hold".into(),
+                prompt_token_ids: (1..=16).collect(),
+                max_new: 500,
+                choice: 0,
+                events: hold_tx,
+            },
+            None,
+        );
+        let _ = within(hold_rx.recv(), "hold first token").await;
+        engine.pause();
+        within(
+            async {
+                while engine.load().num_running_reqs != 1 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            },
+            "hold running",
+        )
+        .await;
+
+        let (gen_tx, gen_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (control_tx, _control_rx) = mpsc::unbounded_channel();
+        let sink = ForwardSink {
+            seq: 31,
+            tx: out_tx,
+            control_tx,
+        };
+        let cuts = Arc::new(AtomicU64::new(0));
+        #[expect(clippy::disallowed_methods, reason = "joined before the test returns")]
+        let task = tokio::spawn(forward_request(
+            "fwd-cut".into(),
+            0,
+            gen_rx,
+            sink,
+            Some(engine.clone()),
+            false,
+            false,
+            Some((1, Arc::clone(&cuts))),
+            InFlight::enter(),
+        ));
+
+        let tok = |token_id| GenEvent::Token {
+            token_id,
+            prompt_tokens: 16,
+            cached_tokens: 0,
+            scheduling: Vec::new(),
+        };
+        gen_tx.send(tok(10)).expect("tok 1");
+        let OutMsg::Forwarded { message: first, .. } =
+            within(out_rx.recv(), "tok 1 out").await.expect("first")
+        else {
+            panic!("expected forwarded token batch");
+        };
+        assert_eq!(
+            first.as_request_batch().expect("b").outputs[0].new_token_ids,
+            [10]
+        );
+
+        gen_tx.send(tok(11)).expect("tok 2");
+        within(
+            async {
+                while cuts.load(Ordering::Relaxed) != 1 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            },
+            "cut counted at token K+1 before Done",
+        )
+        .await;
+
+        engine.abort("hold".into());
+        wait_engine_idle(&engine).await;
+        gen_tx
+            .send(GenEvent::Done {
+                finish_reason: "length",
+                prompt_tokens: 16,
+                completion_tokens: 2,
+                cached_tokens: 0,
+                scheduling: Vec::new(),
+            })
+            .expect("done");
+        drop(gen_tx);
+
+        let OutMsg::Forwarded { message: last, .. } =
+            within(out_rx.recv(), "terminal out").await.expect("last")
+        else {
+            panic!("expected forwarded terminal batch");
+        };
+        let batch = last.as_request_batch().expect("request batch");
+        assert_eq!(
+            batch.outputs[0].finish_reason,
+            Some(EngineCoreFinishReason::Error)
+        );
+        assert!(batch.outputs[0].new_token_ids.is_empty());
+        assert_eq!(batch.finished_requests, None);
+        let stats = batch.scheduler_stats.as_ref().expect("scheduler stats");
+        assert_eq!((stats.num_running_reqs, stats.num_waiting_reqs), (0, 0));
+        assert_eq!(stats.kv_cache_usage, 0.0);
+        within(task, "forwarder done").await.expect("join ok");
     }
 
     #[tokio::test]
@@ -3061,7 +3242,12 @@ mod tests {
             drop(_dir);
         }
 
-        async fn send(client: &mut VllmClient, id: &str, prompt: &[u32], max_tokens: u32) {
+        async fn send(
+            client: &mut VllmClient,
+            id: &str,
+            prompt: &[u32],
+            max_tokens: u32,
+        ) -> Vec<vllm::GenerateResponse> {
             let req = vllm::GenerateRequest {
                 request_id: id.to_string(),
                 input: Some(vllm::generate_request::Input::Tokenized(
@@ -3078,14 +3264,18 @@ mod tests {
                 ..Default::default()
             };
             let mut stream = client.generate(req).await.expect("generate").into_inner();
-            while stream.message().await.expect("frame").is_some() {}
+            let mut frames = Vec::new();
+            while let Some(frame) = stream.message().await.expect("frame") {
+                frames.push(frame);
+            }
+            frames
         }
 
         async fn generate(&mut self, id: &str, prompt: &[u32], max_tokens: u32) {
-            Self::send(&mut self.client, id, prompt, max_tokens).await;
+            let _ = Self::send(&mut self.client, id, prompt, max_tokens).await;
         }
 
-        async fn prefill_throughput(&mut self) -> Option<f64> {
+        async fn load(&mut self) -> vllm::SchedulerLoad {
             let loads = self
                 .client
                 .get_loads(vllm::GetLoadsRequest::default())
@@ -3093,7 +3283,15 @@ mod tests {
                 .expect("get_loads")
                 .into_inner();
             assert_eq!(loads.loads.len(), 1);
-            loads.loads[0].prefill_throughput
+            loads.loads.into_iter().next().expect("one rank load")
+        }
+
+        async fn prefill_throughput(&mut self) -> Option<f64> {
+            self.load().await.prefill_throughput
+        }
+
+        async fn cache_hit_rate(&mut self) -> f64 {
+            self.load().await.cache_hit_rate
         }
     }
 
@@ -3415,7 +3613,7 @@ mod tests {
             aborted[0].finish_reason,
             Some(EngineCoreFinishReason::Abort)
         );
-        assert_eq!(aborted[0].prefill_stats, Some(want_prefill(40, 0, 0)));
+        assert_eq!(aborted[0].prefill_stats, None, "{aborted:?}");
         assert!(aborted[0].events.is_none());
 
         let _ = drain_outputs(&mut rank.submit("warm", &prompt, 1).await).await;
@@ -3435,6 +3633,112 @@ mod tests {
         assert!(rest.last().unwrap().events.is_none());
     }
 
+    #[tokio::test]
+    async fn an_engine_abort_mid_prefill_with_warm_cache_omits_prefill_stats() {
+        use vllm::generate_response::Response as GenResp;
+
+        let mut cfg = prefill_cfg(true);
+        cfg.engine.max_batched_tokens = 16;
+        cfg.engine.timing = TimingModel::Linear {
+            prefill_tps: 800.0,
+            decode_base_ms: 5.0,
+            decode_per_req_ms: 0.0,
+        };
+        let warm_prompt: Vec<u32> = (401..=440).collect();
+        let long_prompt: Vec<u32> = (401..=432).chain(10_001..=13_200).collect();
+
+        let rank = RunningRank::start(cfg.clone(), 4_343).await;
+        let engine = find_rank_engine("zmq:4343").await;
+        let warm = drain_outputs(&mut rank.submit("warm-prefill", &warm_prompt, 1).await).await;
+        assert_eq!(warm[0].prefill_stats, Some(want_prefill(40, 40, 0)));
+
+        let mut running = rank.submit("abort-warm-prefill", &long_prompt, 4).await;
+        within(
+            async {
+                while engine.load().num_running_reqs == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            },
+            "warm prefill admitted",
+        )
+        .await;
+        engine.pause();
+        let cached = crate::engine::records_since(0, usize::MAX)
+            .into_iter()
+            .find(|r| r.worker == "zmq:4343" && r.request_id == "abort-warm-prefill")
+            .expect("warm prefill record")
+            .cached_tokens;
+        assert_eq!(cached, 32);
+        engine.abort("abort-warm-prefill".into());
+        let aborted = drain_outputs(&mut running).await;
+        engine.resume();
+        assert_eq!(aborted.len(), 1, "{aborted:?}");
+        assert!(aborted[0].new_token_ids.is_empty(), "{aborted:?}");
+        assert_eq!(
+            aborted[0].finish_reason,
+            Some(EngineCoreFinishReason::Abort)
+        );
+        assert_eq!(aborted[0].prefill_stats, None, "{aborted:?}");
+        assert!(aborted[0].events.is_none(), "{aborted:?}");
+
+        let mut servicer = ServicerRank::start(cfg, 4_344).await;
+        let srv_engine = find_rank_engine("zmq:4344").await;
+        servicer.generate("srv-warm-1", &warm_prompt, 1).await;
+        servicer.generate("srv-warm-2", &warm_prompt, 1).await;
+        let cached_prefix = 32usize;
+        let warm_prompts = 2 * warm_prompt.len();
+        let want_before = cached_prefix as f64 / warm_prompts as f64;
+        let before_rate = servicer.cache_hit_rate().await;
+        assert!(
+            (before_rate - want_before).abs() < 1e-6,
+            "before abort: got {before_rate}, want {want_before} ({cached_prefix}/{warm_prompts})"
+        );
+
+        let mut client = servicer.client.clone();
+        let req_prompt = long_prompt.clone();
+        #[expect(clippy::disallowed_methods, reason = "joined before returning")]
+        let call = tokio::spawn(async move {
+            ServicerRank::send(&mut client, "srv-abort-warm", &req_prompt, 4).await
+        });
+        within(
+            async {
+                while srv_engine.load().num_running_reqs == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            },
+            "servicer warm prefill admitted",
+        )
+        .await;
+        srv_engine.pause();
+        let srv_cached = crate::engine::records_since(0, usize::MAX)
+            .into_iter()
+            .find(|r| r.worker == "zmq:4344" && r.request_id == "srv-abort-warm")
+            .expect("servicer warm prefill record")
+            .cached_tokens;
+        assert_eq!(srv_cached, 32);
+        srv_engine.abort("srv-abort-warm".into());
+        let frames = within(call, "servicer aborted stream")
+            .await
+            .expect("stream task");
+        srv_engine.resume();
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        let Some(GenResp::Complete(complete)) = frames[0].response.as_ref() else {
+            panic!("expected Complete, got {:?}", frames[0]);
+        };
+        assert_eq!(complete.finish_reason, "abort");
+        assert!(complete.output_ids.is_empty());
+        assert_eq!(complete.prompt_tokens, long_prompt.len() as u32);
+        assert_eq!(complete.cached_tokens, 0, "{complete:?}");
+        let total_prompts = warm_prompts + long_prompt.len();
+        let want_after = cached_prefix as f64 / total_prompts as f64;
+        let after_rate = servicer.cache_hit_rate().await;
+        assert!(
+            (after_rate - want_after).abs() < 1e-6,
+            "after abort: got {after_rate}, want {want_after} ({cached_prefix}/{total_prompts})"
+        );
+        servicer.shutdown().await;
+    }
+
     fn scripted_answer(
         ids: &[u32],
         prompt: Option<u32>,
@@ -3450,29 +3754,29 @@ mod tests {
 
     #[test]
     fn scripted_prefill_stats_follows_realistic_computed_token_rules() {
-        for (ids, prompt, cached, finish, (p, c, h)) in [
-            (&[20][..], None, 0, "stop", (10, 10, 0)),
-            (&[20], None, 4, "stop", (10, 6, 4)),
-            (&[20], None, 10, "stop", (10, 0, 10)),
-            (&[20], None, 25, "stop", (10, 0, 25)),
-            (&[20], Some(100), 40, "stop", (100, 60, 40)),
-            (&[20], None, 4, "abort", (10, 6, 4)),
-            (&[], None, 4, "stop", (10, 6, 4)),
-            (&[], None, 4, "abort", (10, 0, 4)),
-            (&[], None, 4, "error", (10, 0, 4)),
+        for (ids, prompt, cached, finish, want) in [
+            (&[20][..], None, 0, "stop", Some((10, 10, 0))),
+            (&[20], None, 4, "stop", Some((10, 6, 4))),
+            (&[20], None, 10, "stop", Some((10, 0, 10))),
+            (&[20], None, 25, "stop", Some((10, 0, 25))),
+            (&[20], Some(100), 40, "stop", Some((100, 60, 40))),
+            (&[20], None, 4, "abort", Some((10, 6, 4))),
+            (&[20], None, 4, "error", Some((10, 6, 4))),
+            (&[], None, 4, "stop", Some((10, 6, 4))),
+            (&[], None, 4, "length", Some((10, 6, 4))),
+            (&[], None, 4, "abort", None),
+            (&[], None, 4, "error", None),
         ] {
             let answer = scripted_answer(ids, prompt, cached, finish).answer;
-            assert_eq!(scripted_prefill_stats(&answer, 10), want_prefill(p, c, h));
+            let want = want.map(|(p, c, h)| want_prefill(p, c, h));
+            assert_eq!(scripted_prefill_stats(&answer, 10), want);
         }
         let zero_chunks = Answer::parse(&serde_json::json!({
             "output_text": "", "chunks": [0, 0], "finish_reason": "abort",
         }))
         .expect("script")
         .answer;
-        assert_eq!(
-            scripted_prefill_stats(&zero_chunks, 10),
-            want_prefill(10, 0, 0)
-        );
+        assert_eq!(scripted_prefill_stats(&zero_chunks, 10), None);
     }
 
     #[tokio::test]
@@ -3481,11 +3785,20 @@ mod tests {
         let mut cfg = test_config();
         cfg.realistic = false;
         let rank = RunningRank::start(cfg, 4_308).await;
-        for (i, (ids, prompt, cached, reason, frames, finish, (p, c, h))) in [
-            (&[20, 21][..], Some(10), 4, "abort", 2, F::Abort, (10, 6, 4)),
-            (&[], None, 1, "abort", 1, F::Abort, (3, 0, 1)),
-            (&[], None, 1, "error", 1, F::Error, (3, 0, 1)),
-            (&[], None, 1, "stop", 1, F::Stop, (3, 2, 1)),
+        for (i, (ids, prompt, cached, reason, frames, finish, want)) in [
+            (
+                &[20, 21][..],
+                Some(10),
+                4,
+                "abort",
+                2,
+                F::Abort,
+                Some((10, 6, 4)),
+            ),
+            (&[], None, 1, "abort", 1, F::Abort, None),
+            (&[], None, 1, "error", 1, F::Error, None),
+            (&[], None, 1, "stop", 1, F::Stop, Some((3, 2, 1))),
+            (&[], None, 1, "length", 1, F::Length, Some((3, 2, 1))),
         ]
         .into_iter()
         .enumerate()
@@ -3497,10 +3810,10 @@ mod tests {
             .expect("rank");
             let out = drain_outputs(&mut rank.submit(&format!("s-{i}"), &[4, 5, 6], 0).await).await;
             let tokens: Vec<u32> = out.iter().flat_map(|o| o.new_token_ids.clone()).collect();
-            let want = want_prefill(p, c, h);
+            let want = want.map(|(p, c, h)| want_prefill(p, c, h));
             assert_eq!(
                 (out.len(), tokens.as_slice(), out[0].prefill_stats.as_ref()),
-                (frames, ids, Some(&want))
+                (frames, ids, want.as_ref())
             );
             assert!(out[1..].iter().all(|o| o.prefill_stats.is_none()));
             assert_eq!(out.last().and_then(|o| o.finish_reason), Some(finish));
@@ -4007,7 +4320,7 @@ mod tests {
             .expect("open")
             .expect("batch");
         engine.resume();
-        assert_aborted(eng_batch, "pe-engine-abort", Some(want_prefill(40, 0, 0)));
+        assert_aborted(eng_batch, "pe-engine-abort", None);
         wait_drained(&engine).await;
         assert!(batches.try_recv().is_err(), "no extra terminal output");
 
@@ -5945,6 +6258,551 @@ mod tests {
         }
     }
 
+    async fn start_rank(cfg: Config, index: u32, coord: Option<&str>) -> (RawRank, Engine) {
+        let rank = match coord {
+            None => within(RawRank::start(cfg, index), "start").await,
+            Some(_) => RawRank::start_with_init(cfg, index, coord, None).await.0,
+        };
+        let engine = within(find_rank_engine(&format!("zmq:{index}")), "engine").await;
+        (rank, engine)
+    }
+
+    async fn run_req(rank: &mut RawRank, id: &str, prompt: &[u32], max: u32) -> Vec<RawBatch> {
+        rank.add(id, prompt, max).await;
+        let mut seen = Vec::new();
+        loop {
+            let batch = rank.recv_batch().await;
+            let done = batch
+                .outputs
+                .iter()
+                .any(|o| o.request_id.as_str() == id && o.finished());
+            seen.push(batch);
+            if done {
+                return seen;
+            }
+        }
+    }
+
+    fn assert_error_terminal(batch: &RawBatch, id: &str, want_set: bool, tag: &str) {
+        assert_eq!(batch.outputs.len(), 1, "{tag}: {:?}", batch.outputs);
+        let out = &batch.outputs[0];
+        assert_eq!(out.request_id.as_str(), id, "{tag}");
+        assert!(out.new_token_ids.is_empty(), "{tag}");
+        assert_eq!(
+            out.finish_reason,
+            Some(EngineCoreFinishReason::Error),
+            "{tag}"
+        );
+        assert!(out.error.is_none(), "{tag}: {:?}", out.error);
+        let want: Vec<&str> = if want_set { vec![id] } else { Vec::new() };
+        assert_eq!(batch.finished_request_ids, want, "{tag}");
+    }
+
+    fn arm_fault(
+        engine: &Engine,
+        status: u16,
+        stall_ms: u64,
+        after: Option<u32>,
+        err: bool,
+        n: u32,
+    ) {
+        engine
+            .fault_fail(Some(RequestFault {
+                status,
+                stall: Duration::from_millis(stall_ms),
+                after_tokens: after,
+                finish_error: err,
+                scope: FaultScope::Requests(n),
+            }))
+            .expect("armed");
+    }
+
+    #[tokio::test]
+    async fn a_realistic_rank_honors_status_faults_and_scopes() {
+        let ids: Vec<u32> = (1..=16).collect();
+        for (mode, coord, role, index) in [
+            ("default", None, None, 4_500u32),
+            (
+                "coordinator",
+                Some("ipc://coord-out.sock"),
+                Some(Role::Decode),
+                4_501,
+            ),
+        ] {
+            let mut cfg = linear_cfg(false, 0.0);
+            cfg.role = role;
+            let (mut rank, engine) = start_rank(cfg, index, coord).await;
+            let name = format!("zmq:{index}");
+
+            arm_fault(&engine, 503, 0, None, false, 1);
+            let failed = run_req(&mut rank, "st-1", &ids, 4).await;
+            assert_eq!(failed.len(), 1, "{mode}: one batch");
+            assert_error_terminal(&failed[0], "st-1", true, mode);
+            assert!(failed[0].outputs[0].prefill_stats.is_none(), "{mode}");
+            assert!(failed[0].outputs[0].events.is_none(), "{mode}");
+            let load = engine.load();
+            assert_eq!(
+                (
+                    engine.in_flight(),
+                    load.num_running_reqs,
+                    load.num_waiting_reqs,
+                    load.num_used_tokens
+                ),
+                (0, 0, 0, 0),
+                "{mode}"
+            );
+            assert!(
+                crate::engine::records_since(0, usize::MAX)
+                    .iter()
+                    .all(|r| r.worker != name),
+                "{mode}: engine never saw st-1"
+            );
+            let st = engine.fault_status();
+            assert_eq!((st.failed_total, st.cut_total, st.fail), (1, 0, None));
+
+            let ok = run_req(&mut rank, "st-ok", &ids, 4).await;
+            assert_eq!(ok.len(), 5, "{mode}: 4 tokens + terminal");
+            assert_eq!(
+                ok[4].outputs[0].finish_reason,
+                Some(EngineCoreFinishReason::Length)
+            );
+            let want_ok: Vec<&str> = if coord.is_some() {
+                vec!["st-ok"]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(ok[4].finished_request_ids, want_ok, "{mode}");
+        }
+
+        let (mut rank, engine) = start_rank(linear_cfg(false, 0.0), 4_502, None).await;
+        arm_fault(&engine, 429, 0, None, false, 2);
+        for id in ["c2-1", "c2-2"] {
+            let got = run_req(&mut rank, id, &ids, 3).await;
+            assert_eq!(got.len(), 1, "{id}");
+            assert_error_terminal(&got[0], id, true, id);
+        }
+        assert_eq!(engine.fault_status().failed_total, 2);
+        let served = run_req(&mut rank, "c2-3", &ids, 3).await;
+        assert_eq!(
+            served[3].outputs[0].finish_reason,
+            Some(EngineCoreFinishReason::Length)
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "stopped and joined before returning"
+        )]
+        let admin_task = tokio::spawn(admin::serve_with_listener_until(
+            Arc::new(test_config()),
+            listener,
+            async move {
+                let _ = stop_rx.await;
+            },
+        ));
+        tls::install_crypto_provider();
+        #[expect(clippy::disallowed_methods, reason = "crypto provider installed above")]
+        let http = reqwest::Client::builder().no_proxy().build().expect("http");
+        let base = format!("http://127.0.0.1:{port}/admin/fault/zmq:4502");
+        within(http.post(format!("{base}/fail?status=500")).send(), "arm")
+            .await
+            .expect("arm")
+            .error_for_status()
+            .expect("200");
+        for id in ["open-1", "open-2"] {
+            let got = run_req(&mut rank, id, &ids, 2).await;
+            assert_eq!(got.len(), 1, "{id}");
+            assert_error_terminal(&got[0], id, true, id);
+        }
+        let body: serde_json::Value = within(http.get(&base).send(), "status")
+            .await
+            .expect("get")
+            .error_for_status()
+            .expect("200")
+            .json()
+            .await
+            .expect("json");
+        assert_eq!(
+            (
+                &body["workers"][0]["failed_total"],
+                &body["workers"][0]["fail_status"]
+            ),
+            (&4.into(), &500.into())
+        );
+        within(http.post(format!("{base}/fail?status=0")).send(), "clear")
+            .await
+            .expect("clear")
+            .error_for_status()
+            .expect("200");
+        let cleared = run_req(&mut rank, "open-ok", &ids, 2).await;
+        assert_eq!(
+            cleared[2].outputs[0].finish_reason,
+            Some(EngineCoreFinishReason::Length)
+        );
+        let _ = stop_tx.send(());
+        let _ = within(admin_task, "admin stop").await;
+    }
+
+    #[tokio::test]
+    async fn a_stalled_request_does_not_block_the_input_loop_and_aborts_silently() {
+        let ids: Vec<u32> = (1..=16).collect();
+        let (mut rank, engine) = start_rank(linear_cfg(false, 0.0), 4_503, None).await;
+
+        arm_fault(&engine, 0, 60_000, None, false, 1);
+        rank.add("stall-abort", &ids, 4).await;
+        let peer = run_req(&mut rank, "peer-fast", &ids, 2).await;
+        assert_eq!(
+            peer.len(),
+            3,
+            "peer served without waiting for the 60s stall"
+        );
+        assert_only_id(&peer, "peer-fast", "peer during stall");
+
+        rank.abort(&["stall-abort"]).await;
+        let seen = rank.finish_sentinel("after-stall-abort", &ids).await;
+        assert_only_id(&seen, "after-stall-abort", "aborted stalled request");
+        wait_engine_idle(&engine).await;
+        assert!(
+            crate::engine::records_since(0, usize::MAX)
+                .iter()
+                .all(|r| !(r.worker == "zmq:4503" && r.request_id == "stall-abort")),
+            "engine never saw aborted stalled request"
+        );
+        let st = engine.fault_status();
+        assert_eq!((st.stalled_total, st.failed_total), (1, 0));
+
+        arm_fault(&engine, 503, 60_000, None, false, 1);
+        rank.add("stall-err-abort", &ids, 4).await;
+        rank.abort(&["stall-err-abort"]).await;
+        let seen = rank.finish_sentinel("after-err-abort", &ids).await;
+        assert_only_id(&seen, "after-err-abort", "aborted stalled status");
+        let st = engine.fault_status();
+        assert_eq!((st.stalled_total, st.failed_total), (2, 0));
+
+        arm_fault(&engine, 0, 30, None, false, 1);
+        let served = run_req(&mut rank, "stall-serve", &ids, 3).await;
+        assert_eq!(served.len(), 4);
+        assert_eq!(
+            served[3].outputs[0].finish_reason,
+            Some(EngineCoreFinishReason::Length)
+        );
+
+        arm_fault(&engine, 503, 20, None, false, 1);
+        let failed = run_req(&mut rank, "stall-fail", &ids, 3).await;
+        assert_eq!(failed.len(), 1);
+        assert_error_terminal(&failed[0], "stall-fail", true, "stall then fail");
+        rank.drain_shutdown().await;
+        let st = engine.fault_status();
+        assert_eq!((st.stalled_total, st.failed_total), (4, 1));
+    }
+
+    #[tokio::test]
+    async fn a_delayed_add_status_fault_waits_for_landing_and_aborts_silently() {
+        let ids: Vec<u32> = (1..=16).collect();
+        let mut cfg = linear_cfg(false, 0.0);
+        cfg.zmq_add_delay_ms = 50;
+        let (mut rank, engine) = start_rank(cfg, 4_516, None).await;
+
+        arm_fault(&engine, 503, 0, None, false, 1);
+        let sent_at = Instant::now();
+        let failed = run_req(&mut rank, "add-delay-fail", &ids, 4).await;
+        assert!(
+            sent_at.elapsed() >= Duration::from_millis(50),
+            "delayed status must wait for zmq_add_delay_ms"
+        );
+        assert_eq!(failed.len(), 1);
+        assert_error_terminal(&failed[0], "add-delay-fail", true, "delayed status");
+        assert_eq!(engine.fault_status().failed_total, 1);
+
+        arm_fault(&engine, 503, 0, None, false, 1);
+        rank.add("add-delay-abort", &ids, 4).await;
+        rank.abort(&["add-delay-abort"]).await;
+        let seen = rank.finish_sentinel("after-add-delay-abort", &ids).await;
+        assert_only_id(&seen, "after-add-delay-abort", "aborted delayed status");
+        rank.drain_shutdown().await;
+        assert_eq!(engine.fault_status().failed_total, 1);
+
+        let mut held_cfg = linear_cfg(false, 0.0);
+        held_cfg.zmq_add_delay_ms = 60_000;
+        let (mut held_rank, held_engine) = start_rank(held_cfg, 4_518, None).await;
+        arm_fault(&held_engine, 503, 0, None, false, 1);
+        held_rank.add("held-add-abort", &ids, 4).await;
+        within(
+            async {
+                while held_engine.fault_status().fail.is_some() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            },
+            "delayed status fault taken",
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            held_engine.fault_status().failed_total,
+            0,
+            "failure must not be recorded before landing"
+        );
+        assert!(
+            held_rank.batches.try_recv().is_err(),
+            "error batch must not be sent before landing"
+        );
+        held_rank.abort(&["held-add-abort"]).await;
+        held_rank.drain_shutdown().await;
+        assert_eq!(held_engine.fault_status().failed_total, 0);
+    }
+
+    #[tokio::test]
+    async fn a_cut_ends_with_error_releases_load_and_respects_handshake_and_bounds() {
+        let ids: Vec<u32> = (1..=32).collect();
+        for (mode, coord, want_set, index) in [
+            ("default", None, false, 4_504u32),
+            ("coordinator", Some("ipc://coord-out.sock"), true, 4_505),
+        ] {
+            let (mut rank, engine) = start_rank(linear_cfg(true, 20.0), index, coord).await;
+
+            arm_fault(&engine, 0, 0, Some(0), true, 1);
+            let cut0 = run_req(&mut rank, "cut-0", &ids, 200).await;
+            engine.pause();
+            wait_engine_idle(&engine).await;
+            engine.resume();
+            assert_eq!(cut0.len(), 1, "{mode}: K=0 sends only terminal Error");
+            assert_error_terminal(&cut0[0], "cut-0", want_set, mode);
+            let load0 = cut0[0].load.expect("cut-0 load");
+            assert_eq!((load0.num_running, load0.num_waiting), (0, 0), "{mode}");
+            assert_eq!(load0.kv_cache_usage, 0.0, "{mode}");
+            assert_eq!(
+                cut0[0].outputs[0].prefill_stats, None,
+                "{mode}: {:?}",
+                cut0[0].outputs[0]
+            );
+            let st = engine.fault_status();
+            assert_eq!((st.cut_total, st.failed_total), (1, 0));
+
+            for (case, status, err, want_cuts) in [
+                ("status-cut-2", 503u16, false, 2u64),
+                ("finish-cut-2", 0, true, 3),
+            ] {
+                arm_fault(&engine, status, 0, Some(2), err, 1);
+                let cut2 = run_req(&mut rank, case, &ids, 200).await;
+                engine.pause();
+                wait_engine_idle(&engine).await;
+                engine.resume();
+                assert_eq!(cut2.len(), 3, "{mode}/{case}: 2 tokens + terminal Error");
+                for b in &cut2[..2] {
+                    assert_eq!(
+                        (
+                            b.outputs.len(),
+                            b.outputs[0].new_token_ids.len(),
+                            b.outputs[0].finish_reason
+                        ),
+                        (1, 1, None)
+                    );
+                    assert!(b.finished_request_ids.is_empty(), "{mode}/{case}");
+                }
+                assert_error_terminal(&cut2[2], case, want_set, &format!("{mode}/{case}"));
+                let load2 = cut2[2].load.expect("cut-2 load");
+                assert_eq!(
+                    (load2.num_running, load2.num_waiting),
+                    (0, 0),
+                    "{mode}/{case}"
+                );
+                assert_eq!(load2.kv_cache_usage, 0.0, "{mode}/{case}");
+                assert!(cut2[2].outputs[0].prefill_stats.is_none());
+                assert_eq!(engine.fault_status().cut_total, want_cuts);
+            }
+
+            let seen = rank.finish_sentinel("after-cut", &ids).await;
+            assert_only_id(&seen, "after-cut", mode);
+
+            arm_fault(&engine, 503, 0, Some(2), false, 1);
+            let short = run_req(&mut rank, "within-k", &ids, 2).await;
+            assert_eq!(short.len(), 3, "{mode}: 2 tokens + normal Length");
+            assert_eq!(
+                short[2].outputs[0].finish_reason,
+                Some(EngineCoreFinishReason::Length)
+            );
+            assert_eq!(engine.fault_status().cut_total, 3, "{mode}: no cut counted");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cut_under_request_overhead_computes_no_tokens_past_k_plus_one() {
+        let mut cfg = linear_cfg(true, 0.0);
+        cfg.engine.block_size = 1;
+        cfg.engine.request_overhead_ms = 200.0;
+        cfg.engine.output_prefix = (901..=908).collect();
+        let (mut rank, engine) = start_rank(cfg, 4_515, None).await;
+
+        arm_fault(&engine, 503, 0, Some(2), false, 1);
+        let cut2 = run_req(&mut rank, "ovh-cut-2", &[1, 2, 3, 4], 32).await;
+        assert_eq!(cut2.len(), 3);
+        assert_eq!(cut2[0].outputs[0].new_token_ids, [901]);
+        assert_eq!(cut2[1].outputs[0].new_token_ids, [902]);
+        assert_error_terminal(&cut2[2], "ovh-cut-2", false, "overhead K=2");
+        let load2 = cut2[2].load.expect("overhead K=2 load");
+        assert_eq!((load2.num_running, load2.num_waiting), (0, 0));
+        assert_eq!(engine.fault_status().cut_total, 1);
+        wait_engine_idle(&engine).await;
+        assert_eq!(
+            engine
+                .cached_tokens_for(&[1, 2, 3, 4, 901, 902, 903, 904, 905, 999])
+                .cached_blocks,
+            6,
+            "4 prompt blocks + 2 decode blocks flushed by pass 3 (exact 3 computed tokens)"
+        );
+
+        arm_fault(&engine, 0, 0, Some(0), true, 1);
+        let cut0 = run_req(&mut rank, "ovh-cut-0", &[11, 12, 13, 14], 32).await;
+        assert_eq!(cut0.len(), 1);
+        assert_error_terminal(&cut0[0], "ovh-cut-0", false, "overhead K=0");
+        let load0 = cut0[0].load.expect("overhead K=0 load");
+        assert_eq!((load0.num_running, load0.num_waiting), (0, 0));
+        assert_eq!(engine.fault_status().cut_total, 2);
+        wait_engine_idle(&engine).await;
+        assert_eq!(
+            engine
+                .cached_tokens_for(&[11, 12, 13, 14, 901, 902, 903, 999])
+                .cached_blocks,
+            4,
+            "4 prompt blocks + 0 decode blocks (exact 1 computed token)"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cut_carries_the_swallowed_tokens_scheduling_events_on_its_terminal() {
+        let ids: Vec<u32> = (1..=16).collect();
+        let want = [EngineCoreEventType::Queued, EngineCoreEventType::Scheduled];
+        let (mut rank, engine) = start_rank(linear_cfg(false, 0.0), 4_517, None).await;
+
+        let ok = run_req(&mut rank, "ev-ok", &ids, 2).await;
+        assert_eq!(ok.len(), 3);
+        assert_events(&ok[0].outputs[0], &want, "no-fault first");
+
+        arm_fault(&engine, 0, 0, Some(0), true, 1);
+        let cut0 = run_req(&mut rank, "ev-cut-0", &ids, 4).await;
+        assert_eq!(cut0.len(), 1);
+        assert_error_terminal(&cut0[0], "ev-cut-0", false, "K=0");
+        assert_events(&cut0[0].outputs[0], &want, "K=0 terminal");
+
+        arm_fault(&engine, 503, 0, Some(2), false, 1);
+        let cut2 = run_req(&mut rank, "ev-cut-2", &ids, 8).await;
+        assert_eq!(cut2.len(), 3);
+        assert_events(&cut2[0].outputs[0], &want, "K=2 first");
+        assert!(cut2[1].outputs[0].events.is_none(), "K=2 second");
+        assert_error_terminal(&cut2[2], "ev-cut-2", false, "K=2 terminal");
+        assert!(cut2[2].outputs[0].events.is_none(), "K=2 terminal");
+    }
+
+    #[tokio::test]
+    async fn a_cut_releases_the_running_slot_for_a_waiter_without_preemption() {
+        let mut cfg = linear_cfg(false, 20.0);
+        cfg.engine.max_running = 1;
+        let (mut rank, engine) = start_rank(cfg, 4_507, None).await;
+        let ids: Vec<u32> = (1..=16).collect();
+
+        arm_fault(&engine, 0, 0, Some(2), true, 1);
+        engine.pause();
+        rank.add("runner", &ids, 200).await;
+        wait_in_flight(&engine, 1).await;
+        rank.add("waiter", &ids, 3).await;
+        wait_in_flight(&engine, 2).await;
+        engine.resume();
+
+        let (mut run_t, mut wait_t) = (0usize, 0usize);
+        let (mut run_f, mut wait_f) = (None, None);
+        while run_f.is_none() || wait_f.is_none() {
+            for out in rank.recv_batch().await.outputs {
+                let (toks, fin) = match out.request_id.as_str() {
+                    "runner" => (&mut run_t, &mut run_f),
+                    "waiter" => (&mut wait_t, &mut wait_f),
+                    other => panic!("unexpected {other}"),
+                };
+                *toks += out.new_token_ids.len();
+                if out.finish_reason.is_some() {
+                    *fin = out.finish_reason;
+                }
+            }
+        }
+        wait_engine_idle(&engine).await;
+        assert_eq!((run_t, run_f), (2, Some(EngineCoreFinishReason::Error)));
+        assert_eq!((wait_t, wait_f), (3, Some(EngineCoreFinishReason::Length)));
+        assert_eq!(
+            (
+                engine.fault_status().cut_total,
+                engine.load().num_preemptions
+            ),
+            (1, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn scripted_canned_and_prefill_ranks_ignore_the_request_fault_hook() {
+        let ids: Vec<u32> = (1..=16).collect();
+
+        let (mut scr_rank, scr_engine) = start_rank(linear_cfg(false, 0.0), 4_508, None).await;
+        arm_fault(&scr_engine, 503, 0, None, false, 1);
+        script::enqueue(
+            "zmq:4508",
+            vec![scripted_answer(&[71, 72], None, 0, "stop")],
+        )
+        .expect("enq");
+        let scr = run_req(&mut scr_rank, "scr-1", &ids, 4).await;
+        assert_eq!(
+            (
+                scr.len(),
+                &scr[0].outputs[0].new_token_ids[..],
+                &scr[1].outputs[0].new_token_ids[..]
+            ),
+            (2, &[71][..], &[72][..])
+        );
+        assert_eq!(
+            scr[1].outputs[0].finish_reason,
+            Some(EngineCoreFinishReason::Stop)
+        );
+        assert_eq!(
+            scr_engine.fault_status().fail.map(|f| f.scope),
+            Some(FaultScope::Requests(1))
+        );
+        assert_eq!(scr_engine.fault_status().failed_total, 0);
+        let after = run_req(&mut scr_rank, "real-after-scr", &ids, 4).await;
+        assert_error_terminal(&after[0], "real-after-scr", true, "after script");
+        assert_eq!(scr_engine.fault_status().failed_total, 1);
+
+        let mut can_cfg = test_config();
+        can_cfg.realistic = false;
+        can_cfg.output_tokens = 3;
+        let mut can_rank = within(RawRank::start(can_cfg, 4_509), "canned").await;
+        assert!(fleet_engines().iter().all(|e| e.name() != "zmq:4509"));
+        let can = run_req(&mut can_rank, "can-1", &ids, 3).await;
+        assert_eq!(
+            (can.len(), can[3].outputs[0].finish_reason),
+            (4, Some(EngineCoreFinishReason::Stop))
+        );
+
+        for (pf_idx, on_engine) in [(4_510u32, false), (4_511, true)] {
+            let mut pf_cfg = linear_cfg(false, 0.0);
+            pf_cfg.role = Some(Role::Prefill);
+            pf_cfg.prefill_engine = on_engine;
+            let (mut pf_rank, pf_engine) = start_rank(pf_cfg, pf_idx, None).await;
+            arm_fault(&pf_engine, 503, 0, None, false, 1);
+            let pf = run_req(&mut pf_rank, "pf-1", &ids, 4).await;
+            assert_eq!(
+                (pf.len(), pf[0].outputs[0].finish_reason),
+                (1, Some(EngineCoreFinishReason::Stop)),
+                "prefill_engine={on_engine}"
+            );
+            assert_eq!(
+                pf_engine.fault_status().fail.map(|f| f.scope),
+                Some(FaultScope::Requests(1))
+            );
+            assert_eq!(pf_engine.fault_status().failed_total, 0);
+        }
+    }
+
     #[tokio::test]
     async fn a_decode_rank_declares_its_role_and_generates() {
         let dir = tempfile::tempdir().unwrap();
@@ -7708,6 +8566,103 @@ mod tests {
         }
         let _ = stop.send(true);
         tasks.iter().for_each(tokio::task::JoinHandle::abort);
+    }
+
+    #[tokio::test]
+    async fn stepped_and_lockstep_ranks_deliver_faults_and_park_cleanly() {
+        let ids: Vec<u32> = (1..=16).collect();
+        let mut step_cfg = linear_cfg(false, 0.0);
+        step_cfg.zmq_step_ms = 20;
+        let (mut step_rank, step_engine) = start_rank(step_cfg, 4_512, None).await;
+
+        arm_fault(&step_engine, 503, 0, None, false, 1);
+        let st = run_req(&mut step_rank, "step-status", &ids, 4).await;
+        assert_eq!(st.len(), 1);
+        assert_error_terminal(&st[0], "step-status", true, "stepped status");
+
+        arm_fault(&step_engine, 0, 0, Some(2), true, 1);
+        let sc = run_req(&mut step_rank, "step-cut", &ids, 20).await;
+        assert_eq!(sc.len(), 3, "stepped cut: 2 token steps + 1 terminal step");
+        assert_error_terminal(&sc[2], "step-cut", false, "stepped cut");
+        assert_eq!(step_engine.fault_status().cut_total, 1);
+        wait_engine_idle(&step_engine).await;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let start = 4_513u32;
+        let client = lockstep_pair(&dir, start, 15, 0).await;
+        let eng0 = within(find_rank_engine(&format!("zmq:{start}")), "ls eng0").await;
+        let run_ls = |id: &'static str, max_tokens: u32| {
+            let client = &client;
+            async move {
+                let req = EngineCoreRequest {
+                    request_id: id.into(),
+                    prompt_token_ids: Some(vec![1, 2, 3, 4]),
+                    sampling_params: Some(EngineCoreSamplingParams {
+                        max_tokens,
+                        ..Default::default()
+                    }),
+                    data_parallel_rank: Some(start),
+                    ..Default::default()
+                };
+                let mut s = within(client.submit(req), id).await.expect("submit");
+                within(drain_outputs(&mut s), id).await
+            }
+        };
+
+        let sync_wave = || async {
+            for idx in [start, start + 1] {
+                within(
+                    client.call_utility(
+                        &EngineId::from_engine_index(idx),
+                        "reset_prefix_cache",
+                        Vec::new(),
+                        Duration::from_secs(5),
+                    ),
+                    "utility barrier",
+                )
+                .await
+                .expect("utility reply after WaveComplete");
+            }
+        };
+
+        arm_fault(&eng0, 503, 0, None, false, 1);
+        let ls_st = run_ls("ls-status", 4).await;
+        assert_eq!(
+            (
+                ls_st.len(),
+                ls_st[0].new_token_ids.len(),
+                ls_st[0].finish_reason
+            ),
+            (1, 0, Some(EngineCoreFinishReason::Error))
+        );
+        for idx in [start, start + 1] {
+            assert_eq!(at_rest(&format!("zmq:{idx}"), 1).await, (1, 1, 2));
+        }
+        sync_wave().await;
+        assert_eq!((eng0.fault_status().failed_total, eng0.in_flight()), (1, 0));
+
+        arm_fault(&eng0, 0, 45, Some(2), true, 1);
+        let ls_cut = run_ls("ls-cut", 20).await;
+        assert_eq!(
+            (
+                ls_cut.len(),
+                ls_cut[2].new_token_ids.len(),
+                ls_cut[2].finish_reason
+            ),
+            (3, 0, Some(EngineCoreFinishReason::Error))
+        );
+        for idx in [start, start + 1] {
+            assert_eq!(at_rest(&format!("zmq:{idx}"), 2).await, (2, 2, 4));
+        }
+        sync_wave().await;
+        let f = eng0.fault_status();
+        assert_eq!((f.cut_total, f.stalled_total), (1, 1));
+        wait_engine_idle(&eng0).await;
+
+        assert_eq!(prompt(&client, "ls-ok", start).await, 4);
+        for idx in [start, start + 1] {
+            assert_eq!(at_rest(&format!("zmq:{idx}"), 3).await, (3, 3, 6));
+        }
     }
 
     #[tokio::test]

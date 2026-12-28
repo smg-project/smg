@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     future::{pending, Future},
+    io,
     sync::Arc,
     time::Duration,
 };
@@ -648,8 +649,20 @@ async fn fault_admit_rate(
 async fn fault_restart_publisher(Path(worker): Path<String>) -> Response {
     match select(&worker) {
         Ok(engines) => {
+            let (mut status, mut failed) = (StatusCode::OK, Vec::new());
             for e in &engines {
-                e.restart_publisher().await;
+                if let Err(err) = e.restart_publisher().await {
+                    status = status.max(match err.kind() {
+                        io::ErrorKind::TimedOut => StatusCode::GATEWAY_TIMEOUT,
+                        _ => StatusCode::SERVICE_UNAVAILABLE,
+                    });
+                    failed.push(format!("{}: restart not confirmed: {err}", e.name()));
+                }
+            }
+            if !failed.is_empty() {
+                let why = failed.join("\n");
+                tracing::warn!("KV publisher {why}");
+                return (status, why).into_response();
             }
             let workers: Vec<Value> = engines.iter().map(status_json).collect();
             Json(json!({ "workers": workers })).into_response()
@@ -670,8 +683,7 @@ async fn fault_fail(
         Ok(fault) => fault,
         Err(why) => return (StatusCode::BAD_REQUEST, why).into_response(),
     };
-    // `fail_query` has checked the fault, so arming it cannot fail.
-    apply(&worker, |e| drop(e.fault_fail(fault)))
+    try_apply(&worker, |e| e.fault_fail(fault))
 }
 
 async fn fault_load_fail(
@@ -685,7 +697,7 @@ async fn fault_load_fail(
     if let Err(why) = check_status(status) {
         return (StatusCode::BAD_REQUEST, why).into_response();
     }
-    apply(&worker, |e| e.fault_load_fail(status))
+    try_apply(&worker, |e| e.fault_load_fail(status))
 }
 
 async fn fault_load_mute(
@@ -704,10 +716,19 @@ async fn fault_resume(Path(worker): Path<String>) -> Response {
 }
 
 fn apply(worker: &str, hook: impl Fn(&Engine)) -> Response {
+    try_apply(worker, |e| {
+        hook(e);
+        Ok(())
+    })
+}
+
+fn try_apply(worker: &str, hook: impl Fn(&Engine) -> io::Result<()>) -> Response {
     match select(worker) {
         Ok(engines) => {
             for e in &engines {
-                hook(e);
+                if let Err(why) = hook(e) {
+                    return (StatusCode::BAD_REQUEST, why.to_string()).into_response();
+                }
             }
             let workers: Vec<Value> = engines.iter().map(status_json).collect();
             Json(json!({ "workers": workers })).into_response()
@@ -983,6 +1004,108 @@ mod tests {
         assert_eq!(paused(), [true, false]);
         fault_resume(Path("grpc:hooked-dp".to_string())).await;
         assert_eq!(paused(), [false, false]);
+    }
+
+    async fn restart(worker: &str) -> (StatusCode, String) {
+        let answer = fault_restart_publisher(Path(worker.to_string())).await;
+        let status = answer.status();
+        let body = axum::body::to_bytes(answer.into_body(), usize::MAX)
+            .await
+            .expect("the body");
+        (status, String::from_utf8(body.to_vec()).expect("text"))
+    }
+
+    fn hold_for_4s(rank: &Engine) -> mpsc::UnboundedReceiver<GenEvent> {
+        rank.fault_cold_shape_ms(4_000);
+        let (events, answers) = mpsc::unbounded_channel();
+        rank.submit(NewRequest {
+            request_id: "cold".to_string(),
+            prompt_token_ids: vec![1; 32],
+            max_new: 1,
+            choice: 0,
+            events,
+        });
+        answers
+    }
+
+    fn spawn_stopped(name: String) -> Engine {
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("a runtime");
+            rt.block_on(async { Engine::spawn_named(Default::default(), name, true) })
+        })
+        .join()
+        .expect("the runtime ends with its thread")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_a_rank_has_not_applied_is_a_gateway_timeout() {
+        let ranks = ["grpc:restart-held:r0", "grpc:restart-held:r1"]
+            .map(|name| Engine::spawn_named(Default::default(), name.into(), true));
+        let generations = || ranks.each_ref().map(|rank| rank.fault_status().generation);
+        let _answers = hold_for_4s(&ranks[0]);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+
+        let (status, why) = restart("grpc:restart-held").await;
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+        assert!(why.starts_with("grpc:restart-held:r0: "), "{why}");
+        assert_eq!(why.lines().count(), 1, "rank 1 applied its own: {why}");
+        assert_eq!(generations(), [0, 1]);
+
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let (status, body) = restart("grpc:restart-held").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(generations(), [2, 2], "the late restart applied too");
+    }
+
+    #[tokio::test]
+    async fn a_restart_of_a_stopped_engine_is_service_unavailable() {
+        let name = "grpc:restart-stopped";
+        let engine = spawn_stopped(name.into());
+
+        let (status, why) = restart(name).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(why.contains("the engine has stopped"), "{why}");
+        assert_eq!(engine.fault_status().generation, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_timeout_outranks_a_stopped_engine_in_either_rank_order() {
+        for (worker, held) in [("grpc:restart-mixed-a", 1), ("grpc:restart-mixed-b", 0)] {
+            let ranks = [0, 1].map(|rank| {
+                let name = format!("{worker}:r{rank}");
+                if rank == held {
+                    Engine::spawn_named(Default::default(), name, true)
+                } else {
+                    spawn_stopped(name)
+                }
+            });
+            let _answers = hold_for_4s(&ranks[held]);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+
+            let (status, why) = restart(worker).await;
+            let stopped: Vec<bool> = why.lines().map(|l| l.contains("has stopped")).collect();
+            assert_eq!(stopped, [held != 0, held != 1], "in rank order: {why}");
+            assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{why}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_load_fail_is_a_bad_request_and_keeps_the_armed_status() {
+        let name = "grpc:load-fail-refused";
+        let engine = Engine::spawn_named(Default::default(), name.into(), true);
+        let post = |status| {
+            let worker = Path(name.to_string());
+            fault_load_fail(worker, Query(query(&[("status", status)])))
+        };
+        assert_eq!(post("503").await.status(), StatusCode::OK);
+        assert_eq!(post("200").await.status(), StatusCode::BAD_REQUEST);
+        let refused = try_apply(name, |e| e.fault_load_fail(200));
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(engine.fault_status().load_fail_status, 503);
+        assert_eq!(post("0").await.status(), StatusCode::OK);
+        assert_eq!(engine.fault_status().load_fail_status, 0);
     }
 
     #[tokio::test]

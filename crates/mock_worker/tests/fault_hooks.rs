@@ -2,6 +2,7 @@ use std::{io::ErrorKind, time::Duration};
 
 use anyhow::{anyhow, Context as _};
 use engine_servicer::kv_events::{KvEventRelay, RankSource, RelayConfig};
+use futures::StreamExt;
 use mock_worker::{
     engine::{
         fleet_engines, CacheTruth, Engine, EngineParams, FaultScope, FaultStatus, GenEvent,
@@ -9,6 +10,7 @@ use mock_worker::{
     },
     kv_zmq::{bind_ephemeral, run_until, KvZmqConfig},
 };
+use smg_grpc_client::common_proto::SubscribeKvEventsRequest;
 use tokio::{
     sync::{mpsc, oneshot},
     time::timeout,
@@ -78,6 +80,46 @@ async fn dealer_replay(dealer: &mut DealerSocket, start: u64) -> anyhow::Result<
     Ok(seqs)
 }
 
+/// Runs requests until the relay reads one's batch live, then waits for the newest sequence: the
+/// relay may never read the first batches, so its count of batches can stay below what was sent.
+async fn warm_up(engine: &Engine, relay: &KvEventRelay) -> anyhow::Result<()> {
+    let mut batches = relay.subscribe(SubscribeKvEventsRequest::default())?;
+    let mut next = async || {
+        batches
+            .next()
+            .await
+            .context("relay stream open")?
+            .context("batch")
+    };
+    timeout(Duration::from_secs(10), async {
+        let mut submitted = 0;
+        let mut read = None;
+        while read.is_none() {
+            anyhow::ensure!(submitted < BUFFER_STEPS as u64, "no batch read live");
+            let base_tok = submitted as u32 * 64;
+            run_request(engine, &format!("warm-{submitted}"), base_tok).await?;
+            submitted += 1;
+            read = timeout(Duration::from_millis(50), async {
+                loop {
+                    let batch = next().await?;
+                    if !batch.replayed {
+                        return anyhow::Ok(batch.sequence_number);
+                    }
+                }
+            })
+            .await
+            .ok()
+            .transpose()?;
+        }
+        while read < Some(submitted - 1) {
+            read = Some(next().await?.sequence_number);
+        }
+        Ok(())
+    })
+    .await
+    .context("relay reads the newest batch")?
+}
+
 struct RelayHarness {
     engine: Engine,
     relay: std::sync::Arc<KvEventRelay>,
@@ -136,32 +178,7 @@ impl RelayHarness {
         let mut dealer = DealerSocket::new();
         dealer.connect(&rep_ep).await.context("dealer connect")?;
 
-        timeout(Duration::from_secs(5), async {
-            let mut submitted = 0u64;
-            for i in 0..BUFFER_STEPS as u32 {
-                run_request(&engine, &format!("warm-{i}"), i * 64).await?;
-                submitted += 1;
-                let caught_up = async {
-                    while relay.counts().relayed < submitted {
-                        tokio::task::yield_now().await;
-                    }
-                };
-                if timeout(Duration::from_millis(50), caught_up).await.is_err() {
-                    continue;
-                }
-                // A start replay counts its batches as primed only once it has ended.
-                while dealer_replay(&mut dealer, 0).await?.last() < Some(&(submitted - 1)) {
-                    tokio::task::yield_now().await;
-                }
-                let counts = relay.counts();
-                if counts.relayed > counts.primed_batches {
-                    return Ok(());
-                }
-            }
-            Err(anyhow!("the relay read no live batch"))
-        })
-        .await
-        .context("relay caught up")??;
+        warm_up(&engine, &relay).await?;
 
         Ok(Self {
             engine,
@@ -201,7 +218,7 @@ async fn public_fault_controls_and_fleet_lookup_are_callable_externally() {
     engine.fault_cold_shape_ms(8);
     engine.fault_load_lag_ms(9);
     engine.fault_load_freeze(true);
-    engine.fault_load_fail(503);
+    engine.fault_load_fail(503).expect("armed");
     engine.fault_load_mute(true);
     engine.fault_replay_page_cap(Some(2));
     engine.fault_replay_drop(3);
@@ -243,7 +260,7 @@ async fn public_fault_controls_and_fleet_lookup_are_callable_externally() {
     engine.fault_cold_shape_ms(0);
     engine.fault_load_lag_ms(0);
     engine.fault_load_freeze(false);
-    engine.fault_load_fail(0);
+    engine.fault_load_fail(0).expect("cleared");
     engine.fault_load_mute(false);
     engine.fault_replay_page_cap(None);
     engine.fault_replay_drop(0);
@@ -253,7 +270,7 @@ async fn public_fault_controls_and_fleet_lookup_are_callable_externally() {
     let truth: CacheTruth = engine.cached_tokens_for(&(0..32).collect::<Vec<_>>());
     assert_eq!(truth.block_size, 16);
     let _ = engine.load_truth();
-    engine.restart_publisher().await;
+    engine.restart_publisher().await.expect("applied");
     engine.restart_publisher_at(25).await.expect("applied");
     assert_eq!(engine.fault_status().generation, 2);
     let reserved = engine.restart_publisher_at(u64::MAX).await;

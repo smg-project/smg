@@ -766,10 +766,6 @@ pub(crate) struct PublisherControls {
 }
 
 impl PublisherControls {
-    pub(crate) fn generation(&self) -> u64 {
-        self.generation_state().0
-    }
-
     pub(crate) fn generation_state(&self) -> (u64, u64) {
         *self.generation.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -789,9 +785,8 @@ impl PublisherControls {
             .replay_drop
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
             .is_ok();
-        if dropped {
-            self.replay_dropped_total.fetch_add(1, Ordering::Relaxed);
-        }
+        self.replay_dropped_total
+            .fetch_add(u64::from(dropped), Ordering::Relaxed);
         dropped
     }
 }
@@ -842,8 +837,7 @@ pub struct RequestFault {
 impl RequestFault {
     /// The fault as an engine arms it: the admin API and [`Engine::fault_fail`] both check here.
     pub(crate) fn checked(mut self) -> io::Result<Self> {
-        let invalid = |why: &str| io::Error::new(io::ErrorKind::InvalidInput, why);
-        check_status(self.status).map_err(|why| invalid(&why))?;
+        check_status(self.status).map_err(invalid)?;
         if self.scope == FaultScope::Requests(0) {
             return Err(invalid("count must be at least 1"));
         }
@@ -857,6 +851,10 @@ impl RequestFault {
     }
 }
 
+fn invalid(why: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, why.into())
+}
+
 pub(crate) fn check_status(status: u16) -> Result<(), String> {
     let why = format!("status must be 0 or an error status (400-599), got {status}");
     matches!(status, 0 | 400..=599).then_some(()).ok_or(why)
@@ -866,7 +864,7 @@ pub(crate) fn check_status(status: u16) -> Result<(), String> {
 pub enum FaultScope {
     Open,
     Requests(u32),
-    Until(tokio::time::Instant),
+    Until(Instant),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1389,10 +1387,9 @@ impl Engine {
         Ok(finish_error)
     }
 
-    pub async fn restart_publisher(&self) {
-        if let Err(e) = self.restart_publisher_at(0).await {
-            tracing::warn!("KV publisher restart not confirmed: {e}");
-        }
+    /// [`Self::restart_publisher_at`] sequence 0.
+    pub async fn restart_publisher(&self) -> io::Result<()> {
+        self.restart_publisher_at(0).await
     }
 
     /// Restart the KV publisher at `start_seq`, clearing buffered replay batches: ZMQ numbers the
@@ -1401,8 +1398,7 @@ impl Engine {
     /// `Ok` means the engine applied the restart; one that timed out may still apply later.
     pub async fn restart_publisher_at(&self, start_seq: u64) -> io::Result<()> {
         if start_seq == u64::MAX {
-            let why = "start_seq u64::MAX is the end-of-replay marker";
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
+            return Err(invalid("start_seq u64::MAX is the end-of-replay marker"));
         }
         let stopped = |_| io::Error::new(io::ErrorKind::BrokenPipe, "the engine has stopped");
         let (ack, applied) = oneshot::channel();
@@ -1450,11 +1446,15 @@ impl Engine {
         }
     }
 
-    pub fn fault_load_fail(&self, status: u16) {
+    /// Answer load polls with `status` (400-599; 0 clears). Any other status is refused and leaves
+    /// the armed one.
+    pub fn fault_load_fail(&self, status: u16) -> io::Result<()> {
+        check_status(status).map_err(invalid)?;
         self.shared
             .faults
             .load_fail_status
             .store(status, Ordering::Relaxed);
+        Ok(())
     }
 
     pub(crate) fn load_refused(&self) -> Option<u16> {
@@ -1564,7 +1564,7 @@ impl Engine {
             paused: f.paused.load(Ordering::Relaxed),
             load_fail_status: f.load_fail_status.load(Ordering::Relaxed),
             load_muted: f.load_muted.load(Ordering::Relaxed),
-            generation: f.controls.generation(),
+            generation: f.controls.generation_state().0,
             restarts: f.restarts.load(Ordering::Relaxed),
             replay_page_cap: f.controls.replay_page_cap(),
             replay_drop_pending: f.controls.replay_drop.load(Ordering::Relaxed),
@@ -1731,7 +1731,7 @@ impl Engine {
             let mut items: Vec<_> = buf.range(first..).cloned().collect();
             let stored = items.len();
             let inc = self.shared.kv_incarnation.load(Ordering::Acquire);
-            // Emit seq 0 until a restarted rank publishes so resumes clear stale blocks.
+            // Emit seq 0 until a restarted rank buffers a batch so resumes clear stale blocks.
             if self.shared.faults.restart_notice.load(Ordering::Relaxed) {
                 items.push(Arc::new(common::KvEventBatch {
                     timestamp: unix_seconds(),
@@ -1742,7 +1742,7 @@ impl Engine {
             }
             let f = &self.shared.faults;
             let unreplayed = items.is_empty() && f.restarts.load(Ordering::Relaxed) > 0;
-            let generation = f.controls.generation();
+            let generation = f.controls.generation_state().0;
             (items, stored, generation, inc, unreplayed)
         };
         // A restart notice behind the stored batches is stamped at this call: it is no replay.
@@ -1922,15 +1922,15 @@ async fn run(
         if let Some(mut batch) = step.batch {
             batch.publisher_incarnation = shared.kv_incarnation.load(Ordering::Acquire);
             let batch = Arc::new(batch);
-            let faults = &shared.faults;
-            let unreplayable = faults
+            let unreplayable = shared
+                .faults
                 .drop_unreplayable
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
                 .is_ok();
             let evicted = {
                 let mut buf = shared.kv_replay.lock().unwrap_or_else(|p| p.into_inner());
-                shared.faults.restart_notice.store(false, Ordering::Relaxed);
                 if !unreplayable {
+                    shared.faults.restart_notice.store(false, Ordering::Relaxed);
                     buf.push_back(Arc::clone(&batch));
                 }
                 let mut evicted = None;
@@ -1940,16 +1940,15 @@ async fn run(
                 evicted
             };
             drop(evicted);
+            let faults = &shared.faults;
             let dropped = unreplayable
                 || faults
                     .drop_batches
                     .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
                     .is_ok();
-            if unreplayable {
-                faults
-                    .dropped_unreplayable_total
-                    .fetch_add(1, Ordering::Relaxed);
-            }
+            faults
+                .dropped_unreplayable_total
+                .fetch_add(u64::from(unreplayable), Ordering::Relaxed);
             if dropped {
                 faults.dropped_total.fetch_add(1, Ordering::Relaxed);
             }
@@ -1960,7 +1959,7 @@ async fn run(
                 spans: step.spans,
                 dropped,
                 unreplayable,
-                generation: faults.controls.generation(),
+                generation: faults.controls.generation_state().0,
                 place: Place::InTurn,
             };
             release(&shared, item, release_at);
@@ -10693,7 +10692,7 @@ mod tests {
     #[tokio::test]
     async fn a_restart_notice_is_stamped_at_its_send_and_carries_no_replay_mark() {
         let engine = live();
-        engine.restart_publisher().await;
+        engine.restart_publisher().await.expect("applied");
         let asked_at = unix_seconds();
         let mut stream = engine.subscribe_kv(0);
         let notice = next_batch(&mut stream, Duration::from_secs(5))
@@ -10945,6 +10944,20 @@ mod tests {
             assert_eq!(injected.after_tokens, Some(cut_after));
             assert!(injected.finish_error);
         }
+    }
+
+    #[tokio::test]
+    async fn load_fail_hook_refuses_what_is_no_error_status_and_keeps_the_armed_one() {
+        let engine = live();
+        engine.fault_load_fail(503).expect("armed");
+        for bad in [1, 200, 399, 600] {
+            let refused = engine.fault_load_fail(bad).expect_err("refused");
+            assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{bad}");
+            assert_eq!(engine.fault_status().load_fail_status, 503, "{bad}");
+        }
+        assert_eq!(engine.load_refused(), Some(503));
+        engine.fault_load_fail(0).expect("cleared");
+        assert_eq!(engine.load_refused(), None);
     }
 
     #[tokio::test]
@@ -11893,7 +11906,8 @@ mod tests {
 
         tokio::time::timeout(Duration::from_secs(5), engine.restart_publisher())
             .await
-            .expect("restart_publisher answered");
+            .expect("restart_publisher answered")
+            .expect("applied");
         sleep_ms(9).await;
         let after = engine.load();
         assert_same_gen_tp(before.gen_throughput, after.gen_throughput);
@@ -11994,7 +12008,7 @@ mod tests {
             .await
             .expect("a batch");
         assert_eq!(before.sequence_number, 1);
-        engine.restart_publisher().await;
+        engine.restart_publisher().await.expect("applied");
         let _rx2 = submit(&engine, "b", vec![5; 64]);
         let after = next_batch(&mut live_stream, Duration::from_secs(5))
             .await
@@ -12028,7 +12042,6 @@ mod tests {
             }
         });
         assert_eq!(controls.generation_state(), (50_000, 500_000));
-        assert_eq!(controls.generation(), 50_000);
     }
 
     #[tokio::test]
@@ -12053,35 +12066,43 @@ mod tests {
             io::ErrorKind::BrokenPipe
         );
         drop(rx);
-        let closed = stopped.restart_publisher_at(5).await;
-        assert_eq!(
-            closed.expect_err("channel closed").kind(),
-            io::ErrorKind::BrokenPipe
-        );
+        for closed in [
+            stopped.restart_publisher_at(5).await,
+            stopped.restart_publisher().await,
+        ] {
+            assert_eq!(
+                closed.expect_err("channel closed").kind(),
+                io::ErrorKind::BrokenPipe
+            );
+        }
         assert_eq!(engine.fault_status().generation, 0);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn restart_publisher_at_reports_a_restart_the_engine_has_not_applied() {
+    async fn both_restarts_report_a_restart_the_engine_has_not_applied() {
         let engine = live();
-        engine.fault_cold_shape_ms(4_000);
+        engine.fault_cold_shape_ms(6_000);
         let _rx = submit(&engine, "cold", vec![4; 64]);
         tokio::time::sleep(Duration::from_millis(1)).await;
-        let held = engine.restart_publisher_at(50).await;
-        assert_eq!(
-            held.expect_err("engine held").kind(),
-            io::ErrorKind::TimedOut
-        );
+        for held in [
+            engine.restart_publisher_at(50).await,
+            engine.restart_publisher().await,
+        ] {
+            assert_eq!(
+                held.expect_err("engine held").kind(),
+                io::ErrorKind::TimedOut
+            );
+        }
         assert_eq!(engine.fault_status().generation, 0);
 
         tokio::time::sleep(Duration::from_secs(4)).await;
         assert_eq!(
             engine.fault_status().generation,
-            1,
-            "applied after the hold"
+            2,
+            "both applied after the hold"
         );
-        engine.restart_publisher_at(60).await.expect("applied");
-        assert_eq!(engine.fault_status().generation, 2);
+        engine.restart_publisher().await.expect("applied");
+        assert_eq!(engine.fault_status().generation, 3);
     }
 
     #[tokio::test]
@@ -12115,7 +12136,7 @@ mod tests {
             kv_replay_capacity: 0,
             ..EngineParams::default()
         });
-        engine.restart_publisher().await;
+        engine.restart_publisher().await.expect("applied");
         let inc_b = engine.kv_incarnation();
         let mut live_stream = engine.subscribe_kv(0);
         let notice = next_batch(&mut live_stream, Duration::from_secs(5))
@@ -12156,7 +12177,7 @@ mod tests {
             .expect("a token")
             .expect("stream open");
         assert!(matches!(token, GenEvent::Token { .. }));
-        engine.restart_publisher().await;
+        engine.restart_publisher().await.expect("applied");
         let inc_b = engine.kv_incarnation();
         assert_ne!(inc_b, inc_a);
         engine.fault_delay_ms(0);

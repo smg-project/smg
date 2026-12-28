@@ -4016,7 +4016,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_armed_finish_error_with_no_cutoff_cuts_before_the_first_token() {
-        let (service, _stop) = scheduler_with_ranks(1, 65_115);
+        let (service, _stop) = scheduler_with_ranks(1, 65_118);
         let engine = &service.ranks[0].engine;
         let fault = RequestFault {
             status: 0,
@@ -4568,7 +4568,7 @@ mod tests {
             let loads = answer.into_inner().loads;
             loads.iter().map(|load| load.dp_rank).collect()
         };
-        service.ranks[1].engine.fault_load_fail(501);
+        service.ranks[1].engine.fault_load_fail(501).expect("armed");
         assert_eq!(
             ranks(poll(None).await.expect("rank 0 reports")),
             vec![0],
@@ -4576,11 +4576,11 @@ mod tests {
         );
         let refused = poll(Some(1)).await.expect_err("no row is left");
         assert_eq!(refused.code(), Code::Unimplemented);
-        service.ranks[1].engine.fault_load_fail(422);
+        service.ranks[1].engine.fault_load_fail(422).expect("armed");
         let refused = poll(Some(1)).await.expect_err("no row is left");
         assert_eq!(refused.code(), Code::FailedPrecondition);
         assert!(!smg_grpc_client::is_constraint_failure(&refused));
-        service.ranks[1].engine.fault_load_fail(0);
+        service.ranks[1].engine.fault_load_fail(0).expect("cleared");
         assert_eq!(ranks(poll(None).await.expect("both report")), vec![0, 1]);
     }
 
@@ -5926,7 +5926,11 @@ mod tests {
         let r0_inc = r0_before.publisher_incarnation;
         assert_ne!(r0_inc, 0);
 
-        service.ranks[1].engine.restart_publisher().await;
+        service.ranks[1]
+            .engine
+            .restart_publisher()
+            .await
+            .expect("applied");
         run_on("dp-inc-r0-b", 0, 300).await;
         let r0_after = next_kv(&mut live, 0).await;
         assert_eq!(
@@ -5950,14 +5954,22 @@ mod tests {
             .expect("unaffected rank 0 incarnation must still be accepted");
         drop(still_valid);
 
-        service.ranks[0].engine.restart_publisher().await;
+        service.ranks[0]
+            .engine
+            .restart_publisher()
+            .await
+            .expect("applied");
         run_on("dp-inc-r0-c", 0, 500).await;
         let r0_restarted = next_kv(&mut live, 0).await;
         assert_ne!(r0_restarted.publisher_incarnation, 0);
         assert_ne!(r0_restarted.publisher_incarnation, r0_inc);
         assert_eq!(r0_restarted.sequence_number, 1);
 
-        service.ranks[1].engine.restart_publisher().await;
+        service.ranks[1]
+            .engine
+            .restart_publisher()
+            .await
+            .expect("applied");
         run_on("dp-inc-r0-d", 0, 600).await;
         let r0_after_r1_restart = next_kv(&mut live, 0).await;
         assert_eq!(
@@ -6055,7 +6067,11 @@ mod tests {
         );
         drop(r1_pub);
 
-        service.ranks[1].engine.restart_publisher().await;
+        service.ranks[1]
+            .engine
+            .restart_publisher()
+            .await
+            .expect("applied");
 
         let mut resumed = subscribe(r2_inc)
             .await
@@ -6201,7 +6217,11 @@ mod tests {
         assert_ne!(r2_inc, 0);
         drop(first);
 
-        service.ranks[1].engine.restart_publisher().await;
+        service.ranks[1]
+            .engine
+            .restart_publisher()
+            .await
+            .expect("applied");
 
         let mut before_clear = subscribe(r2_inc)
             .await

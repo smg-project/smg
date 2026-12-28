@@ -86,8 +86,13 @@ fn replay_request(start: u64) -> ZmqMessage {
     request
 }
 
+fn replies(publisher: &Publisher, start: u64, page_cap: Option<usize>) -> Vec<ZmqMessage> {
+    let (routing, start) = parse_replay(&replay_request(start)).expect("a request");
+    publisher.replay(&routing, start, page_cap)
+}
+
 fn replayed(publisher: &Publisher, start: u64, page_cap: Option<usize>) -> (Vec<u64>, bool) {
-    let replies = publisher.replay(&replay_request(start), page_cap);
+    let replies = replies(publisher, start, page_cap);
     let seq_frame = if publisher.wire == Wire::Vllm { 3 } else { 2 };
     let mut seqs = Vec::new();
     let mut has_end = false;
@@ -190,10 +195,9 @@ fn replay_answers_from_the_start_sequence_and_ends_with_the_marker() {
     }
     assert_eq!(publisher.next_seq(), 5);
 
-    let request = replay_request(1);
-    let replies = publisher.replay(&request, None);
+    let kept = replies(&publisher, 1, None);
     // The buffer keeps the last three (2, 3, 4); 1 is gone.
-    let seqs: Vec<u64> = replies[..replies.len() - 1]
+    let seqs: Vec<u64> = kept[..kept.len() - 1]
         .iter()
         .map(|m| {
             assert_eq!(m.len(), 5, "[peer, empty, topic, seq, payload]");
@@ -202,7 +206,7 @@ fn replay_answers_from_the_start_sequence_and_ends_with_the_marker() {
         })
         .collect();
     assert_eq!(seqs, [2, 3, 4]);
-    let end = replies.last().expect("end marker");
+    let end = kept.last().expect("end marker");
     assert_eq!(end.len(), 5, "[peer, empty, empty, END, empty]");
     assert_eq!(end.get(0).map(|t| t.as_ref()), Some(&b"peer"[..]));
     assert!(end.get(2).is_some_and(|f| f.is_empty()));
@@ -210,25 +214,32 @@ fn replay_answers_from_the_start_sequence_and_ends_with_the_marker() {
     assert!(end.get(4).is_some_and(|f| f.is_empty()));
 
     assert_eq!(
-        publisher.replay(&replay_request(99), None).len(),
+        replies(&publisher, 99, None).len(),
         1,
         "only the end marker"
-    );
-
-    let mut bad = ZmqMessage::from(b"peer".to_vec());
-    bad.push_back(vec![1, 2, 3, 4].into());
-    assert!(
-        publisher.replay(&bad, None).is_empty(),
-        "a malformed request is ignored"
     );
 
     publisher.restart_at(0);
     assert_eq!(publisher.next_seq(), 0);
     assert_eq!(
-        publisher.replay(&request, None).len(),
+        replies(&publisher, 1, None).len(),
         1,
         "the buffer is gone after a restart"
     );
+}
+
+#[test]
+fn a_replay_request_needs_a_routing_frame_and_an_eight_byte_start() {
+    let (routing, start) = parse_replay(&replay_request(7)).expect("a request");
+    assert_eq!((routing, start), (vec![b"peer".to_vec(), Vec::new()], 7));
+
+    let unrouted = ZmqMessage::from(7u64.to_be_bytes().to_vec());
+    assert_eq!(parse_replay(&unrouted), None);
+    for len in [0, 4, 7, 9] {
+        let mut bad = ZmqMessage::from(b"peer".to_vec());
+        bad.push_back(vec![1; len].into());
+        assert_eq!(parse_replay(&bad), None, "{len} bytes");
+    }
 }
 
 #[test]
@@ -244,7 +255,7 @@ fn replay_answers_the_kept_batches_in_order_from_any_start() {
         })
         .collect();
     let replayed = |start: u64| -> Vec<(u64, Vec<u8>)> {
-        let replies = publisher.replay(&replay_request(start), None);
+        let replies = replies(&publisher, start, None);
         replies[..replies.len() - 1]
             .iter()
             .map(|m| {
@@ -264,7 +275,7 @@ fn replay_answers_the_kept_batches_in_order_from_any_start() {
 #[test]
 fn a_copy_repeats_its_sequence_and_a_swapped_pair_keeps_its_turns() {
     fn replayed_payloads(publisher: &Publisher) -> Vec<(u64, Vec<u8>)> {
-        let replies = publisher.replay(&replay_request(0), None);
+        let replies = replies(publisher, 0, None);
         replies[..replies.len() - 1]
             .iter()
             .map(|m| (seq_of(m, 3), m.get(4).expect("payload").to_vec()))
@@ -436,7 +447,6 @@ fn restart_at_sets_counter_clears_ahead_and_buffer_and_sync_generation() {
     assert_eq!(sent(&next), [50]);
 
     let controls = PublisherControls::default();
-    assert_eq!(controls.generation(), 0);
     assert_eq!(controls.generation_state(), (0, 0));
     let mut gen = 0;
     sync_generation(&controls, &mut publisher, &mut gen);
@@ -495,10 +505,25 @@ async fn engine_unreplayable_drop_and_precedence_over_replayable_drop() {
     }
     assert_eq!(seen, vec![1, 4, 5]);
 
-    engine.restart_publisher().await;
+    engine.restart_publisher().await.expect("applied");
     engine.fault_drop_unreplayable(1);
     run_request(&engine, "r5", 6_000).await;
+    assert_eq!(engine.fault_status().dropped_unreplayable_total, 3);
+    let mut between = engine.subscribe_kv(0);
     run_request(&engine, "r6", 7_000).await;
+    let mut joined = Vec::new();
+    for _ in 0..2 {
+        let batch = timeout(Duration::from_secs(2), between.next())
+            .await
+            .expect("the restart notice, then the live batch")
+            .expect("open")
+            .expect("ok");
+        joined.push((batch.sequence_number, batch.publisher_incarnation));
+    }
+    let incarnation = joined[1].1;
+    assert_ne!(incarnation, b1.publisher_incarnation);
+    assert_eq!(joined, [(0, incarnation), (2, incarnation)]);
+
     let mut resumed = engine.subscribe_kv(0);
     let post = timeout(Duration::from_secs(2), resumed.next())
         .await
@@ -573,7 +598,7 @@ async fn engine_restart_publisher_at_and_idle_zmq_replay_sees_empty_buffer() {
     assert_eq!(seq_of(&msg2, 1), 100);
     assert_eq!(dealer_replay(&mut dealer, 0).await, vec![100]);
 
-    engine.restart_publisher().await;
+    engine.restart_publisher().await.expect("applied");
     assert_eq!(engine.fault_status().generation, 3);
     assert_eq!(dealer_replay(&mut dealer, 0).await, Vec::<u64>::new());
 
@@ -630,7 +655,7 @@ async fn kv_publisher_guard_clears_replay_on_idle_restart() {
     .expect("batch buffered");
     assert_eq!(pre, vec![0]);
 
-    engine.restart_publisher().await;
+    engine.restart_publisher().await.expect("applied");
     assert_eq!(dealer_replay(&mut dealer, 0).await, Vec::<u64>::new());
     guard.stop().await;
 }
@@ -765,6 +790,22 @@ async fn live_zmq_replay_page_cap_and_replay_drop_controls() {
     let after_drop = engine.fault_status();
     assert_eq!(after_drop.replay_drop_pending, 0);
     assert_eq!(after_drop.replay_dropped_total, 2);
+
+    engine.fault_replay_drop(1);
+    let from_the_first = 0u64.to_be_bytes().to_vec();
+    for start in [vec![1; 4], Vec::new(), vec![1; 9], from_the_first] {
+        let mut req = ZmqMessage::from(Vec::new());
+        req.push_back(start.into());
+        dealer.send(req).await.expect("send req");
+    }
+    assert_eq!(
+        dealer_replay(&mut dealer, 3).await,
+        vec![3, 4],
+        "the drop took the well-formed request from 0, not a malformed one"
+    );
+    let after_malformed = engine.fault_status();
+    assert_eq!(after_malformed.replay_drop_pending, 0);
+    assert_eq!(after_malformed.replay_dropped_total, 3);
 
     engine.fault_replay_page_cap(Some(2));
     assert_eq!(engine.fault_status().replay_page_cap, Some(2));

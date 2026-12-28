@@ -164,6 +164,10 @@ pub(crate) fn check_compat(
 
 pub(crate) type Sub = std::pin::Pin<Box<dyn futures::Stream<Item = Published> + Send>>;
 
+pub(crate) fn subscribe(e: &Engine) -> Sub {
+    e.subscribe_published()
+}
+
 pub(crate) async fn run_logged(e: Engine, sub: Sub, b: Bound, s: impl Future<Output = ()>) {
     let res = run_sub(e, sub, b, s).await;
     let _ = res.inspect_err(|err| tracing::error!("{err}"));
@@ -191,7 +195,7 @@ pub async fn run_until(
     bound: BoundPublisher,
     shutdown: impl Future<Output = ()>,
 ) -> io::Result<()> {
-    let sub = engine.subscribe_published();
+    let sub = subscribe(&engine);
     run_sub(engine, sub, (cfg, bound), shutdown).await
 }
 
@@ -259,11 +263,12 @@ async fn run(
             request = recv_replay(replay) => {
                 let Ok(request) = request else { continue };
                 let Some(router) = replay.as_mut() else { continue };
+                let Some((routing, start)) = parse_replay(&request) else { continue };
                 sync_generation(&controls, &mut state, &mut generation);
                 if controls.take_replay_drop() {
                     continue;
                 }
-                'replies: for reply in state.replay(&request, controls.replay_page_cap()) {
+                'replies: for reply in state.replay(&routing, start, controls.replay_page_cap()) {
                     let mut send = std::pin::pin!(router.send(reply));
                     #[cfg(test)]
                     let mut send = std::pin::pin!(bind::replay_stall::watch(cfg.port, send.as_mut()));
@@ -320,6 +325,9 @@ async fn recv_replay(replay: &mut Option<RouterSocket>) -> Result<ZmqMessage, Zm
     }
 }
 
+/// An encoded batch, whether a drop hook lost it, and whether it is unreplayable.
+type Held = (Vec<u8>, bool, bool);
+
 struct Publisher {
     topic: Vec<u8>,
     seq: u64,
@@ -328,7 +336,7 @@ struct Publisher {
     last_batch: u64,
     /// The second of a swapped pair takes no sequence and no buffer place until the first follows,
     /// so no replay holds the second without the first.
-    ahead: Option<(Vec<u8>, bool, bool)>,
+    ahead: Option<Held>,
     buffer: VecDeque<(u64, Vec<u8>)>,
     buffer_steps: usize,
     dp_rank: Option<i32>,
@@ -380,13 +388,7 @@ impl Publisher {
 
     /// [`Self::keep`], the message going to `live` unless a drop hook lost
     /// the batch.
-    fn keep_into(
-        &mut self,
-        payload: Vec<u8>,
-        lost: bool,
-        unreplayable: bool,
-        live: &mut Vec<ZmqMessage>,
-    ) {
+    fn keep_into(&mut self, (payload, lost, unreplayable): Held, live: &mut Vec<ZmqMessage>) {
         let message = self.keep(payload, unreplayable);
         if !lost {
             live.extend(message);
@@ -410,23 +412,22 @@ impl Publisher {
         let original = self.last_seq.filter(|_| self.last_batch == batch);
         (self.last_batch, self.last_seq) = (batch, original);
         match (item.place, self.ahead.take()) {
-            (Place::Behind, Some((second, second_lost, second_unreplayable))) => {
+            (Place::Behind, Some(second)) => {
                 let first = self.keep(payload, item.unreplayable);
-                self.keep_into(second, second_lost, second_unreplayable, &mut live);
+                self.keep_into(second, &mut live);
                 if !item.dropped {
                     live.extend(first);
                 }
             }
             (place, stray) => {
-                if let Some((second, second_lost, second_unreplayable)) = stray {
-                    self.keep_into(second, second_lost, second_unreplayable, &mut live);
+                if let Some(second) = stray {
+                    self.keep_into(second, &mut live);
                 }
+                let held = (payload, item.dropped, item.unreplayable);
                 match (place, original) {
-                    (Place::Ahead, _) => {
-                        self.ahead = Some((payload, item.dropped, item.unreplayable));
-                    }
-                    (Place::Again, Some(seq)) => live.push(frame(&self.topic, seq, payload)),
-                    _ => self.keep_into(payload, item.dropped, item.unreplayable, &mut live),
+                    (Place::Ahead, _) => self.ahead = Some(held),
+                    (Place::Again, Some(seq)) => live.push(frame(&self.topic, seq, held.0)),
+                    _ => self.keep_into(held, &mut live),
                 }
             }
         }
@@ -440,19 +441,8 @@ impl Publisher {
         self.buffer.clear();
     }
 
-    /// Replies to a replay request as vLLM frames them (see the module doc);
-    /// a request without an 8-byte start sequence gets no reply.
-    fn replay(&self, request: &ZmqMessage, page_cap: Option<usize>) -> Vec<ZmqMessage> {
-        let frames: Vec<Vec<u8>> = request.iter().map(|f| f.to_vec()).collect();
-        let Some((start, routing)) = frames.split_last() else {
-            return Vec::new();
-        };
-        if start.len() != 8 || routing.is_empty() {
-            return Vec::new();
-        }
-        let start = u64::from_be_bytes([
-            start[0], start[1], start[2], start[3], start[4], start[5], start[6], start[7],
-        ]);
+    /// Replies to a replay request as vLLM frames them (see the module doc).
+    fn replay(&self, routing: &[Vec<u8>], start: u64, page_cap: Option<usize>) -> Vec<ZmqMessage> {
         let first = self.buffer.partition_point(|(seq, _)| *seq < start);
         let available = self.buffer.len() - first;
         let take = page_cap.map_or(available, |cap| cap.min(available));
@@ -478,6 +468,13 @@ impl Publisher {
         replies.push(end);
         replies
     }
+}
+
+/// The routing frames and start sequence of a replay request; one without either gets no reply.
+fn parse_replay(request: &ZmqMessage) -> Option<(Vec<Vec<u8>>, u64)> {
+    let mut routing: Vec<Vec<u8>> = request.iter().map(|f| f.to_vec()).collect();
+    let start = <[u8; 8]>::try_from(routing.pop()?).ok()?;
+    (!routing.is_empty()).then(|| (routing, u64::from_be_bytes(start)))
 }
 
 /// A reply's routing prefix (the request's frames before the start sequence:
@@ -2745,7 +2742,8 @@ mod tests {
         let mut request = ZmqMessage::from(b"peer".to_vec());
         request.push_back(Vec::new().into());
         request.push_back(0u64.to_be_bytes().to_vec().into());
-        let replies = publisher.replay(&request, None);
+        let (routing, start) = parse_replay(&request).expect("a request");
+        let replies = publisher.replay(&routing, start, None);
         assert_eq!(replies.len(), 3, "two batches and the end marker");
         assert_eq!(replies[0].len(), 4, "[peer, empty, seq, payload]");
         assert_eq!(
@@ -2908,7 +2906,7 @@ mod tests {
             replayed.contains(&live_seq),
             "the live frame is in the buffer too"
         );
-        engine.restart_publisher().await;
+        engine.restart_publisher().await.expect("applied");
         let mut restarted = None;
         for i in 200..400 {
             let (tx, rx) = mpsc::unbounded_channel::<GenEvent>();
