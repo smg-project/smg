@@ -1511,6 +1511,7 @@ fn test_worker_metadata_empty_models_accepts_all() {
         redacted_url: "http://test:8080".to_string(),
         decoding: DecodingLabels::default(),
         running_window: None,
+        peer_prefix: None,
         bootstrap_port: None,
         health_config: HealthCheckConfig::default(),
         health_endpoint: "/health".to_string(),
@@ -1546,6 +1547,7 @@ fn test_worker_metadata_find_model() {
         redacted_url: "http://test:8080".to_string(),
         decoding: DecodingLabels::default(),
         running_window: None,
+        peer_prefix: None,
         bootstrap_port: None,
         health_config: HealthCheckConfig::default(),
         health_endpoint: "/health".to_string(),
@@ -2794,6 +2796,9 @@ fn test_basic_worker_card_index_prefers_canonical_id_and_tracks_set_models() {
     assert_eq!(worker.context_length("b"), Some(4096));
     assert_eq!(worker.context_length("missing"), Some(1024));
     assert!(worker.models_override().is_wildcard());
+    assert_eq!(worker.canonical_model_id("b").as_deref(), Some("b"));
+    assert_eq!(worker.canonical_model_id("shared").as_deref(), Some("a"));
+    assert_eq!(worker.canonical_model_id("missing"), None);
 
     worker.set_models(vec![
         ModelCard::new("a")
@@ -2816,6 +2821,8 @@ fn test_basic_worker_card_index_prefers_canonical_id_and_tracks_set_models() {
     assert_eq!(cloned.context_length("missing"), Some(2048));
     assert!(cloned.supports_model("b"));
     assert!(!cloned.supports_model("shared"));
+    assert_eq!(cloned.canonical_model_id("b").as_deref(), Some("b"));
+    assert_eq!(cloned.canonical_model_id("shared"), None);
     assert_eq!(
         cloned.known_card_provider("b"),
         Some(Some(ProviderType::Gemini))
@@ -2825,6 +2832,7 @@ fn test_basic_worker_card_index_prefers_canonical_id_and_tracks_set_models() {
     assert!(cloned.models_override().is_wildcard());
     assert_eq!(cloned.context_length("b"), Some(4096));
     assert!(cloned.supports_model("shared"));
+    assert_eq!(cloned.canonical_model_id("shared").as_deref(), Some("a"));
     assert_eq!(
         cloned.known_card_provider("b"),
         Some(Some(ProviderType::Anthropic))

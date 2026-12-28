@@ -36,6 +36,8 @@ use crate::{
 
 /// The gRPC service name, as the health service reports it.
 pub const SERVICE_NAME: &str = "sglang.grpc.scheduler.SglangScheduler";
+/// The gRPC service name health reports for the managed encoder service.
+pub const ENCODER_SERVICE_NAME: &str = "sglang.grpc.encoder.SglangEncoder";
 const WIRE: &str = "sglang";
 /// The same knob the Python servicer reads its health probe's bound from, in seconds.
 const HEALTH_CHECK_TIMEOUT_ENV: &str = "SGLANG_HEALTH_CHECK_TIMEOUT";

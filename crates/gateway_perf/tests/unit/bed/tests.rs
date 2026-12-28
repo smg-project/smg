@@ -6,6 +6,24 @@ use std::{
 use super::*;
 use crate::http::tests::serve;
 
+// Outside 29700..=29999 (the bed default range) so a running bed cannot exhaust test ports.
+const TEST_PORT_FIRST: u16 = 30000;
+const TEST_PORT_LAST: u16 = 64000;
+
+fn bind_test_port() -> (TcpListener, u16) {
+    for port in TEST_PORT_FIRST..=TEST_PORT_LAST - 1000 {
+        match TcpListener::bind(("127.0.0.1", port)) {
+            Ok(holder) => return (holder, port),
+            Err(err) if err.kind() == io::ErrorKind::AddrInUse => continue,
+            Err(err) => panic!("binding test port 127.0.0.1:{port}: {err}"),
+        }
+    }
+    panic!(
+        "no free test port in {TEST_PORT_FIRST}-{}",
+        TEST_PORT_LAST - 1000
+    );
+}
+
 #[test]
 fn port_block_is_free_and_laid_out_as_the_bed_expects() {
     assert_eq!(
@@ -21,12 +39,8 @@ fn port_block_is_free_and_laid_out_as_the_bed_expects() {
             vec![29800, 29801, 29809, 29810, 29811]
         )
     );
-    // The test holds a port itself so no other user of the range can take what it asserts on.
-    let holder = (29700..=29999)
-        .find_map(|port| TcpListener::bind(("127.0.0.1", port)).ok())
-        .unwrap();
-    let held = holder.local_addr().unwrap().port();
-    let ports = pick_ports(0, 4, 0, 29700, 29999).unwrap();
+    let (holder, held) = bind_test_port();
+    let ports = pick_ports(0, 4, 0, held, TEST_PORT_LAST).unwrap();
     let base = ports.gateway;
     assert_ne!(base, held);
     assert_eq!(
@@ -39,24 +53,23 @@ fn port_block_is_free_and_laid_out_as_the_bed_expects() {
             ..Ports::default()
         }
     );
-    let err = pick_ports(0, 4, 0, 29700, 29705).unwrap_err().to_string();
+    let err = pick_ports(0, 4, 0, base, base + 5).unwrap_err().to_string();
     assert!(err.contains("no free port block"), "{err}");
-    let err = pick_ports(held, 4, 0, 29700, 29999)
+    let err = pick_ports(held, 4, 0, held, TEST_PORT_LAST)
         .unwrap_err()
         .to_string();
+    drop(holder);
     assert!(err.contains(&format!("port(s) [{held}")), "{err}");
 }
 
 #[test]
 fn choose_ports_hands_the_scan_the_given_base_and_a_held_base_is_refused() {
-    let holder = (29700..=29999)
-        .find_map(|port| TcpListener::bind(("127.0.0.1", port)).ok())
-        .unwrap();
-    let held = holder.local_addr().unwrap().port();
+    let (holder, held) = bind_test_port();
     let mut cfg = config();
     cfg.ports = None;
     cfg.port_base = held;
     let err = cfg.choose_ports().unwrap_err().to_string();
+    drop(holder);
     assert!(err.contains(&format!("port(s) [{held}")), "{err}");
     assert_eq!(cfg.ports(), Ports::default());
 }
@@ -86,10 +99,13 @@ fn the_prefill_decode_block_adds_the_second_admin_the_prefill_engines_and_their_
     assert_eq!((two.prefill_base, two.bootstrap_base), (29912, 29914));
     assert_eq!(all.len(), 4 + 2 + 2 * 2);
     assert!(all.iter().all(|p| *p < 29900 + block_span(2, 2)));
-    let ports = pick_ports(0, 4, 1, 29700, 29999).unwrap();
+    let (holder, held) = bind_test_port();
+    let ports = pick_ports(0, 4, 1, held, TEST_PORT_LAST).unwrap();
+    assert_ne!(ports.gateway, held);
     assert_eq!(ports.prefill_admin, ports.gateway + 8);
     assert_eq!(ports.bootstrap_base, ports.gateway + 15);
-    assert!(pick_ports(0, 4, 1, 29700, 29714).is_err());
+    assert!(pick_ports(0, 4, 1, ports.gateway, ports.gateway + 14).is_err());
+    drop(holder);
 }
 
 struct FakeScript {

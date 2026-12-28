@@ -507,6 +507,11 @@ fn with_spans(
 }
 
 impl VisionPreProcessor for DeepseekV41Processor {
+    /// An image's resize plan, padding and patches depend on that image and the config only.
+    fn supports_per_image_preprocessing(&self) -> bool {
+        true
+    }
+
     fn default_mean(&self) -> [f64; 3] {
         [0.5, 0.5, 0.5]
     }
@@ -604,6 +609,7 @@ mod tests {
     use crate::{
         encoder_inputs::{f32_to_bf16_bits, f32_to_f16_bits},
         vision::transforms::RGB_PIXEL_BYTES,
+        FieldLayout,
     };
 
     fn plan(width: u32, height: u32) -> GridPlan {
@@ -955,6 +961,48 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// What the pixel cache relies on: images prepared one by one and joined equal the batch.
+    #[test]
+    fn images_prepared_one_by_one_and_joined_equal_the_batch() {
+        let processor = DeepseekV41Processor::new();
+        assert!(processor.supports_per_image_preprocessing());
+        let layouts = std::collections::HashMap::from([
+            ("vit_grid".to_string(), FieldLayout::Batched),
+            ("llm_grid".to_string(), FieldLayout::Batched),
+            ("types".to_string(), FieldLayout::flat("types_per_image")),
+            ("patches_per_image".to_string(), FieldLayout::Batched),
+            ("types_per_image".to_string(), FieldLayout::Batched),
+        ]);
+        let images = [
+            gradient(640, 480, 3),
+            gradient(1920, 1080, 5),
+            gradient(96, 48, 9),
+        ];
+        let refs = [&images[0], &images[1], &images[2], &images[0]];
+        let batch = processor.preprocess(&refs).unwrap();
+        let parts: Vec<_> = refs
+            .iter()
+            .map(|image| processor.preprocess(&[*image]).unwrap())
+            .collect();
+        let joined =
+            PreprocessedEncoderInputs::concat_refs(&parts.iter().collect::<Vec<_>>(), &layouts)
+                .unwrap();
+        assert_eq!(joined.encoder_input.shape(), batch.encoder_input.shape());
+        assert!(
+            joined.encoder_input.write_as(EncoderDtype::Uint8)
+                == batch.encoder_input.write_as(EncoderDtype::Uint8)
+        );
+        assert_eq!(joined.feature_token_counts, batch.feature_token_counts);
+        assert_eq!(joined.item_sizes, batch.item_sizes);
+        for (key, value) in &batch.model_specific {
+            assert_eq!(
+                format!("{:?}", joined.model_specific[key]),
+                format!("{value:?}"),
+                "{key}"
+            );
         }
     }
 

@@ -1356,40 +1356,41 @@ fn smoke_paths_fails_when_script_counts_lose_their_fields_during_load() {
 }
 
 #[cfg(unix)]
+fn smoke_chat_once(summary_json: &str) -> (bool, ScriptCounts, Vec<String>, i32) {
+    let spec = path_named("chat").unwrap().clone();
+    let dir = tempfile::tempdir().unwrap();
+    let summary = dir.path().join("smoke").join("chat").join("summary.json");
+    let server = serve_script_admin(
+        move || if summary.exists() { 2 } else { 0 },
+        Some((0, 0)),
+        Some((2, 0)),
+        Some((4, 0)),
+        Some(12),
+    );
+    let (bed, mut settings) = fake_bed_and_settings(dir.path(), &server.url);
+    let client = dir.path().join("smoke_client.sh");
+    write_executable_script(
+        &client,
+        &format!(
+            "#!/bin/sh\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--out\" ]; then out=\"$2\"; shift 2; else shift; fi\ndone\ncat > \"$out\" <<'EOF'\n{summary_json}\nEOF\n"
+        ),
+    );
+    settings.bed.load_bin = client;
+    let mut lines = Vec::new();
+    let outcomes = smoke_paths_run_with(&settings, &bed, std::slice::from_ref(&spec), |line| {
+        lines.push(line.to_string());
+    })
+    .unwrap();
+    assert_eq!(outcomes.len(), 1);
+    fs::remove_file(dir.path().join("smoke").join("chat").join("summary.json")).unwrap();
+    let rc = smoke_paths(&settings, &bed, std::slice::from_ref(&spec)).unwrap();
+    (outcomes[0].0, outcomes[0].1.clone(), lines, rc)
+}
+
+#[cfg(unix)]
 #[test]
 fn smoke_paths_fails_when_client_summary_counters_are_unreadable() {
-    let spec = path_named("chat").unwrap().clone();
-    let run_case = |summary_json: &str| -> (bool, ScriptCounts, Vec<String>, i32) {
-        let dir = tempfile::tempdir().unwrap();
-        let summary = dir.path().join("smoke").join("chat").join("summary.json");
-        let server = serve_script_admin(
-            move || if summary.exists() { 2 } else { 0 },
-            Some((0, 0)),
-            Some((2, 0)),
-            Some((4, 0)),
-            Some(12),
-        );
-        let (bed, mut settings) = fake_bed_and_settings(dir.path(), &server.url);
-        let client = dir.path().join("smoke_client.sh");
-        write_executable_script(
-            &client,
-            &format!(
-                "#!/bin/sh\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--out\" ]; then out=\"$2\"; shift 2; else shift; fi\ndone\ncat > \"$out\" <<'EOF'\n{summary_json}\nEOF\n"
-            ),
-        );
-        settings.bed.load_bin = client;
-        let mut lines = Vec::new();
-        let outcomes = smoke_paths_run_with(&settings, &bed, std::slice::from_ref(&spec), |line| {
-            lines.push(line.to_string());
-        })
-        .unwrap();
-        assert_eq!(outcomes.len(), 1);
-        fs::remove_file(dir.path().join("smoke").join("chat").join("summary.json")).unwrap();
-        let rc = smoke_paths(&settings, &bed, std::slice::from_ref(&spec)).unwrap();
-        (outcomes[0].0, outcomes[0].1.clone(), lines, rc)
-    };
-
-    let (ok, counts, lines, rc) = run_case(
+    let (ok, counts, lines, rc) = smoke_chat_once(
         r#"{"sent":4,"ok":4,"skipped":0,"unfinished":0,"statuses":{"200":4},"frames_per_request":1.0}"#,
     );
     assert!(!ok, "smoke path passed with missing failed counter");
@@ -1402,7 +1403,7 @@ fn smoke_paths_fails_when_client_summary_counters_are_unreadable() {
         ]
     );
 
-    let (ok, _counts, lines, rc) = run_case(
+    let (ok, _counts, lines, rc) = smoke_chat_once(
         r#"{"sent":4,"ok":4,"failed":0,"skipped":0,"statuses":{"200":4},"frames_per_request":1.0}"#,
     );
     assert!(!ok, "smoke path passed with missing unfinished counter");
@@ -1414,7 +1415,7 @@ fn smoke_paths_fails_when_client_summary_counters_are_unreadable() {
         ]
     );
 
-    let (ok, counts, lines, rc) = run_case(
+    let (ok, counts, lines, rc) = smoke_chat_once(
         r#"{"sent":4,"ok":4,"failed":0,"skipped":0,"unfinished":0,"statuses":{"200":4},"frames_per_request":1.0}"#,
     );
     assert!(ok, "healthy smoke path failed");
@@ -1426,6 +1427,133 @@ fn smoke_paths_fails_when_client_summary_counters_are_unreadable() {
             r#"ok   chat: sent 4, ok 4, failed 0, statuses {"200":4}, frames/req 1.0, script hits 4 misses 0 unreadable 0"#
         ]
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn smoke_paths_fails_when_requests_are_unfinished_or_skipped() {
+    let (ok, counts, lines, rc) = smoke_chat_once(
+        r#"{"sent":4,"ok":3,"failed":0,"skipped":0,"unfinished":1,"statuses":{"200":3},"frames_per_request":1.0}"#,
+    );
+    assert!(!ok, "smoke path passed with unfinished request");
+    assert_eq!(counts, script_counts(4, 0, 0, Some(12)));
+    assert_eq!(rc, 1);
+    assert_eq!(
+        lines,
+        [
+            r#"FAIL chat: sent 4, ok 3, failed 0, unfinished 1, statuses {"200":3}, frames/req 1.0, script hits 4 misses 0 unreadable 0"#
+        ]
+    );
+
+    let (ok, counts, lines, rc) = smoke_chat_once(
+        r#"{"sent":5,"ok":5,"failed":0,"skipped":2,"unfinished":0,"statuses":{"200":5},"frames_per_request":1.0}"#,
+    );
+    assert!(!ok, "smoke path passed with skipped requests");
+    assert_eq!(counts, script_counts(4, 0, 0, Some(12)));
+    assert_eq!(rc, 1);
+    assert_eq!(
+        lines,
+        [
+            r#"FAIL chat: sent 5, ok 5, failed 0, skipped 2, statuses {"200":5}, frames/req 1.0, script hits 4 misses 0 unreadable 0"#
+        ]
+    );
+
+    let (ok, counts, lines, rc) = smoke_chat_once(
+        r#"{"sent":11,"ok":11,"failed":0,"skipped":1,"unfinished":0,"statuses":{"200":11},"frames_per_request":1.0}"#,
+    );
+    assert!(!ok, "smoke path passed with one skipped request");
+    assert_eq!(counts, script_counts(4, 0, 0, Some(12)));
+    assert_eq!(rc, 1);
+    assert_eq!(
+        lines,
+        [
+            r#"FAIL chat: sent 11, ok 11, failed 0, skipped 1, statuses {"200":11}, frames/req 1.0, script hits 4 misses 0 unreadable 0"#
+        ]
+    );
+
+    let (ok, counts, lines, rc) = smoke_chat_once(
+        r#"{"sent":9,"ok":6,"failed":0,"skipped":5,"unfinished":3,"statuses":{"200":6},"frames_per_request":1.0}"#,
+    );
+    assert!(
+        !ok,
+        "smoke path passed with unfinished and skipped requests"
+    );
+    assert_eq!(counts, script_counts(4, 0, 0, Some(12)));
+    assert_eq!(rc, 1);
+    assert_eq!(
+        lines,
+        [
+            r#"FAIL chat: sent 9, ok 6, failed 0, unfinished 3, skipped 5, statuses {"200":6}, frames/req 1.0, script hits 4 misses 0 unreadable 0"#
+        ]
+    );
+
+    let (ok, counts, lines, rc) = smoke_chat_once(
+        r#"{"sent":6,"ok":6,"failed":0,"skipped":0,"unfinished":"1","statuses":{"200":6},"frames_per_request":1.0}"#,
+    );
+    assert!(!ok, "smoke path passed with unreadable unfinished counter");
+    assert_eq!(counts, script_counts(4, 0, 0, Some(12)));
+    assert_eq!(rc, 1);
+    assert_eq!(
+        lines,
+        [
+            r#"FAIL chat: sent 6, ok 6, failed 0, statuses {"200":6}, frames/req 1.0, script hits 4 misses 0 unreadable 0, client summary counters unreadable (unfinished)"#
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn smoke_paths_fails_only_the_path_with_unfinished_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let chat_summary = dir.path().join("smoke").join("chat").join("summary.json");
+    let stream_summary = dir.path().join("smoke").join("stream").join("summary.json");
+    let server = serve_script_admin(
+        move || {
+            if stream_summary.exists() {
+                2
+            } else if chat_summary.exists() {
+                1
+            } else {
+                0
+            }
+        },
+        Some((2, 0)),
+        Some((5, 0)),
+        Some((14, 0)),
+        Some(11),
+    );
+    let (bed, mut settings) = fake_bed_and_settings(dir.path(), &server.url);
+    let client = dir.path().join("smoke_two_paths_client.sh");
+    write_executable_script(
+        &client,
+        "#!/bin/sh\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--out\" ]; then out=\"$2\"; shift 2; else shift; fi\ndone\ncase \"$out\" in\n  */chat/summary.json)\n    cat > \"$out\" <<'EOF'\n{\"sent\":4,\"ok\":3,\"failed\":0,\"skipped\":0,\"unfinished\":1,\"statuses\":{\"200\":3},\"frames_per_request\":1.0}\nEOF\n    ;;\n  *)\n    cat > \"$out\" <<'EOF'\n{\"sent\":7,\"ok\":7,\"failed\":0,\"skipped\":0,\"unfinished\":0,\"statuses\":{\"200\":7},\"frames_per_request\":2.0}\nEOF\n    ;;\nesac\n",
+    );
+    settings.bed.load_bin = client;
+    let paths = [
+        path_named("chat").unwrap().clone(),
+        path_named("stream").unwrap().clone(),
+    ];
+    let mut lines = Vec::new();
+    let outcomes = smoke_paths_run_with(&settings, &bed, &paths, |line| {
+        lines.push(line.to_string());
+    })
+    .unwrap();
+    assert_eq!(outcomes.len(), 2);
+    assert!(!outcomes[0].0);
+    assert_eq!(outcomes[0].1, script_counts(3, 0, 0, Some(120)));
+    assert!(outcomes[1].0);
+    assert_eq!(outcomes[1].1, script_counts(9, 0, 0, Some(11)));
+    assert_eq!(
+        lines,
+        [
+            r#"FAIL chat: sent 4, ok 3, failed 0, unfinished 1, statuses {"200":3}, frames/req 1.0, script hits 3 misses 0 unreadable 0"#,
+            r#"ok   stream: sent 7, ok 7, failed 0, statuses {"200":7}, frames/req 2.0, script hits 9 misses 0 unreadable 0"#,
+        ]
+    );
+
+    fs::remove_file(dir.path().join("smoke").join("chat").join("summary.json")).unwrap();
+    fs::remove_file(dir.path().join("smoke").join("stream").join("summary.json")).unwrap();
+    assert_eq!(smoke_paths(&settings, &bed, &paths).unwrap(), 1);
 }
 
 #[cfg(unix)]

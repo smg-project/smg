@@ -219,15 +219,15 @@ def advertise(result, scheduler):
     import msgspec
 
     native.verify_contract(scheduler)
-    return msgspec.structs.replace(
-        result,
-        sglang_managed={
-            "version": 1,
-            "role": os.environ[ROLE_ENV],
-            "layout": native.LAYOUT,
-            "envelope": "b64",
-        },
-    )
+    managed = {
+        "version": 1,
+        "role": os.environ[ROLE_ENV],
+        "layout": native.LAYOUT,
+        "envelope": "b64",
+    }
+    if native.supports_compact_layout():
+        managed["layouts"] = [native.LAYOUT, native.LAYOUT_COMPACT]
+    return msgspec.structs.replace(result, sglang_managed=managed)
 
 
 def initialized(result, scheduler, *args, **kwargs):
@@ -329,10 +329,13 @@ def prepare_request(original, scheduler, recv_req, *args, **kwargs):
                 manifest,
                 require_mrope=getattr(scheduler.model_config, "model_is_mrope", True),
             )
+            unpadded_ids = getattr(recv_req.mm_inputs, "input_ids", None)
+            if unpadded_ids is None:
+                unpadded_ids = native.extract_unpadded_ids(manifest)
             if isinstance(recv_req.input_ids, array):
-                recv_req.input_ids = array(recv_req.input_ids.typecode, manifest.unpadded_ids)
+                recv_req.input_ids = array(recv_req.input_ids.typecode, unpadded_ids)
             else:
-                recv_req.input_ids = list(manifest.unpadded_ids)
+                recv_req.input_ids = list(unpadded_ids)
             recv_req.input_text = None
             logging.getLogger(__name__).info(
                 "managed D metadata bound rid=%s room=%s images=%s",
@@ -426,6 +429,9 @@ def before_queue(original, scheduler, req, *args, **kwargs):
         manifest = native.export_layout(
             req, binding, require_mrope=getattr(scheduler.model_config, "model_is_mrope", True)
         )
+        raw = manifest.SerializeToString()
+        if len(raw) > native.MAX_MANIFEST_BYTES:
+            raise ValueError("managed P manifest exceeds byte limit")
     except Exception as error:
         req.set_finish_with_abort(f"managed layout refused: {error}")
         return original(scheduler, req, *args, **kwargs)
@@ -433,9 +439,7 @@ def before_queue(original, scheduler, req, *args, **kwargs):
         import zmq
 
         try:
-            _sender.send_multipart(
-                [req.rid.encode(), manifest.SerializeToString()], flags=zmq.NOBLOCK
-            )
+            _sender.send_multipart([req.rid.encode(), raw], flags=zmq.NOBLOCK)
         except zmq.ZMQError:
             logging.getLogger(__name__).exception(
                 "managed metadata publication failed rid=%s", req.rid

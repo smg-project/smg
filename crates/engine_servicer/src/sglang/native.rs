@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     pin::Pin,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -14,8 +14,9 @@ use futures::{Stream, StreamExt};
 use prost::Message;
 use smg_grpc_client::{
     sglang_managed::{
-        normalized_capabilities, proto, validate_binding, validate_capabilities,
-        validate_encode_plan, validate_manifest, validate_prepared_request, Limits, VERSION,
+        copy_unpadded_ids_into, normalized_capabilities, proto, validate_binding,
+        validate_capabilities, validate_encode_plan, validate_manifest, validate_prepared_request,
+        Limits, VERSION,
     },
     sglang_proto as sg,
 };
@@ -81,6 +82,7 @@ impl ManagedConfig {
 pub(super) fn generate(
     state: &Arc<State>,
     mut request: sg::GenerateRequest,
+    trace_headers: Option<BTreeMap<String, String>>,
 ) -> Result<BoxStream<sg::GenerateResponse>, Status> {
     let (registration, cancel) = state.shared.registry.register(&request.request_id)?;
     let config = state
@@ -134,12 +136,16 @@ pub(super) fn generate(
         let manifest = proto::PreparedDecodeInput::decode(manifest_bytes.as_slice())
             .map_err(|_| Status::invalid_argument("malformed prepared input"))?;
         runtime.validate_layout(&manifest, &binding)?;
+        let unpadded_ids = if manifest.unpadded_ids_le.is_empty() {
+            manifest.unpadded_ids
+        } else {
+            let mut ids = Vec::new();
+            copy_unpadded_ids_into(&manifest, &mut ids);
+            ids
+        };
         (
             None,
-            Some(ManagedDecodeInput::new(
-                manifest.unpadded_ids,
-                manifest_bytes,
-            )),
+            Some(ManagedDecodeInput::new(unpadded_ids, manifest_bytes)),
         )
     };
     request.prepared_control.clear();
@@ -149,6 +155,7 @@ pub(super) fn generate(
             binding,
             external,
             manifest,
+            trace_headers,
             deadline,
         },
         registration,
@@ -184,6 +191,7 @@ pub(crate) struct PreparedRequest {
     pub(crate) binding: proto::InputBinding,
     pub(crate) external: Option<ManagedExternalEncode>,
     pub(crate) manifest: Option<ManagedDecodeInput>,
+    pub(crate) trace_headers: Option<BTreeMap<String, String>>,
     pub(crate) deadline: Instant,
 }
 
@@ -529,6 +537,7 @@ async fn run_native(
         binding,
         external,
         manifest,
+        trace_headers,
         deadline,
     } = input;
     if *cancel.borrow() || output.is_closed() {
@@ -543,7 +552,13 @@ async fn run_native(
         return (true, false);
     }
     let mut native = match client
-        .generate_sglang_managed(request, &binding, external.as_ref(), manifest)
+        .generate_sglang_managed_with_trace(
+            request,
+            &binding,
+            external.as_ref(),
+            manifest,
+            trace_headers,
+        )
         .await
     {
         Ok(stream) => stream,

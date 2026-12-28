@@ -1156,13 +1156,25 @@ fn smoke_paths_run_with(
         let ok = counters.unreadable.is_empty()
             && counters.ok > 0
             && counters.failed == 0
+            && counters.unfinished == 0
+            && counters.skipped == 0
             && counts.misses == 0
             && counts.unreadable == 0;
+        let unfinished = if counters.unfinished > 0 {
+            format!(", unfinished {}", counters.unfinished)
+        } else {
+            String::new()
+        };
+        let skipped = if counters.skipped > 0 {
+            format!(", skipped {}", counters.skipped)
+        } else {
+            String::new()
+        };
         let unreadable = unreadable_counters_message(&counters.unreadable)
             .map(|msg| format!(", {msg}"))
             .unwrap_or_default();
         emit(&format!(
-            "{} {}: sent {}, ok {}, failed {}, statuses {}, frames/req {}, script hits {} misses {} unreadable {}{unreadable}",
+            "{} {}: sent {}, ok {}, failed {}{unfinished}{skipped}, statuses {}, frames/req {}, script hits {} misses {} unreadable {}{unreadable}",
             if ok { "ok  " } else { "FAIL" },
             spec.name,
             counters.sent,

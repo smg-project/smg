@@ -50,6 +50,7 @@ pub(super) mod load_panics;
 pub(super) mod look;
 mod measure;
 mod own_ceiling;
+mod pub_latch;
 mod ranks;
 mod restate_panics;
 mod shared;
@@ -57,7 +58,9 @@ mod signals;
 mod starting;
 mod window;
 pub(super) use index::run_the_rebind_step;
-pub(super) use interleaved::{run_the_crossing_step, run_the_stated_step, run_the_wait_step};
+pub(super) use interleaved::{
+    run_the_crossing_step, run_the_latch_step, run_the_stated_step, run_the_wait_step,
+};
 
 const MODEL: &str = "model-a";
 const QUEUED: CostTerm = CostTerm::Load(LoadField::Queued);

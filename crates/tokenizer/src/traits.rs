@@ -19,19 +19,25 @@ use crate::{
 
 pub type TokenIdType = u32;
 
-/// Run it exactly where `encode(&text, false)` would run; a flat encode of the prompt text does not
-/// reproduce these ids, so wrappers must forward `apply_chat_template_with_encoding`.
-#[must_use = "run it where you would encode the prompt text; a flat encode yields different ids"]
-pub struct EncodeJob(Box<dyn FnOnce() -> Result<Encoding> + Send + 'static>);
+/// Run where `encode(&text, false)` would run. Wrappers must forward the job
+/// to preserve control boundaries and any separate parser replay text.
+#[must_use = "run the job where you would encode the prompt text"]
+pub struct EncodeJob {
+    encode: Box<dyn FnOnce() -> Result<Encoding> + Send + 'static>,
+    pub(crate) replay: Option<Box<str>>,
+}
 
 impl EncodeJob {
     pub(crate) fn new(f: impl FnOnce() -> Result<Encoding> + Send + 'static) -> Self {
-        Self(Box::new(f))
+        Self {
+            encode: Box::new(f),
+            replay: None,
+        }
     }
 
     /// Runs the deferred encode and returns the prompt's encoding.
     pub fn run(self) -> Result<Encoding> {
-        (self.0)()
+        (self.encode)()
     }
 }
 
@@ -171,8 +177,20 @@ impl RendererCapabilities {
 #[derive(Debug)]
 pub enum PromptEncoding {
     FromText,
-    /// Run the job instead of encoding `text` (renderers whose ids are not a function of the text).
+    /// Run the job to preserve token boundaries. If the parser needs the replay
+    /// text, call [`PromptEncoding::take_replay`] first.
     Deferred(EncodeJob),
+}
+
+impl PromptEncoding {
+    /// Take the parser's view of the final turn when the flat text would replay
+    /// literal spellings as control tokens. The model still receives the original IDs.
+    pub fn take_replay(&mut self) -> Option<Box<str>> {
+        match self {
+            Self::FromText => None,
+            Self::Deferred(job) => job.replay.take(),
+        }
+    }
 }
 
 /// The applied chat template: the flat prompt string plus how to encode it.

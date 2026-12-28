@@ -230,6 +230,8 @@ or hub id>`.
   soak window and `bed smoke` path requires the client's `summary.json` to state `sent`, `ok`,
   `failed`, `skipped` and `unfinished` as unsigned integers: any missing or non-unsigned-integer
   counter is recorded as 0 but warns on the cell or soak record (and fails the `bed smoke` path).
+  A `bed smoke` path also fails when `unfinished` or `skipped` is above 0, and names the nonzero
+  count on its line.
   `cpu`, `alloc`, `mem` and `bed smoke`
   read the mock engines' script counters before and after their load and judge each worker's
   difference on its own (as `live` does), so a startup probe miss is not charged and in `bed
@@ -272,7 +274,8 @@ absent there and the exact allocation counts carry the judgement; the artifact's
 
 ## The capacity rule of `perf-live`
 
-A step holds when TTFT p99, end-to-end p99 and the error rate are within the SLO flags, the
+A step holds when TTFT p99, end-to-end p99 and the error rate (failed, skipped and cut-off
+requests over the requests due, `sent + skipped`) are within the SLO flags, the
 achieved rate is within 95 % of the offered one, and the client's `summary.json` states `sent`,
 `ok`, `failed`, `skipped` and `unfinished` as unsigned integers (any missing or
 non-unsigned-integer counter keeps the step from holding). The capacity is the HIGHEST offered step
