@@ -1,3 +1,5 @@
+use std::{ops::Range, slice};
+
 use crate::engine::view::{Candidate, Constraints, HardExclusions};
 
 /// With stated places or hard exclusions, whole-pool filter tests, draws, scorers' engine walks
@@ -12,29 +14,97 @@ pub(super) fn count(cx: &Constraints<'_>) -> usize {
     cx.places.map_or(0, <[u32]>::len)
 }
 
+enum Rows<'a> {
+    Every(slice::Iter<'a, Candidate>),
+    Held {
+        places: slice::Iter<'a, u32>,
+        candidates: &'a [Candidate],
+    },
+    Filtered {
+        all: Range<u32>,
+        places: slice::Iter<'a, u32>,
+        candidates: &'a [Candidate],
+        excluded: &'a HardExclusions<'a>,
+    },
+}
+
+impl<'a> Iterator for Rows<'a> {
+    type Item = &'a Candidate;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Every(iter) => iter.next(),
+            Self::Held { places, candidates } => places.find_map(|&at| candidates.get(at as usize)),
+            Self::Filtered {
+                all,
+                places,
+                candidates,
+                excluded,
+            } => {
+                while let Some(at) = all.next().or_else(|| places.next().copied()) {
+                    if let Some(c) = candidates.get(at as usize) {
+                        if excluded.admits(at, c.engine) {
+                            return Some(c);
+                        }
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    #[inline]
+    fn fold<B, F>(self, init: B, f: F) -> B
+    where
+        F: FnMut(B, Self::Item) -> B,
+    {
+        match self {
+            Self::Every(iter) => iter.fold(init, f),
+            Self::Held { places, candidates } => places
+                .filter_map(|&at| candidates.get(at as usize))
+                .fold(init, f),
+            Self::Filtered {
+                all,
+                places,
+                candidates,
+                excluded,
+            } => all
+                .chain(places.copied())
+                .filter_map(|at| {
+                    let c = candidates.get(at as usize)?;
+                    excluded.admits(at, c.engine).then_some(c)
+                })
+                .fold(init, f),
+        }
+    }
+}
+
+#[inline]
 pub(super) fn rows<'a>(
     candidates: &'a [Candidate],
     cx: &Constraints<'a>,
 ) -> impl Iterator<Item = &'a Candidate> {
-    let excluded = cx.hard_excluded.copied();
-    debug_assert_exclusions(excluded);
-    let (every, held): (&[Candidate], &[u32]) = match cx.places {
-        None => (candidates, &[]),
-        Some(places) => (&[], places),
-    };
-    every
-        .iter()
-        .enumerate()
-        .map(|(at, c)| (at as u32, c))
-        .chain(
-            held.iter()
-                .filter_map(move |&at| Some((at, candidates.get(at as usize)?))),
-        )
-        .filter_map(move |(at, c)| {
-            excluded
-                .is_none_or(|ex| ex.admits(at, c.engine))
-                .then_some(c)
-        })
+    match (cx.places, cx.hard_excluded) {
+        (None, None) => Rows::Every(candidates.iter()),
+        (Some(places), None) => Rows::Held {
+            places: places.iter(),
+            candidates,
+        },
+        (places, Some(excluded)) => {
+            debug_assert_exclusions(Some(*excluded));
+            let (all, places): (Range<u32>, &[u32]) = match places {
+                None => (0..candidates.len() as u32, &[]),
+                Some(places) => (0..0, places),
+            };
+            Rows::Filtered {
+                all,
+                places: places.iter(),
+                candidates,
+                excluded,
+            }
+        }
+    }
 }
 
 #[inline]
@@ -42,24 +112,15 @@ pub(super) fn held<'a>(
     candidates: &'a [Candidate],
     cx: &Constraints<'a>,
 ) -> impl Iterator<Item = (u32, &'a Candidate)> {
-    let excluded = cx.hard_excluded.copied();
-    debug_assert_exclusions(excluded);
-    let (all_end, places): (u32, &[u32]) = match cx.places {
-        None if excluded.is_some() => (candidates.len() as u32, &[]),
-        None => (0, &[]),
-        Some(places) => {
-            debug_assert_ascending(places);
-            (0, places)
-        }
-    };
-    (0..all_end)
-        .chain(places.iter().copied())
-        .filter_map(move |at| {
-            let c = candidates.get(at as usize)?;
-            excluded
-                .is_none_or(|ex| ex.admits(at, c.engine))
-                .then_some((at, c))
-        })
+    debug_assert!(
+        !cx.has_hard_exclusions(),
+        "hard exclusions defer held folds to the staged pass"
+    );
+    let places = cx.places.unwrap_or_default();
+    debug_assert_ascending(places);
+    places
+        .iter()
+        .filter_map(move |&at| Some((at, candidates.get(at as usize)?)))
 }
 
 #[inline]

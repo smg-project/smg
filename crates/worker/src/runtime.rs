@@ -3,7 +3,7 @@
 use std::{
     any::Any,
     cell::RefCell,
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fmt,
     marker::PhantomData,
     sync::{
@@ -296,10 +296,17 @@ pub enum PublishedRouting {
 const SUMMARY_BUCKETS: usize = 7;
 const AVAILABLE_BUCKET: usize = classify_summary_bucket(AVAILABLE_CODE) as usize;
 const OVERLOADED_BUCKET: usize = classify_summary_bucket(OVERLOADED_CODE) as usize;
+const OVER_OPEN_BUCKET: usize =
+    classify_summary_bucket(OVERLOADED_CODE | BREAKER_OPEN_BIT) as usize;
 const STALLED_BUCKET: usize = classify_summary_bucket(UNREACHABLE_CODE) as usize;
 const BREAKER_OPEN_BUCKET: usize =
     classify_summary_bucket(CIRCUIT_OPEN_SERIES | BREAKER_OPEN_BIT) as usize;
 const OTHER_BUCKET: usize = SUMMARY_BUCKETS - 1;
+
+#[inline]
+const fn is_ready_breaker_open_bucket(bucket: u8) -> bool {
+    bucket as usize == OVER_OPEN_BUCKET || bucket as usize == BREAKER_OPEN_BUCKET
+}
 
 #[inline]
 const fn classify_summary_bucket(code: u8) -> u8 {
@@ -333,6 +340,18 @@ const fn classify_published_state(code: u8) -> PublishedRouting {
         }
         _ => PublishedRouting::Other,
     }
+}
+
+/// Probe readiness of tracked ready open-breaker members in a [`PoolRoutingSnapshot`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BreakerProbe {
+    /// No member is currently in a tracked ready open-breaker bucket.
+    None,
+    /// At least one tracked ready open-breaker member has reached its probe deadline.
+    Due,
+    /// All tracked ready open-breaker members remain within their open window.
+    In(Duration),
 }
 
 /// Coherent snapshot of one pool's published routing-state counts.
@@ -376,8 +395,8 @@ impl PoolRoutingSnapshot {
         self.counts[STALLED_BUCKET]
     }
 
-    /// Whether any member is in a stale/unpublished state or has an open breaker whose probe
-    /// deadline has elapsed (or is untracked); stalled and active open-breaker members return `false`.
+    /// Whether any member is in a stale/unpublished state or has a non-overloaded open breaker
+    /// whose probe deadline has elapsed (or is untracked).
     #[inline]
     #[must_use]
     pub fn has_indeterminate(self) -> bool {
@@ -386,24 +405,52 @@ impl PoolRoutingSnapshot {
                 && super::health::circuit_breaker::now_ms() >= self.breaker_open_until_ms)
     }
 
-    /// Whether any member is in the tracked open-breaker bucket.
+    /// Whether any member is in an untracked stale or unpublished state.
+    #[inline]
+    #[must_use]
+    pub const fn has_untracked_indeterminate(self) -> bool {
+        self.counts[OTHER_BUCKET] != 0
+    }
+
+    /// Whether any member is in either tracked ready open-breaker bucket (including overloaded).
     #[inline]
     #[must_use]
     pub const fn has_breaker_open(self) -> bool {
-        self.counts[BREAKER_OPEN_BUCKET] != 0
+        (self.counts[OVER_OPEN_BUCKET] | self.counts[BREAKER_OPEN_BUCKET]) != 0
+    }
+
+    /// Whether any tracked ready open-breaker member (including overloaded) is due for probing.
+    #[inline]
+    #[must_use]
+    pub fn has_due_breaker_probe(self) -> bool {
+        matches!(self.breaker_probe_status(), BreakerProbe::Due)
+    }
+
+    /// Probe status of tracked ready open-breaker members (including overloaded+open).
+    #[inline]
+    #[must_use]
+    pub fn breaker_probe_status(self) -> BreakerProbe {
+        if self.counts[OVER_OPEN_BUCKET] | self.counts[BREAKER_OPEN_BUCKET] == 0 {
+            return BreakerProbe::None;
+        }
+        match self
+            .breaker_open_until_ms
+            .checked_sub(super::health::circuit_breaker::now_ms())
+            .filter(|&ms| ms > 0)
+        {
+            Some(ms) => BreakerProbe::In(Duration::from_millis(ms)),
+            None => BreakerProbe::Due,
+        }
     }
 
     /// Remaining wait until the earliest tracked open breaker may transition to half-open, if any.
     #[inline]
     #[must_use]
     pub fn breaker_probe_in(self) -> Option<Duration> {
-        if self.counts[BREAKER_OPEN_BUCKET] == 0 {
-            return None;
+        match self.breaker_probe_status() {
+            BreakerProbe::In(wait) => Some(wait),
+            _ => None,
         }
-        self.breaker_open_until_ms
-            .checked_sub(super::health::circuit_breaker::now_ms())
-            .filter(|&ms| ms > 0)
-            .map(Duration::from_millis)
     }
 
     /// Definite O(1) availability verdict, or `None` when an open-breaker or stale member needs a live check.
@@ -607,16 +654,32 @@ struct GateEntry {
     counted_pending: bool,
 }
 
-#[derive(Debug)]
 struct SummaryGates {
     ready: bool,
     // Signed while pre-`finish_initial` notifications can briefly decrement before initial credit.
     avail: isize,
     overloaded: isize,
     stalled: isize,
-    breaker_open: isize,
+    // Sorted `(rt_addr, weak_worker)` populated by `from_workers_gated` for due-only probing.
+    members: Box<[(usize, Weak<dyn Worker>)]>,
+    open_breakers: BTreeSet<(u64, usize)>,
+    open_breaker_by_rt: BTreeMap<usize, u64>,
+    // Runtimes cleared out of a ready open-breaker bucket before `finish_initial` ran.
+    closed_before_init: Vec<usize>,
     entries: Vec<GateEntry>,
     wakers: Vec<Weak<dyn AvailableWaker>>,
+}
+
+struct GatedSummary {
+    // Ordered strictly outside `WorkerRuntime::publish_lock -> routing_summaries -> gates`.
+    probe_lock: Mutex<()>,
+    gates: Mutex<SummaryGates>,
+}
+
+impl fmt::Debug for GatedSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GatedSummary").finish_non_exhaustive()
+    }
 }
 
 /// Writers run three passes, each over every live summary attached to the runtime: add
@@ -632,11 +695,16 @@ pub struct PoolRoutingSummary {
     seq: AtomicU64,
     pending_init: AtomicUsize,
     decode_members: DecodeMembers,
-    gates: Option<Box<Mutex<SummaryGates>>>,
+    gates: Option<Box<GatedSummary>>,
 }
 
 impl PoolRoutingSummary {
-    fn new_empty(len: usize, decode_members: DecodeMembers, gated: bool) -> Arc<Self> {
+    fn new_empty(
+        len: usize,
+        decode_members: DecodeMembers,
+        gated: bool,
+        members: Box<[(usize, Weak<dyn Worker>)]>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             len,
             counts: std::array::from_fn(|_| AtomicUsize::new(0)),
@@ -645,17 +713,38 @@ impl PoolRoutingSummary {
             pending_init: AtomicUsize::new(usize::from(len != 0)),
             decode_members,
             gates: gated.then(|| {
-                Box::new(Mutex::new(SummaryGates {
-                    ready: len == 0,
-                    avail: 0,
-                    overloaded: 0,
-                    stalled: 0,
-                    breaker_open: 0,
-                    entries: Vec::new(),
-                    wakers: Vec::new(),
-                }))
+                Box::new(GatedSummary {
+                    probe_lock: Mutex::new(()),
+                    gates: Mutex::new(SummaryGates {
+                        ready: len == 0,
+                        avail: 0,
+                        overloaded: 0,
+                        stalled: 0,
+                        members,
+                        open_breakers: BTreeSet::new(),
+                        open_breaker_by_rt: BTreeMap::new(),
+                        closed_before_init: Vec::new(),
+                        entries: Vec::new(),
+                        wakers: Vec::new(),
+                    }),
+                })
             }),
         })
+    }
+
+    fn collect_live_wakers(gates: &mut SummaryGates) -> Vec<Arc<dyn AvailableWaker>> {
+        if gates.wakers.is_empty() {
+            return Vec::new();
+        }
+        let mut live = Vec::with_capacity(gates.wakers.len());
+        gates.wakers.retain(|weak| {
+            let Some(waker) = weak.upgrade() else {
+                return false;
+            };
+            live.push(waker);
+            true
+        });
+        live
     }
 
     /// Precomputed membership signature over the worker handle incarnations in this published pool,
@@ -668,11 +757,11 @@ impl PoolRoutingSummary {
     #[cold]
     #[inline(never)]
     fn adjust_gated_counts(&self, d_avail: isize, d_over: isize, d_stalled: isize, wake: bool) {
-        let Some(gates) = &self.gates else {
+        let Some(gated) = &self.gates else {
             return;
         };
         let to_wake = {
-            let mut gates = gates.lock();
+            let mut gates = gated.gates.lock();
             gates.avail += d_avail;
             gates.overloaded += d_over;
             gates.stalled += d_stalled;
@@ -683,16 +772,8 @@ impl PoolRoutingSummary {
                 agg.apply_deltas(d_avail, d_over, d_stalled);
                 true
             });
-            if wake && !gates.wakers.is_empty() {
-                let mut live = Vec::with_capacity(gates.wakers.len());
-                gates.wakers.retain(|weak| {
-                    let Some(waker) = weak.upgrade() else {
-                        return false;
-                    };
-                    live.push(waker);
-                    true
-                });
-                live
+            if wake {
+                Self::collect_live_wakers(&mut gates)
             } else {
                 Vec::new()
             }
@@ -704,47 +785,169 @@ impl PoolRoutingSummary {
 
     #[cold]
     #[inline(never)]
-    fn adjust_breaker_gate(&self, d_breaker: isize, open_until_ms: Option<u64>) {
-        let Some(gates) = &self.gates else {
-            return;
+    fn set_breaker_gate(
+        &self,
+        rt_addr: usize,
+        open_until_ms: Option<u64>,
+        wake_on_earlier: bool,
+    ) -> Vec<Arc<dyn AvailableWaker>> {
+        let Some(gated) = &self.gates else {
+            return Vec::new();
         };
-        let mut gates = gates.lock();
-        gates.breaker_open += d_breaker;
-        if let Some(until) = open_until_ms {
-            if gates.breaker_open > 0 || !gates.ready {
-                self.next_breaker_probe_ms
-                    .fetch_min(until, Ordering::Release);
+        let mut gates = gated.gates.lock();
+        if let Some(prev) = gates.open_breaker_by_rt.remove(&rt_addr) {
+            gates.open_breakers.remove(&(prev, rt_addr));
+        }
+        if !gates.ready {
+            if let Some(pos) = gates
+                .closed_before_init
+                .iter()
+                .position(|&addr| addr == rt_addr)
+            {
+                gates.closed_before_init.swap_remove(pos);
             }
         }
-        if gates.ready && gates.breaker_open <= 0 {
-            self.next_breaker_probe_ms
-                .store(u64::MAX, Ordering::Release);
+        match open_until_ms {
+            Some(until) => {
+                gates.open_breaker_by_rt.insert(rt_addr, until);
+                gates.open_breakers.insert((until, rt_addr));
+            }
+            None if !gates.ready => {
+                gates.closed_before_init.push(rt_addr);
+            }
+            None => {}
+        }
+        let prev_min = self.next_breaker_probe_ms.load(Ordering::Relaxed);
+        let new_min = gates.open_breakers.first().map_or(u64::MAX, |&(ms, _)| ms);
+        let stored = if gates.ready {
+            new_min
+        } else {
+            new_min.min(prev_min)
+        };
+        self.next_breaker_probe_ms.store(stored, Ordering::Release);
+        if wake_on_earlier && stored < prev_min {
+            Self::collect_live_wakers(&mut gates)
+        } else {
+            Vec::new()
         }
     }
 
-    /// Raises the cached earliest open-breaker deadline to `next_until_ms` when `seq` is unchanged.
-    pub fn advance_breaker_probe_ms(&self, seq: u64, next_until_ms: u64) -> bool {
-        let Some(gates) = &self.gates else {
+    #[cold]
+    #[inline(never)]
+    fn record_initial_breakers(&self, initial_breakers: &[(usize, u64)]) {
+        let Some(gated) = &self.gates else {
+            return;
+        };
+        let mut gates = gated.gates.lock();
+        for &(rt_addr, until) in initial_breakers {
+            if gates.open_breaker_by_rt.contains_key(&rt_addr)
+                || gates.closed_before_init.contains(&rt_addr)
+            {
+                continue;
+            }
+            gates.open_breaker_by_rt.insert(rt_addr, until);
+            gates.open_breakers.insert((until, rt_addr));
+        }
+        let new_min = gates.open_breakers.first().map_or(u64::MAX, |&(ms, _)| ms);
+        let prev_min = self.next_breaker_probe_ms.load(Ordering::Relaxed);
+        self.next_breaker_probe_ms.store(
+            if gates.ready {
+                new_min
+            } else {
+                new_min.min(prev_min)
+            },
+            Ordering::Release,
+        );
+    }
+
+    /// Probes only tracked ready open-breaker members whose deadline has elapsed, serialized across
+    /// concurrent callers via `probe_lock` without scanning non-due pool members.
+    #[cold]
+    #[inline(never)]
+    pub fn probe_due_breakers(&self) -> bool {
+        let Some(gated) = &self.gates else {
             return false;
         };
-        let gates = gates.lock();
-        if self.seq.load(Ordering::Acquire) != seq || !gates.ready || gates.breaker_open <= 0 {
+        let min_ms = self.next_breaker_probe_ms.load(Ordering::Acquire);
+        if min_ms == u64::MAX {
             return false;
         }
-        self.next_breaker_probe_ms
-            .fetch_max(next_until_ms, Ordering::Release);
-        true
+        let now = super::health::circuit_breaker::now_ms();
+        if now < min_ms {
+            return false;
+        }
+        let _probe = gated.probe_lock.lock();
+        let now = super::health::circuit_breaker::now_ms();
+        let due: Vec<(u64, usize, Weak<dyn Worker>)> = {
+            let mut gates = gated.gates.lock();
+            if self.len > 0 && gates.members.is_empty() {
+                return false;
+            }
+            let mut out = Vec::new();
+            let mut dead = Vec::new();
+            for &(until, rt_addr) in &gates.open_breakers {
+                if until > now {
+                    break;
+                }
+                match gates
+                    .members
+                    .binary_search_by_key(&rt_addr, |&(addr, _)| addr)
+                    .ok()
+                    .map(|idx| Weak::clone(&gates.members[idx].1))
+                {
+                    Some(weak) => out.push((until, rt_addr, weak)),
+                    None => dead.push((until, rt_addr)),
+                }
+            }
+            for (until, rt_addr) in dead {
+                gates.open_breakers.remove(&(until, rt_addr));
+                gates.open_breaker_by_rt.remove(&rt_addr);
+            }
+            if out.is_empty() && gates.ready {
+                let new_min = gates.open_breakers.first().map_or(u64::MAX, |&(ms, _)| ms);
+                self.next_breaker_probe_ms.store(new_min, Ordering::Release);
+            }
+            out
+        };
+        if due.is_empty() {
+            return false;
+        }
+        let mut progressed = false;
+        for (until, rt_addr, weak) in due {
+            if let Some(worker) = weak.upgrade() {
+                let _ = worker.circuit_breaker_can_execute();
+                progressed = true;
+            } else {
+                let _ = self.set_breaker_gate(rt_addr, None, false);
+                progressed = true;
+                continue;
+            }
+            let mut gates = gated.gates.lock();
+            if gates.open_breaker_by_rt.get(&rt_addr).copied() == Some(until) {
+                let bumped = now.saturating_add(1).max(until);
+                if bumped > until {
+                    gates.open_breakers.remove(&(until, rt_addr));
+                    gates.open_breaker_by_rt.insert(rt_addr, bumped);
+                    gates.open_breakers.insert((bumped, rt_addr));
+                }
+            }
+            if gates.ready {
+                let new_min = gates.open_breakers.first().map_or(u64::MAX, |&(ms, _)| ms);
+                self.next_breaker_probe_ms.store(new_min, Ordering::Release);
+            }
+        }
+        progressed
     }
 
     fn complete_init_step(&self) {
         if self.pending_init.fetch_sub(1, Ordering::AcqRel) == 1 {
-            if let Some(gates) = &self.gates {
-                let mut gates = gates.lock();
+            if let Some(gated) = &self.gates {
+                let mut gates = gated.gates.lock();
                 gates.ready = true;
-                if gates.breaker_open <= 0 {
-                    self.next_breaker_probe_ms
-                        .store(u64::MAX, Ordering::Release);
-                }
+                gates.closed_before_init.clear();
+                gates.closed_before_init.shrink_to_fit();
+                let new_min = gates.open_breakers.first().map_or(u64::MAX, |&(ms, _)| ms);
+                self.next_breaker_probe_ms.store(new_min, Ordering::Release);
                 gates.entries.retain_mut(|entry| {
                     let Some(agg) = entry.agg.upgrade() else {
                         return false;
@@ -760,7 +963,7 @@ impl PoolRoutingSummary {
         }
     }
 
-    fn finish_initial(&self, initial: [usize; SUMMARY_BUCKETS], initial_breaker_until: u64) {
+    fn finish_initial(&self, initial: [usize; SUMMARY_BUCKETS], initial_breakers: &[(usize, u64)]) {
         if self.len == 0 {
             return;
         }
@@ -777,9 +980,8 @@ impl PoolRoutingSummary {
             let d_stalled = isize::try_from(initial[STALLED_BUCKET]).unwrap_or(0);
             self.adjust_gated_counts(d_avail, d_over, d_stalled, false);
         }
-        if self.gates.is_some() && initial[BREAKER_OPEN_BUCKET] != 0 {
-            let d_breaker = isize::try_from(initial[BREAKER_OPEN_BUCKET]).unwrap_or(0);
-            self.adjust_breaker_gate(d_breaker, Some(initial_breaker_until));
+        if self.gates.is_some() && !initial_breakers.is_empty() {
+            self.record_initial_breakers(initial_breakers);
         }
         self.complete_init_step();
     }
@@ -787,14 +989,19 @@ impl PoolRoutingSummary {
     /// A runtime whose summaries lock is held attaches when the holder unlocks; until then
     /// [`Self::try_snapshot`] returns `None`.
     pub fn from_runtimes(runtimes: &[Arc<WorkerRuntime>]) -> Arc<Self> {
-        let summary = Self::new_empty(runtimes.len(), DecodeMembers::default(), false);
+        let summary = Self::new_empty(
+            runtimes.len(),
+            DecodeMembers::default(),
+            false,
+            Box::default(),
+        );
         let mut initial = [0usize; SUMMARY_BUCKETS];
         for rt in runtimes {
             if let Some((state, _)) = rt.attach_routing_summary(&summary) {
                 initial[state as usize] += 1;
             }
         }
-        summary.finish_initial(initial, 0);
+        summary.finish_initial(initial, &[]);
         summary
     }
 
@@ -820,22 +1027,39 @@ impl PoolRoutingSummary {
         if workers.is_empty() || !workers.iter().all(|w| basic_of(w).is_some()) {
             return None;
         }
-        let summary = Self::new_empty(workers.len(), DecodeMembers::from_workers(workers), gated);
+        let members = if gated {
+            let mut list: Vec<(usize, Weak<dyn Worker>)> = Vec::with_capacity(workers.len());
+            for worker in workers {
+                let runtime = basic_of(worker)?.runtime.load();
+                list.push((Arc::as_ptr(&runtime).addr(), Arc::downgrade(worker)));
+            }
+            list.sort_unstable_by_key(|&(addr, _)| addr);
+            list.dedup_by_key(|(addr, _)| *addr);
+            list.into_boxed_slice()
+        } else {
+            Box::default()
+        };
+        let summary = Self::new_empty(
+            workers.len(),
+            DecodeMembers::from_workers(workers),
+            gated,
+            members,
+        );
         let mut initial = [0usize; SUMMARY_BUCKETS];
-        let mut initial_breaker_until = if gated { u64::MAX } else { 0 };
+        let mut initial_breakers = Vec::new();
         for worker in workers {
             let runtime = basic_of(worker)?.runtime.load();
             if let Some((state, until)) = runtime.attach_routing_summary(&summary) {
                 initial[state as usize] += 1;
-                if gated && state as usize == BREAKER_OPEN_BUCKET {
-                    initial_breaker_until = initial_breaker_until.min(until);
+                if gated && is_ready_breaker_open_bucket(state) {
+                    initial_breakers.push((Arc::as_ptr(&runtime).addr(), until));
                 }
             }
         }
         if !workers.iter().all(|w| basic_of(w).is_some()) {
             return None;
         }
-        summary.finish_initial(initial, initial_breaker_until);
+        summary.finish_initial(initial, &initial_breakers);
         Some(summary)
     }
 
@@ -848,11 +1072,11 @@ impl PoolRoutingSummary {
         owner: u64,
         active: bool,
     ) -> bool {
-        let Some(gates) = &self.gates else {
+        let Some(gated) = &self.gates else {
             return false;
         };
         let target = Arc::as_ptr(aggregate);
-        let mut gates = gates.lock();
+        let mut gates = gated.gates.lock();
         gates.entries.retain(|entry| entry.agg.strong_count() > 0);
         let existing = gates
             .entries
@@ -910,14 +1134,14 @@ impl PoolRoutingSummary {
         true
     }
 
-    /// Register a weak waker notified whenever a member enters `Available` or becomes routable
-    /// via `Overloaded`.
+    /// Register a weak waker notified whenever a member enters `Available`, becomes routable via
+    /// `Overloaded`/stalled, or publishes an earlier open-breaker probe deadline.
     pub fn add_available_waker(&self, waker: &Arc<dyn AvailableWaker>) -> bool {
-        let Some(gates) = &self.gates else {
+        let Some(gated) = &self.gates else {
             return false;
         };
         let target = Arc::as_ptr(waker);
-        let mut gates = gates.lock();
+        let mut gates = gated.gates.lock();
         gates.wakers.retain(|weak| weak.strong_count() > 0);
         if !gates
             .wakers
@@ -933,8 +1157,9 @@ impl PoolRoutingSummary {
     #[must_use]
     pub fn is_gated_by(&self, aggregate: &AvailableAggregate) -> bool {
         let target = std::ptr::from_ref(aggregate);
-        self.gates.as_ref().is_some_and(|gates| {
-            gates
+        self.gates.as_ref().is_some_and(|gated| {
+            gated
+                .gates
                 .lock()
                 .entries
                 .iter()
@@ -1011,11 +1236,12 @@ impl PoolRoutingSummary {
                 .counts
                 .each_ref()
                 .map(|c| c.load(Ordering::Relaxed));
-            let breaker_open_until_ms = if counts[BREAKER_OPEN_BUCKET] == 0 {
-                0
-            } else {
-                pools[i].next_breaker_probe_ms.load(Ordering::Relaxed)
-            };
+            let breaker_open_until_ms =
+                if counts[OVER_OPEN_BUCKET] | counts[BREAKER_OPEN_BUCKET] == 0 {
+                    0
+                } else {
+                    pools[i].next_breaker_probe_ms.load(Ordering::Relaxed)
+                };
             snaps[i] = PoolRoutingSnapshot {
                 len: pools[i].len,
                 counts,
@@ -1046,7 +1272,7 @@ impl PoolRoutingSummary {
             return None;
         }
         let counts = self.counts.each_ref().map(|c| c.load(Ordering::Relaxed));
-        let breaker_open_until_ms = if counts[BREAKER_OPEN_BUCKET] == 0 {
+        let breaker_open_until_ms = if counts[OVER_OPEN_BUCKET] | counts[BREAKER_OPEN_BUCKET] == 0 {
             0
         } else {
             self.next_breaker_probe_ms.load(Ordering::Relaxed)
@@ -1174,7 +1400,7 @@ impl RoutingSummaries {
         replaced
     }
 
-    fn tighten_breaker_probe(&mut self, until: u64) {
+    fn update_breaker_probe(&mut self, rt_addr: usize, until: u64) {
         let mut inline = [const { None }; 4];
         let mut n = 0;
         for slot in &mut self.inline {
@@ -1195,18 +1421,23 @@ impl RoutingSummaries {
             }
             None => false,
         });
+        let mut to_wake = Vec::new();
         for s in inline[..n].iter().flatten().chain(&overflow) {
             if s.gates.is_some() {
                 s.seq.fetch_add(EPOCH_STEP + 1, Ordering::Relaxed);
                 fence(Ordering::Release);
-                s.adjust_breaker_gate(0, Some(until));
+                to_wake.extend(s.set_breaker_gate(rt_addr, Some(until), true));
                 s.seq.fetch_sub(1, Ordering::Release);
             }
+        }
+        for waker in to_wake {
+            waker.wake_available();
         }
     }
 
     fn notify(
         &mut self,
+        rt_addr: usize,
         before: u8,
         after: u8,
         breaker_open_until_ms: u64,
@@ -1290,21 +1521,21 @@ impl RoutingSummaries {
                 }
             }
         }
-        let breaker_sign = isize::from(after as usize == BREAKER_OPEN_BUCKET)
-            - isize::from(before as usize == BREAKER_OPEN_BUCKET);
-        if breaker_sign != 0 {
-            let until = (after as usize == BREAKER_OPEN_BUCKET).then_some(breaker_open_until_ms);
-            for (s, w) in live() {
+        let mut breaker_wakes = Vec::new();
+        if is_ready_breaker_open_bucket(before) || is_ready_breaker_open_bucket(after) {
+            let until = is_ready_breaker_open_bucket(after).then_some(breaker_open_until_ms);
+            for (s, _) in live() {
                 if s.gates.is_some() {
-                    if let Ok(weight) = isize::try_from(*w) {
-                        s.adjust_breaker_gate(breaker_sign * weight, until);
-                    }
+                    breaker_wakes.extend(s.set_breaker_gate(rt_addr, until, true));
                 }
             }
         }
         for (s, _) in live() {
             s.seq.fetch_sub(1, Ordering::Release);
             summary_hook(12);
+        }
+        for waker in breaker_wakes {
+            waker.wake_available();
         }
     }
 }
@@ -2403,18 +2634,11 @@ impl WorkerRuntime {
         classify_summary_bucket(self.published_state()) as usize == STALLED_BUCKET
     }
 
-    /// Whether the last published state falls in the tracked open-breaker bucket.
+    /// Whether the last published state falls in either tracked ready open-breaker bucket.
     #[inline]
     #[must_use]
     pub fn is_published_breaker_open(&self) -> bool {
-        classify_summary_bucket(self.published_state()) as usize == BREAKER_OPEN_BUCKET
-    }
-
-    /// Monotonic `circuit_breaker::now_ms` deadline when an open breaker may be probed (`0` if none).
-    #[inline]
-    #[must_use]
-    pub fn breaker_open_until_ms(&self) -> u64 {
-        self.breaker_open_until_ms.load(Ordering::Acquire)
+        is_ready_breaker_open_bucket(classify_summary_bucket(self.published_state()))
     }
 
     /// Number of live [`PoolRoutingSummary`] observers currently attached to this runtime.
@@ -2478,6 +2702,7 @@ impl WorkerRuntime {
         let Some(mut node) = self.pending_summaries.swap(None) else {
             return;
         };
+        let rt_addr = std::ptr::from_ref(self).addr();
         let state = classify_summary_bucket(self.published_state.load(Ordering::Relaxed));
         let breaker_until = self.breaker_open_until_ms.load(Ordering::Relaxed);
         loop {
@@ -2491,8 +2716,8 @@ impl WorkerRuntime {
                     if d_avail != 0 || d_over != 0 || d_stalled != 0 {
                         summary.adjust_gated_counts(d_avail, d_over, d_stalled, true);
                     }
-                    if state as usize == BREAKER_OPEN_BUCKET {
-                        summary.adjust_breaker_gate(1, Some(breaker_until));
+                    if is_ready_breaker_open_bucket(state) {
+                        let _ = summary.set_breaker_gate(rt_addr, Some(breaker_until), false);
                     }
                 }
                 summary.complete_init_step();
@@ -2577,15 +2802,14 @@ impl WorkerRuntime {
             summaries.published_ready = Some(ready);
             changed
         });
+        let rt_addr = std::ptr::from_ref(self).addr();
         let Some(code) = next(previous) else {
-            if classify_summary_bucket(previous) as usize == BREAKER_OPEN_BUCKET
+            if is_ready_breaker_open_bucket(classify_summary_bucket(previous))
                 && next_until != prev_until
             {
                 self.breaker_open_until_ms
                     .store(next_until, Ordering::Release);
-                if next_until < prev_until {
-                    summaries.tighten_breaker_probe(next_until);
-                }
+                summaries.update_breaker_probe(rt_addr, next_until);
             }
             self.unlock_and_drain(summaries);
             return (previous, readiness_changed);
@@ -2598,7 +2822,7 @@ impl WorkerRuntime {
             classify_summary_bucket(code),
         );
         self.breaker_open_until_ms.store(
-            if after as usize == BREAKER_OPEN_BUCKET {
+            if is_ready_breaker_open_bucket(after) {
                 next_until
             } else {
                 0
@@ -2608,11 +2832,11 @@ impl WorkerRuntime {
         let store = || self.published_state.store(code, Ordering::Release);
         if before == after {
             store();
-            if after as usize == BREAKER_OPEN_BUCKET && next_until < prev_until {
-                summaries.tighten_breaker_probe(next_until);
+            if is_ready_breaker_open_bucket(after) && next_until != prev_until {
+                summaries.update_breaker_probe(rt_addr, next_until);
             }
         } else {
-            summaries.notify(before, after, next_until, store);
+            summaries.notify(rt_addr, before, after, next_until, store);
         }
         PUBLISHED_WORD.0.fetch_add(1, Ordering::AcqRel);
         self.unlock_and_drain(summaries);
@@ -6137,11 +6361,18 @@ pub(crate) mod tests {
 
         let runtime = WorkerRuntime::new("grpc://w:30003", WorkerStatus::Ready);
         runtime.update_published_state_raw(|_| Some(UNREACHABLE_CODE), Some(false));
-        let summary = PoolRoutingSummary::new_empty(1, DecodeMembers::from_workers(&[]), true);
+        let summary = PoolRoutingSummary::new_empty(
+            1,
+            DecodeMembers::from_workers(&[]),
+            true,
+            Box::default(),
+        );
         let mut initial = [0usize; SUMMARY_BUCKETS];
         if let Some((state, until)) = runtime.attach_routing_summary(&summary) {
             initial[state as usize] += 1;
-            summary.finish_initial(initial, until);
+            let breakers = is_ready_breaker_open_bucket(state)
+                .then_some([(std::ptr::from_ref(&runtime).addr(), until)]);
+            summary.finish_initial(initial, breakers.as_ref().map_or(&[], <[_; 1]>::as_slice));
         }
         let counter = Arc::new(Counter::default());
         let waker: Arc<dyn AvailableWaker> = Arc::<Counter>::clone(&counter);

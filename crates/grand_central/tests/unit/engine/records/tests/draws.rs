@@ -613,11 +613,13 @@ fn a_pick_of_two_writes_the_records_of_the_two_workers_it_draws() {
             places: &excl_places,
             engines: &[],
             stalled_digest: None,
+            written_stalled: false,
         },
         HardExclusions {
             places: &[],
             engines: &excl_engines,
             stalled_digest: None,
+            written_stalled: false,
         },
     ] {
         let excluded_cx = Constraints {
@@ -1986,6 +1988,7 @@ fn scoped_plugin_sees_fresh_excluded_row_on_consecutive_decision() {
         places: &[0],
         engines: &[],
         stalled_digest: None,
+        written_stalled: false,
     };
     let cx = Constraints {
         hard_excluded: Some(&hard),
@@ -2075,6 +2078,7 @@ fn power_of_two_hard_exclusion_exhaustion_reads_sole_survivor_once() {
         places: &excluded,
         engines: &[],
         stalled_digest: None,
+        written_stalled: false,
     };
     let cx = Constraints {
         hard_excluded: Some(&hard),
@@ -2205,12 +2209,14 @@ fn round_robin_hard_exclusion_preserves_pool_turn_and_bounds_reads() {
                             places: &[],
                             engines: &engine_id,
                             stalled_digest: None,
+                            written_stalled: false,
                         }
                     } else {
                         HardExclusions {
                             places: &[0],
                             engines: &[],
                             stalled_digest: None,
+                            written_stalled: false,
                         }
                     };
                     let excl_cx = Constraints {
@@ -2323,12 +2329,14 @@ fn round_robin_hard_exclusion_wraparound_shares_one_cursor() {
                         places: &[],
                         engines: &engines,
                         stalled_digest: None,
+                        written_stalled: false,
                     }
                 } else {
                     HardExclusions {
                         places: &places,
                         engines: &[],
                         stalled_digest: None,
+                        written_stalled: false,
                     }
                 };
                 let excl_cx = Constraints {
@@ -2489,6 +2497,7 @@ fn custom_turn_taking_picker_keeps_whole_pass_under_hard_exclusions() {
         places: &[15],
         engines: &[],
         stalled_digest: None,
+        written_stalled: false,
     };
     let cx = Constraints {
         hard_excluded: Some(&hard),
@@ -2576,6 +2585,7 @@ fn round_robin_hard_exclusion_soft_filter_fallback_visits_every_survivor() {
             places: &[0, 1],
             engines: &[],
             stalled_digest: None,
+            written_stalled: false,
         };
         let cx = Constraints {
             hard_excluded: Some(&hard),
@@ -2621,6 +2631,7 @@ fn round_robin_hard_exclusion_separates_gateway_veto_sets() {
         places: &[0],
         engines: &[],
         stalled_digest: None,
+        written_stalled: false,
     };
     let stalled_a: Vec<u32> = (1..16).filter(|p| !matches!(p, 1 | 5)).collect();
     let stalled_b: Vec<u32> = (1..16).filter(|p| !matches!(p, 7 | 11)).collect();
@@ -2737,6 +2748,7 @@ fn round_robin_hard_exclusion_shares_cursor_across_keep_from_variants() {
         places: &[0],
         engines: &[],
         stalled_digest: None,
+        written_stalled: false,
     };
     let cx = Constraints {
         hard_excluded: Some(&hard),

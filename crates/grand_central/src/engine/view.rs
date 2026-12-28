@@ -1960,14 +1960,6 @@ impl MaskDigest {
 
     #[cfg(feature = "controller")]
     #[inline]
-    pub(crate) fn sub_digest(&mut self, other: Self) {
-        self.count = self.count.wrapping_sub(other.count);
-        self.xor ^= other.xor;
-        self.sum = self.sum.wrapping_sub(other.sum);
-    }
-
-    #[cfg(any(feature = "in-process", feature = "controller"))]
-    #[inline]
     pub(crate) const fn is_empty(self) -> bool {
         self.count == 0
     }
@@ -1996,10 +1988,11 @@ pub(crate) struct HardExclusions<'a> {
     pub(crate) places: &'a [u32],
     pub(crate) engines: &'a [u32],
     pub(crate) stalled_digest: Option<MaskDigest>,
+    pub(crate) written_stalled: bool,
 }
 
 #[inline]
-fn contains_sorted_u32(slice: &[u32], value: u32) -> bool {
+pub(crate) fn contains_sorted_u32(slice: &[u32], value: u32) -> bool {
     if slice.len() <= 8 {
         slice.contains(&value)
     } else {

@@ -626,24 +626,24 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         None
     }
 
-    /// Like [`Self::dispatched`], but rejects remote dispatches unless `expected` still stands.
     #[cfg(feature = "follower")]
-    pub(super) fn try_dispatched_on_session(
-        &mut self,
+    fn try_dispatch(
+        &self,
+        owed: Owed,
+        worker: WorkerId,
         expected: u64,
         now: Instant,
-    ) -> Result<(), SessionGone> {
+    ) -> Result<Owed, SessionGone> {
         let Owed::Dispatch {
             lease,
             side,
             decided,
-        } = self.owed
+        } = owed
         else {
-            return Ok(());
+            return Ok(owed);
         };
         let Arm::Link(linked) = &self.arm else {
-            self.dispatched(now);
-            return Ok(());
+            return Ok(self.dispatch(owed, worker, now));
         };
         if linked.session != expected {
             return Err(SessionGone::Changed);
@@ -657,14 +657,45 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
             expected,
             wire::frame(lease, side, Said::Dispatched(dispatch, now)),
         )?;
-        self.owed = Owed::Completion {
+        Ok(Owed::Completion {
             lease,
             side,
             sent: now,
-            worker: self.target.id,
-        };
-        if let Some(leased) = &mut self.decided.lease {
-            leased.lease.target_index = self.index;
+            worker,
+        })
+    }
+
+    /// Like [`Self::dispatched`], rejecting remote dispatches unless `expected` still stands.
+    #[cfg(feature = "follower")]
+    pub(super) fn try_dispatched_on_session(
+        &mut self,
+        expected: u64,
+        now: Instant,
+    ) -> Result<(), SessionGone> {
+        if matches!(self.owed, Owed::Dispatch { .. }) {
+            self.owed = self.try_dispatch(self.owed, self.target.id, expected, now)?;
+            if let Some(leased) = &mut self.decided.lease {
+                leased.lease.target_index = self.index;
+            }
+        }
+        Ok(())
+    }
+
+    /// Like [`Self::dispatched_decode`], rejecting remote dispatches unless `expected` still stands.
+    #[cfg(feature = "follower")]
+    pub(super) fn try_dispatched_decode_on_session(
+        &mut self,
+        expected: u64,
+        now: Instant,
+    ) -> Result<(), SessionGone> {
+        if self.out() {
+            self.set_out(false);
+            self.decode = Owed::Nothing;
+            return Ok(());
+        }
+        if let Some(pair) = self.target.pair {
+            self.decode =
+                self.try_dispatch(self.decode.sent_later(), pair.decode_id, expected, now)?;
         }
         Ok(())
     }

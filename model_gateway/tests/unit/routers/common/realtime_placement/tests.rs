@@ -1568,7 +1568,6 @@ fn classify_native_pool_uses_indexed_native_subset_and_short_circuits() {
     let filter = RealtimeRouteFilter::native_grpc(RealtimeOperation::Transcription);
     let ordered = RoutingSnapshot::of_model(MODEL, Arc::from([Arc::clone(&free), full]));
     let empty_local = LocalExclusions::default();
-    let mut next_probe = u64::MAX;
     assert!(
         classify_native_pool_slow(
             ordered.native_realtime_view(MODEL).expect("view"),
@@ -1578,7 +1577,6 @@ fn classify_native_pool_uses_indexed_native_subset_and_short_circuits() {
             &[],
             &empty_local,
             &placer.tracker,
-            &mut next_probe,
         )
         .is_none(),
         "first ready worker with room short-circuits to None (Proceed)"
@@ -1607,7 +1605,6 @@ async fn excluded_healthy_plus_unavailable_sibling_returns_retryable_unavailable
         Err(RealtimePlacementError::WorkersUnavailable { .. })
     ));
     let empty_local = LocalExclusions::default();
-    let mut next_probe = u64::MAX;
     let stats = classify_native_pool_slow(
         snap.routing().native_realtime_view(MODEL).expect("view"),
         MODEL,
@@ -1616,7 +1613,6 @@ async fn excluded_healthy_plus_unavailable_sibling_returns_retryable_unavailable
         &excluded,
         &empty_local,
         &placer.tracker,
-        &mut next_probe,
     )
     .expect("no ready unexcluded worker");
     assert_eq!(
@@ -2548,8 +2544,8 @@ fn active_open_breaker_stays_on_fast_path_and_expired_breaker_advances_deadline(
         "active open breaker must stay on the O(1) indexed fast path"
     );
 
-    // An expired stalled+breaker-open sibling is probed once, transitions out of the open-breaker
-    // bucket, and the remaining 60s open breaker advances the pool's probe deadline back to O(1).
+    // Expired stalled+breaker-open and overloaded+breaker-open siblings are probed in O(1) via
+    // `probe_due_breakers`, leaving `long_open`'s 60s window active on the fast path immediately.
     let expired = register(
         &workers,
         native_worker("grpc://expired-c:50053", 1).circuit_breaker_config(CircuitBreakerConfig {
@@ -2561,6 +2557,17 @@ fn active_open_breaker_stays_on_fast_path_and_expired_breaker_advances_deadline(
     );
     assert!(expired.set_stall(Some(StallReason::Unreachable)));
     expired.record_circuit_breaker_outcome(false);
+    let expired_over = register(
+        &workers,
+        native_worker("grpc://expired-d:50054", 1).circuit_breaker_config(CircuitBreakerConfig {
+            failure_threshold: 1,
+            success_threshold: 1,
+            timeout_duration: Duration::ZERO,
+            window_duration: Duration::from_secs(60),
+        }),
+    );
+    expired_over.set_overloaded(true);
+    expired_over.record_circuit_breaker_outcome(false);
     let snap2 = workers.get_routing_snapshot(MODEL);
     assert!(snap2
         .routing()
@@ -2568,25 +2575,25 @@ fn active_open_breaker_stays_on_fast_path_and_expired_breaker_advances_deadline(
         .and_then(NativeRealtimeView::summary)
         .and_then(PoolRoutingSummary::try_snapshot)
         .expect("snap2")
-        .has_indeterminate());
+        .has_due_breaker_probe());
     let mut local2 = LocalExclusions::default();
     assert!(matches!(
         placer.classify_native_pool_outcome(MODEL, &snap2, MODEL, filter, &[], &mut local2, false),
         Ok(PoolAction::WaitForSlot)
     ));
     assert!(
-        !expired
-            .runtime_state()
-            .expect("runtime")
-            .is_published_breaker_open(),
-        "expired stalled+breaker-open worker must be probed to half-open"
+        local2.checked_state.is_some(),
+        "due-breaker probe must stay on the O(1) fast path without scanning the pool"
     );
-    // One follow-up scan with unchanged seq raises the cached deadline to `long_open`'s 60s window.
-    let mut local3 = LocalExclusions::default();
-    assert!(matches!(
-        placer.classify_native_pool_outcome(MODEL, &snap2, MODEL, filter, &[], &mut local3, false),
-        Ok(PoolAction::WaitForSlot)
-    ));
+    assert!(!expired
+        .runtime_state()
+        .expect("runtime")
+        .is_published_breaker_open());
+    assert!(!expired_over
+        .runtime_state()
+        .expect("runtime")
+        .is_published_breaker_open());
+    assert!(expired_over.is_published_overloaded());
     let after = snap2
         .routing()
         .native_realtime_view(MODEL)
@@ -2594,15 +2601,91 @@ fn active_open_breaker_stays_on_fast_path_and_expired_breaker_advances_deadline(
         .and_then(PoolRoutingSummary::try_snapshot)
         .expect("after");
     assert!(after.has_breaker_open());
+    assert!(!after.has_due_breaker_probe());
     assert!(!after.has_indeterminate());
-    let mut local4 = LocalExclusions::default();
-    assert!(matches!(
-        placer.classify_native_pool_outcome(MODEL, &snap2, MODEL, filter, &[], &mut local4, false),
-        Ok(PoolAction::WaitForSlot)
-    ));
+
+    // Publishing an earlier breaker deadline wakes registered `AvailableWaker` subscribers.
+    #[derive(Debug, Default)]
+    struct Counter(AtomicUsize);
+    impl AvailableWaker for Counter {
+        fn wake_available(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let wakes = Arc::new(Counter::default());
+    let waker: Arc<dyn AvailableWaker> = Arc::<Counter>::clone(&wakes);
+    assert!(snap2
+        .routing()
+        .native_realtime_view(MODEL)
+        .and_then(NativeRealtimeView::summary)
+        .expect("summary")
+        .add_available_waker(&waker));
+    expired.record_circuit_breaker_outcome(false);
     assert!(
-        local4.checked_state.is_some(),
-        "pool must return to O(1) fast path after advancing breaker probe deadline"
+        wakes.0.load(Ordering::SeqCst) >= 1,
+        "earlier open-breaker deadline must wake waiters"
     );
     drop(held_live);
+}
+
+#[tokio::test]
+async fn placer_wakes_when_open_breaker_expires_including_overloaded_spare() {
+    use std::time::Instant as WallInstant;
+
+    use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
+
+    let short_cb = || CircuitBreakerConfig {
+        failure_threshold: 1,
+        success_threshold: 1,
+        timeout_duration: Duration::from_millis(30),
+        window_duration: Duration::from_secs(60),
+    };
+
+    let (workers, _, placer) = make_placer();
+    let full = register(&workers, native_worker(A, 1));
+    let spare = register(
+        &workers,
+        native_worker(B, 1).circuit_breaker_config(short_cb()),
+    );
+    let _held = placer
+        .tracker
+        .try_reserve_pending(full.as_ref(), 1)
+        .expect("occupy full");
+    spare.record_circuit_breaker_outcome(false);
+    let start = WallInstant::now();
+    let placed = placer
+        .place(&native_req(MODEL, Duration::from_secs(5)))
+        .await
+        .expect("wakes when open breaker expires");
+    assert_eq!(placed.worker.url(), B);
+    assert!(start.elapsed() < Duration::from_secs(2));
+    drop(placed);
+
+    let (ow, policies, over_placer) = make_placer();
+    let spec: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "profiles":{"p":{"filter":["healthy","not-tried"],"score":["least-requests"],"pick":"best"}},
+        "bindings":[{"match":{"model":"*"},"profile":"p"}]}"#,
+    )
+    .expect("valid spec");
+    let config = RouterConfig::default();
+    let applied = config
+        .hosted_policy(&spec, &config.stage_table(None))
+        .expect("valid policy");
+    engine_on(&policies, applied);
+    let ofull = register(&ow, native_worker(A, 1));
+    let ospare = register(&ow, native_worker(B, 1).circuit_breaker_config(short_cb()));
+    let _oheld = over_placer
+        .tracker
+        .try_reserve_pending(ofull.as_ref(), 1)
+        .expect("occupy ofull");
+    ospare.set_overloaded(true);
+    ospare.record_circuit_breaker_outcome(false);
+    let start = WallInstant::now();
+    let placed = over_placer
+        .place(&native_req(MODEL, Duration::from_secs(5)))
+        .await
+        .expect("wakes when overloaded open breaker expires");
+    assert_eq!(placed.worker.url(), B);
+    assert!(start.elapsed() < Duration::from_secs(2));
 }

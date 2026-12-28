@@ -1068,11 +1068,21 @@ impl Placement<'_> {
             self.encoders.send_said(side);
             return Ok(());
         };
-        if side == Side::Single {
-            return held.try_dispatched_on_session(expected, Instant::now());
+        let pair = held.pairs();
+        match side {
+            Side::Encode => Ok(()),
+            Side::Decode if pair => {
+                debug_assert!(
+                    !held.later_ended(),
+                    "a pair's decode is sent behind the end of both its sides: where it stood \
+                     chosen, its send or its second ask is said before the prefill's end"
+                );
+                held.try_dispatched_decode_on_session(expected, Instant::now())
+            }
+            Side::Single | Side::Prefill | Side::Decode => {
+                held.try_dispatched_on_session(expected, Instant::now())
+            }
         }
-        self.sent(side);
-        Ok(())
     }
 
     /// A pair's decode still chosen when its prefill's end was said left with that end: its send

@@ -451,6 +451,7 @@ fn hard_retry_written_vetoes_isolate_stalled_and_share_held_for_canary_and_shado
             places: &[0],
             engines: &[],
             stalled_digest: None,
+            written_stalled: false,
         };
         let stalled_a: Vec<u32> = (1..16).filter(|p| !matches!(p, 1 | 5)).collect();
         let stalled_b: Vec<u32> = (1..16).filter(|p| !matches!(p, 7 | 11)).collect();
@@ -590,4 +591,63 @@ fn hard_retry_written_vetoes_isolate_stalled_and_share_held_for_canary_and_shado
             *places(&decision).first().expect("pick")
         }),
     );
+
+    // A `not-tried`-only primary alongside a shown shadow ignores `stalled` and must share one
+    // rotation across alternating `stalled` masks even though `vetoes::written` clears them.
+    let mut not_tried_doc = preset("round_robin");
+    for profile in not_tried_doc.profiles.values_mut() {
+        profile.filter.retain(|spec| spec.name() == "not-tried");
+        if profile.filter.is_empty() {
+            profile.filter.push("not-tried".into());
+        }
+    }
+    let (nt_spec, _) = with_a_shown_shadow(not_tried_doc);
+    let nt_pool = PoolRecords::new(&workers, &nt_spec, &clock);
+    let nt_engine = nt_spec.engine();
+    let hard = HardExclusions {
+        places: &[0],
+        engines: &[],
+        stalled_digest: None,
+        written_stalled: false,
+    };
+    let stalled_a: Vec<u32> = (1..16).filter(|p| !matches!(p, 1 | 5)).collect();
+    let stalled_b: Vec<u32> = (1..16).filter(|p| !matches!(p, 7 | 11)).collect();
+    let cx_a = Constraints {
+        stalled: &stalled_a,
+        hard_excluded: Some(&hard),
+        ..Constraints::default()
+    };
+    let cx_b = Constraints {
+        stalled: &stalled_b,
+        hard_excluded: Some(&hard),
+        ..Constraints::default()
+    };
+    let mut nt_picks = Vec::new();
+    for step in 0..8 {
+        let cx = if step % 2 == 0 { &cx_a } else { &cx_b };
+        let (at, rows) = nt_engine
+            .shadow_for(MODEL, Phase::Single)
+            .expect("shadow binding");
+        let lends: with_shadow::Lends<'_> = &|_| None;
+        let live = Live::at(nt_engine, &clock, Instant::now(), None, None);
+        let mut facts = single(0);
+        facts.budget_micros = u32::MAX;
+        let (decision, _) = with_shadow::decide(
+            nt_engine,
+            &nt_pool,
+            &workers,
+            &live,
+            &mut facts,
+            cx,
+            (at, rows, lends),
+        );
+        nt_picks.push(*places(&decision).first().expect("pick") as usize);
+    }
+    for w in nt_picks.windows(2) {
+        let expected = 1 + ((w[0] - 1 + 1) % 15);
+        assert_eq!(
+            w[1], expected,
+            "not-tried primary must share cursor: {nt_picks:?}"
+        );
+    }
 }

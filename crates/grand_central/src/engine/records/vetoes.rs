@@ -1,13 +1,9 @@
 //! Plugins see the fields of each row without the mask, so the engine declines profiles that show
 //! plugins masked rows under `written-rows`.
 
-use std::hash::Hasher;
-
-use rustc_hash::FxHasher;
-
 use crate::engine::{
     framework::Engine,
-    view::{Candidate, Constraints, MaskDigest, Phase, PoolFacts},
+    view::{Candidate, Constraints, HardExclusions, MaskDigest, Phase},
 };
 
 /// Call only for standing vetoes, with all rows written for this decision in its thread's buffer. A
@@ -43,30 +39,31 @@ pub(crate) fn written<'a>(
     }
 }
 
-/// Folds the effective `stalled` mask into `PoolFacts::reach` when [`written`] moves it onto rows.
-pub(super) fn with_written<'f>(
+/// Preserves the `stalled` digest on `HardExclusions` after [`written`] clears `cx.stalled` onto
+/// rows, so `hard_retry_turn_key` hashes it only when the selected profile checks `Healthy`.
+#[cold]
+#[inline(never)]
+pub(super) fn preserve_hard<'b, 'a: 'b>(
+    engine: &Engine,
+    model: &str,
+    phase: Phase,
     fixed: &[Candidate],
-    pool_facts: &PoolFacts<'f>,
-    cx: &Constraints<'_>,
-) -> PoolFacts<'f> {
-    let Some(hard) = cx.hard_excluded else {
-        return *pool_facts;
-    };
-    let stalled = hard
+    cx: &Constraints<'a>,
+    slot: &'b mut HardExclusions<'a>,
+) -> Option<&'b HardExclusions<'a>> {
+    let hard = cx.hard_excluded?;
+    if !engine.needs_hard_retry_digest(model, phase) {
+        return cx.hard_excluded;
+    }
+    let digest = hard
         .stalled_digest
         .unwrap_or_else(|| MaskDigest::from_admitted(fixed, cx.stalled, *hard));
-    if stalled.is_empty() {
-        return *pool_facts;
-    }
-    let mut key = FxHasher::default();
-    key.write_u64(pool_facts.reach);
-    key.write_u32(stalled.count);
-    key.write_u64(stalled.xor);
-    key.write_u64(stalled.sum);
-    PoolFacts {
-        reach: key.finish(),
-        ..*pool_facts
-    }
+    *slot = HardExclusions {
+        stalled_digest: Some(digest),
+        written_stalled: true,
+        ..*hard
+    };
+    Some(slot)
 }
 
 #[cfg(test)]

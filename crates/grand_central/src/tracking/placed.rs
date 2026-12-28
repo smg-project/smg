@@ -1395,6 +1395,7 @@ impl ByEngine {
         Ok(self.finish_sent_side(guard, side, target, primary, false))
     }
 
+    #[inline]
     fn finish_sent_side(
         &self,
         guard: WorkerLoadGuard,
@@ -1422,6 +1423,7 @@ impl ByEngine {
         }
     }
 
+    #[inline]
     fn attach_sent_guard(
         guard: WorkerLoadGuard,
         target: Option<InFlightTarget>,

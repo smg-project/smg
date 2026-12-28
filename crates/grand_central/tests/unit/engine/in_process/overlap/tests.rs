@@ -1488,11 +1488,13 @@ fn deepest_ignores_hard_excluded_holders_in_named_and_column_feeds() {
             places: &[0],
             engines: &[],
             stalled_digest: None,
+            written_stalled: false,
         },
         HardExclusions {
             places: &[],
             engines: &[10],
             stalled_digest: None,
+            written_stalled: false,
         },
     ] {
         let excl = Some((&hard, fixed.as_slice()));
@@ -1565,6 +1567,7 @@ fn deepest_ignores_hard_excluded_holders_in_named_and_column_feeds() {
         places: &[],
         engines: &[10],
         stalled_digest: None,
+        written_stalled: false,
     };
     assert_eq!(
         deepest(

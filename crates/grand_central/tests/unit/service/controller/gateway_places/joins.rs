@@ -53,67 +53,86 @@ impl List {
 }
 
 #[test]
-fn stalled_digest_index_builds_once_deduplicates_overlaps_and_expires() {
-    use crate::engine::view::{Candidate, HardExclusions, MaskDigest};
+fn stalled_digest_tracks_only_when_requested_and_matches_admitted_mask() {
+    use crate::engine::view::{Candidate, HardExclusions, MaskDigest, Phase};
 
-    let (store, ids) = fleet(512);
+    let (store, ids) = fleet(64);
     let list = List::of(&ids);
-    let base = Instant::now();
-    let short = base + Duration::from_secs(10);
-    let long = base + Duration::from_secs(60);
-    for (i, &id) in ids.iter().take(400).enumerate() {
-        let until = if i % 4 == 0 { short } else { long };
-        let written = store.gateway_veto_noted(ASKER, id, Some(until), Some(until), false, base);
-        assert_eq!(written, VetoWrite::Written);
+    let now = Instant::now();
+    let until = now + Duration::from_secs(60);
+    for &id in ids.iter().take(40) {
+        assert_eq!(
+            store.gateway_veto_noted(ASKER, id, Some(until), Some(until), false, now),
+            VetoWrite::Written
+        );
     }
     let world = store.snapshot();
-    let fixed: Vec<Candidate> = (0..512_u32)
+    let fixed: Vec<Candidate> = (0..64_u32)
         .map(|pos| Candidate {
             position: pos,
-            engine: pos / 4,
+            engine: pos,
             ..Candidate::default()
         })
         .collect();
+    let mut buffers = GatewayPlaces::default();
     let mut table = Joins::default();
 
-    let check = |table: &mut Joins, now: Instant, excl_places: &[u32], excl_engines: &[u32]| {
-        let mut buffers = GatewayPlaces::default();
-        let vetoes = world.gateway_vetoes(ASKER);
-        let (Taken::Held(held), Some(key)) =
-            buffers.taken_under_ref(table, &list.reach, plain(ASKER), vetoes, list.listed(), now)
-        else {
-            panic!("expected cached Held");
-        };
-        let got = table
-            .stalled_digest_excluding(key, &fixed, held.stalled, excl_places, excl_engines, now)
-            .expect("digest");
-        let want = MaskDigest::from_admitted(
-            &fixed,
-            held.stalled,
-            HardExclusions {
-                places: excl_places,
-                engines: excl_engines,
-                stalled_digest: None,
-            },
-        );
-        assert_eq!(got, want);
+    let (Taken::Held(_), none) = buffers.taken_under_digest(
+        &mut table,
+        &list.reach,
+        plain(ASKER),
+        world.gateway_vetoes(ASKER),
+        list.listed(),
+        now,
+        false,
+    ) else {
+        panic!("expected Held");
     };
+    assert_eq!(none, None);
 
-    check(&mut table, base, &[], &[0]);
-    check(&mut table, base, &[], &[0, 5, 99]);
-    check(&mut table, base, &[0, 1, 12, 405], &[]);
-    // Overlapping place (0, 1) and engine (0) must subtract each masked row once.
-    check(&mut table, base, &[0, 1, 12, 405], &[0, 3]);
-    assert_eq!(table.index_builds, 1);
+    let (Taken::Held(held), Some(cached)) = buffers.taken_under_digest(
+        &mut table,
+        &list.reach,
+        plain(ASKER),
+        world.gateway_vetoes(ASKER),
+        list.listed(),
+        now,
+        true,
+    ) else {
+        panic!("expected Held");
+    };
+    let expected = MaskDigest::from_admitted(&fixed, held.stalled, HardExclusions::default());
+    assert_eq!(cached, expected);
 
-    // Expiring the short-lived vetoes updates the index incrementally without rebuilding.
-    let mid = short + Duration::from_secs(1);
-    check(&mut table, mid, &[0, 1, 12], &[0, 3]);
-    assert_eq!(table.index_builds, 1);
+    let standing = world.gateway_vetoes(ASKER).standing_among(&list.ids, now);
+    let (Taken::Held(_), Some(uncached)) =
+        buffers.taken_digest(&list.reach, plain(ASKER), standing, true)
+    else {
+        panic!("expected Held");
+    };
+    assert_eq!(uncached, expected);
 
-    // A non-monotonic earlier timestamp safely triggers a rebuild.
-    check(&mut table, base, &[0, 1, 12], &[0, 3]);
-    assert_eq!(table.index_builds, 2);
+    let validate = |name: &str| {
+        let mut doc = PolicySpec::preset(name).expect("preset");
+        doc.generation = 1;
+        AppliedSpec::validate(&doc).expect("valid")
+    };
+    assert!(!validate("power_of_two")
+        .engine()
+        .needs_hard_retry_digest(MODEL, Phase::Single));
+    assert!(validate("round_robin")
+        .engine()
+        .needs_hard_retry_digest(MODEL, Phase::Single));
+    let no_healthy: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "profiles":{"p":{"filter":["not-tried"],"pick":"round-robin"}},
+        "bindings":[{"match":{"model":"*"},"profile":"p"}]}"#,
+    )
+    .expect("valid no-healthy spec");
+    assert!(!AppliedSpec::validate(&no_healthy)
+        .expect("valid")
+        .engine()
+        .needs_hard_retry_digest(MODEL, Phase::Single));
 }
 
 fn asked(

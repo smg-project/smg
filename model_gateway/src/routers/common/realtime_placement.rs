@@ -34,8 +34,7 @@ use smg_worker::{
         RoutingSnapshot,
     },
     runtime::{
-        AvailableAggregate, AvailableWaker, PoolRoutingSnapshot, PoolRoutingSummary,
-        PublishedRouting,
+        AvailableAggregate, AvailableWaker, BreakerProbe, PoolRoutingSummary, PublishedRouting,
     },
     UNKNOWN_MODEL_ID,
 };
@@ -2496,7 +2495,7 @@ impl GatewayRealtimePlacer {
                                 (snap.has_available() == Some(false)
                                     && snap.count(PublishedRouting::Overloaded) == 0
                                     && snap.stalled() == 0)
-                                    || (snap.has_breaker_open() && snap.has_indeterminate())
+                                    || snap.has_due_breaker_probe()
                             })
                         {
                             recheck_cold = true;
@@ -2690,6 +2689,9 @@ impl GatewayRealtimePlacer {
             && filter
                 .operation
                 .is_none_or(|op| matches!(op, RealtimeOperation::Transcription));
+        if let Some(summary) = view.summary() {
+            let _ = summary.probe_due_breakers();
+        }
         let mut last_summary_snap = None;
         if fast_filter {
             if let (Some(summary), Some(index), Some(cap)) = (
@@ -2698,12 +2700,20 @@ impl GatewayRealtimePlacer {
                 self.tracker.lookup_model_capacity(model_id, routing),
             ) {
                 let agg_id = Arc::as_ptr(&cap.agg) as usize;
+                let mut probed_due = false;
                 'retry: for _ in 0..4 {
                     let Some((snap, snap_seq)) = summary.try_snapshot_with_sequence() else {
                         continue;
                     };
+                    if snap.has_due_breaker_probe() && !probed_due {
+                        probed_due = true;
+                        if summary.probe_due_breakers() {
+                            continue;
+                        }
+                    }
                     last_summary_snap = Some(snap);
-                    let indeterminate = snap.has_indeterminate();
+                    let indeterminate =
+                        snap.has_untracked_indeterminate() || snap.has_due_breaker_probe();
                     let eligible_available = snap.count(PublishedRouting::Available);
                     let eligible_overloaded = snap.count(PublishedRouting::Overloaded);
                     let eligible_stalled = snap.stalled();
@@ -2997,16 +3007,9 @@ impl GatewayRealtimePlacer {
                 }
             }
         }
-        // Fallback only when a non-BasicWorker, expired breaker, stale code, custom filter, or
-        // rapid churn occurs; skip `supports_dp_rank` revalidation when `fast_filter` matches.
+        // Fallback only when a non-BasicWorker, untracked stale state, unprobeable breaker, custom
+        // filter, or rapid churn occurs; skip `supports_dp_rank` revalidation when `fast_filter` matches.
         let allow_vetoed_slow = !after_miss && has_engine;
-        let scan_seq = if fast_filter {
-            view.summary()
-                .and_then(PoolRoutingSummary::try_snapshot_with_sequence)
-        } else {
-            None
-        };
-        let mut next_breaker_probe_ms = u64::MAX;
         let Some(stats) = classify_native_pool_slow(
             view,
             model_id,
@@ -3015,20 +3018,9 @@ impl GatewayRealtimePlacer {
             caller_excluded,
             local,
             &self.tracker,
-            &mut next_breaker_probe_ms,
         ) else {
             return Ok(PoolAction::Proceed);
         };
-        if let Some((scan_snap, seq)) = scan_seq {
-            if scan_snap.has_breaker_open()
-                && next_breaker_probe_ms > 0
-                && next_breaker_probe_ms < u64::MAX
-            {
-                if let Some(summary) = view.summary() {
-                    let _ = summary.advance_breaker_probe_ms(seq, next_breaker_probe_ms);
-                }
-            }
-        }
         let may_be_overloaded = stats.eligible_overloaded > 0
             || last_summary_snap
                 .or_else(|| view.summary().and_then(PoolRoutingSummary::try_snapshot))
@@ -3206,13 +3198,30 @@ impl GatewayRealtimePlacer {
                 }
             }
         };
-        let probe_at = routing
+        let probe_at = if let Some(summary) = routing
             .native_realtime_view(canonical_model)
             .and_then(NativeRealtimeView::summary)
-            .and_then(PoolRoutingSummary::try_snapshot)
-            .and_then(PoolRoutingSnapshot::breaker_probe_in)
-            .and_then(|wait| TokioInstant::now().checked_add(wait))
-            .filter(|&at| at < deadline);
+        {
+            let mut snap = None;
+            for _ in 0..4 {
+                if let Some(read) = summary.try_snapshot() {
+                    snap = Some(read);
+                    break;
+                }
+            }
+            let Some(snap) = snap else {
+                return Ok(WaitOutcome::Woke);
+            };
+            match snap.breaker_probe_status() {
+                BreakerProbe::None => None,
+                BreakerProbe::In(wait) => TokioInstant::now()
+                    .checked_add(wait)
+                    .filter(|&at| at < deadline),
+                _ => return Ok(WaitOutcome::Woke),
+            }
+        } else {
+            None
+        };
         let wake_at = probe_at.unwrap_or(deadline);
         match tokio::time::timeout_at(wake_at, wait).await {
             Ok(()) => Ok(WaitOutcome::Woke),
@@ -3991,10 +4000,6 @@ fn compute_native_ask_wait(configured: Duration, remaining: Option<Duration>) ->
 /// Returns `None` immediately upon finding a routable, unexcluded worker with room.
 #[cold]
 #[inline(never)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "cold-path pool scan updating the earliest remaining open-breaker deadline"
-)]
 fn classify_native_pool_slow(
     view: NativeRealtimeView<'_>,
     model_id: &str,
@@ -4003,7 +4008,6 @@ fn classify_native_pool_slow(
     caller_excluded: &[String],
     local: &LocalExclusions,
     tracker: &RealtimeAdmissionTracker,
-    next_breaker_probe_ms: &mut u64,
 ) -> Option<NativePoolStats> {
     let mut stats = NativePoolStats::default();
     let mut last_full_base: Option<&str> = None;
@@ -4043,15 +4047,6 @@ fn classify_native_pool_slow(
         };
         if !caller_skipped {
             stats.eligible_caller_unexcluded += 1;
-        }
-        if let Some(rt) = worker.runtime_state() {
-            if rt.is_published_breaker_open() {
-                let _ = worker.circuit_breaker_can_execute();
-                if rt.is_published_breaker_open() {
-                    *next_breaker_probe_ms =
-                        (*next_breaker_probe_ms).min(rt.breaker_open_until_ms());
-                }
-            }
         }
         let avail = worker.is_available();
         let over = !avail && allow_vetoed && worker.is_published_overloaded();

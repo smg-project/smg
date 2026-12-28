@@ -1071,6 +1071,17 @@ impl PoolRecords {
         Some(self.fixed.get(place as usize)?.engine)
     }
 
+    /// Member row positions for `engine` in a multi-rank pool, or `None` when every worker is a
+    /// single-rank engine (where `engine` equals its sole row position).
+    #[cfg(feature = "controller")]
+    #[inline]
+    pub(crate) fn engine_places(&self, engine: u32) -> Option<&[u32]> {
+        if self.engine_rows.is_empty() {
+            return None;
+        }
+        Some(Engines::new(self.number, &self.engine_rows, &self.engine_ends).rows(engine as usize))
+    }
+
     /// The fixed half of each worker's record, by its place in the list, with every live field at
     /// rest.
     #[must_use]
@@ -2575,16 +2586,31 @@ impl Buffers {
         (rows, facts, &mut self.scratch)
     }
 
-    fn write_admitted<'f>(
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "cold helper keeping scoped-read lookup and admitted-only writes out of hot callers"
+    )]
+    fn write_for_hard<'f>(
         &mut self,
+        engine: &Engine,
         pool: &'f PoolRecords,
         workers: &[Arc<dyn Worker>],
         live: &Live<'f>,
+        model: &str,
+        phase: Phase,
         cx: &Constraints<'_>,
     ) -> (&mut [Candidate], PoolFacts<'f>, &mut Scratch) {
-        let (rows, facts) =
-            pool.write_admitted(workers, live, &mut self.whole, &mut self.stands, cx);
-        (rows, facts, &mut self.scratch)
+        if !engine.reads_for(model, phase).1 {
+            let (rows, facts) =
+                pool.write_admitted(workers, live, &mut self.whole, &mut self.stands, cx);
+            (rows, facts, &mut self.scratch)
+        } else if let Some(places) = cx.places {
+            self.write_held(pool, workers, live, places)
+        } else {
+            self.write_whole(pool, workers, live)
+        }
     }
 
     #[inline(always)]

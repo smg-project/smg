@@ -12,7 +12,7 @@ use crate::{
         decision::{Decision, ShadowKind},
         explain::shadow::{budget_left, Shadow, Shadowed, SHADOW_FLOOR},
         framework::{release, Engine, ShadowDrawn, ShadowRows, DRAW_FROM},
-        view::{Candidate, Constraints, PoolFacts, RequestFacts},
+        view::{Candidate, Constraints, HardExclusions, PoolFacts, RequestFacts},
     },
     policies::consistent_hashing::LentRing,
 };
@@ -112,17 +112,25 @@ fn decide_as<const APART: bool, const FOUND: bool>(
         if engine.turns_a_set() {
             pool.say_whole(rows, scratch);
         }
+        let mut written_hard;
         let written;
-        let (cx, pool_facts) = if !APART || cx.stalled.is_empty() {
-            (cx, pool_facts)
+        let cx = if !APART || cx.stalled.is_empty() {
+            cx
         } else {
-            written = super::vetoes::written(engine, facts.model, facts.phase, rows, cx);
-            let pool_facts = if cx.has_hard_exclusions() && written.stalled.is_empty() {
-                super::vetoes::with_written(pool.fixed(), &pool_facts, cx)
-            } else {
-                pool_facts
-            };
-            (&written, pool_facts)
+            let mut next = super::vetoes::written(engine, facts.model, facts.phase, rows, cx);
+            if next.stalled.is_empty() && cx.has_hard_exclusions() {
+                written_hard = HardExclusions::default();
+                next.hard_excluded = super::vetoes::preserve_hard(
+                    engine,
+                    facts.model,
+                    facts.phase,
+                    pool.fixed(),
+                    cx,
+                    &mut written_hard,
+                );
+            }
+            written = next;
+            &written
         };
         let decided = if FOUND {
             engine.decide_keeping_by_request(facts, &pool_facts, rows, cx, scratch)

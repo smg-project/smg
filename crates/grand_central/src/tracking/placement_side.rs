@@ -207,8 +207,12 @@ impl Of {
     fn try_sent_on_session(&mut self, side: Side, expected: u64) -> Result<(), SessionGone> {
         match self {
             Self::Whole(placement) => placement.try_sent_on_session(side, expected),
-            Self::Shared(_) => {
-                self.sent(side);
+            Self::Shared(pair) => {
+                let mut pair = pair.lock();
+                pair.placement.try_sent_on_session(side, expected)?;
+                if side == Side::Decode {
+                    pair.end_held_prefill();
+                }
                 Ok(())
             }
         }
