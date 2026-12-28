@@ -29,6 +29,8 @@ mod made;
 pub(super) mod membership;
 pub mod overlap;
 pub(super) mod pair;
+pub(super) mod peer_groups;
+pub(super) mod peer_source;
 pub(super) mod place;
 pub(super) mod policy_labels;
 pub(super) mod put_out;

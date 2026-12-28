@@ -392,18 +392,18 @@ fn a_trees_second_draw_holds_four_caps() {
 
 #[test]
 fn a_trees_second_draw_names_a_cap_of_the_holders_that_pass() {
-    let (bed, asked) = refused_tree(2, 10);
-    let refused = [0, 1, 2, 3, 4, 5, 6];
+    let (bed, asked) = refused_tree(2, 8);
+    let refused = [0, 1, 2, 3, 4];
     let mut pairs = BTreeSet::new();
     for seed in 0..64 {
         let (plain, named, _) = drawn_in_tree(&bed, &asked, seed, &refused);
-        if rows_of(&plain).iter().any(|&row| row >= 7) {
+        if rows_of(&plain).iter().any(|&row| row >= 5) {
             assert_eq!(named, plain, "seed {seed}: as made");
             continue;
         }
         let rows = rows_of(&named);
         assert_eq!(rows.len(), 2, "seed {seed}: a cap of them: {rows:?}");
-        assert!(rows.iter().all(|&row| row >= 7), "seed {seed}: {rows:?}");
+        assert!(rows.iter().all(|&row| row >= 5), "seed {seed}: {rows:?}");
         pairs.insert(rows);
     }
     assert!(pairs.len() > 1, "the seed draws the two: {pairs:?}");

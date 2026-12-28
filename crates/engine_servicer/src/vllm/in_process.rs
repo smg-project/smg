@@ -12,7 +12,7 @@ use llm_tokenizer::traits::Tokenizer;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     runtime::Handle,
-    sync::{mpsc, watch},
+    sync::{mpsc, oneshot, watch},
     task::JoinHandle,
     time::{timeout, Instant},
 };
@@ -94,6 +94,25 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for CancelIo<IO> {
     }
 }
 
+struct EofNotifyIncoming<I> {
+    inner: Pin<Box<I>>,
+    eof: Option<oneshot::Sender<()>>,
+}
+
+impl<I: Stream> Stream for EofNotifyIncoming<I> {
+    type Item = I::Item;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let poll = self.inner.as_mut().poll_next(cx);
+        if matches!(poll, Poll::Ready(None)) {
+            if let Some(tx) = self.eof.take() {
+                let _ = tx.send(());
+            }
+        }
+        poll
+    }
+}
+
 async fn wait_state_drop(
     weak: &Weak<State>,
     signal: &engine_zmq_client::LoadSignal,
@@ -108,6 +127,12 @@ async fn wait_state_drop(
     .is_ok()
 }
 
+struct AbortFlush {
+    weak: Weak<State>,
+    signal: engine_zmq_client::LoadSignal,
+    client: engine_zmq_adapter::ZmqEngineClient,
+}
+
 struct TeardownGuard {
     connect_task: Option<JoinHandle<()>>,
     stats_task: Option<JoinHandle<()>>,
@@ -115,6 +140,7 @@ struct TeardownGuard {
     runtime: RuntimeSlot,
     serve_rt: Handle,
     state: Option<Arc<State>>,
+    pending_flush: Option<AbortFlush>,
 }
 
 impl TeardownGuard {
@@ -137,21 +163,34 @@ impl Drop for TeardownGuard {
         }
         drop(self.cancel_tx.take());
         *self.runtime.lock().unwrap_or_else(PoisonError::into_inner) = RuntimeState::Stopped;
-        if let Some(state) = self.state.take() {
+        let flush = self.pending_flush.take().or_else(|| {
+            let state = self.state.take()?;
             Self::stop_state(&state);
             let client = state.shared.engine.client.get().cloned();
             let weak = Arc::downgrade(&state);
             let signal = state.shared.engine.load_signal.clone();
             drop(state);
-            if let Some(client) = client {
-                drop(self.serve_rt.spawn(async move {
-                    let deadline = Instant::now() + servicer::HANDSHAKE_RELEASE_BOUND;
-                    let rem = || deadline.saturating_duration_since(Instant::now());
-                    let _ = wait_state_drop(&weak, &signal, rem()).await;
-                    let _ = timeout(rem(), client.flush_aborts()).await;
-                    drop(client);
-                }));
-            }
+            client.map(|client| AbortFlush {
+                weak,
+                signal,
+                client,
+            })
+        });
+        if let Some(flush) = flush {
+            // Detached so Drop keeps the client alive past state release to flush late stream aborts.
+            drop(self.serve_rt.spawn(async move {
+                let deadline = Instant::now() + servicer::HANDSHAKE_RELEASE_BOUND;
+                let rem = || deadline.saturating_duration_since(Instant::now());
+                if !wait_state_drop(&flush.weak, &flush.signal, rem()).await {
+                    tracing::warn!("in-process servicer state outlived cancelled shutdown");
+                }
+                if timeout(rem(), flush.client.flush_aborts()).await.is_err() {
+                    tracing::warn!(
+                        "in-process servicer cancelled shutdown timed out flushing pending engine aborts"
+                    );
+                }
+                drop(flush.client);
+            }));
         }
     }
 }
@@ -207,7 +246,7 @@ type FileId = (u64, u64, i64, i64);
 
 #[cfg(target_os = "linux")]
 #[derive(Debug)]
-struct PriorFile {
+struct BoundFile {
     id: FileId,
     #[expect(dead_code, reason = "pins unlinked socket inode against reuse")]
     pin: std::fs::File,
@@ -215,13 +254,13 @@ struct PriorFile {
 
 #[cfg(all(unix, not(target_os = "linux")))]
 #[derive(Debug)]
-struct PriorFile {
+struct BoundFile {
     id: FileId,
 }
 
 #[cfg(not(unix))]
 #[derive(Debug)]
-struct PriorFile;
+struct BoundFile;
 
 #[cfg(unix)]
 fn file_id(meta: &std::fs::Metadata) -> FileId {
@@ -241,7 +280,7 @@ fn path_file_id(path: &str) -> Option<FileId> {
     std::fs::symlink_metadata(path).ok().map(|m| file_id(&m))
 }
 
-fn open_prior_meta(path: &str) -> io::Result<(PriorFile, std::fs::Metadata)> {
+fn open_bound_file(path: &str) -> io::Result<BoundFile> {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -250,66 +289,32 @@ fn open_prior_meta(path: &str) -> io::Result<(PriorFile, std::fs::Metadata)> {
             .custom_flags(O_PATH_NOFOLLOW)
             .open(path)?;
         let meta = pin.metadata()?;
-        Ok((
-            PriorFile {
-                id: file_id(&meta),
-                pin,
-            },
-            meta,
-        ))
+        Ok(BoundFile {
+            id: file_id(&meta),
+            pin,
+        })
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     {
         let meta = std::fs::symlink_metadata(path)?;
-        Ok((PriorFile { id: file_id(&meta) }, meta))
+        Ok(BoundFile { id: file_id(&meta) })
     }
     #[cfg(not(unix))]
     {
-        let meta = std::fs::symlink_metadata(path)?;
-        Ok((PriorFile, meta))
+        let _ = std::fs::symlink_metadata(path)?;
+        Ok(BoundFile)
     }
 }
 
-fn capture_prior(path: &str) -> Option<PriorFile> {
-    open_prior_meta(path).ok().map(|(prior, _)| prior)
-}
-
-fn own_ipc_data_path(path: &str) -> Option<Option<PriorFile>> {
-    match open_prior_meta(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Some(None),
-        #[cfg(unix)]
-        Ok((prior, meta)) => {
-            use std::os::unix::fs::FileTypeExt;
-            meta.file_type().is_socket().then_some(Some(prior))
-        }
-        _ => None,
-    }
-}
-
-fn is_unchanged_prior(path: &str, prior: Option<&PriorFile>) -> bool {
+fn is_same_bound(path: &str, bound: &BoundFile) -> bool {
     #[cfg(unix)]
     {
-        prior.is_some_and(|p| path_file_id(path) == Some(p.id))
+        path_file_id(path) == Some(bound.id)
     }
     #[cfg(not(unix))]
     {
-        let _ = (path, prior);
-        false
-    }
-}
-
-struct HandshakeWatch {
-    path: String,
-    prior: Option<PriorFile>,
-    bound: Mutex<Option<PriorFile>>,
-}
-
-impl HandshakeWatch {
-    fn observe(&self) {
-        let mut bound = self.bound.lock().unwrap_or_else(PoisonError::into_inner);
-        if bound.is_none() && !is_unchanged_prior(&self.path, self.prior.as_ref()) {
-            *bound = capture_prior(&self.path);
-        }
+        let _ = bound;
+        std::fs::symlink_metadata(path).is_ok()
     }
 }
 
@@ -465,7 +470,7 @@ impl VllmInProcessServicer {
     pub fn tcp_incoming(
         listener: tokio::net::TcpListener,
     ) -> impl Stream<Item = io::Result<tokio::net::TcpStream>> + Send + 'static {
-        servicer::tcp_incoming(listener)
+        servicer::nodelay_incoming(listener)
     }
 
     /// Serve gRPC routes, engine connect, and stats logging on `incoming` until `shutdown`
@@ -481,32 +486,6 @@ impl VllmInProcessServicer {
         IE: Into<Box<dyn std::error::Error + Send + Sync>>,
         F: Future<Output = Duration> + Send + 'static,
     {
-        let handshake_ipc =
-            match servicer::own_handshake_endpoint(&self.inputs.handshake_address).await {
-                Some(path) => {
-                    let prior = capture_prior(&path);
-                    Some(Arc::new(HandshakeWatch {
-                        path,
-                        prior,
-                        bound: Mutex::new(None),
-                    }))
-                }
-                None => None,
-            };
-        let mut ipc = Vec::new();
-        if let Some(base) = self
-            .inputs
-            .ipc_base_url
-            .strip_prefix("ipc://")
-            .filter(|base| !base.is_empty())
-        {
-            for suffix in ["-in.sock", "-out.sock"] {
-                let path = format!("{base}{suffix}");
-                if let Some(prior) = own_ipc_data_path(&path) {
-                    ipc.push((path, prior));
-                }
-            }
-        }
         let weak = Arc::downgrade(&self.state);
         let signal = self.state.shared.engine.load_signal.clone();
         let (cancel_tx, cancel_rx) = watch::channel(());
@@ -515,17 +494,19 @@ impl VllmInProcessServicer {
         {
             let mut rt = self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
             *rt = RuntimeState::Serving(serve_rt.clone());
-            self.state
+            let _ = self
+                .state
                 .shared
                 .set_kv_load_source(Arc::new(LoadFromState(weak.clone())));
             if let Some(relay) = self.state.shared.kv_relay() {
                 relay.start_at_boot();
             }
         }
+        let bound_ipc: Arc<Mutex<Vec<(String, BoundFile)>>> = Arc::new(Mutex::new(Vec::new()));
+        let bound_ipc_cb = Arc::clone(&bound_ipc);
         let connect_state = Arc::clone(&self.state);
         let connect_last_error = Arc::clone(&self.inputs.last_error);
         let inputs = self.inputs;
-        let connect_watch = handshake_ipc.clone();
         #[cfg(test)]
         let connect_hook = self.connect_hook;
         #[expect(
@@ -535,15 +516,19 @@ impl VllmInProcessServicer {
         let connect_task = tokio::spawn(async move {
             let mut on_panic =
                 PanicRecorder(Some((Arc::clone(&connect_state), connect_last_error)));
-            let connect_fut = connect_engine(connect_state, inputs);
-            tokio::pin!(connect_fut);
-            futures::future::poll_fn(|cx| {
-                let poll = connect_fut.as_mut().poll(cx);
-                if let Some(watch) = &connect_watch {
-                    watch.observe();
-                }
-                poll
-            })
+            engine_zmq_adapter::with_bind_observer(
+                Arc::new(move |endpoint: &str| {
+                    if let Some(path) = endpoint.strip_prefix("ipc://").filter(|p| !p.is_empty()) {
+                        if let Ok(bound) = open_bound_file(path) {
+                            bound_ipc_cb
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .push((path.to_owned(), bound));
+                        }
+                    }
+                }),
+                connect_engine(Arc::clone(&connect_state), inputs),
+            )
             .await;
             #[cfg(test)]
             if let Some(hook) = connect_hook {
@@ -565,24 +550,33 @@ impl VllmInProcessServicer {
             runtime: self.runtime,
             serve_rt,
             state: Some(self.state),
+            pending_flush: None,
         };
-        let shutdown: crate::Shutdown = shutdown
-            .map(move |grace| {
-                *drain_runtime.lock().unwrap_or_else(PoisonError::into_inner) =
-                    RuntimeState::Stopped;
-                drain.shared.set_serving(false);
-                if let Err(error) = drain.shared.registry.cancel_all() {
-                    tracing::warn!(%error, "could not cancel active in-process requests");
-                }
-                grace
-            })
-            .boxed()
-            .shared();
-        let incoming = incoming.map(move |conn| {
-            let (mut rx, live) = (cancel_rx.clone(), conn_tx.clone());
-            let cancel = Some(Box::pin(async move { _ = rx.changed().await }) as CancelFut);
-            conn.map(move |io| CancelIo(io, cancel, live))
-        });
+        let (eof_tx, eof_rx) = oneshot::channel::<()>();
+        let shutdown: crate::Shutdown = async move {
+            tokio::select! {
+                grace = shutdown => grace,
+                Ok(()) = eof_rx => Duration::ZERO,
+            }
+        }
+        .map(move |grace| {
+            *drain_runtime.lock().unwrap_or_else(PoisonError::into_inner) = RuntimeState::Stopped;
+            drain.shared.set_serving(false);
+            if let Err(error) = drain.shared.registry.cancel_all() {
+                tracing::warn!(%error, "could not cancel active in-process requests");
+            }
+            grace
+        })
+        .boxed()
+        .shared();
+        let incoming = EofNotifyIncoming {
+            inner: Box::pin(incoming.map(move |conn| {
+                let (mut rx, live) = (cancel_rx.clone(), conn_tx.clone());
+                let cancel = Some(Box::pin(async move { _ = rx.changed().await }) as CancelFut);
+                conn.map(move |io| CancelIo(io, cancel, live))
+            })),
+            eof: Some(eof_tx),
+        };
         let graceful = servicer::grpc_server_builder()
             .add_routes(self.routes)
             .serve_with_incoming_shutdown(incoming, shutdown.clone().map(|_| ()));
@@ -598,9 +592,9 @@ impl VllmInProcessServicer {
                 task.abort();
             }
         }
-        let state = guard.state.take();
-        drop(guard);
-        if let Some(state) = &state {
+        drop(guard.cancel_tx.take());
+        *guard.runtime.lock().unwrap_or_else(PoisonError::into_inner) = RuntimeState::Stopped;
+        if let Some(state) = &guard.state {
             TeardownGuard::stop_state(state);
         }
         let mut timed_out = false;
@@ -619,10 +613,17 @@ impl VllmInProcessServicer {
                 }
             }
         }
-        let client = state
-            .as_ref()
-            .and_then(|s| s.shared.engine.client.get().cloned());
-        drop(state);
+        if let Some(state) = guard.state.take() {
+            let client = state.shared.engine.client.get().cloned();
+            drop(state);
+            if let Some(client) = client {
+                guard.pending_flush = Some(AbortFlush {
+                    weak: weak.clone(),
+                    signal: signal.clone(),
+                    client,
+                });
+            }
+        }
         if timeout(rem(), async { while conn_rx.recv().await.is_some() {} })
             .await
             .is_err()
@@ -634,34 +635,18 @@ impl VllmInProcessServicer {
             tracing::warn!("in-process servicer state outlived shutdown");
             timed_out = true;
         }
-        if let Some(client) = client {
-            if timeout(rem(), client.flush_aborts()).await.is_err() {
+        if let Some(flush) = guard.pending_flush.as_ref() {
+            if timeout(rem(), flush.client.flush_aborts()).await.is_err() {
                 timed_out = true;
                 tracing::warn!("in-process servicer stop timed out flushing pending engine aborts");
             }
-            drop(client);
         }
-        if let Some(hs) = &handshake_ipc {
-            let bound = hs
-                .bound
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take();
-            if let Some(file) = bound {
-                if !servicer::await_release_while(&hs.path, rem(), || {
-                    is_unchanged_prior(&hs.path, Some(&file))
-                })
-                .await
-                {
-                    timed_out = true;
-                }
-            }
-        }
-        for (path, prior) in &ipc {
-            if is_unchanged_prior(path, prior.as_ref()) {
-                continue;
-            }
-            if !servicer::await_handshake_release(path, rem()).await {
+        drop(guard.pending_flush.take());
+        drop(guard);
+        let bound_ipc =
+            std::mem::take(&mut *bound_ipc.lock().unwrap_or_else(PoisonError::into_inner));
+        for (path, bound) in bound_ipc {
+            if !servicer::await_release_while(&path, rem(), || is_same_bound(&path, &bound)).await {
                 timed_out = true;
             }
         }

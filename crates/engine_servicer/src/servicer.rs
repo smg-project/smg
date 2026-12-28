@@ -13,8 +13,8 @@ use std::{
 use engine_zmq_adapter::{is_leftover_handshake_socket, ZmqEngineClient};
 use engine_zmq_client::protocol::handshake::EngineCoreReadyResponse;
 use futures::FutureExt;
-use tokio::net::TcpListener;
-use tokio_stream::{wrappers::TcpListenerStream, StreamExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_stream::{wrappers::TcpListenerStream, Stream, StreamExt};
 use tonic::{service::Routes, transport, Status};
 use tonic_health::pb::health_server::HealthServer;
 use tracing::{info, warn};
@@ -35,18 +35,20 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// HTTP/2 window and frame sizes sized for multi-megabyte inline media tensors.
+/// HTTP/2 server builder sized for multi-megabyte inline media payloads (16 MiB stream window,
+/// 64 MiB connection window, 1 MiB max frame) instead of hyper's 1 MiB / 16 KiB defaults.
 pub(crate) fn grpc_server_builder() -> transport::Server {
     transport::Server::builder()
-        .initial_stream_window_size(Some(16_777_216))
-        .initial_connection_window_size(Some(67_108_864))
-        .max_frame_size(Some(1_048_576))
+        .initial_stream_window_size(Some(16 * 1024 * 1024))
+        .initial_connection_window_size(Some(64 * 1024 * 1024))
+        .max_frame_size(Some(1024 * 1024))
 }
 
-/// Enable `TCP_NODELAY` on accepted connections, which tonic sets only on listeners it owns.
-pub(crate) fn tcp_incoming(
+/// Incoming TCP stream setting `TCP_NODELAY` on every accepted connection; tonic only sets it on
+/// listeners it owns, so an external listener would otherwise coalesce lightly loaded frames.
+pub(crate) fn nodelay_incoming(
     listener: TcpListener,
-) -> impl futures::Stream<Item = std::io::Result<tokio::net::TcpStream>> + Send + 'static {
+) -> impl Stream<Item = std::io::Result<TcpStream>> + Send {
     TcpListenerStream::new(listener).map(|conn| {
         if let Ok(stream) = &conn {
             if let Err(error) = stream.set_nodelay(true) {
@@ -310,11 +312,16 @@ impl Shared {
         matches!(self.kv_relay_state(), KvRelayState::Pending)
     }
 
-    pub(crate) fn set_kv_load_source(&self, source: Arc<dyn LoadSource>) {
+    pub(crate) fn set_kv_load_source(&self, source: Arc<dyn LoadSource>) -> bool {
         let _ = self.kv_load_source.set(Arc::clone(&source));
-        if let Some(relay) = self.kv_relay() {
-            relay.bind_load_source(source);
+        let Some(relay) = self.kv_relay() else {
+            return true;
+        };
+        if !relay.bind_load_source(source) {
+            warn!("KV-event relay already has a bound or revoked load source");
+            return false;
         }
+        true
     }
 
     fn replace_kv_relay(&self, next: KvRelayState) -> Option<Arc<KvEventRelay>> {
@@ -360,15 +367,32 @@ impl Shared {
         }
     }
 
-    pub(crate) fn install_kv_relay_if_pending(&self, relay: Arc<KvEventRelay>) -> bool {
-        let mut slot = self
-            .kv_relay
-            .write()
-            .unwrap_or_else(PoisonError::into_inner);
-        if !matches!(*slot, KvRelayState::Pending) || !self.prepare_kv_relay(&relay) {
-            return false;
+    fn slot_matches(slot: &KvRelayState, expected: Option<&Arc<KvEventRelay>>) -> bool {
+        match (slot, expected) {
+            (KvRelayState::Pending, None) => true,
+            (KvRelayState::Ready(cur), Some(exp)) => Arc::ptr_eq(cur, exp),
+            _ => false,
         }
-        *slot = KvRelayState::Ready(relay);
+    }
+
+    pub(crate) fn install_kv_relay_if_matches(
+        &self,
+        expected: Option<&Arc<KvEventRelay>>,
+        relay: Arc<KvEventRelay>,
+    ) -> bool {
+        let replaced = {
+            let mut slot = self
+                .kv_relay
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !Self::slot_matches(&slot, expected) || !self.prepare_kv_relay(&relay) {
+                return false;
+            }
+            std::mem::replace(&mut *slot, KvRelayState::Ready(relay))
+        };
+        if let KvRelayState::Ready(prev) = replaced {
+            prev.revoke_load_source();
+        }
         true
     }
 
@@ -376,13 +400,19 @@ impl Shared {
         let _replaced = self.replace_kv_relay(KvRelayState::Disabled);
     }
 
-    pub(crate) fn disable_kv_relay_if_pending(&self) {
-        let mut slot = self
-            .kv_relay
-            .write()
-            .unwrap_or_else(PoisonError::into_inner);
-        if matches!(*slot, KvRelayState::Pending) {
-            *slot = KvRelayState::Disabled;
+    pub(crate) fn disable_kv_relay_if_matches(&self, expected: Option<&Arc<KvEventRelay>>) {
+        let replaced = {
+            let mut slot = self
+                .kv_relay
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !Self::slot_matches(&slot, expected) {
+                return;
+            }
+            std::mem::replace(&mut *slot, KvRelayState::Disabled)
+        };
+        if let KvRelayState::Ready(prev) = replaced {
+            prev.revoke_load_source();
         }
     }
 
@@ -481,7 +511,7 @@ pub(crate) const HANDSHAKE_RELEASE_BOUND: Duration = Duration::from_millis(500);
 const _: () = assert!(HANDSHAKE_RELEASE_BOUND.as_millis() * 2 <= STOP_MARGIN.as_millis());
 
 /// `None` when the address names no file, or when another process's file already sits at the path.
-pub(crate) async fn own_handshake_endpoint(handshake_address: &str) -> Option<String> {
+async fn own_handshake_endpoint(handshake_address: &str) -> Option<String> {
     let path = handshake_address.strip_prefix("ipc://")?;
     (std::fs::metadata(path).is_err() || is_leftover_handshake_socket(handshake_address).await)
         .then(|| path.to_owned())
@@ -604,7 +634,7 @@ impl Server {
                     .add_routes(routes)
                     .add_service(HealthServer::new(health))
                     .serve_with_incoming_shutdown(
-                        tcp_incoming(listener),
+                        nodelay_incoming(listener),
                         shutdown.clone().map(|_| ()),
                     );
                 let result = serve_with_grace(graceful, shutdown).await;

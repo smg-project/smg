@@ -301,7 +301,8 @@ impl VllmServicerServer {
             })
             .max_decoding_message_size(usize::MAX)
             .max_encoding_message_size(usize::MAX),
-        );
+        )
+        .add_service(crate::realtime::unsupported_server("vllm", "vLLM"));
         Ok((state, routes, config.servicer))
     }
 

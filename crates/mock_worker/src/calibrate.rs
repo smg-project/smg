@@ -10,7 +10,10 @@ use clap::Args;
 use futures::{future::join_all, FutureExt, StreamExt};
 use serde_json::{json, Value};
 
-use crate::engine::TimingModel;
+use crate::{
+    engine::TimingModel,
+    sse::{LineSplitter, SplitError, MAX_SSE_EVENT_BYTES},
+};
 
 const WORDS: [&str; 8] = [
     "time", "year", "people", "way", "day", "thing", "life", "world",
@@ -440,8 +443,6 @@ pub fn resolve_uncached_tokens(usage: Option<(u32, u32)>, requested: usize) -> (
     }
 }
 
-const MAX_SSE_EVENT_BYTES: usize = 1024 * 1024;
-
 fn fresh_seed() -> u64 {
     static RUN_SEQ: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()
@@ -482,10 +483,8 @@ fn http_client(timeout: Duration) -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder().timeout(timeout).build()?)
 }
 
-#[derive(Default)]
 struct SseStream {
-    line_buf: Vec<u8>,
-    skip_lf: bool,
+    lines: LineSplitter,
     event_data: String,
     first_token: Option<Instant>,
     bursts: Vec<(Instant, u64)>,
@@ -494,6 +493,29 @@ struct SseStream {
     completion_tokens: Option<u64>,
     usage: Option<(u32, u32)>,
     saw_done: bool,
+}
+
+impl Default for SseStream {
+    fn default() -> Self {
+        Self {
+            lines: LineSplitter::new(Some(MAX_SSE_EVENT_BYTES)),
+            event_data: String::new(),
+            first_token: None,
+            bursts: Vec::new(),
+            finish_signal: None,
+            saw_stop: false,
+            completion_tokens: None,
+            usage: None,
+            saw_done: false,
+        }
+    }
+}
+
+fn split_error(err: SplitError<anyhow::Error>) -> anyhow::Error {
+    match err {
+        SplitError::LineTooLong { limit } => anyhow!("SSE line exceeded {limit} bytes"),
+        SplitError::Callback(err) => err,
+    }
 }
 
 impl SseStream {
@@ -509,25 +531,13 @@ impl SseStream {
 
     fn feed_bytes_at(&mut self, bytes: &[u8], at: Instant) -> Result<u64> {
         let mut visible = 0u64;
-        for &b in bytes {
-            if self.skip_lf {
-                self.skip_lf = false;
-                if b == b'\n' {
-                    continue;
-                }
-            }
-            if b == b'\r' || b == b'\n' {
-                self.skip_lf = b == b'\r';
-                let raw = std::mem::take(&mut self.line_buf);
-                visible += self.feed_line(&String::from_utf8_lossy(&raw), at)?;
-            } else {
-                ensure!(
-                    self.line_buf.len() < MAX_SSE_EVENT_BYTES,
-                    "SSE line exceeded {MAX_SSE_EVENT_BYTES} bytes"
-                );
-                self.line_buf.push(b);
-            }
-        }
+        let mut lines = std::mem::take(&mut self.lines);
+        let res = lines.try_feed(bytes, |raw| {
+            visible += self.feed_line(&String::from_utf8_lossy(raw), at)?;
+            Ok(())
+        });
+        self.lines = lines;
+        res.map_err(split_error)?;
         Ok(visible)
     }
 
@@ -608,10 +618,13 @@ impl SseStream {
     fn close(&mut self) -> Result<()> {
         let at = Instant::now();
         let mut visible = 0u64;
-        if !self.line_buf.is_empty() {
-            let raw = std::mem::take(&mut self.line_buf);
-            visible += self.feed_line(&String::from_utf8_lossy(&raw), at)?;
-        }
+        let mut lines = std::mem::take(&mut self.lines);
+        let res = lines.finish(|raw| {
+            visible += self.feed_line(&String::from_utf8_lossy(raw), at)?;
+            Ok(())
+        });
+        self.lines = lines;
+        res.map_err(split_error)?;
         visible += self.flush(at)?;
         if visible > 0 {
             self.bursts.push((at, visible));
@@ -1529,6 +1542,99 @@ mod tests {
     }
 
     #[test]
+    fn sse_stream_enforces_line_and_event_byte_limits() {
+        let head = "data: {\"choices\":[{\"delta\":{\"content\":\"";
+        let tail = "\"}}]}";
+        let exact_line = format!(
+            "{head}{}{tail}\n\ndata: [DONE]\n\n",
+            "a".repeat(MAX_SSE_EVENT_BYTES - head.len() - tail.len())
+        );
+        let started = Instant::now();
+        let mut sse = SseStream::default();
+        sse.feed_bytes(exact_line.as_bytes())
+            .expect("line of exactly MAX_SSE_EVENT_BYTES passes");
+        sse.finish(started).expect("exact-limit line finishes");
+
+        let mut sse = SseStream::default();
+        let fill = vec![b'x'; MAX_SSE_EVENT_BYTES];
+        sse.feed_bytes(&fill)
+            .expect("MAX_SSE_EVENT_BYTES pending bytes do not overflow");
+        let err = sse.feed_bytes(b"x").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("SSE line exceeded {MAX_SSE_EVENT_BYTES} bytes")
+        );
+
+        let half = MAX_SSE_EVENT_BYTES / 2;
+        let p1_head = "{\"choices\":[{\"delta\":{\"content\":\"";
+        let p1_tail = "\"}}],";
+        let p1 = format!(
+            "{p1_head}{}{p1_tail}",
+            "a".repeat(half - p1_head.len() - p1_tail.len())
+        );
+        let p2_head = "\"usage\":{\"prompt_tokens\":";
+        let p2_tail = "10}}";
+        let exact_pad = MAX_SSE_EVENT_BYTES - half - 1 - p2_head.len() - p2_tail.len();
+        let p2_exact = format!("{p2_head}{}{p2_tail}", " ".repeat(exact_pad));
+        let started = Instant::now();
+        let mut sse = SseStream::default();
+        sse.feed_bytes(format!("data: {p1}\ndata: {p2_exact}\n\ndata: [DONE]\n\n").as_bytes())
+            .expect("joined event of exactly MAX_SSE_EVENT_BYTES passes");
+        let (usage, _) = sse.finish(started).expect("exact-limit event finishes");
+        assert_eq!(usage, Some((10, 0)));
+
+        let p2_over = format!("{p2_head}{}{p2_tail}", " ".repeat(exact_pad + 1));
+        let mut sse = SseStream::default();
+        let err = sse
+            .feed_bytes(format!("data: {p1}\ndata: {p2_over}\n\n").as_bytes())
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("SSE event exceeded {MAX_SSE_EVENT_BYTES} bytes")
+        );
+    }
+
+    #[test]
+    fn sse_stream_close_flushes_unterminated_trailing_line() {
+        let content = "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}";
+
+        let started = Instant::now();
+        let mut sse = SseStream::default();
+        sse.feed_bytes(format!("{content}\n\ndata: [DONE]").as_bytes())
+            .expect("feed with unterminated [DONE]");
+        sse.finish(started)
+            .expect("close flushes unterminated [DONE] line");
+
+        let started = Instant::now();
+        let mut sse = SseStream::default();
+        sse.feed_bytes(
+            format!(
+                "{content}\n\ndata: [DONE]\n\ndata: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":42,\"cached_tokens\":7}}}}"
+            )
+            .as_bytes(),
+        )
+        .expect("feed with unterminated usage");
+        let (usage, _) = sse
+            .finish(started)
+            .expect("close flushes unterminated usage line");
+        assert_eq!(usage, Some((42, 7)));
+
+        let started = Instant::now();
+        let mut sse = SseStream::default();
+        sse.feed_bytes(
+            format!(
+                "{content}\n\ndata: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":19,\"cached_tokens\":3}}}}\n\ndata: [DONE]\n\n: trailing-comment"
+            )
+            .as_bytes(),
+        )
+        .expect("feed with unterminated comment");
+        let (usage, _) = sse
+            .finish(started)
+            .expect("unterminated non-data line changes nothing");
+        assert_eq!(usage, Some((19, 3)));
+    }
+
+    #[test]
     fn sse_stream_finish_decode_records_bursts_and_rejects_invisible_or_single_tokens() {
         let decode = |reads: &[&str]| -> Result<DecodeStreamSample> {
             let origin = Instant::now();
@@ -1805,6 +1911,7 @@ mod tests {
 
     #[tokio::test]
     async fn driver_round_trips_against_in_process_realistic_http_worker() {
+        const WANT: [(f64, f64); 3] = [(32.0, 10.0), (256.0, 130.0), (1024.0, 250.0)];
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let port = listener.local_addr().expect("addr").port();
         let worker_timing = TimingModel::fitted(
@@ -1842,11 +1949,15 @@ mod tests {
             seed: None,
         };
         let (mut log1, mut log2) = (Vec::new(), Vec::new());
-        let ((), (fit1, fit2)) = tokio::join!(server, async {
+        let ((), ((fit1, run1_ms), (fit2, run2_ms))) = tokio::join!(server, async {
+            let t1 = Instant::now();
             let r1 = run(&cfg, &mut log1).await;
+            let ms1 = t1.elapsed().as_secs_f64() * 1000.0;
+            let t2 = Instant::now();
             let r2 = run(&cfg, &mut log2).await;
+            let ms2 = t2.elapsed().as_secs_f64() * 1000.0;
             let _ = stop_tx.send(());
-            (r1, r2)
+            ((r1, ms1), (r2, ms2))
         });
         let log_text = String::from_utf8(log1).expect("utf8 log");
         assert!(
@@ -1857,7 +1968,8 @@ mod tests {
             "fallback warning printed at most once: {log_text}"
         );
         let dir = tempfile::tempdir().expect("tempdir");
-        for (i, fit) in [fit1, fit2].into_iter().enumerate() {
+        let above_median = (cfg.repeats / 2 + 1) as f64;
+        for (i, (fit, run_ms)) in [(fit1, run1_ms), (fit2, run2_ms)].into_iter().enumerate() {
             let fit = fit.expect("sweep");
             assert_eq!(
                 fit.json["prefill_answer_tokens"],
@@ -1870,11 +1982,18 @@ mod tests {
             let TimingModel::Calibrated { table, .. } = TimingModel::fitted(&cal) else {
                 panic!("expected Calibrated");
             };
-            assert_eq!(table.len(), 3, "{table:?}");
-            assert_eq!((table[0].0, table[1].0, table[2].0), (32.0, 256.0, 1024.0));
+            assert_eq!(table.len(), WANT.len(), "{table:?}");
+            for (&(got_len, got_ms), &(want_len, min_ms)) in table.iter().zip(&WANT) {
+                assert_eq!(got_len, want_len, "run {i}: {table:?}");
+                assert!(
+                    got_ms >= min_ms,
+                    "run {i} len={want_len} TTFT {got_ms:.2}ms below configured {min_ms}ms: {table:?}"
+                );
+            }
+            let min_total_ms: f64 = above_median * table.iter().map(|&(_, ms)| ms).sum::<f64>();
             assert!(
-                table[0].1 < table[1].1 && table[1].1 < table[2].1,
-                "run {i} TTFT grows with length even on warm cache: {table:?}"
+                min_total_ms <= run_ms + 1e-3,
+                "run {i} medians imply >= {min_total_ms:.2}ms across repeats, exceeding run wall {run_ms:.2}ms: {table:?}"
             );
             assert_eq!(cal.kv_capacity_tokens, Some(4096));
         }

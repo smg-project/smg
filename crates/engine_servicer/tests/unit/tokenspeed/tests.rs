@@ -1319,7 +1319,12 @@ async fn server_info_reports_the_engines_constrained_decoding_policy() {
 
 #[tokio::test]
 async fn info_rpcs_report_the_launcher_facts_and_the_handshake() {
-    let mut h = harness(model_info(), None).await;
+    let ready = EngineCoreReadyResponse {
+        peer_prefix_endpoint: Some("10.0.0.5:7100".to_string()),
+        peer_prefix_identity: Some("0a1b".to_string()),
+        ..default_ready_response()
+    };
+    let mut h = harness_with_ready(model_info(), None, ready).await;
     let model = h
         .client
         .get_model_info(ts::GetModelInfoRequest {})
@@ -1367,6 +1372,18 @@ async fn info_rpcs_report_the_launcher_facts_and_the_handshake() {
                 kind: Some(Kind::StringValue("capture-epoch".to_string()))
             }]
         }))
+    );
+    assert_eq!(
+        scheduler_info.fields["peer_prefix_endpoints"].kind,
+        Some(Kind::ListValue(prost_types::ListValue {
+            values: vec![prost_types::Value {
+                kind: Some(Kind::StringValue("10.0.0.5:7100".to_string()))
+            }]
+        }))
+    );
+    assert_eq!(
+        scheduler_info.fields["peer_prefix_identity"].kind,
+        Some(Kind::StringValue("0a1b".to_string()))
     );
     assert_eq!(
         scheduler_info.fields["shm_namespace_id"].kind,
@@ -2043,6 +2060,45 @@ async fn a_disaggregated_requests_rendezvous_reaches_the_scheduler() {
     complete(stream.message().bounded().await.unwrap().unwrap());
     assert!(stream.message().bounded().await.unwrap().is_none());
     assert_eq!(h.server.active_requests(), 0);
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn a_peer_hint_reaches_the_scheduler() {
+    let layout = "rid http_worker_ipc input_text input_ids sampling_params return_logprob \
+                  logprob_start_len top_logprobs_num token_ids_logprob stream input_embeds \
+                  session_params custom_logit_processor return_hidden_states created_time \
+                  bootstrap_host bootstrap_port bootstrap_room input_multi_ids input_extra_infos \
+                  input_ids_unpadded multimodal_inputs validation_error data_parallel_rank \
+                  cache_session_id cache_group_id shared_prefix_tokens peer_holder \
+                  peer_expected_tokens";
+    let mut ready = default_ready_response();
+    ready.positional_layouts.insert(
+        "TokenizedGenerateReqInput".to_string(),
+        layout.split_whitespace().map(str::to_string).collect(),
+    );
+    let mut h = harness_with_ready(model_info(), None, ready).await;
+    let mut request = generate_request("hinted", false, Vec::new());
+    request.peer_prefix_hint = Some(ts::PeerPrefixHint {
+        holder: "10.0.0.2:7100/1".to_string(),
+        expected_tokens: 4096,
+    });
+    let mut stream = h
+        .client
+        .generate(request)
+        .await
+        .expect("generate")
+        .into_inner();
+    let frames = h.engine_in.recv_frames().await.unwrap();
+    let add = decode_value(frames[1].as_ref()).unwrap();
+    assert_eq!(add[28].as_str(), Some("10.0.0.2:7100/1"));
+    assert_eq!(add[29].as_u64(), Some(4096));
+    send(
+        &mut h.engine_out,
+        &batch("hinted", vec![10], 1, Some("stop"), None),
+    )
+    .await;
+    complete(stream.message().bounded().await.unwrap().unwrap());
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 

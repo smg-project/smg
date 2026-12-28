@@ -1693,6 +1693,122 @@ async fn mirror_byte_budget_drops_oversized_inflight_mirrors() {
     .expect("small mirror within byte budget was not delivered");
 }
 
+/// A dispatcher whose one rule mirrors every request to a server that runs `mirror`.
+async fn mirroring(
+    mirror: Router,
+    config: GatewayApiDispatcherConfig,
+) -> Arc<GatewayApiDispatcher> {
+    let primary = spawn_tagged_service("ok").await;
+    let mirror = spawn_mock_service(mirror).await;
+    let entry = make_rule(
+        "/",
+        vec![RouteFilter::RequestMirror(RequestMirror {
+            target: BackendTarget::Service {
+                namespace: "default".to_owned(),
+                name: "mirror".to_owned(),
+                port: mirror.port(),
+                filters: Arc::from([]),
+            },
+            fraction: MirrorFraction::ALL,
+        })],
+        vec![service_backend("primary", primary.port())],
+        RouteTimeouts::default(),
+        None,
+    );
+    Arc::new(build_dispatcher_with(
+        state_with_entries(vec![entry]),
+        synced_store(&[
+            make_endpoint_slice("default", "primary", primary),
+            make_endpoint_slice("default", "mirror", mirror),
+        ]),
+        None,
+        config,
+    ))
+}
+
+/// Mirrors one request to a server that streams `CHUNKS` chunks and stops when its client leaves,
+/// as a model server does. Returns how many it wrote.
+async fn chunks_a_streaming_mirror_writes(config: GatewayApiDispatcherConfig) -> usize {
+    let (written_tx, mut written_rx) = mpsc::channel::<usize>(1);
+    let mirror = Router::new().fallback(any(move || {
+        let written_tx = written_tx.clone();
+        async move {
+            let (chunk_tx, chunk_rx) = mpsc::channel::<Result<Bytes, io::Error>>(1);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the mock server writes its reply while the test waits for the count"
+            )]
+            tokio::spawn(async move {
+                let mut written = 0;
+                while written < CHUNKS && chunk_tx.send(Ok(Bytes::from("data"))).await.is_ok() {
+                    written += 1;
+                    sleep(Duration::from_millis(20)).await;
+                }
+                let _ = written_tx.send(written).await;
+            });
+            Body::from_stream(ReceiverStream::new(chunk_rx))
+        }
+    }));
+    let dispatcher = mirroring(mirror, config).await;
+    assert_eq!(get_body(&dispatcher, "/").await.0, StatusCode::OK);
+    timeout(Duration::from_secs(5), written_rx.recv())
+        .await
+        .expect("the mirror never stopped writing")
+        .unwrap()
+}
+
+const CHUNKS: usize = 25;
+
+#[tokio::test]
+async fn a_mirrored_reply_is_read_to_its_end_within_the_mirror_timeout() {
+    let whole = chunks_a_streaming_mirror_writes(GatewayApiDispatcherConfig::default()).await;
+    assert_eq!(whole, CHUNKS);
+
+    let cut = chunks_a_streaming_mirror_writes(GatewayApiDispatcherConfig {
+        mirror_timeout: Duration::from_millis(250),
+        ..GatewayApiDispatcherConfig::default()
+    })
+    .await;
+    assert!(cut < CHUNKS, "the timeout did not end the mirrored reply");
+}
+
+#[tokio::test]
+async fn a_mirror_whose_reply_is_open_holds_none_of_the_byte_budget() {
+    // A reply stays open for as long as the test holds its sender.
+    let (open_tx, mut open_rx) = mpsc::unbounded_channel();
+    let mirror = Router::new().fallback(any(move || {
+        let (chunk_tx, chunk_rx) = mpsc::channel::<Result<Bytes, io::Error>>(1);
+        let _ = open_tx.send(chunk_tx);
+        async move { Body::from_stream(ReceiverStream::new(chunk_rx)) }
+    }));
+    let config = GatewayApiDispatcherConfig {
+        max_inflight_mirror_bytes: 4,
+        ..GatewayApiDispatcherConfig::default()
+    };
+    let dispatcher = mirroring(mirror, config).await;
+    let mut open = Vec::new();
+    // The budget holds one body, and a mirror that finds none is dropped: requests go on until
+    // two mirrors have arrived.
+    timeout(Duration::from_secs(5), async {
+        while open.len() < 2 {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/")
+                .body(Body::from(vec![b'a'; 4]))
+                .unwrap();
+            assert_eq!(
+                dispatcher.dispatch(8080, req).await.status(),
+                StatusCode::OK
+            );
+            if let Ok(reply) = timeout(Duration::from_millis(50), open_rx.recv()).await {
+                open.push(reply);
+            }
+        }
+    })
+    .await
+    .expect("no second mirror while the first one's reply was open");
+}
+
 #[tokio::test]
 async fn deadline_body_aborts_always_ready_streams_and_preserves_proxy_error_bodies() {
     let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(2);

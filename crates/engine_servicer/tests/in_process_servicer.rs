@@ -19,7 +19,8 @@ use engine_servicer::{
     kv_events::RankSource,
     vllm::{VllmModelInfo, VllmServicerConfig},
     FrameMessage, KvEventRelay, LoadSample, LoadSource, RelayConfig, ReplayFrameStream,
-    ServicerConfig, SubFrameStream, VllmInProcessHandle, VllmInProcessServicer, ZmqFrameTransport,
+    ServicerConfig, ServicerError, SubFrameStream, VllmInProcessHandle, VllmInProcessServicer,
+    ZmqFrameTransport,
 };
 use engine_zmq_client::{
     mock_engine::{connect_to_frontend, default_ready_response},
@@ -826,17 +827,37 @@ async fn vllm_in_process_servicer_reexport_serves_health_and_kv_relay_over_duple
     assert!(!handle.engine_ready());
     assert!(handle.last_error().is_none());
 
+    struct ForeignLoads;
+    impl LoadSource for ForeignLoads {
+        fn load(&self, _dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+            Some(common::EngineLoad {
+                running_requests: 99,
+                dp_rank_count: Some(1),
+                ..Default::default()
+            })
+        }
+    }
+
     let unbound = format!("ipc://{}", dir.path().join("smoke-kv.ipc").display());
     let mut relay_cfg = RelayConfig::for_publisher(&unbound, None, "kv", 1);
     relay_cfg.load_tick = Duration::from_millis(20);
     relay_cfg.heartbeat_interval = Duration::from_millis(100);
     relay_cfg.heartbeat_backoff = Duration::from_secs(5);
-    let relay = KvEventRelay::new(relay_cfg);
+    let relay = KvEventRelay::new(relay_cfg.clone());
     assert!(handle
         .install_kv_relay(Arc::clone(&relay))
         .expect("install relay")
         .is_none());
+    assert!(!relay.set_load_source(Arc::new(ForeignLoads)));
     assert!(handle.kv_relay().is_some());
+
+    let pre_bound = KvEventRelay::new(relay_cfg);
+    assert!(pre_bound.set_load_source(Arc::new(ForeignLoads)));
+    assert!(matches!(
+        handle.install_kv_relay(pre_bound),
+        Err(ServicerError::InvalidConfig(_))
+    ));
+    assert!(Arc::ptr_eq(&handle.kv_relay().expect("preserved"), &relay));
 
     let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<Duration>();
@@ -898,6 +919,7 @@ async fn vllm_in_process_servicer_reexport_serves_health_and_kv_relay_over_duple
     let load = heartbeat.load.expect("heartbeat load record");
     assert!(load.load_only);
     assert_eq!(load.sample, 1);
+    assert_eq!(load.running_requests, 0);
 
     handle.set_serving(false);
     let draining = timed("draining check", client.health_check())

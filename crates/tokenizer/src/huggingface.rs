@@ -49,10 +49,9 @@ use crate::{
     decode_activity::note_prefix_mismatch,
     encode_path::{self, EncodePath},
     encoders::{
-        deepseek_v32, deepseek_v4,
-        deepseek_v41::{self, SpanRender},
-        ends_with_generation_header, ends_with_generation_header_spans, glm53, inkling2, marks,
-        tool_results_in_call_order, truthy, PromptSegment, RendererProfile, TemplateAnswers,
+        deepseek_v32, deepseek_v4, deepseek_v41, ends_with_generation_header,
+        ends_with_generation_header_spans, glm53, inkling2, marks, tool_results_in_call_order,
+        truthy, PromptSegment, RendererProfile, TemplateAnswers,
     },
     eos::{load_eos_token_ids, with_tokenizer_eos},
     factory::{discover_chat_template_in_dir, processor_chat_template},
@@ -62,7 +61,8 @@ use crate::{
     traits::{
         append_step_text, AppendedStep, ChatTemplateOutput, ControlSpan, DecodeStep, Decoder,
         EncodeJob, Encoder, Encoding, IncrementalDecoder, MediaHandling, PromptEncoding,
-        RendererCapabilities, SpecialTokens, TokenIdType, Tokenizer as TokenizerTrait, ToolTurn,
+        RendererCapabilities, SpecialTokens, TokenIdType, Tokenizer as TokenizerTrait,
+        ToolCallArgumentsPolicies, ToolTurn,
     },
     unigram::{UnigramEncoder, UnigramLoadError},
     word_cache::{LateBoundModel, Listing, LoadingTokenizer, ModelView, ReadBpe, TokenizerOf},
@@ -110,9 +110,10 @@ pub struct HuggingFaceTokenizer {
     eos_token_ids: Vec<TokenIdType>,
     /// Which renderer applies chat templates for this model.
     renderer: Renderer,
-    /// Checkpoint identity and media policy resolved when binding the template.
+    /// Checkpoint identity and template-scoped GLM policies resolved at bind time.
     glm: Option<glm::Checkpoint>,
     media_handling: MediaHandling,
+    tool_call_arguments_policies: ToolCallArgumentsPolicies,
     /// Checkpoint identity of the V3 architecture family, resolved when the
     /// template is bound (see `deepseek_v31`).
     deepseek_v31: Option<deepseek_v31::Checkpoint>,
@@ -166,16 +167,16 @@ pub struct HuggingFaceTokenizer {
     /// for such a checkpoint (see `apply_chat_template_with_encoding`).
     structural_controls: bool,
     /// The special tokens between the marks, for the marked template's
-    /// context (`Some` with `structural_controls` or once a template that
-    /// builds its control spellings was marked, read while the template is
-    /// marked).
+    /// context (`Some` with `structural_controls`, the official GLM Flash
+    /// template, or a marked template that builds its control spellings;
+    /// read while the template is marked).
     special_tokens_marked: Option<SpecialTokens>,
     /// The ids, in order, of the added tokens that keep their id where a
-    /// request types them, under templates marked for the control spellings
-    /// they build (see [`EncoderCore::kept`]); `None` when there is none,
-    /// and for any other template. They count where the template renders
-    /// the prompt: a renderer with an encoder of its own writes controls
-    /// no template holds.
+    /// request types them, under the official GLM Flash template or templates
+    /// marked for built control spellings (see [`EncoderCore::kept`]); `None`
+    /// when there is none, and for any other template. They count where the
+    /// template renders the prompt: a renderer with an encoder of its own
+    /// writes controls no template holds.
     kept: Option<Box<[u32]>>,
 }
 
@@ -1812,11 +1813,6 @@ impl HuggingFaceTokenizer {
         let tokenizer = HfTokenizer::from(tokenizer);
         encoders.seed_native(tokenizer.get_model(), listing.as_deref(), walked);
         let glm = tokenizer_path.parent().and_then(glm::Checkpoint::load);
-        let renderer = glm
-            .as_ref()
-            .and_then(|checkpoint| checkpoint.renderer(chat_template_str.as_deref()))
-            .map(Renderer::Glm53)
-            .unwrap_or(renderer);
         let mut chat_template = ChatTemplateState::from_checkpoint(
             ConfigChatTemplates {
                 default: chat_template_str,
@@ -1824,9 +1820,15 @@ impl HuggingFaceTokenizer {
             },
             processor_template,
         )?;
-        let media_handling = glm.as_ref().map_or_else(Default::default, |checkpoint| {
-            checkpoint.media_handling(&chat_template, &special_tokens)
-        });
+        let renderer = glm
+            .as_ref()
+            .and_then(|checkpoint| checkpoint.renderer(&chat_template))
+            .map(Renderer::Glm53)
+            .unwrap_or(renderer);
+        let (media_handling, tool_call_arguments_policies) =
+            glm.as_ref().map_or_else(Default::default, |checkpoint| {
+                checkpoint.policies(&chat_template, &special_tokens)
+            });
         let deepseek_v31 = tokenizer_path
             .parent()
             .and_then(deepseek_v31::Checkpoint::load);
@@ -1889,9 +1891,20 @@ impl HuggingFaceTokenizer {
             .parent()
             .is_some_and(|dir| dir.join("tekken.json").is_file());
         let mut kept = None;
-        let special_tokens_marked = if structural_controls {
+        let special_tokens_marked = if let Some(written) = glm::Checkpoint::mark_outputs(
+            glm.as_ref(),
+            || core.added(),
+            &mut chat_template,
+            &special_tokens,
+        )? {
+            kept = core.kept(&written);
+            Some(marks::marked_special_tokens(&special_tokens))
+        } else if structural_controls {
             if let Some(controls) = core.added() {
-                chat_template.mark_controls(controls)?;
+                chat_template.mark_structural_controls(
+                    controls,
+                    matches!(glm, Some(glm::Checkpoint::Flash)),
+                )?;
             }
             Some(marks::marked_special_tokens(&special_tokens))
         } else {
@@ -1926,6 +1939,7 @@ impl HuggingFaceTokenizer {
             chat_template,
             glm,
             media_handling,
+            tool_call_arguments_policies,
             deepseek_v31,
             tools_block,
             response_template,
@@ -2670,6 +2684,7 @@ impl HuggingFaceTokenizer {
             renderer: Renderer::Jinja,
             glm: None,
             media_handling: Default::default(),
+            tool_call_arguments_policies: Default::default(),
             deepseek_v31: None,
             tools_block: false,
             profile: None,
@@ -2832,6 +2847,15 @@ impl HuggingFaceTokenizer {
             if marked_jinja { control_spans } else { &[] },
             marked_jinja.then(|| self.core.added()).flatten(),
         )?;
+        let (messages, force_fallback) = if self.chat_template.glm_flash_marked(&params) {
+            glm53::prepare_marked_messages(
+                messages,
+                params.continue_final_message,
+                self.core.added(),
+            )
+        } else {
+            (messages, false)
+        };
         let params = inputs.split(params);
         // A template that writes nothing for the request's tools gets them
         // as a system message block (the V3.1 template, see `deepseek_v31`).
@@ -2841,12 +2865,17 @@ impl HuggingFaceTokenizer {
             .flatten();
         let messages = with_block.map_or(messages, Cow::Owned);
         self.chat_template
-            .apply_messages(messages, params, WideOwnedMessage::Lazy)
+            .apply_messages_with_continuation_fallback(
+                messages,
+                params,
+                WideOwnedMessage::Lazy,
+                force_fallback,
+            )
     }
 
     /// Plain Jinja and GLM encode from flat text; Inkling2 emits typed segments;
     /// DeepSeek V3.2 and non-image V4.1 emit flat text with control spans directly;
-    /// marked Jinja, DeepSeek V4, and image/`content_blocks` V4.1 render marked
+    /// marked Jinja, marked GLM, DeepSeek V4, and image/`content_blocks` V4.1 render marked
     /// controls (`encoders::marks`) and select `FromText` or `Deferred` encoding
     /// so request text cannot forge a control.
     fn apply_with_encoding(
@@ -2865,7 +2894,9 @@ impl HuggingFaceTokenizer {
             Renderer::Jinja if !self.chat_template.marked() => {
                 self.apply_jinja(messages, params)?
             }
-            Renderer::Glm53(template) => self.apply_glm53(&messages, params, template)?,
+            Renderer::Glm53(template) if !self.chat_template.marked() => {
+                self.apply_glm53(&messages, params, template, &[])?
+            }
             Renderer::Inkling2 => {
                 return self.apply_inkling2_with_encoding(&messages, params, assistant_prefix)
             }
@@ -2899,6 +2930,7 @@ impl HuggingFaceTokenizer {
         messages: &[serde_json::Value],
         params: ChatTemplateParams,
         template: glm53::Template,
+        control_spans: &[ControlSpan],
     ) -> Result<(String, bool)> {
         // MiniJinja permits kwargs to replace the base context. Preserve that
         // uncommon API escape hatch rather than silently ignoring an override.
@@ -2907,10 +2939,32 @@ impl HuggingFaceTokenizer {
                 .iter()
                 .any(|key| kwargs.contains_key(*key))
         }) {
-            self.apply_jinja(Cow::Borrowed(messages), params)
-        } else {
-            glm53::render(messages, params, template)
+            return self.apply_jinja_with_controls(Cow::Borrowed(messages), params, control_spans);
         }
+        if !self.chat_template.marked() {
+            return glm53::render(messages, params, template);
+        }
+        let (messages, inputs) = marks::TemplateInputs::new(
+            Cow::Borrowed(messages),
+            &params,
+            self.special_tokens_marked.as_ref(),
+            &self.special_tokens,
+            control_spans,
+            self.core.added(),
+        )?;
+        let (messages, force_fallback) = glm53::prepare_marked_messages(
+            messages,
+            params.continue_final_message,
+            self.core.added(),
+        );
+        let params = inputs.split(params);
+        glm53::render_with_controls(
+            &messages,
+            params,
+            template,
+            self.core.added(),
+            force_fallback,
+        )
     }
 }
 
@@ -4125,40 +4179,14 @@ impl Decoder for HuggingFaceTokenizer {
     }
 }
 
-/// A marked prompt: owned for Jinja/V4, or a per-thread scratch hold for V4.1.
-enum MarkedPrompt {
-    Owned(String),
-    Scratch(crate::encoders::PromptScratchHold),
-}
-
-impl std::ops::Deref for MarkedPrompt {
-    type Target = str;
-
-    fn deref(&self) -> &str {
-        match self {
-            Self::Owned(text) => text,
-            Self::Scratch(hold) => hold,
-        }
-    }
-}
-
-impl MarkedPrompt {
-    fn push_str(&mut self, suffix: &str) {
-        match self {
-            Self::Owned(text) => text.push_str(suffix),
-            Self::Scratch(hold) => hold.buf().push_str(suffix),
-        }
-    }
-}
-
 impl HuggingFaceTokenizer {
-    /// Marked prompt for marked Jinja, DeepSeek V4, and DeepSeek V4.1
-    /// (DeepSeek V3.2 emits control spans directly).
+    /// Marked prompt for marked Jinja, marked GLM, and DeepSeek V4 (DeepSeek
+    /// V3.2 and V4.1 render through their own span-first entries).
     fn render_marked(
         &self,
         messages: Cow<'_, [serde_json::Value]>,
         params: ChatTemplateParams,
-    ) -> Result<(MarkedPrompt, bool)> {
+    ) -> Result<(String, bool)> {
         self.render_marked_with_controls(messages, params, &[])
     }
 
@@ -4167,23 +4195,24 @@ impl HuggingFaceTokenizer {
         messages: Cow<'_, [serde_json::Value]>,
         params: ChatTemplateParams,
         control_spans: &[ControlSpan],
-    ) -> Result<(MarkedPrompt, bool)> {
+    ) -> Result<(String, bool)> {
         match self.renderer {
             // The template compiled marked: whether it continued the final
             // message comes with the render.
-            Renderer::Jinja if self.chat_template.marked() => self
-                .apply_jinja_with_controls(messages, params, control_spans)
-                .map(|(marked, continued)| (MarkedPrompt::Owned(marked), continued)),
+            Renderer::Jinja if self.chat_template.marked() => {
+                self.apply_jinja_with_controls(messages, params, control_spans)
+            }
+            Renderer::Glm53(template) if self.chat_template.marked() => {
+                self.apply_glm53(&messages, params, template, control_spans)
+            }
             Renderer::Jinja
             | Renderer::Glm53(_)
             | Renderer::Inkling2
-            | Renderer::DeepseekV32 => Err(Error::msg(
-                "the Jinja, GLM, Inkling2 and DeepSeek V3.2 renderers render no marked prompt here",
+            | Renderer::DeepseekV32
+            | Renderer::DeepseekV41(_) => Err(Error::msg(
+                "the Jinja, GLM, Inkling2, DeepSeek V3.2 and V4.1 renderers render no marked prompt here",
             )),
-            Renderer::DeepseekV4 => apply_deepseek_v4(&messages, &params)
-                .map(|marked| (MarkedPrompt::Owned(marked), false)),
-            Renderer::DeepseekV41(table) => apply_deepseek_v41(messages, &params, table)
-                .map(|(hold, continued)| (MarkedPrompt::Scratch(hold), continued)),
+            Renderer::DeepseekV4 => apply_deepseek_v4(&messages, &params).map(|m| (m, false)),
         }
     }
 
@@ -4226,8 +4255,26 @@ impl HuggingFaceTokenizer {
         })
     }
 
-    /// Direct-span path for DeepSeek V4.1 with marked fallback when
-    /// `render_spans` declines image/`content_blocks` messages; kept out of line
+    #[inline]
+    fn v41_prompt_encoding(
+        &self,
+        text: &str,
+        controls: &[Range<usize>],
+        make_segments: impl FnOnce() -> Result<Vec<PromptSegment>>,
+    ) -> Result<PromptEncoding> {
+        if self.core.can_encode_from_text(text, controls, false, None) {
+            Ok(PromptEncoding::FromText)
+        } else {
+            let segments = make_segments()?;
+            let core = Arc::clone(&self.core);
+            Ok(PromptEncoding::Deferred(EncodeJob::new(move || {
+                core.encode_segments(&segments).map(Encoding::Plain)
+            })))
+        }
+    }
+
+    /// Direct-span path for DeepSeek V4.1 with single-pass marked fallback when
+    /// `render_v41_with_prepared` encounters an image or `content_blocks`; kept out of line
     /// so `apply_with_encoding`'s prologue stays small for other renderers.
     #[inline(never)]
     fn apply_deepseek_v41_with_encoding(
@@ -4237,38 +4284,49 @@ impl HuggingFaceTokenizer {
         assistant_prefix: Option<&str>,
         effort_table: deepseek_v41::EffortTable,
     ) -> Result<ChatTemplateOutput> {
-        let (mut spans, continued_final_message) = match apply_deepseek_v41_spans(
-            messages,
-            &params,
-            effort_table,
-            assistant_prefix.map_or(0, str::len),
-        )? {
-            SpanRender::Direct {
-                spans,
-                continued_final_message,
-            } => (spans, continued_final_message),
-            SpanRender::Fallback(messages) => {
-                return self.apply_marked_with_encoding(messages, params, assistant_prefix, &[])
-            }
-        };
-        let generation_prompt = ends_with_generation_header_spans(spans.text(), spans.controls());
-        if let Some(prefix) = assistant_prefix {
-            spans.push_str(&marks::strip(prefix));
-        }
-        let from_text = self
-            .core
-            .can_encode_from_text(spans.text(), spans.controls(), false, None);
-        let encoding = if from_text {
-            PromptEncoding::FromText
-        } else {
-            let segments = marks::segments_from_spans(spans.text(), spans.controls());
-            let core = Arc::clone(&self.core);
-            PromptEncoding::Deferred(EncodeJob::new(move || {
-                core.encode_segments(&segments).map(Encoding::Plain)
-            }))
-        };
+        let (text, encoding, continued_final_message, generation_prompt) =
+            match apply_deepseek_v41_rendered(
+                messages,
+                &params,
+                effort_table,
+                assistant_prefix.map_or(0, str::len),
+            )? {
+                deepseek_v41::V41Render::Direct {
+                    mut spans,
+                    continued_final_message,
+                } => {
+                    let generation_prompt =
+                        ends_with_generation_header_spans(spans.text(), spans.controls());
+                    if let Some(prefix) = assistant_prefix {
+                        spans.push_str(&marks::strip(prefix));
+                    }
+                    let encoding =
+                        self.v41_prompt_encoding(spans.text(), spans.controls(), || {
+                            Ok(marks::segments_from_spans(spans.text(), spans.controls()))
+                        })?;
+                    (
+                        spans.into_text(),
+                        encoding,
+                        continued_final_message,
+                        generation_prompt,
+                    )
+                }
+                deepseek_v41::V41Render::Marked {
+                    mut marked,
+                    continued_final_message,
+                } => {
+                    let generation_prompt = ends_with_generation_header(&marked);
+                    if let Some(prefix) = assistant_prefix {
+                        marked.buf().push_str(&marks::strip(prefix));
+                    }
+                    let (text, controls) = marks::flatten(&marked)?;
+                    let encoding =
+                        self.v41_prompt_encoding(&text, &controls, || marks::segments(&marked))?;
+                    (text, encoding, continued_final_message, generation_prompt)
+                }
+            };
         Ok(ChatTemplateOutput {
-            text: spans.into_text(),
+            text,
             encoding,
             unbilled_prompt_tokens: 0,
             continued_final_message,
@@ -4285,49 +4343,48 @@ impl HuggingFaceTokenizer {
         assistant_prefix: Option<&str>,
         control_spans: &[ControlSpan],
     ) -> Result<ChatTemplateOutput> {
-        // The native encoders read neither flag, as the engines' own encoders
-        // do, and the flags report what the renderer wrote: a continuation by
-        // the V4.1 encoder alone, on a trailing assistant message, when the
-        // request asks (`suppress_eos`; V4 closes it with EOS); the header read
-        // from the marked render for V4 and V4.1 (their encoders' final
-        // transition, after their own preprocessing).
+        // DeepSeek V4 closes a trailing assistant with EOS and reports the
+        // header read from the marked render after preprocessing.
         let generation_prompt_unless_continued = params.generation_prompt_unless_continued();
         let specials = params.special_tokens.unwrap_or(&self.special_tokens);
+        let flash = self.chat_template.glm_flash_marked(&params);
         let (mut marked, continued_final_message) =
             self.render_marked_with_controls(messages, params, control_spans)?;
         let generation_prompt = match self.renderer {
-            Renderer::DeepseekV4 | Renderer::DeepseekV41(_) => ends_with_generation_header(&marked),
+            Renderer::DeepseekV4 => ends_with_generation_header(&marked),
             // The template's header is the flag it rendered under.
-            Renderer::Jinja => generation_prompt_unless_continued && !continued_final_message,
+            Renderer::Jinja | Renderer::Glm53(_) => {
+                generation_prompt_unless_continued && !continued_final_message
+            }
             // No marked prompt: `render_marked` refused above.
-            Renderer::DeepseekV32 | Renderer::Glm53(_) | Renderer::Inkling2 => false,
+            Renderer::DeepseekV32 | Renderer::DeepseekV41(_) | Renderer::Inkling2 => false,
         };
         if let Some(prefix) = assistant_prefix {
             // Request text: a mark a client wrote into it is no mark.
             marked.push_str(&marks::strip(prefix));
         }
         let (text, controls) = marks::flatten(&marked)?;
-        // Under templates marked for the spellings they build, a typed added
-        // token of `kept` is cut out by the flat encode and by the segment
+        // Under templates marked for the spellings they build or write, a typed
+        // added token of `kept` is cut out by the flat encode and by the segment
         // encode alike. The kept tokens are the templates' own: they count
         // where the template renders the prompt.
-        let kept = self
-            .kept
-            .as_deref()
-            .filter(|_| matches!(self.renderer, Renderer::Jinja));
-        // The matchers read the raw text: under a pipeline that matches an
-        // added token after normalization the prompt is encoded by segments.
-        let flat_encode_is_segment_encode = self.core.can_encode_from_text(
-            &text,
-            &controls,
-            matches!(self.renderer, Renderer::Jinja),
-            kept,
-        );
-        let encoding = if flat_encode_is_segment_encode {
+        let is_marked_template = matches!(self.renderer, Renderer::Jinja | Renderer::Glm53(_));
+        let kept = self.kept.as_deref().filter(|_| is_marked_template);
+        // Even a token kept by the flat encode can contain a literal parser tag.
+        let replay = if flash {
+            glm53::replay_turn(&text, &controls, |tag| self.core.is_added(tag))
+        } else {
+            None
+        };
+        let encoding = if replay.is_none()
+            && self
+                .core
+                .can_encode_from_text(&text, &controls, is_marked_template, kept)
+        {
             PromptEncoding::FromText
         } else {
             let mut segments = marks::segments(&marked)?;
-            if matches!(self.renderer, Renderer::Jinja) {
+            if is_marked_template {
                 if let Some((idx, bad)) = segments.iter().enumerate().find(|(_, s)| {
                     s.allow_special
                         && (self.core.token_to_id(&s.text).is_none()
@@ -4343,9 +4400,10 @@ impl HuggingFaceTokenizer {
                 segments = marks::with_kept(segments, added, kept);
             }
             let core = Arc::clone(&self.core);
-            PromptEncoding::Deferred(EncodeJob::new(move || {
-                core.encode_segments(&segments).map(Encoding::Plain)
-            }))
+            let mut job =
+                EncodeJob::new(move || core.encode_segments(&segments).map(Encoding::Plain));
+            job.replay = replay;
+            PromptEncoding::Deferred(job)
         };
         Ok(ChatTemplateOutput {
             text,
@@ -4494,8 +4552,8 @@ impl TokenizerTrait for HuggingFaceTokenizer {
             Renderer::Jinja if !self.chat_template.marked() => self
                 .apply_jinja(Cow::Borrowed(messages), params)
                 .map(|(text, _)| text),
-            Renderer::Glm53(template) => self
-                .apply_glm53(messages, params, template)
+            Renderer::Glm53(template) if !self.chat_template.marked() => self
+                .apply_glm53(messages, params, template, &[])
                 .map(|(text, _)| text),
             Renderer::Inkling2 => Ok(inkling2::render(messages, &params, None)?
                 .iter()
@@ -4505,11 +4563,11 @@ impl TokenizerTrait for HuggingFaceTokenizer {
                 apply_deepseek_v32_spans(messages, &params, 0).map(|(spans, _)| spans.into_text())
             }
             Renderer::DeepseekV41(table) => {
-                match apply_deepseek_v41_spans(Cow::Borrowed(messages), &params, table, 0)? {
-                    SpanRender::Direct { spans, .. } => Ok(spans.into_text()),
-                    SpanRender::Fallback(msgs) => self
-                        .render_marked(msgs, params)
-                        .map(|(marked, _)| marks::strip(&marked).into_owned()),
+                match apply_deepseek_v41_rendered(Cow::Borrowed(messages), &params, table, 0)? {
+                    deepseek_v41::V41Render::Direct { spans, .. } => Ok(spans.into_text()),
+                    deepseek_v41::V41Render::Marked { marked, .. } => {
+                        Ok(marks::strip(&marked).into_owned())
+                    }
                 }
             }
             _ => self
@@ -4551,7 +4609,9 @@ impl TokenizerTrait for HuggingFaceTokenizer {
         assistant_prefix: Option<&str>,
         control_spans: &[ControlSpan],
     ) -> Result<ChatTemplateOutput> {
-        if matches!(self.renderer, Renderer::Jinja) && self.chat_template.marked() {
+        if matches!(self.renderer, Renderer::Jinja | Renderer::Glm53(_))
+            && self.chat_template.marked()
+        {
             return self.apply_marked_with_encoding(
                 Cow::Owned(messages),
                 params,
@@ -4630,11 +4690,11 @@ impl TokenizerTrait for HuggingFaceTokenizer {
         self.template_answers().prefill_opens_think_block()
     }
 
-    /// The profile's, or the Jinja template's with the media handling resolved
-    /// for this checkpoint.
+    /// The profile's, or the Jinja template's with the media handling and
+    /// tool-call argument policies resolved for this checkpoint.
     fn renderer_capabilities(&self) -> RendererCapabilities {
         self.template_answers()
-            .renderer_capabilities(self.media_handling)
+            .renderer_capabilities(self.media_handling, self.tool_call_arguments_policies)
     }
 
     fn messages_thinking_overrides_effort(&self) -> bool {
@@ -4657,20 +4717,45 @@ impl TokenizerTrait for HuggingFaceTokenizer {
     /// Refresh media handling and the tools block only after a replacement
     /// template compiles successfully.
     fn set_chat_template(&mut self, template: String) -> Result<()> {
-        let glm_renderer = self
-            .glm
-            .as_ref()
-            .and_then(|checkpoint| checkpoint.renderer(Some(&template)));
-        let controls = self
-            .structural_controls
-            .then(|| self.core.added())
-            .flatten();
-        self.chat_template.replace_marked(template, controls)?;
+        let mut next = ChatTemplateState::new(Some(template))?;
+        let glm_state = self.glm.as_ref().map(|checkpoint| {
+            (
+                checkpoint
+                    .renderer(&next)
+                    .map_or(Renderer::Jinja, Renderer::Glm53),
+                checkpoint.policies(&next, &self.special_tokens),
+            )
+        });
+        let glm_flash_written = glm::Checkpoint::mark_outputs(
+            self.glm.as_ref(),
+            || self.core.added(),
+            &mut next,
+            &self.special_tokens,
+        )?;
+        if glm_flash_written.is_none() {
+            if let Some(controls) = self
+                .structural_controls
+                .then(|| self.core.added())
+                .flatten()
+            {
+                next.mark_controls(controls)?;
+            }
+        }
+        self.chat_template = next;
+        if let Some((renderer, (media_handling, tool_call_arguments_policies))) = glm_state {
+            self.renderer = renderer;
+            self.profile = self.renderer.profile();
+            self.media_handling = media_handling;
+            self.tool_call_arguments_policies = tool_call_arguments_policies;
+        }
         // Without the vocabulary file the new template is judged as the
         // checkpoint's own was at load: one that builds its control spellings
         // is marked, any other renders plain.
         let core = &self.core;
-        if !self.structural_controls {
+        if let Some(written) = glm_flash_written {
+            self.kept = core.kept(&written);
+            self.special_tokens_marked = Some(marks::marked_special_tokens(&self.special_tokens));
+        } else if !self.structural_controls {
             let written = self.chat_template.mark_built_controls(
                 &|text: &str| core.is_added(text),
                 || core.added_entries(),
@@ -4683,17 +4768,9 @@ impl TokenizerTrait for HuggingFaceTokenizer {
                 self.special_tokens_marked =
                     Some(marks::marked_special_tokens(&self.special_tokens));
             }
+        } else {
+            self.kept = None;
         }
-        if self.glm.is_some() {
-            self.renderer = glm_renderer.map_or(Renderer::Jinja, Renderer::Glm53);
-            self.profile = self.renderer.profile();
-        }
-        self.media_handling = self
-            .glm
-            .as_ref()
-            .map_or_else(Default::default, |checkpoint| {
-                checkpoint.media_handling(&self.chat_template, &self.special_tokens)
-            });
         self.tools_block = self.deepseek_v31.is_some()
             && deepseek_v31::Checkpoint::renders_tools_block(&self.chat_template);
         Ok(())
@@ -5067,9 +5144,8 @@ fn explicit_thinking_v41(params: &ChatTemplateParams) -> Result<Option<bool>> {
 }
 
 /// Resolves DeepSeek V4.1 request parameters (`reasoning_effort`, thinking
-/// mode, and `drop_thinking`). Non-image requests take
-/// `apply_deepseek_v41_spans`; image and `content_blocks` requests fall back
-/// to `apply_deepseek_v41`.
+/// mode, and `drop_thinking`) once before `apply_deepseek_v41_rendered`
+/// chooses the direct-span or marked render path.
 ///
 /// `continue_final_message` on a trailing mark-stripped assistant omits EOS
 /// (`suppress_eos`, the reference's `wo_eos` route). The gateway sends
@@ -5115,6 +5191,8 @@ fn resolve_deepseek_v41_request(
     params: &ChatTemplateParams,
     effort_table: deepseek_v41::EffortTable,
 ) -> Result<(deepseek_v32::ThinkingMode, deepseek_v41::EncodeParams)> {
+    #[cfg(test)]
+    tests::count_v41_resolve();
     let effort_kwarg = params
         .template_kwargs
         .and_then(|k| k.get("reasoning_effort"));
@@ -5168,34 +5246,18 @@ fn resolve_deepseek_v41_request(
     Ok((thinking_mode, encode_params))
 }
 
-fn apply_deepseek_v41(
+fn apply_deepseek_v41_rendered(
     messages: Cow<'_, [serde_json::Value]>,
     params: &ChatTemplateParams,
     effort_table: deepseek_v41::EffortTable,
-) -> Result<(crate::encoders::PromptScratchHold, bool)> {
-    let (thinking_mode, encode_params) = resolve_deepseek_v41_request(params, effort_table)?;
-    deepseek_v41::render_messages(
-        messages,
-        params.tools,
-        deepseek_response_format(params, true),
-        thinking_mode,
-        encode_params,
-        params.continue_final_message,
-    )
-    .map_err(|e| Error::msg(format!("DeepSeek V4.1 encode failed: {e}")))
-}
-
-fn apply_deepseek_v41_spans<'a>(
-    messages: Cow<'a, [serde_json::Value]>,
-    params: &ChatTemplateParams,
-    effort_table: deepseek_v41::EffortTable,
     prefix_reserve: usize,
-) -> Result<SpanRender<'a>> {
+) -> Result<deepseek_v41::V41Render> {
     let (thinking_mode, encode_params) = resolve_deepseek_v41_request(params, effort_table)?;
-    deepseek_v41::render_spans(
+    deepseek_v41::render_v41_with_prepared(
         messages,
         params.tools,
-        || deepseek_response_format(params, true),
+        params.prepared_tools,
+        deepseek_response_format(params, true),
         thinking_mode,
         encode_params,
         params.continue_final_message,

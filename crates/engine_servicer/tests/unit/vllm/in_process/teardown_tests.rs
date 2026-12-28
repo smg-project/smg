@@ -318,8 +318,11 @@ async fn aborting_serving_future_flushes_engine_abort_for_open_generate_stream()
             .enable_all()
             .build()
             .expect("temp rt");
-        rt.block_on(async {
-            let servicer = VllmInProcessServicer::new(tcp_test_config(), None).expect("servicer");
+        let _engine = rt.block_on(async {
+            let config = tcp_test_config();
+            let handshake = config.servicer.handshake_address.clone();
+            let servicer = VllmInProcessServicer::new(config, None).expect("servicer");
+            let handle = servicer.handle();
             let rt_slot = Arc::clone(&servicer.runtime);
             let (_tx, rx) = mpsc::unbounded_channel::<io::Result<tokio::io::DuplexStream>>();
             let (_shutdown_tx, shutdown_rx) = oneshot::channel::<Duration>();
@@ -332,7 +335,10 @@ async fn aborting_serving_future_flushes_engine_abort_for_open_generate_stream()
                     .await
             });
             wait_started(&server, &rt_slot).await;
+            let engine = connect_mock_engine(&handshake, &handle).await;
+            assert!(handle.engine_ready());
             drop(server);
+            engine
         });
         drop(rt);
     })
@@ -515,6 +521,250 @@ async fn tcp_none_reported_fallback_preserves_pre_installed_handle_relay() {
     drop(_engine);
 }
 
+#[tokio::test]
+async fn cancelling_server_during_state_wait_flushes_abort_and_logs_detached_timeout() {
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = test_config(dir.path());
+        let handshake = config.servicer.handshake_address.clone();
+        let ipc_base = dir.path().join("engine");
+        let servicer = VllmInProcessServicer::new(config, None).expect("servicer");
+        let handle = servicer.handle();
+        let rt_slot = Arc::clone(&servicer.runtime);
+        let ext_state = Arc::clone(&servicer.state);
+        let weak = Arc::downgrade(&servicer.state);
+        let (_tx, rx) = mpsc::unbounded_channel::<io::Result<tokio::io::DuplexStream>>();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<Duration>();
+        #[expect(clippy::disallowed_methods, reason = "aborted intentionally")]
+        let server = tokio::spawn(async move {
+            servicer
+                .serve_with_incoming_shutdown(UnboundedReceiverStream::new(rx), async move {
+                    shutdown_rx.await.unwrap_or(Duration::ZERO)
+                })
+                .await
+        });
+        wait_started(&server, &rt_slot).bounded().await;
+
+        let engine = connect_mock_engine(&handshake, &handle).await;
+        let (mut engine_in, _engine_out) = engine.split();
+        let before = weak.strong_count();
+        let gen_stream = Box::pin(
+            super::super::generate::generate(
+                &ext_state,
+                simple_generate_req("inproc-cancel-state-wait"),
+                None,
+            )
+            .bounded(),
+        )
+        .await
+        .expect("start generate");
+        let stream_refs = weak.strong_count() - before;
+        assert!(stream_refs > 0);
+        drop(ext_state);
+        let EngineInbound::Add(added) = engine_in.recv().bounded().await.expect("engine add")
+        else {
+            panic!("expected Add request");
+        };
+        let req_id = added.request_id;
+
+        let (logs, _sub) = crate::testing::thread_logs(tracing::Level::WARN);
+        let _ = shutdown_tx.send(Duration::ZERO);
+        async {
+            while weak.strong_count() > stream_refs {
+                tokio::task::yield_now().await;
+            }
+            tokio::task::yield_now().await;
+        }
+        .bounded()
+        .await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_millis(50)).await;
+        assert!(
+            !server.is_finished(),
+            "server must be waiting in wait_state_drop"
+        );
+        server.abort();
+        let _ = server.await;
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(20)).await;
+        tokio::task::yield_now().await;
+        drop(gen_stream);
+
+        tokio::time::resume();
+        match timeout(Duration::from_secs(1), engine_in.recv()).await {
+            Ok(Ok(EngineInbound::Abort(ids))) => assert_eq!(ids, vec![req_id]),
+            other => panic!("expected EngineInbound::Abort after state-wait cancel, got {other:?}"),
+        }
+        assert_eq!(weak.strong_count(), 0);
+        assert!(logs.lines_containing("state outlived").is_empty());
+        drop(_sub);
+        assert!(
+            servicer::await_handshake_release(
+                &format!("{}-in.sock", ipc_base.display()),
+                servicer::HANDSHAKE_RELEASE_BOUND,
+            )
+            .await
+        );
+        assert!(
+            servicer::await_handshake_release(
+                &format!("{}-out.sock", ipc_base.display()),
+                servicer::HANDSHAKE_RELEASE_BOUND,
+            )
+            .await
+        );
+        drop((engine_in, _engine_out));
+    }
+
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = test_config(dir.path());
+        let handshake = config.servicer.handshake_address.clone();
+        let servicer = VllmInProcessServicer::new(config, None).expect("servicer");
+        let handle = servicer.handle();
+        let rt_slot = Arc::clone(&servicer.runtime);
+        let _held_state = Arc::clone(&servicer.state);
+        let weak = Arc::downgrade(&servicer.state);
+        let (_tx, rx) = mpsc::unbounded_channel::<io::Result<tokio::io::DuplexStream>>();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<Duration>();
+        #[expect(clippy::disallowed_methods, reason = "aborted intentionally")]
+        let server = tokio::spawn(async move {
+            servicer
+                .serve_with_incoming_shutdown(UnboundedReceiverStream::new(rx), async move {
+                    shutdown_rx.await.unwrap_or(Duration::ZERO)
+                })
+                .await
+        });
+        wait_started(&server, &rt_slot).bounded().await;
+        let _engine = connect_mock_engine(&handshake, &handle).await;
+
+        let (logs, _sub) = crate::testing::thread_logs(tracing::Level::WARN);
+        let _ = shutdown_tx.send(Duration::ZERO);
+        async {
+            while weak.strong_count() > 1 {
+                tokio::task::yield_now().await;
+            }
+        }
+        .bounded()
+        .await;
+        tokio::time::pause();
+        server.abort();
+        let _ = server.await;
+        tokio::task::yield_now().await;
+        tokio::time::advance(servicer::HANDSHAKE_RELEASE_BOUND + Duration::from_millis(50)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::resume();
+        assert!(!logs
+            .lines_containing("in-process servicer state outlived cancelled shutdown")
+            .is_empty());
+        drop((_sub, _held_state, _engine));
+    }
+}
+
+#[tokio::test]
+async fn incoming_eof_with_live_health_watch_exits_within_grace_and_tears_down() {
+    use tonic_health::pb::{
+        health_check_response::ServingStatus, health_client::HealthClient, HealthCheckRequest,
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = test_config(dir.path());
+    let handshake = config.servicer.handshake_address.clone();
+    let servicer = VllmInProcessServicer::new(config, None).expect("servicer");
+    let handle = servicer.handle();
+    let rt_slot = Arc::clone(&servicer.runtime);
+    let weak = Arc::downgrade(&servicer.state);
+    let (_reg, mut cancel_rx) = servicer
+        .state
+        .shared
+        .registry
+        .register("eof-watch-inflight")
+        .expect("register request");
+    let pre_relay = KvEventRelay::new(RelayConfig::for_publisher(
+        "ipc:///tmp/unused-eof-watch",
+        None,
+        "kv",
+        1,
+    ));
+    assert!(handle
+        .install_kv_relay(Arc::clone(&pre_relay))
+        .expect("pre-serve install")
+        .is_none());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (incoming_tx, incoming_rx) = mpsc::unbounded_channel::<io::Result<tokio::net::TcpStream>>();
+    let (_shutdown_tx, shutdown_rx) = oneshot::channel::<Duration>();
+    #[expect(clippy::disallowed_methods, reason = "awaited below")]
+    let server = tokio::spawn(async move {
+        servicer
+            .serve_with_incoming_shutdown(UnboundedReceiverStream::new(incoming_rx), async move {
+                shutdown_rx.await.unwrap_or(Duration::ZERO)
+            })
+            .await
+    });
+    wait_started(&server, &rt_slot).bounded().await;
+    let _engine = connect_mock_engine(&handshake, &handle).await;
+
+    let accept_tx = incoming_tx.clone();
+    #[expect(clippy::disallowed_methods, reason = "awaited below")]
+    let accept_once = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let _ = stream.set_nodelay(true);
+        accept_tx.send(Ok(stream)).expect("send accepted conn");
+    });
+    let channel = connect_channel(addr).await;
+    accept_once.bounded().await.expect("accept join");
+
+    let mut health = HealthClient::new(channel);
+    let mut watch_stream = health
+        .watch(HealthCheckRequest {
+            service: String::new(),
+        })
+        .bounded()
+        .await
+        .expect("open health watch")
+        .into_inner();
+    let first = watch_stream
+        .message()
+        .bounded()
+        .await
+        .expect("watch ok")
+        .expect("first watch status");
+    assert_eq!(first.status, ServingStatus::Serving as i32);
+
+    drop(incoming_tx);
+    timeout(Duration::from_secs(2), server)
+        .await
+        .expect("incoming EOF must not hang with live Health::Watch")
+        .expect("join")
+        .expect("clean stop on incoming EOF");
+
+    assert_eq!(weak.strong_count(), 0);
+    assert_eq!(
+        cancel_rx.try_recv().expect("cancelled on incoming EOF"),
+        crate::requests::CancelReason::Shutdown
+    );
+    assert!(handle.kv_relay().is_none());
+    assert!(pre_relay.load_for_test(None).is_none());
+    let mut ended = false;
+    for _ in 0..4 {
+        match watch_stream.message().bounded().await {
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => {
+                ended = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        ended,
+        "live Health::Watch stream must terminate on EOF shutdown"
+    );
+    drop((watch_stream, health, _engine));
+}
+
 #[tokio::test(start_paused = true)]
 async fn incoming_eof_without_shutdown_stops_serving_cancels_requests_and_disables_relay() {
     let servicer = VllmInProcessServicer::new(tcp_test_config(), None).expect("servicer");
@@ -574,6 +824,17 @@ async fn incoming_eof_without_shutdown_stops_serving_cancels_requests_and_disabl
 
 #[tokio::test]
 async fn idle_install_kv_relay_claims_relay_against_reinstall_and_second_servicer() {
+    struct ForeignLoads;
+    impl crate::kv_events::LoadSource for ForeignLoads {
+        fn load(&self, _dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+            Some(common::EngineLoad {
+                running_requests: 99,
+                dp_rank_count: Some(1),
+                ..Default::default()
+            })
+        }
+    }
+
     let dir = tempfile::tempdir().expect("tempdir");
     let config_a = tcp_test_config();
     let handshake_a = config_a.servicer.handshake_address.clone();
@@ -593,6 +854,8 @@ async fn idle_install_kv_relay_claims_relay_against_reinstall_and_second_service
         .install_kv_relay(Arc::clone(&relay))
         .expect("initial idle install")
         .is_none());
+    relay.set_load_source(Arc::new(ForeignLoads));
+    assert!(relay.load_for_test(None).is_none());
     assert!(matches!(
         handle_a.install_kv_relay(Arc::clone(&relay)),
         Err(ServicerError::InvalidConfig(_))
@@ -608,11 +871,33 @@ async fn idle_install_kv_relay_claims_relay_against_reinstall_and_second_service
     ));
     assert!(handle_b.kv_relay().is_none());
 
+    let pre_set = KvEventRelay::new(RelayConfig::for_publisher(
+        "ipc:///tmp/unused-pre-set",
+        None,
+        "kv",
+        1,
+    ));
+    pre_set.set_load_source(Arc::new(ForeignLoads));
+    assert_eq!(
+        pre_set
+            .load_for_test(None)
+            .expect("foreign bound")
+            .running_requests,
+        99
+    );
+    assert!(matches!(
+        handle_b.install_kv_relay(pre_set),
+        Err(ServicerError::InvalidConfig(_))
+    ));
+    assert!(handle_b.kv_relay().is_none());
+
     let mut boot_cfg = test_config(dir.path());
     boot_cfg.model.kv_events_endpoint = format!("ipc://{}", dir.path().join("boot.ipc").display());
     let boot_servicer = VllmInProcessServicer::new(boot_cfg, None).expect("boot servicer");
     let boot_handle = boot_servicer.handle();
     let boot_relay = boot_handle.kv_relay().expect("boot relay");
+    boot_relay.set_load_source(Arc::new(ForeignLoads));
+    assert!(boot_relay.load_for_test(None).is_none());
     assert!(matches!(
         boot_handle.install_kv_relay(Arc::clone(&boot_relay)),
         Err(ServicerError::InvalidConfig(_))
@@ -639,10 +924,17 @@ async fn idle_install_kv_relay_claims_relay_against_reinstall_and_second_service
     wait_started(&server, &rt_slot_a).bounded().await;
     assert!(relay.is_bound_or_revoked());
     let _engine = connect_mock_engine(&handshake_a, &handle_a).await;
-    assert!(relay.load_for_test(None).is_some());
+    assert_eq!(
+        relay
+            .load_for_test(None)
+            .expect("servicer load source")
+            .running_requests,
+        0
+    );
 
     let _ = shutdown_tx.send(Duration::ZERO);
     server.bounded().await.expect("join").expect("clean stop");
+    assert!(relay.load_for_test(None).is_none());
     drop((_engine, servicer_b, boot_servicer));
 }
 
@@ -708,40 +1000,20 @@ async fn handshake_watch_and_post_handshake_own_socket_release() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("watch-hs");
         let path_str = path.display().to_string();
-        drop(UnixListener::bind(&path).expect("bind stale prior"));
-        let watch = HandshakeWatch {
-            path: path_str.clone(),
-            prior: capture_prior(&path_str),
-            bound: Mutex::new(None),
-        };
-        watch.observe();
-        assert!(watch.bound.lock().expect("bound").is_none());
+        assert!(open_bound_file(&path_str).is_err());
 
-        std::fs::remove_file(&path).expect("unlink stale prior");
         let live = UnixListener::bind(&path).expect("bind own handshake");
-        watch.observe();
+        let bound = open_bound_file(&path_str).expect("capture bound handshake");
         let captured = path_file_id(&path_str).expect("own file id");
-        assert!(is_unchanged_prior(
-            &path_str,
-            watch.bound.lock().expect("bound").as_ref()
-        ));
+        assert!(is_same_bound(&path_str, &bound));
 
         drop(live);
         std::fs::remove_file(&path).expect("unlink own handshake");
-        watch.observe();
-        assert!(watch.bound.lock().expect("bound").is_some());
-        assert!(!is_unchanged_prior(
-            &path_str,
-            watch.bound.lock().expect("bound").as_ref()
-        ));
+        assert!(!is_same_bound(&path_str, &bound));
 
         let replacement = UnixListener::bind(&path).expect("bind replacement");
-        watch.observe();
         assert_ne!(path_file_id(&path_str), Some(captured));
-        assert!(!is_unchanged_prior(
-            &path_str,
-            watch.bound.lock().expect("bound").as_ref()
-        ));
+        assert!(!is_same_bound(&path_str, &bound));
         drop(replacement);
     }
 
@@ -753,6 +1025,9 @@ async fn handshake_watch_and_post_handshake_own_socket_release() {
         let handshake_path = dir.path().join("handshake");
         let handshake_str = handshake_path.display().to_string();
         let saved_path = dir.path().join("handshake-saved");
+
+        drop(UnixListener::bind(&handshake_path).expect("bind leftover handshake"));
+        let leftover = open_bound_file(&handshake_str).expect("pin leftover handshake");
 
         let servicer = VllmInProcessServicer::new(config, None).expect("servicer");
         let handle = servicer.handle();
@@ -769,7 +1044,7 @@ async fn handshake_watch_and_post_handshake_own_socket_release() {
         });
         async {
             while !matches!(*rt_slot.lock().expect("rt"), RuntimeState::Serving(_))
-                || !handshake_path.exists()
+                || path_file_id(&handshake_str).is_none_or(|id| id == leftover.id)
             {
                 assert!(!server.is_finished(), "servicer exited before bind");
                 tokio::task::yield_now().await;
@@ -777,6 +1052,7 @@ async fn handshake_watch_and_post_handshake_own_socket_release() {
         }
         .bounded()
         .await;
+        drop(leftover);
         std::fs::hard_link(&handshake_path, &saved_path).expect("pin own handshake inode");
 
         let _engine = connect_mock_engine(&handshake, &handle).await;
@@ -818,5 +1094,420 @@ async fn handshake_watch_and_post_handshake_own_socket_release() {
         }
         let _ = std::fs::remove_file(&saved_path);
         drop(_engine);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn racing_servicers_on_free_handshake_address_loser_stops_cleanly() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let handshake = handshake_address(dir.path());
+    let handshake_path = dir.path().join("handshake");
+
+    let mut cfg_a = test_config(dir.path());
+    cfg_a.servicer.ipc_base_url = format!("ipc://{}", dir.path().join("engine-a").display());
+    cfg_a.servicer.handshake_address = handshake.clone();
+    let mut cfg_b = test_config(dir.path());
+    cfg_b.servicer.ipc_base_url = format!("ipc://{}", dir.path().join("engine-b").display());
+    cfg_b.servicer.handshake_address = handshake.clone();
+
+    let servicer_a = VllmInProcessServicer::new(cfg_a, None).expect("servicer A");
+    let handle_a = servicer_a.handle();
+    let servicer_b = VllmInProcessServicer::new(cfg_b, None).expect("servicer B");
+    let handle_b = servicer_b.handle();
+
+    let (_tx_a, rx_a) = mpsc::unbounded_channel::<io::Result<tokio::io::DuplexStream>>();
+    let (shutdown_a, shutdown_rx_a) = oneshot::channel::<Duration>();
+    let (_tx_b, rx_b) = mpsc::unbounded_channel::<io::Result<tokio::io::DuplexStream>>();
+    let (shutdown_b, shutdown_rx_b) = oneshot::channel::<Duration>();
+
+    #[expect(clippy::disallowed_methods, reason = "awaited below")]
+    let server_a = tokio::spawn(async move {
+        servicer_a
+            .serve_with_incoming_shutdown(UnboundedReceiverStream::new(rx_a), async move {
+                shutdown_rx_a.await.unwrap_or(Duration::ZERO)
+            })
+            .await
+    });
+    #[expect(clippy::disallowed_methods, reason = "awaited below")]
+    let server_b = tokio::spawn(async move {
+        servicer_b
+            .serve_with_incoming_shutdown(UnboundedReceiverStream::new(rx_b), async move {
+                shutdown_rx_b.await.unwrap_or(Duration::ZERO)
+            })
+            .await
+    });
+
+    let a_lost = async {
+        loop {
+            if handshake_path.exists() {
+                if handle_a.last_error().is_some() {
+                    return true;
+                }
+                if handle_b.last_error().is_some() {
+                    return false;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+    .bounded()
+    .await;
+
+    let (loser_shutdown, loser_server, winner_handle, winner_shutdown, winner_server) = if a_lost {
+        (shutdown_a, server_a, handle_b, shutdown_b, server_b)
+    } else {
+        (shutdown_b, server_b, handle_a, shutdown_a, server_a)
+    };
+    assert!(winner_handle.last_error().is_none());
+
+    let _ = loser_shutdown.send(Duration::ZERO);
+    loser_server
+        .bounded()
+        .await
+        .expect("loser join")
+        .expect("loser must stop cleanly without waiting on winner's live handshake socket");
+    assert!(handshake_path.exists());
+
+    let _engine = connect_mock_engine(&handshake, &winner_handle).await;
+    assert!(winner_handle.engine_ready());
+    let _ = winner_shutdown.send(Duration::ZERO);
+    winner_server
+        .bounded()
+        .await
+        .expect("winner join")
+        .expect("winner clean stop");
+    drop(_engine);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_connect_with_replacement_data_sockets_stops_cleanly() {
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut config = test_config(dir.path());
+    config.servicer.engine_startup_timeout = Duration::from_millis(30);
+    let in_path = format!("{}-in.sock", dir.path().join("engine").display());
+    let out_path = format!("{}-out.sock", dir.path().join("engine").display());
+
+    let servicer = VllmInProcessServicer::new(config, None).expect("servicer");
+    let handle = servicer.handle();
+    let rt_slot = Arc::clone(&servicer.runtime);
+    let (_tx, rx) = mpsc::unbounded_channel::<io::Result<tokio::io::DuplexStream>>();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<Duration>();
+    #[expect(clippy::disallowed_methods, reason = "awaited below")]
+    let server = tokio::spawn(async move {
+        servicer
+            .serve_with_incoming_shutdown(UnboundedReceiverStream::new(rx), async move {
+                shutdown_rx.await.unwrap_or(Duration::ZERO)
+            })
+            .await
+    });
+    wait_started(&server, &rt_slot).bounded().await;
+
+    async {
+        while handle.last_error().is_none() {
+            tokio::task::yield_now().await;
+        }
+    }
+    .bounded()
+    .await;
+    assert!(servicer::await_handshake_release(&in_path, servicer::HANDSHAKE_RELEASE_BOUND).await);
+    assert!(servicer::await_handshake_release(&out_path, servicer::HANDSHAKE_RELEASE_BOUND).await);
+
+    let repl_in = UnixListener::bind(&in_path).expect("bind replacement -in.sock");
+    let repl_out = UnixListener::bind(&out_path).expect("bind replacement -out.sock");
+    repl_in.set_nonblocking(true).expect("nonblocking in");
+    repl_out.set_nonblocking(true).expect("nonblocking out");
+
+    let _ = shutdown_tx.send(Duration::ZERO);
+    server
+        .bounded()
+        .await
+        .expect("join")
+        .expect("clean stop must ignore replacement data sockets after failed connect");
+
+    let _c_in = UnixStream::connect(&in_path).expect("connect replacement -in.sock");
+    let _ = repl_in.accept().expect("replacement -in.sock alive");
+    let _c_out = UnixStream::connect(&out_path).expect("connect replacement -out.sock");
+    let _ = repl_out.accept().expect("replacement -out.sock alive");
+    drop((repl_in, repl_out));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn racing_loser_stopped_before_connect_finishes_does_not_hit_stop_timeout() {
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config(dir.path());
+        config.servicer.ipc_base_url =
+            format!("ipc://{}", dir.path().join("engine-loser").display());
+        let handshake_path = dir.path().join("handshake");
+        let handshake_str = handshake_path.display().to_string();
+        let loser_in = dir.path().join("engine-loser-in.sock");
+        let loser_out = dir.path().join("engine-loser-out.sock");
+
+        let servicer = VllmInProcessServicer::new(config, None).expect("loser servicer");
+        let handle = servicer.handle();
+        let rt_slot = Arc::clone(&servicer.runtime);
+        let weak = Arc::downgrade(&servicer.state);
+        let (_tx, rx) = mpsc::unbounded_channel::<io::Result<tokio::io::DuplexStream>>();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<Duration>();
+        #[expect(clippy::disallowed_methods, reason = "awaited below")]
+        let server = tokio::spawn(async move {
+            servicer
+                .serve_with_incoming_shutdown(UnboundedReceiverStream::new(rx), async move {
+                    shutdown_rx.await.unwrap_or(Duration::ZERO)
+                })
+                .await
+        });
+
+        wait_started(&server, &rt_slot).bounded().await;
+        let winner = UnixListener::bind(&handshake_path).expect("winner binds handshake");
+        winner
+            .set_nonblocking(true)
+            .expect("nonblocking winner listener");
+        let winner_id = path_file_id(&handshake_str).expect("winner id");
+
+        tokio::task::yield_now().await;
+        assert!(handle.last_error().is_none());
+        assert!(!server.is_finished());
+
+        let _ = shutdown_tx.send(Duration::ZERO);
+        server
+            .bounded()
+            .await
+            .expect("loser join")
+            .expect("loser stopped before connect finishes must not hit StopTimeout");
+
+        assert_eq!(weak.strong_count(), 0);
+        assert!(!loser_in.exists());
+        assert!(!loser_out.exists());
+        assert_eq!(path_file_id(&handshake_str), Some(winner_id));
+        let _conn = UnixStream::connect(&handshake_path).expect("connect to winner");
+        let (_accepted, _) = winner.accept().expect("winner listener still alive");
+        drop(winner);
+    }
+
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let handshake = handshake_address(dir.path());
+        let handshake_path = dir.path().join("handshake");
+        let loser_in = dir.path().join("engine-loser-in.sock");
+        let loser_out = dir.path().join("engine-loser-out.sock");
+
+        let mut winner_cfg = test_config(dir.path());
+        winner_cfg.servicer.ipc_base_url =
+            format!("ipc://{}", dir.path().join("engine-winner").display());
+        winner_cfg.servicer.handshake_address = handshake.clone();
+        let winner = VllmInProcessServicer::new(winner_cfg, None).expect("winner servicer");
+        let winner_handle = winner.handle();
+        let winner_rt = Arc::clone(&winner.runtime);
+        let (_tx_w, rx_w) = mpsc::unbounded_channel::<io::Result<tokio::io::DuplexStream>>();
+        let (winner_shutdown, winner_shutdown_rx) = oneshot::channel::<Duration>();
+        #[expect(clippy::disallowed_methods, reason = "awaited below")]
+        let winner_server = tokio::spawn(async move {
+            winner
+                .serve_with_incoming_shutdown(UnboundedReceiverStream::new(rx_w), async move {
+                    winner_shutdown_rx.await.unwrap_or(Duration::ZERO)
+                })
+                .await
+        });
+        async {
+            while !matches!(*winner_rt.lock().expect("rt"), RuntimeState::Serving(_))
+                || !handshake_path.exists()
+            {
+                assert!(!winner_server.is_finished(), "winner exited before bind");
+                tokio::task::yield_now().await;
+            }
+        }
+        .bounded()
+        .await;
+
+        let mut loser_cfg = test_config(dir.path());
+        loser_cfg.servicer.ipc_base_url =
+            format!("ipc://{}", dir.path().join("engine-loser").display());
+        loser_cfg.servicer.handshake_address = handshake.clone();
+        let loser = VllmInProcessServicer::new(loser_cfg, None).expect("loser servicer");
+        let loser_handle = loser.handle();
+        let (_tx_l, rx_l) = mpsc::unbounded_channel::<io::Result<tokio::io::DuplexStream>>();
+        let (loser_shutdown, loser_shutdown_rx) = oneshot::channel::<Duration>();
+        #[expect(clippy::disallowed_methods, reason = "awaited below")]
+        let loser_server = tokio::spawn(async move {
+            loser
+                .serve_with_incoming_shutdown(UnboundedReceiverStream::new(rx_l), async move {
+                    loser_shutdown_rx.await.unwrap_or(Duration::ZERO)
+                })
+                .await
+        });
+        async {
+            while !loser_in.exists() && loser_handle.last_error().is_none() {
+                tokio::task::yield_now().await;
+            }
+        }
+        .bounded()
+        .await;
+
+        let _ = loser_shutdown.send(Duration::ZERO);
+        loser_server
+            .bounded()
+            .await
+            .expect("loser join")
+            .expect("loser stopped against live winner must return Ok");
+        assert!(!loser_in.exists());
+        assert!(!loser_out.exists());
+        assert!(handshake_path.exists());
+
+        let _engine = connect_mock_engine(&handshake, &winner_handle).await;
+        assert!(winner_handle.engine_ready());
+        let _ = winner_shutdown.send(Duration::ZERO);
+        winner_server
+            .bounded()
+            .await
+            .expect("winner join")
+            .expect("winner clean stop");
+        drop(_engine);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn failed_connect_still_awaits_own_bound_sockets_until_unlinked() {
+    #[derive(Clone, Copy)]
+    enum Mode {
+        StuckIn,
+        StuckHandshake,
+        AsyncUnlink,
+    }
+
+    for mode in [Mode::StuckIn, Mode::StuckHandshake, Mode::AsyncUnlink] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config(dir.path());
+        config.servicer.engine_startup_timeout = Duration::from_secs(5);
+        let handshake_path = dir.path().join("handshake");
+        let handshake_str = handshake_path.display().to_string();
+        let in_path = dir.path().join("engine-in.sock");
+        let in_str = in_path.display().to_string();
+        let out_path = dir.path().join("engine-out.sock");
+        let out_str = out_path.display().to_string();
+        let saved_in = dir.path().join("in-saved");
+        let saved_hs = dir.path().join("hs-saved");
+
+        let servicer = VllmInProcessServicer::new(config, None).expect("servicer");
+        let handle = servicer.handle();
+        let rt_slot = Arc::clone(&servicer.runtime);
+        let (_tx, rx) = mpsc::unbounded_channel::<io::Result<tokio::io::DuplexStream>>();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<Duration>();
+        #[expect(clippy::disallowed_methods, reason = "awaited below")]
+        let server = tokio::spawn(async move {
+            servicer
+                .serve_with_incoming_shutdown(UnboundedReceiverStream::new(rx), async move {
+                    shutdown_rx.await.unwrap_or(Duration::ZERO)
+                })
+                .await
+        });
+
+        async {
+            while !matches!(*rt_slot.lock().expect("rt"), RuntimeState::Serving(_))
+                || !handshake_path.exists()
+                || !in_path.exists()
+                || !out_path.exists()
+            {
+                assert!(!server.is_finished(), "servicer exited before bind");
+                tokio::task::yield_now().await;
+            }
+        }
+        .bounded()
+        .await;
+        assert!(handle.last_error().is_none());
+
+        std::fs::hard_link(&in_path, &saved_in).expect("pin own -in.sock inode");
+        std::fs::hard_link(&handshake_path, &saved_hs).expect("pin own handshake inode");
+
+        tokio::time::pause();
+        let err = timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(msg) = handle.last_error() {
+                    return msg;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        })
+        .await
+        .expect("connect should record startup error within 10s");
+        assert!(err.contains("connection failed"), "{err}");
+        tokio::time::resume();
+
+        assert!(
+            servicer::await_handshake_release(&in_str, servicer::HANDSHAKE_RELEASE_BOUND).await
+        );
+        assert!(
+            servicer::await_handshake_release(&out_str, servicer::HANDSHAKE_RELEASE_BOUND).await
+        );
+        assert!(
+            servicer::await_handshake_release(&handshake_str, servicer::HANDSHAKE_RELEASE_BOUND)
+                .await
+        );
+
+        match mode {
+            Mode::StuckIn => {
+                std::fs::hard_link(&saved_in, &in_path).expect("restore own -in.sock inode");
+                tokio::time::pause();
+                let started = Instant::now();
+                let _ = shutdown_tx.send(Duration::ZERO);
+                let err = server
+                    .await
+                    .expect("join")
+                    .expect_err("stuck own -in.sock after failed connect must cause StopTimeout");
+                assert!(matches!(err, ServicerError::StopTimeout), "{err:?}");
+                assert!(started.elapsed() >= servicer::HANDSHAKE_RELEASE_BOUND);
+                tokio::time::resume();
+                let _ = std::fs::remove_file(&in_path);
+            }
+            Mode::StuckHandshake => {
+                std::fs::hard_link(&saved_hs, &handshake_path)
+                    .expect("restore own handshake inode");
+                tokio::time::pause();
+                let started = Instant::now();
+                let _ = shutdown_tx.send(Duration::ZERO);
+                let err = server
+                    .await
+                    .expect("join")
+                    .expect_err("stuck own handshake after failed connect must cause StopTimeout");
+                assert!(matches!(err, ServicerError::StopTimeout), "{err:?}");
+                assert!(started.elapsed() >= servicer::HANDSHAKE_RELEASE_BOUND);
+                tokio::time::resume();
+                let _ = std::fs::remove_file(&handshake_path);
+            }
+            Mode::AsyncUnlink => {
+                std::fs::hard_link(&saved_in, &in_path).expect("restore own -in.sock inode");
+                std::fs::hard_link(&saved_hs, &handshake_path)
+                    .expect("restore own handshake inode");
+                let unlink_in = in_path.clone();
+                let unlink_hs = handshake_path.clone();
+                #[expect(clippy::disallowed_methods, reason = "awaited below")]
+                let remover = tokio::spawn(async move {
+                    for _ in 0..4 {
+                        tokio::task::yield_now().await;
+                    }
+                    std::fs::remove_file(&unlink_in).expect("async unlink own -in.sock");
+                    std::fs::remove_file(&unlink_hs).expect("async unlink own handshake");
+                });
+                let _ = shutdown_tx.send(Duration::ZERO);
+                server
+                    .bounded()
+                    .await
+                    .expect("join")
+                    .expect("clean stop once own bound inodes unlink after failed connect");
+                assert!(!in_path.exists());
+                assert!(!handshake_path.exists());
+                remover.bounded().await.expect("remover join");
+            }
+        }
+        let _ = std::fs::remove_file(&saved_in);
+        let _ = std::fs::remove_file(&saved_hs);
     }
 }

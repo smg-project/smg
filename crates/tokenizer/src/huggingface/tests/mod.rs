@@ -2,7 +2,7 @@ mod built;
 mod segment;
 mod structural;
 
-use std::{collections::HashMap, fs};
+use std::{cell::Cell, collections::HashMap, fs};
 
 use serde_json::json;
 use tempfile::TempDir;
@@ -15,6 +15,18 @@ use crate::{
     traits::{Decoder as _, Encoder as _, Tokenizer as _},
     HuggingFaceTokenizer,
 };
+
+thread_local! {
+    static V41_RESOLVE_CALLS: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(super) fn count_v41_resolve() {
+    V41_RESOLVE_CALLS.with(|c| c.set(c.get() + 1));
+}
+
+pub(super) fn take_v41_resolve_calls() -> usize {
+    V41_RESOLVE_CALLS.with(|c| c.replace(0))
+}
 
 const MIN_TOKENIZER_JSON: &str = r#"{
     "version": "1.0",

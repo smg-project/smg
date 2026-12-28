@@ -819,6 +819,12 @@ fn store_kv_relay_without_load_source_rejects_bound_and_revoked_relays() {
     let direct_revoked = relay();
     direct_revoked.revoke_load_source();
     assert!(direct_revoked.is_bound_or_revoked());
+    direct_revoked.set_load_source(Arc::new(CountingLoadSource {
+        loads: Arc::new(AtomicUsize::new(0)),
+        progress: Arc::new(AtomicUsize::new(0)),
+        closed: watch::channel(false).0,
+    }));
+    assert!(direct_revoked.load_for_test(None).is_none());
     assert!(matches!(
         state.store_kv_relay(direct_revoked),
         Err(ServicerError::InvalidConfig(_))
@@ -866,7 +872,50 @@ fn store_kv_relay_without_load_source_rejects_bound_and_revoked_relays() {
 }
 
 #[test]
-fn disable_kv_relay_if_pending_disables_pending_and_preserves_ready_relay() {
+fn set_kv_load_source_reports_binding_result_and_warns_when_rejected() {
+    let make_relay = || {
+        KvEventRelay::new(crate::kv_events::RelayConfig::for_publisher(
+            "ipc:///tmp/unused",
+            None,
+            "kv",
+            1,
+        ))
+    };
+    let make_source = || {
+        Arc::new(CountingLoadSource {
+            loads: Arc::new(AtomicUsize::new(0)),
+            progress: Arc::new(AtomicUsize::new(0)),
+            closed: watch::channel(false).0,
+        })
+    };
+
+    let empty = shared();
+    let (logs, _sub) = crate::testing::thread_logs(tracing::Level::WARN);
+    assert!(empty.set_kv_load_source(make_source()));
+    assert!(logs.lines_containing("bound or revoked").is_empty());
+    drop(_sub);
+
+    let unbound = make_relay();
+    let with_unbound = shared_with_relay(Some(Arc::clone(&unbound)));
+    let (logs, _sub) = crate::testing::thread_logs(tracing::Level::WARN);
+    assert!(with_unbound.set_kv_load_source(make_source()));
+    assert!(unbound.load_for_test(None).is_some());
+    assert!(logs.lines_containing("bound or revoked").is_empty());
+    assert!(!with_unbound.set_kv_load_source(make_source()));
+    assert!(!logs.lines_containing("bound or revoked").is_empty());
+    drop(_sub);
+
+    let revoked = make_relay();
+    revoked.revoke_load_source();
+    let with_revoked = shared_with_relay(Some(revoked));
+    let (logs, _sub) = crate::testing::thread_logs(tracing::Level::WARN);
+    assert!(!with_revoked.set_kv_load_source(make_source()));
+    assert!(!logs.lines_containing("bound or revoked").is_empty());
+    drop(_sub);
+}
+
+#[test]
+fn disable_kv_relay_if_matches_disables_only_matching_slot() {
     let metrics = || {
         ServicerMetrics::new(
             &Identity {
@@ -882,45 +931,64 @@ fn disable_kv_relay_if_pending_disables_pending_and_preserves_ready_relay() {
         )
         .expect("metrics")
     };
+    let make_relay = || {
+        KvEventRelay::new(crate::kv_events::RelayConfig::for_publisher(
+            "ipc:///tmp/unused",
+            None,
+            "kv",
+            1,
+        ))
+    };
+    let make_source = || {
+        Arc::new(CountingLoadSource {
+            loads: Arc::new(AtomicUsize::new(0)),
+            progress: Arc::new(AtomicUsize::new(0)),
+            closed: watch::channel(false).0,
+        })
+    };
+
     let pending = Shared::new(KvRelayState::Pending, metrics(), None, None);
+    let foreign = make_relay();
     assert!(pending.is_kv_relay_pending());
     assert!(matches!(pending.kv_relay_state(), KvRelayState::Pending));
     assert!(!pending.kv_relay_subscribed());
-    pending.disable_kv_relay_if_pending();
+    pending.disable_kv_relay_if_matches(Some(&foreign));
+    assert!(pending.is_kv_relay_pending());
+    pending.disable_kv_relay_if_matches(None);
     assert!(!pending.is_kv_relay_pending());
     assert!(matches!(pending.kv_relay_state(), KvRelayState::Disabled));
     assert!(pending.kv_relay_subscribed());
     assert!(pending.kv_relay().is_none());
-    pending.disable_kv_relay_if_pending();
+    pending.disable_kv_relay_if_matches(None);
+    pending.disable_kv_relay_if_matches(Some(&foreign));
     assert!(matches!(pending.kv_relay_state(), KvRelayState::Disabled));
 
     let ready_state = Shared::new(KvRelayState::Pending, metrics(), None, None);
-    ready_state.set_kv_load_source(Arc::new(CountingLoadSource {
-        loads: Arc::new(AtomicUsize::new(0)),
-        progress: Arc::new(AtomicUsize::new(0)),
-        closed: watch::channel(false).0,
-    }));
-    let relay = KvEventRelay::new(crate::kv_events::RelayConfig::for_publisher(
-        "ipc:///tmp/unused",
-        None,
-        "kv",
-        1,
-    ));
+    assert!(ready_state.set_kv_load_source(make_source()));
+    let relay = make_relay();
     assert!(ready_state
         .store_kv_relay(Arc::clone(&relay))
         .expect("install relay")
         .is_none());
     assert!(!ready_state.is_kv_relay_pending());
-    ready_state.disable_kv_relay_if_pending();
+    ready_state.disable_kv_relay_if_matches(None);
+    ready_state.disable_kv_relay_if_matches(Some(&foreign));
     assert!(Arc::ptr_eq(
         &ready_state.kv_relay().expect("ready relay preserved"),
         &relay
     ));
     assert!(relay.load_for_test(None).is_some());
+
+    ready_state.disable_kv_relay_if_matches(Some(&relay));
+    assert!(matches!(
+        ready_state.kv_relay_state(),
+        KvRelayState::Disabled
+    ));
+    assert!(relay.load_for_test(None).is_none());
 }
 
 #[test]
-fn install_kv_relay_if_pending_installs_only_from_pending_and_preserves_ready_or_disabled() {
+fn install_kv_relay_if_matches_replaces_only_matching_slot_and_preserves_others() {
     let metrics = || {
         ServicerMetrics::new(
             &Identity {
@@ -953,24 +1021,33 @@ fn install_kv_relay_if_pending_installs_only_from_pending_and_preserves_ready_or
     };
 
     let pending_with_src = Shared::new(KvRelayState::Pending, metrics(), None, None);
-    pending_with_src.set_kv_load_source(make_source());
+    assert!(pending_with_src.set_kv_load_source(make_source()));
+    let foreign = make_relay();
+    let candidate = make_relay();
+    assert!(!pending_with_src.install_kv_relay_if_matches(Some(&foreign), Arc::clone(&candidate)));
+    assert!(matches!(
+        pending_with_src.kv_relay_state(),
+        KvRelayState::Pending
+    ));
+    assert!(!candidate.is_bound_or_revoked());
+
     let bound = make_relay();
     assert!(bound.bind_load_source(make_source()));
-    assert!(!pending_with_src.install_kv_relay_if_pending(bound));
+    assert!(!pending_with_src.install_kv_relay_if_matches(None, bound));
     assert!(matches!(
         pending_with_src.kv_relay_state(),
         KvRelayState::Pending
     ));
     let installed = make_relay();
-    assert!(pending_with_src.install_kv_relay_if_pending(Arc::clone(&installed)));
+    assert!(pending_with_src.install_kv_relay_if_matches(None, Arc::clone(&installed)));
     assert!(Arc::ptr_eq(
         &pending_with_src.kv_relay().expect("installed"),
         &installed
     ));
     assert!(installed.load_for_test(None).is_some());
 
-    let candidate = make_relay();
-    assert!(!pending_with_src.install_kv_relay_if_pending(Arc::clone(&candidate)));
+    assert!(!pending_with_src.install_kv_relay_if_matches(None, Arc::clone(&candidate)));
+    assert!(!pending_with_src.install_kv_relay_if_matches(Some(&foreign), Arc::clone(&candidate)));
     assert!(Arc::ptr_eq(
         &pending_with_src.kv_relay().expect("ready preserved"),
         &installed
@@ -978,26 +1055,45 @@ fn install_kv_relay_if_pending_installs_only_from_pending_and_preserves_ready_or
     assert!(installed.load_for_test(None).is_some());
     assert!(!candidate.is_bound_or_revoked());
 
+    let bad_replacement = make_relay();
+    assert!(bad_replacement.bind_load_source(make_source()));
+    assert!(!pending_with_src.install_kv_relay_if_matches(Some(&installed), bad_replacement));
+    assert!(Arc::ptr_eq(
+        &pending_with_src.kv_relay().expect("still installed"),
+        &installed
+    ));
+    assert!(installed.load_for_test(None).is_some());
+
+    assert!(pending_with_src.install_kv_relay_if_matches(Some(&installed), Arc::clone(&candidate)));
+    assert!(Arc::ptr_eq(
+        &pending_with_src.kv_relay().expect("matched replacement"),
+        &candidate
+    ));
+    assert!(candidate.load_for_test(None).is_some());
+    assert!(installed.load_for_test(None).is_none());
+
     let pending_no_src = Shared::new(KvRelayState::Pending, metrics(), None, None);
     let revoked = make_relay();
     let other = shared_with_relay(Some(Arc::clone(&revoked)));
     other.disable_kv_relay();
-    assert!(!pending_no_src.install_kv_relay_if_pending(revoked));
+    assert!(!pending_no_src.install_kv_relay_if_matches(None, revoked));
     assert!(matches!(
         pending_no_src.kv_relay_state(),
         KvRelayState::Pending
     ));
-    assert!(pending_no_src.install_kv_relay_if_pending(Arc::clone(&candidate)));
+    let fresh_no_src = make_relay();
+    assert!(pending_no_src.install_kv_relay_if_matches(None, Arc::clone(&fresh_no_src)));
     assert!(Arc::ptr_eq(
         &pending_no_src.kv_relay().expect("installed without src"),
-        &candidate
+        &fresh_no_src
     ));
-    assert!(candidate.load_for_test(None).is_none());
+    assert!(fresh_no_src.load_for_test(None).is_none());
 
     let disabled = Shared::new(KvRelayState::Disabled, metrics(), None, None);
-    disabled.set_kv_load_source(make_source());
+    assert!(disabled.set_kv_load_source(make_source()));
     let fresh = make_relay();
-    assert!(!disabled.install_kv_relay_if_pending(Arc::clone(&fresh)));
+    assert!(!disabled.install_kv_relay_if_matches(None, Arc::clone(&fresh)));
+    assert!(!disabled.install_kv_relay_if_matches(Some(&foreign), Arc::clone(&fresh)));
     assert!(matches!(disabled.kv_relay_state(), KvRelayState::Disabled));
     assert!(!fresh.is_bound_or_revoked());
 }
@@ -1186,6 +1282,104 @@ async fn install_handshake_relay_tcp_none_reported_preserves_installed_relay_and
         KvRelayState::Disabled
     ));
     assert!(mismatch2.load_for_test(None).is_none());
+
+    use engine_zmq_client::protocol::handshake::KvEventsConfig;
+
+    let connect_with_cfg = |cfg: Option<KvEventsConfig>| async move {
+        let d = tempfile::tempdir().expect("tempdir");
+        let e = |name: &str| format!("ipc://{}", d.path().join(name).display());
+        let (h, i, o) = (e("hs.sock"), e("in.sock"), e("out.sock"));
+        let ready = EngineCoreReadyResponse {
+            kv_events_config: cfg,
+            ..default_ready_response()
+        };
+        let (c, eng) = tokio::join!(
+            ZmqEngineClient::connect(
+                &h,
+                &i,
+                &o,
+                1usize,
+                "test-model".into(),
+                EosTokenIds::default(),
+                RuntimeType::Vllm,
+                Duration::from_secs(10),
+            ),
+            connect_to_frontend(&h, EngineId::from_engine_index(0), ready),
+        );
+        (d, c.expect("connect"), eng.expect("engine"))
+    };
+
+    let reported_cfg = KvEventsConfig {
+        enable_kv_cache_events: true,
+        publisher: "zmq".into(),
+        endpoint: "ipc:///tmp/reported-r0.sock".into(),
+        replay_endpoint: None,
+        buffer_steps: 1000,
+        hwm: 1000,
+        max_queue_size: 1000,
+        topic: "kv".into(),
+    };
+    let unroutable_cfg = KvEventsConfig {
+        endpoint: "tcp://127.0.0.1:0".into(),
+        ..reported_cfg.clone()
+    };
+    let (_d_ready, client_ready, _eng_ready) = connect_with_cfg(Some(reported_cfg)).await;
+    let (_d_bad, client_bad, _eng_bad) = connect_with_cfg(Some(unroutable_cfg)).await;
+
+    for (tag, cli, boot_ep) in [
+        ("none-reported-replace", &client, "tcp://127.0.0.1:5557"),
+        ("none-reported-disable", &client, ""),
+        ("ready-replace", &client_ready, "tcp://127.0.0.1:5557"),
+        ("unroutable-disable", &client_bad, "tcp://127.0.0.1:5557"),
+    ] {
+        let boot_bad = KvEventRelay::new(RelayConfig::from_sources(
+            vec![RankSource {
+                rank: 1,
+                endpoint: "ipc:///tmp/boot-wrong".to_string(),
+                replay_endpoint: None,
+                topic: None,
+            }],
+            "kv",
+        ));
+        let covering = KvEventRelay::new(RelayConfig::for_publisher(
+            "ipc:///tmp/covering-r0",
+            None,
+            "kv",
+            1,
+        ));
+        let raced = Arc::new(Shared::new(
+            KvRelayState::Ready(Arc::clone(&boot_bad)),
+            metrics(),
+            None,
+            None,
+        ));
+        assert!(raced.set_kv_load_source(make_source()));
+        let raced_hook = Arc::clone(&raced);
+        let covering_hook = Arc::clone(&covering);
+        crate::kv_events::AFTER_INSPECT_KV_RELAY_FOR_TEST.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                let prev = raced_hook
+                    .store_kv_relay(covering_hook)
+                    .expect("concurrent covering install")
+                    .expect("displaced boot");
+                assert!(Arc::ptr_eq(&prev, &boot_bad));
+            }));
+        });
+        install_handshake_relay(&raced, cli, EndpointLocality::SameHost, boot_ep, "", "kv");
+        assert!(
+            Arc::ptr_eq(
+                &raced
+                    .kv_relay()
+                    .unwrap_or_else(|| panic!("{tag}: concurrent covering relay must stay")),
+                &covering
+            ),
+            "{tag}: concurrent covering relay displaced"
+        );
+        assert!(
+            covering.load_for_test(None).is_some(),
+            "{tag}: concurrent covering relay load source revoked"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1254,4 +1448,26 @@ async fn grpc_server_builder_advertises_16_mib_stream_window_and_1_mib_frame_siz
         .expect("server stop timeout")
         .expect("server join")
         .expect("clean server exit");
+}
+
+#[tokio::test]
+async fn nodelay_incoming_enables_tcp_nodelay_on_accepted_connections() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback listener");
+    let addr = listener.local_addr().expect("listener local addr");
+    let mut incoming = std::pin::pin!(nodelay_incoming(listener));
+
+    let _client = TcpStream::connect(addr)
+        .await
+        .expect("connect loopback client");
+    let server_stream = tokio::time::timeout(Duration::from_secs(2), incoming.next())
+        .await
+        .expect("accept loopback client within timeout")
+        .expect("incoming yields accepted stream")
+        .expect("accept succeeds");
+    assert!(
+        server_stream.nodelay().expect("read TCP_NODELAY"),
+        "accepted servicer connections must enable TCP_NODELAY"
+    );
 }

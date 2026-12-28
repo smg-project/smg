@@ -50,6 +50,7 @@ use crate::{
     tests::shutdown,
 };
 
+mod h2_windows;
 #[cfg(feature = "follower")]
 mod silent_gateways;
 

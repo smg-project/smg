@@ -467,6 +467,12 @@ pub(crate) fn boot_relay_state(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AFTER_INSPECT_KV_RELAY_FOR_TEST: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 pub(crate) fn install_handshake_relay(
     shared: &ServicerShared,
     client: &ZmqEngineClient,
@@ -478,23 +484,30 @@ pub(crate) fn install_handshake_relay(
     let (managed, _) = crate::engine_link::client_managed_ranks(client);
     let expected = client.engine_count();
     let same_host = locality == EndpointLocality::SameHost;
-    let covers = |r: Arc<KvEventRelay>| {
+    let covers = |r: &Arc<KvEventRelay>| {
         managed.len() == expected
             && managed
                 .iter()
                 .all(|&rank| r.sources().iter().any(|s| s.rank == rank))
     };
-    if same_host && shared.kv_relay().is_none_or(covers) {
-        return;
-    }
-    if same_host {
-        let boot_ranks: Vec<i32> = shared
-            .kv_relay()
-            .map(|r| r.sources().iter().map(|s| s.rank).collect())
-            .unwrap_or_default();
+    let inspected = if same_host {
+        let Some(current) = shared.kv_relay() else {
+            return;
+        };
+        if covers(&current) {
+            return;
+        }
+        let boot_ranks: Vec<i32> = current.sources().iter().map(|s| s.rank).collect();
         warn!(?boot_ranks, managed_ranks = ?managed, "reconciling same-host boot KV-event relay");
+        Some(current)
+    } else {
+        None
+    };
+    #[cfg(test)]
+    if let Some(hook) = AFTER_INSPECT_KV_RELAY_FOR_TEST.with(|slot| slot.borrow_mut().take()) {
+        hook();
     }
-    let install_offset = |if_pending: bool| {
+    let install_offset = |expected_slot: Option<&Arc<KvEventRelay>>| {
         let replay = (!boot_replay_endpoint.is_empty()).then_some(boot_replay_endpoint);
         let mut sources = Vec::with_capacity(managed.len());
         let (mut endpoints, mut replays) = (BTreeSet::new(), BTreeSet::new());
@@ -530,12 +543,8 @@ pub(crate) fn install_handshake_relay(
                 );
             }
             let relay = KvEventRelay::new(RelayConfig::from_sources(sources, boot_topic));
-            if if_pending {
-                if shared.install_kv_relay_if_pending(Arc::clone(&relay)) {
-                    relay.start_at_boot();
-                }
-            } else {
-                shared.install_kv_relay(relay);
+            if shared.install_kv_relay_if_matches(expected_slot, Arc::clone(&relay)) {
+                relay.start_at_boot();
             }
         } else {
             warn!(
@@ -547,22 +556,28 @@ pub(crate) fn install_handshake_relay(
                 "fallback KV-event sources are not one distinct publisher per connected engine; \
                  disabling relay"
             );
-            if if_pending {
-                shared.disable_kv_relay_if_pending();
-            } else {
-                shared.disable_kv_relay();
-            }
+            shared.disable_kv_relay_if_matches(expected_slot);
         }
     };
     match sources_from_engines(client.engines(), locality) {
         HandshakeKvSources::Ready { sources } => {
             let relay = KvEventRelay::new(RelayConfig::from_sources(sources, ""));
-            shared.install_kv_relay(relay);
+            if same_host {
+                if shared.install_kv_relay_if_matches(inspected.as_ref(), Arc::clone(&relay)) {
+                    relay.start_at_boot();
+                }
+            } else {
+                shared.install_kv_relay(relay);
+            }
         }
         HandshakeKvSources::Unroutable => {
-            shared.disable_kv_relay();
+            if same_host {
+                shared.disable_kv_relay_if_matches(inspected.as_ref());
+            } else {
+                shared.disable_kv_relay();
+            }
         }
-        HandshakeKvSources::NoneReported if same_host => install_offset(false),
+        HandshakeKvSources::NoneReported if same_host => install_offset(inspected.as_ref()),
         HandshakeKvSources::NoneReported => {
             if shared.is_kv_relay_pending() && !boot_endpoint.is_empty() {
                 if let Some(reason) = fallback_refusal_reason(
@@ -579,12 +594,12 @@ pub(crate) fn install_handshake_relay(
                         "connected engines reported no kv_events_config at handshake; \
                          leaving KV-event relay disabled"
                     );
-                    shared.disable_kv_relay_if_pending();
+                    shared.disable_kv_relay_if_matches(None);
                 } else {
-                    install_offset(true);
+                    install_offset(None);
                 }
             } else {
-                shared.disable_kv_relay_if_pending();
+                shared.disable_kv_relay_if_matches(None);
             }
         }
     }
@@ -1531,6 +1546,8 @@ impl LiveBatch {
 struct LoadSourceSlot {
     source: OnceLock<(Arc<dyn LoadSource>, tokio::time::Instant)>,
     installed: watch::Sender<()>,
+    revoked: Arc<AtomicBool>,
+    claimed: AtomicBool,
 }
 
 impl LoadSourceSlot {
@@ -1538,6 +1555,8 @@ impl LoadSourceSlot {
         Self {
             source: OnceLock::new(),
             installed: watch::channel(()).0,
+            revoked: Arc::new(AtomicBool::new(false)),
+            claimed: AtomicBool::new(false),
         }
     }
 
@@ -1553,13 +1572,35 @@ impl LoadSourceSlot {
         self.installed.subscribe()
     }
 
-    fn set(&self, source: Arc<dyn LoadSource>) -> bool {
+    fn is_bound_or_revoked(&self) -> bool {
+        self.revoked.load(Ordering::Acquire) || self.source.get().is_some()
+    }
+
+    fn claim(&self) -> bool {
+        !self.is_bound_or_revoked() && !self.claimed.swap(true, Ordering::AcqRel)
+    }
+
+    fn set_claimed(&self, source: Arc<dyn LoadSource>) -> bool {
         let at = tokio::time::Instant::now();
-        let ok = self.source.set((source, at)).is_ok();
+        let ok = !self.revoked.load(Ordering::Acquire) && self.source.set((source, at)).is_ok();
         if ok {
             self.installed.send_replace(());
         }
         ok
+    }
+
+    fn bind(&self, source: Arc<dyn LoadSource>) -> bool {
+        let src = Arc::new(RevocableLoadSource(source, Arc::clone(&self.revoked)));
+        self.set_claimed(src)
+    }
+
+    fn revoke(&self) {
+        self.revoked.store(true, Ordering::Release);
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    fn set(&self, source: Arc<dyn LoadSource>) -> bool {
+        self.claim() && self.set_claimed(source)
     }
 }
 
@@ -1592,8 +1633,6 @@ pub struct KvEventRelay {
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     prime_requests: Vec<Arc<Notify>>,
     load_source: Arc<LoadSourceSlot>,
-    load_revoked: Arc<AtomicBool>,
-    claimed: AtomicBool,
     #[cfg(any(test, feature = "test-util"))]
     transport: Option<Arc<dyn ZmqFrameTransport>>,
 }
@@ -1690,8 +1729,6 @@ impl KvEventRelay {
             tasks: Mutex::new(Vec::new()),
             prime_requests,
             load_source: Arc::new(LoadSourceSlot::new()),
-            load_revoked: Arc::new(AtomicBool::new(false)),
-            claimed: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-util"))]
             transport,
         })
@@ -1709,20 +1746,20 @@ impl KvEventRelay {
     }
 
     pub(crate) fn bind_load_source(&self, source: Arc<dyn LoadSource>) -> bool {
-        let src = Arc::new(RevocableLoadSource(source, Arc::clone(&self.load_revoked)));
-        !self.load_revoked.load(Ordering::Acquire) && self.load_source.set(src)
+        self.load_source.bind(source)
     }
 
     pub(crate) fn revoke_load_source(&self) {
-        self.load_revoked.store(true, Ordering::Release);
+        self.load_source.revoke();
     }
 
+    #[cfg(test)]
     pub(crate) fn is_bound_or_revoked(&self) -> bool {
-        self.load_revoked.load(Ordering::Acquire) || self.load_source.get().is_some()
+        self.load_source.is_bound_or_revoked()
     }
 
     pub(crate) fn claim(&self) -> bool {
-        !self.is_bound_or_revoked() && !self.claimed.swap(true, Ordering::AcqRel)
+        self.load_source.claim()
     }
 
     #[cfg(test)]

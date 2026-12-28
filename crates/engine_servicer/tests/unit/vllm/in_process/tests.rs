@@ -185,6 +185,10 @@ pub(super) async fn wait_started(
 ) {
     while !matches!(*rt_slot.lock().expect("rt"), RuntimeState::Serving(_)) {
         assert!(!server.is_finished(), "servicer exited before starting");
+        assert!(
+            !matches!(*rt_slot.lock().expect("rt"), RuntimeState::Stopped),
+            "servicer stopped before starting"
+        );
         tokio::task::yield_now().await;
     }
 }
@@ -1014,9 +1018,6 @@ async fn ipc_data_path_ownership_replaces_stale_ignores_regular_and_times_out_re
         let handshake_path = dir.path().join("handshake");
         drop(UnixListener::bind(&stale_in).expect("bind stale -in.sock"));
         drop(UnixListener::bind(&stale_out).expect("bind stale -out.sock"));
-        assert!(own_ipc_data_path(&stale_in).is_some_and(|prior| prior.is_some()));
-        assert!(own_ipc_data_path(&stale_out).is_some_and(|prior| prior.is_some()));
-        assert!(own_ipc_data_path(&dir.path().display().to_string()).is_none());
 
         let servicer = VllmInProcessServicer::new(test_config(dir.path()), None).expect("servicer");
         let handle = servicer.handle();
@@ -1055,8 +1056,6 @@ async fn ipc_data_path_ownership_replaces_stale_ignores_regular_and_times_out_re
         let dir = tempfile::tempdir().expect("tempdir");
         let pre_existing_in = format!("{}-in.sock", dir.path().join("engine").display());
         std::fs::write(&pre_existing_in, b"unowned").expect("create pre-existing regular file");
-        assert!(own_ipc_data_path(&pre_existing_in).is_none());
-        assert!(own_ipc_data_path(&format!("{pre_existing_in}/child.sock")).is_none());
 
         let servicer = VllmInProcessServicer::new(test_config(dir.path()), None).expect("servicer");
         let handle = servicer.handle();
@@ -1159,7 +1158,7 @@ async fn immediate_stop_with_unreplaced_stale_ipc_sockets_returns_ok_without_tim
 
     let dir = tempfile::tempdir().expect("tempdir");
     let missing = format!("{}-missing.sock", dir.path().join("engine").display());
-    assert!(matches!(own_ipc_data_path(&missing), Some(None)));
+    assert!(open_bound_file(&missing).is_err());
     assert!(path_file_id(&missing).is_none());
 
     let handshake_path = dir.path().join("handshake");
@@ -1172,14 +1171,12 @@ async fn immediate_stop_with_unreplaced_stale_ipc_sockets_returns_ok_without_tim
     let prior_hs = path_file_id(&handshake_str);
     let prior_in = path_file_id(&stale_in);
     let prior_out = path_file_id(&stale_out);
-    let pin_in = own_ipc_data_path(&stale_in)
-        .expect("owned stale -in.sock")
-        .expect("pinned stale -in.sock");
+    let pin_in = open_bound_file(&stale_in).expect("pinned stale -in.sock");
     assert!(prior_hs.is_some());
     assert!(prior_in.is_some());
     assert!(prior_out.is_some());
     assert_ne!(prior_in, prior_out);
-    assert!(is_unchanged_prior(&stale_in, Some(&pin_in)));
+    assert!(is_same_bound(&stale_in, &pin_in));
 
     let servicer = VllmInProcessServicer::new(test_config(dir.path()), None).expect("servicer");
     let (_tx, rx) = mpsc::unbounded_channel::<io::Result<tokio::io::DuplexStream>>();
@@ -1199,10 +1196,10 @@ async fn immediate_stop_with_unreplaced_stale_ipc_sockets_returns_ok_without_tim
     for _ in 0..16 {
         std::fs::remove_file(&stale_in).expect("unlink stale -in.sock");
         drop(UnixListener::bind(&stale_in).expect("immediately rebind -in.sock"));
-        assert!(!is_unchanged_prior(&stale_in, Some(&pin_in)));
+        assert!(!is_same_bound(&stale_in, &pin_in));
     }
     std::fs::remove_file(&stale_in).expect("remove rebound -in.sock");
-    assert!(!is_unchanged_prior(&stale_in, Some(&pin_in)));
+    assert!(!is_same_bound(&stale_in, &pin_in));
 }
 
 #[tokio::test(start_paused = true)]

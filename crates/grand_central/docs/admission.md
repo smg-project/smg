@@ -362,7 +362,8 @@ On a load limit of `sent.requests` or `sent.tokens` it judges its load limits ne
 An admission lists up to six load limits across its roles, or none when it states a rate limit.
 Each limit gives the measurements (`metrics`) and the bound (`limit`) for one worker.
 The filter `has-capacity` uses all of that worker's limits.
-The scheduler uses only those that count sends.
+The scheduler counts a worker as free by the limits that count sends.
+Under `first-fit` and `best-fit`, a ticket also passes over a worker that a separate limit with a `request.` metric refuses ([request values](#the-values-and-the-pool)).
 
 ### The values and the pool
 
@@ -372,6 +373,10 @@ The scheduler uses only those that count sends.
 
 - **Request values.**
   `request.prompt_tokens` and `request.max_output_tokens` are judged per request against each worker's published remaining room without latching its standing overload mark, never count as persistent sends, are omitted from the load-limit gauges, and enter `first-fit` and `best-fit` queue fit and ranking.
+  A limit with a `request.` metric that counts no sends also refuses a worker by itself: from its ceiling until the worker's load is at or below `reopen_at_percent` (90 by default), and while its `signal.<name>` capacity is zero or less, or older than its `max_age_ms`.
+  A `first-fit` or `best-fit` ticket then takes no turn for that worker and puts no request out there, whatever `refuse_when_all_overloaded` says.
+  So where the only worker with room for the prompt was full and now stands between 90 and 100 %, the ticket waits until that worker reopens, another worker has room, or the ticket starves.
+  `fifo`, `smallest-first` and `tenant-fair` do not read this refusal, and it never covers a worker with no report.
   A request with no `max_tokens` counts zero output tokens.
 
 - **Which pool.**
@@ -431,6 +436,7 @@ The scheduler uses only those that count sends.
   Each required pool needs one worker with room under all limits that count sends.
   A mixed limit such as `load.queued` plus `sent.requests` counts sends.
   A separate limit on KV usage never holds the queue.
+  A separate limit with a `request.` metric holds `first-fit` and `best-fit` tickets alone ([request values](#the-values-and-the-pool)).
 
 - **A signal in a load limit.**
   A `signal.<name>` metric reads each worker's value, which lands with its report.
@@ -997,7 +1003,7 @@ Decision 57 gave the block these three parts.
 - **The choice** is a request that has sent nothing, then the lowest queue's, then the one placed last, among 32 looked at.
   Inside a queue the number of a request's band plays no part.
 
-- An arrival looks once, right behind its ticket's filing in the same ask, and only where its ticket stands first in its order.
+- An arrival looks once: right behind its ticket's filing when it stands first in its order, or when a victim's handed room takes the ticket ahead of it and puts it first.
 
 - The 32 are read from the lowest queue up and from the newest, and a request that left meanwhile counts among them.
   An arrival tries one request: where its first byte or its end comes first, nobody is put out.
@@ -1039,12 +1045,13 @@ Decision 57 gave the block these three parts.
   Each pass of the upkeep, once a second, offers it again, and a room that no ticket waits for is forgiven.
 
 - **One ticket puts out one request, and one wait can put out more.**
-  A ticket looks once, at its filing.
+  A ticket looks once, at its filing or when a handed room puts it first.
   Where it gives up before the room went on, the next arrival that stands first looks too, and can put a second request out.
 
 - **A request can be put out for nothing.**
   Under load limits of `sent.` metrics alone, a request whose send a report already let go frees no room at its end.
   The arrival that put it out waits on.
+  A waiter left first by a head that gave up while its victim was still ending can also put out a further request when a higher-band arrival ahead of it takes a handed room, whether the earlier head's victim's or its own.
 
 - A request put out whose worker the load limit counts no more frees no room.
   Such a worker is not ready, or it holds no report, or it left the list.
