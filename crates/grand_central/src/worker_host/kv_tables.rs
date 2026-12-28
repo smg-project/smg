@@ -527,7 +527,7 @@ impl KvTables {
 
     /// Called under the holder's lock, which keeps every other statement of a row out between the
     /// steps; the blocks go out under the lane's lock, not the table's.
-    fn free_lane(&self, id: WorkerId) {
+    pub(super) fn free_lane(&self, id: WorkerId) {
         let Some(entry) = ({
             let mut table = self.table.lock();
             let entry = table.lanes.remove(&id);

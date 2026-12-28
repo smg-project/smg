@@ -24,8 +24,8 @@ use super::{
 };
 use crate::{
     engine::view::Role,
-    store::{Signals, WorkerFacts, WorkerStatus},
-    worker_host::{KvTables, Members},
+    store::{GatewayId, Reachability, Signals, WorkerFacts, WorkerStatus},
+    worker_host::{kv_tables::INDEX_WORKERS, KvTables, Members},
 };
 
 type Lay = fn(&Objects<Members>, &MemoryStore, StoreCheckpoint) -> bool;
@@ -1525,6 +1525,53 @@ fn a_cut_laid_whole_leaves_a_lane_for_each_row_that_asks_for_events() {
             kept, 1,
             "{name}: the lane of a row that stays was made again"
         );
+    }
+}
+
+#[test]
+fn a_cut_frees_each_lane_that_it_ends_before_a_row_takes_one() {
+    type Change = fn(&mut WorkerRow);
+    let changes: [(&str, Change); 4] = [
+        ("events turned off", |row| row.facts.signals.events = false),
+        ("another model", |row| {
+            row.facts.models = vec!["other".to_owned()];
+        }),
+        ("a row that another gateway dials", |row| {
+            row.facts.reachable_from = Reachability::Gateway(GatewayId(7));
+        }),
+        ("a new id, and events turned off", |row| {
+            row.id = WorkerId(row.id.0 ^ 0x5a5a_5a5a);
+            row.facts.signals.events = false;
+        }),
+    ];
+    for ((name, change), (way, lay)) in changes.into_iter().flat_map(|c| LAYS.map(|l| (c, l))) {
+        let (leader, standby, tables) = tabled();
+        standby.objects.follow_as(GatewayId(8));
+        let first = ["http://a:8000", "http://b:8000"];
+        for key in first {
+            leader.upsert(asking(key, false));
+        }
+        for n in 1..INDEX_WORKERS {
+            leader.upsert(asking(&format!("http://z-{n}:8000"), true));
+        }
+        let mut cut = leader.objects.checkpoint(&leader.store);
+        assert!(lay(&standby.objects, &standby.store, cut.clone()));
+        assert_eq!(tables.lanes(), INDEX_WORKERS - 1, "{way}: {name}");
+
+        for row in &mut cut.rows {
+            row.revision += 1;
+            if first.contains(&row.facts.key.as_str()) {
+                row.facts.signals.events = true;
+            } else {
+                change(row);
+            }
+        }
+        let asks = [cut.rows[0].id, cut.rows[1].id];
+        assert!(lay(&standby.objects, &standby.store, cut));
+        let lanes = asks.map(|id| tables.holds_lane(id, 0));
+        assert_eq!(lanes, [true, true], "{way}: {name}");
+        #[cfg(feature = "controller")]
+        assert!(tables.refused_rows().is_empty(), "{way}: {name}");
     }
 }
 

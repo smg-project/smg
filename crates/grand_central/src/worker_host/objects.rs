@@ -60,7 +60,7 @@ use super::reach::{ListReach, Reach};
 use super::sent_trees::SentTrees;
 use super::{
     found::{as_built, engine_of, untold_engine_id},
-    kv_tables::{KvTables, Refusal},
+    kv_tables::{indexed_under, KvTables, Refusal},
     membership_writer::RowRevision,
     object::{
         answers_http2, builder, dial_address, dials_http, external, takes_default, thresholds,
@@ -1182,6 +1182,15 @@ impl<G: Generation> Objects<G> {
             .collect();
         let replaced = |id: &WorkerId| self.object_of(*id).is_some_and(|w| taken.contains(w.url()));
         let (replaced, gone): (Vec<_>, Vec<_>) = gone.into_iter().partition(replaced);
+        let lane = |row: &WorkerRow| {
+            let model = indexed_under(row).filter(|_| self.dials_row(row.facts.reachable_from));
+            model.map(|model| (model.clone(), row.facts.dp_rank))
+        };
+        let moved = rows.iter().filter(|row| {
+            let before = self.row_before(row.id);
+            before.is_some_and(|before| lane(&before) != lane(row))
+        });
+        let vacated: Vec<_> = moved.map(|row| row.id).chain(replaced.clone()).collect();
         let mutations: usize = rows
             .iter()
             .zip(&built)
@@ -1201,6 +1210,12 @@ impl<G: Generation> Objects<G> {
         let _staged = self.registry.batch_membership_atomic(count, || {
             for id in gone {
                 self.end(id);
+            }
+            // Ahead of every row that takes a lane: one that finds its index full is not tried again.
+            for id in vacated {
+                if let Some(tables) = &self.held.write().tables {
+                    tables.free_lane(id);
+                }
             }
             #[cfg(all(test, feature = "in-process", feature = "follower"))]
             let mut laid_done = 0usize;
