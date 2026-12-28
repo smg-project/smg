@@ -15,16 +15,17 @@ from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
 import pytest
-from smg_grpc_servicer.sglang import epd_encoder
+from smg_grpc_servicer.sglang import epd_encoder, epd_staging_pool
 
 
 @pytest.fixture(autouse=True)
 def _clear_mooncake_pool_env(monkeypatch):
-    """Isolate tests from inherited pool env vars and process-lifetime slab quarantine."""
+    """Isolate tests from inherited pool env vars and global slab quarantine."""
     monkeypatch.delenv(epd_encoder.MOONCAKE_POOL_MB_ENV, raising=False)
     yield
     with epd_encoder._PINNED_FAILED_SLABS_LOCK:
         epd_encoder._PINNED_FAILED_SLABS.clear()
+        epd_staging_pool._PINNED_FAILED_SLABS_FALLBACK_HEAD = None
 
 
 class _FakeMooncakeEngine:
@@ -2754,12 +2755,243 @@ def test_mooncake_staging_pool_quarantine_recheck_and_nonblocking_teardown(monke
         f"event loop timer stalled during aclose() cancellation ({timer_elapsed:.3f}s)"
     )
     assert cancel_dereg_done.wait(timeout=2.0), "off-loop teardown did not finish deregistration"
-    # Wait briefly for _teardown_registered_buffer's finally block to unpin after deregister().
     deadline = time.monotonic() + 2.0
-    while fresh_slabs and time.monotonic() < deadline:
+    while (fresh_slabs or slab_ref_x() is not None) and time.monotonic() < deadline:
+        gc.collect()
         time.sleep(0.005)
     assert engine_x.deregister_calls == [base_x]
     assert len(fresh_slabs) == 0
     gc.collect()
     assert slab_ref_x() is None
     del enc_x, pool_x
+
+    # 4. OOM during slabs.append() on timed-out aclose() still retains the registered slab via
+    #    the allocation-free fallback chain across GC, and unlinks cleanly on late deregistration.
+    class _OomList(list):
+        def append(self, item):
+            raise MemoryError("injected quarantine append OOM")
+
+    oom_ready = {"done": False}
+    engine_o, enc_o, pool_o, dev_o = _install_fake_cuda_staging_pool(
+        monkeypatch, ready_flag=oom_ready
+    )
+    src_o = _FakeByteTensor(bytearray(b"O" * 256), 0, 256, dev_o, dtype="f32")
+    mm_o = SimpleNamespace(req_id="oom-quarantine", embedding=src_o, _mr_ptr=None)
+    enc_o._register_shared_mr(mm_o, src_o)
+    base_o = pool_o.base
+    slab_ref_o = weakref.ref(pool_o._buffer)
+    pool_ref_o = weakref.ref(pool_o)
+    del mm_o
+    gc.collect()
+    monkeypatch.setattr(epd_encoder, "_PINNED_FAILED_SLABS", _OomList())
+    try:
+        with pytest.raises(MemoryError, match="injected quarantine append OOM"):
+            asyncio.run(pool_o.aclose(timeout=0.02))
+        assert base_o in engine_o.registered
+        del enc_o, pool_o
+        gc.collect()
+        assert pool_ref_o() is None
+        assert slab_ref_o() is not None, (
+            "allocation-free fallback must retain registered slab when slabs.append() raises OOM"
+        )
+    finally:
+        with epd_encoder._PINNED_FAILED_SLABS_LOCK:
+            epd_staging_pool._PINNED_FAILED_SLABS_FALLBACK_HEAD = None
+    gc.collect()
+    assert slab_ref_o() is None
+
+    # Late deregistration unlinks the allocation-free fallback node cleanly.
+    oom_ready2 = {"done": False}
+    engine_o2, enc_o2, pool_o2, dev_o2 = _install_fake_cuda_staging_pool(
+        monkeypatch, ready_flag=oom_ready2
+    )
+    src_o2 = _FakeByteTensor(bytearray(b"P" * 256), 0, 256, dev_o2, dtype="f32")
+    mm_o2 = SimpleNamespace(req_id="oom-unpin", embedding=src_o2, _mr_ptr=None)
+    enc_o2._register_shared_mr(mm_o2, src_o2)
+    base_o2 = pool_o2.base
+    slab_ref_o2 = weakref.ref(pool_o2._buffer)
+    del mm_o2
+    gc.collect()
+    with pytest.raises(MemoryError, match="injected quarantine append OOM"):
+        asyncio.run(pool_o2.aclose(timeout=0.02))
+    oom_ready2["done"] = True
+    asyncio.run(pool_o2.aclose(timeout=0.1))
+    assert engine_o2.deregister_calls == [base_o2]
+    assert epd_staging_pool._PINNED_FAILED_SLABS_FALLBACK_HEAD is None
+    gc.collect()
+    assert slab_ref_o2() is None
+    del enc_o2, pool_o2
+
+    # 5. Claimed re-entrant teardown during close() prevents concurrent aclose() from stealing
+    #    teardown onto the event loop while close() is paused before finishing deregistration.
+    pause_finish = threading.Event()
+    resume_finish = threading.Event()
+    orig_finish = epd_staging_pool._finish_deferred_teardowns
+
+    def _paused_finish(claimed):
+        pause_finish.set()
+        assert resume_finish.wait(timeout=2.0)
+        return orig_finish(claimed)
+
+    steal_slabs = []
+
+    class _GCOnIterSteal(list):
+        def __init__(self):
+            super().__init__()
+            self.ran = False
+
+        def __iter__(self):
+            if not self.ran:
+                self.ran = True
+                gc.collect()
+            return super().__iter__()
+
+    steal_slabs = _GCOnIterSteal()
+    monkeypatch.setattr(epd_encoder, "_PINNED_FAILED_SLABS", steal_slabs)
+    monkeypatch.setattr(epd_staging_pool, "_finish_deferred_teardowns", _paused_finish)
+
+    class _SlowStealEngine(_FakeMooncakeEngine):
+        def deregister(self, ptr):
+            time.sleep(0.15)
+            return super().deregister(ptr)
+
+    engine_s, enc_s, pool_s, dev_s = _install_fake_cuda_staging_pool(
+        monkeypatch, ready_flag={"done": True}, engine=_SlowStealEngine()
+    )
+    src_s = _FakeByteTensor(bytearray(b"S" * 256), 0, 256, dev_s, dtype="f32")
+    mm_s = SimpleNamespace(req_id="no-steal", embedding=src_s, _mr_ptr=None)
+    enc_s._register_shared_mr(mm_s, src_s)
+    base_s = pool_s.base
+    slab_ref_s = weakref.ref(pool_s._buffer)
+    was_gc_s = gc.isenabled()
+    gc.disable()
+    cyc_s = [mm_s]
+    cyc_s.append(cyc_s)
+    del mm_s, cyc_s
+    t_steal = threading.Thread(target=pool_s.close, daemon=True)
+    t_steal.start()
+    try:
+        assert pause_finish.wait(timeout=2.0)
+        assert pool_s._deregister_started, "reentrant drain must claim teardown ownership"
+
+        async def _aclose_must_not_steal(pool):
+            start = asyncio.get_running_loop().time()
+            await pool.aclose(timeout=0.01)
+            return asyncio.get_running_loop().time() - start
+
+        steal_elapsed = asyncio.run(_aclose_must_not_steal(pool_s))
+        assert steal_elapsed < 0.08, (
+            f"aclose() stole deferred teardown onto the event loop ({steal_elapsed:.3f}s)"
+        )
+    finally:
+        resume_finish.set()
+        t_steal.join(timeout=2.0)
+        monkeypatch.setattr(epd_staging_pool, "_finish_deferred_teardowns", orig_finish)
+        if was_gc_s:
+            gc.enable()
+    assert not t_steal.is_alive()
+    assert engine_s.deregister_calls == [base_s]
+    assert len(steal_slabs) == 0
+    gc.collect()
+    assert slab_ref_s() is None
+    del enc_s, pool_s
+
+    # 6. Lease dropped from another thread while close()'s final quarantine holds _lock must be
+    #    drained by the post-quarantine drain instead of stranding the slab pinned.
+    post_slabs = []
+    monkeypatch.setattr(epd_encoder, "_PINNED_FAILED_SLABS", post_slabs)
+    engine_p, enc_p, pool_p, dev_p = _install_fake_cuda_staging_pool(
+        monkeypatch, ready_flag={"done": True}
+    )
+    src_p = _FakeByteTensor(bytearray(b"Q" * 256), 0, 256, dev_p, dtype="f32")
+    mm_p = SimpleNamespace(req_id="drop-during-finally", embedding=src_p, _mr_ptr=None)
+    enc_p._register_shared_mr(mm_p, src_p)
+    base_p = pool_p.base
+    slab_ref_p = weakref.ref(pool_p._buffer)
+    orig_q_if = pool_p._quarantine_if_unreleased
+
+    def _drop_while_locked(target=pool_p):
+        nonlocal mm_p
+        with target._lock:
+            del mm_p
+            gc.collect()
+        assert len(target._deferred_releases) == 1
+        return orig_q_if()
+
+    pool_p._quarantine_if_unreleased = _drop_while_locked
+    pool_p.close()
+    assert engine_p.deregister_calls == [base_p]
+    assert len(post_slabs) == 0
+    gc.collect()
+    assert slab_ref_p() is None
+    del enc_p, pool_p
+
+    # 7. Cancelling aclose() on an already-quarantined pool with a cyclic lease and no queued
+    #    releases must not trigger synchronous deregistration on the event loop.
+    cyc_slabs = []
+    monkeypatch.setattr(epd_encoder, "_PINNED_FAILED_SLABS", cyc_slabs)
+    cyc_dereg_done = threading.Event()
+
+    class _SlowCycEngine(_FakeMooncakeEngine):
+        def deregister(self, ptr):
+            time.sleep(0.15)
+            try:
+                return super().deregister(ptr)
+            finally:
+                cyc_dereg_done.set()
+
+    engine_cy, enc_cy, pool_cy, dev_cy = _install_fake_cuda_staging_pool(
+        monkeypatch, ready_flag={"done": True}, engine=_SlowCycEngine()
+    )
+    src_cy = _FakeByteTensor(bytearray(b"Y" * 256), 0, 256, dev_cy, dtype="f32")
+    mm_cy = SimpleNamespace(req_id="cancel-cyclic", embedding=src_cy, _mr_ptr=None)
+    enc_cy._register_shared_mr(mm_cy, src_cy)
+    base_cy = pool_cy.base
+    slab_ref_cy = weakref.ref(pool_cy._buffer)
+    pool_cy.close()  # pre-quarantines slab while mm_cy is live
+    assert any(s is slab_ref_cy() for s in cyc_slabs)
+
+    async def _cancel_already_quarantined(pool):
+        nonlocal mm_cy
+        task = asyncio.create_task(pool.aclose(timeout=5.0))
+        await asyncio.sleep(0.01)
+        was_gc_cy = gc.isenabled()
+        gc.disable()
+        cyc_ref = [mm_cy]
+        cyc_ref.append(cyc_ref)
+        del mm_cy, cyc_ref
+        # Force a GC collection during quarantine check inside finally to simulate cyclic GC.
+        orig_q = pool._quarantine_if_unreleased
+
+        def _gc_in_finally():
+            gc.collect()
+            return orig_q()
+
+        pool._quarantine_if_unreleased = _gc_in_finally
+        try:
+            t0 = asyncio.get_running_loop().time()
+            timer = asyncio.create_task(asyncio.sleep(0.01))
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            c_elapsed = asyncio.get_running_loop().time() - t0
+            await timer
+            t_elapsed = asyncio.get_running_loop().time() - t0
+            return c_elapsed, t_elapsed
+        finally:
+            if was_gc_cy:
+                gc.enable()
+
+    c_elapsed, t_elapsed = asyncio.run(_cancel_already_quarantined(pool_cy))
+    assert c_elapsed < 0.08, f"cancellation blocked on cyclic GC deregister ({c_elapsed:.3f}s)"
+    assert t_elapsed < 0.08, f"event loop timer blocked on cyclic GC deregister ({t_elapsed:.3f}s)"
+    assert cyc_dereg_done.wait(timeout=2.0)
+    deadline_cy = time.monotonic() + 2.0
+    while (cyc_slabs or slab_ref_cy() is not None) and time.monotonic() < deadline_cy:
+        gc.collect()
+        time.sleep(0.005)
+    assert engine_cy.deregister_calls == [base_cy]
+    assert len(cyc_slabs) == 0
+    gc.collect()
+    assert slab_ref_cy() is None
+    del enc_cy, pool_cy
