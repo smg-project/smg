@@ -92,7 +92,7 @@ Each call takes the catalog by value, and a catalog can say more than one, as in
 
 The SMG gateway says `lending_rings`, `asking_by_placing_calls`, `holding_labels`, `naming_profiles`, `issuing_session_ids` and `stating_tenants`, and `holding_requests` where its priority scheduler is off.
 It also declares `answering_refusal_blocks` and applies the block to rate limits, full queues and queue timeouts.
-When deciding in its own process, it says `counting_worker_load`; under a controller address it clears that and says `asking_controller`.
+When deciding in its own process, it says `counting_worker_load` and `naming_peers`; under a controller address it says `asking_controller` instead.
 
 The standalone service declares `stating_tenants`, `holding_labels`, `keying_by_binding`, `naming_profiles`, `issuing_session_ids`, `holding_requests` and `answering_refusal_blocks` over every catalog.
 Its clients' frames state the tenant, requested priority and key, and it decides every frame through that engine.
