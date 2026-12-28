@@ -493,6 +493,7 @@ The scheduler uses only those that count sends.
 - **A worker that a pool takes later comes without those sends.**
   A pool takes a worker at the next request of its admission that this engine decides.
   That follows a host's start, a push that turns a load limit on or widens a pool, a relabel, or a registration.
+  A regular single-role pool whose list expired also takes its workers at the upkeep sweep, where the host answers `ModelLists::role_lists_of`.
 
 - **The load limit reads that worker low by each such send.**
   With a written `scheduler` the worker can then take as many requests past its ceiling, and a held band's request can pass by them.
@@ -791,6 +792,7 @@ This section is a host's own process.
   The pool then counts no worker.
   One ticket's turn comes with no worker counted, each time the engine finds no list there.
   Its request has the next list asked, and the others wait.
+  Where the host answers `ModelLists::role_lists_of`, the upkeep sweep gives a regular single-role pool its next list, with no request.
 
 - **The encoders' pool is the exception**, where a load limit reads it.
   With no list, or a list with no worker, the load limit closes nothing, and no ticket takes its turn by it.

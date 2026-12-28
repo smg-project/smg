@@ -58,6 +58,7 @@ A host's start has these steps.
 4. **It hands its worker lists by model, once**: `engine.set_lists(lists)`, beside the start, which does not take them yet.
    The host implements `ModelLists` over its registry.
    The engine's task fills a list's cell after the registry's event of the membership change.
+   Where the host also answers the optional `ModelLists::role_lists_of`, the task's upkeep restaffs a regular single-role admission pool whose list expired.
    A later call is ignored.
 
 5. **It hands its load monitor's channel again where it builds another monitor**: `engine.set_loads(channel)`.
@@ -274,7 +275,7 @@ By itself it tells the policies no worker either, with one exception: a later do
 
 The start takes no worker lists.
 Each request gives its own.
-The engine's task asks only the lists a host hands it beside the start, to fill their cells (the fifth job below).
+The engine's task asks only the lists a host hands it beside the start, to fill their cells (the fifth job below) and to restaff admission pools at its upkeep.
 
 The engine's background task does what a host did by hand.
 Six of its jobs are built (`InProcess::run`), the six that section 8.1's step 2 lists:
@@ -342,6 +343,14 @@ These faults are held and counted with the task's faults (`InProcess::upkeep_fau
 - a panic of the host's own code where it hands a model's lists, which costs the lists of that model not yet handed.
 
 The policies are told the event all the same.
+
+A host may also answer `ModelLists::role_lists_of`.
+It is optional: its default answers `false`, and an admission's pool then takes its next list from a request alone.
+A host that answers `true` hands the lists that the model has for the role, and none where no worker serves it.
+The upkeep asks it for a regular single-role pool whose list expired, so the pool counts the workers that stand within one sweep, with no request.
+The engine keeps weak handles alone, so the host lends the lists that it keeps published, not one made for the call.
+The call is off the request path: it must not wait, and it holds no guard of the registry across `hand`.
+A panic in it is held and counted with the same faults.
 
 The host keeps one empty cell beside each worker list it publishes.
 That is one field in the host's `Generation` type.

@@ -36,8 +36,9 @@ use crate::{
 
 /// The engine's task calls every method, so a blocking call delays upkeep and load snapshots.
 /// [`InProcess::apply`] calls [`Self::standing`] and [`Self::facts_of`] under `telling`: neither
-/// may call [`InProcess::forget`], [`InProcess::joined`] or [`InProcess::apply`]. A wrapping host
-/// must hand on [`Worker::runtime_state`] and override [`Self::load_source`] for its monitor.
+/// may call [`InProcess::forget`], [`InProcess::joined`], [`InProcess::set_lists`] or
+/// [`InProcess::apply`]. A wrapping host must hand on [`Worker::runtime_state`] and override
+/// [`Self::load_source`] for its monitor.
 pub trait Members: Send + Sync {
     /// A subscription to the registry's events from this call on.
     fn events(&self) -> Receiver<WorkerEvent>;
@@ -541,9 +542,6 @@ impl InProcess {
         }
         if follow.waiting() == 0 {
             self.fill_owed(follow);
-            let _ = self.held(|| {
-                self.restaff_unlisted(tokio::time::Instant::now().into_std(), false);
-            });
         }
     }
 

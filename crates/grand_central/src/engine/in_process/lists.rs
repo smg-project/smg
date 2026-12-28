@@ -448,7 +448,8 @@ pub trait ModelLists: fmt::Debug + Send + Sync + 'static {
 
     /// Hands each non-empty current list of `model` for `role`; returns `true` if answered
     /// (zero callbacks means no worker) or `false` if unsupported. Called off the request path;
-    /// hold no registry guard across `hand` and do not wait.
+    /// hold no registry guard across `hand` and do not wait. Lend lists the host keeps published:
+    /// the engine holds them weakly.
     fn role_lists_of(
         &self,
         _model: &str,
@@ -471,7 +472,16 @@ impl HandedLists {
 impl InProcess {
     /// Registers the program's worker lists; only the first call counts.
     pub fn set_lists(&self, lists: Arc<dyn ModelLists>) {
-        drop(self.lists.0.set(lists));
+        let telling = self.telling.lock();
+        let handed = self.lists.0.set(lists);
+        if handed.is_ok() {
+            if let Some(admitted) = self.document.load().spec.engine().admitted() {
+                admitted.mark_has_lists();
+            }
+        }
+        // A refused provider's destructor is the host's code: it runs with no lock held.
+        drop(telling);
+        drop(handed);
     }
 }
 

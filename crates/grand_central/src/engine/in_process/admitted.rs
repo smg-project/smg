@@ -1041,8 +1041,7 @@ impl InProcess {
         }
     }
 
-    pub(super) fn restaff_unlisted(&self, now: Instant, defer_wake: bool) {
-        let doc = self.in_force();
+    fn restaff_unlisted(&self, doc: &InForce, now: Instant, drops: &mut admission::DeferredDrops) {
         let engine = doc.spec.engine();
         let (Some(lists), Some(admitted)) = (self.lists.get(), engine.admitted()) else {
             return;
@@ -1053,16 +1052,17 @@ impl InProcess {
         }
         let newest = self.loads.newest_if(doc.reads_loads);
         let loads = newest.as_ref().and_then(|g| g.as_ref().map(|kept| &kept.1));
-        let loaded = self.under(&doc);
+        let loaded = self.under(doc);
         let mut batches = Vec::with_capacity(expired.len());
         for (adm, model, lim) in expired {
             let Some((_, _, _, labels)) = engine
                 .admission_for(&model, Phase::Single)
                 .filter(|found| found.0 == adm)
             else {
+                batches.push((lim, admission::RestaffOutcome::Unanswered));
                 continue;
             };
-            let (mut owned, mut ok) = (Vec::new(), true);
+            let (mut weak, mut ok) = (Vec::new(), true);
             let mut take = |lent: LentList<'_>| {
                 if lent.workers.is_empty() {
                     return;
@@ -1072,10 +1072,10 @@ impl InProcess {
                         let m = loaded.members_of(lent);
                         let r = m.records(&doc.spec, &self.clock);
                         let cut = (labels != 0).then(|| r.carrying(labels).into());
-                        owned.push((
+                        weak.push((
                             (
-                                Arc::clone(m.workers()),
-                                Some(Arc::clone(m.live())),
+                                Arc::downgrade(m.workers()),
+                                Some(Arc::downgrade(m.live())),
                                 r.ids().into(),
                                 cut,
                             ),
@@ -1084,37 +1084,29 @@ impl InProcess {
                     })
                     .is_some();
             };
-            let answered = self
-                .held(|| lists.role_lists_of(&model, Role::Single, &mut take))
-                .unwrap_or(false);
-            if answered && ok && !owned.is_empty() {
-                batches.push((lim, owned));
-            }
+            let outcome = match self.held(|| lists.role_lists_of(&model, Role::Single, &mut take)) {
+                Some(true) if ok => admission::RestaffOutcome::Confirmed(weak),
+                Some(false) => admission::RestaffOutcome::Unanswered,
+                _ => admission::RestaffOutcome::Faulted,
+            };
+            batches.push((lim, outcome));
         }
-        if batches.is_empty() {
-            return;
-        }
-        let mut drops = admission::DeferredDrops::default();
-        let (_, faults) =
-            admitted.restaff_single_pools(&batches, loads, (&self.clock, now), &mut drops);
+        let faults = admitted.restaff_single_pools(&batches, loads, (&self.clock, now), drops);
         self.note_upkeep(faults);
-        if defer_wake {
-            drop(drops);
-        } else {
-            drops.finish(|| self.tickets.reported(&*doc, now));
-        }
     }
 
-    pub(super) fn admitted_swept(&self, now: Instant) -> admission::DeferredDrops {
+    /// The drops of the restaff and of the sweep; release them behind the ticket wakes.
+    pub(super) fn admitted_swept(&self, now: Instant) -> [admission::DeferredDrops; 2] {
         let document = self.in_force();
         self.follow_hosts(&document, now);
-        let _ = self.held(|| self.restaff_unlisted(now, true));
+        let mut restaffed = admission::DeferredDrops::default();
+        let _ = self.held(|| self.restaff_unlisted(&document, now, &mut restaffed));
         if let Some(admitted) = document.spec.engine().admitted() {
             let (deferred, faults) = admitted.swept(&self.clock, now);
             self.note_upkeep(faults);
-            return deferred;
+            return [restaffed, deferred];
         }
-        admission::DeferredDrops::default()
+        [restaffed, admission::DeferredDrops::default()]
     }
 
     /// Call once ahead of the first request and at each change of the count. The engine states the
