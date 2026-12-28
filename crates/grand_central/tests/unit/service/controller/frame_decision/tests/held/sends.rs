@@ -95,7 +95,13 @@ fn a_single_under_a_load_limit_is_counted_at_its_dispatch_and_not_at_its_issue()
 #[test]
 fn a_report_only_load_limit_counts_a_single_at_its_dispatch_and_leaves_no_credit_behind_a_release()
 {
-    let mut first = PolicySpec::preset("least_load").expect("a preset");
+    for preset in ["least_load", "power_of_two"] {
+        counts_at_its_dispatch_under_report_limits(preset);
+    }
+}
+
+fn counts_at_its_dispatch_under_report_limits(preset: &str) {
+    let mut first = PolicySpec::preset(preset).expect("a preset");
     first.generation = 1;
     let admission = serde_json::json!({
         "share": 1.0,
@@ -125,7 +131,7 @@ fn a_report_only_load_limit_counts_a_single_at_its_dispatch_and_leaves_no_credit
     });
     lifecycle::released(store, &hand, &a_released(lease.id.0)).expect("the frame reads");
 
-    let mut next = PolicySpec::preset("least_load").expect("a preset");
+    let mut next = PolicySpec::preset(preset).expect("a preset");
     next.generation = 2;
     let sends =
         serde_json::json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
@@ -142,7 +148,7 @@ fn a_report_only_load_limit_counts_a_single_at_its_dispatch_and_leaves_no_credit
     assert_eq!(
         (record.picked.issue_counted(), sent_at_issue, after_push),
         (false, 0, (vec![0.0], 0)),
-        "a report-only load limit counts at dispatch and leaves no credit behind a release"
+        "{preset}: a report-only load limit counts at dispatch and leaves no credit behind a release"
     );
 }
 

@@ -2083,6 +2083,7 @@ Log lines come at an edge, and none at a request:
 
 - **A request's end under a load limit.**
   Where an admission states a load limit, a single request's completion is told to the engine, with or without a `scheduler`.
+  Draws of two under report-only load limits are the exception: they take no lease and tell no end ([admission-spec.md](admission-spec.md)).
   A pair's was told before.
   Each end adds its part to its worker's ended sends, under one lock of the worker's row.
 

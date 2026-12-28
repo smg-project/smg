@@ -142,12 +142,12 @@ impl Engine {
         self.dispatched_held(decode, target, Side::Decode, 0, present, booked);
     }
 
-    /// Any load limit, even a report-only one, sets `ends_sends` so a later push to a send-reading
-    /// limit trusts this engine to have ended every send it counted.
+    /// Under any load limit, even a report-only one, a single counts at its dispatch: released
+    /// unsent, it leaves no credit to a later push's send-reading limit.
     #[cfg(feature = "controller")]
     #[inline]
     pub(crate) fn counts_issued_singles(&self) -> bool {
-        !self.sent_credits.is_empty() && !self.ends_sends()
+        !self.sent_credits.is_empty() && self.seat_flags & super::ADMISSIONS == 0
     }
 
     /// Each count checks its generation cutoff under the row's lock so a call racing behind a
@@ -385,7 +385,7 @@ impl Engine {
     #[cfg(feature = "in-process")]
     #[inline(always)]
     pub(crate) fn ends_sends(&self) -> bool {
-        self.seat_flags & super::ADMISSIONS != 0
+        !matches!(self.tells, Tells::Whole | Tells::Holding)
     }
 
     #[cfg(feature = "in-process")]

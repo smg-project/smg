@@ -591,7 +591,8 @@ The first token's 99th percentile read 20 to 35 percent above llm-d's at 4 to 16
 | Is issued and never sent | is not counted | counts until its worker's next report or the count's time limit, as a pair's decode does |
 
 The turn holds under a document whose admission states no load limit, not even a report-only one.
-Under any load limit the engine ends sends, and a later `sent.` limit trusts those ends.
+Under a load limit the engine ends sends, and a later `sent.` limit trusts those ends.
+A spec of draws of two under report-only limits ends none, and such a limit starts from zero behind it.
 A single counted at its issue and released unsent would then stand live until its worker's next report.
 So under a load limit, or behind a reload that superseded the decision, a single stays under (a); rate limits alone keep the turn.
 

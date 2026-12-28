@@ -238,10 +238,19 @@ Higher bands skip the queue and still use both worker verdicts.
 
 - **A push can still start a load limit with no send.**
   The spec before stated no load limit: a first load limit, or a load limit stated again behind a spec with none.
+  Or it was a spec of draws of two under report-only load limits, as below.
   Or the push lifts the tally's `sent_ttl_ms`.
+
+- **A spec of draws of two under report-only load limits takes no lease and ends no send.**
+  Every profile picks by `power-of-two` or `power-of-two-count-first`, and every binding places single requests.
+  No sessions rule or stage takes a lease's events, and no decision is sampled.
+  A request charged by a rate limit that counts tokens still takes its lease.
+  The first `sent.` load limit pushed over it counts no request in flight at the push.
+  A worker can go over that limit until those requests end.
 
 - **A load limit that a push states anew beside load limits that stood** reads a tally that stood, with its sends.
   It is new under another admission's name, under another role, or with its first `sent.` metric.
+  Behind the draws of two above it starts with no send.
 
 - **Such a load limit can start with no send too.**
   It does where no tally of the spec before stands under its `sent_ttl_ms` and `sent_report_delay_ms`, and the push leaves none with no time limit behind.
