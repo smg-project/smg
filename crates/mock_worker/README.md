@@ -335,14 +335,15 @@ from `--kv-tokens`/`--kv-blocks` after `--worker-kv-tokens`, and
 `num_gpu_blocks` from the engine's block pool, or `0` when KV capacity is `0`),
 in both canned and realistic modes. In realistic mode, the first output of each
 request served by the engine carries `prefill_stats` (`num_prompt_tokens`,
-`num_cached_tokens`, and `num_computed_tokens` as the uncached prompt tokens
-when prefill completed, or `0` on a pre-token abort or error); subsequent
-outputs omit it, and a canned rank sends none outside a scripted answer. A
-scripted answer reports `prefill_stats` on its first output by the same rule:
+`num_cached_tokens`, and `num_computed_tokens` as the uncached prompt tokens),
+except that a terminal output with no preceding token that ends with `Abort` or
+`Error` omits `prefill_stats` (matching vLLM's engine core); subsequent outputs
+omit it, and a canned rank sends none outside a scripted answer. A scripted
+answer reports `prefill_stats` on its first output by the same rule:
 `num_prompt_tokens` from `"prompt_tokens"` or the request prompt,
 `num_cached_tokens` from `"cached_tokens"`, and `num_computed_tokens` as the
-saturating difference (or `0` when it has no output tokens and finishes with
-`abort` or `error`). A realistic ZMQ rank (including a prefill rank under
+saturating difference, and omits `prefill_stats` when it has no output tokens
+and finishes with `abort` or `error`. A realistic ZMQ rank (including a prefill rank under
 `--prefill-engine true`) keys its prefix cache by the request's `cache_salt` as
 opaque bytes and stamps it on stored KV events; no salt and an empty salt share
 the unsalted cache, and `POST /admin/truth/{worker}` queries the unsalted
@@ -941,9 +942,9 @@ rendezvous, so there is none to read. The encode role stays the gRPC wire's.
   none armed a prompt the engine aborts ends with `abort`. On ZMQ the rank
   skips any queued script and ends the request with one terminal output
   carrying no tokens, `Stop` where the engine reached its zero-token limit
-  (`Abort` or `Error` unchanged), `prefill_stats`, the scheduling events,
-  and `scheduler_stats`; without the flag it short-circuits without the
-  engine. The flag needs `--engine realistic` and `--worker-type
+  (`Abort` or `Error` unchanged), `prefill_stats` (omitted on `Abort` or
+  `Error`), the scheduling events, and `scheduler_stats`; without the flag it
+  short-circuits without the engine. The flag needs `--engine realistic` and `--worker-type
   prefill` on gRPC workers or ZMQ ranks: an HTTP worker in the prefill role
   answers without the engine.
 - A **decode** worker generates as a regular worker (canned, realistic or
