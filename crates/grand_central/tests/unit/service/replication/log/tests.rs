@@ -5,6 +5,8 @@ use std::{
 };
 
 use super::*;
+#[cfg(feature = "controller")]
+use crate::service::elector::{ElectionSettings, Elector, TickOutcome};
 use crate::{
     service::replication::tests::ascends,
     store::{pairing::PairingDescriptor, Registrant, WorkerFacts},
@@ -1593,6 +1595,50 @@ fn a_reply_keeps_its_own_write_across_a_concurrent_probe_and_eviction() {
             assert_eq!(log.head(), at(start.seq + 3, 3));
         }
     }
+}
+
+/// The log leads its term from the take until a later leader's entry, past both ends of the lease.
+#[cfg(feature = "controller")]
+#[test]
+fn a_leaders_row_write_lands_only_while_the_lease_is_held() {
+    let hour = Duration::from_secs(3_600);
+    let settings = ElectionSettings {
+        duration: 2 * hour,
+        renew_period: Duration::from_secs(1),
+        renew_deadline: hour,
+    };
+    let mut elector = Elector::alone("controller-0", settings).expect("the settings are in order");
+    let log = Log::new(16);
+    log.fenced_by(elector.fence());
+    let writes = || {
+        log.start_turn();
+        [None, Some(1)].map(|term| {
+            let member = log.member(None, term, 1, relabel(1), None, None);
+            (member, drains(&log, None, term, 1), log.admits(1))
+        })
+    };
+    log.term_rose(1);
+    assert_eq!(writes(), [(false, false, false); 2], "ahead of the lease");
+    log.generation(None, 5);
+
+    assert_eq!(
+        elector.tick(Instant::now()).expect("the lease is free"),
+        TickOutcome::Acquired { term: 1 }
+    );
+    assert_eq!(writes(), [(true, true, true); 2]);
+
+    assert!(elector.release().expect("the lease is held"));
+    assert_eq!(log.leads(1), Ok(()));
+    assert_eq!(writes(), [(false, false, false); 2], "behind the release");
+    apply(&log, at(7, 2), 9);
+    let led = [MEMBER + 1, 1, MEMBER + 1, 1];
+    assert_eq!(marks(&all(&log))[..2], [TERM, GENERATION + 5]);
+    assert_eq!(marks(&all(&log))[2..6], led);
+    assert_eq!(
+        marks(&all(&log))[6..],
+        [9],
+        "a leader's event asks no fence"
+    );
 }
 
 #[test]

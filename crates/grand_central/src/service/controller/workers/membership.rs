@@ -40,8 +40,7 @@ use crate::{
     },
 };
 
-const LEADS_NO_TERM: &str =
-    "this replica's store does not lead the term the call was admitted under";
+const LEADS_NO_TERM: &str = "this replica does not lead the term the call was admitted under";
 const INCARNATION_LIMIT: FactPastBound = FactPastBound {
     fact: "incarnation",
     why: "the worker incarnation count is exhausted",
@@ -116,8 +115,8 @@ impl MembershipCalls {
         }
     }
 
-    /// `None`, with nothing written, where another writer moved the row under the turn or the log
-    /// has left `term`.
+    /// `None`, with nothing written, where another writer moved the row under the turn, the log
+    /// has left `term` or its lease is gone.
     fn lay_row(
         &self,
         facts: WorkerFacts,
@@ -163,7 +162,8 @@ impl MembershipCalls {
             .connect_row_under(&self.store, id, revision, word);
     }
 
-    /// Returns whether the row moved: a drain whose term ended by its event's place moves nothing.
+    /// Returns whether the row moved: a drain whose term or lease ended by its event's place moves
+    /// nothing.
     fn drain_row(&self, id: WorkerId, revision: u64, term: u64) -> bool {
         let leads = || self.log.leads(term).is_ok();
         let word = Self::word(&leads, term);
@@ -282,20 +282,21 @@ impl MembershipCalls {
     }
 
     fn check_term(&self, admitted: u64) -> Result<(), Status> {
-        if self.log.leads(admitted).is_err() {
+        if !self.log.admits(admitted) {
             return Err(Status::unavailable(LEADS_NO_TERM));
         }
         Ok(())
     }
 
-    /// Where the admitted term has ended, the call says the store does not lead it, whatever
-    /// refused the write; otherwise the row is taken as moved by another writer.
+    /// Where the admitted term or its lease has ended, the call says the replica does not lead,
+    /// whatever refused the write; otherwise the row is taken as moved by another writer.
     fn unwritten(&self, admitted: u64) -> Status {
         self.check_term(admitted).err().unwrap_or_else(moved)
     }
 
     pub(crate) fn in_turn<T>(&self, call: impl FnOnce() -> T) -> T {
         let _turn = self.turn.lock();
+        self.log.start_turn();
         call()
     }
 

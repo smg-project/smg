@@ -10,6 +10,7 @@ use std::{
 use std::{
     sync::OnceLock,
     thread::{self, ThreadId},
+    time::Instant,
 };
 
 use parking_lot::Mutex;
@@ -17,7 +18,7 @@ use parking_lot::Mutex;
 use parking_lot::RwLock;
 
 #[cfg(feature = "controller")]
-use crate::service::elector::Take;
+use crate::service::elector::{Fence, Take};
 use crate::{
     engine::view::WorkerId,
     store::{Journal, MembershipChange, Position, WorkerRow, WorkerStatus},
@@ -242,6 +243,11 @@ struct Ring {
     reused: u64,
     #[cfg(feature = "controller")]
     retired: u64,
+    #[cfg(feature = "controller")]
+    fence: Option<Arc<Fence>>,
+    /// The lease was gone at a write of the membership door's turn ([`Log::start_turn`]).
+    #[cfg(feature = "controller")]
+    lapsed: bool,
     leads: bool,
     alone: bool,
     /// The highest number taken under no term; later ones are past it ([`Ring::fresh`]) even after
@@ -279,6 +285,12 @@ impl Ring {
         self.head = at;
         self.first = at;
         self.unnamed = self.unnamed.max(first);
+    }
+
+    #[cfg(feature = "controller")]
+    fn lease_held(&self, term: u64) -> bool {
+        let open = |fence: &Arc<Fence>| fence.leader_term(Instant::now()) == Some(term);
+        self.fence.as_ref().is_none_or(open)
     }
 }
 
@@ -346,6 +358,10 @@ impl Log {
                 reused: 0,
                 #[cfg(feature = "controller")]
                 retired: 0,
+                #[cfg(feature = "controller")]
+                fence: None,
+                #[cfg(feature = "controller")]
+                lapsed: false,
                 leads: false,
                 alone: false,
                 unnamed: 0,
@@ -402,6 +418,17 @@ impl Log {
         let _ = self.has_limits.set(Box::new(has_limits));
     }
 
+    /// Bind the election's fence: a released lease leaves the log leading its term.
+    #[cfg(feature = "controller")]
+    pub(crate) fn fenced_by(&self, fence: Arc<Fence>) {
+        self.ring.lock().fence = Some(fence);
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn start_turn(&self) {
+        self.ring.lock().lapsed = false;
+    }
+
     #[cfg(feature = "controller")]
     pub(crate) fn spending_through(&self) -> Option<u64> {
         self.ring.lock().watched.spending
@@ -456,6 +483,13 @@ impl Log {
         } else {
             Err(NotLeading::Past(seen))
         }
+    }
+
+    /// [`Log::leads`] with the lease held all this turn: a renewal may land behind a refusal.
+    #[cfg(feature = "controller")]
+    pub(crate) fn admits(&self, term: u64) -> bool {
+        let ring = self.ring.lock();
+        self.leads_in(&ring, term).is_ok() && ring.lease_held(term) && !ring.lapsed
     }
 
     /// Whether a reader that another store's history left at `at` can continue here: the log holds
@@ -550,8 +584,8 @@ impl Log {
         Ok(ended.then(|| self.moves.load(Ordering::Relaxed)))
     }
 
-    /// Where the store does not lead `under`, nothing is appended, no hold ends, and the answer is
-    /// false; every other write answers true, even one let go.
+    /// Where the store does not lead `under`, or leads without the lease, nothing is appended, no
+    /// hold ends, and the answer is false; every other write answers true, even one let go.
     fn push(&self, by: Option<Position>, under: Option<u64>, event: Event) -> bool {
         debug_assert!(
             by.is_none() || under.is_none(),
@@ -559,6 +593,16 @@ impl Log {
         );
         let mut ring = self.ring.lock();
         if under.is_some_and(|term| self.leads_in(&ring, term).is_err()) {
+            return false;
+        }
+        // A generation stands before it is told, and a take tells it before the fence opens.
+        #[cfg(feature = "controller")]
+        if by.is_none()
+            && ring.leads
+            && !matches!(event, Event::Generation { .. })
+            && !ring.lease_held(self.term())
+        {
+            ring.lapsed |= under.is_some();
             return false;
         }
         let held = ring.adopting.take();

@@ -609,19 +609,21 @@ A registration call's connect signal and its drain go through that entry too, wi
 The store is told first, and the object moves where the store took the status.
 The store tells the journal first, with the call's term.
 The journal compares that term in the same turn of its lock that stamps the event.
-Where the log has left the term, it takes no event, and the store moves nothing.
+Where the lease is shared with other replicas, it asks there too that the lease is held.
+Where the log has left the term or the lease is gone, it takes no event, and the store moves nothing.
 
 A call's write of a record goes with the call's term too: a registration's write, a patch and a removal.
 The store tells the journal first and moves its tables behind the journal's yes.
-Where the log has left the term, nothing moves, and the call answers that the replica does not lead that term.
+Where the log has left the term or the lease is gone, nothing moves, and the call answers that the replica does not lead that term.
 A removal's object leaves the registry behind the store's yes, so a removal that is refused leaves the object as it stood: the same object, under the same id.
 
 A probe's verdict, a health driver's connect signal and the settle behind an overload switch name no term.
 Each writer's lead is asked last under the membership lock.
 The journal stamps the status behind that ask, with the term its store leads then or with none.
+Where it would stamp the store's own term, it asks for the lease as above.
 
 The log's term is as fresh as the election's last word to it.
-A call whose term ended while its write waited writes no status, and its drain answers that the replica does not lead that term.
+A call whose term or lease ended while its write waited writes no status, and its drain answers that the replica does not lead that term.
 A connect signal that was not written is sent again by an upsert of the same registration.
 Equal facts write no record.
 The signal goes with the word of that call's own term, to a worker whose checks are off and which is neither ready nor draining.
