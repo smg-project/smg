@@ -44,7 +44,7 @@ use crate::{
         round_robin::RoundRobin,
     },
     stages::{
-        filters::{retain_has_room_with_healthy, HasCapacityLimits, Healthy, NotTried, RowTests},
+        filters::{retain_has_room_with_healthy, Healthy, NotTried, RowTests},
         lifecycle::{sized_plugins_of, Lifecycle},
         pickers::{draw_four_alike, push_drawn, push_turn, target_of, Best},
         scorers::{FewestSessions, LeastRequests},
@@ -56,7 +56,10 @@ use crate::{
     Draw,
 };
 #[cfg(feature = "in-process")]
-use crate::{policies::cache_aware::DEFAULT_THRESHOLD, stages::lifecycle::forwarding_graph};
+use crate::{
+    policies::cache_aware::DEFAULT_THRESHOLD,
+    stages::{filters::reads_running_window, lifecycle::forwarding_graph},
+};
 
 #[cfg(feature = "in-process")]
 pub(crate) mod admission;
@@ -7394,10 +7397,7 @@ impl Engine {
         });
         let plans = profiles.iter().map(StagePlan::of).collect();
         #[cfg(feature = "in-process")]
-        let window = profiles.iter().flat_map(|p| &p.filters).any(|f| {
-            let limits = (&**f as &dyn Any).downcast_ref::<HasCapacityLimits>();
-            limits.is_some_and(HasCapacityLimits::reads_running_window)
-        });
+        let window = (profiles.iter().flat_map(|p| &p.filters)).any(|f| reads_running_window(&**f));
         Self {
             #[cfg(feature = "in-process")]
             born: vec![generation; profiles.len()],

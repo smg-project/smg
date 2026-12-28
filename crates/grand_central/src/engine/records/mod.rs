@@ -206,6 +206,7 @@ impl RowWords {
 #[cfg(test)]
 thread_local! {
     pub(crate) static RECORDS_WRITTEN: Cell<u32> = const { Cell::new(0) };
+    static REPORTS_SUMMED: Cell<u32> = const { Cell::new(0) };
 }
 
 impl<'a> Live<'a> {
@@ -589,6 +590,8 @@ fn report_into_slow(
     if row.role == Role::Decode {
         row.decode_slot = slot;
     }
+    #[cfg(test)]
+    REPORTS_SUMMED.set(REPORTS_SUMMED.get() + 1);
     let (load, sampled_at_micros) = stated_report(sample.load, sample.sampled_at, row.role, clock);
     row.load = Some(load);
     row.load_sampled_at_micros = sampled_at_micros;

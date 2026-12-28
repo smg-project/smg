@@ -652,12 +652,11 @@ impl CapacityRule {
 #[derive(Debug)]
 pub(crate) struct HasCapacityLimits(pub(crate) Box<[CapacityRule]>);
 
-impl HasCapacityLimits {
-    #[cfg(feature = "in-process")]
-    pub(crate) fn reads_running_window(&self) -> bool {
-        let window = |r: &CapacityRule| matches!(r.target, CapacityTarget::RunningWindow { .. });
-        self.0.iter().any(window)
-    }
+#[cfg(feature = "in-process")]
+pub(crate) fn reads_running_window(filter: &dyn Filter) -> bool {
+    let limits = (filter as &dyn Any).downcast_ref::<HasCapacityLimits>();
+    let window = |r: &CapacityRule| matches!(r.target, CapacityTarget::RunningWindow { .. });
+    limits.is_some_and(|limits| limits.0.iter().any(window))
 }
 
 impl Filter for HasCapacityLimits {
