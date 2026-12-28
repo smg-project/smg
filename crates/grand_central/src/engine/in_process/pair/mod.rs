@@ -17,9 +17,7 @@ use super::{
     document::PairBeside,
     hold::{self, Step},
     made::{AskFlags, Made},
-    overlap, signals, single,
-    tickets::found::keep_charged,
-    InProcess, Loaded, PoolMembers,
+    overlap, signals, single, InProcess, Loaded, PoolMembers,
 };
 pub(super) use crate::engine::framework::undecided;
 use crate::{
@@ -2132,7 +2130,6 @@ fn decided_sizing<'p, 'h>(
         |facts: &RequestFacts<'_>, prefills: &overlap::Column, _: &Constraints<'_>| {
             hold::once(&mut taken, || {
                 let left = hold::pair_estimate(own, load_limits, facts, prefills);
-                let _c = word.map(|w| keep_charged(own, facts.seed, w));
                 hold::pair_step(own, load_limits, facts, late, now, left)
             })
         },
@@ -2147,11 +2144,11 @@ fn decided_sizing<'p, 'h>(
     let facts = &request.facts;
     let step = taken.unwrap_or_else(|| {
         let whole = load_limits.left(facts.prompt_size(), 0);
-        let _c = word.map(|w| keep_charged(own, facts.seed, w));
         hold::pair_step(own, load_limits, facts, late, now, whole)
     });
     let booking = match step {
         Step::Answer(decision) => {
+            hold::ticket_keeps(own, &decision, word.unwrap_or_default());
             answer.decision = decision;
             issued(own, request, answer, None, now, false);
             return;
@@ -2203,10 +2200,10 @@ fn decided_settling<'p, 'h>(
     answer: &mut DecideOutcome,
 ) {
     let sides = [own.members_of(lists.prefill), own.members_of(lists.decode)];
-    let _c = keep_charged(own, request.facts.seed, word);
     let booking = match hold::pair(own, &request.facts, sides, late, None, loads, now) {
         Step::Go => None,
         Step::Answer(decision) => {
+            hold::ticket_keeps(own, &decision, word);
             answer.decision = decision;
             issued(own, request, answer, None, now, false);
             return;

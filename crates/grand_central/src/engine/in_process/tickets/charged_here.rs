@@ -57,13 +57,12 @@ impl Paid {
         }
     }
 
-    pub(crate) fn carried(&self, seed: u64, adm: &str, now: Instant) -> Carried {
+    pub(in crate::engine::in_process) fn carried(&self, seed: u64, now: Instant) -> Carried {
         let waited = self
             .turned
             .unwrap_or(now)
             .saturating_duration_since(self.issued);
         let charged = self.filed_under != super::UNCHARGED;
-        let word = self.charged.only(*self.admission == *adm);
         Carried {
             seed,
             waited,
@@ -73,7 +72,6 @@ impl Paid {
             } else {
                 super::UNCHARGED
             }),
-            charged: word.holding(self.cached),
         }
     }
 
@@ -226,9 +224,9 @@ impl ChargedHere {
         pools: u8,
     ) -> Option<(u64, u64, Charged)> {
         let paid = self.0.get(&id)?;
-        let c = paid.charged.only(*paid.admission == *admission);
-        paid.is_of(gateway, admission, model, pools)
-            .then_some((paid.under, paid.filed_under, c))
+        let first = paid.charged.only(*paid.admission == *admission);
+        let owns = paid.is_of(gateway, admission, model, pools);
+        owns.then_some((paid.under, paid.filed_under, first))
     }
 
     pub(super) fn held_tokens(&self, id: u64, gateway: GatewayId, model: &str) -> Option<u32> {
@@ -263,9 +261,9 @@ impl ChargedHere {
     ) -> Option<(u64, u32, bool, Charged)> {
         let p = self.0.get(&id)?;
         let charged = p.filed_under != super::UNCHARGED;
-        let word = p.charged.only(*p.admission == *admission);
+        let first = p.charged.only(*p.admission == *admission);
         (p.turned.is_some() && p.is_of(GatewayId::LOCAL, "", model, pools))
-            .then_some((p.under, p.cached, charged, word))
+            .then_some((p.under, p.cached, charged, first))
     }
 
     pub(super) fn take_cached(&mut self, id: u64) -> Option<u32> {
@@ -285,13 +283,6 @@ pub(in crate::engine::in_process) fn push_taken(tickets: Arc<Tickets>, id: u64, 
 
 pub(in crate::engine::in_process) fn clear_taken_cached() {
     TAKEN.with_borrow_mut(|s| _ = s.last_mut().map(|(_, _, p)| p.cached = 0));
-}
-pub(in crate::engine::in_process) fn untrue_taken(r: &impl Rooms, now: u64) {
-    let _ = TAKEN.with_borrow_mut(|s| {
-        let (_, _, p) = s.last_mut()?;
-        (p.charged.cached() != 0 && mem::replace(&mut p.cached, 0) != 0)
-            .then(|| r.untrued(&p.admission, p.under, p.charged, now))
-    });
 }
 
 pub(in crate::engine::in_process) fn pop_taken(restore: bool) {

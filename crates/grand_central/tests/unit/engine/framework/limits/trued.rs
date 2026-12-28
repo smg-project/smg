@@ -47,7 +47,7 @@ impl Charged {
     }
 
     fn made(&self) -> Again {
-        let again = [Again::Sized, Again::Taking, Again::Unsized];
+        let again = [Again::Sized, Again::Taking, Again::Unsized, Again::Carried];
         let made = again.into_iter().find(|again| self.is(*again));
         made.unwrap_or(Again::No)
     }
@@ -466,13 +466,15 @@ fn a_carried_over_limit_tracks_continuity_and_settles_per_limit() {
     assert_eq!(gen2[1].carried_since()[0], 2);
 
     let word = Charged::turned(&gen2, 0, (1, first), (NOBODY, 100));
-    assert_eq!(word.made(), Again::Sized);
+    assert_eq!(word.made(), Again::Carried);
     true_up(&gen2, word, 30, 10, || MINUTE);
     assert_eq!(gen2[0].spent(NOBODY), Some(140.0));
     assert_eq!(gen2[1].spent(NOBODY), Some(100.0));
     true_up(&gen2, word, 120, 30, || MINUTE);
     assert_eq!(gen2[0].spent(NOBODY), Some(190.0));
     assert_eq!(gen2[1].spent(NOBODY), Some(150.0));
+    let resized = Charged::turned(&gen2, 0, (1, first), (NOBODY, 99));
+    assert_eq!(resized.made(), Again::Taking, "it was not charged 99");
 
     let dropped = Limit::new(RateLimitBy::Admission, Some(60), None, 1.0).enforcing(true);
     dropped.held_under(3);
@@ -490,84 +492,31 @@ fn a_carried_over_limit_tracks_continuity_and_settles_per_limit() {
 
 #[test]
 fn adding_a_token_budget_tracks_continuity_per_amount_and_requires_shared_state() {
-    let gen1 = [Limit::new(RateLimitBy::Admission, None, None, 1.0)
-        .with_kinds([None, Some(1_000), Some(1_000), None], 1.0)
-        .enforcing(true)];
-    gen1[0].held_under(1);
-    let charge_est = |limits: &[Limit]| {
-        let held = Held::of(100, 80);
-        let passed =
-            judge_estimated(limits, NOBODY, held, MINUTE, |_| ()).expect("limits have room");
-        Charged::first(limits, 0, passed, NOBODY, 100).holding(held.cached())
+    let of_kinds = |input: Option<u32>| {
+        let limit = Limit::new(RateLimitBy::Admission, None, None, 1.0);
+        [limit
+            .with_kinds([None, Some(1_000), None, input], 1.0)
+            .enforcing(true)]
     };
-    let first1 = charge_est(&gen1);
-    let first2 = charge_est(&gen1);
-    gen1[0].settle(MINUTE + 1);
-
-    let gen2 = [Limit::new(RateLimitBy::Admission, None, None, 1.0)
-        .with_kinds([None, Some(1_000), Some(1_000), Some(1_000)], 1.0)
-        .enforcing(true)];
+    let gen1 = of_kinds(None);
+    gen1[0].held_under(1);
+    let first = charged(&gen1, NOBODY, 100, MINUTE);
+    let gen2 = of_kinds(Some(1_000));
     gen2[0].held_under(2);
+    // The engine settles the standing limits ahead of a push.
+    gen1[0].settle(MINUTE + 1);
     gen2[0].succeed(&gen1[0]);
     let _other = charged(&gen2, NOBODY, 500, MINUTE + 1);
 
-    let word1 = Charged::turned(&gen2, 0, (1, first1), (NOBODY, 100)).holding(80);
-    super::super::true_up(
-        &gen2,
-        true,
-        word1,
-        EndCounts {
-            tokens_in: 100,
-            tokens_out: 0,
-            tokens_cached: 0,
-        },
-        false,
-        || MINUTE + 1,
-    );
-    let spent = |amount| gen2[0].spent_of(NOBODY, amount).expect("kind counter");
-    assert!(
-        (619.0..=621.0).contains(&spent(LimitAmount::UncachedTokens)),
-        "uncached should debit +80 from 540, got {}",
-        spent(LimitAmount::UncachedTokens)
-    );
-    assert!(
-        (79.0..=81.0).contains(&spent(LimitAmount::CachedTokens)),
-        "cached should refund -80 from 160, got {}",
-        spent(LimitAmount::CachedTokens)
-    );
-    assert!(
-        (499.0..=501.0).contains(&spent(LimitAmount::InputTokens)),
-        "input should stay at 500, got {}",
-        spent(LimitAmount::InputTokens)
-    );
-
-    let word2 = Charged::turned(&gen2, 0, (1, first2), (NOBODY, 100)).holding(80);
-    super::super::true_up(
-        &gen2,
-        true,
-        word2,
-        EndCounts {
-            tokens_in: 50,
-            tokens_out: 0,
-            tokens_cached: 0,
-        },
-        false,
-        || MINUTE + 1,
-    );
-    assert!(
-        (649.0..=651.0).contains(&spent(LimitAmount::UncachedTokens)),
-        "uncached should debit +30 from 620, got {}",
-        spent(LimitAmount::UncachedTokens)
-    );
-    assert!(
-        spent(LimitAmount::CachedTokens) <= 1.0,
-        "cached should refund -80 to ~0, got {}",
-        spent(LimitAmount::CachedTokens)
-    );
-    assert!(
-        (499.0..=501.0).contains(&spent(LimitAmount::InputTokens)),
-        "newly added input budget must not refund -50, got {}",
-        spent(LimitAmount::InputTokens)
+    let word = Charged::turned(&gen2, 0, (1, first), (NOBODY, 100));
+    true_up(&gen2, word, 30, 0, || MINUTE + 1);
+    // One microsecond of refill is far under a token.
+    let spent = |amount| gen2[0].spent_of(NOBODY, amount).map(f64::round);
+    assert_eq!(spent(LimitAmount::UncachedTokens), Some(530.0));
+    assert_eq!(
+        spent(LimitAmount::InputTokens),
+        Some(500.0),
+        "the input budget that the push added did not charge the ticket"
     );
 
     let plain1 = a_minute(1_000);
@@ -759,7 +708,7 @@ fn overflow_first_and_turned_words_keep_overflow_and_fallback_refund_rules_disti
         next.succeed(prev);
     }
     let turned = Charged::turned(&gen2, 0, (1, first), (overflow, 100));
-    assert_eq!(turned.made(), Again::Sized);
+    assert_eq!(turned.made(), Again::Carried);
     true_up(&gen2, turned, 30, 10, || MINUTE);
     let Slot::Plain(Counters::Tenants(table)) = &gen2[0].state().counters else {
         panic!("a tenant table");
@@ -781,4 +730,32 @@ fn overflow_first_and_turned_words_keep_overflow_and_fallback_refund_rules_disti
     let turned_nt = Charged::turned(&no_tenant_2, 0, (1, first_nt), (NOBODY, 100));
     true_up(&no_tenant_2, turned_nt, 30, 10, || MINUTE);
     assert_eq!(no_tenant_2[0].spent(NOBODY), Some(40.0));
+}
+
+#[test]
+fn a_ticket_charged_past_the_bound_gives_nothing_back_to_its_tenants_later_counter() {
+    let by_tenant = || [Limit::new(RateLimitBy::Tenant, None, Some(100), 1.0).enforcing(true)];
+    let gen1 = by_tenant();
+    gen1[0].held_under(1);
+    for number in 0..TENANTS as u64 {
+        charged(&gen1, tenant(number), 1, MINUTE);
+    }
+    let past_bound = tenant(TENANTS as u64);
+    let first = charged(&gen1, past_bound, 60, MINUTE);
+    let later = MINUTE + 2 * SECOND;
+    gen1[0].sweep(later);
+    assert_eq!(gen1[0].held(), 0);
+    let gen2 = by_tenant();
+    gen2[0].held_under(2);
+    gen2[0].succeed(&gen1[0]);
+    charged(&gen2, past_bound, 50, later);
+    assert_eq!(
+        gen2[0].spent(past_bound),
+        Some(50.0),
+        "a counter of its own"
+    );
+
+    let word = Charged::turned(&gen2, 0, (1, first), (past_bound, 60));
+    true_up(&gen2, word, 10, 0, || later);
+    assert_eq!(gen2[0].spent(past_bound), Some(50.0));
 }

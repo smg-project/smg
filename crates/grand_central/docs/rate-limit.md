@@ -396,7 +396,7 @@ Its answers may hold 400,000 tokens.
   An end that states no cached part leaves the whole input uncached.
 
 - **A placing call's later decision** settles by the size it states, and gives back and takes, where that call asked the request first.
-  So does a ticket's turn, at its first decision, on each limit whose counter carried over from its charging spec.
+  So does a ticket's turn, at its first decision and under the spec that issued its ticket.
 
 - **An estimate stands in a request's first charge alone.**
   A retry and a call's later decision are handed no word of it, and settle as with no estimate.
@@ -406,7 +406,7 @@ Its answers may hold 400,000 tokens.
   When the request ends, that estimate affects the correction to the cached and uncached budgets alone.
 
 - **A retry is given nothing back**, in any counter: its end only takes what the request used beyond the size it states.
-  So it is for a later decision of a turn's call, and on any limit a pushed spec did not carry over.
+  So it is for a later decision of a turn's call.
 
 - **So it is for an ask made again inside one attempt.**
   In an SMG gateway the one such request that is trued up is a pair that waited for a prefill slot, under the prefill admission.
@@ -469,8 +469,14 @@ Its answers may hold 400,000 tokens.
   A record whose lease tells no end stands until the next spec is applied.
 
 - **A spec pushed under a request.**
-  A request sent under an earlier spec is not trued up, and its retry is given nothing back.
-  A held request taking its turn behind the push refunds unused tokens on carried-over limits.
+  A request sent under an earlier spec is not trued up: it pays the size it stated, as its decision split it, whatever its end.
+  Its retry is given nothing back.
+
+- **A held request that takes its turn behind a push** gets its unused tokens back on each limit that charged it and whose counter the push carried over.
+  It gets nothing back on a limit that the push added or replaced, for another tenant or size, or under a controller's later term.
+  It also gets nothing back in any limit where an ask of it was charged with a cached part, or where it was put out and queued again.
+  A new token budget on a limit counts as added, whatever the limit's other budgets do.
+  Its ticket keeps the charge, for one more take of the ticket file's lock where the request is held.
 
 ### The kinds at the end
 

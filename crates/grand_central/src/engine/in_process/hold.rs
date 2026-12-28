@@ -17,7 +17,7 @@ use super::{
     overlap, put_out,
     request::{would_refuse_into, Ticket},
     single,
-    tickets::{self, found::keep_charged, Asked, Tickets},
+    tickets::{self, Asked, Tickets},
     with_shadow::Beside,
     Loaded, PoolMembers,
 };
@@ -211,8 +211,6 @@ impl Booking<'_> {
     #[cold]
     #[inline(never)]
     fn end_turn(mut self, own: Loaded<'_, '_>) {
-        (self.flags & PAID != 0)
-            .then(|| tickets::untrue_taken(own.document, own.clock.micros(Instant::now())));
         if self.turn.is_none() {
             if self.pools != 0 && self.load_limits.reads_in_flight() {
                 own.wake_owed(own.document);
@@ -269,7 +267,6 @@ impl Booking<'_> {
         let admitted = own.document.spec.engine().admitted();
         let mut rollback = None;
         if let (Decision::Pick(pick), Some(admitted)) = (decision, admitted) {
-            (self.flags & PAID != 0).then(tickets::clear_taken_cached);
             let picked = pick.targets.first().filter(|_| heard != 0);
             let kept = picked
                 .is_some_and(|on| admitted.record(key, self.load_limits, self.part, heard, on));
@@ -410,48 +407,6 @@ pub(super) fn charged(own: Loaded<'_, '_>, decision: &Decision, key: Key, charge
     if let Some(admitted) = own.document.spec.engine().admitted() {
         admitted.charged(key, charged);
     }
-}
-/// Call ahead of `charged` or `Booking::keep_charged`, which keeps the word this returns: under
-/// the file's lock the turn takes the estimate its ticket still holds, and drops one that a sweep
-/// or a hold's drop untrued first. A request that waits again leaves the estimate with its ticket,
-/// which may have its next turn by now.
-#[inline(always)]
-#[must_use]
-pub(super) fn finish_turn(
-    own: Loaded<'_, '_>,
-    decision: &Decision,
-    late: Option<&Made<'_, '_>>,
-    word: Charged,
-    now: Instant,
-) -> Charged {
-    if word.cached() == 0 {
-        return word;
-    }
-    finish_turn_cached(own, decision, late, word, now)
-}
-
-#[cold]
-#[inline(never)]
-fn finish_turn_cached(
-    own: Loaded<'_, '_>,
-    decision: &Decision,
-    late: Option<&Made<'_, '_>>,
-    word: Charged,
-    now: Instant,
-) -> Charged {
-    if matches!(decision, Decision::Queue(_)) {
-        return word;
-    }
-    let Some((made, ticket)) = late.and_then(|made| Some((made, made.ticket()?))) else {
-        return word;
-    };
-    let tickets = &own.tickets;
-    let picked = decision.pick().is_some();
-    let took = tickets.finish_turn(ticket.id, picked, own.document, now);
-    if took || !made.claimed.get() {
-        return word;
-    }
-    word.holding(0)
 }
 
 thread_local! {
@@ -714,13 +669,11 @@ fn unheld(facts: &RequestFacts<'_>, late: Option<&Made<'_, '_>>) -> Carried {
     let under = late
         .is_some_and(Made::is_uncharged)
         .then_some(tickets::UNCHARGED);
-    let taken = tickets::found::take_charged(facts.seed);
     Carried {
         seed: facts.seed,
         waited: Duration::ZERO,
         held_tokens: facts.held_tokens,
-        under: under.or_else(|| taken.map(|(number, _)| number)),
-        charged: taken.map_or(Charged::NONE, |(_, word)| word),
+        under,
     }
 }
 
@@ -850,9 +803,6 @@ fn filed<'m>(
         .tickets
         .admit_with_aged(&asked, room, own.document, now, uncharged);
     let (turned, taken_paid) = extra.map_or((None, None), |(t, id, p)| (t, Some((id, p))));
-    if let (Some(_), Some(made)) = (&taken_paid, late) {
-        made.claimed.set(false);
-    }
     let with_paid = |step, taken_paid| match (taken_paid, step) {
         (Some((id, paid)), Step::Booked(mut b)) => {
             tickets::push_taken(Arc::clone(&own.object.tickets), id, paid);
@@ -881,10 +831,9 @@ fn filed<'m>(
             listable,
         } => {
             if booked.is_some() && room.hold().entries.puts_out() {
-                let carried = taken_paid.as_ref().map_or_else(
-                    || unheld(facts, late),
-                    |(_, p)| p.carried(facts.seed, load_limits.name(), now),
-                );
+                let carried = taken_paid
+                    .as_ref()
+                    .map_or_else(|| unheld(facts, late), |(_, p)| p.carried(facts.seed, now));
                 offered(room, listable, (part, booked_on), facts.priority, carried);
             }
             let step = passed(
@@ -1091,14 +1040,12 @@ fn charge_inside(
     }
 }
 
-#[cold]
-#[inline(never)]
-fn ticket_keeps(own: Loaded<'_, '_>, step: &Step<'_>, word: Charged) {
-    if let Step::Answer(Decision::Queue(queue)) = step {
-        let cached = word.cached();
-        if cached != 0 {
-            own.tickets.charged_cached(queue.ticket, cached);
-        }
+/// Call with the charge of each request that `answer` can newly hold. An answer for a ticket that
+/// is on file already needs no call: its record stands.
+#[inline]
+pub(super) fn ticket_keeps(own: Loaded<'_, '_>, answer: &Decision, word: Charged) {
+    if let Decision::Queue(queue) = answer {
+        own.tickets.charged(queue.ticket, word);
     }
 }
 
@@ -1161,7 +1108,6 @@ fn owing_step<'m>(
         let stated = facts.prompt_size();
         load_limits.left(stated, share.map_or(0, |share| share.held_of(stated)))
     });
-    let _c = keep_charged(own, facts.seed, owing.word.get());
     let step = step_as(
         own,
         load_limits,
@@ -1173,7 +1119,9 @@ fn owing_step<'m>(
         keeps,
         left,
     );
-    ticket_keeps(own, &step, owing.word.get());
+    if let Step::Answer(answer) = &step {
+        ticket_keeps(own, answer, owing.word.get());
+    }
     step
 }
 
@@ -1355,7 +1303,6 @@ pub(super) fn single_charged<'a>(
             now,
             said,
         );
-        let word = finish_turn(own, &decision, late, word, now);
         charged(own, &decision, Key::Seed(decision.trace().seed), word);
         untrue_guard.word = None;
         return decision;
@@ -1383,7 +1330,6 @@ pub(super) fn single_charged<'a>(
         own, request, members, maker, late, loads, now, said, unstepped,
     );
     let key = Key::Seed(decision.trace().seed);
-    let word = finish_turn(own, &decision, late, word, now);
     match booking {
         Some(booking) => {
             untrue_guard.word = None;
@@ -1621,17 +1567,18 @@ pub(super) fn sized_unleased(
     }
     let (keeps, who) = (limits.hold().keeps(), holds.then_some(asker).flatten());
     let mut taken = (enforces && !holds).then_some(Step::Go);
-    let take = |f: &RequestFacts<'_>, l| {
-        let _c = word.map(|w| keep_charged(own, f.seed, w));
-        step_as(own, limits, f, road, None, who, now, keeps, Some(l))
-    };
+    let take =
+        |f: &RequestFacts<'_>, l| step_as(own, limits, f, road, None, who, now, keeps, Some(l));
     let mut step_fn = |f: &RequestFacts<'_>, p: &overlap::Column, _: &Constraints<'_>| {
         once(&mut taken, || take(f, pair_estimate(own, limits, f, p)))
     };
     let mut d = run(own, request, &mut step_fn);
     let whole = || take(&request.facts, limits.left(request.facts.prompt_size(), 0));
     let booking = match taken.unwrap_or_else(whole) {
-        Step::Answer(answer) => return answer,
+        Step::Answer(answer) => {
+            ticket_keeps(own, &answer, word.unwrap_or_default());
+            return answer;
+        }
         Step::Go => None,
         Step::Booked(booked) => holds.then_some(booked),
     };

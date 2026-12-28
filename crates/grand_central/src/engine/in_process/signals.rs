@@ -10,7 +10,6 @@ use super::{
     made::Made,
     short_eq::eq as str_eq,
     single::{Stepped, Unstepped},
-    tickets::found::keep_charged,
     with_shadow::Beside,
     Loaded, PoolMembers,
 };
@@ -228,7 +227,6 @@ fn behind_charge<'a>(
         let p = (&[members][..], None);
         let judged = admitted::judge(own, &request.facts, (p, FIRST), late, loads, now);
         if let Some(load_limits) = judged {
-            let _c = keep_charged(own, request.facts.seed, word);
             let decision = hold::single_charged(
                 own,
                 load_limits,
@@ -243,6 +241,7 @@ fn behind_charge<'a>(
                 kept,
             );
             if charged {
+                hold::ticket_keeps(own, &decision, word);
                 left(said, asker, &decision, word);
             }
             return decision;
@@ -253,7 +252,6 @@ fn behind_charge<'a>(
     );
     if charged {
         if asker.is_none() {
-            let word = hold::finish_turn(own, &decision, late, word, now);
             hold::charged(own, &decision, Key::Seed(decision.trace().seed), word);
         }
         left(said, asker, &decision, word);

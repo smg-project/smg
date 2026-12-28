@@ -24,7 +24,7 @@ use super::{
 };
 use crate::{
     document::spec::QueuePreemptible,
-    engine::{decision::Target, framework::limits::Charged},
+    engine::decision::Target,
     tracking::{lease::Side, rank_credit::SendSize},
 };
 
@@ -174,7 +174,6 @@ pub(crate) struct Carried {
     /// `None` with no ticket: the document that lent the load limits that list it charged it.
     /// `Some(UNCHARGED)` marks a request no document charged, so its put-back gives nothing back.
     pub(crate) under: Option<u64>,
-    pub(crate) charged: Charged,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -227,7 +226,6 @@ const UNASKED: u8 = 0;
 const ASKED: u8 = 1;
 const TRUED: u8 = 2;
 const UNCOUNTED: u8 = 3;
-const UNTRUED: u8 = 4;
 
 impl Listed {
     pub(crate) const fn pools(&self) -> u8 {
@@ -286,16 +284,16 @@ impl Listed {
         filed.map(|(id, _)| id)
     }
 
-    /// `None` when `ASKED` claimed the estimate; `Some(None)` when trued up; `Some(Some(cached))` after an untrued or uncounted end.
-    pub(crate) fn asks(&self) -> Option<Option<u32>> {
+    /// `None` where a good end of the run that was put out trued the charge up first; else the
+    /// tokens the ticket keeps as charged as cached.
+    pub(crate) fn asks(&self) -> Option<u32> {
         let first = self
             .charge
             .compare_exchange(UNASKED, ASKED, AcqRel, Acquire);
         match first {
-            Ok(_) | Err(ASKED) => None,
-            Err(TRUED) => Some(None),
-            Err(UNTRUED) => Some(Some(0)),
-            Err(_) => Some(Some(self.estimated.load(Relaxed))),
+            Ok(_) | Err(ASKED) => Some(0),
+            Err(TRUED) => None,
+            Err(_) => Some(self.estimated.load(Relaxed)),
         }
     }
 
@@ -304,11 +302,6 @@ impl Listed {
             .charge
             .compare_exchange(UNASKED, TRUED, AcqRel, Acquire);
         first.map_or_else(|stood| stood == TRUED, |_| true)
-    }
-    pub(crate) fn untrued(&self) -> bool {
-        self.charge
-            .compare_exchange(UNASKED, UNTRUED, AcqRel, Acquire)
-            .map_or_else(|s| s == UNTRUED, |_| true)
     }
 
     /// The part is written ahead of the word: a filing that reads the word reads the part. `false`

@@ -23,7 +23,7 @@ use super::{
     pair::{self, PairLists},
     request::PlaceRequest,
     short_eq::eq as str_eq,
-    tickets::TRUED_UP,
+    tickets::{Rooms, TRUED_UP},
     Asker, InProcess, Loaded, PoolMembers,
 };
 use crate::{
@@ -427,7 +427,7 @@ pub(super) fn pair_keeping<'m>(
 
 /// The hold takes the ticket after this step reads it, so a request that hands its ticket back
 /// ahead of its turn may be charged twice; two requests handing one turned ticket back at once
-/// both pass uncharged.
+/// both pass uncharged, and behind a push the end of each gives back what the one charge left.
 #[cold]
 #[inline(never)]
 pub(super) fn charge(
@@ -636,23 +636,24 @@ fn charge_at(
         Some(asker) => asker.ticket.and_then(|id| {
             let (.., named) = admitted.limited_of(at)?;
             let (tickets, model) = (&own.tickets, facts.model);
-            let (u, f, c) = tickets.own_under(id, asker.gateway, named, model, pools)?;
+            let (under, filed_under, first) =
+                tickets.own_under(id, asker.gateway, named, model, pools)?;
             // No refund under a later term: a copy may have replaced the counters that charged it.
-            Some((u, c.only(f == asker.minted_under)))
+            Some((under, filed_under == asker.minted_under, first))
         }),
         None => late.and_then(|made| {
-            let ticket = made.ticket()?;
-            let (named, model) = (admitted.limited_of(at)?.2, facts.model);
-            let (under, _, charged_here, charged) =
-                own.tickets.turned_charged(ticket.id, named, model, pools)?;
+            let (ticket, named) = (made.ticket()?, admitted.limited_of(at)?.2);
+            let (under, _, charged_here, first) =
+                own.tickets
+                    .turned_charged(ticket.id, named, facts.model, pools)?;
             if !charged_here {
                 made.mark_uncharged();
             }
-            Some((under, charged))
+            Some((under, charged_here, first))
         }),
     };
-    if let Some(prev) = issued {
-        let word = |p| turned(prev, list, p, (tenant, body_tokens));
+    if let Some(issued) = issued {
+        let word = |place| turned(own, issued, list, place, (tenant, body_tokens));
         return Ok(place.map_or(Charged::NONE, word));
     }
     let request = requested(late);
@@ -685,12 +686,23 @@ fn charge_at(
 }
 
 /// A ticket that states [`TRUED_UP`] is a put-back whose charge a good end trued up first; its turn
-/// takes no word, so the request is charged what the trued-up run used.
-fn turned(prev: (u64, Charged), list: &[Limit], place: usize, ask: (u64, u32)) -> Charged {
-    if prev.0 == TRUED_UP {
+/// takes no word, so the request is charged what the trued-up run used. Behind a push, `first` says
+/// which limits charged the ticket; a ticket without it is given nothing back.
+fn turned(
+    own: Loaded<'_, '_>,
+    (under, charged_here, first): (u64, bool, Charged),
+    list: &[Limit],
+    place: usize,
+    (tenant, tokens): (u64, u32),
+) -> Charged {
+    if under == TRUED_UP {
         return Charged::NONE;
     }
-    Charged::turned(list, place, prev, ask)
+    let same = under == Rooms::number(own.document);
+    if !same && charged_here && first.any() {
+        return Charged::turned(list, place, (under, first), (tenant, tokens));
+    }
+    Charged::again(list, place, tenant, tokens, same && charged_here)
 }
 
 pub(super) enum Looked<'d> {
@@ -749,15 +761,21 @@ pub(super) fn charge_looking<'d>(
         .zip(late.and_then(|made| Some((made, made.ticket()?))))
         .filter(|_| first());
     let turn = turn.and_then(|(place, (made, ticket))| {
-        let (named, model) = (admitted.limited_of(at)?.2, facts.model);
-        let (under, cached, charged_here, charged) =
-            own.tickets.turned_charged(ticket.id, named, model, pools)?;
+        let named = admitted.limited_of(at)?.2;
+        let (under, cached, charged_here, first) =
+            own.tickets
+                .turned_charged(ticket.id, named, facts.model, pools)?;
         if !charged_here {
             made.mark_uncharged();
         }
-        made.claimed.set(charged.cached() != 0);
-        let word = turned((under, charged), list, place, (tenant, body_tokens));
-        Some(word.holding(cached))
+        let issued = (under, charged_here, first);
+        let word = turned(own, issued, list, place, (tenant, body_tokens));
+        // No estimate stands beside a kept first charge.
+        Some(if cached == 0 {
+            word
+        } else {
+            word.holding(cached)
+        })
     });
     if let Some(word) = turn {
         return Ok(Looked::Kept(word));

@@ -94,6 +94,15 @@ fn spent_of(store: &MemoryStore, tenant: u64) -> f64 {
     })
 }
 
+/// Stops the refill ahead of a limit's first charge, so a test reads exact balances.
+fn freeze(store: &MemoryStore) {
+    store.with_snapshot(|world| {
+        let admitted = world.spec().engine().admitted();
+        let limits = admitted.expect("an admission is on").limits_of(0);
+        limits.iter().for_each(|limit| limit.freeze_refill());
+    });
+}
+
 fn kept(store: &MemoryStore) -> usize {
     store.with_snapshot(|world| {
         let admitted = world.spec().engine().admitted();
@@ -357,9 +366,11 @@ fn a_tickets_turn_gives_back_only_under_the_term_that_charged_it() {
         ([2, 2], older, (10, 5), 15.0),
         ([2, 3], older, (10, 5), 40.0),
     ] {
-        let ([charged, _, at_end], _) = turned(false, terms, stated, counts);
-        about(charged, 40.0);
-        about(at_end, spent);
+        for pushed in [false, true] {
+            let ([charged, _, at_end], _) = turned(pushed, terms, stated, counts);
+            about(charged, 40.0);
+            about(at_end, spent);
+        }
     }
 }
 
@@ -726,6 +737,7 @@ fn a_controllers_completed_send_wakes_a_waiting_ticket_without_a_sweep() {
 fn a_controllers_ticket_across_a_push_refunds_carried_limits_and_not_replaced_ones() {
     let bed = bed_of(&holding(1));
     let store = &bed.0;
+    freeze(store);
     store.set_term(1);
     let hand = open(store, GATEWAY);
     let fitted = [1, 2].map(|id| leased_under(&bed, held_frame(id, 0, None), GATEWAY, 1));
@@ -746,6 +758,7 @@ fn a_controllers_ticket_across_a_push_refunds_carried_limits_and_not_replaced_on
     store
         .apply(served_spec(&admitting(false, 2, &next_admission)))
         .expect("gen 2");
+    freeze(store);
     let _other = leased_under(&bed, asking(4, 30), GATEWAY, 1);
     for lease in &fitted {
         say_given_up(store, &hand, lease);
@@ -765,8 +778,7 @@ fn a_controllers_ticket_across_a_push_refunds_carried_limits_and_not_replaced_on
             limits[1].spent(0).expect("added"),
         ]
     });
-    about(carried, 45.0);
-    about(added, 30.0);
+    assert_eq!([carried, added], [45.0, 30.0]);
 
     let replaced_bed = bed_of(&holding(1));
     let store2 = &replaced_bed.0;
@@ -802,6 +814,7 @@ fn a_controllers_ticket_across_a_push_refunds_carried_limits_and_not_replaced_on
     turn_a.facts.as_mut().expect("facts").tenant = alpha;
     let lease2 = leased_under(&replaced_bed, turn_a, GATEWAY, 1);
     say_ended(store2, &hand2, &good(&lease2, 10, 5));
+    // A tenant's refill cannot be stopped ahead of its first charge; a refund is 25 tokens.
     about(spent_of(store2, fingerprint(b"alpha")), 40.0);
 }
 

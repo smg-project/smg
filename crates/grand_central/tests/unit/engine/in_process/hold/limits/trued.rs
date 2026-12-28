@@ -151,6 +151,7 @@ async fn turned_and_ended(pushed: bool, end: Outcome) -> &'static InProcess {
     let load_limits =
         json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = hosted(&sixty(stock("round_robin"), load_limits.clone(), 1));
+    freeze(engine);
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
     let place = |body_tokens: u32, ticket: Option<Ticket>| {
@@ -183,13 +184,15 @@ async fn turned_and_ended(pushed: bool, end: Outcome) -> &'static InProcess {
 
 #[tokio::test]
 async fn a_ticket_that_waited_across_a_push_refunds_a_carried_over_limit() {
-    spent(turned_and_ended(false, good(5, 5)).await, 20.0);
-    spent(turned_and_ended(true, good(5, 5)).await, 20.0);
-    spent(turned_and_ended(true, good(20, 10)).await, 40.0);
+    for pushed in [false, true] {
+        for (end, tokens) in [(good(5, 5), 20.0), (good(20, 10), 40.0)] {
+            spent_at(turned_and_ended(pushed, end).await, 0, 0, tokens);
+        }
+    }
 }
 
 #[tokio::test]
-async fn a_put_back_of_a_ticket_that_waited_across_a_push_refunds_a_carried_over_limit() {
+async fn a_put_back_of_a_ticket_that_waited_across_a_push_is_given_nothing_back() {
     let load_limits =
         json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let document = |number: u64| {
@@ -259,7 +262,7 @@ async fn a_put_back_of_a_ticket_that_waited_across_a_push_refunds_a_carried_over
     let mut again = again.expect("its turn came");
     again.sent(Side::Single);
     again.ended(Side::Single, good(5, 5));
-    spent(engine, 35.0);
+    spent(engine, 45.0);
     drop(plain);
 }
 
@@ -833,21 +836,25 @@ fn with_limits(generation: u64, limits: Value) -> PolicySpec {
 }
 
 #[track_caller]
-fn spent_at(engine: &InProcess, binding: u32, index: usize, tenant: u64, tokens: f64) {
+fn spent_at(engine: &InProcess, binding: u32, index: usize, tokens: f64) {
     let document = engine.in_force();
     let admitted = document
         .spec
         .engine()
         .admitted()
         .expect("an admission is on");
-    let spent = admitted.limits_of(binding)[index]
-        .spent(tenant)
-        .expect("a counter stands");
-    let stands = (tokens - 5.0..=tokens).contains(&spent);
-    assert!(
-        stands,
-        "limit {index}: {spent} tokens are spent, not about {tokens}"
-    );
+    let spent = admitted.limits_of(binding)[index].spent(0);
+    assert_eq!(spent, Some(tokens), "tokens spent under limit {index}");
+}
+
+/// Stops the refill of the limits of the first two bindings, so a test reads exact balances.
+fn freeze(engine: &InProcess) {
+    let document = engine.in_force();
+    let admitted = document.spec.engine().admitted();
+    let admitted = admitted.expect("an admission is on");
+    for limit in [0, 1].iter().flat_map(|&at| admitted.limits_of(at)) {
+        limit.freeze_refill();
+    }
 }
 
 #[tokio::test]
@@ -856,6 +863,7 @@ async fn a_ticket_that_waited_across_multiple_pushes_refunds_carried_over_limits
         1,
         json!([{ "by": "admission", "tokens_per_minute": 60, "mode": "enforce" }]),
     ));
+    freeze(engine);
     let members = PublishedList::new(pool(2));
     let place = |body_tokens: u32, ticket: Option<Ticket>| {
         engine.place(&PlaceRequest {
@@ -886,7 +894,7 @@ async fn a_ticket_that_waited_across_multiple_pushes_refunds_carried_over_limits
     placed.sent(Side::Single);
     placed.ended(Side::Single, good(5, 5));
     assert_eq!(kept(engine), (0, 0));
-    spent(engine, 20.0);
+    spent_at(engine, 0, 0, 20.0);
 }
 
 #[tokio::test]
@@ -896,6 +904,7 @@ async fn a_ticket_across_a_push_refunds_carried_limits_and_not_new_ones() {
             1,
             json!([{ "by": "admission", "tokens_per_minute": 120, "mode": "enforce" }]),
         ));
+        freeze(engine);
         let members = PublishedList::new(pool(2));
         let place = |priority: i32, body_tokens: u32, ticket: Option<Ticket>| {
             engine.place(&PlaceRequest {
@@ -917,6 +926,7 @@ async fn a_ticket_across_a_push_refunds_carried_limits_and_not_new_ones() {
             ]),
         );
         engine.apply(validated(&next)).expect("later generation");
+        freeze(engine);
         let _other = place(0, 20, None).expect("room in both limits");
         drop(fitted);
         engine.sweep(Instant::now());
@@ -924,8 +934,8 @@ async fn a_ticket_across_a_push_refunds_carried_limits_and_not_new_ones() {
         let mut placed = place(-100, 20, Some(ticket)).expect("its turn came");
         placed.sent(Side::Single);
         placed.ended(Side::Single, end);
-        spent_at(engine, 0, 0, 0, expected[0]);
-        spent_at(engine, 0, 1, 0, expected[1]);
+        spent_at(engine, 0, 0, expected[0]);
+        spent_at(engine, 0, 1, expected[1]);
     }
 }
 
@@ -959,6 +969,7 @@ async fn a_ticket_across_a_push_does_not_refund_removed_replaced_or_rebound_limi
         json!([{ "by": "admission", "tokens_per_minute": 60, "mode": "enforce" }]),
     );
     engine.apply(validated(&added_back)).expect("gen 3");
+    freeze(engine);
     let _other = place(0, 30, None).expect("room on fresh token budget");
     drop(fitted);
     engine.sweep(Instant::now());
@@ -966,7 +977,7 @@ async fn a_ticket_across_a_push_does_not_refund_removed_replaced_or_rebound_limi
     let mut placed = place(-100, 20, Some(ticket)).expect("its turn came");
     placed.sent(Side::Single);
     placed.ended(Side::Single, good(5, 5));
-    spent(engine, 30.0);
+    spent_at(engine, 0, 0, 30.0);
 
     let load_limits =
         json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
@@ -982,6 +993,7 @@ async fn a_ticket_across_a_push_does_not_refund_removed_replaced_or_rebound_limi
     other_binding.admission = Some("bulk".to_owned());
     doc1.bindings.insert(0, other_binding);
     let rebound = hosted(&doc1);
+    freeze(rebound);
     let fitted: Vec<_> = (0..2)
         .map(|_| {
             rebound
@@ -1023,7 +1035,7 @@ async fn a_ticket_across_a_push_does_not_refund_removed_replaced_or_rebound_limi
         .expect("its turn came");
     placed.sent(Side::Single);
     placed.ended(Side::Single, good(5, 5));
-    spent_at(rebound, 1, 0, 0, 30.0);
+    spent_at(rebound, 1, 0, 30.0);
 
     let kinds = hosted(&with_limits(
         1,
@@ -1058,6 +1070,7 @@ async fn a_ticket_across_a_push_does_not_refund_removed_replaced_or_rebound_limi
         }]),
     );
     kinds.apply(validated(&added_uncached)).expect("gen 2");
+    freeze(kinds);
     let _other = kinds
         .place(&PlaceRequest {
             body_tokens: 30,
@@ -1082,9 +1095,8 @@ async fn a_ticket_across_a_push_does_not_refund_removed_replaced_or_rebound_limi
         .admitted()
         .expect("admitted")
         .limits_of(0)[0]
-        .spent_of(0, LimitAmount::UncachedTokens)
-        .expect("uncached counter");
-    assert!((25.0..=30.0).contains(&uncached), "uncached {uncached}");
+        .spent_of(0, LimitAmount::UncachedTokens);
+    assert_eq!(uncached, Some(30.0));
 
     let counted = hosted(&with_limits(
         1,
@@ -1093,6 +1105,7 @@ async fn a_ticket_across_a_push_does_not_refund_removed_replaced_or_rebound_limi
             { "by": "admission", "tokens_per_minute": 15, "mode": "count-only" }
         ]),
     ));
+    freeze(counted);
     let fitted: Vec<_> = (0..2)
         .map(|_| {
             counted
@@ -1131,8 +1144,8 @@ async fn a_ticket_across_a_push_does_not_refund_removed_replaced_or_rebound_limi
         .expect("its turn came");
     placed.sent(Side::Single);
     placed.ended(Side::Single, good(5, 5));
-    spent_at(counted, 0, 0, 0, 20.0);
-    spent_at(counted, 0, 1, 0, 10.0);
+    spent_at(counted, 0, 0, 20.0);
+    spent_at(counted, 0, 1, 10.0);
 }
 
 #[tokio::test]
@@ -1153,6 +1166,7 @@ async fn a_cancelled_or_timed_out_ticket_after_a_push_keeps_its_charge() {
             }
         }
         let engine = hosted(&doc1);
+        freeze(engine);
         let place = |priority: i32, body_tokens: u32, ticket: Option<Ticket>| {
             engine.place(&PlaceRequest {
                 body_tokens,
@@ -1173,15 +1187,15 @@ async fn a_cancelled_or_timed_out_ticket_after_a_push_keeps_its_charge() {
         } else {
             assert!(matches!(engine.turn(ticket).await, Turn::Waited { .. }));
         }
-        spent(engine, 30.0);
+        spent_at(engine, 0, 0, 30.0);
         assert_eq!(kept(engine).1, 0);
         drop(fitted);
         engine.sweep(Instant::now());
         let mut fresh = place(-100, 20, Some(ticket)).expect("treated as new arrival");
-        spent(engine, 50.0);
+        spent_at(engine, 0, 0, 50.0);
         fresh.sent(Side::Single);
         fresh.ended(Side::Single, good(5, 5));
-        spent(engine, 40.0);
+        spent_at(engine, 0, 0, 40.0);
     }
 }
 
@@ -1189,10 +1203,8 @@ async fn a_cancelled_or_timed_out_ticket_after_a_push_keeps_its_charge() {
 async fn a_tenant_ticket_across_a_push_refunds_only_its_charged_tenant() {
     use crate::engine::view::fingerprint;
 
-    let doc1 = with_limits(
-        1,
-        json!([{ "by": "tenant", "tokens_per_minute": 60, "mode": "enforce" }]),
-    );
+    let limits = json!([{ "by": "tenant", "tokens_per_minute": 60, "mode": "enforce" }]);
+    let doc1 = with_limits(1, limits.clone());
     let catalog = StageRegistry::builtin()
         .stating_tenants()
         .holding_requests();
@@ -1215,13 +1227,19 @@ async fn a_tenant_ticket_across_a_push_refunds_only_its_charged_tenant() {
     let Err(Unplaced::Held(switched)) = place(Some("beta"), -100, 40, None).map(|_| ()) else {
         panic!("beta queues");
     };
-    let doc2 = with_limits(
-        2,
-        json!([{ "by": "tenant", "tokens_per_minute": 60, "mode": "enforce" }]),
-    );
+    let doc2 = with_limits(2, limits);
     let applied2 = AppliedSpec::validate_in(&doc2, &catalog, &[]).expect("validates");
     engine.apply(applied2).expect("gen 2");
     let _gamma = place(Some("gamma"), 0, 40, None).expect("gamma spends 40");
+    // A tenant's counter stands from its first charge, so its refill cannot be stopped ahead of it.
+    // A missing refund, or one given twice, is off by 15 tokens or more.
+    let about = |tenant: &[u8], tokens: f64| {
+        let document = engine.in_force();
+        let admitted = document.spec.engine().admitted();
+        let limits = admitted.expect("an admission is on").limits_of(0);
+        let spent = limits[0].spent(fingerprint(tenant)).expect("a counter");
+        assert!((tokens - 5.0..=tokens).contains(&spent), "{spent}");
+    };
     drop(fitted);
     engine.sweep(Instant::now());
 
@@ -1229,7 +1247,7 @@ async fn a_tenant_ticket_across_a_push_refunds_only_its_charged_tenant() {
     let mut placed = place(Some("alpha"), -100, 40, Some(same)).expect("alpha turns");
     placed.sent(Side::Single);
     placed.ended(Side::Single, good(10, 5));
-    spent_at(engine, 0, 0, fingerprint(b"alpha"), 15.0);
+    about(b"alpha", 15.0);
     drop((placed, _gamma));
     engine.sweep(Instant::now());
 
@@ -1237,8 +1255,8 @@ async fn a_tenant_ticket_across_a_push_refunds_only_its_charged_tenant() {
     let mut cross = place(Some("gamma"), -100, 40, Some(switched)).expect("cross-tenant turn");
     cross.sent(Side::Single);
     cross.ended(Side::Single, good(10, 5));
-    spent_at(engine, 0, 0, fingerprint(b"gamma"), 40.0);
-    spent_at(engine, 0, 0, fingerprint(b"beta"), 40.0);
+    about(b"gamma", 40.0);
+    about(b"beta", 40.0);
 }
 
 #[tokio::test]
@@ -1303,6 +1321,7 @@ async fn a_nested_placement_in_a_sized_pair_callback_preserves_the_outer_tickets
         admission.rate_limits = serde_json::from_value(limits.clone()).expect("limits");
     }
     let engine = hosted(&doc);
+    freeze(engine);
     let sides = Sides::one_prefill();
     let fill_tokens: Vec<u32> = (0..PROMPT).collect();
     let outer_tokens: Vec<u32> = (1_000_000..1_000_000 + PROMPT).collect();
@@ -1346,6 +1365,8 @@ async fn a_nested_placement_in_a_sized_pair_callback_preserves_the_outer_tickets
         panic!("outer pair request must queue while load limit is full");
     };
     assert!(gate.fired.get(), "nested callback must have run");
+    doc.generation = 2;
+    engine.apply(validated(&doc)).expect("gen 2");
     drop(filled);
     engine.sweep(Instant::now());
     assert_eq!(engine.turn(ticket).await, Turn::Now);
@@ -1364,5 +1385,60 @@ async fn a_nested_placement_in_a_sized_pair_callback_preserves_the_outer_tickets
     placed.sent(Side::Decode);
     placed.ended(Side::Decode, good(5, 5));
     // One fill (10) + nested placement (10) + outer actual usage (10, refunded 30 from 40) = 30.
-    spent(engine, 30.0);
+    spent_at(engine, 0, 0, 30.0);
+}
+
+#[tokio::test]
+async fn a_turn_that_waits_again_is_refunded_once_by_its_next_turn() {
+    let limits = json!([{ "by": "admission", "tokens_per_minute": 600, "mode": "enforce" }]);
+    for pushed in [false, true] {
+        let engine = hosted(&with_limits(1, limits.clone()));
+        freeze(engine);
+        let members = PublishedList::new(pool(2));
+        let place = |body_tokens: u32, ticket: Option<Ticket>| {
+            engine.place(&PlaceRequest {
+                body_tokens,
+                ..request(-100, 0, ticket, WorkerLists::Single(members.lent()))
+            })
+        };
+        let fitted: Vec<_> = (0..2).map(|_| place(5, None).expect("room")).collect();
+        let Err(Unplaced::Held(ticket)) = place(20, None).map(|_| ()) else {
+            panic!("the load limit is full");
+        };
+        drop(fitted);
+        engine.sweep(Instant::now());
+        assert_eq!(engine.turn(ticket).await, Turn::Now);
+
+        let mut sends = Vec::new();
+        for worker in members.workers().iter() {
+            let admits = |candidate: &dyn Worker| candidate.url() == worker.url();
+            let unqueued = PlaceRequest {
+                admits: Some(&admits),
+                body_tokens: 5,
+                ..request(0, 0, None, WorkerLists::Single(members.lent()))
+            };
+            for _ in 0..2 {
+                let mut send = engine.place(&unqueued).expect("no queue holds it").kept();
+                send.sent(Side::Single);
+                sends.push(send);
+            }
+        }
+        let Err(Unplaced::Held(again)) = place(20, Some(ticket)).map(|_| ()) else {
+            panic!("the workers took other sends since its turn came");
+        };
+        assert_eq!(again.id, ticket.id, "it keeps its ticket");
+        spent_at(engine, 0, 0, 50.0);
+
+        if pushed {
+            let next = validated(&with_limits(2, limits.clone()));
+            engine.apply(next).expect("gen 2");
+        }
+        drop(sends);
+        engine.sweep(Instant::now());
+        assert_eq!(engine.turn(ticket).await, Turn::Now);
+        let mut placed = place(20, Some(ticket)).expect("its second turn came");
+        placed.sent(Side::Single);
+        placed.ended(Side::Single, good(5, 5));
+        spent_at(engine, 0, 0, 40.0);
+    }
 }
