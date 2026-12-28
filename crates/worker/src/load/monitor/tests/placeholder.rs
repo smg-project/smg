@@ -1708,3 +1708,30 @@ async fn only_an_estimate_of_a_rank_stated_alone_says_when_it_was_observed() {
         }
     }
 }
+
+#[tokio::test]
+async fn an_estimate_of_no_waiting_tokens_does_not_say_when_it_was_observed() {
+    let (registry, monitor) = build_monitor();
+    let worker = worker_with_mode(
+        "grpc://lone-empty.invalid:50051",
+        "llama-3",
+        ConnectionMode::Grpc,
+    );
+    registry.register(Arc::clone(&worker)).expect("register");
+    let t0 = Instant::now();
+    let leads = [Some(1), Some(0), Some(1), None].map(|waiting_uncached_tokens| {
+        let record = common::EngineLoad {
+            waiting_uncached_tokens,
+            dp_rank_count: Some(0),
+            dp_rank_mask: Some(0b1),
+            ..Default::default()
+        };
+        monitor.apply_pushed_load(&worker, 0, &record, t0);
+        monitor.flush_pushed();
+        let snap = monitor.load_snapshot();
+        let row = snap.scored_row_for(worker.as_ref()).expect("a scored row");
+        row.summary.lone_estimate_lead_ms
+    });
+    let margin = PUSHED_ONE_WAY_MARGIN.as_millis() as u8;
+    assert_eq!(leads, [margin, 0, margin, 0]);
+}

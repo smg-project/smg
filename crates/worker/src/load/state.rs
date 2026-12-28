@@ -409,7 +409,9 @@ impl Reading {
         // several reads them all first. A placeholder states no age, so a wait for a full HTTP/2
         // window to open does not show here, nor does the trip.
         let lone_estimate_lead_ms = match (load.loads.as_slice(), placeholder_observe) {
-            ([row], &[(_, at, true)]) if row.num_waiting_reqs == 0 => {
+            ([row], &[(_, at, true)])
+                if row.num_waiting_reqs == 0 && row.num_waiting_uncached_tokens > 0 =>
+            {
                 let lead = at.saturating_duration_since(row.sampled_at.unwrap_or(sampled_at));
                 u8::try_from(lead.as_millis()).unwrap_or(0)
             }
