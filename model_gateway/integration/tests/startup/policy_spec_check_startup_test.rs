@@ -28,7 +28,6 @@ admissions:
             - name: load.queued
             - name: sent.requests
     scheduler:
-      mode: enforce
       retry_after_s: { min: 10, max: 30 }
       queues:
         - priority: -1

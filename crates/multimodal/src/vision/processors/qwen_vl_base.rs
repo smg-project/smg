@@ -5,6 +5,8 @@ use ndarray::Array2;
 #[cfg(test)]
 use ndarray::Array3;
 
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+use crate::pixel_convert::VerifiedBf16Affine;
 use crate::{
     buffer_pool,
     encoder_inputs::{EncoderDtype, EncoderInput, PixelNorm},
@@ -1759,6 +1761,57 @@ impl QwenVLProcessorBase {
                 output.len()
             )));
         }
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        if temporal_patch_size == 2 && matches!(patch_size, 14 | 16) {
+            if let Some(params) = writer.bf16_affine_params() {
+                use std::sync::atomic::{AtomicBool, Ordering};
+
+                use crate::pixel_convert::avx2::write_bf16_affine_patch_grid;
+
+                let twin =
+                    writer.uses_bf16_affine_twin(patch_size, temporal_patch_size, output.len());
+                let all_wrote = AtomicBool::new(true);
+                dispatch_patch_blocks(output, n_blocks, block_bytes, |block_start, band| {
+                    let wrote = match (patch_size, twin) {
+                        // patch = 16 stays off twin stores because 512 B strides regress wall time.
+                        (16, _) => write_bf16_affine_patch_grid::<16, 2, false>(
+                            raw,
+                            width,
+                            merge_size,
+                            pc_blocks,
+                            block_start,
+                            band,
+                            params,
+                        ),
+                        (14, true) => write_bf16_affine_patch_grid::<14, 2, true>(
+                            raw,
+                            width,
+                            merge_size,
+                            pc_blocks,
+                            block_start,
+                            band,
+                            params,
+                        ),
+                        (14, false) => write_bf16_affine_patch_grid::<14, 2, false>(
+                            raw,
+                            width,
+                            merge_size,
+                            pc_blocks,
+                            block_start,
+                            band,
+                            params,
+                        ),
+                        _ => false,
+                    };
+                    if !wrote {
+                        all_wrote.store(false, Ordering::Relaxed);
+                    }
+                });
+                if all_wrote.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+            }
+        }
         if writer.uses_bf16_affine_twin(patch_size, temporal_patch_size, output.len()) {
             Self::patchify_image_rgb_wire_twin14(
                 raw,
@@ -1894,6 +1947,10 @@ impl QwenVLProcessorBase {
 }
 
 trait QwenRunWriter: StripWriter {
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    fn bf16_affine_params(&self) -> Option<VerifiedBf16Affine> {
+        None
+    }
     fn uses_bf16_affine_twin(&self, _patch: usize, _temporal: usize, _wire_bytes: usize) -> bool {
         false
     }
@@ -1906,6 +1963,12 @@ trait QwenRunWriter: StripWriter {
 }
 
 impl QwenRunWriter for WireWriter {
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    #[inline(always)]
+    fn bf16_affine_params(&self) -> Option<VerifiedBf16Affine> {
+        WireWriter::bf16_affine_params(self)
+    }
+
     #[inline(always)]
     fn uses_bf16_affine_twin(&self, patch: usize, temporal: usize, wire_bytes: usize) -> bool {
         WireWriter::uses_bf16_affine_twin(self, patch, temporal, wire_bytes)
@@ -3512,9 +3575,16 @@ mod layout_tests {
             let before = split_counts();
             let _ = three_layouts(patch);
             let after = split_counts();
+            // The vector kernels run only where AVX2 is left to the runtime test
+            // (`kernel_or_plain!`); a build with AVX2 on everywhere runs the plain form, with no
+            // eight-pixel step.
+            let kernels = cfg!(all(target_arch = "x86_64", not(target_feature = "avx2")))
+                && RgbSplitter::detect().is_vector();
+            let fused_wire = kernels && matches!(patch, 14 | 16);
+            let wire_splits = if fused_wire { 0 } else { 8 };
             let calls = |split| match split {
                 SubPatchSplit::Rows => 0,
-                _ => 8 * 2 + 8 + 8 * 2,
+                _ => 8 * 2 + wire_splits + 8 * 2,
             };
             let (short, whole) = match image {
                 SubPatchSplit::Short => (calls(image), 0),
@@ -3526,17 +3596,12 @@ mod layout_tests {
                 (short, whole),
                 "patch {patch}: calls of each split"
             );
-            // The vector kernels run only where AVX2 is left to the runtime test
-            // (`kernel_or_plain!`); a build with AVX2 on everywhere runs the plain form, with no
-            // eight-pixel step.
-            let kernels = cfg!(all(target_arch = "x86_64", not(target_feature = "avx2")))
-                && RgbSplitter::detect().is_vector();
             let steps = if kernels && image == SubPatchSplit::Short {
                 if patch == 14 {
                     // Only the final row of each frame's bottom-right sub-patch has fewer than 48
-                    // bytes left and takes two 8-pixel steps (image bytes 2, image wire 1, video 2
-                    // = 5).
-                    5 * 2
+                    // bytes left and takes two 8-pixel steps (image bytes 2, video 2 = 4; bf16
+                    // wire takes the fused band writer).
+                    4 * 2
                 } else {
                     short * patch * if patch > SHORT_RUN { 2 } else { 1 }
                 }
@@ -3651,7 +3716,7 @@ mod layout_tests {
 
     #[test]
     fn patch14_temporal2_bf16_twin_wire_respects_size_bound() {
-        use crate::pixel_convert::twin14_probe;
+        use crate::pixel_convert::{patch_grid_probe, twin14_probe};
 
         let p14 = QwenVLProcessorBase::new(QwenVLConfig {
             patch_size: 14,
@@ -3693,20 +3758,218 @@ mod layout_tests {
                 .encoder_input
                 .write_as(EncoderDtype::BFloat16);
             assert_eq!(want.len(), len);
-            let (calls, dirty) = on_caller(|| {
+            let (calls, band_calls_delta, dirty) = on_caller(|| {
                 let before = twin14_probe::count();
+                let before_band = patch_grid_probe::count();
                 let mut dirty = vec![0xA5u8; len];
                 p14.patchify_image_rgb_wire_with(&image, grid_h, grid_w, &mut dirty, &writer)
                     .unwrap();
-                (twin14_probe::count() - before, dirty)
+                (
+                    twin14_probe::count() - before,
+                    patch_grid_probe::count() - before_band,
+                    dirty,
+                )
             });
             let expected_calls = if expect_twin { grid_h * grid_w * 3 } else { 0 };
             assert_eq!(
                 calls, expected_calls,
                 "road mismatch for {w}x{h} (wire={len})"
             );
+            let expect_band = usize::from(
+                cfg!(all(target_arch = "x86_64", not(target_feature = "avx2"))) && has_twin,
+            );
+            assert_eq!(
+                band_calls_delta, expect_band,
+                "band writer call count mismatch for {w}x{h} (wire={len})"
+            );
             assert_eq!(dirty, want, "bytes mismatch for {w}x{h}");
         }
+    }
+
+    #[test]
+    fn bf16_qwen_band_writer_dispatches_for_patch_14_and_16_and_falls_back_otherwise() {
+        use crate::pixel_convert::patch_grid_probe;
+
+        let can_dispatch = {
+            #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+            {
+                std::arch::is_x86_feature_detected!("avx2")
+            }
+            #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+            {
+                false
+            }
+        };
+
+        let make_proc =
+            |patch_size: usize, temporal_patch_size: usize, mean: [f64; 3], std: [f64; 3]| {
+                QwenVLProcessorBase::new(QwenVLConfig {
+                    patch_size,
+                    merge_size: 2,
+                    temporal_patch_size,
+                    min_pixels: 1,
+                    max_pixels: 16_777_216,
+                    mean,
+                    std,
+                    ..create_test_config()
+                })
+            };
+        let clip_mean = [0.481_454_66, 0.457_827_5, 0.408_210_73];
+        let clip_std = [0.268_629_54, 0.261_302_58, 0.275_777_11];
+        let three_op_mean = [0.025; 3];
+        let three_op_std = [0.885; 3];
+
+        for (label, patch, temporal, mean, std, dtype, expect_hit) in [
+            (
+                "patch14_t2_bf16",
+                14usize,
+                2usize,
+                clip_mean,
+                clip_std,
+                EncoderDtype::BFloat16,
+                can_dispatch,
+            ),
+            (
+                "patch16_t2_bf16",
+                16,
+                2,
+                clip_mean,
+                clip_std,
+                EncoderDtype::BFloat16,
+                can_dispatch,
+            ),
+            (
+                "patch14_t1_fallback",
+                14,
+                1,
+                clip_mean,
+                clip_std,
+                EncoderDtype::BFloat16,
+                false,
+            ),
+            (
+                "patch14_t3_fallback",
+                14,
+                3,
+                clip_mean,
+                clip_std,
+                EncoderDtype::BFloat16,
+                false,
+            ),
+            (
+                "patch12_t2_fallback",
+                12,
+                2,
+                clip_mean,
+                clip_std,
+                EncoderDtype::BFloat16,
+                false,
+            ),
+            (
+                "three_op_norm_fallback",
+                14,
+                2,
+                three_op_mean,
+                three_op_std,
+                EncoderDtype::BFloat16,
+                false,
+            ),
+            (
+                "patch16_f32_fallback",
+                16,
+                2,
+                clip_mean,
+                clip_std,
+                EncoderDtype::Float32,
+                false,
+            ),
+            (
+                "patch16_f16_fallback",
+                16,
+                2,
+                clip_mean,
+                clip_std,
+                EncoderDtype::Float16,
+                false,
+            ),
+        ] {
+            let proc = make_proc(patch, temporal, mean, std);
+            let (w, h) = (patch * 4, patch * 2);
+            let img = hashed(w, h);
+            let want = proc
+                .preprocess(&[&img])
+                .unwrap()
+                .encoder_input
+                .write_as(dtype);
+            let (calls, got) = on_caller(|| {
+                let before = patch_grid_probe::count();
+                let res = proc.preprocess_wire(&[&img], dtype);
+                assert!(res.is_some(), "{label}: preprocess_wire returned None");
+                let inputs = res.unwrap().unwrap();
+                assert!(
+                    matches!(inputs.encoder_input, EncoderInput::Wire { .. }),
+                    "{label}: expected EncoderInput::Wire"
+                );
+                let out = inputs.encoder_input.into_bytes_as(dtype).unwrap();
+                (patch_grid_probe::count() - before, out)
+            });
+            assert_eq!(got, want, "{label}: wire bytes mismatch");
+            assert_eq!(
+                calls,
+                usize::from(expect_hit),
+                "{label}: expected band writer calls={}, got {calls}",
+                usize::from(expect_hit)
+            );
+        }
+
+        let u8_proc = make_proc(16, 2, clip_mean, clip_std);
+        let u8_img = hashed(64, 32);
+        let (u8_calls, u8_wire) = on_caller(|| {
+            let before = patch_grid_probe::count();
+            let res = u8_proc.preprocess_wire(&[&u8_img], EncoderDtype::Uint8);
+            (patch_grid_probe::count() - before, res)
+        });
+        assert!(u8_wire.is_none(), "Uint8 preprocess_wire must return None");
+        assert_eq!(u8_calls, 0, "Uint8 must not enter band writer");
+
+        // 224x224 aligns with both 2*14 and 2*16 and produces a 602,112 B wire above SMALLEST.
+        static DIRTY_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        buffer_pool::with_pool(&DIRTY_POOL, || {
+            for patch in [14usize, 16usize] {
+                let proc = make_proc(patch, 2, clip_mean, clip_std);
+                let img = hashed(224, 224);
+                let want = proc
+                    .preprocess(&[&img])
+                    .unwrap()
+                    .encoder_input
+                    .write_as(EncoderDtype::BFloat16);
+                assert!(
+                    want.len() >= buffer_pool::SMALLEST,
+                    "patch={patch}: wire length {} must meet SMALLEST",
+                    want.len()
+                );
+                let mut seeded = buffer_pool::take(want.len());
+                seeded.fill(0xA5);
+                let seeded_ptr = seeded.as_ptr();
+                buffer_pool::recycle(seeded);
+                let got = proc
+                    .preprocess_wire(&[&img], EncoderDtype::BFloat16)
+                    .unwrap()
+                    .unwrap()
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::BFloat16)
+                    .unwrap();
+                assert_eq!(
+                    got.as_ptr(),
+                    seeded_ptr,
+                    "patch={patch}: preprocess_wire must reuse the seeded dirty pool buffer"
+                );
+                assert_eq!(
+                    got, want,
+                    "patch={patch}: dirty pooled wire buffer must be overwritten whole"
+                );
+            }
+        });
     }
 
     #[test]

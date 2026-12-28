@@ -579,7 +579,6 @@ fn delay_load_limit_spec(generation: u64, delay_ms: Option<u32>) -> PolicySpec {
                         }}]
                     }},
                     "scheduler": {{
-                        "mode": "enforce",
                         "retry_after_s": {{ "min": 1, "max": 5 }},
                         "queues": [{{ "size": 4, "timeout_ms": 100 }}]
                     }}
@@ -734,7 +733,6 @@ fn load_limit_only_sent_timing_spec(
     }
     let scheduler = if scheduled {
         r#", "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 5 },
             "queues": [{ "size": 4, "timeout_ms": 100 }]
         }"#

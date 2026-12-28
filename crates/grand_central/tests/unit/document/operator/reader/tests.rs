@@ -570,16 +570,26 @@ fn a_sessions_rule_that_writes_sticky_header_or_headers_is_told_view_routing_key
 fn an_admission_that_writes_the_old_word_of_its_mode_is_told_the_modes_words() {
     let old = ["log", "only"].join("-");
     let yaml = format!(
-        "apiVersion: smg.policy/v1\nprofiles:\n  default: {{pick: random}}\nadmissions:\n  batch:\n    scheduler:\n      mode: {old}\n"
+        "apiVersion: smg.policy/v1\nprofiles:\n  default: {{pick: random}}\nadmissions:\n  batch:\n    rate_limits:\n      - requests_per_minute: 60\n        mode: {old}\n"
     );
     let refused = refusal(Format::Yaml, yaml.as_bytes());
     let begins = format!(
-        "not a policy spec in yaml: admissions.batch.scheduler.mode: unknown variant `{old}`"
+        "not a policy spec in yaml: admissions.batch.rate_limits[0].mode: unknown variant `{old}`"
     );
     assert!(
         refused.starts_with(&begins) && refused.contains("`count-only`"),
         "{refused}"
     );
+    for mode in ["count-only", "enforce"] {
+        let yaml = format!(
+            "apiVersion: smg.policy/v1\nprofiles:\n  default: {{pick: random}}\nadmissions:\n  batch:\n    scheduler:\n      mode: {mode}\n"
+        );
+        let refused = refusal(Format::Yaml, yaml.as_bytes());
+        assert_eq!(
+            refused,
+            "not a policy spec in yaml: admissions.batch.scheduler.mode: the key `mode` was removed: a written `scheduler` always enforces"
+        );
+    }
 }
 
 #[test]

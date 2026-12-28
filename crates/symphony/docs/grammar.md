@@ -57,6 +57,9 @@ once, before the first block alone: behind a block it would close nothing.
 So no prose stands between a close the model writes and the call, and an engine that applies the
 grammar after the model's own close reads the text it read before. The Lark spelling keeps the
 close writable in the text, since its lexer ends a text at one following word.
+Where no call is owed, the tag of the `attributed` syntaxes and of a call given as data takes no
+free-text prefix: an engine could end it inside the call's marker and write the rest as free text, a
+call no tag constrains. Its own free text holds the thought.
 A table without a thought has nothing to wrap, and the tag comes back as it is; a thought that
 closes only into the block has no prefix, its close being its own way in, and the table gives `None`
 rather than a tag the model could write inside its thought; a thought that closes into the text

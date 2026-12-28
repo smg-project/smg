@@ -412,6 +412,7 @@ async fn relay_failure_without_load_sink_drains_contact_before_reopen() {
         load_sink: None,
         wake: wake.as_ref(),
         avail: &parking_lot::Mutex::new(()),
+        incarnation: AtomicU64::new(0),
     };
     let started = tokio::time::Instant::now();
     let round = Rounds::subscription_round(&sub, &mut backoff, &mut leaving).await;

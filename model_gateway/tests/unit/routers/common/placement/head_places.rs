@@ -12,7 +12,9 @@ use tokio::sync::oneshot;
 use super::*;
 use crate::{
     app_context::{
-        worker_follower_tests::{controller_config, link, tell_over, until, MODEL},
+        worker_follower_tests::{
+            controller_config, controller_shutdown, link, tell_over, until, MODEL,
+        },
         AppContext,
     },
     config::RouterConfig,
@@ -88,9 +90,7 @@ async fn a_prompt_under_prefix_hash_keeps_its_gateways_worker_under_a_controller
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));

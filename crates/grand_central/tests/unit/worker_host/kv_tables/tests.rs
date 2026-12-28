@@ -772,6 +772,7 @@ fn a_snapshots_start_a_long_gap_and_a_clear_among_the_events_each_empty_the_rank
         snapshot: Some(SnapshotChunk {
             unknown_before: false,
         }),
+        publisher_incarnation: 0,
     };
     store.resync(a, None, ResyncReason::Snapshot);
     assert_eq!(held(&store, MODEL, &[1, 2, 3]), BTreeMap::new());
@@ -945,6 +946,7 @@ fn a_snapshot_said_to_every_rank_of_its_engine_leaves_each_what_the_snapshot_hol
         snapshot: Some(SnapshotChunk {
             unknown_before: false,
         }),
+        publisher_incarnation: 0,
     };
     let new = chain(&[7, 8]);
     let first = vec![
@@ -985,6 +987,7 @@ fn a_second_snapshot_leaves_nothing_of_the_first_and_a_chunk_alone_only_adds() {
         snapshot: Some(SnapshotChunk {
             unknown_before: false,
         }),
+        publisher_incarnation: 0,
     };
     let (first, second) = (chain(&[1, 2, 3]), chain(&[7, 8]));
     store.resync(a, None, ResyncReason::Snapshot);
@@ -1018,6 +1021,7 @@ fn an_abandoned_snapshot_keeps_its_blocks_and_starts_its_cursor_over() {
         snapshot: Some(SnapshotChunk {
             unknown_before: false,
         }),
+        publisher_incarnation: 0,
     };
     let (first, second) = (chain(&[1, 2, 3]), chain(&[7, 8]));
     store.resync(a, None, ResyncReason::Snapshot);
@@ -1523,6 +1527,7 @@ fn a_publisher_restart_and_a_resync_clear_the_rank_and_a_removal_forgets_it() {
         sequence: 2,
         clears: true,
         snapshot: None,
+        publisher_incarnation: 0,
     };
     assert_eq!(
         sink.admit_through(id, 0, clearing, &mut one_block(2)),
@@ -1552,6 +1557,7 @@ fn a_publisher_restart_and_a_resync_clear_the_rank_and_a_removal_forgets_it() {
         snapshot: Some(SnapshotChunk {
             unknown_before: true,
         }),
+        publisher_incarnation: 0,
     };
     sink.resync(id, Some(0), ResyncReason::Snapshot);
     assert_eq!(

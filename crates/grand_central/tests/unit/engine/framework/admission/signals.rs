@@ -330,7 +330,7 @@ fn two_far_apart_limits_restated_small_hold_each_worker_to_its_own() {
 }
 
 #[test]
-fn a_worker_with_no_record_is_vetoed_only_by_limits_that_read_no_report() {
+fn a_worker_with_no_record_is_vetoed_only_by_local_sends_under_known_ceilings() {
     const SENT: CostTerm = CostTerm::SentRequests;
     let cases = [
         ("load", reading(&[(QUEUED, 1.0)], None, 1.0, None), false),
@@ -338,12 +338,12 @@ fn a_worker_with_no_record_is_vetoed_only_by_limits_that_read_no_report() {
         (
             "load and sends",
             reading(&[(QUEUED, 1.0), (SENT, 1.0)], None, 1.0, None),
-            false,
+            true,
         ),
         (
             "signal and sends",
             reading(&[(SENT, 1.0)], Some(1.0), 1.0, None),
-            false,
+            true,
         ),
         (
             "sends against a signalled capacity",

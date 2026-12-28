@@ -48,7 +48,7 @@ use crate::{
     service::{
         elector::{Fence, Take},
         proto::{self, replica_frame::Frame, replication_event::Event as Sent},
-        replication::{Entry, Event as Written, Log, NotLeading},
+        replication::{Entry, Event as Written, JoinPlace, Log, NotLeading},
     },
     store::{Journal, MemoryStore, Position, StoreCheckpoint, StoreSnapshot},
     worker_host::{Members, Objects},
@@ -69,6 +69,8 @@ const MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 const RATE_LIMIT_COPIES: &str = "x-smg-rate-limit-copies";
 const RATE_LIMIT_DELTAS: &str = "x-smg-rate-limit-deltas";
 const RATE_LIMIT_FALLBACKS: &str = "x-smg-rate-limit-fallbacks";
+const SNAPSHOT_GENERATION: &str = "x-smg-snapshot-generation";
+const TAKE_VERIFIED: &str = "x-smg-take-verified";
 
 /// Big-endian u64s giving the generation then each installed prefix in policy order.
 const RATE_LIMIT_THROUGH: &str = "x-smg-rate-limit-through-bin";
@@ -261,6 +263,7 @@ impl Replication {
         )?;
         feed.deltas = deltas.then_some((0, Vec::new()));
         feed.rate_limit_fallbacks = hello.rate_limit_copies && fallbacks;
+        feed.snapshot_generation = headers.get(SNAPSHOT_GENERATION).is_some_and(|v| v == "1");
         // Seen ahead of the stream's first look: a write that look misses wakes the stream.
         let woken = Box::pin(self.wakes.seen().next());
         let mut response = Response::new(Batches {
@@ -279,6 +282,10 @@ impl Replication {
             if deltas {
                 response.metadata_mut().insert(RATE_LIMIT_DELTAS, one);
             }
+        }
+        if hello.last_applied_seq != 0 && matches!(response.get_ref().feed.restore, Restore::No) {
+            let one = AsciiMetadataValue::from_static("1");
+            response.metadata_mut().insert(TAKE_VERIFIED, one);
         }
         Ok(response)
     }
@@ -378,10 +385,7 @@ impl Replication {
                 // The number is read before the document, as an apply holds the door's lock
                 // across the store's entry and the swap.
                 let number = self.store.snapshot().spec().generation();
-                let document = self
-                    .documents
-                    .as_ref()
-                    .and_then(|door| door.standing_sent());
+                let document = self.documents.as_deref().map(Generations::standing_sent);
                 let full = set
                     .map(|s| self.full_for(&s, term, &clock))
                     .transpose()?
@@ -532,7 +536,7 @@ impl Leave {
 
 #[derive(Debug, Default)]
 struct Kept {
-    head: Mutex<Weak<StoreCheckpoint>>,
+    head: Mutex<(u64, Weak<StoreCheckpoint>)>,
     holds: Mutex<Vec<Arc<Hold>>>,
     freed: watch::Sender<()>,
 }
@@ -628,12 +632,12 @@ impl Kept {
         log: &Log,
     ) -> Arc<StoreCheckpoint> {
         let mut kept = self.head.lock();
-        let head = log.head();
-        if let Some(cut) = kept.upgrade().filter(|cut| cut.at == head) {
+        let head = log.head_and_restarts();
+        if let Some(cut) = kept.1.upgrade().filter(|cut| (cut.at, kept.0) == head) {
             return cut;
         }
-        let cut = Arc::new(objects.checkpoint(store));
-        *kept = Arc::downgrade(&cut);
+        let (restarts, cut) = log.cut_at(|| objects.checkpoint(store));
+        *kept = (restarts, Arc::downgrade(&cut));
         cut
     }
 }
@@ -785,6 +789,8 @@ const POLICY_READS: usize = 4;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Why {
     Place(Position),
+    Take(Position),
+    NoTake(Position),
     Backlog(u64),
     NoTerm,
     Sample,
@@ -800,6 +806,14 @@ impl fmt::Display for Why {
                 f,
                 "position {} is not held under term {}",
                 place.seq, place.term
+            ),
+            Self::Take(Position { seq, term }) => write!(
+                f,
+                "position {seq} under term {term} was written by another take"
+            ),
+            Self::NoTake(Position { seq, term }) => write!(
+                f,
+                "position {seq} under term {term} names no take this leader can match"
             ),
             Self::Backlog(events) => write!(
                 f,
@@ -847,6 +861,7 @@ struct Feed {
     rate_limit_copies: bool,
     deltas: Option<Installed>,
     rate_limit_fallbacks: bool,
+    snapshot_generation: bool,
     copying: Option<Reservation>,
     source: Replication,
     standby: String,
@@ -878,15 +893,14 @@ impl Feed {
             0 => ring,
             most => u64::from(most).min(ring),
         };
-        let log = &source.log;
-        let (place, held) = match log.first() {
-            Some(first) if place == Position::default() => (first, true),
-            _ => (place, log.holds(place)),
-        };
-        let restore = if held {
-            Restore::No
-        } else {
-            Restore::Word(Why::Place(place))
+        let by = hello.last_applied_acquired_by.clone();
+        let stated =
+            Take::stated(by, hello.last_applied_acquired_at_micros, place.term).map(|(t, _)| t);
+        let (place, held, restore) = match source.log.join_at(place, term, &take, stated.as_ref()) {
+            JoinPlace::Held(place) => (place, true, Restore::No),
+            JoinPlace::Missing => (place, false, Restore::Word(Why::Place(place))),
+            JoinPlace::OtherTake => (place, false, Restore::Word(Why::Take(place))),
+            JoinPlace::Unvouched => (place, false, Restore::Word(Why::NoTake(place))),
         };
         Self {
             term,
@@ -903,6 +917,7 @@ impl Feed {
             rate_limit_copies: false,
             deltas: None,
             rate_limit_fallbacks: false,
+            snapshot_generation: false,
             copying: None,
             source: source.clone(),
             standby: standby.to_owned(),
@@ -1167,14 +1182,14 @@ impl Feed {
             )));
         };
         batch.head_seq = self.head();
-        let first = batch
-            .snapshot
-            .as_mut()
-            .filter(|part| part.part == 0 && !self.rate_limit_copies);
-        if let (Some(part), Some(documents)) = (first, &self.source.documents) {
-            part.generation = documents.standing_sent().map(Box::new);
-        }
-        if let Some(part) = batch.snapshot.as_ref().filter(|part| part.part == 0) {
+        if let Some(part) = batch.snapshot.as_mut().filter(|part| part.part == 0) {
+            if !self.rate_limit_copies {
+                if let Some(documents) = &self.source.documents {
+                    part.generation = Some(Box::new(documents.standing_sent()));
+                }
+            }
+            part.generation
+                .take_if(|event| !self.snapshot_generation && event.document.is_none());
             self.restoring_spec = part
                 .generation
                 .as_ref()

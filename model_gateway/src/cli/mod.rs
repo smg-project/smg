@@ -105,7 +105,7 @@ fn write_flag_value<V: ValueEnum + std::fmt::Debug>(
 Shepherd Model Gateway - Rust-based inference gateway
 
 Usage:
-  smg spec [OPTIONS] <COMMAND>     Manage a Grand Central controller's policy
+  smg spec [OPTIONS] <COMMAND>     Read or preview a Grand Central controller's policy
   smg launch [OPTIONS]             Launch gateway (short command)
   amg launch [OPTIONS]             Launch gateway (alternative)
   shepherd-model-gateway launch [OPTIONS] Launch gateway (full name)

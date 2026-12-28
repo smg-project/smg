@@ -6,6 +6,8 @@ use tokio::sync::watch;
 pub struct BatchFacts {
     /// The publisher's sequence number: monotonic per rank, each rank its own counter.
     pub sequence: u64,
+    /// Non-zero publisher incarnation from the batch, or `0` from a legacy servicer.
+    pub publisher_incarnation: u64,
     pub clears: bool,
     pub snapshot: Option<SnapshotChunk>,
 }
@@ -63,6 +65,7 @@ impl ResyncReason {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KvCursor {
     pub applied: u64,
+    pub publisher_incarnation: u64,
     pub replay_pending: bool,
     pub degraded: bool,
 }

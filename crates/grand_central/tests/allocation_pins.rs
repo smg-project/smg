@@ -1597,6 +1597,200 @@ mod in_process {
         assert_eq!(rows[3], rows[2], "a count adds nothing to a box");
     }
 
+    #[cfg(all(feature = "follower", feature = "controller"))]
+    #[test]
+    fn decode_placed_on_current_handle_allocates_nothing() {
+        use std::{
+            net::{Ipv4Addr, SocketAddr},
+            sync::mpsc,
+            thread,
+        };
+
+        use smg_grand_central::{
+            document::DecodePick,
+            engine::{PublishedList, Role},
+            service::{
+                client::Link,
+                controller::{Config, Controller, Listener, Scope, State},
+            },
+            store::{MemoryStore, Registrant, WorkerFacts},
+            worker_host::{Members, Objects},
+        };
+        use smg_worker::{registry::WorkerRegistry, runtime::PoolRoutingSummary};
+        use tokio::{runtime, sync::oneshot};
+        use tonic::transport::Endpoint;
+
+        #[derive(Debug)]
+        struct Open;
+        impl PairAdmission for Open {
+            fn has_capacity(&self, _: usize) -> bool {
+                true
+            }
+            fn has_room(&self, _: usize) -> bool {
+                true
+            }
+        }
+
+        let make_spec = || {
+            let mut doc =
+                PolicySpec::pair_presets("round_robin", "round_robin").expect("pair preset");
+            doc.generation = 1;
+            doc.plans.pd_pair.decode = DecodePick::AfterPrefill;
+            AppliedSpec::validate(&doc).expect("spec validates")
+        };
+        let roles = [Role::Prefill, Role::Prefill, Role::Decode, Role::Decode];
+        let loopback = || SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+
+        let fill = move |objects: &Objects<Members>, store: &MemoryStore| {
+            for (at, role) in roles.iter().enumerate() {
+                let key = format!("http://decode-pin-{at}.fleet:8000");
+                let facts = WorkerFacts {
+                    key: key.clone(),
+                    engine: key,
+                    incarnation: 1,
+                    role: *role,
+                    models: vec![MODEL.to_owned()],
+                    dp_size: 1,
+                    ..WorkerFacts::default()
+                };
+                let id = objects
+                    .upsert(store, facts, Registrant::Control)
+                    .expect("upsert")
+                    .id();
+                let rev = objects.read_row(id).expect("row").revision;
+                objects.connect_row(store, id, rev);
+            }
+        };
+
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let server_spec = make_spec();
+        let server_thread = thread::spawn(move || {
+            let rt = runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .expect("server rt");
+            rt.block_on(async move {
+                let listener = |name: &str, scope| {
+                    Listener::of(name.to_owned(), loopback(), vec![scope], None)
+                };
+                let listeners = vec![
+                    listener("gateway", Scope::Gateway),
+                    listener("control", Scope::Control),
+                    listener("replication", Scope::Replication),
+                ];
+                let mut config =
+                    Config::of("alloc-pin-controller".to_owned(), listeners, loopback());
+                config.shutdown_settle = Duration::from_millis(10);
+                config.load_poll_interval = Duration::from_secs(3_600);
+                let mut controller = Controller::bind(config).await.expect("bind");
+                controller
+                    .identity_as_told("gateway")
+                    .expect("gateway listener");
+                let store = controller.store();
+                store.apply(server_spec).expect("apply spec");
+                fill(&controller.workers(), &store);
+                let addr = controller
+                    .addresses()
+                    .of(Scope::Gateway)
+                    .expect("gateway addr");
+                let mut readiness = controller.readiness();
+                let (stop_tx, stop_rx) = oneshot::channel::<()>();
+                let serving = controller.serve(async {
+                    let _ = stop_rx.await;
+                });
+                let leads = async {
+                    assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                    ready_tx.send((addr, stop_tx)).expect("send addr");
+                };
+                let (served, ()) = tokio::join!(serving, leads);
+                served.expect("clean stop");
+            });
+        });
+        let (addr, stop_tx) = ready_rx.recv().expect("controller ready");
+
+        let dials = runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("client rt");
+        let link = dials.block_on(async {
+            let endpoint = Endpoint::from_shared(format!("http://{addr}")).expect("endpoint");
+            Link::connect(endpoint, "alloc-pin-gateway")
+                .await
+                .expect("link connected")
+        });
+
+        let store = MemoryStore::new();
+        let objects: Objects<Members> = Objects::new(Arc::new(WorkerRegistry::new()));
+        fill(&objects, &store);
+        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(make_spec())));
+
+        let all = objects.registry().get_all();
+        let prefills: Arc<[Arc<dyn Worker>]> = all
+            .iter()
+            .filter(|w| *w.worker_type() == WorkerType::Prefill)
+            .cloned()
+            .collect();
+        let decodes: Arc<[Arc<dyn Worker>]> = all
+            .iter()
+            .filter(|w| *w.worker_type() == WorkerType::Decode)
+            .cloned()
+            .collect();
+        let prefills = PublishedList::with_summary(
+            Arc::clone(&prefills),
+            PoolRoutingSummary::from_workers(&prefills),
+        );
+        let decodes = PublishedList::with_summary(
+            Arc::clone(&decodes),
+            PoolRoutingSummary::from_workers(&decodes),
+        );
+        let every = [0u32, 1];
+        let classes = PartnerClasses::number(2, [&every[..], &every[..]]);
+        let wait = Duration::from_secs(10);
+        let ok = || Outcome::reported(200, TransportClass::Ok);
+
+        let mut measured = Vec::new();
+        for round in 0..8 {
+            let lists = PairLists::of(prefills.lent(), decodes.lent(), &classes, &Open);
+            let mut request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists));
+            request.decode_again = true;
+            let asked = engine.place_asked(&link, &objects, &request, wait);
+            let placement = dials
+                .block_on(asked)
+                .place(&request)
+                .expect("pair placement");
+            let (mut prefill, decode) = placement.kept().sides();
+            let mut decode = decode.expect("decode side");
+            prefill.sent();
+            let until = Instant::now() + wait;
+            loop {
+                let asked = dials.block_on(decode.decode_asked(&objects, &request, wait));
+                let (res, allocs) = allocations_during(|| decode.decode_placed(asked, &request));
+                if res.is_ok() {
+                    if round >= 4 {
+                        measured.push(allocs);
+                    }
+                    break;
+                }
+                assert!(Instant::now() < until, "controller accepted decode_asked");
+            }
+            decode.sent();
+            prefill.side_end().reported(ok());
+            decode.side_end().reported(ok());
+        }
+
+        drop(stop_tx);
+        dials.block_on(link.closed());
+        server_thread.join().expect("server exited");
+        assert!(!measured.is_empty(), "measured decode_placed rounds");
+        assert_eq!(
+            measured,
+            vec![0; measured.len()],
+            "decode_placed on current handle must not allocate"
+        );
+    }
+
     #[test]
     fn a_held_request_allocates_its_guard_once_and_nothing_with_no_lease() {
         let ok = || Outcome::reported(200, TransportClass::Ok);
@@ -2242,7 +2436,6 @@ mod in_process {
         let admission: Admission = serde_json::from_value(json!({
             "load_limits": { "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] },
             "scheduler": {
-                "mode": "enforce",
                 "retry_after_s": { "min": 1, "max": 2 },
                 "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
             },

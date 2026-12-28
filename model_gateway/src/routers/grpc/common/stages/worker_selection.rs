@@ -52,6 +52,7 @@ use crate::{
             overload,
             pair_index::{PdPairIndex, PdWire},
             pd_admission::{self, PdAdmissionGuard, Tried},
+            place_request::seeds,
             placement::{
                 self, CandidateFilter, EngineMiss, PairFailure, PipelinePin, Placed,
                 PlacementFailure, PlacementInputs, RefusalSite,
@@ -73,6 +74,7 @@ use crate::{
             },
             multimodal::{self, pipeline_admits},
         },
+        http::router::take_paid_admission,
         inference_pool::{
             backend_tls_unsupported, pool_unavailable, pool_unsupported_mode, scope_of_meta,
             InferencePoolScope,
@@ -481,6 +483,46 @@ impl WorkerSelectionStage {
         self.policy_registry.dispatch_shed(&self.worker_registry)
     }
 
+    /// Names on each request of `plan` the peer that its worker, a pair's prefill, reads a cached
+    /// prefix from. Only a gRPC worker streams its cache events, so no other's own share is known.
+    /// A batch starts no lookup past `within`, but its first prompt always asks: a send waits for
+    /// `within` and one lookup more at most.
+    pub(crate) fn name_peers(
+        &self,
+        plan: &mut ExecutionPlan,
+        workers: &WorkerSelection,
+        model: &str,
+        namespace: Option<CacheNamespace>,
+        within: Duration,
+    ) {
+        let reader = workers.prefill_worker().or_else(|| workers.single());
+        let Some(reader) = reader.filter(|worker| {
+            worker.metadata().peer_prefix.is_some()
+                && *worker.connection_mode() == ConnectionMode::Grpc
+        }) else {
+            return;
+        };
+        let Some(engine) = self.policy_registry.engine() else {
+            return;
+        };
+        let started = Instant::now();
+        for (asked, request) in plan.generate_requests_mut().enumerate() {
+            if asked > 0 && started.elapsed() >= within {
+                break;
+            }
+            let tokens = request.token_ids();
+            let at = |address: &str| self.worker_registry.get_by_url(address);
+            let source = engine.peer_source(reader.as_ref(), model, tokens, seeds(namespace), at);
+            let Some(source) = source else {
+                continue;
+            };
+            let held = source.tokens;
+            if request.set_peer_source(Some(source)) {
+                Metrics::record_peer_source(held);
+            }
+        }
+    }
+
     /// Not a `PipelineStage` impl: that trait boxes the future of every call, one allocation per
     /// request.
     pub(crate) async fn execute(&self, ctx: &mut RequestContext) -> Result<(), Response> {
@@ -514,6 +556,7 @@ struct SelectionInputs<'a> {
     partition: CachePartitionDemand,
     wire: Option<WireConstraint>,
     model_id: &'a str,
+    paid_admission: Option<Arc<str>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -613,6 +656,10 @@ impl<'a> SelectionInputs<'a> {
             hints: false,
             detail: false,
         });
+        let paid_admission = input
+            .tenant_request_meta
+            .as_ref()
+            .and_then(take_paid_admission);
         Self {
             intermediate,
             media_refs,
@@ -631,6 +678,7 @@ impl<'a> SelectionInputs<'a> {
             partition,
             wire,
             model_id,
+            paid_admission,
         }
     }
 
@@ -684,6 +732,8 @@ impl<'a> SelectionInputs<'a> {
             hold: None,
             asked_again: false,
             missed: None,
+            paid_admission: self.paid_admission.as_ref(),
+            paid_admission_kept: None,
         }
     }
 }
@@ -795,6 +845,7 @@ impl WorkerSelectionStage {
                         own,
                         None,
                         None,
+                        None,
                     )
                 } else {
                     let decider = own.decider(&self.policy_registry).requiring(|| {
@@ -843,6 +894,7 @@ impl WorkerSelectionStage {
                             own,
                             answer.take(),
                             Some(&hold),
+                            inputs.paid_admission.as_ref(),
                         );
                         let Some(turn) = placement::turn(hold, &self.policy_registry) else {
                             break selected;
@@ -1184,6 +1236,7 @@ impl WorkerSelectionStage {
                             hold: None,
                             asked_again: false,
                             missed: None,
+                            ..Default::default()
                         };
                         let snapshot = self.canonical_snapshot(model_id);
                         let ask = asking.ask_of(
@@ -1216,6 +1269,7 @@ impl WorkerSelectionStage {
                     restated,
                     own,
                     answer,
+                    None,
                     None,
                 ) {
                     Ok(w) => {
@@ -1275,6 +1329,7 @@ impl WorkerSelectionStage {
                     hold: None,
                     asked_again: false,
                     missed: None,
+                    ..Default::default()
                 };
                 let pd_stated = ctx.pd_stated;
                 let before = &ctx.workers;
@@ -1484,6 +1539,7 @@ impl WorkerSelectionStage {
             hold: None,
             asked_again: false,
             missed: None,
+            ..Default::default()
         };
         let answer = call(placement::DecodeCall {
             registry: &self.worker_registry,
@@ -2893,6 +2949,7 @@ impl WorkerSelectionStage {
         own: placement::OwnPlacer,
         answer: Option<placement::AskedSingle<'_>>,
         hold: Option<&placement::RequestHold>,
+        paid_admission: Option<&Arc<str>>,
     ) -> Result<Placed, placement::SingleMiss> {
         let snapshot = self.canonical_snapshot(model_id);
         // The demand as the request states it, not what the pool's windows leave, keeps the budget
@@ -2929,6 +2986,7 @@ impl WorkerSelectionStage {
             own,
             answer,
             hold,
+            paid_admission,
         )
     }
 
@@ -2964,6 +3022,7 @@ impl WorkerSelectionStage {
             placement::OwnPlacer(self.policy_registry.engine()),
             None,
             None,
+            None,
         )
         .ok()
         .map(Placed::into_worker)
@@ -2991,6 +3050,7 @@ impl WorkerSelectionStage {
         own: placement::OwnPlacer,
         answer: Option<placement::AskedSingle<'_>>,
         hold: Option<&placement::RequestHold>,
+        paid_admission: Option<&Arc<str>>,
     ) -> Result<Placed, placement::SingleMiss> {
         let media = MediaDemands::NONE.with_wire(wire);
         let pinned = |worker: &dyn Worker| {
@@ -3024,6 +3084,8 @@ impl WorkerSelectionStage {
                 hold,
                 asked_again: false,
                 missed: None,
+                paid_admission,
+                paid_admission_kept: None,
             },
             stated,
             answer,
@@ -4271,6 +4333,7 @@ impl SelectionBench {
                 placement::OwnPlacer(self.stage.policy_registry.engine()),
                 None,
                 None,
+                None,
             )
             .ok()
             .map(Placed::into_worker)
@@ -4376,6 +4439,10 @@ mod holds_by_tokens;
 #[cfg(test)]
 #[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/pair_callers.rs"]
 mod pair_callers;
+
+#[cfg(test)]
+#[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/peer_names.rs"]
+mod peer_names;
 
 #[cfg(test)]
 #[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/selection_tags.rs"]
@@ -5400,6 +5467,7 @@ mod tests {
                 placement::OwnPlacer(stage.policy_registry.engine()),
                 None,
                 None,
+                None,
             )
             .expect("a worker")
     }
@@ -5423,8 +5491,9 @@ mod tests {
             app_context::{
                 worker_follower_tests::{
                     after_answer_wait, binding_the_tenant_alone, controller_config,
-                    gateway_following, link, placed_without_controller, proven_from_its_first_lead,
-                    tell_over, until, until_one_waits, Apart, ANSWER_WAIT_MS, MODEL, PUSHED,
+                    controller_shutdown, gateway_following, link, placed_without_controller,
+                    proven_from_its_first_lead, tell_over, until, until_one_waits, Apart,
+                    ANSWER_WAIT_MS, MODEL, PUSHED,
                 },
                 AppContext,
             },
@@ -5621,9 +5690,7 @@ mod tests {
             let mut readiness = controller.readiness();
             let (store, holder) = (controller.store(), controller.workers());
             let (stop, stopped) = oneshot::channel::<()>();
-            let served = controller.serve(async {
-                let _ = stopped.await;
-            });
+            let served = controller.serve(controller_shutdown(stopped));
 
             let gateway = async {
                 assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -5710,9 +5777,7 @@ mod tests {
             let mut readiness = controller.readiness();
             let (store, holder) = (controller.store(), controller.workers());
             let (stop, stopped) = oneshot::channel::<()>();
-            let served = controller.serve(async {
-                let _ = stopped.await;
-            });
+            let served = controller.serve(controller_shutdown(stopped));
 
             let gateway = async {
                 assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -5790,9 +5855,7 @@ mod tests {
             let mut readiness = controller.readiness();
             let (store, holder) = (controller.store(), controller.workers());
             let (stop, stopped) = oneshot::channel::<()>();
-            let served = controller.serve(async {
-                let _ = stopped.await;
-            });
+            let served = controller.serve(controller_shutdown(stopped));
 
             let gateway = async {
                 assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -5882,9 +5945,7 @@ mod tests {
                 .expect("the gateway scope is mounted");
             let mut readiness = controller.readiness();
             let (stop, stopped) = oneshot::channel::<()>();
-            let served = controller.serve(async {
-                let _ = stopped.await;
-            });
+            let served = controller.serve(controller_shutdown(stopped));
 
             let gateway = async {
                 assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -6210,9 +6271,7 @@ mod tests {
             let mut readiness = controller.readiness();
             let (store, holder) = (controller.store(), controller.workers());
             let (stop, stopped) = oneshot::channel::<()>();
-            let served = controller.serve(async {
-                let _ = stopped.await;
-            });
+            let served = controller.serve(controller_shutdown(stopped));
 
             let gateway = async {
                 assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -6297,9 +6356,7 @@ mod tests {
             let mut readiness = controller.readiness();
             let (store, holder) = (controller.store(), controller.workers());
             let (stop, stopped) = oneshot::channel::<()>();
-            let served = controller.serve(async {
-                let _ = stopped.await;
-            });
+            let served = controller.serve(controller_shutdown(stopped));
 
             let gateway = async {
                 assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -6400,9 +6457,7 @@ mod tests {
             let mut readiness = controller.readiness();
             let (store, holder) = (controller.store(), controller.workers());
             let (stop, stopped) = oneshot::channel::<()>();
-            let served = controller.serve(async {
-                let _ = stopped.await;
-            });
+            let served = controller.serve(controller_shutdown(stopped));
 
             let gateway = async {
                 assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -6454,9 +6509,7 @@ mod tests {
                 .expect("the gateway scope is mounted");
             let mut readiness = controller.readiness();
             let (stop, stopped) = oneshot::channel::<()>();
-            let served = controller.serve(async {
-                let _ = stopped.await;
-            });
+            let served = controller.serve(controller_shutdown(stopped));
 
             let gateway = async {
                 assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -6518,7 +6571,7 @@ mod tests {
             let mut page = String::new();
             let engine = app.policy_registry.engine().expect("the engine runs");
             engine.render_series(&mut page);
-            let rows = r#"smg_policy_admission_requests_total{admission="batch","#;
+            let rows = r#"smg_policy_admission_rate_limit_requests_total{admission="batch","#;
             let counts = page.lines().filter(|line| line.starts_with(rows));
             counts
                 .filter_map(|line| line.rsplit(' ').next()?.parse::<u64>().ok())
@@ -6549,20 +6602,11 @@ mod tests {
             let spec = PolicySpec::pair_presets("round_robin", "round_robin");
             let mut spec = spec.expect("the pair presets");
             let judging = serde_json::json!({
-                "load_limits": {
-                    "prefill": [{
-                        "limit": 8,
-                        "metrics": [{ "name": "sent.requests" }],
-                    }],
-                },
-                "scheduler": {
-                    "retry_after_s": { "min": 1, "max": 2 },
-                    "queues": [{
-                        "priority": 0,
-                        "size": 8,
-                        "timeout_ms": 60000,
-                    }],
-                },
+                "rate_limits": [{
+                    "by": "admission",
+                    "requests_per_minute": 600,
+                    "mode": "count-only",
+                }],
             });
             let judging = serde_json::from_value(judging).expect("an admission");
             spec.admissions.insert("batch".to_owned(), judging);
@@ -6655,9 +6699,7 @@ mod tests {
             let mut readiness = controller.readiness();
             let (store, holder) = (controller.store(), controller.workers());
             let (stop, stopped) = oneshot::channel::<()>();
-            let served = controller.serve(async {
-                let _ = stopped.await;
-            });
+            let served = controller.serve(controller_shutdown(stopped));
 
             let gateway = async {
                 assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -6798,9 +6840,7 @@ mod tests {
             let mut readiness = controller.readiness();
             let (store, holder) = (controller.store(), controller.workers());
             let (stop, stopped) = oneshot::channel::<()>();
-            let served = controller.serve(async {
-                let _ = stopped.await;
-            });
+            let served = controller.serve(controller_shutdown(stopped));
 
             let gateway = async {
                 assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -6861,9 +6901,7 @@ mod tests {
             let mut readiness = controller.readiness();
             let (store, holder) = (controller.store(), controller.workers());
             let (stop, stopped) = oneshot::channel::<()>();
-            let served = controller.serve(async {
-                let _ = stopped.await;
-            });
+            let served = controller.serve(controller_shutdown(stopped));
 
             let gateway = async {
                 assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -7110,9 +7148,7 @@ mod tests {
             let mut readiness = controller.readiness();
             let (store, holder) = (controller.store(), controller.workers());
             let (stop, stopped) = oneshot::channel::<()>();
-            let served = controller.serve(async {
-                let _ = stopped.await;
-            });
+            let served = controller.serve(controller_shutdown(stopped));
 
             let gateway = async {
                 assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -7205,9 +7241,7 @@ mod tests {
             let mut readiness = controller.readiness();
             let (store, holder) = (controller.store(), controller.workers());
             let (stop, stopped) = oneshot::channel::<()>();
-            let served = controller.serve(async {
-                let _ = stopped.await;
-            });
+            let served = controller.serve(controller_shutdown(stopped));
 
             let gateway = async {
                 assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -7284,9 +7318,7 @@ mod tests {
             let mut readiness = controller.readiness();
             let (store, holder) = (controller.store(), controller.workers());
             let (stop, stopped) = oneshot::channel::<()>();
-            let served = controller.serve(async {
-                let _ = stopped.await;
-            });
+            let served = controller.serve(controller_shutdown(stopped));
 
             let gateway = async {
                 assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -7368,9 +7400,7 @@ mod tests {
             let mut readiness = controller.readiness();
             let (store, holder) = (controller.store(), controller.workers());
             let (stop, stopped) = oneshot::channel::<()>();
-            let served = controller.serve(async {
-                let _ = stopped.await;
-            });
+            let served = controller.serve(controller_shutdown(stopped));
 
             let gateway = async {
                 assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -7557,7 +7587,11 @@ mod tests {
         drop((stream, guards));
         assert_eq!(
             said()[3..],
-            ["issued", "dispatched Single", "completed ServerError 500"]
+            [
+                "issued",
+                "dispatched Single",
+                "completed ServerError 500 in 0 out 1"
+            ]
         );
 
         let selection = placed();
@@ -7568,7 +7602,11 @@ mod tests {
         drop((stream, guards));
         assert_eq!(
             said()[6..],
-            ["issued", "dispatched Single", "completed Cancelled"]
+            [
+                "issued",
+                "dispatched Single",
+                "completed Cancelled in 0 out 1"
+            ]
         );
 
         let selection = placed();
@@ -7611,6 +7649,7 @@ mod tests {
                     &[],
                     placement::Stated::nothing,
                     placement::OwnPlacer(stage.policy_registry.engine()),
+                    None,
                     None,
                     None,
                 )
@@ -13949,6 +13988,7 @@ mod tests {
                         &[],
                         placement::Stated::nothing,
                         placement::OwnPlacer(stage.policy_registry.engine()),
+                        None,
                         None,
                         None,
                     )

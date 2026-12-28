@@ -18,7 +18,7 @@ fn gold(mut document: PolicySpec) -> PolicySpec {
 }
 
 fn holding(document: &PolicySpec) -> &'static InProcess {
-    let catalog = StageRegistry::builtin().holding_labels();
+    let catalog = StageRegistry::builtin().holding_labels().holding_requests();
     let applied = AppliedSpec::validate_in(document, &catalog, &[]);
     let applied = applied.expect("the document validates");
     Box::leak(Box::new(InProcess::new(applied)))
@@ -68,18 +68,15 @@ fn a_load_limit_counts_the_workers_that_its_bindings_labels_keep() {
         [(4.0, 4.0, 2)],
         "the two that carry it"
     );
-    let fifth = sent();
+    let fifth = engine.place(&request(-100, 0, WorkerLists::Single(members.lent())));
+    assert!(matches!(fifth, Err(Unplaced::Held(_))));
     assert_eq!(
         counted(engine, Some(-100)),
         (4, 1),
         "at the limit of the two"
     );
-    assert_eq!(
-        load_limits_of(engine),
-        [(5.0, 4.0, 2)],
-        "placed all the same"
-    );
-    drop((first, fifth));
+    assert_eq!(load_limits_of(engine), [(4.0, 4.0, 2)], "held, not placed");
+    drop(first);
 }
 
 #[tokio::test(start_paused = true)]
@@ -323,14 +320,27 @@ fn a_pairs_load_limits_count_the_workers_of_each_side_that_carry_the_labels() {
     let first = [sent(), sent()];
     assert_eq!(counted(engine, Some(-100)), (2, 0));
     assert_eq!(load_limits_of(engine), [(2.0, 2.0, 2), (2.0, 2.0, 1)]);
-    let third = sent();
+    let third_lists = PairLists {
+        prefill: published[0].lent(),
+        decode: published[1].lent(),
+        classes: &classes,
+        admission: &Open,
+        prefill_places: None,
+        decode_places: None,
+        prefill_stalled: &[],
+        prefill_held: &[],
+        decode_stalled: &[],
+        decode_held: &[],
+    };
+    let third = engine.place(&request(-100, 0, WorkerLists::Pair(third_lists)));
+    assert!(matches!(third, Err(Unplaced::Held(_))));
     assert_eq!(
         counted(engine, Some(-100)),
         (2, 1),
         "both load limits are full"
     );
-    assert_eq!(load_limits_of(engine), [(3.0, 2.0, 2), (3.0, 2.0, 1)]);
-    drop((first, third));
+    assert_eq!(load_limits_of(engine), [(2.0, 2.0, 2), (2.0, 2.0, 1)]);
+    drop(first);
 }
 
 fn long_held_pairs(load_limits: Value) -> PolicySpec {

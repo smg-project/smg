@@ -176,3 +176,10 @@ fn a_stores_engine_reads_the_stores_clock() {
         );
     }
 }
+
+#[cfg(feature = "controller")]
+impl super::Applied {
+    pub(crate) fn keeper_revisions(&self) -> (usize, usize) {
+        self.engine.keeper_revisions()
+    }
+}

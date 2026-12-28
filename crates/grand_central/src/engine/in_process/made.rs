@@ -929,7 +929,25 @@ impl Made<'_, '_> {
     }
 
     pub(super) fn arrived(&self) -> bool {
-        self.request.ticket.is_none() && !self.request.asked_again
+        self.request.ticket.is_none() && !self.request.asked_again && !self.is_uncharged()
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn mark_uncharged(&self) {
+        debug_assert!(
+            self.of_call.is_some(),
+            "admission charging runs only inside a placing call"
+        );
+        if let Some(call) = self.of_call {
+            call.named_decode.mark_uncharged();
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn is_uncharged(&self) -> bool {
+        self.of_call
+            .is_some_and(|call| call.named_decode.uncharged())
     }
 
     pub(super) fn passed(&self) -> bool {

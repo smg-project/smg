@@ -353,7 +353,13 @@ impl TokenSpeedServicerServer {
                 ),
                 ENCODER_SERVICE_NAME,
             ),
-            None => (Routes::new(scheduler), SERVICE_NAME),
+            None => (
+                Routes::new(scheduler).add_service(crate::realtime::unsupported_server(
+                    "tokenspeed",
+                    "TokenSpeed",
+                )),
+                SERVICE_NAME,
+            ),
         };
         let connect_state = Arc::clone(&state);
         let server = servicer::Server::start(

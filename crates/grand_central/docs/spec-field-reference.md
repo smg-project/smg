@@ -78,6 +78,15 @@ It then applies the [tenant's cap](policy-spec.md#tenants).
 | `ttl_s` | integer | 1 or above | `180` | Under `hash`, how many seconds a placement lives in a map that a host lends; the crate's own record never expires one. |
 | `max_size` | integer | 1 or above | `67108864` | A tree's size bound, summed over its workers: tokens, or for text the characters plus 1024 a node. For the record of sent prefixes, divide it by the block size. |
 | `sweep_s` | integer | 1 or above | `120` | The seconds between sweeps; `4294967295` starts no sweep. |
+| `peer_reads` | map | See below; refused under a host that names no peer | The defaults below | How a request names the worker that its own worker reads a cached prefix from. |
+
+### `index.<pattern>.peer_reads`
+
+| Field | Type | Bounds | Default | Meaning |
+|---|---|---|---|---|
+| `enabled` | boolean | | `true` | Whether a request names a peer. |
+| `min_tokens` | integer | 1 or above | `2048` | The fewest tokens a peer must hold past the worker's own share of the prompt. |
+| `domain_label` | string | Not empty | Unset | A worker label: a request names only a peer with its worker's own value. The workers of an `InferencePool` read from each other alone. |
 
 ## `signals.<name>`
 
@@ -252,7 +261,6 @@ Requests that arrive at the same instant are each checked before any of them is 
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
-| `mode` | string | `count-only` or `enforce` | `count-only` | Whether the scheduler holds requests, or only judges and counts. |
 | `retry_after_s` | map of `min` and `max` | Each 1 to 65535, `min` at or under `max` | Required | The range a refusal's retry hint is drawn from, in seconds. |
 | `size` | integer | 1 to 65535 | The sum of the queues' sizes, 65535 at the most | The most requests held at one time over all the queues: in one gateway, or at a controller for all its gateways. |
 | `queues` | list of queues | 1 to 8 | Required | A request's priority picks its queue. A request above the highest queue priority never waits, unless the top queue leaves `priority` out. |
@@ -352,7 +360,7 @@ The reader refuses `enabled` on an admission as an unknown field.
 
 | Old word | Type | Bounds | Written now |
 |---|---|---|---|
-| `admissions.<name>.mode` | null | A value is refused | `scheduler.mode` |
+| `admissions.<name>.mode` | null | A value is refused | Removed: a written `scheduler` always enforces. |
 | `admissions.<name>.priority` | null | A value is refused | Each queue's own `priority`: a queue that states none takes every band alone, and beside `priority: 100` holds 101 and up. |
 | `admissions.<name>.queue_size` | null | A value is refused | A queue's `size`, and that queue's `priority: -1` where the admission wrote no `priority`; the cap over all queues is `scheduler.size`. |
 | `admissions.<name>.queue_timeout_ms` | null | A value is refused | A queue's `timeout_ms`, in the queue that takes the `size`. |

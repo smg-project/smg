@@ -2273,10 +2273,9 @@ fn the_auto_tag_derives_again_for_the_start_of_the_worker_a_retry_takes() {
             built(symphony::GrammarStart::Unknown),
             "{auto_tag:?}"
         );
-        assert_eq!(unknown["format"]["elements"][0]["type"], "any_text");
         let bare = derived(AfterReasoning);
         assert_eq!(bare, built(symphony::GrammarStart::AfterReasoning));
-        assert_ne!(bare["format"]["elements"][0]["type"], "any_text", "{bare}");
+        assert_ne!(bare, unknown);
         let first = derived(FirstToken);
         assert_eq!(first, built(symphony::GrammarStart::FirstToken));
         assert_eq!(first["format"]["elements"][0]["end"], "</think>", "{first}");

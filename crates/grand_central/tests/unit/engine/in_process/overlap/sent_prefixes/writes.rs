@@ -250,7 +250,8 @@ fn a_fresh_prefix_still_writes_for_a_new_target() {
     let record = table.record.as_deref().expect("the prefix record");
     let mut keys = Vec::new();
     let mut holders = Vec::new();
-    let (blocks, _) = table.read_record(record, &facts, table.reader, &mut keys, &mut holders);
+    let (blocks, _) =
+        table.read_record(record, &facts, table.reader, &mut keys, &mut holders, None);
     assert_eq!(blocks, 4);
     holders.sort_unstable();
     assert_eq!(holders, bed.ids, "both workers hold the fourth block");

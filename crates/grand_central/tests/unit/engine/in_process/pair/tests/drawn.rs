@@ -1030,14 +1030,22 @@ fn a_drawn_decode_pair_prices_active_kv_before_and_after_conversion() {
                 .collect(),
             |url| host.decodes.iter().find(|w| w.url() == url).cloned(),
         );
-        let asks = host.asks_by(&classes, (seed, false), Some(loads));
+        let mut asks = host.asks_by(&classes, (seed, false), Some(loads));
         for decision in 1..=5 {
             assert_eq!(host.first(&asks).1 != long, verified, "decision {decision}");
-            assert_eq!(
-                host.engine.conversions(host.lists[1].lent()),
-                u64::from(decision >= 4)
-            );
+            assert_eq!(host.engine.conversions(host.lists[1].lent()), 0);
         }
+        let all_decodes: [u32; 8] = std::array::from_fn(|i| i as u32);
+        asks.1.decode_places = Some(&all_decodes);
+        assert_eq!(host.first(&asks).1 != long, verified, "whole-pair decision");
+        assert_eq!(host.engine.conversions(host.lists[1].lent()), 1);
+        asks.1.decode_places = None;
+        assert_eq!(
+            host.first(&asks).1 != long,
+            verified,
+            "drawn decision after conversion"
+        );
+        assert_eq!(host.engine.conversions(host.lists[1].lent()), 1);
     }
 }
 
@@ -1335,7 +1343,7 @@ fn pinned_dp_decode_ranks_price_active_kv_in_grand_central() {
 }
 
 #[test]
-fn each_side_of_a_drawn_pair_pays_toward_its_own_lists_conversion() {
+fn neither_side_of_a_drawn_pair_converts_its_list() {
     for lengths in [[8_u32, 16], [16, 8]] {
         let host = drawing(lengths[0] as usize, lengths[1] as usize);
         let (loads, classes) = (reported(&host), every(lengths[0] as usize, lengths[1]));
@@ -1347,10 +1355,9 @@ fn each_side_of_a_drawn_pair_pays_toward_its_own_lists_conversion() {
         for decision in 1..=40_u64 {
             let asks = host.asks_by(&classes, (decision, false), Some(Arc::clone(&loads)));
             let _ = host.first(&asks);
-            let want = lengths.map(|length| u64::from(2 * decision >= u64::from(length)));
             assert_eq!(
                 converted(),
-                want,
+                [0, 0],
                 "lists of {lengths:?}, decision {decision}"
             );
         }
@@ -2399,7 +2406,8 @@ fn revalidation_after_admission_preserves_admission_overload_verdicts() {
     .expect("valid admission");
     document.admissions.insert("batch".to_owned(), admission);
     document.bindings[0].admission = Some("batch".to_owned());
-    let spec = AppliedSpec::validate(&document).expect("valid spec");
+    let catalog = StageRegistry::builtin().holding_requests();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("valid spec");
     let host = Host::under((spec, Arc::default()), 3, 2);
     let classes = every(3, 2);
     let now = Instant::now();

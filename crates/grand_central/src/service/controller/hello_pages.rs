@@ -423,8 +423,8 @@ impl Asserted {
     }
 }
 
-/// A decode side listed alone is of a pair whose prefill ended at its gateway; a decode dispatched
-/// beside a waiting prefill is not restored, as no host sends a pair so.
+/// A decode side listed alone is of a pair whose prefill ended at its gateway; a pair whose decode
+/// is dispatched ahead of its prefill is restored as well, as parallel dispatch sends so.
 fn stated(
     sides: &[Asserted],
     gateway: GatewayId,
@@ -440,7 +440,7 @@ fn stated(
             let record = decode.ended_prefill(gateway, dated, now);
             (record, Some(decode), [false, decode.dispatched])
         }
-        [prefill, decode] if prefill.dispatched || !decode.dispatched => {
+        [prefill, decode] => {
             let record = prefill.record(gateway, dated, now);
             let sent = [prefill.dispatched, decode.dispatched];
             (record, Some(decode), sent)
@@ -495,7 +495,7 @@ pub(crate) fn release_held(store: &MemoryStore, hand: &Hand, replaced: impl Fn()
 }
 
 /// A side the page says was dispatched is handed its dispatch in the step that lays its lease: a
-/// pair's prefill first, which files the pair, then its decode.
+/// pair's prefill first when dispatched, then its decode.
 pub(crate) fn restore(
     store: &MemoryStore,
     hand: &Hand,

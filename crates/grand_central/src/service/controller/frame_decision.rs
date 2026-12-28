@@ -386,7 +386,11 @@ fn decide_at(
                         spec,
                         (phase, already_estimated.unwrap_or(0)),
                     );
-                    let maker = maker.lending(ring);
+                    let has_canary = !frame.canary_ring_places().is_empty()
+                        && spec.engine().canary_places_apart();
+                    let canary_ring =
+                        has_canary.then(|| objects.ring(generation, model) as &dyn LentRing);
+                    let maker = maker.lending(ring).lending_canary(canary_ring);
                     let maker = if hands_reports(spec) {
                         maker.reading(loads)
                     } else {

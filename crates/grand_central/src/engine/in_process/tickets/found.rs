@@ -9,7 +9,7 @@ use crate::{engine::framework::limits::Charged, store::GatewayId};
 
 /// The word of a ticket whose request no term of the file charged: terms start at 1 and a host's
 /// own word is not 0, so no ask's word matches it and its turn gives nothing back.
-const UNCHARGED: u64 = 0;
+pub(crate) const UNCHARGED: u64 = 0;
 
 #[derive(Clone, Copy)]
 struct Found {

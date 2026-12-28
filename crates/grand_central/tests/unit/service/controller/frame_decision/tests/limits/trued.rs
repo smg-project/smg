@@ -174,7 +174,7 @@ fn a_long_answer_leaves_a_debt_that_refuses_the_next_frame() {
 }
 
 #[test]
-fn an_end_that_is_not_good_and_a_release_keep_the_charge_and_take_the_word() {
+fn an_uncounted_unclean_end_and_a_release_keep_the_charge_and_take_the_word() {
     let after = |says: &dyn Fn(&MemoryStore, &Hand, &Lease)| {
         let bed = bed(&sixty());
         let store = &bed.0;
@@ -189,13 +189,13 @@ fn an_end_that_is_not_good_and_a_release_keep_the_charge_and_take_the_word() {
         say_sent(store, hand, lease);
         let end = proto::Completed {
             status: 500,
-            ..ending(lease, Class::ServerError, (10, 5))
+            ..ending(lease, Class::ServerError, (0, 0))
         };
         say_ended(store, hand, &end);
     });
     let cancelled = after(&|store, hand, lease| {
         say_sent(store, hand, lease);
-        say_ended(store, hand, &ending(lease, Class::Cancelled, (10, 5)));
+        say_ended(store, hand, &ending(lease, Class::Cancelled, (0, 0)));
     });
     let given_up = after(&|store, hand, lease| say_given_up(store, hand, lease));
     let given_up_sent = after(&|store, hand, lease| {
@@ -264,7 +264,6 @@ fn holding(generation: u64) -> PolicySpec {
     let admission = json!({
         "load_limits": { "single": [{ "limit": 1.0, "metrics": [{ "name": "sent.requests" }] }] },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
         },
@@ -736,7 +735,6 @@ fn a_controllers_ticket_across_a_push_refunds_carried_limits_and_not_replaced_on
     let next_admission = json!({
         "load_limits": { "single": [{ "limit": 1.0, "metrics": [{ "name": "sent.requests" }] }] },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
         },
@@ -782,7 +780,6 @@ fn a_controllers_ticket_across_a_push_refunds_carried_limits_and_not_replaced_on
     let replaced_adm = json!({
         "load_limits": { "single": [{ "limit": 1.0, "metrics": [{ "name": "sent.requests" }] }] },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
         },
@@ -806,4 +803,33 @@ fn a_controllers_ticket_across_a_push_refunds_carried_limits_and_not_replaced_on
     let lease2 = leased_under(&replaced_bed, turn_a, GATEWAY, 1);
     say_ended(store2, &hand2, &good(&lease2, 10, 5));
     about(spent_of(store2, fingerprint(b"alpha")), 40.0);
+}
+
+#[test]
+fn cancelled_and_failed_frames_carrying_counts_true_up_at_the_controller() {
+    let run = |class: Class, status: u32, counts: (u32, u32)| {
+        let bed = bed(&sixty());
+        let store = &bed.0;
+        let hand = open(store, GATEWAY);
+        let lease = leased(&bed, asking(1, 40), GATEWAY);
+        say_sent(store, &hand, &lease);
+        let frame = proto::Completed {
+            status,
+            ..ending(&lease, class, counts)
+        };
+        say_ended(store, &hand, &frame);
+        stands(store)
+    };
+    let (spent, left) = run(Class::Cancelled, 0, (40, 12));
+    about(spent, 52.0);
+    assert_eq!(left, 0);
+    let (spent, left) = run(Class::ServerError, 500, (10, 5));
+    about(spent, 45.0);
+    assert_eq!(left, 0);
+    let (spent, left) = run(Class::ServerError, 500, (55, 8));
+    about(spent, 63.0);
+    assert_eq!(left, 0);
+    let (spent, left) = run(Class::Cancelled, 0, (0, 0));
+    about(spent, 40.0);
+    assert_eq!(left, 0);
 }

@@ -116,6 +116,7 @@ pub(crate) fn request(
         body_tokens: 0,
         // Handle calls never file tickets.
         holds_requests: false,
+        canary_ring_positions: Vec::new(),
     };
     (asked, facts.block_hashes.len() - held)
 }

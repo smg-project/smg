@@ -66,7 +66,7 @@ fn true_up(
         tokens_cached: 0,
     };
     let by_kind = limits.iter().any(Limit::counts_by_kind);
-    super::super::true_up(limits, by_kind, charged, counts, now);
+    super::super::true_up(limits, by_kind, charged, counts, false, now);
 }
 
 fn a_minute(tokens: u32) -> [Limit; 1] {
@@ -521,6 +521,7 @@ fn adding_a_token_budget_tracks_continuity_per_amount_and_requires_shared_state(
             tokens_out: 0,
             tokens_cached: 0,
         },
+        false,
         || MINUTE + 1,
     );
     let spent = |amount| gen2[0].spent_of(NOBODY, amount).expect("kind counter");
@@ -550,6 +551,7 @@ fn adding_a_token_budget_tracks_continuity_per_amount_and_requires_shared_state(
             tokens_out: 0,
             tokens_cached: 0,
         },
+        false,
         || MINUTE + 1,
     );
     assert!(
@@ -637,7 +639,7 @@ fn a_reconstructed_overflow_charge_debits_positive_deltas_to_the_overflow_bucket
         tokens_out: 30,
         tokens_cached: 10,
     };
-    super::super::true_up(&by_kind, true, retry, counts, || MINUTE);
+    super::super::true_up(&by_kind, true, retry, counts, false, || MINUTE);
     let Slot::ByKind(Counters::Tenants(kind_table)) = &by_kind[0].state().counters else {
         panic!("a by-kind tenant table");
     };

@@ -151,17 +151,18 @@ async fn under_count_only_at_a_share_under_one_the_part_booked_again_is_counted(
 
     let second = engine.place(&request).expect("placed at once");
     assert_eq!(counted(engine, AdmissionResult::Passed), 2);
-    assert_eq!(counted(engine, AdmissionResult::WouldHold), 0);
+    assert_eq!(counted(engine, AdmissionResult::Held), 0);
     assert_eq!(held(engine), (vec![1.0, 2.0], 2), "the second's part");
-    let third = engine.place(&request).expect("placed at once");
+    let third = engine.place(&request);
+    assert!(matches!(third, Err(Unplaced::Held(_))));
     assert_eq!(counted(engine, AdmissionResult::Passed), 2);
     assert_eq!(
-        counted(engine, AdmissionResult::WouldHold),
+        counted(engine, AdmissionResult::Held),
         1,
         "the part that stands again counts among this host's parts"
     );
     assert_eq!(held(engine), (vec![1.0, 2.0], 2), "it books none");
-    drop((pair, second, third));
+    drop((pair, second));
     assert_eq!(kept_records(engine), 0);
     task.abort();
 }

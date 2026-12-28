@@ -166,6 +166,14 @@ pub trait EngineConnection: Any + Send + Sync {
     /// The labels the engine reports of itself, its server info.
     async fn server_labels(&self) -> Result<HashMap<String, String>, tonic::Status>;
 
+    /// Native gRPC Realtime capabilities probed once during metadata discovery.
+    /// `Ok(None)` means the worker does not support or advertise native realtime.
+    async fn realtime_capabilities(
+        &self,
+    ) -> Result<Option<crate::realtime::NativeRealtimeCapabilities>, tonic::Status> {
+        Ok(None)
+    }
+
     /// The KV transfer engine id among [`Self::server_labels`]; `None` when the engine reports
     /// none.
     async fn kv_engine_id(&self) -> Result<Option<String>, tonic::Status> {
@@ -180,6 +188,17 @@ pub trait EngineConnection: Any + Send + Sync {
         &self,
         start_seq: u64,
     ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status>;
+
+    /// Subscribe to the engine's KV cache events from `(start_seq, publisher_incarnation)` on.
+    /// The default drops the incarnation and resumes on sequence alone: a connection that speaks
+    /// or forwards `SubscribeKvEvents` overrides it, so a restarted relay refuses a stale cursor.
+    async fn subscribe_kv_events_at(
+        &self,
+        start_seq: u64,
+        _publisher_incarnation: u64,
+    ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status> {
+        self.subscribe_kv_events(start_seq).await
+    }
 
     /// Subscribe to the engine's load records alone, no events.
     async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status>;

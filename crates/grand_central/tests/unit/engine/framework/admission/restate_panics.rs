@@ -36,9 +36,13 @@ use super::{
     FIRST, MAX_AGE, MODEL, QUEUED,
 };
 use crate::{
+    document::spec::Needs,
     engine::{
         decision::Pair,
-        framework::admission::{DeferredDrops, NOT_READY},
+        framework::{
+            admission::{DeferredDrops, NOT_READY, UNREPORTED},
+            Engine,
+        },
     },
     stages::cost_terms::{CostTerm, LoadField},
     tracking::{
@@ -3131,4 +3135,122 @@ async fn retain_retry_keeps_newer_same_stream_snapshot_on_reverse_order_joins() 
         }
     });
     assert_eq!(uses, [(7.0, 2)]);
+}
+
+#[test]
+fn retained_report_retry_readiness_panic_keeps_zero_counted_utilization_at_one() {
+    let mask = Arc::new(AtomicU8::new(0));
+    let worker = panicking_worker(0, None, Arc::clone(&mask));
+    let other = ready_worker("http://other-retry-usage:8000", MODEL);
+    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+    let others: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&other)]);
+    let id = worker_id(&*worker);
+    let other_id = worker_id(&*other);
+
+    let mut admitted = Admitted::new(2);
+    admitted.admit(
+        "mixed",
+        (i32::MIN, -1),
+        vec![queued_and_sent(5.0)],
+        COUNT_ONLY,
+        [0],
+    );
+    admitted.admit(
+        "other",
+        (i32::MIN, -1),
+        vec![queued_and_sent(5.0)],
+        COUNT_ONLY,
+        [1],
+    );
+    let mut engine = Engine::new(Vec::new(), Vec::new(), 0, Needs::default());
+    engine.admit(admitted);
+    let admitted = engine.admitted().expect("admitted");
+    let limits = admitted.load_limits(0, MODEL).expect("mixed");
+    let other_limits = admitted.load_limits(1, MODEL).expect("other");
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+
+    admitted.staffed(&limits, 0, (&workers, &[id], None), None, &clock, t0);
+    let member = admitted.member_of(&limits, 0, (id, 0)).expect("member");
+    assert_ne!(member.load.over.load(SeqCst) & UNREPORTED, 0);
+
+    let render_ratio = |engine: &Engine| -> String {
+        let mut page = String::new();
+        engine.render_series(&[], &mut page);
+        page.lines()
+            .find(|line| {
+                line.starts_with("smg_policy_admission_load_limit_use_ratio{admission=\"mixed\",")
+            })
+            .expect("mixed use_ratio row")
+            .to_owned()
+    };
+    let mixed_use = |admitted: &Admitted| -> Vec<(f64, f64, u32)> {
+        let mut uses = Vec::new();
+        admitted.uses(|u| {
+            if u.admission == "mixed" {
+                uses.push((u.used, u.ceiling, u.workers));
+            }
+        });
+        uses
+    };
+    let ratio_row = |value: &str| {
+        format!(
+            "smg_policy_admission_load_limit_use_ratio{{admission=\"mixed\",model=\"{MODEL}\",role=\"single\",load_limit=\"0\"}} {value}"
+        )
+    };
+    assert_eq!(mixed_use(admitted), [(0.0, 0.0, 0)]);
+    assert_eq!(render_ratio(&engine), ratio_row("1"));
+
+    let t1 = t0 + Duration::from_secs(1);
+    let snap = queued_snapshot(&[(0, 2)], t1);
+    mask.store(PANIC_URL, SeqCst);
+    let mut deferred = DeferredDrops::default();
+    let (_, faults) = admitted.staffed_into_pools(
+        &other_limits,
+        &[Some((0, (&others, None, &[other_id], None, 0)))],
+        Some(&snap),
+        (&clock, t1),
+        &mut deferred,
+        (|_| true, |_| {}),
+    );
+    drop(deferred);
+    assert_eq!(faults, 1);
+    {
+        let kept = admitted.kept.lock();
+        assert!(kept.workers[&(id, 0)].report.is_none());
+        assert!(
+            kept.retry.get(&(id, 0)).is_some_and(Option::is_some),
+            "url() panic must retain the unread snapshot for retry"
+        );
+    }
+
+    let t2 = t0 + Duration::from_secs(2);
+    mask.store(PANIC_ROUTING_STATE, SeqCst);
+    let (deferred, faults) = admitted.swept(&clock, t2);
+    drop(deferred);
+    assert_eq!(faults, 1);
+    assert_ne!(
+        member.load.over.load(SeqCst) & UNREPORTED,
+        0,
+        "readiness panic before restate must leave UNREPORTED set"
+    );
+    assert_eq!(
+        render_ratio(&engine),
+        ratio_row("1"),
+        "zero counted workers must report utilization 1.0 instead of 0.0 after a readiness panic"
+    );
+    assert_eq!(
+        mixed_use(admitted),
+        [(0.0, 0.0, 0)],
+        "zero counted workers must not inherit the prior idle ceiling after a failed readiness read"
+    );
+
+    let t3 = t0 + Duration::from_secs(3);
+    mask.store(0, SeqCst);
+    let (deferred, faults) = admitted.swept(&clock, t3);
+    drop(deferred);
+    assert_eq!(faults, 0);
+    assert_eq!(member.load.over.load(SeqCst) & UNREPORTED, 0);
+    assert_eq!(mixed_use(admitted), [(2.0, 5.0, 1)]);
+    assert_eq!(render_ratio(&engine), ratio_row("0.4"));
 }

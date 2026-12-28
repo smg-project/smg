@@ -12,8 +12,8 @@
 #   ci_rust_tests.sh run <shard>           run the shard's tests
 #   ci_rust_tests.sh lint <leg>            one lint configuration: all-features (clippy with every feature, then
 #                                          Grand Central's rustdoc with its private items and the workspace's,
-#                                          both under -D warnings), self-hosted, anthropic-only,
-#                                          default-build (the default feature set compiles without OpenCV)
+#                                          both under -D warnings), provider-subsets (self-hosted and
+#                                          anthropic-only), default-build (compiles without OpenCV)
 #   ci_rust_tests.sh check                 verify shard ownership of workspace packages and gateway test binaries
 #
 # A shard groups crates with a common dependency closure, and the workflow
@@ -44,7 +44,10 @@ symphony     rust-symphony   nextest                20
 agentic      rust-agentic    postgres,wasm-fixtures 20
 protocols    rust-protocols  -                      20
 engine       rust-engine     nextest                20
-kv           rust-kv         policy-guest,policy-import,nextest 20
+kv           rust-kv         nextest                20
+grand-central rust-grand-central policy-guest,nextest 20
+grand-central-subsets rust-grand-central-subsets -  20
+grand-central-example rust-grand-central-example policy-import 20
 '
 
 shard_table() {
@@ -71,7 +74,10 @@ packages_of() {
         agentic)    echo data-connector smg-mcp smg-wasm wfaas ;;
         protocols)  echo openai-protocol smg-worker smg-external-router smg-service-discovery smg-gateway-api smg-auth smg-rl smg-client openapi-gen ;;
         engine)     echo smg-grpc-client engine-zmq-client engine-zmq-adapter engine-servicer mock-worker gateway-perf grand-central-perf gateway-e2e ;;
-        kv)         echo kv-index smg-mesh smg-mm-rdma smg-grand-central grand-central-example ;;
+        kv)         echo kv-index smg-mesh smg-mm-rdma ;;
+        grand-central) echo smg-grand-central ;;
+        grand-central-subsets) echo smg-grand-central ;;
+        grand-central-example) echo grand-central-example ;;
         *) shard_row "$1" >/dev/null ;;
     esac
 }
@@ -144,32 +150,36 @@ commands_of() {
             # The Gateway API crate without its Kubernetes controller: the pure compiler and matcher.
             echo "-p smg-gateway-api --no-default-features" ;;
         engine)
-            # `engine-port` and both `test-util` features are on for engine-port, `in_memory_transport`,
-            # and `in_process_servicer`: no package of the shard asks for them, so nothing else would turn them on.
-            echo "-p smg-grpc-client -p engine-zmq-client -p engine-zmq-adapter -p engine-servicer -p mock-worker -p gateway-perf -p grand-central-perf -p gateway-e2e --features engine-zmq-client/mock-engine,smg-grpc-client/engine-port,smg-grpc-client/test-util,engine-servicer/test-util" ;;
+            # `engine-port` and the `test-util` features are on for engine-port, `in_memory_transport`,
+            # `in_process_servicer`, and `bind_observer`: no package of the shard asks for them, so
+            # nothing else would turn them on.
+            echo "-p smg-grpc-client -p engine-zmq-client -p engine-zmq-adapter -p engine-servicer -p mock-worker -p gateway-perf -p grand-central-perf -p gateway-e2e --features engine-zmq-client/mock-engine,smg-grpc-client/engine-port,smg-grpc-client/test-util,engine-servicer/test-util,engine-zmq-adapter/test-util" ;;
         kv)
-            # The example controller rides the Grand Central crate's invocation: it asks for the crate's
-            # `controller` feature, which this line turns on already, so nothing is built twice.
-            # `controller` is on by name for the crate's test targets that require it.
-            # `worker-host` is on for the cases of the crate's worker objects and for the test targets that
-            # run the stock binary, which require it.
-            echo "-p kv-index -p smg-mesh -p smg-mm-rdma -p smg-grand-central -p grand-central-example --features smg-grand-central/follower,smg-grand-central/controller,smg-grand-central/kubernetes,smg-grand-central/worker-host"
-            # The Grand Central crate's library once more, under `discovery`: no package of the shard asks for
-            # that feature, so nothing else would run the cases behind it. The line above stays as it
-            # is: it runs the case of a build without the feature.
-            echo "-p smg-grand-central --lib --features smg-grand-central/discovery,smg-grand-central/follower"
-            # The Grand Central crate's case for a host that builds the `operator` feature alone. The shard's
-            # first line turns the controller on, so that case would never run as such a host builds it.
+            echo "-p kv-index -p smg-mesh -p smg-mm-rdma" ;;
+        grand-central)
+            # Every controller feature together (including `discovery`, matching the stock
+            # controller image): runs all unit tests, integration targets (including
+            # `faults::join_leave`), and doctests once under nextest.
+            echo "-p smg-grand-central --features smg-grand-central/follower,smg-grand-central/controller,smg-grand-central/discovery,smg-grand-central/kubernetes,smg-grand-central/worker-host" ;;
+        grand-central-subsets)
+            # The Grand Central crate's library without `discovery`, under `controller`:
+            # verifies the `not(feature = "discovery")` paths compile and runs the refusal
+            # case without re-running the whole library test suite.
+            echo "-p smg-grand-central --lib --features smg-grand-central/controller :: --exact service::controller::run::tests::a_build_without_discovery_refuses_its_flags"
+            # The Grand Central crate's case for a host that builds the `operator` feature alone.
+            # The grand-central shard turns the controller on, so that case would never run as such a host builds it.
             echo "-p smg-grand-central --no-default-features --features operator --test operator_door"
             # The Grand Central crate's library as a host in process builds it: `worker-host` without the
-            # controller. The shard's first line turns the controller on, so that build would never be made.
+            # controller. The grand-central shard turns the controller on, so that build would never be made.
             echo "-p smg-grand-central --lib --no-default-features --features worker-host" ;;
+        grand-central-example)
+            echo "-p grand-central-example" ;;
         *) shard_row "$shard" >/dev/null ;;
     esac
 }
 
 # nextest can overlap binaries. The gateway selects its library and all
-# integration tests together. KV's explicit selectors each run one binary.
+# integration tests together; explicit --lib/--test selectors elsewhere each run one binary.
 multiple_targets() {
     case " $2 " in
         *" --doc "*) return 1 ;;
@@ -178,8 +188,24 @@ multiple_targets() {
     esac
 }
 
+# Cold builds whose tests run trivially fast (or never run, as in lint) pay
+# minutes to optimize dependencies and build scripts. Pass --config after the
+# subcommand: `cargo --config ... <external-subcmd>` drops the flags before
+# invoking external subcommands like `cargo-clippy`.
+DEV_OPT0_CFG=(
+    --config 'profile.dev.package."*".opt-level=0'
+    --config 'profile.dev.build-override.opt-level=0'
+)
+
 run_commands() {
     local shard=$1 mode=$2 line cargo_args test_args commands needs status=0
+    local cfg=()
+    # The `bindings` shard compiles the full gateway + PyO3 dependency graph to
+    # run 25 fast Rust unit tests (<0.1s), so optimizing dependencies and build
+    # scripts dominates the job without saving test runtime.
+    if [ "$shard" = bindings ]; then
+        cfg=("${DEV_OPT0_CFG[@]}")
+    fi
     needs=$(shard_row "$shard" | awk '{print $3}')
     # Assigned first: a process substitution would hide a failure of commands_of.
     commands=$(commands_of "$shard")
@@ -192,7 +218,7 @@ run_commands() {
             # Doc tests compile when they run; cargo refuses --doc with --no-run.
             case " $cargo_args " in *" --doc "*) continue ;; esac
             # shellcheck disable=SC2086
-            (set -x; cargo test $cargo_args --no-run)
+            (set -x; cargo test ${cfg[@]+"${cfg[@]}"} $cargo_args --no-run)
         # The Grand Central rerun changes only the contexts `smg-test-harness`
         # builds; doctests build none, so skip them on that pass.
         elif [ "${SMG_TEST_GRAND_CENTRAL:-}" = "on" ] && [[ " $cargo_args " == *" --doc "* ]]; then
@@ -206,20 +232,20 @@ run_commands() {
         # when any binary did.
         elif [ -n "$test_args" ]; then
             # shellcheck disable=SC2086
-            (set -x; cargo test --no-fail-fast $cargo_args -- $test_args) || status=$?
+            (set -x; cargo test --no-fail-fast ${cfg[@]+"${cfg[@]}"} $cargo_args -- $test_args) || status=$?
         elif [[ ${SMG_CI_NEXTEST:-} == 1 && ,$needs, == *,nextest,* ]] &&
                 multiple_targets "$shard" "$cargo_args"; then
             # nextest schedules across binaries and needs the runner's thread cap explicitly.
             # shellcheck disable=SC2086
-            (set -x; cargo nextest run --no-fail-fast --test-threads="${RUST_TEST_THREADS:-num-cpus}" $cargo_args) || status=$?
+            (set -x; cargo nextest run --no-fail-fast --test-threads="${RUST_TEST_THREADS:-num-cpus}" ${cfg[@]+"${cfg[@]}"} $cargo_args) || status=$?
             # Restore Cargo's implicit doctests. The gateway has its own --doc invocation.
             if [ "$shard" != gateway-integration ]; then
                 # shellcheck disable=SC2086
-                (set -x; cargo test --no-fail-fast --doc $cargo_args) || status=$?
+                (set -x; cargo test --no-fail-fast --doc ${cfg[@]+"${cfg[@]}"} $cargo_args) || status=$?
             fi
         else
             # shellcheck disable=SC2086
-            (set -x; cargo test --no-fail-fast $cargo_args) || status=$?
+            (set -x; cargo test --no-fail-fast ${cfg[@]+"${cfg[@]}"} $cargo_args) || status=$?
         fi
     done <<< "$commands"
     return "$status"
@@ -242,43 +268,52 @@ discovery_feature_sets() {
 }
 
 lint() {
+    # Cold lint runs never execute tests or benchmarks; disabling dependency and
+    # build-override optimization cuts cold clippy wall-clock by ~35% while
+    # keeping check, clippy, and rustdoc on one shared dev profile.
+    local cfg=("${DEV_OPT0_CFG[@]}")
     case "$1" in
         all-features)
-            (set -x; cargo clippy --all-targets --all-features -- -D warnings)
+            # Keep smg-grand-central's unit-test clippy pass separate from the rest of
+            # the workspace so it does not overlap smg's targets in peak memory.
+            (set -x; cargo clippy "${cfg[@]}" --workspace --exclude smg-grand-central --all-targets --all-features -- -D warnings)
+            (set -x; cargo clippy "${cfg[@]}" -p smg-grand-central --all-targets --all-features -- -D warnings)
             # Grand Central's docs with its private items: a link in a private item's page is read here alone.
-            (set -x; RUSTDOCFLAGS='-D warnings' cargo doc -p smg-grand-central --no-deps --all-features --document-private-items)
+            (set -x; RUSTDOCFLAGS='-D warnings' cargo doc "${cfg[@]}" -p smg-grand-central --no-deps --all-features --document-private-items)
             # The workspace's public documentation, every feature on, builds without a warning,
             # so a moved or renamed item cannot leave a dangling or private link behind.
-            (set -x; RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --all-features) ;;
-        # Meaningful only because `smg-gateway-tests` and `smg-test-harness` disable
-        # `smg`'s default features; see model_gateway/integration/Cargo.toml.
-        self-hosted)
-            (set -x; cargo clippy -p smg -p smg-gateway-tests -p smg-external-router --no-default-features --features smg/grpc-client,smg/jemalloc-stats,smg-gateway-tests/grpc-client,smg-gateway-tests/jemalloc-stats --all-targets -- -D warnings) ;;
-        anthropic-only)
-            (set -x; cargo clippy -p smg -p smg-gateway-tests -p smg-external-router --no-default-features --features smg/grpc-client,smg/jemalloc-stats,smg/provider-anthropic,smg-gateway-tests/grpc-client,smg-gateway-tests/jemalloc-stats,smg-gateway-tests/provider-anthropic --all-targets -- -D warnings) ;;
+            (set -x; RUSTDOCFLAGS='-D warnings' cargo doc "${cfg[@]}" --workspace --no-deps --all-features) ;;
+        # Meaningful only because `smg-gateway-tests`, `smg-gateway-benches`, and
+        # `smg-test-harness` disable `smg`'s default features; see
+        # model_gateway/integration/Cargo.toml and model_gateway/benches/Cargo.toml.
+        # Both subsets share one target directory so the second pass reuses
+        # compiled dependencies instead of spinning up a second cold runner.
+        provider-subsets)
+            (set -x; cargo clippy "${cfg[@]}" -p smg -p smg-gateway-tests -p smg-gateway-benches -p smg-external-router --no-default-features --features smg/grpc-client,smg/jemalloc-stats,smg-gateway-tests/grpc-client,smg-gateway-tests/jemalloc-stats,smg-gateway-benches/grpc-client,smg-gateway-benches/jemalloc-stats --all-targets -- -D warnings)
+            (set -x; cargo clippy "${cfg[@]}" -p smg -p smg-gateway-tests -p smg-gateway-benches -p smg-external-router --no-default-features --features smg/grpc-client,smg/jemalloc-stats,smg/provider-anthropic,smg-gateway-tests/grpc-client,smg-gateway-tests/jemalloc-stats,smg-gateway-tests/provider-anthropic,smg-gateway-benches/grpc-client,smg-gateway-benches/jemalloc-stats,smg-gateway-benches/provider-anthropic --all-targets -- -D warnings) ;;
         # The default feature set needs no OpenCV: run where the OpenCV libraries are not installed.
         default-build)
-            (set -x; cargo check -p llm-multimodal)
+            (set -x; cargo check "${cfg[@]}" -p llm-multimodal)
             # Standalone consumers that resolve model files themselves build without `hf-hub`.
-            (set -x; cargo check -p llm-multimodal --no-default-features --all-targets)
+            (set -x; cargo check "${cfg[@]}" -p llm-multimodal --no-default-features --all-targets)
             # The discovery crate builds each provider under a feature of its own, and a host
             # names the ones it runs: with none, under every set of them, and with the test
             # helpers alone, nothing is left unused and no lint reads one set apart.
-            (set -x; cargo clippy -p smg-service-discovery --all-targets -- -D warnings)
+            (set -x; cargo clippy "${cfg[@]}" -p smg-service-discovery --all-targets -- -D warnings)
             for features in $(discovery_feature_sets) test-util; do
-                (set -x; cargo clippy -p smg-service-discovery --features "$features" --all-targets -- -D warnings)
+                (set -x; cargo clippy "${cfg[@]}" -p smg-service-discovery --features "$features" --all-targets -- -D warnings)
             done
             # The `engine` shard and the all-features leg build engine-servicer's tests with
             # `test-util` on; this is where they build and lint without it.
-            (set -x; cargo clippy -p engine-servicer --all-targets -- -D warnings)
+            (set -x; cargo clippy "${cfg[@]}" -p engine-servicer --all-targets -- -D warnings)
             # The Grand Central crate's `operator` feature is what a host calls in its own process. It
             # builds with no controller behind it, and nothing of it is left unused there.
-            (set -x; cargo clippy -p smg-grand-central --no-default-features --features operator --all-targets -- -D warnings)
+            (set -x; cargo clippy "${cfg[@]}" -p smg-grand-central --no-default-features --features operator --all-targets -- -D warnings)
             # The Grand Central crate's `follower` feature is what the gateway builds the crate with:
             # no controller, and every target lints clean under it.
-            (set -x; cargo clippy -p smg-grand-central --no-default-features --features follower --all-targets -- -D warnings)
-            (set -x; cargo check --manifest-path bindings/python/Cargo.toml) ;;
-        *) echo "ci_rust_tests.sh: unknown lint leg '$1' (all-features, self-hosted, anthropic-only, default-build)" >&2; exit 2 ;;
+            (set -x; cargo clippy "${cfg[@]}" -p smg-grand-central --no-default-features --features follower --all-targets -- -D warnings)
+            (set -x; cargo check "${cfg[@]}" --manifest-path bindings/python/Cargo.toml) ;;
+        *) echo "ci_rust_tests.sh: unknown lint leg '$1' (all-features, provider-subsets, default-build)" >&2; exit 2 ;;
     esac
 }
 
@@ -298,15 +333,41 @@ print(json.dumps(rows, separators=(",", ":")))
 }
 
 check() {
-    local shard status=0 members gateway smg_tests
+    local shard status=0 members gateway smg_tests smg_benches bench_only_non_benches
+    # Query metadata before the pipeline below: `... || status=$?` disables
+    # errexit inside a pipeline, so a failing reader there would print empty
+    # output and could let a bad target slip past the check.
+    members=$(metadata | python3 -c 'import json,sys; print(" ".join(sorted(p["name"] for p in json.load(sys.stdin)["packages"])))') || return $?
+    gateway=$(test_targets smg-gateway-tests | tr '\n' ' ') || return $?
+    smg_tests=$(test_targets smg | tr '\n' ' ') || return $?
+    smg_benches=$(metadata | python3 -c '
+import json, sys
+for p in json.load(sys.stdin)["packages"]:
+    if p["name"] == "smg":
+        print(" ".join(sorted(t["name"] for t in p["targets"] if "bench" in t["kind"])))
+') || return $?
+    bench_only_non_benches=$(metadata | python3 -c '
+import json, sys
+for p in json.load(sys.stdin)["packages"]:
+    if p["name"] == "smg-gateway-benches":
+        bad = sorted(
+            t["name"]
+            + "("
+            + ",".join(t["kind"])
+            + (",test" if t.get("test") else "")
+            + (",doctest" if t.get("doctest") else "")
+            + ")"
+            for t in p["targets"]
+            if t["kind"] != ["bench"] or t.get("test") or t.get("doctest")
+        )
+        print(" ".join(bad))
+') || return $?
     {
-        # Assigned before use, so a failed read fails the check instead of emptying a list.
-        members=$(metadata | python3 -c 'import json,sys; print(" ".join(sorted(p["name"] for p in json.load(sys.stdin)["packages"])))')
-        gateway=$(test_targets smg-gateway-tests | tr '\n' ' ')
-        smg_tests=$(test_targets smg | tr '\n' ' ')
         echo "members $members"
         echo "gateway-targets $gateway"
         echo "smg-targets $smg_tests"
+        echo "smg-benches $smg_benches"
+        echo "bench-only-non-benches $bench_only_non_benches"
         for shard in $(shard_table | awk '{print $1}'); do
             echo "packages $shard $(packages_of "$shard")"
             commands_of "$shard" | sed "s/^/command $shard /"
@@ -314,12 +375,14 @@ check() {
     } | python3 -c '
 import sys
 from collections import Counter
-members = set(); gateway = []; smg_targets = []; packages = {}; commands = {}
+members = set(); gateway = []; smg_targets = []; smg_benches = []; bench_only_non_benches = []; packages = {}; commands = {}
 for line in sys.stdin:
     kind, rest = line.rstrip("\n").split(" ", 1)
     if kind == "members": members = set(rest.split())
     elif kind == "gateway-targets": gateway = rest.split()
     elif kind == "smg-targets": smg_targets = rest.split()
+    elif kind == "smg-benches": smg_benches = rest.split()
+    elif kind == "bench-only-non-benches": bench_only_non_benches = rest.split()
     elif kind == "packages":
         shard, _, pkgs = rest.partition(" "); packages[shard] = pkgs.split()
     elif kind == "command":
@@ -327,15 +390,28 @@ for line in sys.stdin:
 problems = []
 if smg_targets:
     problems.append(f"smg has integration test targets {sorted(smg_targets)}; move them to smg-gateway-tests")
-# Only `smg` is split: unit tests in gateway-unit (no rlib), doctests in gateway-integration (reuses rlib).
+if smg_benches:
+    problems.append(f"smg has bench targets {sorted(smg_benches)}; move them to smg-gateway-benches")
+if bench_only_non_benches:
+    problems.append(f"smg-gateway-benches has non-bench targets {sorted(bench_only_non_benches)}; keep it bench-only or assign a test shard")
+# Two packages are split across paired shards:
+# - `smg`: unit tests in gateway-unit (no rlib), doctests in gateway-integration (reuses rlib).
+# - `smg-grand-central`: full feature suite in grand-central, isolated feature-subset builds in grand-central-subsets.
+# `smg-gateway-benches` holds only [[bench]] targets (linted by rust-lint all-features), so no test shard runs it.
+split = {
+    "smg": {"gateway-unit", "gateway-integration"},
+    "smg-grand-central": {"grand-central", "grand-central-subsets"},
+}
 owners = {}
 for shard, pkgs in packages.items():
     for p in pkgs: owners.setdefault(p, set()).add(shard)
 for p in sorted(members):
     got = owners.get(p, set())
-    if p == "smg":
-        want = {"gateway-unit", "gateway-integration"}
+    if p in split:
+        want = split[p]
         if got != want: problems.append(f"{p}: tested by {sorted(got)}, expected {sorted(want)}")
+    elif p == "smg-gateway-benches":
+        if got: problems.append(f"{p}: bench-only package should not be in test shards {sorted(got)}")
     elif len(got) != 1: problems.append(f"{p}: tested by {sorted(got)}, expected exactly one shard")
 for p in owners:
     if p not in members: problems.append(f"{p}: in a shard but not a workspace package")

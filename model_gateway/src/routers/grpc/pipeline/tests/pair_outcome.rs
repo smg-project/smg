@@ -585,12 +585,14 @@ async fn a_decode_stream_that_fails_is_told_once_by_its_status() {
                     complete(&pipeline, &components, completion_request(stream), None).await;
                 read(response).await;
 
+                let decode_end = if at_once {
+                    "completed Decode ServerError 500"
+                } else {
+                    "completed Decode ServerError 500 in 2 out 1"
+                };
                 assert_eq!(
                     ends_at(&heard, 2).await,
-                    [
-                        "completed Decode ServerError 500",
-                        "completed Prefill Ok 200"
-                    ],
+                    [decode_end, "completed Prefill Ok 200"],
                     "{row}"
                 );
             }
@@ -781,7 +783,10 @@ async fn a_prefill_that_answered_keeps_its_good_end_where_its_client_leaves() {
 
         assert_eq!(
             ends_at(&heard, 2).await,
-            [DECODE_DROPPED, "completed Prefill Ok 200"],
+            [
+                "completed Decode Cancelled in 2 out 1",
+                "completed Prefill Ok 200"
+            ],
             "{shape:?}"
         );
     }

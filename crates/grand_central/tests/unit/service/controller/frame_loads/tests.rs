@@ -3094,10 +3094,19 @@ fn keeps_loads_batched_reconcile_holds_list_revision_odd_until_batch_publishes()
         1,
         1,
     );
-    let _w1 = register_worker(
+    let w1 = register_worker(
         &leader_store,
         &leader,
         "http://rec1:8000",
+        Role::Single,
+        0,
+        1,
+        1,
+    );
+    let _w2 = register_worker(
+        &leader_store,
+        &leader,
+        "http://rec2:8000",
         Role::Single,
         0,
         1,
@@ -3110,10 +3119,13 @@ fn keeps_loads_batched_reconcile_holds_list_revision_odd_until_batch_publishes()
 
     let w0_rev = leader.read_row(w0).expect("leader w0").revision;
     assert!(leader.remove(&leader_store, w0, w0_rev).is_some());
+    let w1_rev = leader.read_row(w1).expect("leader w1").revision;
+    assert!(leader.remove(&leader_store, w1, w1_rev).is_some());
     let cut = leader.checkpoint(&leader_store);
 
     let before = standby.registry().global_generation();
     let w0_obj_id = standby.object(w0).expect("standby w0 object id");
+    let w1_obj_id = standby.object(w1).expect("standby w1 object id");
     let rev_before = standby.list_revision();
     assert_eq!(rev_before & 1, 0);
 
@@ -3123,12 +3135,16 @@ fn keeps_loads_batched_reconcile_holds_list_revision_odd_until_batch_publishes()
     let s_store = Arc::clone(&standby_store);
     let s_objects = Arc::clone(&standby);
     let restore = std::thread::spawn(move || {
+        let mut ended = 0usize;
         let _end_hook = Objects::<Members>::on_after_end_for_test(move |id| {
-            if id == w0 {
-                let _ = ended_tx.send(());
-                resume_rx
-                    .recv_timeout(Duration::from_secs(5))
-                    .expect("resume after staged lock");
+            if id == w0 || id == w1 {
+                ended += 1;
+                if ended == 2 {
+                    let _ = ended_tx.send(());
+                    resume_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("resume after staged lock");
+                }
             }
         });
         let _staged_hook = Objects::<Members>::on_before_reconcile_staged_for_test(move || {
@@ -3139,19 +3155,22 @@ fn keeps_loads_batched_reconcile_holds_list_revision_odd_until_batch_publishes()
 
     ended_rx
         .recv_timeout(Duration::from_secs(5))
-        .expect("reconcile ended w0");
+        .expect("reconcile ended second removed worker");
     assert_ne!(
         standby.list_revision() & 1,
         0,
-        "list_revision must stay odd while nested end(w0) guard is live"
+        "list_revision must stay odd while nested end guard is live"
     );
     let staged_guard = standby.lock_staged_for_test();
-    resume_tx.send(()).expect("resume reconcile past end(w0)");
+    resume_tx
+        .send(())
+        .expect("resume reconcile past second end");
 
     after_end_rx
         .recv_timeout(Duration::from_secs(5))
-        .expect("reconcile returned from end(w0)");
+        .expect("reconcile returned from both removals");
     assert!(standby.standing(&w0_obj_id).is_none());
+    assert!(standby.standing(&w1_obj_id).is_none());
     assert!(
         Arc::ptr_eq(&standby.registry().global_generation(), &before),
         "batched reconcile must still defer fleet publication until MembershipBatch drops"
@@ -3159,7 +3178,7 @@ fn keeps_loads_batched_reconcile_holds_list_revision_odd_until_batch_publishes()
     assert_ne!(
         standby.list_revision() & 1,
         0,
-        "list_revision must remain odd after end(w0) returns until batched fleet publication finishes"
+        "list_revision must remain odd after end returns until batched fleet publication finishes"
     );
 
     drop(staged_guard);

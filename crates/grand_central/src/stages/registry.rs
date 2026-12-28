@@ -166,12 +166,14 @@ impl StageBuild<'_> {
 pub(crate) struct SentSlot {
     pub(crate) asked: Option<Arc<DispatchCredit>>,
     pub(crate) shared: Option<Arc<DispatchCredit>>,
+    pub(crate) touched: bool,
 }
 
 /// Profiles under one pair of settings share one count: the engine tells every count each send it
 /// counts, so two would be told the same sends.
 pub(crate) fn profile_sent(slot: &mut SentSlot, settings: SentSettings) -> Arc<DispatchCredit> {
-    let SentSlot { asked, shared } = slot;
+    slot.touched = true;
+    let SentSlot { asked, shared, .. } = slot;
     Arc::clone(asked.get_or_insert_with(|| {
         shared
             .clone()
@@ -297,6 +299,7 @@ pub struct StageRegistry {
     lends_rings: bool,
     keys_by_binding: bool,
     names_profiles: bool,
+    names_peers: bool,
     issues_session_ids: bool,
     holds_labels: bool,
     holds_requests: bool,
@@ -369,6 +372,7 @@ impl StageRegistry {
             lends_rings: false,
             keys_by_binding: false,
             names_profiles: false,
+            names_peers: false,
             issues_session_ids: false,
             holds_labels: false,
             holds_requests: false,
@@ -495,6 +499,27 @@ impl StageRegistry {
 
     pub(crate) fn names_profiles(&self) -> bool {
         self.names_profiles
+    }
+
+    /// The host sends each request with the peer that `InProcess::peer_source` answers for it, and
+    /// indexes the cache events of the workers that `AppliedSpec::peer_groups` answers groups for.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub fn naming_peers(mut self) -> Self {
+        self.names_peers = true;
+        self
+    }
+
+    /// The registry without [`Self::naming_peers`], whatever it was handed.
+    #[cfg(any(feature = "in-process", feature = "controller"))]
+    #[must_use]
+    pub fn naming_no_peers(mut self) -> Self {
+        self.names_peers = false;
+        self
+    }
+
+    pub(crate) fn names_peers(&self) -> bool {
+        self.names_peers
     }
 
     /// The registry of a host that issues session ids.
@@ -908,6 +933,7 @@ impl fmt::Debug for StageRegistry {
             .field("lends_rings", &self.lends_rings)
             .field("keys_by_binding", &self.keys_by_binding)
             .field("names_profiles", &self.names_profiles)
+            .field("names_peers", &self.names_peers)
             .field("issues_session_ids", &self.issues_session_ids)
             .field("holds_labels", &self.holds_labels)
             .field("holds_requests", &self.holds_requests)

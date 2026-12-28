@@ -61,6 +61,8 @@ fn batch(seq: u64, rank: Option<i32>, events: Vec<KvCacheEvent>) -> common::KvEv
         dp_rank: rank,
         snapshot: None,
         load: None,
+        publisher_incarnation: 0,
+        replayed: false,
     }
 }
 

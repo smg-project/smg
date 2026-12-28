@@ -18,7 +18,7 @@ Once every request has ended, the gateway and controller hold no booking, ticket
 | Gauge | What it counts | Must be shown |
 | --- | --- | --- |
 | `smg_worker_requests_active{worker}` | The requests the gateway placed on a worker that have not ended. | A row for each listed worker that has counted a request of the gateway under its current registration, read just before the page. Removal (`leave` or `replace`) retires the earlier registration's series. |
-| `smg_policy_admission_held{admission}` | The tickets an admission holds now. | A row for each admission that a binding in the cell's last applied spec names and whose scheduler is `enforce`, on the gateway and on the controller where one runs. An admission no binding names is off and shows none. |
+| `smg_policy_admission_held{admission}` | The tickets an admission holds now. | A row for each admission that a binding in the cell's last applied spec names and that writes a `scheduler`, on the gateway and on the controller where one runs. An admission no binding names is off and shows none. |
 | `smg_admission_inflight`, `smg_admission_queue_depth` | Legacy gateway concurrency permits and waiters. | Every row shown must read 0. |
 | `smg_scheduler_inflight`, `smg_scheduler_queue_depth` | Priority-scheduler slots and waiters, sampled every 5 s. | When `--priority-scheduler-enabled` is set, a row for each class (`bulk`, `default`, `interactive`, `system`) must be shown and every row must read 0 after waiting 6 s past live drain (one sampler tick plus margin), with a 5 s settle margin. |
 | `smg_pd_prefill_admission_inflight`, `smg_pd_prefill_admission_queued` | Disaggregated prefill admission slots and waiters. | Every row shown must read 0. |
@@ -96,7 +96,7 @@ The unit tests `a_restarted_gateway_preserves_prior_local_decision_evidence`, `a
 
 ## No rule reads a worker's peak
 
-A load limit under an `enforce` scheduler holds a request only while no worker has room.
+A load limit under a scheduler holds a request only while no worker has room.
 It caps no single worker.
 An arrival passes while the admission is open, before its pick books a worker, so a burst can pass together.
 The profile may also pick a worker over its limit while another has room.

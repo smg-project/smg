@@ -91,14 +91,14 @@ fn a_ticket_keeps_what_its_request_was_charged_as_cached_for_its_turn() {
     let reads = |model: &str, pools: u8| {
         tickets
             .turned_charged(id, ADMISSION, model, pools)
-            .map(|(u, c, _)| (u, c))
+            .map(|(u, c, here, _)| (u, c, here))
     };
     assert_eq!(reads(MODEL, 1), None, "its turn has not come");
 
     spec.pool().free.set(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
     let under = tickets.turned_under(id, MODEL, 1).expect("its own turn");
-    assert_eq!(reads(MODEL, 1), Some((under, 4_096)));
+    assert_eq!(reads(MODEL, 1), Some((under, 4_096, true)));
     assert_eq!(reads("model-b", 1), None, "another model");
     assert_eq!(reads(MODEL, 3), None, "other pools");
     assert_eq!(tickets.turned_charged(id + 1, ADMISSION, MODEL, 1), None);

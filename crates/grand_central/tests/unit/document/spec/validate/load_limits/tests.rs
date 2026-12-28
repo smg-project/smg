@@ -3,8 +3,8 @@ use serde_json::{json, Value};
 use super::SECOND_TALLY;
 use crate::{
     document::spec::{
-        AcrossRanks, Admission, AdmissionMode, AppliedSpec, KeySourceSpec, PolicySpec,
-        RoutingKeySpec, SignalSpec, SpecError,
+        AcrossRanks, Admission, AppliedSpec, KeySourceSpec, PolicySpec, RoutingKeySpec, SignalSpec,
+        SpecError,
     },
     engine::{
         framework::{limits::Answer, ADMISSIONS},
@@ -28,14 +28,6 @@ fn admitting(mut document: PolicySpec, load_limits: Value) -> PolicySpec {
     document
 }
 
-fn enforcing(mut document: PolicySpec) -> PolicySpec {
-    for admission in document.admissions.values_mut() {
-        let scheduler = admission.scheduler.as_mut().expect("a scheduler");
-        scheduler.mode = AdmissionMode::Enforce;
-    }
-    document
-}
-
 fn single() -> PolicySpec {
     PolicySpec::preset("round_robin").expect("a built-in preset")
 }
@@ -45,7 +37,7 @@ fn sends() -> Value {
 }
 
 fn validated(document: &PolicySpec) -> Result<AppliedSpec, SpecError> {
-    let catalog = StageRegistry::builtin().holding_labels();
+    let catalog = StageRegistry::builtin().holding_labels().holding_requests();
     AppliedSpec::validate_in(document, &catalog, &[])
 }
 
@@ -79,23 +71,16 @@ fn a_count_only_admission_validates_and_asks_its_host_what_its_load_limits_read(
 fn an_admission_that_no_binding_names_is_off_and_builds_nothing() {
     let mut unnamed = admitting(single(), sends());
     unnamed.bindings[0].admission = None;
-    let off = enforcing(unnamed.clone());
-    let holding_none = AppliedSpec::validate(&off);
+    let holding_none = AppliedSpec::validate(&unnamed);
     assert!(holding_none.is_ok(), "under a host that holds no request");
-    for document in [off, unnamed] {
-        let applied = validated(&document).expect("nothing is on");
-        assert!(applied.engine().admitted().is_none());
-        assert!(!applied.needs().loads);
-    }
+    let applied = validated(&unnamed).expect("nothing is on");
+    assert!(applied.engine().admitted().is_none());
+    assert!(!applied.needs().loads);
 }
 
 #[test]
 fn an_admission_in_enforce_is_built_under_a_host_that_holds_requests() {
-    let on = admitting(single(), sends());
-    let logged = validated(&on).expect("under count-only");
-    let admitted = logged.engine().admitted();
-    assert!(admitted.is_some_and(|admitted| !admitted.holds()));
-    let mut enforce = enforcing(on);
+    let mut enforce = admitting(single(), sends());
     for admission in enforce.admissions.values_mut() {
         admission.share = 0.5;
     }
@@ -112,26 +97,22 @@ fn an_epd_bindings_admission_holds_requests_under_a_host_that_holds_them() {
         "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
         "decode": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
     });
-    let logged = admitting(presets.expect("presets"), sides);
-    let taken = validated(&logged).expect("in this build");
-    let admitted = taken.engine().admitted().expect("an admission is on");
-    assert!(admitted.has_load_limits() && !admitted.holds());
-    assert_eq!(admitted.of_binding(0), Some(0));
-
-    let enforce = enforcing(logged);
+    let enforce = admitting(presets.expect("presets"), sides);
     let holds = StageRegistry::builtin().holding_requests();
     let held = AppliedSpec::validate_in(&enforce, &holds, &[]);
     let held = held.expect("a host that holds requests");
     let admitted = held.engine().admitted().expect("an admission is on");
     assert!(admitted.has_load_limits() && admitted.holds());
+    assert_eq!(admitted.of_binding(0), Some(0));
 
-    let Err(refused) = validated(&enforce) else {
-        panic!("a host that holds no request takes `enforce`");
+    let no_hold = StageRegistry::builtin().holding_labels();
+    let Err(refused) = AppliedSpec::validate_in(&enforce, &no_hold, &[]) else {
+        panic!("a host that holds no request takes a scheduler");
     };
     let SpecError::NotInBuild { path, .. } = refused else {
         panic!("another refusal: {refused}");
     };
-    assert_eq!(path, "admissions.batch.scheduler.mode");
+    assert_eq!(path, "admissions.batch.scheduler");
 }
 
 #[test]
@@ -144,7 +125,7 @@ fn a_load_limit_of_the_encode_side_is_taken_where_it_reads_reports() {
     let gated = admitting(presets.expect("presets"), sides);
     let taken = validated(&gated).expect("in this build");
     let admitted = taken.engine().admitted().expect("an admission is on");
-    assert!(admitted.has_load_limits() && !admitted.holds());
+    assert!(admitted.has_load_limits() && admitted.holds());
     assert!(taken.needs().loads, "a load limit reads the reports");
 }
 
@@ -192,7 +173,6 @@ fn what_this_build_does_not_run_of_an_admission_is_noted_by_its_path() {
         )
     );
 
-    // Applying a fixed share below 1 requires a booking even in `count-only`.
     let mut shared = on.clone();
     for admission in shared.admissions.values_mut() {
         admission.share = 0.5;
@@ -202,8 +182,11 @@ fn what_this_build_does_not_run_of_an_admission_is_noted_by_its_path() {
         let admitted = applied.engine().admitted();
         admitted.is_some_and(|admitted| admitted.holds())
     };
-    assert!(books(&shared), "count-only at a share under 1");
-    assert!(!books(&on), "count-only at the whole share");
+    assert!(
+        books(&shared),
+        "a written scheduler books at a share under 1"
+    );
+    assert!(books(&on), "a written scheduler books at the whole share");
 
     let mut labelled = on;
     labelled.view.labels = vec!["tier=gold".to_owned()];
@@ -721,7 +704,9 @@ fn scheduled_in_flight_alone_allows_distinct_profile_sent_timings() {
     second.profile = Some("slow".into());
     cross_model.bindings.insert(0, second);
 
-    let counting = StageRegistry::builtin().counting_worker_load();
+    let counting = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
     assert!(AppliedSpec::validate_in(&cross_model, &counting, &[]).is_ok());
 
     let mut same_model = cross_model;
@@ -888,7 +873,6 @@ fn a_smallest_first_queue_asks_for_prompt_size_while_unsized_orders_do_not() {
         let admission: Admission = serde_json::from_value(json!({
             "load_limits": sends(),
             "scheduler": {
-                "mode": "enforce",
                 "retry_after_s": { "min": 1, "max": 2 },
                 "queues": queues,
             },
@@ -939,7 +923,6 @@ fn a_smallest_first_queue_asks_for_prompt_size_while_unsized_orders_do_not() {
     let admission: Admission = serde_json::from_value(json!({
         "load_limits": sends(),
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{
                 "size": 8,
@@ -956,31 +939,22 @@ fn a_smallest_first_queue_asks_for_prompt_size_while_unsized_orders_do_not() {
     assert!(!applied.engine().needs_for_phase(Phase::Single).prompt_size);
 
     for (name, limits, sized) in [
-        ("count-only request limit", sends(), false),
+        ("unscheduled request limit", sends(), false),
         (
-            "count-only token limit",
+            "unscheduled token limit",
             json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.tokens" }] }] }),
             true,
         ),
     ] {
-        let mut count_only = single();
-        count_only.generation = 1;
+        let mut unscheduled = single();
+        unscheduled.generation = 1;
         let admission: Admission = serde_json::from_value(json!({
             "load_limits": limits,
-            "scheduler": {
-                "retry_after_s": { "min": 1, "max": 2 },
-                "queues": [{
-                    "size": 8,
-                    "timeout_ms": 1000,
-                    "starvation_threshold_ms": 500,
-                    "order": "smallest-first",
-                }],
-            },
         }))
         .expect("a well-formed admission");
-        count_only.admissions.insert("batch".to_owned(), admission);
-        count_only.bindings[0].admission = Some("batch".to_owned());
-        let applied = AppliedSpec::validate_in(&count_only, &catalog, &[]).expect("validates");
+        unscheduled.admissions.insert("batch".to_owned(), admission);
+        unscheduled.bindings[0].admission = Some("batch".to_owned());
+        let applied = AppliedSpec::validate_in(&unscheduled, &catalog, &[]).expect("validates");
         assert_eq!(applied.needs().prompt_size, sized, "{name}");
         assert_eq!(
             applied.engine().needs_for_phase(Phase::Single).prompt_size,
@@ -1007,7 +981,6 @@ fn sized_admissions_set_prompt_size_for_each_covered_phase_alone() {
         json!({
             "load_limits": { role: [{ "limit": 100, "metrics": [{ "name": metric }] }] },
             "scheduler": {
-                "mode": "enforce",
                 "retry_after_s": { "min": 1, "max": 2 },
                 "queues": [queue],
             },

@@ -28,16 +28,18 @@ fn series(gauge: &'static str, label: &'static str, value: &str) -> Series {
     }
 }
 
-fn gated(limit: u64, mode: &str) -> Value {
+fn gated(limit: u64, scheduled: bool) -> Value {
+    let mut gate = json!({
+        "load_limits": { "single": [{ "limit": limit, "metrics": [{ "name": "candidate.in_flight" }] }] },
+    });
+    if scheduled {
+        gate["scheduler"] = json!({
+            "retry_after_s": { "min": 1, "max": 5 },
+            "queues": [{ "size": 10, "timeout_ms": 60000 }],
+        });
+    }
     json!({
-        "admissions": { "gate": {
-            "load_limits": { "single": [{ "limit": limit, "metrics": [{ "name": "candidate.in_flight" }] }] },
-            "scheduler": {
-                "mode": mode,
-                "retry_after_s": { "min": 1, "max": 5 },
-                "queues": [{ "size": 10, "timeout_ms": 60000 }],
-            },
-        } },
+        "admissions": { "gate": gate },
         "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "gate" }],
     })
 }
@@ -182,10 +184,10 @@ async fn a_replaced_worker_is_booked_only_after_serving_under_its_new_registrati
 
 #[test]
 fn only_an_admission_a_binding_names_must_show_its_holds() {
-    let mut spec = gated(2, "count-only");
-    spec["admissions"]["spare"] = json!({ "scheduler": { "mode": "enforce" } });
+    let mut spec = gated(2, false);
+    spec["admissions"]["spare"] = json!({ "scheduler": {} });
     assert_eq!(holding(&spec).count(), 0);
-    let shown: Vec<Series> = holding(&gated(2, "enforce")).collect();
+    let shown: Vec<Series> = holding(&gated(2, true)).collect();
     assert_eq!(shown, [series(HELD, "admission", "gate")]);
 }
 
