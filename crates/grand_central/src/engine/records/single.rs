@@ -286,7 +286,7 @@ impl PoolRecords {
             Some(places) => buffers.write_held(self, workers, live, places),
             None => buffers.write_whole(self, workers, live),
         };
-        self.pass::<ASKED>(engine, facts, &pool_facts, rows, cx, scratch)
+        self.pass::<ASKED, false>(engine, facts, &pool_facts, rows, cx, scratch)
     }
 
     #[cold]
@@ -302,11 +302,11 @@ impl PoolRecords {
     ) -> Decision {
         let (rows, pool_facts, scratch) =
             buffers.write_for_hard(engine, self, workers, live, facts, cx);
-        self.pass::<ASKED>(engine, facts, &pool_facts, rows, cx, scratch)
+        self.pass::<ASKED, true>(engine, facts, &pool_facts, rows, cx, scratch)
     }
 
     #[inline(always)]
-    fn pass<const ASKED: bool>(
+    fn pass<const ASKED: bool, const HARD: bool>(
         &self,
         engine: &Engine,
         facts: &RequestFacts<'_>,
@@ -321,10 +321,12 @@ impl PoolRecords {
             self.say_whole(rows, scratch);
         }
         if !cx.stalled.is_empty() {
-            return self.pass_vetoed::<ASKED>(engine, facts, pool_facts, rows, cx, scratch);
+            return self.pass_vetoed::<ASKED, HARD>(engine, facts, pool_facts, rows, cx, scratch);
         }
         if ASKED {
             engine.decide_by_request(facts, pool_facts, rows, cx, scratch)
+        } else if HARD {
+            engine.decide_hard(facts, pool_facts, rows, cx, scratch)
         } else {
             engine.decide(facts, pool_facts, rows, cx, scratch)
         }
@@ -332,7 +334,7 @@ impl PoolRecords {
 
     #[cold]
     #[inline(never)]
-    fn pass_vetoed<const ASKED: bool>(
+    fn pass_vetoed<const ASKED: bool, const HARD: bool>(
         &self,
         engine: &Engine,
         facts: &RequestFacts<'_>,
@@ -350,6 +352,8 @@ impl PoolRecords {
         }
         if ASKED {
             engine.decide_by_request(facts, pool_facts, rows, &next, scratch)
+        } else if HARD || next.has_hard_exclusions() {
+            engine.decide_hard(facts, pool_facts, rows, &next, scratch)
         } else {
             engine.decide(facts, pool_facts, rows, &next, scratch)
         }
@@ -528,7 +532,7 @@ fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
             return pool.pass_hard::<ASKED>(engine, workers, live, facts, cx, buffers);
         }
         let (rows, pool_facts, scratch) = buffers.write_whole(pool, workers, live);
-        pool.pass::<ASKED>(engine, facts, &pool_facts, rows, cx, scratch)
+        pool.pass::<ASKED, false>(engine, facts, &pool_facts, rows, cx, scratch)
     };
     with_buffers(decide)
 }

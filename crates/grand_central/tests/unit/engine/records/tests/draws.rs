@@ -2564,7 +2564,7 @@ fn custom_turn_taking_picker_keeps_whole_pass_under_hard_exclusions() {
     seen_len.store(0, Ordering::SeqCst);
     let mut rows = vec![Candidate::default(); workers.len()];
     let (whole_rows, pool_facts) = pool.write(&workers, &live, &mut rows);
-    let direct = engine.decide(
+    let direct = engine.decide_hard(
         &facts,
         &pool_facts,
         whole_rows,

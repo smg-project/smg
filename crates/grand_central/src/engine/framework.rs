@@ -3971,7 +3971,7 @@ fn run_whole(
 }
 
 #[inline(always)]
-fn run_whole_for_caller(
+fn run_whole_for_caller<const HARD: bool>(
     engine: &Engine,
     index: u16,
     facts: &RequestFacts<'_>,
@@ -3980,10 +3980,37 @@ fn run_whole_for_caller(
     cx: &Constraints<'_>,
     buf: &mut Buffers,
 ) -> Decision {
+    if HARD && cx.has_hard_exclusions() {
+        return run_whole_hard(engine, index, facts, pool, set, cx, buf);
+    }
     if buf.first_alone {
         return run_whole_first(engine, index, facts, pool, set, cx, buf);
     }
     run_whole(engine, index, facts, pool, set, cx, buf)
+}
+
+#[cold]
+#[inline(never)]
+fn run_whole_hard(
+    engine: &Engine,
+    index: u16,
+    facts: &RequestFacts<'_>,
+    pool: &PoolFacts<'_>,
+    mut set: Set<'_>,
+    cx: &Constraints<'_>,
+    buf: &mut Buffers,
+) -> Decision {
+    let at = usize::from(index);
+    let profile = || engine.planned_at(index);
+    set.fold = engine.row_tests[at].map(|t| if set.healthy { t.with_healthy() } else { t });
+    let by_rank = buf.first_alone
+        && engine.marks[at].ranked()
+        && engine.orders[at].fronts != 0
+        && pool.reported;
+    if by_rank {
+        return run_ranked(engine, index, facts, pool, set, cx, buf);
+    }
+    run_single(profile(), index, facts, pool, set, cx, buf)
 }
 
 #[inline(never)]
@@ -3996,7 +4023,7 @@ fn run_whole_behind_draw(
     cx: &Constraints<'_>,
     buf: &mut Buffers,
 ) -> Decision {
-    run_whole_for_caller(engine, index, facts, pool, set, cx, buf)
+    run_whole_for_caller::<true>(engine, index, facts, pool, set, cx, buf)
 }
 
 #[inline(never)]
@@ -4035,7 +4062,7 @@ fn whole_pass(
     set.fold = rows;
     let candidates = set.candidates;
     let led = match rows {
-        Some(tests) if set.plain() => leads(tests, facts, candidates, cx, buf),
+        Some(tests) if set.plain() => leads_places(tests, facts, candidates, cx, buf),
         _ => None,
     };
     if let Some(tests) = led {
@@ -4071,7 +4098,25 @@ fn leads(
     cx: &Constraints<'_>,
     buf: &mut Buffers,
 ) -> Option<RowTests> {
-    if places::stated(cx) {
+    if cx.has_hard_exclusions() {
+        return None;
+    }
+    leads_places(tests, facts, candidates, cx, buf)
+}
+
+#[inline(always)]
+fn leads_places(
+    tests: RowTests,
+    facts: &RequestFacts<'_>,
+    candidates: &[Candidate],
+    cx: &Constraints<'_>,
+    buf: &mut Buffers,
+) -> Option<RowTests> {
+    debug_assert!(
+        !cx.has_hard_exclusions(),
+        "hard exclusions bypass whole-pool folding"
+    );
+    if cx.places.is_some() {
         return None;
     }
     let tests = tests.asked(facts, cx);
@@ -9846,6 +9891,7 @@ impl Engine {
 
     /// Decides a request by one profile over `candidates`, under the `single` plan or for an encode
     /// item of the `epd` plan; a `single` binding's sessions rule places a keyed request first.
+    /// In-crate callers carrying `cx.hard_excluded` enter through `decide_hard` instead.
     pub fn decide(
         &self,
         facts: &RequestFacts<'_>,
@@ -9854,7 +9900,26 @@ impl Engine {
         cx: &Constraints<'_>,
         scratch: &mut Scratch,
     ) -> Decision {
-        self.decide_as::<false, OWN>(facts, pool, candidates, cx, scratch)
+        debug_assert!(
+            !cx.has_hard_exclusions(),
+            "in-crate callers with hard_excluded must enter through decide_hard"
+        );
+        self.decide_as::<false, OWN, false>(facts, pool, candidates, cx, scratch)
+    }
+
+    /// Same as [`Self::decide`] when `cx.hard_excluded` may be populated.
+    #[cfg(feature = "in-process")]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn decide_hard(
+        &self,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        candidates: &[Candidate],
+        cx: &Constraints<'_>,
+        scratch: &mut Scratch,
+    ) -> Decision {
+        self.decide_as::<false, OWN, true>(facts, pool, candidates, cx, scratch)
     }
 
     /// A host that shadows a request decides it through this entry, each time it decides it.
@@ -9867,7 +9932,7 @@ impl Engine {
         scratch: &mut Scratch,
     ) -> Decision {
         scratch.sessions_found.forget();
-        self.decide_as::<true, OWN>(facts, pool, candidates, cx, scratch)
+        self.decide_as::<true, OWN, true>(facts, pool, candidates, cx, scratch)
     }
 
     #[cfg(feature = "in-process")]
@@ -10461,7 +10526,7 @@ impl Engine {
     }
 
     #[inline(always)]
-    fn decide_as<const KEEPS: bool, const CANARY: u8>(
+    fn decide_as<const KEEPS: bool, const CANARY: u8, const HARD: bool>(
         &self,
         facts: &RequestFacts<'_>,
         pool: &PoolFacts<'_>,
@@ -10649,7 +10714,7 @@ impl Engine {
                 return run_drawn(self, index, facts, pool, set, cx, buf);
             }
         }
-        run_whole_for_caller(self, index, facts, pool, set, cx, buf)
+        run_whole_for_caller::<HARD>(self, index, facts, pool, set, cx, buf)
     }
 
     /// Make the live decision through [`Self::decide_keeping`] and hand this call its scratch
@@ -10813,7 +10878,9 @@ impl Engine {
                 return Some(run_ranked(self, index, facts, pool, set, cx, buf));
             }
         }
-        Some(run_whole_for_caller(self, index, facts, pool, set, cx, buf))
+        Some(run_whole_for_caller::<true>(
+            self, index, facts, pool, set, cx, buf,
+        ))
     }
 
     #[cold]
@@ -11046,7 +11113,7 @@ impl Engine {
         {
             return run_ranked(self, index, facts, pool, set, cx, buf);
         }
-        run_whole_for_caller(self, index, facts, pool, set, cx, buf)
+        run_whole_for_caller::<true>(self, index, facts, pool, set, cx, buf)
     }
 
     #[inline(always)]

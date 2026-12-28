@@ -513,7 +513,7 @@ impl Engine {
         cx: &Constraints<'_>,
         scratch: &mut Scratch,
     ) -> Decision {
-        self.decide_as::<false, TAKEN>(facts, pool, candidates, cx, scratch)
+        self.decide_as::<false, TAKEN, true>(facts, pool, candidates, cx, scratch)
     }
 
     #[cfg(all(test, feature = "in-process"))]
@@ -596,7 +596,7 @@ impl Engine {
         cx: &Constraints<'_>,
         scratch: &mut Scratch,
     ) -> Decision {
-        self.decide_as::<false, ASKED>(facts, pool, candidates, cx, scratch)
+        self.decide_as::<false, ASKED, true>(facts, pool, candidates, cx, scratch)
     }
 
     /// The found binding's place is kept only where its own profile decided; an earlier decision's
@@ -612,7 +612,7 @@ impl Engine {
     ) -> Decision {
         scratch.sessions_found.forget();
         scratch.found = None;
-        self.decide_as::<true, ASKED>(facts, pool, candidates, cx, scratch)
+        self.decide_as::<true, ASKED, true>(facts, pool, candidates, cx, scratch)
     }
 }
 

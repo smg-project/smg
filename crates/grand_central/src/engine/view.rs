@@ -1913,6 +1913,7 @@ pub struct Constraints<'a> {
     /// record's last field ended.
     pub(crate) counted: bool,
     /// Row positions and engine indices excluded independently of optional filters.
+    /// In-crate callers carrying `Some(_)` enter through `Engine::decide_hard`, not `decide`.
     pub(crate) hard_excluded: Option<&'a HardExclusions<'a>>,
 }
 
