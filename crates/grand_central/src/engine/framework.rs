@@ -8087,14 +8087,17 @@ impl Engine {
         self.owes_sends_unadmitted() && !self.ends_sends()
     }
 
-    /// No limit here reads an end: a later push's `sent.` limit trusts them. A document that
-    /// draws of two alone place without a lease ends none, and starts such a limit from zero.
+    /// No limit here reads an end: a later push's `sent.` limit trusts them. A document where
+    /// draws of two alone place ends none and starts such a limit from zero, unless a shadow or a
+    /// charge of tokens keeps its leases.
     #[cfg(feature = "in-process")]
     fn ends_sends_under_reports(&self) -> bool {
-        let single = |entry: &Entry| entry.binding.plan == Plan::Single;
+        let plain = |of: &Binding| of.plan == Plan::Single && of.shadow.is_none();
         let drawn = |profile: &Arc<Profile>| DRAWS_TWO.contains(&profile.picker.name());
-        let drawn_alone = self.bindings.iter().all(single) && self.profiles.iter().all(drawn);
-        self.seat_flags & ADMISSIONS != 0 && !(drawn_alone && self.owes_sends_unadmitted())
+        let drawn_alone = self.bindings.iter().all(|entry| plain(&entry.binding))
+            && self.profiles.iter().all(drawn);
+        let unleased = self.owes_sends_unadmitted() && !self.trues_up();
+        self.seat_flags & ADMISSIONS != 0 && !(drawn_alone && unleased)
     }
 
     #[cfg(feature = "in-process")]

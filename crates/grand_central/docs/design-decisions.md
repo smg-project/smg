@@ -592,9 +592,9 @@ The first token's 99th percentile read 20 to 35 percent above llm-d's at 4 to 16
 
 The turn holds under a document whose admission states no load limit, not even a report-only one.
 Under a load limit the engine ends sends, and a later `sent.` limit trusts those ends.
-A spec of draws of two under report-only limits ends none, and such a limit starts from zero behind it.
 A single counted at its issue and released unsent would then stand live until its worker's next report.
 So under a load limit, or behind a reload that superseded the decision, a single stays under (a); rate limits alone keep the turn.
+A spec of draws of two under report-only limits ([admission-spec.md](admission-spec.md) names its terms) ends none, and a later `sent.` limit starts from zero behind it; its singles still stay under (a).
 
 A prefill or decode frame that stands alone under a plan that pairs no side of its phase carries a single's lease and follows the same rule (if a host holds a standalone decode across prefill, it behaves as a pair's decode does).
 A request placed in the gateway's own process stays under (a) as well: its guard tells the dispatch where the guard is made, with no round trip.
