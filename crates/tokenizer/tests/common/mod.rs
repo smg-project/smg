@@ -551,11 +551,11 @@ pub fn make_deepseek_tools(count: usize) -> Vec<Value> {
 
 /// Resolves token IDs from either `PromptEncoding::FromText` or `Deferred`.
 #[expect(clippy::expect_used, reason = "test helper — panics are intentional")]
-pub fn resolve_prompt_ids(
-    tok: &llm_tokenizer::huggingface::HuggingFaceTokenizer,
+pub fn resolve_prompt_ids<T: llm_tokenizer::traits::Tokenizer + ?Sized>(
+    tok: &T,
     out: llm_tokenizer::traits::ChatTemplateOutput,
 ) -> Vec<u32> {
-    use llm_tokenizer::traits::{Encoder, PromptEncoding};
+    use llm_tokenizer::traits::PromptEncoding;
     match out.encoding {
         PromptEncoding::FromText => tok
             .encode(&out.text, false)
@@ -563,4 +563,21 @@ pub fn resolve_prompt_ids(
             .into_token_ids(),
         PromptEncoding::Deferred(job) => job.run().expect("run Deferred").into_token_ids(),
     }
+}
+
+pub fn kimi_k3_byte_dir(added_tokens_decoder: Value) -> std::io::Result<tempfile::TempDir> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let dir = tempfile::tempdir()?;
+    let mut model = String::new();
+    for b in 0u8..=255 {
+        model.push_str(&format!("{} {b}\n", STANDARD.encode([b])));
+    }
+    fs::write(dir.path().join("tiktoken.model"), model)?;
+    let cfg = json!({ "added_tokens_decoder": added_tokens_decoder });
+    fs::write(dir.path().join("tokenizer_config.json"), cfg.to_string())?;
+    fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures": ["KimiK3ForConditionalGeneration"], "model_type": "kimi_k3"}"#,
+    )?;
+    Ok(dir)
 }

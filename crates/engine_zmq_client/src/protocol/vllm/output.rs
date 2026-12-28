@@ -27,6 +27,10 @@ use crate::{
     },
 };
 
+mod packed;
+
+pub use packed::decode_packed_engine_core_outputs;
+
 /// The stop token id or stop string that ended a finished output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -206,7 +210,7 @@ struct WireEngineCoreOutput {
     #[serde(default)]
     new_logprobs: Option<Box<WireLogprobs>>,
     #[serde(default)]
-    new_prompt_logprobs_tensors: Option<Box<WireLogprobs>>,
+    new_prompt_logprobs_tensors: Option<Box<TrailingTolerant<WireLogprobs>>>,
     #[serde(default)]
     pooling_output: Option<Box<WireTensor>>,
     #[serde(default)]
@@ -260,7 +264,11 @@ impl WireEngineCoreOutput {
                 .transpose()?,
             new_prompt_logprobs_tensors: self
                 .new_prompt_logprobs_tensors
-                .map(|value| value.resolve(frames, &LogprobsFields::NEW_PROMPT_LOGPROBS_TENSORS))
+                .map(|value| {
+                    value
+                        .0
+                        .resolve(frames, &LogprobsFields::NEW_PROMPT_LOGPROBS_TENSORS)
+                })
                 .transpose()?,
             pooling_output: self
                 .pooling_output

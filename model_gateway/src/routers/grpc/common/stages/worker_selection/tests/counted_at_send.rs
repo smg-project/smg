@@ -647,8 +647,18 @@ async fn a_prepared_request_none_of_whose_legs_reaches_a_client_counts_nothing()
         &WorkerRegistry::new(),
     )
     .await;
-    assert!(refused.is_err(), "the clients are no pair's");
-    assert!(watch.is_some(), "the encoder's job was launched");
+    let Err(response) = refused else {
+        panic!("the clients are no pair's");
+    };
+    assert_eq!(
+        error::extract_error_code_from_response(&response),
+        "expected_disaggregated_clients_got_single",
+        "dispatch must fail on the disaggregated client mismatch"
+    );
+    assert!(
+        watch.is_none(),
+        "a failed prepared attempt drops its encode watch so in-flight encode RPCs cancel"
+    );
     assert_eq!(counted(&pair.stage), 0);
     pair.keeper.stop().await;
     engine.abort();

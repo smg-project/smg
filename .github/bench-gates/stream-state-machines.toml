@@ -1,4 +1,4 @@
-# Regression gate for `cargo bench -p smg --features test-util --bench stream_state_machines`, run by
+# Regression gate for `cargo bench -p smg-gateway-benches --features test-util --bench stream_state_machines`, run by
 # .github/workflows/benchmark-stream-state-machines.yml on pull requests through scripts/bench_gate.py.
 #
 # The four rows each drive one stream of 300 single-token chunks and a completion through a stream state
@@ -38,7 +38,7 @@ filter = "^stream_state_machines/"
 # pull request has them (bench_gate.py build --sources-from), so a row added here cannot move the
 # gated rows through the binary's inlining (symphony.toml records the case). A new row goes to a
 # bench target of its own.
-sources = ["model_gateway/benches/stream_state_machines.rs"]
+sources = ["model_gateway/benches/stream_state_machines.rs", "model_gateway/benches/Cargo.toml"]
 
 [[gate]]
 pattern = "^stream_state_machines/"

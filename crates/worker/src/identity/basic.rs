@@ -428,6 +428,44 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
             .is_some_and(|v| v == "true")
     }
 
+    /// Validated native gRPC Realtime capabilities discovered at registration, parsed once when
+    /// the worker was built; `None` for HTTP, direct-ZMQ, older gRPC workers, and workers that
+    /// only carry the legacy `"realtime"` label.
+    fn native_realtime_capabilities(&self) -> Option<&crate::realtime::NativeRealtimeCapabilities> {
+        None
+    }
+
+    /// Whether this worker supports the gateway's native gRPC Realtime protocol version and, when
+    /// pinned to a DP rank, advertises that rank (treating an empty rank list as `[0]`). Live
+    /// readiness is enforced via worker availability and retryable pre-open refusals.
+    fn is_native_realtime_capable(&self) -> bool {
+        let Some(caps) = self.native_realtime_capabilities() else {
+            return false;
+        };
+        if caps.max_sessions == 0
+            || !caps.supports_version(crate::realtime::REALTIME_PROTOCOL_VERSION)
+        {
+            return false;
+        }
+        match self.dp_rank() {
+            Some(rank) => u32::try_from(rank).is_ok_and(|r| caps.supports_dp_rank(r)),
+            None => true,
+        }
+    }
+
+    /// Whether this worker serves Realtime as an HTTP relay or natively over gRPC.
+    fn realtime_transport_kind(&self) -> Option<crate::realtime::RealtimeTransportKind> {
+        match self.connection_mode() {
+            ConnectionMode::Grpc if self.native_realtime_capabilities().is_some() => {
+                Some(crate::realtime::RealtimeTransportKind::NativeGrpc)
+            }
+            ConnectionMode::Http if self.is_realtime_capable() => {
+                Some(crate::realtime::RealtimeTransportKind::HttpRelay)
+            }
+            ConnectionMode::Http | ConnectionMode::Grpc | ConnectionMode::Zmq => None,
+        }
+    }
+
     /// Get the current circuit breaker state for observability/debugging.
     fn circuit_breaker_state(&self) -> CircuitState;
 
@@ -1089,6 +1127,8 @@ pub struct BasicWorker {
     pub(crate) zmq_rank_discovery: ZmqRankDiscovery,
     pub metadata: WorkerMetadata,
     pub(crate) prepared_input: Option<Arc<PreparedInputCapability>>,
+    pub(crate) native_realtime_capabilities:
+        Option<Arc<crate::realtime::NativeRealtimeCapabilities>>,
     pub runtime: ArcSwap<WorkerRuntime>,
     pub(crate) engine_activity: ArcSwap<EngineActivity>,
     pub circuit_breaker: ArcSwap<CircuitBreaker>,
@@ -1138,6 +1178,7 @@ impl Clone for BasicWorker {
             metadata: self.metadata.clone(),
             zmq_rank_discovery: self.zmq_rank_discovery.clone(),
             prepared_input: self.prepared_input.clone(),
+            native_realtime_capabilities: self.native_realtime_capabilities.clone(),
             completion_sink: Arc::clone(&self.completion_sink),
             metric_handles: Arc::clone(&self.metric_handles),
             load_key: self.load_key.clone(),
@@ -1790,6 +1831,10 @@ impl Worker for BasicWorker {
 
     fn prepared_input(&self) -> Option<&PreparedInputCapability> {
         self.prepared_input.as_deref()
+    }
+
+    fn native_realtime_capabilities(&self) -> Option<&crate::realtime::NativeRealtimeCapabilities> {
+        self.native_realtime_capabilities.as_deref()
     }
 
     fn url(&self) -> &str {

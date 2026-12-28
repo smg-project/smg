@@ -1395,7 +1395,7 @@ fn a_panicking_on_standing_hook_still_drains_built_new_keepers() {
     let store = Arc::new(MemoryStore::new());
     let prep_lock = Arc::clone(&prepare_lock);
     let door = DocumentManager::new(Arc::clone(&store), Arc::new(catalog), Vec::new()).preparing(
-        Box::new(move |_, commit| {
+        Box::new(move |_, _, commit| {
             let _guard = prep_lock.lock();
             commit()
         }),

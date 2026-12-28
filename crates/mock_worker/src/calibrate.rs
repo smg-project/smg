@@ -1911,6 +1911,7 @@ mod tests {
 
     #[tokio::test]
     async fn driver_round_trips_against_in_process_realistic_http_worker() {
+        const WANT: [(f64, f64); 3] = [(32.0, 10.0), (256.0, 130.0), (1024.0, 250.0)];
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let port = listener.local_addr().expect("addr").port();
         let worker_timing = TimingModel::fitted(
@@ -1948,11 +1949,15 @@ mod tests {
             seed: None,
         };
         let (mut log1, mut log2) = (Vec::new(), Vec::new());
-        let ((), (fit1, fit2)) = tokio::join!(server, async {
+        let ((), ((fit1, run1_ms), (fit2, run2_ms))) = tokio::join!(server, async {
+            let t1 = Instant::now();
             let r1 = run(&cfg, &mut log1).await;
+            let ms1 = t1.elapsed().as_secs_f64() * 1000.0;
+            let t2 = Instant::now();
             let r2 = run(&cfg, &mut log2).await;
+            let ms2 = t2.elapsed().as_secs_f64() * 1000.0;
             let _ = stop_tx.send(());
-            (r1, r2)
+            ((r1, ms1), (r2, ms2))
         });
         let log_text = String::from_utf8(log1).expect("utf8 log");
         assert!(
@@ -1963,7 +1968,8 @@ mod tests {
             "fallback warning printed at most once: {log_text}"
         );
         let dir = tempfile::tempdir().expect("tempdir");
-        for (i, fit) in [fit1, fit2].into_iter().enumerate() {
+        let above_median = (cfg.repeats / 2 + 1) as f64;
+        for (i, (fit, run_ms)) in [(fit1, run1_ms), (fit2, run2_ms)].into_iter().enumerate() {
             let fit = fit.expect("sweep");
             assert_eq!(
                 fit.json["prefill_answer_tokens"],
@@ -1976,11 +1982,18 @@ mod tests {
             let TimingModel::Calibrated { table, .. } = TimingModel::fitted(&cal) else {
                 panic!("expected Calibrated");
             };
-            assert_eq!(table.len(), 3, "{table:?}");
-            assert_eq!((table[0].0, table[1].0, table[2].0), (32.0, 256.0, 1024.0));
+            assert_eq!(table.len(), WANT.len(), "{table:?}");
+            for (&(got_len, got_ms), &(want_len, min_ms)) in table.iter().zip(&WANT) {
+                assert_eq!(got_len, want_len, "run {i}: {table:?}");
+                assert!(
+                    got_ms >= min_ms,
+                    "run {i} len={want_len} TTFT {got_ms:.2}ms below configured {min_ms}ms: {table:?}"
+                );
+            }
+            let min_total_ms: f64 = above_median * table.iter().map(|&(_, ms)| ms).sum::<f64>();
             assert!(
-                table[0].1 < table[1].1 && table[1].1 < table[2].1,
-                "run {i} TTFT grows with length even on warm cache: {table:?}"
+                min_total_ms <= run_ms + 1e-3,
+                "run {i} medians imply >= {min_total_ms:.2}ms across repeats, exceeding run wall {run_ms:.2}ms: {table:?}"
             );
             assert_eq!(cal.kv_capacity_tokens, Some(4096));
         }

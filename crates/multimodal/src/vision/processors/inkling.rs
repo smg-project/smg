@@ -23,6 +23,10 @@ const PAD_RAW_VALUE: f32 = -1.0 / 255.0;
 /// against huge decoded images; override via the `in_patch_limit` config key.
 pub(crate) const DEFAULT_INKLING_MAX_PATCHES: usize = 32_768;
 
+/// Small RGB8 frames stay on `to_rgb8()` because copying a cache-resident frame avoids the
+/// cold-buffer borrow overhead on the request path.
+const BORROW_RGB_MIN_BYTES: usize = 256 << 10;
+
 #[derive(Debug, Clone)]
 pub struct InklingImageProcessor {
     patch_size: usize,
@@ -220,16 +224,52 @@ impl InklingImageProcessor {
         move |raw, channel| (raw - norm.offset[channel]) / norm.divisor[channel]
     }
 
+    fn can_borrow_rgb8<'a>(&self, image: &'a DynamicImage) -> Option<(usize, usize, &'a [u8])> {
+        let DynamicImage::ImageRgb8(rgb) = image else {
+            return None;
+        };
+        let (width, height) = (rgb.width(), rgb.height());
+        if self.scaled_image_dimensions(width, height) != (width, height) {
+            return None;
+        }
+        let (w, h) = (width as usize, height as usize);
+        let bytes = w.checked_mul(h)?.checked_mul(3)?;
+        if bytes < BORROW_RGB_MIN_BYTES {
+            return None;
+        }
+        rgb.as_raw().get(..bytes).map(|raw| (w, h, raw))
+    }
+
     fn append_image_patches<E: Copy, C: PatchCells<E>>(
         &self,
         image: &DynamicImage,
         cells: &C,
         output: &mut Vec<E>,
     ) {
+        if let Some((width, height, raw)) = self.can_borrow_rgb8(image) {
+            #[cfg(test)]
+            tests::RGB_BORROW_CALLS.with(|c| c.set(c.get() + 1));
+            self.append_rgb_patches(width, height, raw, cells, output);
+            return;
+        }
         let rgb = self.prepare_rgb_image(image);
-        let width = rgb.width() as usize;
-        let height = rgb.height() as usize;
-        let raw = rgb.as_raw();
+        self.append_rgb_patches(
+            rgb.width() as usize,
+            rgb.height() as usize,
+            rgb.as_raw(),
+            cells,
+            output,
+        );
+    }
+
+    fn append_rgb_patches<E: Copy, C: PatchCells<E>>(
+        &self,
+        width: usize,
+        height: usize,
+        raw: &[u8],
+        cells: &C,
+        output: &mut Vec<E>,
+    ) {
         let (_, npw, _) = self.patch_grid(width, height);
         let (pixels, _) = raw.as_chunks::<3>();
         let pad_row = cells.padding(self.patch_size);
@@ -1114,5 +1154,204 @@ mod tests {
             float16,
             "a set mean and std, float16"
         );
+    }
+
+    thread_local! {
+        pub(super) static RGB_BORROW_CALLS: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn borrow_rgb8_gates_threshold_rescale_formats_and_slack_tail() {
+        let take_borrows = || RGB_BORROW_CALLS.with(|c| c.replace(0));
+        let plain = InklingImageProcessor::new();
+
+        let strip_proc = InklingImageProcessor {
+            patch_size: 4,
+            temporal_patch_size: 1,
+            ..InklingImageProcessor::new()
+        };
+        for (w, want_borrow) in [(87_381_u32, 0_usize), (87_382, 1)] {
+            let image = crate::test_support::lcg_rgb_image(w, 1, w);
+            take_borrows();
+            let floats = strip_proc.preprocess(&[&image]).unwrap();
+            assert_eq!(take_borrows(), want_borrow, "{w}x1 preprocess");
+            let want_bf16 = floats
+                .encoder_input
+                .into_bytes_as(EncoderDtype::BFloat16)
+                .unwrap();
+            let wire = strip_proc
+                .preprocess_wire(&[&image], EncoderDtype::BFloat16)
+                .unwrap()
+                .unwrap();
+            assert_eq!(take_borrows(), want_borrow, "{w}x1 bf16");
+            let got_bf16 = wire
+                .encoder_input
+                .into_bytes_as(EncoderDtype::BFloat16)
+                .unwrap();
+            assert_eq!(got_bf16, want_bf16, "{w}x1 bf16");
+        }
+
+        for (w, h, want_borrow) in [(256_u32, 256_u32, 0_usize), (295, 296, 0), (296, 296, 1)] {
+            let image = crate::test_support::lcg_rgb_image(w, h, w.wrapping_mul(31) ^ h);
+            take_borrows();
+            let floats = plain.preprocess(&[&image]).unwrap();
+            assert_eq!(take_borrows(), want_borrow, "{w}x{h} preprocess");
+            for dtype in [
+                EncoderDtype::BFloat16,
+                EncoderDtype::Float16,
+                EncoderDtype::Float32,
+            ] {
+                let wire = plain.preprocess_wire(&[&image], dtype).unwrap().unwrap();
+                assert_eq!(take_borrows(), want_borrow, "{w}x{h} {dtype}");
+                assert_eq!(
+                    wire.encoder_input.write_as(dtype),
+                    floats.encoder_input.write_as(dtype),
+                    "{w}x{h} {dtype}"
+                );
+            }
+        }
+
+        // Coprime non-square sizes above the gate compared bit-for-bit against the clone oracle.
+        for (w, h, seed) in [(307_u32, 286_u32, 41_u32), (283, 310, 53)] {
+            let rgb_img = crate::test_support::lcg_rgb_image(w, h, seed);
+            let oracle_img = DynamicImage::ImageRgba8(rgb_img.to_rgba8());
+            take_borrows();
+            let borrowed_f32 = plain.preprocess(&[&rgb_img]).unwrap();
+            assert_eq!(take_borrows(), 1, "{w}x{h} borrowed preprocess");
+            let oracle_f32 = plain.preprocess(&[&oracle_img]).unwrap();
+            assert_eq!(take_borrows(), 0, "{w}x{h} oracle preprocess");
+            let borrowed_bits: Vec<u32> = borrowed_f32
+                .encoder_input_flat()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            let oracle_bits: Vec<u32> = oracle_f32
+                .encoder_input_flat()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            assert_eq!(borrowed_bits, oracle_bits, "{w}x{h} f32 tensor bits oracle");
+            drop((borrowed_f32, oracle_f32, borrowed_bits, oracle_bits));
+            for dtype in [
+                EncoderDtype::BFloat16,
+                EncoderDtype::Float16,
+                EncoderDtype::Float32,
+            ] {
+                let borrowed_wire = plain.preprocess_wire(&[&rgb_img], dtype).unwrap().unwrap();
+                assert_eq!(take_borrows(), 1, "{w}x{h} borrowed {dtype}");
+                let oracle_wire = plain
+                    .preprocess_wire(&[&oracle_img], dtype)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(take_borrows(), 0, "{w}x{h} oracle {dtype}");
+                assert_eq!(
+                    borrowed_wire.encoder_input.write_as(dtype),
+                    oracle_wire.encoder_input.write_as(dtype),
+                    "{w}x{h} {dtype} oracle"
+                );
+            }
+        }
+
+        // Mixed 4-item batch: borrowed, below-gate, rescaled, and RGBA in two orders.
+        let mixed_cfg = PreProcessorConfig::from_json(
+            r#"{"rescale_image_frac": 2.0, "rescale_image_max_upscaled_long_edge": 307}"#,
+        )
+        .unwrap();
+        let mixed_proc = InklingImageProcessor::from_preprocessor_config(&mixed_cfg).unwrap();
+        let item_borrow = crate::test_support::lcg_rgb_image(307, 286, 61);
+        let item_small = crate::test_support::lcg_rgb_image(307, 100, 67);
+        let item_rescaled = crate::test_support::lcg_rgb_image(256, 256, 71);
+        let item_rgba =
+            DynamicImage::ImageRgba8(crate::test_support::lcg_rgb_image(307, 286, 73).to_rgba8());
+        let singles: Vec<Vec<u8>> = [&item_borrow, &item_small, &item_rescaled, &item_rgba]
+            .into_iter()
+            .map(|img| {
+                mixed_proc
+                    .preprocess_wire(&[img], EncoderDtype::BFloat16)
+                    .unwrap()
+                    .unwrap()
+                    .encoder_input
+                    .write_as(EncoderDtype::BFloat16)
+            })
+            .collect();
+        for (order_name, indices) in [("forward", [0, 1, 2, 3]), ("reverse", [3, 2, 1, 0])] {
+            let items = [&item_borrow, &item_small, &item_rescaled, &item_rgba];
+            let batch_imgs: Vec<&DynamicImage> = indices.iter().map(|&i| items[i]).collect();
+            take_borrows();
+            let batch_out = mixed_proc
+                .preprocess_wire(&batch_imgs, EncoderDtype::BFloat16)
+                .unwrap()
+                .unwrap();
+            assert_eq!(take_borrows(), 1, "mixed batch {order_name}");
+            let mut expected = Vec::new();
+            for &i in &indices {
+                expected.extend_from_slice(&singles[i]);
+            }
+            assert_eq!(
+                batch_out.encoder_input.write_as(EncoderDtype::BFloat16),
+                expected,
+                "mixed batch {order_name}"
+            );
+        }
+
+        let cfg = PreProcessorConfig::from_json(r#"{"rescale_image_frac": 0.5}"#).unwrap();
+        let rescaled = InklingImageProcessor::from_preprocessor_config(&cfg).unwrap();
+        let large = crate::test_support::lcg_rgb_image(320, 320, 77);
+        take_borrows();
+        let res_floats = rescaled.preprocess(&[&large]).unwrap();
+        assert_eq!(take_borrows(), 0, "rescaled preprocess");
+        assert_eq!(res_floats.item_sizes, vec![(160, 160)]);
+        let res_wire = rescaled
+            .preprocess_wire(&[&large], EncoderDtype::BFloat16)
+            .unwrap()
+            .unwrap();
+        assert_eq!(take_borrows(), 0, "rescaled wire");
+        assert_eq!(
+            res_wire.encoder_input.write_as(EncoderDtype::BFloat16),
+            res_floats.encoder_input.write_as(EncoderDtype::BFloat16)
+        );
+
+        let rgba = DynamicImage::ImageRgba8(large.to_rgba8());
+        let luma = DynamicImage::ImageLuma8(large.to_luma8());
+        for (label, img) in [("rgba8", &rgba), ("luma8", &luma)] {
+            take_borrows();
+            let f = plain.preprocess(&[img]).unwrap();
+            let w = plain
+                .preprocess_wire(&[img], EncoderDtype::BFloat16)
+                .unwrap()
+                .unwrap();
+            assert_eq!(take_borrows(), 0, "{label}");
+            assert_eq!(
+                w.encoder_input.write_as(EncoderDtype::BFloat16),
+                f.encoder_input.write_as(EncoderDtype::BFloat16),
+                "{label}"
+            );
+        }
+
+        // Full-row-plus trailing slack compared against the clone oracle across repeated borrows.
+        let exact = crate::test_support::lcg_rgb_image(296, 296, 99);
+        let mut with_slack = exact.as_rgb8().unwrap().as_raw().clone();
+        with_slack.extend(std::iter::repeat_n(0xA5_u8, 3 * 296 + 128));
+        let slack_img = DynamicImage::ImageRgb8(RgbImage::from_raw(296, 296, with_slack).unwrap());
+        let slack_oracle = DynamicImage::ImageRgba8(exact.to_rgba8());
+        take_borrows();
+        let want = plain
+            .preprocess_wire(&[&slack_oracle], EncoderDtype::BFloat16)
+            .unwrap()
+            .unwrap()
+            .encoder_input
+            .write_as(EncoderDtype::BFloat16);
+        assert_eq!(take_borrows(), 0, "slack oracle");
+        for call in 0..2 {
+            let got = plain
+                .preprocess_wire(&[&slack_img], EncoderDtype::BFloat16)
+                .unwrap()
+                .unwrap()
+                .encoder_input
+                .write_as(EncoderDtype::BFloat16);
+            assert_eq!(got, want, "slack borrow call {call}");
+        }
+        assert_eq!(take_borrows(), 2);
     }
 }
