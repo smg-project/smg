@@ -1764,8 +1764,8 @@ async fn run(
             tokio::task::yield_now().await;
         }
         // Publish every state of the pass (shared tier, cache mirror, records,
-        // replay, load) before releasing its KV batch and delivering its events,
-        // so no reader woken by an event or batch sees state older than the pass.
+        // replay held across load publish) before releasing its KV batch and
+        // delivering its events, so no woken or replaying reader sees older state.
         publish_to_global_l3(&params, &step.inserted, step.restored_tokens);
         if step.cleared || !step.inserted.is_empty() || !step.evicted.is_empty() {
             let mut mirror = shared
@@ -1790,10 +1790,10 @@ async fn run(
                 admitted_unix_ms: unix_ms(admitted_at),
             });
         }
-        let replay_batch = step.batch.map(|mut batch| {
-            batch.publisher_incarnation = shared.kv_incarnation.load(Ordering::Acquire);
-            let batch = Arc::new(batch);
-            let evicted = {
+        let (replay_batch, evicted, replay_guard) = match step.batch {
+            Some(mut batch) => {
+                batch.publisher_incarnation = shared.kv_incarnation.load(Ordering::Acquire);
+                let batch = Arc::new(batch);
                 let mut buf = shared.kv_replay.lock().unwrap_or_else(|p| p.into_inner());
                 shared.faults.restart_notice.store(false, Ordering::Relaxed);
                 buf.push_back(Arc::clone(&batch));
@@ -1801,11 +1801,10 @@ async fn run(
                 while buf.len() > params.kv_replay_capacity {
                     evicted = buf.pop_front();
                 }
-                evicted
-            };
-            drop(evicted);
-            batch
-        });
+                (Some(batch), evicted, Some(buf))
+            }
+            None => (None, None, None),
+        };
         if let Some(sample) = step.prefill_sample {
             let rate = state.record_prefill_sample(Instant::now(), sample);
             step.snapshot.prefill_throughput = Some(rate);
@@ -1813,6 +1812,8 @@ async fn run(
         shared.note_output();
         shared.in_flight.store(state.in_flight(), Ordering::Relaxed);
         shared.publish(&state, step.snapshot);
+        drop(replay_guard);
+        drop(evicted);
         if let Some(batch) = replay_batch {
             let faults = &shared.faults;
             let dropped = faults
@@ -12041,6 +12042,7 @@ mod tests {
                 channel()
             };
             let shared = Arc::clone(&engine.shared);
+            let holder_engine = engine.clone();
             let holder = std::thread::spawn(move || {
                 let (mut rx, mut kv_rx) = (rx, kv_rx);
                 let poll = |rx: &mut mpsc::UnboundedReceiver<GenEvent>,
@@ -12048,31 +12050,40 @@ mod tests {
                     let _ = locked_tx.send(());
                     let _ = resume_rx.recv();
                     let until = std::time::Instant::now() + Duration::from_millis(50);
-                    let mut event_leaked = false;
-                    let mut kv_leaked = false;
+                    let mut leaked = [false; 4];
                     let check = |rx: &mut mpsc::UnboundedReceiver<GenEvent>,
                                  kv_rx: &mut broadcast::Receiver<Published>,
-                                 event_leaked: &mut bool,
-                                 kv_leaked: &mut bool| {
+                                 leaked: &mut [bool; 4]| {
                         if rx.try_recv().is_ok() {
-                            *event_leaked = true;
+                            leaked[0] = true;
                         }
-                        if matches!(case, LockCase::Snapshot)
-                            && (kv_rx.try_recv().is_ok()
-                                || shared.faults.duplicated_total.load(Ordering::Relaxed) > 0)
+                        if matches!(case, LockCase::Snapshot) {
+                            if kv_rx.try_recv().is_ok()
+                                || shared.faults.duplicated_total.load(Ordering::Relaxed) > 0
+                            {
+                                leaked[1] = true;
+                            }
+                            if let Ok(buf) = shared.kv_replay.try_lock() {
+                                if !buf.is_empty() {
+                                    leaked[2] = true;
+                                }
+                            }
+                        }
+                        if matches!(case, LockCase::KvReplay)
+                            && holder_engine.load().num_kv_batches > 0
                         {
-                            *kv_leaked = true;
+                            leaked[3] = true;
                         }
                     };
                     while std::time::Instant::now() < until {
-                        check(rx, kv_rx, &mut event_leaked, &mut kv_leaked);
-                        if event_leaked || kv_leaked {
+                        check(rx, kv_rx, &mut leaked);
+                        if leaked.iter().any(|&v| v) {
                             break;
                         }
                         std::thread::sleep(Duration::from_millis(1));
                     }
-                    check(rx, kv_rx, &mut event_leaked, &mut kv_leaked);
-                    (event_leaked, kv_leaked)
+                    check(rx, kv_rx, &mut leaked);
+                    leaked
                 };
                 let leaked = match case {
                     LockCase::Mirror => {
@@ -12106,7 +12117,7 @@ mod tests {
             engine.resume();
             let _ = resume_tx.send(());
 
-            let ((event_leaked, kv_leaked), mut rx, mut kv_rx) =
+            let ([event_leaked, kv_leaked, replay_leaked, load_leaked], mut rx, mut kv_rx) =
                 tokio::task::spawn_blocking(move || holder.join().expect("holder thread"))
                     .await
                     .expect("join holder");
@@ -12114,9 +12125,9 @@ mod tests {
             if let Some(task) = ticker {
                 let _ = task.await;
             }
-            if event_leaked || kv_leaked {
+            if event_leaked || kv_leaked || replay_leaked || load_leaked {
                 return Some(format!(
-                    "{case:?} overhead_ms={overhead_ms}: event_leaked={event_leaked} kv_leaked={kv_leaked}"
+                    "{case:?} overhead_ms={overhead_ms}: event_leaked={event_leaked} kv_leaked={kv_leaked} replay_leaked={replay_leaked} load_leaked={load_leaked}"
                 ));
             }
 
