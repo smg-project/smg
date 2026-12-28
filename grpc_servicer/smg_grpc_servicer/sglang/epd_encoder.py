@@ -1591,13 +1591,7 @@ def _negotiate_tp_item_cache(rank, tp_size, tp_sync, *, sync_exc=None):
     has_sync = tp_sync is not None and sync_exc is None
     budget_bytes = 0
     budget_exc = None
-    if rank == 0 and has_sync:
-        try:
-            budget_bytes = _item_cache_budget_bytes()
-        except BaseException as exc:
-            budget_exc = exc
-    want_cache = budget_bytes > 0 and budget_exc is None
-    local_exc = sync_exc if sync_exc is not None else budget_exc
+    local_exc = sync_exc
     try:
         try:
             import torch
@@ -1608,21 +1602,33 @@ def _negotiate_tp_item_cache(rank, tp_size, tp_sync, *, sync_exc=None):
         dist = getattr(torch, "distributed", None)
         all_gather_obj = getattr(dist, "all_gather_object", None)
         get_ws = getattr(dist, "get_world_size", None)
-        if (
+        get_backend = getattr(dist, "get_backend", None)
+        default_is_gloo = callable(get_backend) and get_backend() == "gloo"
+        new_group = getattr(dist, "new_group", None)
+        is_gloo_avail = getattr(dist, "is_gloo_available", None)
+        gloo_available = default_is_gloo or (
+            callable(new_group) and (not callable(is_gloo_avail) or bool(is_gloo_avail()))
+        )
+        can_gather = (
             _is_dist_initialized(torch)
             and callable(all_gather_obj)
             and callable(get_ws)
             and get_ws() == tp_size
-        ):
+            and gloo_available
+        )
+        if can_gather:
+            if rank == 0 and has_sync:
+                try:
+                    budget_bytes = _item_cache_budget_bytes()
+                except BaseException as exc:
+                    budget_exc = exc
+                    if local_exc is None:
+                        local_exc = exc
+            want_cache = budget_bytes > 0 and budget_exc is None
             states = [None] * tp_size
             local_state = (int(rank), bool(has_sync), bool(want_cache), local_exc is not None)
-            get_backend = getattr(dist, "get_backend", None)
-            default_is_gloo = callable(get_backend) and get_backend() == "gloo"
-            new_group = getattr(dist, "new_group", None)
             destroy_pg = getattr(dist, "destroy_process_group", None)
-            startup_group = (
-                new_group(backend="gloo") if (not default_is_gloo and callable(new_group)) else None
-            )
+            startup_group = None if default_is_gloo else new_group(backend="gloo")
             try:
                 if startup_group is not None:
                     all_gather_obj(states, local_state, group=startup_group)
@@ -1666,11 +1672,12 @@ def _negotiate_tp_item_cache(rank, tp_size, tp_sync, *, sync_exc=None):
         if local_exc is not None:
             raise local_exc
         if rank == 0:
-            reason = (
-                "TP CPU sync group is unavailable"
-                if tp_sync is None
-                else "distributed startup sync is unavailable"
-            )
+            if tp_sync is None:
+                reason = "TP CPU sync group is unavailable"
+            elif not gloo_available:
+                reason = "Gloo backend is unavailable for TP startup sync"
+            else:
+                reason = "distributed startup sync is unavailable"
             logger.info(
                 "Disabling managed per-item embedding cache for tp_size=%d: %s",
                 tp_size,
@@ -2219,6 +2226,7 @@ def launch_runtime(server_args, max_active):
         raise ValueError("managed E currently requires one host and one native DP unit")
     if max_active <= 0:
         raise ValueError("managed E requires a finite native queue")
+    _item_cache_budget_bytes()
     publish(server_args, role="encoder")
     original_target = runtime.launch_encoder
     runtime.launch_encoder = launch_managed_rank

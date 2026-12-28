@@ -141,6 +141,7 @@ def _fake_torch(
     backend="nccl",
     new_group=None,
     destroy_process_group=None,
+    gloo_available=True,
 ):
     def _split(t, sizes, dim=0):
         out, off = [], 0
@@ -174,6 +175,7 @@ def _fake_torch(
         dist_ns.is_initialized = lambda: bool(is_initialized)
         dist_ns.get_world_size = lambda: world_size
         dist_ns.get_backend = lambda: backend
+        dist_ns.is_gloo_available = lambda: bool(gloo_available)
     if new_group is not None:
         dist_ns.new_group = new_group
     if destroy_process_group is not None:
@@ -388,11 +390,11 @@ def test_tp2_install_bridge_allocates_item_cache_only_on_rank0_and_zero_on_follo
     tp_g = SimpleNamespace(cpu_group=cpu_g, world_size=2, ranks=[0, 1])
     monkeypatch.setenv("SMG_SGLANG_ENCODER_ITEM_CACHE_MB", "32")
 
-    def _install_pair(e0, e1, *, backend="nccl", track_gloo=False):
+    def _install_pair(e0, e1, *, backend="nccl", track_gloo=False, gloo_available=True):
         del e0._smg_tp_cpu_sync, e1._smg_tp_cpu_sync
         gloo_groups, destroyed, seen_groups = [], [], []
 
-        def _new_group(*, backend="gloo"):
+        def _new_group(*, backend):
             assert backend == "gloo"
             g = object()
             gloo_groups.append(g)
@@ -405,13 +407,18 @@ def test_tp2_install_bridge_allocates_item_cache_only_on_rank0_and_zero_on_follo
             is_initialized=True,
             world_size=2,
             backend=backend,
-            new_group=_new_group if track_gloo else None,
-            destroy_process_group=destroyed.append if track_gloo else None,
+            new_group=_new_group,
+            destroy_process_group=destroyed.append,
+            gloo_available=gloo_available,
         )
         errs = _run_concurrent_install(e0, e1)
-        if track_gloo:
+        if track_gloo and backend != "gloo" and gloo_available:
             assert len(gloo_groups) == 2 and len(destroyed) == 2
             assert set(seen_groups) == set(gloo_groups) and set(destroyed) == set(gloo_groups)
+        elif backend == "gloo":
+            assert gloo_groups == [] and destroyed == [] and seen_groups == [None, None]
+        elif not gloo_available:
+            assert gloo_groups == [] and destroyed == [] and seen_groups == []
         return errs
 
     # 1. Primary runtime_context.get_parallel().tp_group resolution uses a temporary Gloo group.
@@ -431,7 +438,7 @@ def test_tp2_install_bridge_allocates_item_cache_only_on_rank0_and_zero_on_follo
     assert e1.preprocessor.rank == 1 and e1.preprocessor.pinned_embeddings_source is None
     assert e1.preprocessor.identity_sink is None and epd_encoder._active_item_cache(e1) is None
 
-    # 2. Legacy parallel_state.get_tp_group() fallback for older SGLang builds.
+    # 2. Legacy parallel_state.get_tp_group() fallback and default Gloo WORLD reuse (no new_group).
     monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", SimpleNamespace())
     monkeypatch.setitem(
         sys.modules,
@@ -439,7 +446,7 @@ def test_tp2_install_bridge_allocates_item_cache_only_on_rank0_and_zero_on_follo
         SimpleNamespace(get_tp_group=lambda: tp_g),
     )
     e_old0, e_old1 = _tp_enc(0), _tp_enc(1)
-    assert _install_pair(e_old0, e_old1) == (None, None)
+    assert _install_pair(e_old0, e_old1, backend="gloo") == (None, None)
     assert e_old0._smg_item_cache_budget_bytes == 32 << 20 and e_old0._smg_tp_cpu_sync == (cpu_g, 0)
     assert e_old1._smg_item_cache_budget_bytes == 0 and e_old1._smg_tp_cpu_sync == (cpu_g, 0)
 
@@ -482,7 +489,7 @@ def test_tp2_install_bridge_allocates_item_cache_only_on_rank0_and_zero_on_follo
         assert a0._smg_item_cache_budget_bytes == a1._smg_item_cache_budget_bytes == 0
         assert a0._item_embedding_cache is n0 and a1._item_embedding_cache is n1
 
-    for budget_str in ("32", "0"):
+    for budget_str in ("32", "0", "not-a-number"):
         monkeypatch.setenv("SMG_SGLANG_ENCODER_ITEM_CACHE_MB", budget_str)
         _fake_torch(
             monkeypatch,
@@ -495,6 +502,14 @@ def test_tp2_install_bridge_allocates_item_cache_only_on_rank0_and_zero_on_follo
         assert _run_concurrent_install(u0, u1) == (None, None)
         assert u0._smg_tp_cpu_sync is None and u1._smg_tp_cpu_sync is None
         assert u0._smg_item_cache_budget_bytes == u1._smg_item_cache_budget_bytes == 0
+
+    # 5b. NCCL WORLD with is_gloo_available()=False uniformly disables caching and keeps native cache.
+    monkeypatch.setenv("SMG_SGLANG_ENCODER_ITEM_CACHE_MB", "0")
+    ng_n0, ng_n1 = object(), object()
+    ng0, ng1 = _tp_enc(0, group=tp_g, native=ng_n0), _tp_enc(1, group=tp_g, native=ng_n1)
+    assert _install_pair(ng0, ng1, backend="nccl", gloo_available=False) == (None, None)
+    assert ng0._smg_tp_cpu_sync is None and ng1._smg_tp_cpu_sync is None
+    assert ng0._item_embedding_cache is ng_n0 and ng1._item_embedding_cache is ng_n1
 
     # 6. Rank-local getter exceptions and invalid rank-0 budget propagate across ranks cleanly.
     monkeypatch.setenv("SMG_SGLANG_ENCODER_ITEM_CACHE_MB", "32")
@@ -519,6 +534,27 @@ def test_tp2_install_bridge_allocates_item_cache_only_on_rank0_and_zero_on_follo
         and not isinstance(err1, threading.BrokenBarrierError)
         and "peer rank" in str(err1)
     )
+
+    # launch_runtime validates the shared budget before spawning follower processes.
+    spawned = []
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.disaggregation.encoder",
+        SimpleNamespace(
+            runtime=SimpleNamespace(
+                launch_encoder=lambda *_a, **_kw: None,
+                launch_local_runtime=lambda *_a, **_kw: spawned.append(1),
+            )
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.runtime_context",
+        SimpleNamespace(publish=lambda *_a, **_kw: spawned.append(2)),
+    )
+    with pytest.raises(ValueError, match="SMG_SGLANG_ENCODER_ITEM_CACHE_MB"):
+        epd_encoder.launch_runtime(SimpleNamespace(dp_size=1, nnodes=1, tp_size=2), max_active=4)
+    assert spawned == [], "invalid budget must fail before spawning TP followers"
 
 
 @pytest.mark.asyncio
