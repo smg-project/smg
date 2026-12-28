@@ -3621,12 +3621,13 @@ impl LiveReader<'_> {
     /// that asked for it. Past the bounds or an error, messages stay on the socket.
     async fn read_during<T>(&mut self, after: Option<u64>, replay: impl Future<Output = T>) -> T {
         let mut replay = pin!(replay);
-        let mut last = self
+        // At or below it a sequence is a repeat or a restart, told when its admission says which.
+        let mut highest = self
             .held
             .iter()
-            .rev()
-            .find_map(|(held, _)| held.as_ref().ok()?.sequence())
-            .or(after);
+            .filter_map(|(held, _)| held.as_ref().ok()?.sequence())
+            .chain(after)
+            .max();
         loop {
             let room = !matches!(self.held.back(), Some((Err(_), _)))
                 && self.held.len() < LIVE_CHANNEL
@@ -3639,9 +3640,9 @@ impl LiveReader<'_> {
                     if let Ok(message) = &received {
                         self.held_bytes += message.bytes();
                         let sequence = message.sequence();
-                        told = sequence.is_some() && sequence != last;
+                        told = sequence > highest;
                         if told {
-                            last = sequence;
+                            highest = sequence;
                             self.progress.note_engine_progress();
                         }
                     }

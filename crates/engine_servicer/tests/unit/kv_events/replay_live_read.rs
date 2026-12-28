@@ -181,13 +181,18 @@ async fn live_batches_are_read_as_progress_while_a_gaps_replay_pages() {
     assert_eq!(lab.relay.counts().relayed, 1, "the replay still runs");
 
     let budget = DEFAULT_REPLAY_TIMEOUT * REPLAY_BUDGET_TIMEOUTS;
-    let mut sequences = Vec::new();
-    while sequences.last() != Some(&210) {
-        let batch = read_paused(&mut stream).await;
-        if !load_only_marker(&batch) {
-            sequences.push(batch.sequence_number);
+    let sequences = tokio::time::timeout_at(asked + budget + STEP, async {
+        let mut sequences = Vec::new();
+        while sequences.last() != Some(&210) {
+            let batch = read_paused(&mut stream).await;
+            if !load_only_marker(&batch) {
+                sequences.push(batch.sequence_number);
+            }
         }
-    }
+        sequences
+    })
+    .await
+    .expect("batch 210 follows the replay");
     assert_eq!(asked.elapsed(), budget);
     let recovered = lab.relay.counts().gap_batches_recovered;
     let expected: Vec<u64> = (1..=recovered).chain(201..=210).collect();
@@ -341,17 +346,23 @@ async fn a_receive_error_during_a_replay_is_retried_after_it() {
     assert_eq!(lab.relay.counts().gap_batches_lost, 0);
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_drain_of_held_messages_yields_and_loses_none() {
+/// A [`LiveReader`] without a relay, and the live socket it reads.
+async fn lone_reader(progress: &LoadSourceSlot) -> (FrameTx, LiveReader<'_>) {
     let transport = MpscZmqTransport::default();
     let live = transport.add_live_channel(LIVE);
-    let progress = LoadSourceSlot::new();
-    let mut reader = LiveReader {
+    let reader = LiveReader {
         socket: LiveSub::Custom(transport.subscribe(LIVE, "kv").await.expect("subscribe")),
         held: VecDeque::new(),
         held_bytes: 0,
-        progress: &progress,
+        progress,
     };
+    (live, reader)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_drain_of_held_messages_yields_and_loses_none() {
+    let progress = LoadSourceSlot::new();
+    let (live, mut reader) = lone_reader(&progress).await;
     for sequence in 0..=1 {
         live.send(Ok(live_frame(b"kv", sequence, &empty_batch())))
             .expect("the reader reads");
@@ -371,6 +382,58 @@ async fn a_drain_of_held_messages_yields_and_loses_none() {
         let received = received.expect("a held message").sequence();
         assert_eq!((received, told), (Some(sequence), true));
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sequence_is_told_when_read_only_above_all_held_and_the_one_that_asked() {
+    let progress = LoadSourceSlot::new();
+    let loads = StubLoads::new(1, 0);
+    assert!(progress.set(Arc::clone(&loads) as Arc<dyn LoadSource>));
+    let (live, mut reader) = lone_reader(&progress).await;
+    for (after, sequence, told) in [
+        (None, 1, 1),
+        (None, 0, 1),
+        (None, 1, 1),
+        (Some(3), 2, 1),
+        (Some(3), 4, 2),
+    ] {
+        live.send(Ok(live_frame(b"kv", sequence, &empty_batch())))
+            .expect("the reader reads");
+        reader.read_during(after, yield_settled()).await;
+        assert_eq!(loads.progress(), told, "{sequence} read after {after:?}");
+    }
+    assert_eq!(reader.held.len(), 5);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_repeat_behind_a_higher_sequence_is_not_progress() {
+    let lab = start_read_lab(Vec::new());
+    yield_until("start replay asked", || lab.replays() == 1).await;
+    for sequence in [0, 1, 0] {
+        lab.publish(sequence);
+    }
+    yield_settled().await;
+    assert_eq!((lab.read(), lab.loads.progress()), (3, 2));
+    tokio::time::sleep(DEFAULT_REPLAY_TIMEOUT * REPLAY_BUDGET_TIMEOUTS).await;
+    yield_until("copies handled", || lab.relay.counts().live_duplicates == 3).await;
+    assert_eq!(lab.relay.counts().publisher_restarts, 0);
+    assert_eq!(lab.loads.progress(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_held_restart_on_a_lower_sequence_is_progress() {
+    let lab = start_read_lab_at_zero().await;
+    lab.publish(2);
+    yield_until("gap replay asked", || lab.replays() == 2).await;
+    for sequence in [3, 4, 0, 1] {
+        lab.publish(sequence);
+    }
+    yield_settled().await;
+    assert_eq!((lab.read(), lab.loads.progress()), (6, 4));
+    tokio::time::sleep(STEP).await;
+    yield_until("both lives relayed", || lab.relay.counts().relayed == 7).await;
+    assert_eq!(lab.relay.counts().publisher_restarts, 1);
+    assert_eq!(lab.loads.progress(), 6, "told when the restart is handled");
 }
 
 #[tokio::test(start_paused = true)]
