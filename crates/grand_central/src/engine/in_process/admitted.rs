@@ -326,7 +326,8 @@ impl<'d> Loaded<'_, 'd> {
         };
         let schedules = admitted.schedules(admission);
         let mut joins = [None; admission::POOLS];
-        let mut single_regular = None;
+        let asks = place.1 == Phase::Single && self.object.lists.get().is_some();
+        let mut transport = None;
         for (pool, &m) in batch.iter().enumerate() {
             if m.load_limits[pool].get().is_some() {
                 continue;
@@ -336,14 +337,8 @@ impl<'d> Loaded<'_, 'd> {
                 continue;
             }
             let r = m.records(spec, &self.clock);
-            if pool == 0 {
-                single_regular = if place.1 != Phase::Single {
-                    Some(false)
-                } else if !m.workers.is_empty() {
-                    Some(r.regular())
-                } else {
-                    None
-                };
+            if pool == 0 && asks && r.regular() {
+                transport = admission::transport_of(&m.workers);
             }
             let cut = (labels != 0).then_some(r.carrying(labels));
             joins[pool] = Some((pool, (&m.workers, Some(m.live()), r.ids(), cut, labels)));
@@ -361,7 +356,7 @@ impl<'d> Loaded<'_, 'd> {
             };
             admitted.staffed_into_pools(
                 &load_limits,
-                (&joins, single_regular),
+                (&joins, transport),
                 loads,
                 (&self.clock, now),
                 &mut wake.2,
@@ -1041,65 +1036,49 @@ impl InProcess {
         }
     }
 
-    fn restaff_unlisted(&self, doc: &InForce, now: Instant, drops: &mut admission::DeferredDrops) {
-        let engine = doc.spec.engine();
-        let (Some(lists), Some(admitted)) = (self.lists.get(), engine.admitted()) else {
-            return;
-        };
-        let (scanned, expired) = admitted.expired_single_pools();
-        if expired.is_empty() {
-            return;
-        }
-        let newest = self.loads.newest_if(doc.reads_loads);
-        let loads = newest.as_ref().and_then(|g| g.as_ref().map(|kept| &kept.1));
+    /// Asks the host for the lists of the rooms whose own expired; none where it handed no lists.
+    fn handed_again(&self, doc: &InForce, admitted: &Admitted) -> Option<admission::Answers> {
+        let lists = self.lists.get()?;
+        let mut answers = admission::Answers::default();
         let loaded = self.under(doc);
-        let mut batches = Vec::with_capacity(expired.len());
-        for (adm, model, lim) in expired {
-            let Some((_, _, _, labels)) = engine
-                .admission_for(&model, Phase::Single)
-                .filter(|found| found.0 == adm)
-            else {
-                batches.push((lim, Vec::new(), true));
-                continue;
-            };
+        for (model, number) in admitted.rooms_to_ask() {
+            let found = doc.spec.engine().admission_for(&model, Phase::Single);
+            let labels = found.map_or(0, |(_, _, _, labels)| labels);
             let (mut handed, mut whole) = (Vec::new(), true);
             let mut take = |lent: LentList<'_>| {
                 if lent.workers.is_empty() {
                     return;
                 }
-                let kept = self.held(|| {
+                let read = self.held(|| {
                     let m = loaded.members_of(lent);
                     let r = m.records(&doc.spec, &self.clock);
                     let cut = (labels != 0).then(|| r.carrying(labels).into());
                     let (workers, token) = (Arc::clone(m.workers()), Arc::downgrade(m.live()));
                     handed.push((workers, token, r.ids().into(), cut, labels));
                 });
-                whole &= kept.is_some();
+                whole &= read.is_some();
             };
-            match self.held(|| lists.role_lists_of(&model, Role::Single, &mut take)) {
-                Some(true) => {}
-                Some(false) => (handed, whole) = (Vec::new(), true),
-                None => whole = false,
-            }
-            batches.push((lim, handed, whole));
+            let answered = self.held(|| lists.role_lists_of(&model, Role::Single, &mut take));
+            let answer = match answered {
+                Some(true) => whole.then_some(handed),
+                Some(false) => Some(Vec::new()),
+                None => None,
+            };
+            answers.insert(number, answer);
         }
-        let batch = (scanned, &batches[..]);
-        let faults = admitted.restaff_single_pools(batch, loads, (&self.clock, now), drops);
-        self.note_upkeep(faults);
+        Some(answers)
     }
 
-    /// The drops of the restaff and of the sweep; release them behind the ticket wakes.
-    pub(super) fn admitted_swept(&self, now: Instant) -> [admission::DeferredDrops; 2] {
+    pub(super) fn admitted_swept(&self, now: Instant) -> admission::DeferredDrops {
         let document = self.in_force();
         self.follow_hosts(&document, now);
-        let mut restaffed = admission::DeferredDrops::default();
-        let _ = self.held(|| self.restaff_unlisted(&document, now, &mut restaffed));
         if let Some(admitted) = document.spec.engine().admitted() {
-            let (deferred, faults) = admitted.swept(&self.clock, now);
+            let answers = self.handed_again(&document, admitted);
+            let (deferred, faults) = admitted.swept_with(answers.as_ref(), &self.clock, now);
             self.note_upkeep(faults);
-            return [restaffed, deferred];
+            return deferred;
         }
-        [restaffed, admission::DeferredDrops::default()]
+        admission::DeferredDrops::default()
     }
 
     /// Call once ahead of the first request and at each change of the count. The engine states the

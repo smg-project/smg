@@ -448,10 +448,11 @@ pub trait ModelLists: fmt::Debug + Send + Sync + 'static {
     /// keeps its facts, so pass no list whose facts wait on a membership change not yet recorded.
     fn lists_of(&self, model: &str, hand: &mut dyn FnMut(LentList<'_>));
 
-    /// Hands each non-empty current list of `model` for `role`; returns `true` if answered
-    /// (zero callbacks means no worker) or `false` if unsupported. Called off the request path;
-    /// hold no registry guard across `hand` and do not wait. Lend lists the host keeps published:
-    /// the engine holds them weakly.
+    /// Hands each non-empty current list of `model`, the name that requests are placed under, for
+    /// `role`. `true`: answered, and no callback means no worker. `false`: unsupported, not "not
+    /// now": the pool lets its workers go at once. Called off the request path: hold no registry
+    /// guard across `hand` and do not wait. Lend the lists the host keeps published: one made for
+    /// the call has expired before the sweep can join it.
     fn role_lists_of(
         &self,
         _model: &str,
@@ -472,19 +473,10 @@ impl HandedLists {
 }
 
 impl InProcess {
-    /// Registers the program's worker lists; only the first call counts. It waits while `apply`
-    /// asks `Members::standing` and `Members::facts_of`: call it holding no lock that those take.
+    /// Registers the program's worker lists; only the first call counts. Call it ahead of the first
+    /// request: no sweep asks for the lists of a pool that was staffed before.
     pub fn set_lists(&self, lists: Arc<dyn ModelLists>) {
-        let telling = self.telling.lock();
-        let handed = self.lists.0.set(lists);
-        if handed.is_ok() {
-            if let Some(admitted) = self.document.load().spec.engine().admitted() {
-                admitted.mark_has_lists();
-            }
-        }
-        // A refused provider's destructor is the host's code: it runs with no lock held.
-        drop(telling);
-        drop(handed);
+        drop(self.lists.0.set(lists));
     }
 }
 

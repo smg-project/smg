@@ -68,6 +68,10 @@ const MAX_AGE: Duration = Duration::from_secs(15);
 const COUNT_ONLY: Hold = Hold::NONE;
 
 impl Admitted {
+    pub(crate) fn swept(&self, clock: &DecisionClock, now: Instant) -> (super::DeferredDrops, u64) {
+        self.swept_with(None, clock, now)
+    }
+
     pub(crate) fn staffed_into(
         &self,
         load_limits: &Arc<LoadLimits>,

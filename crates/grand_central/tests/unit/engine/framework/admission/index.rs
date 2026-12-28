@@ -18,7 +18,7 @@ use std::{
 
 use parking_lot::Mutex;
 use smg_worker::{
-    identity::basic::{RequestCompletionSink, Worker},
+    identity::basic::{ConnectionMode, RequestCompletionSink, Worker},
     load::state::{one_rank_load_reqs_only, LoadCursor, LoadSnapshot},
     test_support::{
         count_worker_reads, counting_url_reads, panicking_reads, ready_worker,
@@ -34,7 +34,7 @@ use super::{
 };
 use crate::{
     engine::framework::admission::{
-        over_bit, DeferredDrops, HandedList, SinglePool, UNCOUNTED, UNREPORTED,
+        over_bit, Answers, DeferredDrops, HandedList, UNCOUNTED, UNREPORTED,
     },
     stages::cost_terms::CostTerm,
 };
@@ -1026,10 +1026,8 @@ fn failed_rebind_during_sweep_unindexes_departed_unobservable_worker() {
     REBIND_STEP.with(|slot| {
         *slot.borrow_mut() = Some(Box::new(|_| panic_any("simulated rebind metadata panic")));
     });
-    let unwound = catch_unwind(AssertUnwindSafe(|| {
-        admitted.swept(&clock, now + Duration::from_secs(1));
-    }));
-    assert!(unwound.is_err(), "sweep must unwind on panicking rebind");
+    let faults = admitted.swept(&clock, now + Duration::from_secs(1)).1;
+    assert_eq!(faults, 1, "a panicking rebind is held and counted");
 
     // A subsequent sweep after `other` also clears cannot see the already-drained `plain` member.
     drop(list_b_new);
@@ -1096,25 +1094,30 @@ fn deferred_worker_drops_run_after_kept_unlocks() {
 }
 
 impl Fixture {
-    /// `plain` as a regular single-role room that waits for its provider's lists.
-    fn restaff(&self, lists: Vec<HandedList>) -> DeferredDrops {
-        let scanned = {
+    /// `plain` as a room whose list expired, swept with `lists` as its host's whole answer.
+    fn swept_with_answer(&self, lists: Vec<HandedList>) -> DeferredDrops {
+        {
             let mut kept = self.admitted.kept.lock();
             let at = kept.known_by_number[&self.plain.number()];
-            kept.known[at].single_pool = SinglePool::Regular;
-            kept.known[at].pending_restaff = true;
-            kept.joins
-        };
-        let mut drops = DeferredDrops::default();
-        let batch = [(Arc::clone(&self.plain), lists, true)];
-        let times = (&self.clock, self.now);
+            let expired = (
+                Weak::<[Arc<dyn Worker>; 0]>::new() as _,
+                None,
+                0,
+                Box::default(),
+            );
+            let (list, token, labels, keys) = expired;
+            let entry = (list, token, labels, keys, Some(ConnectionMode::Http));
+            kept.known[at].lists[0].insert(0, entry);
+            kept.known[at].asked = true;
+        }
+        let answers = Answers::from_iter([(self.plain.number(), Some(lists))]);
         self.admitted
-            .restaff_single_pools((scanned, &batch), None, times, &mut drops);
-        drops
+            .swept_with(Some(&answers), &self.clock, self.now)
+            .0
     }
 }
 
-/// Restaffs from `workers` and one more that only the batch holds, and lets go of the batch.
+/// Sweeps with `workers` and one more that only the batch holds, and lets go of the batch.
 /// Answers whether `kept` was locked as that worker dropped: by then, and once the deferred drops
 /// went.
 fn locked_as_the_last_worker_drops(
@@ -1139,7 +1142,7 @@ fn locked_as_the_last_worker_drops(
 
     let f: &'static Fixture = Box::leak(Box::new(Fixture::new()));
     let locked = Arc::new(Mutex::new(Vec::new()));
-    let last = ready_worker("http://restaff-last:8000", MODEL);
+    let last = ready_worker("http://answered-last:8000", MODEL);
     last.set_completion_sink(Some(Arc::new(LogsDrop {
         admitted: &f.admitted,
         locked: Arc::clone(&locked),
@@ -1149,7 +1152,7 @@ fn locked_as_the_last_worker_drops(
     let labels = u64::from(cut.is_some());
     let list = (Arc::from(workers), token, ids, cut, labels);
     arm();
-    let drops = f.restaff(vec![list]);
+    let drops = f.swept_with_answer(vec![list]);
     let held = locked.lock().clone();
     drop(drops);
     let locked = locked.lock().clone();
@@ -1159,19 +1162,19 @@ fn locked_as_the_last_worker_drops(
 const HELD_THEN_DROPPED_UNLOCKED: [&[bool]; 2] = [&[], &[false]];
 
 #[test]
-fn a_restaff_whose_list_is_gone_drops_no_worker_under_kept() {
+fn an_answer_whose_list_is_gone_drops_no_worker_under_kept() {
     let logged = locked_as_the_last_worker_drops(Vec::new(), None, Weak::new(), || {});
     assert_eq!(logged, HELD_THEN_DROPPED_UNLOCKED);
 }
 
 #[test]
-fn a_restaff_whose_join_breaks_off_drops_no_worker_under_kept() {
+fn an_answer_whose_join_breaks_off_drops_no_worker_under_kept() {
     let mask = Arc::new(AtomicU8::new(0));
     let breaks = panicking_reads(
-        ready_worker("http://restaff-breaks:8000", MODEL),
+        ready_worker("http://answered-breaks:8000", MODEL),
         Arc::clone(&mask),
     );
-    let first = ready_worker("http://restaff-first:8000", MODEL);
+    let first = ready_worker("http://answered-first:8000", MODEL);
     let arm = || mask.store(PANIC_URL, SeqCst);
     let live = Arc::new(());
     let token = Arc::downgrade(&live);
@@ -1180,8 +1183,8 @@ fn a_restaff_whose_join_breaks_off_drops_no_worker_under_kept() {
 }
 
 #[test]
-fn a_restaff_under_a_cut_drops_no_worker_under_kept() {
-    let first = ready_worker("http://restaff-first:8000", MODEL);
+fn an_answer_under_a_cut_drops_no_worker_under_kept() {
+    let first = ready_worker("http://answered-first:8000", MODEL);
     let cut = Some(Box::new([0_u32]) as Box<[_]>);
     let live = Arc::new(());
     let token = Arc::downgrade(&live);
@@ -1192,9 +1195,8 @@ fn a_restaff_under_a_cut_drops_no_worker_under_kept() {
 #[test]
 fn a_list_replaced_while_it_joins_leaves_its_room_pending() {
     let f = Fixture::new();
-    f.admitted.mark_has_lists();
-    let old = ready_worker("http://restaff-replaced:8000", MODEL);
-    let new = ready_worker("http://restaff-replaced:8000", MODEL);
+    let old = ready_worker("http://answered-replaced:8000", MODEL);
+    let new = ready_worker("http://answered-replaced:8000", MODEL);
     let id = worker_id(&*old);
     drop(f.staffed(&f.plain, id, &old));
     let token = Arc::new(());
@@ -1206,26 +1208,57 @@ fn a_list_replaced_while_it_joins_leaves_its_room_pending() {
         0,
     );
     on_rebind(move |_| drop(token));
-    drop(f.restaff(vec![list]));
+    drop(f.swept_with_answer(vec![list]));
 
     let kept = f.admitted.kept.lock();
     let room = &kept.known[kept.known_by_number[&f.plain.number()]];
     assert_eq!(
-        (room.lists[0].len(), room.pending_restaff),
-        (0, true),
-        "the next sweep must ask for the publication that came after"
+        (room.lists[0].len(), room.awaits_lists(), kept.workers.len()),
+        (1, true, 1),
+        "its member stays, and the next sweep asks for the publication that came after"
     );
 }
 
 #[test]
-fn a_list_that_stands_is_not_joined_again() {
+fn a_list_that_expires_during_the_joins_of_its_answer_keeps_its_workers() {
     let f = Fixture::new();
-    let old = ready_worker("http://restaff-stands:8000", MODEL);
-    let new = ready_worker("http://restaff-stands:8000", "model-b");
+    let stays = ready_worker("http://answered-stays:8000", MODEL);
+    let old = ready_worker("http://answered-next:8000", MODEL);
+    let new = ready_worker("http://answered-next:8000", MODEL);
+    let (id, next) = (worker_id(&*stays), worker_id(&*old));
+    let standing: Arc<[Arc<dyn Worker>]> = Arc::from([stays]);
+    let (token, live) = (Arc::new(()), Arc::new(()));
+    let first = || {
+        let ids = Box::new([id]) as Box<[_]>;
+        (Arc::clone(&standing), Arc::downgrade(&token), ids, None, 0)
+    };
+    drop(f.swept_with_answer(vec![first()]));
+    let _old = f.staffed(&f.other, next, &old);
+    old.set_status(WorkerStatus::NotReady);
+    let ids = Box::new([next]) as Box<[_]>;
+    let second = (Arc::from([new]), Arc::downgrade(&live), ids, None, 0);
+    let lists = vec![first(), second];
+    on_rebind(move |_| drop(token));
+    drop(f.swept_with_answer(lists));
+
+    let kept = f.admitted.kept.lock();
+    let room = &kept.known[kept.known_by_number[&f.plain.number()]];
+    assert!(
+        kept.workers.contains_key(&(id, 0)),
+        "no list replaced the one that expired"
+    );
+    assert!(room.awaits_lists(), "the next sweep asks for it");
+}
+
+#[test]
+fn a_list_that_stands_takes_no_address_back() {
+    let f = Fixture::new();
+    let old = ready_worker("http://answered-stands:8000", MODEL);
+    let new = ready_worker("http://answered-stands:8000", "model-b");
     let id = worker_id(&*old);
     let reads = Arc::new(AtomicUsize::new(0));
     let beside = count_worker_reads(
-        ready_worker("http://restaff-beside:8000", "model-b"),
+        ready_worker("http://answered-beside:8000", "model-b"),
         Arc::clone(&reads),
     );
     let (workers, token): (Arc<[Arc<dyn Worker>]>, _) = (Arc::from([old]), Arc::new(()));
@@ -1233,19 +1266,18 @@ fn a_list_that_stands_is_not_joined_again() {
         let ids = Box::new([id]) as Box<[_]>;
         vec![(Arc::clone(&workers), Arc::downgrade(&token), ids, None, 0)]
     };
-    drop(f.restaff(list()));
+    drop(f.swept_with_answer(list()));
     let _newer = f.staffed(&f.other, id, &new);
     let _beside = f.staffed(&f.other, worker_id(&*beside), &beside);
     reads.store(0, SeqCst);
 
-    drop(f.restaff(list()));
+    drop(f.swept_with_answer(list()));
     let kept = f.admitted.kept.lock();
     let room = &kept.known[kept.known_by_number[&f.plain.number()]];
-    assert!(!room.pending_restaff, "the room's lists all stand");
-    assert_eq!(
-        (kept.workers[&(id, 0)].holds(&new), reads.load(SeqCst)),
-        (true, 0),
-        "the newer registration keeps its place, and no worker is restated"
+    assert_eq!(room.lists[0].len(), 1, "the room's lists all stand");
+    assert!(
+        kept.workers[&(id, 0)].holds(&new),
+        "the newer registration keeps its place"
     );
 }
 

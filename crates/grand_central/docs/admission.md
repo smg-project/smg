@@ -798,7 +798,10 @@ This section is a host's own process.
   The pool then counts no worker.
   One ticket's turn comes with no worker counted, each time the engine finds no list there.
   Its request has the next list asked, and the others wait.
-  Where the host answers `ModelLists::role_lists_of`, the upkeep sweep gives a regular single-role pool its next list, with no request.
+  Where the host answers `ModelLists::role_lists_of`, a regular single-role pool keeps the workers it had, with their counts and bookings, so no ticket passes uncounted while one of them stands.
+  The upkeep sweep then gives it its next list, with no request.
+  With no whole answer the pool keeps them for one sweep more, and then no longer.
+  A worker that left has no room meanwhile, and one that only lost a label counts until then.
 
 - **The encoders' pool is the exception**, where a load limit reads it.
   With no list, or a list with no worker, the load limit closes nothing, and no ticket takes its turn by it.

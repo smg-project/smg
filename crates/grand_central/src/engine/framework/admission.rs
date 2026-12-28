@@ -21,7 +21,7 @@ use arc_swap::ArcSwap;
 use parking_lot::{Mutex, ReentrantMutex};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smg_worker::{
-    identity::basic::Worker,
+    identity::basic::{ConnectionMode, Worker},
     load::state::{LoadCursor, LoadSnapshot},
     runtime::{LoadObserverGuard, WorkerLoadObserver},
 };
@@ -2530,14 +2530,35 @@ impl Held {
 
 type Workers = Arc<[Arc<dyn Worker>]>;
 
-/// Weak worker array, per-publication liveness token (`None` only in unit tests), label mask, and
-/// included `(place, key)` pairs.
+/// Weak worker array, per-publication liveness token (`None` only in unit tests), label mask,
+/// included `(place, key)` pairs, and the transport of a list that a sweep can ask the host for.
+/// With one, the list's members stay when it expires, until an answer or a request replaces it.
 type Listed = (
     Weak<[Arc<dyn Worker>]>,
     Option<Weak<()>>,
     u64,
     Box<[(u32, Key)]>,
+    Option<ConnectionMode>,
 );
+
+fn awaits_next(entry: &Listed) -> bool {
+    entry.4.is_some() && !listed_live(entry)
+}
+
+/// A list as its host handed it. Its token stays weak: one replaced since reads as expired.
+pub(crate) type HandedList = (Workers, Weak<()>, Box<[WorkerId]>, Option<Box<[u32]>>, u64);
+
+/// By room: the host's whole answer, or none where a part of it is missing.
+pub(crate) type Answers = FxHashMap<u64, Option<Vec<HandedList>>>;
+
+/// A host keeps its ZMQ workers in the gRPC workers' lists.
+pub(crate) fn transport_of(workers: &Workers) -> Option<ConnectionMode> {
+    let mode = *workers.first()?.connection_mode();
+    Some(match mode {
+        ConnectionMode::Zmq => ConnectionMode::Grpc,
+        mode => mode,
+    })
+}
 
 fn listed_live((workers, token, ..): &Listed) -> bool {
     workers.strong_count() != 0 && token.as_ref().is_none_or(|t| t.strong_count() != 0)
@@ -2609,32 +2630,38 @@ fn retain_retry(retry: &mut RetryMap, key: Key, held: &Held, given: Option<&Arc<
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum SinglePool {
-    #[default]
-    Unset,
-    Regular,
-    Mixed,
-}
-
-impl SinglePool {
-    fn note(&mut self, regular: bool) {
-        *self = match (*self, regular) {
-            (Self::Unset | Self::Regular, true) => Self::Regular,
-            _ => Self::Mixed,
-        };
-    }
-}
-
 #[derive(Debug)]
 struct Known {
     admission: usize,
     model: Arc<str>,
     load_limits: Arc<LoadLimits>,
     lists: [Vec<Listed>; POOLS],
-    single_pool: SinglePool,
-    pending_restaff: bool,
+    /// A list that no sweep can ask for stood in the first pool: requests alone staff the room.
+    mixed: bool,
+    /// Set by a sweep's scan, cleared by a request's list: the answer is then older than the room.
+    asked: bool,
+    /// One sweep passed with no whole answer. The next lets the expired lists go all the same.
+    waited: bool,
     said: Box<[edges::Said]>,
+}
+
+impl Known {
+    fn awaits_lists(&self) -> bool {
+        self.lists[0].iter().any(awaits_next)
+    }
+
+    /// A request's list lets go of the expired ones of its transport; an empty one, or one that no
+    /// sweep can ask for, of all.
+    fn staffed_by_request(&mut self, transport: Option<ConnectionMode>, empty: bool) {
+        self.asked = false;
+        self.mixed |= transport.is_none() && !empty;
+        for entry in &mut self.lists[0] {
+            let replaced = transport.is_none() || entry.4 == transport;
+            if self.mixed || (replaced && !listed_live(entry)) {
+                entry.4 = None;
+            }
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -2663,9 +2690,6 @@ struct Kept {
     /// Set while a pass mutates state so any unwind forces a full latch next; cleared after latching.
     latch_all: bool,
     share_changed: bool,
-    /// How many lists the pools took. A restaff commits nothing where it moved since the scan: the
-    /// answers can be older than a list that joined.
-    joins: u64,
 }
 
 fn update_expiry(expiries: &mut BTreeSet<(u64, Key)>, key: Key, old: u64, new: u64) {
@@ -2938,72 +2962,11 @@ pub(crate) type JoinList<'a> = (
 );
 
 pub(crate) type PoolJoin<'a> = (usize, JoinList<'a>);
-/// A list as its provider handed it. Its token stays weak: a list the host has replaced reads as
-/// expired, though the batch still holds its workers.
-pub(crate) type HandedList = (Workers, Weak<()>, Box<[WorkerId]>, Option<Box<[u32]>>, u64);
-
-type ExpiredRoom = (usize, Arc<str>, Arc<LoadLimits>);
-
-/// A room, its lists, and whether they are the provider's whole answer.
-pub(crate) type SingleRestaff = (Arc<LoadLimits>, Vec<HandedList>, bool);
-
-fn needs_single_restaff(lists: &[Listed]) -> bool {
-    lists.is_empty() || lists.iter().any(|entry| !listed_live(entry))
-}
-
-fn room_needs_restaff(known: &Known) -> bool {
-    known.single_pool == SinglePool::Regular
-        && (known.pending_restaff || needs_single_restaff(&known.lists[0]))
-}
-
-/// The rooms a restaff settled, each with the lists that then stood: a prune that leaves fewer met
-/// a publication replaced since.
-type Reconciled = FxHashMap<u64, usize>;
-
-/// Whether the list would take an address from another object that still counts: one at an address
-/// that a live list names, or one that another answer names. Which registration is newer is not
-/// known here.
-fn displaces(
-    kept: &Kept,
-    (workers, _, ids, cut, _): JoinList<'_>,
-    answered: &FxHashSet<*const ()>,
-) -> bool {
-    let named = |member: &Member, key: Key| {
-        let at = kept.known_by_number.get(&member.load_limits.number());
-        let mut lists = at
-            .into_iter()
-            .flat_map(|&at| &kept.known[at].lists[member.pool]);
-        lists.any(|entry| listed_live(entry) && entry.3.iter().any(|(_, named)| *named == key))
-    };
-    let mut members = (0_u32..).zip(ids.iter().zip(workers.iter()));
-    members.any(|(place, (id, worker))| {
-        let key = (*id, stated_rank(&worker.metadata().spec));
-        cut.is_none_or(|cut| cut.binary_search(&place).is_ok())
-            && kept.workers.get(&key).is_some_and(|held| {
-                !held.holds(worker)
-                    && (answered.contains(&held.object())
-                        || held.of.iter().any(|member| named(member, key)))
-            })
-    })
-}
-
-fn same_list(
-    (list, token, labels): (&WeakWorkers, Option<&Weak<()>>, u64),
-    (entry, entry_token, entry_labels, _): &Listed,
-) -> bool {
-    let same_token = match (token, entry_token) {
-        (Some(a), Some(b)) => a.ptr_eq(b),
-        (None, None) => true,
-        _ => false,
-    };
-    list.ptr_eq(entry) && same_token && labels == *entry_labels
-}
 
 enum Update<'a> {
     Join(
         Option<&'a Arc<LoadSnapshot>>,
         &'a mut Option<Box<dyn Any + Send>>,
-        Option<&'a Reconciled>,
     ),
     Publication,
     /// A named value aged out: restate those workers alone.
@@ -3181,7 +3144,6 @@ pub(crate) struct Admitted {
     listed_born: AtomicU64,
     keeps: bool,
     hears_no_report: AtomicBool,
-    has_lists: AtomicBool,
     alone: bool,
     follows: bool,
     /// Zero until the first positive count. Publish last so [`Self::awaits_hosts`] sees the
@@ -3227,7 +3189,6 @@ impl Admitted {
             listed_born: AtomicU64::new(0),
             keeps: false,
             hears_no_report: AtomicBool::new(false),
-            has_lists: AtomicBool::new(false),
             alone: false,
             follows: false,
             hosts: AtomicU32::new(0),
@@ -3579,10 +3540,6 @@ impl Admitted {
         (0..self.admissions.len()).any(|admission| self.schedules(admission))
     }
 
-    pub(crate) fn mark_has_lists(&self) {
-        self.has_lists.store(true, Release);
-    }
-
     pub(crate) fn load_limits(&self, admission: usize, model: &str) -> Option<Arc<LoadLimits>> {
         let of = self.admissions.get(admission)?;
         if let Some(load_limits) = of.rooms.load().get(model) {
@@ -3634,8 +3591,9 @@ impl Admitted {
             model,
             load_limits: Arc::clone(&load_limits),
             lists: Default::default(),
-            single_pool: SinglePool::Unset,
-            pending_restaff: false,
+            mixed: false,
+            asked: false,
+            waited: false,
             said,
         });
         // Publish last so lock-free readers see a room already registered in `kept.known`.
@@ -3649,7 +3607,7 @@ impl Admitted {
     pub(crate) fn staffed_into_pools(
         &self,
         load_limits: &Arc<LoadLimits>,
-        (pools, single_regular): (&[Option<PoolJoin<'_>>], Option<bool>),
+        (pools, transport): (&[Option<PoolJoin<'_>>], Option<ConnectionMode>),
         loads: Option<&Arc<LoadSnapshot>>,
         (clock, now): (&DecisionClock, Instant),
         deferred: &mut DeferredDrops,
@@ -3680,7 +3638,7 @@ impl Admitted {
                     &mut kept,
                     known_idx,
                     load_limits,
-                    pool,
+                    (pool, transport.filter(|_| pool == 0), false),
                     list,
                     (workers, reopened),
                 );
@@ -3688,6 +3646,10 @@ impl Admitted {
             match catch_unwind(AssertUnwindSafe(step)) {
                 Ok(()) => {
                     joined |= 1 << pool;
+                    if pool == 0 {
+                        let empty = list.0.is_empty();
+                        kept.known[known_idx].staffed_by_request(transport, empty);
+                    }
                     #[cfg(test)]
                     tests::index::run_the_between_pools_step(pool);
                 }
@@ -3698,16 +3660,7 @@ impl Admitted {
             }
         }
         let woke = if joined != 0 {
-            let room = &mut kept.known[known_idx];
-            if joined & !1 != 0 {
-                room.single_pool = SinglePool::Mixed;
-            } else if let Some(regular) = single_regular {
-                room.single_pool.note(regular);
-            }
-            if room.single_pool == SinglePool::Mixed {
-                room.pending_restaff = false;
-            }
-            let update = Update::Join(loads, &mut restate_panic, None);
+            let update = Update::Join(loads, &mut restate_panic);
             let woke = self.restated(
                 &mut kept,
                 update,
@@ -3743,131 +3696,71 @@ impl Admitted {
         (woke, faults)
     }
 
-    pub(crate) fn expired_single_pools(&self) -> (u64, Vec<ExpiredRoom>) {
-        let kept = self.kept.lock();
-        let expired = kept
-            .known
-            .iter()
-            .filter(|k| room_needs_restaff(k))
-            .map(|k| {
-                (
-                    k.admission,
-                    Arc::clone(&k.model),
-                    Arc::clone(&k.load_limits),
-                )
-            })
-            .collect();
-        (kept.joins, expired)
-    }
-
-    pub(crate) fn restaff_single_pools(
-        &self,
-        (scanned, batches): (u64, &[SingleRestaff]),
-        loads: Option<&Arc<LoadSnapshot>>,
-        (clock, now): (&DecisionClock, Instant),
-        deferred: &mut DeferredDrops,
-    ) -> u64 {
-        let DeferredDrops {
-            workers,
-            reopened,
-            payloads,
-            rooms,
-        } = deferred;
-        let handed = || batches.iter().flat_map(|(_, lists, _)| lists);
-        // The batch can be the last to hold a worker that joins no pool.
-        workers.extend(handed().flat_map(|(list, ..)| list.iter().cloned()));
-        let mut defer = LoadDefer::enter(payloads);
-        let before = defer.sink().faults;
+    pub(crate) fn rooms_to_ask(&self) -> Vec<(Arc<str>, u64)> {
         let mut kept = self.kept.lock();
-        let fresh = kept.joins == scanned;
-        let live = handed().filter(|(_, token, ..)| token.strong_count() != 0);
-        let answered = live.flat_map(|(list, ..)| list.iter().map(object));
-        let answered: FxHashSet<_> = answered.collect();
-        let mut reconciled = Reconciled::default();
-        let mut any = false;
-        for (lim, lists, whole) in batches {
-            let Some(&idx) = kept.known_by_number.get(&lim.number()) else {
-                continue;
-            };
-            if !room_needs_restaff(&kept.known[idx]) {
-                continue;
-            }
-            if !fresh {
-                kept.known[idx].pending_restaff = true;
-                continue;
-            }
-            let tokens: Vec<_> = lists.iter().map(|(_, token, ..)| token.upgrade()).collect();
-            let (mut left_out, mut missing) = (false, !whole);
-            for ((ws, token, ids, cut, labels), live) in lists.iter().zip(&tokens) {
-                let Some(live) = live else {
-                    left_out = true;
-                    continue;
-                };
-                let weak = Arc::downgrade(ws);
-                let stands = |entry: &Listed| same_list((&weak, Some(token), *labels), entry);
-                if kept.known[idx].lists[0].iter().any(stands) {
-                    continue;
-                }
-                let list = (ws, Some(live), &**ids, cut.as_deref(), *labels);
-                let step = || {
-                    let joins = !displaces(&kept, list, &answered);
-                    if joins {
-                        self.join_pool(&mut kept, idx, lim, 0, list, (workers, reopened));
-                    }
-                    joins
-                };
-                match catch_unwind(AssertUnwindSafe(step)) {
-                    Ok(joined) => {
-                        any |= joined;
-                        left_out |= !joined;
-                    }
-                    Err(panic) => {
-                        defer.sink().payloads.push(panic);
-                        defer.sink().faults += 1;
-                        missing = true;
-                    }
-                }
-            }
-            let room = &mut kept.known[idx];
-            let standing = room.lists[0].iter().filter(|e| listed_live(e)).count();
-            drop(tokens);
-            room.pending_restaff = left_out || (missing && standing != 0);
-            if !room.pending_restaff {
-                reconciled.insert(lim.number(), standing);
-            }
-        }
-        let holds_dead = |number: &u64| {
-            let at = kept.known_by_number.get(number);
-            at.is_some_and(|&at| kept.known[at].lists[0].iter().any(|e| !listed_live(e)))
+        let rooms = kept.known.iter_mut().filter(|room| room.awaits_lists());
+        let ask = |room: &mut Known| {
+            room.asked = true;
+            (Arc::clone(&room.model), room.load_limits.number())
         };
-        // A join pass restates every worker: an empty room that stays must not ask one each sweep.
-        if any || reconciled.keys().any(holds_dead) {
-            let mut restate_panic = None;
-            let _ = self.restated(
-                &mut kept,
-                Update::Join(loads, &mut restate_panic, Some(&reconciled)),
-                Some((workers, reopened, rooms)),
-                defer.sink(),
-                clock,
-                now,
-            );
-            if let Some(panic) = restate_panic {
-                defer.sink().payloads.push(panic);
-                defer.sink().faults += 1;
-            }
-        }
-        let faults = defer.sink().faults - before;
-        drop(kept);
-        drop(defer);
-        faults
+        rooms.map(ask).collect()
     }
 
+    /// Joins each whole answer and lets go of what it replaces. A room without one keeps its
+    /// members for one sweep more, as does one that a request staffed since it was asked.
+    fn take_answers(
+        &self,
+        kept: &mut Kept,
+        answers: &Answers,
+        (workers, reopened): (&mut Vec<Arc<dyn Worker>>, &mut bool),
+        payloads: &mut DeferredPayloads,
+    ) {
+        for idx in 0..kept.known.len() {
+            let room = &mut kept.known[idx];
+            if !room.awaits_lists() {
+                room.waited = false;
+                continue;
+            }
+            let (limits, stood) = (Arc::clone(&room.load_limits), room.lists[0].len());
+            let answer = answers.get(&limits.number()).filter(|_| room.asked);
+            // Held until the room lets go: a list that the host drops meanwhile was not replaced.
+            let live: Option<Vec<_>> = answer.and_then(Option::as_ref).and_then(|lists| {
+                let live = lists.iter().map(|list| Some((list, list.1.upgrade()?)));
+                live.collect()
+            });
+            let whole = live.as_ref().is_some_and(|lists| {
+                let join = || {
+                    for ((ws, _, ids, cut, labels), live) in lists {
+                        let list = (ws, Some(live), &**ids, cut.as_deref(), *labels);
+                        let out = (&mut *workers, &mut *reopened);
+                        self.join_pool(kept, idx, &limits, (0, transport_of(ws), true), list, out);
+                    }
+                };
+                caught(join, payloads).is_some()
+            });
+            let room = &mut kept.known[idx];
+            if !whole {
+                room.lists[0].truncate(stood);
+            }
+            if whole || room.waited {
+                for entry in &mut room.lists[0][..stood] {
+                    if !listed_live(entry) {
+                        entry.4 = None;
+                    }
+                }
+            }
+            room.waited = !whole && !room.waited;
+        }
+    }
+
+    /// From a sweep the list takes an address only for a worker that is ready, from one that is
+    /// not: its host's answer can be older than the worker that stands there.
     fn join_pool(
         &self,
         kept: &mut Kept,
         known_idx: usize,
         load_limits: &Arc<LoadLimits>,
-        pool: usize,
+        (pool, transport, by_sweep): (usize, Option<ConnectionMode>, bool),
         (workers, live, ids, cut, labels): JoinList<'_>,
         (out_workers, reopened): (&mut Vec<Arc<dyn Worker>>, &mut bool),
     ) {
@@ -3880,10 +3773,8 @@ impl Admitted {
             expiries,
             parked,
             retry,
-            joins,
             ..
         } = kept;
-        *joins += 1;
         let ranks = workers
             .iter()
             .map(|worker| stated_rank(&worker.metadata().spec));
@@ -3893,18 +3784,26 @@ impl Admitted {
         let members: Vec<_> = listed.filter(|((place, _), _)| of_the_cut(place)).collect();
         let keys: Box<[(u32, Key)]> = members.iter().map(|(key, _)| *key).collect();
         let wake = self.in_flight_wake.get();
+        let routable = |of: &Arc<dyn Worker>| object_stated(&**of).0.routable_ignoring_overload();
         let mut resumed_parked = Vec::new();
+        let mut taken = FxHashSet::default();
         for ((_, key), worker) in members {
             let held = match held.entry(key) {
                 Entry::Occupied(entry) => {
                     let held = entry.into_mut();
-                    if !held.holds(worker) {
+                    let takes = || !by_sweep || (routable(worker) && !routable(&held.worker));
+                    if !held.holds(worker) && takes() {
                         // The last list asked wins, even an older registration; unready, it does
                         // not count. After its list drops, a whole pass can restore the current
                         // object; a sweep rebind reads `latest` if a snapshot is kept.
                         mark_dirty(dirty, key, held.ranks);
                         let (old, woke) = rebind_held(held, worker, key, wake, by_url, expiries);
-                        retry.remove(&key);
+                        taken.insert(key);
+                        if by_sweep {
+                            retry.insert(key, None);
+                        } else {
+                            retry.remove(&key);
+                        }
                         if woke {
                             *reopened = true;
                         }
@@ -3922,6 +3821,9 @@ impl Admitted {
             if let Some(resumed) = held.join(load_limits, pool, key, wake, Some((workers, parked)))
             {
                 mark_dirty(dirty, key, held.ranks);
+                if by_sweep {
+                    retry.entry(key).or_insert(None);
+                }
                 if let Some(pk) = resumed {
                     resumed_parked.push(pk);
                 }
@@ -3930,13 +3832,30 @@ impl Admitted {
                 sync_unobservable(unobservable, key, held);
             }
         }
+        if !taken.is_empty() {
+            // A member of an expired list does not follow its address to another worker.
+            for entry in known.iter_mut().flat_map(|room| &mut room.lists[0]) {
+                if awaits_next(entry) {
+                    let stays = |(_, key): &&(u32, Key)| !taken.contains(key);
+                    entry.3 = entry.3.iter().filter(stays).copied().collect();
+                }
+            }
+        }
         // From the new generation on, placements whose lists include these IDs owe sends.
         self.list(keys.iter().map(|(_, (id, _))| *id));
         let (listed, token) = (Arc::downgrade(workers), live.map(Arc::downgrade));
-        let same = |entry: &Listed| same_list((&listed, token.as_ref(), labels), entry);
+        let same = |(w, t, kept_labels, ..): &Listed| {
+            w.ptr_eq(&listed)
+                && *kept_labels == labels
+                && match (t, &token) {
+                    (Some(a), Some(b)) => a.ptr_eq(b),
+                    (None, None) => true,
+                    _ => false,
+                }
+        };
         let standing = &mut known[known_idx].lists[pool];
         if !standing.iter().any(same) {
-            standing.push((listed, token, labels, keys));
+            standing.push((listed, token, labels, keys, transport));
         }
         for pk in resumed_parked {
             parked.remove(&pk);
@@ -4003,8 +3922,14 @@ impl Admitted {
 
     /// Once a second, refresh health and list membership. Sweep ended eviction
     /// entries after restating, even for lists nobody visits. Outside the restate lock,
-    /// drop refilled rate counters and report once why a request passed uncounted.
-    pub(crate) fn swept(&self, clock: &DecisionClock, now: Instant) -> (DeferredDrops, u64) {
+    /// drop refilled rate counters and report once why a request passed uncounted. A pass between
+    /// two sweeps gives no `answers`: it ends no wait of a room whose list expired.
+    pub(crate) fn swept_with(
+        &self,
+        answers: Option<&Answers>,
+        clock: &DecisionClock,
+        now: Instant,
+    ) -> (DeferredDrops, u64) {
         let mut deferred = DeferredDrops::default();
         {
             let DeferredDrops {
@@ -4013,8 +3938,16 @@ impl Admitted {
                 payloads,
                 rooms,
             } = &mut deferred;
+            // An answer can be the last to hold a worker that joins no pool.
+            let handed = answers
+                .into_iter()
+                .flat_map(|all| all.values().flatten().flatten());
+            workers.extend(handed.flat_map(|(list, ..)| list.iter().cloned()));
             let mut defer = LoadDefer::enter(payloads);
             let mut kept = self.kept.lock();
+            if let Some(answers) = answers {
+                self.take_answers(&mut kept, answers, (workers, reopened), defer.sink());
+            }
             let _ = self.restated(
                 &mut kept,
                 Update::Sweep,
@@ -4157,7 +4090,6 @@ impl Admitted {
             pending_latches,
             latch_all,
             share_changed,
-            joins: _,
         } = kept;
         let forced = std::mem::replace(latch_all, true);
         pending_latches.clear();
@@ -4165,16 +4097,13 @@ impl Admitted {
         let refresh = matches!(update, Update::Refresh);
         let whole = deferred.is_some();
         debug_assert_eq!(whole, matches!(update, Update::Join(..) | Update::Sweep));
-        let (given, published, is_sweep, reconciled, mut first_panic) = match update {
-            Update::Join(loads, panic, reconciled) => {
-                (loads, latest, false, reconciled, Some(panic))
-            }
-            Update::Publication => (None, latest, false, None, None),
-            Update::Refresh => (None, None, false, None, None),
-            Update::Sweep => (None, None, true, None, None),
+        let (given, published, is_sweep, mut first_panic) = match update {
+            Update::Join(loads, panic) => (loads, latest, false, Some(panic)),
+            Update::Publication => (None, latest, false, None),
+            Update::Refresh => (None, None, false, None),
+            Update::Sweep => (None, None, true, None),
         };
         if let Some((deferred_workers, deferred_reopened, _)) = deferred.as_mut() {
-            let has_lists = self.has_lists.load(Acquire);
             let mut standing = FxHashSet::default();
             let mut expired_lists: FxHashMap<(u64, usize, Key), Vec<WeakWorkers>> =
                 FxHashMap::default();
@@ -4185,12 +4114,10 @@ impl Admitted {
                 let unasked = !listed && known.load_limits.never_listed();
                 let number = known.load_limits.number();
                 for (pool, lists) in known.lists.iter_mut().enumerate() {
-                    let mut pruned = false;
                     lists.retain(|entry| {
-                        if listed_live(entry) {
+                        if listed_live(entry) || entry.4.is_some() {
                             return true;
                         }
-                        pruned = true;
                         if entry.0.strong_count() != 0 {
                             for &(_, key) in &entry.3 {
                                 expired_lists
@@ -4201,20 +4128,13 @@ impl Admitted {
                         }
                         false
                     });
-                    if pruned
-                        && pool == 0
-                        && has_lists
-                        && known.single_pool == SinglePool::Regular
-                        && reconciled
-                            .and_then(|done| done.get(&number))
-                            .is_none_or(|&stood| lists.len() < stood)
-                    {
-                        known.pending_restaff = true;
-                    }
-                    let keys = lists.iter().flat_map(|(_, _, _, keys)| keys.iter());
+                    let keys = lists.iter().flat_map(|(_, _, _, keys, _)| keys.iter());
                     let before = standing.len();
                     standing.extend(keys.map(|(_, key)| (at, pool, *key)));
-                    let stand = (!lists.is_empty()).then(|| standing.len() - before);
+                    let stands = standing.len() - before;
+                    // An expired list whose workers all went is no list, not an empty one.
+                    let gone = stands == 0 && lists.iter().any(|entry| !listed_live(entry));
+                    let stand = (!lists.is_empty() && !gone).then_some(stands);
                     known.load_limits.staff(pool, stand, unasked);
                 }
                 if !is_sweep && known.load_limits.has_waiters() && known.load_limits.unstaffed() {
@@ -4232,6 +4152,12 @@ impl Admitted {
             });
             let named: FxHashSet<_> = objects.collect();
             let mut first_alive: Option<FxHashMap<Key, &Arc<dyn Worker>>> = None;
+            // Members of an expired list stay, and do not follow their address to another worker.
+            let expired = known.iter().flat_map(|room| &room.lists[0]);
+            let expired = expired.filter(|entry| awaits_next(entry));
+            let waits: FxHashSet<_> = expired
+                .flat_map(|e| e.3.iter().map(|(_, key)| *key))
+                .collect();
             for (key, held) in workers.iter_mut() {
                 let stands = |member: &Member| {
                     let at = at_of(&member.load_limits);
@@ -4260,7 +4186,7 @@ impl Admitted {
                         }
                     }
                 }
-                if held.in_a_pool() && !named.contains(&held.object()) {
+                if held.in_a_pool() && !named.contains(&held.object()) && !waits.contains(key) {
                     // A surviving list may name another registration at this address.
                     let stands = if is_sweep {
                         let index = first_alive.get_or_insert_with(|| {
@@ -4283,14 +4209,11 @@ impl Admitted {
                     };
                     if let Some(stands) = stands {
                         mark_dirty(dirty, *key, held.ranks);
-                        let (old, woke) = rebind_held(
-                            held,
-                            stands,
-                            *key,
-                            self.in_flight_wake.get(),
-                            by_url,
-                            expiries,
-                        );
+                        let wake = self.in_flight_wake.get();
+                        let rebind = || rebind_held(held, stands, *key, wake, by_url, expiries);
+                        let Some((old, woke)) = caught(rebind, payloads) else {
+                            continue;
+                        };
                         if is_sweep {
                             retry.insert(*key, None);
                         } else {
@@ -4529,7 +4452,6 @@ impl Admitted {
         let mut candidates = Vec::new();
         for (idx, entry) in known.iter().enumerate() {
             if entry.lists.iter().all(Vec::is_empty)
-                && !entry.pending_restaff
                 && Arc::strong_count(&entry.load_limits) == 2
                 && entry.load_limits.is_quiescent()
             {

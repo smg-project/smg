@@ -643,7 +643,7 @@ async fn publication_after_interrupted_sweep_and_join_latches_every_room() {
 
     // 1. Interrupted sweep leaves latch_all armed; the departure itself closes adm-a.
     drop((l_a1, l_b_old));
-    index::on_rebind(|_| panic_any("simulated sweep rebind panic"));
+    look::at_the_look(|| panic_any("simulated sweep restate panic"));
     let unwound = catch_unwind(AssertUnwindSafe(|| {
         admitted.swept(&clock, t0 + Duration::from_secs(1));
     }));
@@ -673,7 +673,7 @@ async fn publication_after_interrupted_sweep_and_join_latches_every_room() {
     assert_eq!(lim_a.latch.load(Relaxed), latch_a_after);
 
     // 2. Interrupted join_pool (joined == 0) also arms latch_all for next publication.
-    let l_b_fail: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&k_new)]);
+    let l_b_fail: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&k_old)]);
     let join_unwound = catch_unwind(AssertUnwindSafe(|| {
         index::on_rebind(|_| panic_any("simulated join_pool rebind panic"));
         admitted.staffed(&lim_b, 0, (&l_b_fail, &[id_k], None), None, &clock, t2);

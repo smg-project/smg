@@ -59,7 +59,8 @@ A host's start has these steps.
    The host implements `ModelLists` over its registry.
    The engine's task fills a list's cell after the registry's event of the membership change.
    A later call is ignored.
-   Where the host also answers the optional `ModelLists::role_lists_of`, the task's upkeep restaffs a regular single-role admission pool whose list expired.
+   Where the host also answers the optional `ModelLists::role_lists_of`, the task's upkeep asks for the next list of a regular single-role admission pool whose list expired.
+   So the host hands them ahead of its first request.
 
 5. **It hands its load monitor's channel again where it builds another monitor**: `engine.set_loads(channel)`.
    The engine keeps the channel under any document, and its task keeps the channel's newest snapshot under any document.
@@ -275,7 +276,7 @@ By itself it tells the policies no worker either, with one exception: a later do
 
 The start takes no worker lists.
 Each request gives its own.
-The engine's task asks only the lists a host hands it beside the start, to fill their cells (the fifth job below) and to restaff admission pools at its upkeep.
+The engine's task asks only the lists a host hands it beside the start, to fill their cells (the fifth job below) and to give admission pools their next lists at its upkeep.
 
 The engine's background task does what a host did by hand.
 Six of its jobs are built (`InProcess::run`), the six that section 8.1's step 2 lists:
@@ -346,11 +347,14 @@ The policies are told the event all the same.
 
 A host may also answer `ModelLists::role_lists_of`.
 It is optional: its default answers `false`, and an admission's pool then takes its next list from a request alone.
+A `false` lets the pool's workers go at that sweep, so it does not say "not now".
 A host that answers `true` hands the lists that the model has for the role, and none where no worker serves it.
+The model is named as requests are placed under it, not by another name that it goes by.
 The upkeep asks it for a regular single-role pool whose list expired, so the pool counts the workers that stand within one sweep, with no request.
-The engine keeps no list past the sweep, so the host lends the lists that it keeps published, not one made for the call.
-A sweep takes nothing where a request staffed a list since it began, and it takes no address from a worker that another list still names.
-The pool is then asked again at the next sweep, and a request staffs it at once.
+Until then the pool keeps the workers it had, with their counts and bookings.
+It keeps them for one sweep more where a part of the answer is missing, or where a request staffed the pool since it was asked, and then no longer.
+An answer can be older than a worker that a request staffed at the same address, so it takes an address only for a worker that is ready, from one that is not.
+The engine keeps no list past the sweep, so the host lends the lists that it keeps published: one made for the call has expired before the sweep can take it.
 The call is off the request path: it must not wait, and it holds no guard of the registry across `hand`.
 A panic in it is held and counted with the same faults.
 
