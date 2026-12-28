@@ -871,7 +871,7 @@ impl AffinityHolder {
 }
 
 /// One candidate row: a worker, or one DP rank of a data-parallel worker:
-/// what every decision reads. Its fields take 119 bytes, and the row is
+/// what every decision reads. Its fields take 123 bytes, and the row is
 /// aligned to a 64-byte cache line: 128 bytes in memory, every row on a
 /// line's start.
 ///
@@ -1020,6 +1020,8 @@ pub struct Candidate {
     /// only: no wire form carries it. After the contract's first cut (the
     /// wire numbers its fields in the record's order).
     pub engine: u32,
+    /// Retained report window or registration fallback (`max_num_seqs`); zero for none.
+    pub(crate) running_window: u32,
 }
 
 impl Candidate {

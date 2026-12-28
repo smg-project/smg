@@ -1662,3 +1662,60 @@ fn reading_multiturn_escaped_and_tool_round_chat_requests() {
         "trailing extension on image_url must not allocate URL twice (ext_last={ext_l_calls}/{ext_l_bytes}B vs ext_first={ext_f_calls}/{ext_f_bytes}B)"
     );
 }
+
+#[cfg(feature = "axum")]
+#[test]
+fn short_escaped_strings_retain_exact_capacity() {
+    use openai_protocol::{
+        common::StringOrArray,
+        embedding::EmbeddingRequest,
+        generate::GenerateRequest,
+        rerank::RerankRequest,
+        responses::{
+            ResponseInput, ResponseInputOutputItem, ResponsesRequest, StringOrContentParts,
+        },
+    };
+
+    let (emb, _, _) = read_through_entry_check::<EmbeddingRequest>(
+        "escaped-cap-embedding",
+        r#"{"model":"m","input":["\n"]}"#,
+    )
+    .expect("embedding parses");
+    assert_eq!(emb.input[0].as_str().map(str::len), Some(1));
+    assert!(matches!(&emb.input[0], Value::String(s) if s.capacity() == s.len()));
+
+    let (rer, _, _) = read_through_entry_check::<RerankRequest>(
+        "escaped-cap-rerank",
+        r#"{"model":"m","query":"q","documents":["\n"]}"#,
+    )
+    .expect("rerank parses");
+    assert_eq!(rer.documents[0].capacity(), rer.documents[0].len());
+
+    let (rsp, _, _) = read_through_entry_check::<ResponsesRequest>(
+        "escaped-cap-responses",
+        "{\"model\":\"m\",\"input\":[{\"role\":\"user\",\"content\":\"\\u000a\"},{\"role\":\"user\",\"content\":\"é\\n\"}]}",
+    )
+    .expect("responses parses");
+    let ResponseInput::Items(items) = rsp.input else {
+        panic!("expected items");
+    };
+    for item in &items {
+        assert!(matches!(
+            item,
+            ResponseInputOutputItem::SimpleInputMessage {
+                content: StringOrContentParts::String(s),
+                ..
+            } if s.capacity() == s.len()
+        ));
+    }
+
+    let (gen_req, _, _) = read_through_entry_check::<GenerateRequest>(
+        "escaped-cap-generate",
+        r#"{"text":"hi","sampling_params":{"stop":["\n"]}}"#,
+    )
+    .expect("generate parses");
+    let Some(StringOrArray::Array(stops)) = gen_req.sampling_params.and_then(|p| p.stop) else {
+        panic!("expected stop array");
+    };
+    assert_eq!(stops[0].capacity(), stops[0].len());
+}
