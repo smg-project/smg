@@ -685,9 +685,31 @@ impl TokenSpeedHandshakes {
                 .map(EngineId::from_engine_index)
                 .collect()
         } else {
-            engines
+            let mut encoders: Vec<&ConnectedEngine> = engines
                 .iter()
                 .filter(|engine| takes_encode(engine))
+                .collect();
+            let mut by_rank = encoders.clone();
+            by_rank.sort_by_key(|engine| engine.ready_response.data_parallel_rank);
+            if by_rank
+                .iter()
+                .zip(0..)
+                .all(|(engine, rank)| engine.ready_response.data_parallel_rank == rank)
+            {
+                encoders = by_rank;
+            } else if encoders.len() > 1
+                && encoders
+                    .iter()
+                    .any(|engine| engine.engine_id.engine_index().is_none())
+            {
+                warn!(
+                    encoders = encoders.len(),
+                    "Encode rooms follow the order of the encoders' identities: their declared \
+                     ranks are not 0 to n-1, and an identity is not an engine index"
+                );
+            }
+            encoders
+                .into_iter()
                 .map(|engine| engine.engine_id.clone())
                 .collect()
         };
@@ -2170,6 +2192,56 @@ pub(crate) mod tests {
         };
         assert!(RankIndices::of(&[decode(0), decode(1)]).is_decode());
         assert!(!RankIndices::of(&[decode(0), engine(1, 1)]).is_decode());
+    }
+
+    #[test]
+    fn encoders_with_opaque_identities_follow_their_declared_ranks() {
+        use engine_zmq_client::EngineId;
+
+        let a = || EngineId::from(b"enc-a");
+        let b = || EngineId::from(b"enc-b");
+        let c = || EngineId::from(b"enc-c");
+        let indexed = EngineId::from_engine_index;
+        let encoders_of = |peers: Vec<(EngineId, u32)>, generates: Option<u32>| {
+            let engine = |engine_id, rank, kind: &str| {
+                let mut ready_response = default_ready_response();
+                ready_response.data_parallel_rank = rank;
+                ready_response.request_types = vec![kind.to_string()];
+                ConnectedEngine {
+                    engine_id,
+                    ready_response,
+                }
+            };
+            let engines: Vec<_> = peers
+                .into_iter()
+                .map(|(id, rank)| engine(id, rank, REQUEST_KIND_ENCODE))
+                .chain(generates.map(|rank| engine(indexed(9), rank, "add")))
+                .collect();
+            TokenSpeedHandshakes::declared(&engines).encoders
+        };
+        assert_eq!(encoders_of(vec![(a(), 1), (b(), 0)], None), [b(), a()]);
+        assert_eq!(
+            encoders_of(vec![(a(), 1), (b(), 2), (c(), 0)], None),
+            [c(), a(), b()],
+            "a rotation, not a swap"
+        );
+        assert_eq!(
+            encoders_of(vec![(indexed(4), 1), (b(), 0)], None),
+            [b(), indexed(4)],
+            "one opaque identity among indexed ones"
+        );
+        assert_eq!(
+            encoders_of(vec![(indexed(4), 1), (indexed(5), 0)], Some(2)),
+            [indexed(5), indexed(4)],
+            "beside an engine that takes no encode"
+        );
+        for ranks in [[0, 0], [1, 1], [2, 0], [2, 1]] {
+            assert_eq!(
+                encoders_of(vec![(a(), ranks[0]), (b(), ranks[1])], None),
+                [a(), b()],
+                "{ranks:?} are not the ranks of two encoders: the order of the identities"
+            );
+        }
     }
 
     #[test]

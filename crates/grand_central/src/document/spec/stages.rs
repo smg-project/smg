@@ -926,13 +926,42 @@ impl FilterStage {
 /// The name of the filter that keeps a worker under its role limits.
 const HAS_CAPACITY: &str = "has-capacity";
 
-/// `has-capacity` with what its profile does where the filter refuses
-/// every worker it may take on overload. Written bare, it leaves that to
-/// the binding's other profiles and its overload block.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// One stateless per-worker limit inside `has-capacity.limits`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = super::metrics_required)]
+#[non_exhaustive]
+pub struct CapacityLimit {
+    /// Each worker's limit: a number from 1e-12 to 1e12, `signal.<name>`, or `load.max_running`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "super::CapacityOrWindow")]
+    pub limit: Option<Capacity>,
+    /// What is measured against the limit: at least one metric, summed by multiplier.
+    #[serde(default)]
+    #[schemars(extend("minItems" = 1))]
+    pub metrics: Vec<super::LoadLimitMetric>,
+    /// Percentage kept free on each worker, a whole number from 0 to 99.
+    #[serde(default, skip_serializing_if = "is_default")]
+    #[schemars(extend("minimum" = 0, "maximum" = 99, "multipleOf" = 1))]
+    pub headroom_percent: f64,
+    /// Stateless filter limits keep no per-worker hysteresis; refused by path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "()")]
+    pub(crate) reopen_at_percent: Option<super::Written>,
+}
+
+/// `has-capacity` with its own stateless limits and what its profile does
+/// where the filter refuses every worker it may take on overload. Written bare,
+/// it leaves that to the binding's other profiles and its overload block.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct HasCapacityParams {
+    /// Stateless per-worker limits for this filter alone. Empty falls back to
+    /// the admission's load limits or the built-in thresholds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("maxItems" = super::MAX_ADMISSION_LOAD_LIMITS))]
+    pub limits: Vec<CapacityLimit>,
     /// Refuse with `refusal.status` (default 503) when role load limits close every
     /// worker the profile may take. Left out, the binding's other profiles
     /// and its overload block decide. False, the profile's own scorers and
