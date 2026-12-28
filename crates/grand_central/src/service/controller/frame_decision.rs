@@ -18,7 +18,7 @@ use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot, UNKNOWN_MOD
 use super::{
     decision_slots::{DecisionCall, Part},
     frame_request::{EntryRequest, FrameRequest},
-    gateway_places::{Asking, GatewayPlaces, Held, Joins, Listed, Taken},
+    gateway_places::{Asking, GatewayPlaces, Held, JoinRef, Joins, Listed, Taken},
     wire::{spent_keys, Checked, FrameLists, ItemsPlaced, Lists},
 };
 use crate::{
@@ -37,7 +37,9 @@ use crate::{
             Asker, Loaded, PoolMembers, WorkerLists,
         },
         records::PoolRecords,
-        view::{HardExclusions, Identity, Phase, RequestFacts, Role, Session, WorkerId},
+        view::{
+            HardExclusions, Identity, MaskDigest, Phase, RequestFacts, Role, Session, WorkerId,
+        },
         EncodeLists, LentList, PairLists,
     },
     policies::consistent_hashing::LentRing,
@@ -377,7 +379,8 @@ fn decide_at(
             let vetoes = (world.gateway_vetoes(gateway), generation, now);
             let asking = Asking::of(gateway, frame);
             let list = (reach, records);
-            let decided = match taken_of(places, joins, leaving, list, asking, vetoes) {
+            let (projected, join_ref) = taken_of_ref(places, joins, leaving, list, asking, vetoes);
+            let decided = match projected {
                 Taken::Held(held) => {
                     let list = WorkerLists::Single(lent);
                     let maker = FrameRequest::new(frame, &read, left, list);
@@ -388,8 +391,12 @@ fn decide_at(
                     {
                         excluded = resolve_native_exclusions(
                             records,
+                            joins,
+                            join_ref,
+                            held.stalled,
                             frame.tried(),
                             frame.tried_engines(),
+                            now,
                             excluded_places,
                             excluded_engines,
                         );
@@ -733,23 +740,54 @@ fn taken_of<'a>(
     asking: Asking,
     (vetoes, of, now): (GatewayVetoes<'_>, &Arc<Members>, Instant),
 ) -> Taken<'a> {
+    taken_of_ref(
+        places,
+        joins,
+        leaving,
+        (reach, records),
+        asking,
+        (vetoes, of, now),
+    )
+    .0
+}
+
+#[inline(always)]
+fn taken_of_ref<'a>(
+    places: &'a mut GatewayPlaces,
+    joins: &mut Joins,
+    leaving: Option<Leaving<'_>>,
+    (reach, records): (&'a ListReach, &PoolRecords),
+    asking: Asking,
+    (vetoes, of, now): (GatewayVetoes<'_>, &Arc<Members>, Instant),
+) -> (Taken<'a>, Option<JoinRef>) {
     debug_assert_eq!(reach.worker_count(), records.len(), "one list");
     let ids = records.by_id();
     match leaving {
-        None => places.taken_under(joins, reach, asking, vetoes, Listed { of, ids }, now),
+        None => places.taken_under_ref(joins, reach, asking, vetoes, Listed { of, ids }, now),
         Some(leaving) => {
             let vetoes = vetoes.standing_among(ids, now);
-            taken_of_members(places, leaving, (reach, records), asking, vetoes)
+            (
+                taken_of_members(places, leaving, (reach, records), asking, vetoes),
+                None,
+            )
         }
     }
 }
 
 #[cold]
 #[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "resolves compact tried place/engine ids and cached stalled-mask digest in one pass"
+)]
 fn resolve_native_exclusions<'a>(
     records: &PoolRecords,
+    joins: &mut Joins,
+    join: Option<JoinRef>,
+    stalled: &[u32],
     tried: &[u64],
     tried_engines: &[u64],
+    now: Instant,
     places: &'a mut Vec<u32>,
     engines: &'a mut Vec<u32>,
 ) -> Option<HardExclusions<'a>> {
@@ -774,10 +812,31 @@ fn resolve_native_exclusions<'a>(
         engines.dedup();
     }
     if places.is_empty() && engines.is_empty() {
-        None
-    } else {
-        Some(HardExclusions { places, engines })
+        return None;
     }
+    let stalled_digest = if stalled.is_empty() {
+        Some(MaskDigest::EMPTY)
+    } else {
+        join.and_then(|key| {
+            joins.stalled_digest_excluding(key, records.fixed(), stalled, places, engines, now)
+        })
+        .or_else(|| {
+            Some(MaskDigest::from_admitted(
+                records.fixed(),
+                stalled,
+                HardExclusions {
+                    places,
+                    engines,
+                    stalled_digest: None,
+                },
+            ))
+        })
+    };
+    Some(HardExclusions {
+        places,
+        engines,
+        stalled_digest,
+    })
 }
 
 /// The order holds: the holder counts the write, the store publishes, the object ends, the count is

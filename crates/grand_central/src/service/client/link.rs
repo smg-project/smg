@@ -60,6 +60,16 @@ const LINE: usize = FRAME_QUEUE / 2;
 
 type Queued = (gateway_frame::Frame, Option<Instant>);
 
+/// Why a session-pinned `Dispatched` report was refused without enqueueing or buffering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SessionGone {
+    /// No controller session is currently open, or its report queue rejected the frame.
+    Closed,
+    /// A newer controller session has replaced the session that issued the lease.
+    Changed,
+}
+
 const UNANSWERED: usize = 4_096;
 
 const ID_KEPT: usize = 48;
@@ -383,6 +393,14 @@ impl Link {
     /// here is lifted by the next hello: use [`Self::veto`].
     pub fn queue_frame(&self, frame: gateway_frame::Frame) {
         self.shared.report(frame, false);
+    }
+
+    pub(crate) fn queue_dispatched_on_session(
+        &self,
+        expected: u64,
+        frame: gateway_frame::Frame,
+    ) -> Result<(), SessionGone> {
+        self.shared.report_dispatched_on_session(expected, frame)
     }
 
     pub(crate) fn tell(&self, frame: gateway_frame::Frame) {

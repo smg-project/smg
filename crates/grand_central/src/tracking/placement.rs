@@ -14,6 +14,8 @@ use super::{
     lease::{Outcome, Side},
     rank_credit::{RankSend, SendSize},
 };
+#[cfg(feature = "follower")]
+use crate::service::client::SessionGone;
 use crate::{
     engine::{
         decision::Share,
@@ -1054,6 +1056,23 @@ impl Placement<'_> {
 
     pub(super) fn dispatch_deadline(&self) -> Option<Instant> {
         self.held.guard()?.dispatch_deadline()
+    }
+
+    #[cfg(feature = "follower")]
+    pub(super) fn try_sent_on_session(
+        &mut self,
+        side: Side,
+        expected: u64,
+    ) -> Result<(), SessionGone> {
+        let Some(held) = self.held.guard_mut() else {
+            self.encoders.send_said(side);
+            return Ok(());
+        };
+        if side == Side::Single {
+            return held.try_dispatched_on_session(expected, Instant::now());
+        }
+        self.sent(side);
+        Ok(())
     }
 
     /// A pair's decode still chosen when its prefill's end was said left with that end: its send

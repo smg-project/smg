@@ -2,6 +2,7 @@
 //! records that carry an address's fingerprint none finds its worker.
 
 use std::{
+    cmp::Reverse,
     collections::hash_map::Entry,
     mem, ptr,
     sync::{Arc, Weak},
@@ -12,7 +13,7 @@ use rustc_hash::FxHashMap;
 
 use super::wire::Checked;
 use crate::{
-    engine::view::{WireModes, WorkerId},
+    engine::view::{Candidate, HardExclusions, MaskDigest, WireModes, WorkerId},
     service::protocol::frame_ranges::VETOES_MAX,
     store::{
         snapshot::{GatewayVetoes, Kept, PinnedRun, StandingVeto},
@@ -55,6 +56,13 @@ pub(crate) struct Held<'a> {
     pub(crate) places: Option<&'a [u32]>,
     pub(crate) stalled: &'a [u32],
     pub(crate) held: &'a [u32],
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct JoinRef {
+    named: Named,
+    run: usize,
+    of: usize,
 }
 
 #[derive(Debug, Default)]
@@ -120,6 +128,7 @@ impl GatewayPlaces {
         })
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn taken_under<'a>(
         &'a mut self,
@@ -130,11 +139,25 @@ impl GatewayPlaces {
         list: Listed<'_>,
         now: Instant,
     ) -> Taken<'a> {
+        self.taken_under_ref(joins, reach, asking, vetoes, list, now)
+            .0
+    }
+
+    #[inline]
+    pub(crate) fn taken_under_ref<'a>(
+        &'a mut self,
+        joins: &mut Joins,
+        reach: &'a ListReach,
+        asking: Asking,
+        vetoes: GatewayVetoes<'_>,
+        list: Listed<'_>,
+        now: Instant,
+    ) -> (Taken<'a>, Option<JoinRef>) {
         if vetoes.is_none() {
-            return self.taken(reach, asking, std::iter::empty());
+            return (self.taken(reach, asking, std::iter::empty()), None);
         }
         if list.ids.is_empty() {
-            return self.taken_with_no_ids(reach, asking);
+            return (self.taken_with_no_ids(reach, asking), None);
         }
         self.remembered(joins, reach, asking, vetoes, list, now)
     }
@@ -156,24 +179,40 @@ impl GatewayPlaces {
         vetoes: GatewayVetoes<'_>,
         list: Listed<'_>,
         now: Instant,
-    ) -> Taken<'a> {
+    ) -> (Taken<'a>, Option<JoinRef>) {
         self.stalled.clear();
         self.held.clear();
         let places = match project_places(&mut self.cached, &mut self.undialed, reach, asking) {
             Ok(places) => places,
-            Err(early) => return early,
+            Err(early) => return (early, None),
         };
         let narrowed = places.is_some();
         let tag = usize::from(narrowed) * asking.wires.map_or(0, |w| usize::from(w.bits()));
         debug_assert_eq!(list.ids.as_ptr().addr() & (usize::from(WIRE_SETS) - 1), 0);
         debug_assert!(!narrowed || asking.wires != Some(WireModes::NONE));
         let made;
+        let named = (asking.gateway, list.ids.as_ptr().addr() | tag);
+        let mut last_join = None;
         let kept = match joins.held(asking.gateway, tag, places, vetoes, list) {
-            Some(kept) => kept,
+            Some(kept) => {
+                last_join = Some(JoinRef {
+                    named,
+                    run: vetoes.address(),
+                    of: Arc::as_ptr(list.of).addr(),
+                });
+                kept
+            }
             None => match joins.keep(asking.gateway, tag, vetoes, list, |p| {
                 !narrowed || reach.takes(p, asking.gateway, asking.wires)
             }) {
-                Ok(kept) => kept,
+                Ok(kept) => {
+                    last_join = Some(JoinRef {
+                        named,
+                        run: vetoes.address(),
+                        of: Arc::as_ptr(list.of).addr(),
+                    });
+                    kept
+                }
                 Err(kept) => {
                     made = kept;
                     &made
@@ -187,11 +226,14 @@ impl GatewayPlaces {
             }
         }
         debug_assert!(self.stalled.is_sorted() && self.held.is_sorted());
-        Taken::Held(Held {
-            places,
-            stalled: &self.stalled,
-            held: &self.held,
-        })
+        (
+            Taken::Held(Held {
+                places,
+                stalled: &self.stalled,
+                held: &self.held,
+            }),
+            last_join,
+        )
     }
 
     pub(crate) fn undialed(&self) -> u64 {
@@ -218,16 +260,22 @@ type Named = (GatewayId, usize);
 /// A join is named by gateway and the address of the list's ids, which can recur; it is read only
 /// under the same run and generation, whose addresses the table's hold of the run and the join's
 /// weak hold keep from reuse.
+type StalledIndexes = FxHashMap<Named, (usize, usize, StalledIndex)>;
+
 #[derive(Debug, Default)]
 pub(crate) struct Joins {
     joins: FxHashMap<Named, Join>,
     names: Vec<Named>,
     runs: FxHashMap<usize, Hold>,
+    // Kept outside `Join` so `(Named, Join)` stays within its 48-byte memory bound.
+    stalled_indexes: Option<Box<StalledIndexes>>,
     let_go: u64,
     vetoes: usize,
     most: Most,
     #[cfg(test)]
     made: u64,
+    #[cfg(test)]
+    index_builds: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -243,6 +291,53 @@ impl Default for Most {
 struct Hold {
     run: PinnedRun,
     joins: u32,
+}
+
+#[derive(Debug)]
+struct StalledIndex {
+    total: MaskDigest,
+    by_engine: FxHashMap<u32, MaskDigest>,
+    // Sorted descending by `until` so expired entries pop from the tail.
+    expiring: Vec<(Instant, u32, u32)>,
+    last_now: Instant,
+}
+
+impl StalledIndex {
+    fn build(kept: &Kept, fixed: &[Candidate], now: Instant) -> Self {
+        let mut total = MaskDigest::EMPTY;
+        let mut by_engine: FxHashMap<u32, MaskDigest> = FxHashMap::default();
+        let mut expiring = Vec::new();
+        for (place, until) in kept.standing_with_end(now) {
+            if let Some(row) = fixed.get(place as usize) {
+                total.add(place);
+                by_engine.entry(row.engine).or_default().add(place);
+                expiring.push((until, place, row.engine));
+            }
+        }
+        expiring.sort_unstable_by_key(|a| Reverse(a.0));
+        Self {
+            total,
+            by_engine,
+            expiring,
+            last_now: now,
+        }
+    }
+
+    fn expire(&mut self, now: Instant) {
+        while let Some(&(until, place, engine)) = self.expiring.last() {
+            if until > now {
+                break;
+            }
+            self.expiring.pop();
+            self.total.sub(place);
+            if let Entry::Occupied(mut entry) = self.by_engine.entry(engine) {
+                entry.get_mut().sub(place);
+                if entry.get().is_empty() {
+                    entry.remove();
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -319,6 +414,9 @@ impl Joins {
             Entry::Occupied(mut was) => {
                 let gone = mem::replace(was.get_mut(), join);
                 Self::left(&mut self.runs, &mut self.vetoes, &gone);
+                if let Some(indexes) = &mut self.stalled_indexes {
+                    indexes.remove(&named);
+                }
                 &was.into_mut().kept
             }
             Entry::Vacant(free) => {
@@ -355,6 +453,75 @@ impl Joins {
             || self.vetoes + comes + made.len() > most + goes
     }
 
+    /// Digest of standing `stalled` rows admitted by `excluded_places`/`excluded_engines`,
+    /// adjusted from the cached join index without scanning candidate rows per veto.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn stalled_digest_excluding(
+        &mut self,
+        key: JoinRef,
+        fixed: &[Candidate],
+        stalled: &[u32],
+        excluded_places: &[u32],
+        excluded_engines: &[u32],
+        now: Instant,
+    ) -> Option<MaskDigest> {
+        let join = self.joins.get(&key.named)?;
+        if join.run != key.run || join.of.as_ptr().addr() != key.of {
+            return None;
+        }
+        let indexes = self.stalled_indexes.get_or_insert_with(Box::default);
+        let rebuild = indexes.get(&key.named).is_none_or(|(run, of, index)| {
+            *run != key.run || *of != key.of || now < index.last_now
+        });
+        let index = if rebuild {
+            #[cfg(test)]
+            {
+                self.index_builds += 1;
+            }
+            let built = StalledIndex::build(&join.kept, fixed, now);
+            indexes.insert(key.named, (key.run, key.of, built));
+            &indexes.get(&key.named)?.2
+        } else {
+            let entry = &mut indexes.get_mut(&key.named)?.2;
+            entry.expire(now);
+            entry.last_now = now;
+            entry
+        };
+        let mut digest = index.total;
+        for &engine in excluded_engines {
+            if let Some(&part) = index.by_engine.get(&engine) {
+                digest.sub_digest(part);
+            }
+        }
+        for &place in excluded_places {
+            if let Some(row) = fixed.get(place as usize) {
+                let by_engine = if excluded_engines.len() <= 8 {
+                    excluded_engines.contains(&row.engine)
+                } else {
+                    excluded_engines.binary_search(&row.engine).is_ok()
+                };
+                if !by_engine && stalled.binary_search(&place).is_ok() {
+                    digest.sub(place);
+                }
+            }
+        }
+        debug_assert_eq!(
+            digest,
+            MaskDigest::from_admitted(
+                fixed,
+                stalled,
+                HardExclusions {
+                    places: excluded_places,
+                    engines: excluded_engines,
+                    stalled_digest: None,
+                },
+            ),
+            "cached stalled digest must match admitted stalled slice"
+        );
+        Some(digest)
+    }
+
     fn evict(&mut self) {
         if self.names.is_empty() {
             return;
@@ -363,6 +530,9 @@ impl Joins {
         let named = self.names.swap_remove(at);
         if let Some(join) = self.joins.remove(&named) {
             Self::left(&mut self.runs, &mut self.vetoes, &join);
+            if let Some(indexes) = &mut self.stalled_indexes {
+                indexes.remove(&named);
+            }
         }
     }
 }

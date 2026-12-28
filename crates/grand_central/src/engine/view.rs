@@ -1916,11 +1916,86 @@ pub struct Constraints<'a> {
     pub(crate) hard_excluded: Option<&'a HardExclusions<'a>>,
 }
 
+#[inline]
+fn mix_place(place: u32) -> u64 {
+    let mut z = u64::from(place)
+        .wrapping_add(1)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Order-independent digest of admitted row positions in a gateway veto mask.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MaskDigest {
+    pub(crate) count: u32,
+    pub(crate) xor: u64,
+    pub(crate) sum: u64,
+}
+
+impl MaskDigest {
+    pub(crate) const EMPTY: Self = Self {
+        count: 0,
+        xor: 0,
+        sum: 0,
+    };
+
+    #[inline]
+    pub(crate) fn add(&mut self, place: u32) {
+        let mixed = mix_place(place);
+        self.count = self.count.wrapping_add(1);
+        self.xor ^= mixed;
+        self.sum = self.sum.wrapping_add(mixed);
+    }
+
+    #[cfg(feature = "controller")]
+    #[inline]
+    pub(crate) fn sub(&mut self, place: u32) {
+        let mixed = mix_place(place);
+        self.count = self.count.wrapping_sub(1);
+        self.xor ^= mixed;
+        self.sum = self.sum.wrapping_sub(mixed);
+    }
+
+    #[cfg(feature = "controller")]
+    #[inline]
+    pub(crate) fn sub_digest(&mut self, other: Self) {
+        self.count = self.count.wrapping_sub(other.count);
+        self.xor ^= other.xor;
+        self.sum = self.sum.wrapping_sub(other.sum);
+    }
+
+    #[cfg(any(feature = "in-process", feature = "controller"))]
+    #[inline]
+    pub(crate) const fn is_empty(self) -> bool {
+        self.count == 0
+    }
+
+    pub(crate) fn from_admitted(
+        candidates: &[Candidate],
+        slice: &[u32],
+        hard: HardExclusions<'_>,
+    ) -> Self {
+        let mut digest = Self::EMPTY;
+        for &place in slice {
+            if candidates
+                .get(place as usize)
+                .is_some_and(|row| hard.admits(row.position, row.engine))
+            {
+                digest.add(place);
+            }
+        }
+        digest
+    }
+}
+
 /// Ascending, deduplicated row positions and published engine indices excluded before filtering.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct HardExclusions<'a> {
     pub(crate) places: &'a [u32],
     pub(crate) engines: &'a [u32],
+    pub(crate) stalled_digest: Option<MaskDigest>,
 }
 
 #[inline]

@@ -1458,13 +1458,17 @@ impl BasicWorker {
             let _ = rt.update_published_state_raw(|p| (p != 0).then_some(0), None);
         }
         let (status, stall) = (rt.status(), rt.stall_reason());
-        let circuit_open = self.circuit_breaker.load().peek_state() == CircuitState::Open;
+        let open_until_ms = self.circuit_breaker.load().open_until_ms();
+        let circuit_open = open_until_ms.is_some();
         let index = routing_state_series(status, rt.is_overloaded(), stall, circuit_open);
         let series = index as u8 + 1;
         let code = series | (u8::from(circuit_open) * BREAKER_OPEN_BIT);
         let ready = status == WorkerStatus::Ready && !circuit_open && stall.is_none();
-        let (prev, notify) =
-            rt.update_published_state_raw(|p| (p != code).then_some(code), Some(ready));
+        let (prev, notify) = rt.update_published_state_with_breaker(
+            |p| (p != code).then_some(code),
+            Some(ready),
+            open_until_ms,
+        );
         let previous = prev & SERIES_MASK;
         if previous == series {
             return notify;

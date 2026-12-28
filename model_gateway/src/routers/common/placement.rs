@@ -42,7 +42,9 @@ pub(crate) use smg_grand_central::{
     service::client::{
         DecisionUnavailable, Error as ClientError, MAX_DECIDE_FRAME_BYTES, MAX_TRIED_ENGINES,
     },
-    tracking::{CountAtSend, Placed, PlacedPair, RequestEnd, SharedEnd, Stated, Unsent},
+    tracking::{
+        CountAtSend, Placed, PlacedPair, RequestEnd, SessionGone, SharedEnd, Stated, Unsent,
+    },
 };
 use smg_worker::{
     health::overload::{

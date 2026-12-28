@@ -113,11 +113,16 @@ fn decide_as<const APART: bool, const FOUND: bool>(
             pool.say_whole(rows, scratch);
         }
         let written;
-        let cx = if !APART || cx.stalled.is_empty() {
-            cx
+        let (cx, pool_facts) = if !APART || cx.stalled.is_empty() {
+            (cx, pool_facts)
         } else {
             written = super::vetoes::written(engine, facts.model, facts.phase, rows, cx);
-            &written
+            let pool_facts = if cx.has_hard_exclusions() && written.stalled.is_empty() {
+                super::vetoes::with_written(pool.fixed(), &pool_facts, cx)
+            } else {
+                pool_facts
+            };
+            (&written, pool_facts)
         };
         let decided = if FOUND {
             engine.decide_keeping_by_request(facts, &pool_facts, rows, cx, scratch)

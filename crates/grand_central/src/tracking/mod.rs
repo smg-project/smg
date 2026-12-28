@@ -33,3 +33,6 @@ pub use placement::{KeyRead, Placement};
 pub use placement_side::{PlacementSide, RequestEnd, SharedEnd, SideEnd};
 pub use prefix_predictor::{DeepestPrefix, PrefixPredictor};
 pub use rank_credit::DispatchCounts;
+
+#[cfg(all(feature = "in-process", feature = "follower"))]
+pub use crate::service::client::SessionGone;

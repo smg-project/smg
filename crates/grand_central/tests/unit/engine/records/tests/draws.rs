@@ -612,10 +612,12 @@ fn a_pick_of_two_writes_the_records_of_the_two_workers_it_draws() {
         HardExclusions {
             places: &excl_places,
             engines: &[],
+            stalled_digest: None,
         },
         HardExclusions {
             places: &[],
             engines: &excl_engines,
+            stalled_digest: None,
         },
     ] {
         let excluded_cx = Constraints {
@@ -1983,6 +1985,7 @@ fn scoped_plugin_sees_fresh_excluded_row_on_consecutive_decision() {
     let hard = HardExclusions {
         places: &[0],
         engines: &[],
+        stalled_digest: None,
     };
     let cx = Constraints {
         hard_excluded: Some(&hard),
@@ -2071,6 +2074,7 @@ fn power_of_two_hard_exclusion_exhaustion_reads_sole_survivor_once() {
     let hard = HardExclusions {
         places: &excluded,
         engines: &[],
+        stalled_digest: None,
     };
     let cx = Constraints {
         hard_excluded: Some(&hard),
@@ -2200,11 +2204,13 @@ fn round_robin_hard_exclusion_preserves_pool_turn_and_bounds_reads() {
                         HardExclusions {
                             places: &[],
                             engines: &engine_id,
+                            stalled_digest: None,
                         }
                     } else {
                         HardExclusions {
                             places: &[0],
                             engines: &[],
+                            stalled_digest: None,
                         }
                     };
                     let excl_cx = Constraints {
@@ -2316,11 +2322,13 @@ fn round_robin_hard_exclusion_wraparound_shares_one_cursor() {
                     HardExclusions {
                         places: &[],
                         engines: &engines,
+                        stalled_digest: None,
                     }
                 } else {
                     HardExclusions {
                         places: &places,
                         engines: &[],
+                        stalled_digest: None,
                     }
                 };
                 let excl_cx = Constraints {
@@ -2480,6 +2488,7 @@ fn custom_turn_taking_picker_keeps_whole_pass_under_hard_exclusions() {
     let hard = HardExclusions {
         places: &[15],
         engines: &[],
+        stalled_digest: None,
     };
     let cx = Constraints {
         hard_excluded: Some(&hard),
@@ -2566,6 +2575,7 @@ fn round_robin_hard_exclusion_soft_filter_fallback_visits_every_survivor() {
         let hard = HardExclusions {
             places: &[0, 1],
             engines: &[],
+            stalled_digest: None,
         };
         let cx = Constraints {
             hard_excluded: Some(&hard),
@@ -2610,6 +2620,7 @@ fn round_robin_hard_exclusion_separates_gateway_veto_sets() {
     let hard = HardExclusions {
         places: &[0],
         engines: &[],
+        stalled_digest: None,
     };
     let stalled_a: Vec<u32> = (1..16).filter(|p| !matches!(p, 1 | 5)).collect();
     let stalled_b: Vec<u32> = (1..16).filter(|p| !matches!(p, 7 | 11)).collect();
@@ -2679,6 +2690,34 @@ fn round_robin_hard_exclusion_separates_gateway_veto_sets() {
         }
     }
     assert!(picks_ac.windows(2).all(|w| w[0] != w[1]), "{picks_ac:?}");
+
+    // Differing `held` with identical `stalled` leaves the same survivors and must share a cursor.
+    let cx_held = Constraints {
+        stalled: &stalled_a,
+        held: &[2],
+        hard_excluded: Some(&hard),
+        ..Constraints::default()
+    };
+    let mut picks_held = Vec::new();
+    for _ in 0..4 {
+        for cx in [&cx_a, &cx_held] {
+            let mut f = single();
+            f.now_micros = live.now_micros();
+            picks_held.push(
+                decide(spec.engine(), &pool, &workers, &live, &mut f, cx)
+                    .pick()
+                    .expect("held")
+                    .targets
+                    .first()
+                    .expect("t")
+                    .position,
+            );
+        }
+    }
+    assert!(
+        picks_held.iter().all(|&p| p == 1 || p == 5) && picks_held.windows(2).all(|w| w[0] != w[1]),
+        "differing held with identical stalled must share cursor: {picks_held:?}"
+    );
 }
 
 #[test]
@@ -2697,6 +2736,7 @@ fn round_robin_hard_exclusion_shares_cursor_across_keep_from_variants() {
     let hard = HardExclusions {
         places: &[0],
         engines: &[],
+        stalled_digest: None,
     };
     let cx = Constraints {
         hard_excluded: Some(&hard),

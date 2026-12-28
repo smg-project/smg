@@ -1568,6 +1568,7 @@ fn classify_native_pool_uses_indexed_native_subset_and_short_circuits() {
     let filter = RealtimeRouteFilter::native_grpc(RealtimeOperation::Transcription);
     let ordered = RoutingSnapshot::of_model(MODEL, Arc::from([Arc::clone(&free), full]));
     let empty_local = LocalExclusions::default();
+    let mut next_probe = u64::MAX;
     assert!(
         classify_native_pool_slow(
             ordered.native_realtime_view(MODEL).expect("view"),
@@ -1576,7 +1577,8 @@ fn classify_native_pool_uses_indexed_native_subset_and_short_circuits() {
             false,
             &[],
             &empty_local,
-            &placer.tracker
+            &placer.tracker,
+            &mut next_probe,
         )
         .is_none(),
         "first ready worker with room short-circuits to None (Proceed)"
@@ -1605,6 +1607,7 @@ async fn excluded_healthy_plus_unavailable_sibling_returns_retryable_unavailable
         Err(RealtimePlacementError::WorkersUnavailable { .. })
     ));
     let empty_local = LocalExclusions::default();
+    let mut next_probe = u64::MAX;
     let stats = classify_native_pool_slow(
         snap.routing().native_realtime_view(MODEL).expect("view"),
         MODEL,
@@ -1613,6 +1616,7 @@ async fn excluded_healthy_plus_unavailable_sibling_returns_retryable_unavailable
         &excluded,
         &empty_local,
         &placer.tracker,
+        &mut next_probe,
     )
     .expect("no ready unexcluded worker");
     assert_eq!(
@@ -2500,4 +2504,105 @@ fn probe_cursor_stalled_lift_and_incremental_engine_exclusions() {
     let alt_id = worker_id(ranks0[1].as_ref());
     assert!(excl.update_engine_representative("grpc://dp-0:50051", alt_id));
     assert!(!excl.update_engine_representative("grpc://dp-0:50051", alt_id));
+}
+
+#[test]
+fn active_open_breaker_stays_on_fast_path_and_expired_breaker_advances_deadline() {
+    use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
+
+    let filter = RealtimeRouteFilter::native_grpc(RealtimeOperation::Transcription);
+    let (workers, _, placer) = make_placer();
+    let live = register(&workers, native_worker(A, 1));
+    let long_open = register(
+        &workers,
+        native_worker(B, 1).circuit_breaker_config(CircuitBreakerConfig {
+            failure_threshold: 1,
+            success_threshold: 1,
+            timeout_duration: Duration::from_secs(60),
+            window_duration: Duration::from_secs(60),
+        }),
+    );
+    long_open.record_circuit_breaker_outcome(false);
+    let held_live = placer
+        .tracker
+        .try_reserve_pending(live.as_ref(), 1)
+        .expect("occupy live");
+
+    let snap = workers.get_routing_snapshot(MODEL);
+    let summary_snap = snap
+        .routing()
+        .native_realtime_view(MODEL)
+        .and_then(NativeRealtimeView::summary)
+        .and_then(PoolRoutingSummary::try_snapshot)
+        .expect("summary snapshot");
+    assert!(summary_snap.has_breaker_open());
+    assert!(!summary_snap.has_indeterminate());
+    assert!(summary_snap.breaker_probe_in().is_some());
+    let mut local = LocalExclusions::default();
+    assert!(matches!(
+        placer.classify_native_pool_outcome(MODEL, &snap, MODEL, filter, &[], &mut local, false),
+        Ok(PoolAction::WaitForSlot)
+    ));
+    assert!(
+        local.checked_state.is_some(),
+        "active open breaker must stay on the O(1) indexed fast path"
+    );
+
+    // An expired stalled+breaker-open sibling is probed once, transitions out of the open-breaker
+    // bucket, and the remaining 60s open breaker advances the pool's probe deadline back to O(1).
+    let expired = register(
+        &workers,
+        native_worker("grpc://expired-c:50053", 1).circuit_breaker_config(CircuitBreakerConfig {
+            failure_threshold: 1,
+            success_threshold: 1,
+            timeout_duration: Duration::ZERO,
+            window_duration: Duration::from_secs(60),
+        }),
+    );
+    assert!(expired.set_stall(Some(StallReason::Unreachable)));
+    expired.record_circuit_breaker_outcome(false);
+    let snap2 = workers.get_routing_snapshot(MODEL);
+    assert!(snap2
+        .routing()
+        .native_realtime_view(MODEL)
+        .and_then(NativeRealtimeView::summary)
+        .and_then(PoolRoutingSummary::try_snapshot)
+        .expect("snap2")
+        .has_indeterminate());
+    let mut local2 = LocalExclusions::default();
+    assert!(matches!(
+        placer.classify_native_pool_outcome(MODEL, &snap2, MODEL, filter, &[], &mut local2, false),
+        Ok(PoolAction::WaitForSlot)
+    ));
+    assert!(
+        !expired
+            .runtime_state()
+            .expect("runtime")
+            .is_published_breaker_open(),
+        "expired stalled+breaker-open worker must be probed to half-open"
+    );
+    // One follow-up scan with unchanged seq raises the cached deadline to `long_open`'s 60s window.
+    let mut local3 = LocalExclusions::default();
+    assert!(matches!(
+        placer.classify_native_pool_outcome(MODEL, &snap2, MODEL, filter, &[], &mut local3, false),
+        Ok(PoolAction::WaitForSlot)
+    ));
+    let after = snap2
+        .routing()
+        .native_realtime_view(MODEL)
+        .and_then(NativeRealtimeView::summary)
+        .and_then(PoolRoutingSummary::try_snapshot)
+        .expect("after");
+    assert!(after.has_breaker_open());
+    assert!(!after.has_indeterminate());
+    let mut local4 = LocalExclusions::default();
+    assert!(matches!(
+        placer.classify_native_pool_outcome(MODEL, &snap2, MODEL, filter, &[], &mut local4, false),
+        Ok(PoolAction::WaitForSlot)
+    ));
+    assert!(
+        local4.checked_state.is_some(),
+        "pool must return to O(1) fast path after advancing breaker probe deadline"
+    );
+    drop(held_live);
 }

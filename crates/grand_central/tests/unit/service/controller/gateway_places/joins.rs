@@ -52,6 +52,70 @@ impl List {
     }
 }
 
+#[test]
+fn stalled_digest_index_builds_once_deduplicates_overlaps_and_expires() {
+    use crate::engine::view::{Candidate, HardExclusions, MaskDigest};
+
+    let (store, ids) = fleet(512);
+    let list = List::of(&ids);
+    let base = Instant::now();
+    let short = base + Duration::from_secs(10);
+    let long = base + Duration::from_secs(60);
+    for (i, &id) in ids.iter().take(400).enumerate() {
+        let until = if i % 4 == 0 { short } else { long };
+        let written = store.gateway_veto_noted(ASKER, id, Some(until), Some(until), false, base);
+        assert_eq!(written, VetoWrite::Written);
+    }
+    let world = store.snapshot();
+    let fixed: Vec<Candidate> = (0..512_u32)
+        .map(|pos| Candidate {
+            position: pos,
+            engine: pos / 4,
+            ..Candidate::default()
+        })
+        .collect();
+    let mut table = Joins::default();
+
+    let check = |table: &mut Joins, now: Instant, excl_places: &[u32], excl_engines: &[u32]| {
+        let mut buffers = GatewayPlaces::default();
+        let vetoes = world.gateway_vetoes(ASKER);
+        let (Taken::Held(held), Some(key)) =
+            buffers.taken_under_ref(table, &list.reach, plain(ASKER), vetoes, list.listed(), now)
+        else {
+            panic!("expected cached Held");
+        };
+        let got = table
+            .stalled_digest_excluding(key, &fixed, held.stalled, excl_places, excl_engines, now)
+            .expect("digest");
+        let want = MaskDigest::from_admitted(
+            &fixed,
+            held.stalled,
+            HardExclusions {
+                places: excl_places,
+                engines: excl_engines,
+                stalled_digest: None,
+            },
+        );
+        assert_eq!(got, want);
+    };
+
+    check(&mut table, base, &[], &[0]);
+    check(&mut table, base, &[], &[0, 5, 99]);
+    check(&mut table, base, &[0, 1, 12, 405], &[]);
+    // Overlapping place (0, 1) and engine (0) must subtract each masked row once.
+    check(&mut table, base, &[0, 1, 12, 405], &[0, 3]);
+    assert_eq!(table.index_builds, 1);
+
+    // Expiring the short-lived vetoes updates the index incrementally without rebuilding.
+    let mid = short + Duration::from_secs(1);
+    check(&mut table, mid, &[0, 1, 12], &[0, 3]);
+    assert_eq!(table.index_builds, 1);
+
+    // A non-monotonic earlier timestamp safely triggers a rebuild.
+    check(&mut table, base, &[0, 1, 12], &[0, 3]);
+    assert_eq!(table.index_builds, 2);
+}
+
 fn asked(
     table: &mut Joins,
     world: &StoreSnapshot,

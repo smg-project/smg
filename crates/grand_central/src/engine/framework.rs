@@ -33,8 +33,8 @@ use crate::{
         masks::AscendingMask,
         sticky_sessions::{self, Claim, SessionPins, SessionRule, SessionTable, SessionVerdict},
         view::{
-            mean_in_flight, AffinityRows, Candidate, Constraints, HardExclusions, ModelFingerprint,
-            Phase, PoolFacts, RequestFacts, Session, WorkerId,
+            mean_in_flight, AffinityRows, Candidate, Constraints, HardExclusions, MaskDigest,
+            ModelFingerprint, Phase, PoolFacts, RequestFacts, Session, WorkerId,
         },
         warm_up::WarmUpRule,
     },
@@ -4575,23 +4575,15 @@ fn hard_retry_turn_key(
         key.write_u32(engine);
     }
     let has_healthy = tests.is_none_or(RowTests::has_healthy);
-    let mut write_masked = |slice: &[u32]| {
-        let mut count = 0usize;
-        if has_healthy {
-            for &place in slice {
-                if candidates
-                    .get(place as usize)
-                    .is_some_and(|row| hard.admits(row.position, row.engine))
-                {
-                    key.write_u32(place);
-                    count += 1;
-                }
-            }
-        }
-        key.write_usize(count);
+    let stalled = if !has_healthy || cx.stalled.is_empty() {
+        MaskDigest::EMPTY
+    } else {
+        hard.stalled_digest
+            .unwrap_or_else(|| MaskDigest::from_admitted(candidates, cx.stalled, *hard))
     };
-    write_masked(cx.stalled);
-    write_masked(cx.held);
+    key.write_u32(stalled.count);
+    key.write_u64(stalled.xor);
+    key.write_u64(stalled.sum);
     let (mut excl_count, mut excl_xor, mut excl_sum) = (0usize, 0u64, 0u64);
     if tests.is_none_or(RowTests::tests_tried) {
         for &id in cx.excluded {

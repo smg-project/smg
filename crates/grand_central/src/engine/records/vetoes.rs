@@ -1,9 +1,13 @@
 //! Plugins see the fields of each row without the mask, so the engine declines profiles that show
 //! plugins masked rows under `written-rows`.
 
+use std::hash::Hasher;
+
+use rustc_hash::FxHasher;
+
 use crate::engine::{
     framework::Engine,
-    view::{Candidate, Constraints, Phase},
+    view::{Candidate, Constraints, MaskDigest, Phase, PoolFacts},
 };
 
 /// Call only for standing vetoes, with all rows written for this decision in its thread's buffer. A
@@ -36,6 +40,32 @@ pub(crate) fn written<'a>(
         stalled: &[],
         held: &[],
         ..*cx
+    }
+}
+
+/// Folds the effective `stalled` mask into `PoolFacts::reach` when [`written`] moves it onto rows.
+pub(super) fn with_written<'f>(
+    fixed: &[Candidate],
+    pool_facts: &PoolFacts<'f>,
+    cx: &Constraints<'_>,
+) -> PoolFacts<'f> {
+    let Some(hard) = cx.hard_excluded else {
+        return *pool_facts;
+    };
+    let stalled = hard
+        .stalled_digest
+        .unwrap_or_else(|| MaskDigest::from_admitted(fixed, cx.stalled, *hard));
+    if stalled.is_empty() {
+        return *pool_facts;
+    }
+    let mut key = FxHasher::default();
+    key.write_u64(pool_facts.reach);
+    key.write_u32(stalled.count);
+    key.write_u64(stalled.xor);
+    key.write_u64(stalled.sum);
+    PoolFacts {
+        reach: key.finish(),
+        ..*pool_facts
     }
 }
 

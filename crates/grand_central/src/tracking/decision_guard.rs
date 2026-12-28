@@ -43,7 +43,7 @@ use crate::{
         GivenUp,
     },
     service::{
-        client::{reads_demands, wire, DecisionUnavailable, Error, Kept, Link},
+        client::{reads_demands, wire, DecisionUnavailable, Error, Kept, Link, SessionGone},
         proto,
     },
 };
@@ -624,6 +624,49 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
             return self.decided.lease.as_ref().map(|leased| leased.due);
         }
         None
+    }
+
+    /// Like [`Self::dispatched`], but rejects remote dispatches unless `expected` still stands.
+    #[cfg(feature = "follower")]
+    pub(super) fn try_dispatched_on_session(
+        &mut self,
+        expected: u64,
+        now: Instant,
+    ) -> Result<(), SessionGone> {
+        let Owed::Dispatch {
+            lease,
+            side,
+            decided,
+        } = self.owed
+        else {
+            return Ok(());
+        };
+        let Arm::Link(linked) = &self.arm else {
+            self.dispatched(now);
+            return Ok(());
+        };
+        if linked.session != expected {
+            return Err(SessionGone::Changed);
+        }
+        let dispatch = Dispatch {
+            target_index: self.index,
+            side,
+            since_decision_micros: micros(now.saturating_duration_since(decided)),
+        };
+        linked.link.queue_dispatched_on_session(
+            expected,
+            wire::frame(lease, side, Said::Dispatched(dispatch, now)),
+        )?;
+        self.owed = Owed::Completion {
+            lease,
+            side,
+            sent: now,
+            worker: self.target.id,
+        };
+        if let Some(leased) = &mut self.decided.lease {
+            leased.lease.target_index = self.index;
+        }
+        Ok(())
     }
 
     /// A dispatch said after the deadline ended the lease books it again only while the

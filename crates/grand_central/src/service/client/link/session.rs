@@ -31,8 +31,8 @@ use tracing::warn;
 use super::{
     catching,
     records::{ended, Held, Id, Keys, Pins, Unanswered},
-    states_demand, DecisionUnavailable, Delivered, Marks, Open, Provisional, Queued, State,
-    Waiting, Wakes, DECIDE_ENDED, ENTRY_MAX, LINE, PAGE_LEASES, PAGE_PINS, SESSION_ENDED,
+    states_demand, DecisionUnavailable, Delivered, Marks, Open, Provisional, Queued, SessionGone,
+    State, Waiting, Wakes, DECIDE_ENDED, ENTRY_MAX, LINE, PAGE_LEASES, PAGE_PINS, SESSION_ENDED,
     TICKET_KEPT, WINDOW_GRAIN,
 };
 use crate::{
@@ -873,6 +873,58 @@ impl Shared {
         }
     }
 
+    fn record_dispatched(state: &mut State, side: Side, lease_id: u64, target_index: u32) {
+        let named = match side {
+            Side::Decode => state
+                .decodes
+                .get_mut(&lease_id)
+                .and_then(|decode| decode.dispatched(target_index)),
+            Side::Encode => None,
+            _ => state
+                .leases
+                .get_mut(&lease_id)
+                .and_then(|held| held.dispatched(target_index)),
+        };
+        if let Some((key, target)) = named.filter(|(key, _)| *key != 0) {
+            state.pins.sent(key, target, Instant::now());
+        }
+    }
+
+    pub(super) fn report_dispatched_on_session(
+        &self,
+        expected: u64,
+        frame: gateway_frame::Frame,
+    ) -> Result<(), SessionGone> {
+        let info = match &frame {
+            gateway_frame::Frame::Dispatched(sent) => {
+                Some((sent.side(), sent.lease_id, sent.target_index))
+            }
+            _ => None,
+        };
+        let mut state = self.state.lock();
+        let Some(open) = state.open.as_ref() else {
+            return Err(SessionGone::Closed);
+        };
+        if state.session != expected {
+            return Err(SessionGone::Changed);
+        }
+        let close_full = match open.reports.try_send((frame, None)) {
+            Ok(()) => {
+                if let Some((side, lease_id, target_index)) = info {
+                    Self::record_dispatched(&mut state, side, lease_id, target_index);
+                }
+                return Ok(());
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => state.close(Error::FrameQueueFull),
+            Err(mpsc::error::TrySendError::Closed(_)) => None,
+        };
+        drop(state);
+        if let Some(open) = close_full {
+            open.drop_contained();
+        }
+        Err(SessionGone::Closed)
+    }
+
     pub(super) fn report(&self, frame: gateway_frame::Frame, single: bool) {
         let mut retired = Marks::default();
         Self::report_locked(self.state.lock(), frame, single, &mut retired);
@@ -892,20 +944,7 @@ impl Shared {
             }
         }
         if let gateway_frame::Frame::Dispatched(sent) = &frame {
-            let named = match sent.side() {
-                Side::Decode => {
-                    let decode = state.decodes.get_mut(&sent.lease_id);
-                    decode.and_then(|decode| decode.dispatched(sent.target_index))
-                }
-                Side::Encode => None,
-                _ => {
-                    let held = state.leases.get_mut(&sent.lease_id);
-                    held.and_then(|held| held.dispatched(sent.target_index))
-                }
-            };
-            if let Some((key, target)) = named.filter(|(key, _)| *key != 0) {
-                state.pins.sent(key, target, Instant::now());
-            }
+            Self::record_dispatched(&mut state, sent.side(), sent.lease_id, sent.target_index);
         }
         let lease = ended(&frame);
         let single = single
