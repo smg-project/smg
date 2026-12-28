@@ -6346,7 +6346,12 @@ mod tests {
         let (mut rank, engine) = start_rank(cfg, 4_516, None).await;
 
         arm_fault(&engine, 503, 0, None, false, 1);
+        let sent_at = Instant::now();
         let failed = run_req(&mut rank, "add-delay-fail", &ids, 4).await;
+        assert!(
+            sent_at.elapsed() >= Duration::from_millis(50),
+            "delayed status must wait for zmq_add_delay_ms"
+        );
         assert_eq!(failed.len(), 1);
         assert_error_terminal(&failed[0], "add-delay-fail", true, "delayed status");
         assert_eq!(engine.fault_status().failed_total, 1);
@@ -6358,6 +6363,34 @@ mod tests {
         assert_only_id(&seen, "after-add-delay-abort", "aborted delayed status");
         rank.drain_shutdown().await;
         assert_eq!(engine.fault_status().failed_total, 1);
+
+        let mut held_cfg = linear_cfg(false, 0.0);
+        held_cfg.zmq_add_delay_ms = 60_000;
+        let (mut held_rank, held_engine) = start_rank(held_cfg, 4_518, None).await;
+        arm_fault(&held_engine, 503, 0, None, false, 1);
+        held_rank.add("held-add-abort", &ids, 4).await;
+        within(
+            async {
+                while held_engine.fault_status().fail.is_some() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            },
+            "delayed status fault taken",
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            held_engine.fault_status().failed_total,
+            0,
+            "failure must not be recorded before landing"
+        );
+        assert!(
+            held_rank.batches.try_recv().is_err(),
+            "error batch must not be sent before landing"
+        );
+        held_rank.abort(&["held-add-abort"]).await;
+        held_rank.drain_shutdown().await;
+        assert_eq!(held_engine.fault_status().failed_total, 0);
     }
 
     #[tokio::test]
