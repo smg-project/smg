@@ -914,3 +914,159 @@ fn admit_records_unrecovered_gaps_restarts_and_stale_batches_on_runtime() {
         );
     });
 }
+
+#[test]
+fn an_overflowed_worker_and_dp_rank_count_intern_failure_and_not_indexed_batches() {
+    use crate::worker_host::kv_tables::INDEX_WORKERS;
+
+    let series = Series::new();
+    metrics::with_local_recorder(&series.recorder, || {
+        let store = Arc::new(MemoryStore::new());
+        let tables = Arc::new(KvTables::default());
+        let registry = Arc::new(WorkerRegistry::<Members>::new());
+        let objects =
+            Arc::new(Objects::new(Arc::clone(&registry)).with_kv_tables(Arc::clone(&tables)));
+        let make_facts = |key: &str, engine: &str, dp_rank: u16, dp_size: u16| WorkerFacts {
+            key: key.into(),
+            engine: engine.into(),
+            incarnation: 1,
+            models: vec![MODEL.into()],
+            dp_rank,
+            dp_size,
+            signals: Signals {
+                events: true,
+                ..Signals::default()
+            },
+            ..WorkerFacts::default()
+        };
+
+        for n in 0..(INDEX_WORKERS - 1) {
+            let url = format!("grpc://w{n}:9000");
+            objects
+                .upsert(&store, make_facts(&url, &url, 0, 1), Registrant::Control)
+                .expect("upsert");
+        }
+        let dp_engine = "grpc://dp:9000";
+        let dp0_url = "grpc://dp:9000@0";
+        let dp1_url = "grpc://dp:9000@1";
+        let dp0_row = objects
+            .upsert(
+                &store,
+                make_facts(dp0_url, dp_engine, 0, 2),
+                Registrant::Control,
+            )
+            .expect("upsert dp0")
+            .id();
+        let dp1_row = objects
+            .upsert(
+                &store,
+                make_facts(dp1_url, dp_engine, 1, 2),
+                Registrant::Control,
+            )
+            .expect("upsert dp1")
+            .id();
+        let over_url = "grpc://over:9000";
+        let over_row = objects
+            .upsert(
+                &store,
+                make_facts(over_url, over_url, 0, 1),
+                Registrant::Control,
+            )
+            .expect("upsert over")
+            .id();
+
+        assert_eq!(
+            series.read_for(
+                dp1_url,
+                "smg_kv_event_subscription_failures_total",
+                &["reason=\"intern_failed\""]
+            ),
+            Some(1.0)
+        );
+        assert_eq!(
+            series.read_for(
+                over_url,
+                "smg_kv_event_subscription_failures_total",
+                &["reason=\"intern_failed\""]
+            ),
+            Some(1.0)
+        );
+        let mut restated = make_facts(over_url, over_url, 0, 1);
+        restated.priority = 1;
+        objects
+            .upsert(&store, restated, Registrant::Control)
+            .expect("restate over");
+        assert_eq!(
+            series.read_for(
+                over_url,
+                "smg_kv_event_subscription_failures_total",
+                &["reason=\"intern_failed\""]
+            ),
+            Some(2.0)
+        );
+
+        let host = KvHost::new(Arc::clone(&objects));
+        let over_worker = registry.get_by_url(over_url).expect("over worker");
+        let over_rt = over_worker.runtime_state().expect("over rt");
+        over_rt.init_kv_event_stats(true);
+        let (sink, row) = host
+            .open(host.enroll(&over_worker, MODEL), &over_worker, MODEL)
+            .expect("over feed");
+        assert_eq!(row, over_row);
+        for seq in [1_u32, 2] {
+            assert_eq!(
+                sink.admit(
+                    over_row,
+                    0,
+                    facts(u64::from(seq)),
+                    &wide(i64::from(seq), 32)
+                ),
+                BatchOutcome::Skipped
+            );
+        }
+        assert_eq!(
+            series.read_for(
+                over_url,
+                "smg_kv_event_batches_total",
+                &["disposition=\"not_indexed\""]
+            ),
+            Some(2.0)
+        );
+        assert_eq!(
+            over_rt.kv_event_totals().expect("totals").batches
+                [KvBatchDisposition::NotIndexed as usize],
+            2
+        );
+        assert_eq!(tables.lane_metrics().get(&over_row), Some(&(0, true)));
+
+        let dp0_worker = registry.get_by_url(dp0_url).expect("dp0 worker");
+        let dp0_rt = dp0_worker.runtime_state().expect("dp0 rt");
+        dp0_rt.init_kv_event_stats(true);
+        let (dp_sink, _) = host
+            .open(host.enroll(&dp0_worker, MODEL), &dp0_worker, MODEL)
+            .expect("dp0 feed");
+        assert_eq!(
+            dp_sink.admit(dp0_row, 0, facts(1), &wide(10, 32)),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            dp_sink.admit(dp0_row, 1, facts(1), &wide(11, 32)),
+            BatchOutcome::Skipped
+        );
+        assert_eq!(
+            series.read_for(
+                dp0_url,
+                "smg_kv_event_batches_total",
+                &["disposition=\"not_indexed\""]
+            ),
+            Some(1.0)
+        );
+        assert_eq!(
+            dp0_rt.kv_event_totals().expect("dp0 totals").batches
+                [KvBatchDisposition::NotIndexed as usize],
+            1
+        );
+        assert_eq!(tables.lane_metrics().get(&dp0_row), Some(&(1, false)));
+        assert_eq!(tables.lane_metrics().get(&dp1_row), Some(&(0, true)));
+    });
+}

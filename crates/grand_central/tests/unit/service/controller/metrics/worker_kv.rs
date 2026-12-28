@@ -263,3 +263,101 @@ fn dp_ranks_export_per_rank_index_gauges_and_rank_zero_stream_counters() {
         .iter()
         .any(|line| line.starts_with(KV_EVENT_GAPS_TOTAL) && line.contains("grpc://dp:1@1")));
 }
+
+#[test]
+fn an_overflowed_worker_exports_degraded_and_not_indexed_on_controller_scrape() {
+    use smg_worker::{
+        common_proto::{kv_cache_event::Data, KvBlock, KvBlocksStored, KvCacheEvent, KvEventBatch},
+        kv_events::{port::KvEventSink as _, KvEventHost as _},
+    };
+
+    use crate::worker_host::KvHost;
+
+    const INDEX_WORKERS: usize = 1_024;
+
+    let store = MemoryStore::new();
+    let tables = Arc::new(KvTables::default());
+    let registry = Arc::new(WorkerRegistry::<Members>::new());
+    let objects = Arc::new(Objects::new(Arc::clone(&registry)).with_kv_tables(Arc::clone(&tables)));
+    for n in 0..INDEX_WORKERS {
+        objects
+            .upsert(
+                &store,
+                events_facts(&format!("grpc://w{n}:1"), "m", true),
+                Registrant::Control,
+            )
+            .expect("upsert");
+    }
+    let over_url = "grpc://over:1";
+    let over_row = objects
+        .upsert(
+            &store,
+            events_facts(over_url, "m", true),
+            Registrant::Control,
+        )
+        .expect("upsert over")
+        .id();
+    let worker = registry.get_by_url(over_url).expect("registered");
+    let rt = worker.runtime_state().expect("runtime");
+    rt.init_kv_event_stats(true);
+
+    let host = KvHost::new(Arc::clone(&objects));
+    let (sink, _) = host
+        .open(host.enroll(&worker, "m"), &worker, "m")
+        .expect("open feed");
+    let batch = KvEventBatch {
+        events: vec![KvCacheEvent {
+            data: Some(Data::Stored(KvBlocksStored {
+                blocks: vec![KvBlock {
+                    block_hash: 1,
+                    token_ids: vec![1; 16],
+                    block_size: 16,
+                    ..KvBlock::default()
+                }],
+                ..KvBlocksStored::default()
+            })),
+            ..KvCacheEvent::default()
+        }],
+        ..KvEventBatch::default()
+    };
+    sink.admit(
+        over_row,
+        0,
+        BatchFacts {
+            sequence: 1,
+            clears: false,
+            snapshot: None,
+            publisher_incarnation: 0,
+        },
+        &batch,
+    );
+
+    let metrics = Metrics::new();
+    metrics.worker_kv(Arc::clone(&objects));
+    let page = scrape(&metrics);
+    let lines = kv_samples(&page);
+    assert!(
+        lines.contains(&r#"smg_kv_index_blocks{worker="grpc://over:1"} 0"#),
+        "{page}"
+    );
+    assert!(
+        lines.contains(&r#"smg_kv_event_degraded_ranks{worker="grpc://over:1"} 1"#),
+        "{page}"
+    );
+    assert!(
+        lines.contains(
+            &r#"smg_kv_event_batches_total{worker="grpc://over:1",disposition="not_indexed"} 1"#
+        ),
+        "{page}"
+    );
+
+    let revision = objects.read_row(over_row).expect("row").revision;
+    objects.remove(&store, over_row, revision).expect("removed");
+    let after = scrape(&metrics);
+    assert!(
+        !kv_samples(&after)
+            .iter()
+            .any(|line| line.contains("grpc://over:1")),
+        "{after}"
+    );
+}

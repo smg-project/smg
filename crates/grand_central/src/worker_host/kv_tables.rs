@@ -18,7 +18,11 @@ pub(super) use kv_index::{ApplyError, ChainBlockMap, SequenceHash, StoredBlock, 
 use kv_index::{ChainIndex, GroupViews};
 use parking_lot::{Mutex, MutexGuard};
 use rustc_hash::{FxBuildHasher, FxHashMap};
-use smg_worker::kv_events::port::{BatchFacts, BatchOutcome, KvCursor, ResyncReason};
+use smg_worker::{
+    identity::endpoint::Endpoint,
+    kv_events::port::{BatchFacts, BatchOutcome, KvCursor, ResyncReason},
+    metrics::writers::Metrics,
+};
 
 use super::kv_cursor::{BatchAdmission, RankCursor};
 use crate::{engine::view::WorkerId, store::workers::WorkerRow};
@@ -137,6 +141,7 @@ pub(super) struct AdmitNote {
     pub(super) resync: Option<ResyncReason>,
     pub(super) unrecovered: Option<(u64, bool)>,
     pub(super) missed: u64,
+    pub(super) overflowed: bool,
 }
 
 fn admitted<B: Blocks>(
@@ -163,8 +168,8 @@ fn admitted<B: Blocks>(
             blocks.cleared();
             Ok(AdmitNote {
                 resync: Some(ResyncReason::PublisherRestart),
-                unrecovered: None,
                 missed: pending,
+                ..AdmitNote::default()
             })
         }
         BatchAdmission::Unrecovered { missed, cleared } => {
@@ -174,7 +179,7 @@ fn admitted<B: Blocks>(
             Ok(AdmitNote {
                 resync: cleared.then_some(ResyncReason::GapCleared),
                 unrecovered: Some((missed, cleared)),
-                missed: 0,
+                ..AdmitNote::default()
             })
         }
         BatchAdmission::Apply => Ok(AdmitNote::default()),
@@ -324,9 +329,21 @@ fn block_size_shard(model: &str) -> usize {
     usize::from(bytes[0] ^ bytes[4])
 }
 
+struct Overflowed {
+    rank: u16,
+    model: Box<str>,
+}
+
+enum LaneLookup {
+    Found(Arc<LaneSlot>),
+    Overflowed,
+    Missing,
+}
+
 #[derive(Default)]
 struct Table {
     lanes: FxHashMap<WorkerId, Entry>,
+    overflowed: FxHashMap<WorkerId, Overflowed>,
     indexes: FxHashMap<Box<str>, ModelIndex>,
     block_sizes: HashMap<String, u32>,
     block_size_rev: u64,
@@ -375,9 +392,15 @@ impl KvTables {
     pub(super) fn member(&self, row: &WorkerRow) -> Option<u32> {
         let facts = &row.facts;
         let model = indexed_under(row);
-        let stands = self.table.lock().lanes.get(&row.id).map(|entry| {
-            entry.rank == facts.dp_rank && model.is_some_and(|model| **model == *entry.model)
-        });
+        let stands = {
+            let mut table = self.table.lock();
+            if model.is_none() {
+                table.overflowed.remove(&row.id);
+            }
+            table.lanes.get(&row.id).map(|entry| {
+                entry.rank == facts.dp_rank && model.is_some_and(|model| **model == *entry.model)
+            })
+        };
         match stands {
             Some(true) => return None,
             Some(false) => self.forget(row.id),
@@ -394,10 +417,34 @@ impl KvTables {
             });
         // An index at its ceiling: the row holds no lane until one of its
         // own later statements finds a place.
-        let worker = held.index.chain.intern_worker(&name_of(row.id)).ok()?;
+        let Ok(worker) = held.index.chain.intern_worker(&name_of(row.id)) else {
+            let refused = Overflowed {
+                rank: facts.dp_rank,
+                model: model.as_str().into(),
+            };
+            let already = table
+                .overflowed
+                .insert(row.id, refused)
+                .is_some_and(|entry| entry.rank == facts.dp_rank && *entry.model == *model);
+            drop(table);
+            let worker_url = Endpoint::redacted_url(&facts.key);
+            if !already {
+                tracing::warn!(
+                    worker_url = %worker_url,
+                    row_id = row.id.0,
+                    dp_rank = facts.dp_rank,
+                    model = %model,
+                    max_workers = INDEX_WORKERS,
+                    "KV index at per-model worker limit; dropping KV events for this worker until a slot frees and the row is restated"
+                );
+            }
+            Metrics::record_kv_event_subscription_failure(&worker_url, "intern_failed");
+            return None;
+        };
         held.index.take(worker);
         held.lanes += 1;
         let index = Arc::clone(&held.index);
+        table.overflowed.remove(&row.id);
         #[cfg(feature = "controller")]
         let lent = Arc::clone(&index);
         let degraded = Arc::new(AtomicBool::new(false));
@@ -436,6 +483,7 @@ impl KvTables {
     pub(super) fn forget(&self, id: WorkerId) {
         let Some(entry) = ({
             let mut table = self.table.lock();
+            table.overflowed.remove(&id);
             let entry = table.lanes.remove(&id);
             if let Some(ref entry) = entry {
                 entry.lane.retire();
@@ -467,6 +515,26 @@ impl KvTables {
         let entry = table.lanes.get(&id)?;
         rank.is_none_or(|rank| rank == entry.rank)
             .then(|| Arc::clone(&entry.lane))
+    }
+
+    fn lane_or_overflowed(&self, id: WorkerId, rank: u16) -> LaneLookup {
+        let table = self.table.lock();
+        if let Some(entry) = table.lanes.get(&id) {
+            return if rank == entry.rank {
+                LaneLookup::Found(Arc::clone(&entry.lane))
+            } else {
+                LaneLookup::Missing
+            };
+        }
+        if table
+            .overflowed
+            .get(&id)
+            .is_some_and(|entry| entry.rank == rank)
+        {
+            LaneLookup::Overflowed
+        } else {
+            LaneLookup::Missing
+        }
     }
 
     #[cfg(feature = "controller")]
@@ -520,8 +588,18 @@ impl KvTables {
             }
             *cached = None;
         }
-        let Some(lane_arc) = self.lane(id, Some(rank)) else {
-            return (BatchOutcome::Skipped, AdmitNote::default());
+        let lane_arc = match self.lane_or_overflowed(id, rank) {
+            LaneLookup::Found(lane) => lane,
+            LaneLookup::Overflowed => {
+                return (
+                    BatchOutcome::Skipped,
+                    AdmitNote {
+                        overflowed: true,
+                        ..AdmitNote::default()
+                    },
+                );
+            }
+            LaneLookup::Missing => return (BatchOutcome::Skipped, AdmitNote::default()),
         };
         let mut lane = lane_arc.lock();
         if lane_arc.is_retired() || lane.held.is_none() {
@@ -730,6 +808,7 @@ impl KvTables {
                 let degraded = entry.degraded.load(Ordering::Relaxed);
                 (id, (blocks, degraded))
             })
+            .chain(table.overflowed.keys().map(|&id| (id, (0, true))))
             .collect()
     }
 

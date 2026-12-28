@@ -298,7 +298,7 @@ impl HeldKv {
             ),
             (
                 KV_EVENT_DEGRADED_RANKS,
-                "KV event ranks whose index may be stale after an unreplayed gap, by worker",
+                "KV event ranks whose index may be stale after an unreplayed gap or a partial relay snapshot, or, on the controller, whose row the model's KV index refused, by worker",
             ),
             (
                 KV_EVENTS_UNAVAILABLE,
@@ -311,7 +311,7 @@ impl HeldKv {
         let counters = [
             (
                 KV_EVENT_BATCHES_TOTAL,
-                "KV event batches by worker and disposition (applied, stale, snapshot, load_only, other_rank, not_indexed: a batch of events on a stream opened for load records alone, or one whose rank fits no rank)",
+                "KV event batches by worker and disposition (applied, stale, snapshot, load_only, other_rank, not_indexed: a batch of events on a stream opened for load records alone, one whose rank fits no rank, or, on the controller, one for a row the model's KV index refused)",
             ),
             (
                 KV_EVENT_RESYNCS_TOTAL,
