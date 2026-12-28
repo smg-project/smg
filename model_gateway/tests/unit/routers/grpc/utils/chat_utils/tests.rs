@@ -15,7 +15,7 @@ use openai_protocol::{
 use serde_json::json;
 
 use super::*;
-use crate::observability::logging::test_support::TestSubscriber;
+use crate::observability::logging::test_support::{every_line, TestSubscriber};
 
 /// The door as these tests ask it: under the profile the request's own model name selects.
 fn validate_chat_template_content_parts(
@@ -5899,4 +5899,17 @@ fn a_v4_checkpoint_with_deepseek_v3s_template_renders_with_the_encoder() {
         tool_turn.contains("<tool_result>18C</tool_result>"),
         "{tool_turn:?}"
     );
+}
+
+#[test]
+fn a_prompt_error_is_logged_without_the_requests_text() {
+    let logs = every_line();
+    for error in [
+        PromptError::Refused("bad role: my private prompt".into()),
+        PromptError::Failed("bad value: my private prompt".into()),
+    ] {
+        error.log("test", "Failed to process");
+    }
+    assert!(logs.contain("Failed to process"));
+    logs.assert_only_debug_quotes("my private prompt");
 }

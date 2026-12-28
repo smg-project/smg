@@ -505,3 +505,51 @@ fn a_fetch_failure_in_the_connectors_words_is_read_without_the_trailer() {
     assert_eq!(decode.media_fault(), None);
     assert_eq!(decode.breaker_status(), Some(400));
 }
+
+#[test]
+fn an_engines_failure_text_is_logged_at_debug_only() {
+    use crate::{
+        observability::logging::test_support::every_line,
+        routers::grpc::common::stages::request_execution::start_failure_response,
+    };
+
+    for (code, line) in [
+        (Code::InvalidArgument, "engine rejected the request"),
+        (Code::Internal, "Failed to start generation"),
+    ] {
+        let logs = every_line();
+        let refused = tonic::Status::new(code, "bad value: my private prompt");
+
+        let answer = start_failure_response(
+            &refused,
+            "test",
+            "Failed to start generation",
+            "start_generation_failed",
+        );
+
+        assert!(!answer.status().is_success());
+        assert!(logs.contain(line));
+        assert!(logs.contain(&format!("{code:?} ({})", refused.error_reason())));
+        logs.assert_only_debug_quotes("my private prompt");
+    }
+}
+
+#[test]
+fn a_connections_own_failure_keeps_its_words_in_the_log() {
+    let silent = smg_grpc_client::channel::keep_alive_timeout_status();
+    assert!(LogStatus(&silent)
+        .to_string()
+        .ends_with(": keep-alive timed out"));
+    let engines = tonic::Status::unavailable("keep-alive timed out");
+    assert!(LogStatus(&engines)
+        .to_string()
+        .ends_with(", message of 20 bytes"));
+    let too_large = "Error, decoded message length too large: found 9 bytes, the limit is: 4 bytes";
+    assert!(LogStatus(&tonic::Status::out_of_range(too_large))
+        .to_string()
+        .ends_with(too_large));
+    let quoting = "my private prompt: decoded message length too large";
+    assert!(!LogStatus(&tonic::Status::out_of_range(quoting))
+        .to_string()
+        .contains("my private prompt"));
+}

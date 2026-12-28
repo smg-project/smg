@@ -12,7 +12,7 @@ use crate::routers::{
     grpc::{
         context::{EncodeOutputs, RequestContext},
         multimodal::{self, MediaContext, MediaPlan, MultimodalIntermediate},
-        utils,
+        utils::{self, isolation::sanitized},
     },
 };
 
@@ -164,20 +164,20 @@ pub(crate) async fn prepare_rendered_prompt(
                 }
                 Err(e) => {
                     let response = multimodal::processing_failed_response(&e);
+                    // The text may name the media's URL, signature included.
+                    debug!(function = stage, error = %format!("{e:#}"), "Multimodal failure text");
+                    let code = error::extract_error_code_from_response(&response);
                     // The request's own media fault is the client's to fix: one WARN, the answer
                     // marked reported; every other failure keeps ERROR and stays unmarked.
                     if multimodal::is_request_media_fault(&e) {
-                        warn!(
-                            function = stage,
-                            error = %format!("{e:#}"),
-                            "Multimodal processing failed"
-                        );
+                        warn!(function = stage, code, "Multimodal processing failed");
                         return Err(utils::reported(response));
                     }
+                    let own = multimodal::media_verdict(&e).is_none();
+                    let error = own.then(|| sanitized(&format!("{e:#}")));
                     error!(
                         function = stage,
-                        error = %format!("{e:#}"),
-                        "Multimodal processing failed"
+                        code, error, "Multimodal processing failed"
                     );
                     return Err(response);
                 }
