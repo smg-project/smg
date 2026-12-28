@@ -12,6 +12,22 @@ pub(super) const THINKING_MODE_KEY: &str = "thinking_mode";
 pub(super) const THINKING_MODE_ENABLED: &str = "enabled";
 pub(super) const THINKING_MODE_DISABLED: &str = "disabled";
 
+pub(super) fn is_m31_flash_name(model: &str) -> bool {
+    const FLASH: &str = "MiniMax-M3.1-Flash";
+    model.split('/').any(|segment| {
+        super::starts_with_ignore_ascii_case(segment, FLASH)
+            && !segment[FLASH.len()..].starts_with(|c: char| c.is_ascii_alphanumeric())
+    })
+}
+
+pub(super) fn is_versioned_name(model: &str) -> bool {
+    const SERIES: &str = "MiniMax-M";
+    model.split('/').any(|segment| {
+        super::starts_with_ignore_ascii_case(segment, SERIES)
+            && segment[SERIES.len()..].starts_with(|c: char| c.is_ascii_digit())
+    })
+}
+
 pub(super) fn validate_chat(req: &ChatCompletionRequest) -> Result<(), validator::ValidationError> {
     let mut seen: HashSet<&str> = HashSet::new();
     let mut pending: HashSet<&str> = HashSet::new();

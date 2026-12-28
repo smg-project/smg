@@ -6,10 +6,10 @@ use std::{
     sync::{Arc, OnceLock, RwLock},
 };
 
-use super::{kimi, zai, Names, ProviderProfile, Registered, REGISTRY};
+use super::{kimi, minimax, zai, Names, ProviderProfile, Registered, REGISTRY};
+use crate::UNKNOWN_MODEL_ID;
 
-/// The `model_type`s that tell one release, under the names the version rules read. Any other
-/// type tells a family alone.
+/// The `model_type`s that tell one release. Any other type tells a family alone.
 const RELEASES: [(&str, &str); 6] = [
     ("kimi_k3", "kimi-k3"),
     ("kimi_k31", "kimi-k3.1"),
@@ -22,56 +22,66 @@ const RELEASES: [(&str, &str); 6] = [
 /// What the workers that serve a model tell of it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ServedModel {
-    /// What they loaded, as [`ProviderProfile::checkpoint_name`] names it.
-    pub checkpoints: BTreeSet<String>,
+    /// What they loaded, as [`ProviderProfile::checkpoint_release`] names it.
+    pub checkpoints: BTreeSet<&'static str>,
     /// The other names a request reaches the model under.
     pub aliases: BTreeSet<String>,
 }
 
 impl ServedModel {
-    /// The vendor every checkpoint names. A pool that serves another model too has none: the
-    /// vendor's rules would refuse requests the other model takes.
+    /// The vendor of every checkpoint. A pool that serves another model too, or one that is not
+    /// known, has none: the vendor's rules would refuse requests the other model takes.
     fn vendor(&self) -> Option<ProviderProfile> {
-        let mut named = self
-            .checkpoints
-            .iter()
-            .map(|name| ProviderProfile::from_model_segments(name));
-        let vendor = named.next().filter(|first| first.is_vendor_contract())?;
-        named.all(|other| other == vendor).then_some(vendor)
+        let releases = self.checkpoints.iter();
+        let mut vendors = releases.map(|release| ProviderProfile::from_model_segments(release));
+        let vendor = vendors.next().filter(|first| first.is_vendor_contract())?;
+        vendors.all(|other| other == vendor).then_some(vendor)
     }
 }
 
 impl ProviderProfile {
-    /// Whether `name` tells which of the vendor's releases it is.
-    fn tells_release(self, name: &str) -> bool {
-        match self {
-            Self::Kimi => kimi::is_k2_name(name) || kimi::is_k3_name(name),
-            Self::Zai => zai::is_versioned_glm_name(name),
-            Self::Minimax => name.contains(|c: char| c.is_ascii_digit()),
-            Self::DeepSeek => true,
-            Self::OpenAi | Self::Generic => false,
+    /// One name for all the names that the version rules read alike, so that a pool of any size
+    /// has few. A rule for another release needs its row here.
+    fn release_named(name: &str) -> &'static str {
+        match Self::from_model_segments(name) {
+            Self::Kimi if kimi::is_k31_name(name) => "kimi-k3.1",
+            Self::Kimi if kimi::is_k3_name(name) => "kimi-k3",
+            Self::Kimi if kimi::is_k2_name(name) => "kimi-k2",
+            Self::Kimi => "kimi",
+            Self::Zai if zai::is_glm54_name(name) => "glm-5.4",
+            Self::Zai if zai::is_flash_name(name) => "glm-5.3-flash",
+            Self::Zai if zai::is_glm53_name(name) => "glm-5.3",
+            Self::Zai if zai::uses_sampling_defaults(name) => "glm-5",
+            Self::Zai if zai::is_versioned_glm_name(name) => "glm-4",
+            Self::Zai => "glm",
+            Self::Minimax if minimax::is_m31_flash_name(name) => "minimax-m3.1-flash",
+            Self::Minimax if minimax::is_versioned_name(name) => "minimax-m3",
+            Self::Minimax => "minimax",
+            Self::DeepSeek => "deepseek-v4-pro",
+            Self::OpenAi | Self::Generic => UNKNOWN_MODEL_ID,
         }
     }
 
-    /// The name whose rules a checkpoint follows: the release its `model_type` tells, else the last
-    /// segment of its path where that names a model of the type's vendor, else the type's family.
-    pub fn checkpoint_name<'a>(
-        path: Option<&'a str>,
-        model_type: Option<&'a str>,
-    ) -> Option<&'a str> {
-        let model_type = model_type.filter(|model_type| !model_type.is_empty());
+    /// The release a checkpoint is: the one its `model_type` tells, else what the last segment of
+    /// its path names where that is a model of the type's vendor, else the type's family.
+    /// [`UNKNOWN_MODEL_ID`] stands for a checkpoint of no known vendor.
+    pub fn checkpoint_release(path: Option<&str>, model_type: Option<&str>) -> &'static str {
         let mut releases = RELEASES.iter();
         if let Some((_, name)) = releases.find(|(release, _)| model_type == Some(release)) {
-            return Some(name);
+            return name;
         }
-        let family = model_type.and_then(|t| t.split(|c: char| !c.is_ascii_alphabetic()).next());
-        let path = path.and_then(|path| path.trim_end_matches('/').rsplit('/').next());
-        path.filter(|name| {
-            let vendor = Self::from_model_segments(name);
-            vendor.is_vendor_contract()
-                && family.is_none_or(|family| Self::from_model_segments(family) == vendor)
-        })
-        .or(family)
+        let segment = path.and_then(|path| path.trim_end_matches('/').rsplit('/').next());
+        let named = Self::release_named(segment.unwrap_or_default());
+        let Some(model_type) = model_type.filter(|model_type| !model_type.is_empty()) else {
+            return named;
+        };
+        let family = model_type.split(|c: char| !c.is_ascii_alphabetic()).next();
+        let family = Self::release_named(family.unwrap_or_default());
+        if Self::from_model_segments(named) == Self::from_model_segments(family) {
+            named
+        } else {
+            family
+        }
     }
 
     /// Record what the workers of `model` tell of it, in place of what they told before; an empty
@@ -88,11 +98,15 @@ impl ProviderProfile {
             names.configured.get(model)?.served_contract()
         });
         let loaded = told.vendor().filter(|vendor| {
-            let own_decides =
-                own.is_vendor_contract() && (own != *vendor || own.tells_release(model));
+            let versioned = Self::release_named(model).contains(|c: char| c.is_ascii_digit());
+            let own_decides = own.is_vendor_contract() && (own != *vendor || versioned);
             configured.is_none() && !own_decides
         });
         let profile = configured.or(loaded).unwrap_or(own);
+        let is_k3 = match loaded {
+            Some(_) => told.checkpoints.iter().all(|name| kimi::is_k3_name(name)),
+            None => kimi::is_k3_name(model),
+        };
 
         let mut recorded = Vec::new();
         if let Some(profile) = loaded {
@@ -102,12 +116,12 @@ impl ProviderProfile {
                 checkpoints = ?told.checkpoints,
                 "requests for this model follow the rules of its checkpoint's vendor"
             );
-            let names = told.checkpoints.iter();
+            let vendor_names = told.checkpoints.iter().map(|name| Arc::from(*name));
             recorded.push((
                 model.to_owned(),
                 Registered::Contract {
                     profile,
-                    vendor_names: names.map(|name| Arc::from(name.as_str())).collect(),
+                    vendor_names: vendor_names.collect(),
                 },
             ));
         }
@@ -122,7 +136,7 @@ impl ProviderProfile {
                 Registered::Alias {
                     served: Arc::from(model),
                     profile,
-                    own_contract: false,
+                    own_contract: profile.keeps_own_version(alias, is_k3),
                     contract: None,
                     contract_names: Vec::new(),
                 },
@@ -150,11 +164,11 @@ mod tests {
     use crate::{chat::ChatCompletionRequest, profile::for_model_in};
 
     fn told<const C: usize, const A: usize>(
-        checkpoints: [&str; C],
+        checkpoints: [&'static str; C],
         aliases: [&str; A],
     ) -> ServedModel {
         ServedModel {
-            checkpoints: checkpoints.map(str::to_owned).into(),
+            checkpoints: checkpoints.into(),
             aliases: aliases.map(str::to_owned).into(),
         }
     }
@@ -171,30 +185,70 @@ mod tests {
     }
 
     #[test]
-    fn a_checkpoint_is_named_by_the_release_of_its_type_or_by_its_path_or_its_family() {
-        for (path, model_type, name) in [
-            ("/mnt/models", "kimi_k3", "kimi-k3"),
-            ("moonshotai/Kimi-K3.1-Pro", "kimi_k31", "kimi-k3.1"),
-            ("zai-org/GLM-5.3-Flash", "glm5_next", "GLM-5.3-Flash"),
-            ("/models/MiniMax-M3/", "", "MiniMax-M3"),
-            ("/mnt/models", "glm_moe_dsa", "glm"),
+    fn a_checkpoint_is_the_release_of_its_type_or_of_its_path_or_its_family() {
+        for (path, model_type, release) in [
+            ("/mnt/models", Some("kimi_k3"), "kimi-k3"),
+            ("moonshotai/Kimi-K3.1-Pro", Some("kimi_k31"), "kimi-k3.1"),
+            ("zai-org/GLM-5.3-Flash", Some("glm5_next"), "glm-5.3-flash"),
+            ("/models/MiniMax-M3/", Some(""), "minimax-m3"),
+            ("/mnt/models", Some("glm_moe_dsa"), "glm"),
             // Another family's model in a folder named for a vendor.
-            ("/models/kimi-k3-distill", "qwen3_moe", "qwen"),
+            (
+                "/models/kimi-k3-distill",
+                Some("qwen3_moe"),
+                UNKNOWN_MODEL_ID,
+            ),
+            ("Qwen/Qwen3-8B", None, UNKNOWN_MODEL_ID),
+            ("/mnt/models", None, UNKNOWN_MODEL_ID),
         ] {
             assert_eq!(
-                ProviderProfile::checkpoint_name(Some(path), Some(model_type)),
-                Some(name),
-                "{path} {model_type}"
+                ProviderProfile::checkpoint_release(Some(path), model_type),
+                release,
+                "{path} {model_type:?}"
             );
         }
         assert_eq!(
-            ProviderProfile::checkpoint_name(Some("/mnt/models"), None),
-            None
+            ProviderProfile::checkpoint_release(None, None),
+            UNKNOWN_MODEL_ID
         );
-        for (model_type, name) in RELEASES {
-            let vendor = ProviderProfile::from_model_segments(name);
-            assert!(vendor.is_vendor_contract(), "{model_type}");
-            assert!(vendor.tells_release(name), "{model_type}");
+    }
+
+    #[test]
+    fn every_rule_reads_a_name_and_its_release_alike() {
+        let rules: [fn(&str) -> bool; 9] = [
+            kimi::is_k2_name,
+            kimi::is_k3_name,
+            kimi::is_k31_name,
+            zai::is_versioned_glm_name,
+            zai::uses_sampling_defaults,
+            zai::is_forced_thinking_name,
+            zai::is_flash_name,
+            zai::is_glm54_name,
+            minimax::is_m31_flash_name,
+        ];
+        let names = [
+            "Kimi-K2-Instruct",
+            "kimi_k2.7",
+            "Kimi-K3.10",
+            "Kimi-Linear-48B",
+            "GLM-4.5-Air",
+            "GLM-4.6",
+            "GLM-5.2",
+            "GLM-5.3-FlashX",
+            "GLM-5.30",
+            "glm_loop",
+            "glm-prod-2",
+            "MiniMax-M3.1",
+            "MiniMax-M3.1-Flash-FP8",
+            "MiniMax-Text-01",
+            "llama",
+        ];
+        for name in names.into_iter().chain(RELEASES.map(|(_, name)| name)) {
+            let release = ProviderProfile::release_named(name);
+            let vendor = ProviderProfile::from_model_segments;
+            assert_eq!(vendor(release), vendor(name), "{name}");
+            let read = |name| rules.map(|rule| rule(name));
+            assert_eq!(read(release), read(name), "{name} as {release}");
         }
     }
 
@@ -202,10 +256,12 @@ mod tests {
     fn a_model_and_its_alias_follow_the_checkpoint_until_it_is_forgotten() {
         const FOO: &str = "served-follow/foo";
         const BAR: &str = "served-follow/bar";
+        // The configuration knew the alias before a worker told what its model is.
+        ProviderProfile::register_model_aliases([(BAR, FOO)]);
         let cold = json!({"temperature": 0.3});
         let medium = json!({"thinking": {"type": "enabled", "effort": "medium"}});
         for (checkpoint, medium_refused) in [
-            ("Kimi-K3", Some("thinking_effort_invalid".to_owned())),
+            ("kimi-k3", Some("thinking_effort_invalid".to_owned())),
             ("kimi-k3.1", None),
         ] {
             ProviderProfile::set_served_model(FOO, &told([checkpoint], [BAR]));
@@ -219,7 +275,7 @@ mod tests {
                 assert_eq!(refusal_code(name, &medium), medium_refused, "{name}");
             }
         }
-        ProviderProfile::set_served_model(FOO, &told(["Kimi-K3"], []));
+        ProviderProfile::set_served_model(FOO, &told(["kimi-k3"], []));
         assert_eq!(ProviderProfile::for_model(FOO), ProviderProfile::Kimi);
         assert_eq!(ProviderProfile::for_model(BAR), ProviderProfile::Generic);
         ProviderProfile::set_served_model(FOO, &ServedModel::default());
@@ -230,9 +286,9 @@ mod tests {
     fn a_pool_takes_only_the_rules_all_its_checkpoints_share() {
         const POOL: &str = "served-pool/foo";
         for (checkpoints, profile) in [
-            (["Kimi-K2", "Kimi-K3"], ProviderProfile::Kimi),
-            (["Kimi-K3", "qwen"], ProviderProfile::Generic),
-            (["Kimi-K3", "MiniMax-M3"], ProviderProfile::Generic),
+            (["kimi-k2", "kimi-k3"], ProviderProfile::Kimi),
+            (["kimi-k3", "minimax-m3"], ProviderProfile::Generic),
+            (["kimi-k3", UNKNOWN_MODEL_ID], ProviderProfile::Generic),
         ] {
             ProviderProfile::set_served_model(POOL, &told(checkpoints, []));
             assert_eq!(ProviderProfile::for_model(POOL), profile, "{checkpoints:?}");
@@ -246,23 +302,25 @@ mod tests {
 
     #[test]
     fn a_release_in_the_name_and_a_configured_alias_come_before_the_checkpoint() {
-        const NAMED: &str = "served-order/kimi-k2-prod";
-        const UNVERSIONED: &str = "served-order/kimi-prod-2";
         const CONFIGURED: &str = "served-order/foo";
         ProviderProfile::register_model_aliases([("served-order/MiniMax-M3", CONFIGURED)]);
-        for model in [NAMED, UNVERSIONED, CONFIGURED] {
-            ProviderProfile::set_served_model(model, &told(["Kimi-K3"], []));
-        }
-        let cold = json!({"temperature": 0.3});
-        assert_eq!(refusal_code(NAMED, &cold), None);
-        assert_eq!(
-            refusal_code(UNVERSIONED, &cold).as_deref(),
-            Some("temperature_not_allowed")
-        );
+        ProviderProfile::set_served_model(CONFIGURED, &told(["kimi-k3"], []));
         assert_eq!(
             ProviderProfile::for_model(CONFIGURED),
             ProviderProfile::Minimax
         );
+        for (model, checkpoint, follows) in [
+            ("served-order/kimi-prod-2", "kimi-k3", true),
+            ("served-order/kimi-k2-prod", "kimi-k3", false),
+            ("served-order/minimax-prod-2", "minimax-m3.1-flash", true),
+            ("served-order/MiniMax-M3-prod", "minimax-m3.1-flash", false),
+        ] {
+            ProviderProfile::set_served_model(model, &told([checkpoint], []));
+            let refused = refusal_code(model, &json!({"temperature": 0.3})).is_some();
+            let profile = ProviderProfile::for_model(model);
+            let reads_checkpoint = refused || profile.allows_small_initial_deltas(model);
+            assert_eq!(reads_checkpoint, follows, "{model}");
+        }
     }
 
     #[test]
@@ -283,17 +341,29 @@ mod tests {
     }
 
     #[test]
+    fn an_alias_named_for_its_models_vendor_keeps_its_own_version() {
+        const PROD: &str = "served-version/prod";
+        const FLASH: &str = "served-version/glm-5.3-flash";
+        const OLDER: &str = "served-version/glm-5.2";
+        let is_flash = |name| ProviderProfile::for_model(name).supports_chat_tool_references(name);
+        ProviderProfile::register_model_aliases([(FLASH, PROD), (OLDER, PROD)]);
+        assert_eq!([FLASH, OLDER].map(is_flash), [true, false]);
+        ProviderProfile::set_served_model(PROD, &told(["glm"], [FLASH, OLDER]));
+        assert_eq!([FLASH, OLDER].map(is_flash), [true, false]);
+    }
+
+    #[test]
     fn models_whose_names_tell_their_rules_leave_the_table_unset() {
         let local = OnceLock::new();
         for (model, told) in [
-            ("moonshotai/Kimi-K3", told(["Kimi-K3"], [])),
-            ("llama-prod", told(["llama"], ["llama-3"])),
+            ("moonshotai/Kimi-K3", told(["kimi-k3"], [])),
+            ("llama-prod", told([UNKNOWN_MODEL_ID], ["llama-3"])),
             ("llama-prod", ServedModel::default()),
         ] {
             ProviderProfile::set_served_model_in(&local, model, &told);
         }
         assert!(local.get().is_none());
-        ProviderProfile::set_served_model_in(&local, "foo", &told(["Kimi-K3"], []));
+        ProviderProfile::set_served_model_in(&local, "foo", &told(["kimi-k3"], []));
         assert_eq!(for_model_in(&local, "foo"), ProviderProfile::Kimi);
     }
 }

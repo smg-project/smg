@@ -79,6 +79,8 @@ pub struct ModelWorkerSnapshot {
     body_facts: OnceLock<Option<BodyFacts>>,
     /// Published model entries for fleet generations; `None` on per-model generations.
     served_models: Option<Arc<ServedModels>>,
+    /// The active aliases of a fleet generation; none on per-model generations.
+    aliases: Arc<[PublishedModelAlias]>,
 }
 
 impl ModelWorkerSnapshot {
@@ -99,6 +101,7 @@ impl ModelWorkerSnapshot {
             hash_ring: OnceLock::new(),
             body_facts: OnceLock::new(),
             served_models: None,
+            aliases: Arc::default(),
         }
     }
 
@@ -252,6 +255,10 @@ impl ModelWorkerSnapshot {
         &self.routing
     }
 
+    pub(crate) fn aliases(&self) -> &[PublishedModelAlias] {
+        &self.aliases
+    }
+
     pub(crate) fn pool(&self, pool: RoutingPool) -> &WorkerSnapshot {
         self.routing.pool(pool)
     }
@@ -298,7 +305,8 @@ impl Generation for ModelWorkerSnapshot {
     ) -> Option<Self> {
         let mut fleet =
             Self::from_routing(Arc::new(RoutingSnapshot::of_fleet(Arc::clone(members))));
-        fleet.served_models = Some(Arc::new(ServedModels::of(members, &aliases())));
+        fleet.aliases = aliases().into();
+        fleet.served_models = Some(Arc::new(ServedModels::of(members, &fleet.aliases)));
         Some(fleet)
     }
 
@@ -309,6 +317,7 @@ impl Generation for ModelWorkerSnapshot {
     fn again_fleet(&self, _aliases: impl FnOnce() -> Vec<PublishedModelAlias>) -> Option<Self> {
         let mut fleet = self.again();
         fleet.served_models.clone_from(&self.served_models);
+        fleet.aliases = Arc::clone(&self.aliases);
         Some(fleet)
     }
 

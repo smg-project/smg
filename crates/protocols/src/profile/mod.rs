@@ -628,14 +628,7 @@ impl ProviderProfile {
     /// MiniMax-M3.1-Flash permits small text deltas at the start of a chat stream.
     /// Opaque names inherit this contract only when their vendor names agree.
     pub fn allows_small_initial_deltas(self, model: &str) -> bool {
-        const FLASH: &str = "MiniMax-M3.1-Flash";
-        self == Self::Minimax
-            && served_under(model, |name| {
-                name.split('/').any(|segment| {
-                    starts_with_ignore_ascii_case(segment, FLASH)
-                        && !segment[FLASH.len()..].starts_with(|c: char| c.is_ascii_alphanumeric())
-                })
-            })
+        self == Self::Minimax && served_under(model, minimax::is_m31_flash_name)
     }
 
     /// The thinking on/off preference the profile reads from a request's
@@ -836,20 +829,24 @@ impl ProviderProfile {
                 }) => (contract, contract_names),
                 None => (None, Vec::new()),
             };
-            let own = Self::from_model_segments(alias);
-            let use_target_version =
-                profile == Self::Kimi && kimi::is_k3_name(alias) && kimi::is_k3_name(canonical);
             map.insert(
                 (*alias).to_string(),
                 Registered::Alias {
                     served: Arc::from(*canonical),
                     profile,
-                    own_contract: own.is_vendor_contract() && own == profile && !use_target_version,
+                    own_contract: profile.keeps_own_version(alias, kimi::is_k3_name(canonical)),
                     contract,
                     contract_names,
                 },
             );
         }
+    }
+
+    /// Whether `alias` of a model under this profile keeps the version its own name tells.
+    fn keeps_own_version(self, alias: &str, target_is_k3: bool) -> bool {
+        self.is_vendor_contract()
+            && Self::from_model_segments(alias) == self
+            && !(target_is_k3 && kimi::is_k3_name(alias))
     }
 
     /// Whether this is a vendor's contract (Kimi, MiniMax, z.ai, DeepSeek)

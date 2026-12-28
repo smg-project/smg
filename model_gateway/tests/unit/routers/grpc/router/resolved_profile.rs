@@ -176,7 +176,7 @@ async fn a_worker_named_apart_from_its_checkpoint_keeps_the_vendors_fields() {
     const FOO: &str = "named-apart/foo";
     const ALIAS: &str = "named-apart/prod";
     let told = ServedModel {
-        checkpoints: ["Kimi-K3".to_owned()].into(),
+        checkpoints: ["kimi-k3"].into(),
         aliases: [ALIAS.to_owned()].into(),
     };
     ProviderProfile::set_served_model(FOO, &told);

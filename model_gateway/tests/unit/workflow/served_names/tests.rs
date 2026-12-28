@@ -93,14 +93,19 @@ fn a_checkpoint_reported_as_the_models_id_counts_too() {
 
 #[test]
 fn a_rolling_update_changes_the_rules_once_every_worker_has_the_new_checkpoint() {
-    const FOO: &str = "followed-update/foo";
-    let mut fleet = Fleet::new();
-    let old = fleet.register(loaded("grpc://old:1", FOO, OPAQUE_PATH, "qwen3_moe"));
-    fleet.register(loaded("grpc://new:1", FOO, OPAQUE_PATH, "kimi_k3"));
-    assert_eq!(ProviderProfile::for_model(FOO), ProviderProfile::Generic);
+    for (foo, path, model_type) in [
+        ("followed-update/typed", OPAQUE_PATH, "qwen3_moe"),
+        ("followed-update/vllm-over-http", "Qwen/Qwen3-8B", ""),
+        ("followed-update/silent", OPAQUE_PATH, ""),
+    ] {
+        let mut fleet = Fleet::new();
+        let old = fleet.register(loaded("grpc://old:1", foo, path, model_type));
+        fleet.register(loaded("grpc://new:1", foo, OPAQUE_PATH, "kimi_k3"));
+        assert_eq!(ProviderProfile::for_model(foo), ProviderProfile::Generic);
 
-    fleet.remove(&old);
-    assert_eq!(ProviderProfile::for_model(FOO), ProviderProfile::Kimi);
+        fleet.remove(&old);
+        assert_eq!(ProviderProfile::for_model(foo), ProviderProfile::Kimi);
+    }
 }
 
 #[test]
@@ -118,23 +123,36 @@ fn an_alias_follows_the_model_a_request_for_it_reaches() {
     fleet.remove(&first);
     assert_eq!(ProviderProfile::for_model(ALIAS), ProviderProfile::Minimax);
 
-    fleet.register(loaded("grpc://third:1", ALIAS, OPAQUE_PATH, "llama"));
+    // A model of that very name takes the alias over for good.
+    let third = fleet.register(loaded("grpc://third:1", ALIAS, OPAQUE_PATH, "llama"));
+    assert_eq!(ProviderProfile::for_model(ALIAS), ProviderProfile::Generic);
+    fleet.remove(&third);
     assert_eq!(ProviderProfile::for_model(ALIAS), ProviderProfile::Generic);
 }
 
 #[test]
 fn a_burst_of_events_is_read_once_after_the_last_of_them() {
     const FOO: &str = "followed-burst/foo";
+    const ALIAS: &str = "followed-burst/prod";
     let registry = WorkerRegistry::new();
     let mut events = registry.subscribe_events();
     let mut names = ServedNames::default();
-    registry.register(loaded("grpc://first:1", FOO, OPAQUE_PATH, "kimi_k3"));
+    let card = ModelCard::new(FOO).with_alias(ALIAS);
+    registry.register(worker(
+        "grpc://first:1",
+        card,
+        "org/Kimi-K3",
+        RuntimeType::Vllm,
+    ));
     let event = events.try_recv().expect("the registration's event");
 
     names.follow(&registry, Some(&event), true);
     assert_eq!(ProviderProfile::for_model(FOO), ProviderProfile::Generic);
+    // A policy change publishes the same fleet again.
+    registry.publish_again();
     names.follow(&registry, None, false);
     assert_eq!(ProviderProfile::for_model(FOO), ProviderProfile::Kimi);
+    assert_eq!(ProviderProfile::for_model(ALIAS), ProviderProfile::Kimi);
 }
 
 #[test]

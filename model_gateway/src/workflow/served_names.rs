@@ -8,7 +8,7 @@ use openai_protocol::{
 };
 use smg_worker::{identity::basic::RuntimeType, registry::event::WorkerEvent};
 
-use crate::routers::common::snapshot::WorkerRegistry;
+use crate::routers::common::snapshot::{ModelWorkerSnapshot, WorkerRegistry};
 
 /// What the parser was last told of each model.
 #[derive(Default)]
@@ -32,7 +32,7 @@ impl ServedNames {
             return;
         }
         self.stale = false;
-        let served = served_models(registry);
+        let served = served_models(&registry.global_generation());
         for model in self
             .told
             .keys()
@@ -49,9 +49,10 @@ impl ServedNames {
     }
 }
 
-fn served_models(registry: &WorkerRegistry) -> BTreeMap<String, ServedModel> {
+/// Reads one published fleet, in which an alias has the one model that a request for it reaches.
+fn served_models(fleet: &ModelWorkerSnapshot) -> BTreeMap<String, ServedModel> {
     let mut served = BTreeMap::<String, ServedModel>::new();
-    for worker in registry.get_all() {
+    for worker in fleet.iter() {
         let spec = &worker.metadata().spec;
         // The provider behind an external worker has rules of its own.
         if spec.runtime_type == RuntimeType::External {
@@ -62,32 +63,21 @@ fn served_models(registry: &WorkerRegistry) -> BTreeMap<String, ServedModel> {
         let label = |name: &str| spec.labels.get(name).map(String::as_str);
         let path = label("model_path").or_else(|| label("model_id"));
         worker.any_model(&mut |card| {
-            if card.id == UNKNOWN_MODEL_ID {
-                return false;
-            }
-            let model = served.entry(card.id.clone()).or_default();
-            let loaded = ProviderProfile::checkpoint_name(path, card.hf_model_type.as_deref());
-            if let Some(name) = loaded.filter(|&name| !model.checkpoints.contains(name)) {
-                model.checkpoints.insert(name.to_owned());
-            }
-            for alias in &card.aliases {
-                if !model.aliases.contains(alias) && reaches(registry, alias, &card.id) {
-                    model.aliases.insert(alias.clone());
-                }
+            if card.id != UNKNOWN_MODEL_ID {
+                let model = served.entry(card.id.clone()).or_default();
+                let model_type = card.hf_model_type.as_deref();
+                let release = ProviderProfile::checkpoint_release(path, model_type);
+                model.checkpoints.insert(release);
             }
             false
         });
     }
+    for alias in fleet.aliases().iter().filter(|alias| alias.self_hosted) {
+        if let Some(model) = served.get_mut(&*alias.canonical_id) {
+            model.aliases.insert(alias.alias.clone());
+        }
+    }
     served
-}
-
-/// Whether a request for `alias` goes to `model`: a model served under that very name comes first,
-/// then the model that claimed the alias first.
-fn reaches(registry: &WorkerRegistry, alias: &str, model: &str) -> bool {
-    registry.get_canonical_by_model(alias).is_empty()
-        && registry
-            .resolve_model_alias(alias)
-            .is_none_or(|first| *first == *model)
 }
 
 #[cfg(test)]
