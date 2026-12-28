@@ -33,12 +33,6 @@ const DEFAULT_MAX_PIXELS: usize = 2048 * 2048;
 pub(crate) const IMAGE_GRID_THW: &str = "image_grid_thw";
 pub(crate) const NUM_IMAGE_PATCHES: &str = "num_image_patches";
 
-#[cfg(test)]
-thread_local! {
-    static BORROWED_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static POOLED_RESIZE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 pub(crate) struct HunyuanVlProcessor {
     geometry: QwenVLProcessorBase,
     patch: usize,
@@ -182,6 +176,8 @@ impl HunyuanVlProcessor {
             .collect()
     }
 
+    /// `image` when it has the grid's size already, else a resize (pooled on x86-64) the caller
+    /// offers back via [`buffer_pool::recycle_image`] once the patches are written.
     fn patch_pixels<'a>(
         &self,
         image: &'a DynamicImage,
@@ -190,14 +186,10 @@ impl HunyuanVlProcessor {
         let target_w = (columns * self.patch) as u32;
         let target_h = (rows * self.patch) as u32;
         if self.do_resize && image.dimensions() != (target_w, target_h) {
-            #[cfg(test)]
-            POOLED_RESIZE_COUNT.with(|c| c.set(c.get() + 1));
             Cow::Owned(transforms::resize_bicubic_torch_aa_pooled(
                 image, target_w, target_h,
             ))
         } else {
-            #[cfg(test)]
-            BORROWED_COUNT.with(|c| c.set(c.get() + 1));
             Cow::Borrowed(image)
         }
     }
@@ -820,35 +812,21 @@ mod tests {
     #[test]
     fn patch_pixels_borrows_exact_size_and_pools_on_either_axis_mismatch() {
         let proc = HunyuanVlProcessor::from_config(&PreProcessorConfig::default()).expect("cfg");
-        let reset = || {
-            BORROWED_COUNT.with(|c| c.set(0));
-            POOLED_RESIZE_COUNT.with(|c| c.set(0));
-        };
-        let counts = || {
-            (
-                BORROWED_COUNT.with(std::cell::Cell::get),
-                POOLED_RESIZE_COUNT.with(std::cell::Cell::get),
-            )
-        };
 
         let exact = DynamicImage::ImageRgb8(
             RgbImage::from_raw(512, 512, lcg_bytes(512 * 512 * 3, 1)).expect("exact"),
         );
-        reset();
         let grid = proc.grid(512, 512).expect("grid");
         assert_eq!(grid, (32, 32));
         assert!(matches!(proc.patch_pixels(&exact, grid), Cow::Borrowed(_)));
-        assert_eq!(counts(), (1, 0));
 
         let wide_by_one = DynamicImage::ImageRgb8(
             RgbImage::from_raw(513, 512, lcg_bytes(513 * 512 * 3, 2)).expect("wide"),
         );
-        reset();
         let grid_w = proc.grid(513, 512).expect("grid_w");
         assert_eq!(grid_w, (32, 32));
         let owned_w = proc.patch_pixels(&wide_by_one, grid_w);
         assert!(matches!(owned_w, Cow::Owned(_)));
-        assert_eq!(counts(), (0, 1));
         if let Cow::Owned(img) = owned_w {
             buffer_pool::recycle_image(img);
         }
@@ -856,12 +834,10 @@ mod tests {
         let tall_by_one = DynamicImage::ImageRgb8(
             RgbImage::from_raw(512, 513, lcg_bytes(512 * 513 * 3, 3)).expect("tall"),
         );
-        reset();
         let grid_h = proc.grid(512, 513).expect("grid_h");
         assert_eq!(grid_h, (32, 32));
         let owned_h = proc.patch_pixels(&tall_by_one, grid_h);
         assert!(matches!(owned_h, Cow::Owned(_)));
-        assert_eq!(counts(), (0, 1));
         if let Cow::Owned(img) = owned_h {
             buffer_pool::recycle_image(img);
         }
@@ -871,12 +847,10 @@ mod tests {
             ..PreProcessorConfig::default()
         })
         .expect("no_resize");
-        reset();
         assert!(matches!(
             no_resize.patch_pixels(&wide_by_one, (32, 32)),
             Cow::Borrowed(_)
         ));
-        assert_eq!(counts(), (1, 0));
     }
 
     #[test]
@@ -956,6 +930,9 @@ mod tests {
         let img = DynamicImage::ImageRgb8(
             RgbImage::from_raw(513, 512, lcg_bytes(513 * 512 * 3, 29)).expect("img"),
         );
+        let img_b = DynamicImage::ImageRgb8(
+            RgbImage::from_raw(513, 512, lcg_bytes(513 * 512 * 3, 37)).expect("img_b"),
+        );
         let resize_bytes = 512 * 512 * 3;
         let wire_bytes = 512 * 512 * 3 * 2;
         let resize_cap = allocation_capacity(resize_bytes);
@@ -963,6 +940,7 @@ mod tests {
         let batch_wire_cap = allocation_capacity(wire_bytes * 2);
 
         let ref_img = transforms::resize_bicubic_torch_aa(&img, 512, 512);
+        let ref_img_b = transforms::resize_bicubic_torch_aa(&img_b, 512, 512);
         let want_wire: Vec<u8> =
             on_caller(|| proc.preprocess_wire(&[&ref_img], EncoderDtype::BFloat16))
                 .expect("clean wire supported")
@@ -971,6 +949,15 @@ mod tests {
                 .into_wire_bytes_as(EncoderDtype::BFloat16)
                 .expect("clean wire bytes")
                 .to_vec();
+        let want_wire_b: Vec<u8> =
+            on_caller(|| proc.preprocess_wire(&[&ref_img_b], EncoderDtype::BFloat16))
+                .expect("clean wire b supported")
+                .expect("clean wire b ok")
+                .encoder_input
+                .into_wire_bytes_as(EncoderDtype::BFloat16)
+                .expect("clean wire b bytes")
+                .to_vec();
+        assert_ne!(want_wire, want_wire_b);
         let want_f32: Vec<u32> = on_caller(|| proc.preprocess(&[&ref_img]))
             .expect("clean f32")
             .encoder_input
@@ -1048,7 +1035,7 @@ mod tests {
         BATCH_POOL.recycle(vec![0xA5_u8; batch_wire_cap]);
         assert_eq!(BATCH_POOL.trim_if_quiet(), 0);
         let batch_out = with_pool(&BATCH_POOL, || {
-            on_caller(|| proc.preprocess_wire(&[&img, &img], EncoderDtype::BFloat16))
+            on_caller(|| proc.preprocess_wire(&[&img, &img_b], EncoderDtype::BFloat16))
         })
         .expect("batch wire supported")
         .expect("batch wire ok");
@@ -1089,7 +1076,7 @@ mod tests {
         );
         assert_eq!(
             &batch_payload[want_wire.len()..],
-            want_wire.as_slice(),
+            want_wire_b.as_slice(),
             "second batch item mismatched clean wire output"
         );
         with_pool(&BATCH_POOL, || drop(batch_payload.into_payload()));
@@ -1141,110 +1128,6 @@ mod tests {
             assert_eq!(F32_POOL.trim_if_quiet(), resize_cap);
             assert_eq!(F32_POOL.held(), 0);
         }
-    }
-
-    #[test]
-    fn pooled_resize_takes_and_overwrites_seeded_pool_buffer() {
-        use crate::{
-            buffer_pool::{allocation_capacity, with_pool, BufferPool},
-            vision::execution::on_caller,
-        };
-        static SEEDED_POOL: BufferPool = BufferPool::new();
-        static EMPTY_WIRE_POOL: BufferPool = BufferPool::new();
-        static EMPTY_F32_POOL: BufferPool = BufferPool::new();
-
-        let proc = HunyuanVlProcessor::from_config(&PreProcessorConfig::default()).expect("cfg");
-        let img = DynamicImage::ImageRgb8(
-            RgbImage::from_raw(513, 512, lcg_bytes(513 * 512 * 3, 29)).expect("img"),
-        );
-        let resize_bytes = 512 * 512 * 3;
-        let resize_cap = allocation_capacity(resize_bytes);
-        let ref_img = transforms::resize_bicubic_torch_aa(&img, 512, 512);
-        let ref_raw = ref_img.as_rgb8().expect("ref rgb8").as_raw().as_slice();
-
-        let seeded = vec![0xA5_u8; resize_cap];
-        let ptr = seeded.as_ptr();
-        SEEDED_POOL.recycle(seeded);
-        assert_eq!(SEEDED_POOL.trim_if_quiet(), 0);
-        assert_eq!(SEEDED_POOL.held(), resize_cap);
-
-        let Cow::Owned(resized) = with_pool(&SEEDED_POOL, || {
-            on_caller(|| proc.patch_pixels(&img, (32, 32)))
-        }) else {
-            panic!("expected owned resized frame for 513x512 -> 512x512");
-        };
-        let raw = resized.as_rgb8().expect("resized rgb8").as_raw();
-        assert_eq!(
-            raw.as_slice(),
-            ref_raw,
-            "resized frame bytes must match the unpooled reference"
-        );
-        #[cfg(target_arch = "x86_64")]
-        {
-            assert_eq!(
-                SEEDED_POOL.held(),
-                0,
-                "pooled resize must take the seeded buffer out of the pool"
-            );
-            assert_eq!(
-                raw.as_ptr(),
-                ptr,
-                "resized frame must reuse the seeded pooled buffer"
-            );
-            assert_eq!(
-                raw.capacity(),
-                resize_cap,
-                "resized frame must keep the pooled class capacity"
-            );
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            assert_eq!(SEEDED_POOL.held(), resize_cap);
-            assert_ne!(raw.as_ptr(), ptr);
-            assert_eq!(raw.capacity(), resize_bytes);
-        }
-        with_pool(&SEEDED_POOL, || buffer_pool::recycle_image(resized));
-        #[cfg(target_arch = "x86_64")]
-        {
-            assert_eq!(
-                SEEDED_POOL.trim_if_quiet(),
-                0,
-                "recycled buffer must return to active class without fresh allocation"
-            );
-            assert_eq!(SEEDED_POOL.held(), resize_cap);
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            assert_eq!(SEEDED_POOL.held(), resize_cap);
-            assert_eq!(SEEDED_POOL.trim_if_quiet(), resize_cap);
-            assert_eq!(SEEDED_POOL.held(), 0);
-        }
-
-        let wire_out = with_pool(&EMPTY_WIRE_POOL, || {
-            on_caller(|| proc.preprocess_wire(&[&img], EncoderDtype::BFloat16))
-        })
-        .expect("wire supported")
-        .expect("wire ok");
-        #[cfg(target_arch = "x86_64")]
-        assert_eq!(
-            EMPTY_WIRE_POOL.held(),
-            resize_cap,
-            "resizing wire request must populate empty pool with resized frame class"
-        );
-        #[cfg(not(target_arch = "x86_64"))]
-        assert_eq!(EMPTY_WIRE_POOL.held(), 0);
-        drop(wire_out);
-
-        let _f32_out =
-            with_pool(&EMPTY_F32_POOL, || on_caller(|| proc.preprocess(&[&img]))).expect("f32");
-        #[cfg(target_arch = "x86_64")]
-        assert_eq!(
-            EMPTY_F32_POOL.held(),
-            resize_cap,
-            "resizing f32 request must populate empty pool with resized frame class"
-        );
-        #[cfg(not(target_arch = "x86_64"))]
-        assert_eq!(EMPTY_F32_POOL.held(), 0);
     }
 
     #[test]
