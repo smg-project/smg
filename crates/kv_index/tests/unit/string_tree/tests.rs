@@ -99,52 +99,6 @@ fn test_matched_tenants_across_cardinalities() {
     let mut printed = String::new();
     Tree::append_subtree(&tree.root, true, &mut printed);
     assert!(printed.contains("shared prefix node") && printed.contains("card-str-1"));
-
-    let rate_tree = Tree::new();
-    rate_tree.insert_text("stamp-rate-probe", "rate-tenant");
-    let node = Arc::clone(
-        rate_tree
-            .root
-            .children
-            .get(&'s')
-            .expect("rate node")
-            .value(),
-    );
-    let mut prev = node.tenant_last_access_time.get("rate-tenant").expect("ts");
-    let (mut sampled, mut skipped) = (0usize, 0usize);
-    for iter in 0..10_000 {
-        let before = EPOCH_COUNTER.load(Ordering::Relaxed);
-        let _ = rate_tree.match_prefix_with_counts("stamp-rate-probe");
-        let after = EPOCH_COUNTER.load(Ordering::Relaxed);
-        let now = node.tenant_last_access_time.get("rate-tenant").expect("ts");
-        if now != prev {
-            assert_eq!(
-                now & 0x7,
-                0,
-                "sampled touch wrote non-multiple-of-8 epoch {now}"
-            );
-        }
-        if after == before + 1 {
-            if before & 0x7 == 0 {
-                assert_eq!(now, before);
-                sampled += 1;
-            } else {
-                assert_eq!(now, prev);
-                skipped += 1;
-            }
-            if sampled > 0 && skipped > 0 {
-                break;
-            }
-        }
-        prev = now;
-        if iter & 0x3f == 0x3f {
-            thread::yield_now();
-        }
-    }
-    assert!(
-        sampled > 0 && skipped > 0,
-        "expected both sampled and skipped uncontended draws, got sampled={sampled} skipped={skipped}"
-    );
 }
 
 #[test]

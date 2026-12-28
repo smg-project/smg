@@ -243,41 +243,50 @@ const O_PATH_NOFOLLOW: i32 = 0o10400000;
 type FileId = (u64, u64);
 #[cfg(all(unix, not(target_os = "linux")))]
 type FileId = (u64, u64, i64, i64);
+#[cfg(not(unix))]
+type FileId = ();
 
-#[cfg(target_os = "linux")]
 #[derive(Debug)]
 struct BoundFile {
     id: FileId,
+    #[cfg(target_os = "linux")]
     #[expect(dead_code, reason = "pins unlinked socket inode against reuse")]
     pin: std::fs::File,
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
 #[derive(Debug)]
-struct BoundFile {
-    id: FileId,
+enum BoundRecord {
+    Exact(BoundFile),
+    /// Bound, but its identity could not be read: any file at the path counts as still held.
+    Fallback,
 }
 
-#[cfg(not(unix))]
-#[derive(Debug)]
-struct BoundFile;
-
-#[cfg(unix)]
 fn file_id(meta: &std::fs::Metadata) -> FileId {
+    #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
     #[cfg(target_os = "linux")]
     {
         (meta.dev(), meta.ino())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(unix, not(target_os = "linux")))]
     {
         (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
     }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+    }
 }
 
-#[cfg(unix)]
-fn path_file_id(path: &str) -> Option<FileId> {
-    std::fs::symlink_metadata(path).ok().map(|m| file_id(&m))
+fn found<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        other => other.map(Some),
+    }
+}
+
+fn path_file_id(path: &str) -> io::Result<Option<FileId>> {
+    Ok(found(std::fs::symlink_metadata(path))?.map(|meta| file_id(&meta)))
 }
 
 fn open_bound_file(path: &str) -> io::Result<BoundFile> {
@@ -294,27 +303,29 @@ fn open_bound_file(path: &str) -> io::Result<BoundFile> {
             pin,
         })
     }
-    #[cfg(all(unix, not(target_os = "linux")))]
+    #[cfg(not(target_os = "linux"))]
     {
         let meta = std::fs::symlink_metadata(path)?;
         Ok(BoundFile { id: file_id(&meta) })
     }
-    #[cfg(not(unix))]
-    {
-        let _ = std::fs::symlink_metadata(path)?;
-        Ok(BoundFile)
+}
+
+fn record_bound(path: &str) -> Option<BoundRecord> {
+    match found(open_bound_file(path)) {
+        Ok(file) => file.map(BoundRecord::Exact),
+        Err(error) => {
+            tracing::warn!(path, %error, "could not identify a bound IPC socket");
+            Some(BoundRecord::Fallback)
+        }
     }
 }
 
-fn is_same_bound(path: &str, bound: &BoundFile) -> bool {
-    #[cfg(unix)]
-    {
-        path_file_id(path) == Some(bound.id)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = bound;
-        std::fs::symlink_metadata(path).is_ok()
+/// An uninspectable path counts as held: only a missing file or another identity shows release.
+fn is_same_bound(path: &str, bound: &BoundRecord) -> bool {
+    match (path_file_id(path), bound) {
+        (Ok(None), _) => false,
+        (Ok(Some(id)), BoundRecord::Exact(file)) => id == file.id,
+        (Ok(Some(_)), BoundRecord::Fallback) | (Err(_), _) => true,
     }
 }
 
@@ -376,7 +387,8 @@ impl VllmInProcessHandle {
     }
 
     /// Install a KV-event relay, deferring `start_at_boot` until serving starts and entering the
-    /// serving Tokio runtime when called mid-serve from any thread.
+    /// serving Tokio runtime when called mid-serve from any thread; `InvalidConfig` if the relay is
+    /// already claimed or omits a connected engine's rank.
     pub fn install_kv_relay(
         &self,
         relay: Arc<KvEventRelay>,
@@ -502,7 +514,7 @@ impl VllmInProcessServicer {
                 relay.start_at_boot();
             }
         }
-        let bound_ipc: Arc<Mutex<Vec<(String, BoundFile)>>> = Arc::new(Mutex::new(Vec::new()));
+        let bound_ipc: Arc<Mutex<Vec<(String, BoundRecord)>>> = Arc::new(Mutex::new(Vec::new()));
         let bound_ipc_cb = Arc::clone(&bound_ipc);
         let connect_state = Arc::clone(&self.state);
         let connect_last_error = Arc::clone(&self.inputs.last_error);
@@ -519,7 +531,7 @@ impl VllmInProcessServicer {
             engine_zmq_adapter::with_bind_observer(
                 Arc::new(move |endpoint: &str| {
                     if let Some(path) = endpoint.strip_prefix("ipc://").filter(|p| !p.is_empty()) {
-                        if let Ok(bound) = open_bound_file(path) {
+                        if let Some(bound) = record_bound(path) {
                             bound_ipc_cb
                                 .lock()
                                 .unwrap_or_else(PoisonError::into_inner)

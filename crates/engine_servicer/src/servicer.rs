@@ -125,6 +125,7 @@ impl From<Option<Arc<KvEventRelay>>> for KvRelayState {
 pub(crate) struct Shared {
     kv_relay: RwLock<KvRelayState>,
     kv_load_source: OnceLock<Arc<dyn LoadSource>>,
+    relay_ranks: OnceLock<Vec<i32>>,
     pub(crate) tokenizer_dir: Option<String>,
     pub(crate) engine: EngineLink,
     pub(crate) metrics: Arc<ServicerMetrics>,
@@ -153,6 +154,7 @@ impl Shared {
         Self {
             kv_relay: RwLock::new(kv_relay),
             kv_load_source: OnceLock::new(),
+            relay_ranks: OnceLock::new(),
             tokenizer_dir,
             engine,
             metrics,
@@ -324,6 +326,7 @@ impl Shared {
         true
     }
 
+    #[cfg(any(test, feature = "test-util"))]
     fn replace_kv_relay(&self, next: KvRelayState) -> Option<Arc<KvEventRelay>> {
         // Drop any replaced relay outside the write guard so its Drop impl
         // never runs while holding the `kv_relay` lock.
@@ -334,10 +337,20 @@ impl Shared {
                 .unwrap_or_else(PoisonError::into_inner),
             next,
         );
+        Self::retire_kv_relay(replaced)
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    fn retire_kv_relay(replaced: KvRelayState) -> Option<Arc<KvEventRelay>> {
         match replaced {
             KvRelayState::Ready(prev) => Some(prev).inspect(|p| p.revoke_load_source()),
             KvRelayState::Pending | KvRelayState::Disabled => None,
         }
+    }
+
+    /// Called before the handshake inspects the relay slot, so no later store can omit a rank.
+    pub(crate) fn require_relay_ranks(&self, ranks: Vec<i32>) -> &[i32] {
+        self.relay_ranks.get_or_init(|| ranks)
     }
 
     fn prepare_kv_relay(&self, relay: &KvEventRelay) -> bool {
@@ -350,19 +363,33 @@ impl Shared {
         }
     }
 
+    #[cfg(any(test, feature = "test-util"))]
     pub(crate) fn store_kv_relay(
         &self,
         relay: Arc<KvEventRelay>,
     ) -> Result<Option<Arc<KvEventRelay>>, ServicerError> {
-        if !self.prepare_kv_relay(&relay) {
-            let msg = "KV event relay already installed, bound, or revoked".to_string();
-            return Err(ServicerError::InvalidConfig(msg));
-        }
-        Ok(self.replace_kv_relay(KvRelayState::Ready(relay)))
+        let refuse = |msg: &str| Err(ServicerError::InvalidConfig(msg.to_string()));
+        let replaced = {
+            let mut slot = self
+                .kv_relay
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            let connected = self.relay_ranks.get();
+            if connected.is_some_and(|ranks| !relay.covers(ranks)) {
+                return refuse("KV event relay omits the rank of a connected engine");
+            }
+            if !self.prepare_kv_relay(&relay) {
+                return refuse("KV event relay already installed, bound, or revoked");
+            }
+            std::mem::replace(&mut *slot, KvRelayState::Ready(relay))
+        };
+        Ok(Self::retire_kv_relay(replaced))
     }
 
+    #[cfg(test)]
     pub(crate) fn install_kv_relay(&self, relay: Arc<KvEventRelay>) {
-        if self.store_kv_relay(Arc::clone(&relay)).is_ok() {
+        if self.prepare_kv_relay(&relay) {
+            let _replaced = self.replace_kv_relay(KvRelayState::Ready(Arc::clone(&relay)));
             relay.start_at_boot();
         }
     }
@@ -396,6 +423,7 @@ impl Shared {
         true
     }
 
+    #[cfg(any(test, feature = "test-util"))]
     pub(crate) fn disable_kv_relay(&self) {
         let _replaced = self.replace_kv_relay(KvRelayState::Disabled);
     }

@@ -5,7 +5,7 @@ use kv_index::{
     ContentHash, GroupCap, GroupViews, OverlapScores, SequenceHash, ShardedChainIndex, StoredBlock,
     WorkerGroups, WorkerIdExhausted,
 };
-use smg_grand_central::engine::{overlap, CacheIndex};
+use smg_grand_central::engine::{overlap, CacheIndex, PeerGroups};
 use smg_worker::kv_events::apply::{BlockIndex, HeldBlocks};
 
 /// The index's own per-shard ceiling; ids are handed back when a worker is removed, so this bounds
@@ -26,6 +26,7 @@ pub enum KvIndex {
 pub struct ChainBackend {
     index: ShardedChainIndex,
     groups: GroupViews,
+    peers: PeerGroups,
 }
 
 impl ChainBackend {
@@ -33,6 +34,7 @@ impl ChainBackend {
         Self {
             index: ShardedChainIndex::new(CHAIN_INDEX_SHARDS, CHAIN_INDEX_MAX_WORKERS),
             groups: GroupViews::new(),
+            peers: PeerGroups::default(),
         }
     }
 
@@ -64,8 +66,11 @@ impl ChainBackend {
     }
 
     fn remove_worker(&self, worker: u32, held: WorkerBlocks) {
-        self.index
-            .remove_worker(worker, held.chain.unwrap_or_default());
+        // The blocks go ahead of the number, so a join waits for the number alone.
+        let mut blocks = held.chain.unwrap_or_default();
+        self.index.apply_cleared(worker, &mut blocks);
+        self.peers
+            .leave(worker, || self.index.remove_worker(worker, blocks));
     }
 
     #[inline]
@@ -470,6 +475,14 @@ const _: () = assert!(CHAIN_INDEX_SHARDS == 1);
 impl CacheIndex for KvIndex {
     fn worker_number(&self, address: &str) -> Option<u32> {
         self.worker_id(address)
+    }
+
+    fn peers(&self) -> Option<&PeerGroups> {
+        match self {
+            Self::Chain(chain) => Some(&chain.peers),
+            #[cfg(test)]
+            Self::Reference(_) => None,
+        }
     }
 
     fn numbers_reused(&self) -> u64 {

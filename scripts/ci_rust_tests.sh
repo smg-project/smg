@@ -46,6 +46,7 @@ protocols    rust-protocols  -                      20
 engine       rust-engine     nextest                20
 kv           rust-kv         nextest                20
 grand-central rust-grand-central policy-guest,nextest 20
+grand-central-subsets rust-grand-central-subsets -  20
 grand-central-example rust-grand-central-example policy-import 20
 '
 
@@ -75,6 +76,7 @@ packages_of() {
         engine)     echo smg-grpc-client engine-zmq-client engine-zmq-adapter engine-servicer mock-worker gateway-perf grand-central-perf gateway-e2e ;;
         kv)         echo kv-index smg-mesh smg-mm-rdma ;;
         grand-central) echo smg-grand-central ;;
+        grand-central-subsets) echo smg-grand-central ;;
         grand-central-example) echo grand-central-example ;;
         *) shard_row "$1" >/dev/null ;;
     esac
@@ -158,16 +160,17 @@ commands_of() {
             # Every controller feature together (including `discovery`, matching the stock
             # controller image): runs all unit tests, integration targets (including
             # `faults::join_leave`), and doctests once under nextest.
-            echo "-p smg-grand-central --features smg-grand-central/follower,smg-grand-central/controller,smg-grand-central/discovery,smg-grand-central/kubernetes,smg-grand-central/worker-host"
+            echo "-p smg-grand-central --features smg-grand-central/follower,smg-grand-central/controller,smg-grand-central/discovery,smg-grand-central/kubernetes,smg-grand-central/worker-host" ;;
+        grand-central-subsets)
             # The Grand Central crate's library without `discovery`, under `controller`:
             # verifies the `not(feature = "discovery")` paths compile and runs the refusal
             # case without re-running the whole library test suite.
             echo "-p smg-grand-central --lib --features smg-grand-central/controller :: --exact service::controller::run::tests::a_build_without_discovery_refuses_its_flags"
-            # The Grand Central crate's case for a host that builds the `operator` feature alone. The shard's
-            # first line turns the controller on, so that case would never run as such a host builds it.
+            # The Grand Central crate's case for a host that builds the `operator` feature alone.
+            # The grand-central shard turns the controller on, so that case would never run as such a host builds it.
             echo "-p smg-grand-central --no-default-features --features operator --test operator_door"
             # The Grand Central crate's library as a host in process builds it: `worker-host` without the
-            # controller. The shard's first line turns the controller on, so that build would never be made.
+            # controller. The grand-central shard turns the controller on, so that build would never be made.
             echo "-p smg-grand-central --lib --no-default-features --features worker-host" ;;
         grand-central-example)
             echo "-p grand-central-example" ;;
@@ -176,7 +179,7 @@ commands_of() {
 }
 
 # nextest can overlap binaries. The gateway selects its library and all
-# integration tests together. Grand Central's explicit selectors each run one binary.
+# integration tests together; explicit --lib/--test selectors elsewhere each run one binary.
 multiple_targets() {
     case " $2 " in
         *" --doc "*) return 1 ;;
@@ -185,8 +188,24 @@ multiple_targets() {
     esac
 }
 
+# Cold builds whose tests run trivially fast (or never run, as in lint) pay
+# minutes to optimize dependencies and build scripts. Pass --config after the
+# subcommand: `cargo --config ... <external-subcmd>` drops the flags before
+# invoking external subcommands like `cargo-clippy`.
+DEV_OPT0_CFG=(
+    --config 'profile.dev.package."*".opt-level=0'
+    --config 'profile.dev.build-override.opt-level=0'
+)
+
 run_commands() {
     local shard=$1 mode=$2 line cargo_args test_args commands needs status=0
+    local cfg=()
+    # The `bindings` shard compiles the full gateway + PyO3 dependency graph to
+    # run 25 fast Rust unit tests (<0.1s), so optimizing dependencies and build
+    # scripts dominates the job without saving test runtime.
+    if [ "$shard" = bindings ]; then
+        cfg=("${DEV_OPT0_CFG[@]}")
+    fi
     needs=$(shard_row "$shard" | awk '{print $3}')
     # Assigned first: a process substitution would hide a failure of commands_of.
     commands=$(commands_of "$shard")
@@ -199,7 +218,7 @@ run_commands() {
             # Doc tests compile when they run; cargo refuses --doc with --no-run.
             case " $cargo_args " in *" --doc "*) continue ;; esac
             # shellcheck disable=SC2086
-            (set -x; cargo test $cargo_args --no-run)
+            (set -x; cargo test ${cfg[@]+"${cfg[@]}"} $cargo_args --no-run)
         # The Grand Central rerun changes only the contexts `smg-test-harness`
         # builds; doctests build none, so skip them on that pass.
         elif [ "${SMG_TEST_GRAND_CENTRAL:-}" = "on" ] && [[ " $cargo_args " == *" --doc "* ]]; then
@@ -213,20 +232,20 @@ run_commands() {
         # when any binary did.
         elif [ -n "$test_args" ]; then
             # shellcheck disable=SC2086
-            (set -x; cargo test --no-fail-fast $cargo_args -- $test_args) || status=$?
+            (set -x; cargo test --no-fail-fast ${cfg[@]+"${cfg[@]}"} $cargo_args -- $test_args) || status=$?
         elif [[ ${SMG_CI_NEXTEST:-} == 1 && ,$needs, == *,nextest,* ]] &&
                 multiple_targets "$shard" "$cargo_args"; then
             # nextest schedules across binaries and needs the runner's thread cap explicitly.
             # shellcheck disable=SC2086
-            (set -x; cargo nextest run --no-fail-fast --test-threads="${RUST_TEST_THREADS:-num-cpus}" $cargo_args) || status=$?
+            (set -x; cargo nextest run --no-fail-fast --test-threads="${RUST_TEST_THREADS:-num-cpus}" ${cfg[@]+"${cfg[@]}"} $cargo_args) || status=$?
             # Restore Cargo's implicit doctests. The gateway has its own --doc invocation.
             if [ "$shard" != gateway-integration ]; then
                 # shellcheck disable=SC2086
-                (set -x; cargo test --no-fail-fast --doc $cargo_args) || status=$?
+                (set -x; cargo test --no-fail-fast --doc ${cfg[@]+"${cfg[@]}"} $cargo_args) || status=$?
             fi
         else
             # shellcheck disable=SC2086
-            (set -x; cargo test --no-fail-fast $cargo_args) || status=$?
+            (set -x; cargo test --no-fail-fast ${cfg[@]+"${cfg[@]}"} $cargo_args) || status=$?
         fi
     done <<< "$commands"
     return "$status"
@@ -252,12 +271,7 @@ lint() {
     # Cold lint runs never execute tests or benchmarks; disabling dependency and
     # build-override optimization cuts cold clippy wall-clock by ~35% while
     # keeping check, clippy, and rustdoc on one shared dev profile.
-    # Pass --config after the subcommand: `cargo --config ... clippy` drops the
-    # flags before invoking external `cargo-clippy`.
-    local cfg=(
-        --config 'profile.dev.package."*".opt-level=0'
-        --config 'profile.dev.build-override.opt-level=0'
-    )
+    local cfg=("${DEV_OPT0_CFG[@]}")
     case "$1" in
         all-features)
             # Keep smg-grand-central's unit-test clippy pass separate from the rest of
@@ -380,15 +394,21 @@ if smg_benches:
     problems.append(f"smg has bench targets {sorted(smg_benches)}; move them to smg-gateway-benches")
 if bench_only_non_benches:
     problems.append(f"smg-gateway-benches has non-bench targets {sorted(bench_only_non_benches)}; keep it bench-only or assign a test shard")
-# Only `smg` is split: unit tests in gateway-unit (no rlib), doctests in gateway-integration (reuses rlib).
+# Two packages are split across paired shards:
+# - `smg`: unit tests in gateway-unit (no rlib), doctests in gateway-integration (reuses rlib).
+# - `smg-grand-central`: full feature suite in grand-central, isolated feature-subset builds in grand-central-subsets.
 # `smg-gateway-benches` holds only [[bench]] targets (linted by rust-lint all-features), so no test shard runs it.
+split = {
+    "smg": {"gateway-unit", "gateway-integration"},
+    "smg-grand-central": {"grand-central", "grand-central-subsets"},
+}
 owners = {}
 for shard, pkgs in packages.items():
     for p in pkgs: owners.setdefault(p, set()).add(shard)
 for p in sorted(members):
     got = owners.get(p, set())
-    if p == "smg":
-        want = {"gateway-unit", "gateway-integration"}
+    if p in split:
+        want = split[p]
         if got != want: problems.append(f"{p}: tested by {sorted(got)}, expected {sorted(want)}")
     elif p == "smg-gateway-benches":
         if got: problems.append(f"{p}: bench-only package should not be in test shards {sorted(got)}")

@@ -1269,6 +1269,7 @@ async fn install_handshake_relay_tcp_none_reported_preserves_installed_relay_and
         None,
     );
     same_host_disable.set_kv_load_source(make_source());
+    let (disable_logs, _sub) = crate::testing::thread_logs(tracing::Level::WARN);
     install_handshake_relay(
         &same_host_disable,
         &client,
@@ -1277,6 +1278,8 @@ async fn install_handshake_relay_tcp_none_reported_preserves_installed_relay_and
         "",
         "",
     );
+    assert_eq!(disable_logs.lines_containing("disabling relay").len(), 1);
+    drop(_sub);
     assert!(matches!(
         same_host_disable.kv_relay_state(),
         KvRelayState::Disabled
@@ -1326,60 +1329,106 @@ async fn install_handshake_relay_tcp_none_reported_preserves_installed_relay_and
     let (_d_ready, client_ready, _eng_ready) = connect_with_cfg(Some(reported_cfg)).await;
     let (_d_bad, client_bad, _eng_bad) = connect_with_cfg(Some(unroutable_cfg)).await;
 
-    for (tag, cli, boot_ep) in [
-        ("none-reported-replace", &client, "tcp://127.0.0.1:5557"),
-        ("none-reported-disable", &client, ""),
-        ("ready-replace", &client_ready, "tcp://127.0.0.1:5557"),
-        ("unroutable-disable", &client_bad, "tcp://127.0.0.1:5557"),
+    let rank_1_relay = || {
+        let source = RankSource {
+            rank: 1,
+            endpoint: "ipc:///tmp/raced-wrong".to_string(),
+            replay_endpoint: None,
+            topic: None,
+        };
+        KvEventRelay::new(RelayConfig::from_sources(vec![source], "kv"))
+    };
+    let (on_host, loopback, cross_host) = (
+        EndpointLocality::SameHost,
+        EndpointLocality::LoopbackTcp,
+        EndpointLocality::CrossHostTcp,
+    );
+    let boot = "tcp://127.0.0.1:5557";
+    for (tag, cli, locality, boot_ep, installs) in [
+        ("same-host-fallback", &client, on_host, boot, true),
+        ("same-host-empty", &client, on_host, "", false),
+        ("same-host-reported", &client_ready, on_host, boot, true),
+        ("same-host-unroutable", &client_bad, on_host, boot, false),
+        ("tcp-fallback", &client, loopback, boot, true),
+        ("tcp-empty", &client, loopback, "", false),
+        ("tcp-refused", &client, cross_host, boot, false),
+        ("tcp-reported", &client_ready, loopback, boot, true),
+        ("tcp-unroutable", &client_bad, loopback, boot, false),
     ] {
-        let boot_bad = KvEventRelay::new(RelayConfig::from_sources(
-            vec![RankSource {
-                rank: 1,
-                endpoint: "ipc:///tmp/boot-wrong".to_string(),
-                replay_endpoint: None,
-                topic: None,
-            }],
-            "kv",
-        ));
-        let covering = KvEventRelay::new(RelayConfig::for_publisher(
-            "ipc:///tmp/covering-r0",
-            None,
-            "kv",
-            1,
-        ));
-        let raced = Arc::new(Shared::new(
-            KvRelayState::Ready(Arc::clone(&boot_bad)),
-            metrics(),
-            None,
-            None,
-        ));
-        assert!(raced.set_kv_load_source(make_source()));
-        let raced_hook = Arc::clone(&raced);
-        let covering_hook = Arc::clone(&covering);
-        crate::kv_events::AFTER_INSPECT_KV_RELAY_FOR_TEST.with(|slot| {
-            *slot.borrow_mut() = Some(Box::new(move || {
-                let prev = raced_hook
-                    .store_kv_relay(covering_hook)
-                    .expect("concurrent covering install")
-                    .expect("displaced boot");
-                assert!(Arc::ptr_eq(&prev, &boot_bad));
-            }));
-        });
-        install_handshake_relay(&raced, cli, EndpointLocality::SameHost, boot_ep, "", "kv");
-        assert!(
-            Arc::ptr_eq(
-                &raced
-                    .kv_relay()
-                    .unwrap_or_else(|| panic!("{tag}: concurrent covering relay must stay")),
-                &covering
-            ),
-            "{tag}: concurrent covering relay displaced"
-        );
-        assert!(
-            covering.load_for_test(None).is_some(),
-            "{tag}: concurrent covering relay load source revoked"
-        );
+        let omits = rank_1_relay();
+        let settled = shared_with_relay(Some(Arc::clone(&omits)));
+        assert!(settled.set_kv_load_source(make_source()));
+        install_handshake_relay(&settled, cli, locality, boot_ep, "", "kv");
+        assert!(omits.load_for_test(None).is_none(), "{tag}: omitting relay");
+        match settled.kv_relay_state() {
+            KvRelayState::Ready(relay) => {
+                assert!(
+                    installs && relay.covers(&[0]),
+                    "{tag}: {:?}",
+                    relay.sources()
+                );
+                assert!(relay.tasks_started_for_test(), "{tag}: not started");
+            }
+            KvRelayState::Disabled => assert!(!installs, "{tag}: relay disabled"),
+            KvRelayState::Pending => panic!("{tag}: still pending"),
+        }
+
+        for omitting in [Some(rank_1_relay()), None] {
+            // A same-host servicer never starts pending.
+            if omitting.is_none() && locality == on_host {
+                continue;
+            }
+            let slot = omitting.map_or(KvRelayState::Pending, KvRelayState::Ready);
+            let raced = Arc::new(Shared::new(slot, metrics(), None, None));
+            assert!(raced.set_kv_load_source(make_source()));
+            let covering = KvEventRelay::new(RelayConfig::for_publisher(
+                "ipc:///tmp/covering-r0",
+                None,
+                "kv",
+                1,
+            ));
+            let (raced_hook, covering_hook) = (Arc::clone(&raced), Arc::clone(&covering));
+            crate::kv_events::AFTER_INSPECT_KV_RELAY_FOR_TEST.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    let stored = raced_hook.store_kv_relay(covering_hook);
+                    assert!(stored.is_ok(), "concurrent covering install");
+                }));
+            });
+            install_handshake_relay(&raced, cli, locality, boot_ep, "", "kv");
+            let left = raced.kv_relay();
+            assert!(
+                left.is_some_and(|relay| Arc::ptr_eq(&relay, &covering)),
+                "{tag}: concurrent covering relay displaced"
+            );
+            assert!(
+                covering.load_for_test(None).is_some(),
+                "{tag}: concurrent covering relay load source revoked"
+            );
+        }
     }
+
+    let raced = Arc::new(shared_with_relay(Some(rank_1_relay())));
+    assert!(raced.set_kv_load_source(make_source()));
+    let (raced_hook, omits) = (Arc::clone(&raced), rank_1_relay());
+    crate::kv_events::AFTER_INSPECT_KV_RELAY_FOR_TEST.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            assert!(matches!(
+                raced_hook.store_kv_relay(omits),
+                Err(ServicerError::InvalidConfig(_))
+            ));
+        }));
+    });
+    install_handshake_relay(
+        &raced,
+        &client,
+        EndpointLocality::SameHost,
+        "tcp://127.0.0.1:5557",
+        "",
+        "kv",
+    );
+    let reconciled = raced.kv_relay().expect("reconciled past the refused relay");
+    assert!(reconciled.covers(&[0]));
+    assert!(reconciled.load_for_test(Some(0)).is_some());
 }
 
 #[tokio::test]

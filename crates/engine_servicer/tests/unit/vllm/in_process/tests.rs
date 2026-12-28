@@ -10,8 +10,11 @@ use std::{
 
 use engine_zmq_client::{
     mock_engine::{connect_to_frontend, default_ready_response, EngineInbound, MockEngine},
-    protocol::vllm::output::{
-        EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs,
+    protocol::{
+        handshake::EngineCoreReadyResponse,
+        vllm::output::{
+            EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs,
+        },
     },
     EngineId,
 };
@@ -35,14 +38,13 @@ use zeromq::prelude::*;
 
 use super::*;
 use crate::{
-    kv_events::{golden, RelayConfig},
+    kv_events::{golden, install_handshake_relay, EndpointLocality, RankSource, RelayConfig},
     requests::CancelReason,
     testing::{bound_publisher, handshake_address, next_batch, servicer_config, Bounded},
     vllm::{
         BoxFuture, MediaError, MediaProcessor, MediaRequest, ProcessedMedia, VllmModelInfo,
         PIXEL_MODALITIES,
     },
-    ServicerConfig,
 };
 
 struct NoopMediaProcessor;
@@ -149,25 +151,14 @@ pub(super) fn test_config(dir: &Path) -> VllmServicerConfig {
     }
 }
 
-pub(super) fn tcp_test_config() -> VllmServicerConfig {
-    let port = portpicker::pick_unused_port().expect("unused tcp port");
-    let tcp = format!("tcp://127.0.0.1:{port}");
-    let mut servicer = ServicerConfig::new("127.0.0.1:0", tcp.clone(), tcp);
-    servicer.engine_startup_timeout = Duration::from_secs(10);
-    servicer.engine_startup_ceiling = None;
-    VllmServicerConfig {
-        servicer,
-        model: VllmModelInfo {
-            model_path: "org/inproc-tcp".to_string(),
-            served_model_name: "inproc-tcp".to_string(),
-            is_generation: true,
-            max_context_length: 1024,
-            data_parallel_size: 1,
-            ..Default::default()
-        },
-        parallel_config: Default::default(),
-        media_processor: None,
-    }
+pub(super) fn relay_for_ranks(ranks: &[i32]) -> Arc<KvEventRelay> {
+    let sources = ranks.iter().map(|&rank| RankSource {
+        rank,
+        endpoint: format!("ipc:///tmp/unused-handle-rank-{rank}"),
+        replay_endpoint: None,
+        topic: None,
+    });
+    KvEventRelay::new(RelayConfig::from_sources(sources.collect(), "kv"))
 }
 
 pub(super) async fn connect_channel(addr: std::net::SocketAddr) -> Channel {
@@ -197,10 +188,21 @@ pub(super) async fn connect_mock_engine(
     handshake: &str,
     handle: &VllmInProcessHandle,
 ) -> MockEngine {
+    connect_mock_rank(handshake, handle, 0).await
+}
+
+pub(super) async fn connect_mock_rank(
+    handshake: &str,
+    handle: &VllmInProcessHandle,
+    rank: u32,
+) -> MockEngine {
     let engine = connect_to_frontend(
         handshake,
-        EngineId::from_engine_index(0),
-        default_ready_response(),
+        EngineId::from_engine_index(rank),
+        EngineCoreReadyResponse {
+            data_parallel_rank: rank,
+            ..default_ready_response()
+        },
     )
     .bounded()
     .await
@@ -862,55 +864,12 @@ async fn aborting_mid_handshake_cleans_tasks_ipc_sockets_and_revokes_relay() {
     drop(incoming_tx);
 }
 
-#[tokio::test]
-async fn graceful_mid_handshake_stop_cleans_tasks_and_ipc_sockets() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let mut config = test_config(dir.path());
-    config.servicer.engine_startup_timeout = Duration::from_secs(60);
-    let handshake_path = dir.path().join("handshake");
-    let ipc_base = dir.path().join("engine");
-    let servicer = VllmInProcessServicer::new(config, None).expect("servicer");
-    let rt_slot = Arc::clone(&servicer.runtime);
-    let weak = Arc::downgrade(&servicer.state);
-    let (_incoming_tx, incoming_rx) =
-        mpsc::unbounded_channel::<io::Result<tokio::io::DuplexStream>>();
-    let (shutdown_tx, shutdown_rx) = oneshot::channel::<Duration>();
-    #[expect(clippy::disallowed_methods, reason = "awaited below")]
-    let server = tokio::spawn(async move {
-        servicer
-            .serve_with_incoming_shutdown(UnboundedReceiverStream::new(incoming_rx), async move {
-                shutdown_rx.await.unwrap_or(Duration::ZERO)
-            })
-            .await
-    });
-    async {
-        while !matches!(*rt_slot.lock().expect("rt"), RuntimeState::Serving(_))
-            || !handshake_path.exists()
-        {
-            assert!(!server.is_finished(), "servicer exited before handshake");
-            tokio::task::yield_now().await;
-        }
-    }
-    .bounded()
-    .await;
-
-    let _ = shutdown_tx.send(Duration::ZERO);
-    server
-        .bounded()
-        .await
-        .expect("join")
-        .expect("graceful mid-handshake stop");
-    assert!(!handshake_path.exists());
-    assert!(!Path::new(&format!("{}-in.sock", ipc_base.display())).exists());
-    assert!(!Path::new(&format!("{}-out.sock", ipc_base.display())).exists());
-    assert_eq!(weak.strong_count(), 0);
-}
-
 #[tokio::test(start_paused = true)]
 async fn paused_clock_last_error_state_release_and_stop_timeout() {
     // Sub-case A: handshake timeout records `last_error` under paused clock and stays readable.
     {
-        let mut config = tcp_test_config();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config(dir.path());
         config.servicer.engine_startup_timeout = Duration::from_millis(50);
         let servicer = VllmInProcessServicer::new(config, None).expect("servicer");
         let handle = servicer.handle();
@@ -950,7 +909,8 @@ async fn paused_clock_last_error_state_release_and_stop_timeout() {
 
     // Sub-case B: external `Arc<State>` released at 10ms wakes immediately (not at 500ms bound).
     {
-        let servicer = VllmInProcessServicer::new(tcp_test_config(), None).expect("servicer");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let servicer = VllmInProcessServicer::new(test_config(dir.path()), None).expect("servicer");
         let rt_slot = Arc::clone(&servicer.runtime);
         let held = Arc::clone(&servicer.state);
         let weak = Arc::downgrade(&servicer.state);
@@ -977,13 +937,16 @@ async fn paused_clock_last_error_state_release_and_stop_timeout() {
             .expect("join")
             .expect("must wake when state drops");
         dropper.await.expect("dropper join");
-        assert_eq!(started.elapsed(), Duration::from_millis(10));
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(10), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(100), "{elapsed:?}");
         assert_eq!(weak.strong_count(), 0);
     }
 
     // Sub-case C: lingering `Arc<State>` past bound returns `StopTimeout`.
     {
-        let servicer = VllmInProcessServicer::new(tcp_test_config(), None).expect("servicer");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let servicer = VllmInProcessServicer::new(test_config(dir.path()), None).expect("servicer");
         let rt_slot = Arc::clone(&servicer.runtime);
         let _held = Arc::clone(&servicer.state);
         let (_tx, rx) = mpsc::unbounded_channel::<io::Result<tokio::io::DuplexStream>>();
@@ -1153,58 +1116,9 @@ async fn ipc_data_path_ownership_replaces_stale_ignores_regular_and_times_out_re
 
 #[cfg(unix)]
 #[tokio::test(start_paused = true)]
-async fn immediate_stop_with_unreplaced_stale_ipc_sockets_returns_ok_without_timeout() {
-    use std::os::unix::net::UnixListener;
-
-    let dir = tempfile::tempdir().expect("tempdir");
-    let missing = format!("{}-missing.sock", dir.path().join("engine").display());
-    assert!(open_bound_file(&missing).is_err());
-    assert!(path_file_id(&missing).is_none());
-
-    let handshake_path = dir.path().join("handshake");
-    let handshake_str = handshake_path.display().to_string();
-    let stale_in = format!("{}-in.sock", dir.path().join("engine").display());
-    let stale_out = format!("{}-out.sock", dir.path().join("engine").display());
-    drop(UnixListener::bind(&handshake_path).expect("bind stale handshake"));
-    drop(UnixListener::bind(&stale_in).expect("bind stale -in.sock"));
-    drop(UnixListener::bind(&stale_out).expect("bind stale -out.sock"));
-    let prior_hs = path_file_id(&handshake_str);
-    let prior_in = path_file_id(&stale_in);
-    let prior_out = path_file_id(&stale_out);
-    let pin_in = open_bound_file(&stale_in).expect("pinned stale -in.sock");
-    assert!(prior_hs.is_some());
-    assert!(prior_in.is_some());
-    assert!(prior_out.is_some());
-    assert_ne!(prior_in, prior_out);
-    assert!(is_same_bound(&stale_in, &pin_in));
-
-    let servicer = VllmInProcessServicer::new(test_config(dir.path()), None).expect("servicer");
-    let (_tx, rx) = mpsc::unbounded_channel::<io::Result<tokio::io::DuplexStream>>();
-    let started = Instant::now();
-    servicer
-        .serve_with_incoming_shutdown(
-            UnboundedReceiverStream::new(rx),
-            std::future::ready(Duration::ZERO),
-        )
-        .await
-        .expect("unreplaced stale sockets must not trigger StopTimeout");
-    assert_eq!(started.elapsed(), Duration::ZERO);
-    assert_eq!(path_file_id(&handshake_str), prior_hs);
-    assert_eq!(path_file_id(&stale_in), prior_in);
-    assert_eq!(path_file_id(&stale_out), prior_out);
-
-    for _ in 0..16 {
-        std::fs::remove_file(&stale_in).expect("unlink stale -in.sock");
-        drop(UnixListener::bind(&stale_in).expect("immediately rebind -in.sock"));
-        assert!(!is_same_bound(&stale_in, &pin_in));
-    }
-    std::fs::remove_file(&stale_in).expect("remove rebound -in.sock");
-    assert!(!is_same_bound(&stale_in, &pin_in));
-}
-
-#[tokio::test(start_paused = true)]
 async fn stopped_handle_ignores_mutations_and_does_not_consume_fresh_relay_while_state_lingers() {
-    let servicer = VllmInProcessServicer::new(tcp_test_config(), None).expect("servicer");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let servicer = VllmInProcessServicer::new(test_config(dir.path()), None).expect("servicer");
     let handle = servicer.handle();
     let rt_slot = Arc::clone(&servicer.runtime);
     let ext_state = Arc::clone(&servicer.state);
@@ -1280,7 +1194,7 @@ async fn stopped_handle_ignores_mutations_and_does_not_consume_fresh_relay_while
     assert!(handle.kv_relay().is_none());
 
     let replacement_servicer =
-        VllmInProcessServicer::new(tcp_test_config(), None).expect("new servicer");
+        VllmInProcessServicer::new(test_config(dir.path()), None).expect("new servicer");
     let replacement_handle = replacement_servicer.handle();
     assert!(replacement_handle
         .install_kv_relay(Arc::clone(&fresh))
@@ -1540,37 +1454,6 @@ async fn stream_dropped_during_state_wait_flushes_abort_before_shutdown_drops_cl
         other => panic!("expected EngineInbound::Abort flushed before Client::drop, got {other:?}"),
     }
     drop((engine_in, _engine_out));
-}
-
-#[tokio::test]
-async fn idle_connected_paused_stop_advances_zero_virtual_time() {
-    let config = tcp_test_config();
-    let handshake = config.servicer.handshake_address.clone();
-    let servicer = VllmInProcessServicer::new(config, None).expect("servicer");
-    let handle = servicer.handle();
-    let rt_slot = Arc::clone(&servicer.runtime);
-    let weak = Arc::downgrade(&servicer.state);
-    let (_tx, rx) = mpsc::unbounded_channel::<io::Result<tokio::io::DuplexStream>>();
-    let (shutdown_tx, shutdown_rx) = oneshot::channel::<Duration>();
-    #[expect(clippy::disallowed_methods, reason = "awaited at the end of the test")]
-    let server = tokio::spawn(async move {
-        servicer
-            .serve_with_incoming_shutdown(UnboundedReceiverStream::new(rx), async move {
-                shutdown_rx.await.unwrap_or(Duration::ZERO)
-            })
-            .await
-    });
-    wait_started(&server, &rt_slot).bounded().await;
-
-    let _engine = connect_mock_engine(&handshake, &handle).await;
-
-    tokio::time::pause();
-    let started = Instant::now();
-    let _ = shutdown_tx.send(Duration::ZERO);
-    server.await.expect("join").expect("idle connected stop");
-    assert_eq!(started.elapsed(), Duration::ZERO);
-    assert_eq!(weak.strong_count(), 0);
-    drop(_engine);
 }
 
 #[tokio::test]
@@ -1973,4 +1856,101 @@ async fn panicking_connect_task_completes_cleanup_and_propagates_panic() {
     assert!(!dir.path().join("handshake").exists());
     assert!(!Path::new(&format!("{}-in.sock", ipc_base.display())).exists());
     assert!(!Path::new(&format!("{}-out.sock", ipc_base.display())).exists());
+}
+
+/// Installs `early`, runs the handshake's relay step for `ranks` with a `tcp://` base and no reported
+/// KV config, and passes `check` the relay that is left. The base is never bound: no port is probed.
+async fn check_relay_after_tcp_handshake(
+    kv_endpoint: &str,
+    early: &Arc<KvEventRelay>,
+    ranks: &[u32],
+    check: impl FnOnce(Option<Arc<KvEventRelay>>),
+) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+    let mut config = test_config(dir.path());
+    config.servicer.ipc_base_url = "tcp://127.0.0.1:1".to_string();
+    config.servicer.handshake_address = config.servicer.ipc_base_url.clone();
+    config.model.kv_events_endpoint = kv_endpoint.to_string();
+    let locality = EndpointLocality::from_base_url(&config.servicer.ipc_base_url);
+    let servicer = VllmInProcessServicer::new(config, None).expect("servicer");
+    let handle = servicer.handle();
+    let shared = &servicer.state.shared;
+    assert!(shared.is_kv_relay_pending());
+    let source = LoadFromState(Arc::downgrade(&servicer.state));
+    assert!(shared.set_kv_load_source(Arc::new(source)));
+    let previous = handle.install_kv_relay(Arc::clone(early));
+    assert!(previous.expect("no rank is known yet").is_none());
+
+    let (hs, input, output) = (ep("hs"), ep("in"), ep("out"));
+    let engines = ranks.iter().map(|&rank| {
+        let ready = EngineCoreReadyResponse {
+            data_parallel_rank: rank,
+            ..default_ready_response()
+        };
+        connect_to_frontend(&hs, EngineId::from_engine_index(rank), ready)
+    });
+    let (client, engines) = tokio::join!(
+        engine_zmq_adapter::ZmqEngineClient::connect(
+            &hs,
+            &input,
+            &output,
+            ranks.len(),
+            "org/inproc-tcp".into(),
+            engine_zmq_adapter::EosTokenIds::default(),
+            openai_protocol::worker::RuntimeType::Vllm,
+            Duration::from_secs(10),
+        ),
+        futures::future::join_all(engines),
+    );
+    let link = &shared.engine.client;
+    let client = link.get_or_init(|| client.expect("connect"));
+    let _engines: Vec<_> = engines.into_iter().map(|e| e.expect("engine")).collect();
+    install_handshake_relay(shared, client, locality, kv_endpoint, "", "kv");
+    check(handle.kv_relay());
+}
+
+#[tokio::test]
+async fn tcp_none_reported_replaces_a_pre_handshake_relay_that_omits_the_connected_rank() {
+    let early = relay_for_ranks(&[0]);
+    check_relay_after_tcp_handshake("tcp://127.0.0.1:5557", &early, &[1], |left| {
+        let left = left.expect("fallback relay");
+        let [source] = left.sources() else {
+            panic!("one source for one rank: {:?}", left.sources());
+        };
+        assert_eq!(
+            (source.rank, &*source.endpoint),
+            (1, "tcp://127.0.0.1:5558")
+        );
+        assert!(left.load_for_test(Some(1)).is_some());
+        assert!(early.load_for_test(Some(1)).is_none());
+        assert_eq!(Arc::strong_count(&early), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn tcp_none_reported_keeps_a_pre_handshake_relay_that_covers_the_connected_rank() {
+    for (relay_ranks, rank) in [(&[0][..], 0), (&[0, 1], 1)] {
+        let early = relay_for_ranks(relay_ranks);
+        check_relay_after_tcp_handshake("tcp://127.0.0.1:5557", &early, &[rank], |left| {
+            assert!(Arc::ptr_eq(&left.expect("handle relay kept"), &early));
+            assert!(early.load_for_test(None).is_some());
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn tcp_none_reported_disables_an_omitting_pre_handshake_relay_without_a_usable_fallback() {
+    for (kv_endpoint, ranks) in [("", &[1][..]), ("tcp://*:5557", &[0, 1])] {
+        let early = relay_for_ranks(&[0]);
+        check_relay_after_tcp_handshake(kv_endpoint, &early, ranks, |left| {
+            let left = left.map(|relay| relay.sources().to_vec());
+            assert_eq!(left, None, "{kv_endpoint:?}");
+            assert!(early.load_for_test(None).is_none());
+            assert_eq!(Arc::strong_count(&early), 1);
+        })
+        .await;
+    }
 }

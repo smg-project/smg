@@ -9,8 +9,9 @@
 
 use std::{
     collections::{hash_map::RandomState, BTreeMap, BTreeSet, VecDeque},
-    future::poll_fn,
+    future::{poll_fn, Future},
     ops::{Deref, DerefMut, RangeInclusive},
+    pin::pin,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, OnceLock, PoisonError, Weak,
@@ -24,7 +25,10 @@ use engine_zmq_client::codec::TrailingTolerant;
 use futures::stream;
 use parking_lot::MutexGuard;
 use smg_grpc_client::common_proto::{self as common};
-use tokio::sync::{broadcast, watch, Notify};
+use tokio::{
+    sync::{broadcast, watch, Notify},
+    task::coop::consume_budget,
+};
 use tonic::Status;
 use tracing::{debug, error, info, warn};
 use zeromq::{
@@ -84,7 +88,7 @@ const DEFAULT_REPLAY_IDLE: Duration = Duration::from_millis(250);
 /// bound only stops a publisher that outpaces the paging.
 const MAX_REPLAY_PAGES: usize = 64;
 /// One replay's time budget over all its pages, in replay timeouts: the
-/// publisher task reads no live batch meanwhile.
+/// live batches read meanwhile are relayed only after it.
 const REPLAY_BUDGET_TIMEOUTS: u32 = 4;
 /// ZMQ's default send high-water mark, which vLLM's replay ROUTER keeps before v0.33: a page that
 /// brought fewer messages cannot have lost any.
@@ -97,6 +101,8 @@ const DIAL_INTERVAL: Duration = Duration::from_secs(1);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const KNOCKS_PER_LOG: u64 = 60;
 const LIVE_CHANNEL: usize = 4_096;
+/// A replay's rank stops reading its live socket once it holds this or [`LIVE_CHANNEL`] messages.
+const HELD_LIVE_BYTES: usize = 64 << 20;
 const SNAPSHOT_COPY_STEP: usize = 16_384;
 
 #[cfg(test)]
@@ -481,28 +487,20 @@ pub(crate) fn install_handshake_relay(
     boot_replay_endpoint: &str,
     boot_topic: &str,
 ) {
-    let (managed, _) = crate::engine_link::client_managed_ranks(client);
+    let managed = shared.require_relay_ranks(crate::engine_link::client_managed_ranks(client).0);
     let expected = client.engine_count();
     let same_host = locality == EndpointLocality::SameHost;
-    let covers = |r: &Arc<KvEventRelay>| {
-        managed.len() == expected
-            && managed
-                .iter()
-                .all(|&rank| r.sources().iter().any(|s| s.rank == rank))
-    };
-    let inspected = if same_host {
-        let Some(current) = shared.kv_relay() else {
+    let covers = |r: &Arc<KvEventRelay>| managed.len() == expected && r.covers(managed);
+    let current = shared.kv_relay();
+    let inspected = current.as_ref();
+    let covered = inspected.is_some_and(covers);
+    if same_host {
+        let Some(boot) = inspected.filter(|_| !covered) else {
             return;
         };
-        if covers(&current) {
-            return;
-        }
-        let boot_ranks: Vec<i32> = current.sources().iter().map(|s| s.rank).collect();
+        let boot_ranks: Vec<i32> = boot.sources().iter().map(|s| s.rank).collect();
         warn!(?boot_ranks, managed_ranks = ?managed, "reconciling same-host boot KV-event relay");
-        Some(current)
-    } else {
-        None
-    };
+    }
     #[cfg(test)]
     if let Some(hook) = AFTER_INSPECT_KV_RELAY_FOR_TEST.with(|slot| slot.borrow_mut().take()) {
         hook();
@@ -512,7 +510,7 @@ pub(crate) fn install_handshake_relay(
         let mut sources = Vec::with_capacity(managed.len());
         let (mut endpoints, mut replays) = (BTreeSet::new(), BTreeSet::new());
         let mut duplicate = false;
-        for &rank in &managed {
+        for &rank in managed {
             if let Ok(off) = u32::try_from(rank) {
                 let endpoint = endpoint_for_rank(boot_endpoint, off);
                 let replay_endpoint = replay.map(|ep| endpoint_for_rank(ep, off));
@@ -562,24 +560,16 @@ pub(crate) fn install_handshake_relay(
     match sources_from_engines(client.engines(), locality) {
         HandshakeKvSources::Ready { sources } => {
             let relay = KvEventRelay::new(RelayConfig::from_sources(sources, ""));
-            if same_host {
-                if shared.install_kv_relay_if_matches(inspected.as_ref(), Arc::clone(&relay)) {
-                    relay.start_at_boot();
-                }
-            } else {
-                shared.install_kv_relay(relay);
+            if shared.install_kv_relay_if_matches(inspected, Arc::clone(&relay)) {
+                relay.start_at_boot();
             }
         }
-        HandshakeKvSources::Unroutable => {
-            if same_host {
-                shared.disable_kv_relay_if_matches(inspected.as_ref());
-            } else {
-                shared.disable_kv_relay();
-            }
-        }
-        HandshakeKvSources::NoneReported if same_host => install_offset(inspected.as_ref()),
+        HandshakeKvSources::Unroutable => shared.disable_kv_relay_if_matches(inspected),
+        HandshakeKvSources::NoneReported if same_host => install_offset(inspected),
+        HandshakeKvSources::NoneReported if covered => {}
         HandshakeKvSources::NoneReported => {
-            if shared.is_kv_relay_pending() && !boot_endpoint.is_empty() {
+            let replaceable = inspected.is_some() || shared.is_kv_relay_pending();
+            if replaceable && !boot_endpoint.is_empty() {
                 if let Some(reason) = fallback_refusal_reason(
                     boot_endpoint,
                     boot_replay_endpoint,
@@ -594,12 +584,12 @@ pub(crate) fn install_handshake_relay(
                         "connected engines reported no kv_events_config at handshake; \
                          leaving KV-event relay disabled"
                     );
-                    shared.disable_kv_relay_if_matches(None);
+                    shared.disable_kv_relay_if_matches(inspected);
                 } else {
-                    install_offset(None);
+                    install_offset(inspected);
                 }
             } else {
-                shared.disable_kv_relay_if_matches(None);
+                shared.disable_kv_relay_if_matches(inspected);
             }
         }
     }
@@ -658,7 +648,7 @@ mod frame_transport {
     /// Live PUB/SUB frame stream backed by an in-process [`ZmqFrameTransport`].
     pub trait SubFrameStream: Send {
         /// Receive `[topic, sequence (8 bytes, big-endian), payload]`; must be cancel-safe
-        /// (dropped when replay priming wins `select!`) and pend, never err, once exhausted
+        /// (dropped when a replay starts or ends) and pend, never err, once exhausted
         /// (the relay treats `Err` as transient and retries every 100 ms).
         fn recv(&mut self) -> BoxFuture<'_, Result<FrameMessage, String>>;
     }
@@ -1077,9 +1067,9 @@ struct RankRecord {
     /// Unrecovered sequences since incarnation start or last clear.
     unknown_before: u64,
     /// What a replay relayed past the last live batch: the publisher's live
-    /// copies of those sequences may still be queued on the socket (the
-    /// start replay pages on to the engine's newest batch while the socket
-    /// is not read), and are duplicates, not a restart.
+    /// copies of those sequences may still be unread or held (the start
+    /// replay pages on to the engine's newest batch before they are
+    /// admitted), and are duplicates, not a restart.
     replayed_ahead: Option<ReplayedAhead>,
     counts: RelayCounts,
     wire: WireCounts,
@@ -1564,6 +1554,12 @@ impl LoadSourceSlot {
         self.source.get().map(|(source, _)| source)
     }
 
+    fn note_engine_progress(&self) {
+        if let Some(source) = self.get() {
+            source.note_engine_progress();
+        }
+    }
+
     fn installed_at(&self) -> Option<tokio::time::Instant> {
         self.source.get().map(|(_, at)| *at)
     }
@@ -1739,7 +1735,8 @@ impl KvEventRelay {
         let _ = self.load_source.set(source);
     }
 
-    /// Install the relay's load source once; returns `true` if installed or `false` if already set.
+    /// Install the relay's load source once; returns `false` if one was already set or revoked, or if
+    /// a servicer already claimed the relay.
     #[cfg(feature = "test-util")]
     pub fn set_load_source(&self, source: Arc<dyn LoadSource>) -> bool {
         self.load_source.set(source)
@@ -1794,6 +1791,11 @@ impl KvEventRelay {
 
     pub(crate) fn sources(&self) -> &[RankSource] {
         &self.config.sources
+    }
+
+    pub(crate) fn covers(&self, ranks: &[i32]) -> bool {
+        let has = |rank: &i32| self.sources().iter().any(|source| source.rank == *rank);
+        ranks.iter().all(has)
     }
 
     pub fn counts(&self) -> RelayCounts {
@@ -2791,7 +2793,7 @@ async fn run(
 ) {
     let source = &config.sources[index];
     let topic = source.topic.as_deref().unwrap_or(&config.topic);
-    let mut socket = match LiveSub::connect(&source.endpoint, topic).await {
+    let socket = match LiveSub::connect(&source.endpoint, topic).await {
         Ok(socket) => {
             shared.global().subscribed += 1;
             socket
@@ -2803,6 +2805,12 @@ async fn run(
             let _ = live.send(Live::Failed(error));
             return;
         }
+    };
+    let mut reader = LiveReader {
+        socket,
+        held: VecDeque::new(),
+        held_bytes: 0,
+        progress: &load_source,
     };
     let mut relay = Relaying {
         config: &config,
@@ -2828,10 +2836,10 @@ async fn run(
     let mut primed = source.replay_endpoint.is_none();
     let mut next_prime = tokio::time::Instant::now();
     loop {
-        let received = tokio::select! {
-            received = socket.recv() => received,
+        let (received, told) = tokio::select! {
+            received = reader.next() => received,
             () = tokio::time::sleep_until(next_prime), if !primed => {
-                primed = relay.prime_from_replay().await;
+                primed = reader.read_during(None, relay.prime_from_replay()).await;
                 next_prime = tokio::time::Instant::now() + PRIME_RETRY;
                 continue;
             }
@@ -2876,8 +2884,14 @@ async fn run(
                 record.admit_live(sequence, startup_clear, payload),
             )
         };
+        // Told before a replay below, whose length is not the engine's silence.
+        if !told && admission != Admission::Duplicate {
+            relay.note_progress();
+        }
         if first && admission == Admission::Accept && joined_late(sequence, startup_clear) {
-            relay.recover_start(sequence).await;
+            reader
+                .read_during(Some(sequence), relay.recover_start(sequence))
+                .await;
             // The replay may have given this sequence too.
             admission = relay.rank().admit_live(sequence, startup_clear, payload);
         }
@@ -2890,7 +2904,9 @@ async fn run(
             primed = true;
         }
         if let Admission::Gap { from, to } = admission {
-            relay.recover_gap(from..=to).await;
+            reader
+                .read_during(Some(sequence), relay.recover_gap(from..=to))
+                .await;
             // The replay may have run past the live sequence.
             admission = relay.rank().admit_live(sequence, startup_clear, payload);
         }
@@ -2903,7 +2919,7 @@ async fn run(
                     record.live_copy_read(sequence)
                 };
                 // The live copy of a batch the replay gave back is progress, once per copy.
-                if copy {
+                if copy && !told {
                     relay.note_progress();
                 }
             }
@@ -2925,7 +2941,9 @@ async fn run(
                 relay.normalizer = Normalizer::from_env();
                 // The SUB re-joins a restarted publisher a moment late too.
                 if joined_late(sequence, startup_clear) {
-                    relay.recover_start(sequence).await;
+                    reader
+                        .read_during(Some(sequence), relay.recover_start(sequence))
+                        .await;
                     if relay.rank().admit_live(sequence, startup_clear, payload)
                         != Admission::Accept
                     {
@@ -2985,17 +3003,14 @@ impl Relaying<'_> {
         self.shared.counts()
     }
 
-    /// The load source is told of progress first, so the load record the batch carries already
-    /// counts from it; replayed batches are history, not progress.
     fn relay_live(&mut self, sequence: u64, decoded: Decoded) {
-        self.note_progress();
         self.relay_from(sequence, decoded, None);
     }
 
+    /// The load source is told of a live batch before it is relayed, so the load record the batch
+    /// carries already counts from it; replayed batches are history, not progress.
     fn note_progress(&self) {
-        if let Some(source) = self.progress.get() {
-            source.note_engine_progress();
-        }
+        self.progress.note_engine_progress();
     }
 
     fn relay(&mut self, sequence: u64, payload: &[u8]) {
@@ -3620,6 +3635,77 @@ impl RawFrames {
             Self::Custom(frames) => frames.get(index).map(AsRef::as_ref),
         }
     }
+
+    fn bytes(&self) -> usize {
+        (0..self.len())
+            .filter_map(|index| self.get(index))
+            .map(<[u8]>::len)
+            .sum()
+    }
+
+    fn sequence(&self) -> Option<u64> {
+        split_frames(self).map(|(sequence, _)| sequence)
+    }
+}
+
+type Received = Result<RawFrames, String>;
+
+/// A rank's live socket and what was read off it during a replay, handed out in order after it.
+struct LiveReader<'a> {
+    socket: LiveSub,
+    held: VecDeque<(Received, bool)>,
+    held_bytes: usize,
+    progress: &'a LoadSourceSlot,
+}
+
+impl LiveReader<'_> {
+    /// The next message, and whether its progress was told when it was read.
+    async fn next(&mut self) -> (Received, bool) {
+        if !self.held.is_empty() {
+            // Before the pop: a caller that drops this future while it waits loses no message.
+            consume_budget().await;
+        }
+        if let Some((received, told)) = self.held.pop_front() {
+            self.held_bytes -= received.as_ref().map_or(0, RawFrames::bytes);
+            return (received, told);
+        }
+        (self.socket.recv().await, false)
+    }
+
+    /// Runs `replay` to its end and reads the live socket meanwhile; `after` is the live sequence
+    /// that asked for it. Past the bounds or an error, messages stay on the socket.
+    async fn read_during<T>(&mut self, after: Option<u64>, replay: impl Future<Output = T>) -> T {
+        let mut replay = pin!(replay);
+        // At or below it a sequence is a repeat or a restart, told when its admission says which.
+        let mut highest = self
+            .held
+            .iter()
+            .filter_map(|(held, _)| held.as_ref().ok()?.sequence())
+            .chain(after)
+            .max();
+        loop {
+            let room = !matches!(self.held.back(), Some((Err(_), _)))
+                && self.held.len() < LIVE_CHANNEL
+                && self.held_bytes < HELD_LIVE_BYTES;
+            tokio::select! {
+                biased;
+                done = &mut replay => return done,
+                received = self.socket.recv(), if room => {
+                    let mut told = false;
+                    if let Ok(message) = &received {
+                        self.held_bytes += message.bytes();
+                        let sequence = message.sequence();
+                        told = sequence > highest;
+                        if told {
+                            highest = sequence;
+                            self.progress.note_engine_progress();
+                        }
+                    }
+                    self.held.push_back((received, told));
+                }
+            }
+        }
+    }
 }
 
 enum LiveSub {
@@ -3646,7 +3732,7 @@ impl LiveSub {
         connect(endpoint, topic).await.map(Self::Zmq)
     }
 
-    async fn recv(&mut self) -> Result<RawFrames, String> {
+    async fn recv(&mut self) -> Received {
         match self {
             Self::Zmq(socket) => socket
                 .recv()
