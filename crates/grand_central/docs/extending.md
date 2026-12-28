@@ -73,6 +73,7 @@ Over any other it refuses the field as not in this build.
 | Call | What the host owes | The field it opens |
 |---|---|---|
 | `naming_profiles` | It places a request that names a profile with `InProcess::place_overriding`, or asks its controller with `InProcess::place_asked_overriding`, and hands that call the name. | `override: allowed` on a binding. |
+| `naming_peers` | It asks `InProcess::peer_source` as it sends a request to its worker, and sends the peer's name with it. It keeps an index of its workers' cache events. | `peer_reads` in an `index` entry. |
 | `issuing_session_ids` | It lends each request an `engine::IssuedSession` in `PlaceRequest::issued_session`, which names the header that holds its own id of the request. It hands the issued id to its client. | `issue_session_id` in a sessions rule. |
 | `stating_tenants` | It states each request's tenant in `PlaceRequest::tenant`, as its own check of the caller resolved it, or the tenant's fingerprint in `PlaceRequest::tenant_hash`. | `match.tenant` on a binding, a canary by `tenants`, and a named tenant's `priority` or `max_priority`. |
 | `stating_hosts` | It states how many hosts decide alone under the spec, itself among them, with `InProcess::set_hosts`: ahead of its first request, and again as the count moves. | `share: auto` follows the count. Before the first count, load limits allow one request and rate limits stay shut. Without `stating_hosts` the host takes the whole. |
@@ -87,7 +88,7 @@ Over any other it refuses the field as not in this build.
 | `asking_controller` | It forwards decisions to a standalone controller over the wire. | No field. A load-limited spec keeps its priority table for frames sent before a push. |
 
 Each call takes the catalog by value, and a catalog can say more than one, as in `StageRegistry::builtin().stating_tenants().lending_rings()`.
-`naming_profiles`, `issuing_session_ids`, `holding_labels`, `holding_requests`, `answering_refusal_blocks`, `counting_worker_load`, `asking_controller` and `asking_by_placing_calls` are in a build with the `in-process` feature, as the engine over worker lists is.
+`naming_profiles`, `naming_peers`, `issuing_session_ids`, `holding_labels`, `holding_requests`, `answering_refusal_blocks`, `counting_worker_load`, `asking_controller` and `asking_by_placing_calls` are in a build with the `in-process` feature, as the engine over worker lists is.
 
 The SMG gateway says `lending_rings`, `asking_by_placing_calls`, `holding_labels`, `naming_profiles`, `issuing_session_ids` and `stating_tenants`, and `holding_requests` where its priority scheduler is off.
 It also declares `answering_refusal_blocks` and applies the block to rate limits, full queues and queue timeouts.
