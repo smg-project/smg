@@ -1,6 +1,9 @@
 """Tests for rank-0-only per-item embedding caching and lockstep sync on TP > 1 encoders."""
 
+import gc
 import sys
+import threading
+import weakref
 from collections import namedtuple
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -128,7 +131,14 @@ class _Grid:
         return [list(r) for r in self._rows]
 
 
-def _fake_torch(monkeypatch, *, broadcast=None):
+def _fake_torch(
+    monkeypatch,
+    *,
+    broadcast=None,
+    all_gather_object=None,
+    is_initialized=False,
+    world_size=2,
+):
     def _split(t, sizes, dim=0):
         out, off = [], 0
         for sz in sizes:
@@ -153,6 +163,13 @@ def _fake_torch(monkeypatch, *, broadcast=None):
             return _Tensor(dev=t0.device, dtype=t0.dtype, shape=sh, nb=sum(t.nbytes for t in ts))
         return _Tensor([r for t in ts for r in t._rows], dev=t0.device, cols=t0.shape[1])
 
+    dist_ns = SimpleNamespace()
+    if broadcast is not None:
+        dist_ns.broadcast = broadcast
+    if all_gather_object is not None:
+        dist_ns.all_gather_object = all_gather_object
+        dist_ns.is_initialized = lambda: bool(is_initialized)
+        dist_ns.get_world_size = lambda: world_size
     fake = SimpleNamespace(
         Tensor=(_Tensor, _Grid, _U8),
         uint8="uint8",
@@ -161,7 +178,7 @@ def _fake_torch(monkeypatch, *, broadcast=None):
         float16="float16",
         bfloat16="bfloat16",
         contiguous_format="contiguous",
-        distributed=SimpleNamespace(broadcast=broadcast) if broadcast else SimpleNamespace(),
+        distributed=dist_ns,
         zeros=lambda n, dtype="uint8": _U8(n),
         tensor=lambda rows, dtype=None: _Grid(rows),
         empty=_empty,
@@ -319,15 +336,52 @@ async def _run_pair(monkeypatch, ch, orig, e0, c0, e1, c1, *, keep_on_gpu=True):
     return o0, o1
 
 
+def _run_concurrent_install(enc0, enc1, *, timeout=5.0):
+    """Run ``install_bridge`` concurrently on two ranks; return ``(err0, err1)``."""
+    errs = [None, None]
+
+    def _worker(idx, enc):
+        try:
+            epd_encoder.install_bridge(enc, "smg-image-grid-v1", 64 << 20)
+        except BaseException as exc:
+            errs[idx] = exc
+
+    threads = [
+        threading.Thread(target=_worker, args=(0, enc0), daemon=True),
+        threading.Thread(target=_worker, args=(1, enc1), daemon=True),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=timeout)
+        assert not t.is_alive(), "TP install_bridge deadlocked across ranks"
+    return errs[0], errs[1]
+
+
+def _make_all_gather_barrier(world_size=2):
+    """Return a real barrier-synchronized ``all_gather_object`` stand-in."""
+    barrier = threading.Barrier(world_size, timeout=5.0)
+    slots = [None] * world_size
+
+    def _all_gather_object(out, obj, group=None):
+        slots[obj[0]] = obj
+        barrier.wait()
+        out[:] = list(slots)
+        barrier.wait()
+
+    return _all_gather_object
+
+
 def test_tp2_install_bridge_allocates_item_cache_only_on_rank0_and_zero_on_followers(monkeypatch):
-    """Rank 0 allocates the configured cache on TP=2; followers allocate 0 bytes."""
+    """Rank 0 allocates the configured cache on TP=2; followers allocate 0 bytes and agree at startup."""
     cpu_g = object()
     tp_g = SimpleNamespace(cpu_group=cpu_g, world_size=2, ranks=[0, 1])
-    _fake_torch(monkeypatch, broadcast=lambda *_a, **_kw: None)
+    ch = _TpBroadcastSim(cpu_g)
     monkeypatch.setenv("SMG_SGLANG_ENCODER_ITEM_CACHE_MB", "32")
 
     def _install(enc):
         del enc._smg_tp_cpu_sync
+        _fake_torch(monkeypatch, broadcast=ch.fn(enc.rank))
         epd_encoder.install_bridge(enc, "smg-image-grid-v1", 64 << 20)
         return enc
 
@@ -357,13 +411,14 @@ def test_tp2_install_bridge_allocates_item_cache_only_on_rank0_and_zero_on_follo
     e_old = _install(_tp_enc(0))
     assert e_old._smg_item_cache_budget_bytes == 32 << 20 and e_old._smg_tp_cpu_sync == (cpu_g, 0)
 
-    # 3. Budget=0 disables rank-0 cache; followers never read the budget env.
+    # 3. Budget=0 agrees at startup to disable per-batch sync; followers never read budget env.
     monkeypatch.setenv("SMG_SGLANG_ENCODER_ITEM_CACHE_MB", "0")
-    off0 = _install(_tp_enc(0, group=tp_g))
+    off0 = _install(_tp_enc(0, group=tp_g, native=object()))
     monkeypatch.setenv("SMG_SGLANG_ENCODER_ITEM_CACHE_MB", "invalid-never-read-on-follower")
-    off1 = _install(_tp_enc(1, group=tp_g))
+    off1 = _install(_tp_enc(1, group=tp_g, native=object()))
     assert off0._smg_item_cache_budget_bytes == off1._smg_item_cache_budget_bytes == 0
-    assert off0._smg_tp_cpu_sync == off1._smg_tp_cpu_sync == (cpu_g, 0)
+    assert off0._smg_tp_cpu_sync is None and off1._smg_tp_cpu_sync is None
+    assert off0._item_embedding_cache is not None and off1._item_embedding_cache is not None
 
     # 4. Mismatched TP group world_size latches cached None and preserves native cache.
     monkeypatch.setenv("SMG_SGLANG_ENCODER_ITEM_CACHE_MB", "32")
@@ -373,6 +428,52 @@ def test_tp2_install_bridge_allocates_item_cache_only_on_rank0_and_zero_on_follo
     assert getattr(e_bad, "_smg_item_cache", None) is None and e_bad._item_embedding_cache is native
     e_bad._smg_tp_group = tp_g
     assert epd_encoder._resolve_tp_cpu_sync(e_bad, 2) is None, "cached None must not re-probe"
+
+    # 5. Asymmetric TP group availability agrees cleanly via startup all_gather_object (both ways).
+    monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "sglang.srt.distributed.parallel_state", SimpleNamespace())
+    for g0, g1 in ((tp_g, None), (None, tp_g)):
+        _fake_torch(
+            monkeypatch,
+            broadcast=lambda *_a, **_kw: pytest.fail("must not broadcast when asymmetric"),
+            all_gather_object=_make_all_gather_barrier(2),
+            is_initialized=True,
+            world_size=2,
+        )
+        n0, n1 = object(), object()
+        a0, a1 = _tp_enc(0, group=g0, native=n0), _tp_enc(1, group=g1, native=n1)
+        del a0._smg_tp_cpu_sync, a1._smg_tp_cpu_sync
+        err0, err1 = _run_concurrent_install(a0, a1)
+        assert err0 is None and err1 is None
+        assert a0._smg_tp_cpu_sync is None and a1._smg_tp_cpu_sync is None
+        assert a0._smg_item_cache_budget_bytes == a1._smg_item_cache_budget_bytes == 0
+        assert a0._item_embedding_cache is n0 and a1._item_embedding_cache is n1
+
+    # 6. Rank-local getter exceptions and invalid rank-0 budget propagate across ranks cleanly.
+    def _broken_parallel():
+        raise RuntimeError("rank-local tp_group lookup failure")
+
+    monkeypatch.setitem(
+        sys.modules, "sglang.srt.runtime_context", SimpleNamespace(get_parallel=_broken_parallel)
+    )
+    _fake_torch(
+        monkeypatch,
+        broadcast=lambda *_a, **_kw: None,
+        all_gather_object=_make_all_gather_barrier(2),
+        is_initialized=True,
+        world_size=2,
+    )
+    b0, b1 = _tp_enc(0, group=tp_g), _tp_enc(1)
+    del b0._smg_tp_cpu_sync, b1._smg_tp_cpu_sync
+    err0, err1 = _run_concurrent_install(b0, b1)
+    assert isinstance(err1, RuntimeError) and "lookup failure" in str(err1)
+    assert isinstance(err0, RuntimeError) and "peer rank" in str(err0)
+
+    monkeypatch.setenv("SMG_SGLANG_ENCODER_ITEM_CACHE_MB", "not-a-number")
+    c0, c1 = _tp_enc(0, group=tp_g), _tp_enc(1, group=tp_g)
+    del c0._smg_tp_cpu_sync, c1._smg_tp_cpu_sync
+    err0, err1 = _run_concurrent_install(c0, c1)
+    assert isinstance(err0, ValueError) and isinstance(err1, RuntimeError)
 
 
 @pytest.mark.asyncio
@@ -507,9 +608,32 @@ def test_tp2_materialize_batch_layout_parity_between_rank0_and_follower(monkeypa
         "r-comp",
     }
 
+    # Missing side-map entry defers error on TP=2 (broadcast later) and raises immediately on TP=1.
     pinned_src.clear()
+    err_r0, err_ipr0 = b0._materialize_batch([req_hit], mod)
+    err_r1, err_ipr1 = b1._materialize_batch([req_hit], mod)
+    assert err_ipr0 == err_ipr1 == [1] and err_r0.token_counts == err_r1.token_counts == [2]
+    assert err_r0._smg_rank0_cache_error == "invalid managed cache_hit artifact layout"
+    assert not hasattr(err_r0, "_smg_pinned_embeddings") and err_r1._smg_has_cache_hit is True
+    tp1_bridge = epd_encoder.RustPreprocessorBridge(
+        orig,
+        1 << 20,
+        stable_identity_ns=b"ns",
+        rank=0,
+        tp_size=1,
+        pinned_embeddings_source=pinned_src,
+        item_cache_enabled=True,
+    )
     with pytest.raises(ValueError, match="invalid managed cache_hit artifact layout"):
-        b0._materialize_batch([req_hit], mod)
+        tp1_bridge._materialize_batch([req_hit], mod)
+
+    # Fused cache-hit + keyless item also defers rank-0 validation on TP=2 for broadcast sync.
+    b0_nokey = _bridge(0, pinned_embeddings_source={"r-hit": [emb0]}, item_cache_enabled=False)
+    fk_r0, fk_ipr0 = b0_nokey._materialize_batch([req_hit, req_comp], mod)
+    fk_r1, fk_ipr1 = b1._materialize_batch([req_hit, req_comp], mod)
+    assert fk_ipr0 == fk_ipr1 == [1, 1] and fk_r0.token_counts == fk_r1.token_counts == [2, 4]
+    assert "items lacking valid keys" in fk_r0._smg_rank0_cache_error and fk_r1._smg_has_cache_hit
+
     req_in = _v2_req("r-in", _hit_art([key_a], [2], pinned_embeddings=[emb0]))
     assert b0._materialize_batch([req_in], mod)[0]._smg_pinned_embeddings == [emb0]
 
@@ -646,7 +770,7 @@ async def test_tp2_lockstep_fallback_and_rank0_error_never_deadlock_followers(mo
     r0, r1 = await _run_pair(monkeypatch, ch, _orig, _tp_enc(0, group=tp_g, sync=sync), c1, e1, c1)
     assert (r0, r1) == ("orig-0", "orig-1") and orig_ranks == [0, 1] and ch.history[-1] == [0, 0]
 
-    # 2. Rank-0 lookup OOM unpins already-pinned keys and broadcasts _TP_CACHE_ERROR (mode=2).
+    # 2. Rank-0 lookup OOM unpins keys, broadcasts _TP_CACHE_ERROR, and leaves no traceback cycle.
     unpinned = []
 
     class _OomSecond:
@@ -666,14 +790,43 @@ async def test_tp2_lockstep_fallback_and_rank0_error_never_deadlock_followers(mo
 
     e_err0 = _tp_enc(0, group=tp_g, sync=sync, budget=4096, cache=_OomSecond())
     e_err0._smg_reserve_cpu_bytes = lambda _n: object()
-    c_err = _ctx(_preproc([1, 1], keys=[b"k0", b"k1"]))
     _fake_torch(monkeypatch, broadcast=ch.fn(0))
-    with pytest.raises(MemoryError, match="injected rank0 lookup OOM"):
-        await epd_encoder.cached_compute_direct_embedding(_orig, e_err0, c_err)
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        px = _Tensor([[0.0] * 4], dev="cpu")
+        px_ref = weakref.ref(px)
+        pre_oom = _preproc([1, 1], keys=[b"k0", b"k1"])
+        pre_oom.mm_inputs["pixel_values"] = px
+        del px
+        c_oom = _ctx(pre_oom)
+        del pre_oom
+        with pytest.raises(MemoryError, match="injected rank0 lookup OOM"):
+            await epd_encoder.cached_compute_direct_embedding(_orig, e_err0, c_oom)
+        del c_oom
+        assert px_ref() is None, "rank-0 preparation error must not retain preproc via frame cycle"
+    finally:
+        if gc_was_enabled:
+            gc.enable()
     assert unpinned == [b"k0"] and ch.history[-1] == [2, 0, 0]
     _fake_torch(monkeypatch, broadcast=ch.fn(1))
     with pytest.raises(ValueError, match="rank 0 item cache preparation failed"):
-        await epd_encoder.cached_compute_direct_embedding(_orig, e1, c_err)
+        await epd_encoder.cached_compute_direct_embedding(_orig, e1, _ctx(_preproc([1, 1])))
+
+    # 2b. Deferred rank-0 _materialize_batch validation error broadcasts _TP_CACHE_ERROR to follower.
+    def_p0 = _preproc([2], has_hit=True)
+    def_p0._smg_rank0_cache_error = "invalid managed cache_hit artifact layout"
+    def_p1 = _preproc([2], has_hit=True)
+    e_def0 = _tp_enc(
+        0, group=tp_g, sync=sync, budget=4096, cache=epd_encoder.PerItemEmbeddingCache(4096)
+    )
+    _fake_torch(monkeypatch, broadcast=ch.fn(0))
+    with pytest.raises(ValueError, match="invalid managed cache_hit artifact layout"):
+        await epd_encoder.cached_compute_direct_embedding(_orig, e_def0, _ctx(def_p0))
+    assert ch.history[-1] == [2, 0]
+    _fake_torch(monkeypatch, broadcast=ch.fn(1))
+    with pytest.raises(ValueError, match="rank 0 item cache preparation failed"):
+        await epd_encoder.cached_compute_direct_embedding(_orig, e1, _ctx(def_p1))
 
     # 3. Missing TP CPU sync group: non-cache-hit falls back without collectives; partial-pixel raises.
     monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", SimpleNamespace())
@@ -699,7 +852,7 @@ async def test_tp2_lockstep_fallback_and_rank0_error_never_deadlock_followers(mo
     )
     assert os0.shape == (4, 4) and os1 is None and ch.history[-1] == [1, 1, 1]
 
-    # 5. Post-ViT token count mismatch raises identically on both ranks for partial-pixel batches.
+    # 5. Post-ViT token count mismatch raises on TP > 1 without launching a one-sided original retry.
     hit_emb = _Tensor([[1.0] * 4] * 2, dev="cpu")
     pm0 = _preproc(
         [2, 4], keys=[b"a" * 32, b"b" * 32], pinned=[hit_emb, None], pix_idx=[1], has_hit=True
@@ -718,3 +871,39 @@ async def test_tp2_lockstep_fallback_and_rank0_error_never_deadlock_followers(mo
     _fake_torch(monkeypatch, broadcast=ch.fn(1))
     with pytest.raises(ValueError, match="miss embedding token count mismatch"):
         await epd_encoder.cached_compute_direct_embedding(_orig, e1, _ctx(pm1, feat=bad_feat))
+
+    # Asymmetric compact-batch mismatch in either direction never calls _orig on TP > 1.
+    orig_before = len(orig_ranks)
+    cm0, cm1 = _preproc([2], keys=[b"c" * 32]), _preproc([2])
+    e_cm0 = _tp_enc(
+        0, group=tp_g, sync=sync, budget=4096, cache=epd_encoder.PerItemEmbeddingCache(4096)
+    )
+    _fake_torch(monkeypatch, broadcast=ch.fn(0))
+    out_cm0 = await epd_encoder.cached_compute_direct_embedding(
+        _orig, e_cm0, _ctx(cm0, feat=lambda _it: _Tensor([[1.0] * 4] * 2, dev="cuda:0"))
+    )
+    assert out_cm0.shape == (2, 4)
+    _fake_torch(monkeypatch, broadcast=ch.fn(1))
+    with pytest.raises(ValueError, match="TP miss embedding token count mismatch"):
+        await epd_encoder.cached_compute_direct_embedding(
+            _orig, e1, _ctx(cm1, feat=lambda _it: _Tensor([[1.0] * 4], dev="cuda:1"))
+        )
+    _fake_torch(monkeypatch, broadcast=ch.fn(0))
+    with pytest.raises(ValueError, match="TP miss embedding token count mismatch"):
+        await epd_encoder.cached_compute_direct_embedding(
+            _orig,
+            e_cm0,
+            _ctx(
+                _preproc([2], keys=[b"d" * 32]), feat=lambda _it: _Tensor([[1.0] * 4], dev="cuda:0")
+            ),
+        )
+    _fake_torch(monkeypatch, broadcast=ch.fn(1))
+    assert (
+        await epd_encoder.cached_compute_direct_embedding(
+            _orig, e1, _ctx(cm1, feat=lambda _it: _Tensor([[1.0] * 4] * 2, dev="cuda:1"))
+        )
+        is None
+    )
+    assert len(orig_ranks) == orig_before, (
+        "TP shape mismatch must never invoke local original retry"
+    )

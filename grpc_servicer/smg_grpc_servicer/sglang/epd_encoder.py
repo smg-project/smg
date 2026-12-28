@@ -707,9 +707,9 @@ class RustPreprocessorBridge:
         )
 
     def _resolve_pinned_hits(self, art_v2, req_id, expected_count, kind):
-        """Return rank-0 pinned hit tensors (inline or side map), or None on followers."""
+        """Return ``(pinned_list, rank0_error)`` on rank 0, or ``(None, None)`` on followers."""
         if self.rank != 0:
-            return None
+            return None, None
         req_pinned = art_v2.get("pinned_embeddings")
         if (
             req_pinned is None
@@ -719,8 +719,11 @@ class RustPreprocessorBridge:
         ):
             req_pinned = self.pinned_embeddings_source.get(req_id)
         if not isinstance(req_pinned, list) or len(req_pinned) != expected_count:
-            raise ValueError(f"invalid managed {kind} artifact layout")
-        return req_pinned
+            err = f"invalid managed {kind} artifact layout"
+            if self.tp_size == 1:
+                raise ValueError(err)
+            return None, err
+        return req_pinned, None
 
     def supports_modality(self, modality):
         """Return True only for modalities supported by managed EPD for the served model."""
@@ -791,6 +794,7 @@ class RustPreprocessorBridge:
         pixel_item_indices = []
         batch_rids = []
         has_cache_hit = False
+        rank0_cache_error = None
         has_second_per_grid = None
         has_video_timestamps = None
         all_keys_valid = True
@@ -819,7 +823,11 @@ class RustPreprocessorBridge:
                     ):
                         raise ValueError("invalid managed cache_hit artifact layout")
                     req_id = request.get("req_id")
-                    req_pinned = self._resolve_pinned_hits(art_v2, req_id, item_count, "cache_hit")
+                    req_pinned, pinned_err = self._resolve_pinned_hits(
+                        art_v2, req_id, item_count, "cache_hit"
+                    )
+                    if pinned_err is not None and rank0_cache_error is None:
+                        rank0_cache_error = pinned_err
                     grid = torch.tensor(grid_rows, dtype=torch.int64)
                     if grid.ndim != 2 or grid.shape[1] != 3:
                         raise ValueError("invalid Rust media grid")
@@ -828,6 +836,8 @@ class RustPreprocessorBridge:
                     counts.extend(int(c) for c in token_counts)
                     if req_pinned is not None:
                         pinned_embs.extend(req_pinned)
+                    elif self.rank == 0:
+                        pinned_embs.extend([None] * item_count)
                     items_per_req.append(item_count)
                     if isinstance(req_id, str) and req_id and self.identity_sink is not None:
                         self.identity_sink[req_id] = list(item_keys_hex)
@@ -869,9 +879,11 @@ class RustPreprocessorBridge:
                         )
                     ):
                         raise ValueError("invalid managed partial_cache_hit artifact layout")
-                    hit_pinned = self._resolve_pinned_hits(
+                    hit_pinned, pinned_err = self._resolve_pinned_hits(
                         art_v2, request.get("req_id"), hit_count, "partial_cache_hit"
                     )
+                    if pinned_err is not None and rank0_cache_error is None:
+                        rank0_cache_error = pinned_err
                     hit_grid = torch.tensor(hit_grid_rows, dtype=torch.int64)
                     if hit_grid.ndim != 2 or hit_grid.shape[1] != 3:
                         raise ValueError("invalid Rust media grid")
@@ -1031,6 +1043,8 @@ class RustPreprocessorBridge:
                     counts.extend(full_counts)
                     if full_pinned is not None:
                         pinned_embs.extend(full_pinned)
+                    elif self.rank == 0:
+                        pinned_embs.extend([None] * expected_items)
                     pixel_item_indices.extend(total_item_offset + idx for idx in miss_indices)
                     items_per_req.append(expected_items)
                     has_cache_hit = True
@@ -1166,9 +1180,17 @@ class RustPreprocessorBridge:
             result._smg_item_keys = all_keys
         if has_cache_hit:
             if self.rank == 0:
-                if not all_keys_valid or len(all_keys) != len(counts):
-                    raise ValueError("cannot fuse cache-hit requests with items lacking valid keys")
-                result._smg_pinned_embeddings = pinned_embs
+                if rank0_cache_error is None and (
+                    not all_keys_valid or len(all_keys) != len(counts)
+                ):
+                    err = "cannot fuse cache-hit requests with items lacking valid keys"
+                    if self.tp_size == 1:
+                        raise ValueError(err)
+                    rank0_cache_error = err
+                if rank0_cache_error is not None:
+                    result._smg_rank0_cache_error = rank0_cache_error
+                else:
+                    result._smg_pinned_embeddings = pinned_embs
             result._smg_has_cache_hit = True
             if has_pixels:
                 result._smg_pixel_item_indices = pixel_item_indices
@@ -1500,6 +1522,13 @@ _TP_CACHE_ERROR = 2
 _TP_CPU_SYNC_UNSET = object()
 
 
+def _is_dist_initialized(torch_mod):
+    """Return True when ``torch.distributed`` is initialized."""
+    dist = getattr(torch_mod, "distributed", None)
+    is_init = getattr(dist, "is_initialized", None)
+    return bool(callable(is_init) and is_init())
+
+
 def _resolve_tp_cpu_sync(encoder, tp_size=None):
     """Return ``(cpu_group, src_rank)`` for TP > 1 CPU collective sync, or ``None``."""
     size = _resolve_encoder_tp_size(encoder) if tp_size is None else tp_size
@@ -1508,6 +1537,11 @@ def _resolve_tp_cpu_sync(encoder, tp_size=None):
     cached = getattr(encoder, "_smg_tp_cpu_sync", _TP_CPU_SYNC_UNSET)
     if cached is not _TP_CPU_SYNC_UNSET:
         return cached
+    try:
+        import torch
+    except ImportError:
+        return None
+    dist_initialized = _is_dist_initialized(torch)
     tp_group = getattr(encoder, "_smg_tp_group", None)
     if tp_group is None:
         import importlib
@@ -1518,30 +1552,128 @@ def _resolve_tp_cpu_sync(encoder, tp_size=None):
         ):
             try:
                 mod = importlib.import_module(module_name)
-                getter = getattr(mod, getter_name, None)
-                if not callable(getter):
+            except ModuleNotFoundError as exc:
+                if exc.name and (module_name == exc.name or module_name.startswith(f"{exc.name}.")):
                     continue
-                obj = getter()
-                tp_group = getattr(obj, "tp_group", None) if getter_name == "get_parallel" else obj
-                if tp_group is not None:
-                    break
-            except Exception:
+                raise
+            getter = getattr(mod, getter_name, None)
+            if not callable(getter):
                 continue
+            if not dist_initialized:
+                if getter_name == "get_parallel":
+                    get_ctx = getattr(mod, "get_context", None)
+                    if callable(get_ctx):
+                        try:
+                            get_ctx()
+                        except ValueError:
+                            continue
+                elif getattr(mod, "_TP", _TP_CPU_SYNC_UNSET) is None:
+                    continue
+            obj = getter()
+            tp_group = getattr(obj, "tp_group", None) if getter_name == "get_parallel" else obj
+            if tp_group is not None:
+                break
     if tp_group is None:
         return None
     cpu_group = getattr(tp_group, "cpu_group", None)
     world_size = getattr(tp_group, "world_size", None)
     if cpu_group is None or (isinstance(world_size, int) and world_size != size):
         return None
-    try:
-        import torch
-    except ImportError:
-        return None
     if not callable(getattr(getattr(torch, "distributed", None), "broadcast", None)):
         return None
     ranks = getattr(tp_group, "ranks", None)
     src_rank = int(ranks[0]) if ranks else 0
     return cpu_group, src_rank
+
+
+def _negotiate_tp_item_cache(rank, tp_size, tp_sync, *, sync_exc=None):
+    """Agree across TP ranks at startup on collective availability and cache activation."""
+    has_sync = tp_sync is not None and sync_exc is None
+    budget_bytes = 0
+    budget_exc = None
+    if rank == 0 and has_sync:
+        try:
+            budget_bytes = _item_cache_budget_bytes()
+        except BaseException as exc:
+            budget_exc = exc
+    want_cache = budget_bytes > 0 and budget_exc is None
+    local_exc = sync_exc if sync_exc is not None else budget_exc
+    try:
+        try:
+            import torch
+        except ImportError:
+            if local_exc is not None:
+                raise local_exc
+            return None, 0
+        dist = getattr(torch, "distributed", None)
+        all_gather_obj = getattr(dist, "all_gather_object", None)
+        get_ws = getattr(dist, "get_world_size", None)
+        if (
+            _is_dist_initialized(torch)
+            and callable(all_gather_obj)
+            and callable(get_ws)
+            and get_ws() == tp_size
+        ):
+            states = [None] * tp_size
+            all_gather_obj(
+                states,
+                (int(rank), bool(has_sync), bool(want_cache), local_exc is not None),
+            )
+            if any(isinstance(s, tuple) and len(s) == 4 and s[3] for s in states):
+                if local_exc is not None:
+                    raise local_exc
+                raise RuntimeError("TP item cache initialization failed on peer rank")
+            all_have_sync = all(isinstance(s, tuple) and len(s) == 4 and s[1] for s in states)
+            any_have_sync = any(isinstance(s, tuple) and len(s) == 4 and s[1] for s in states)
+            rank0_wants = any(
+                isinstance(s, tuple) and len(s) == 4 and s[0] == 0 and s[2] for s in states
+            )
+            if not all_have_sync:
+                if rank == 0:
+                    if any_have_sync:
+                        logger.warning(
+                            "Disabling managed per-item embedding cache for tp_size=%d: "
+                            "TP CPU sync group is not available on all ranks",
+                            tp_size,
+                        )
+                    else:
+                        logger.info(
+                            "Disabling managed per-item embedding cache for tp_size=%d: "
+                            "TP CPU sync group is unavailable",
+                            tp_size,
+                        )
+                return None, 0
+            if not rank0_wants:
+                return None, 0
+            return tp_sync, budget_bytes
+        if local_exc is not None:
+            if tp_sync is not None and rank == 0:
+                flag = torch.zeros(1, dtype=torch.uint8)
+                flag[0] = 2
+                dist.broadcast(flag, src=tp_sync[1], group=tp_sync[0])
+            raise local_exc
+        if tp_sync is None:
+            if rank == 0:
+                logger.info(
+                    "Disabling managed per-item embedding cache for tp_size=%d: "
+                    "TP CPU sync group is unavailable",
+                    tp_size,
+                )
+            return None, 0
+        flag = torch.zeros(1, dtype=torch.uint8)
+        if rank == 0:
+            flag[0] = 1 if want_cache else 0
+        dist.broadcast(flag, src=tp_sync[1], group=tp_sync[0])
+        agreed = int(flag[0].item())
+        if agreed == 2:
+            raise RuntimeError("TP item cache initialization failed on peer rank")
+        if agreed == 0:
+            return None, 0
+        return tp_sync, budget_bytes
+    finally:
+        sync_exc = None
+        budget_exc = None
+        local_exc = None
 
 
 def _resolve_prestage_target(encoder, ctx, preproc, item_count, keep_on_gpu):
@@ -1590,6 +1722,9 @@ def _prepare_rank0_cache_plan(
     encoder, ctx, preproc, token_counts, smg_keys, pinned_embs, has_cache_hit, protected_keys
 ):
     """Resolve rank-0 cache hits and misses, returning ``(mode, cache, keys, items, misses)``."""
+    rank0_cache_error = getattr(preproc, "_smg_rank0_cache_error", None)
+    if rank0_cache_error is not None:
+        raise ValueError(rank0_cache_error)
     has_smg_keys = smg_keys is not None or has_cache_hit
     if getattr(encoder, "_has_native_item_cache", False) and not has_smg_keys:
         return _TP_CACHE_FALLBACK, None, None, None, None
@@ -1696,7 +1831,6 @@ async def cached_compute_direct_embedding(original, encoder, ctx, *, keep_on_gpu
     decision = torch.zeros(n_items + 1, dtype=torch.uint8) if tp_size > 1 else None
 
     try:
-        rank0_error = None
         if rank == 0:
             try:
                 mode, cache, keys, cached_items, miss_indices = _prepare_rank0_cache_plan(
@@ -1709,10 +1843,11 @@ async def cached_compute_direct_embedding(original, encoder, ctx, *, keep_on_gpu
                     has_cache_hit,
                     protected_keys,
                 )
-            except BaseException as exc:
-                if tp_size == 1:
-                    raise
-                mode, miss_indices, rank0_error = _TP_CACHE_ERROR, (), exc
+            except BaseException:
+                if tp_size > 1:
+                    decision[0] = _TP_CACHE_ERROR
+                    torch.distributed.broadcast(decision, src=tp_sync[1], group=tp_sync[0])
+                raise
         else:
             mode, miss_indices = _TP_CACHE_FALLBACK, ()
 
@@ -1728,8 +1863,6 @@ async def cached_compute_direct_embedding(original, encoder, ctx, *, keep_on_gpu
                 miss_indices = [i for i in range(n_items) if int(decision[i + 1].item()) != 0]
 
         if mode == _TP_CACHE_ERROR:
-            if rank0_error is not None:
-                raise rank0_error
             raise ValueError("rank 0 item cache preparation failed")
         if mode == _TP_CACHE_FALLBACK:
             return await original(encoder, ctx, keep_on_gpu=keep_on_gpu)
@@ -1808,6 +1941,8 @@ async def cached_compute_direct_embedding(original, encoder, ctx, *, keep_on_gpu
                 raise ValueError(
                     "partial-pixel cache-hit batch miss embedding token count mismatch"
                 )
+            if tp_size > 1:
+                raise ValueError("TP miss embedding token count mismatch")
             return await original(encoder, ctx, keep_on_gpu=keep_on_gpu)
         if rank != 0:
             return None
@@ -1929,10 +2064,10 @@ def install_bridge(encoder, processor_contract, max_artifact_bytes):
     tp_size = _resolve_encoder_tp_size(encoder)
     rank = getattr(encoder, "rank", 0)
     encoder._smg_tp_size = tp_size
-    tp_sync = _resolve_tp_cpu_sync(encoder, tp_size) if tp_size > 1 else None
-    tp_cache_supported = tp_size == 1 or tp_sync is not None
+    raw_tp_sync = None
+    tp_sync = None
     budget_bytes = 0
-    if tp_cache_supported:
+    if tp_size == 1:
         # Unify per-item embedding cache with Rust pre-decode index so SGLang's native cache
         # never allocates a second buffer or re-hashes unpacked pixel tensors.
         if getattr(encoder, "_item_embedding_cache", None) is not None:
@@ -1941,12 +2076,23 @@ def install_bridge(encoder, processor_contract, max_artifact_bytes):
             budget_bytes = _item_cache_budget_bytes()
             if budget_bytes > 0 and getattr(encoder, "_smg_item_cache", None) is None:
                 encoder._smg_item_cache = PerItemEmbeddingCache(budget_bytes)
-    elif rank == 0:
-        logger.info(
-            "Disabling managed per-item embedding cache for tp_size=%d: "
-            "TP CPU sync group is unavailable",
-            tp_size,
-        )
+    else:
+        sync_exc = None
+        try:
+            raw_tp_sync = _resolve_tp_cpu_sync(encoder, tp_size)
+        except BaseException as exc:
+            sync_exc = exc
+        try:
+            tp_sync, budget_bytes = _negotiate_tp_item_cache(
+                rank, tp_size, raw_tp_sync, sync_exc=sync_exc
+            )
+        finally:
+            sync_exc = None
+        if tp_sync is not None:
+            if getattr(encoder, "_item_embedding_cache", None) is not None:
+                encoder._item_embedding_cache = None
+            if rank == 0 and budget_bytes > 0 and getattr(encoder, "_smg_item_cache", None) is None:
+                encoder._smg_item_cache = PerItemEmbeddingCache(budget_bytes)
     encoder._smg_item_cache_budget_bytes = budget_bytes
     if tp_size > 1:
         encoder._smg_tp_cpu_sync = tp_sync
