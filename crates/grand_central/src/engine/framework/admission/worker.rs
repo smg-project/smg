@@ -133,7 +133,7 @@ impl Held {
         (changed, url_faulted): (bool, bool),
         payloads: &mut DeferredPayloads,
     ) -> Option<(u64, bool)> {
-        if !changed && self.valid_through != 0 && now <= self.valid_through {
+        if !changed && !self.due(now) {
             return Some((self.valid_through, false));
         }
         let reopened = self.restate(key, now, (true, url_faulted), payloads)?;
