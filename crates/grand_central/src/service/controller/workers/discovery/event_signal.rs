@@ -82,19 +82,17 @@ impl EventSignals {
 
     async fn pass(&self) -> Result<Passed, String> {
         let mut passed = Passed::default();
-        let mut second = Vec::new();
+        let mut turns: [Vec<ObjectId>; 4] = Default::default();
         for (object, worker) in self.objects.registry().get_all_with_ids() {
             if *worker.connection_mode() != ConnectionMode::Grpc {
                 continue;
             }
-            match self.unsettled(&object) {
-                Some(row) if turns_first(&row) => self.settle(&object, &row, &mut passed)?,
-                Some(_) => second.push(object),
-                None => {}
+            if let Some(row) = self.unsettled(&object) {
+                turns[turn(&row)].push(object);
             }
             task::yield_now().await;
         }
-        for object in second {
+        for object in turns.into_iter().flatten() {
             match self.unsettled(&object) {
                 Some(row) if self.awaited(&row) => passed.held += 1,
                 Some(row) => self.settle(&object, &row, &mut passed)?,
@@ -117,7 +115,7 @@ impl EventSignals {
         let engine = self.objects.records_of(dial_address(&row.facts));
         engine
             .iter()
-            .any(|other| other.id != row.id && self.moves(other) && turns_first(other))
+            .any(|other| turn(other) < turn(row) && self.moves(other))
     }
 
     /// Status and label writes can change the revision without updating the signal.
@@ -175,10 +173,15 @@ fn stated_again(row: &WorkerRow) -> bool {
         && row.status != WorkerStatus::Draining
 }
 
-/// Enable higher ranks and disable rank 0 first, so rank 0 gains the signal last and loses it
-/// first; a single-row engine counts as rank 0.
-fn turns_first(row: &WorkerRow) -> bool {
-    (row.facts.dp_rank == 0) == row.facts.signals.events
+/// Rank 0 gains the signal last and loses it first; a single-row engine counts as rank 0. Every
+/// lane is freed before one is taken: a row enabled at a full index holds none, and no pass retries.
+fn turn(row: &WorkerRow) -> usize {
+    match (row.facts.signals.events, row.facts.dp_rank) {
+        (true, 0) => 0,
+        (true, _) => 1,
+        (false, 1..) => 2,
+        (false, 0) => 3,
+    }
 }
 
 #[cfg(test)]
