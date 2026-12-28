@@ -4,7 +4,7 @@ use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle, Prometheu
 use parking_lot::Mutex;
 
 use super::*;
-use crate::worker_host::kv_tables::INDEX_WORKERS;
+use crate::{tests::logs::subscribe, worker_host::kv_tables::INDEX_WORKERS};
 
 const AT_THE_LIMIT: &str = "KV index at per-model worker limit";
 
@@ -1028,8 +1028,7 @@ fn a_refusal_is_reported_with_the_holder_readable_and_the_userinfo_masked() {
         .with_ansi(false)
         .with_writer(move || writer.clone())
         .finish();
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _kept = tracing::subscriber::set_default(subscriber);
+    let _kept = subscribe(subscriber);
     let refused = |row: WorkerId| filled.tables.refused_rows().get(&row).copied();
 
     let over = filled.upsert(row_facts(url, url, 0, 1));

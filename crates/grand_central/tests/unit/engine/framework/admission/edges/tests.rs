@@ -16,6 +16,7 @@ use super::{
 use crate::{
     engine::records::DecisionClock,
     stages::cost_terms::{Coefficients, CostTerm, LoadField},
+    tests::logs::subscribe,
 };
 
 const MODEL: &str = "model-a";
@@ -158,10 +159,9 @@ pub(crate) fn logged(run: impl FnOnce()) -> String {
         .with_ansi(false)
         .with_writer(move || writer.clone())
         .finish();
-    // A second subscriber stays registered beside it: with one alone a
-    // load limit is on or off by the thread that reaches it first.
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    tracing::subscriber::with_default(subscriber, run);
+    let kept = subscribe(subscriber);
+    run();
+    drop(kept);
     let text = lines.0.lock().clone();
     String::from_utf8(text).expect("the lines are text")
 }

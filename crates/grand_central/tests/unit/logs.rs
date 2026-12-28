@@ -1,10 +1,16 @@
+#[cfg(feature = "operator")]
 use std::{env, process::Command, thread};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use tracing::{
     subscriber::{self, DefaultGuard, NoSubscriber},
     Dispatch, Subscriber,
 };
 
+#[cfg(feature = "operator")]
 use crate::document::operator::test_support::Logged;
 
 #[must_use = "the subscriber is this thread's default only while the value lives"]
@@ -24,11 +30,13 @@ pub(crate) fn subscribe(subscriber: impl Subscriber + Send + Sync + 'static) -> 
     }
 }
 
+#[cfg(feature = "operator")]
 pub(crate) struct CapturedLogs {
     written: Logged,
     _subscribed: ThreadSubscriber,
 }
 
+#[cfg(feature = "operator")]
 impl CapturedLogs {
     pub(crate) fn start() -> Self {
         let written = Logged::default();
@@ -48,6 +56,7 @@ impl CapturedLogs {
     }
 }
 
+#[cfg(feature = "operator")]
 #[test]
 fn a_line_is_kept_though_another_thread_with_no_subscriber_met_it_first() {
     const NAME: &str =
@@ -79,4 +88,51 @@ fn a_line_is_kept_though_another_thread_with_no_subscriber_met_it_first() {
     thread::spawn(say).join().expect("the other thread ends");
     say();
     assert_eq!(logs.text().matches(LINE).count(), 1);
+}
+
+fn sources_under(dir: &Path, found: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(dir).expect("a directory of the package") {
+        let path = entry.expect("an entry").path();
+        if path.is_dir() {
+            sources_under(&path, found);
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            found.push(path);
+        }
+    }
+}
+
+/// A subscriber that a unit test installs in another way has no second dispatcher beside it, and
+/// can lose a line that a parallel test meets first.
+#[test]
+fn every_unit_test_installs_its_subscriber_through_this_module() {
+    const INSTALLS: [&str; 4] = [
+        "set_default(",
+        "set_global_default(",
+        "with_default(",
+        ".with_subscriber(",
+    ];
+    let package = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let this_file = package.join("tests/unit/logs.rs");
+    let mut sources = Vec::new();
+    sources_under(&package.join("src"), &mut sources);
+    sources_under(&package.join("tests/unit"), &mut sources);
+    assert!(sources.contains(&this_file), "the walk missed tests/unit");
+    sources.retain(|source| *source != this_file);
+    sources.sort();
+
+    let mut others = Vec::new();
+    for source in sources {
+        let text = fs::read_to_string(&source).expect("a source file");
+        let name = source.strip_prefix(package).expect("under the package");
+        for (at, line) in text.lines().enumerate() {
+            if INSTALLS.iter().any(|install| line.contains(install)) {
+                others.push(format!("{}:{}: {}", name.display(), at + 1, line.trim()));
+            }
+        }
+    }
+    assert!(
+        others.is_empty(),
+        "install it with `tests::logs::subscribe`:\n{}",
+        others.join("\n")
+    );
 }

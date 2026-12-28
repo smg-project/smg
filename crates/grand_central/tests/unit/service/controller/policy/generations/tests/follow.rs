@@ -42,6 +42,7 @@ use crate::{
     },
     stages::registry::StageRegistry,
     store::{Journal, MembershipChange, MemoryStore, Position, WorkerRow, WorkerStatus},
+    tests::logs::{subscribe, ThreadSubscriber},
 };
 
 #[test]
@@ -329,26 +330,20 @@ fn a_refused_generation_sent_again_is_refused_from_memory() {
     assert_eq!(standing(&store).0, 2);
 }
 
-fn warnings() -> (
-    impl Fn() -> usize,
-    (tracing::Dispatch, tracing::subscriber::DefaultGuard),
-) {
+fn warnings() -> (impl Fn() -> usize, ThreadSubscriber) {
     let lines = Logged::default();
     let writer = lines.clone();
     let subscriber = tracing_subscriber::fmt()
         .with_ansi(false)
         .with_writer(move || writer.clone())
         .finish();
-    // With one dispatcher alive, tracing caches a callsite's interest from the
-    // first thread to meet it; with two, each thread asks its own.
-    let second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let kept = tracing::subscriber::set_default(subscriber);
+    let kept = subscribe(subscriber);
     let said = move || {
         String::from_utf8_lossy(&lines.0.lock())
             .matches("this replica's spec file differs from the spec its leader runs")
             .count()
     };
-    (said, (second, kept))
+    (said, kept)
 }
 
 fn synced(door: &Generations, term: u64) {
